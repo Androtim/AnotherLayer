@@ -141,6 +141,8 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR: u32 =
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR: u32 = 1_000_347_001;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceConditionalRenderingFeaturesEXT.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: u32 = 1_000_081_001;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceMeshShaderFeaturesEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: u32 = 1_000_328_000;
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -543,6 +545,17 @@ pub(crate) struct VkPhysicalDeviceConditionalRenderingFeaturesEXT {
     pub(crate) p_next: *mut c_void,
     pub(crate) conditional_rendering: VkBool32,
     pub(crate) inherited_conditional_rendering: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceMeshShaderFeaturesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) task_shader: VkBool32,
+    pub(crate) mesh_shader: VkBool32,
+    pub(crate) multiview_mesh_shader: VkBool32,
+    pub(crate) primitive_fragment_shading_rate_mesh_shader: VkBool32,
+    pub(crate) mesh_shader_queries: VkBool32,
 }
 
 #[repr(C)]
@@ -1758,8 +1771,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut mesh_feats: VkPhysicalDeviceMeshShaderFeaturesEXT = unsafe { zeroed() };
+    mesh_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+
     let mut cond_feats: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
     cond_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+    cond_feats.p_next = (&raw mut mesh_feats).cast();
 
     let mut rt_pipe_feats: VkPhysicalDeviceRayTracingPipelineFeaturesKHR = unsafe { zeroed() };
     rt_pipe_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
@@ -1839,6 +1856,8 @@ pub(crate) fn inspect_physical_device(
         vk13.subgroup_size_control == VK_TRUE || has_ext("VK_EXT_subgroup_size_control");
     let conditional_rendering =
         has_ext("VK_EXT_conditional_rendering") && cond_feats.conditional_rendering == VK_TRUE;
+    let mesh_shader = has_ext("VK_EXT_mesh_shader") && mesh_feats.mesh_shader == VK_TRUE;
+    let task_shader = mesh_shader && mesh_feats.task_shader == VK_TRUE;
 
     let caps = VulkanCapabilities {
         api_version_major: major,
@@ -1855,6 +1874,8 @@ pub(crate) fn inspect_physical_device(
         pageable_device_local_memory,
         ray_query,
         ray_tracing_pipeline,
+        mesh_shader,
+        task_shader,
         subgroup_size_control,
         subgroup_size: sg_props.subgroup_size,
         min_subgroup_size: sg_ctrl_props.min_subgroup_size,
@@ -2602,6 +2623,15 @@ impl VulkanDevice {
             ext_names.push(c"VK_KHR_swapchain".as_ptr().cast());
         }
 
+        let mut mesh_enable: VkPhysicalDeviceMeshShaderFeaturesEXT = unsafe { zeroed() };
+        mesh_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        let mesh_shader_enabled = adapter_info.capabilities.mesh_shader;
+        if mesh_shader_enabled {
+            mesh_enable.mesh_shader = VK_TRUE;
+            mesh_enable.task_shader = VkBool32::from(adapter_info.capabilities.task_shader);
+            ext_names.push(c"VK_EXT_mesh_shader".as_ptr().cast());
+        }
+
         let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
         cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
         cond_enable.conditional_rendering = VkBool32::from(adapter_info.conditional_rendering);
@@ -2670,6 +2700,10 @@ impl VulkanDevice {
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         let mut vk13_next: *mut c_void = ptr::null_mut();
+        if mesh_shader_enabled {
+            mesh_enable.p_next = vk13_next;
+            vk13_next = (&raw mut mesh_enable).cast();
+        }
         if adapter_info.conditional_rendering {
             cond_enable.p_next = vk13_next;
             vk13_next = (&raw mut cond_enable).cast();
@@ -2941,6 +2975,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_conditional_rendering(&self) -> bool {
         self.adapter_info.conditional_rendering
+    }
+
+    #[must_use]
+    pub const fn supports_mesh_shader(&self) -> bool {
+        self.adapter_info.capabilities.mesh_shader
+    }
+
+    #[must_use]
+    pub const fn supports_task_shader(&self) -> bool {
+        self.adapter_info.capabilities.task_shader
     }
 
     #[must_use]

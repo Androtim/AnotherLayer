@@ -59,6 +59,8 @@ pub(super) const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
 pub(super) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 pub(super) const VK_SHADER_STAGE_GEOMETRY_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
+pub(super) const VK_SHADER_STAGE_TASK_BIT_EXT: VkFlags = 0x0000_0040;
+pub(super) const VK_SHADER_STAGE_MESH_BIT_EXT: VkFlags = 0x0000_0080;
 pub(super) const VK_SHADER_STAGE_ALL_GRAPHICS: VkFlags = 0x0000_001F;
 pub(super) const VK_SHADER_STAGE_ALL_RT_KHR: VkFlags = 0x0000_3F00;
 pub(super) const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
@@ -393,6 +395,7 @@ pub(super) type FnCmdDrawIndirectCount = unsafe extern "system" fn(
 );
 pub(super) type FnCmdDispatchIndirect =
     unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize);
+pub(super) type FnCmdDrawMeshTasksEXT = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
 
 pub(super) struct D3d12VkFns {
     pub create_sampler: FnCreateSampler,
@@ -426,6 +429,7 @@ pub(super) struct D3d12VkFns {
     pub cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
     pub cmd_draw_indirect_count: Option<FnCmdDrawIndirectCount>,
     pub cmd_draw_indexed_indirect_count: Option<FnCmdDrawIndirectCount>,
+    pub cmd_draw_mesh_tasks_ext: Option<FnCmdDrawMeshTasksEXT>,
 }
 
 impl D3d12VkFns {
@@ -434,6 +438,7 @@ impl D3d12VkFns {
         let dev = vk_dev.vk_device();
         let allow_count = vk_dev.supports_draw_indirect_count();
         let allow_cond = vk_dev.supports_conditional_rendering();
+        let allow_mesh = vk_dev.supports_mesh_shader();
         Ok(Self {
             create_sampler: device_proc(gdpa, dev, b"vkCreateSampler\0")?,
             destroy_sampler: device_proc(gdpa, dev, b"vkDestroySampler\0")?,
@@ -487,6 +492,11 @@ impl D3d12VkFns {
             },
             cmd_draw_indexed_indirect_count: if allow_count {
                 device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirectCount\0").ok()
+            } else {
+                None
+            },
+            cmd_draw_mesh_tasks_ext: if allow_mesh {
+                device_proc(gdpa, dev, b"vkCmdDrawMeshTasksEXT\0").ok()
             } else {
                 None
             },

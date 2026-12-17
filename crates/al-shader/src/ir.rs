@@ -19,6 +19,8 @@ pub enum ShaderStage {
     Domain,
     Geometry,
     Fragment,
+    Amplification,
+    Mesh,
     MergedVsHs,
     MergedVsGs,
     RayGeneration,

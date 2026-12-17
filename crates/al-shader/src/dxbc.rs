@@ -169,6 +169,8 @@ pub enum DxbcProgramStage {
     Domain,
     Compute,
     Library,
+    Mesh,
+    Amplification,
 }
 
 impl DxbcProgramStage {
@@ -181,6 +183,8 @@ impl DxbcProgramStage {
             4 => Ok(Self::Domain),
             5 => Ok(Self::Compute),
             6 => Ok(Self::Library),
+            13 => Ok(Self::Mesh),
+            14 => Ok(Self::Amplification),
             other => Err(AlError::parse(
                 "shader::dxbc",
                 format!("unsupported DXBC shader program type {other}"),
@@ -197,6 +201,8 @@ impl DxbcProgramStage {
             Self::Geometry => Ok(ShaderStage::Geometry),
             Self::Hull => Ok(ShaderStage::Hull),
             Self::Domain => Ok(ShaderStage::Domain),
+            Self::Mesh => Ok(ShaderStage::Mesh),
+            Self::Amplification => Ok(ShaderStage::Amplification),
             Self::Library => Err("DXIL shader library has no single pipeline stage"),
         }
     }

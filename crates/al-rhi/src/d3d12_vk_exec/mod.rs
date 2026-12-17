@@ -12,6 +12,7 @@ mod descriptors;
 mod ffi;
 mod indirect;
 mod memory;
+mod mesh;
 mod pipelines;
 mod rt;
 mod submit;
@@ -37,7 +38,7 @@ pub use types::{
     D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo,
     D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
     D3d12ExecShaderBindingSpec, D3d12ShaderContainerKind, SwapchainEventTuple,
-    GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
+    AS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -495,6 +496,9 @@ impl D3d12VkExecutor {
                 }
                 | D3d12ExecCommand::DrawIndexedIndirect {
                     pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchMesh {
+                    pso_id, bindings, ..
                 } => {
                     if let Some(pso) = self.gfx_pso_data.get(pso_id) {
                         budget.add_layout(
@@ -717,9 +721,17 @@ impl Drop for D3d12VkExecutor {
                 (dfns.destroy_pipeline)(dev, p, ptr::null());
             }
             for pso in self.gfx_pso_data.values() {
-                (dfns.destroy_shader_module)(dev, pso.vs_mod, ptr::null());
+                if let Some(vs) = pso.vs_mod {
+                    (dfns.destroy_shader_module)(dev, vs, ptr::null());
+                }
                 if let Some(gs) = pso.gs_mod {
                     (dfns.destroy_shader_module)(dev, gs, ptr::null());
+                }
+                if let Some(as_m) = pso.as_mod {
+                    (dfns.destroy_shader_module)(dev, as_m, ptr::null());
+                }
+                if let Some(ms_m) = pso.ms_mod {
+                    (dfns.destroy_shader_module)(dev, ms_m, ptr::null());
                 }
                 if let Some(ps) = pso.ps_mod {
                     (dfns.destroy_shader_module)(dev, ps, ptr::null());
@@ -1009,6 +1021,8 @@ mod tests {
             id: 100,
             vs_spirv: vs.spirv.words,
             gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
             ps_spirv: Some(ps.spirv.words),
             bindings: gfx_bindings,
             vs_inputs: vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 0, 1)],
@@ -1829,6 +1843,8 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
             id: 9001,
             vs_spirv: vs.spirv.words,
             gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
             ps_spirv: Some(ps.spirv.words),
             bindings: gfx_bindings,
             input_elements: Vec::new(),

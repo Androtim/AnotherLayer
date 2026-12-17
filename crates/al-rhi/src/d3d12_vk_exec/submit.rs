@@ -1300,6 +1300,9 @@ impl D3d12VkExecutor {
                 }
                 | D3d12ExecCommand::DrawIndexedIndirect {
                     pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchMesh {
+                    pso_id, bindings, ..
                 } => {
                     // Check if any top-level or bindless DescriptorArray TextureSrv needs layout transition -> must end active render pass before barriers.
                     let mut srv_ids = Vec::new();
@@ -1525,16 +1528,18 @@ impl D3d12VkExecutor {
                         }
                     }
 
-                    for (&slot, &(vb_id, vb_off, _)) in &cur_vbs {
-                        if let Some(buf) = self.buffers.get(&vb_id) {
-                            unsafe {
-                                (self.vk_dev.device_fns().cmd_bind_vertex_buffers)(
-                                    vk_cmd,
-                                    slot,
-                                    1,
-                                    &buf.buffer,
-                                    &vb_off,
-                                );
+                    if !matches!(command, D3d12ExecCommand::DispatchMesh { .. }) {
+                        for (&slot, &(vb_id, vb_off, _)) in &cur_vbs {
+                            if let Some(buf) = self.buffers.get(&vb_id) {
+                                unsafe {
+                                    (self.vk_dev.device_fns().cmd_bind_vertex_buffers)(
+                                        vk_cmd,
+                                        slot,
+                                        1,
+                                        &buf.buffer,
+                                        &vb_off,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1655,6 +1660,9 @@ impl D3d12VkExecutor {
                                 *max_count,
                                 *stride,
                             );
+                        }
+                        D3d12ExecCommand::DispatchMesh { x, y, z, .. } => {
+                            super::mesh::record_draw_mesh_tasks(self, vk_cmd, *x, *y, *z)?;
                         }
                         _ => unreachable!(),
                     }

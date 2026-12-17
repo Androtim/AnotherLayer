@@ -4914,6 +4914,8 @@ impl SimulatedRhiDevice {
                     pageable_device_local_memory: true,
                     ray_query: true,
                     ray_tracing_pipeline: true,
+                    mesh_shader: true,
+                    task_shader: true,
                     subgroup_size_control: true,
                     subgroup_size: 32,
                     min_subgroup_size: 32,

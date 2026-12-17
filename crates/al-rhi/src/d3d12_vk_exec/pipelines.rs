@@ -10,6 +10,7 @@ use super::ffi::{
     VK_POLYGON_MODE_LINE, VK_SHADER_STAGE_ALL_GRAPHICS, VK_SHADER_STAGE_COMPUTE_BIT,
     VK_SHADER_STAGE_GEOMETRY_BIT, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 };
+use super::mesh;
 use super::types::{D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement};
 use super::D3d12VkExecutor;
 use crate::vulkan::{
@@ -59,8 +60,10 @@ pub(super) struct CachedComputePipe {
 pub(super) struct CachedGraphicsPsoData {
     pub spec: D3d12ExecGraphicsPsoSpec,
     pub layout: CompiledPsoSetLayout,
-    pub vs_mod: VkShaderModule,
+    pub vs_mod: Option<VkShaderModule>,
     pub gs_mod: Option<VkShaderModule>,
+    pub as_mod: Option<VkShaderModule>,
+    pub ms_mod: Option<VkShaderModule>,
     pub ps_mod: Option<VkShaderModule>,
 }
 
@@ -261,12 +264,26 @@ impl D3d12VkExecutor {
         if self.gfx_pso_data.contains_key(&spec.id) {
             return Ok(());
         }
-        let layout =
-            self.build_layout_for_bindings(&spec.bindings, VK_SHADER_STAGE_ALL_GRAPHICS)?;
-        let vs_mod = self.create_shader_module(&spec.vs_spirv)?;
-        let gs_mod = match &spec.gs_spirv {
-            Some(words) => Some(self.create_shader_module(words)?),
-            None => None,
+        let is_mesh = spec.ms_spirv.is_some();
+        let stage_flags = if is_mesh {
+            mesh::mesh_descriptor_stage_flags(
+                spec.as_spirv.is_some(),
+                self.vk_dev.supports_task_shader(),
+            )
+        } else {
+            VK_SHADER_STAGE_ALL_GRAPHICS
+        };
+        let layout = self.build_layout_for_bindings(&spec.bindings, stage_flags)?;
+        let (vs_mod, gs_mod, as_mod, ms_mod) = if let Some(ms_words) = &spec.ms_spirv {
+            let (as_m, ms_m) = mesh::create_mesh_modules(self, spec, ms_words)?;
+            (None, None, as_m, Some(ms_m))
+        } else {
+            let vs = self.create_shader_module(&spec.vs_spirv)?;
+            let gs = match &spec.gs_spirv {
+                Some(words) => Some(self.create_shader_module(words)?),
+                None => None,
+            };
+            (Some(vs), gs, None, None)
         };
         let ps_mod = match &spec.ps_spirv {
             Some(words) => Some(self.create_shader_module(words)?),
@@ -279,6 +296,8 @@ impl D3d12VkExecutor {
                 layout,
                 vs_mod,
                 gs_mod,
+                as_mod,
+                ms_mod,
                 ps_mod,
             },
         );
@@ -293,21 +312,26 @@ impl D3d12VkExecutor {
         rt_formats: &[u32],
         depth_format: u32,
     ) -> Result<ResolvedGfxPipeline, AlError> {
-        let mut strides_vec: Vec<(u32, u32)> = vb_strides.iter().map(|(&k, &v)| (k, v)).collect();
-        strides_vec.sort_by_key(|x| x.0);
-        let key = GfxPipelineKey {
-            pso_id,
-            strides: strides_vec,
-            topology: d3d_topology,
-            rt_formats: rt_formats.to_vec(),
-            depth_format,
-        };
         let pso_data = self.gfx_pso_data.get(&pso_id).ok_or_else(|| {
             AlError::invalid_input(
                 "rhi::d3d12_vk_exec",
                 format!("missing graphics PSO {pso_id}"),
             )
         })?;
+        let is_mesh = pso_data.ms_mod.is_some();
+        let mut strides_vec: Vec<(u32, u32)> = if is_mesh {
+            Vec::new()
+        } else {
+            vb_strides.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        strides_vec.sort_by_key(|x| x.0);
+        let key = GfxPipelineKey {
+            pso_id,
+            strides: strides_vec,
+            topology: if is_mesh { 0 } else { d3d_topology },
+            rt_formats: rt_formats.to_vec(),
+            depth_format,
+        };
         let pipe_layout = pso_data.layout.pipe_layout;
         let set_layout = pso_data.layout.set_layout;
         let binding_defs = pso_data.layout.binding_defs.clone();
@@ -317,25 +341,32 @@ impl D3d12VkExecutor {
 
         let spec = &pso_data.spec;
         let entry = b"main\0";
-        let mut stages = vec![VkPipelineShaderStageCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            stage: VK_SHADER_STAGE_VERTEX_BIT,
-            module: pso_data.vs_mod,
-            p_name: entry.as_ptr(),
-            p_specialization_info: ptr::null(),
-        }];
-        if let Some(gs) = pso_data.gs_mod {
-            stages.push(VkPipelineShaderStageCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
-                p_next: ptr::null(),
-                flags: 0,
-                stage: VK_SHADER_STAGE_GEOMETRY_BIT,
-                module: gs,
-                p_name: entry.as_ptr(),
-                p_specialization_info: ptr::null(),
-            });
+        let mut stages = Vec::with_capacity(4);
+        if let Some(ms) = pso_data.ms_mod {
+            mesh::append_mesh_shader_stages(&mut stages, entry, pso_data.as_mod, ms);
+        } else {
+            if let Some(vs) = pso_data.vs_mod {
+                stages.push(VkPipelineShaderStageCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_VERTEX_BIT,
+                    module: vs,
+                    p_name: entry.as_ptr(),
+                    p_specialization_info: ptr::null(),
+                });
+            }
+            if let Some(gs) = pso_data.gs_mod {
+                stages.push(VkPipelineShaderStageCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_GEOMETRY_BIT,
+                    module: gs,
+                    p_name: entry.as_ptr(),
+                    p_specialization_info: ptr::null(),
+                });
+            }
         }
         if let Some(ps) = pso_data.ps_mod {
             stages.push(VkPipelineShaderStageCreateInfo {
@@ -497,8 +528,8 @@ impl D3d12VkExecutor {
             flags: 0,
             stage_count: stages.len() as u32,
             p_stages: stages.as_ptr(),
-            p_vertex_input_state: &vi,
-            p_input_assembly_state: &ia,
+            p_vertex_input_state: if is_mesh { ptr::null() } else { &vi },
+            p_input_assembly_state: if is_mesh { ptr::null() } else { &ia },
             p_tessellation_state: ptr::null(),
             p_viewport_state: &vp,
             p_rasterization_state: &rs,

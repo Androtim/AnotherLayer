@@ -214,6 +214,8 @@ const DXOP_WAVE_READ_LANE_FIRST: u32 = 118;
 const DXOP_WAVE_ACTIVE_OP: u32 = 119;
 const DXOP_WAVE_ACTIVE_BIT: u32 = 120;
 const DXOP_WAVE_PREFIX_OP: u32 = 121;
+const DXOP_WAVE_ALL_BIT_COUNT: u32 = 135;
+const DXOP_WAVE_PREFIX_BIT_COUNT: u32 = 136;
 const DXOP_RAW_BUFFER_LOAD: u32 = 139;
 const DXOP_RAW_BUFFER_STORE: u32 = 140;
 const DXOP_DISPATCH_RAYS_INDEX: u32 = 145;
@@ -225,6 +227,12 @@ const DXOP_RAY_TCURRENT: u32 = 154;
 const DXOP_TRACE_RAY: u32 = 157;
 const DXOP_CREATE_HANDLE_FOR_LIB: u32 = 160;
 const DXOP_PRIMITIVE_INDEX: u32 = 161;
+const DXOP_SET_MESH_OUTPUT_COUNTS: u32 = 168;
+const DXOP_EMIT_INDICES: u32 = 169;
+const DXOP_GET_MESH_PAYLOAD: u32 = 170;
+const DXOP_STORE_VERTEX_OUTPUT: u32 = 171;
+const DXOP_STORE_PRIMITIVE_OUTPUT: u32 = 172;
+const DXOP_DISPATCH_MESH: u32 = 173;
 const DXOP_ANNOTATE_HANDLE: u32 = 216;
 const DXOP_CREATE_HANDLE_FROM_BINDING: u32 = 217;
 const DXOP_CREATE_HANDLE_FROM_HEAP: u32 = 218;
@@ -344,6 +352,7 @@ const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
 const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
 const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
@@ -359,6 +368,8 @@ const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
 const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
 const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
 const OP_TRACE_RAY_KHR: u16 = 4445;
+const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
+const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
 
 const GLSL_ROUND_EVEN: u32 = 2;
@@ -398,6 +409,7 @@ const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
+const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
@@ -412,6 +424,8 @@ const EXEC_MODEL_ANY_HIT_KHR: u32 = 5315;
 const EXEC_MODEL_CLOSEST_HIT_KHR: u32 = 5316;
 const EXEC_MODEL_MISS_KHR: u32 = 5317;
 const EXEC_MODEL_CALLABLE_KHR: u32 = 5318;
+const EXEC_MODEL_TASK_EXT: u32 = 5364;
+const EXEC_MODEL_MESH_EXT: u32 = 5365;
 const EXEC_MODE_INVOCATIONS: u32 = 0;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
@@ -425,6 +439,9 @@ const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
 const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
 const EXEC_MODE_OUTPUT_LINE_STRIP: u32 = 28;
 const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
+const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
+const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
+const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
@@ -438,6 +455,7 @@ const SC_RAY_PAYLOAD_KHR: u32 = 5338;
 const SC_HIT_ATTRIBUTE_KHR: u32 = 5339;
 const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
 const SC_SHADER_RECORD_BUFFER_KHR: u32 = 5343;
+const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -447,6 +465,7 @@ const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
@@ -461,6 +480,10 @@ const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
+const BUILTIN_PRIMITIVE_POINT_INDICES_EXT: u32 = 5294;
+const BUILTIN_PRIMITIVE_LINE_INDICES_EXT: u32 = 5295;
+const BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5296;
+const BUILTIN_CULL_PRIMITIVE_EXT: u32 = 5299;
 const BUILTIN_LAUNCH_ID_KHR: u32 = 5319;
 const BUILTIN_LAUNCH_SIZE_KHR: u32 = 5320;
 const BUILTIN_WORLD_RAY_ORIGIN_KHR: u32 = 5321;
@@ -1257,6 +1280,30 @@ impl Default for DxilGsState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DxilMsState {
+    max_vertex_count: u32,
+    max_primitive_count: u32,
+    output_topology: u32, // 1=line, 2=triangle
+    payload_size_bytes: u32,
+}
+
+impl Default for DxilMsState {
+    fn default() -> Self {
+        Self {
+            max_vertex_count: 128,
+            max_primitive_count: 128,
+            output_topology: 2,
+            payload_size_bytes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DxilAsState {
+    payload_size_bytes: u32,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct ParsedDxilModule {
@@ -1265,12 +1312,15 @@ struct ParsedDxilModule {
     sm_minor: u8,
     workgroup_size: [u32; 3],
     gs_state: Option<DxilGsState>,
+    ms_state: Option<DxilMsState>,
+    as_state: Option<DxilAsState>,
     types: Vec<LlvmType>,
     module_values: Vec<LlvmValue>,
     metadata: Vec<MetadataItem>,
     named_metadata: BTreeMap<String, Vec<usize>>,
     inputs: Vec<DxilSigElem>,
     outputs: Vec<DxilSigElem>,
+    prim_outputs: Vec<DxilSigElem>,
     resources: Vec<DxilResDesc>,
     entry_function: Option<ParsedFunction>,
 }
@@ -1726,10 +1776,13 @@ struct ExtractedDxilMeta {
     sm_minor: u8,
     workgroup_size: [u32; 3],
     gs_state: Option<DxilGsState>,
+    ms_state: Option<DxilMsState>,
+    as_state: Option<DxilAsState>,
     entry_fn_val_id: Option<usize>,
     lib_entries: Vec<DxilLibraryEntryMeta>,
     inputs: Vec<DxilSigElem>,
     outputs: Vec<DxilSigElem>,
+    prim_outputs: Vec<DxilSigElem>,
     resources: Vec<DxilResDesc>,
 }
 
@@ -1755,6 +1808,8 @@ fn extract_dxil_metadata(
                     "gs" => ShaderStage::Geometry,
                     "hs" => ShaderStage::Hull,
                     "ds" => ShaderStage::Domain,
+                    "as" => ShaderStage::Amplification,
+                    "ms" => ShaderStage::Mesh,
                     _ => stage,
                 };
             }
@@ -1769,10 +1824,13 @@ fn extract_dxil_metadata(
 
     let mut workgroup_size = [1u32, 1, 1];
     let mut gs_state: Option<DxilGsState> = None;
+    let mut ms_state: Option<DxilMsState> = None;
+    let mut as_state: Option<DxilAsState> = None;
     let mut entry_fn_val_id = None;
     let mut lib_entries = Vec::new();
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
+    let mut prim_outputs = Vec::new();
     let mut resources = Vec::new();
 
     if let Some(eps) = named_metadata.get("dx.entryPoints") {
@@ -1797,6 +1855,13 @@ fn extract_dxil_metadata(
                         for &item in out_list {
                             if let Some(se) = parse_dxil_sig_elem(metadata, values, item) {
                                 outputs.push(se);
+                            }
+                        }
+                    }
+                    if let Some(prim_list) = md_as_node(metadata, sigs.get(2).copied().flatten()) {
+                        for &item in prim_list {
+                            if let Some(se) = parse_dxil_sig_elem(metadata, values, item) {
+                                prim_outputs.push(se);
                             }
                         }
                     }
@@ -1869,8 +1934,70 @@ fn extract_dxil_metadata(
                                 10 => Some(ShaderStage::ClosestHit),
                                 11 => Some(ShaderStage::Miss),
                                 12 => Some(ShaderStage::Callable),
+                                13 => Some(ShaderStage::Mesh),
+                                14 => Some(ShaderStage::Amplification),
                                 _ => None,
                             };
+                        }
+                    } else if tag == Some(9) {
+                        // DXIL kDxilMSStateTag: !{!{wg_x, wg_y, wg_z}, maxVerts, maxPrims, outTopology, payloadBytes}
+                        if let Some(ms) = md_as_node(metadata, props[i + 1]) {
+                            if let Some(nt) = md_as_node(metadata, ms.first().copied().flatten()) {
+                                let x = md_as_int(metadata, values, nt.first().copied().flatten())
+                                    .unwrap_or(1)
+                                    .max(1) as u32;
+                                let y = md_as_int(metadata, values, nt.get(1).copied().flatten())
+                                    .unwrap_or(1)
+                                    .max(1) as u32;
+                                let z = md_as_int(metadata, values, nt.get(2).copied().flatten())
+                                    .unwrap_or(1)
+                                    .max(1) as u32;
+                                workgroup_size = [x, y, z];
+                            }
+                            let max_vertex_count =
+                                md_as_int(metadata, values, ms.get(1).copied().flatten())
+                                    .unwrap_or(128)
+                                    .max(1) as u32;
+                            let max_primitive_count =
+                                md_as_int(metadata, values, ms.get(2).copied().flatten())
+                                    .unwrap_or(128)
+                                    .max(1) as u32;
+                            let output_topology =
+                                md_as_int(metadata, values, ms.get(3).copied().flatten())
+                                    .unwrap_or(2) as u32;
+                            let payload_size_bytes =
+                                md_as_int(metadata, values, ms.get(4).copied().flatten())
+                                    .unwrap_or(0)
+                                    .max(0) as u32;
+                            ms_state = Some(DxilMsState {
+                                max_vertex_count,
+                                max_primitive_count,
+                                output_topology,
+                                payload_size_bytes,
+                            });
+                        }
+                    } else if tag == Some(10) {
+                        // DXIL kDxilASStateTag: !{!{wg_x, wg_y, wg_z}, payloadBytes}
+                        if let Some(as_node) = md_as_node(metadata, props[i + 1]) {
+                            if let Some(nt) =
+                                md_as_node(metadata, as_node.first().copied().flatten())
+                            {
+                                let x = md_as_int(metadata, values, nt.first().copied().flatten())
+                                    .unwrap_or(1)
+                                    .max(1) as u32;
+                                let y = md_as_int(metadata, values, nt.get(1).copied().flatten())
+                                    .unwrap_or(1)
+                                    .max(1) as u32;
+                                let z = md_as_int(metadata, values, nt.get(2).copied().flatten())
+                                    .unwrap_or(1)
+                                    .max(1) as u32;
+                                workgroup_size = [x, y, z];
+                            }
+                            let payload_size_bytes =
+                                md_as_int(metadata, values, as_node.get(1).copied().flatten())
+                                    .unwrap_or(0)
+                                    .max(0) as u32;
+                            as_state = Some(DxilAsState { payload_size_bytes });
                         }
                     }
                     i += 2;
@@ -1941,10 +2068,13 @@ fn extract_dxil_metadata(
         sm_minor,
         workgroup_size,
         gs_state,
+        ms_state,
+        as_state,
         entry_fn_val_id,
         lib_entries,
         inputs,
         outputs,
+        prim_outputs,
         resources,
     }
 }
@@ -3005,10 +3135,13 @@ fn parse_dxil_module_for_entry(
         sm_minor,
         workgroup_size,
         gs_state,
+        ms_state,
+        as_state,
         mut entry_fn_val_id,
         lib_entries,
         inputs,
         outputs,
+        prim_outputs,
         resources,
     } = extract_dxil_metadata(
         header_hint,
@@ -3091,12 +3224,15 @@ fn parse_dxil_module_for_entry(
             sm_minor,
             workgroup_size,
             gs_state,
+            ms_state,
+            as_state,
             types,
             module_values: values,
             metadata,
             named_metadata,
             inputs,
             outputs,
+            prim_outputs,
             resources,
             entry_function,
         },
@@ -4191,8 +4327,12 @@ struct DxilSpirvCtx<'a> {
 
     in_loc_vars: BTreeMap<u32, u32>,
     out_loc_vars: BTreeMap<u32, u32>,
+    out_prim_loc_vars: BTreeMap<u32, u32>,
     in_pos_var: Option<u32>,
     out_pos_var: Option<u32>,
+    out_prim_indices_var: Option<u32>,
+    out_cull_prim_var: Option<u32>,
+    mesh_payload_var: Option<(u32, u32)>,
     out_depth_var: Option<u32>,
     in_vertex_id: Option<u32>,
     in_instance_id: Option<u32>,
@@ -4217,6 +4357,7 @@ struct DxilSpirvCtx<'a> {
     bb_labels: Vec<u32>,
     func_vars_buf: Vec<u32>,
     body_ops: usize,
+    block_terminated: bool,
 }
 
 impl<'a> DxilSpirvCtx<'a> {
@@ -4318,8 +4459,12 @@ impl<'a> DxilSpirvCtx<'a> {
             bindless_sampler_var: None,
             in_loc_vars: BTreeMap::new(),
             out_loc_vars: BTreeMap::new(),
+            out_prim_loc_vars: BTreeMap::new(),
             in_pos_var: None,
             out_pos_var: None,
+            out_prim_indices_var: None,
+            out_cull_prim_var: None,
+            mesh_payload_var: None,
             out_depth_var: None,
             in_vertex_id: None,
             in_instance_id: None,
@@ -4343,6 +4488,7 @@ impl<'a> DxilSpirvCtx<'a> {
             bb_labels: Vec::new(),
             func_vars_buf: Vec::new(),
             body_ops: 0,
+            block_terminated: false,
         }
     }
 
@@ -4825,6 +4971,8 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_trace_ray = false;
         let mut uses_tex_store = false;
         let mut payload_alloca_ids: BTreeSet<usize> = BTreeSet::new();
+        let mut task_payload_globals: BTreeSet<usize> = BTreeSet::new();
+        let mut mesh_payload_pointee: Option<usize> = None;
         let mut gep_roots: BTreeMap<usize, usize> = BTreeMap::new();
         for blk in &func.blocks {
             for inst in blk {
@@ -4836,7 +4984,10 @@ impl<'a> DxilSpirvCtx<'a> {
         for blk in &func.blocks {
             for inst in blk {
                 if let IrInstruction::Call {
-                    callee_name, args, ..
+                    callee_name,
+                    args,
+                    ret_ty,
+                    ..
                 } = inst
                 {
                     let op_scan = args
@@ -4863,6 +5014,24 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_prim_id = true;
                     } else if op_scan == DXOP_TEXTURE_STORE {
                         uses_tex_store = true;
+                    } else if op_scan == DXOP_DISPATCH_MESH {
+                        if let Some(&p_arg) = args.get(4) {
+                            let mut cur = p_arg;
+                            for _ in 0..8 {
+                                if let Some(&parent) = gep_roots.get(&cur) {
+                                    cur = parent;
+                                } else {
+                                    break;
+                                }
+                            }
+                            task_payload_globals.insert(cur);
+                        }
+                    } else if op_scan == DXOP_GET_MESH_PAYLOAD && mesh_payload_pointee.is_none() {
+                        if let Some(LlvmType::Pointer { pointee, .. }) =
+                            self.module.types.get(*ret_ty)
+                        {
+                            mesh_payload_pointee = Some(*pointee);
+                        }
                     } else if op_scan == DXOP_TRACE_RAY {
                         uses_trace_ray = true;
                         if let Some(&p_arg) = args.get(15) {
@@ -4876,13 +5045,18 @@ impl<'a> DxilSpirvCtx<'a> {
                             }
                             payload_alloca_ids.insert(cur);
                         }
-                    } else if callee_name.starts_with("dx.op.threadIdInGroup") {
+                    } else if op_scan == DXOP_THREAD_ID_IN_GROUP
+                        || callee_name.starts_with("dx.op.threadIdInGroup")
+                    {
                         uses_gtid = true;
-                    } else if callee_name.starts_with("dx.op.threadId") {
+                    } else if op_scan == DXOP_THREAD_ID || callee_name.starts_with("dx.op.threadId")
+                    {
                         uses_tid = true;
-                    } else if callee_name.starts_with("dx.op.groupId") {
+                    } else if op_scan == DXOP_GROUP_ID || callee_name.starts_with("dx.op.groupId") {
                         uses_gid = true;
-                    } else if callee_name.starts_with("dx.op.flattenedThreadIdInGroup") {
+                    } else if op_scan == DXOP_FLATTENED_THREAD_ID_IN_GROUP
+                        || callee_name.starts_with("dx.op.flattenedThreadIdInGroup")
+                    {
                         uses_flat_tid = true;
                     }
                 }
@@ -4901,6 +5075,13 @@ impl<'a> DxilSpirvCtx<'a> {
         if is_rt_stage || uses_trace_ray {
             self.spv.cap(CAP_RAY_TRACING_KHR);
             self.spv.ext("SPV_KHR_ray_tracing");
+        }
+        if matches!(
+            self.module.stage,
+            ShaderStage::Amplification | ShaderStage::Mesh
+        ) {
+            self.spv.cap(CAP_MESH_SHADING_EXT);
+            self.spv.ext("SPV_EXT_mesh_shader");
         }
 
         // Local Root Signature CBVs mapped to ShaderRecordBufferKHR
@@ -5322,7 +5503,10 @@ impl<'a> DxilSpirvCtx<'a> {
             }
         }
 
-        if self.module.stage == ShaderStage::Compute {
+        if matches!(
+            self.module.stage,
+            ShaderStage::Compute | ShaderStage::Amplification | ShaderStage::Mesh
+        ) {
             if uses_tid {
                 let v = self.spv.alloc();
                 SpvEmitter::inst(
@@ -5411,20 +5595,27 @@ impl<'a> DxilSpirvCtx<'a> {
                 continue;
             };
             if addr_space == 3 {
+                let sc = if self.module.stage == ShaderStage::Amplification
+                    && task_payload_globals.contains(&vid)
+                {
+                    SC_TASK_PAYLOAD_WORKGROUP_EXT
+                } else {
+                    SC_WORKGROUP
+                };
                 let pointee_spv = self.materialize_spv_type(pointee);
-                let ptr_ty = self.ptr_type(SC_WORKGROUP, pointee_spv);
+                let ptr_ty = self.ptr_type(sc, pointee_spv);
                 let var_id = self.spv.alloc();
                 SpvEmitter::inst(
                     &mut self.spv.types_globals,
                     OP_VARIABLE,
-                    &[ptr_ty, var_id, SC_WORKGROUP],
+                    &[ptr_ty, var_id, sc],
                 );
                 self.val_map.insert(
                     vid,
                     DxilLoweredVal::Ptr {
                         var_id,
                         elem_spv_ty: pointee_spv,
-                        storage_class: SC_WORKGROUP,
+                        storage_class: sc,
                     },
                 );
                 iface_vars.push(var_id);
@@ -5552,66 +5743,184 @@ impl<'a> DxilSpirvCtx<'a> {
             }
         }
 
+        // Incoming TaskPayloadWorkgroupEXT variable for Mesh shaders
+        if self.module.stage == ShaderStage::Mesh {
+            if let Some(pointee_llvm) = mesh_payload_pointee {
+                let pointee_spv = self.materialize_spv_type(pointee_llvm);
+                let ptr_ty = self.ptr_type(SC_TASK_PAYLOAD_WORKGROUP_EXT, pointee_spv);
+                let var_id = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ty, var_id, SC_TASK_PAYLOAD_WORKGROUP_EXT],
+                );
+                self.mesh_payload_var = Some((var_id, pointee_spv));
+                iface_vars.push(var_id);
+            }
+        }
+
         // Stage Outputs
-        let mut created_out_locs = BTreeSet::new();
-        for outp in &self.module.outputs {
-            let is_pos =
-                outp.sys_val_kind == 1 || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
-            let is_depth = outp.sys_val_kind == 65
-                || outp.sys_val_kind == 17
-                || outp.semantic_name.eq_ignore_ascii_case("SV_DEPTH");
-            if matches!(
-                self.module.stage,
-                ShaderStage::Vertex | ShaderStage::Geometry
-            ) && is_pos
-            {
-                if self.out_pos_var.is_none() {
+        if self.module.stage == ShaderStage::Mesh {
+            let ms = self.module.ms_state.unwrap_or_default();
+            let max_verts = ms.max_vertex_count.max(1);
+            let max_prims = ms.max_primitive_count.max(1);
+            let mut created_out_locs = BTreeSet::new();
+            for outp in &self.module.outputs {
+                let is_pos = outp.sys_val_kind == 1
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
+                if is_pos {
+                    if self.out_pos_var.is_none() {
+                        let t_per_vtx = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_TYPE_STRUCT,
+                            &[t_per_vtx, self.t_v4f32],
+                        );
+                        self.spv.dec(t_per_vtx, DEC_BLOCK, &[]);
+                        self.spv
+                            .member_dec(t_per_vtx, 0, DEC_BUILTIN, &[BUILTIN_POSITION]);
+                        let arr_ty = self.array_type(t_per_vtx, max_verts);
+                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_OUTPUT],
+                        );
+                        self.out_pos_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if created_out_locs.insert(outp.start_row) {
+                    let arr_ty = self.array_type(self.t_v4f32, max_verts);
+                    let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_ty, v, SC_OUTPUT],
+                    );
+                    self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
+                    if matches!(outp.comp_type, 1 | 2) {
+                        self.spv.dec(v, DEC_FLAT, &[]);
+                    }
+                    self.out_loc_vars.insert(outp.start_row, v);
+                    iface_vars.push(v);
+                }
+            }
+            let mut created_prim_locs = BTreeSet::new();
+            for prim_out in &self.module.prim_outputs {
+                let is_cull = prim_out
+                    .semantic_name
+                    .eq_ignore_ascii_case("SV_CULLPRIMITIVE");
+                if is_cull {
+                    if self.out_cull_prim_var.is_none() {
+                        let arr_ty = self.array_type(self.t_bool, max_prims);
+                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_CULL_PRIMITIVE_EXT]);
+                        self.out_cull_prim_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if created_prim_locs.insert(prim_out.start_row) {
+                    let arr_ty = self.array_type(self.t_v4f32, max_prims);
+                    let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_ty, v, SC_OUTPUT],
+                    );
+                    self.spv.dec(v, DEC_LOCATION, &[prim_out.start_row]);
+                    self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                    if matches!(prim_out.comp_type, 1 | 2) {
+                        self.spv.dec(v, DEC_FLAT, &[]);
+                    }
+                    self.out_prim_loc_vars.insert(prim_out.start_row, v);
+                    iface_vars.push(v);
+                }
+            }
+            let (idx_elem_ty, idx_builtin) = match ms.output_topology {
+                1 => (self.t_v2u32, BUILTIN_PRIMITIVE_LINE_INDICES_EXT),
+                3 => (self.t_u32, BUILTIN_PRIMITIVE_POINT_INDICES_EXT),
+                _ => (self.t_v3u32, BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT),
+            };
+            let idx_arr_ty = self.array_type(idx_elem_ty, max_prims);
+            let idx_ptr_ty = self.ptr_type(SC_OUTPUT, idx_arr_ty);
+            let idx_var = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[idx_ptr_ty, idx_var, SC_OUTPUT],
+            );
+            self.spv.dec(idx_var, DEC_BUILTIN, &[idx_builtin]);
+            self.out_prim_indices_var = Some(idx_var);
+            iface_vars.push(idx_var);
+        } else {
+            let mut created_out_locs = BTreeSet::new();
+            for outp in &self.module.outputs {
+                let is_pos = outp.sys_val_kind == 1
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
+                let is_depth = outp.sys_val_kind == 65
+                    || outp.sys_val_kind == 17
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_DEPTH");
+                if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry
+                ) && is_pos
+                {
+                    if self.out_pos_var.is_none() {
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_out_v4f32, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_POSITION]);
+                        self.out_pos_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if self.module.stage == ShaderStage::Fragment && is_depth {
+                    if self.out_depth_var.is_none() {
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_out_f32, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_DEPTH]);
+                        self.out_depth_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if created_out_locs.insert(outp.start_row) {
                     let v = self.spv.alloc();
                     SpvEmitter::inst(
                         &mut self.spv.types_globals,
                         OP_VARIABLE,
                         &[ptr_out_v4f32, v, SC_OUTPUT],
                     );
-                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_POSITION]);
-                    self.out_pos_var = Some(v);
+                    self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
+                    self.out_loc_vars.insert(outp.start_row, v);
                     iface_vars.push(v);
                 }
-            } else if self.module.stage == ShaderStage::Fragment && is_depth {
-                if self.out_depth_var.is_none() {
-                    let v = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.types_globals,
-                        OP_VARIABLE,
-                        &[ptr_out_f32, v, SC_OUTPUT],
-                    );
-                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_DEPTH]);
-                    self.out_depth_var = Some(v);
-                    iface_vars.push(v);
-                }
-            } else if created_out_locs.insert(outp.start_row) {
+            }
+
+            // Ensure at least output 0 exists if Fragment/Vertex stores outputs without explicit signature metadata
+            if self.module.stage == ShaderStage::Fragment && self.out_loc_vars.is_empty() {
                 let v = self.spv.alloc();
                 SpvEmitter::inst(
                     &mut self.spv.types_globals,
                     OP_VARIABLE,
                     &[ptr_out_v4f32, v, SC_OUTPUT],
                 );
-                self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
-                self.out_loc_vars.insert(outp.start_row, v);
+                self.spv.dec(v, DEC_LOCATION, &[0]);
+                self.out_loc_vars.insert(0, v);
                 iface_vars.push(v);
             }
-        }
-
-        // Ensure at least output 0 exists if Fragment/Vertex stores outputs without explicit signature metadata
-        if self.module.stage == ShaderStage::Fragment && self.out_loc_vars.is_empty() {
-            let v = self.spv.alloc();
-            SpvEmitter::inst(
-                &mut self.spv.types_globals,
-                OP_VARIABLE,
-                &[ptr_out_v4f32, v, SC_OUTPUT],
-            );
-            self.spv.dec(v, DEC_LOCATION, &[0]);
-            self.out_loc_vars.insert(0, v);
-            iface_vars.push(v);
         }
 
         (iface_vars, payload_alloca_ids)
@@ -5727,6 +6036,8 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             ShaderStage::Fragment => EXEC_MODEL_FRAGMENT,
             ShaderStage::Compute => EXEC_MODEL_GL_COMPUTE,
+            ShaderStage::Amplification => EXEC_MODEL_TASK_EXT,
+            ShaderStage::Mesh => EXEC_MODEL_MESH_EXT,
             ShaderStage::RayGeneration => EXEC_MODEL_RAY_GENERATION_KHR,
             ShaderStage::Intersection => EXEC_MODEL_INTERSECTION_KHR,
             ShaderStage::AnyHit => EXEC_MODEL_ANY_HIT_KHR,
@@ -5801,7 +6112,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
             }
-            ShaderStage::Compute => {
+            ShaderStage::Compute | ShaderStage::Amplification => {
                 let wg = self.module.workgroup_size;
                 SpvEmitter::inst(
                     &mut self.spv.exec_modes,
@@ -5813,6 +6124,49 @@ impl<'a> DxilSpirvCtx<'a> {
                         wg[1].max(1),
                         wg[2].max(1),
                     ],
+                );
+            }
+            ShaderStage::Mesh => {
+                let wg = self.module.workgroup_size;
+                let ms = self.module.ms_state.unwrap_or_default();
+                let out_topo_mode = match ms.output_topology {
+                    1 => EXEC_MODE_OUTPUT_LINES_EXT,
+                    3 => EXEC_MODE_OUTPUT_POINTS,
+                    _ => EXEC_MODE_OUTPUT_TRIANGLES_EXT,
+                };
+                SpvEmitter::inst(
+                    &mut self.spv.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[
+                        main_id,
+                        EXEC_MODE_LOCAL_SIZE,
+                        wg[0].max(1),
+                        wg[1].max(1),
+                        wg[2].max(1),
+                    ],
+                );
+                SpvEmitter::inst(
+                    &mut self.spv.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[
+                        main_id,
+                        EXEC_MODE_OUTPUT_VERTICES,
+                        ms.max_vertex_count.max(1),
+                    ],
+                );
+                SpvEmitter::inst(
+                    &mut self.spv.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[
+                        main_id,
+                        EXEC_MODE_OUTPUT_PRIMITIVES_EXT,
+                        ms.max_primitive_count.max(1),
+                    ],
+                );
+                SpvEmitter::inst(
+                    &mut self.spv.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[main_id, out_topo_mode],
                 );
             }
             _ => {}
@@ -5859,13 +6213,15 @@ impl<'a> DxilSpirvCtx<'a> {
             }
         }
 
-        // Pre-allocate output shadows (for Vertex position / outputs and Fragment outputs)
-        if let Some(_p) = self.out_pos_var {
-            self.get_or_alloc_out_shadow(u32::MAX);
-        }
-        let locs: Vec<u32> = self.out_loc_vars.keys().copied().collect();
-        for loc in locs {
-            self.get_or_alloc_out_shadow(loc);
+        // Pre-allocate output shadows (for Vertex position / outputs and Fragment outputs; not Mesh arrayed outputs)
+        if self.module.stage != ShaderStage::Mesh {
+            if let Some(_p) = self.out_pos_var {
+                self.get_or_alloc_out_shadow(u32::MAX);
+            }
+            let locs: Vec<u32> = self.out_loc_vars.keys().copied().collect();
+            for loc in locs {
+                self.get_or_alloc_out_shadow(loc);
+            }
         }
 
         // Allocate block labels
@@ -6051,6 +6407,7 @@ impl<'a> DxilSpirvCtx<'a> {
         for &bb_idx in &rpo_order {
             let blk = &blocks[bb_idx];
             SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[self.bb_labels[bb_idx]]);
+            self.block_terminated = false;
             for &vid in &cross_plan.bb_reloads[bb_idx] {
                 if let Some(slot) = spilled_slots.get(&vid).cloned() {
                     if let Some(restored) = self.reload_slot_to_val(&slot, func_values) {
@@ -6073,61 +6430,74 @@ impl<'a> DxilSpirvCtx<'a> {
                         );
                     }
                     IrInstruction::Br { target_bb } => {
-                        self.emit_phi_stores_for_edge(bb_idx, *target_bb, func_values, phi_stores);
-                        let next_c = self.const_u32(*target_bb as u32);
-                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, next_c]);
-                        SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
+                        if !self.block_terminated {
+                            self.emit_phi_stores_for_edge(
+                                bb_idx,
+                                *target_bb,
+                                func_values,
+                                phi_stores,
+                            );
+                            let next_c = self.const_u32(*target_bb as u32);
+                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, next_c]);
+                            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
+                        }
                     }
                     IrInstruction::CondBr {
                         true_bb,
                         false_bb,
                         cond,
                     } => {
-                        let (cond_id, _) =
-                            self.resolve_val_scalar(*cond, func_values, Some(self.t_bool));
-                        let t_c = self.const_u32(*true_bb as u32);
-                        let f_c = self.const_u32(*false_bb as u32);
-                        let t_stores = phi_stores.get(&(bb_idx, *true_bb));
-                        let f_stores = phi_stores.get(&(bb_idx, *false_bb));
-                        if t_stores.is_none() && f_stores.is_none() {
-                            let next_s = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_SELECT,
-                                &[self.t_u32, next_s, cond_id, t_c, f_c],
-                            );
-                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, next_s]);
-                            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
-                        } else {
-                            let tl = self.spv.alloc();
-                            let fl = self.spv.alloc();
-                            let ml = self.spv.alloc();
-                            SpvEmitter::inst(&mut self.spv.body, OP_SELECTION_MERGE, &[ml, 0]);
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_BRANCH_CONDITIONAL,
-                                &[cond_id, tl, fl],
-                            );
-                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[tl]);
-                            self.emit_phi_stores_for_edge(
-                                bb_idx,
-                                *true_bb,
-                                func_values,
-                                phi_stores,
-                            );
-                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, t_c]);
-                            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[ml]);
-                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[fl]);
-                            self.emit_phi_stores_for_edge(
-                                bb_idx,
-                                *false_bb,
-                                func_values,
-                                phi_stores,
-                            );
-                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, f_c]);
-                            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[ml]);
-                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[ml]);
-                            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
+                        if !self.block_terminated {
+                            let (cond_id, _) =
+                                self.resolve_val_scalar(*cond, func_values, Some(self.t_bool));
+                            let t_c = self.const_u32(*true_bb as u32);
+                            let f_c = self.const_u32(*false_bb as u32);
+                            let t_stores = phi_stores.get(&(bb_idx, *true_bb));
+                            let f_stores = phi_stores.get(&(bb_idx, *false_bb));
+                            if t_stores.is_none() && f_stores.is_none() {
+                                let next_s = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_u32, next_s, cond_id, t_c, f_c],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_STORE,
+                                    &[state_var, next_s],
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
+                            } else {
+                                let tl = self.spv.alloc();
+                                let fl = self.spv.alloc();
+                                let ml = self.spv.alloc();
+                                SpvEmitter::inst(&mut self.spv.body, OP_SELECTION_MERGE, &[ml, 0]);
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BRANCH_CONDITIONAL,
+                                    &[cond_id, tl, fl],
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[tl]);
+                                self.emit_phi_stores_for_edge(
+                                    bb_idx,
+                                    *true_bb,
+                                    func_values,
+                                    phi_stores,
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, t_c]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[ml]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[fl]);
+                                self.emit_phi_stores_for_edge(
+                                    bb_idx,
+                                    *false_bb,
+                                    func_values,
+                                    phi_stores,
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, f_c]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[ml]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[ml]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
+                            }
                         }
                     }
                     IrInstruction::Switch {
@@ -6135,43 +6505,61 @@ impl<'a> DxilSpirvCtx<'a> {
                         default_bb,
                         cases,
                     } => {
-                        let (cond_id, _) =
-                            self.resolve_val_scalar(*cond, func_values, Some(self.t_u32));
-                        let arm_merge = self.spv.alloc();
-                        let def_arm = self.spv.alloc();
-                        let mut arm_lbls = Vec::with_capacity(cases.len());
-                        let mut ops = vec![cond_id, def_arm];
-                        for &(val, target_bb) in cases {
-                            let lbl = self.spv.alloc();
-                            ops.push(val as u32);
-                            ops.push(lbl);
-                            arm_lbls.push((lbl, target_bb));
-                        }
-                        SpvEmitter::inst(&mut self.spv.body, OP_SELECTION_MERGE, &[arm_merge, 0]);
-                        SpvEmitter::inst(&mut self.spv.body, OP_SWITCH, &ops);
-                        SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[def_arm]);
-                        self.emit_phi_stores_for_edge(bb_idx, *default_bb, func_values, phi_stores);
-                        let def_c = self.const_u32(*default_bb as u32);
-                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, def_c]);
-                        SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[arm_merge]);
-                        for (lbl, target_bb) in arm_lbls {
-                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
+                        if !self.block_terminated {
+                            let (cond_id, _) =
+                                self.resolve_val_scalar(*cond, func_values, Some(self.t_u32));
+                            let arm_merge = self.spv.alloc();
+                            let def_arm = self.spv.alloc();
+                            let mut arm_lbls = Vec::with_capacity(cases.len());
+                            let mut ops = vec![cond_id, def_arm];
+                            for &(val, target_bb) in cases {
+                                let lbl = self.spv.alloc();
+                                ops.push(val as u32);
+                                ops.push(lbl);
+                                arm_lbls.push((lbl, target_bb));
+                            }
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_SELECTION_MERGE,
+                                &[arm_merge, 0],
+                            );
+                            SpvEmitter::inst(&mut self.spv.body, OP_SWITCH, &ops);
+                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[def_arm]);
                             self.emit_phi_stores_for_edge(
                                 bb_idx,
-                                target_bb,
+                                *default_bb,
                                 func_values,
                                 phi_stores,
                             );
-                            let tc = self.const_u32(target_bb as u32);
-                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, tc]);
+                            let def_c = self.const_u32(*default_bb as u32);
+                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, def_c]);
                             SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[arm_merge]);
+                            for (lbl, target_bb) in arm_lbls {
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
+                                self.emit_phi_stores_for_edge(
+                                    bb_idx,
+                                    target_bb,
+                                    func_values,
+                                    phi_stores,
+                                );
+                                let tc = self.const_u32(target_bb as u32);
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[state_var, tc]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[arm_merge]);
+                            }
+                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[arm_merge]);
+                            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
                         }
-                        SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[arm_merge]);
-                        SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[switch_merge]);
                     }
                     IrInstruction::Ret { .. } | IrInstruction::Unreachable => {
-                        self.flush_output_shadows();
-                        SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[loop_merge]);
+                        if !self.block_terminated {
+                            if !matches!(
+                                self.module.stage,
+                                ShaderStage::Geometry | ShaderStage::Mesh
+                            ) {
+                                self.flush_output_shadows();
+                            }
+                            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[loop_merge]);
+                        }
                     }
                     other => self.emit_non_terminator_inst(other, func_values)?,
                 }
@@ -6303,6 +6691,7 @@ impl<'a> DxilSpirvCtx<'a> {
     ) -> Result<(), AlError> {
         let lbl = self.bb_labels[bb_idx];
         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
+        self.block_terminated = false;
         for inst in blk {
             match inst {
                 IrInstruction::Phi { res_id, .. } => {
@@ -6318,38 +6707,50 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
                 IrInstruction::Br { target_bb } => {
-                    self.emit_phi_stores_for_edge(bb_idx, *target_bb, func_values, phi_stores);
-                    SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[self.bb_labels[*target_bb]]);
+                    if !self.block_terminated {
+                        self.emit_phi_stores_for_edge(bb_idx, *target_bb, func_values, phi_stores);
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_BRANCH,
+                            &[self.bb_labels[*target_bb]],
+                        );
+                    }
                 }
                 IrInstruction::CondBr {
                     true_bb,
                     false_bb,
                     cond,
                 } => {
-                    self.emit_phi_stores_for_edge(bb_idx, *true_bb, func_values, phi_stores);
-                    self.emit_phi_stores_for_edge(bb_idx, *false_bb, func_values, phi_stores);
-                    let (cond_id, _) =
-                        self.resolve_val_scalar(*cond, func_values, Some(self.t_bool));
-                    if let Some(ml) = selection_merge_lbl {
-                        SpvEmitter::inst(&mut self.spv.body, OP_SELECTION_MERGE, &[ml, 0]);
+                    if !self.block_terminated {
+                        self.emit_phi_stores_for_edge(bb_idx, *true_bb, func_values, phi_stores);
+                        self.emit_phi_stores_for_edge(bb_idx, *false_bb, func_values, phi_stores);
+                        let (cond_id, _) =
+                            self.resolve_val_scalar(*cond, func_values, Some(self.t_bool));
+                        if let Some(ml) = selection_merge_lbl {
+                            SpvEmitter::inst(&mut self.spv.body, OP_SELECTION_MERGE, &[ml, 0]);
+                        }
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_BRANCH_CONDITIONAL,
+                            &[cond_id, self.bb_labels[*true_bb], self.bb_labels[*false_bb]],
+                        );
                     }
-                    SpvEmitter::inst(
-                        &mut self.spv.body,
-                        OP_BRANCH_CONDITIONAL,
-                        &[cond_id, self.bb_labels[*true_bb], self.bb_labels[*false_bb]],
-                    );
                 }
                 IrInstruction::Ret { .. } => {
-                    if self.module.stage != ShaderStage::Geometry {
-                        self.flush_output_shadows();
+                    if !self.block_terminated {
+                        if !matches!(self.module.stage, ShaderStage::Geometry | ShaderStage::Mesh) {
+                            self.flush_output_shadows();
+                        }
+                        SpvEmitter::inst(&mut self.spv.body, OP_RETURN, &[]);
                     }
-                    SpvEmitter::inst(&mut self.spv.body, OP_RETURN, &[]);
                 }
                 IrInstruction::Unreachable => {
-                    if self.module.stage != ShaderStage::Geometry {
-                        self.flush_output_shadows();
+                    if !self.block_terminated {
+                        if !matches!(self.module.stage, ShaderStage::Geometry | ShaderStage::Mesh) {
+                            self.flush_output_shadows();
+                        }
+                        SpvEmitter::inst(&mut self.spv.body, OP_RETURN, &[]);
                     }
-                    SpvEmitter::inst(&mut self.spv.body, OP_RETURN, &[]);
                 }
                 other => self.emit_non_terminator_inst(other, func_values)?,
             }
@@ -6379,6 +6780,9 @@ impl<'a> DxilSpirvCtx<'a> {
         inst: &IrInstruction,
         func_values: &[LlvmValue],
     ) -> Result<(), AlError> {
+        if self.block_terminated {
+            return Ok(());
+        }
         match inst {
             IrInstruction::BinOp {
                 res_id,
@@ -8653,6 +9057,45 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
             }
+            DXOP_WAVE_ALL_BIT_COUNT | DXOP_WAVE_PREFIX_BIT_COUNT => {
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let (pred, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_bool),
+                    );
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let ballot = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_BALLOT,
+                        &[self.t_v4u32, ballot, scope, pred],
+                    );
+                    let group_op = if opcode == DXOP_WAVE_PREFIX_BIT_COUNT {
+                        GROUP_OP_EXCLUSIVE_SCAN
+                    } else {
+                        GROUP_OP_REDUCE
+                    };
+                    let cnt = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+                        &[self.t_u32, cnt, scope, group_op, ballot],
+                    );
+                    let out = self.bitcast_to(spv_ty, cnt, self.t_u32);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
             DXOP_BARRIER => {
                 let scope = self.const_u32(SCOPE_WORKGROUP);
                 let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
@@ -8950,9 +9393,225 @@ impl<'a> DxilSpirvCtx<'a> {
                     }
                 }
             }
+            DXOP_SET_MESH_OUTPUT_COUNTS => {
+                let (vcnt, _) = self.resolve_val_scalar(
+                    args.get(1).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_u32),
+                );
+                let (pcnt, _) = self.resolve_val_scalar(
+                    args.get(2).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_u32),
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_SET_MESH_OUTPUTS_EXT, &[vcnt, pcnt]);
+                self.body_ops += 1;
+            }
+            DXOP_EMIT_INDICES => {
+                if let Some(idx_var) = self.out_prim_indices_var {
+                    let (prim_idx, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let (i0, _) = self.resolve_val_scalar(
+                        args.get(2).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let (i1, _) = self.resolve_val_scalar(
+                        args.get(3).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let (i2, _) = self.resolve_val_scalar(
+                        args.get(4).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let out_topo = self.module.ms_state.map_or(2, |ms| ms.output_topology);
+                    let (elem_ty, val_id) = if out_topo == 1 {
+                        let v2 = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[self.t_v2u32, v2, i0, i1],
+                        );
+                        (self.t_v2u32, v2)
+                    } else if out_topo == 3 {
+                        (self.t_u32, i0)
+                    } else {
+                        let v3 = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[self.t_v3u32, v3, i0, i1, i2],
+                        );
+                        (self.t_v3u32, v3)
+                    };
+                    let ptr_out = self.ptr_type(SC_OUTPUT, elem_ty);
+                    let elem_ptr = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_out, elem_ptr, idx_var, prim_idx],
+                    );
+                    SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, val_id]);
+                    self.body_ops += 1;
+                }
+            }
+            DXOP_GET_MESH_PAYLOAD => {
+                if let (Some(rid), Some((var_id, elem_spv_ty))) = (res_id, self.mesh_payload_var) {
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Ptr {
+                            var_id,
+                            elem_spv_ty,
+                            storage_class: SC_TASK_PAYLOAD_WORKGROUP_EXT,
+                        },
+                    );
+                    self.body_ops += 1;
+                }
+            }
+            DXOP_STORE_VERTEX_OUTPUT | DXOP_STORE_PRIMITIVE_OUTPUT => {
+                let sig_id = args
+                    .get(1)
+                    .and_then(|&a| self.resolve_const_u32(a, func_values))
+                    .unwrap_or(0);
+                let row = args
+                    .get(2)
+                    .and_then(|&a| self.resolve_const_u32(a, func_values))
+                    .unwrap_or(0);
+                let col = args
+                    .get(3)
+                    .and_then(|&a| self.resolve_const_u32(a, func_values))
+                    .unwrap_or(0)
+                    .min(3);
+                let val_arg = args.get(4).copied().unwrap_or(0);
+                let elem_idx_arg = args.get(5).copied().unwrap_or(0);
+                self.store_mesh_output_elem(
+                    opcode == DXOP_STORE_PRIMITIVE_OUTPUT,
+                    sig_id,
+                    row,
+                    col,
+                    val_arg,
+                    elem_idx_arg,
+                    func_values,
+                );
+                self.body_ops += 1;
+            }
+            DXOP_DISPATCH_MESH => {
+                let (gx, _) = self.resolve_val_scalar(
+                    args.get(1).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_u32),
+                );
+                let (gy, _) = self.resolve_val_scalar(
+                    args.get(2).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_u32),
+                );
+                let (gz, _) = self.resolve_val_scalar(
+                    args.get(3).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_u32),
+                );
+                let payload_var = args
+                    .get(4)
+                    .and_then(|&p| self.resolve_ptr_val(p, func_values))
+                    .and_then(|(var_id, _, sc)| {
+                        (sc == SC_TASK_PAYLOAD_WORKGROUP_EXT).then_some(var_id)
+                    });
+                if let Some(pv) = payload_var {
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_EMIT_MESH_TASKS_EXT,
+                        &[gx, gy, gz, pv],
+                    );
+                } else {
+                    SpvEmitter::inst(&mut self.spv.body, OP_EMIT_MESH_TASKS_EXT, &[gx, gy, gz]);
+                }
+                self.body_ops += 1;
+                self.block_terminated = true;
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_mesh_output_elem(
+        &mut self,
+        is_primitive: bool,
+        sig_id: u32,
+        row: u32,
+        col: u32,
+        val_arg: usize,
+        elem_idx_arg: usize,
+        func_values: &[LlvmValue],
+    ) {
+        let sig_list = if is_primitive {
+            &self.module.prim_outputs
+        } else {
+            &self.module.outputs
+        };
+        let sig = sig_list.iter().find(|s| s.sig_id == sig_id);
+        let is_pos = !is_primitive
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
+            });
+        let is_cull = is_primitive
+            && sig.is_some_and(|s| s.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE"));
+        let loc = sig.map_or(sig_id.saturating_add(row), |s| {
+            s.start_row.saturating_add(row)
+        });
+        let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
+        let (elem_idx, _) = self.resolve_val_scalar(elem_idx_arg, func_values, Some(self.t_u32));
+
+        if is_cull {
+            if let Some(cull_var) = self.out_cull_prim_var {
+                let (v_b, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_bool));
+                let ptr_out_bool = self.ptr_type(SC_OUTPUT, self.t_bool);
+                let elem_ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_bool, elem_ptr, cull_var, elem_idx],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_b]);
+            }
+            return;
+        }
+
+        let (v_f, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_f32));
+        let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
+        let col_c = self.const_u32(col_eff);
+        let elem_ptr = self.spv.alloc();
+        if is_pos {
+            if let Some(pos_var) = self.out_pos_var {
+                let c0 = self.const_u32(0);
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_f32, elem_ptr, pos_var, elem_idx, c0, col_c],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_f]);
+            }
+        } else {
+            let var_opt = if is_primitive {
+                self.out_prim_loc_vars.get(&loc).copied()
+            } else {
+                self.out_loc_vars.get(&loc).copied()
+            };
+            if let Some(out_var) = var_opt {
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_f32, elem_ptr, out_var, elem_idx, col_c],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_f]);
+            }
+        }
     }
 }
 
@@ -9057,6 +9716,18 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_CUT_STREAM
     } else if name.starts_with("dx.op.emitThenCutStream") {
         DXOP_EMIT_THEN_CUT_STREAM
+    } else if name.starts_with("dx.op.setMeshOutputCounts") {
+        DXOP_SET_MESH_OUTPUT_COUNTS
+    } else if name.starts_with("dx.op.emitIndices") {
+        DXOP_EMIT_INDICES
+    } else if name.starts_with("dx.op.getMeshPayload") {
+        DXOP_GET_MESH_PAYLOAD
+    } else if name.starts_with("dx.op.storeVertexOutput") {
+        DXOP_STORE_VERTEX_OUTPUT
+    } else if name.starts_with("dx.op.storePrimitiveOutput") {
+        DXOP_STORE_PRIMITIVE_OUTPUT
+    } else if name.starts_with("dx.op.dispatchMesh") {
+        DXOP_DISPATCH_MESH
     } else if name.starts_with("dx.op.discard") {
         DXOP_DISCARD
     } else {
@@ -9126,6 +9797,8 @@ pub fn compile_dxil_to_spirv(
         ShaderStage::Geometry => DxbcProgramStage::Geometry,
         ShaderStage::Fragment => DxbcProgramStage::Pixel,
         ShaderStage::Compute => DxbcProgramStage::Compute,
+        ShaderStage::Amplification => DxbcProgramStage::Amplification,
+        ShaderStage::Mesh => DxbcProgramStage::Mesh,
         other => {
             return Err(AlError::new(
                 ErrorKind::Unsupported,
@@ -9382,6 +10055,8 @@ pub fn wrap_bitcode_as_dxil_chunk(
         DxbcProgramStage::Domain => 4,
         DxbcProgramStage::Compute => 5,
         DxbcProgramStage::Library => 6,
+        DxbcProgramStage::Mesh => 13,
+        DxbcProgramStage::Amplification => 14,
     };
     let ver = (u32::from(stage_raw) << 16) | (u32::from(sm_major) << 4) | u32::from(sm_minor);
     let mut padded_bc = bitcode.to_vec();
@@ -13434,6 +14109,493 @@ mod tests {
         assert!(
             saw_member_pos,
             "GS Input BuiltIn Position must use OpMemberDecorate on a Block struct"
+        );
+    }
+
+    #[test]
+    fn dxil_ms_6_5_and_as_6_5_lower_to_valid_mesh_shader_spirv() {
+        // 1. Amplification Shader (`as_6_5`, prog=14) exercising threadId, wavePrefixBitCount(136),
+        //    waveAllBitCount(135), addrspace(3) payload promotion -> TaskPayloadWorkgroupEXT, and dispatchMesh(173).
+        let mut aw = BitcodeWriter::new();
+        let amb = aw.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        aw.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+        let atb = aw.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        aw.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[12]);
+        aw.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0: void
+        aw.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 1: i1
+        aw.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2: i32
+        aw.write_unabbrev(4, TYPE_CODE_ARRAY, &[32, 2]); // 3: [32 x i32]
+        write_str_rec(&mut aw, 4, TYPE_CODE_STRUCT_NAME, "struct.Payload");
+        aw.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 3]); // 4: %struct.Payload
+        aw.write_unabbrev(4, TYPE_CODE_POINTER, &[4, 3]); // 5: %struct.Payload addrspace(3)*
+        aw.write_unabbrev(4, TYPE_CODE_POINTER, &[2, 3]); // 6: i32 addrspace(3)*
+        aw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 7: void ()
+        aw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 2, 2, 2]); // 8: i32 (i32, i32) [threadId]
+        aw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 2, 2, 1]); // 9: i32 (i32, i1) [waveBitCount]
+        aw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 2, 5]); // 10: void (i32,i32,i32,i32,Payload addrspace(3)*)
+        aw.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 11: i8
+        aw.end_subblock(4, atb);
+
+        // Module values:
+        // 0: s_Payload (global addrspace(3) %struct.Payload, flags = (3<<2)|2 = 14)
+        aw.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[4, 14, 0, 0]);
+        // 1: @main
+        aw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 0, 0]);
+        // 2: @dx.op.threadId.i32
+        aw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]);
+        // 3: @dx.op.wavePrefixOp
+        aw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]);
+        // 4: @dx.op.waveAllOp
+        aw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]);
+        // 5: @dx.op.dispatchMesh.struct.Payload
+        aw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10, 0, 1, 0]);
+
+        let acb = aw.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        aw.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 6: 0
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 7: 1
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(93)]); // 8: 93
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(135)]); // 9: 135
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(136)]); // 10: 136
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(173)]); // 11: 173
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(32)]); // 12: 32
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(128)]); // 13: 128
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 14: 6
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 15: 5
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(10)]); // 16: 10
+        aw.write_unabbrev(4, CST_CODE_SETTYPE, &[1]); // i1
+        aw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 17: true
+        aw.end_subblock(4, acb);
+
+        let avst = aw.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for &(vid, sname) in &[
+            (0u64, "s_Payload"),
+            (1, "main"),
+            (2, "dx.op.threadId.i32"),
+            (3, "dx.op.wavePrefixOp"),
+            (4, "dx.op.waveAllOp"),
+            (5, "dx.op.dispatchMesh.struct.Payload"),
+        ] {
+            let mut ops = vec![vid];
+            ops.extend(sname.bytes().map(u64::from));
+            aw.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        aw.end_subblock(4, avst);
+
+        let afb = aw.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        aw.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut acur = 18usize;
+        let arel = |c: usize, id: usize| (c - id) as u64;
+        // 18: dtid = threadId(93, 0)
+        aw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, arel(acur, 2), arel(acur, 8), arel(acur, 6)],
+        );
+        let dtid = acur;
+        acur += 1;
+        // 19: prefix = wavePrefixOp(136, true)
+        aw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, arel(acur, 3), arel(acur, 10), arel(acur, 17)],
+        );
+        let prefix = acur;
+        acur += 1;
+        // 20: gep s_Payload, 0, 0, prefix
+        aw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_GEP,
+            &[
+                1,
+                4,
+                arel(acur, 0),
+                arel(acur, 6),
+                arel(acur, 6),
+                arel(acur, prefix),
+            ],
+        );
+        let p_slot = acur;
+        acur += 1;
+        // store dtid -> p_slot
+        aw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_STORE,
+            &[arel(acur, p_slot), arel(acur, dtid), 0, 0],
+        );
+        // 21: total = waveAllOp(135, true)
+        aw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, arel(acur, 4), arel(acur, 9), arel(acur, 17)],
+        );
+        let total = acur;
+        acur += 1;
+        // dispatchMesh(173, total, 1, 1, s_Payload)
+        aw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                arel(acur, 5),
+                arel(acur, 11),
+                arel(acur, total),
+                arel(acur, 7),
+                arel(acur, 7),
+                arel(acur, 0),
+            ],
+        );
+        aw.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        aw.end_subblock(4, afb);
+
+        // AS Metadata
+        let amdb = aw.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut aw, 4, METADATA_STRING, "as"); // md 0 (1-based)
+        aw.write_unabbrev(4, METADATA_VALUE, &[2, 14]); // md 1: i32 6
+        aw.write_unabbrev(4, METADATA_VALUE, &[2, 15]); // md 2: i32 5
+        aw.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // md 3: !{"as", 6, 5}
+        write_str_rec(&mut aw, 4, METADATA_STRING, "main"); // md 4
+        aw.write_unabbrev(4, METADATA_VALUE, &[7, 1]); // md 5: @main
+        aw.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // md 6: i32 32
+        aw.write_unabbrev(4, METADATA_VALUE, &[2, 7]); // md 7: i32 1
+        aw.write_unabbrev(4, METADATA_VALUE, &[2, 16]); // md 8: i32 10 (kDxilASStateTag)
+        aw.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // md 9: i32 128
+        aw.write_unabbrev(4, METADATA_NODE, &[7, 8, 8]); // md 10: !{32, 1, 1}
+        aw.write_unabbrev(4, METADATA_NODE, &[11, 10]); // md 11: !{!{32,1,1}, 128}
+        aw.write_unabbrev(4, METADATA_NODE, &[9, 12]); // md 12: !{10, md11}
+        aw.write_unabbrev(4, METADATA_NODE, &[6, 5, 0, 0, 13]); // md 13: ep
+        write_str_rec(&mut aw, 4, METADATA_NAME, "dx.shaderModel");
+        aw.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+        write_str_rec(&mut aw, 4, METADATA_NAME, "dx.entryPoints");
+        aw.write_unabbrev(4, METADATA_NAMED_NODE, &[13]);
+        aw.end_subblock(4, amdb);
+        aw.end_subblock(2, amb);
+
+        let as_bc = aw.finish();
+        let as_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Amplification, 6, 5, &as_bc);
+        let as_container_bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &as_chunk)]);
+        let as_container = parse_dxbc_container(&as_container_bytes).expect("parse AS container");
+        let as_spv =
+            lower_dxil_container_to_spirv(&as_container, "dxil_as_6_5", WaveTarget::Wave32, None)
+                .expect("lower DXIL as_6_5");
+        assert_eq!(as_spv.stage, ShaderStage::Amplification);
+        assert_eq!(as_spv.workgroup_size, [32, 1, 1]);
+        validate_spirv(&as_spv.spirv.words).expect("valid DXIL as_6_5 SPIR-V");
+
+        let mut saw_task_ep = false;
+        let mut saw_mesh_cap = false;
+        let mut saw_ballot_cnt = 0usize;
+        let mut saw_task_payload_var = false;
+        let mut saw_emit_tasks = false;
+        let mut aidx = 5usize;
+        while aidx < as_spv.spirv.words.len() {
+            let hdr = as_spv.spirv.words[aidx];
+            let wc = ((hdr >> 16) as usize).max(1);
+            let op = (hdr & 0xFFFF) as u16;
+            if op == OP_CAPABILITY
+                && as_spv.spirv.words.get(aidx + 1) == Some(&CAP_MESH_SHADING_EXT)
+            {
+                saw_mesh_cap = true;
+            } else if op == OP_ENTRY_POINT
+                && as_spv.spirv.words.get(aidx + 1) == Some(&EXEC_MODEL_TASK_EXT)
+            {
+                saw_task_ep = true;
+            } else if op == OP_VARIABLE
+                && as_spv.spirv.words.get(aidx + 3) == Some(&SC_TASK_PAYLOAD_WORKGROUP_EXT)
+            {
+                saw_task_payload_var = true;
+            } else if op == OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT {
+                saw_ballot_cnt += 1;
+            } else if op == OP_EMIT_MESH_TASKS_EXT {
+                saw_emit_tasks = true;
+            }
+            aidx += wc;
+        }
+        assert!(saw_mesh_cap && saw_task_ep && saw_task_payload_var && saw_emit_tasks);
+        assert_eq!(
+            saw_ballot_cnt, 2,
+            "must lower both WavePrefixBitCount and WaveAllBitCount"
+        );
+
+        // 2. Mesh Shader (`ms_6_5`, prog=13) with getMeshPayload(170), setMeshOutputCounts(168),
+        //    storeVertexOutput(171) [SV_Position + Flat int COLOR0], storePrimitiveOutput(172) [PerPrimitive], emitIndices(169).
+        let mut mw = BitcodeWriter::new();
+        let mmb = mw.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        mw.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+        let mtb = mw.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        mw.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[14]);
+        mw.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0: void
+        mw.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1: float
+        mw.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2: i32
+        mw.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 3: i8
+        mw.write_unabbrev(4, TYPE_CODE_ARRAY, &[32, 2]); // 4: [32 x i32]
+        write_str_rec(&mut mw, 4, TYPE_CODE_STRUCT_NAME, "struct.Payload");
+        mw.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 4]); // 5: %struct.Payload
+        mw.write_unabbrev(4, TYPE_CODE_POINTER, &[5, 0]); // 6: %struct.Payload*
+        mw.write_unabbrev(4, TYPE_CODE_POINTER, &[2, 0]); // 7: i32*
+        mw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 8: void ()
+        mw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 6, 2]); // 9: %struct.Payload* (i32) [getMeshPayload]
+        mw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2]); // 10: void (i32, i32, i32) [setMeshOutputCounts]
+        mw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 2, 2]); // 11: void (i32,i32,i32,i32,i32) [emitIndices]
+        mw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 3, 1, 2]); // 12: void (i32,i32,i32,i8,float,i32) [storeOutput.f32]
+        mw.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 3, 2, 2]); // 13: void (i32,i32,i32,i8,i32,i32) [storeOutput.i32]
+        mw.end_subblock(4, mtb);
+
+        mw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 0, 0]); // 0: @main
+        mw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]); // 1: getMeshPayload
+        mw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10, 0, 1, 0]); // 2: setMeshOutputCounts
+        mw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[11, 0, 1, 0]); // 3: emitIndices
+        mw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[12, 0, 1, 0]); // 4: storeVertexOutput.f32
+        mw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[13, 0, 1, 0]); // 5: storeVertexOutput.i32
+        mw.write_unabbrev(4, MODULE_CODE_FUNCTION, &[12, 0, 1, 0]); // 6: storePrimitiveOutput.f32
+
+        let mcb = mw.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        mw.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 7: 0
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 8: 1
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 9: 2
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 10: 3
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 11: 6
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 12: 5
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(9)]); // 13: 9 (kDxilMSStateTag / float comp)
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(64)]); // 14: 64
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(126)]); // 15: 126
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(128)]); // 16: 128
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(168)]); // 17: 168
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(169)]); // 18: 169
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(170)]); // 19: 170
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(171)]); // 20: 171
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(172)]); // 21: 172
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 22: 4 (interp / row)
+        mw.write_unabbrev(4, CST_CODE_SETTYPE, &[3]); // i8
+        mw.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 23: i8 0
+        mw.write_unabbrev(4, CST_CODE_SETTYPE, &[1]); // float
+        mw.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(1.0f32.to_bits())]); // 24: 1.0f
+        mw.end_subblock(4, mcb);
+
+        let mvst = mw.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for &(vid, sname) in &[
+            (0u64, "main"),
+            (1, "dx.op.getMeshPayload.struct.Payload"),
+            (2, "dx.op.setMeshOutputCounts"),
+            (3, "dx.op.emitIndices"),
+            (4, "dx.op.storeVertexOutput.f32"),
+            (5, "dx.op.storeVertexOutput.i32"),
+            (6, "dx.op.storePrimitiveOutput.f32"),
+        ] {
+            let mut ops = vec![vid];
+            ops.extend(sname.bytes().map(u64::from));
+            mw.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        mw.end_subblock(4, mvst);
+
+        let mfb = mw.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        mw.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut mcur = 25usize;
+        let mrel = |c: usize, id: usize| (c - id) as u64;
+        // 25: payload = getMeshPayload(170)
+        mw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, mrel(mcur, 1), mrel(mcur, 19)],
+        );
+        let pl = mcur;
+        mcur += 1;
+        // 26: elem_ptr = gep payload, 0, 0, 0
+        mw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_GEP,
+            &[
+                1,
+                5,
+                mrel(mcur, pl),
+                mrel(mcur, 7),
+                mrel(mcur, 7),
+                mrel(mcur, 7),
+            ],
+        );
+        let elem_ptr = mcur;
+        mcur += 1;
+        // 27: meshlet_idx = load elem_ptr
+        mw.write_unabbrev(4, FUNC_CODE_INST_LOAD, &[mrel(mcur, elem_ptr), 0, 0]);
+        let m_idx = mcur;
+        mcur += 1;
+        // setMeshOutputCounts(168, 3, 1)
+        mw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                mrel(mcur, 2),
+                mrel(mcur, 17),
+                mrel(mcur, 10),
+                mrel(mcur, 8),
+            ],
+        );
+        // storeVertexOutput.f32(171, sig=0[SV_Pos], row=0, col=0, val=1.0, vtx=0)
+        mw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                mrel(mcur, 4),
+                mrel(mcur, 20),
+                mrel(mcur, 7),
+                mrel(mcur, 7),
+                mrel(mcur, 23),
+                mrel(mcur, 24),
+                mrel(mcur, 7),
+            ],
+        );
+        // storeVertexOutput.i32(171, sig=1[COLOR0], row=0, col=0, val=m_idx, vtx=0)
+        mw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                mrel(mcur, 5),
+                mrel(mcur, 20),
+                mrel(mcur, 8),
+                mrel(mcur, 7),
+                mrel(mcur, 23),
+                mrel(mcur, m_idx),
+                mrel(mcur, 7),
+            ],
+        );
+        // storePrimitiveOutput.f32(172, sig=0[PRIMCOLOR], row=0, col=0, val=1.0, prim=0)
+        mw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                mrel(mcur, 6),
+                mrel(mcur, 21),
+                mrel(mcur, 7),
+                mrel(mcur, 7),
+                mrel(mcur, 23),
+                mrel(mcur, 24),
+                mrel(mcur, 7),
+            ],
+        );
+        // emitIndices(169, 0, 0, 1, 2)
+        mw.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                mrel(mcur, 3),
+                mrel(mcur, 18),
+                mrel(mcur, 7),
+                mrel(mcur, 7),
+                mrel(mcur, 8),
+                mrel(mcur, 9),
+            ],
+        );
+        mw.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        mw.end_subblock(4, mfb);
+
+        // MS Metadata including vertex sigs (SV_Position + uint COLOR0) & primitive sig (PRIMCOLOR) & kDxilMSStateTag(9)
+        let mmdb = mw.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut mw, 4, METADATA_STRING, "ms"); // md 0 (1-based: 1)
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 11]); // md 1 (2): i32 6
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // md 2 (3): i32 5
+        mw.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // md 3 (4): !{"ms", 6, 5}
+        write_str_rec(&mut mw, 4, METADATA_STRING, "main"); // md 4 (5)
+        mw.write_unabbrev(4, METADATA_VALUE, &[8, 0]); // md 5 (6): @main
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 7]); // md 6 (7): i32 0
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 8]); // md 7 (8): i32 1
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 9]); // md 8 (9): i32 2
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 10]); // md 9 (10): i32 3
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // md 10 (11): i32 5 (U32 comp_type)
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // md 11 (12): i32 9 (F32 comp_type / MSStateTag)
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 22]); // md 12 (13): i32 4 (Flat / rows=4)
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 14]); // md 13 (14): i32 64
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 15]); // md 14 (15): i32 126
+        mw.write_unabbrev(4, METADATA_VALUE, &[2, 16]); // md 15 (16): i32 128
+        write_str_rec(&mut mw, 4, METADATA_STRING, "SV_Position"); // md 16 (17)
+        write_str_rec(&mut mw, 4, METADATA_STRING, "COLOR"); // md 17 (18)
+        write_str_rec(&mut mw, 4, METADATA_STRING, "PRIMCOLOR"); // md 18 (19)
+        mw.write_unabbrev(4, METADATA_NODE, &[7]); // md 19 (20): !{0} sem idx
+                                                   // sig 0: SV_Position: [sig=0(7), name=17, comp=9(12), semkind=3(10), idx={0}(20), interp=4(13), rows=1(8), cols=4(13), srow=0(7), scol=0(7)]
+        mw.write_unabbrev(4, METADATA_NODE, &[7, 17, 12, 10, 20, 13, 8, 13, 7, 7]); // md 20 (21)
+                                                                                    // sig 1: COLOR0 (uint U32=5(11), start_row=1(8)):
+        mw.write_unabbrev(4, METADATA_NODE, &[8, 18, 11, 7, 20, 8, 8, 8, 8, 7]); // md 21 (22)
+                                                                                 // prim sig 0: PRIMCOLOR (float F32=9(12), start_row=2(9)):
+        mw.write_unabbrev(4, METADATA_NODE, &[7, 19, 12, 7, 20, 13, 8, 13, 9, 7]); // md 22 (23)
+        mw.write_unabbrev(4, METADATA_NODE, &[21, 22]); // md 23 (24): vtx_out_list
+        mw.write_unabbrev(4, METADATA_NODE, &[23]); // md 24 (25): prim_out_list
+        mw.write_unabbrev(4, METADATA_NODE, &[0, 24, 25]); // md 25 (26): !{null, vtx, prim}
+        mw.write_unabbrev(4, METADATA_NODE, &[16, 8, 8]); // md 26 (27): !{128, 1, 1}
+        mw.write_unabbrev(4, METADATA_NODE, &[27, 14, 15, 9, 16]); // md 27 (28): !{!{128,1,1}, 64, 126, 2, 128}
+        mw.write_unabbrev(4, METADATA_NODE, &[12, 28]); // md 28 (29): !{9, md27}
+        mw.write_unabbrev(4, METADATA_NODE, &[6, 5, 26, 0, 29]); // md 29 (30): ep
+        write_str_rec(&mut mw, 4, METADATA_NAME, "dx.shaderModel");
+        mw.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+        write_str_rec(&mut mw, 4, METADATA_NAME, "dx.entryPoints");
+        mw.write_unabbrev(4, METADATA_NAMED_NODE, &[29]);
+        mw.end_subblock(4, mmdb);
+        mw.end_subblock(2, mmb);
+
+        let ms_bc = mw.finish();
+        let ms_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Mesh, 6, 5, &ms_bc);
+        let ms_container_bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &ms_chunk)]);
+        let ms_container = parse_dxbc_container(&ms_container_bytes).expect("parse MS container");
+        let ms_spv =
+            lower_dxil_container_to_spirv(&ms_container, "dxil_ms_6_5", WaveTarget::Wave32, None)
+                .expect("lower DXIL ms_6_5");
+        assert_eq!(ms_spv.stage, ShaderStage::Mesh);
+        assert_eq!(ms_spv.workgroup_size, [128, 1, 1]);
+        validate_spirv(&ms_spv.spirv.words).expect("valid DXIL ms_6_5 SPIR-V");
+
+        let mut saw_mesh_ep = false;
+        let mut saw_set_outputs = false;
+        let mut saw_per_prim = false;
+        let mut saw_flat = false;
+        let mut saw_tri_indices = false;
+        let mut saw_payload_var = false;
+        let mut midx = 5usize;
+        while midx < ms_spv.spirv.words.len() {
+            let hdr = ms_spv.spirv.words[midx];
+            let wc = ((hdr >> 16) as usize).max(1);
+            let op = (hdr & 0xFFFF) as u16;
+            if op == OP_ENTRY_POINT
+                && ms_spv.spirv.words.get(midx + 1) == Some(&EXEC_MODEL_MESH_EXT)
+            {
+                saw_mesh_ep = true;
+            } else if op == OP_SET_MESH_OUTPUTS_EXT {
+                saw_set_outputs = true;
+            } else if op == OP_DECORATE
+                && ms_spv.spirv.words.get(midx + 2) == Some(&DEC_PER_PRIMITIVE_EXT)
+            {
+                saw_per_prim = true;
+            } else if op == OP_DECORATE && ms_spv.spirv.words.get(midx + 2) == Some(&DEC_FLAT) {
+                saw_flat = true;
+            } else if op == OP_DECORATE
+                && ms_spv.spirv.words.get(midx + 2) == Some(&DEC_BUILTIN)
+                && ms_spv.spirv.words.get(midx + 3) == Some(&BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT)
+            {
+                saw_tri_indices = true;
+            } else if op == OP_VARIABLE
+                && ms_spv.spirv.words.get(midx + 3) == Some(&SC_TASK_PAYLOAD_WORKGROUP_EXT)
+            {
+                saw_payload_var = true;
+            }
+            midx += wc;
+        }
+        assert!(
+            saw_mesh_ep
+                && saw_set_outputs
+                && saw_per_prim
+                && saw_flat
+                && saw_tri_indices
+                && saw_payload_var,
+            "missing MeshEXT SPIR-V emission items: ep={saw_mesh_ep} set={saw_set_outputs} per_prim={saw_per_prim} flat={saw_flat} tri={saw_tri_indices} payload={saw_payload_var}"
         );
     }
 }

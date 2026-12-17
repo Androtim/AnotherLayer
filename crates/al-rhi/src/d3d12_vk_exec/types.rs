@@ -131,6 +131,8 @@ pub fn compile_shader_container_to_spirv(
 pub const PS_SPIRV_BINDING_OFFSET: u32 = 100;
 /// Offset applied to geometry-shader SPIR-V Set 0 bindings (`200..299`).
 pub const GS_SPIRV_BINDING_OFFSET: u32 = 200;
+/// Offset applied to amplification/task-shader SPIR-V Set 0 bindings (`300..399`).
+pub const AS_SPIRV_BINDING_OFFSET: u32 = 300;
 
 pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32 {
     match kind {
@@ -177,6 +179,8 @@ pub struct D3d12ExecGraphicsPsoSpec {
     pub id: u64,
     pub vs_spirv: Vec<u32>,
     pub gs_spirv: Option<Vec<u32>>,
+    pub as_spirv: Option<Vec<u32>>,
+    pub ms_spirv: Option<Vec<u32>>,
     pub ps_spirv: Option<Vec<u32>>,
     pub bindings: Vec<D3d12ExecShaderBindingSpec>,
     pub vs_inputs: Vec<(String, u32, u32)>,
@@ -299,6 +303,8 @@ impl D3d12ExecGraphicsPsoSpec {
                 id,
                 vs_spirv: vs.spirv.words,
                 gs_spirv: None,
+                as_spirv: None,
+                ms_spirv: None,
                 ps_spirv,
                 bindings,
                 vs_inputs,
@@ -608,6 +614,13 @@ pub enum D3d12ExecCommand {
         bindings: Vec<D3d12ExecBoundSlot>,
         arg_buf_id: u64,
         arg_offset: u64,
+    },
+    DispatchMesh {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        x: u32,
+        y: u32,
+        z: u32,
     },
     AliasingBarrier {
         before_id: u64,

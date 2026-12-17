@@ -114,6 +114,8 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
+const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformElect (opcode 333)
 const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformAll (opcode 334)
@@ -185,6 +187,7 @@ const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
+const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
@@ -207,10 +210,13 @@ pub const EXEC_MODEL_ANY_HIT_KHR: u32 = 5315;
 pub const EXEC_MODEL_CLOSEST_HIT_KHR: u32 = 5316;
 pub const EXEC_MODEL_MISS_KHR: u32 = 5317;
 pub const EXEC_MODEL_CALLABLE_KHR: u32 = 5318;
+pub const EXEC_MODEL_TASK_EXT: u32 = 5364;
+pub const EXEC_MODEL_MESH_EXT: u32 = 5365;
 
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
+const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -2899,14 +2905,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_ray_query_ext = false;
     let mut has_ray_tracing_cap = false;
     let mut has_ray_tracing_ext = false;
+    let mut has_mesh_shading_cap = false;
+    let mut has_mesh_shader_ext = false;
     let mut has_non_uniform_cap = false;
     let mut has_runtime_desc_array_cap = false;
     let mut has_desc_indexing_ext = false;
     let mut execution_model = EXEC_MODEL_GL_COMPUTE;
     let mut has_entry_point = false;
     let mut has_origin_upper_left = false;
+    let mut has_local_size = false;
     let mut has_output_vertices = false;
+    let mut has_output_primitives_ext = false;
     let mut uses_geometry_ops = false;
+    let mut uses_mesh_shader_ops = false;
     let mut uses_ray_query = false;
     let mut uses_ray_tracing = false;
     let mut uses_accel_type = false;
@@ -2957,6 +2968,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_ray_query_cap = true;
                     } else if cap == CAP_RAY_TRACING_KHR {
                         has_ray_tracing_cap = true;
+                    } else if cap == CAP_MESH_SHADING_EXT {
+                        has_mesh_shading_cap = true;
                     } else if cap == CAP_GROUP_NON_UNIFORM
                         || cap == CAP_GROUP_NON_UNIFORM_VOTE
                         || cap == CAP_GROUP_NON_UNIFORM_ARITHMETIC
@@ -2990,6 +3003,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     has_ray_query_ext = true;
                 } else if ops == encode_spirv_string("SPV_KHR_ray_tracing").as_slice() {
                     has_ray_tracing_ext = true;
+                } else if ops == encode_spirv_string("SPV_EXT_mesh_shader").as_slice() {
+                    has_mesh_shader_ext = true;
                 } else if ops == encode_spirv_string("SPV_EXT_descriptor_indexing").as_slice() {
                     has_desc_indexing_ext = true;
                 }
@@ -3014,12 +3029,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_EXECUTION_MODE => {
                 if ops.get(1).copied() == Some(EXEC_MODE_ORIGIN_UPPER_LEFT) {
                     has_origin_upper_left = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_LOCAL_SIZE) {
+                    has_local_size = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_VERTICES) {
                     has_output_vertices = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_PRIMITIVES_EXT) {
+                    has_output_primitives_ext = true;
                 }
             }
             OP_EMIT_VERTEX | OP_END_PRIMITIVE => {
                 uses_geometry_ops = true;
+            }
+            OP_EMIT_MESH_TASKS_EXT | OP_SET_MESH_OUTPUTS_EXT => {
+                uses_mesh_shader_ops = true;
             }
             OP_TYPE_RAY_QUERY_KHR
             | OP_RAY_QUERY_INITIALIZE_KHR
@@ -3239,7 +3261,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 in_block = true;
             }
-            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN => {
+            OP_BRANCH
+            | OP_BRANCH_CONDITIONAL
+            | OP_SWITCH
+            | OP_KILL
+            | OP_RETURN
+            | OP_EMIT_MESH_TASKS_EXT => {
                 if !in_block {
                     return Err(AlError::parse("shader::spirv", "terminator outside block"));
                 }
@@ -3330,6 +3357,30 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "Geometry OpEntryPoint requires OpCapability Geometry and OpExecutionMode OutputVertices",
+        ));
+    }
+    let is_mesh_model = matches!(execution_model, EXEC_MODEL_TASK_EXT | EXEC_MODEL_MESH_EXT);
+    if (uses_mesh_shader_ops || (has_entry_point && is_mesh_model))
+        && (!has_mesh_shading_cap || !has_mesh_shader_ext)
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "MeshShadingEXT shaders require OpCapability MeshShadingEXT and SPV_EXT_mesh_shader",
+        ));
+    }
+    if has_entry_point && is_mesh_model && !has_local_size {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "TaskEXT/MeshEXT OpEntryPoint requires OpExecutionMode LocalSize",
+        ));
+    }
+    if has_entry_point
+        && execution_model == EXEC_MODEL_MESH_EXT
+        && (!has_output_vertices || !has_output_primitives_ext)
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "MeshEXT OpEntryPoint requires OpExecutionMode OutputVertices and OutputPrimitivesEXT",
         ));
     }
 

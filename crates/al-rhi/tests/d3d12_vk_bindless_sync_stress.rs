@@ -53,6 +53,8 @@ fn make_gfx_pso_spec(
         id,
         vs_spirv: vs_words,
         gs_spirv: None,
+        as_spirv: None,
+        ms_spirv: None,
         ps_spirv: Some(ps_words),
         bindings,
         vs_inputs: vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 0, 1)],

@@ -34,7 +34,7 @@ const TRAILER_SHA256_BYTES: usize = 32;
 
 /// Default compiler version tag embedded in persistent DXBC/DXIL -> SPIR-V cache keys.
 pub const DEFAULT_EXEC_SHADER_COMPILER_TAG: &str =
-    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"), "-m8.53");
+    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"), "-m8.54");
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -651,6 +651,8 @@ fn stage_to_code(stage: ShaderStage) -> u8 {
         ShaderStage::ClosestHit => 11,
         ShaderStage::Miss => 12,
         ShaderStage::Callable => 13,
+        ShaderStage::Amplification => 14,
+        ShaderStage::Mesh => 15,
     }
 }
 
@@ -670,6 +672,8 @@ fn code_to_stage(code: u8) -> Option<ShaderStage> {
         11 => Some(ShaderStage::ClosestHit),
         12 => Some(ShaderStage::Miss),
         13 => Some(ShaderStage::Callable),
+        14 => Some(ShaderStage::Amplification),
+        15 => Some(ShaderStage::Mesh),
         _ => None,
     }
 }

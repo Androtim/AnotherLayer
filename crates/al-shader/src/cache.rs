@@ -31,7 +31,7 @@ pub const ALSC_CODEC_RAW: u32 = 0;
 pub const ALSC_CODEC_LZ: u32 = 1;
 /// Default compiler version tag included in the cache key hash.
 pub const DEFAULT_COMPILER_VERSION: &str =
-    concat!("al-shader-", env!("CARGO_PKG_VERSION"), "-m8.53");
+    concat!("al-shader-", env!("CARGO_PKG_VERSION"), "-m8.54");
 
 const HEADER_BYTES: usize = 4 + 4 + 32 + 4 + 8 + 4 + 4 + 4 + 4 + 4; // 72 bytes
 const TRAILER_BYTES: usize = 32; // trailing SHA-256 over [0..len-32]
@@ -946,6 +946,8 @@ const fn stage_tag(stage: ShaderStage) -> u8 {
         ShaderStage::ClosestHit => 12,
         ShaderStage::Miss => 13,
         ShaderStage::Callable => 14,
+        ShaderStage::Amplification => 15,
+        ShaderStage::Mesh => 16,
     }
 }
 
