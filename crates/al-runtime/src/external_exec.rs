@@ -1580,6 +1580,9 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
             sym_name,
             "D3DCompile" | "D3DCompile2" | "D3DCompileFromFile" | "D3DCreateBlob" | "D3DReflect"
         ),
+        "d3d11.dll" => sym_name == "D3D11On12CreateDevice",
+        "d2d1.dll" => sym_name == "D2D1CreateFactory",
+        "dwrite.dll" => sym_name == "DWriteCreateFactory",
         "xaudio2_9.dll" | "xaudio2_9redist.dll" => sym_name == "XAudio2Create",
         "gameinput.dll" => sym_name == "GameInputCreate",
         "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll" => matches!(
@@ -1601,6 +1604,9 @@ fn is_hle_intercepted_symbol(
     match canonical_dll {
         "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" | "dxgi.dll" => !host_dx_passthrough,
         "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" => !host_dx_passthrough,
+        "d3d11.dll" => !host_dx_passthrough && sym_name == "D3D11On12CreateDevice",
+        "d2d1.dll" => !host_dx_passthrough && sym_name == "D2D1CreateFactory",
+        "dwrite.dll" => !host_dx_passthrough && sym_name == "DWriteCreateFactory",
         "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll" => matches!(
             sym_name,
             "DStorageGetFactory"
@@ -2214,7 +2220,8 @@ mod win64_exec {
             hle_d3d_compile, hle_d3d_compile2, hle_d3d_compile_from_file, hle_d3d_create_blob,
             hle_d3d_reflect, D3dShaderMacro,
         },
-        dstorage_get_factory_com, AudioInputComBridge, D3D12ComBridge, DStorageComBridge,
+        dstorage_get_factory_com, hle_d2d1_create_factory, hle_d3d11on12_create_device,
+        hle_dwrite_create_factory, AudioInputComBridge, D3D12ComBridge, DStorageComBridge,
         GuestComObject, InputRuntime, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime,
         VfsRouter, Win32XInputPoller,
     };
@@ -4852,6 +4859,15 @@ mod win64_exec {
             {
                 hle_d3d_reflect_abi as *const () as usize
             }
+            ("d3d11.dll", "D3D11On12CreateDevice") if !host_dx_passthrough => {
+                hle_d3d11on12_create_device as *const () as usize
+            }
+            ("d2d1.dll", "D2D1CreateFactory") if !host_dx_passthrough => {
+                hle_d2d1_create_factory as *const () as usize
+            }
+            ("dwrite.dll", "DWriteCreateFactory") if !host_dx_passthrough => {
+                hle_dwrite_create_factory as *const () as usize
+            }
             (
                 "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
                 "DStorageGetFactory",
@@ -4971,6 +4987,9 @@ mod win64_exec {
         ("d3dcompiler_47.dll", "D3DCompileFromFile"),
         ("d3dcompiler_47.dll", "D3DCreateBlob"),
         ("d3dcompiler_47.dll", "D3DReflect"),
+        ("d3d11.dll", "D3D11On12CreateDevice"),
+        ("d2d1.dll", "D2D1CreateFactory"),
+        ("dwrite.dll", "DWriteCreateFactory"),
         ("d3d12_x.dll", "D3D12XboxCreateDevice"),
         ("d3d12_xs.dll", "D3D12XboxCreateDevice"),
         ("dstorage.dll", "DStorageGetFactory"),

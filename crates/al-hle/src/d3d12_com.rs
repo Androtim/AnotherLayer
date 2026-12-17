@@ -218,6 +218,54 @@ pub const IID_IDXGI_SWAP_CHAIN3: Guid = Guid::new(
     0x4ab0,
     [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1],
 );
+pub const IID_IDXGI_SWAP_CHAIN4: Guid = Guid::new(
+    0x3d58_5d5a,
+    0xbd4a,
+    0x489e,
+    [0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb],
+);
+pub const IID_IDXGI_OUTPUT: Guid = Guid::new(
+    0xae02_eedb,
+    0xc735,
+    0x4690,
+    [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa],
+);
+pub const IID_IDXGI_OUTPUT1: Guid = Guid::new(
+    0x00cd_dea8,
+    0x939b,
+    0x4b83,
+    [0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc],
+);
+pub const IID_IDXGI_OUTPUT2: Guid = Guid::new(
+    0x595e_39d1,
+    0x2724,
+    0x4663,
+    [0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64],
+);
+pub const IID_IDXGI_OUTPUT3: Guid = Guid::new(
+    0x8a6b_b301,
+    0x7e7e,
+    0x41f4,
+    [0xa8, 0xe0, 0x5b, 0x32, 0xf7, 0xf9, 0x9b, 0x18],
+);
+pub const IID_IDXGI_OUTPUT4: Guid = Guid::new(
+    0xdc7d_ca35,
+    0x2196,
+    0x414d,
+    [0x9f, 0x53, 0x61, 0x78, 0x84, 0x03, 0x2a, 0x60],
+);
+pub const IID_IDXGI_OUTPUT5: Guid = Guid::new(
+    0x80a0_7424,
+    0xab52,
+    0x42eb,
+    [0x83, 0x3c, 0x0c, 0x42, 0xfd, 0x28, 0x2d, 0x98],
+);
+pub const IID_IDXGI_OUTPUT6: Guid = Guid::new(
+    0x0683_46e8,
+    0xaaec,
+    0x4b84,
+    [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1],
+);
 
 pub const IID_ID3D12_OBJECT: Guid = Guid::new(
     0xc4fe_c28f,
@@ -983,9 +1031,48 @@ pub struct D3d12FeatureDataD3d12Options5 {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct D3d12FeatureDataD3d12Options6 {
+    pub additional_shading_rates_supported: i32,
+    pub per_primitive_shading_rate_supported_with_viewport_indexing: i32,
+    pub variable_shading_rate_tier: u32,
+    pub shading_rate_image_tile_size: u32,
+    pub background_processing_supported: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct D3d12FeatureDataD3d12Options7 {
     pub mesh_shader_tier: u32,
     pub sampler_feedback_tier: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DxgiOutputDesc {
+    pub device_name: [u16; 32],
+    pub desktop_coordinates: D3d12Rect,
+    pub attached_to_desktop: i32,
+    pub rotation: u32,
+    pub monitor: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DxgiOutputDesc1 {
+    pub device_name: [u16; 32],
+    pub desktop_coordinates: D3d12Rect,
+    pub attached_to_desktop: i32,
+    pub rotation: u32,
+    pub monitor: usize,
+    pub bits_per_color: u32,
+    pub color_space: u32,
+    pub red_primary: [f32; 2],
+    pub green_primary: [f32; 2],
+    pub blue_primary: [f32; 2],
+    pub white_point: [f32; 2],
+    pub min_luminance: f32,
+    pub max_luminance: f32,
+    pub max_full_frame_luminance: f32,
 }
 
 #[repr(C)]
@@ -1150,6 +1237,7 @@ pub struct D3d12RaytracingPipelineConfig {
 enum ComObjectKind {
     DxgiFactory4,
     DxgiAdapter3,
+    DxgiOutput6,
     DxgiSwapChain3,
     D3d12Device,
     D3d12CommandQueue,
@@ -1177,6 +1265,22 @@ pub struct GuestComObject {
     ref_count: AtomicU32,
     id: u64,
     bridge: Arc<D3D12ComBridge>,
+}
+
+impl GuestComObject {
+    #[must_use]
+    pub(crate) const fn object_id(&self) -> u64 {
+        self.id
+    }
+
+    #[must_use]
+    pub(crate) const fn com_bridge(&self) -> &Arc<D3D12ComBridge> {
+        &self.bridge
+    }
+}
+
+pub(crate) unsafe fn valid_com_obj<'a>(ptr: *mut GuestComObject) -> Option<&'a GuestComObject> {
+    valid_obj(ptr)
 }
 
 impl Drop for GuestComObject {
@@ -1475,6 +1579,11 @@ enum RecordedD3d12Op {
     },
     SetViewports(Vec<D3d12Viewport>),
     SetScissors(Vec<D3d12Rect>),
+    SetShadingRate {
+        width: u32,
+        height: u32,
+        combiners: [u32; 2],
+    },
     SetRenderTargets {
         rtvs: Vec<u64>,
         dsv: Option<u64>,
@@ -1482,6 +1591,7 @@ enum RecordedD3d12Op {
     ClearRenderTarget {
         rtv_ptr: u64,
         color: [f32; 4],
+        rects: Vec<D3d12Rect>,
     },
     ClearDepthStencil {
         dsv_ptr: u64,
@@ -1641,6 +1751,7 @@ struct SwapChainEntry {
     minimized: bool,
     present_count: u64,
     waitable_event: Option<u64>,
+    color_space: u32,
 }
 
 #[derive(Debug)]
@@ -1838,7 +1949,7 @@ pub struct D3D12ComBridge {
     auto_close_after_presents: Mutex<Option<u64>>,
     last_present_capture: Mutex<Option<CapturedSwapchainRgba8>>,
     last_swapchain_metrics: Mutex<Option<LiveSwapchainMetrics>>,
-    recorder: FlightRecorder,
+    pub(crate) recorder: FlightRecorder,
     live_com_objects: AtomicU64,
     total_com_created: AtomicU64,
     total_com_released: AtomicU64,
@@ -1864,6 +1975,9 @@ impl std::fmt::Debug for D3D12ComBridge {
             .finish()
     }
 }
+
+/// Color clear tuple (`(resource_id, clear_rgba, sub_rects)`) queued for `D3D11On12` flush.
+pub(crate) type D2dFlushClearOp = (u64, [f32; 4], Vec<[i32; 4]>);
 
 impl D3D12ComBridge {
     /// Creates a new isolated [`D3D12ComBridge`] bound to optional live [`VulkanDevice`]
@@ -2301,6 +2415,80 @@ impl D3D12ComBridge {
             Some((title.to_owned(), force_headless));
     }
 
+    /// Submits batched D2D / D3D11On12 resource transitions and color clears on `queue_id` (Direct queue).
+    pub(crate) fn submit_d2d_flush(
+        &self,
+        _queue_id: u64,
+        transitions: &[(u64, u32, u32)],
+        clears: &[D2dFlushClearOp],
+    ) {
+        if transitions.is_empty() && clears.is_empty() {
+            return;
+        }
+        let (resources_spec, exec_commands) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(rid, _before, after) in transitions {
+                if let Some(res) = st.resources.get_mut(&rid) {
+                    res.current_state = after;
+                }
+            }
+            let spec = collect_exec_resource_specs(&st);
+            let mut cmds = Vec::with_capacity(clears.len());
+            for (rid, color, rects) in clears {
+                if st.resources.contains_key(rid) {
+                    cmds.push(D3d12ExecCommand::ClearRtv {
+                        resource_id: *rid,
+                        mip_slice: 0,
+                        color: *color,
+                        rects: rects.clone(),
+                    });
+                }
+            }
+            (spec, cmds)
+        };
+        if exec_commands.is_empty() {
+            return;
+        }
+        let mut vk_guard = self
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = vk_guard.as_mut() {
+            let _ = exec.0.execute_batch_on_queue(
+                D3d12ExecQueueKind::Direct,
+                &resources_spec,
+                &[],
+                &[],
+                &[],
+                &[],
+                &exec_commands,
+                &[],
+                &[],
+                false,
+                Some(&self.recorder),
+            );
+        }
+    }
+
+    /// Queries the recorded `(width, height, dxgi_format)` of a tracked D3D12 resource.
+    #[must_use]
+    pub(crate) fn resource_dimensions_and_format(&self, res_id: u64) -> Option<(u32, u32, u32)> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.resources.get(&res_id).map(|r| {
+            (
+                (r.desc.width as u32).max(1),
+                r.desc.height.max(1),
+                r.desc.format,
+            )
+        })
+    }
+
     /// Requests RGBA8 pixel readback capture from the next `IDXGISwapChain::Present` call.
     pub fn set_capture_next_present(&self, capture: bool) {
         *self
@@ -2570,6 +2758,7 @@ impl D3D12ComBridge {
                     | RecordedD3d12Op::BuildRaytracingAs { .. }
                     | RecordedD3d12Op::DispatchRays { .. }
                     | RecordedD3d12Op::DispatchMesh { .. }
+                    | RecordedD3d12Op::SetShadingRate { .. }
                     | RecordedD3d12Op::ExecuteIndirect { .. }
                     | RecordedD3d12Op::CopyBufferRegion { .. }
                     | RecordedD3d12Op::CopyTextureRegion { .. }
@@ -2683,13 +2872,19 @@ impl D3D12ComBridge {
                                 }
                             }
                         }
-                        RecordedD3d12Op::ClearRenderTarget { rtv_ptr, color } => {
+                        RecordedD3d12Op::ClearRenderTarget {
+                            rtv_ptr,
+                            color,
+                            rects,
+                        } => {
                             clear_color = *color;
                             if let Some(&rid) = st.rtv_bindings.get(rtv_ptr) {
                                 if bound_rt_res_id.is_none() {
                                     bound_rt_res_id = Some(rid);
                                 }
-                                clear_resource_rgba8(&mut st, rid, *color);
+                                if rects.is_empty() {
+                                    clear_resource_rgba8(&mut st, rid, *color);
+                                }
                             }
                         }
                         RecordedD3d12Op::CopyBufferRegion {
@@ -3228,37 +3423,7 @@ impl D3D12ComBridge {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
 
                 if resources_spec.is_empty() {
-                    for (&rid, res) in &st.resources {
-                        if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                            resources_spec.push(D3d12ExecResourceSpec {
-                                id: rid,
-                                kind: D3d12ExecResourceKind::Buffer {
-                                    size_bytes: res.desc.width.max(256),
-                                    is_upload: res.heap_kind == 2
-                                        || res.heap_kind == 4
-                                        || (res.heap_kind != 3 && res.dirty_from_cpu),
-                                    is_readback: res.heap_kind == 3 || res.heap_kind == 4,
-                                },
-                                placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
-                            });
-                        } else {
-                            let is_depth = (res.desc.flags & 0x2) != 0
-                                || matches!(res.desc.format, 40 | 45 | 55);
-                            let is_rtv = (res.desc.flags & 0x1) != 0 || res.is_swapchain_backbuffer;
-                            resources_spec.push(D3d12ExecResourceSpec {
-                                id: rid,
-                                kind: D3d12ExecResourceKind::Texture2D {
-                                    width: (res.desc.width as u32).max(1),
-                                    height: res.desc.height.max(1),
-                                    mip_levels: u32::from(res.desc.mip_levels.max(1)),
-                                    dxgi_format: res.desc.format,
-                                    is_depth,
-                                    is_rtv,
-                                },
-                                placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
-                            });
-                        }
-                    }
+                    resources_spec = collect_exec_resource_specs(&st);
                 }
 
                 while op_idx < ops_all.len() {
@@ -3407,6 +3572,17 @@ impl D3D12ComBridge {
                                 .collect();
                             exec_commands.push(D3d12ExecCommand::SetScissors(v));
                         }
+                        RecordedD3d12Op::SetShadingRate {
+                            width,
+                            height,
+                            combiners,
+                        } => {
+                            exec_commands.push(D3d12ExecCommand::SetShadingRate {
+                                width: *width,
+                                height: *height,
+                                combiners: *combiners,
+                            });
+                        }
                         RecordedD3d12Op::SetRenderTargets { rtvs, dsv } => {
                             let mut resolved_rtvs = Vec::with_capacity(rtvs.len());
                             for &ptr_val in rtvs {
@@ -3425,7 +3601,11 @@ impl D3D12ComBridge {
                                 dsv: resolved_dsv,
                             });
                         }
-                        RecordedD3d12Op::ClearRenderTarget { rtv_ptr, color } => {
+                        RecordedD3d12Op::ClearRenderTarget {
+                            rtv_ptr,
+                            color,
+                            rects,
+                        } => {
                             last_clear_color = *color;
                             if let Some(&rid) = st.rtv_bindings.get(rtv_ptr) {
                                 let mip = st.rtv_mips.get(rtv_ptr).copied().unwrap_or(0);
@@ -3433,6 +3613,10 @@ impl D3D12ComBridge {
                                     resource_id: rid,
                                     mip_slice: mip,
                                     color: *color,
+                                    rects: rects
+                                        .iter()
+                                        .map(|r| [r.left, r.top, r.right, r.bottom])
+                                        .collect(),
                                 });
                             }
                         }
@@ -5918,13 +6102,49 @@ fn bc_block_bytes_for_format(format: u32) -> Option<u32> {
     }
 }
 
+fn collect_exec_resource_specs(st: &BridgeState) -> Vec<D3d12ExecResourceSpec> {
+    let mut specs = Vec::with_capacity(st.resources.len());
+    for (&rid, res) in &st.resources {
+        if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            specs.push(D3d12ExecResourceSpec {
+                id: rid,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: res.desc.width.max(256),
+                    is_upload: res.heap_kind == 2
+                        || res.heap_kind == 4
+                        || (res.heap_kind != 3 && res.dirty_from_cpu),
+                    is_readback: res.heap_kind == 3 || res.heap_kind == 4,
+                },
+                placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
+            });
+        } else {
+            let is_depth = (res.desc.flags & 0x2) != 0 || matches!(res.desc.format, 40 | 45 | 55);
+            let is_rtv = (res.desc.flags & 0x1) != 0 || res.is_swapchain_backbuffer;
+            specs.push(D3d12ExecResourceSpec {
+                id: rid,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: (res.desc.width as u32).max(1),
+                    height: res.desc.height.max(1),
+                    mip_levels: u32::from(res.desc.mip_levels.max(1)),
+                    dxgi_format: res.desc.format,
+                    is_depth,
+                    is_rtv,
+                },
+                placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
+            });
+        }
+    }
+    specs
+}
+
 fn bytes_per_pixel_for_format(format: u32) -> u32 {
     match format {
-        2 => 16,      // R32G32B32A32_FLOAT
-        10 => 8,      // R16G16B16A16_FLOAT
-        54 | 57 => 2, // R16_FLOAT / R16_UINT
-        61 => 1,      // R8_UNORM
-        _ => 4,       // R8G8B8A8_UNORM / D32_FLOAT / R32_FLOAT / R32_UINT / etc.
+        2 => 16,           // R32G32B32A32_FLOAT
+        6 => 12,           // R32G32B32_FLOAT
+        10 => 8,           // R16G16B16A16_FLOAT
+        49 | 54 | 57 => 2, // R8G8_UNORM / R16_FLOAT / R16_UINT
+        61 | 62 => 1,      // R8_UNORM / R8_UINT
+        _ => 4,            // R8G8B8A8_UNORM / R10G10B10A2_UNORM / D32_FLOAT / R32_FLOAT / etc.
     }
 }
 
@@ -6603,12 +6823,23 @@ fn supports_iid(kind: ComObjectKind, iid: &Guid) -> bool {
                 || *iid == IID_IDXGI_ADAPTER3
                 || *iid == IID_IDXGI_ADAPTER4
         }
+        ComObjectKind::DxgiOutput6 => {
+            *iid == IID_IDXGI_OBJECT
+                || *iid == IID_IDXGI_OUTPUT
+                || *iid == IID_IDXGI_OUTPUT1
+                || *iid == IID_IDXGI_OUTPUT2
+                || *iid == IID_IDXGI_OUTPUT3
+                || *iid == IID_IDXGI_OUTPUT4
+                || *iid == IID_IDXGI_OUTPUT5
+                || *iid == IID_IDXGI_OUTPUT6
+        }
         ComObjectKind::DxgiSwapChain3 => {
             *iid == IID_IDXGI_OBJECT
                 || *iid == IID_IDXGI_SWAP_CHAIN
                 || *iid == IID_IDXGI_SWAP_CHAIN1
                 || *iid == IID_IDXGI_SWAP_CHAIN2
                 || *iid == IID_IDXGI_SWAP_CHAIN3
+                || *iid == IID_IDXGI_SWAP_CHAIN4
         }
         ComObjectKind::D3d12Device => {
             *iid == IID_ID3D12_OBJECT
@@ -6783,10 +7014,6 @@ unsafe fn stub_notimpl_impl(_this: *mut GuestComObject) -> i32 {
     E_NOTIMPL
 }
 
-unsafe fn stub_dxgi_not_found_impl(_this: *mut GuestComObject) -> i32 {
-    DXGI_ERROR_NOT_FOUND
-}
-
 unsafe fn stub_true_impl(_this: *mut GuestComObject) -> i32 {
     1
 }
@@ -6814,7 +7041,6 @@ com_fn!(com_add_ref(this: *mut GuestComObject) -> u32 => iunknown_add_ref_impl);
 com_fn!(com_release(this: *mut GuestComObject) -> u32 => iunknown_release_impl);
 com_fn!(com_stub_hr(this: *mut GuestComObject) -> i32 => stub_hresult_impl);
 com_fn!(com_stub_notimpl(this: *mut GuestComObject) -> i32 => stub_notimpl_impl);
-com_fn!(com_stub_dxgi_not_found(this: *mut GuestComObject) -> i32 => stub_dxgi_not_found_impl);
 com_fn!(com_stub_true(this: *mut GuestComObject) -> i32 => stub_true_impl);
 com_fn!(com_stub_void(this: *mut GuestComObject) => stub_void_impl);
 com_fn!(com_get_device(this: *mut GuestComObject, riid: *const Guid, ppv: *mut *mut GuestComObject) -> i32 => d3d12_get_device_impl);
@@ -6974,6 +7200,7 @@ unsafe fn create_swapchain_common(
             minimized: false,
             present_count: 0,
             waitable_event: None,
+            color_space: 0,
         },
     );
     drop(st);
@@ -7141,8 +7368,8 @@ unsafe fn dxgi_factory5_check_feature_support_impl(
         return E_POINTER;
     }
     if feature == 0 && (data_size as usize) >= size_of::<u32>() {
-        // DXGI_FEATURE_PRESENT_ALLOW_TEARING = 0 -> FALSE (always vsync/mailbox cleanly)
-        ptr::write_unaligned(p_data.cast::<u32>(), 0);
+        // DXGI_FEATURE_PRESENT_ALLOW_TEARING = 0 -> TRUE (Vulkan Mailbox / Immediate).
+        ptr::write_unaligned(p_data.cast::<u32>(), 1);
         return S_OK;
     }
     E_INVALIDARG
@@ -7295,8 +7522,137 @@ unsafe fn dxgi_adapter_query_video_memory_info_impl(
     }
 }
 
+unsafe fn dxgi_adapter_enum_outputs_impl(
+    this: *mut GuestComObject,
+    output_idx: u32,
+    pp_output: *mut *mut GuestComObject,
+) -> i32 {
+    if pp_output.is_null() {
+        return E_POINTER;
+    }
+    *pp_output = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if output_idx > 0 {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIAdapter::EnumOutputs",
+        HleCallDisposition::Handled,
+    );
+    *pp_output = obj.bridge.alloc_com(ComObjectKind::DxgiOutput6, 1);
+    S_OK
+}
+
+fn primary_display_bounds() -> (i32, i32) {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetSystemMetrics(index: i32) -> i32;
+        }
+        let w = unsafe { GetSystemMetrics(0) };
+        let h = unsafe { GetSystemMetrics(1) };
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+    }
+    (1920, 1080)
+}
+
+fn output_device_name_utf16() -> [u16; 32] {
+    let mut name = [0u16; 32];
+    for (i, u) in "\\\\.\\DISPLAY1".encode_utf16().enumerate() {
+        if i < 31 {
+            name[i] = u;
+        }
+    }
+    name
+}
+
+unsafe fn dxgi_output_get_desc_impl(this: *mut GuestComObject, p_desc: *mut DxgiOutputDesc) -> i32 {
+    if p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if valid_obj(this).is_none() {
+        return E_INVALIDARG;
+    }
+    let (w, h) = primary_display_bounds();
+    let desc = DxgiOutputDesc {
+        device_name: output_device_name_utf16(),
+        desktop_coordinates: D3d12Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        attached_to_desktop: 1,
+        rotation: 1, // DXGI_MODE_ROTATION_IDENTITY
+        monitor: 0x0001_0001,
+    };
+    ptr::write_unaligned(p_desc, desc);
+    S_OK
+}
+
+unsafe fn dxgi_output6_get_desc1_impl(
+    this: *mut GuestComObject,
+    p_desc: *mut DxgiOutputDesc1,
+) -> i32 {
+    if p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if valid_obj(this).is_none() {
+        return E_INVALIDARG;
+    }
+    let (w, h) = primary_display_bounds();
+    // Standard SDR sRGB Vulkan presentation surface baseline (Rec.709 primaries, 8 bpc, G22_NONE_P709).
+    let desc = DxgiOutputDesc1 {
+        device_name: output_device_name_utf16(),
+        desktop_coordinates: D3d12Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        attached_to_desktop: 1,
+        rotation: 1,
+        monitor: 0x0001_0001,
+        bits_per_color: 8,
+        color_space: 0, // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        red_primary: [0.64, 0.33],
+        green_primary: [0.30, 0.60],
+        blue_primary: [0.15, 0.06],
+        white_point: [0.3127, 0.3290],
+        min_luminance: 0.5,
+        max_luminance: 300.0,
+        max_full_frame_luminance: 300.0,
+    };
+    ptr::write_unaligned(p_desc, desc);
+    S_OK
+}
+
+unsafe fn dxgi_output6_check_hardware_composition_support_impl(
+    this: *mut GuestComObject,
+    p_flags: *mut u32,
+) -> i32 {
+    if p_flags.is_null() {
+        return E_POINTER;
+    }
+    if valid_obj(this).is_none() {
+        return E_INVALIDARG;
+    }
+    ptr::write_unaligned(p_flags, 0x3); // FULLSCREEN | WINDOWED
+    S_OK
+}
+
+com_fn!(dxgi_adapter_enum_outputs(this: *mut GuestComObject, idx: u32, pp: *mut *mut GuestComObject) -> i32 => dxgi_adapter_enum_outputs_impl);
 com_fn!(dxgi_adapter_get_desc1(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc1) -> i32 => dxgi_adapter_get_desc1_impl);
 com_fn!(dxgi_adapter_query_vram(this: *mut GuestComObject, node: u32, seg: u32, p_info: *mut DxgiQueryVideoMemoryInfo) -> i32 => dxgi_adapter_query_video_memory_info_impl);
+com_fn!(dxgi_output_get_desc(this: *mut GuestComObject, p_desc: *mut DxgiOutputDesc) -> i32 => dxgi_output_get_desc_impl);
+com_fn!(dxgi_output6_get_desc1(this: *mut GuestComObject, p_desc: *mut DxgiOutputDesc1) -> i32 => dxgi_output6_get_desc1_impl);
+com_fn!(dxgi_output6_check_hw_comp(this: *mut GuestComObject, p_flags: *mut u32) -> i32 => dxgi_output6_check_hardware_composition_support_impl);
 
 // ---- IDXGISwapChain3 ----
 
@@ -7972,6 +8328,88 @@ fn post_wm_close_to_hwnd(hwnd_u64: u64) {
     }
 }
 
+unsafe fn dxgi_swapchain_get_containing_output_impl(
+    this: *mut GuestComObject,
+    pp_output: *mut *mut GuestComObject,
+) -> i32 {
+    if pp_output.is_null() {
+        return E_POINTER;
+    }
+    *pp_output = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    *pp_output = obj.bridge.alloc_com(ComObjectKind::DxgiOutput6, 1);
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_check_color_space_support_impl(
+    this: *mut GuestComObject,
+    color_space: u32,
+    p_support: *mut u32,
+) -> i32 {
+    if p_support.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    // Support sRGB Rec.709 (0x0), scRGB linear (0x1), and ST.2084 HDR10 (0xC) presentation.
+    let flags = match color_space {
+        0x0 | 0x1 | 0xC => 0x1, // DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
+        _ => 0x0,
+    };
+    ptr::write_unaligned(p_support, flags);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGISwapChain3::CheckColorSpaceSupport",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_set_color_space1_impl(this: *mut GuestComObject, color_space: u32) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(sc) = st.swapchains.get_mut(&obj.id) else {
+        return E_INVALIDARG;
+    };
+    sc.color_space = color_space;
+    drop(st);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGISwapChain3::SetColorSpace1",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_set_hdr_metadata_impl(
+    this: *mut GuestComObject,
+    _metadata_type: u32,
+    size: u32,
+    p_metadata: *const c_void,
+) -> i32 {
+    if size > 0 && p_metadata.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGISwapChain4::SetHDRMetaData",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
 com_fn!(dxgi_sc_present(this: *mut GuestComObject, sync: u32, flags: u32) -> i32 => dxgi_swapchain_present_impl);
 com_fn!(dxgi_sc_present1(this: *mut GuestComObject, sync: u32, flags: u32, p: *const c_void) -> i32 => dxgi_swapchain_present1_impl);
 com_fn!(dxgi_sc_get_buffer(this: *mut GuestComObject, buf: u32, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_swapchain_get_buffer_impl);
@@ -7982,6 +8420,10 @@ com_fn!(dxgi_sc_resize_buffers(this: *mut GuestComObject, cnt: u32, w: u32, h: u
 com_fn!(dxgi_sc_get_bb_index(this: *mut GuestComObject) -> u32 => dxgi_swapchain_get_current_backbuffer_index_impl);
 com_fn!(dxgi_sc_get_last_present(this: *mut GuestComObject, p: *mut u32) -> i32 => dxgi_swapchain_get_last_present_count_impl);
 com_fn!(dxgi_sc_get_waitable_object(this: *mut GuestComObject) -> *mut c_void => dxgi_swapchain_get_frame_latency_waitable_object_impl);
+com_fn!(dxgi_sc_get_containing_output(this: *mut GuestComObject, pp: *mut *mut GuestComObject) -> i32 => dxgi_swapchain_get_containing_output_impl);
+com_fn!(dxgi_sc_check_color_space(this: *mut GuestComObject, cs: u32, p_sup: *mut u32) -> i32 => dxgi_swapchain_check_color_space_support_impl);
+com_fn!(dxgi_sc_set_color_space1(this: *mut GuestComObject, cs: u32) -> i32 => dxgi_swapchain_set_color_space1_impl);
+com_fn!(dxgi_sc_set_hdr_metadata(this: *mut GuestComObject, ty: u32, sz: u32, p: *const c_void) -> i32 => dxgi_swapchain_set_hdr_metadata_impl);
 
 // ---- ID3D12Device ----
 
@@ -9878,6 +10320,43 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             ptr::write_unaligned(p_feature_support_data.cast(), opts5);
             S_OK
         }
+        // D3D12_FEATURE_D3D12_OPTIONS6 (30)
+        30 if (feature_support_data_size as usize)
+            >= size_of::<D3d12FeatureDataD3d12Options6>() =>
+        {
+            let (vsr_supported, additional_rates) = {
+                let vk_guard = obj
+                    .bridge
+                    .vk_exec
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(exec) = vk_guard.as_ref() {
+                    let vk = exec.0.vulkan_device();
+                    (
+                        vk.supports_fragment_shading_rate(),
+                        vk.supports_additional_fragment_shading_rates(),
+                    )
+                } else {
+                    (
+                        obj.bridge
+                            .caps
+                            .vulkan
+                            .as_ref()
+                            .is_some_and(|v| v.fragment_shading_rate),
+                        false,
+                    )
+                }
+            };
+            let opts6 = D3d12FeatureDataD3d12Options6 {
+                additional_shading_rates_supported: i32::from(additional_rates),
+                per_primitive_shading_rate_supported_with_viewport_indexing: 0,
+                variable_shading_rate_tier: if vsr_supported { 1 } else { 0 },
+                shading_rate_image_tile_size: 0,
+                background_processing_supported: 0,
+            };
+            ptr::write_unaligned(p_feature_support_data.cast(), opts6);
+            S_OK
+        }
         // D3D12_FEATURE_D3D12_OPTIONS7 (32)
         32 if (feature_support_data_size as usize)
             >= size_of::<D3d12FeatureDataD3d12Options7>() =>
@@ -11605,6 +12084,35 @@ unsafe fn d3d12_cl6_dispatch_mesh_impl(this: *mut GuestComObject, x: u32, y: u32
     record_cmd_op(this, RecordedD3d12Op::DispatchMesh { x, y, z });
 }
 
+unsafe fn d3d12_cl5_rs_set_shading_rate_impl(
+    this: *mut GuestComObject,
+    base_shading_rate: u32,
+    combiners: *const [u32; 2],
+) {
+    // D3D12_SHADING_RATE packs x_shift = (rate >> 2) & 0x3, y_shift = rate & 0x3.
+    let width = 1u32 << ((base_shading_rate >> 2) & 0x3).min(2);
+    let height = 1u32 << (base_shading_rate & 0x3).min(2);
+    let comb = if combiners.is_null() {
+        [0, 0]
+    } else {
+        ptr::read_unaligned(combiners)
+    };
+    record_cmd_op(
+        this,
+        RecordedD3d12Op::SetShadingRate {
+            width,
+            height,
+            combiners: comb,
+        },
+    );
+}
+
+unsafe fn d3d12_cl5_rs_set_shading_rate_image_impl(
+    _this: *mut GuestComObject,
+    _p_image: *mut GuestComObject,
+) {
+}
+
 unsafe fn d3d12_cl_ia_set_topology_impl(this: *mut GuestComObject, topology: u32) {
     record_cmd_op(this, RecordedD3d12Op::SetPrimitiveTopology(topology));
 }
@@ -12100,18 +12608,25 @@ unsafe fn d3d12_cl_clear_rtv_impl(
     this: *mut GuestComObject,
     rtv: D3d12CpuDescriptorHandle,
     color_rgba: *const [f32; 4],
-    _num_rects: u32,
-    _p_rects: *const D3d12Rect,
+    num_rects: u32,
+    p_rects: *const D3d12Rect,
 ) {
     if color_rgba.is_null() {
         return;
     }
     let color = ptr::read_unaligned(color_rgba);
+    let rects = if num_rects > 0 && !p_rects.is_null() {
+        let count = (num_rects as usize).min(1024);
+        std::slice::from_raw_parts(p_rects, count).to_vec()
+    } else {
+        Vec::new()
+    };
     record_cmd_op(
         this,
         RecordedD3d12Op::ClearRenderTarget {
             rtv_ptr: rtv.ptr,
             color,
+            rects,
         },
     );
 }
@@ -12440,6 +12955,8 @@ com_fn!(d3d12_cl_draw_instanced(this: *mut GuestComObject, vc: u32, ic: u32, sv:
 com_fn!(d3d12_cl_draw_indexed_instanced(this: *mut GuestComObject, ic: u32, inst: u32, si: u32, bv: i32, sinst: u32) => d3d12_cl_draw_indexed_instanced_impl);
 com_fn!(d3d12_cl_dispatch(this: *mut GuestComObject, x: u32, y: u32, z: u32) => d3d12_cl_dispatch_impl);
 com_fn!(d3d12_cl6_dispatch_mesh(this: *mut GuestComObject, x: u32, y: u32, z: u32) => d3d12_cl6_dispatch_mesh_impl);
+com_fn!(d3d12_cl5_rs_set_shading_rate(this: *mut GuestComObject, r: u32, c: *const [u32; 2]) => d3d12_cl5_rs_set_shading_rate_impl);
+com_fn!(d3d12_cl5_rs_set_shading_rate_image(this: *mut GuestComObject, img: *mut GuestComObject) => d3d12_cl5_rs_set_shading_rate_image_impl);
 com_fn!(d3d12_cl_copy_buffer_region(this: *mut GuestComObject, dst: *mut GuestComObject, doff: u64, src: *mut GuestComObject, soff: u64, n: u64) => d3d12_cl_copy_buffer_region_impl);
 com_fn!(d3d12_cl_copy_texture_region(this: *mut GuestComObject, dst: *const D3d12TextureCopyLocation, dx: u32, dy: u32, dz: u32, src: *const D3d12TextureCopyLocation, sb: *const D3d12Box) => d3d12_cl_copy_texture_region_impl);
 com_fn!(d3d12_cl_copy_resource(this: *mut GuestComObject, dst: *mut GuestComObject, src: *mut GuestComObject) => d3d12_cl_copy_resource_impl);
@@ -12814,9 +13331,6 @@ const fn s_hr() -> *const c_void {
 const fn s_ni() -> *const c_void {
     com_stub_notimpl as *const () as *const c_void
 }
-const fn s_nf() -> *const c_void {
-    com_stub_dxgi_not_found as *const () as *const c_void
-}
 const fn s_true() -> *const c_void {
     com_stub_true as *const () as *const c_void
 }
@@ -12872,18 +13386,18 @@ static VTBL_DXGI_FACTORY4: ComVTable<32> = ComVTable([
 ]);
 
 static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
-    qi(),                                                  // 0: QueryInterface
-    ar(),                                                  // 1: AddRef
-    rl(),                                                  // 2: Release
-    s_hr(),                                                // 3: SetPrivateData
-    s_hr(),                                                // 4: SetPrivateDataInterface
-    s_hr(),                                                // 5: GetPrivateData
-    s_ni(),                                                // 6: GetParent
-    s_nf(),                                                // 7: EnumOutputs
-    s_hr(),                                                // 8: GetDesc
-    s_hr(),                                                // 9: CheckInterfaceSupport
-    dxgi_adapter_get_desc1 as *const () as *const c_void,  // 10: GetDesc1
-    s_hr(),                                                // 11: GetDesc2
+    qi(),                                                    // 0: QueryInterface
+    ar(),                                                    // 1: AddRef
+    rl(),                                                    // 2: Release
+    s_hr(),                                                  // 3: SetPrivateData
+    s_hr(),                                                  // 4: SetPrivateDataInterface
+    s_hr(),                                                  // 5: GetPrivateData
+    s_ni(),                                                  // 6: GetParent
+    dxgi_adapter_enum_outputs as *const () as *const c_void, // 7: EnumOutputs
+    s_hr(),                                                  // 8: GetDesc
+    s_hr(),                                                  // 9: CheckInterfaceSupport
+    dxgi_adapter_get_desc1 as *const () as *const c_void,    // 10: GetDesc1
+    s_hr(),                                                  // 11: GetDesc2
     s_hr(), // 12: RegisterHardwareContentProtectionTeardownStatusEvent
     s_vd(), // 13: UnregisterHardwareContentProtectionTeardownStatus
     dxgi_adapter_query_vram as *const () as *const c_void, // 14: QueryVideoMemoryInfo
@@ -12892,47 +13406,80 @@ static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
     s_vd(), // 17: UnregisterVideoMemoryBudgetChangeNotification
 ]);
 
-static VTBL_DXGI_SWAPCHAIN3: ComVTable<40> = ComVTable([
-    qi(),                                                      // 0: QueryInterface
-    ar(),                                                      // 1: AddRef
-    rl(),                                                      // 2: Release
-    s_hr(),                                                    // 3: SetPrivateData
-    s_hr(),                                                    // 4: SetPrivateDataInterface
-    s_hr(),                                                    // 5: GetPrivateData
-    s_hr(),                                                    // 6: GetParent
-    gd(),                                                      // 7: GetDevice
-    dxgi_sc_present as *const () as *const c_void,             // 8: Present
-    dxgi_sc_get_buffer as *const () as *const c_void,          // 9: GetBuffer
-    s_hr(),                                                    // 10: SetFullscreenState
-    s_hr(),                                                    // 11: GetFullscreenState
-    dxgi_sc_get_desc as *const () as *const c_void,            // 12: GetDesc
-    dxgi_sc_resize_buffers as *const () as *const c_void,      // 13: ResizeBuffers
-    s_hr(),                                                    // 14: ResizeTarget
-    s_hr(),                                                    // 15: GetContainingOutput
-    s_hr(),                                                    // 16: GetFrameStatistics
-    dxgi_sc_get_last_present as *const () as *const c_void,    // 17: GetLastPresentCount
-    dxgi_sc_get_desc1 as *const () as *const c_void,           // 18: GetDesc1
-    s_hr(),                                                    // 19: GetFullscreenDesc
-    dxgi_sc_get_hwnd as *const () as *const c_void,            // 20: GetHwnd
-    s_hr(),                                                    // 21: GetCoreWindow
-    dxgi_sc_present1 as *const () as *const c_void,            // 22: Present1
-    s_hr(),                                                    // 23: IsTemporaryMonoSupported
-    s_hr(),                                                    // 24: GetRestrictToOutput
-    s_hr(),                                                    // 25: SetBackgroundColor
-    s_hr(),                                                    // 26: GetBackgroundColor
-    s_hr(),                                                    // 27: SetRotation
-    s_hr(),                                                    // 28: GetRotation
-    s_hr(),                                                    // 29: SetSourceSize
-    s_hr(),                                                    // 30: GetSourceSize
-    s_hr(),                                                    // 31: SetMaximumFrameLatency
-    s_hr(),                                                    // 32: GetMaximumFrameLatency
+static VTBL_DXGI_OUTPUT6: ComVTable<29> = ComVTable([
+    qi(),                                                     // 0: QueryInterface
+    ar(),                                                     // 1: AddRef
+    rl(),                                                     // 2: Release
+    s_hr(),                                                   // 3: SetPrivateData
+    s_hr(),                                                   // 4: SetPrivateDataInterface
+    s_hr(),                                                   // 5: GetPrivateData
+    s_ni(),                                                   // 6: GetParent
+    dxgi_output_get_desc as *const () as *const c_void,       // 7: GetDesc
+    s_hr(),                                                   // 8: GetDisplayModeList
+    s_hr(),                                                   // 9: FindClosestMatchingMode
+    s_hr(),                                                   // 10: WaitForVBlank
+    s_hr(),                                                   // 11: TakeOwnership
+    s_vd(),                                                   // 12: ReleaseOwnership
+    s_hr(),                                                   // 13: GetGammaControlCapabilities
+    s_hr(),                                                   // 14: SetGammaControl
+    s_hr(),                                                   // 15: GetGammaControl
+    s_hr(),                                                   // 16: SetDisplaySurface
+    s_hr(),                                                   // 17: GetDisplaySurfaceData
+    s_hr(),                                                   // 18: GetFrameStatistics
+    s_hr(),                                                   // 19: GetDisplayModeList1
+    s_hr(),                                                   // 20: FindClosestMatchingMode1
+    s_hr(),                                                   // 21: GetDisplaySurfaceData1
+    s_ni(),                                                   // 22: DuplicateOutput
+    s_true(),                                                 // 23: SupportsOverlays
+    s_hr(),                                                   // 24: CheckOverlaySupport
+    s_hr(),                                                   // 25: CheckOverlayColorSpaceSupport
+    s_ni(),                                                   // 26: DuplicateOutput1
+    dxgi_output6_get_desc1 as *const () as *const c_void,     // 27: GetDesc1
+    dxgi_output6_check_hw_comp as *const () as *const c_void, // 28: CheckHardwareCompositionSupport
+]);
+
+static VTBL_DXGI_SWAPCHAIN3: ComVTable<41> = ComVTable([
+    qi(),                                                        // 0: QueryInterface
+    ar(),                                                        // 1: AddRef
+    rl(),                                                        // 2: Release
+    s_hr(),                                                      // 3: SetPrivateData
+    s_hr(),                                                      // 4: SetPrivateDataInterface
+    s_hr(),                                                      // 5: GetPrivateData
+    s_hr(),                                                      // 6: GetParent
+    gd(),                                                        // 7: GetDevice
+    dxgi_sc_present as *const () as *const c_void,               // 8: Present
+    dxgi_sc_get_buffer as *const () as *const c_void,            // 9: GetBuffer
+    s_hr(),                                                      // 10: SetFullscreenState
+    s_hr(),                                                      // 11: GetFullscreenState
+    dxgi_sc_get_desc as *const () as *const c_void,              // 12: GetDesc
+    dxgi_sc_resize_buffers as *const () as *const c_void,        // 13: ResizeBuffers
+    s_hr(),                                                      // 14: ResizeTarget
+    dxgi_sc_get_containing_output as *const () as *const c_void, // 15: GetContainingOutput
+    s_hr(),                                                      // 16: GetFrameStatistics
+    dxgi_sc_get_last_present as *const () as *const c_void,      // 17: GetLastPresentCount
+    dxgi_sc_get_desc1 as *const () as *const c_void,             // 18: GetDesc1
+    s_hr(),                                                      // 19: GetFullscreenDesc
+    dxgi_sc_get_hwnd as *const () as *const c_void,              // 20: GetHwnd
+    s_hr(),                                                      // 21: GetCoreWindow
+    dxgi_sc_present1 as *const () as *const c_void,              // 22: Present1
+    s_hr(),                                                      // 23: IsTemporaryMonoSupported
+    s_hr(),                                                      // 24: GetRestrictToOutput
+    s_hr(),                                                      // 25: SetBackgroundColor
+    s_hr(),                                                      // 26: GetBackgroundColor
+    s_hr(),                                                      // 27: SetRotation
+    s_hr(),                                                      // 28: GetRotation
+    s_hr(),                                                      // 29: SetSourceSize
+    s_hr(),                                                      // 30: GetSourceSize
+    s_hr(),                                                      // 31: SetMaximumFrameLatency
+    s_hr(),                                                      // 32: GetMaximumFrameLatency
     dxgi_sc_get_waitable_object as *const () as *const c_void, // 33: GetFrameLatencyWaitableObject
     s_hr(),                                                    // 34: SetMatrixTransform
     s_hr(),                                                    // 35: GetMatrixTransform
     dxgi_sc_get_bb_index as *const () as *const c_void,        // 36: GetCurrentBackBufferIndex
-    s_hr(),                                                    // 37: CheckColorSpaceSupport
-    s_hr(),                                                    // 38: SetColorSpace1
+    dxgi_sc_check_color_space as *const () as *const c_void,   // 37: CheckColorSpaceSupport
+    dxgi_sc_set_color_space1 as *const () as *const c_void,    // 38: SetColorSpace1
     dxgi_sc_resize_buffers as *const () as *const c_void,      // 39: ResizeBuffers1
+    dxgi_sc_set_hdr_metadata as *const () as *const c_void, // 40: IDXGISwapChain4::SetHDRMetaData
 ]);
 
 static VTBL_D3D12_DEVICE: ComVTable<79> = ComVTable([
@@ -13053,37 +13600,37 @@ static VTBL_D3D12_COMMAND_ALLOCATOR: ComVTable<9> = ComVTable([
 ]);
 
 static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<86> = ComVTable([
-    qi(),                                                          // 0
-    ar(),                                                          // 1
-    rl(),                                                          // 2
-    s_hr(),                                                        // 3
-    s_hr(),                                                        // 4
-    s_hr(),                                                        // 5
-    s_hr(),                                                        // 6
-    gd(),                                                          // 7
-    d3d12_cl_get_type as *const () as *const c_void,               // 8: GetType
-    d3d12_cl_close as *const () as *const c_void,                  // 9: Close
-    d3d12_cl_reset as *const () as *const c_void,                  // 10: Reset
-    d3d12_cl_clear_state as *const () as *const c_void,            // 11: ClearState
-    d3d12_cl_draw_instanced as *const () as *const c_void,         // 12: DrawInstanced
-    d3d12_cl_draw_indexed_instanced as *const () as *const c_void, // 13: DrawIndexedInstanced
-    d3d12_cl_dispatch as *const () as *const c_void,               // 14: Dispatch
-    d3d12_cl_copy_buffer_region as *const () as *const c_void,     // 15: CopyBufferRegion
-    d3d12_cl_copy_texture_region as *const () as *const c_void,    // 16: CopyTextureRegion
-    d3d12_cl_copy_resource as *const () as *const c_void,          // 17: CopyResource
-    s_vd(),                                                        // 18: CopyTiles
-    s_vd(),                                                        // 19: ResolveSubresource
-    d3d12_cl_ia_set_topology as *const () as *const c_void,        // 20: IASetPrimitiveTopology
-    d3d12_cl_rs_set_viewports as *const () as *const c_void,       // 21: RSSetViewports
-    d3d12_cl_rs_set_scissors as *const () as *const c_void,        // 22: RSSetScissorRects
-    s_vd(),                                                        // 23: OMSetBlendFactor
-    s_vd(),                                                        // 24: OMSetStencilRef
-    d3d12_cl_set_pso as *const () as *const c_void,                // 25: SetPipelineState
-    d3d12_cl_resource_barrier as *const () as *const c_void,       // 26: ResourceBarrier
-    d3d12_cl_execute_bundle as *const () as *const c_void,         // 27: ExecuteBundle
-    d3d12_cl_set_descriptor_heaps as *const () as *const c_void,   // 28: SetDescriptorHeaps
-    d3d12_cl_set_cmp_root_sig as *const () as *const c_void,       // 29: SetComputeRootSignature
-    d3d12_cl_set_gfx_root_sig as *const () as *const c_void,       // 30: SetGraphicsRootSignature
+    qi(),                                                              // 0
+    ar(),                                                              // 1
+    rl(),                                                              // 2
+    s_hr(),                                                            // 3
+    s_hr(),                                                            // 4
+    s_hr(),                                                            // 5
+    s_hr(),                                                            // 6
+    gd(),                                                              // 7
+    d3d12_cl_get_type as *const () as *const c_void,                   // 8: GetType
+    d3d12_cl_close as *const () as *const c_void,                      // 9: Close
+    d3d12_cl_reset as *const () as *const c_void,                      // 10: Reset
+    d3d12_cl_clear_state as *const () as *const c_void,                // 11: ClearState
+    d3d12_cl_draw_instanced as *const () as *const c_void,             // 12: DrawInstanced
+    d3d12_cl_draw_indexed_instanced as *const () as *const c_void,     // 13: DrawIndexedInstanced
+    d3d12_cl_dispatch as *const () as *const c_void,                   // 14: Dispatch
+    d3d12_cl_copy_buffer_region as *const () as *const c_void,         // 15: CopyBufferRegion
+    d3d12_cl_copy_texture_region as *const () as *const c_void,        // 16: CopyTextureRegion
+    d3d12_cl_copy_resource as *const () as *const c_void,              // 17: CopyResource
+    s_vd(),                                                            // 18: CopyTiles
+    s_vd(),                                                            // 19: ResolveSubresource
+    d3d12_cl_ia_set_topology as *const () as *const c_void,            // 20: IASetPrimitiveTopology
+    d3d12_cl_rs_set_viewports as *const () as *const c_void,           // 21: RSSetViewports
+    d3d12_cl_rs_set_scissors as *const () as *const c_void,            // 22: RSSetScissorRects
+    s_vd(),                                                            // 23: OMSetBlendFactor
+    s_vd(),                                                            // 24: OMSetStencilRef
+    d3d12_cl_set_pso as *const () as *const c_void,                    // 25: SetPipelineState
+    d3d12_cl_resource_barrier as *const () as *const c_void,           // 26: ResourceBarrier
+    d3d12_cl_execute_bundle as *const () as *const c_void,             // 27: ExecuteBundle
+    d3d12_cl_set_descriptor_heaps as *const () as *const c_void,       // 28: SetDescriptorHeaps
+    d3d12_cl_set_cmp_root_sig as *const () as *const c_void, // 29: SetComputeRootSignature
+    d3d12_cl_set_gfx_root_sig as *const () as *const c_void, // 30: SetGraphicsRootSignature
     d3d12_cl_set_cmp_root_table as *const () as *const c_void, // 31: SetComputeRootDescriptorTable
     d3d12_cl_set_gfx_root_table as *const () as *const c_void, // 32: SetGraphicsRootDescriptorTable
     d3d12_cl_set_cmp_root_const as *const () as *const c_void, // 33: SetComputeRoot32BitConstant
@@ -13130,8 +13677,8 @@ static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<86> = ComVTable([
     d3d12_cl4_copy_rt_as as *const () as *const c_void, // 74: CopyRaytracingAccelerationStructure
     d3d12_cl4_set_pso1 as *const () as *const c_void,   // 75: SetPipelineState1
     d3d12_cl4_dispatch_rays as *const () as *const c_void, // 76: DispatchRays
-    s_vd(),                                             // 77: RSSetShadingRate
-    s_vd(),                                             // 78: RSSetShadingRateImage
+    d3d12_cl5_rs_set_shading_rate as *const () as *const c_void, // 77: RSSetShadingRate
+    d3d12_cl5_rs_set_shading_rate_image as *const () as *const c_void, // 78: RSSetShadingRateImage
     d3d12_cl6_dispatch_mesh as *const () as *const c_void, // 79: DispatchMesh
     d3d12_cl7_barrier as *const () as *const c_void,    // 80: ID3D12GraphicsCommandList7::Barrier
     s_vd(),                                             // 81: OMSetFrontAndBackStencilRef
@@ -13248,6 +13795,7 @@ const fn vtable_for_kind(kind: ComObjectKind) -> *const *const c_void {
     match kind {
         ComObjectKind::DxgiFactory4 => VTBL_DXGI_FACTORY4.0.as_ptr(),
         ComObjectKind::DxgiAdapter3 => VTBL_DXGI_ADAPTER3.0.as_ptr(),
+        ComObjectKind::DxgiOutput6 => VTBL_DXGI_OUTPUT6.0.as_ptr(),
         ComObjectKind::DxgiSwapChain3 => VTBL_DXGI_SWAPCHAIN3.0.as_ptr(),
         ComObjectKind::D3d12Device => VTBL_D3D12_DEVICE.0.as_ptr(),
         ComObjectKind::D3d12CommandQueue => VTBL_D3D12_COMMAND_QUEUE.0.as_ptr(),
@@ -14765,8 +15313,22 @@ mod tests {
             let f_enum_adapters: AbiFnEnumAdapters1 = vslot(factory, 12);
             let mut adapter = ptr::null_mut();
             assert_eq!(f_enum_adapters(factory, 0, &mut adapter), S_OK);
-            let f_enum_outputs: AbiFnStubHr = vslot(adapter, 7);
-            assert_eq!(f_enum_outputs(adapter), DXGI_ERROR_NOT_FOUND);
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnumOutputs =
+                unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnumOutputs = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u32,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            let f_enum_outputs: AbiEnumOutputs = vslot(adapter, 7);
+            let mut out0 = ptr::null_mut();
+            assert_eq!(f_enum_outputs(adapter, 0, &mut out0), S_OK);
+            assert!(!out0.is_null());
+            f_rel(out0);
+            let mut out1 = ptr::null_mut();
+            assert_eq!(f_enum_outputs(adapter, 1, &mut out1), DXGI_ERROR_NOT_FOUND);
             let f_create_reserved: AbiFnStubHr = vslot(dev, 30);
             assert_eq!(f_create_reserved(dev), E_NOTIMPL);
 
@@ -17563,6 +18125,280 @@ mod tests {
             }
 
             for o in [cl, alloc, mesh_pso, root_sig, dev] {
+                f_rel(o);
+            }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn dxgi_output6_options6_vrs_and_hdr_swapchain_work_cleanly() {
+        let sim = SimulatedRhiDevice::vulkan_baseline("Entry55", 8 * 1024 * 1024 * 1024);
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            FlightRecorder::new(ProvenanceMetadata::new(
+                "hle-entry55-dxgi-vrs",
+                "AnotherLayer",
+                "dev",
+                HostCpuFeatures::default(),
+                false,
+                RunKind::SyntheticUnitHarness,
+            )),
+        )
+        .expect("bridge");
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnumAdapters1 =
+                unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnumAdapters1 = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u32,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnumOutputs =
+                unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnumOutputs = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u32,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiQi =
+                unsafe extern "win64" fn(*mut GuestComObject, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiQi = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiGetDesc1 =
+                unsafe extern "win64" fn(*mut GuestComObject, *mut DxgiOutputDesc1) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiGetDesc1 =
+                unsafe extern "system" fn(*mut GuestComObject, *mut DxgiOutputDesc1) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCheckFs =
+                unsafe extern "win64" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCheckFs =
+                unsafe extern "system" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateQ = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *const D3d12CommandQueueDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateQ = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *const D3d12CommandQueueDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateAlloc = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                u32,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateAlloc = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u32,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateCl = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                u32,
+                u32,
+                *mut GuestComObject,
+                *mut GuestComObject,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateCl = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u32,
+                u32,
+                *mut GuestComObject,
+                *mut GuestComObject,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateScHwnd = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *mut GuestComObject,
+                u64,
+                *const DxgiSwapChainDesc1,
+                *const c_void,
+                *mut c_void,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateScHwnd = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *mut GuestComObject,
+                u64,
+                *const DxgiSwapChainDesc1,
+                *const c_void,
+                *mut c_void,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiSetRate = unsafe extern "win64" fn(*mut GuestComObject, u32, *const [u32; 2]);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiSetRate = unsafe extern "system" fn(*mut GuestComObject, u32, *const [u32; 2]);
+            #[cfg(target_arch = "x86_64")]
+            type AbiCheckCs = unsafe extern "win64" fn(*mut GuestComObject, u32, *mut u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCheckCs = unsafe extern "system" fn(*mut GuestComObject, u32, *mut u32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiSetCs = unsafe extern "win64" fn(*mut GuestComObject, u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiSetCs = unsafe extern "system" fn(*mut GuestComObject, u32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiSetHdr =
+                unsafe extern "win64" fn(*mut GuestComObject, u32, u32, *const c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiSetHdr =
+                unsafe extern "system" fn(*mut GuestComObject, u32, u32, *const c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+
+            let factory = bridge.create_dxgi_factory4();
+            let f_enum_ad: AbiEnumAdapters1 = vslot(factory, 12);
+            let mut adapter = ptr::null_mut();
+            assert_eq!(f_enum_ad(factory, 0, &mut adapter), S_OK);
+            let f_enum_out: AbiEnumOutputs = vslot(adapter, 7);
+            let mut out = ptr::null_mut();
+            assert_eq!(f_enum_out(adapter, 0, &mut out), S_OK);
+            let f_qi: AbiQi = vslot(out, 0);
+            let mut out6_void = ptr::null_mut();
+            assert_eq!(f_qi(out, &IID_IDXGI_OUTPUT6, &mut out6_void), S_OK);
+            let out6 = out6_void.cast::<GuestComObject>();
+            let f_desc1: AbiGetDesc1 = vslot(out6, 27);
+            let mut desc1: DxgiOutputDesc1 = std::mem::zeroed();
+            assert_eq!(f_desc1(out6, &mut desc1), S_OK);
+            assert_eq!(desc1.attached_to_desktop, 1);
+            assert!(desc1.desktop_coordinates.right >= 640);
+
+            let dev = bridge.create_d3d12_device();
+            let f_cfs: AbiCheckFs = vslot(dev, 13);
+            let mut opts6 = D3d12FeatureDataD3d12Options6::default();
+            assert_eq!(
+                f_cfs(
+                    dev,
+                    30,
+                    (&raw mut opts6).cast(),
+                    size_of::<D3d12FeatureDataD3d12Options6>() as u32
+                ),
+                S_OK
+            );
+            assert_eq!(opts6.variable_shading_rate_tier, 1);
+
+            let f_q: AbiCreateQ = vslot(dev, 8);
+            let mut q = ptr::null_mut();
+            let qd = D3d12CommandQueueDesc::default();
+            assert_eq!(f_q(dev, &qd, &IID_ID3D12_COMMAND_QUEUE, &mut q), S_OK);
+
+            let f_alloc: AbiCreateAlloc = vslot(dev, 9);
+            let mut alloc = ptr::null_mut();
+            assert_eq!(
+                f_alloc(dev, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut alloc),
+                S_OK
+            );
+
+            let f_cl: AbiCreateCl = vslot(dev, 12);
+            let mut cl = ptr::null_mut();
+            assert_eq!(
+                f_cl(
+                    dev,
+                    0,
+                    0,
+                    alloc,
+                    ptr::null_mut(),
+                    &IID_ID3D12_GRAPHICS_COMMAND_LIST6,
+                    &mut cl
+                ),
+                S_OK
+            );
+
+            let f_rs: AbiSetRate = vslot(cl, 77);
+            let combs = [1u32, 0u32];
+            f_rs(cl, 0x5, &combs); // 2x2 shading rate
+            assert!(bridge.state.lock().unwrap().cmd_lists[&(*cl).id]
+                .ops
+                .iter()
+                .any(|op| matches!(
+                    op,
+                    RecordedD3d12Op::SetShadingRate {
+                        width: 2,
+                        height: 2,
+                        ..
+                    }
+                )));
+
+            let sc_desc = DxgiSwapChainDesc1 {
+                width: 640,
+                height: 480,
+                format: 24,
+                stereo: 0,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                buffer_usage: 0x20,
+                buffer_count: 2,
+                scaling: 0,
+                swap_effect: 4,
+                alpha_mode: 0,
+                flags: 0,
+            };
+            let f_sc_hwnd: AbiCreateScHwnd = vslot(factory, 15);
+            let mut sc = ptr::null_mut();
+            assert_eq!(
+                f_sc_hwnd(
+                    factory,
+                    q,
+                    0,
+                    &sc_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc
+                ),
+                S_OK
+            );
+            let mut sc4_void = ptr::null_mut();
+            let f_sc_qi: AbiQi = vslot(sc, 0);
+            assert_eq!(f_sc_qi(sc, &IID_IDXGI_SWAP_CHAIN4, &mut sc4_void), S_OK);
+            let sc4 = sc4_void.cast::<GuestComObject>();
+            let f_chk_cs: AbiCheckCs = vslot(sc4, 37);
+            let mut sup = 0u32;
+            assert_eq!(f_chk_cs(sc4, 0xC, &mut sup), S_OK);
+            assert_eq!(sup, 0x1);
+            let f_set_cs: AbiSetCs = vslot(sc4, 38);
+            assert_eq!(f_set_cs(sc4, 0x1), S_OK);
+            let f_set_hdr: AbiSetHdr = vslot(sc4, 40);
+            let hdr_bytes = [0u8; 28];
+            assert_eq!(f_set_hdr(sc4, 1, 28, hdr_bytes.as_ptr().cast()), S_OK);
+
+            let f_rel: AbiRel = vslot(dev, 2);
+            for o in [sc4, sc, cl, alloc, q, dev, out6, out, adapter, factory] {
                 f_rel(o);
             }
         }

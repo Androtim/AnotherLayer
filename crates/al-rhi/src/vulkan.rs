@@ -143,6 +143,10 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR: u32
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: u32 = 1_000_081_001;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceMeshShaderFeaturesEXT.html
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: u32 = 1_000_328_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceFragmentShadingRateFeaturesKHR.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR: u32 =
+    1_000_226_003;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR: u32 = 1_000_226_002;
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -231,6 +235,7 @@ pub(crate) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
 pub(crate) const VK_COMPARE_OP_LESS: u32 = 1;
 pub(crate) const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub(crate) const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
+pub(crate) const VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR: u32 = 1_000_226_000;
 pub(crate) const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
 pub(crate) const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub(crate) const VK_INDEX_TYPE_UINT16: u32 = 0;
@@ -556,6 +561,45 @@ pub(crate) struct VkPhysicalDeviceMeshShaderFeaturesEXT {
     pub(crate) multiview_mesh_shader: VkBool32,
     pub(crate) primitive_fragment_shading_rate_mesh_shader: VkBool32,
     pub(crate) mesh_shader_queries: VkBool32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VkExtent2D {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceFragmentShadingRateFeaturesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) pipeline_fragment_shading_rate: VkBool32,
+    pub(crate) primitive_fragment_shading_rate: VkBool32,
+    pub(crate) attachment_fragment_shading_rate: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceFragmentShadingRatePropertiesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) min_fragment_shading_rate_attachment_texel_size: [u32; 2],
+    pub(crate) max_fragment_shading_rate_attachment_texel_size: [u32; 2],
+    pub(crate) max_fragment_shading_rate_attachment_texel_size_aspect_ratio: u32,
+    pub(crate) primitive_fragment_shading_rate_with_multiple_viewports: VkBool32,
+    pub(crate) layered_shading_rate_attachments: VkBool32,
+    pub(crate) fragment_shading_rate_non_trivial_combiner_ops: VkBool32,
+    pub(crate) max_fragment_size: [u32; 2],
+    pub(crate) max_fragment_size_aspect_ratio: u32,
+    pub(crate) max_fragment_shading_rate_coverage_samples: u32,
+    pub(crate) max_fragment_shading_rate_rasterization_samples: u32,
+    pub(crate) fragment_shading_rate_with_shader_depth_stencil_writes: VkBool32,
+    pub(crate) fragment_shading_rate_with_sample_mask: VkBool32,
+    pub(crate) fragment_shading_rate_with_shader_sample_mask: VkBool32,
+    pub(crate) fragment_shading_rate_with_conservative_rasterization: VkBool32,
+    pub(crate) fragment_shading_rate_with_fragment_shader_interlock: VkBool32,
+    pub(crate) fragment_shading_rate_with_custom_sample_locations: VkBool32,
+    pub(crate) fragment_shading_rate_strict_multiply_combiner: VkBool32,
 }
 
 #[repr(C)]
@@ -1506,6 +1550,10 @@ pub struct VulkanAdapterInfo {
     pub vk_ext_hdr_metadata: bool,
     pub draw_indirect_count: bool,
     pub conditional_rendering: bool,
+    pub fragment_shading_rate_primitive: bool,
+    pub fragment_shading_rate_attachment: bool,
+    pub fragment_shading_rate_additional_rates: bool,
+    pub fragment_shading_rate_max_size: [u32; 2],
     pub capabilities: VulkanCapabilities,
 }
 
@@ -1756,8 +1804,11 @@ pub(crate) fn inspect_physical_device(
 
     // Subgroup size properties are only filled in when the driver supports them; zero means
     // "not reported" (e.g. no VK_EXT_subgroup_size_control).
+    let mut fsr_props: VkPhysicalDeviceFragmentShadingRatePropertiesKHR = unsafe { zeroed() };
+    fsr_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR;
     let mut rt_pipe_props: VkPhysicalDeviceRayTracingPipelinePropertiesKHR = unsafe { zeroed() };
     rt_pipe_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+    rt_pipe_props.p_next = (&raw mut fsr_props).cast();
     let mut sg_ctrl_props: VkPhysicalDeviceSubgroupSizeControlProperties = unsafe { zeroed() };
     sg_ctrl_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
     sg_ctrl_props.p_next = (&raw mut rt_pipe_props).cast();
@@ -1771,8 +1822,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut fsr_feats: VkPhysicalDeviceFragmentShadingRateFeaturesKHR = unsafe { zeroed() };
+    fsr_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+
     let mut mesh_feats: VkPhysicalDeviceMeshShaderFeaturesEXT = unsafe { zeroed() };
     mesh_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    mesh_feats.p_next = (&raw mut fsr_feats).cast();
 
     let mut cond_feats: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
     cond_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
@@ -1858,6 +1913,20 @@ pub(crate) fn inspect_physical_device(
         has_ext("VK_EXT_conditional_rendering") && cond_feats.conditional_rendering == VK_TRUE;
     let mesh_shader = has_ext("VK_EXT_mesh_shader") && mesh_feats.mesh_shader == VK_TRUE;
     let task_shader = mesh_shader && mesh_feats.task_shader == VK_TRUE;
+    let fragment_shading_rate = has_ext("VK_KHR_fragment_shading_rate")
+        && fsr_feats.pipeline_fragment_shading_rate == VK_TRUE;
+    let fragment_shading_rate_primitive =
+        fragment_shading_rate && fsr_feats.primitive_fragment_shading_rate == VK_TRUE;
+    let fragment_shading_rate_attachment =
+        fragment_shading_rate && fsr_feats.attachment_fragment_shading_rate == VK_TRUE;
+    let fragment_shading_rate_max_size = if fragment_shading_rate {
+        fsr_props.max_fragment_size
+    } else {
+        [1, 1]
+    };
+    let fragment_shading_rate_additional_rates = fragment_shading_rate
+        && fragment_shading_rate_max_size[0] >= 4
+        && fragment_shading_rate_max_size[1] >= 4;
 
     let caps = VulkanCapabilities {
         api_version_major: major,
@@ -1876,6 +1945,7 @@ pub(crate) fn inspect_physical_device(
         ray_tracing_pipeline,
         mesh_shader,
         task_shader,
+        fragment_shading_rate,
         subgroup_size_control,
         subgroup_size: sg_props.subgroup_size,
         min_subgroup_size: sg_ctrl_props.min_subgroup_size,
@@ -2030,6 +2100,10 @@ pub(crate) fn inspect_physical_device(
         vk_ext_hdr_metadata,
         draw_indirect_count: vk12.draw_indirect_count == VK_TRUE,
         conditional_rendering,
+        fragment_shading_rate_primitive,
+        fragment_shading_rate_attachment,
+        fragment_shading_rate_additional_rates,
+        fragment_shading_rate_max_size,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
@@ -2632,6 +2706,18 @@ impl VulkanDevice {
             ext_names.push(c"VK_EXT_mesh_shader".as_ptr().cast());
         }
 
+        let mut fsr_enable: VkPhysicalDeviceFragmentShadingRateFeaturesKHR = unsafe { zeroed() };
+        fsr_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+        let fsr_enabled = adapter_info.capabilities.fragment_shading_rate;
+        if fsr_enabled {
+            fsr_enable.pipeline_fragment_shading_rate = VK_TRUE;
+            fsr_enable.primitive_fragment_shading_rate =
+                VkBool32::from(adapter_info.fragment_shading_rate_primitive);
+            fsr_enable.attachment_fragment_shading_rate =
+                VkBool32::from(adapter_info.fragment_shading_rate_attachment);
+            ext_names.push(c"VK_KHR_fragment_shading_rate".as_ptr().cast());
+        }
+
         let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
         cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
         cond_enable.conditional_rendering = VkBool32::from(adapter_info.conditional_rendering);
@@ -2700,6 +2786,10 @@ impl VulkanDevice {
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         let mut vk13_next: *mut c_void = ptr::null_mut();
+        if fsr_enabled {
+            fsr_enable.p_next = vk13_next;
+            vk13_next = (&raw mut fsr_enable).cast();
+        }
         if mesh_shader_enabled {
             mesh_enable.p_next = vk13_next;
             vk13_next = (&raw mut mesh_enable).cast();
@@ -2985,6 +3075,26 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_task_shader(&self) -> bool {
         self.adapter_info.capabilities.task_shader
+    }
+
+    #[must_use]
+    pub const fn supports_fragment_shading_rate(&self) -> bool {
+        self.adapter_info.capabilities.fragment_shading_rate
+    }
+
+    #[must_use]
+    pub const fn supports_fragment_shading_rate_primitive(&self) -> bool {
+        self.adapter_info.fragment_shading_rate_primitive
+    }
+
+    #[must_use]
+    pub const fn supports_fragment_shading_rate_attachment(&self) -> bool {
+        self.adapter_info.fragment_shading_rate_attachment
+    }
+
+    #[must_use]
+    pub const fn supports_additional_fragment_shading_rates(&self) -> bool {
+        self.adapter_info.fragment_shading_rate_additional_rates
     }
 
     #[must_use]

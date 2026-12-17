@@ -2,11 +2,11 @@
 //! used internally by [`super::D3d12VkExecutor`].
 
 use crate::vulkan::{
-    device_proc, VkBuffer, VkCommandBuffer, VkDevice, VkDeviceSize, VkFlags, VkImage,
-    VkImageSubresourceLayers, VkImageSubresourceRange, VkImageView, VkPipeline, VkPipelineLayout,
-    VkPipelineShaderStageCreateInfo, VkResult, VulkanDevice, VK_FORMAT_D32_SFLOAT,
-    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
-    VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    device_proc, VkBuffer, VkClearValue, VkCommandBuffer, VkDevice, VkDeviceSize, VkExtent2D,
+    VkFlags, VkImage, VkImageSubresourceLayers, VkImageSubresourceRange, VkImageView, VkPipeline,
+    VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkRect2D, VkResult, VulkanDevice,
+    VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+    VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 };
 use al_core::AlError;
 use std::ffi::c_void;
@@ -268,6 +268,20 @@ pub(super) struct VkClearDepthStencilValue {
 }
 
 #[repr(C)]
+pub(super) struct VkClearAttachment {
+    pub aspect_mask: VkFlags,
+    pub color_attachment: u32,
+    pub clear_value: VkClearValue,
+}
+
+#[repr(C)]
+pub(super) struct VkClearRect {
+    pub rect: VkRect2D,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+#[repr(C)]
 pub(super) struct VkMemoryBarrierRaw {
     pub s_type: u32,
     pub p_next: *const c_void,
@@ -396,6 +410,15 @@ pub(super) type FnCmdDrawIndirectCount = unsafe extern "system" fn(
 pub(super) type FnCmdDispatchIndirect =
     unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize);
 pub(super) type FnCmdDrawMeshTasksEXT = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+pub(super) type FnCmdClearAttachments = unsafe extern "system" fn(
+    VkCommandBuffer,
+    u32,
+    *const VkClearAttachment,
+    u32,
+    *const VkClearRect,
+);
+pub(super) type FnCmdSetFragmentShadingRateKHR =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkExtent2D, *const u32);
 
 pub(super) struct D3d12VkFns {
     pub create_sampler: FnCreateSampler,
@@ -430,6 +453,8 @@ pub(super) struct D3d12VkFns {
     pub cmd_draw_indirect_count: Option<FnCmdDrawIndirectCount>,
     pub cmd_draw_indexed_indirect_count: Option<FnCmdDrawIndirectCount>,
     pub cmd_draw_mesh_tasks_ext: Option<FnCmdDrawMeshTasksEXT>,
+    pub cmd_clear_attachments: FnCmdClearAttachments,
+    pub cmd_set_fragment_shading_rate_khr: Option<FnCmdSetFragmentShadingRateKHR>,
 }
 
 impl D3d12VkFns {
@@ -439,6 +464,7 @@ impl D3d12VkFns {
         let allow_count = vk_dev.supports_draw_indirect_count();
         let allow_cond = vk_dev.supports_conditional_rendering();
         let allow_mesh = vk_dev.supports_mesh_shader();
+        let allow_fsr = vk_dev.supports_fragment_shading_rate();
         Ok(Self {
             create_sampler: device_proc(gdpa, dev, b"vkCreateSampler\0")?,
             destroy_sampler: device_proc(gdpa, dev, b"vkDestroySampler\0")?,
@@ -500,6 +526,12 @@ impl D3d12VkFns {
             } else {
                 None
             },
+            cmd_clear_attachments: device_proc(gdpa, dev, b"vkCmdClearAttachments\0")?,
+            cmd_set_fragment_shading_rate_khr: if allow_fsr {
+                device_proc(gdpa, dev, b"vkCmdSetFragmentShadingRateKHR\0").ok()
+            } else {
+                None
+            },
         })
     }
 }
@@ -513,17 +545,26 @@ pub(super) fn bc_block_bytes(dxgi_format: u32) -> Option<u32> {
 }
 
 pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
-    if is_depth && (dxgi_format == 39 || dxgi_format == 40) {
+    if is_depth && matches!(dxgi_format, 39 | 40 | 44 | 45) {
         return VK_FORMAT_D32_SFLOAT;
     }
     match dxgi_format {
         28 => VK_FORMAT_R8G8B8A8_UNORM,
         29 => VK_FORMAT_R8G8B8A8_SRGB,
         87 => VK_FORMAT_B8G8R8A8_UNORM,
+        91 => 50, // VK_FORMAT_B8G8R8A8_SRGB
         10 => VK_FORMAT_R16G16B16A16_SFLOAT,
+        24 => 64,  // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        25 => 68,  // VK_FORMAT_A2B10G10R10_UINT_PACK32
+        26 => 122, // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        34 => 83,  // VK_FORMAT_R16G16_SFLOAT
+        49 => 16,  // VK_FORMAT_R8G8_UNORM
+        54 => 76,  // VK_FORMAT_R16_SFLOAT
+        61 => 9,   // VK_FORMAT_R8_UNORM
+        62 => 13,  // VK_FORMAT_R8_UINT
         2 => VK_FORMAT_R32G32B32A32_SFLOAT,
         39 | 41 => VK_FORMAT_R32_SFLOAT,
-        40 => VK_FORMAT_D32_SFLOAT,
+        40 | 44 | 45 => VK_FORMAT_D32_SFLOAT,
         42 => VK_FORMAT_R32_UINT,
         70 | 71 => 133, // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
         72 => 134,      // VK_FORMAT_BC1_RGBA_SRGB_BLOCK
@@ -547,9 +588,16 @@ pub(super) fn dxgi_to_vk_vertex_format(dxgi_format: u32) -> u32 {
     match dxgi_format {
         2 => VK_FORMAT_R32G32B32A32_SFLOAT,
         6 => VK_FORMAT_R32G32B32_SFLOAT,
+        10 => VK_FORMAT_R16G16B16A16_SFLOAT,
         16 => VK_FORMAT_R32G32_SFLOAT,
+        17 => 104, // VK_FORMAT_R32G32_UINT
+        24 => 64,  // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        26 => 122, // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        28 => VK_FORMAT_R8G8B8A8_UNORM,
+        34 => 83, // VK_FORMAT_R16G16_SFLOAT
         41 => VK_FORMAT_R32_SFLOAT,
         42 => VK_FORMAT_R32_UINT,
+        87 => 44, // VK_FORMAT_B8G8R8A8_UNORM
         _ => VK_FORMAT_R32G32B32A32_SFLOAT,
     }
 }
@@ -558,9 +606,10 @@ pub(super) fn dxgi_format_byte_size(dxgi_format: u32) -> u32 {
     match dxgi_format {
         2 => 16,
         6 => 12,
-        10 | 16 => 8,
-        28 | 29 | 39 | 40 | 41 | 42 | 87 => 4,
-        57 => 2,
+        10 | 16 | 17 => 8,
+        24 | 25 | 26 | 28 | 29 | 34 | 39 | 40 | 41 | 42 | 44 | 45 | 87 | 91 => 4,
+        49 | 54 | 57 => 2,
+        61 | 62 => 1,
         _ => 4,
     }
 }

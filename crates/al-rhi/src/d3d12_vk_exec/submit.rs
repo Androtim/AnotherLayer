@@ -4,11 +4,11 @@
 use super::barriers::transition_image_layout_for_queue;
 use super::descriptors::{for_each_srv_texture_id, for_each_storage_image_id};
 use super::ffi::{
-    VkClearDepthStencilValue, VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy,
-    VK_ATTACHMENT_LOAD_OP_LOAD, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT,
-    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
-    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-    VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+    VkClearAttachment, VkClearDepthStencilValue, VkClearRect, VkConditionalRenderingBeginInfoEXT,
+    VkDescriptorPool, VkImageCopy, VK_ATTACHMENT_LOAD_OP_LOAD,
+    VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32, VK_PIPELINE_BIND_POINT_COMPUTE,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::GpuBufferRes;
 use super::timestamps::{
@@ -18,8 +18,8 @@ use super::timestamps::{
 use super::types::{D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecQueueKind};
 use super::D3d12VkExecutor;
 use crate::vulkan::{
-    FnWaitSemaphores, VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool, VkFlags,
-    VkImageSubresourceLayers, VkImageSubresourceRange, VkQueue, VkRect2D,
+    FnWaitSemaphores, VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool, VkExtent2D,
+    VkFlags, VkImageSubresourceLayers, VkImageSubresourceRange, VkQueue, VkRect2D,
     VkRenderingAttachmentInfo, VkRenderingInfo, VkSemaphore, VkSemaphoreWaitInfo, VkViewport,
     VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -592,6 +592,7 @@ impl D3d12VkExecutor {
         let mut cur_predication: Option<(u64, u64, u32)> = None;
         let mut cur_viewports: Vec<[f32; 6]> = Vec::new();
         let mut cur_scissors: Vec<[i32; 4]> = Vec::new();
+        let mut cur_shading_rate: (u32, u32, [u32; 2]) = (1, 1, [0, 0]);
         let mut cur_topology: u32 = 4; // TRIANGLELIST
         let mut cur_vbs: BTreeMap<u32, (u64, u64, u32)> = BTreeMap::new();
         let mut cur_ib: Option<(u64, u64, u32)> = None;
@@ -614,6 +615,13 @@ impl D3d12VkExecutor {
                 }
                 D3d12ExecCommand::SetScissors(scs) => {
                     cur_scissors = scs.clone();
+                }
+                D3d12ExecCommand::SetShadingRate {
+                    width,
+                    height,
+                    combiners,
+                } => {
+                    cur_shading_rate = (*width, *height, *combiners);
                 }
                 D3d12ExecCommand::SetTopology(t) => {
                     cur_topology = *t;
@@ -727,6 +735,7 @@ impl D3d12VkExecutor {
                     resource_id,
                     mip_slice,
                     color,
+                    rects,
                 } => {
                     if in_render_pass {
                         self.end_render_pass_with_queries(
@@ -735,34 +744,125 @@ impl D3d12VkExecutor {
                             &mut active_occlusion_queries,
                         );
                     }
-                    if let Some(img) = self.images.get_mut(resource_id) {
-                        let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
-                        let img_handle = img.image;
-                        transition_image_layout_for_queue(
-                            &self.vk_dev,
-                            vk_cmd,
-                            img,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            queue_kind,
-                            &mut vk_barriers,
-                        );
-                        let range = VkImageSubresourceRange {
-                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                            base_mip_level: base,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        };
-                        let cv = VkClearColorValue { float32: *color };
-                        unsafe {
-                            (self.vk_dev.device_fns().cmd_clear_color_image)(
+                    if rects.is_empty() {
+                        if let Some(img) = self.images.get_mut(resource_id) {
+                            let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
+                            let img_handle = img.image;
+                            transition_image_layout_for_queue(
+                                &self.vk_dev,
                                 vk_cmd,
-                                img_handle,
+                                img,
                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                &cv,
-                                1,
-                                &range,
+                                queue_kind,
+                                &mut vk_barriers,
                             );
+                            let range = VkImageSubresourceRange {
+                                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                                base_mip_level: base,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            };
+                            let cv = VkClearColorValue { float32: *color };
+                            unsafe {
+                                (self.vk_dev.device_fns().cmd_clear_color_image)(
+                                    vk_cmd,
+                                    img_handle,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    &cv,
+                                    1,
+                                    &range,
+                                );
+                            }
+                        }
+                    } else {
+                        let target_dims = if let Some(img) = self.images.get_mut(resource_id) {
+                            let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
+                            let mw = (img.width >> base).max(1);
+                            let mh = (img.height >> base).max(1);
+                            transition_image_layout_for_queue(
+                                &self.vk_dev,
+                                vk_cmd,
+                                img,
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                queue_kind,
+                                &mut vk_barriers,
+                            );
+                            Some((base, mw, mh))
+                        } else {
+                            None
+                        };
+                        if let Some((base, mw, mh)) = target_dims {
+                            let view = self.get_or_create_view_for_id(*resource_id, base, 1)?;
+                            let mut clear_rects = Vec::with_capacity(rects.len());
+                            for r in rects {
+                                let x0 = r[0].clamp(0, mw as i32);
+                                let y0 = r[1].clamp(0, mh as i32);
+                                let x1 = r[2].clamp(x0, mw as i32);
+                                let y1 = r[3].clamp(y0, mh as i32);
+                                let w = (x1 - x0) as u32;
+                                let h = (y1 - y0) as u32;
+                                if w > 0 && h > 0 {
+                                    clear_rects.push(VkClearRect {
+                                        rect: VkRect2D {
+                                            offset: [x0, y0],
+                                            extent: [w, h],
+                                        },
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    });
+                                }
+                            }
+                            if !clear_rects.is_empty() {
+                                let att_info = VkRenderingAttachmentInfo {
+                                    s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+                                    p_next: ptr::null(),
+                                    image_view: view,
+                                    image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    resolve_mode: 0,
+                                    resolve_image_view: 0,
+                                    resolve_image_layout: 0,
+                                    load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                                    clear_value: VkClearValue {
+                                        color: VkClearColorValue { float32: *color },
+                                    },
+                                };
+                                let ri = VkRenderingInfo {
+                                    s_type: VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
+                                    p_next: ptr::null(),
+                                    flags: 0,
+                                    render_area: VkRect2D {
+                                        offset: [0, 0],
+                                        extent: [mw, mh],
+                                    },
+                                    layer_count: 1,
+                                    view_mask: 0,
+                                    color_attachment_count: 1,
+                                    p_color_attachments: &att_info,
+                                    p_depth_attachment: ptr::null(),
+                                    p_stencil_attachment: ptr::null(),
+                                };
+                                let clear_att = VkClearAttachment {
+                                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                                    color_attachment: 0,
+                                    clear_value: VkClearValue {
+                                        color: VkClearColorValue { float32: *color },
+                                    },
+                                };
+                                unsafe {
+                                    let d = self.vk_dev.device_fns();
+                                    (d.cmd_begin_rendering)(vk_cmd, &ri);
+                                    (self.fns.cmd_clear_attachments)(
+                                        vk_cmd,
+                                        1,
+                                        &clear_att,
+                                        clear_rects.len() as u32,
+                                        clear_rects.as_ptr(),
+                                    );
+                                    (d.cmd_end_rendering)(vk_cmd);
+                                }
+                            }
                         }
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
@@ -1514,6 +1614,61 @@ impl D3d12VkExecutor {
                         (d.cmd_bind_pipeline)(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
                         (d.cmd_set_viewport)(vk_cmd, 0, 1, &vk_vp);
                         (d.cmd_set_scissor)(vk_cmd, 0, 1, &vk_sc);
+                        if let Some(set_fsr) = self.fns.cmd_set_fragment_shading_rate_khr {
+                            let allow_add =
+                                self.vk_dev.supports_additional_fragment_shading_rates();
+                            let extent = match (cur_shading_rate.0, cur_shading_rate.1, allow_add) {
+                                (1, 1, _) => VkExtent2D {
+                                    width: 1,
+                                    height: 1,
+                                },
+                                (1, 2, _) => VkExtent2D {
+                                    width: 1,
+                                    height: 2,
+                                },
+                                (2, 1, _) => VkExtent2D {
+                                    width: 2,
+                                    height: 1,
+                                },
+                                (2, 2, _) => VkExtent2D {
+                                    width: 2,
+                                    height: 2,
+                                },
+                                (2, 4, true) => VkExtent2D {
+                                    width: 2,
+                                    height: 4,
+                                },
+                                (4, 2, true) => VkExtent2D {
+                                    width: 4,
+                                    height: 2,
+                                },
+                                (4, 4, true) => VkExtent2D {
+                                    width: 4,
+                                    height: 4,
+                                },
+                                (4, _, false) | (_, 4, false) => VkExtent2D {
+                                    width: 2,
+                                    height: 2,
+                                },
+                                _ => VkExtent2D {
+                                    width: 1,
+                                    height: 1,
+                                },
+                            };
+                            let combiners = [
+                                if self.vk_dev.supports_fragment_shading_rate_primitive() {
+                                    cur_shading_rate.2[0].min(3)
+                                } else {
+                                    0
+                                },
+                                if self.vk_dev.supports_fragment_shading_rate_attachment() {
+                                    cur_shading_rate.2[1].min(3)
+                                } else {
+                                    0
+                                },
+                            ];
+                            set_fsr(vk_cmd, &extent, combiners.as_ptr());
+                        }
                         if dset != VK_NULL_HANDLE {
                             (self.fns.cmd_bind_descriptor_sets)(
                                 vk_cmd,

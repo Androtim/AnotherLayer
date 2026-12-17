@@ -6,6 +6,7 @@ pub mod audio_apu;
 pub mod audio_input_com;
 pub mod audio_wasapi;
 pub mod bvh_builder;
+pub mod d3d11on12_d2d;
 pub mod d3d12_com;
 pub mod d3dcompiler;
 pub mod dstorage_com;
@@ -55,6 +56,10 @@ pub use audio_wasapi::{
 pub use bvh_builder::{
     compute_prebuild_sizes, BvhAccelKind, BvhBatchedBuildDesc, BvhBuildFlags, BvhBuilderHandle,
     BvhBuilderRuntime, BvhCopyMode, BvhPrebuildInfo, BvhPrebuildInputs,
+};
+pub use d3d11on12_d2d::{
+    hle_d2d1_create_factory, hle_d3d11on12_create_device, hle_dwrite_create_factory,
+    D3d11D2dComObject,
 };
 pub use d3d12_com::{
     D3D12ComBridge, D3D12ComStats, D3D12FrameExecutionResult, D3d12CommandQueueDesc,

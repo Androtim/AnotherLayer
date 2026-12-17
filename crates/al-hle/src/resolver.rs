@@ -441,6 +441,17 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
         });
     }
 
+    // D3D11On12 / Direct2D / DirectWrite UI composition bootstrap symbols
+    if module_stem == "d3d11" && name == "D3D11On12CreateDevice" {
+        return Some(ImportResolution::HleImplemented);
+    }
+    if module_stem == "d2d1" && name == "D2D1CreateFactory" {
+        return Some(ImportResolution::HleImplemented);
+    }
+    if module_stem == "dwrite" && name == "DWriteCreateFactory" {
+        return Some(ImportResolution::HleImplemented);
+    }
+
     // DirectStorage bootstrap symbols
     if matches!(
         module_stem,

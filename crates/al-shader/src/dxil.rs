@@ -214,6 +214,8 @@ const DXOP_WAVE_READ_LANE_FIRST: u32 = 118;
 const DXOP_WAVE_ACTIVE_OP: u32 = 119;
 const DXOP_WAVE_ACTIVE_BIT: u32 = 120;
 const DXOP_WAVE_PREFIX_OP: u32 = 121;
+const DXOP_QUAD_READ_LANE_AT: u32 = 122;
+const DXOP_QUAD_OP: u32 = 123;
 const DXOP_WAVE_ALL_BIT_COUNT: u32 = 135;
 const DXOP_WAVE_PREFIX_BIT_COUNT: u32 = 136;
 const DXOP_RAW_BUFFER_LOAD: u32 = 139;
@@ -367,6 +369,8 @@ const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
 const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
 const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
 const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
+const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
+const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 const OP_TRACE_RAY_KHR: u16 = 4445;
 const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
@@ -408,6 +412,7 @@ const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -9096,6 +9101,72 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
             }
+            DXOP_QUAD_READ_LANE_AT => {
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let (val, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(spv_ty),
+                    );
+                    let (quad_lane, _) = self.resolve_val_scalar(
+                        args.get(2).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let out = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
+                        &[spv_ty, out, scope, val, quad_lane],
+                    );
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_QUAD_OP => {
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let (val, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(spv_ty),
+                    );
+                    // DXIL QuadOp dir: 0=ReadAcrossX (Horizontal), 1=ReadAcrossY (Vertical), 2=ReadAcrossDiagonal.
+                    let dir_val = args
+                        .get(2)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0)
+                        .min(2);
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let dir_id = self.const_u32(dir_val);
+                    let out = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                        &[spv_ty, out, scope, val, dir_id],
+                    );
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
             DXOP_BARRIER => {
                 let scope = self.const_u32(SCOPE_WORKGROUP);
                 let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
@@ -9698,6 +9769,10 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_WAVE_ACTIVE_BIT
     } else if name.starts_with("dx.op.wavePrefixOp") {
         DXOP_WAVE_PREFIX_OP
+    } else if name.starts_with("dx.op.quadReadLaneAt") {
+        DXOP_QUAD_READ_LANE_AT
+    } else if name.starts_with("dx.op.quadOp") {
+        DXOP_QUAD_OP
     } else if name.starts_with("dx.op.bufferLoad") {
         DXOP_BUFFER_LOAD
     } else if name.starts_with("dx.op.bufferStore") {
@@ -14596,6 +14671,183 @@ mod tests {
                 && saw_tri_indices
                 && saw_payload_var,
             "missing MeshEXT SPIR-V emission items: ep={saw_mesh_ep} set={saw_set_outputs} per_prim={saw_per_prim} flat={saw_flat} tri={saw_tri_indices} payload={saw_payload_var}"
+        );
+    }
+
+    #[test]
+    fn dxil_sm6_quad_swap_and_quad_broadcast_emit_valid_spirv() {
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.write_abbrev_string_def(3, u64::from(METADATA_STRING));
+        w.end_subblock(3, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[9]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 1: i32
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 2: i8
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 3: float
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 4: void()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 3, 1, 1, 1, 2, 1]); // 5: loadInput.f32
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 3, 1, 3, 2]); // 6: quadOp.f32(i32, f32, i8)
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 3, 1, 3, 1]); // 7: quadReadLaneAt.f32(i32, f32, i32)
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 1, 1, 1, 2, 3]); // 8: storeOutput.f32
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[4, 0, 0, 0]); // 0 ps_main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[5, 0, 1, 0]); // 1 loadInput.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 1, 0]); // 2 quadOp.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 3 quadReadLaneAt.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]); // 4 storeOutput.f32
+
+        let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 5: i32 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 6: i32 0
+        w.end_subblock(4, mcb);
+
+        let st = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, name) in [
+            (0usize, "ps_main"),
+            (1, "dx.op.loadInput.f32"),
+            (2, "dx.op.quadOp.f32"),
+            (3, "dx.op.quadReadLaneAt.f32"),
+            (4, "dx.op.storeOutput.f32"),
+        ] {
+            let mut ops = vec![vid as u64];
+            ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, st);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut w, 4, METADATA_STRING, "ps"); // 0 (1-based: 1)
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 5]); // 1 (2): i32 6
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 6]); // 2 (3): i32 0
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // 3 (4): {"ps", 6, 0}
+        w.write_unabbrev(4, METADATA_NODE, &[0, 0, 0, 0]); // 4 (5): entry tuple
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[4]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[5]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 7: LOAD_INPUT
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 8: STORE_OUTPUT
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(123)]); // 9: QUAD_OP
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(122)]); // 10: QUAD_READ_LANE_AT
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 11: i32 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 12: i32 3 (lane 3)
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 13: i8 0 (col / ReadAcrossX)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 14: i8 1 (ReadAcrossY)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 15: i8 2 (ReadAcrossDiagonal)
+        w.end_subblock(4, fcb);
+
+        let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+        // Inst 16: x = loadInput(4, sig=0, row=0, col=0, vertex=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(16, 1),
+                rel(16, 7),
+                rel(16, 11),
+                rel(16, 11),
+                rel(16, 13),
+                rel(16, 11),
+            ],
+        );
+        // Inst 17: qx = quadOp(123, x, 0=Horizontal)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(17, 2), rel(17, 9), rel(17, 16), rel(17, 13)],
+        );
+        // Inst 18: qy = quadOp(123, qx, 1=Vertical)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(18, 2), rel(18, 9), rel(18, 17), rel(18, 14)],
+        );
+        // Inst 19: qd = quadOp(123, qy, 2=Diagonal)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(19, 2), rel(19, 9), rel(19, 18), rel(19, 15)],
+        );
+        // Inst 20: qb = quadReadLaneAt(122, qd, 3)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(20, 3), rel(20, 10), rel(20, 19), rel(20, 12)],
+        );
+        // Inst 21: storeOutput(5, sig=0, row=0, col=0, qb)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(21, 4),
+                rel(21, 8),
+                rel(21, 11),
+                rel(21, 11),
+                rel(21, 13),
+                rel(21, 20),
+            ],
+        );
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+
+        let raw_bc = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Pixel, 6, 0, &raw_bc);
+        let dxbc = crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)]);
+        let (compiled, _) = compile_dxil_to_spirv(
+            &dxbc,
+            "sm6_quad_ps",
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect("compile SM6.0 quad intrinsics pixel shader");
+        assert_eq!(compiled.stage, ShaderStage::Fragment);
+        validate_spirv(&compiled.spirv.words).expect("valid SM6.0 quad SPIR-V");
+
+        let mut saw_quad_cap = false;
+        let mut quad_swap_count = 0usize;
+        let mut quad_bcast_count = 0usize;
+        let mut idx = 5usize;
+        while idx < compiled.spirv.words.len() {
+            let hdr = compiled.spirv.words[idx];
+            let wc = ((hdr >> 16) as usize).max(1);
+            let op = (hdr & 0xFFFF) as u16;
+            if op == OP_CAPABILITY
+                && compiled.spirv.words.get(idx + 1) == Some(&CAP_GROUP_NON_UNIFORM_QUAD)
+            {
+                saw_quad_cap = true;
+            } else if op == OP_GROUP_NON_UNIFORM_QUAD_SWAP {
+                quad_swap_count += 1;
+            } else if op == OP_GROUP_NON_UNIFORM_QUAD_BROADCAST {
+                quad_bcast_count += 1;
+            }
+            idx += wc;
+        }
+        assert!(
+            saw_quad_cap && quad_swap_count == 3 && quad_bcast_count == 1,
+            "expected Quad cap + 3 swaps + 1 broadcast: cap={saw_quad_cap} swaps={quad_swap_count} bcast={quad_bcast_count}"
         );
     }
 }

@@ -513,6 +513,7 @@ pub enum D3d12ExecCommand {
         resource_id: u64,
         mip_slice: u32,
         color: [f32; 4],
+        rects: Vec<[i32; 4]>,
     },
     ClearDsv {
         resource_id: u64,
@@ -559,6 +560,11 @@ pub enum D3d12ExecCommand {
     },
     SetViewports(Vec<[f32; 6]>),
     SetScissors(Vec<[i32; 4]>),
+    SetShadingRate {
+        width: u32,
+        height: u32,
+        combiners: [u32; 2],
+    },
     SetTopology(u32),
     SetVertexBuffers {
         start_slot: u32,

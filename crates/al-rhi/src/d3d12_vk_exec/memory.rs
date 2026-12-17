@@ -134,7 +134,7 @@ impl D3d12VkExecutor {
         if effective_depth {
             usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         } else {
-            if is_rtv || matches!(vk_format, 37 | 43 | 44 | 97 | 100 | 109) {
+            if is_rtv || matches!(vk_format, 37 | 43 | 44 | 50 | 64 | 97 | 100 | 109 | 122) {
                 usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             }
             if matches!(vk_format, 37 | 97 | 98 | 100 | 109) {

@@ -337,6 +337,7 @@ pub struct VulkanCapabilities {
     pub ray_tracing_pipeline: bool,
     pub mesh_shader: bool,
     pub task_shader: bool,
+    pub fragment_shading_rate: bool,
     pub subgroup_size_control: bool,
     /// Default subgroup (wave) size reported by the driver; `0` if unknown.
     pub subgroup_size: u32,
@@ -795,6 +796,7 @@ mod tests {
                 ray_tracing_pipeline: true,
                 mesh_shader: true,
                 task_shader: true,
+                fragment_shading_rate: true,
                 subgroup_size_control: true,
                 subgroup_size: 32,
                 min_subgroup_size: 32,
@@ -929,6 +931,7 @@ mod tests {
             ray_tracing_pipeline: true,
             mesh_shader: true,
             task_shader: true,
+            fragment_shading_rate: true,
             subgroup_size_control: true,
             subgroup_size: 32,
             min_subgroup_size: 32,

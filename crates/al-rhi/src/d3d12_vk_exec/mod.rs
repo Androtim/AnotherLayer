@@ -407,6 +407,11 @@ impl D3d12VkExecutor {
     }
 
     #[must_use]
+    pub const fn vk_device(&self) -> &VulkanDevice {
+        &self.vk_dev
+    }
+
+    #[must_use]
     pub fn swapchain_metrics(&self, swapchain_id: u64) -> Option<LiveSwapchainMetrics> {
         self.swapchains
             .get(&swapchain_id)
@@ -1088,6 +1093,7 @@ mod tests {
                 resource_id: 4,
                 mip_slice: 0,
                 color: [0.02, 0.02, 0.04, 1.0],
+                rects: Vec::new(),
             },
             D3d12ExecCommand::SetRenderTargets {
                 rtvs: vec![(4, 0)],
@@ -1380,6 +1386,7 @@ mod tests {
                     resource_id: 4,
                     mip_slice: 0,
                     color: [0.1, 0.2, 0.8, 1.0],
+                    rects: Vec::new(),
                 },
                 D3d12ExecCommand::AliasingBarrier {
                     before_id: 4,
@@ -1389,6 +1396,7 @@ mod tests {
                     resource_id: 5,
                     mip_slice: 0,
                     color: [0.25, 0.85, 0.35, 1.0],
+                    rects: Vec::new(),
                 },
             ],
             &[(1, 2)],
@@ -2181,6 +2189,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 resource_id: 7100,
                 mip_slice: 0,
                 color: [0.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
             },
             D3d12ExecCommand::BeginQuery {
                 query_heap_id: 7001,
@@ -2296,5 +2305,105 @@ float4 PSMain() : SV_TARGET { return tint; }
         exec.fence_wait_cpu(2003, 1).expect("wait compute op 2");
         assert!(exec.fence_completed_value(2002).expect("val 2002") >= 1);
         assert!(exec.fence_completed_value(2003).expect("val 2003") >= 1);
+    }
+
+    #[test]
+    fn clear_rtv_subrects_and_dynamic_shading_rate_execute_cleanly() {
+        assert_eq!(
+            crate::vulkan::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+            1_000_226_003
+        );
+        assert_eq!(
+            crate::vulkan::VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
+            1_000_226_000
+        );
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        if exec.vk_device().supports_fragment_shading_rate() {
+            assert!(
+                exec.fns.cmd_set_fragment_shading_rate_khr.is_some(),
+                "vkCmdSetFragmentShadingRateKHR must resolve when FSR is enabled"
+            );
+            assert!(
+                exec.vk_device()
+                    .adapter_info()
+                    .fragment_shading_rate_max_size[0]
+                    >= 1
+            );
+            assert!(
+                exec.vk_device()
+                    .adapter_info()
+                    .fragment_shading_rate_max_size[1]
+                    >= 1
+            );
+        }
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 3001,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 3002,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 8 * 8 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+        let cmds = vec![
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 3001,
+                mip_slice: 0,
+                color: [0.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 3001,
+                mip_slice: 0,
+                color: [1.0, 0.25, 0.0, 1.0],
+                rects: vec![[2, 2, 6, 6]],
+            },
+            D3d12ExecCommand::SetShadingRate {
+                width: 2,
+                height: 2,
+                combiners: [0, 0],
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 3002,
+                dst_offset: 0,
+                row_pitch: 8 * 4,
+                width: 8,
+                height: 8,
+                src_tex_id: 3001,
+                src_mip: 0,
+            },
+        ];
+        let res = exec
+            .execute_batch(&resources, &[], &[(3002, 8 * 8 * 4)], &[], &[], &cmds, None)
+            .expect("partial clear batch");
+        let bytes = res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 3002)
+            .map(|(_, b)| b.as_slice())
+            .expect("readback");
+        assert_eq!(bytes.len(), 8 * 8 * 4);
+        // Border pixel (0, 0) remains black; center pixel (3, 3) is orange.
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 255]);
+        let center_off = (3 * 8 + 3) * 4;
+        assert_eq!(&bytes[center_off..center_off + 3], &[255, 64, 0]);
     }
 }

@@ -265,6 +265,7 @@ fn graphics_bindless_descriptor_array_transitions_uploaded_and_rendered_srvs() {
                     resource_id: 7,
                     mip_slice: 0,
                     color: [0.1, 0.2, 0.3, 1.0],
+                    rects: Vec::new(),
                 },
             ],
             None,
@@ -702,6 +703,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
                 resource_id: 7,
                 mip_slice: 0,
                 color: [0.86, 0.47, 0.19, 1.0],
+                rects: Vec::new(),
             },
             D3d12ExecCommand::SetRenderTargets {
                 rtvs: vec![(7, 0)],

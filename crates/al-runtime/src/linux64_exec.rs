@@ -35,7 +35,8 @@ use al_hle::{
         hle_d3d_compile, hle_d3d_compile2, hle_d3d_compile_from_file, hle_d3d_create_blob,
         hle_d3d_reflect, D3dShaderMacro,
     },
-    dstorage_get_factory_com, resolve_ordinal_symbol, AsyncIoManager, AudioInputComBridge,
+    dstorage_get_factory_com, hle_d2d1_create_factory, hle_d3d11on12_create_device,
+    hle_dwrite_create_factory, resolve_ordinal_symbol, AsyncIoManager, AudioInputComBridge,
     CreateWindowDesc, D3D12ComBridge, DStorageComBridge, GuestComObject, InputRuntime,
     IoCompletionPortHandle, LogicalProcessorRelation, SandboxSockAddr, SeekOrigin,
     SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter, WindowRuntime,
@@ -7084,12 +7085,61 @@ unsafe extern "win64" fn hle_get_dpi_for_window(_hwnd: *mut c_void) -> u32 {
     96
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinDevModeW {
+    dm_device_name: [u16; 32],
+    dm_spec_version: u16,
+    dm_driver_version: u16,
+    dm_size: u16,
+    dm_driver_extra: u16,
+    dm_fields: u32,
+    dm_position_and_orient: [u32; 4],
+    dm_color_to_collate: [i16; 5],
+    dm_form_name: [u16; 32],
+    dm_log_pixels: u16,
+    dm_bits_per_pel: u32,
+    dm_pels_width: u32,
+    dm_pels_height: u32,
+    dm_display_flags: u32,
+    dm_display_frequency: u32,
+    dm_icm_and_panning: [u32; 8],
+}
+
 unsafe extern "win64" fn hle_get_system_metrics(index: i32) -> i32 {
     match index {
         0 => 1920,
         1 => 1080,
         _ => 0,
     }
+}
+
+unsafe extern "win64" fn hle_enum_display_settings_w(
+    _device_name: *const u16,
+    mode_num: u32,
+    dev_mode: *mut WinDevModeW,
+) -> i32 {
+    if dev_mode.is_null() {
+        return 0;
+    }
+    if mode_num != 0 && mode_num != u32::MAX && mode_num != u32::MAX - 1 {
+        return 0;
+    }
+    let mut dm: WinDevModeW = std::mem::zeroed();
+    for (dst, ch) in dm.dm_device_name.iter_mut().zip("DISPLAY".encode_utf16()) {
+        *dst = ch;
+    }
+    dm.dm_spec_version = 0x0401;
+    dm.dm_driver_version = 0x0401;
+    dm.dm_size = std::mem::size_of::<WinDevModeW>() as u16;
+    dm.dm_fields = 0x005C_0000; // DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+    dm.dm_log_pixels = 96;
+    dm.dm_bits_per_pel = 32;
+    dm.dm_pels_width = 1920;
+    dm.dm_pels_height = 1080;
+    dm.dm_display_frequency = 60;
+    ptr::write_unaligned(dev_mode, dm);
+    1
 }
 
 unsafe extern "win64" fn hle_is_iconic(hwnd: *mut c_void) -> i32 {
@@ -9280,6 +9330,337 @@ unsafe extern "win64" fn hle_crt_wcsnicmp(a: *const u16, b: *const u16, n: usize
     0
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CrtTm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+}
+
+static C_LOCALE_C_STR: [u8; 2] = *b"C\0";
+
+unsafe extern "win64" fn hle_crt_setlocale(_category: i32, locale: *const u8) -> *const u8 {
+    if locale.is_null() {
+        return C_LOCALE_C_STR.as_ptr();
+    }
+    let Some(name) = read_cstr(locale) else {
+        return C_LOCALE_C_STR.as_ptr();
+    };
+    if name.is_empty()
+        || name.eq_ignore_ascii_case("C")
+        || name.eq_ignore_ascii_case("POSIX")
+        || name.eq_ignore_ascii_case("C.UTF-8")
+    {
+        C_LOCALE_C_STR.as_ptr()
+    } else {
+        ptr::null()
+    }
+}
+
+unsafe extern "win64" fn hle_crt_towlower(c: u16) -> u16 {
+    if c == 0xFFFF {
+        return 0xFFFF;
+    }
+    if let Some(ch) = char::from_u32(u32::from(c)) {
+        let mut lower = ch.to_lowercase();
+        if let (Some(first), None) = (lower.next(), lower.next()) {
+            if u32::from(first) <= u32::from(u16::MAX) {
+                return first as u16;
+            }
+        }
+    }
+    c
+}
+
+unsafe extern "win64" fn hle_crt_towupper(c: u16) -> u16 {
+    if c == 0xFFFF {
+        return 0xFFFF;
+    }
+    if let Some(ch) = char::from_u32(u32::from(c)) {
+        let mut upper = ch.to_uppercase();
+        if let (Some(first), None) = (upper.next(), upper.next()) {
+            if u32::from(first) <= u32::from(u16::MAX) {
+                return first as u16;
+            }
+        }
+    }
+    c
+}
+
+unsafe extern "win64" fn hle_crt_iswctype(c: u16, desc: u16) -> i32 {
+    if c == 0xFFFF {
+        return 0;
+    }
+    let Some(ch) = char::from_u32(u32::from(c)) else {
+        return 0;
+    };
+    let mut flags = 0u16;
+    if ch.is_uppercase() {
+        flags |= 0x0001; // _UPPER
+    }
+    if ch.is_lowercase() {
+        flags |= 0x0002; // _LOWER
+    }
+    if ch.is_alphabetic() {
+        flags |= 0x0100; // _ALPHA bit beyond _UPPER|_LOWER
+    }
+    if ch.is_ascii_digit() {
+        flags |= 0x0004; // _DIGIT
+    }
+    if matches!(c, 0x09..=0x0D | 0x20) || ch.is_whitespace() {
+        flags |= 0x0008; // _SPACE
+    }
+    if ch.is_ascii_punctuation() {
+        flags |= 0x0010; // _PUNCT
+    }
+    if ch.is_control() {
+        flags |= 0x0020; // _CONTROL
+    }
+    if matches!(c, 0x09 | 0x20) {
+        flags |= 0x0040; // _BLANK
+    }
+    if ch.is_ascii_hexdigit() {
+        flags |= 0x0080; // _HEX
+    }
+    i32::from((flags & desc) != 0)
+}
+
+unsafe extern "win64" fn hle_crt_strxfrm(dst: *mut u8, src: *const u8, max_count: usize) -> usize {
+    if src.is_null() {
+        return 0;
+    }
+    let len = hle_crt_strlen(src);
+    if !dst.is_null() && max_count > 0 {
+        let copy_len = len.min(max_count - 1);
+        ptr::copy_nonoverlapping(src, dst, copy_len);
+        *dst.add(copy_len) = 0;
+    }
+    len
+}
+
+unsafe extern "win64" fn hle_crt_wcsxfrm(
+    dst: *mut u16,
+    src: *const u16,
+    max_count: usize,
+) -> usize {
+    if src.is_null() {
+        return 0;
+    }
+    let len = hle_crt_wcslen(src);
+    if !dst.is_null() && max_count > 0 {
+        let copy_len = len.min(max_count - 1);
+        ptr::copy_nonoverlapping(src, dst, copy_len);
+        *dst.add(copy_len) = 0;
+    }
+    len
+}
+
+fn format_strftime_c(fmt: &str, tm: &CrtTm) -> String {
+    use std::fmt::Write as _;
+    const WDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const WDAYS_LONG: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MON_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const MON_LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let year = 1900i32.saturating_add(tm.tm_year);
+    let mon_idx = (tm.tm_mon as usize).min(11);
+    let wday_idx = (tm.tm_wday as usize).min(6);
+    let hour24 = tm.tm_hour.clamp(0, 23);
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    let mut out = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        let Some(mut spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        if matches!(spec, 'E' | 'O' | '#') {
+            if let Some(next_spec) = chars.next() {
+                spec = next_spec;
+            }
+        }
+        match spec {
+            '%' => out.push('%'),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'a' => out.push_str(WDAYS_SHORT[wday_idx]),
+            'A' => out.push_str(WDAYS_LONG[wday_idx]),
+            'b' | 'h' => out.push_str(MON_SHORT[mon_idx]),
+            'B' => out.push_str(MON_LONG[mon_idx]),
+            'Y' => {
+                let _ = write!(out, "{year:04}");
+            }
+            'y' => {
+                let _ = write!(out, "{:02}", year.rem_euclid(100));
+            }
+            'm' => {
+                let _ = write!(out, "{:02}", tm.tm_mon.clamp(0, 11) + 1);
+            }
+            'd' => {
+                let _ = write!(out, "{:02}", tm.tm_mday.clamp(1, 31));
+            }
+            'e' => {
+                let _ = write!(out, "{:2}", tm.tm_mday.clamp(1, 31));
+            }
+            'H' => {
+                let _ = write!(out, "{hour24:02}");
+            }
+            'I' => {
+                let _ = write!(out, "{hour12:02}");
+            }
+            'M' => {
+                let _ = write!(out, "{:02}", tm.tm_min.clamp(0, 59));
+            }
+            'S' => {
+                let _ = write!(out, "{:02}", tm.tm_sec.clamp(0, 60));
+            }
+            'p' => out.push_str(if hour24 < 12 { "AM" } else { "PM" }),
+            'j' => {
+                let _ = write!(out, "{:03}", tm.tm_yday.clamp(0, 365) + 1);
+            }
+            'w' => {
+                let _ = write!(out, "{wday_idx}");
+            }
+            'u' => {
+                let _ = write!(out, "{}", if wday_idx == 0 { 7 } else { wday_idx });
+            }
+            'U' => {
+                let _ = write!(out, "{:02}", (tm.tm_yday + 7 - wday_idx as i32).max(0) / 7);
+            }
+            'W' => {
+                let mon_wday = if wday_idx == 0 { 6 } else { wday_idx - 1 };
+                let _ = write!(out, "{:02}", (tm.tm_yday + 7 - mon_wday as i32).max(0) / 7);
+            }
+            'F' => {
+                let _ = write!(
+                    out,
+                    "{year:04}-{:02}-{:02}",
+                    tm.tm_mon.clamp(0, 11) + 1,
+                    tm.tm_mday.clamp(1, 31)
+                );
+            }
+            'T' | 'X' => {
+                let _ = write!(
+                    out,
+                    "{hour24:02}:{:02}:{:02}",
+                    tm.tm_min.clamp(0, 59),
+                    tm.tm_sec.clamp(0, 60)
+                );
+            }
+            'R' => {
+                let _ = write!(out, "{hour24:02}:{:02}", tm.tm_min.clamp(0, 59));
+            }
+            'x' => {
+                let _ = write!(
+                    out,
+                    "{:02}/{:02}/{:02}",
+                    tm.tm_mon.clamp(0, 11) + 1,
+                    tm.tm_mday.clamp(1, 31),
+                    year.rem_euclid(100)
+                );
+            }
+            'c' => {
+                let _ = write!(
+                    out,
+                    "{} {} {:2} {hour24:02}:{:02}:{:02} {year:04}",
+                    WDAYS_SHORT[wday_idx],
+                    MON_SHORT[mon_idx],
+                    tm.tm_mday.clamp(1, 31),
+                    tm.tm_min.clamp(0, 59),
+                    tm.tm_sec.clamp(0, 60)
+                );
+            }
+            'Z' => out.push_str("UTC"),
+            'z' => out.push_str("+0000"),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+unsafe extern "win64" fn hle_crt_strftime(
+    dst: *mut u8,
+    max_size: usize,
+    fmt: *const u8,
+    tm_ptr: *const CrtTm,
+) -> usize {
+    if dst.is_null() || max_size == 0 || fmt.is_null() || tm_ptr.is_null() {
+        return 0;
+    }
+    let fmt_str = read_cstr(fmt).unwrap_or_default();
+    let tm = ptr::read_unaligned(tm_ptr);
+    let rendered = format_strftime_c(&fmt_str, &tm);
+    let bytes = rendered.as_bytes();
+    if bytes.len() >= max_size {
+        *dst = 0;
+        return 0;
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    *dst.add(bytes.len()) = 0;
+    bytes.len()
+}
+
+unsafe extern "win64" fn hle_crt_wcsftime(
+    dst: *mut u16,
+    max_size: usize,
+    fmt: *const u16,
+    tm_ptr: *const CrtTm,
+) -> usize {
+    if dst.is_null() || max_size == 0 || fmt.is_null() || tm_ptr.is_null() {
+        return 0;
+    }
+    let fmt_str = read_wstr(fmt).unwrap_or_default();
+    let tm = ptr::read_unaligned(tm_ptr);
+    let rendered = format_strftime_c(&fmt_str, &tm);
+    let units: Vec<u16> = rendered.encode_utf16().collect();
+    if units.len() >= max_size {
+        *dst = 0;
+        return 0;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+    *dst.add(units.len()) = 0;
+    units.len()
+}
+
 unsafe extern "win64" fn hle_crt_strtoul(
     nptr: *const u8,
     endptr: *mut *const u8,
@@ -10394,6 +10775,7 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         }
         ("user32.dll", "GetDpiForWindow") => hle_get_dpi_for_window as *const () as usize,
         ("user32.dll", "GetSystemMetrics") => hle_get_system_metrics as *const () as usize,
+        ("user32.dll", "EnumDisplaySettingsW") => hle_enum_display_settings_w as *const () as usize,
         ("user32.dll", "IsIconic") => hle_is_iconic as *const () as usize,
         ("user32.dll", "SystemParametersInfoW") => {
             hle_system_parameters_info_w as *const () as usize
@@ -10460,6 +10842,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DReflect") => {
             hle_d3d_reflect_abi as *const () as usize
         }
+        ("d3d11.dll", "D3D11On12CreateDevice") => hle_d3d11on12_create_device as *const () as usize,
+        ("d2d1.dll", "D2D1CreateFactory") => hle_d2d1_create_factory as *const () as usize,
+        ("dwrite.dll", "DWriteCreateFactory") => hle_dwrite_create_factory as *const () as usize,
         ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
             hle_xaudio2_create as *const () as usize
         }
@@ -10617,6 +11002,16 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         }
         ("msvcrt.dll" | "ucrtbase.dll", "wcslen") => hle_crt_wcslen as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "wcscmp") => hle_crt_wcscmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strcoll") => hle_crt_strcmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcscoll") => hle_crt_wcscmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strxfrm") => hle_crt_strxfrm as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcsxfrm") => hle_crt_wcsxfrm as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "setlocale") => hle_crt_setlocale as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "iswctype") => hle_crt_iswctype as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "towlower") => hle_crt_towlower as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "towupper") => hle_crt_towupper as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strftime") => hle_crt_strftime as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcsftime") => hle_crt_wcsftime as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "rand") => hle_crt_rand as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "srand") => hle_crt_srand as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "puts") => hle_crt_puts as *const () as usize,
@@ -10828,11 +11223,22 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "GetWindowLongPtrW"),
     ("user32.dll", "SetWindowLongPtrW"),
     ("user32.dll", "GetAsyncKeyState"),
+    ("user32.dll", "EnumDisplaySettingsW"),
     ("kernel32.dll", "CreateFile2"),
     ("kernel32.dll", "GetStartupInfoA"),
     ("ntdll.dll", "RtlLookupFunctionEntry"),
     ("bcrypt.dll", "BCryptGenRandom"),
     ("xinput1_4.dll", "XInputGetState"),
+    ("msvcrt.dll", "setlocale"),
+    ("msvcrt.dll", "iswctype"),
+    ("msvcrt.dll", "towlower"),
+    ("msvcrt.dll", "towupper"),
+    ("msvcrt.dll", "strcoll"),
+    ("msvcrt.dll", "wcscoll"),
+    ("msvcrt.dll", "strxfrm"),
+    ("msvcrt.dll", "wcsxfrm"),
+    ("msvcrt.dll", "strftime"),
+    ("msvcrt.dll", "wcsftime"),
     ("dxgi.dll", "CreateDXGIFactory"),
     ("dxgi.dll", "CreateDXGIFactory1"),
     ("dxgi.dll", "CreateDXGIFactory2"),
@@ -10846,6 +11252,9 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("d3dcompiler_47.dll", "D3DCompileFromFile"),
     ("d3dcompiler_47.dll", "D3DCreateBlob"),
     ("d3dcompiler_47.dll", "D3DReflect"),
+    ("d3d11.dll", "D3D11On12CreateDevice"),
+    ("d2d1.dll", "D2D1CreateFactory"),
+    ("dwrite.dll", "DWriteCreateFactory"),
     ("dstorage.dll", "DStorageGetFactory"),
     ("xaudio2_9.dll", "XAudio2Create"),
     ("gameinput.dll", "GameInputCreate"),
@@ -12160,6 +12569,74 @@ mod tests {
                 v
             });
             assert_eq!(formatted, "42 2a 4294967301 4294967301 100000005");
+        }
+    }
+
+    #[test]
+    fn enum_display_settings_and_c_locale_crt_helpers_work() {
+        assert_eq!(std::mem::size_of::<WinDevModeW>(), 220);
+        unsafe {
+            let mut dm: WinDevModeW = std::mem::zeroed();
+            assert_eq!(
+                hle_enum_display_settings_w(ptr::null(), u32::MAX, &mut dm),
+                1
+            );
+            assert_eq!(dm.dm_size, 220);
+            assert_eq!(dm.dm_pels_width, 1920);
+            assert_eq!(dm.dm_pels_height, 1080);
+            assert_eq!(dm.dm_display_frequency, 60);
+            assert_eq!(hle_enum_display_settings_w(ptr::null(), 1, &mut dm), 0);
+
+            assert_eq!(
+                read_cstr(hle_crt_setlocale(0, c"C".as_ptr().cast())).as_deref(),
+                Some("C")
+            );
+            assert_eq!(
+                read_cstr(hle_crt_setlocale(0, ptr::null())).as_deref(),
+                Some("C")
+            );
+            assert_eq!(hle_crt_towlower(u16::from(b'Z')), u16::from(b'z'));
+            assert_eq!(hle_crt_towupper(u16::from(b'a')), u16::from(b'A'));
+            assert_eq!(hle_crt_iswctype(u16::from(b'A'), 0x0001), 1); // _UPPER
+            assert_eq!(hle_crt_iswctype(u16::from(b'7'), 0x0004), 1); // _DIGIT
+            assert_eq!(hle_crt_iswctype(u16::from(b' '), 0x0008), 1); // _SPACE
+
+            let mut dst = [0u8; 8];
+            assert_eq!(
+                hle_crt_strxfrm(dst.as_mut_ptr(), c"hello".as_ptr().cast(), dst.len()),
+                5
+            );
+            assert_eq!(read_cstr(dst.as_ptr()).as_deref(), Some("hello"));
+
+            let tm = CrtTm {
+                tm_sec: 9,
+                tm_min: 5,
+                tm_hour: 14,
+                tm_mday: 17,
+                tm_mon: 11,
+                tm_year: 126,
+                tm_wday: 4,
+                tm_yday: 350,
+                tm_isdst: 0,
+            };
+            let mut ts = [0u8; 64];
+            let n = hle_crt_strftime(
+                ts.as_mut_ptr(),
+                ts.len(),
+                c"%Y-%m-%d %H:%M:%S".as_ptr().cast(),
+                &tm,
+            );
+            assert_eq!(n, 19);
+            assert_eq!(
+                read_cstr(ts.as_ptr()).as_deref(),
+                Some("2026-12-17 14:05:09")
+            );
+
+            let fmt_w: Vec<u16> = "%F %R\0".encode_utf16().collect();
+            let mut ws = [0u16; 32];
+            let wn = hle_crt_wcsftime(ws.as_mut_ptr(), ws.len(), fmt_w.as_ptr(), &tm);
+            assert_eq!(wn, 16);
+            assert_eq!(read_wstr(ws.as_ptr()).as_deref(), Some("2026-12-17 14:05"));
         }
     }
 }
