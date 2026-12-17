@@ -92,7 +92,10 @@ impl TlsSlotManager {
             return Ok(());
         };
         let off = rva as usize;
-        let slice = mapped_image.get_mut(off..off + 4).ok_or_else(|| {
+        let end = off
+            .checked_add(4)
+            .ok_or_else(|| AlError::parse("pe64::tls", "TLS AddressOfIndex RVA overflow"))?;
+        let slice = mapped_image.get_mut(off..end).ok_or_else(|| {
             AlError::parse(
                 "pe64::tls",
                 format!("TLS AddressOfIndex RVA 0x{rva:08x} out of mapped image bounds"),
@@ -226,19 +229,25 @@ pub fn parse_static_tls(
                     )
                 })?;
             // Spec: PE/COFF `.tls` virtual tail beyond `SizeOfRawData` is zero-initialized.
-            let mut buf = vec![0u8; template_len];
             let delta = start_rva - sec.virtual_address;
-            if sec.pointer_to_raw_data != 0 && delta < sec.size_of_raw_data {
+            let raw_slice = if sec.pointer_to_raw_data != 0 && delta < sec.size_of_raw_data {
                 let avail_raw = (sec.size_of_raw_data - delta) as usize;
                 let copy_len = template_len.min(avail_raw);
-                let start_off = (sec.pointer_to_raw_data + delta) as usize;
+                let start_off = sec.pointer_to_raw_data.checked_add(delta).ok_or_else(|| {
+                    AlError::parse("pe64::tls", "TLS raw template file offset overflow")
+                })? as usize;
                 let end_off = start_off.checked_add(copy_len).ok_or_else(|| {
                     AlError::parse("pe64::tls", "TLS raw template file offset overflow")
                 })?;
-                let slice = bytes.get(start_off..end_off).ok_or_else(|| {
+                Some(bytes.get(start_off..end_off).ok_or_else(|| {
                     AlError::parse("pe64::tls", "TLS raw template extends past end of buffer")
-                })?;
-                buf[..copy_len].copy_from_slice(slice);
+                })?)
+            } else {
+                None
+            };
+            let mut buf = vec![0u8; template_len];
+            if let Some(slice) = raw_slice {
+                buf[..slice.len()].copy_from_slice(slice);
             }
             buf
         }

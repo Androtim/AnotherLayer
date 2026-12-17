@@ -582,7 +582,10 @@ pub fn rewrite_amd_isa_in_mapped_image(
             AmdIsaDetail::Monitorx { .. } if len >= 3 => {
                 let mut patch = vec![0x0F, 0x1F, 0x00];
                 patch.resize(len, 0x90);
-                if let Some(dst) = mapped_image.get_mut(rva..rva + len) {
+                if let Some(dst) = rva
+                    .checked_add(len)
+                    .and_then(|end| mapped_image.get_mut(rva..end))
+                {
                     dst.copy_from_slice(&patch);
                     (RewriteStrategy::InlineNop, patch, true)
                 } else {
@@ -592,7 +595,10 @@ pub fn rewrite_amd_isa_in_mapped_image(
             AmdIsaDetail::Mwaitx if len >= 3 => {
                 let mut patch = vec![0xF3, 0x90, 0x90];
                 patch.resize(len, 0x90);
-                if let Some(dst) = mapped_image.get_mut(rva..rva + len) {
+                if let Some(dst) = rva
+                    .checked_add(len)
+                    .and_then(|end| mapped_image.get_mut(rva..end))
+                {
                     dst.copy_from_slice(&patch);
                     (RewriteStrategy::InlinePauseNop, patch, true)
                 } else {
@@ -602,22 +608,25 @@ pub fn rewrite_amd_isa_in_mapped_image(
             _ => {
                 if let Some(stub_rva) = trampoline_cursor_rva {
                     let stub_off = stub_rva as usize;
-                    let stub_end = stub_off.saturating_add(stub_bytes.len());
-                    if stub_end <= mapped_image.len() {
-                        if len >= 5 {
-                            // Direct CALL rel32 from site.rva + 5 -> stub_rva
-                            let next_ip = i64::from(site.rva) + 5;
-                            let disp = i64::from(stub_rva) - next_ip;
-                            if let Ok(rel32) = i32::try_from(disp) {
-                                mapped_image[stub_off..stub_end].copy_from_slice(&stub_bytes);
-                                let mut patch = Vec::with_capacity(len);
-                                patch.push(0xE8);
-                                patch.extend_from_slice(&rel32.to_le_bytes());
-                                patch.resize(len, 0x90);
-                                if let Some(site_dst) = mapped_image.get_mut(rva..rva + len) {
-                                    site_dst.copy_from_slice(&patch);
-                                    trampoline_cursor_rva =
-                                        Some(align_up_16(stub_rva + stub_bytes.len() as u32));
+                    let stub_end = stub_off.checked_add(stub_bytes.len());
+                    let site_end = rva.checked_add(len);
+                    if let (Some(stub_end), Some(site_end)) = (stub_end, site_end) {
+                        if stub_end <= mapped_image.len() && site_end <= mapped_image.len() {
+                            if len >= 5 {
+                                // Direct CALL rel32 from site.rva + 5 -> stub_rva
+                                let next_ip = i64::from(site.rva) + 5;
+                                let disp = i64::from(stub_rva) - next_ip;
+                                if let Ok(rel32) = i32::try_from(disp) {
+                                    mapped_image[stub_off..stub_end].copy_from_slice(&stub_bytes);
+                                    let mut patch = Vec::with_capacity(len);
+                                    patch.push(0xE8);
+                                    patch.extend_from_slice(&rel32.to_le_bytes());
+                                    patch.resize(len, 0x90);
+                                    mapped_image[rva..site_end].copy_from_slice(&patch);
+                                    trampoline_cursor_rva = u32::try_from(stub_bytes.len())
+                                        .ok()
+                                        .and_then(|n| stub_rva.checked_add(n))
+                                        .and_then(align_up_16_checked);
                                     (
                                         RewriteStrategy::DirectCallTrampoline { stub_rva },
                                         patch,
@@ -626,47 +635,57 @@ pub fn rewrite_amd_isa_in_mapped_image(
                                 } else {
                                     (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
                                 }
-                            } else {
-                                (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
-                            }
-                        } else if len >= 2 {
-                            // Need a 7-byte relay inside +/-127 B of (site.rva + 2):
-                            // `CALL rel32` (5 B) + `JMP rel8` (2 B) back to `site.rva + len`.
-                            if let Some(relay_rva) =
-                                find_nearby_slack_7b(mapped_image, site.rva, site.len)
-                            {
-                                let relay_off = relay_rva as usize;
-                                let call_disp = i64::from(stub_rva) - (i64::from(relay_rva) + 5);
-                                let back_disp = i64::from(site.rva + u32::from(site.len))
-                                    - (i64::from(relay_rva) + 7);
-                                let short_disp = i64::from(relay_rva) - (i64::from(site.rva) + 2);
-                                if let (Ok(call_rel32), Ok(back_rel8), Ok(short_rel8)) = (
-                                    i32::try_from(call_disp),
-                                    i8::try_from(back_disp),
-                                    i8::try_from(short_disp),
-                                ) {
-                                    mapped_image[stub_off..stub_end].copy_from_slice(&stub_bytes);
-                                    let mut relay_bytes = [0u8; 7];
-                                    relay_bytes[0] = 0xE8;
-                                    relay_bytes[1..5].copy_from_slice(&call_rel32.to_le_bytes());
-                                    relay_bytes[5] = 0xEB;
-                                    relay_bytes[6] = back_rel8 as u8;
-                                    mapped_image[relay_off..relay_off + 7]
-                                        .copy_from_slice(&relay_bytes);
+                            } else if len >= 2 {
+                                // Need a 7-byte relay inside +/-127 B of (site.rva + 2):
+                                // `CALL rel32` (5 B) + `JMP rel8` (2 B) back to `site.rva + len`.
+                                if let Some(relay_rva) =
+                                    find_nearby_slack_7b(mapped_image, site.rva, site.len)
+                                {
+                                    let relay_off = relay_rva as usize;
+                                    let call_disp =
+                                        i64::from(stub_rva) - (i64::from(relay_rva) + 5);
+                                    let back_disp = (i64::from(site.rva) + i64::from(site.len))
+                                        - (i64::from(relay_rva) + 7);
+                                    let short_disp =
+                                        i64::from(relay_rva) - (i64::from(site.rva) + 2);
+                                    if let (Ok(call_rel32), Ok(back_rel8), Ok(short_rel8)) = (
+                                        i32::try_from(call_disp),
+                                        i8::try_from(back_disp),
+                                        i8::try_from(short_disp),
+                                    ) {
+                                        mapped_image[stub_off..stub_end]
+                                            .copy_from_slice(&stub_bytes);
+                                        let mut relay_bytes = [0u8; 7];
+                                        relay_bytes[0] = 0xE8;
+                                        relay_bytes[1..5]
+                                            .copy_from_slice(&call_rel32.to_le_bytes());
+                                        relay_bytes[5] = 0xEB;
+                                        relay_bytes[6] = back_rel8 as u8;
+                                        mapped_image[relay_off..relay_off + 7]
+                                            .copy_from_slice(&relay_bytes);
 
-                                    let mut patch = vec![0xEB, short_rel8 as u8];
-                                    patch.resize(len, 0x90);
-                                    mapped_image[rva..rva + len].copy_from_slice(&patch);
-                                    trampoline_cursor_rva =
-                                        Some(align_up_16(stub_rva + stub_bytes.len() as u32));
-                                    (
-                                        RewriteStrategy::ShortJumpRelayTrampoline {
-                                            relay_rva,
-                                            stub_rva,
-                                        },
-                                        patch,
-                                        true,
-                                    )
+                                        let mut patch = vec![0xEB, short_rel8 as u8];
+                                        patch.resize(len, 0x90);
+                                        mapped_image[rva..site_end].copy_from_slice(&patch);
+                                        trampoline_cursor_rva = u32::try_from(stub_bytes.len())
+                                            .ok()
+                                            .and_then(|n| stub_rva.checked_add(n))
+                                            .and_then(align_up_16_checked);
+                                        (
+                                            RewriteStrategy::ShortJumpRelayTrampoline {
+                                                relay_rva,
+                                                stub_rva,
+                                            },
+                                            patch,
+                                            true,
+                                        )
+                                    } else {
+                                        (
+                                            RewriteStrategy::TrampolineDescriptorOnly,
+                                            Vec::new(),
+                                            false,
+                                        )
+                                    }
                                 } else {
                                     (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
                                 }
@@ -720,8 +739,8 @@ pub fn rewrite_amd_isa_in_mapped_image(
     Ok(plan)
 }
 
-fn align_up_16(v: u32) -> u32 {
-    (v + 15) & !15
+fn align_up_16_checked(v: u32) -> Option<u32> {
+    v.checked_add(15).map(|x| x & !15)
 }
 
 fn find_nearby_slack_7b(mapped: &[u8], site_rva: u32, site_len: u8) -> Option<u32> {

@@ -901,7 +901,7 @@ fn parse_export_directory_with_backing(
         )?
     };
 
-    let mut eat = Vec::with_capacity(func_count);
+    let mut eat = Vec::new();
     if func_count > 0 {
         if addr_of_functions == 0 {
             return Err(AlError::parse(
@@ -918,12 +918,13 @@ fn parse_export_directory_with_backing(
             "pe64::exports",
             "AddressOfFunctions",
         )?;
+        eat.reserve_exact(func_count);
         for idx in 0..func_count {
             eat.push(read_u32_checked(eat_slice, idx * 4)?);
         }
     }
 
-    let mut slot_names: Vec<Vec<String>> = vec![Vec::new(); func_count];
+    let mut slot_names: Vec<Vec<String>> = Vec::new();
     if name_count > 0 {
         if addr_of_names == 0 || addr_of_name_ordinals == 0 {
             return Err(AlError::parse(
@@ -950,6 +951,7 @@ fn parse_export_directory_with_backing(
             "AddressOfNameOrdinals",
         )?;
 
+        slot_names = vec![Vec::new(); func_count];
         for idx in 0..name_count {
             let sym_name_rva = read_u32_checked(names_slice, idx * 4)?;
             if sym_name_rva == 0 {

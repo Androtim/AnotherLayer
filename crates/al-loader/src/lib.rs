@@ -90,6 +90,7 @@ const IMPORT_DESCRIPTOR_SIZE: usize = 20;
 const MAX_DATA_DIRECTORIES: usize = 16;
 const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS_PER_DLL: usize = 65_536;
+const MAX_PE_C_STRING_BYTES: usize = 4096;
 
 /// Parsed COFF file header (`IMAGE_FILE_HEADER`).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#coff-file-header-object-and-image
@@ -454,12 +455,9 @@ impl Pe64Image {
                 format!("unreasonable size_of_image: {image_len} bytes"),
             ));
         }
-        let mut mapped = vec![0u8; image_len];
-        let hdr_copy = (self.optional.size_of_headers as usize)
-            .min(bytes.len())
-            .min(image_len);
-        mapped[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
 
+        // Validate every section's virtual and raw bounds before allocating `image_len` bytes.
+        let mut copy_plans = Vec::with_capacity(self.sections.len());
         for sec in &self.sections {
             let va_start = sec.virtual_address as usize;
             let virt_len = sec.virtual_size as usize;
@@ -498,19 +496,29 @@ impl Pe64Image {
                     format!("section {} virtual span overflow", sec.name),
                 )
             })?;
-            let src = bytes.get(raw_start..raw_end).ok_or_else(|| {
-                AlError::parse(
+            if raw_end > bytes.len() {
+                return Err(AlError::parse(
                     "pe64",
                     format!("section {} raw bytes out of bounds", sec.name),
-                )
-            })?;
-            let dst = mapped.get_mut(va_start..va_end).ok_or_else(|| {
-                AlError::parse(
+                ));
+            }
+            if va_end > image_len {
+                return Err(AlError::parse(
                     "pe64",
                     format!("section {} exceeds size_of_image bounds", sec.name),
-                )
-            })?;
-            dst.copy_from_slice(src);
+                ));
+            }
+            copy_plans.push((raw_start..raw_end, va_start..va_end));
+        }
+
+        let mut mapped = vec![0u8; image_len];
+        let hdr_copy = (self.optional.size_of_headers as usize)
+            .min(bytes.len())
+            .min(image_len);
+        mapped[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
+
+        for (src_range, dst_range) in copy_plans {
+            mapped[dst_range].copy_from_slice(&bytes[src_range]);
         }
 
         if let Some(rec) = recorder {
@@ -694,10 +702,15 @@ pub(crate) fn parse_thunk_table64(
                 )
             })?;
             let hint = read_u16(bytes, hint_name_off)?;
-            let name = read_c_string(bytes, hint_name_off + 2)?;
+            let name_off = hint_name_off
+                .checked_add(2)
+                .ok_or_else(|| AlError::parse("pe64", "import hint/name offset overflow"))?;
+            let name = read_c_string(bytes, name_off)?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
-        thunk_off += 8;
+        thunk_off = thunk_off
+            .checked_add(8)
+            .ok_or_else(|| AlError::parse("pe64", "import thunk offset overflow"))?;
     }
 
     if !terminated {
@@ -711,22 +724,31 @@ pub(crate) fn parse_thunk_table64(
 }
 
 pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, AlError> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| AlError::parse("pe64", "u16 offset overflow"))?;
     let slice = bytes
-        .get(offset..offset + 2)
+        .get(offset..end)
         .ok_or_else(|| AlError::parse("pe64", "unexpected EOF reading u16"))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, AlError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| AlError::parse("pe64", "u32 offset overflow"))?;
     let slice = bytes
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or_else(|| AlError::parse("pe64", "unexpected EOF reading u32"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 pub(crate) fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, AlError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| AlError::parse("pe64", "u64 offset overflow"))?;
     let slice = bytes
-        .get(offset..offset + 8)
+        .get(offset..end)
         .ok_or_else(|| AlError::parse("pe64", "unexpected EOF reading u64"))?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -737,11 +759,25 @@ fn read_c_string(bytes: &[u8], offset: usize) -> Result<String, AlError> {
     let tail = bytes
         .get(offset..)
         .ok_or_else(|| AlError::parse("pe64", "C-string offset out of bounds"))?;
-    let nul_pos = tail
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| AlError::parse("pe64", "unterminated C-string in PE64 image"))?;
-    Ok(String::from_utf8_lossy(&tail[..nul_pos]).into_owned())
+    let search_cap = tail.len().min(MAX_PE_C_STRING_BYTES + 1);
+    let window = &tail[..search_cap];
+    let nul_pos = window.iter().position(|&b| b == 0).ok_or_else(|| {
+        if tail.len() > MAX_PE_C_STRING_BYTES {
+            AlError::parse(
+                "pe64",
+                format!("C-string exceeds maximum length of {MAX_PE_C_STRING_BYTES} bytes"),
+            )
+        } else {
+            AlError::parse("pe64", "unterminated C-string in PE64 image")
+        }
+    })?;
+    if nul_pos > MAX_PE_C_STRING_BYTES {
+        return Err(AlError::parse(
+            "pe64",
+            format!("C-string exceeds maximum length of {MAX_PE_C_STRING_BYTES} bytes"),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&window[..nul_pos]).into_owned())
 }
 
 #[cfg(test)]

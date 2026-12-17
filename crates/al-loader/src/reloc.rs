@@ -249,7 +249,10 @@ pub fn apply_base_relocations(
                             ),
                         )
                     })?;
-                    let slice = mapped_image.get_mut(rva..rva + 2).ok_or_else(|| {
+                    let end = rva.checked_add(2).ok_or_else(|| {
+                        AlError::parse("pe64::reloc", "HIGH relocation RVA overflow")
+                    })?;
+                    let slice = mapped_image.get_mut(rva..end).ok_or_else(|| {
                         AlError::parse(
                             "pe64::reloc",
                             format!(
@@ -265,7 +268,10 @@ pub fn apply_base_relocations(
                     report.applied_total += 1;
                 }
                 RelocationType::Low => {
-                    let slice = mapped_image.get_mut(rva..rva + 2).ok_or_else(|| {
+                    let end = rva.checked_add(2).ok_or_else(|| {
+                        AlError::parse("pe64::reloc", "LOW relocation RVA overflow")
+                    })?;
+                    let slice = mapped_image.get_mut(rva..end).ok_or_else(|| {
                         AlError::parse(
                             "pe64::reloc",
                             format!(
@@ -289,7 +295,10 @@ pub fn apply_base_relocations(
                             ),
                         )
                     })?;
-                    let slice = mapped_image.get_mut(rva..rva + 2).ok_or_else(|| {
+                    let end = rva.checked_add(2).ok_or_else(|| {
+                        AlError::parse("pe64::reloc", "HIGHADJ relocation RVA overflow")
+                    })?;
+                    let slice = mapped_image.get_mut(rva..end).ok_or_else(|| {
                         AlError::parse(
                             "pe64::reloc",
                             format!(
@@ -317,7 +326,10 @@ pub fn apply_base_relocations(
                             ),
                         )
                     })?;
-                    let slice = mapped_image.get_mut(rva..rva + 4).ok_or_else(|| {
+                    let end = rva.checked_add(4).ok_or_else(|| {
+                        AlError::parse("pe64::reloc", "HIGHLOW relocation RVA overflow")
+                    })?;
+                    let slice = mapped_image.get_mut(rva..end).ok_or_else(|| {
                         AlError::parse(
                             "pe64::reloc",
                             format!(
@@ -333,7 +345,10 @@ pub fn apply_base_relocations(
                     report.applied_total += 1;
                 }
                 RelocationType::Dir64 => {
-                    let slice = mapped_image.get_mut(rva..rva + 8).ok_or_else(|| {
+                    let end = rva.checked_add(8).ok_or_else(|| {
+                        AlError::parse("pe64::reloc", "DIR64 relocation RVA overflow")
+                    })?;
+                    let slice = mapped_image.get_mut(rva..end).ok_or_else(|| {
                         AlError::parse(
                             "pe64::reloc",
                             format!(
