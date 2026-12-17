@@ -21,6 +21,7 @@ pub mod mapper;
 pub mod pe64_boot;
 pub mod plugin_host;
 pub mod seh;
+pub mod seh_dispatch;
 pub mod seh_unwind;
 
 pub use al_rhi::{

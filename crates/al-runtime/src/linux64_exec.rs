@@ -26,6 +26,7 @@ use crate::linux_abi::{
 };
 use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
 use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
+use crate::seh_dispatch::{GuestMemAccess, HostCheckedMemory, SehDispatcher};
 use al_core::{
     build_info, AlError, ErrorKind, FlightRecorder, HleCallDisposition, ProvenanceMetadata,
     RunKind, SubsystemDomain, TelemetryValue,
@@ -430,7 +431,7 @@ struct LinuxExecEnv {
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
     thread_os_tids: Mutex<BTreeMap<u64, u32>>,
     active_workers: (Mutex<usize>, Condvar),
-    pinned_pdata: Mutex<BTreeMap<u64, Pin<Box<RuntimeFunctionEntry>>>>,
+    seh_dispatch: Arc<SehDispatcher>,
     hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
     synthetic_hmods: Mutex<BTreeMap<String, u64>>,
     hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
@@ -6328,39 +6329,122 @@ unsafe extern "win64" fn hle_is_valid_locale_name(_name: *const u16) -> i32 {
     1
 }
 
+struct LinuxExecMem {
+    proc_maps: std::cell::OnceCell<HostCheckedMemory>,
+}
+
+impl LinuxExecMem {
+    fn new() -> Self {
+        Self {
+            proc_maps: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn maps(&self) -> &HostCheckedMemory {
+        self.proc_maps
+            .get_or_init(HostCheckedMemory::from_linux_proc_maps)
+    }
+}
+
+impl crate::seh_unwind::GuestMemReader for LinuxExecMem {
+    fn read_bytes(&self, addr: u64, dst: &mut [u8]) -> bool {
+        self.maps().read_bytes(addr, dst)
+    }
+}
+
+impl GuestMemAccess for LinuxExecMem {
+    fn can_write(&self, addr: u64, len: usize) -> bool {
+        self.maps().can_write(addr, len)
+    }
+
+    fn write_bytes(&self, addr: u64, src: &[u8]) -> bool {
+        self.maps().write_bytes(addr, src)
+    }
+}
+
+unsafe extern "win64" fn hle_rtl_add_function_table(
+    function_table: *mut RuntimeFunctionEntry,
+    entry_count: u32,
+    base_address: u64,
+) -> u8 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "ntdll.dll",
+        "RtlAddFunctionTable",
+        HleCallDisposition::Handled,
+    );
+    let mem = LinuxExecMem::new();
+    u8::from(env.seh_dispatch.rtl_add_function_table(
+        &mem,
+        function_table as usize as u64,
+        entry_count,
+        base_address,
+    ))
+}
+
+unsafe extern "win64" fn hle_rtl_delete_function_table(
+    function_table: *mut RuntimeFunctionEntry,
+) -> u8 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "ntdll.dll",
+        "RtlDeleteFunctionTable",
+        HleCallDisposition::Handled,
+    );
+    u8::from(
+        env.seh_dispatch
+            .rtl_delete_function_table(function_table as usize as u64),
+    )
+}
+
 unsafe extern "win64" fn hle_rtl_lookup_function_entry(
     control_pc: u64,
     image_base: *mut u64,
     _history_table: *mut c_void,
 ) -> *const RuntimeFunctionEntry {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        if control_pc >= env.guest_base
-            && control_pc < env.guest_base.saturating_add(env.guest_size)
-        {
-            if let Some((base, rf)) = env
-                .sys_services
-                .rtl_lookup_function_entry(control_pc, &env.recorder)
-            {
-                if !image_base.is_null() {
-                    *image_base = base;
-                }
-                let key = base ^ u64::from(rf.begin_rva);
-                let mut map = env
-                    .pinned_pdata
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let pinned = map.entry(key).or_insert_with(|| {
-                    Box::pin(RuntimeFunctionEntry {
-                        begin_address: rf.begin_rva,
-                        end_address: rf.end_rva,
-                        unwind_info_address: rf.unwind_info_rva,
-                    })
-                });
-                return (&**pinned) as *const RuntimeFunctionEntry;
-            }
-        }
-    }
-    ptr::null()
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null();
+    };
+    env.recorder.record_hle_call(
+        "ntdll.dll",
+        "RtlLookupFunctionEntry",
+        HleCallDisposition::Handled,
+    );
+    let mem = LinuxExecMem::new();
+    env.seh_dispatch
+        .rtl_lookup_function_entry(&mem, control_pc, image_base as usize as u64)
+}
+
+unsafe extern "win64" fn hle_rtl_virtual_unwind(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    function_entry: *const RuntimeFunctionEntry,
+    context_record: *mut u8,
+    handler_data: *mut u64,
+    establisher_frame: *mut u64,
+    _context_pointers: *mut c_void,
+) -> u64 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("ntdll.dll", "RtlVirtualUnwind", HleCallDisposition::Handled);
+    let mem = LinuxExecMem::new();
+    env.seh_dispatch.rtl_virtual_unwind(
+        &mem,
+        handler_type,
+        image_base,
+        control_pc,
+        function_entry as usize as u64,
+        context_record as usize as u64,
+        handler_data as usize as u64,
+        establisher_frame as usize as u64,
+    )
 }
 
 unsafe extern "win64" fn hle_add_vectored_exception_handler(
@@ -11942,8 +12026,17 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("kernel32.dll" | "kernelbase.dll", "IsValidLocaleName") => {
             hle_is_valid_locale_name as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlAddFunctionTable") => {
+            hle_rtl_add_function_table as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlDeleteFunctionTable") => {
+            hle_rtl_delete_function_table as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlLookupFunctionEntry") => {
             hle_rtl_lookup_function_entry as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlVirtualUnwind") => {
+            hle_rtl_virtual_unwind as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "AddVectoredExceptionHandler")
         | ("ntdll.dll", "RtlAddVectoredExceptionHandler") => {
@@ -11968,11 +12061,7 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ) => chkstk_stub_addr() as usize,
         (
             "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
-            "__C_specific_handler"
-            | "RtlUnwindEx"
-            | "RtlCaptureContext"
-            | "RtlRestoreContext"
-            | "RtlVirtualUnwind",
+            "__C_specific_handler" | "RtlUnwindEx" | "RtlCaptureContext" | "RtlRestoreContext",
         ) => hle_crt_ret_zero as *const () as usize,
         // USER32 & GDI32
         ("user32.dll", "RegisterClassExW" | "RegisterClassW") => {
@@ -13677,6 +13766,12 @@ pub(super) fn run_native_linux64(
     );
     let seh_table =
         SehUnwindTable::register(actual_base, &pdata_scan.runtime_functions, Some(&recorder))?;
+    let seh_dispatch = Arc::new(SehDispatcher::new());
+    let seh_dispatch_guard = seh_dispatch.register_image_guard(
+        actual_base,
+        u64::from(pe.optional.size_of_image),
+        &pdata_scan.runtime_functions,
+    );
 
     let cmdline_str = format_guest_cmdline(guest_exe_path, &config.guest_args);
     let peb = GuestPeb::new(
@@ -13878,7 +13973,7 @@ pub(super) fn run_native_linux64(
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
         active_workers: (Mutex::new(0), Condvar::new()),
-        pinned_pdata: Mutex::new(BTreeMap::new()),
+        seh_dispatch: Arc::clone(&seh_dispatch),
         hle_thunks: Mutex::new(BTreeMap::new()),
         synthetic_hmods: Mutex::new(synthetic_hmods),
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
@@ -14223,6 +14318,7 @@ pub(super) fn run_native_linux64(
         Err(err) => {
             let _ = env.d3d12_com.flush_pipeline_cache();
             drop(env);
+            drop(seh_dispatch_guard);
             drop(seh_table);
             drop(mapped);
             drop(thunk_arena);
@@ -14242,6 +14338,7 @@ pub(super) fn run_native_linux64(
     let d3d12_stats = env.d3d12_com.stats();
     let exec_cache_stats = env.d3d12_com.cache_stats();
     drop(env);
+    drop(seh_dispatch_guard);
     drop(seh_table);
     drop(mapped);
     drop(thunk_arena);
