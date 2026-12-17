@@ -197,7 +197,8 @@ impl Win64OsExtContext {
         self.godot_batch3.attach_windows(Arc::clone(&windows));
         self.godot_batch5.attach_windows(Arc::clone(&windows));
         self.bgfx_wgpu.attach_windows(Arc::clone(&windows));
-        self.godot_user32_batch6.attach_windows(Arc::clone(&windows));
+        self.godot_user32_batch6
+            .attach_windows(Arc::clone(&windows));
         self.godot_user32_final_n_z.attach_windows(windows);
     }
 

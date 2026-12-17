@@ -208,6 +208,14 @@ pub struct AddrInfoA {
 
 const _: () = assert!(size_of::<AddrInfoA>() == 48);
 
+/// Runtime hook signature for Winsock `getaddrinfo` resolution.
+pub type WinsockGetAddrInfoFn = fn(
+    node: Option<&str>,
+    service: Option<&str>,
+    af_hint: i32,
+    sock_type_hint: i32,
+) -> Result<Vec<SandboxAddrInfo>, i32>;
+
 /// Runtime hooks bridging `godot_msvcrt_gdi_final` with an active `al-runtime` Linux PE64 run.
 pub struct GodotMsvcrtGdiFinalRuntimeHooks {
     pub set_errno: fn(code: i32),
@@ -221,12 +229,7 @@ pub struct GodotMsvcrtGdiFinalRuntimeHooks {
     pub stream_exists: fn(stream: *mut c_void) -> bool,
     pub stream_write: fn(stream: *mut c_void, bytes: &[u8]) -> bool,
     pub assert_abort: fn(msg: &str, file: &str, line: u32) -> !,
-    pub winsock_getaddrinfo: fn(
-        node: Option<&str>,
-        service: Option<&str>,
-        af_hint: i32,
-        sock_type_hint: i32,
-    ) -> Result<Vec<SandboxAddrInfo>, i32>,
+    pub winsock_getaddrinfo: WinsockGetAddrInfoFn,
     pub winsock_set_last_error: fn(err: i32),
 }
 
@@ -3374,21 +3377,22 @@ mod tests {
         buf[..6].copy_from_slice(b"Hello\0");
         unsafe {
             assert_eq!(
-                strcat_fn(buf.as_mut_ptr(), b", \0".as_ptr()),
+                strcat_fn(buf.as_mut_ptr(), c", ".as_ptr().cast()),
                 buf.as_mut_ptr()
             );
             assert_eq!(
-                strncat_fn(buf.as_mut_ptr(), b"GodotEngine\0".as_ptr(), 5),
+                strncat_fn(buf.as_mut_ptr(), c"GodotEngine".as_ptr().cast(), 5),
                 buf.as_mut_ptr()
             );
             assert_eq!(&buf[..13], b"Hello, Godot\0");
             assert_eq!(
-                strcspn_fn(b"alpha-123\0".as_ptr(), b"0123456789\0".as_ptr()),
+                strcspn_fn(c"alpha-123".as_ptr().cast(), c"0123456789".as_ptr().cast()),
                 6
             );
-            let hit = strpbrk_fn(b"alpha-123\0".as_ptr(), b"92-\0".as_ptr());
-            assert_eq!(hit, b"alpha-123\0".as_ptr().add(5));
-            assert!(strpbrk_fn(b"abc\0".as_ptr(), b"xyz\0".as_ptr()).is_null());
+            let hay = c"alpha-123".as_ptr().cast::<u8>();
+            let hit = strpbrk_fn(hay, c"92-".as_ptr().cast());
+            assert_eq!(hit, hay.add(5));
+            assert!(strpbrk_fn(c"abc".as_ptr().cast(), c"xyz".as_ptr().cast()).is_null());
         }
 
         // wcscpy / wcscpy_s / wcstol
@@ -3450,7 +3454,10 @@ mod tests {
             assert_eq!(itoa_s_fn(12345, ibuf.as_mut_ptr(), 3, 10), ERANGE);
             assert_eq!(ibuf[0], 0);
 
-            assert_eq!(memicmp_fn(b"Vulkan\0".as_ptr(), b"vULkAn\0".as_ptr(), 6), 0);
+            assert_eq!(
+                memicmp_fn(c"Vulkan".as_ptr().cast(), c"vULkAn".as_ptr().cast(), 6),
+                0
+            );
             assert!(memicmp_fn(b"abc".as_ptr(), b"abd".as_ptr(), 3) < 0);
 
             let up = nextafter_fn(1.0, 2.0);
@@ -3542,7 +3549,7 @@ mod tests {
                 out.as_mut_ptr(),
                 out.len(),
                 usize::MAX,
-                b"%s-%d-%.2f\0".as_ptr(),
+                c"%s-%d-%.2f".as_ptr().cast(),
                 args.as_ptr(),
             );
             assert_eq!(n, 13);
@@ -3554,7 +3561,7 @@ mod tests {
                 small.as_mut_ptr(),
                 small.len(),
                 usize::MAX,
-                b"%s-%d\0".as_ptr(),
+                c"%s-%d".as_ptr().cast(),
                 args.as_ptr(),
             );
             assert_eq!(nt, -1);
@@ -3565,7 +3572,7 @@ mod tests {
                 small.as_mut_ptr(),
                 small.len(),
                 10,
-                b"%s-%d\0".as_ptr(),
+                c"%s-%d".as_ptr().cast(),
                 args.as_ptr(),
             );
             assert_eq!(nr, -1);
@@ -3581,13 +3588,13 @@ mod tests {
             std::mem::transmute(lookup_win64_os_export("msvcrt.dll", "perror").unwrap() as usize)
         };
         unsafe {
-            assert_fn(b"x > 0\0".as_ptr(), b"main.cpp\0".as_ptr(), 77);
+            assert_fn(c"x > 0".as_ptr().cast(), c"main.cpp".as_ptr().cast(), 77);
             assert_eq!(
                 default_os_ext().godot_msvcrt_gdi_final.last_assert(),
                 Some(("x > 0".to_owned(), "main.cpp".to_owned(), 77))
             );
             default_os_ext().godot_msvcrt_gdi_final.set_errno(ENOENT);
-            perror_fn(b"open\0".as_ptr());
+            perror_fn(c"open".as_ptr().cast());
             assert_eq!(
                 default_os_ext().godot_msvcrt_gdi_final.last_perror(),
                 Some("open: No such file or directory".to_owned())
@@ -3636,13 +3643,17 @@ mod tests {
         unsafe {
             // Path traversal escape is rejected
             assert_eq!(
-                open_fn(b"T:\\..\\escape.txt\0".as_ptr(), O_CREAT | O_RDWR, 0o644),
+                open_fn(
+                    c"T:\\..\\escape.txt".as_ptr().cast(),
+                    O_CREAT | O_RDWR,
+                    0o644
+                ),
                 -1
             );
-            assert_eq!(remove_fn(b"T:\\..\\escape.txt\0".as_ptr()), -1);
+            assert_eq!(remove_fn(c"T:\\..\\escape.txt".as_ptr().cast()), -1);
 
             let fd = open_fn(
-                b"T:\\data.bin\0".as_ptr(),
+                c"T:\\data.bin".as_ptr().cast(),
                 O_CREAT | O_RDWR | O_TRUNC,
                 0o644,
             );
@@ -3684,9 +3695,9 @@ mod tests {
                 fs::read_to_string(tmp_dir.join("log.txt")).unwrap(),
                 "k=ok n=7"
             );
-            assert_eq!(remove_fn(b"T:\\log.txt\0".as_ptr()), 0);
+            assert_eq!(remove_fn(c"T:\\log.txt".as_ptr().cast()), 0);
             assert!(!tmp_dir.join("log.txt").exists());
-            assert_eq!(remove_fn(b"T:\\data.bin\0".as_ptr()), 0);
+            assert_eq!(remove_fn(c"T:\\data.bin".as_ptr().cast()), 0);
         }
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -3906,8 +3917,8 @@ mod tests {
         unsafe {
             assert_eq!(
                 gai_fn(
-                    b"localhost\0".as_ptr(),
-                    b"8080\0".as_ptr(),
+                    c"localhost".as_ptr().cast(),
+                    c"8080".as_ptr().cast(),
                     &hints,
                     &mut res_ptr
                 ),
@@ -3935,8 +3946,8 @@ mod tests {
             // External host must be strictly blocked offline
             let mut ext_ptr: *mut AddrInfoA = ptr::null_mut();
             let err = gai_fn(
-                b"example.com\0".as_ptr(),
-                b"443\0".as_ptr(),
+                c"example.com".as_ptr().cast(),
+                c"443".as_ptr().cast(),
                 &hints,
                 &mut ext_ptr,
             );

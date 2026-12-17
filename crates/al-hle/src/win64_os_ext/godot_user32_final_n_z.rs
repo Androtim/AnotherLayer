@@ -742,6 +742,7 @@ impl GodotUser32FinalNZState {
     }
 
     /// Records a newly created runtime window for hit-testing and handle validation.
+    #[allow(clippy::too_many_arguments)]
     pub fn note_window_created(
         &self,
         hwnd: u64,
@@ -2109,6 +2110,7 @@ impl GodotUser32FinalNZState {
     ///
     /// # Safety
     /// Caller must pass a readable 256-byte `lp_key_state` and writable `pwsz_buff` of `cch_buff` units.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn to_unicode_ex(
         &self,
         w_virt_key: u32,
@@ -2206,7 +2208,7 @@ impl GodotUser32FinalNZState {
             {
                 let is_child = effective.parent != 0;
                 let candidate = (is_child, effective.z_order, hwnd);
-                if best.is_none_or(|cur| candidate > cur) {
+                if best.is_none() || best.is_some_and(|cur| candidate > cur) {
                     best = Some(candidate);
                 }
             }

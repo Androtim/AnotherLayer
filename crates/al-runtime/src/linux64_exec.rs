@@ -14282,7 +14282,8 @@ impl Drop for LinuxGodotMsvcrtGdiFinalHooksGuard {
     }
 }
 
-static LINUX_GODOT_USER32_FINAL_N_Z_HOOKS: al_hle::win64_os_ext::godot_user32_final_n_z::GodotUser32FinalNZRuntimeHooks =
+static LINUX_GODOT_USER32_FINAL_N_Z_HOOKS:
+    al_hle::win64_os_ext::godot_user32_final_n_z::GodotUser32FinalNZRuntimeHooks =
     al_hle::win64_os_ext::godot_user32_final_n_z::GodotUser32FinalNZRuntimeHooks {
         current_thread_id: GuestTeb::current_thread_id,
     };
