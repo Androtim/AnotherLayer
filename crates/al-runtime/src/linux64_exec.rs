@@ -147,6 +147,8 @@ const WM_CREATE: u32 = 0x0001;
 const WM_PAINT: u32 = 0x000F;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const PM_REMOVE: u32 = 0x0001;
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
@@ -8536,6 +8538,27 @@ unsafe extern "win64" fn hle_process_prng(pb_data: *mut u8, cb_data: usize) -> i
 
 // ---- USER32 / GDI32 Window & Input Bridge (`wsi_presenter` + `WindowRuntime`) ----
 
+fn post_virtual_mouse_message(
+    windows: &WindowRuntime,
+    geometry: &al_hle::win64_os_ext::godot_batch3::GodotBatch3State,
+    hwnd: u64,
+    message: u32,
+    wparam: u32,
+    (x, y): (i32, i32),
+) {
+    // Wheel messages carry screen coordinates. Use the same origin as ScreenToClient.
+    let (x, y) = match message {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => geometry
+            .window_rect_for(hwnd)
+            .map_or((x, y), |[left, top, ..]| {
+                (x.saturating_add(left), y.saturating_add(top))
+            }),
+        _ => (x, y),
+    };
+    let lparam = u64::from(x as u16) | (u64::from(y as u16) << 16);
+    let _ = windows.post_message(hwnd, message, u64::from(wparam), lparam);
+}
+
 fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
     env.d3d12_com.poll_swapchain_events();
     let hwnds: Vec<u64> = env
@@ -8560,10 +8583,14 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
                     x,
                     y,
                 } => {
-                    let lparam = u64::from(x as u16) | (u64::from(y as u16) << 16);
-                    let _ = env
-                        .windows
-                        .post_message(hwnd, message, u64::from(wparam), lparam);
+                    post_virtual_mouse_message(
+                        &env.windows,
+                        &al_hle::win64_os_ext::default_os_ext().godot_batch3,
+                        hwnd,
+                        message,
+                        wparam,
+                        (x, y),
+                    );
                 }
                 VirtualWindowEvent::Key {
                     vkey,
@@ -9464,7 +9491,6 @@ unsafe extern "win64" fn hle_get_key_state(vkey: i32) -> i16 {
 
 unsafe extern "win64" fn hle_get_cursor_pos(pt: *mut [i32; 2]) -> i32 {
     if !pt.is_null() {
-        // Screen and client coordinates coincide here (`ScreenToClient` is a no-op).
         let (x, y) = linux_virtual_hwnd_cursor_pos();
         *pt = [x, y];
     }
@@ -18426,6 +18452,58 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn wayland_wheel_messages_use_screen_coordinates_and_motion_stays_local() {
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "wheel-coordinates",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let windows = Arc::new(WindowRuntime::new());
+        let geometry = al_hle::win64_os_ext::godot_batch3::GodotBatch3State::new();
+        geometry.attach_windows(Arc::clone(&windows));
+        let hwnd = windows
+            .create_window_ex(
+                true,
+                CreateWindowDesc {
+                    x: 120,
+                    y: 80,
+                    width: 800,
+                    height: 600,
+                    ..CreateWindowDesc::default()
+                },
+                &recorder,
+            )
+            .expect("create window");
+        let read_point = |message| {
+            post_virtual_mouse_message(&windows, &geometry, hwnd, message, 120 << 16, (111, 222));
+            let msg = windows
+                .peek_message_a(hwnd, message, message, PM_REMOVE, &recorder)
+                .expect("posted mouse message");
+            assert_eq!(msg.wparam, 120 << 16);
+            [
+                i32::from(msg.lparam as i16),
+                i32::from((msg.lparam >> 16) as i16),
+            ]
+        };
+        for message in [WM_MOUSEHWHEEL, WM_MOUSEWHEEL] {
+            let mut point = read_point(message);
+            assert_eq!(point, [231, 302]);
+            // SAFETY: point is writable for the duration of ScreenToClient.
+            assert_eq!(
+                unsafe { geometry.screen_to_client(hwnd as *mut c_void, &mut point) },
+                1
+            );
+            assert_eq!(point, [111, 222]);
+        }
+        geometry.note_window_pos(hwnd, -500, -250, 800, 600, 0);
+        assert_eq!(read_point(WM_MOUSEHWHEEL), [-389, -28]);
+        assert_eq!(read_point(0x0200), [111, 222]); // WM_MOUSEMOVE
     }
 
     #[test]
