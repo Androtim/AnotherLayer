@@ -37,6 +37,7 @@ pub mod godot_kernel32_batch6;
 pub mod godot_kernel32_final;
 pub mod godot_msvcrt_gdi_final;
 pub mod godot_user32_batch6;
+pub mod godot_user32_final_a_m;
 pub mod godot_user32_final_n_z;
 pub mod mfplat;
 pub mod ole32;
@@ -91,7 +92,8 @@ pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 /// Godot batch-5 `dwmapi`/`shell32`/`shlwapi`/`oleaut32` extensions,
 /// Godot `kernel32`/`user32` batch-6 extensions,
 /// Godot final `kernel32`/`kernelbase` extensions,
-/// and final Godot `msvcrt`/`gdi32`/`ws2_32` extensions.
+/// final Godot `msvcrt`/`gdi32`/`ws2_32` extensions,
+/// and Godot final `user32` (`A`-`M` and `N`-`Z`) extensions.
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -106,6 +108,7 @@ pub struct Win64OsExtContext {
     pub godot_batch4: godot_batch4::GodotBatch4State,
     pub godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State,
     pub godot_user32_batch6: godot_user32_batch6::GodotUser32Batch6State,
+    pub godot_user32_final_a_m: godot_user32_final_a_m::GodotUser32FinalAMState,
     pub godot_user32_final_n_z: godot_user32_final_n_z::GodotUser32FinalNZState,
     pub api_set_ext: api_set_ext::ApiSetExtState,
     pub bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State,
@@ -138,6 +141,7 @@ impl Win64OsExtContext {
             godot_batch4: godot_batch4::GodotBatch4State::new(),
             godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State::new(),
             godot_user32_batch6: godot_user32_batch6::GodotUser32Batch6State::new(),
+            godot_user32_final_a_m: godot_user32_final_a_m::GodotUser32FinalAMState::new(),
             godot_user32_final_n_z: godot_user32_final_n_z::GodotUser32FinalNZState::new(),
             api_set_ext: api_set_ext::ApiSetExtState::new(),
             bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State::new(),
@@ -157,6 +161,8 @@ impl Win64OsExtContext {
         self.godot_kernel32_batch6
             .attach_recorder(Arc::clone(&recorder));
         self.godot_user32_batch6
+            .attach_recorder(Arc::clone(&recorder));
+        self.godot_user32_final_a_m
             .attach_recorder(Arc::clone(&recorder));
         self.godot_user32_final_n_z
             .attach_recorder(Arc::clone(&recorder));
@@ -199,6 +205,8 @@ impl Win64OsExtContext {
         self.bgfx_wgpu.attach_windows(Arc::clone(&windows));
         self.godot_user32_batch6
             .attach_windows(Arc::clone(&windows));
+        self.godot_user32_final_a_m
+            .attach_windows(Arc::clone(&windows));
         self.godot_user32_final_n_z.attach_windows(windows);
     }
 
@@ -210,6 +218,7 @@ impl Win64OsExtContext {
         self.godot_batch4.attach_last_error_setter(setter);
         self.godot_kernel32_batch6.attach_last_error_setter(setter);
         self.godot_user32_batch6.attach_last_error_setter(setter);
+        self.godot_user32_final_a_m.attach_last_error_setter(setter);
         self.godot_user32_final_n_z.attach_last_error_setter(setter);
         self.api_set_ext.attach_last_error_setter(setter);
         self.bgfx_wgpu.attach_last_error_setter(setter);
@@ -226,6 +235,7 @@ impl Win64OsExtContext {
         self.godot_batch4.detach_runtime_hooks();
         self.godot_kernel32_batch6.detach_runtime_hooks();
         self.godot_user32_batch6.detach_runtime_hooks();
+        self.godot_user32_final_a_m.detach_runtime_hooks();
         self.godot_user32_final_n_z.detach_runtime_hooks();
         self.api_set_ext.detach_runtime_hooks();
         self.bgfx_wgpu.detach_runtime_hooks();
@@ -564,7 +574,37 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ) => Some(ImportResolution::HleImplemented),
         (
             "user32.dll",
-            "PhysicalToLogicalPointForPerMonitorDPI"
+            "ActivateKeyboardLayout"
+            | "AllowSetForegroundWindow"
+            | "AttachThreadInput"
+            | "CallNextHookEx"
+            | "CloseTouchInputHandle"
+            | "CreateIconFromResourceEx"
+            | "CreatePopupMenu"
+            | "DestroyMenu"
+            | "DialogBoxIndirectParamW"
+            | "DrawTextW"
+            | "EndDialog"
+            | "EnumChildWindows"
+            | "EnumWindows"
+            | "GetDCEx"
+            | "GetDlgItem"
+            | "GetKeyboardLayout"
+            | "GetKeyboardLayoutList"
+            | "GetMenuItemCount"
+            | "GetMenuItemInfoW"
+            | "GetMenuItemRect"
+            | "GetPointerPenInfo"
+            | "GetPointerType"
+            | "GetTouchInputInfo"
+            | "GetUpdateRect"
+            | "InsertMenuItemW"
+            | "IsClipboardFormatAvailable"
+            | "LogicalToPhysicalPointForPerMonitorDPI"
+            | "MapVirtualKeyA"
+            | "MapVirtualKeyExA"
+            | "MessageBeep"
+            | "PhysicalToLogicalPointForPerMonitorDPI"
             | "PostThreadMessageW"
             | "RegisterClipboardFormatA"
             | "RegisterDeviceNotificationW"
@@ -827,6 +867,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             engine_ui_sys::lookup_export(&canonical, sym_name)
                 .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_user32_batch6::lookup_export(&canonical, sym_name))
+                .or_else(|| godot_user32_final_a_m::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_user32_final_n_z::lookup_export(&canonical, sym_name))
                 .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))

@@ -6748,6 +6748,14 @@ unsafe fn create_window_common(
             .godot_user32_batch6
             .note_window_parent(hwnd, h_parent as usize as u64);
     }
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_a_m
+        .note_window_created(
+            hwnd,
+            h_parent as usize as u64,
+            h_menu as usize as u64,
+            style,
+        );
 
     if wndproc != 0 {
         let mut cs = Win64CreateStruct {
@@ -6910,6 +6918,9 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         .note_window_destroyed(h);
     al_hle::win64_os_ext::default_os_ext()
         .godot_user32_batch6
+        .note_window_destroyed(h);
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_a_m
         .note_window_destroyed(h);
     al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
@@ -13226,6 +13237,36 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("gdi32.dll", "SwapBuffers"),
     ("ws2_32.dll", "getaddrinfo"),
     ("ws2_32.dll", "freeaddrinfo"),
+    ("user32.dll", "ActivateKeyboardLayout"),
+    ("user32.dll", "AllowSetForegroundWindow"),
+    ("user32.dll", "AttachThreadInput"),
+    ("user32.dll", "CallNextHookEx"),
+    ("user32.dll", "CloseTouchInputHandle"),
+    ("user32.dll", "CreateIconFromResourceEx"),
+    ("user32.dll", "CreatePopupMenu"),
+    ("user32.dll", "DestroyMenu"),
+    ("user32.dll", "DialogBoxIndirectParamW"),
+    ("user32.dll", "DrawTextW"),
+    ("user32.dll", "EndDialog"),
+    ("user32.dll", "EnumChildWindows"),
+    ("user32.dll", "EnumWindows"),
+    ("user32.dll", "GetDCEx"),
+    ("user32.dll", "GetDlgItem"),
+    ("user32.dll", "GetKeyboardLayout"),
+    ("user32.dll", "GetKeyboardLayoutList"),
+    ("user32.dll", "GetMenuItemCount"),
+    ("user32.dll", "GetMenuItemInfoW"),
+    ("user32.dll", "GetMenuItemRect"),
+    ("user32.dll", "GetPointerPenInfo"),
+    ("user32.dll", "GetPointerType"),
+    ("user32.dll", "GetTouchInputInfo"),
+    ("user32.dll", "GetUpdateRect"),
+    ("user32.dll", "InsertMenuItemW"),
+    ("user32.dll", "IsClipboardFormatAvailable"),
+    ("user32.dll", "LogicalToPhysicalPointForPerMonitorDPI"),
+    ("user32.dll", "MapVirtualKeyA"),
+    ("user32.dll", "MapVirtualKeyExA"),
+    ("user32.dll", "MessageBeep"),
     ("user32.dll", "PhysicalToLogicalPointForPerMonitorDPI"),
     ("user32.dll", "PostThreadMessageW"),
     ("user32.dll", "RegisterClipboardFormatA"),
@@ -14282,6 +14323,40 @@ impl Drop for LinuxGodotMsvcrtGdiFinalHooksGuard {
     }
 }
 
+fn gu_am_hook_tracked_hwnds() -> Vec<u64> {
+    LinuxExecEnv::get_env().map_or_else(Vec::new, |env| {
+        env.tracked_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    })
+}
+
+fn gu_am_hook_is_dirty_paint(hwnd: u64) -> bool {
+    LinuxExecEnv::get_env().is_some_and(|env| {
+        env.dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&hwnd)
+    })
+}
+
+static LINUX_GODOT_USER32_FINAL_A_M_HOOKS:
+    al_hle::win64_os_ext::godot_user32_final_a_m::GodotUser32FinalAMRuntimeHooks =
+    al_hle::win64_os_ext::godot_user32_final_a_m::GodotUser32FinalAMRuntimeHooks {
+        current_thread_id: GuestTeb::current_thread_id,
+        current_process_id: std::process::id,
+        tracked_hwnds: gu_am_hook_tracked_hwnds,
+        is_dirty_paint: gu_am_hook_is_dirty_paint,
+    };
+
+struct LinuxGodotUser32FinalAMHooksGuard;
+impl Drop for LinuxGodotUser32FinalAMHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_user32_final_a_m::set_runtime_hooks(None);
+    }
+}
+
 static LINUX_GODOT_USER32_FINAL_N_Z_HOOKS:
     al_hle::win64_os_ext::godot_user32_final_n_z::GodotUser32FinalNZRuntimeHooks =
     al_hle::win64_os_ext::godot_user32_final_n_z::GodotUser32FinalNZRuntimeHooks {
@@ -14841,6 +14916,10 @@ pub(super) fn run_native_linux64(
         &LINUX_GODOT_MSVCRT_GDI_FINAL_HOOKS,
     ));
     let _gfinal_hooks_guard = LinuxGodotMsvcrtGdiFinalHooksGuard;
+    al_hle::win64_os_ext::godot_user32_final_a_m::set_runtime_hooks(Some(
+        &LINUX_GODOT_USER32_FINAL_A_M_HOOKS,
+    ));
+    let _gu_am_hooks_guard = LinuxGodotUser32FinalAMHooksGuard;
     al_hle::win64_os_ext::godot_user32_final_n_z::set_runtime_hooks(Some(
         &LINUX_GODOT_USER32_FINAL_N_Z_HOOKS,
     ));
