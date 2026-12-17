@@ -791,20 +791,13 @@ impl AudioInputComBridge {
         g.buffers_submitted += 1;
         g.samples_queued += frame_count as u64;
 
-        let handle = g.mixer.submit_voice(MixerVoiceDesc {
-            pcm: MixerVoicePcm::StereoInterleaved(stereo_48k),
-            gain: volume,
-            pan: 0.0,
-            looping: false,
-        })?;
-        if let Some(sv) = g.source_voices.get_mut(&id) {
-            if let Some(old) = sv.mixer_handle.replace(handle) {
-                let _ = g.mixer.remove_voice(old);
-            }
-        }
-        if g.engine_started || started {
+        // Spec: XAudio2 only mixes submitted buffers when both the mastering engine and the
+        // source voice are running; queued buffers accumulate in FIFO order rather than
+        // replacing previously queued buffers.
+        if g.engine_started && started {
             let _ = self.pump_active_voices_locked(&mut g);
         }
+        let _ = volume;
         Ok(())
     }
 
@@ -910,24 +903,53 @@ impl AudioInputComBridge {
     }
 
     fn pump_active_voices_locked(&self, g: &mut BridgeState) -> MixerRenderStats {
+        if !g.engine_started {
+            return g.latest_mix;
+        }
         let mut max_frames = 0usize;
         let ids: Vec<u64> = g.source_voices.keys().copied().collect();
         for id in ids {
-            if let Some(sv) = g.source_voices.get_mut(&id) {
+            let pending_submit = if let Some(sv) = g.source_voices.get_mut(&id) {
                 if sv.started && !sv.pending_stereo_48k.is_empty() {
-                    let frames = sv.pending_stereo_48k.len() / 2;
+                    let pcm = std::mem::take(&mut sv.pending_stereo_48k);
+                    let frames = pcm.len() / 2;
                     max_frames = max_frames.max(frames);
                     sv.samples_played += frames as u64;
                     sv.buffers_queued = 0;
-                    sv.pending_stereo_48k.clear();
+                    Some((pcm, sv.volume, sv.mixer_handle.take()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((pcm, gain, old_handle)) = pending_submit {
+                if let Some(old) = old_handle {
+                    let _ = g.mixer.remove_voice(old);
+                }
+                if let Ok(handle) = g.mixer.submit_voice(MixerVoiceDesc {
+                    pcm: MixerVoicePcm::StereoInterleaved(pcm),
+                    gain,
+                    pan: 0.0,
+                    looping: false,
+                }) {
+                    if let Some(sv) = g.source_voices.get_mut(&id) {
+                        sv.mixer_handle = Some(handle);
+                    }
                 }
             }
         }
         if max_frames == 0 {
             return g.latest_mix;
         }
-        let chunk = max_frames.min(4096);
-        let stats = g.mixer.mix_frames(chunk, Some(&self.recorder));
+        // Mix in <= 4096-frame chunks so buffers longer than 4096 frames (~85 ms) are never truncated.
+        let mut remaining = max_frames;
+        let mut stats = g.latest_mix;
+        while remaining > 0 {
+            let chunk = remaining.min(4096);
+            stats = g.mixer.mix_frames(chunk, Some(&self.recorder));
+            remaining -= chunk;
+        }
         g.latest_mix = stats;
         stats
     }
@@ -1649,13 +1671,42 @@ unsafe extern "win64" fn gir_get_timestamp(this: *mut c_void) -> u64 {
     }
 }
 
-unsafe extern "win64" fn gir_stub_void(_this: *mut c_void) {}
+unsafe extern "win64" fn xa2_set_debug_configuration(
+    _this: *mut c_void,
+    _p_debug_configuration: *const c_void,
+    _p_reserved: *mut c_void,
+) {
+}
+
+unsafe extern "win64" fn gi_stub_e_notimpl(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gi_stub_void(_this: *mut c_void) {}
+
+unsafe extern "win64" fn gi_stub_false(_this: *mut c_void) -> u8 {
+    0
+}
+
+unsafe extern "win64" fn gir_get_device(_this: *mut c_void, p_device: *mut *mut c_void) {
+    if !p_device.is_null() {
+        *p_device = ptr::null_mut();
+    }
+}
 
 unsafe extern "win64" fn gir_stub_false(_this: *mut c_void, _out: *mut c_void) -> u8 {
     0
 }
 
 unsafe extern "win64" fn gir_stub_zero_u32(_this: *mut c_void) -> u32 {
+    0
+}
+
+unsafe extern "win64" fn gir_stub_state_count_zero(
+    _this: *mut c_void,
+    _state_array_count: u32,
+    _state_array: *mut c_void,
+) -> u32 {
     0
 }
 
@@ -1680,7 +1731,8 @@ unsafe extern "win64" fn gir_get_gamepad_state(
 struct ComVTable<const N: usize>([*const c_void; N]);
 unsafe impl<const N: usize> Sync for ComVTable<N> {}
 
-static VTBL_XAUDIO2: ComVTable<12> = ComVTable([
+// Spec: Windows SDK `xaudio2.h` `IXAudio2` vtable (13 slots, 0..=12 including SetDebugConfiguration).
+static VTBL_XAUDIO2: ComVTable<13> = ComVTable([
     com_query_interface as *const () as *const c_void, // 0
     com_add_ref as *const () as *const c_void,         // 1
     com_release as *const () as *const c_void,         // 2
@@ -1693,6 +1745,7 @@ static VTBL_XAUDIO2: ComVTable<12> = ComVTable([
     xa2_stop_engine as *const () as *const c_void,     // 9
     xa2_commit_changes as *const () as *const c_void,  // 10
     xa2_get_perf_data as *const () as *const c_void,   // 11
+    xa2_set_debug_configuration as *const () as *const c_void, // 12 SetDebugConfiguration
 ]);
 
 static VTBL_MASTERING_VOICE: ComVTable<20> = ComVTable([
@@ -1750,38 +1803,59 @@ static VTBL_SOURCE_VOICE: ComVTable<29> = ComVTable([
     sv_set_source_sample_rate as *const () as *const c_void, // 28 SetSourceSampleRate
 ]);
 
-static VTBL_GAME_INPUT: ComVTable<5> = ComVTable([
-    com_query_interface as *const () as *const c_void, // 0
-    com_add_ref as *const () as *const c_void,         // 1
-    com_release as *const () as *const c_void,         // 2
-    gi_get_current_timestamp as *const () as *const c_void, // 3
-    gi_get_current_reading as *const () as *const c_void, // 4
+// Spec: Windows SDK `GameInput.h` `IGameInput` vtable (22 slots, 0..=21).
+static VTBL_GAME_INPUT: ComVTable<22> = ComVTable([
+    com_query_interface as *const () as *const c_void, // 0 QueryInterface
+    com_add_ref as *const () as *const c_void,         // 1 AddRef
+    com_release as *const () as *const c_void,         // 2 Release
+    gi_get_current_timestamp as *const () as *const c_void, // 3 GetCurrentTimestamp
+    gi_get_current_reading as *const () as *const c_void, // 4 GetCurrentReading
+    gi_stub_e_notimpl as *const () as *const c_void,   // 5 GetNextReading
+    gi_stub_e_notimpl as *const () as *const c_void,   // 6 GetPreviousReading
+    gi_stub_e_notimpl as *const () as *const c_void,   // 7 GetTemporalReading
+    gi_stub_e_notimpl as *const () as *const c_void,   // 8 RegisterReadingCallback
+    gi_stub_e_notimpl as *const () as *const c_void,   // 9 RegisterDeviceCallback
+    gi_stub_e_notimpl as *const () as *const c_void,   // 10 RegisterSystemButtonCallback
+    gi_stub_e_notimpl as *const () as *const c_void,   // 11 RegisterKeyboardLayoutCallback
+    gi_stub_void as *const () as *const c_void,        // 12 StopCallback
+    gi_stub_false as *const () as *const c_void,       // 13 UnregisterCallback
+    gi_stub_e_notimpl as *const () as *const c_void,   // 14 CreateDispatcher
+    gi_stub_e_notimpl as *const () as *const c_void,   // 15 CreateAggregateDevice
+    gi_stub_e_notimpl as *const () as *const c_void,   // 16 FindDeviceFromId
+    gi_stub_e_notimpl as *const () as *const c_void,   // 17 FindDeviceFromObject
+    gi_stub_e_notimpl as *const () as *const c_void,   // 18 FindDeviceFromPlatformHandle
+    gi_stub_e_notimpl as *const () as *const c_void,   // 19 FindDeviceFromPlatformString
+    gi_stub_e_notimpl as *const () as *const c_void,   // 20 EnableOemDeviceSupport
+    gi_stub_void as *const () as *const c_void,        // 21 SetFocusPolicy
 ]);
 
-static VTBL_GAME_INPUT_READING: ComVTable<23> = ComVTable([
+// Spec: Windows SDK `GameInput.h` `IGameInputReading` vtable (25 slots, 0..=24).
+static VTBL_GAME_INPUT_READING: ComVTable<25> = ComVTable([
     com_query_interface as *const () as *const c_void, // 0
     com_add_ref as *const () as *const c_void,         // 1
     com_release as *const () as *const c_void,         // 2
     gir_get_input_kind as *const () as *const c_void,  // 3
     gir_get_sequence_number as *const () as *const c_void, // 4
     gir_get_timestamp as *const () as *const c_void,   // 5
-    gir_stub_void as *const () as *const c_void,       // 6 GetDevice
+    gir_get_device as *const () as *const c_void,      // 6 GetDevice
     gir_stub_false as *const () as *const c_void,      // 7 GetRawReport
     gir_stub_zero_u32 as *const () as *const c_void,   // 8 GetControllerAxisCount
-    gir_stub_false as *const () as *const c_void,      // 9 GetControllerAxisState
+    gir_stub_state_count_zero as *const () as *const c_void, // 9 GetControllerAxisState -> uint32_t
     gir_stub_zero_u32 as *const () as *const c_void,   // 10 GetControllerButtonCount
-    gir_stub_false as *const () as *const c_void,      // 11 GetControllerButtonState
-    gir_stub_zero_u32 as *const () as *const c_void,   // 12 GetControllerSwitchCount
-    gir_stub_false as *const () as *const c_void,      // 13 GetControllerSwitchState
-    gir_stub_zero_u32 as *const () as *const c_void,   // 14 GetKeyCount
-    gir_stub_false as *const () as *const c_void,      // 15 GetKeyState
-    gir_stub_false as *const () as *const c_void,      // 16 GetMouseState
-    gir_stub_zero_u32 as *const () as *const c_void,   // 17 GetTouchCount
-    gir_stub_false as *const () as *const c_void,      // 18 GetTouchState
-    gir_stub_false as *const () as *const c_void,      // 19 GetMotionState
-    gir_stub_false as *const () as *const c_void,      // 20 GetSensorsState
-    gir_stub_false as *const () as *const c_void,      // 21 GetArcadeStickState
-    gir_get_gamepad_state as *const () as *const c_void, // 22 GetGamepadState
+    gir_stub_state_count_zero as *const () as *const c_void, // 11 GetControllerButtonState -> uint32_t
+    gir_stub_zero_u32 as *const () as *const c_void,         // 12 GetControllerSwitchCount
+    gir_stub_state_count_zero as *const () as *const c_void, // 13 GetControllerSwitchState -> uint32_t
+    gir_stub_zero_u32 as *const () as *const c_void,         // 14 GetKeyCount
+    gir_stub_state_count_zero as *const () as *const c_void, // 15 GetKeyState -> uint32_t
+    gir_stub_false as *const () as *const c_void,            // 16 GetMouseState
+    gir_stub_zero_u32 as *const () as *const c_void,         // 17 GetTouchCount
+    gir_stub_state_count_zero as *const () as *const c_void, // 18 GetTouchState -> uint32_t
+    gir_stub_false as *const () as *const c_void,            // 19 GetMotionState
+    gir_stub_false as *const () as *const c_void,            // 20 GetSensorsState
+    gir_stub_false as *const () as *const c_void,            // 21 GetArcadeStickState
+    gir_get_gamepad_state as *const () as *const c_void,     // 22 GetGamepadState
+    gir_stub_false as *const () as *const c_void,            // 23 GetRacingWheelState
+    gir_stub_false as *const () as *const c_void,            // 24 GetUiNavigationState
 ]);
 
 #[cfg(test)]
@@ -1996,5 +2070,99 @@ mod tests {
         assert_eq!(final_stats.mixer_stats.underrun_count, 0);
         assert!(final_stats.latest_mix_rms_left > 0.05);
         assert_eq!(final_stats.gamepad_state_queries, 1);
+    }
+
+    #[test]
+    fn vtables_cover_full_sdk_slots_and_xaudio2_queues_multiple_buffers_cleanly() {
+        assert_eq!(VTBL_XAUDIO2.0.len(), 13);
+        assert_eq!(VTBL_GAME_INPUT.0.len(), 22);
+        assert_eq!(VTBL_GAME_INPUT_READING.0.len(), 25);
+
+        let mut dev_out = 0xDEAD_BEEFusize as *mut c_void;
+        unsafe {
+            gir_get_device(ptr::null_mut(), &mut dev_out);
+        }
+        assert!(dev_out.is_null(), "GetDevice must zero out-pointer");
+
+        let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+            "xa2-queue-unit",
+            "AnotherLayer",
+            "dev",
+            al_core::HostCpuFeatures::default(),
+            false,
+            al_core::RunKind::SyntheticUnitHarness,
+        ));
+        let input = Arc::new(InputRuntime::new());
+        let bridge = AudioInputComBridge::new(rec, input);
+        let xa2 = bridge.alloc_xaudio2_com() as *mut c_void;
+        let fmt = WaveFormatEx {
+            format_tag: WAVE_FORMAT_PCM,
+            channels: 2,
+            samples_per_sec: 48_000,
+            avg_bytes_per_sec: 48_000 * 4,
+            block_align: 4,
+            bits_per_sample: 16,
+            cb_size: 0,
+        };
+        let mut sv: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                xa2_create_source_voice(
+                    xa2,
+                    &mut sv,
+                    &fmt,
+                    0,
+                    2.0,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                )
+            },
+            S_OK
+        );
+        unsafe {
+            xa2_stop_engine(xa2);
+        }
+        // Submit two 2048-frame stereo 16-bit buffers while engine is stopped: neither should mix yet.
+        let buf = vec![0x10u8; 2048 * 4];
+        let xbuf = XAudio2Buffer {
+            flags: 0,
+            audio_bytes: buf.len() as u32,
+            p_audio_data: buf.as_ptr() as usize as u64,
+            play_begin: 0,
+            play_length: 0,
+            loop_begin: 0,
+            loop_length: 0,
+            loop_count: 0,
+            p_context: 1,
+        };
+        assert_eq!(
+            unsafe { sv_submit_source_buffer(sv, &xbuf, ptr::null()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { sv_submit_source_buffer(sv, &xbuf, ptr::null()) },
+            S_OK
+        );
+        let mut st_before = XAudio2VoiceState::default();
+        unsafe {
+            sv_get_state(sv, &mut st_before, 0);
+        }
+        assert_eq!({ st_before.buffers_queued }, 2);
+        assert_eq!({ st_before.samples_played }, 0);
+
+        // Start engine + voice: both queued buffers (4096 frames total) must be played without dropping buffer 1.
+        assert_eq!(unsafe { xa2_start_engine(xa2) }, S_OK);
+        assert_eq!(unsafe { sv_start(sv, 0, 0) }, S_OK);
+        let mut st_after = XAudio2VoiceState::default();
+        unsafe {
+            sv_get_state(sv, &mut st_after, 0);
+        }
+        assert_eq!({ st_after.samples_played }, 4096);
+        assert_eq!({ st_after.buffers_queued }, 0);
+        unsafe {
+            voice_destroy_voice(sv);
+        }
+        assert_eq!(unsafe { com_release(xa2) }, 0);
     }
 }
