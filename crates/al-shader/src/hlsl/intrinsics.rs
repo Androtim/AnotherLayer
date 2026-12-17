@@ -1167,7 +1167,20 @@ pub(crate) fn eval_builtin_call(
         | "AllMemoryBarrier"
         | "DeviceMemoryBarrier" => {
             expect_arg_count(l, name, args, 0, span)?;
-            l.sm5.emit_sync();
+            // Spec: d3d11TokenizedProgramFormat.hpp `D3D11_SB_OPCODE_SYNC` (0xBE) flags:
+            //   bit 11 (0x0800): THREADS_IN_GROUP (sync)
+            //   bit 12 (0x1000): THREAD_GROUP_SHARED_MEMORY (TGSM)
+            //   bit 14 (0x4000): UNORDERED_ACCESS_VIEW_MEMORY_GLOBAL (UAV)
+            let flags: u32 = match name {
+                "GroupMemoryBarrierWithGroupSync" => (1 << 11) | (1 << 12),
+                "AllMemoryBarrierWithGroupSync" => (1 << 11) | (1 << 12) | (1 << 14),
+                "DeviceMemoryBarrierWithGroupSync" => (1 << 11) | (1 << 14),
+                "GroupMemoryBarrier" => 1 << 12,
+                "AllMemoryBarrier" => (1 << 12) | (1 << 14),
+                "DeviceMemoryBarrier" => 1 << 14,
+                _ => (1 << 11) | (1 << 12),
+            };
+            l.sm5.emit_sync(flags);
             Ok(Val {
                 ty: Ty::Scalar(ScalarTy::Void),
                 regs: Vec::new(),

@@ -224,7 +224,15 @@ fn expand_macros(
                                 if let Some((args, after_paren)) =
                                     parse_macro_call_args(text, j + 1)
                                 {
-                                    let substituted = substitute_fn_macro(params, body, &args);
+                                    // Spec: C99 §6.10.3.1 / HLSL — macro-expand each argument
+                                    // before substitution without disabling the outer macro, so
+                                    // nested calls like `MAX(a, MAX(b, c))` expand cleanly.
+                                    let expanded_args: Vec<String> = args
+                                        .iter()
+                                        .map(|a| expand_macros(a, macros, disabled, handle_defined))
+                                        .collect();
+                                    let substituted =
+                                        substitute_fn_macro(params, body, &expanded_args);
                                     let mut next_disabled = disabled.clone();
                                     next_disabled.insert(ident.to_owned());
                                     let expanded = expand_macros(
@@ -716,12 +724,9 @@ pub(crate) fn preprocess(
     for d in defines {
         let name = d.name.trim();
         if !name.is_empty() {
-            let val = if d.value.trim().is_empty() {
-                "1".to_owned()
-            } else {
-                d.value.clone()
-            };
-            macros.insert(name.to_owned(), MacroDef::Object(val));
+            // Spec: d3dcommon.h `D3D_SHADER_MACRO` — empty/NULL Definition defines an empty
+            // replacement list (equivalent to `#define NAME`), NOT `"1"`.
+            macros.insert(name.to_owned(), MacroDef::Object(d.value.clone()));
         }
     }
 
