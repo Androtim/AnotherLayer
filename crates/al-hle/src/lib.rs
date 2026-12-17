@@ -12,6 +12,7 @@ pub mod d3d11on12_d2d;
 pub mod d3d12_agility;
 pub mod d3d12_com;
 pub mod d3dcompiler;
+pub mod d3dcompiler_com;
 pub mod dstorage_com;
 pub mod evdev;
 pub mod evdev_device;
