@@ -40,9 +40,9 @@ pub use types::{
     D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec,
     D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec,
     D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
-    D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
-    D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape, D3d12PackedMipInfo,
-    D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
+    D3d12ExecStencilOpDesc, D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate,
+    D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape,
+    D3d12PackedMipInfo, D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
     D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, GS_SPIRV_BINDING_OFFSET,
     PS_SPIRV_BINDING_OFFSET,
 };
@@ -1082,6 +1082,12 @@ mod tests {
             depth_write: false,
             depth_func: 2,
             depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -1878,6 +1884,12 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
             depth_write: false,
             depth_func: 4,
             depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -1892,7 +1904,7 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
         };
         exec.ensure_graphics_pso_data(&spec)
             .expect("ensure_graphics_pso_data");
-        exec.get_or_create_graphics_pipeline(9001, &BTreeMap::new(), 4, &[37], 0)
+        exec.get_or_create_graphics_pipeline(9001, &BTreeMap::new(), 4, &[37], 0, 1)
             .expect("get_or_create_graphics_pipeline for PS_UpscaleEasuRcas");
     }
 
@@ -1989,7 +2001,7 @@ float4 PSMain() : SV_TARGET { return tint; }
             let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
             exec.ensure_graphics_pso_data(&spec)
                 .expect("ensure_graphics_pso_data");
-            exec.get_or_create_graphics_pipeline(9002, &BTreeMap::new(), 4, &[28], 0)
+            exec.get_or_create_graphics_pipeline(9002, &BTreeMap::new(), 4, &[28], 0, 1)
                 .expect("compile split-visibility b0 pipeline");
         }
     }
@@ -2087,7 +2099,7 @@ float4 PSMain() : SV_TARGET { return tint; }
         assert_eq!(spec.write_mask[0], 0);
         exec.ensure_graphics_pso_data(&spec)
             .expect("ensure graphics PSO");
-        exec.get_or_create_graphics_pipeline(9010, &BTreeMap::new(), 1, &[28], 0)
+        exec.get_or_create_graphics_pipeline(9010, &BTreeMap::new(), 1, &[28], 0, 1)
             .expect("compile point-list pipeline");
 
         // Minimal valid gs_5_0 point -> triangle_strip geometry shader compiled through al_shader.
@@ -2164,7 +2176,7 @@ float4 PSMain() : SV_TARGET { return tint; }
         spec.gs_spirv = Some(gs_compiled.0.spirv.words);
         exec.ensure_graphics_pso_data(&spec)
             .expect("ensure GS graphics PSO");
-        exec.get_or_create_graphics_pipeline(9011, &BTreeMap::new(), 1, &[28], 0)
+        exec.get_or_create_graphics_pipeline(9011, &BTreeMap::new(), 1, &[28], 0, 1)
             .expect("compile live Vulkan GS+PointList pipeline");
 
         // 3. Occlusion query pool + SetPredication batch.
@@ -2594,6 +2606,12 @@ float4 PSMain() : SV_TARGET { return tint; }
             depth_write: true,
             depth_func: 2,
             depth_bounds_test_enable: true,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -2657,6 +2675,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 mip_slice: 0,
                 first_array_slice: 0,
                 array_size: 1,
+                clear_flags: 3,
                 depth: 1.0,
                 stencil: 0,
             },

@@ -4,11 +4,11 @@
 use super::barriers::transition_image_layout_for_queue;
 use super::descriptors::{for_each_srv_texture_id, for_each_storage_image_id};
 use super::ffi::{
-    encode_dxgi_clear_texel, VkClearAttachment, VkClearDepthStencilValue, VkClearRect,
-    VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy, VkImageResolve,
+    encode_dxgi_clear_texel, vk_format_has_stencil, VkClearAttachment, VkClearDepthStencilValue,
+    VkClearRect, VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy, VkImageResolve,
     VK_ATTACHMENT_LOAD_OP_LOAD, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT,
-    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
-    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16,
+    VK_INDEX_TYPE_UINT32, VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
     VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::GpuBufferRes;
@@ -30,8 +30,8 @@ use crate::vulkan::{
     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TYPE_3D, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE,
-    VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
-    VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_SUCCESS,
+    VK_STENCIL_FACE_FRONT_AND_BACK, VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+    VK_STRUCTURE_TYPE_RENDERING_INFO_VAL, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
@@ -597,6 +597,8 @@ impl D3d12VkExecutor {
         let mut cur_scissors: Vec<[i32; 4]> = Vec::new();
         let mut cur_shading_rate: (u32, u32, [u32; 2]) = (1, 1, [0, 0]);
         let mut cur_depth_bounds: (f32, f32) = (0.0, 1.0);
+        let mut cur_stencil_ref: u32 = 0;
+        let mut cur_blend_factor: [f32; 4] = [1.0; 4];
         let mut cur_topology: u32 = 4; // TRIANGLELIST
         let mut cur_vbs: BTreeMap<u32, (u64, u64, u32)> = BTreeMap::new();
         let mut cur_ib: Option<(u64, u64, u32)> = None;
@@ -630,6 +632,12 @@ impl D3d12VkExecutor {
                 }
                 D3d12ExecCommand::SetDepthBounds { min, max } => {
                     cur_depth_bounds = (*min, *max);
+                }
+                D3d12ExecCommand::SetStencilRef(ref_val) => {
+                    cur_stencil_ref = *ref_val;
+                }
+                D3d12ExecCommand::SetBlendFactor(factor) => {
+                    cur_blend_factor = *factor;
                 }
                 D3d12ExecCommand::SetTopology(t) => {
                     cur_topology = *t;
@@ -939,6 +947,7 @@ impl D3d12VkExecutor {
                     mip_slice,
                     first_array_slice,
                     array_size,
+                    clear_flags,
                     depth,
                     stencil,
                 } => {
@@ -965,34 +974,47 @@ impl D3d12VkExecutor {
                             (bl, lc)
                         };
                         let img_handle = img.image;
-                        transition_image_layout_for_queue(
-                            &self.vk_dev,
-                            vk_cmd,
-                            img,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            queue_kind,
-                            &mut vk_barriers,
-                        );
-                        let range = VkImageSubresourceRange {
-                            aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
-                            base_mip_level: base,
-                            level_count: 1,
-                            base_array_layer: bl,
-                            layer_count: lc,
+                        let clear_depth = (*clear_flags & 1) != 0 || *clear_flags == 0;
+                        let clear_stencil = vk_format_has_stencil(img.vk_format)
+                            && ((*clear_flags & 2) != 0 || *clear_flags == 0);
+                        let mut aspect_mask = if clear_depth {
+                            VK_IMAGE_ASPECT_DEPTH_BIT
+                        } else {
+                            0
                         };
-                        let cd = VkClearDepthStencilValue {
-                            depth: *depth,
-                            stencil: u32::from(*stencil),
-                        };
-                        unsafe {
-                            (self.fns.cmd_clear_depth_stencil_image)(
+                        if clear_stencil {
+                            aspect_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                        }
+                        if aspect_mask != 0 {
+                            transition_image_layout_for_queue(
+                                &self.vk_dev,
                                 vk_cmd,
-                                img_handle,
+                                img,
                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                &cd,
-                                1,
-                                &range,
+                                queue_kind,
+                                &mut vk_barriers,
                             );
+                            let range = VkImageSubresourceRange {
+                                aspect_mask,
+                                base_mip_level: base,
+                                level_count: 1,
+                                base_array_layer: bl,
+                                layer_count: lc,
+                            };
+                            let cd = VkClearDepthStencilValue {
+                                depth: *depth,
+                                stencil: u32::from(*stencil),
+                            };
+                            unsafe {
+                                (self.fns.cmd_clear_depth_stencil_image)(
+                                    vk_cmd,
+                                    img_handle,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    &cd,
+                                    1,
+                                    &range,
+                                );
+                            }
                         }
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
@@ -1625,9 +1647,10 @@ impl D3d12VkExecutor {
                     let mut area_w = u32::MAX;
                     let mut area_h = u32::MAX;
                     let mut min_att_layers = u32::MAX;
+                    let mut att_sample_count = 0u32;
                     for rtv in &cur_rtvs {
                         let rtv_id = rtv.resource_id;
-                        let (fmt, w, h, base, bl, lc) = {
+                        let (fmt, w, h, base, bl, lc, sc_cnt) = {
                             let img = self.images.get_mut(&rtv_id).ok_or_else(|| {
                                 AlError::invalid_input(
                                     "rhi::d3d12_vk_exec",
@@ -1659,8 +1682,9 @@ impl D3d12VkExecutor {
                             } else {
                                 rtv.array_size.min(avail).max(1)
                             };
-                            (img.vk_format, mw, mh, base, bl, lc)
+                            (img.vk_format, mw, mh, base, bl, lc, img.sample_count)
                         };
+                        att_sample_count = att_sample_count.max(sc_cnt);
                         let view = self.get_or_create_layered_view_for_id(
                             rtv_id,
                             base,
@@ -1690,9 +1714,9 @@ impl D3d12VkExecutor {
                         });
                     }
                     let mut depth_format = 0u32;
-                    let depth_att = if let Some(dsv) = cur_dsv {
+                    let (depth_att, stencil_att) = if let Some(dsv) = cur_dsv {
                         let dsv_id = dsv.resource_id;
-                        let (fmt, w, h, base, bl, lc) = {
+                        let (fmt, w, h, base, bl, lc, sc_cnt) = {
                             let img = self.images.get_mut(&dsv_id).ok_or_else(|| {
                                 AlError::invalid_input(
                                     "rhi::d3d12_vk_exec",
@@ -1724,9 +1748,10 @@ impl D3d12VkExecutor {
                             } else {
                                 dsv.array_size.min(avail).max(1)
                             };
-                            (img.vk_format, mw, mh, base, bl, lc)
+                            (img.vk_format, mw, mh, base, bl, lc, img.sample_count)
                         };
-                        let view = self.get_or_create_layered_view_for_id(
+                        att_sample_count = att_sample_count.max(sc_cnt);
+                        let depth_view = self.get_or_create_aspect_layered_view_for_id(
                             dsv_id,
                             base,
                             1,
@@ -1734,27 +1759,59 @@ impl D3d12VkExecutor {
                             lc,
                             lc > 1,
                             false,
+                            Some(VK_IMAGE_ASPECT_DEPTH_BIT),
                         )?;
+                        let stencil_att_info = if vk_format_has_stencil(fmt) {
+                            let st_view = self.get_or_create_aspect_layered_view_for_id(
+                                dsv_id,
+                                base,
+                                1,
+                                bl,
+                                lc,
+                                lc > 1,
+                                false,
+                                Some(VK_IMAGE_ASPECT_STENCIL_BIT),
+                            )?;
+                            Some(VkRenderingAttachmentInfo {
+                                s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+                                p_next: ptr::null(),
+                                image_view: st_view,
+                                image_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                resolve_mode: 0,
+                                resolve_image_view: 0,
+                                resolve_image_layout: 0,
+                                load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
+                                store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                                clear_value: VkClearValue {
+                                    depth_stencil: [1.0f32.to_bits(), 0],
+                                },
+                            })
+                        } else {
+                            None
+                        };
                         area_w = area_w.min(w);
                         area_h = area_h.min(h);
                         min_att_layers = min_att_layers.min(lc);
                         depth_format = fmt;
-                        Some(VkRenderingAttachmentInfo {
-                            s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
-                            p_next: ptr::null(),
-                            image_view: view,
-                            image_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                            resolve_mode: 0,
-                            resolve_image_view: 0,
-                            resolve_image_layout: 0,
-                            load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
-                            store_op: VK_ATTACHMENT_STORE_OP_STORE,
-                            clear_value: VkClearValue {
-                                depth_stencil: [1.0f32.to_bits(), 0],
-                            },
-                        })
+                        (
+                            Some(VkRenderingAttachmentInfo {
+                                s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+                                p_next: ptr::null(),
+                                image_view: depth_view,
+                                image_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                resolve_mode: 0,
+                                resolve_image_view: 0,
+                                resolve_image_layout: 0,
+                                load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
+                                store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                                clear_value: VkClearValue {
+                                    depth_stencil: [1.0f32.to_bits(), 0],
+                                },
+                            }),
+                            stencil_att_info,
+                        )
                     } else {
-                        None
+                        (None, None)
                     };
                     if area_w == u32::MAX {
                         area_w = 1;
@@ -1786,7 +1843,9 @@ impl D3d12VkExecutor {
                             p_depth_attachment: depth_att.as_ref().map_or(ptr::null(), |d| {
                                 (d as *const VkRenderingAttachmentInfo).cast::<c_void>()
                             }),
-                            p_stencil_attachment: ptr::null(),
+                            p_stencil_attachment: stencil_att.as_ref().map_or(ptr::null(), |s| {
+                                (s as *const VkRenderingAttachmentInfo).cast::<c_void>()
+                            }),
                         };
                         unsafe { (self.vk_dev.device_fns().cmd_begin_rendering)(vk_cmd, &ri) };
                         in_render_pass = true;
@@ -1809,6 +1868,7 @@ impl D3d12VkExecutor {
                             cur_topology,
                             &rt_formats,
                             depth_format,
+                            att_sample_count.max(1),
                         )?;
                     let dset = self.allocate_and_write_descriptor_set(
                         batch_pool,
@@ -1854,6 +1914,12 @@ impl D3d12VkExecutor {
                         (d.cmd_bind_pipeline)(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
                         (d.cmd_set_viewport)(vk_cmd, 0, 1, &vk_vp);
                         (d.cmd_set_scissor)(vk_cmd, 0, 1, &vk_sc);
+                        (self.fns.cmd_set_blend_constants)(vk_cmd, cur_blend_factor.as_ptr());
+                        (self.fns.cmd_set_stencil_reference)(
+                            vk_cmd,
+                            VK_STENCIL_FACE_FRONT_AND_BACK,
+                            cur_stencil_ref,
+                        );
                         if let Some(set_fsr) = self.fns.cmd_set_fragment_shading_rate_khr {
                             let allow_add =
                                 self.vk_dev.supports_additional_fragment_shading_rates();

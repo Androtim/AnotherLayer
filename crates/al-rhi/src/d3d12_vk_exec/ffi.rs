@@ -550,7 +550,9 @@ pub(super) type FnCmdClearAttachments = unsafe extern "system" fn(
 );
 pub(super) type FnCmdSetFragmentShadingRateKHR =
     unsafe extern "system" fn(VkCommandBuffer, *const VkExtent2D, *const u32);
+pub(super) type FnCmdSetBlendConstants = unsafe extern "system" fn(VkCommandBuffer, *const f32);
 pub(super) type FnCmdSetDepthBounds = unsafe extern "system" fn(VkCommandBuffer, f32, f32);
+pub(super) type FnCmdSetStencilReference = unsafe extern "system" fn(VkCommandBuffer, u32, u32);
 pub(super) type FnGetImageSparseMemoryRequirements =
     unsafe extern "system" fn(VkDevice, VkImage, *mut u32, *mut VkSparseImageMemoryRequirements);
 pub(super) type FnQueueBindSparse =
@@ -604,7 +606,9 @@ pub(super) struct D3d12VkFns {
     pub cmd_draw_mesh_tasks_ext: Option<FnCmdDrawMeshTasksEXT>,
     pub cmd_clear_attachments: FnCmdClearAttachments,
     pub cmd_set_fragment_shading_rate_khr: Option<FnCmdSetFragmentShadingRateKHR>,
+    pub cmd_set_blend_constants: FnCmdSetBlendConstants,
     pub cmd_set_depth_bounds: Option<FnCmdSetDepthBounds>,
+    pub cmd_set_stencil_reference: FnCmdSetStencilReference,
     pub get_image_sparse_memory_requirements: Option<FnGetImageSparseMemoryRequirements>,
     pub queue_bind_sparse: Option<FnQueueBindSparse>,
 }
@@ -686,11 +690,13 @@ impl D3d12VkFns {
             } else {
                 None
             },
+            cmd_set_blend_constants: device_proc(gdpa, dev, b"vkCmdSetBlendConstants\0")?,
             cmd_set_depth_bounds: if vk_dev.supports_depth_bounds() {
                 device_proc(gdpa, dev, b"vkCmdSetDepthBounds\0").ok()
             } else {
                 None
             },
+            cmd_set_stencil_reference: device_proc(gdpa, dev, b"vkCmdSetStencilReference\0")?,
             get_image_sparse_memory_requirements: if vk_dev.supports_sparse_binding() {
                 device_proc(gdpa, dev, b"vkGetImageSparseMemoryRequirements\0").ok()
             } else {
@@ -713,11 +719,30 @@ pub(super) fn bc_block_bytes(dxgi_format: u32) -> Option<u32> {
     }
 }
 
+pub(super) const fn vk_format_has_stencil(vk_format: u32) -> bool {
+    matches!(vk_format, 127..=130)
+}
+
+pub(super) const fn d3d12_stencil_op_to_vk(op: u32) -> u32 {
+    match op {
+        2 => 1, // ZERO
+        3 => 2, // REPLACE
+        4 => 3, // INCREMENT_AND_CLAMP
+        5 => 4, // DECREMENT_AND_CLAMP
+        6 => 5, // INVERT
+        7 => 6, // INCREMENT_AND_WRAP
+        8 => 7, // DECREMENT_AND_WRAP
+        _ => 0, // KEEP
+    }
+}
+
 pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
     if is_depth {
         match dxgi_format {
-            53 | 55 => return 124, // VK_FORMAT_D16_UNORM
-            19 | 20 | 39 | 40 | 44 | 45 => return VK_FORMAT_D32_SFLOAT,
+            53 | 55 => return 124,                  // VK_FORMAT_D16_UNORM
+            39 | 40 => return VK_FORMAT_D32_SFLOAT, // VK_FORMAT_D32_SFLOAT
+            44 | 45 => return 129,                  // VK_FORMAT_D24_UNORM_S8_UINT
+            19 | 20 => return 130,                  // VK_FORMAT_D32_SFLOAT_S8_UINT
             _ => {}
         }
     }
@@ -764,7 +789,9 @@ pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
         3 => 107, // VK_FORMAT_R32G32B32A32_UINT
         4 => 108, // VK_FORMAT_R32G32B32A32_SINT
         39 | 41 => VK_FORMAT_R32_SFLOAT,
-        40 | 44 | 45 => VK_FORMAT_D32_SFLOAT,
+        40 => VK_FORMAT_D32_SFLOAT,
+        44 | 45 => 129, // VK_FORMAT_D24_UNORM_S8_UINT
+        19 | 20 => 130, // VK_FORMAT_D32_SFLOAT_S8_UINT
         42 => VK_FORMAT_R32_UINT,
         43 => VK_FORMAT_R32_SFLOAT - 1, // VK_FORMAT_R32_SINT (99)
         70 | 71 => 133,                 // VK_FORMAT_BC1_RGBA_UNORM_BLOCK

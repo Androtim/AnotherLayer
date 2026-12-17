@@ -502,6 +502,26 @@ pub struct D3d12ExecInputElement {
 }
 
 /// Complete graphics pipeline specification passed from `al-hle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecStencilOpDesc {
+    pub fail_op: u32,
+    pub depth_fail_op: u32,
+    pub pass_op: u32,
+    pub func: u32,
+}
+
+impl Default for D3d12ExecStencilOpDesc {
+    fn default() -> Self {
+        Self {
+            fail_op: 1,
+            depth_fail_op: 1,
+            pass_op: 1,
+            func: 8,
+        }
+    }
+}
+
+/// Complete graphics pipeline specification passed from `al-hle`.
 #[derive(Debug, Clone)]
 pub struct D3d12ExecGraphicsPsoSpec {
     pub id: u64,
@@ -522,6 +542,12 @@ pub struct D3d12ExecGraphicsPsoSpec {
     pub depth_write: bool,
     pub depth_func: u32,
     pub depth_bounds_test_enable: bool,
+    pub stencil_enable: bool,
+    pub stencil_read_mask: u8,
+    pub stencil_write_mask: u8,
+    pub front_stencil: D3d12ExecStencilOpDesc,
+    pub back_stencil: D3d12ExecStencilOpDesc,
+    pub sample_count: u32,
     pub blend_enable: [bool; 8],
     pub src_blend: [u32; 8],
     pub dst_blend: [u32; 8],
@@ -658,6 +684,12 @@ impl D3d12ExecGraphicsPsoSpec {
                 depth_write,
                 depth_func,
                 depth_bounds_test_enable: false,
+                stencil_enable: false,
+                stencil_read_mask: 0xFF,
+                stencil_write_mask: 0xFF,
+                front_stencil: D3d12ExecStencilOpDesc::default(),
+                back_stencil: D3d12ExecStencilOpDesc::default(),
+                sample_count: 1,
                 blend_enable,
                 src_blend,
                 dst_blend,
@@ -926,6 +958,7 @@ pub enum D3d12ExecCommand {
         mip_slice: u32,
         first_array_slice: u32,
         array_size: u32,
+        clear_flags: u8,
         depth: f32,
         stencil: u8,
     },
@@ -1018,6 +1051,8 @@ pub enum D3d12ExecCommand {
         min: f32,
         max: f32,
     },
+    SetStencilRef(u32),
+    SetBlendFactor([f32; 4]),
     SetTopology(u32),
     SetVertexBuffers {
         start_slot: u32,

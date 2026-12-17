@@ -1,0 +1,2850 @@
+{
+  "schema_version": 1,
+  "run_id": "entry89-bgfx-and-godot-rich3d-rtx4060ti",
+  "source": "live_hardware",
+  "source_label": "Live Hardware",
+  "rows_lost": 0,
+  "event_count": 581,
+  "provenance": {
+    "brand": "AnotherLayer",
+    "build_commit": "0.1.0",
+    "crate_version": "0.1.0",
+    "target_os": "windows",
+    "target_arch": "x86_64",
+    "run_kind": "live_hardware",
+    "cpu_features": {
+      "sse4a": false,
+      "clzero": false,
+      "monitorx": false
+    }
+  },
+  "loader": {
+    "pe_sections_mapped": 13,
+    "base_relocs_applied": 356478,
+    "base_relocs_dir64": 355652,
+    "base_relocs_highlow": 0,
+    "base_relocs_absolute": 826,
+    "static_tls_template_bytes": 8,
+    "static_tls_zero_fill_bytes": 0,
+    "static_tls_callbacks_count": 4,
+    "pdata_runtime_functions_scanned": 220071,
+    "amd_isa_detected_total": 0,
+    "amd_isa_rewritten_total": 0,
+    "clzero_detected": 0,
+    "clzero_rewritten": 0,
+    "insertq_detected": 0,
+    "insertq_rewritten": 0,
+    "extrq_detected": 0,
+    "extrq_rewritten": 0,
+    "monitorx_detected": 0,
+    "monitorx_rewritten": 0,
+    "mwaitx_detected": 0,
+    "mwaitx_rewritten": 0,
+    "ud_traps_unhandled": 0,
+    "scan_wall_us": 212873,
+    "rewrite_wall_us": 5
+  },
+  "memory": {
+    "classes": {
+      "DeviceLocal": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "Upload": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "Readback": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "HostMappedDynamic": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "TransientAliased": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      }
+    },
+    "dma_upload_bytes": 0,
+    "dma_readback_bytes": 0,
+    "readback_cap_hits": 0,
+    "small_tex_pool_hits": 0,
+    "small_tex_saved_alignment_bytes": 0,
+    "placed_reuse_hits": 0,
+    "placed_reuse_misses": 0,
+    "va_mapped_pages": 0,
+    "va_map_ops": 0,
+    "va_unmap_ops": 0,
+    "va_fault_count": 0,
+    "va_dirty_flushes": 0,
+    "va_dirty_pages_flushed": 0,
+    "vram_budget_bytes": 7529824256,
+    "vram_usage_bytes": 83656704,
+    "vram_headroom_bytes": 7446167552,
+    "pressure_0_1": 0.0,
+    "reported_budget_clamp_ratio": 1.0
+  },
+  "rhi": {
+    "frame_count": 0,
+    "mean_ms": 0.0,
+    "p50_ms": 0.0,
+    "p95_ms": 0.0,
+    "p99_ms": 0.0,
+    "fps_mean": 0.0,
+    "fps_1pct_low": 0.0,
+    "fps_0_1pct_low": 0.0,
+    "cpu_time_us": 0,
+    "gpu_time_us": 0,
+    "command_submissions": 0,
+    "fence_wait_stalls": 0,
+    "pso_shader_compiles": 0,
+    "pso_cache_hits": 245,
+    "pso_cache_misses": 0,
+    "swapchain_resizes": 0
+  },
+  "hle": {
+    "import_calls_handled": 1614,
+    "import_calls_stubbed": 0,
+    "import_calls_unhandled": 0,
+    "error_count": 0,
+    "fault_count": 0,
+    "per_symbol_calls": {
+      "KERNEL32.dll!LoadLibraryA": {
+        "handled": 3,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "KERNEL32.dll!LoadLibraryW": {
+        "handled": 13,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "KERNEL32.dll!SetEvent": {
+        "handled": 32,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "KERNEL32.dll!SetThreadDescription": {
+        "handled": 26,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "bcrypt.dll!BCryptGenRandom": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!D3D12CreateDevice": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!D3D12CreateRootSignatureDeserializer": {
+        "handled": 321,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!D3D12GetInterface": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12CommandAllocator::Reset": {
+        "handled": 53,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12CommandQueue::ExecuteCommandLists": {
+        "handled": 53,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12CommandQueue::Signal": {
+        "handled": 55,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12CommandQueue::Wait": {
+        "handled": 23,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device10::CreateCommittedResource3": {
+        "handled": 13,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device2::CreatePipelineState": {
+        "handled": 219,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandAllocator": {
+        "handled": 5,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandList": {
+        "handled": 5,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandQueue": {
+        "handled": 3,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandSignature": {
+        "handled": 3,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateDescriptorHeap": {
+        "handled": 5,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateFence": {
+        "handled": 55,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateRenderTargetView": {
+        "handled": 62,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateRootSignature": {
+        "handled": 321,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Fence::SetEventOnCompletion": {
+        "handled": 32,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12GraphicsCommandList::Close": {
+        "handled": 58,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12GraphicsCommandList::Reset": {
+        "handled": 53,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!CreateDXGIFactory2": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIAdapter3::GetDesc1": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIAdapter3::QueryVideoMemoryInfo": {
+        "handled": 68,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIAdapter::GetDesc": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIFactory4::CreateSwapChain": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIFactory4::EnumAdapters1": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIFactory::MakeWindowAssociation": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGISwapChain3::Present": {
+        "handled": 21,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGISwapChain3::SetColorSpace1": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "kernel32.dll!AddVectoredExceptionHandler": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "kernel32.dll!RemoveVectoredExceptionHandler": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "kernel32.dll!SetThreadDescription": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "msvcrt.dll!exit": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "msvcrt.dll!fclose": {
+        "handled": 83,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "ws2_32.dll!WSACleanup": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "ws2_32.dll!WSAStartup": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "xinput1_4.dll!XInputGetCapabilities": {
+        "handled": 5,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "xinput1_4.dll!XInputGetState": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "xinput1_4.dll!XInputSetState": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      }
+    },
+    "visual_hash_checksums": []
+  },
+  "recent_events": [
+    {
+      "seq": 454,
+      "timestamp_ns": 1075844100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 169,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=d75700f05bb8... load=169 us saved=206 us (1692->782)",
+      "fields": {
+        "cache_hits": 214,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1947220,
+        "corrupt_evictions": 0,
+        "crc32": 2665738261,
+        "key_sha256": "d75700f05bb806b759effa1532d0ba56b0845008610127f5e76109dbb4217fda",
+        "load_us": 169,
+        "on_disk_bytes": 782,
+        "raw_spirv_bytes": 1692,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "e16a0498b3aad1b0e171b43d6485afca80079a159b4e655834c902243e91997f"
+      }
+    },
+    {
+      "seq": 455,
+      "timestamp_ns": 1075918700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 423 SPIR-V words (0 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 456,
+      "timestamp_ns": 1076162600,
+      "thread_tag": 13555791597799035914,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 344,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=9fd271d7adda... load=344 us saved=2156 us (15252->5602)",
+      "fields": {
+        "cache_hits": 215,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1949376,
+        "corrupt_evictions": 0,
+        "crc32": 263710289,
+        "key_sha256": "9fd271d7addae01bd5088620db4bfa53e985ec21821ba8bc30b0519ab79e640c",
+        "load_us": 344,
+        "on_disk_bytes": 5602,
+        "raw_spirv_bytes": 15252,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "db194d07dbd7e09dc17e4987527cbd3872b660fa7b3f2ccaa11cb4d5eda20e59"
+      }
+    },
+    {
+      "seq": 457,
+      "timestamp_ns": 1076206500,
+      "thread_tag": 13553948816310532728,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 385,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=9fd271d7adda... load=385 us saved=2115 us (15252->5602)",
+      "fields": {
+        "cache_hits": 216,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1951491,
+        "corrupt_evictions": 0,
+        "crc32": 263710289,
+        "key_sha256": "9fd271d7addae01bd5088620db4bfa53e985ec21821ba8bc30b0519ab79e640c",
+        "load_us": 385,
+        "on_disk_bytes": 5602,
+        "raw_spirv_bytes": 15252,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "db194d07dbd7e09dc17e4987527cbd3872b660fa7b3f2ccaa11cb4d5eda20e59"
+      }
+    },
+    {
+      "seq": 458,
+      "timestamp_ns": 1076489400,
+      "thread_tag": 13552976848031383429,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 365,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=9fd271d7adda... load=365 us saved=2135 us (15252->5602)",
+      "fields": {
+        "cache_hits": 217,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1953626,
+        "corrupt_evictions": 0,
+        "crc32": 263710289,
+        "key_sha256": "9fd271d7addae01bd5088620db4bfa53e985ec21821ba8bc30b0519ab79e640c",
+        "load_us": 365,
+        "on_disk_bytes": 5602,
+        "raw_spirv_bytes": 15252,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "db194d07dbd7e09dc17e4987527cbd3872b660fa7b3f2ccaa11cb4d5eda20e59"
+      }
+    },
+    {
+      "seq": 459,
+      "timestamp_ns": 1076494900,
+      "thread_tag": 13555791597799035914,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 3813 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 460,
+      "timestamp_ns": 1076504200,
+      "thread_tag": 13553948816310532728,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 3813 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 461,
+      "timestamp_ns": 1076568600,
+      "thread_tag": 13554837221705937991,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 371,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=668393a0289e... load=371 us saved=549 us (27376->9748)",
+      "fields": {
+        "cache_hits": 218,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1954175,
+        "corrupt_evictions": 0,
+        "crc32": 1325564337,
+        "key_sha256": "668393a0289eea00eee64c5655b56b971645bb8f0943a606e34a289c6201c297",
+        "load_us": 371,
+        "on_disk_bytes": 9748,
+        "raw_spirv_bytes": 27376,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "1f56d05dcb77cc031c1778ee32e4a7af2c524347b0c42d5dd0ff2d749a629739"
+      }
+    },
+    {
+      "seq": 462,
+      "timestamp_ns": 1076591400,
+      "thread_tag": 13552018073891772662,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 349,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=956bb1619c4b... load=349 us saved=3796 us (23568->8660)",
+      "fields": {
+        "cache_hits": 219,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1957971,
+        "corrupt_evictions": 0,
+        "crc32": 4106728213,
+        "key_sha256": "956bb1619c4bd7f0037f6152e48b60e878163d2e17e2b56fe0ac59ccc4e86623",
+        "load_us": 349,
+        "on_disk_bytes": 8660,
+        "raw_spirv_bytes": 23568,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "200f1bee5815f0cc725d97dd9f904cb140813061814743705c848da272cb6d17"
+      }
+    },
+    {
+      "seq": 463,
+      "timestamp_ns": 1076778200,
+      "thread_tag": 13555791597799035914,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 167,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=59142632c3e2... load=167 us saved=518 us (3156->1317)",
+      "fields": {
+        "cache_hits": 220,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1958489,
+        "corrupt_evictions": 0,
+        "crc32": 4203870292,
+        "key_sha256": "59142632c3e202711b71b01cd1c43fa6e835c062be4c8417aa78c0590f49c9c6",
+        "load_us": 167,
+        "on_disk_bytes": 1317,
+        "raw_spirv_bytes": 3156,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "68bdce30e676407d23a9446c01b2a188f1557b2daf24c61db05cc8abacb1c241"
+      }
+    },
+    {
+      "seq": 464,
+      "timestamp_ns": 1076784200,
+      "thread_tag": 13552976848031383429,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 3813 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 465,
+      "timestamp_ns": 1076785900,
+      "thread_tag": 13553948816310532728,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 169,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=59142632c3e2... load=169 us saved=516 us (3156->1317)",
+      "fields": {
+        "cache_hits": 221,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1959005,
+        "corrupt_evictions": 0,
+        "crc32": 4203870292,
+        "key_sha256": "59142632c3e202711b71b01cd1c43fa6e835c062be4c8417aa78c0590f49c9c6",
+        "load_us": 169,
+        "on_disk_bytes": 1317,
+        "raw_spirv_bytes": 3156,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "68bdce30e676407d23a9446c01b2a188f1557b2daf24c61db05cc8abacb1c241"
+      }
+    },
+    {
+      "seq": 466,
+      "timestamp_ns": 1076828700,
+      "thread_tag": 13550993329054469235,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 420,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=564d57665e71... load=420 us saved=365 us (23584->8681)",
+      "fields": {
+        "cache_hits": 222,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1959370,
+        "corrupt_evictions": 0,
+        "crc32": 2983437474,
+        "key_sha256": "564d57665e7184c23d797e572425ca9f436fd3371811045eae37a63eca5d30ec",
+        "load_us": 420,
+        "on_disk_bytes": 8681,
+        "raw_spirv_bytes": 23584,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "738149ca7b3933b12d507637573b14b955b8a42ae97d1703cddaf5e2319a644e"
+      }
+    },
+    {
+      "seq": 467,
+      "timestamp_ns": 1076866400,
+      "thread_tag": 13555791597799035914,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 789 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 468,
+      "timestamp_ns": 1076878400,
+      "thread_tag": 13553948816310532728,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 789 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 469,
+      "timestamp_ns": 1076895300,
+      "thread_tag": 13552018073891772662,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 5892 SPIR-V words (18 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 470,
+      "timestamp_ns": 1076898200,
+      "thread_tag": 13554837221705937991,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 6844 SPIR-V words (18 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 471,
+      "timestamp_ns": 1076933700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 494,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=6c1225bdb5b8... load=494 us saved=6884 us (42544->16591)",
+      "fields": {
+        "cache_hits": 223,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1966254,
+        "corrupt_evictions": 0,
+        "crc32": 3901645726,
+        "key_sha256": "6c1225bdb5b800c4eba27c9becdd642eef5be976e626c515d42b43ae490bb80f",
+        "load_us": 494,
+        "on_disk_bytes": 16591,
+        "raw_spirv_bytes": 42544,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "44854e4e9352d8ae0fd0bcca09ddd50fc9757902dd49a4da60b7423137d3fd4c"
+      }
+    },
+    {
+      "seq": 472,
+      "timestamp_ns": 1077087200,
+      "thread_tag": 13552976848031383429,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 151,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=59142632c3e2... load=151 us saved=534 us (3156->1317)",
+      "fields": {
+        "cache_hits": 224,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1966788,
+        "corrupt_evictions": 0,
+        "crc32": 4203870292,
+        "key_sha256": "59142632c3e202711b71b01cd1c43fa6e835c062be4c8417aa78c0590f49c9c6",
+        "load_us": 151,
+        "on_disk_bytes": 1317,
+        "raw_spirv_bytes": 3156,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "68bdce30e676407d23a9446c01b2a188f1557b2daf24c61db05cc8abacb1c241"
+      }
+    },
+    {
+      "seq": 473,
+      "timestamp_ns": 1077151900,
+      "thread_tag": 13550993329054469235,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 5896 SPIR-V words (18 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 474,
+      "timestamp_ns": 1077189000,
+      "thread_tag": 13552976848031383429,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 789 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 475,
+      "timestamp_ns": 1077375800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 10636 SPIR-V words (5 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 476,
+      "timestamp_ns": 1078345700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 127,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=50b5bd4f85d8... load=127 us saved=94 us (1948->831)",
+      "fields": {
+        "cache_hits": 225,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1966882,
+        "corrupt_evictions": 0,
+        "crc32": 1109472412,
+        "key_sha256": "50b5bd4f85d833c7bde5d7237c382b79e56ac99e1adebb94c8871b09293954da",
+        "load_us": 127,
+        "on_disk_bytes": 831,
+        "raw_spirv_bytes": 1948,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "630f0f25dcf4eaf95190c18408359b2b7f17d333ba5c5b3a7ff3b9dcdfa9e865"
+      }
+    },
+    {
+      "seq": 477,
+      "timestamp_ns": 1078397700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 487 SPIR-V words (0 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 478,
+      "timestamp_ns": 1078419500,
+      "thread_tag": 13550052147100909844,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 272,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=01dd34c7b700... load=272 us saved=2272 us (15068->5539)",
+      "fields": {
+        "cache_hits": 226,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1969154,
+        "corrupt_evictions": 0,
+        "crc32": 1656184722,
+        "key_sha256": "01dd34c7b7005cfa66f36a8e711832defb9e318214488caed1eb4e3d6effd444",
+        "load_us": 272,
+        "on_disk_bytes": 5539,
+        "raw_spirv_bytes": 15068,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "8bbd929173f91f9a4fdb3f33d9613c075c14adad41ba83d992a11d677bc5508c"
+      }
+    },
+    {
+      "seq": 479,
+      "timestamp_ns": 1078598200,
+      "thread_tag": 13550052147100909844,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 3767 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 480,
+      "timestamp_ns": 1078616800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 115,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=445e1d702786... load=115 us saved=292 us (4580->1735)",
+      "fields": {
+        "cache_hits": 227,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1969446,
+        "corrupt_evictions": 0,
+        "crc32": 3427103487,
+        "key_sha256": "445e1d702786d5698878c90a69fce874cc29c1ae354c26ad29203790e61d20e2",
+        "load_us": 115,
+        "on_disk_bytes": 1735,
+        "raw_spirv_bytes": 4580,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "740bc5d70e5123a648cbf5ea93fc64423ea1f0c3cc0398b9070529a6d3325753"
+      }
+    },
+    {
+      "seq": 481,
+      "timestamp_ns": 1078671800,
+      "thread_tag": 13549168139752017425,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 249,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=01dd34c7b700... load=249 us saved=2295 us (15068->5539)",
+      "fields": {
+        "cache_hits": 228,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1971741,
+        "corrupt_evictions": 0,
+        "crc32": 1656184722,
+        "key_sha256": "01dd34c7b7005cfa66f36a8e711832defb9e318214488caed1eb4e3d6effd444",
+        "load_us": 249,
+        "on_disk_bytes": 5539,
+        "raw_spirv_bytes": 15068,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "8bbd929173f91f9a4fdb3f33d9613c075c14adad41ba83d992a11d677bc5508c"
+      }
+    },
+    {
+      "seq": 482,
+      "timestamp_ns": 1078697800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 1145 SPIR-V words (3 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 483,
+      "timestamp_ns": 1078801800,
+      "thread_tag": 13550052147100909844,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 132,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=fdb2153ff931... load=132 us saved=255 us (2040->926)",
+      "fields": {
+        "cache_hits": 229,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1971996,
+        "corrupt_evictions": 0,
+        "crc32": 1656280335,
+        "key_sha256": "fdb2153ff931fe3fda3d504113f3ce5df6612274dde05c5b39a1ddc78f15bef0",
+        "load_us": 132,
+        "on_disk_bytes": 926,
+        "raw_spirv_bytes": 2040,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "e2cb6dc98b2763bd0f8493b06dc5461a7c09145ec74c2d035b37819dc7f93c35"
+      }
+    },
+    {
+      "seq": 484,
+      "timestamp_ns": 1078896400,
+      "thread_tag": 13550052147100909844,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 510 SPIR-V words (16 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 485,
+      "timestamp_ns": 1079072000,
+      "thread_tag": 13549168139752017425,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 3767 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 486,
+      "timestamp_ns": 1079338900,
+      "thread_tag": 13549168139752017425,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 134,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=fdb2153ff931... load=134 us saved=253 us (2040->926)",
+      "fields": {
+        "cache_hits": 230,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1972249,
+        "corrupt_evictions": 0,
+        "crc32": 1656280335,
+        "key_sha256": "fdb2153ff931fe3fda3d504113f3ce5df6612274dde05c5b39a1ddc78f15bef0",
+        "load_us": 134,
+        "on_disk_bytes": 926,
+        "raw_spirv_bytes": 2040,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "e2cb6dc98b2763bd0f8493b06dc5461a7c09145ec74c2d035b37819dc7f93c35"
+      }
+    },
+    {
+      "seq": 487,
+      "timestamp_ns": 1079399800,
+      "thread_tag": 13549168139752017425,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 510 SPIR-V words (16 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 488,
+      "timestamp_ns": 1079504500,
+      "thread_tag": 14181872210435054701,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 233,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=01dd34c7b700... load=233 us saved=2311 us (15068->5539)",
+      "fields": {
+        "cache_hits": 231,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1974560,
+        "corrupt_evictions": 0,
+        "crc32": 1656184722,
+        "key_sha256": "01dd34c7b7005cfa66f36a8e711832defb9e318214488caed1eb4e3d6effd444",
+        "load_us": 233,
+        "on_disk_bytes": 5539,
+        "raw_spirv_bytes": 15068,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "8bbd929173f91f9a4fdb3f33d9613c075c14adad41ba83d992a11d677bc5508c"
+      }
+    },
+    {
+      "seq": 489,
+      "timestamp_ns": 1079760800,
+      "thread_tag": 14181872210435054701,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 3767 SPIR-V words (17 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 490,
+      "timestamp_ns": 1079944500,
+      "thread_tag": 14181872210435054701,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 101,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=fdb2153ff931... load=101 us saved=286 us (2040->926)",
+      "fields": {
+        "cache_hits": 232,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1974846,
+        "corrupt_evictions": 0,
+        "crc32": 1656280335,
+        "key_sha256": "fdb2153ff931fe3fda3d504113f3ce5df6612274dde05c5b39a1ddc78f15bef0",
+        "load_us": 101,
+        "on_disk_bytes": 926,
+        "raw_spirv_bytes": 2040,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "e2cb6dc98b2763bd0f8493b06dc5461a7c09145ec74c2d035b37819dc7f93c35"
+      }
+    },
+    {
+      "seq": 491,
+      "timestamp_ns": 1080019200,
+      "thread_tag": 14181872210435054701,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 510 SPIR-V words (16 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 492,
+      "timestamp_ns": 1080317900,
+      "thread_tag": 14182808994342101248,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 425,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=0dc56344685f... load=425 us saved=411 us (27192->9720)",
+      "fields": {
+        "cache_hits": 233,
+        "cache_misses": 0,
+        "compile_time_saved_us": 1975257,
+        "corrupt_evictions": 0,
+        "crc32": 355896896,
+        "key_sha256": "0dc56344685fe4a6a3422a8bb0f3aa45c28671de4380a1d55b258c1c3fe9bccd",
+        "load_us": 425,
+        "on_disk_bytes": 9720,
+        "raw_spirv_bytes": 27192,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "e4434645ccadcd44d2e461c6a3c2e2d40834ca0b6070c24be27fedc2ebb78437"
+      }
+    },
+    {
+      "seq": 493,
+      "timestamp_ns": 1080656700,
+      "thread_tag": 14182808994342101248,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 6798 SPIR-V words (18 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 494,
+      "timestamp_ns": 1087570400,
+      "thread_tag": 13552018073891772662,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 4495,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=92b4cc4efc73... load=4495 us saved=116722 us (445564->167263)",
+      "fields": {
+        "cache_hits": 234,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2091979,
+        "corrupt_evictions": 0,
+        "crc32": 256763655,
+        "key_sha256": "92b4cc4efc73de25f4c218de0c076069745c4f1056978bdd3106959b3028267d",
+        "load_us": 4495,
+        "on_disk_bytes": 167263,
+        "raw_spirv_bytes": 445564,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "7f1727cb1944debb30c1aaed095f14fbd8cdd34aac012ffd0f8a7e25423aee52"
+      }
+    },
+    {
+      "seq": 495,
+      "timestamp_ns": 1088300000,
+      "thread_tag": 13550993329054469235,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 4421,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=7fef7f97d2f9... load=4421 us saved=14054 us (446436->167573)",
+      "fields": {
+        "cache_hits": 235,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2106033,
+        "corrupt_evictions": 0,
+        "crc32": 3379793353,
+        "key_sha256": "7fef7f97d2f9b793771a653a023012579986a3e0052610bb04d39d8914cdbc20",
+        "load_us": 4421,
+        "on_disk_bytes": 167573,
+        "raw_spirv_bytes": 446436,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "34ea4783729d0cb29bd3d2e21cede7122885540916d8695809e1a636c42bfa63"
+      }
+    },
+    {
+      "seq": 496,
+      "timestamp_ns": 1088822500,
+      "thread_tag": 13554837221705937991,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 4610,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=88d2a6beef7f... load=4610 us saved=14143 us (447392->168371)",
+      "fields": {
+        "cache_hits": 236,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2120176,
+        "corrupt_evictions": 0,
+        "crc32": 4157250353,
+        "key_sha256": "88d2a6beef7f0318cfb484b184955bf78fba69f16449ae98b57f64b6bfc771f1",
+        "load_us": 4610,
+        "on_disk_bytes": 168371,
+        "raw_spirv_bytes": 447392,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "a0e05e57934c5b68ab089439f01f8ffd8173c99480c850879bbfeaabdfb517b5"
+      }
+    },
+    {
+      "seq": 497,
+      "timestamp_ns": 1092072900,
+      "thread_tag": 14182808994342101248,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 4418,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=49557ca6e89d... load=4418 us saved=13883 us (445200->166736)",
+      "fields": {
+        "cache_hits": 237,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2134059,
+        "corrupt_evictions": 0,
+        "crc32": 575864398,
+        "key_sha256": "49557ca6e89d229e529c4920ec22e9be15ff74f501e713ae5dbd1c925ad6c12f",
+        "load_us": 4418,
+        "on_disk_bytes": 166736,
+        "raw_spirv_bytes": 445200,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "ad4986b6f43c1dc8a577ee6d5b9733bfbbd9978187a164d775703363089e73e9"
+      }
+    },
+    {
+      "seq": 498,
+      "timestamp_ns": 1092725200,
+      "thread_tag": 13552018073891772662,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 111391 SPIR-V words (51 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 499,
+      "timestamp_ns": 1093693600,
+      "thread_tag": 13550993329054469235,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 111609 SPIR-V words (52 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 500,
+      "timestamp_ns": 1094741900,
+      "thread_tag": 13554837221705937991,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 111848 SPIR-V words (52 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 501,
+      "timestamp_ns": 1095241000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 211,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=d75700f05bb8... load=211 us saved=164 us (1692->782)",
+      "fields": {
+        "cache_hits": 238,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2134223,
+        "corrupt_evictions": 0,
+        "crc32": 2665738261,
+        "key_sha256": "d75700f05bb806b759effa1532d0ba56b0845008610127f5e76109dbb4217fda",
+        "load_us": 211,
+        "on_disk_bytes": 782,
+        "raw_spirv_bytes": 1692,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "e16a0498b3aad1b0e171b43d6485afca80079a159b4e655834c902243e91997f"
+      }
+    },
+    {
+      "seq": 502,
+      "timestamp_ns": 1095315000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 423 SPIR-V words (0 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 503,
+      "timestamp_ns": 1096079000,
+      "thread_tag": 14180029428946551515,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 390,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=f2aea15a081c... load=390 us saved=4356 us (23384->8561)",
+      "fields": {
+        "cache_hits": 239,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2138579,
+        "corrupt_evictions": 0,
+        "crc32": 1962286614,
+        "key_sha256": "f2aea15a081c7553efb9e9348e3be1a504fa7fff72e7cedb72af11369a8f9ef8",
+        "load_us": 390,
+        "on_disk_bytes": 8561,
+        "raw_spirv_bytes": 23384,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "36874e1c656ae5a6929aec538b0254206b354ad699cd2bb9588ff5928741ac68"
+      }
+    },
+    {
+      "seq": 504,
+      "timestamp_ns": 1096104200,
+      "thread_tag": 14180983805039649438,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 371,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=485fc0fcea82... load=371 us saved=313 us (23400->8573)",
+      "fields": {
+        "cache_hits": 240,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2138892,
+        "corrupt_evictions": 0,
+        "crc32": 821945423,
+        "key_sha256": "485fc0fcea8240ded59f3ae292f0375ebbd43924edbb7296d918d968d026b593",
+        "load_us": 371,
+        "on_disk_bytes": 8573,
+        "raw_spirv_bytes": 23400,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "bde021387137f90673c3d19ecd06c6b25f5c05647ffb385aaab6683766cbfa53"
+      }
+    },
+    {
+      "seq": 505,
+      "timestamp_ns": 1096394500,
+      "thread_tag": 14180029428946551515,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 5846 SPIR-V words (18 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 506,
+      "timestamp_ns": 1096445500,
+      "thread_tag": 14180983805039649438,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 5850 SPIR-V words (18 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 507,
+      "timestamp_ns": 1096561300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 521,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=e4eddfb7915f... load=521 us saved=8434 us (44740->17732)",
+      "fields": {
+        "cache_hits": 241,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2147326,
+        "corrupt_evictions": 0,
+        "crc32": 3105396057,
+        "key_sha256": "e4eddfb7915fc47a1d9db989485baa69a15646db81b4e8e6aa64464e702e6b52",
+        "load_us": 521,
+        "on_disk_bytes": 17732,
+        "raw_spirv_bytes": 44740,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "578ea04246c2cbd12f34b057be8b8869b976361261515cc0fcdad0e5fced557d"
+      }
+    },
+    {
+      "seq": 508,
+      "timestamp_ns": 1097102100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 11185 SPIR-V words (7 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 509,
+      "timestamp_ns": 1097586600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 125,
+      "message": "LocalShaderCache HIT `d3d12_stream_vs` key=450bc760f49c... load=125 us saved=234 us (1596->751)",
+      "fields": {
+        "cache_hits": 242,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2147560,
+        "corrupt_evictions": 0,
+        "crc32": 4230883643,
+        "key_sha256": "450bc760f49c73b1ec08e0e1a6860498a04ce96faf9e84914ebe154f2ca7dd1c",
+        "load_us": 125,
+        "on_disk_bytes": 751,
+        "raw_spirv_bytes": 1596,
+        "shader": "d3d12_stream_vs",
+        "spirv_sha256": "9b4137f417d0e4a180834171c83ac690c5a08a75b49c4ad9f9e52f3b841c2291"
+      }
+    },
+    {
+      "seq": 510,
+      "timestamp_ns": 1097638000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_vs: lowered DxilContainer -> 399 SPIR-V words (0 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 511,
+      "timestamp_ns": 1098115800,
+      "thread_tag": 14182808994342101248,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 111300 SPIR-V words (51 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 512,
+      "timestamp_ns": 1101005100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 1454,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=c55421f94f0d... load=1454 us saved=2399 us (111492->43788)",
+      "fields": {
+        "cache_hits": 243,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2149959,
+        "corrupt_evictions": 0,
+        "crc32": 2580644839,
+        "key_sha256": "c55421f94f0dc92cfec95161c04fc37a0e702420ccfc155e11249cda43fe138f",
+        "load_us": 1454,
+        "on_disk_bytes": 43788,
+        "raw_spirv_bytes": 111492,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "5d7ff69282612f885cca5fa20f541c29d5a8a5ac6c3cbcdb1f1980d3121f698b"
+      }
+    },
+    {
+      "seq": 513,
+      "timestamp_ns": 1102187800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 27873 SPIR-V words (10 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 514,
+      "timestamp_ns": 1104164000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 287,
+      "message": "D3d12VkExecutor(Copy) batch: draws=0 dispatches=0 vk_barriers=83",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Copy",
+        "vk_barriers": 83
+      }
+    },
+    {
+      "seq": 515,
+      "timestamp_ns": 1107128300,
+      "thread_tag": 14180983805039649438,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 4362,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=56a58c7afbed... load=4362 us saved=13153 us (444244->166194)",
+      "fields": {
+        "cache_hits": 244,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2163112,
+        "corrupt_evictions": 0,
+        "crc32": 1204700335,
+        "key_sha256": "56a58c7afbed3d0fa9e2f1feb92db6270c0f5984bc0da413e0e877ed95e727ec",
+        "load_us": 4362,
+        "on_disk_bytes": 166194,
+        "raw_spirv_bytes": 444244,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "ce4b68c2c13128a89763c53e01a865980a42333ee67004c5051c6aedbe279438"
+      }
+    },
+    {
+      "seq": 516,
+      "timestamp_ns": 1107559500,
+      "thread_tag": 14180029428946551515,
+      "domain": "rhi",
+      "kind": "shader.cache_hit",
+      "duration_us": 4773,
+      "message": "LocalShaderCache HIT `d3d12_stream_ps` key=fc83eb7769af... load=4773 us saved=123364 us (443372->166400)",
+      "fields": {
+        "cache_hits": 245,
+        "cache_misses": 0,
+        "compile_time_saved_us": 2286476,
+        "corrupt_evictions": 0,
+        "crc32": 1621987909,
+        "key_sha256": "fc83eb7769af3813ad2dbd6036d8c1d37705d55441afb9e395909f10a5d537d7",
+        "load_us": 4773,
+        "on_disk_bytes": 166400,
+        "raw_spirv_bytes": 443372,
+        "shader": "d3d12_stream_ps",
+        "spirv_sha256": "17fe65d1f27fa0064819da19314cbf52dd90713712b78aecd8e39ed84cedeee4"
+      }
+    },
+    {
+      "seq": 517,
+      "timestamp_ns": 1112543400,
+      "thread_tag": 14180983805039649438,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 111061 SPIR-V words (51 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 518,
+      "timestamp_ns": 1113220900,
+      "thread_tag": 14180029428946551515,
+      "domain": "rhi",
+      "kind": "hle.d3d12_pso_shader_lowered",
+      "duration_us": null,
+      "message": "d3d12_stream_ps: lowered DxilContainer -> 110843 SPIR-V words (50 bindings)",
+      "fields": {}
+    },
+    {
+      "seq": 519,
+      "timestamp_ns": 1129945500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 23968,
+      "message": "D3d12VkExecutor(Direct) batch: draws=59 dispatches=66 vk_barriers=459",
+      "fields": {
+        "dispatches": 66,
+        "draws": 59,
+        "queue": "Direct",
+        "vk_barriers": 459
+      }
+    },
+    {
+      "seq": 520,
+      "timestamp_ns": 1130563000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 350,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 521,
+      "timestamp_ns": 1143739200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #2 (1152x648, next_bb=2)",
+      "fields": {
+        "backbuffer_index": 2,
+        "flags": 0,
+        "present_count": 2,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 522,
+      "timestamp_ns": 1155478700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 9145,
+      "message": "D3d12VkExecutor(Direct) batch: draws=58 dispatches=18 vk_barriers=189",
+      "fields": {
+        "dispatches": 18,
+        "draws": 58,
+        "queue": "Direct",
+        "vk_barriers": 189
+      }
+    },
+    {
+      "seq": 523,
+      "timestamp_ns": 1155977800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 159,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 524,
+      "timestamp_ns": 1161653200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #3 (1152x648, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 3,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 525,
+      "timestamp_ns": 1166224300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 2923,
+      "message": "D3d12VkExecutor(Direct) batch: draws=58 dispatches=12 vk_barriers=146",
+      "fields": {
+        "dispatches": 12,
+        "draws": 58,
+        "queue": "Direct",
+        "vk_barriers": 146
+      }
+    },
+    {
+      "seq": 526,
+      "timestamp_ns": 1166599700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 119,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 527,
+      "timestamp_ns": 1171774000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #4 (1152x648, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 4,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 528,
+      "timestamp_ns": 1176508700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 3516,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=12 vk_barriers=103",
+      "fields": {
+        "dispatches": 12,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 103
+      }
+    },
+    {
+      "seq": 529,
+      "timestamp_ns": 1176907000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 156,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 530,
+      "timestamp_ns": 1180677100,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #5 (1152x648, next_bb=2)",
+      "fields": {
+        "backbuffer_index": 2,
+        "flags": 0,
+        "present_count": 5,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 531,
+      "timestamp_ns": 1189155200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 7313,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=12 vk_barriers=103",
+      "fields": {
+        "dispatches": 12,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 103
+      }
+    },
+    {
+      "seq": 532,
+      "timestamp_ns": 1189530400,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 123,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 533,
+      "timestamp_ns": 1193718500,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #6 (1152x648, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 6,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 534,
+      "timestamp_ns": 1196802900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1995,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=12 vk_barriers=103",
+      "fields": {
+        "dispatches": 12,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 103
+      }
+    },
+    {
+      "seq": 535,
+      "timestamp_ns": 1197091300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 111,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 536,
+      "timestamp_ns": 1201119000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #7 (1152x648, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 7,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 537,
+      "timestamp_ns": 1204638100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 2569,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=12 vk_barriers=103",
+      "fields": {
+        "dispatches": 12,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 103
+      }
+    },
+    {
+      "seq": 538,
+      "timestamp_ns": 1204962900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 127,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 539,
+      "timestamp_ns": 1208586200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #8 (1152x648, next_bb=2)",
+      "fields": {
+        "backbuffer_index": 2,
+        "flags": 0,
+        "present_count": 8,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 540,
+      "timestamp_ns": 1211534500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1999,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=12 vk_barriers=103",
+      "fields": {
+        "dispatches": 12,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 103
+      }
+    },
+    {
+      "seq": 541,
+      "timestamp_ns": 1211790100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 117,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 542,
+      "timestamp_ns": 1215622600,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #9 (1152x648, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 9,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 543,
+      "timestamp_ns": 1218124300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1624,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 544,
+      "timestamp_ns": 1218433400,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 146,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 545,
+      "timestamp_ns": 1221807200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #10 (1152x648, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 10,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 546,
+      "timestamp_ns": 1224500900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1828,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 547,
+      "timestamp_ns": 1224759900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 125,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 548,
+      "timestamp_ns": 1227757900,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #11 (1152x648, next_bb=2)",
+      "fields": {
+        "backbuffer_index": 2,
+        "flags": 0,
+        "present_count": 11,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 549,
+      "timestamp_ns": 1230152700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1586,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 550,
+      "timestamp_ns": 1230389900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 90,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 551,
+      "timestamp_ns": 1233710700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #12 (1152x648, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 12,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 552,
+      "timestamp_ns": 1237500400,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 2983,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 553,
+      "timestamp_ns": 1237733900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 98,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 554,
+      "timestamp_ns": 1240555200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #13 (1152x648, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 13,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 555,
+      "timestamp_ns": 1243007300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1601,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 556,
+      "timestamp_ns": 1243270000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 109,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 557,
+      "timestamp_ns": 1246380400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #14 (1152x648, next_bb=2)",
+      "fields": {
+        "backbuffer_index": 2,
+        "flags": 0,
+        "present_count": 14,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 558,
+      "timestamp_ns": 1250650600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 3451,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 559,
+      "timestamp_ns": 1250883600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 96,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 560,
+      "timestamp_ns": 1253940700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #15 (1152x648, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 15,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 561,
+      "timestamp_ns": 1257823200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 3006,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 562,
+      "timestamp_ns": 1258084300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 100,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 563,
+      "timestamp_ns": 1261094400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #16 (1152x648, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 16,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 564,
+      "timestamp_ns": 1264411000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 2442,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 565,
+      "timestamp_ns": 1264659100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 109,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 566,
+      "timestamp_ns": 1267831300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #17 (1152x648, next_bb=2)",
+      "fields": {
+        "backbuffer_index": 2,
+        "flags": 0,
+        "present_count": 17,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 567,
+      "timestamp_ns": 1270177200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1518,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 568,
+      "timestamp_ns": 1270435200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 104,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 569,
+      "timestamp_ns": 1273857600,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #18 (1152x648, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 18,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 570,
+      "timestamp_ns": 1278094300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 3374,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 571,
+      "timestamp_ns": 1278336400,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 101,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 572,
+      "timestamp_ns": 1281260200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #19 (1152x648, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 19,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 573,
+      "timestamp_ns": 1284715500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 2631,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 574,
+      "timestamp_ns": 1284966500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 98,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 575,
+      "timestamp_ns": 1289633700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #20 (1152x648, next_bb=2)",
+      "fields": {
+        "backbuffer_index": 2,
+        "flags": 0,
+        "present_count": 20,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 576,
+      "timestamp_ns": 1293316000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 2767,
+      "message": "D3d12VkExecutor(Direct) batch: draws=40 dispatches=5 vk_barriers=77",
+      "fields": {
+        "dispatches": 5,
+        "draws": 40,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 577,
+      "timestamp_ns": 1293578900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 102,
+      "message": "D3d12VkExecutor(Direct) batch: draws=1 dispatches=0 vk_barriers=4",
+      "fields": {
+        "dispatches": 0,
+        "draws": 1,
+        "queue": "Direct",
+        "vk_barriers": 4
+      }
+    },
+    {
+      "seq": 578,
+      "timestamp_ns": 1298309800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #21 (1152x648, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 21,
+        "sync_interval": 1
+      }
+    },
+    {
+      "seq": 579,
+      "timestamp_ns": 1324823800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 51,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=0",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 0
+      }
+    },
+    {
+      "seq": 580,
+      "timestamp_ns": 1340426000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 61,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=0",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 0
+      }
+    },
+    {
+      "seq": 581,
+      "timestamp_ns": 1358256100,
+      "thread_tag": 11607861069573327826,
+      "domain": "loader",
+      "kind": "runtime.external_exec_complete",
+      "duration_us": 1358258,
+      "message": "Executed `Godot_v4.8-stable_win64.exe` (exit_code=0 via msvcrt_exit, resolved=725, wx_violations=0)",
+      "fields": {
+        "exit_code": 0,
+        "host_forwarded_calls": 4056436,
+        "resolved_imports": 725
+      }
+    }
+  ],
+  "m8_external_pe64_exec": {
+    "binary_name": "Godot_v4.8-stable_win64.exe",
+    "image_bytes": 159709848,
+    "native_executed": true,
+    "host_dx_passthrough": false,
+    "exit_code": 0,
+    "exit_intercepted_via": "msvcrt_exit",
+    "preferred_base": "0x0000000140000000",
+    "actual_base": "0x000001ea16300000",
+    "reloc_delta": 2099537510400,
+    "relocs_applied": 356478,
+    "section_count": 13,
+    "dll_count": 36,
+    "total_imports": 725,
+    "hle_intercepted_imports": 54,
+    "host_forwarded_imports": 634,
+    "unresolved_imports": 0,
+    "wx_violations": 0,
+    "tls_callbacks_executed": 4,
+    "seh_unwind_entries": 220018,
+    "amd_isa_rewritten": 0,
+    "hle_calls_recorded": 1614,
+    "host_forwarded_calls_recorded": 4056436,
+    "dynamic_load_library_calls": 17,
+    "dynamic_get_proc_address_calls": 397,
+    "per_dll_calls": {
+      "AVRT.dll": 2,
+      "CRYPT32.dll": 303,
+      "GDI32.dll": 1,
+      "IMM32.dll": 2,
+      "KERNEL32.dll": 990361,
+      "SHCORE.dll": 1,
+      "SHELL32.dll": 5,
+      "SHLWAPI.dll": 2,
+      "USER32.dll": 3,
+      "WINMM.dll": 5,
+      "api-ms-win-core-registry-l1-1-0.dll": 6,
+      "api-ms-win-core-winrt-string-l1-1-0.dll": 10,
+      "bcrypt.dll": 2,
+      "d3d12.dll": 323,
+      "dwmapi.dll": 4,
+      "dwrite.dll": 1,
+      "dxgi.dll": 1,
+      "kernel32.dll": 499,
+      "msvcrt.dll": 3065909,
+      "ole32.dll": 16,
+      "oleaut32.dll": 4,
+      "uiautomationcore.dll": 10,
+      "user32.dll": 651,
+      "ws2_32.dll": 2,
+      "xinput1_4.dll": 4
+    },
+    "dxbc_cache_hits": 245,
+    "dxbc_cache_misses": 0,
+    "exec_cache": {
+      "pipeline_cache_loaded_from_disk": true,
+      "pipeline_cache_disk_misses": 0,
+      "pipeline_cache_loaded_bytes": 6736678,
+      "pipeline_cache_flushed_bytes": 6736678,
+      "pipelines_compiled": 25,
+      "spirv_cache_hits": 0,
+      "spirv_cache_misses": 0,
+      "corrupt_evictions": 0
+    },
+    "rows_lost": 0,
+    "wall_time_us": 1459214
+  },
+  "m8_windowed_exec": {
+    "wsi_platform": "WindowsWin32",
+    "is_headless_fallback": false,
+    "width": 1152,
+    "height": 648,
+    "swapchain_format": "VK_FORMAT_44",
+    "present_mode": "Mailbox",
+    "swapchain_image_count": 3,
+    "frames_presented": 21,
+    "total_com_presents": 21,
+    "swapchain_recreate_count": 0,
+    "blit_count": 21,
+    "graphics_fallback_count": 0,
+    "live_com_objects_leaked": 0,
+    "capture_width": 1152,
+    "capture_height": 648,
+    "capture_non_black_pixels": 746496,
+    "capture_sha256": "a2d3c9433cdaafffa3fb4bd198153f14e47bcfb69ab1ac1f0036ea294d0a0668"
+  },
+  "hardware_probe": {
+    "vulkan": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "device_id": "0x2803",
+      "api_version": "1.4.357",
+      "luid_hex": "f716010000000000",
+      "memory_budget_bytes": 7529824256
+    },
+    "d3d12": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "luid_hex": "f716010000000000",
+      "shader_model": "6.7",
+      "dxr_tier": 3,
+      "memory_budget_bytes": 7529824256,
+      "memory_used_bytes": 29663232
+    }
+  },
+  "entry89_engine_matrix": [
+    {
+      "id": "bgfx_05_instancing",
+      "binary_name": "example-05-instancingRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 921599,
+      "capture_sha256": "dc364480b1cd6ec6c82c67d7d73a1b1e72d4bda7aa0865aab06a93e3d20d2d7e",
+      "hle_calls_recorded": 1238,
+      "host_forwarded_calls_recorded": 4649,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 6,
+      "pipelines_compiled": 2,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.371,
+      "hud_fps": 2697.4
+    },
+    {
+      "id": "bgfx_06_bump",
+      "binary_name": "example-06-bumpRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 921600,
+      "capture_sha256": "cd40d603e79fa8bf3a6dfdb49743846f4ae6b6eba29977100487fd0dea7202be",
+      "hle_calls_recorded": 1238,
+      "host_forwarded_calls_recorded": 4572,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 4,
+      "pipelines_compiled": 2,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.359,
+      "hud_fps": 2784.0
+    },
+    {
+      "id": "bgfx_07_callback",
+      "binary_name": "example-07-callbackRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 305,
+      "blit_count": 12,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 918968,
+      "capture_sha256": "23241d9d1aa77ef112dbc9a4187e8fd658c35de1bc1bff26143ae687e918e441",
+      "hle_calls_recorded": 9097,
+      "host_forwarded_calls_recorded": 24635,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 0,
+      "pipelines_compiled": 1,
+      "live_com_objects_leaked": 1
+    },
+    {
+      "id": "bgfx_08_update",
+      "binary_name": "example-08-updateRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 16,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 835269,
+      "capture_sha256": "3fd9c9b83927fe8e9a708fff54d4b0d380c6e6922b3f5e5e6a6ae7cb4f2cfee0",
+      "hle_calls_recorded": 1322,
+      "host_forwarded_calls_recorded": 13349,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 14,
+      "pipelines_compiled": 8,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.46,
+      "hud_fps": 2174.3
+    },
+    {
+      "id": "bgfx_09_hdr",
+      "binary_name": "example-09-hdrRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 920993,
+      "capture_sha256": "73d8cdf103e6a487ec37b7fa68a729360bc55f4579b7dcc3c5515e395e54ab43",
+      "hle_calls_recorded": 1363,
+      "host_forwarded_calls_recorded": 7579,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 22,
+      "pipelines_compiled": 11,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.607,
+      "hud_fps": 1648.0
+    },
+    {
+      "id": "bgfx_12_lod",
+      "binary_name": "example-12-lodRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 921600,
+      "capture_sha256": "39e5f917fd12925f639f4a262bb0a0e1d1155b1d93b5561ed5bf10beb4c20b53",
+      "hle_calls_recorded": 1247,
+      "host_forwarded_calls_recorded": 5228,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 6,
+      "pipelines_compiled": 3,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.394,
+      "hud_fps": 2540.8
+    },
+    {
+      "id": "bgfx_13_stencil",
+      "binary_name": "example-13-stencilRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 921600,
+      "capture_sha256": "081316cede5dbf7bd14c680b286dd3bc2377c4b4b7efc63aa08543609cd7d130",
+      "hle_calls_recorded": 1264,
+      "host_forwarded_calls_recorded": 5685,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 18,
+      "pipelines_compiled": 9,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.426,
+      "hud_fps": 2346.4
+    },
+    {
+      "id": "bgfx_14_shadowvolumes",
+      "binary_name": "example-14-shadowvolumesRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 810334,
+      "capture_sha256": "f35e6ce704daebb9268543b36d34c1f0f89c209cf832e39283d23612e3b7a008",
+      "hle_calls_recorded": 1308,
+      "host_forwarded_calls_recorded": 12326,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 30,
+      "pipelines_compiled": 14,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.771,
+      "hud_fps": 1297.2
+    },
+    {
+      "id": "bgfx_15_shadowmaps_simple",
+      "binary_name": "example-15-shadowmaps-simpleRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 921600,
+      "capture_sha256": "89c0d1578436897cca404c540438787fdd77885aac1a240b795971e8fdbdaceb",
+      "hle_calls_recorded": 1258,
+      "host_forwarded_calls_recorded": 4952,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 14,
+      "pipelines_compiled": 7,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.388,
+      "hud_fps": 2580.0
+    },
+    {
+      "id": "bgfx_16_shadowmaps",
+      "binary_name": "example-16-shadowmapsRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 421879,
+      "capture_sha256": "c1001ff3c4d5c850f7c599feb9ed4ee37be9c6928225a89ce85e1676c0b7759f",
+      "hle_calls_recorded": 1360,
+      "host_forwarded_calls_recorded": 12634,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 22,
+      "pipelines_compiled": 11,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.468,
+      "hud_fps": 2138.6
+    },
+    {
+      "id": "bgfx_18_ibl",
+      "binary_name": "example-18-iblRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 12,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 921600,
+      "capture_sha256": "dc7a3283637fcee17114eb21c3dfedb79c757bf47d33fd5bb0d683b67589b2dd",
+      "hle_calls_recorded": 1266,
+      "host_forwarded_calls_recorded": 7276,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 6,
+      "pipelines_compiled": 3,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.522,
+      "hud_fps": 1915.2
+    },
+    {
+      "id": "bgfx_19_oit",
+      "binary_name": "example-19-oitRelease.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1280,
+        720
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 12,
+      "total_com_presents": 15,
+      "blit_count": 7,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 823068,
+      "capture_sha256": "15669d7eae2051f04daac45a2da0ab3ed76ceaf5d94b509339a295479567eb54",
+      "hle_calls_recorded": 1248,
+      "host_forwarded_calls_recorded": 4964,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 6,
+      "pipelines_compiled": 3,
+      "live_com_objects_leaked": 1,
+      "hud_avg_ms": 0.37,
+      "hud_fps": 2701.0
+    },
+    {
+      "id": "godot4_project_manager",
+      "binary_name": "Godot_v4.8-stable_win64.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1440,
+        1000
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 4,
+      "total_com_presents": 4,
+      "blit_count": 4,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 1440000,
+      "capture_sha256": "e64ec34f1380680dcf08f663cb6d2d672b166bfcef9e4926bd7935c4d535355a",
+      "hle_calls_recorded": 1273,
+      "host_forwarded_calls_recorded": 8858349,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 219,
+      "pipelines_compiled": 7,
+      "live_com_objects_leaked": 0
+    },
+    {
+      "id": "godot4_rich3d",
+      "binary_name": "Godot_v4.8-stable_win64.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1152,
+        648
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 21,
+      "total_com_presents": 21,
+      "blit_count": 21,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 746496,
+      "capture_sha256": "1d3c59cb406270923ac7f6de3c2320869cca73688efaa64a6ff1602dfec9d2bd",
+      "hle_calls_recorded": 1321,
+      "host_forwarded_calls_recorded": 3001832,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 116,
+      "pipelines_compiled": 22,
+      "live_com_objects_leaked": 0
+    },
+    {
+      "id": "godot4_rich3d_fp",
+      "binary_name": "Godot_v4.8-stable_win64.exe",
+      "host_dx_passthrough": false,
+      "exit_code": 0,
+      "resolution": [
+        1152,
+        648
+      ],
+      "swapchain_format": "VK_FORMAT_44",
+      "frames_presented": 21,
+      "total_com_presents": 21,
+      "blit_count": 21,
+      "graphics_fallback_count": 0,
+      "capture_non_black_pixels": 746496,
+      "capture_sha256": "a2d3c9433cdaafffa3fb4bd198153f14e47bcfb69ab1ac1f0036ea294d0a0668",
+      "hle_calls_recorded": 1614,
+      "host_forwarded_calls_recorded": 4056436,
+      "hle_error_count": 0,
+      "hle_fault_count": 0,
+      "unresolved_imports": 0,
+      "wx_violations": 0,
+      "dxbc_cache_hits": 245,
+      "pipelines_compiled": 25,
+      "live_com_objects_leaked": 0
+    }
+  ]
+}

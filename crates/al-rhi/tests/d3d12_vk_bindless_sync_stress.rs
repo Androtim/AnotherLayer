@@ -2,7 +2,7 @@ use al_rhi::d3d12_vk_exec::{
     compile_shader_container_to_spirv, D3d12ExecBoundSlot, D3d12ExecCommand,
     D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement,
     D3d12ExecRenderTarget, D3d12ExecResolvedBinding, D3d12ExecResourceKind, D3d12ExecResourceSpec,
-    D3d12ExecShaderBindingSpec, D3d12VkExecutor,
+    D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, D3d12VkExecutor,
 };
 use al_rhi::vulkan::VulkanDevice;
 use al_shader::{
@@ -88,6 +88,12 @@ fn make_gfx_pso_spec(
         depth_write: false,
         depth_func: 2,
         depth_bounds_test_enable: false,
+        stencil_enable: false,
+        stencil_read_mask: 0xFF,
+        stencil_write_mask: 0xFF,
+        front_stencil: D3d12ExecStencilOpDesc::default(),
+        back_stencil: D3d12ExecStencilOpDesc::default(),
+        sample_count: 1,
         blend_enable: [false; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],

@@ -3,8 +3,9 @@
 use super::ffi::{
     VkMemoryBarrierRaw, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
     VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-    VK_ACCESS_UNIFORM_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+    VK_ACCESS_UNIFORM_READ_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 };
 use super::memory::GpuImageRes;
 use super::types::D3d12ExecQueueKind;
@@ -112,7 +113,11 @@ pub(super) fn transition_image_layout_for_queue(
         image: img.image,
         subresource_range: VkImageSubresourceRange {
             aspect_mask: if img.is_depth {
-                VK_IMAGE_ASPECT_DEPTH_BIT
+                if super::ffi::vk_format_has_stencil(img.vk_format) {
+                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+                } else {
+                    VK_IMAGE_ASPECT_DEPTH_BIT
+                }
             } else {
                 VK_IMAGE_ASPECT_COLOR_BIT
             },

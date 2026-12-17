@@ -1840,7 +1840,7 @@ impl D3d12VkExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn get_or_create_layered_view(
+    pub(super) fn get_or_create_aspect_layered_view(
         &self,
         img: &mut GpuImageRes,
         base_mip: u32,
@@ -1849,6 +1849,7 @@ impl D3d12VkExecutor {
         array_size: u32,
         is_array_view: bool,
         is_3d_view: bool,
+        aspect_override: Option<VkFlags>,
     ) -> Result<VkImageView, AlError> {
         let base = base_mip.min(img.mip_levels.saturating_sub(1));
         let max_avail = img.mip_levels.saturating_sub(base).max(1);
@@ -1857,11 +1858,11 @@ impl D3d12VkExecutor {
         } else {
             level_count.min(max_avail)
         };
-        let aspect = if img.is_depth {
+        let aspect = aspect_override.unwrap_or(if img.is_depth {
             VK_IMAGE_ASPECT_DEPTH_BIT
         } else {
             VK_IMAGE_ASPECT_COLOR_BIT
-        };
+        });
         let (view_type, base_layer, layer_count) =
             if is_3d_view && img.image_type == VK_IMAGE_TYPE_3D {
                 (VK_IMAGE_VIEW_TYPE_3D, 0, 1)
@@ -1904,6 +1905,29 @@ impl D3d12VkExecutor {
         self.create_cached_image_view(img, key)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_create_layered_view(
+        &self,
+        img: &mut GpuImageRes,
+        base_mip: u32,
+        level_count: u32,
+        first_array_slice: u32,
+        array_size: u32,
+        is_array_view: bool,
+        is_3d_view: bool,
+    ) -> Result<VkImageView, AlError> {
+        self.get_or_create_aspect_layered_view(
+            img,
+            base_mip,
+            level_count,
+            first_array_slice,
+            array_size,
+            is_array_view,
+            is_3d_view,
+            None,
+        )
+    }
+
     pub(super) fn get_or_create_view(
         &self,
         img: &mut GpuImageRes,
@@ -1923,6 +1947,35 @@ impl D3d12VkExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_create_aspect_layered_view_for_id(
+        &mut self,
+        res_id: u64,
+        base_mip: u32,
+        level_count: u32,
+        first_array_slice: u32,
+        array_size: u32,
+        is_array_view: bool,
+        is_3d_view: bool,
+        aspect_override: Option<VkFlags>,
+    ) -> Result<VkImageView, AlError> {
+        let mut img = self.images.remove(&res_id).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", format!("missing image {res_id}"))
+        })?;
+        let out = self.get_or_create_aspect_layered_view(
+            &mut img,
+            base_mip,
+            level_count,
+            first_array_slice,
+            array_size,
+            is_array_view,
+            is_3d_view,
+            aspect_override,
+        );
+        self.images.insert(res_id, img);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn get_or_create_layered_view_for_id(
         &mut self,
         res_id: u64,
@@ -1933,20 +1986,16 @@ impl D3d12VkExecutor {
         is_array_view: bool,
         is_3d_view: bool,
     ) -> Result<VkImageView, AlError> {
-        let mut img = self.images.remove(&res_id).ok_or_else(|| {
-            AlError::invalid_input("rhi::d3d12_vk_exec", format!("missing image {res_id}"))
-        })?;
-        let out = self.get_or_create_layered_view(
-            &mut img,
+        self.get_or_create_aspect_layered_view_for_id(
+            res_id,
             base_mip,
             level_count,
             first_array_slice,
             array_size,
             is_array_view,
             is_3d_view,
-        );
-        self.images.insert(res_id, img);
-        out
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

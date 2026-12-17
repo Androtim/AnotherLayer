@@ -33,11 +33,11 @@ use al_rhi::{
     D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
     D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec,
     D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
-    D3d12ExecShaderBindingSpec, D3d12VkExecutor, ExecCacheStats, GraphicsDevice, GuestBarrier,
-    GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand, GuestCommandList,
-    GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc, GuestPipelineId,
-    GuestPipelineKind, GuestResourceState, GuestResourceTarget, LiveSwapchainConfig,
-    LiveSwapchainMetrics, MemoryBudgetSnapshot, PresentMode, RhiCapabilities,
+    D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, D3d12VkExecutor, ExecCacheStats,
+    GraphicsDevice, GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand,
+    GuestCommandList, GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc,
+    GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget,
+    LiveSwapchainConfig, LiveSwapchainMetrics, MemoryBudgetSnapshot, PresentMode, RhiCapabilities,
     SwapchainPresentOutcome, SwapchainSurfaceTarget, Vertex3d, VulkanDevice,
 };
 use al_shader::{
@@ -1892,6 +1892,8 @@ enum RecordedD3d12Op {
         min: f32,
         max: f32,
     },
+    SetStencilRef(u32),
+    SetBlendFactor([f32; 4]),
     SetRenderTargets {
         rtvs: Vec<u64>,
         dsv: Option<u64>,
@@ -1903,6 +1905,7 @@ enum RecordedD3d12Op {
     },
     ClearDepthStencil {
         dsv_ptr: u64,
+        clear_flags: u8,
         depth: f32,
         stencil: u8,
     },
@@ -1944,6 +1947,7 @@ enum RecordedD3d12Op {
         payload: Box<ClearBoundRtvsPayload>,
     },
     ClearBoundDepthStencilView {
+        clear_flags: u8,
         depth: f32,
         stencil: u8,
     },
@@ -2107,6 +2111,7 @@ enum PrivateDataValue {
 struct HeapEntry {
     desc: D3d12HeapDesc,
     heap_kind: u32,
+    host_upload_capable: bool,
     data: Pin<Box<[u8]>>,
     vram_charged_bytes: u64,
     placed_ref_count: usize,
@@ -2120,6 +2125,7 @@ struct HeapEntry {
 struct ResourceEntry {
     desc: D3d12ResourceDesc,
     heap_kind: u32,
+    host_upload_capable: bool,
     dirty_from_cpu: bool,
     current_state: u32,
     gpu_va: u64,
@@ -2171,6 +2177,12 @@ struct PipelineStateEntry {
     depth_write: bool,
     depth_func: u32,
     depth_bounds_test_enable: bool,
+    stencil_enable: bool,
+    stencil_read_mask: u8,
+    stencil_write_mask: u8,
+    front_stencil: D3d12ExecStencilOpDesc,
+    back_stencil: D3d12ExecStencilOpDesc,
+    sample_count: u32,
     blend_enable: [bool; 8],
     src_blend: [u32; 8],
     dst_blend: [u32; 8],
@@ -3113,6 +3125,8 @@ impl D3D12ComBridge {
                     | RecordedD3d12Op::DispatchMesh { .. }
                     | RecordedD3d12Op::SetShadingRate { .. }
                     | RecordedD3d12Op::SetDepthBounds { .. }
+                    | RecordedD3d12Op::SetStencilRef(_)
+                    | RecordedD3d12Op::SetBlendFactor(_)
                     | RecordedD3d12Op::ExecuteIndirect { .. }
                     | RecordedD3d12Op::CopyBufferRegion { .. }
                     | RecordedD3d12Op::CopyTextureRegion { .. }
@@ -3949,6 +3963,12 @@ impl D3D12ComBridge {
                                 max: *max,
                             });
                         }
+                        RecordedD3d12Op::SetStencilRef(ref_val) => {
+                            exec_commands.push(D3d12ExecCommand::SetStencilRef(*ref_val));
+                        }
+                        RecordedD3d12Op::SetBlendFactor(factor) => {
+                            exec_commands.push(D3d12ExecCommand::SetBlendFactor(*factor));
+                        }
                         RecordedD3d12Op::SetRenderTargets { rtvs, dsv } => {
                             active_rtv_ptrs.clone_from(rtvs);
                             active_dsv_ptr = *dsv;
@@ -4013,6 +4033,7 @@ impl D3D12ComBridge {
                         }
                         RecordedD3d12Op::ClearDepthStencil {
                             dsv_ptr,
+                            clear_flags,
                             depth,
                             stencil,
                         } => {
@@ -4025,6 +4046,7 @@ impl D3D12ComBridge {
                                     mip_slice: mip,
                                     first_array_slice: first_slice,
                                     array_size: slice_cnt,
+                                    clear_flags: *clear_flags,
                                     depth: *depth,
                                     stencil: *stencil,
                                 });
@@ -4999,7 +5021,11 @@ impl D3D12ComBridge {
                                 }
                             }
                         }
-                        RecordedD3d12Op::ClearBoundDepthStencilView { depth, stencil } => {
+                        RecordedD3d12Op::ClearBoundDepthStencilView {
+                            clear_flags,
+                            depth,
+                            stencil,
+                        } => {
                             if let Some(dptr) = active_dsv_ptr {
                                 if let Some(&(rid, mip, first_slice, slice_cnt)) =
                                     st.dsv_bindings.get(&dptr)
@@ -5010,6 +5036,7 @@ impl D3D12ComBridge {
                                         mip_slice: mip,
                                         first_array_slice: first_slice,
                                         array_size: slice_cnt,
+                                        clear_flags: *clear_flags,
                                         depth: *depth,
                                         stencil: *stencil,
                                     });
@@ -5386,6 +5413,12 @@ fn record_pso_spec(
             depth_write: p.depth_write,
             depth_func: p.depth_func,
             depth_bounds_test_enable: p.depth_bounds_test_enable,
+            stencil_enable: p.stencil_enable,
+            stencil_read_mask: p.stencil_read_mask,
+            stencil_write_mask: p.stencil_write_mask,
+            front_stencil: p.front_stencil,
+            back_stencil: p.back_stencil,
+            sample_count: p.sample_count,
             blend_enable: p.blend_enable,
             src_blend: p.src_blend,
             dst_blend: p.dst_blend,
@@ -6648,7 +6681,8 @@ fn collect_referenced_uploads(
     let mut upload_ids = Vec::<u64>::new();
     for (&rid, res) in &st.resources {
         if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            && ((res.heap_kind == 2 && referenced_ids.contains(&rid)) || res.dirty_from_cpu)
+            && (((res.heap_kind == 2 || res.host_upload_capable) && referenced_ids.contains(&rid))
+                || res.dirty_from_cpu)
         {
             upload_ids.push(rid);
         }
@@ -6954,7 +6988,7 @@ fn make_texture_exec_kind(
     desc: &D3d12ResourceDesc,
     is_swapchain_backbuffer: bool,
 ) -> D3d12ExecResourceKind {
-    let is_depth = (desc.flags & 0x2) != 0 || matches!(desc.format, 40 | 45 | 55);
+    let is_depth = (desc.flags & 0x2) != 0 || matches!(desc.format, 20 | 40 | 45 | 55);
     let is_rtv = (desc.flags & 0x1) != 0 || is_swapchain_backbuffer;
     let sample_count = desc.sample_desc.count.max(1);
     let width = (desc.width as u32).max(1);
@@ -7002,9 +7036,12 @@ fn make_exec_resource_spec(
 ) -> D3d12ExecResourceSpec {
     if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         let is_upload = if allow_cpu_upload_promotion {
-            res.heap_kind == 2 || res.heap_kind == 4 || (res.heap_kind != 3 && res.dirty_from_cpu)
-        } else {
             res.heap_kind == 2
+                || res.heap_kind == 4
+                || res.host_upload_capable
+                || (res.heap_kind != 3 && res.dirty_from_cpu)
+        } else {
+            res.heap_kind == 2 || res.host_upload_capable
         };
         D3d12ExecResourceSpec {
             id: rid,
@@ -8290,6 +8327,7 @@ unsafe fn create_swapchain_common(
                 desc: bb_desc,
                 current_state: D3D12_RESOURCE_STATE_PRESENT,
                 heap_kind: 1,
+                host_upload_capable: false,
                 dirty_from_cpu: false,
                 gpu_va,
                 cpu_backing: None,
@@ -9449,6 +9487,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
                     desc: bb_desc,
                     current_state: D3D12_RESOURCE_STATE_PRESENT,
                     heap_kind: 1,
+                    host_upload_capable: false,
                     dirty_from_cpu: false,
                     gpu_va,
                     cpu_backing: None,
@@ -10241,6 +10280,12 @@ fn payload_to_pso_entry(rs_id: u64, p: CachedPsoPayload) -> PipelineStateEntry {
         depth_write: p.depth_write,
         depth_func: p.depth_func,
         depth_bounds_test_enable: p.depth_bounds_test_enable,
+        stencil_enable: false,
+        stencil_read_mask: 0xFF,
+        stencil_write_mask: 0xFF,
+        front_stencil: D3d12ExecStencilOpDesc::default(),
+        back_stencil: D3d12ExecStencilOpDesc::default(),
+        sample_count: 1,
         blend_enable: p.blend_enable,
         src_blend: p.src_blend,
         dst_blend: p.dst_blend,
@@ -10253,6 +10298,166 @@ fn payload_to_pso_entry(rs_id: u64, p: CachedPsoPayload) -> PipelineStateEntry {
         rtv_formats: p.rtv_formats,
         dsv_format: p.dsv_format,
     }
+}
+
+/// Parses a `D3D12_DEPTH_STENCIL_DESC` (`>= 52` bytes) returning depth enable/write/func and stencil state.
+#[allow(clippy::type_complexity)]
+fn parse_d3d12_depth_stencil_bytes(
+    db: &[u8],
+) -> (
+    bool,
+    bool,
+    u32,
+    bool,
+    u8,
+    u8,
+    D3d12ExecStencilOpDesc,
+    D3d12ExecStencilOpDesc,
+) {
+    let parse_op = |off: usize| -> D3d12ExecStencilOpDesc {
+        if db.len() >= off + 16 {
+            let func_raw = u32::from_le_bytes(db[off + 12..off + 16].try_into().unwrap());
+            D3d12ExecStencilOpDesc {
+                fail_op: u32::from_le_bytes(db[off..off + 4].try_into().unwrap()).max(1),
+                depth_fail_op: u32::from_le_bytes(db[off + 4..off + 8].try_into().unwrap()).max(1),
+                pass_op: u32::from_le_bytes(db[off + 8..off + 12].try_into().unwrap()).max(1),
+                func: if func_raw == 0 { 8 } else { func_raw },
+            }
+        } else {
+            D3d12ExecStencilOpDesc::default()
+        }
+    };
+    let depth_enable = db.len() >= 4 && i32::from_le_bytes(db[0..4].try_into().unwrap()) != 0;
+    let depth_write = db.len() >= 8 && u32::from_le_bytes(db[4..8].try_into().unwrap()) != 0;
+    let depth_func_raw = if db.len() >= 12 {
+        u32::from_le_bytes(db[8..12].try_into().unwrap())
+    } else {
+        2
+    };
+    let depth_func = if depth_func_raw == 0 {
+        2
+    } else {
+        depth_func_raw
+    };
+    let stencil_enable = db.len() >= 16 && i32::from_le_bytes(db[12..16].try_into().unwrap()) != 0;
+    let read_mask = if db.len() >= 17 { db[16] } else { 0xFF };
+    let write_mask = if db.len() >= 18 { db[17] } else { 0xFF };
+    (
+        depth_enable,
+        depth_write,
+        depth_func,
+        stencil_enable,
+        read_mask,
+        write_mask,
+        parse_op(20),
+        parse_op(36),
+    )
+}
+
+/// Parses a `D3D12_DEPTH_STENCIL_DESC2` (`>= 56` bytes) returning depth enable/write/func and stencil state.
+#[allow(clippy::type_complexity)]
+fn parse_d3d12_depth_stencil2_bytes(
+    db: &[u8],
+) -> (
+    bool,
+    bool,
+    u32,
+    bool,
+    u8,
+    u8,
+    D3d12ExecStencilOpDesc,
+    D3d12ExecStencilOpDesc,
+) {
+    let parse_op1 = |off: usize| -> D3d12ExecStencilOpDesc {
+        if db.len() >= off + 16 {
+            let func_raw = u32::from_le_bytes(db[off + 12..off + 16].try_into().unwrap());
+            D3d12ExecStencilOpDesc {
+                fail_op: u32::from_le_bytes(db[off..off + 4].try_into().unwrap()).max(1),
+                depth_fail_op: u32::from_le_bytes(db[off + 4..off + 8].try_into().unwrap()).max(1),
+                pass_op: u32::from_le_bytes(db[off + 8..off + 12].try_into().unwrap()).max(1),
+                func: if func_raw == 0 { 8 } else { func_raw },
+            }
+        } else {
+            D3d12ExecStencilOpDesc::default()
+        }
+    };
+    let depth_enable = db.len() >= 4 && i32::from_le_bytes(db[0..4].try_into().unwrap()) != 0;
+    let depth_write = db.len() >= 8 && u32::from_le_bytes(db[4..8].try_into().unwrap()) != 0;
+    let depth_func_raw = if db.len() >= 12 {
+        u32::from_le_bytes(db[8..12].try_into().unwrap())
+    } else {
+        2
+    };
+    let depth_func = if depth_func_raw == 0 {
+        2
+    } else {
+        depth_func_raw
+    };
+    let stencil_enable = db.len() >= 16 && i32::from_le_bytes(db[12..16].try_into().unwrap()) != 0;
+    let read_mask = if db.len() >= 34 { db[32] } else { 0xFF };
+    let write_mask = if db.len() >= 34 { db[33] } else { 0xFF };
+    (
+        depth_enable,
+        depth_write,
+        depth_func,
+        stencil_enable,
+        read_mask,
+        write_mask,
+        parse_op1(16),
+        parse_op1(36),
+    )
+}
+
+struct ParsedD3d12BlendDesc {
+    blend_enable: [bool; 8],
+    src_blend: [u32; 8],
+    dst_blend: [u32; 8],
+    blend_op: [u32; 8],
+    src_blend_alpha: [u32; 8],
+    dst_blend_alpha: [u32; 8],
+    blend_op_alpha: [u32; 8],
+    write_mask: [u8; 8],
+}
+
+/// Parses a `D3D12_BLEND_DESC` (`328` bytes), preserving intentional zero `RenderTargetWriteMask`.
+fn parse_d3d12_blend_desc_bytes(bb: &[u8]) -> ParsedD3d12BlendDesc {
+    let mut out = ParsedD3d12BlendDesc {
+        blend_enable: [false; 8],
+        src_blend: [2; 8],
+        dst_blend: [1; 8],
+        blend_op: [1; 8],
+        src_blend_alpha: [2; 8],
+        dst_blend_alpha: [1; 8],
+        blend_op_alpha: [1; 8],
+        write_mask: [0xF; 8],
+    };
+    if bb.len() < 328 {
+        return out;
+    }
+    let independent = i32::from_le_bytes(bb[4..8].try_into().unwrap()) != 0;
+    for i in 0..8 {
+        let slot = if independent { i } else { 0 };
+        let o = 8 + slot * 40;
+        let en = i32::from_le_bytes(bb[o..o + 4].try_into().unwrap()) != 0;
+        let sb = u32::from_le_bytes(bb[o + 8..o + 12].try_into().unwrap());
+        let dbv = u32::from_le_bytes(bb[o + 12..o + 16].try_into().unwrap());
+        let bo = u32::from_le_bytes(bb[o + 16..o + 20].try_into().unwrap());
+        let sba = u32::from_le_bytes(bb[o + 20..o + 24].try_into().unwrap());
+        let dba = u32::from_le_bytes(bb[o + 24..o + 28].try_into().unwrap());
+        let boa = u32::from_le_bytes(bb[o + 28..o + 32].try_into().unwrap());
+        let wm = bb[o + 36];
+        let all_zero_default =
+            !en && sb == 0 && dbv == 0 && bo == 0 && sba == 0 && dba == 0 && boa == 0 && wm == 0;
+        out.blend_enable[i] = en;
+        out.src_blend[i] = if sb == 0 { 2 } else { sb };
+        out.dst_blend[i] = if dbv == 0 { 1 } else { dbv };
+        out.blend_op[i] = if bo == 0 { 1 } else { bo };
+        out.src_blend_alpha[i] = if sba == 0 { 2 } else { sba };
+        out.dst_blend_alpha[i] = if dba == 0 { 1 } else { dba };
+        out.blend_op_alpha[i] = if boa == 0 { 1 } else { boa };
+        out.write_mask[i] = if all_zero_default { 0xF } else { wm };
+    }
+    out
 }
 
 unsafe fn d3d12_dev_create_graphics_pso_impl(
@@ -10337,43 +10542,19 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
             let depth_bias = i32::from_le_bytes(rb[12..16].try_into().unwrap());
             let slope_scaled_depth_bias = f32::from_le_bytes(rb[20..24].try_into().unwrap());
 
-            let db = &desc.depth_stencil_state_bytes;
-            let depth_enable = i32::from_le_bytes(db[0..4].try_into().unwrap()) != 0;
-            let depth_write = u32::from_le_bytes(db[4..8].try_into().unwrap()) != 0;
-            let depth_func_raw = u32::from_le_bytes(db[8..12].try_into().unwrap());
-            let depth_func = if depth_func_raw == 0 {
-                2
-            } else {
-                depth_func_raw
-            };
+            let (
+                depth_enable,
+                depth_write,
+                depth_func,
+                stencil_enable,
+                stencil_read_mask,
+                stencil_write_mask,
+                front_stencil,
+                back_stencil,
+            ) = parse_d3d12_depth_stencil_bytes(&desc.depth_stencil_state_bytes);
+            let pso_sample_count = desc.sample_desc.count.max(1);
 
-            let bb = &desc.blend_state_bytes;
-            let mut blend_enable = [false; 8];
-            let mut src_blend = [2u32; 8];
-            let mut dst_blend = [1u32; 8];
-            let mut blend_op = [1u32; 8];
-            let mut src_blend_alpha = [2u32; 8];
-            let mut dst_blend_alpha = [1u32; 8];
-            let mut blend_op_alpha = [1u32; 8];
-            let mut write_mask = [0xFu8; 8];
-            for i in 0..8 {
-                let off = 8 + i * 40;
-                blend_enable[i] = i32::from_le_bytes(bb[off..off + 4].try_into().unwrap()) != 0;
-                let sb = u32::from_le_bytes(bb[off + 8..off + 12].try_into().unwrap());
-                let dbv = u32::from_le_bytes(bb[off + 12..off + 16].try_into().unwrap());
-                let bo = u32::from_le_bytes(bb[off + 16..off + 20].try_into().unwrap());
-                let sba = u32::from_le_bytes(bb[off + 20..off + 24].try_into().unwrap());
-                let dba = u32::from_le_bytes(bb[off + 24..off + 28].try_into().unwrap());
-                let boa = u32::from_le_bytes(bb[off + 28..off + 32].try_into().unwrap());
-                let wm = bb[off + 36];
-                src_blend[i] = if sb == 0 { 2 } else { sb };
-                dst_blend[i] = if dbv == 0 { 1 } else { dbv };
-                blend_op[i] = if bo == 0 { 1 } else { bo };
-                src_blend_alpha[i] = if sba == 0 { 2 } else { sba };
-                dst_blend_alpha[i] = if dba == 0 { 1 } else { dba };
-                blend_op_alpha[i] = if boa == 0 { 1 } else { boa };
-                write_mask[i] = if wm == 0 && sb == 0 { 0xF } else { wm };
-            }
+            let parsed_blend = parse_d3d12_blend_desc_bytes(&desc.blend_state_bytes);
 
             PipelineStateEntry {
                 is_compute: false,
@@ -10397,14 +10578,20 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 depth_write,
                 depth_func,
                 depth_bounds_test_enable: false,
-                blend_enable,
-                src_blend,
-                dst_blend,
-                blend_op,
-                src_blend_alpha,
-                dst_blend_alpha,
-                blend_op_alpha,
-                write_mask,
+                stencil_enable,
+                stencil_read_mask,
+                stencil_write_mask,
+                front_stencil,
+                back_stencil,
+                sample_count: pso_sample_count,
+                blend_enable: parsed_blend.blend_enable,
+                src_blend: parsed_blend.src_blend,
+                dst_blend: parsed_blend.dst_blend,
+                blend_op: parsed_blend.blend_op,
+                src_blend_alpha: parsed_blend.src_blend_alpha,
+                dst_blend_alpha: parsed_blend.dst_blend_alpha,
+                blend_op_alpha: parsed_blend.blend_op_alpha,
+                write_mask: parsed_blend.write_mask,
                 num_rts: desc.num_render_targets,
                 rtv_formats: desc.rtv_formats,
                 dsv_format: desc.dsv_format,
@@ -10498,6 +10685,12 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
                 depth_write: false,
                 depth_func: 2,
                 depth_bounds_test_enable: false,
+                stencil_enable: false,
+                stencil_read_mask: 0xFF,
+                stencil_write_mask: 0xFF,
+                front_stencil: D3d12ExecStencilOpDesc::default(),
+                back_stencil: D3d12ExecStencilOpDesc::default(),
+                sample_count: 1,
                 blend_enable: [false; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -10578,6 +10771,12 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
     let mut depth_func = 2u32;
     let mut depth_bounds_test_enable = false;
     let mut has_depth_stencil = false;
+    let mut stencil_enable = false;
+    let mut stencil_read_mask = 0xFFu8;
+    let mut stencil_write_mask = 0xFFu8;
+    let mut front_stencil = D3d12ExecStencilOpDesc::default();
+    let mut back_stencil = D3d12ExecStencilOpDesc::default();
+    let mut pso_sample_count = 1u32;
     let mut blend_enable = [false; 8];
     let mut src_blend = [2u32; 8];
     let mut dst_blend = [1u32; 8];
@@ -10645,24 +10844,15 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
             8 => {
                 if off + 332 <= limit {
                     let bb = std::slice::from_raw_parts(base.add(off + 4), 328);
-                    for i in 0..8 {
-                        let o = 8 + i * 40;
-                        blend_enable[i] = i32::from_le_bytes(bb[o..o + 4].try_into().unwrap()) != 0;
-                        let sb = u32::from_le_bytes(bb[o + 8..o + 12].try_into().unwrap());
-                        let dbv = u32::from_le_bytes(bb[o + 12..o + 16].try_into().unwrap());
-                        let bo = u32::from_le_bytes(bb[o + 16..o + 20].try_into().unwrap());
-                        let sba = u32::from_le_bytes(bb[o + 20..o + 24].try_into().unwrap());
-                        let dba = u32::from_le_bytes(bb[o + 24..o + 28].try_into().unwrap());
-                        let boa = u32::from_le_bytes(bb[o + 28..o + 32].try_into().unwrap());
-                        let wm = bb[o + 36];
-                        src_blend[i] = if sb == 0 { 2 } else { sb };
-                        dst_blend[i] = if dbv == 0 { 1 } else { dbv };
-                        blend_op[i] = if bo == 0 { 1 } else { bo };
-                        src_blend_alpha[i] = if sba == 0 { 2 } else { sba };
-                        dst_blend_alpha[i] = if dba == 0 { 1 } else { dba };
-                        blend_op_alpha[i] = if boa == 0 { 1 } else { boa };
-                        write_mask[i] = if wm == 0 && sb == 0 { 0xF } else { wm };
-                    }
+                    let pb = parse_d3d12_blend_desc_bytes(bb);
+                    blend_enable = pb.blend_enable;
+                    src_blend = pb.src_blend;
+                    dst_blend = pb.dst_blend;
+                    blend_op = pb.blend_op;
+                    src_blend_alpha = pb.src_blend_alpha;
+                    dst_blend_alpha = pb.dst_blend_alpha;
+                    blend_op_alpha = pb.blend_op_alpha;
+                    write_mask = pb.write_mask;
                 }
                 336
             }
@@ -10686,22 +10876,36 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
             11 => {
                 has_depth_stencil = true;
                 if off + 16 <= limit {
-                    let db = std::slice::from_raw_parts(base.add(off + 4), 12);
-                    depth_enable = i32::from_le_bytes(db[0..4].try_into().unwrap()) != 0;
-                    depth_write = u32::from_le_bytes(db[4..8].try_into().unwrap()) != 0;
-                    let df = u32::from_le_bytes(db[8..12].try_into().unwrap());
-                    depth_func = if df == 0 { 2 } else { df };
+                    let db_len = (limit - (off + 4)).min(52);
+                    let db = std::slice::from_raw_parts(base.add(off + 4), db_len);
+                    (
+                        depth_enable,
+                        depth_write,
+                        depth_func,
+                        stencil_enable,
+                        stencil_read_mask,
+                        stencil_write_mask,
+                        front_stencil,
+                        back_stencil,
+                    ) = parse_d3d12_depth_stencil_bytes(db);
                 }
                 56
             }
             21 => {
                 has_depth_stencil = true;
                 if off + 16 <= limit {
-                    let db = std::slice::from_raw_parts(base.add(off + 4), 12);
-                    depth_enable = i32::from_le_bytes(db[0..4].try_into().unwrap()) != 0;
-                    depth_write = u32::from_le_bytes(db[4..8].try_into().unwrap()) != 0;
-                    let df = u32::from_le_bytes(db[8..12].try_into().unwrap());
-                    depth_func = if df == 0 { 2 } else { df };
+                    let db_len = (limit - (off + 4)).min(52);
+                    let db = std::slice::from_raw_parts(base.add(off + 4), db_len);
+                    (
+                        depth_enable,
+                        depth_write,
+                        depth_func,
+                        stencil_enable,
+                        stencil_read_mask,
+                        stencil_write_mask,
+                        front_stencil,
+                        back_stencil,
+                    ) = parse_d3d12_depth_stencil_bytes(db);
                 }
                 if off + 60 <= limit {
                     let db_en = ptr::read_unaligned(base.add(off + 56).cast::<i32>());
@@ -10712,11 +10916,18 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
             26 => {
                 has_depth_stencil = true;
                 if off + 16 <= limit {
-                    let db = std::slice::from_raw_parts(base.add(off + 4), 12);
-                    depth_enable = i32::from_le_bytes(db[0..4].try_into().unwrap()) != 0;
-                    depth_write = u32::from_le_bytes(db[4..8].try_into().unwrap()) != 0;
-                    let df = u32::from_le_bytes(db[8..12].try_into().unwrap());
-                    depth_func = if df == 0 { 2 } else { df };
+                    let db_len = (limit - (off + 4)).min(56);
+                    let db = std::slice::from_raw_parts(base.add(off + 4), db_len);
+                    (
+                        depth_enable,
+                        depth_write,
+                        depth_func,
+                        stencil_enable,
+                        stencil_read_mask,
+                        stencil_write_mask,
+                        front_stencil,
+                        back_stencil,
+                    ) = parse_d3d12_depth_stencil2_bytes(db);
                 }
                 if off + 64 <= limit {
                     let db_en = ptr::read_unaligned(base.add(off + 60).cast::<i32>());
@@ -10737,7 +10948,13 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 dsv_format = ptr::read_unaligned(base.add(off + 4).cast::<u32>());
                 8
             }
-            17 => 16,
+            17 => {
+                if off + 16 <= limit {
+                    let sd = ptr::read_unaligned(base.add(off + 8).cast::<DxgiSampleDesc>());
+                    pso_sample_count = sd.count.max(1);
+                }
+                16
+            }
             9 | 13 | 14 | 18 | 20 => 8,
             _ => break,
         };
@@ -10909,6 +11126,12 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 depth_write,
                 depth_func,
                 depth_bounds_test_enable,
+                stencil_enable,
+                stencil_read_mask,
+                stencil_write_mask,
+                front_stencil,
+                back_stencil,
+                sample_count: pso_sample_count,
                 blend_enable,
                 src_blend,
                 dst_blend,
@@ -12339,6 +12562,12 @@ fn effective_heap_kind(props: &D3d12HeapProperties) -> u32 {
     }
 }
 
+fn heap_props_host_upload_capable(props: &D3d12HeapProperties, eff_heap_kind: u32) -> bool {
+    eff_heap_kind == 2
+        || eff_heap_kind == 4
+        || (props.kind == 4 && matches!(props.cpu_page_property, 2 | 3))
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn d3d12_dev_create_committed_resource_core(
     this: *mut GuestComObject,
@@ -12369,6 +12598,7 @@ unsafe fn d3d12_dev_create_committed_resource_core(
     }
     let heap = ptr::read_unaligned(p_heap_props);
     let eff_heap_kind = effective_heap_kind(&heap);
+    let host_upload_capable = heap_props_host_upload_capable(&heap, eff_heap_kind);
     let desc = ptr::read_unaligned(p_desc);
     let backing_len = resource_backing_len(&desc);
     let has_live_vk = obj
@@ -12415,6 +12645,7 @@ unsafe fn d3d12_dev_create_committed_resource_core(
         ResourceEntry {
             desc,
             heap_kind: eff_heap_kind,
+            host_upload_capable,
             dirty_from_cpu: false,
             current_state: initial_state,
             gpu_va,
@@ -13398,6 +13629,7 @@ unsafe fn d3d12_dev_create_heap_impl(
     }
     let desc = ptr::read_unaligned(p_desc);
     let eff_heap_kind = effective_heap_kind(&desc.properties);
+    let host_upload_capable = heap_props_host_upload_capable(&desc.properties, eff_heap_kind);
     let len = (desc.size_in_bytes as usize).clamp(4096, 128 * 1024 * 1024);
     let vram_charged_bytes = if eff_heap_kind == 1 {
         desc.size_in_bytes
@@ -13419,6 +13651,7 @@ unsafe fn d3d12_dev_create_heap_impl(
         HeapEntry {
             desc,
             heap_kind: eff_heap_kind,
+            host_upload_capable,
             data: Pin::new(vec![0u8; len].into_boxed_slice()),
             vram_charged_bytes,
             placed_ref_count: 0,
@@ -13489,6 +13722,7 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
         return E_INVALIDARG;
     };
     let heap_kind = heap.heap_kind;
+    let host_upload_capable = heap.host_upload_capable || matches!(heap_kind, 2 | 4);
     if (heap_offset as usize).saturating_add(needed) > heap.data.len() {
         return E_INVALIDARG;
     }
@@ -13506,6 +13740,7 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
         ResourceEntry {
             desc,
             heap_kind,
+            host_upload_capable,
             dirty_from_cpu: false,
             current_state: initial_state,
             gpu_va,
@@ -13631,6 +13866,7 @@ unsafe fn d3d12_dev_create_reserved_resource_core(
         ResourceEntry {
             desc,
             heap_kind: 1,
+            host_upload_capable: false,
             dirty_from_cpu: false,
             current_state: initial_state,
             gpu_va,
@@ -15918,6 +16154,30 @@ unsafe fn d3d12_cl1_om_set_depth_bounds_impl(this: *mut GuestComObject, min: f32
     record_cmd_op(this, RecordedD3d12Op::SetDepthBounds { min, max });
 }
 
+unsafe fn d3d12_cl_om_set_blend_factor_impl(
+    this: *mut GuestComObject,
+    blend_factor: *const [f32; 4],
+) {
+    let factor = if blend_factor.is_null() {
+        [0.0f32; 4]
+    } else {
+        ptr::read_unaligned(blend_factor)
+    };
+    record_cmd_op(this, RecordedD3d12Op::SetBlendFactor(factor));
+}
+
+unsafe fn d3d12_cl_om_set_stencil_ref_impl(this: *mut GuestComObject, stencil_ref: u32) {
+    record_cmd_op(this, RecordedD3d12Op::SetStencilRef(stencil_ref));
+}
+
+unsafe fn d3d12_cl9_om_set_front_and_back_stencil_ref_impl(
+    this: *mut GuestComObject,
+    front_stencil_ref: u32,
+    _back_stencil_ref: u32,
+) {
+    record_cmd_op(this, RecordedD3d12Op::SetStencilRef(front_stencil_ref));
+}
+
 unsafe fn d3d12_cl_ia_set_topology_impl(this: *mut GuestComObject, topology: u32) {
     record_cmd_op(this, RecordedD3d12Op::SetPrimitiveTopology(topology));
 }
@@ -16380,7 +16640,7 @@ unsafe fn d3d12_cl_om_set_render_targets_impl(
 unsafe fn d3d12_cl_clear_dsv_impl(
     this: *mut GuestComObject,
     dsv: D3d12CpuDescriptorHandle,
-    _clear_flags: u32,
+    clear_flags: u32,
     depth: f32,
     stencil: u8,
     _num_rects: u32,
@@ -16390,6 +16650,7 @@ unsafe fn d3d12_cl_clear_dsv_impl(
         this,
         RecordedD3d12Op::ClearDepthStencil {
             dsv_ptr: dsv.ptr,
+            clear_flags: (clear_flags & 0x3) as u8,
             depth,
             stencil,
         },
@@ -16758,6 +17019,9 @@ com_fn!(d3d12_cl6_dispatch_mesh(this: *mut GuestComObject, x: u32, y: u32, z: u3
 com_fn!(d3d12_cl5_rs_set_shading_rate(this: *mut GuestComObject, r: u32, c: *const [u32; 2]) => d3d12_cl5_rs_set_shading_rate_impl);
 com_fn!(d3d12_cl5_rs_set_shading_rate_image(this: *mut GuestComObject, img: *mut GuestComObject) => d3d12_cl5_rs_set_shading_rate_image_impl);
 com_fn!(d3d12_cl1_om_set_depth_bounds(this: *mut GuestComObject, min: f32, max: f32) => d3d12_cl1_om_set_depth_bounds_impl);
+com_fn!(d3d12_cl_om_set_blend_factor(this: *mut GuestComObject, blend_factor: *const [f32; 4]) => d3d12_cl_om_set_blend_factor_impl);
+com_fn!(d3d12_cl_om_set_stencil_ref(this: *mut GuestComObject, stencil_ref: u32) => d3d12_cl_om_set_stencil_ref_impl);
+com_fn!(d3d12_cl9_om_set_front_and_back_stencil_ref(this: *mut GuestComObject, front: u32, back: u32) => d3d12_cl9_om_set_front_and_back_stencil_ref_impl);
 unsafe fn d3d12_cl_copy_tiles_impl(
     this: *mut GuestComObject,
     p_tiled_resource: *mut GuestComObject,
@@ -17161,7 +17425,7 @@ unsafe fn d3d12_cl12_copy_resources_impl(
 
 unsafe fn d3d12_cl12_clear_bound_dsv_impl(
     this: *mut GuestComObject,
-    _clear_flags: u32,
+    clear_flags: u32,
     depth: f32,
     stencil: u8,
     _num_regions: u32,
@@ -17169,7 +17433,11 @@ unsafe fn d3d12_cl12_clear_bound_dsv_impl(
 ) {
     record_cmd_op(
         this,
-        RecordedD3d12Op::ClearBoundDepthStencilView { depth, stencil },
+        RecordedD3d12Op::ClearBoundDepthStencilView {
+            clear_flags: (clear_flags & 0x3) as u8,
+            depth,
+            stencil,
+        },
     );
 }
 
@@ -17434,7 +17702,7 @@ unsafe fn d3d12_res_map_impl(
     if entry.is_swapchain_backbuffer {
         return E_INVALIDARG;
     }
-    if entry.heap_kind != 3 {
+    if entry.heap_kind != 3 || entry.host_upload_capable {
         entry.dirty_from_cpu = true;
     }
     if let Some((heap_id, offset)) = entry.placed_heap {
@@ -17968,37 +18236,37 @@ static VTBL_D3D12_COMMAND_ALLOCATOR: ComVTable<9> = ComVTable([
 ]);
 
 static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<98> = ComVTable([
-    qi(),                                                                // 0
-    ar(),                                                                // 1
-    rl(),                                                                // 2
-    pd_get(),                                                            // 3
-    pd_set(),                                                            // 4
-    pd_set_iface(),                                                      // 5
-    s_hr(),                                                              // 6
-    gd(),                                                                // 7
-    d3d12_cl_get_type as *const () as *const c_void,                     // 8: GetType
-    d3d12_cl_close as *const () as *const c_void,                        // 9: Close
-    d3d12_cl_reset as *const () as *const c_void,                        // 10: Reset
-    d3d12_cl_clear_state as *const () as *const c_void,                  // 11: ClearState
-    d3d12_cl_draw_instanced as *const () as *const c_void,               // 12: DrawInstanced
-    d3d12_cl_draw_indexed_instanced as *const () as *const c_void,       // 13: DrawIndexedInstanced
-    d3d12_cl_dispatch as *const () as *const c_void,                     // 14: Dispatch
-    d3d12_cl_copy_buffer_region as *const () as *const c_void,           // 15: CopyBufferRegion
-    d3d12_cl_copy_texture_region as *const () as *const c_void,          // 16: CopyTextureRegion
-    d3d12_cl_copy_resource as *const () as *const c_void,                // 17: CopyResource
-    d3d12_cl_copy_tiles as *const () as *const c_void,                   // 18: CopyTiles
-    d3d12_cl_resolve_subresource as *const () as *const c_void,          // 19: ResolveSubresource
-    d3d12_cl_ia_set_topology as *const () as *const c_void, // 20: IASetPrimitiveTopology
-    d3d12_cl_rs_set_viewports as *const () as *const c_void, // 21: RSSetViewports
-    d3d12_cl_rs_set_scissors as *const () as *const c_void, // 22: RSSetScissorRects
-    s_vd(),                                                 // 23: OMSetBlendFactor
-    s_vd(),                                                 // 24: OMSetStencilRef
-    d3d12_cl_set_pso as *const () as *const c_void,         // 25: SetPipelineState
-    d3d12_cl_resource_barrier as *const () as *const c_void, // 26: ResourceBarrier
-    d3d12_cl_execute_bundle as *const () as *const c_void,  // 27: ExecuteBundle
-    d3d12_cl_set_descriptor_heaps as *const () as *const c_void, // 28: SetDescriptorHeaps
-    d3d12_cl_set_cmp_root_sig as *const () as *const c_void, // 29: SetComputeRootSignature
-    d3d12_cl_set_gfx_root_sig as *const () as *const c_void, // 30: SetGraphicsRootSignature
+    qi(),                                                                      // 0
+    ar(),                                                                      // 1
+    rl(),                                                                      // 2
+    pd_get(),                                                                  // 3
+    pd_set(),                                                                  // 4
+    pd_set_iface(),                                                            // 5
+    s_hr(),                                                                    // 6
+    gd(),                                                                      // 7
+    d3d12_cl_get_type as *const () as *const c_void,                           // 8: GetType
+    d3d12_cl_close as *const () as *const c_void,                              // 9: Close
+    d3d12_cl_reset as *const () as *const c_void,                              // 10: Reset
+    d3d12_cl_clear_state as *const () as *const c_void,                        // 11: ClearState
+    d3d12_cl_draw_instanced as *const () as *const c_void,                     // 12: DrawInstanced
+    d3d12_cl_draw_indexed_instanced as *const () as *const c_void, // 13: DrawIndexedInstanced
+    d3d12_cl_dispatch as *const () as *const c_void,               // 14: Dispatch
+    d3d12_cl_copy_buffer_region as *const () as *const c_void,     // 15: CopyBufferRegion
+    d3d12_cl_copy_texture_region as *const () as *const c_void,    // 16: CopyTextureRegion
+    d3d12_cl_copy_resource as *const () as *const c_void,          // 17: CopyResource
+    d3d12_cl_copy_tiles as *const () as *const c_void,             // 18: CopyTiles
+    d3d12_cl_resolve_subresource as *const () as *const c_void,    // 19: ResolveSubresource
+    d3d12_cl_ia_set_topology as *const () as *const c_void,        // 20: IASetPrimitiveTopology
+    d3d12_cl_rs_set_viewports as *const () as *const c_void,       // 21: RSSetViewports
+    d3d12_cl_rs_set_scissors as *const () as *const c_void,        // 22: RSSetScissorRects
+    d3d12_cl_om_set_blend_factor as *const () as *const c_void,    // 23: OMSetBlendFactor
+    d3d12_cl_om_set_stencil_ref as *const () as *const c_void,     // 24: OMSetStencilRef
+    d3d12_cl_set_pso as *const () as *const c_void,                // 25: SetPipelineState
+    d3d12_cl_resource_barrier as *const () as *const c_void,       // 26: ResourceBarrier
+    d3d12_cl_execute_bundle as *const () as *const c_void,         // 27: ExecuteBundle
+    d3d12_cl_set_descriptor_heaps as *const () as *const c_void,   // 28: SetDescriptorHeaps
+    d3d12_cl_set_cmp_root_sig as *const () as *const c_void,       // 29: SetComputeRootSignature
+    d3d12_cl_set_gfx_root_sig as *const () as *const c_void,       // 30: SetGraphicsRootSignature
     d3d12_cl_set_cmp_root_table as *const () as *const c_void, // 31: SetComputeRootDescriptorTable
     d3d12_cl_set_gfx_root_table as *const () as *const c_void, // 32: SetGraphicsRootDescriptorTable
     d3d12_cl_set_cmp_root_const as *const () as *const c_void, // 33: SetComputeRoot32BitConstant
@@ -18049,11 +18317,11 @@ static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<98> = ComVTable([
     d3d12_cl5_rs_set_shading_rate_image as *const () as *const c_void, // 78: RSSetShadingRateImage
     d3d12_cl6_dispatch_mesh as *const () as *const c_void, // 79: DispatchMesh
     d3d12_cl7_barrier as *const () as *const c_void,    // 80: ID3D12GraphicsCommandList7::Barrier
-    s_vd(),                                             // 81: OMSetFrontAndBackStencilRef
-    s_vd(),                                             // 82: RSSetDepthBias
-    s_vd(),                                             // 83: IASetIndexBufferStripCutValue
-    s_vd(),                                             // 84: SetProgram
-    s_vd(),                                             // 85: DispatchGraph
+    d3d12_cl9_om_set_front_and_back_stencil_ref as *const () as *const c_void, // 81: OMSetFrontAndBackStencilRef
+    s_vd(),                                                                    // 82: RSSetDepthBias
+    s_vd(),                                                // 83: IASetIndexBufferStripCutValue
+    s_vd(),                                                // 84: SetProgram
+    s_vd(),                                                // 85: DispatchGraph
     d3d12_cl11_wait_barrier as *const () as *const c_void, // 86: ID3D12GraphicsCommandList11::WaitBarrier
     d3d12_cl11_signal_barrier as *const () as *const c_void, // 87: ID3D12GraphicsCommandList11::SignalBarrier
     d3d12_cl12_copy_buffer_regions as *const () as *const c_void, // 88: ID3D12GraphicsCommandList12::CopyBufferRegions

@@ -89,10 +89,11 @@ pub use d3d12_vk_exec::{
     D3d12ExecResourceSpec, D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion,
     D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec,
     D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
-    D3d12ShaderContainerKind, D3d12VkExecutor, ExecCacheStats, SwapchainEventTuple,
-    D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_OCCLUSION,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
-    D3D12_QUERY_TYPE_TIMESTAMP, GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
+    D3d12ExecStencilOpDesc, D3d12ShaderContainerKind, D3d12VkExecutor, ExecCacheStats,
+    SwapchainEventTuple, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+    D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP,
+    GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 pub use deferred_mrt::{
     build_m6_deferred_scene_frame, build_m6_mipmapped_albedo_rgba8, deferred_lighting_ubo_vec4s,
