@@ -111,8 +111,9 @@ fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError
                     }
                     i += 1;
                 }
+                // Spec: HLSL/C 32-bit hex literals > 0x7FFF_FFFF are unsigned `uint`.
                 toks.push(Token {
-                    kind: if is_uint || raw > i64::MAX as u64 {
+                    kind: if is_uint || raw > i32::MAX as u64 {
                         TokKind::UintLit(raw)
                     } else {
                         TokKind::IntLit(raw as i64)
@@ -364,6 +365,7 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     struct_names: BTreeSet<String>,
+    default_row_major: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -467,14 +469,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<Ty, HlslCompileError> {
-        let mut row_major = false;
+        let mut row_major = self.default_row_major;
         loop {
             match &self.cur().kind {
                 TokKind::Ident(s) if s == "row_major" => {
                     row_major = true;
                     self.pos += 1;
                 }
-                TokKind::Ident(s) if matches!(s.as_str(), "column_major" | "const" | "uniform") => {
+                TokKind::Ident(s) if s == "column_major" => {
+                    row_major = false;
+                    self.pos += 1;
+                }
+                TokKind::Ident(s) if matches!(s.as_str(), "const" | "uniform") => {
                     self.pos += 1;
                 }
                 _ => break,
@@ -1473,6 +1479,7 @@ pub(crate) fn eval_const_i64(expr: &Expr) -> Option<i64> {
 pub(crate) fn parse_hlsl(
     src: &str,
     source_name: &str,
+    default_row_major: bool,
 ) -> Result<TranslationUnit, HlslCompileError> {
     let toks = tokenize(src, source_name)?;
     let mut p = Parser {
@@ -1480,6 +1487,7 @@ pub(crate) fn parse_hlsl(
         toks,
         pos: 0,
         struct_names: BTreeSet::new(),
+        default_row_major,
     };
     p.parse_translation_unit()
 }

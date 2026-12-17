@@ -97,9 +97,10 @@ pub fn compile_hlsl_to_dxbc(
     opts: &HlslCompileOptions<'_>,
 ) -> Result<Vec<u8>, HlslCompileError> {
     let target = ShaderTarget::parse(opts.target, opts.source_name)?;
-    let _ = opts.flags;
+    // Spec: d3dcompiler.h `D3DCOMPILE_PACK_MATRIX_ROW_MAJOR = 0x0000_0008`
+    let default_row_major = (opts.flags & 0x0000_0008) != 0;
     let expanded = preproc::preprocess(source, opts.source_name, opts.defines)?;
-    let tu = parser::parse_hlsl(&expanded, opts.source_name)?;
+    let tu = parser::parse_hlsl(&expanded, opts.source_name, default_row_major)?;
     lower::Lowerer::compile_entry(tu, opts.source_name, opts.entry_point, target)
 }
 
@@ -329,5 +330,266 @@ mod tests {
             .bindings
             .iter()
             .any(|b| b.spirv_binding == crate::spirv_binding_for_uav(0)));
+    }
+
+    fn extract_shex_words(dxbc: &[u8]) -> Vec<u32> {
+        let chunk_count = u32::from_le_bytes(dxbc[28..32].try_into().unwrap()) as usize;
+        for i in 0..chunk_count {
+            let off_pos = 32 + i * 4;
+            let off = u32::from_le_bytes(dxbc[off_pos..off_pos + 4].try_into().unwrap()) as usize;
+            let fourcc = &dxbc[off..off + 4];
+            let len = u32::from_le_bytes(dxbc[off + 4..off + 8].try_into().unwrap()) as usize;
+            if fourcc == b"SHEX" {
+                let body = &dxbc[off + 8..off + 8 + len];
+                return body
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+            }
+        }
+        panic!("SHEX chunk not found in DXBC container");
+    }
+
+    #[test]
+    fn preproc_nested_fn_macros_and_empty_define() {
+        let hlsl = r#"
+            #define MAX2(a, b) ((a) > (b) ? (a) : (b))
+            EMPTY_TAG float4 PS_Main(float4 p : SV_Position) : SV_Target {
+                float m = MAX2(p.x, MAX2(p.y, p.z));
+                return float4(m, m, m, 1.0f);
+            }
+        "#;
+        let defs = vec![HlslDefine {
+            name: "EMPTY_TAG".to_owned(),
+            value: String::new(),
+        }];
+        compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &defs);
+    }
+
+    #[test]
+    fn pack_matrix_row_major_flag_sets_default_layout() {
+        let hlsl = r#"
+            cbuffer Mats : register(b0) {
+                float4x4 m_default;
+                column_major float4x4 m_col;
+                row_major float4x4 m_row;
+            };
+            float4 VS_Main(float4 p : POSITION) : SV_Position {
+                return mul(mul(p, m_default), m_col) + mul(p, m_row);
+            }
+        "#;
+        let tu_row = parser::parse_hlsl(hlsl, "test.hlsl", true).expect("parse row_major default");
+        let cb = match &tu_row.decls[0] {
+            ast::TopDecl::CBuffer(c) => c,
+            other => panic!("expected CBuffer, got {other:?}"),
+        };
+        let is_row_major = |f: &ast::FieldDecl| match f.ty {
+            ast::Ty::Mat { row_major, .. } => row_major,
+            ref other => panic!("expected matrix type, got {other:?}"),
+        };
+        assert!(
+            is_row_major(&cb.fields[0]),
+            "default matrix must be row_major when flag set"
+        );
+        assert!(
+            !is_row_major(&cb.fields[1]),
+            "explicit column_major must override flag"
+        );
+        assert!(
+            is_row_major(&cb.fields[2]),
+            "explicit row_major must stay row_major"
+        );
+
+        let dxbc = compile_hlsl_to_dxbc(
+            hlsl,
+            &HlslCompileOptions {
+                source_name: "test.hlsl",
+                entry_point: "VS_Main",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0x0000_0008, // D3DCOMPILE_PACK_MATRIX_ROW_MAJOR
+            },
+        )
+        .expect("compile with D3DCOMPILE_PACK_MATRIX_ROW_MAJOR");
+        let container = parse_dxbc_container(&dxbc).expect("parse_dxbc_container must succeed");
+        let spirv = lower_dxbc_to_spirv(&container, "VS_Main", WaveTarget::Wave32, None)
+            .expect("translate to SPIR-V");
+        validate_spirv(&spirv.spirv.words).expect("valid SPIR-V");
+    }
+
+    #[test]
+    fn hex_literal_above_i32_max_is_unsigned_uint() {
+        let hlsl = r#"
+            RWStructuredBuffer<uint> out_buf : register(u0);
+            [numthreads(1, 1, 1)]
+            void CS_Main() {
+                uint v = 0x80000000 >> 1;
+                out_buf[0] = v;
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            hlsl,
+            &HlslCompileOptions {
+                source_name: "test.hlsl",
+                entry_point: "CS_Main",
+                target: "cs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile hex uint shift");
+        let words = extract_shex_words(&dxbc);
+        // OP_USHR = 0x55, OP_ISHR = 0x2A
+        assert!(
+            words.iter().any(|&w| (w & 0x7FF) == 0x55),
+            "0x80000000 >> 1 must emit unsigned OP_USHR (0x55)"
+        );
+        assert!(
+            !words.iter().any(|&w| (w & 0x7FF) == 0x2A),
+            "0x80000000 >> 1 must not emit signed OP_ISHR (0x2A)"
+        );
+        compile_and_validate_spirv(hlsl, "CS_Main", "cs_5_0", &[]);
+    }
+
+    #[test]
+    fn static_const_globals_and_arrays_are_initialized() {
+        let hlsl = r#"
+            static const float kScale = 0.5f;
+            static const float kDoubled = kScale * 2.0f;
+            static const float2 kOffsets[2] = {
+                float2(1.0f, 0.0f),
+                float2(0.0f, 1.0f)
+            };
+            float4 PS_Main(float4 p : SV_Position) : SV_Target {
+                float2 uv = p.xy * kDoubled + kOffsets[0] + kOffsets[1];
+                return float4(uv, kScale, 1.0f);
+            }
+        "#;
+        compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
+    }
+
+    #[test]
+    fn continue_in_for_and_do_while_and_unroll_bailout() {
+        let hlsl = r#"
+            float4 PS_Main(float4 p : SV_Position) : SV_Target {
+                float acc = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    if (i == 1) continue;
+                    acc += float(i);
+                }
+                int j = 0;
+                do {
+                    j += 1;
+                    if (j == 2) continue;
+                    acc += float(j);
+                } while (j < 4);
+                [unroll]
+                for (int k = 0; k < 4; ++k) {
+                    if (p.x > float(k)) break;
+                    acc += float(k);
+                }
+                return float4(acc, acc, acc, 1.0f);
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            hlsl,
+            &HlslCompileOptions {
+                source_name: "test.hlsl",
+                entry_point: "PS_Main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile loop continue & unroll bailout");
+        let words = extract_shex_words(&dxbc);
+        // All 3 loops must remain structured OP_LOOP (0x30) since the [unroll] loop has `break`.
+        let loop_count = words.iter().filter(|&&w| (w & 0x7FF) == 0x30).count();
+        assert_eq!(
+            loop_count, 3,
+            "all 3 loops (including [unroll] with break) must lower to OP_LOOP"
+        );
+        compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
+    }
+
+    #[test]
+    fn float_rem_assign_emits_float_math_not_idiv() {
+        let hlsl = r#"
+            float4 PS_Main(float4 p : SV_Position) : SV_Target {
+                float x = p.x;
+                x %= 2.0f;
+                return float4(x, x, x, 1.0f);
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            hlsl,
+            &HlslCompileOptions {
+                source_name: "test.hlsl",
+                entry_point: "PS_Main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile float %=");
+        let words = extract_shex_words(&dxbc);
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_ROUND_Z)),
+            "float %= must emit OP_ROUND_Z"
+        );
+        assert!(
+            !words
+                .iter()
+                .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_UDIV)),
+            "float %= must not fall through to integer OP_UDIV"
+        );
+        compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
+    }
+
+    #[test]
+    fn compute_memory_barriers_emit_distinct_sm5_sync_flags() {
+        let hlsl = r#"
+            RWStructuredBuffer<uint> out_buf : register(u0);
+            groupshared uint s_val[1];
+            [numthreads(1, 1, 1)]
+            void CS_Main(uint3 gtid : SV_GroupThreadID) {
+                s_val[0] = gtid.x;
+                GroupMemoryBarrierWithGroupSync();
+                AllMemoryBarrier();
+                DeviceMemoryBarrierWithGroupSync();
+                out_buf[0] = s_val[0];
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            hlsl,
+            &HlslCompileOptions {
+                source_name: "test.hlsl",
+                entry_point: "CS_Main",
+                target: "cs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile compute barriers");
+        let words = extract_shex_words(&dxbc);
+        // Spec: D3D11_SB_OPCODE_SYNC (0xBE), length=1 (bit 24):
+        // GroupMemoryBarrierWithGroupSync  = threads(11) | tgsm(12)               = 0x0100_18BE
+        // AllMemoryBarrier                 = tgsm(12)    | uav_global(14)         = 0x0100_50BE
+        // DeviceMemoryBarrierWithGroupSync = threads(11) | uav_global(14)         = 0x0100_48BE
+        assert!(
+            words.contains(&0x0100_18BE),
+            "expected GroupMemoryBarrierWithGroupSync token 0x0100_18BE"
+        );
+        assert!(
+            words.contains(&0x0100_50BE),
+            "expected AllMemoryBarrier token 0x0100_50BE"
+        );
+        assert!(
+            words.contains(&0x0100_48BE),
+            "expected DeviceMemoryBarrierWithGroupSync token 0x0100_48BE"
+        );
+        compile_and_validate_spirv(hlsl, "CS_Main", "cs_5_0", &[]);
     }
 }

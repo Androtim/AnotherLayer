@@ -103,6 +103,13 @@ struct InlineFnCtx {
     in_loop_depth: usize,
 }
 
+#[derive(Clone)]
+enum LoopContinueAction {
+    Direct,
+    ForStep(Option<Expr>),
+    DoWhileCond { cond: Expr, span: Span },
+}
+
 pub(crate) struct Lowerer<'a> {
     pub source_name: &'a str,
     #[allow(dead_code)]
@@ -120,6 +127,7 @@ pub(crate) struct Lowerer<'a> {
     pub used_cbs: BTreeSet<usize>,
     pub used_resources: BTreeSet<String>,
     pub used_tgsms: BTreeSet<String>,
+    pub used_static_globals: BTreeSet<String>,
 
     // SM5 builder & register pool
     pub sm5: Sm5Builder,
@@ -131,6 +139,7 @@ pub(crate) struct Lowerer<'a> {
     pub entry_outputs: Vec<SigField>,
     pub compute_sys_regs: BTreeMap<String, (Reg, Ty)>,
     inline_stack: Vec<InlineFnCtx>,
+    loop_continue_stack: Vec<LoopContinueAction>,
 }
 
 pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
@@ -501,6 +510,7 @@ impl<'a> Lowerer<'a> {
             used_cbs: BTreeSet::new(),
             used_resources: BTreeSet::new(),
             used_tgsms: BTreeSet::new(),
+            used_static_globals: BTreeSet::new(),
             sm5: Sm5Builder::new(),
             next_temp: 0,
             free_temps: Vec::new(),
@@ -508,6 +518,7 @@ impl<'a> Lowerer<'a> {
             entry_outputs: Vec::new(),
             compute_sys_regs: BTreeMap::new(),
             inline_stack: Vec::new(),
+            loop_continue_stack: Vec::new(),
         })
     }
 
@@ -531,11 +542,20 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        for g in &self.static_globals {
-            if referenced_idents.contains(&g.name) {
-                if let Some(init) = &g.init {
-                    collect_expr_idents(init, &mut referenced_idents);
+        loop {
+            let mut added = false;
+            for g in &self.static_globals {
+                if referenced_idents.contains(&g.name)
+                    && self.used_static_globals.insert(g.name.clone())
+                {
+                    added = true;
+                    if let Some(init) = &g.init {
+                        collect_expr_idents(init, &mut referenced_idents);
+                    }
                 }
+            }
+            if !added {
+                break;
             }
         }
         for id in &referenced_idents {
@@ -1160,7 +1180,11 @@ impl<'a> Lowerer<'a> {
                     );
                     self.free_val(&cb);
                 }
-                self.lower_stmt(body)?;
+                self.loop_continue_stack
+                    .push(LoopContinueAction::ForStep(step.clone()));
+                let body_res = self.lower_stmt(body);
+                self.loop_continue_stack.pop();
+                body_res?;
                 if let Some(se) = step {
                     let sv = self.eval_expr(se)?;
                     self.free_val(&sv);
@@ -1201,7 +1225,10 @@ impl<'a> Lowerer<'a> {
                     &[Op::src_r(cb.regs[0], [0, 0, 0, 0])],
                 );
                 self.free_val(&cb);
-                self.lower_stmt(body)?;
+                self.loop_continue_stack.push(LoopContinueAction::Direct);
+                let body_res = self.lower_stmt(body);
+                self.loop_continue_stack.pop();
+                body_res?;
                 self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
                 if let Some(ctx) = self.inline_stack.last_mut() {
                     ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
@@ -1213,7 +1240,14 @@ impl<'a> Lowerer<'a> {
                     ctx.in_loop_depth += 1;
                 }
                 self.sm5.emit_body(OP_LOOP, false, false, &[]);
-                self.lower_stmt(body)?;
+                self.loop_continue_stack
+                    .push(LoopContinueAction::DoWhileCond {
+                        cond: cond.clone(),
+                        span: *span,
+                    });
+                let body_res = self.lower_stmt(body);
+                self.loop_continue_stack.pop();
+                body_res?;
                 let cv = self.eval_expr(cond)?;
                 let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
                 self.free_val(&cv);
@@ -1273,6 +1307,29 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             Stmt::Continue(_) => {
+                // Spec: HLSL `continue` in `for` executes the loop increment expression before
+                // jumping to the next iteration, and in `do { ... } while (cond)` evaluates the
+                // loop condition before continuing (otherwise SM5 `OP_CONTINUE` jumps straight
+                // to `OP_LOOP` and skips both).
+                match self.loop_continue_stack.last().cloned() {
+                    Some(LoopContinueAction::ForStep(Some(se))) => {
+                        let sv = self.eval_expr(&se)?;
+                        self.free_val(&sv);
+                    }
+                    Some(LoopContinueAction::DoWhileCond { cond, span }) => {
+                        let cv = self.eval_expr(&cond)?;
+                        let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), span)?;
+                        self.free_val(&cv);
+                        self.sm5.emit_body(
+                            OP_BREAKC,
+                            false,
+                            false,
+                            &[Op::src_r(cb.regs[0], [0, 0, 0, 0])],
+                        );
+                        self.free_val(&cb);
+                    }
+                    _ => {}
+                }
                 self.sm5.emit_body(OP_CONTINUE, false, false, &[]);
                 Ok(())
             }
@@ -3299,6 +3356,25 @@ impl<'a> Lowerer<'a> {
                     self.sm5
                         .emit_body(OP_UDIV, false, false, &[Op::null(), dst, sa, sb]);
                 }
+                (BinaryOp::Rem, ScalarTy::Float) => {
+                    // Spec: HLSL floating-point `%` / `%=` computes `a - b * trunc(a / b)`.
+                    let q = self.alloc_temp();
+                    self.sm5
+                        .emit_body(OP_DIV, false, false, &[Op::dst_r(q, mask), sa, sb]);
+                    self.sm5.emit_body(
+                        OP_ROUND_Z,
+                        false,
+                        false,
+                        &[Op::dst_r(q, mask), Op::src_r(q, [0, 1, 2, 3])],
+                    );
+                    self.sm5.emit_body(
+                        OP_MAD,
+                        false,
+                        false,
+                        &[dst, Op::src_r(q, [0, 1, 2, 3]).with_neg(), sb, sa],
+                    );
+                    self.free_regs(&[q]);
+                }
                 (BinaryOp::BitAnd, _) => self.sm5.emit_body(OP_AND, false, false, &[dst, sa, sb]),
                 (BinaryOp::BitOr, _) => self.sm5.emit_body(OP_OR, false, false, &[dst, sa, sb]),
                 (BinaryOp::BitXor, _) => self.sm5.emit_body(OP_XOR, false, false, &[dst, sa, sb]),
@@ -3518,6 +3594,28 @@ impl<'a> Lowerer<'a> {
                     );
                 }
             }
+        }
+
+        // Spec: HLSL `static` / `static const` global variables have shader-local storage
+        // initialized before entry-point execution.
+        let reachable_statics: Vec<GlobalVarDecl> = l
+            .static_globals
+            .iter()
+            .filter(|g| l.used_static_globals.contains(&g.name))
+            .cloned()
+            .collect();
+        for g in reachable_statics {
+            let full_ty = if let Some(len) = g.array_len {
+                Ty::Array(Box::new(g.ty.clone()), len)
+            } else {
+                g.ty.clone()
+            };
+            let val = if let Some(init_e) = &g.init {
+                l.eval_init(&full_ty, init_e)?
+            } else {
+                l.make_zero_val(&full_ty)
+            };
+            l.insert_var(g.name, val);
         }
 
         l.lower_stmt_list(&entry.body)?;
@@ -3895,6 +3993,10 @@ fn try_unroll_for(
         _ => return None,
     };
 
+    if stmt_blocks_unroll(body, &var_name, false, false) {
+        return None;
+    }
+
     let mut out = Vec::new();
     let mut cur = start_val;
     let mut iters = 0usize;
@@ -3918,6 +4020,127 @@ fn try_unroll_for(
         iters += 1;
     }
     Some(out)
+}
+
+/// Returns true if `body` cannot be safely unrolled by naive iteration-variable
+/// substitution: e.g. `break`/`continue` targeting the enclosing `for` loop,
+/// or any mutation/shadowing of the induction variable `var_name`.
+fn stmt_blocks_unroll(
+    s: &Stmt,
+    var_name: &str,
+    in_nested_loop: bool,
+    in_nested_switch: bool,
+) -> bool {
+    match s {
+        Stmt::Break(_) => !in_nested_loop && !in_nested_switch,
+        Stmt::Continue(_) => !in_nested_loop,
+        Stmt::Block(ss) => ss
+            .iter()
+            .any(|x| stmt_blocks_unroll(x, var_name, in_nested_loop, in_nested_switch)),
+        Stmt::VarDecl { items, .. } => items.iter().any(|it| {
+            it.name == var_name
+                || it
+                    .init
+                    .as_ref()
+                    .is_some_and(|e| expr_mutates_var(e, var_name))
+        }),
+        Stmt::Expr(e) => expr_mutates_var(e, var_name),
+        Stmt::If {
+            cond,
+            then_br,
+            else_br,
+            ..
+        } => {
+            expr_mutates_var(cond, var_name)
+                || stmt_blocks_unroll(then_br, var_name, in_nested_loop, in_nested_switch)
+                || else_br.as_deref().is_some_and(|eb| {
+                    stmt_blocks_unroll(eb, var_name, in_nested_loop, in_nested_switch)
+                })
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            let init_blocks = match init {
+                ForInit::Empty => false,
+                ForInit::Expr(e) => expr_mutates_var(e, var_name),
+                ForInit::VarDecl { items, .. } => items.iter().any(|it| {
+                    it.name == var_name
+                        || it
+                            .init
+                            .as_ref()
+                            .is_some_and(|e| expr_mutates_var(e, var_name))
+                }),
+            };
+            init_blocks
+                || cond.as_ref().is_some_and(|e| expr_mutates_var(e, var_name))
+                || step.as_ref().is_some_and(|e| expr_mutates_var(e, var_name))
+                || stmt_blocks_unroll(body, var_name, true, in_nested_switch)
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+            expr_mutates_var(cond, var_name)
+                || stmt_blocks_unroll(body, var_name, true, in_nested_switch)
+        }
+        Stmt::Switch { expr, cases, .. } => {
+            expr_mutates_var(expr, var_name)
+                || cases.iter().any(|(_, stmts)| {
+                    stmts
+                        .iter()
+                        .any(|x| stmt_blocks_unroll(x, var_name, in_nested_loop, true))
+                })
+        }
+        Stmt::Return(e, _) => e.as_ref().is_some_and(|x| expr_mutates_var(x, var_name)),
+        Stmt::Discard(_) | Stmt::Empty => false,
+    }
+}
+
+fn expr_mutates_var(e: &Expr, var_name: &str) -> bool {
+    match &e.kind {
+        ExprKind::Assign(_, lhs, rhs) => {
+            expr_lvalue_base_is(lhs, var_name)
+                || expr_mutates_var(lhs, var_name)
+                || expr_mutates_var(rhs, var_name)
+        }
+        ExprKind::Unary(
+            UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec,
+            inner,
+        ) => expr_lvalue_base_is(inner, var_name) || expr_mutates_var(inner, var_name),
+        ExprKind::Unary(_, inner) | ExprKind::Cast(_, inner) | ExprKind::Member(inner, _) => {
+            expr_mutates_var(inner, var_name)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            expr_mutates_var(a, var_name) || expr_mutates_var(b, var_name)
+        }
+        ExprKind::Ternary(c, t, f) => {
+            expr_mutates_var(c, var_name)
+                || expr_mutates_var(t, var_name)
+                || expr_mutates_var(f, var_name)
+        }
+        ExprKind::Construct(_, args) | ExprKind::InitList(args) | ExprKind::Call(_, args) => {
+            args.iter().any(|a| expr_mutates_var(a, var_name))
+        }
+        ExprKind::MethodCall(obj, _, args) => {
+            expr_mutates_var(obj, var_name) || args.iter().any(|a| expr_mutates_var(a, var_name))
+        }
+        ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::UintLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::Ident(_) => false,
+    }
+}
+
+fn expr_lvalue_base_is(e: &Expr, var_name: &str) -> bool {
+    match &e.kind {
+        ExprKind::Ident(n) => n == var_name,
+        ExprKind::Member(inner, _) | ExprKind::Index(inner, _) => {
+            expr_lvalue_base_is(inner, var_name)
+        }
+        _ => false,
+    }
 }
 
 fn subst_ident_expr(e: &Expr, name: &str, val: i64) -> Expr {

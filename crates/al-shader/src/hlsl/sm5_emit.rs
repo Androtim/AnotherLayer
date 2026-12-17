@@ -405,9 +405,9 @@ impl Sm5Builder {
         self.body.extend_from_slice(&buf);
     }
 
-    pub fn emit_sync(&mut self) {
-        // `sync_g_t`: threadGroupSharedMemory (1<<11) | threadGroupSync (1<<12) = 0x1800
-        self.body.push(0x0100_18BE);
+    // Spec: d3d11TokenizedProgramFormat.hpp `D3D11_SB_OPCODE_SYNC = 0xBE`
+    pub fn emit_sync(&mut self, flags: u32) {
+        self.body.push(0x0100_00BE | (flags & 0x00FF_F800));
     }
 
     pub fn finish_shex(self, program_type: u16, num_temps: u32) -> Vec<u8> {
