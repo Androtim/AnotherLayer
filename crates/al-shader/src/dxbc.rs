@@ -1815,7 +1815,7 @@ pub(crate) fn compile_dxbc_container_with_cache(
     } else if has_dxil {
         let (dxil_stage, _wg, _bindings) =
             crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;
-        (dxil_stage, "DXBC-DXIL-V1")
+        (dxil_stage, "DXBC-DXIL-V2")
     } else {
         return Err(AlError::parse(
             "shader::dxbc",

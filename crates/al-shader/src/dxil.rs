@@ -3281,7 +3281,7 @@ pub fn extract_dxil_spirv_bindings_and_wg(
         &container.input_signature,
         &container.output_signature,
     )?;
-    let bindings = collect_dxil_bindings(&module);
+    let bindings = collect_dxil_bindings(&module)?;
     Ok((module.stage, module.workgroup_size, bindings))
 }
 
@@ -3300,34 +3300,95 @@ fn resolve_const_u32_in_values(val_id: usize, func_values: &[LlvmValue]) -> Opti
     }
 }
 
-fn find_handle_reg_in_func(func: &ParsedFunction, val_id: usize, expected_cls: u32) -> Option<u32> {
-    for blk in &func.blocks {
-        for inst in blk {
-            if let IrInstruction::Call {
-                res_id: Some(rid),
-                callee_name,
-                args,
-                ..
-            } = inst
-            {
-                if *rid == val_id
-                    && !callee_name.starts_with("dx.op.createHandleFromHeap")
-                    && callee_name.starts_with("dx.op.createHandle")
-                {
-                    let cls = args
-                        .get(1)
-                        .and_then(|&a| resolve_const_u32_in_values(a, &func.values));
-                    let reg = args
-                        .get(3)
-                        .and_then(|&a| resolve_const_u32_in_values(a, &func.values));
-                    if cls == Some(expected_cls) {
-                        return reg;
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#createhandlefrombinding
+// Reflection and lowering must agree on both the absolute index and the NonUniform flag.
+fn decode_register_handle(
+    opcode: u32,
+    args: &[usize],
+    values: &[LlvmValue],
+    resources: &[DxilResDesc],
+) -> Result<DxilLoweredVal, AlError> {
+    let constant = |id| resolve_const_u32_in_values(id, values);
+    let class_of = |raw| match raw {
+        0 => Ok(DxilResClass::Srv),
+        1 => Ok(DxilResClass::Uav),
+        2 => Ok(DxilResClass::Cbv),
+        3 => Ok(DxilResClass::Sampler),
+        _ => Err(AlError::parse(
+            "shader::dxil",
+            format!("invalid resource class {raw}"),
+        )),
+    };
+    let (class, resource, index_val_id, flag, base) = match (opcode, args) {
+        (DXOP_CREATE_HANDLE_FROM_BINDING, &[_, binding, index, flag]) => {
+            let (lower, upper, space, cls) = decode_dxil_res_bind(binding, values)?;
+            let class = class_of(cls)?;
+            // ResBind uses an inclusive upper bound. An unbounded declaration has
+            // UINT_MAX for both the size in metadata and the upper bound in ResBind.
+            let resource = resources.iter().find(|r| {
+                r.class == class
+                    && r.reg == lower
+                    && r.space == space
+                    && if r.range_size == u32::MAX {
+                        upper == u32::MAX
+                    } else {
+                        r.range_size.checked_sub(1) == Some(upper - lower)
                     }
-                }
+            });
+            // With no metadata we can infer a single register, but not the descriptor
+            // array type. Treating the range as a scalar would silently lose its index.
+            if resource.is_none() && (lower != upper || !resources.is_empty()) {
+                let message = format!(
+                    "ResBind {class:?} space {space} [{lower}, {upper}] does not match dx.resources"
+                );
+                return Err(AlError::parse("shader::dxil", message));
             }
+            (class, resource, index, flag, lower)
+        }
+        // Older synthetic createHandleFromBinding fixtures use the five-argument createHandle layout.
+        (DXOP_CREATE_HANDLE | DXOP_CREATE_HANDLE_FROM_BINDING, &[_, cls, range, index, flag]) => {
+            let class = class_of(constant(cls).ok_or_else(|| {
+                AlError::parse("shader::dxil", "expected constant resource class")
+            })?)?;
+            let range_id = constant(range)
+                .ok_or_else(|| AlError::parse("shader::dxil", "expected constant range ID"))?;
+            let resource = resources
+                .iter()
+                .find(|r| r.class == class && r.range_id == range_id);
+            (class, resource, index, flag, 0)
+        }
+        _ => {
+            return Err(AlError::parse(
+                "shader::dxil",
+                "invalid register handle operands",
+            ))
+        }
+    };
+    let non_uniform = match constant(flag) {
+        Some(0) => false,
+        Some(1 | u32::MAX) => true, // LLVM i1 true can be sign-extended.
+        _ => {
+            return Err(AlError::parse(
+                "shader::dxil",
+                "expected constant i1 NonUniform flag",
+            ))
+        }
+    };
+    let mut reg = constant(index_val_id).unwrap_or(base);
+    if let Some(r) = resource {
+        if class == DxilResClass::Srv && !matches!(r.shape, 10..=12 | 16) && r.range_size > 1 {
+            return Ok(DxilLoweredVal::TextureArrayHandle {
+                base_reg: r.reg,
+                index_val_id,
+                non_uniform,
+            });
+        }
+        // The exclusive upper bound can overflow for unbounded ranges starting above zero.
+        if reg < r.reg || reg - r.reg >= r.range_size.max(1) {
+            reg = r.reg;
         }
     }
-    None
+    Ok(DxilLoweredVal::Handle { class, reg })
 }
 
 #[derive(Default)]
@@ -3355,7 +3416,7 @@ fn resolve_dxil_resource_slots_scoped(
     func: Option<&ParsedFunction>,
     is_library_entry: bool,
     local_cbv_byte_offsets: &BTreeMap<u32, u32>,
-) -> ResolvedDxilResourceSlots {
+) -> Result<ResolvedDxilResourceSlots, AlError> {
     let mut slots = ResolvedDxilResourceSlots::default();
     let mut tex_array_ranges: Vec<(u32, u32)> = Vec::new();
     let used_res_indices: Option<BTreeSet<usize>> = if is_library_entry {
@@ -3436,99 +3497,91 @@ fn resolve_dxil_resource_slots_scoped(
     };
 
     if let Some(func) = func {
-        for blk in &func.blocks {
-            for inst in blk {
-                if let IrInstruction::Call {
-                    callee_name, args, ..
-                } = inst
-                {
-                    if !callee_name.starts_with("dx.op.createHandleFromHeap")
-                        && callee_name.starts_with("dx.op.createHandle")
-                    {
-                        let cls = args
-                            .get(1)
-                            .and_then(|&id| resolve_const_u32_in_values(id, &func.values));
-                        let range_id = args
-                            .get(2)
-                            .and_then(|&id| resolve_const_u32_in_values(id, &func.values));
-                        let reg = args
-                            .get(3)
-                            .and_then(|&id| resolve_const_u32_in_values(id, &func.values));
-                        if cls == Some(0) {
-                            if let Some(rid) = range_id {
-                                if let Some(res) = resources.iter().find(|r| {
-                                    r.class == DxilResClass::Srv
-                                        && !matches!(r.shape, 10..=12)
-                                        && r.range_size > 1
-                                        && r.range_id == rid
-                                }) {
-                                    let nu = args
-                                        .get(4)
-                                        .and_then(|&id| {
-                                            resolve_const_u32_in_values(id, &func.values)
-                                        })
-                                        .unwrap_or(0)
-                                        != 0;
-                                    if nu {
-                                        slots.tex_array_non_uniform.insert(res.reg);
-                                    }
-                                }
-                            }
+        // Index definitions once, independent of block order, instead of rescanning for each use.
+        let mut handles = BTreeMap::new();
+        for inst in func.blocks.iter().flatten() {
+            let IrInstruction::Call {
+                res_id: Some(id),
+                callee_name,
+                args,
+                ..
+            } = inst
+            else {
+                continue;
+            };
+            if !callee_name.starts_with("dx.op.createHandle") {
+                continue;
+            }
+            let opcode = args
+                .first()
+                .and_then(|&id| resolve_const_u32_in_values(id, &func.values))
+                .unwrap_or_else(|| infer_dxop_from_name(callee_name));
+            if !matches!(opcode, DXOP_CREATE_HANDLE | DXOP_CREATE_HANDLE_FROM_BINDING) {
+                continue;
+            }
+            match decode_register_handle(opcode, args, &func.values, resources)? {
+                DxilLoweredVal::TextureArrayHandle {
+                    base_reg,
+                    non_uniform: true,
+                    ..
+                } => {
+                    slots.tex_array_non_uniform.insert(base_reg);
+                }
+                DxilLoweredVal::Handle { class, reg } => {
+                    handles.insert(*id, (class, reg));
+                    match class {
+                        DxilResClass::Srv
+                            if !slots.srv_buf_slots.contains_key(&reg)
+                                && !slots.accel_slots.contains(&reg)
+                                && !in_tex_array(reg) =>
+                        {
+                            slots.tex_slots.insert(reg);
                         }
-                        if let (Some(c), Some(r)) = (cls, reg) {
-                            match c {
-                                0 if !slots.srv_buf_slots.contains_key(&r)
-                                    && !slots.accel_slots.contains(&r)
-                                    && !in_tex_array(r) =>
-                                {
-                                    slots.tex_slots.insert(r);
-                                }
-                                1 if !slots.uav_img_slots.contains(&r) => {
-                                    slots.uav_buf_slots.entry(r).or_insert(4);
-                                }
-                                2 if !local_cbv_byte_offsets.contains_key(&r) => {
-                                    slots.cb_slots.entry(r).or_insert(4);
-                                }
-                                3 => {
-                                    slots.samp_slots.insert(r);
-                                }
-                                _ => {}
-                            }
+                        DxilResClass::Uav if !slots.uav_img_slots.contains(&reg) => {
+                            slots.uav_buf_slots.entry(reg).or_insert(4);
                         }
-                    } else if callee_name.starts_with("dx.op.bufferLoad")
-                        || callee_name.starts_with("dx.op.rawBufferLoad")
-                    {
-                        if let Some(&hid) = args.get(1) {
-                            if let Some(r) = find_handle_reg_in_func(func, hid, 0) {
-                                slots.tex_slots.remove(&r);
-                                slots.srv_buf_slots.entry(r).or_insert(4);
-                            }
+                        DxilResClass::Cbv if !local_cbv_byte_offsets.contains_key(&reg) => {
+                            slots.cb_slots.entry(reg).or_insert(4);
                         }
-                    } else if callee_name.starts_with("dx.op.bufferStore")
-                        || callee_name.starts_with("dx.op.rawBufferStore")
-                    {
-                        if let Some(&hid) = args.get(1) {
-                            if let Some(r) = find_handle_reg_in_func(func, hid, 1) {
-                                slots.uav_buf_slots.entry(r).or_insert(4);
-                            }
+                        DxilResClass::Sampler => {
+                            slots.samp_slots.insert(reg);
                         }
-                    } else if callee_name.starts_with("dx.op.bufferUpdateCounter") {
-                        if let Some(&hid) = args.get(1) {
-                            if let Some(r) = find_handle_reg_in_func(func, hid, 1) {
-                                slots.uav_buf_slots.entry(r).or_insert(4);
-                                slots.uav_counter_slots.insert(r);
-                            }
-                        }
+                        _ => {}
                     }
                 }
+                _ => {}
+            }
+        }
+        for inst in func.blocks.iter().flatten() {
+            let IrInstruction::Call {
+                callee_name, args, ..
+            } = inst
+            else {
+                continue;
+            };
+            let Some(&(class, reg)) = args.get(1).and_then(|id| handles.get(id)) else {
+                continue;
+            };
+            match class {
+                DxilResClass::Srv
+                    if callee_name.starts_with("dx.op.bufferLoad")
+                        || callee_name.starts_with("dx.op.rawBufferLoad") =>
+                {
+                    slots.tex_slots.remove(&reg);
+                    slots.srv_buf_slots.entry(reg).or_insert(4);
+                }
+                DxilResClass::Uav if callee_name.starts_with("dx.op.bufferUpdateCounter") => {
+                    slots.uav_counter_slots.insert(reg);
+                }
+                _ => {}
             }
         }
     }
 
-    slots
+    Ok(slots)
 }
 
-fn collect_dxil_bindings(module: &ParsedDxilModule) -> Vec<DxbcSpirvBinding> {
+fn collect_dxil_bindings(module: &ParsedDxilModule) -> Result<Vec<DxbcSpirvBinding>, AlError> {
     collect_dxil_bindings_scoped(module, false, &BTreeMap::new())
 }
 
@@ -3536,13 +3589,13 @@ fn collect_dxil_bindings_scoped(
     module: &ParsedDxilModule,
     is_library_entry: bool,
     local_cbv_byte_offsets: &BTreeMap<u32, u32>,
-) -> Vec<DxbcSpirvBinding> {
+) -> Result<Vec<DxbcSpirvBinding>, AlError> {
     let slots = resolve_dxil_resource_slots_scoped(
         &module.resources,
         module.entry_function.as_ref(),
         is_library_entry,
         local_cbv_byte_offsets,
-    );
+    )?;
     let mut out = Vec::new();
     for (reg, vec4s) in slots.cb_slots {
         out.push(DxbcSpirvBinding {
@@ -3643,7 +3696,7 @@ fn collect_dxil_bindings_scoped(
     }
     out.sort_by_key(|b| b.spirv_binding);
     out.dedup_by_key(|b| b.spirv_binding);
-    out
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3726,19 +3779,39 @@ fn decode_dxil_resource_properties_word0(val_id: usize, values: &[LlvmValue]) ->
 
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#createhandlefrombinding
 // `%dx.types.ResBind = type { i32 lowerBound, i32 upperBound, i32 spaceID, i8 resClass }`
-fn decode_dxil_res_bind(val_id: usize, values: &[LlvmValue]) -> Option<(u32, u32, u32, u32)> {
-    match &values.get(val_id)?.kind {
-        LlvmValueKind::Constant {
+fn decode_dxil_res_bind(
+    val_id: usize,
+    values: &[LlvmValue],
+) -> Result<(u32, u32, u32, u32), AlError> {
+    let field = |id, name| {
+        resolve_func_const_u32(id, values).ok_or_else(|| {
+            AlError::parse("shader::dxil", format!("expected constant ResBind {name}"))
+        })
+    };
+    match values.get(val_id).map(|v| &v.kind) {
+        // A zero-initialized ResBind represents the single SRV t0 in space 0.
+        Some(LlvmValueKind::Constant {
+            val: LlvmConstant::Null,
+            ..
+        }) => Ok((0, 0, 0, 0)),
+        Some(LlvmValueKind::Constant {
             val: LlvmConstant::Aggregate(elems),
             ..
-        } if elems.len() >= 4 => {
-            let lower = resolve_func_const_u32(elems[0], values).unwrap_or(0);
-            let upper = resolve_func_const_u32(elems[1], values).unwrap_or(lower);
-            let space = resolve_func_const_u32(elems[2], values).unwrap_or(0);
-            let res_class = resolve_func_const_u32(elems[3], values).unwrap_or(0);
-            Some((lower, upper, space, res_class))
+        }) => {
+            let &[lo, hi, space, class] = elems.as_slice() else {
+                return Err(AlError::parse(
+                    "shader::dxil",
+                    "ResBind expects four fields",
+                ));
+            };
+            let lower = field(lo, "lower bound")?;
+            let upper = field(hi, "upper bound")?;
+            if lower > upper {
+                return Err(AlError::parse("shader::dxil", "reversed ResBind bounds"));
+            }
+            Ok((lower, upper, field(space, "space")?, field(class, "class")?))
         }
-        _ => None,
+        _ => Err(AlError::parse("shader::dxil", "expected constant ResBind")),
     }
 }
 
@@ -4975,14 +5048,14 @@ impl<'a> DxilSpirvCtx<'a> {
     fn setup_interface_and_resources(
         &mut self,
         func: &ParsedFunction,
-    ) -> (Vec<u32>, BTreeSet<usize>) {
+    ) -> Result<(Vec<u32>, BTreeSet<usize>), AlError> {
         let mut iface_vars = Vec::new();
         let slots = resolve_dxil_resource_slots_scoped(
             &self.module.resources,
             Some(func),
             self.is_library_entry,
             &self.local_cbv_byte_offsets,
-        );
+        )?;
         let local_cbv_slots = slots.local_cbv_slots;
         let cb_slots: BTreeSet<u32> = slots.cb_slots.keys().copied().collect();
         let tex_slots = slots.tex_slots;
@@ -6102,7 +6175,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
         }
 
-        (iface_vars, payload_alloca_ids)
+        Ok((iface_vars, payload_alloca_ids))
     }
 
     fn get_or_alloc_out_shadow(&mut self, key: u32) -> u32 {
@@ -6121,7 +6194,7 @@ impl<'a> DxilSpirvCtx<'a> {
     }
 
     fn lower_function(&mut self, func: &ParsedFunction) -> Result<(), AlError> {
-        let (mut iface_vars, payload_alloca_ids) = self.setup_interface_and_resources(func);
+        let (mut iface_vars, payload_alloca_ids) = self.setup_interface_and_resources(func)?;
 
         // Allocate RayPayloadKHR allocas and ClosestHit/Miss/AnyHit interface variables BEFORE OP_ENTRY_POINT.
         let is_rt_stage = matches!(
@@ -7587,129 +7660,10 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_CREATE_HANDLE | DXOP_CREATE_HANDLE_FROM_BINDING => {
+                let handle =
+                    decode_register_handle(opcode, args, func_values, &self.module.resources)?;
                 if let Some(rid) = res_id {
-                    let (class, matched_res, idx_reg, index_val_id, non_uniform) = if opcode
-                        == DXOP_CREATE_HANDLE_FROM_BINDING
-                    {
-                        if let Some((lower, _upper, space, cls_raw)) = args
-                            .get(1)
-                            .and_then(|&a| decode_dxil_res_bind(a, func_values))
-                        {
-                            let class = match cls_raw {
-                                1 => DxilResClass::Uav,
-                                2 => DxilResClass::Cbv,
-                                3 => DxilResClass::Sampler,
-                                _ => DxilResClass::Srv,
-                            };
-                            let matched = self
-                                .module
-                                .resources
-                                .iter()
-                                .find(|r| r.class == class && r.reg == lower && r.space == space)
-                                .or_else(|| {
-                                    self.module
-                                        .resources
-                                        .iter()
-                                        .find(|r| r.class == class && r.reg == lower)
-                                })
-                                .cloned();
-                            let idx_val_id = args.get(2).copied().unwrap_or(0);
-                            let idx_reg = self
-                                .resolve_const_u32(idx_val_id, func_values)
-                                .unwrap_or(lower);
-                            let nu = args
-                                .get(3)
-                                .and_then(|&a| self.resolve_const_u32(a, func_values))
-                                .unwrap_or(0)
-                                != 0;
-                            (class, matched, idx_reg, idx_val_id, nu)
-                        } else {
-                            // Fallback for legacy synthetic scalar-arg encoding.
-                            let cls_raw = args
-                                .get(1)
-                                .and_then(|&a| self.resolve_const_u32(a, func_values))
-                                .unwrap_or(0);
-                            let range_id = args
-                                .get(2)
-                                .and_then(|&a| self.resolve_const_u32(a, func_values))
-                                .unwrap_or(0);
-                            let idx_val_id = args.get(3).copied().unwrap_or(0);
-                            let idx_reg =
-                                self.resolve_const_u32(idx_val_id, func_values).unwrap_or(0);
-                            let class = match cls_raw {
-                                1 => DxilResClass::Uav,
-                                2 => DxilResClass::Cbv,
-                                3 => DxilResClass::Sampler,
-                                _ => DxilResClass::Srv,
-                            };
-                            let matched = self
-                                .module
-                                .resources
-                                .iter()
-                                .find(|r| r.class == class && r.range_id == range_id)
-                                .cloned();
-                            let nu = args
-                                .get(4)
-                                .and_then(|&a| self.resolve_const_u32(a, func_values))
-                                .unwrap_or(0)
-                                != 0;
-                            (class, matched, idx_reg, idx_val_id, nu)
-                        }
-                    } else {
-                        let cls_raw = args
-                            .get(1)
-                            .and_then(|&a| self.resolve_const_u32(a, func_values))
-                            .unwrap_or(0);
-                        let range_id = args
-                            .get(2)
-                            .and_then(|&a| self.resolve_const_u32(a, func_values))
-                            .unwrap_or(0);
-                        let idx_val_id = args.get(3).copied().unwrap_or(0);
-                        let idx_reg = self.resolve_const_u32(idx_val_id, func_values).unwrap_or(0);
-                        let class = match cls_raw {
-                            1 => DxilResClass::Uav,
-                            2 => DxilResClass::Cbv,
-                            3 => DxilResClass::Sampler,
-                            _ => DxilResClass::Srv,
-                        };
-                        let matched = self
-                            .module
-                            .resources
-                            .iter()
-                            .find(|r| r.class == class && r.range_id == range_id)
-                            .cloned();
-                        let nu = args
-                            .get(4)
-                            .and_then(|&a| self.resolve_const_u32(a, func_values))
-                            .unwrap_or(0)
-                            != 0;
-                        (class, matched, idx_reg, idx_val_id, nu)
-                    };
-                    if let Some(ref r) = matched_res {
-                        if r.class == DxilResClass::Srv
-                            && !matches!(r.shape, 10..=12)
-                            && r.range_size > 1
-                        {
-                            self.val_map.insert(
-                                rid,
-                                DxilLoweredVal::TextureArrayHandle {
-                                    base_reg: r.reg,
-                                    index_val_id,
-                                    non_uniform,
-                                },
-                            );
-                            return Ok(());
-                        }
-                    }
-                    let reg = matched_res.map_or(idx_reg, |r| {
-                        if idx_reg >= r.reg && idx_reg < r.reg + r.range_size.max(1) {
-                            idx_reg
-                        } else {
-                            r.reg
-                        }
-                    });
-                    self.val_map
-                        .insert(rid, DxilLoweredVal::Handle { class, reg });
+                    self.val_map.insert(rid, handle);
                 }
             }
             DXOP_ANNOTATE_HANDLE => {
@@ -10284,7 +10238,7 @@ pub fn lower_dxil_container_to_spirv(
         .as_ref()
         .ok_or_else(|| AlError::parse("shader::dxil", "missing DXIL entry function"))?;
     let decoded_instructions: usize = entry.blocks.iter().map(Vec::len).sum();
-    let bindings = collect_dxil_bindings(&module);
+    let bindings = collect_dxil_bindings(&module)?;
 
     let mut ctx = DxilSpirvCtx::new(&module);
     ctx.lower_function(entry)?;
@@ -10425,7 +10379,7 @@ pub fn compile_dxil_library_entry_to_spirv(
         .as_ref()
         .ok_or_else(|| AlError::parse("shader::dxil", "missing DXIL library entry function"))?;
     let decoded_instruction_count: usize = entry.blocks.iter().map(Vec::len).sum();
-    let bindings = collect_dxil_bindings_scoped(&module, true, local_cbv_byte_offsets);
+    let bindings = collect_dxil_bindings_scoped(&module, true, local_cbv_byte_offsets)?;
 
     let mut ctx = DxilSpirvCtx::new_with_options(&module, true, local_cbv_byte_offsets);
     ctx.lower_function(entry)?;
@@ -14240,6 +14194,367 @@ mod tests {
         }
     }
 
+    // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#createhandlefrombinding
+    fn sm66_texture_array_bitcode(non_uniform: bool) -> Vec<u8> {
+        texture_array_with_binding(
+            non_uniform,
+            &[5, 8, 5, 16],
+            if non_uniform { 19 } else { 18 },
+            true,
+        )
+    }
+
+    fn texture_array_with_binding(
+        non_uniform: bool,
+        binding: &[u64],
+        flag: u64,
+        with_resources: bool,
+    ) -> Vec<u8> {
+        let mut w = BitcodeWriter::new();
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[15]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]);
+        for bits in [32, 8, 1] {
+            w.write_unabbrev(4, TYPE_CODE_INTEGER, &[bits]);
+        }
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 4
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[2, 0]); // 5
+        for (name, fields) in [
+            ("dx.types.Handle", &[0, 5][..]),
+            ("dx.types.ResBind", &[0, 1, 1, 1, 2][..]),
+            ("dx.types.ResourceProperties", &[0, 1, 1][..]),
+            ("dx.types.ResRet.f32", &[0, 4, 4, 4, 4, 1][..]),
+        ] {
+            write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, name);
+            w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, fields);
+        }
+        let (index_name, index_op) = if non_uniform {
+            ("dx.op.threadId.i32", DXOP_THREAD_ID)
+        } else {
+            ("dx.op.groupId.i32", DXOP_GROUP_ID)
+        };
+        let funcs: [(&str, &[u64]); 5] = [
+            ("main", &[0, 0]),
+            ("dx.op.createHandleFromBinding", &[0, 6, 1, 7, 1, 3]),
+            ("dx.op.annotateHandle", &[0, 6, 1, 6, 8]),
+            (index_name, &[0, 1, 1, 1]),
+            (
+                "dx.op.sampleLevel.f32",
+                &[0, 9, 1, 6, 6, 4, 4, 4, 4, 1, 1, 1, 4],
+            ),
+        ];
+        for (_, sig) in funcs {
+            w.write_unabbrev(4, TYPE_CODE_FUNCTION, sig);
+        }
+        w.end_subblock(4, tb);
+        for i in 0..funcs.len() as u64 {
+            w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10 + i, 0, u64::from(i > 0), 0]);
+        }
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        let ints = [
+            0i64,
+            1,
+            2,
+            3,
+            4,
+            14,
+            217,
+            216,
+            i64::from(index_op),
+            62,
+            1033,
+        ];
+        for (ty, constants) in [
+            (1, &ints[..]),    // IDs 5..=15
+            (2, &[0, 3][..]),  // IDs 16,17
+            (3, &[0, -1][..]), // IDs 18,19
+        ] {
+            w.write_unabbrev(4, CST_CODE_SETTYPE, &[ty]);
+            for &v in constants {
+                w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(v)]);
+            }
+        }
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[7]);
+        w.write_unabbrev(4, CST_CODE_AGGREGATE, binding); // 20: t0..3, space0
+        w.write_unabbrev(4, CST_CODE_AGGREGATE, &[5, 5, 5, 17]); // 21: s0, space0
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[8]);
+        w.write_unabbrev(4, CST_CODE_AGGREGATE, &[7, 15]); // 22: Texture2D<float4>
+        w.write_unabbrev(4, CST_CODE_AGGREGATE, &[10, 5]); // 23: Sampler
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[4]);
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[0]); // 24
+        w.write_unabbrev(4, CST_CODE_UNDEF, &[]); // 25
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_UNDEF, &[]); // 26
+        w.end_subblock(4, cb);
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (id, (name, _)) in funcs.iter().enumerate() {
+            let mut fields = vec![id as u64];
+            fields.extend(name.bytes().map(u64::from));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &fields);
+        }
+        w.end_subblock(4, vst);
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut call = |id: u64, fields: &[u64]| {
+            let mut data = vec![0, 0];
+            data.extend(fields.iter().map(|&x| id - x));
+            w.write_unabbrev(4, FUNC_CODE_INST_CALL, &data);
+        };
+        // t[threadId.x] or t[groupId.x], sampled at LOD 0 with s0.
+        call(27, &[3, 13, 5]);
+        let index = if binding == [5, 5, 5, 16] { 5 } else { 27 }; // t0 or dynamic
+        call(28, &[1, 11, 20, index, flag]);
+        call(29, &[2, 12, 28, 22]);
+        call(30, &[1, 11, 21, 5, 18]);
+        call(31, &[2, 12, 30, 23]);
+        call(32, &[4, 14, 29, 31, 24, 24, 25, 25, 5, 5, 26, 24]);
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        let md = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        for v in [5, 6, 7, 9] {
+            w.write_unabbrev(4, METADATA_VALUE, &[1, v]);
+        }
+        w.write_unabbrev(4, METADATA_NODE, &[1, 0, 0, 1, 1, 4, 3, 1, 0]); // id4: t0[4] Texture2D
+        w.write_unabbrev(4, METADATA_NODE, &[1, 0, 0, 1, 1, 2, 1, 0]); // id5: s0
+        w.write_unabbrev(4, METADATA_NODE, &[5]);
+        w.write_unabbrev(4, METADATA_NODE, &[6]);
+        w.write_unabbrev(4, METADATA_NODE, &[7, 0, 0, 8]);
+        if with_resources {
+            write_str_rec(&mut w, 4, METADATA_NAME, "dx.resources");
+            w.write_unabbrev(4, METADATA_NAMED_NODE, &[8]);
+        }
+        // dx.entryPoints with numthreads(4, 1, 1) so threadId.x can diverge within one group.
+        write_str_rec(&mut w, 4, METADATA_STRING, "main");
+        w.write_unabbrev(4, METADATA_VALUE, &[10, 0]);
+        w.write_unabbrev(4, METADATA_NODE, &[4, 2, 2]);
+        w.write_unabbrev(4, METADATA_NODE, &[4, 12]);
+        w.write_unabbrev(4, METADATA_NODE, &[11, 10, 0, 0, 13]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[13]);
+        w.end_subblock(4, md);
+        w.end_subblock(2, mb);
+
+        w.finish()
+    }
+
+    // Spec: https://github.khronos.org/SPIRV-Registry/extensions/EXT/SPV_EXT_descriptor_indexing.html
+    #[test]
+    fn dxil_sm66_resbind_texture_array_matches_non_uniform_capabilities() {
+        for non_uniform in [false, true] {
+            let bitcode = sm66_texture_array_bitcode(non_uniform);
+            let chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &bitcode);
+            let bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &chunk)]);
+            let container = parse_dxbc_container(&bytes).unwrap();
+            let lowered =
+                lower_dxil_container_to_spirv(&container, "srv_array", WaveTarget::Wave32, None)
+                    .unwrap();
+            let insts = decode_spv_insts(&lowered.spirv.words);
+            let has_cap = |cap| {
+                insts
+                    .iter()
+                    .any(|(op, args)| *op == OP_CAPABILITY && args[0] == cap)
+            };
+            assert!(has_cap(CAP_RUNTIME_DESCRIPTOR_ARRAY));
+            assert!(has_cap(CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING));
+            assert_eq!(has_cap(CAP_SHADER_NON_UNIFORM), non_uniform);
+            assert_eq!(
+                has_cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING),
+                non_uniform
+            );
+            assert!(!has_cap(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING));
+            let sample = insts
+                .iter()
+                .find(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD)
+                .expect("sample must survive lowering");
+            // Follow the sampled image back to the descriptor access, excluding the sampler.
+            let definition = |op, id| {
+                &insts
+                    .iter()
+                    .find(|(code, args)| *code == op && args[1] == id)
+                    .unwrap()
+                    .1
+            };
+            let combined = sample.1[2];
+            let image = definition(OP_SAMPLED_IMAGE, combined)[2];
+            let ptr = definition(OP_LOAD, image)[2];
+            let index = definition(OP_ACCESS_CHAIN, ptr)[3];
+            assert_eq!(lowered.workgroup_size, [4, 1, 1]);
+            // Ignore signedness conversions and trace the index to the correct builtin's x lane.
+            let mut source = index;
+            while let Some((_, cast)) = insts
+                .iter()
+                .find(|(op, args)| *op == OP_BITCAST && args[1] == source)
+            {
+                source = cast[2];
+            }
+            let extract = definition(OP_COMPOSITE_EXTRACT, source);
+            assert_eq!(&extract[3..], &[0]);
+            let input = definition(OP_LOAD, extract[2])[2];
+            let builtin = if non_uniform {
+                BUILTIN_GLOBAL_INVOCATION_ID
+            } else {
+                BUILTIN_WORKGROUP_ID
+            };
+            assert!(insts
+                .iter()
+                .any(|(op, args)| *op == OP_DECORATE && args == &[input, DEC_BUILTIN, builtin]));
+            let decorated: BTreeSet<_> = insts
+                .iter()
+                .filter(|(op, args)| *op == OP_DECORATE && args[1] == DEC_NON_UNIFORM)
+                .map(|(_, args)| args[0])
+                .collect();
+            if non_uniform {
+                assert_eq!(decorated, BTreeSet::from([ptr, image, combined]));
+            } else {
+                assert!(decorated.is_empty());
+            }
+            assert_eq!(lowered.bindings.len(), 2);
+            assert_eq!(lowered.bindings[0].kind, DxbcBindingKind::TextureSrvArray);
+            assert_eq!(lowered.bindings[1].kind, DxbcBindingKind::Sampler);
+        }
+    }
+
+    #[test]
+    fn dxil_sm66_resbind_rejects_malformed_handles_before_sampling() {
+        for (binding, flag, reason) in [
+            (&[5, 8, 5][..], 19, "four fields"),
+            (&[5, 8, 5, 16, 5], 19, "four fields"),
+            (&[5, 8, 5, 9], 19, "class"),
+            (&[5, 8, 5, 26], 19, "class"),
+            (&[26, 8, 5, 16], 19, "lower"),
+            (&[8, 5, 5, 16], 19, "bounds"),
+            (&[5, 8, 5, 16], 26, "NonUniform"),
+            (&[6, 8, 5, 16], 19, "Srv space 0 [1, 3]"),
+            (&[5, 7, 5, 16], 19, "Srv space 0 [0, 2]"),
+            (&[5, 8, 6, 16], 19, "Srv space 1 [0, 3]"),
+        ] {
+            let code = texture_array_with_binding(true, binding, flag, true);
+            let chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &code);
+            let bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &chunk)]);
+            let err = compile_dxbc_to_spirv(
+                &bytes,
+                "bad_binding",
+                WaveTarget::Wave32,
+                None,
+                (0, 0, 0),
+                None,
+            )
+            .unwrap_err();
+            let container = parse_dxbc_container(&bytes).unwrap();
+            let reflection = extract_dxil_spirv_bindings_and_wg(&container).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(reflection.to_string(), err.to_string());
+        }
+    }
+
+    #[test]
+    fn dxil_sm66_resbind_does_not_collapse_an_undeclared_array_to_a_scalar() {
+        let compile = |binding: &[u64]| {
+            let code = texture_array_with_binding(true, binding, 19, false);
+            let chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &code);
+            let bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &chunk)]);
+            let container = parse_dxbc_container(&bytes).unwrap();
+            (
+                extract_dxil_spirv_bindings_and_wg(&container),
+                compile_dxbc_to_spirv(
+                    &bytes,
+                    "no_metadata",
+                    WaveTarget::Wave32,
+                    None,
+                    (0, 0, 0),
+                    None,
+                ),
+            )
+        };
+        let (reflection, shader) = compile(&[5, 8, 5, 16]);
+        for error in [reflection.unwrap_err(), shader.unwrap_err()] {
+            assert!(error.to_string().contains("dx.resources"), "{error}");
+        }
+        // A single register still works without resource metadata.
+        let (reflection, shader) = compile(&[5, 5, 5, 16]);
+        assert_eq!(reflection.unwrap().2, shader.unwrap().0.bindings);
+    }
+
+    #[test]
+    fn dxil_sm66_resbind_unbounded_range_uses_absolute_register_without_overflow() {
+        let mut module = parse_dxil_module(
+            &sm66_texture_array_bitcode(false),
+            Some((ShaderStage::Compute, 6, 6)),
+            &[],
+            &[],
+        )
+        .unwrap();
+        module.resources = vec![DxilResDesc {
+            class: DxilResClass::Srv,
+            range_id: 0,
+            global_val_id: None,
+            reg: 2,
+            space: 0,
+            range_size: u32::MAX,
+            shape: 12,
+            stride_bytes: 4,
+        }];
+        // Resolve the handle only. No array of buffer descriptors is required.
+        let values = [
+            LlvmConstant::Int(DXOP_CREATE_HANDLE_FROM_BINDING.into()),
+            LlvmConstant::Int(0),
+            LlvmConstant::Int(2),
+            LlvmConstant::Int(3),
+            LlvmConstant::Int(u32::MAX.into()),
+            LlvmConstant::Aggregate(vec![2, 4, 1, 1]),
+        ]
+        .into_iter()
+        .map(|val| LlvmValue {
+            ty: 0,
+            name: None,
+            kind: LlvmValueKind::Constant { ty: 0, val },
+        })
+        .collect::<Vec<_>>();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        for (index, expected) in [(2, 2), (3, 3), (4, u32::MAX), (1, 2)] {
+            ctx.emit_dxil_call(
+                Some(6),
+                0,
+                "dx.op.createHandleFromBinding",
+                &[0, 5, index, 1],
+                &values,
+            )
+            .unwrap();
+            assert!(
+                matches!(ctx.val_map[&6], DxilLoweredVal::Handle { class: DxilResClass::Srv, reg } if reg == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn dxil_sm66_resbind_and_legacy_array_operands_agree() {
+        let module = parse_dxil_module(
+            &sm66_texture_array_bitcode(true),
+            Some((ShaderStage::Compute, 6, 6)),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let values = &module.entry_function.as_ref().unwrap().values;
+        // The legacy encoding supplies SRV class and range ID separately.
+        for (op, args) in [
+            (DXOP_CREATE_HANDLE, &[11, 16, 5, 27, 19][..]),
+            (DXOP_CREATE_HANDLE_FROM_BINDING, &[11, 16, 5, 27, 19]),
+            (DXOP_CREATE_HANDLE_FROM_BINDING, &[11, 20, 27, 19]),
+        ] {
+            assert!(matches!(
+                decode_register_handle(op, args, values, &module.resources),
+                Ok(DxilLoweredVal::TextureArrayHandle {
+                    base_reg: 0,
+                    index_val_id: 27,
+                    non_uniform: true
+                })
+            ));
+        }
+    }
+
     #[test]
     fn dxil_sm66_resbind_ballot_extractval_structured_stride_mask_and_gs_per_vertex_block() {
         // 1. decode_dxil_res_bind & decode_dxil_resource_properties helpers.
@@ -14309,7 +14624,7 @@ mod tests {
                 },
             }, // 7: ResourceProperties
         ];
-        assert_eq!(decode_dxil_res_bind(4, &vals), Some((2, 5, 0, 1)));
+        assert_eq!(decode_dxil_res_bind(4, &vals).unwrap(), (2, 5, 0, 1));
         assert_eq!(decode_dxil_resource_properties(7, &vals), Some((12, 16)));
 
         // 2. SM6.6 compute shader using:
@@ -14355,7 +14670,7 @@ mod tests {
         w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 13: i8 1 (mask=1)
         w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
         w.write_unabbrev(4, CST_CODE_INTEGER, &[0]); // 14: i1 0
-        w.write_unabbrev(4, CST_CODE_INTEGER, &[1]); // 15: i1 1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(-1)]); // 15: i1 1
         w.write_unabbrev(4, CST_CODE_SETTYPE, &[5]);
         w.write_unabbrev(4, CST_CODE_AGGREGATE, &[4, 4, 4, 12]); // 16: ResBind{0,0,0,SRV}
         w.end_subblock(4, cb);
@@ -14419,8 +14734,11 @@ mod tests {
         );
         let ballot_v = cur;
         cur += 1;
-        // 20: lane0 = extractvalue %dx.types.fouri32 %ballot, 0
-        w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(cur, ballot_v), 0]);
+        // Exercise all four uint32 words of the WaveActiveBallot result.
+        for word in 0..4 {
+            w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(cur, ballot_v), word]);
+            cur += 1;
+        }
         w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
         w.end_subblock(4, fb);
 
@@ -14453,7 +14771,7 @@ mod tests {
         let mut saw_imul = false;
         let mut load_count = 0usize;
         let mut ballot_id = 0u32;
-        let mut saw_ballot_extract = false;
+        let mut extracted_words = Vec::new();
         let mut idx = 5usize;
         while idx < lowered.spirv.words.len() {
             let hdr = lowered.spirv.words[idx];
@@ -14470,7 +14788,7 @@ mod tests {
                 && ballot_id != 0
                 && lowered.spirv.words[idx + 3] == ballot_id
             {
-                saw_ballot_extract = true;
+                extracted_words.push(lowered.spirv.words[idx + 4]);
             }
             idx += wc;
         }
@@ -14482,10 +14800,7 @@ mod tests {
             load_count, 1,
             "rawBufferLoad mask=1 must only issue 1 OpLoad"
         );
-        assert!(
-            saw_ballot_extract,
-            "extractvalue on waveActiveBallot must extract lane from ballot vector"
-        );
+        assert_eq!(extracted_words, [0, 1, 2, 3]);
 
         // 3. DXIL Geometry Shader with SV_Position input must use Block-decorated OpTypeStruct
         //    (OpMemberDecorate BuiltIn Position) per Vulkan VUID-Position-Position-04321.
