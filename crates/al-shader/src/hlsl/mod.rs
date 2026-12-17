@@ -592,4 +592,40 @@ mod tests {
         );
         compile_and_validate_spirv(hlsl, "CS_Main", "cs_5_0", &[]);
     }
+
+    #[test]
+    fn texture2d_sample_grad_emits_sample_d_and_valid_spirv() {
+        let hlsl = r#"
+            Texture2D<float4> tex_albedo : register(t0);
+            SamplerState samp_lin : register(s0);
+            struct PSIn {
+                float4 pos : SV_Position;
+                float2 uv : TEXCOORD0;
+            };
+            float4 PS_Main(PSIn i) : SV_TARGET0 {
+                float2 dx_uv = ddx(i.uv);
+                float2 dy_uv = ddy(i.uv);
+                return tex_albedo.SampleGrad(samp_lin, i.uv, dx_uv, dy_uv);
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            hlsl,
+            &HlslCompileOptions {
+                source_name: "sample_grad.hlsl",
+                entry_point: "PS_Main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile Texture2D.SampleGrad");
+        let words = extract_shex_words(&dxbc);
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_SAMPLE_D)),
+            "Texture2D.SampleGrad must emit SM5 sample_d"
+        );
+        compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
+    }
 }

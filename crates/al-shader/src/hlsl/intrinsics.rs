@@ -2963,7 +2963,8 @@ pub(crate) fn eval_method_call(
     let (res_ty, t_slot) = resolve_resource_by_expr(l, obj, span)?;
     match res_ty {
         Ty::Texture2D(_) => match method {
-            "Sample" | "SampleLevel" | "SampleBias" | "SampleCmp" | "SampleCmpLevelZero" => {
+            "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
+            | "SampleCmpLevelZero" => {
                 if args.len() < 2 {
                     return Err(l.err(
                         span,
@@ -2990,6 +2991,38 @@ pub(crate) fn eval_method_call(
                                 Op::sampler(s_slot),
                             ],
                         );
+                    }
+                    "SampleGrad" => {
+                        if args.len() < 4 {
+                            l.free_val(&f2);
+                            l.free_regs(&[dst]);
+                            return Err(l.err(
+                                span,
+                                "X3013",
+                                "`Texture2D.SampleGrad` requires 4 args",
+                            ));
+                        }
+                        let ddx_v = l.eval_expr(&args[2])?;
+                        let ddx_f2 = l.cast_val(&ddx_v, &Ty::Vec(ScalarTy::Float, 2), span)?;
+                        l.free_val(&ddx_v);
+                        let ddy_v = l.eval_expr(&args[3])?;
+                        let ddy_f2 = l.cast_val(&ddy_v, &Ty::Vec(ScalarTy::Float, 2), span)?;
+                        l.free_val(&ddy_v);
+                        l.sm5.emit_body(
+                            OP_SAMPLE_D,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst, 0xF),
+                                Op::src_r(f2.regs[0], [0, 1, 0, 0]),
+                                Op::res_t(t_slot, [0, 1, 2, 3]),
+                                Op::sampler(s_slot),
+                                Op::src_r(ddx_f2.regs[0], [0, 1, 0, 0]),
+                                Op::src_r(ddy_f2.regs[0], [0, 1, 0, 0]),
+                            ],
+                        );
+                        l.free_val(&ddx_f2);
+                        l.free_val(&ddy_f2);
                     }
                     "SampleLevel" | "SampleBias" | "SampleCmp" | "SampleCmpLevelZero" => {
                         if args.len() < 3 {

@@ -489,6 +489,7 @@ pub(crate) const OP_SAMPLE: u16 = 0x45;
 pub(crate) const OP_SAMPLE_C: u16 = 0x46;
 pub(crate) const OP_SAMPLE_C_LZ: u16 = 0x47;
 pub(crate) const OP_SAMPLE_L: u16 = 0x48;
+pub(crate) const OP_SAMPLE_D: u16 = 0x49;
 pub(crate) const OP_SAMPLE_B: u16 = 0x4A;
 pub(crate) const OP_SQRT: u16 = 0x4B;
 pub(crate) const OP_SINCOS: u16 = 0x4D;

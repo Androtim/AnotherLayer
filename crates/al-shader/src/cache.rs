@@ -102,6 +102,7 @@ pub struct CachedShaderArtifact {
 pub struct LocalShaderCache {
     cache_dir: PathBuf,
     stats: Mutex<ShaderCacheStats>,
+    write_lock: Mutex<()>,
 }
 
 impl LocalShaderCache {
@@ -118,6 +119,7 @@ impl LocalShaderCache {
         Ok(Self {
             cache_dir: dir,
             stats: Mutex::new(ShaderCacheStats::default()),
+            write_lock: Mutex::new(()),
         })
     }
 
@@ -390,6 +392,10 @@ impl LocalShaderCache {
                         crc32_u32: entry.uncompressed_crc32,
                     });
                 }
+                Err(reason) if reason.starts_with("read error:") => {
+                    // Transient OS sharing/permission read failure (e.g., concurrent rename or scanner)
+                    // should trigger a local compile without evicting a potentially valid entry.
+                }
                 Err(reason) => {
                     // Auto-discard corrupt / truncated / mismatched-driver cache entries safely.
                     let _ = fs::remove_file(&entry_path);
@@ -431,20 +437,76 @@ impl LocalShaderCache {
             }
         }
 
-        // Cold compile on cache miss (or after corrupt eviction).
+        // Cold compile on cache miss (or after corrupt eviction) outside the write lock
+        // so parallel worker threads compile shaders concurrently.
         let compile_start = Instant::now();
         let (insn_count, spirv_words, validation) = compile_fn()?;
         let compile_us = compile_start.elapsed().as_micros().max(1) as u64;
 
-        let written = Self::write_atomic_entry(
-            &self.cache_dir,
-            &entry_path,
-            &key_hex,
-            &key_digest,
-            insn_count as u32,
-            compile_us,
-            &spirv_words,
-        )?;
+        let (written, cache_write_err) = {
+            let _write_guard = self
+                .write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Another worker thread may have finished compiling and persisting this exact key
+            // while we were compiling; reuse its verified disk entry without racing rename.
+            if !evicted_corrupt && entry_path.exists() {
+                if let Ok(existing) = Self::read_verified_entry(&entry_path, &key_digest) {
+                    (
+                        WrittenAlscMeta {
+                            raw_spirv_bytes: existing.raw_spirv_bytes,
+                            compressed_payload_bytes: existing.compressed_payload_bytes,
+                            on_disk_bytes: existing.on_disk_bytes,
+                            compression_codec: existing.compression_codec,
+                            uncompressed_crc32: existing.uncompressed_crc32,
+                        },
+                        None,
+                    )
+                } else {
+                    Self::persist_or_fallback_meta(
+                        &self.cache_dir,
+                        &entry_path,
+                        &key_hex,
+                        &key_digest,
+                        insn_count as u32,
+                        compile_us,
+                        &spirv_words,
+                    )
+                }
+            } else {
+                Self::persist_or_fallback_meta(
+                    &self.cache_dir,
+                    &entry_path,
+                    &key_hex,
+                    &key_digest,
+                    insn_count as u32,
+                    compile_us,
+                    &spirv_words,
+                )
+            }
+        };
+
+        if let (Some(err_msg), Some(rec)) = (cache_write_err, recorder) {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "shader".to_owned(),
+                TelemetryValue::Str(shader_name.to_owned()),
+            );
+            fields.insert(
+                "key_sha256".to_owned(),
+                TelemetryValue::Str(key_hex.clone()),
+            );
+            fields.insert("reason".to_owned(), TelemetryValue::Str(err_msg.clone()));
+            rec.emit_event(
+                SubsystemDomain::Rhi,
+                "shader.cache_write_skipped",
+                None,
+                format!(
+                    "LocalShaderCache skipped disk write for `{shader_name}` ({err_msg}); keeping in-memory SPIR-V"
+                ),
+                fields,
+            );
+        }
 
         let spirv_sha256_hex = sha256_words_hex(&spirv_words);
         let stats_snap = {
@@ -454,11 +516,14 @@ impl LocalShaderCache {
                 .expect("shader cache stats mutex poisoned");
             st.cache_misses += 1;
             st.last_compile_us = compile_us;
-            st.disk_bytes_saved = st.disk_bytes_saved.saturating_add(
-                written
-                    .raw_spirv_bytes
-                    .saturating_sub(written.compressed_payload_bytes) as u64,
-            );
+            if written.on_disk_bytes > 0 {
+                st.disk_bytes_saved = st.disk_bytes_saved.saturating_add(
+                    written
+                        .raw_spirv_bytes
+                        .saturating_sub(written.compressed_payload_bytes)
+                        as u64,
+                );
+            }
             *st
         };
 
@@ -634,23 +699,12 @@ impl LocalShaderCache {
         })
     }
 
-    fn write_atomic_entry(
-        cache_dir: &Path,
-        final_path: &Path,
-        key_hex: &str,
+    fn encode_entry_payload(
         key_digest: &[u8; 32],
         rdna2_insn_count: u32,
         compile_us: u64,
         spirv_words: &[u32],
-    ) -> Result<WrittenAlscMeta, AlError> {
-        fs::create_dir_all(cache_dir).map_err(|err| {
-            AlError::new(
-                ErrorKind::Io,
-                "shader::cache",
-                format!("failed to ensure cache dir: {err}"),
-            )
-        })?;
-
+    ) -> (WrittenAlscMeta, Vec<u8>) {
         let mut raw_bytes = Vec::with_capacity(spirv_words.len() * 4);
         for &w in spirv_words {
             raw_bytes.extend_from_slice(&w.to_le_bytes());
@@ -680,13 +734,60 @@ impl LocalShaderCache {
         let digest = sha256(&payload);
         payload.extend_from_slice(&digest);
 
+        let meta = WrittenAlscMeta {
+            raw_spirv_bytes: raw_bytes.len(),
+            compressed_payload_bytes: stored_payload.len(),
+            on_disk_bytes: payload.len(),
+            compression_codec: codec,
+            uncompressed_crc32,
+        };
+        (meta, payload)
+    }
+
+    /// Persists an `ALSC` entry to disk, falling back to in-memory metadata if disk persistence
+    /// is blocked by transient OS file locking or read-only storage so valid shaders are never lost.
+    fn persist_or_fallback_meta(
+        cache_dir: &Path,
+        final_path: &Path,
+        key_hex: &str,
+        key_digest: &[u8; 32],
+        rdna2_insn_count: u32,
+        compile_us: u64,
+        spirv_words: &[u32],
+    ) -> (WrittenAlscMeta, Option<String>) {
+        let (mut meta, payload) =
+            Self::encode_entry_payload(key_digest, rdna2_insn_count, compile_us, spirv_words);
+        match Self::write_encoded_atomic(cache_dir, final_path, key_hex, key_digest, &payload) {
+            Ok(()) => (meta, None),
+            Err(err) => {
+                meta.on_disk_bytes = 0;
+                (meta, Some(err.to_string()))
+            }
+        }
+    }
+
+    fn write_encoded_atomic(
+        cache_dir: &Path,
+        final_path: &Path,
+        key_hex: &str,
+        key_digest: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<(), AlError> {
+        fs::create_dir_all(cache_dir).map_err(|err| {
+            AlError::new(
+                ErrorKind::Io,
+                "shader::cache",
+                format!("failed to ensure cache dir: {err}"),
+            )
+        })?;
+
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp_path = cache_dir.join(format!("{key_hex}.alsc.tmp.{pid}.{seq}"));
 
         let write_res = (|| -> std::io::Result<()> {
             let mut f = fs::File::create(&tmp_path)?;
-            f.write_all(&payload)?;
+            f.write_all(payload)?;
             f.flush()?;
             Ok(())
         })();
@@ -702,7 +803,28 @@ impl LocalShaderCache {
             ));
         }
 
-        if let Err(err) = fs::rename(&tmp_path, final_path) {
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(&tmp_path, final_path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    // Another process may have completed writing the identical verified entry,
+                    // or a scanner/reader on Windows briefly held the destination file handle.
+                    if Self::read_verified_entry(final_path, key_digest).is_ok() {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Ok(());
+                    }
+                    last_err = Some(err);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
             let _ = fs::remove_file(&tmp_path);
             return Err(AlError::new(
                 ErrorKind::Io,
@@ -715,13 +837,7 @@ impl LocalShaderCache {
             ));
         }
 
-        Ok(WrittenAlscMeta {
-            raw_spirv_bytes: raw_bytes.len(),
-            compressed_payload_bytes: stored_payload.len(),
-            on_disk_bytes: payload.len(),
-            compression_codec: codec,
-            uncompressed_crc32,
-        })
+        Ok(())
     }
 }
 
@@ -1233,6 +1349,89 @@ mod tests {
         assert!(decompress_lz_bytes(&[0x01, b'A', b'B', 0x80, 0x05, 0x00], 10).is_err()); // OOB offset
         assert!(decompress_lz_bytes(&[0x03, b'A', b'B', b'C', b'D'], 2).is_err()); // overflow
         assert!(decompress_lz_bytes(&[0x01, b'A', b'B'], 10).is_err()); // short output
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_cold_miss_same_key_never_fails_or_loses_spirv() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = test_temp_dir("concurrent_same_key");
+        let cache = Arc::new(LocalShaderCache::new(&dir).expect("cache dir created"));
+        let words = build_rdna2_ubo_compute_program();
+        let bindings = m4_ubo_compute_bindings();
+
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let c = Arc::clone(&cache);
+            let b = Arc::clone(&barrier);
+            let w = words.clone();
+            let bnd = bindings.clone();
+            handles.push(std::thread::spawn(move || {
+                let key_in = ShaderCacheKeyInput {
+                    rdna2_words: &w,
+                    stage: ShaderStage::Compute,
+                    wave_target: WaveTarget::Wave32,
+                    workgroup_size: [64, 1, 1],
+                    bindings: &bnd,
+                    stage_inputs: &[],
+                    compiler_version: DEFAULT_COMPILER_VERSION,
+                    device_vendor_id: 0x10DE,
+                    device_id: 0x2803,
+                    driver_version: 566_000,
+                };
+                b.wait();
+                c.load_or_compile("concurrent_test", &key_in, None)
+                    .expect("concurrent cold compile must succeed")
+            }));
+        }
+
+        let mut results = Vec::with_capacity(threads);
+        for h in handles {
+            results.push(h.join().expect("worker panicked"));
+        }
+        let expected_sha = &results[0].spirv_sha256_hex;
+        for r in &results {
+            assert_eq!(&r.spirv_sha256_hex, expected_sha);
+            assert!(!r.spirv_words.is_empty());
+            assert!(r.on_disk_bytes > 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_persistence_failure_still_returns_compiled_spirv() {
+        let dir = test_temp_dir("write_fallback");
+        let cache = LocalShaderCache::new(&dir).expect("cache dir created");
+        let words = build_rdna2_ubo_compute_program();
+        let bindings = m4_ubo_compute_bindings();
+        let key_in = ShaderCacheKeyInput {
+            rdna2_words: &words,
+            stage: ShaderStage::Compute,
+            wave_target: WaveTarget::Wave32,
+            workgroup_size: [64, 1, 1],
+            bindings: &bindings,
+            stage_inputs: &[],
+            compiler_version: DEFAULT_COMPILER_VERSION,
+            device_vendor_id: 0x10DE,
+            device_id: 0x2803,
+            driver_version: 566_000,
+        };
+        let (_, key_hex) = LocalShaderCache::compute_key(&key_in);
+        let entry_path = cache.entry_path(&key_hex);
+        // Block atomic rename by placing a non-empty directory at the destination path.
+        fs::create_dir_all(entry_path.join("lock_dir")).expect("create blocking dir");
+
+        let art = cache
+            .load_or_compile("blocked_write_test", &key_in, None)
+            .expect("compile must succeed even when disk cache rename fails");
+        assert!(!art.cache_hit);
+        assert_eq!(art.on_disk_bytes, 0);
+        assert!(!art.spirv_words.is_empty());
+        assert_eq!(cache.stats().corrupt_evictions, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
