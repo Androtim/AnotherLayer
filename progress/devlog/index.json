@@ -4,14 +4,14 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Landmarks — DX12 Memory, Streaming & Depth-Bounds Quartet + Modern Rendering Trio + Mesh Shaders + DXR + 22 DirectX 12 Samples Live Over Vulkan 1.4 (Entries #49–#56)",
-      "stage": "Build 2 Real Hardware DX12 Memory/Streaming/Depth-Bounds Quartet, Trio, Mesh Shaders & DXR Verified (Entries #49–#56)",
+      "title": "Day 3: Build 2 Landmarks - 26 Microsoft DirectX 12 Apps (incl. Procedural DXR), Sandboxed Win64 OS HLE, Adaptive PSO Pre-Warming & Real 3D Engine Shims (Entries #49-#62)",
+      "stage": "Build 2 Real Hardware 26 MS DX12 Apps, Procedural DXR, Sandboxed Win64 OS HLE & Real 3D Engine Bring-Up Shims (Entries #49-#62)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {
       "date": "2026-12-16",
       "file": "2026-12-16.json",
-      "title": "Day 2: Build 2 Milestone — Pure-Rust d3dcompiler_47.dll HLE, Linux 3D Breakthrough & Community Hardware Credits (Entries #20–#48)",
+      "title": "Day 2: Build 2 Milestone - Pure-Rust d3dcompiler_47.dll HLE, Linux 3D Breakthrough & Community Hardware Credits (Entries #20-#48)",
       "stage": "Build 2 Linux 3D Shader Compilation & Official MSVC LayerBench v0.4.0 Verified (Entries #20–#48)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
@@ -19,7 +19,7 @@
       "date": "2026-12-15",
       "file": "2026-12-15.json",
       "title": "Day 1: 6 of 10 Stages Complete (M0–M5 Done!) & Stage 7 (M6) Multi-Queue Async Compute + Dynamic Mip Streaming Endurance (Entry #19)",
-      "stage": "7 (M6) Active — 6 of 10 Stages Complete (M0–M5 Done!)",
+      "stage": "7 (M6) Active - 6 of 10 Stages Complete (M0-M5 Done!)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     }
   ]

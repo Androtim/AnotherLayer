@@ -21,17 +21,17 @@
 
 ## Progress Tracking & Live Dashboard (`progress/` & `site/`)
 
-- [`progress/config.json`](./progress/config.json) — Display branding (`display_name`, `release_name: "AnotherLayer"`, `first_beta_release: "AnotherLayer Build 1"`), current milestone stage, and hardware rig definitions.
-- [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** alpha, followed by `Build 2`, `Build 3`, ...).
-- [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
-- [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `al-rhi` + `al-bench`.
-- Main Website: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)** — published from [`site/`](./site/index.html) (product overview, LayerBench benchmarks, hardware matrix, and quick-start).
-- Live Progress Tracker: **[`https://anotherlayer.dev/progress/`](https://anotherlayer.dev/progress/)** — published from [`site/progress/`](./site/progress/index.html) (static source reading from `progress/`, also previewable locally).
+- [`progress/config.json`](./progress/config.json): Display branding (`display_name`, `release_name: "AnotherLayer"`, public alpha `"AnotherLayer Build 1"`), current milestone stage, and hardware rig definitions.
+- [`progress/milestones.json`](./progress/milestones.json): 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** public alpha, followed by `Build 2`, `Build 3`, ...).
+- [`progress/devlog/`](./progress/devlog/README.md): Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
+- [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json): Telemetry traces emitted by `al-rhi` + `al-bench`.
+- Main Website: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)**, published from [`site/`](./site/index.html) (product overview, LayerBench benchmarks, hardware matrix, and quick-start).
+- Live Progress Tracker: **[`https://anotherlayer.dev/progress/`](https://anotherlayer.dev/progress/)**, published from [`site/progress/`](./site/progress/index.html) (static source reading from `progress/`, also previewable locally).
 - Community & Updates: **[Fluxer Community](https://fluxer.gg/MMCYhEF7)** · **[GitHub Repository](https://github.com/Androtim/AnotherLayer)**
 
 ## Conformance & Stress Workload (`LayerBench`)
 
-**[LayerBench](https://github.com/Androtim/LayerBench)** (dual-licensed **MIT / Apache-2.0**, pre-compiled binaries on **[LayerBench Releases](https://github.com/Androtim/LayerBench/releases)**) is our independent, 100% original 720p–4K conformance and 3D stress workload (`86` checks in `v0.3.0`, `102` checks in `v0.4.0` across Windows &amp; Linux AMD RADV) used alongside **22 unmodified external MIT Microsoft DirectX-Graphics-Samples apps** (11 raster/compute/async-compute/GS, 2 Hardware DXR 1.0/1.1, 2 DX12 Ultimate Mesh/Amplification Shaders, 3 Modern Rendering Trio VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds Quartet apps, with pure-Rust `D3D11On12`/`Direct2D`/`DirectWrite` UI overlays) to verify AnotherLayer across PE64 loading, D3D12/DXGI COM bridges, SM5/SM6 shaders, hardware ray tracing, audio, input, and VRAM surge recovery.
+**[LayerBench](https://github.com/Androtim/LayerBench)** (dual-licensed **MIT / Apache-2.0**, pre-compiled binaries on **[LayerBench Releases](https://github.com/Androtim/LayerBench/releases)**) is our independent, 100% original 720p-4K conformance and 3D stress workload (`86` checks in `v0.3.0`, `102` checks in `v0.4.0` across Windows &amp; Linux AMD RADV) used alongside **26 unmodified external MIT Microsoft DirectX-Graphics-Samples apps** (13 raster/compute/async-compute/GS/fullscreen, 4 Hardware DXR 1.0/1.1 incl. Procedural Geometry &amp; Library Subobjects, 2 DX12 Ultimate Mesh/Amplification Shaders, 3 Modern Rendering Trio VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds Quartet apps, with pure-Rust `D3D11On12`/`Direct2D`/`DirectWrite` UI overlays) plus sandboxed Win64 OS, Agility SDK, UI/DPI, and adaptive `ALPW` PSO pre-warming shims to verify AnotherLayer across PE64 loading, D3D12/DXGI COM bridges, SM5/SM6 shaders, hardware ray tracing, audio, input, and VRAM surge recovery.
 
 Run the automated conformance suite directly through AnotherLayer:
 
@@ -92,20 +92,20 @@ cargo deny check licenses
 
 ## Architecture, Documentation & Starter Issues
 
-- **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)** — *How AnotherLayer works*: 12-page visual guide with vector diagrams, "Why on Windows vs. Linux" overview, and trade-off takeaways (`AL-ARCH-001`, Rev 2.2).
-- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)** — *Verified rigs & Build 1/2 snapshot*: 3-page summary across 10 Windows & Linux GPUs, 22 MS DX12 apps (incl. DXR 1.0/1.1, Mesh Shaders, VRS/HDR & Quartet), 523 Win / 545 Linux tests, and 47 community PRs (`AL-SUM-002`, Rev 2.2).
-- **[Architecture Decision Records (`docs/decisions/`)](./docs/decisions/README.md)** — *Why key design choices were made* (zero dependencies, shared Vulkan 1.4 core, closed-loop VRAM, native PE64 loader).
-- **[Chronological Progress Log (`progress/devlog/` & `https://anotherlayer.dev/progress/`)](./progress/devlog/README.md)** — Daily verified engineering updates and live milestone tracker (also indexed in [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md)).
-- **[`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md)** — Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
+- **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)**: *How AnotherLayer works*, 12-page visual guide with vector diagrams, "Why on Windows vs. Linux" overview, and trade-off takeaways (`AL-ARCH-001`, Rev 2.3).
+- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)**: *Verified rigs & Build 1/2 snapshot*, 3-page summary across 10 Windows & Linux GPUs, 26 MS DX12 apps (incl. 4 DXR 1.0/1.1 w/ Procedural Geometry, 2 Mesh Shaders, VRS/HDR & Quartet), 523+ Win / 545+ Linux tests, 0 external crates, and 47 community PRs (`AL-SUM-002`, Rev 2.3).
+- **[Architecture Decision Records (`docs/decisions/`)](./docs/decisions/README.md)**: *Why key design choices were made* (zero dependencies, shared Vulkan 1.4 core, closed-loop VRAM, native PE64 loader).
+- **[Chronological Progress Log (`progress/devlog/` & `https://anotherlayer.dev/progress/`)](./progress/devlog/README.md)**: Daily verified engineering updates and live milestone tracker (also indexed in [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md)).
+- **[`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md)**: Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
 
 ## Documentation & Governance
 
-- [CHARTER.md](./CHARTER.md) — Architecture charter, banned dead ends, and 10-stage milestone gates (`M0`–`M9`).
-- [LICENSE](./LICENSE) — Version 1.0 Custom Personal-Use & Inbound-PR-Only Source-Available License.
-- [CONTRIBUTING.md](./CONTRIBUTING.md) — Original-work contribution rules, Lightweight Inbound CLA, PR verification, and credit policy.
-- [SECURITY.md](./SECURITY.md) — Private vulnerability reporting and zero-tolerance prohibited-content policy.
-- [CREDITS.md](./CREDITS.md) — Maintainers, contributors, testers, and public specification references.
-- [deny.toml](./deny.toml) — `cargo-deny` license and dependency allowlist policy.
+- [CHARTER.md](./CHARTER.md): Architecture charter, banned dead ends, and 10-stage milestone gates (`M0`-`M9`).
+- [LICENSE](./LICENSE): Version 1.0 Custom Personal-Use & Inbound-PR-Only Source-Available License.
+- [CONTRIBUTING.md](./CONTRIBUTING.md): Original-work contribution rules, Lightweight Inbound CLA, PR verification, and credit policy.
+- [SECURITY.md](./SECURITY.md): Private vulnerability reporting and zero-tolerance prohibited-content policy.
+- [CREDITS.md](./CREDITS.md): Maintainers, contributors, testers, and public specification references.
+- [deny.toml](./deny.toml): `cargo-deny` license and dependency allowlist policy.
 
 ## Non-Affiliation & Trademark Disclaimer
 

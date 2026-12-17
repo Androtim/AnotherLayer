@@ -88,7 +88,7 @@
     <section id="overview" class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="hero-eyebrow">Build 1 Live · Build 2 Active (Entry #56)</p>
+          <p class="hero-eyebrow">Build 1 Public Alpha Live · Build 2 Active (Entries #57-#62)</p>
           <h1>Run 64-bit apps across Windows &amp; Linux.</h1>
           <p class="hero-subtitle">
             A source-available compatibility layer written from scratch in pure Rust, with zero external dependencies (LICENSE v1.0).
@@ -101,9 +101,9 @@
 
           <ul class="hero-facts">
             <li>0 external crates</li>
-            <li>22 MS DX12 apps (DXR, Mesh, VRS/HDR &amp; Quartet)</li>
-            <li>10 verified GPUs · 89–94% 4K speed</li>
-            <li>523 Win / 545 Linux tests passing</li>
+            <li>26 MS DX12 apps (4 DXR, 2 Mesh, VRS/HDR &amp; Quartet)</li>
+            <li>10 verified GPUs · 89-94% 4K speed</li>
+            <li>523+ Win / 545+ Linux tests · 47 PRs</li>
           </ul>
         </div>
 
@@ -148,17 +148,17 @@
 
           <article class="feature-block accent-cyan">
             <h3>Vulkan 1.4, DXR &amp; Live Memory</h3>
-            <p>Translates DirectX 12 (including DXR 1.0/1.1, Mesh Shaders, VRS/HDR, and Sparse/Depth-Bounds) to Vulkan 1.4 with live <code>VK_EXT_memory_budget</code> control.</p>
+            <p>Translates DirectX 12 (including Procedural DXR 1.0/1.1, Mesh Shaders, VRS/HDR, and Sparse/Depth-Bounds) to Vulkan 1.4 with live <code>VK_EXT_memory_budget</code> and adaptive <code>ALPW</code> PSO pre-warming.</p>
           </article>
 
           <article class="feature-block accent-emerald">
-            <h3>PE64 Loader, UI &amp; Shaders</h3>
-            <p>Built-in PE64 loader, HLSL (<code>d3dcompiler_47</code>), DXBC, DXIL, and RDNA2 compilers, pure-Rust <code>D3D11On12</code>/<code>D2D</code>/<code>DWrite</code> UI, and persistent disk caching.</p>
+            <h3>PE64 Loader, OS Shims &amp; Shaders</h3>
+            <p>Built-in PE64 loader, sandboxed Win64 OS/UI/Agility shims, HLSL (<code>d3dcompiler_47</code>), DXBC, DXIL, and RDNA2 compilers, pure-Rust <code>D3D11On12</code>/<code>D2D</code>/<code>DWrite</code> UI, and persistent disk caching.</p>
           </article>
 
           <article class="feature-block accent-amber">
-            <h3>Open Suite &amp; 22 MS DX12 Apps</h3>
-            <p>Verified against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows &amp; Linux AMD RADV) plus 22 unmodified external MIT Microsoft DirectX 12 apps.</p>
+            <h3>Open Suite &amp; 26 MS DX12 Apps</h3>
+            <p>Verified against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows &amp; Linux AMD RADV) plus 26 unmodified external MIT Microsoft DirectX 12 apps.</p>
           </article>
         </div>
       </div>
@@ -283,13 +283,13 @@
             </div>
 
             <details class="tech-details">
-              <summary>What the 86 checks &amp; Build 2 (Entry #56) cover</summary>
+              <summary>What the 86 checks &amp; Build 2 (Entries #57-#62) cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>Build 2 Landmarks (Entry #56):</strong> 22 unmodified external MIT Microsoft DirectX 12 apps live on Vulkan 1.4: 18 across both Windows and Linux (11 raster/compute/GS, 3 Modern Rendering Trio VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds Quartet apps), plus 2 Hardware DXR 1.0/1.1 ray tracing apps and 2 DX12 Ultimate Mesh Shader apps on RTX 4060 Ti, with pure-Rust <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
+                  <li><strong>Build 2 Landmarks (Entry #58):</strong> 26 unmodified external MIT Microsoft DirectX 12 apps live on Vulkan 1.4: 20 raster/compute/async/fullscreen apps (18 verified on both Windows and Linux, plus <code>D3D12Fullscreen</code> and <code>D3D12AsyncCommands</code>), 4 Hardware DXR 1.0/1.1 apps (incl. <code>D3D12RaytracingLibrarySubobjects</code> and <code>D3D12RaytracingProceduralGeometry</code> with AABB BLAS and intersection shaders), and 2 DX12 Ultimate Mesh Shader apps, plus pure-Rust <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
+                  <li><strong>Engine Bring-Up &amp; Pre-Warming (Entries #59-#62):</strong> Sandboxed Win64 OS HLE (<code>advapi32</code>, <code>bcrypt</code>, <code>ole32</code>, <code>shell32</code>, <code>mfplat</code>), Top-20 UI/DPI/UIA/CRT/GDI shims, <code>D3D12GetInterface</code> Agility SDK &amp; root-signature deserializer probes, and adaptive async <code>ALPW</code> PSO pre-warming audited against <code>bgfx</code> (99.3%), <code>Godot 4.8</code> (99.0%), and <code>wgpu-native</code> (96.5%).</li>
                   <li><strong>LayerBench v0.4.0 &amp; Heavy:</strong> 102/102 checks passing on Windows and Linux AMD RADV (CachyOS RX 6600) plus 2.28M-triangle Heavy Citadel (151.3 FPS 1080p / 51.7 FPS 4K).</li>
-                  <li><strong>PE64, D3D12 &amp; Shaders:</strong> Maps W^X sections, compiles HLSL/DXBC/DXIL/RDNA2 to SPIR-V 1.5 with persistent disk caching, and drives live Vulkan 1.4 queues and swapchains.</li>
-                  <li><strong>Test Suite &amp; Audio/Input:</strong> 523 Windows and 545 Linux tests passing, 47 merged community PRs, 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev/Wayland pointer input, and 30-minute memory surge recovery.</li>
+                  <li><strong>Test Suite &amp; Audio/Input:</strong> 523+ Windows and 545+ Linux tests, 47 merged community PRs (incl. @arthurvanl PRs #57-#59 for &lt;0.2% Linux jitter, Wayland pointer, and live Linux ALSA audio), 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev input, and 30-minute memory surge recovery.</li>
                 </ul>
               </div>
             </details>
@@ -321,13 +321,13 @@
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></td>
                 <td class="hw-tester">Androtim</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>22 MS DX12 apps (DXR &amp; Mesh), v0.4 102/102, 4K 351.6 / 297.0 FPS</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>26 MS DX12 apps (4 DXR &amp; 2 Mesh), v0.4 102/102, 4K 351.6 / 297.0 FPS</td>
               </tr>
               <tr>
                 <td class="hw-os">Linux Wayland (RADV)</td>
                 <td class="hw-gpu"><strong>AMD Radeon RX 6600 8 GB</strong><span class="hw-sub">Vulkan 1.4.363</span></td>
                 <td class="hw-tester"><code>@arthurvanl</code></td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench v0.4 102/102, 4K RT (SSIM 1.0000), PRs #57–#59 (&lt;0.2% jitter, ALSA)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench v0.4 102/102, 4K RT (SSIM 1.0000), PRs #57-#59 (&lt;0.2% jitter, ALSA)</td>
               </tr>
               <tr>
                 <td class="hw-os">Windows 11 Pro 25H2</td>
@@ -375,7 +375,7 @@
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 3070 Laptop 8 GB</strong><span class="hw-sub">Ryzen 7 6800H, 16 GB RAM</span></td>
                 <td class="hw-tester"><code>@Praisser</code></td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Compat READY, 30-min soak (6/6), 13 PRs (#33–#35, #37, #48–#56)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Compat READY, 30-min soak (6/6), 13 PRs (#33-#35, #37, #48-#56)</td>
               </tr>
               <tr>
                 <td class="hw-os">Windows 11 (64-bit)</td>
@@ -411,7 +411,7 @@
         <div class="download-grid">
           <article class="download-card card-cobalt">
             <div class="download-card-top">
-              <span class="release-tag tag-emerald">Build 1 Live</span>
+              <span class="release-tag tag-emerald">Build 1 Public Alpha Live</span>
               <h3>AnotherLayer Build 1</h3>
               <p>Pre-built Windows <code>.zip</code> and Linux <code>.tar.gz</code> releases with <code>SHA256SUMS.txt</code>.</p>
             </div>

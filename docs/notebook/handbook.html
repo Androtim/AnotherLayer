@@ -590,7 +590,7 @@
       <div class="doc-ctrl">
         <span><strong>Document ID:</strong> AL-ARCH-001</span>
         <span class="doc-sep">·</span>
-        <span><strong>Revision:</strong> 2.2 (Build 2 · Entry #56)</span>
+        <span><strong>Revision:</strong> 2.3 (Build 2 · Entries #57-#62)</span>
         <span class="doc-sep">·</span>
         <span><strong>Targets:</strong> Windows &amp; Linux x86-64</span>
         <span class="doc-sep">·</span>
@@ -678,7 +678,7 @@
               <span class="toc-item-name">06 · Shaders &amp; Caching</span>
               <span class="toc-page-num">p. 8</span>
             </div>
-            <p class="toc-item-desc">HLSL, DXBC, DXIL (DXR &amp; Mesh), and RDNA2 to SPIR-V with persistent ALSC &amp; ALPL/ALPB disk caches.</p>
+            <p class="toc-item-desc">HLSL, DXBC, DXIL (DXR &amp; Mesh), and RDNA2 to SPIR-V with ALSC/ALPL caches &amp; ALPW pre-warming.</p>
           </div>
         </div>
       </div>
@@ -695,7 +695,7 @@
               <span class="toc-item-name">07 · OS Integration &amp; Safety</span>
               <span class="toc-page-num">p. 9</span>
             </div>
-            <p class="toc-item-desc">Win32/Wayland/WASAPI/evdev adapters paired with file-jail and loopback network sandboxing.</p>
+            <p class="toc-item-desc">Win32/Wayland/ALSA/evdev adapters, sandboxed Win64 OS/UI/Agility shims, and file/net safety jail.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
@@ -709,7 +709,7 @@
               <span class="toc-item-name">09 · Verification &amp; Quality</span>
               <span class="toc-page-num">p. 11</span>
             </div>
-            <p class="toc-item-desc">22 MS DX12 apps (DXR, Mesh, VRS/HDR &amp; Quartet), LayerBench 102/102, 10 GPUs, 30-min soaks &amp; 0.9996–1.0000 SSIM.</p>
+            <p class="toc-item-desc">26 MS DX12 apps (DXR w/ Procedural, Mesh, VRS/HDR &amp; Quartet), LayerBench 102/102, 10 GPUs, 30-min soaks &amp; 0.9996-1.0000 SSIM.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
@@ -1794,12 +1794,12 @@
         <rect x="16" y="20" width="262" height="234" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
         <rect x="34" y="38" width="96" height="22" rx="11" fill="#2563EB"/>
         <text x="82" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 1</text>
-        <text x="34" y="88" class="svg-title" fill="#1E3A8A">102 + 22 App Checks</text>
+        <text x="34" y="88" class="svg-title" fill="#1E3A8A">102 + 26 App Checks</text>
         <text x="34" y="108" class="svg-sub">LayerBench v0.4 &amp; MS DX12 Apps</text>
         <line x1="34" y1="122" x2="260" y2="122" stroke="#BFDBFE" stroke-width="1.5"/>
-        <text x="34" y="144" class="svg-sub">• LayerBench 102/102 · 523/545 tests</text>
-        <text x="34" y="166" class="svg-sub">• 22 unmodified MIT MS DX12 apps</text>
-        <text x="34" y="188" class="svg-sub">• 2 DXR 1.0/1.1 + 2 Mesh Shader apps</text>
+        <text x="34" y="144" class="svg-sub">• LayerBench 102/102 · 523+/545+ tests</text>
+        <text x="34" y="166" class="svg-sub">• 26 unmodified MIT MS DX12 apps</text>
+        <text x="34" y="188" class="svg-sub">• 4 DXR (incl. Procedural) + 2 Mesh apps</text>
         <text x="34" y="210" class="svg-sub">• VRS/HDR Trio, Quartet &amp; D2D/DWrite</text>
         <text x="34" y="236" font-size="12" font-weight="800" fill="#1D4ED8">Result: 0 Unresolved / 0 Leaks</text>
 
@@ -1914,13 +1914,13 @@
         <rect x="399" y="100" width="342" height="236" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2.2"/>
         <rect x="417" y="118" width="118" height="24" rx="12" fill="#2563EB"/>
         <text x="476" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 2 · ACTIVE</text>
-        <text x="417" y="168" class="svg-title" fill="#1E3A8A">DXR, Mesh, VRS/HDR &amp; 22 MS Apps</text>
-        <text x="417" y="192" class="svg-sub">• 22 unmodified MS DX12 apps (18 Win+Linux)</text>
-        <text x="417" y="214" class="svg-sub">• DXR 1.0/1.1 &amp; Mesh Shaders over Vulkan</text>
-        <text x="417" y="236" class="svg-sub">• VRS/HDR Trio, Quartet &amp; D2D/DWrite UI</text>
-        <text x="417" y="258" class="svg-sub">• Pure-Rust HLSL + ALSC/ALPL disk caches</text>
+        <text x="417" y="168" class="svg-title" fill="#1E3A8A">DXR, Mesh, OS Shims &amp; 26 MS Apps</text>
+        <text x="417" y="192" class="svg-sub">• 26 unmodified MS DX12 apps (20 raster/async)</text>
+        <text x="417" y="214" class="svg-sub">• 4 DXR (incl. Procedural) + 2 Mesh apps</text>
+        <text x="417" y="236" class="svg-sub">• Win64 OS/UI/Agility shims &amp; ALPW queue</text>
+        <text x="417" y="258" class="svg-sub">• Pure-Rust HLSL, ALSA audio &amp; disk caches</text>
         <text x="417" y="280" class="svg-sub">• 47 community PRs · 10 verified GPUs</text>
-        <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">523 Win / 545 Linux Tests · 102/102 LayerBench</text>
+        <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">523+ Win / 545+ Linux Tests · 102/102</text>
 
         <line x1="741" y1="218" x2="767" y2="218" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr11)"/>
 
