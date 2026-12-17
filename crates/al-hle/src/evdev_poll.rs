@@ -242,8 +242,6 @@ mod live {
         failures: std::collections::BTreeMap<u32, String>,
         #[cfg(target_os = "linux")]
         simulation: Option<(XInputGamepad, Option<Sender<XInputVibration>>)>,
-        #[cfg(target_os = "linux")]
-        pub(crate) guest_output: bool,
         pub(crate) discover: fn() -> Vec<EvdevDeviceInfo>,
     }
 
@@ -256,8 +254,6 @@ mod live {
                 failures: Default::default(),
                 #[cfg(target_os = "linux")]
                 simulation: None,
-                #[cfg(target_os = "linux")]
-                guest_output: false,
                 discover: discover_gamepads,
             }
         }
@@ -288,12 +284,11 @@ mod live {
             }
         }
 
-        pub(crate) fn poll_into(&mut self, input: &InputRuntime) {
+        pub(crate) fn poll_into(&mut self, input: &InputRuntime, guest_output: bool) {
             if input.output_closed() {
                 return;
             }
             let simulation = self.simulation.clone();
-            let guest_output = self.guest_output;
             self.refresh(
                 input,
                 Instant::now(),

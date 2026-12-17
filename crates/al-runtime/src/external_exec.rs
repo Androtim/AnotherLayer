@@ -1920,6 +1920,7 @@ mod x64_shared {
     use super::*;
     use crate::mapper::ExecutableThunkArena;
     use al_core::sha256_hex;
+    #[cfg(windows)]
     pub(super) use al_hle::win64_os_ext::xinput_ext::XINPUT_CAPABILITIES as RawXInputCapabilities;
     use al_hle::D3D12ComBridge;
     use al_rhi::encode_png_rgba8;
@@ -1934,6 +1935,7 @@ mod x64_shared {
         pub(super) counter: Pin<Box<AtomicU64>>,
     }
 
+    #[cfg(windows)]
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub(super) struct RawXInputGamepad {
@@ -1946,6 +1948,7 @@ mod x64_shared {
         pub(super) s_thumb_ry: i16,
     }
 
+    #[cfg(windows)]
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub(super) struct RawXInputState {
@@ -1953,6 +1956,7 @@ mod x64_shared {
         pub(super) gamepad: RawXInputGamepad,
     }
 
+    #[cfg(windows)]
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub(super) struct RawXInputVibration {

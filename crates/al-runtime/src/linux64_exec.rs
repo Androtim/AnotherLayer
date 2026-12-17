@@ -10,8 +10,7 @@ use super::x64_shared::{
     capture_present_png, collect_counter_stats, emit_counter_tail_jump, find_exec_slack_rva,
     format_guest_cmdline, is_direct_unwind_intrinsic, parse_ordinal_hint, read_cstr, read_wstr,
     run_tls_callbacks, sanitize_vmem_protect, to_wide_z, write_cstr_buf, write_wstr_buf,
-    CounterSlot, LoopbackHostentStorage, RawXInputCapabilities, RawXInputGamepad, RawXInputState,
-    RawXInputVibration, Win64Hostent,
+    CounterSlot, LoopbackHostentStorage, Win64Hostent,
 };
 use super::{
     detect_host_cpu_features, is_known_crt_data_export, ExternalExecConfig, ExternalExecReport,
@@ -43,6 +42,7 @@ use al_core::{
     build_info, AlError, ErrorKind, FlightRecorder, HleCallDisposition, ProvenanceMetadata,
     RunKind, SubsystemDomain, TelemetryValue,
 };
+use al_hle::win64_os_ext::xinput_ext::GuestThreadGuard;
 use al_hle::{
     d3dcompiler::{
         hle_d3d_compile, hle_d3d_compile2, hle_d3d_compile_from_file, hle_d3d_create_blob,
@@ -154,6 +154,19 @@ const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
 static EXEC_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE_ENV: Mutex<Option<Arc<LinuxExecEnv>>> = Mutex::new(None);
+
+struct ActiveGuestGuard(Arc<InputRuntime>);
+
+impl Drop for ActiveGuestGuard {
+    fn drop(&mut self) {
+        self.0.shutdown_output();
+        let old = ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(old);
+    }
+}
 
 thread_local! {
     static POSTED_QUIT: Cell<Option<u64>> = const { Cell::new(None) };
@@ -652,13 +665,43 @@ impl LinuxExecEnv {
         }
     }
 
-    fn record_exit_and_clean_env(env: Arc<Self>, code: u32, via: &str) {
-        if !env.guest_exited.swap(true, Ordering::AcqRel) {
-            env.guest_exit_code.store(code, Ordering::Release);
-            *env.exit_via
+    fn begin_exit(&self, code: u32, via: &str) {
+        if !self.guest_exited.swap(true, Ordering::AcqRel) {
+            self.guest_exit_code.store(code, Ordering::Release);
+            *self
+                .exit_via
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = via.to_owned();
         }
+        // Every caller must see a closed output gate before invoking callbacks.
+        self.input_runtime.shutdown_output();
+    }
+
+    fn finish_main(&self, outcome: GuestCallOutcome) -> u32 {
+        // Normal host context, including after a fault jump.
+        let code = match outcome {
+            GuestCallOutcome::Returned(code) => {
+                self.begin_exit(code, "EntryReturn");
+                self.run_guest_onexit_callbacks();
+                self.run_thread_local_atexit_callback();
+                // SAFETY: The PE and its validated TLS callbacks remain mapped.
+                unsafe { run_tls_callbacks(&self.tls_callback_vas, self.guest_base, 0) };
+                code
+            }
+            GuestCallOutcome::ExitedViaJump(code) => {
+                self.begin_exit(code, "SignalFault");
+                code
+            }
+        };
+        self.threading.cleanup_current_thread_tls_fls();
+        code
+    }
+
+    fn record_exit_and_clean_env(env: Arc<Self>, code: u32, via: &str) {
+        if !GuestThreadGuard::owns(&env.input_runtime) {
+            return;
+        }
+        env.begin_exit(code, via);
         env.run_guest_onexit_callbacks();
         env.run_thread_local_atexit_callback();
         let cbs = env.tls_callback_vas.clone();
@@ -2212,11 +2255,15 @@ unsafe extern "win64" fn hle_terminate_process(h_process: *mut c_void, exit_code
 }
 
 unsafe extern "win64" fn hle_exit_thread(exit_code: u32) -> ! {
-    if let Some((base, cbs)) = LinuxExecEnv::get_env().map(|env| {
-        env.recorder
-            .record_hle_call("KERNEL32.dll", "ExitThread", HleCallDisposition::Handled);
-        (env.guest_base, env.tls_callback_vas.clone())
-    }) {
+    GuestThreadGuard::stop_main_thread_output();
+    if let Some((base, cbs)) = LinuxExecEnv::get_env()
+        .filter(|env| GuestThreadGuard::owns(&env.input_runtime))
+        .map(|env| {
+            env.recorder
+                .record_hle_call("KERNEL32.dll", "ExitThread", HleCallDisposition::Handled);
+            (env.guest_base, env.tls_callback_vas.clone())
+        })
+    {
         if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
             run_tls_callbacks(&cbs, base, 3);
         }
@@ -3481,7 +3528,10 @@ unsafe extern "win64" fn hle_create_thread(
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
     };
-    if env.guest_exited.load(Ordering::Acquire) {
+    if !GuestThreadGuard::owns(&env.input_runtime)
+        || env.guest_exited.load(Ordering::Acquire)
+        || env.input_runtime.output_closed()
+    {
         set_last_error(ERROR_INVALID_PARAMETER);
         return ptr::null_mut();
     }
@@ -3538,12 +3588,15 @@ unsafe extern "win64" fn hle_create_thread(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             }
-            if worker_args.env.guest_exited.load(Ordering::Acquire) {
+            if worker_args.env.guest_exited.load(Ordering::Acquire)
+                || worker_args.env.input_runtime.output_closed()
+            {
                 return 0;
             }
             let Ok(_teb) = teb else {
                 return 1;
             };
+            let _guest_thread = GuestThreadGuard::enter(&worker_args.env.input_runtime, false);
             let tls_cbs = worker_args.env.tls_callback_vas.clone();
             let base = worker_args.env.guest_base;
             THREAD_DETACH_RAN.with(|c| c.set(false));
@@ -9835,89 +9888,6 @@ unsafe extern "win64" fn hle_gdi32_stretch_dibits(
 
 // ---- XInput / D3D12 / DXGI / XAudio2 / GameInput / DirectStorage / Winsock ----
 
-unsafe extern "win64" fn hle_xinput_get_state(
-    user_index: u32,
-    p_state: *mut RawXInputState,
-) -> u32 {
-    if p_state.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return al_hle::ERROR_DEVICE_NOT_CONNECTED;
-    };
-    env.audio_input_com.sync_live_hardware_non_clobbering();
-    match env
-        .input_runtime
-        .xinput_get_state(user_index, &env.recorder)
-    {
-        Ok(st) => {
-            ptr::write_unaligned(
-                p_state,
-                RawXInputState {
-                    dw_packet_number: st.packet_number,
-                    gamepad: RawXInputGamepad {
-                        w_buttons: st.gamepad.buttons,
-                        b_left_trigger: st.gamepad.left_trigger,
-                        b_right_trigger: st.gamepad.right_trigger,
-                        s_thumb_lx: st.gamepad.thumb_lx,
-                        s_thumb_ly: st.gamepad.thumb_ly,
-                        s_thumb_rx: st.gamepad.thumb_rx,
-                        s_thumb_ry: st.gamepad.thumb_ry,
-                    },
-                },
-            );
-            0
-        }
-        Err(code) => code,
-    }
-}
-
-unsafe extern "win64" fn hle_xinput_set_state(
-    user_index: u32,
-    p_vibration: *const RawXInputVibration,
-) -> u32 {
-    if p_vibration.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let vib = ptr::read_unaligned(p_vibration);
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return al_hle::ERROR_DEVICE_NOT_CONNECTED;
-    };
-    match env.input_runtime.xinput_set_state(
-        user_index,
-        u32::from(vib.w_left_motor_speed),
-        u32::from(vib.w_right_motor_speed),
-        &env.recorder,
-    ) {
-        Ok(_) => 0,
-        Err(code) => code,
-    }
-}
-
-unsafe extern "win64" fn hle_xinput_get_capabilities(
-    user_index: u32,
-    flags: u32,
-    p_caps: *mut RawXInputCapabilities,
-) -> u32 {
-    if p_caps.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return al_hle::ERROR_DEVICE_NOT_CONNECTED;
-    };
-    match env
-        .input_runtime
-        .xinput_get_capabilities(user_index, flags, &env.recorder)
-    {
-        Ok(caps) => {
-            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_capabilities
-            ptr::write_unaligned(p_caps, RawXInputCapabilities::from_input(caps));
-            0
-        }
-        Err(code) => code,
-    }
-}
-
 unsafe extern "win64" fn hle_create_dxgi_factory(
     _riid: *const c_void,
     pp_factory: *mut *mut c_void,
@@ -10175,13 +10145,27 @@ unsafe extern "win64" fn hle_xaudio2_create(
 }
 
 unsafe extern "win64" fn hle_gameinput_create(pp_gi: *mut *mut c_void) -> i32 {
-    if pp_gi.is_null() {
+    // Spec: https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/functions/gameinputcreate
+    if !(MIN_VALID_GUEST_ADDR..=MAX_VALID_USER_ADDR - std::mem::size_of::<*mut c_void>() as u64)
+        .contains(&(pp_gi as u64))
+    {
         return al_hle::d3d12_com::E_POINTER;
     }
+    // SAFETY: The caller provides a writable pointer slot. Clear it also on
+    // failure so a retired worker cannot see a previous successful result.
+    unsafe { ptr::write_unaligned(pp_gi, ptr::null_mut()) };
     let Some(env) = LinuxExecEnv::get_env() else {
         return al_hle::d3d12_com::E_FAIL;
     };
-    *pp_gi = env.audio_input_com.alloc_game_input_com().cast::<c_void>();
+    if !GuestThreadGuard::owns(&env.input_runtime) || env.input_runtime.output_closed() {
+        return al_hle::d3d12_com::E_FAIL;
+    }
+    let object = env.audio_input_com.alloc_game_input_com();
+    if object.is_null() {
+        return al_hle::d3d12_com::E_FAIL;
+    }
+    // SAFETY: The same output slot receives the new COM reference.
+    unsafe { ptr::write_unaligned(pp_gi, object.cast()) };
     0
 }
 
@@ -14387,14 +14371,10 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         // BCrypt / Input / DX / Audio / DirectStorage
         ("bcrypt.dll", "BCryptGenRandom") => hle_bcrypt_gen_random as *const () as usize,
         ("bcryptprimitives.dll", "ProcessPrng") => hle_process_prng as *const () as usize,
-        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputGetState") => {
-            hle_xinput_get_state as *const () as usize
-        }
-        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputSetState") => {
-            hle_xinput_set_state as *const () as usize
-        }
-        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputGetCapabilities") => {
-            hle_xinput_get_capabilities as *const () as usize
+        // All XInput versions use the same session-aware OS exports for static
+        // imports, GetProcAddress and direct OS-extension calls.
+        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", _) => {
+            return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name)
         }
         ("dxgi.dll", "CreateDXGIFactory" | "CreateDXGIFactory1") => {
             hle_create_dxgi_factory as *const () as usize
@@ -16653,6 +16633,7 @@ fn k32_final_hook_terminate_thread(handle: u64, exit_code: u32) -> Result<bool, 
     let is_self =
         handle == ((!1usize) as u64) || env.threading.thread_win_tid(handle) == Some(cur_tid);
     if is_self {
+        GuestThreadGuard::stop_main_thread_output();
         let base = env.guest_base;
         let cbs = env.tls_callback_vas.clone();
         drop(env);
@@ -17075,6 +17056,7 @@ fn srw_hook_pc_to_image_base(pc: usize) -> Option<usize> {
 }
 
 fn srw_hook_free_library_and_exit_thread(h_module: *mut c_void, exit_code: u32) -> ! {
+    GuestThreadGuard::stop_main_thread_output();
     // SAFETY: `hle_free_library` validates `h_module` against `loaded_guest_modules`.
     unsafe {
         let _ = hle_free_library(h_module);
@@ -18195,7 +18177,9 @@ pub(super) fn run_native_linux64(
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
     os_ext.attach_windows(Arc::clone(&env.windows));
-    os_ext.attach_input(Arc::clone(&env.input_runtime));
+    os_ext
+        .xinput_ext
+        .attach_linux_guest(Arc::clone(&env.audio_input_com), env.recorder.clone());
     os_ext.attach_last_error_setter(Some(set_last_error));
     os_ext
         .cli_batch_ext
@@ -18213,6 +18197,7 @@ pub(super) fn run_native_linux64(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *active = Some(Arc::clone(&env));
     }
+    let active_guest = ActiveGuestGuard(Arc::clone(&env.input_runtime));
     al_hle::win64_os_ext::crt_gdi_ext::set_runtime_crt_hooks(Some(&LINUX_CRT_HOOKS));
     let _crt_hooks_guard = LinuxCrtHooksGuard;
     al_hle::win64_os_ext::godot_batch3::set_runtime_hooks(Some(&LINUX_GODOT_BATCH3_HOOKS));
@@ -18264,42 +18249,13 @@ pub(super) fn run_native_linux64(
     let join_res = std::thread::Builder::new()
         .name("al-linux-pe64-main".to_owned())
         .spawn(move || -> Result<u32, AlError> {
+            let _guest_thread = GuestThreadGuard::enter(&run_env.input_runtime, true);
             let _teb = GuestTeb::install_with_context(Some(run_peb), run_tls.as_ref())?;
             unsafe {
                 run_tls_callbacks(&run_env.tls_callback_vas, run_env.guest_base, 1);
             }
             let outcome = unsafe { call_win64_with_exit_guard(entry_addr, 0) };
-            match outcome {
-                GuestCallOutcome::Returned(ret) => {
-                    if !run_env.guest_exited.swap(true, Ordering::AcqRel) {
-                        run_env.guest_exit_code.store(ret, Ordering::Release);
-                        *run_env
-                            .exit_via
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            "EntryReturn".to_owned();
-                    }
-                    run_env.run_guest_onexit_callbacks();
-                    run_env.run_thread_local_atexit_callback();
-                    unsafe {
-                        run_tls_callbacks(&run_env.tls_callback_vas, run_env.guest_base, 0);
-                    }
-                    run_env.threading.cleanup_current_thread_tls_fls();
-                    Ok(ret)
-                }
-                GuestCallOutcome::ExitedViaJump(code) => {
-                    run_env.threading.cleanup_current_thread_tls_fls();
-                    if !run_env.guest_exited.swap(true, Ordering::AcqRel) {
-                        run_env.guest_exit_code.store(code, Ordering::Release);
-                        *run_env
-                            .exit_via
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            "SignalFault".to_owned();
-                    }
-                    Ok(code)
-                }
-            }
+            Ok(run_env.finish_main(outcome))
         });
 
     let thread_ret = match join_res {
@@ -18318,6 +18274,8 @@ pub(super) fn run_native_linux64(
         )),
     };
 
+    // Also covers spawn failure, failed TEB setup and a panicking main thread.
+    env.input_runtime.shutdown_output();
     env.guest_exited.store(true, Ordering::Release);
     {
         let gates: Vec<_> = std::mem::take(
@@ -18361,12 +18319,7 @@ pub(super) fn run_native_linux64(
         }
     }
 
-    {
-        let mut active = ACTIVE_ENV
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active = None;
-    }
+    drop(active_guest);
     drop(_os_ext_guard);
 
     let thread_exit_code = thread_ret?;
@@ -18515,6 +18468,10 @@ pub(super) fn run_native_linux64(
 }
 
 #[cfg(test)]
+#[path = "linux64_exec/xinput_tests.rs"]
+mod xinput_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::linux_abi::{
@@ -18523,6 +18480,7 @@ mod tests {
         LinuxVmMapping, LinuxVmProt, Win64ExceptionPointers,
     };
     use crate::mapper::ExecutableThunkArena;
+    use al_hle::win64_os_ext::xinput_ext::XINPUT_STATE as RawXInputState;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     static LAST_VEH_CODE: AtomicU32 = AtomicU32::new(0);
@@ -20669,21 +20627,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn linux64_catalog_resolves_and_invokes_xinput_d3dcompiler_version_and_bcrypt_thunks() {
-        let _serial = EXEC_SERIAL_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        struct ActiveEnvGuard;
-        impl Drop for ActiveEnvGuard {
-            fn drop(&mut self) {
-                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
-                *ACTIVE_ENV
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-        }
-
+    pub(super) fn xinput_catalog_fixture(
+        bridge: impl FnOnce(FlightRecorder, Arc<InputRuntime>) -> Arc<AudioInputComBridge>,
+    ) -> (Arc<LinuxExecEnv>, ExecutableThunkArena) {
         let recorder = FlightRecorder::new(ProvenanceMetadata::new(
             "entry109-linux64-catalog-unit",
             "AnotherLayer",
@@ -20718,11 +20664,7 @@ mod tests {
         );
         let input_runtime = Arc::new(InputRuntime::new());
         assert!(input_runtime.set_connected(0, false));
-        let audio_input_com = AudioInputComBridge::with_hardware_polling(
-            recorder.clone(),
-            Arc::clone(&input_runtime),
-            false,
-        );
+        let audio_input_com = bridge(recorder.clone(), Arc::clone(&input_runtime));
         let peb = GuestPeb::new(
             0x1_4000_0000,
             r"T:\catalog_probe.exe",
@@ -20858,12 +20800,37 @@ mod tests {
         }
         arena.finalize_rx().expect("finalize RX");
 
+        (env, arena)
+    }
+
+    #[test]
+    fn linux64_catalog_resolves_and_invokes_xinput_d3dcompiler_version_and_bcrypt_thunks() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let (env, _arena) = xinput_catalog_fixture(|recorder, input| {
+            AudioInputComBridge::with_hardware_polling(recorder, input, false)
+        });
+
         let os_ext = al_hle::win64_os_ext::default_os_ext();
         os_ext.attach_vfs(Arc::clone(&env.vfs));
         os_ext.attach_recorder(Arc::new(env.recorder.clone()));
         os_ext.attach_threading(Arc::clone(&env.threading));
         os_ext.attach_windows(Arc::clone(&env.windows));
-        os_ext.attach_input(Arc::clone(&env.input_runtime));
+        os_ext
+            .xinput_ext
+            .attach_linux_guest(Arc::clone(&env.audio_input_com), env.recorder.clone());
+        let _guest_thread = GuestThreadGuard::enter(&env.input_runtime, true);
         os_ext.attach_last_error_setter(Some(set_last_error));
 
         *ACTIVE_ENV
