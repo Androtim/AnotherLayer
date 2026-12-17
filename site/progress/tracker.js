@@ -1167,6 +1167,66 @@
         },
       ],
     },
+    "rig10-nvidia-rtx2060-laptop-rogueanubis": {
+      shortTitle: "NVIDIA RTX 2060 Laptop 6 GB (RogueAnubis)",
+      osBadge: "Windows 11 · 6 GB Turing (5.19 GB VRAM budget)",
+      summaryLine: "First 6 GB Turing Pass · LayerBench v0.3 86/86 & v0.4 102/102 · Heavy 40.8 FPS · 60.00 FPS Window",
+      runs: [
+        {
+          id: "rogueanubis_rtx2060_laptop_heavy",
+          label: "First 6 GB Turing Verification (LayerBench v0.3 86/86 & v0.4 102/102)",
+          quickLabel: "v0.4 102/102 & Heavy",
+          desc: "First 6 GB Turing verification by RogueAnubis on Windows 11 + NVIDIA GeForce RTX 2060 Laptop 6 GB (5.19 GB VRAM budget): passed LayerBench v0.3.0 (86/86 checks), LayerBench v0.4.0 (102/102 checks), LayerBench v0.4.0 --torture (102/102 PASS, SSIM 0.9996), AnotherLayer Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter), and LayerBench v0.4.0 --heavy --auto (9/9 suites, 102/102 checks PASS, 80.5% adaptive VRAM 4.0/5.0 GB, 40.8 FPS 1080p Heavy).",
+          stats: [
+            ["v0.3 / v0.4 Checks", "86/86 & 102/102", "is-emerald"],
+            ["1080p Heavy", "40.8 FPS", "is-blue"],
+            ["Adaptive VRAM", "80.5% (4.0/5.0 GB)", "is-amber"],
+            ["Live Window", "60.00 FPS · 0.373%", "is-violet"],
+          ],
+          chartTitle: "NVIDIA RTX 2060 Laptop 6 GB: LayerBench v0.3.0 & v0.4.0 Verification (Windows 11)",
+          chartSubtitle: "Verified by RogueAnubis · First 6 GB Turing Pass · 5.19 GB VRAM Budget",
+          bars: [
+            { label: "LayerBench v0.3.0 Baseline Suite", pct: 100, valueText: "86 / 86 checks PASS", tone: "var(--chart-clamp)" },
+            { label: "LayerBench v0.4.0 & --torture Suite", pct: 100, valueText: "102 / 102 checks PASS · SSIM 0.9996", tone: "var(--chart-workload)" },
+            { label: "Adaptive VRAM Under Heavy Citadel", pct: 80.5, valueText: "80.5% (4.0 / 5.0 GB) · 40.8 FPS 1080p Heavy", tone: "var(--chart-used)" },
+            { label: "Build 1 --quick-test Live Window", pct: 100, valueText: "READY · 60.00 FPS · 0.373% jitter", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "Windows 11 · RTX 2060 Laptop 6 GB · v0.3 86/86 + v0.4 102/102 + Heavy 40.8 FPS + 60.00 FPS window",
+          readout: [
+            ["GPU", "NVIDIA GeForce RTX 2060 Laptop 6 GB (Turing)", null],
+            ["OS / Tester", "Windows 11 · RogueAnubis", null],
+            ["VRAM Budget", "5.19 GB live budget", null],
+            ["LayerBench v0.3.0", "86 / 86 checks PASS", "pill-pass"],
+            ["LayerBench v0.4.0", "102 / 102 checks + --torture SSIM 0.9996", "pill-pass"],
+            ["v0.4.0 Heavy", "9/9 suites · 40.8 FPS 1080p · 80.5% VRAM", null],
+            ["--quick-test", "READY · 60.00 FPS · 0.373% jitter", "pill-pass"],
+          ],
+          health: [
+            {
+              title: "6 GB Turing Conformance (v0.3 & v0.4)",
+              badge: "102 / 102 PASS",
+              badgeClass: "pill-pass",
+              summary: "Passed LayerBench v0.3.0 (86/86 checks), LayerBench v0.4.0 (102/102 checks), and LayerBench v0.4.0 --torture (SSIM 0.9996) on a 6 GB Turing laptop GPU with a 5.19 GB live VRAM budget.",
+              metrics: [["v0.3.0", "86 / 86"], ["v0.4.0", "102 / 102"]],
+            },
+            {
+              title: "Heavy Citadel & Live Window Pacing",
+              badge: "60.00 FPS",
+              badgeClass: "pill-pass",
+              summary: "Completed LayerBench v0.4.0 --heavy --auto (9/9 suites, 80.5% adaptive VRAM at 4.0/5.0 GB, 40.8 FPS at 1080p) and Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter).",
+              metrics: [["1080p Heavy", "40.8 FPS"], ["Jitter", "0.373%"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & Architecture", "NVIDIA GeForce RTX 2060 Laptop 6 GB", "First 6 GB Turing pass (5.19 GB VRAM budget)"],
+            ["OS & Tester", "Windows 11 (64-bit)", "Tester: RogueAnubis"],
+            ["LayerBench v0.3.0", "86 / 86 checks PASS", "Baseline suite verified"],
+            ["LayerBench v0.4.0", "102 / 102 checks PASS", "--torture SSIM 0.9996 · 9/9 Heavy suites (40.8 FPS, 80.5% VRAM)"],
+            ["Build 1 --quick-test", "READY", "60.00 FPS live Win32 window · 0.373% jitter"],
+          ],
+        },
+      ],
+    },
   };
 
   function getRigMeta(rigId) {
@@ -2662,21 +2722,21 @@
       title: "Open-Source 3D Engines",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "bgfx (3 examples) and Godot 4.8 (2D text + 3D mobile & forward_plus PBR) run live over Vulkan 1.4; opt-in plugin & ALPW CLI flags wired.",
+      desc: "Expanded bgfx suite (05-instancing, 06-bump, 18-ibl, 09-hdr, 14-shadowvolumes, 13-stencil) & Godot 4.8 (richer 3D PBR mobile/forward_plus + Project Manager 1440x1000) run live on Windows Vulkan 1.4; Godot runs headless, --import & GDScript scene natively on Linux.",
     },
     {
       id: "M12",
       title: "Linux Desktop Parity",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Wayland and X11 mouse input plus the ALSA audio sink are done. In-app WASAPI-to-ALSA audio bridge is still pending.",
+      desc: "Wayland/X11 mouse input & ALSA sink are wired, and unmodified Godot 4.8 runs headless, --import & GDScript scenes natively on Linux. Full GUI Linux Vulkan rendering & WASAPI-to-ALSA bridge remain ahead.",
     },
     {
       id: "M13",
       title: "Broader Win64 OS & Media",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "719/719 Godot Linux HLE imports across 32 DLLs, 100% non-WGL bgfx/wgpu-native HLE, and pure-Rust x64 SEH unwind wired; live Linux engine execution & media playback next.",
+      desc: "Pure-Rust mfplat COM objects, d3dcompiler_47 & version.dll RT_VERSION shims, RtlCaptureContext/RtlUnwindEx SEH thunks, and PE64 .rsrc/RSDS/forwarder parsers wired; video codec decoding next.",
     },
     {
       id: "M14",

@@ -329,6 +329,17 @@
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },
     {
+      "id": "rig10-nvidia-rtx2060-laptop-rogueanubis",
+      "label": "NVIDIA RTX 2060 Laptop 6 GB (RogueAnubis)",
+      "os": "Windows 11 (64-bit)",
+      "backends": ["Vulkan", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: First 6 GB Turing Pass (LayerBench v0.3 86/86 + v0.4 102/102 + 60.00 FPS Window)",
+      "m4_rayquery_note": "Verified by RogueAnubis on Windows 11 (first 6 GB Turing pass, NVIDIA GeForce RTX 2060 Laptop 6 GB, 5.19 GB VRAM budget): LayerBench v0.3.0 (86/86), LayerBench v0.4.0 (102/102), LayerBench v0.4.0 --torture (102/102 checks PASS, SSIM 0.9996), AnotherLayer Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter), and LayerBench v0.4.0 --heavy --auto (9/9 suites, 102/102 checks PASS, 80.5% adaptive VRAM 4.0/5.0 GB, 40.8 FPS 1080p Heavy).",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
       "id": "rig3-amd-rx7900xtx",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
       "os": "Windows + Linux (64-bit)",

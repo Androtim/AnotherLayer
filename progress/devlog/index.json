@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Progress - 26 MS DirectX 12 Apps, 3 bgfx Apps, Godot 4.8 2D+3D PBR, Pure-Rust x64 SEH Unwind & 100% Godot/bgfx/wgpu Linux HLE Coverage (Entries #49-#88)",
-      "stage": "Build 2 Real Hardware: 26 MS DX12 + 3 bgfx + Godot 4.8 (2D Text & 3D Mobile/Forward+ PBR), Pure-Rust x64 SEH Unwind & 719/719 Godot Linux HLE Imports Wired (Entries #49-#88)",
+      "title": "Day 3: Build 2 Progress - 26 MS DirectX 12 Apps, Expanded bgfx, Godot 4.8 Richer 3D + Native Linux Headless/--import/GDScript, Media COM, d3dcompiler/version, x64 SEH & PE64 Parsers (Entries #49-#102)",
+      "stage": "Build 2 Real Hardware & Linux Runtime: 26 MS DX12 + Expanded bgfx + Godot 4.8 (Richer 3D + Native Linux Headless/GDScript), mfplat COM, d3dcompiler/version, x64 SEH Thunks & PE64 Parsers (Entries #49-#102)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

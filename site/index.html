@@ -48,7 +48,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=104" />
 </head>
 <body>
   <a class="skip-link" href="#overview">Skip to content</a>
@@ -122,9 +122,9 @@
 
           <ul class="hero-facts">
             <li>0 external crates</li>
-            <li>26 MS DX12 apps + 3 bgfx + Godot 4.8 (2D text + 3D PBR)</li>
+            <li>26 MS DX12 apps + expanded bgfx + Godot 4.8 (richer 3D PBR &amp; native Linux headless)</li>
             <li>10 verified GPUs &middot; 89-94% 4K speed</li>
-            <li>639+ Win / 660+ Linux tests &middot; 49 PRs</li>
+            <li>766+ Win / 793+ Linux tests &middot; 49 PRs</li>
           </ul>
         </div>
 
@@ -172,8 +172,8 @@
             <ul class="status-list">
               <li><code>LayerBench v0.4.0</code> (102/102 checks on Windows and Linux AMD RX 6600)</li>
               <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures)</li>
-              <li><code>bgfx</code> rendering library (3 examples running live)</li>
-              <li><code>Godot 4.8</code> (2D text + 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR; 719/719 Linux HLE imports wired)</li>
+              <li>Expanded <code>bgfx</code> rendering suite (<code>05-instancing</code>, <code>06-bump</code>, <code>18-ibl</code>, <code>09-hdr</code>, <code>14-shadowvolumes</code>, <code>13-stencil</code> &amp; more running live)</li>
+              <li><code>Godot 4.8</code> (richer 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR + Project Manager 1440x1000 on Windows; native Linux <code>--version</code>, <code>--headless --quit</code>, <code>--import</code> &amp; GDScript scene execution)</li>
             </ul>
           </article>
 
@@ -183,9 +183,10 @@
               <span class="status-pill status-pill-gaps">Phase 2 Gaps</span>
             </div>
             <ul class="status-list">
+              <li>Full GUI Linux Vulkan rendering for complex 3D engines (headless Godot runs natively on Linux; GUI Linux Vulkan rendering is next)</li>
               <li>Most complex desktop and 3D Windows apps (many crash on missing Win32, COM, or shader calls)</li>
-              <li>Video and media playback (<code>mfplat</code> is stubbed)</li>
-              <li>In-app Linux audio (ALSA backend exists, WASAPI bridge is not hooked up yet)</li>
+              <li>Video codec decoding (Media Foundation COM objects wired in <code>mfplat_com</code>; codec decoding is still ahead)</li>
+              <li>In-app Linux audio (ALSA backend exists, WASAPI-to-ALSA bridge is not hooked up yet)</li>
               <li>Intel Arc verification (only NVIDIA and AMD GPUs tested so far)</li>
             </ul>
           </article>
@@ -213,12 +214,12 @@
 
           <article class="feature-block accent-emerald">
             <h3>PE64 Loader, OS Shims &amp; Shaders</h3>
-            <p>Built-in PE64 loader, pure-Rust x64 SEH unwind, Win64 OS/Godot/UI/Agility shims (719/719 Godot Linux HLE imports wired), opt-in C-ABI plugins, X11/Wayland input, HLSL/DXBC/DXIL/RDNA2 compilers, <code>D3D11On12</code>/<code>D2D</code>/<code>DWrite</code> UI, and disk shader caching.</p>
+            <p>Built-in PE64 loader (<code>.rsrc</code>/<code>VS_VERSIONINFO</code>, <code>RSDS</code> Debug Directory &amp; export forwarders), pure-Rust x64 SEH unwind (<code>RtlCaptureContext</code>/<code>RtlUnwindEx</code>/<code>__C_specific_handler</code>), Media Foundation COM (<code>mfplat_com</code>), <code>d3dcompiler_47</code>/<code>version.dll</code>, opt-in C-ABI plugins, X11/Wayland input, and disk shader caching.</p>
           </article>
 
           <article class="feature-block accent-amber">
             <h3>Open Suite, MS DX12 &amp; 3D Engines</h3>
-            <p>Tested against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows and Linux AMD RADV), 26 unmodified MIT Microsoft DirectX 12 apps, 3 <code>bgfx</code> apps, and <code>Godot 4.8</code> (2D text + 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR).</p>
+            <p>Tested against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows and Linux AMD RADV), 26 unmodified MIT Microsoft DirectX 12 apps, expanded <code>bgfx</code> suite (<code>05-instancing</code> through <code>18-ibl</code>/<code>14-shadowvolumes</code>), and <code>Godot 4.8</code> (richer 3D PBR + native Linux headless/<code>--import</code>/GDScript).</p>
           </article>
         </div>
       </div>
@@ -348,11 +349,11 @@
               <summary>What v0.4.0 (102 checks), v0.3.0 (86 checks) &amp; Build 2 cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>Real 3D Engines (Entries #63-#88):</strong> 3 unmodified <code>bgfx</code> samples (<code>00-helloworld</code>, <code>01-cubes</code>, <code>04-mesh</code>) and unmodified <code>Godot Engine 4.8-stable</code> (crisp 2D text via R8/<code>A8_UNORM</code> swizzle fix + full lit 3D PBR scenes in both <code>mobile</code> and <code>forward_plus</code> modes over Vulkan 1.4), backed by SM5 tessellation, Enhanced Barriers to Vulkan Sync2, X11/XCB pointer fallback, <code>719/719</code> Godot Linux Win64 HLE imports wired across 32 DLLs, 100% non-WGL <code>bgfx</code>/<code>wgpu-native</code> HLE coverage, pure-Rust x64 SEH virtual unwind, and opt-in <code>--enable-plugins</code> / <code>--prewarm-manifest</code> CLI flags.</li>
+                  <li><strong>Real 3D Engines &amp; Native Linux Godot (Entries #63-#97):</strong> Expanded <code>bgfx</code> suite (<code>05-instancing</code> 1,278.5 FPS, <code>06-bump</code> 2,784.0 FPS, <code>18-ibl</code> 1,915.2 FPS, <code>09-hdr</code> 1,648.0 FPS, <code>14-shadowvolumes</code> 1,297.2 FPS, <code>13-stencil</code> reflected floor) and unmodified <code>Godot Engine 4.8-stable</code> (richer multi-light/textured 3D PBR in <code>mobile</code> &amp; <code>forward_plus</code> + Project Manager at <code>1440x1000</code>) over Vulkan 1.4 on Windows; on Linux x86_64 (<code>al-run --no-gpu</code>, no Wine/Proton), unmodified 159.7 MB <code>Godot_v4.8-stable_win64.exe</code> ran <code>--version</code> (125,062 HLE calls, 0 errors), <code>--headless --quit --verbose</code> (24 worker threads, <code>EditorSettings: Save OK!</code>, 3,070,319 HLE calls, 0 errors, 0 W^X violations, exit code 0), <code>--import</code>, and a full headless GDScript scene.</li>
                   <li><strong>DirectX 12 Apps (Entry #58):</strong> 26 unmodified external MIT Microsoft DirectX 12 apps running on Vulkan 1.4: 20 raster/compute/async/fullscreen apps (18 tested on both Windows and Linux, plus <code>D3D12Fullscreen</code> and <code>D3D12AsyncCommands</code>), 4 Hardware DXR 1.0/1.1 apps (incl. <code>D3D12RaytracingLibrarySubobjects</code> and <code>D3D12RaytracingProceduralGeometry</code> with AABB BLAS and intersection shaders), and 2 DX12 Ultimate Mesh Shader apps, plus <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
-                  <li><strong>Engine Bring-Up &amp; Pre-Warming (Entries #59-#62):</strong> Win64 OS HLE (<code>advapi32</code>, <code>bcrypt</code>, <code>ole32</code>, <code>shell32</code>, <code>mfplat</code>), UI/DPI/UIA/CRT/GDI shims, <code>D3D12GetInterface</code> Agility SDK and root-signature probes, and async <code>ALPW</code> PSO pre-warming.</li>
+                  <li><strong>PE64 Parsers, Media COM &amp; Unwind (Entries #59-#62, #94-#102):</strong> Sandboxed Win64 OS HLE (<code>advapi32</code>, <code>bcrypt</code>, <code>ole32</code>, <code>shell32</code>), Media Foundation COM (<code>mfplat_com</code>), <code>d3dcompiler_47</code> blob/DXBC/reflection &amp; <code>version.dll</code> <code>RT_VERSION</code> shims, <code>RtlCaptureContext</code>/<code>RtlUnwind</code>/<code>RtlUnwindEx</code>/<code>__C_specific_handler</code> unwind thunks, PE64 <code>.rsrc</code>/<code>RSDS</code>/export forwarder parsers in <code>al-loader</code>, UI/DPI/UIA/CRT/GDI shims, <code>D3D12GetInterface</code> Agility SDK, and async <code>ALPW</code> PSO pre-warming.</li>
                   <li><strong>LayerBench v0.4.0 &amp; Heavy:</strong> 102/102 checks passing on Windows and Linux AMD RADV (CachyOS RX 6600) plus 2.28M-triangle Heavy Citadel (151.3 FPS 1080p / 51.7 FPS 4K).</li>
-                  <li><strong>Test Suite &amp; Audio/Input:</strong> 639+ Windows and 660+ Linux tests, 49 merged community PRs (incl. @Duty188 PRs #60-#61 for SM5 GS instancing and DXIL <code>ResBind</code> non-uniform indexing, and @arthurvanl PRs #57-#59 for &lt;0.2% Linux jitter, Wayland pointer, and Linux ALSA audio), 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev input, and 30-minute memory surge recovery.</li>
+                  <li><strong>Test Suite &amp; Audio/Input:</strong> 766+ Windows and 793+ Linux tests (6 consecutive first-try green CI runs), 49 merged community PRs (incl. @Duty188 PRs #60-#61 for SM5 GS instancing and DXIL <code>ResBind</code> non-uniform indexing, and @arthurvanl PRs #57-#59 for &lt;0.2% Linux jitter, Wayland pointer, and Linux ALSA audio), 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev input, and 30-minute memory surge recovery.</li>
                 </ul>
               </div>
             </details>
@@ -384,7 +385,7 @@
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></td>
                 <td class="hw-tester">Androtim</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>26 MS DX12 + 3 bgfx + Godot 4.8 (2D+3D), v0.4 102/102, 4K 351.6 / 297.0 FPS</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>26 MS DX12 + expanded bgfx + Godot 4.8 (richer 3D + Linux headless), v0.4 102/102, 4K 351.6 / 297.0 FPS</td>
               </tr>
               <tr>
                 <td class="hw-os">Linux Wayland (RADV)</td>
@@ -588,6 +589,6 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
     </div>
   </footer>
 
-  <script src="./app.js"></script>
+  <script src="./app.js?v=104"></script>
 </body>
 </html>
