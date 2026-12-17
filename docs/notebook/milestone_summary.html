@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 At a Glance</h1>
-        <p class="takeaway">From our first 10-stage Public Alpha (Build 1) to 26 MS DX12 apps, 26 bgfx captures (matching native D3D12 &amp; Vulkan), Godot 4.8 Forward+ shadows &amp; live Editor, 100% standalone Linux HLE across 7 Win64 binaries, and live native Linux CLI execution (Build 2).</p>
+        <p class="takeaway">From our first 10-stage Public Alpha (Build 1) to Godot 4.8 SSR/Fog &amp; Editor, bit-exact wgpu-native, LayerBench v0.4.1 4K Heavy at 57.0 FPS (68.65 dB), 19 Win64 binaries at 100% Linux HLE (14 live incl. Go/esbuild), and 58 PRs (Build 2).</p>
       </div>
     </div>
 
@@ -600,39 +600,35 @@
           </div>
           <ul class="ms-list">
             <li>
-              <strong>4 DXR 1.0/1.1, 2 Mesh, Custom Borders &amp; Godot Shadows</strong>
-              <code>VK_EXT_custom_border_color</code>, typeless/packed sizes, attachmentless <code>ClusterRender</code> bounds, non-uniform CF <code>DXOP_SAMPLE_CMP</code>, <code>Sync2</code> &amp; <code>ALPW</code>.
+              <strong>Godot 4.8 SSR/Fog/Editor + Bit-Exact wgpu-native v29.0.1.1</strong>
+              <code>Godot 4.8</code> <code>forward_plus</code> triple shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, <code>ACES</code> &amp; glass (<code>39.93 dB</code> PSNR), live Editor (<code>2560x1411</code>), and <code>wgpu-native</code> D3D12 compute/render (<code>MAE = 0.0</code>, <code>PSNR = inf</code>) via sidecar IAT patching &amp; SM5.1 HLSL.
             </li>
             <li>
-              <strong>26 MS DX12 + 26 bgfx Captures + Godot 4.8 Live Editor</strong>
-              <code>09-hdr</code> &amp; <code>21-deferred</code> match native D3D12/Vulkan, <code>08-update</code> (657 FPS), <code>12-lod</code> (797 FPS), plus Godot 4.8 <code>forward_plus</code> &amp; live Editor (<code>2560x1411</code>).
+              <strong>LayerBench v0.4.1 4K Heavy Tuning (36.3 → 57.0 FPS) &amp; 350x Error Drop</strong>
+              Real SM5 <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, fast integer <code>pow(x, 1..=16)</code>, <code>SampleGrad</code>, and hardware DCC Vulkan flags (<code>VkImageFormatListCreateInfo</code>) cut 4K pixel error to <code>0.0027/255</code> (<code>68.65 dB</code> PSNR) with <code>102/102</code> checks passing.
             </li>
             <li>
-              <strong>7 Win64 Binaries 100% Linux HLE &amp; Live Linux Execution</strong>
-              <code>Godot 4.8</code> (725/725), <code>SDL3</code> (360/360), <code>Alacritty</code> (281/281, 100.19 ms), <code>raylib</code> (217/217), <code>jq</code> (214/214), <code>wgpu</code> (142/142), <code>rg</code> (132/132, 5/5).
+              <strong>19 Win64 Binaries 100% Linux HLE &amp; 14 Live on Linux (0 Wine/Proton)</strong>
+              <code>Godot 4.8</code>, <code>Alacritty</code>, <code>rg</code>, <code>jq</code>, <code>DuckDB 2.0.1</code> SQL, <code>uv 0.13.17</code>, <code>ruff 0.17.8</code>, <code>zstd 1.6.0</code>, and Go runtime binaries <code>yq 4.55.1</code> &amp; <code>esbuild 0.28.2</code> (<code>60/60</code> runs) powered by <code>KUSER_SHARED_DATA</code>, dir listing &amp; multi-region <code>VirtualAlloc</code>.
             </li>
             <li>
-              <strong>PE64 Load Config, Delay-Load, SecurityCookie &amp; Offline OS</strong>
-              <code>al-inspect --load-config --delay-imports</code>, <code>/GS</code> cookie init, <code>crypt32</code>, <code>wintrust</code>/<code>imagehlp</code>, offline <code>userenv</code>/<code>netapi32</code>/<code>dnsapi</code>/<code>winhttp</code>/<code>wininet</code>/<code>secur32</code>.
-            </li>
-            <li>
-              <strong>Zero External Crates, 54 PRs &amp; Wayland/XInput Fixes</strong>
-              Strictly 8 workspace crates in <code>Cargo.lock</code> with 54 merged PRs (incl. @Duty188 #63 structured SRV, #65 XInput caps, #66 Wayland focus release).
+              <strong>5 Seeded CPU Fuzz Suites, 58 PRs &amp; 41 Consecutive Green CI Runs</strong>
+              24 fuzz tests across 5 <code>#![forbid(unsafe_code)]</code> crates, <code>@Duty188</code> PRs <code>#67-#70</code> (Wayland horizontal scroll &amp; full Linux/Win64 controller rumble), 41 green CI runs through <code>83ceeed</code>, and 0 external crates in <code>Cargo.lock</code>.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">7 / 7 Binaries</div>
-            <div class="kpi-lbl">100% Linux HLE (0 Miss)</div>
+            <div class="kpi-val">19 HLE / 14 Live</div>
+            <div class="kpi-lbl">Linux Win64 (0 Wine)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">102 / 102</div>
-            <div class="kpi-lbl">LayerBench v0.4</div>
+            <div class="kpi-val">57.0 FPS 4K</div>
+            <div class="kpi-lbl">v0.4.1 Heavy (68.65 dB)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">766+ / 793+</div>
-            <div class="kpi-lbl">Win / Linux Tests</div>
+            <div class="kpi-val">58 PRs / 41 CI</div>
+            <div class="kpi-lbl">0 External Crates</div>
           </div>
         </div>
       </div>
@@ -644,7 +640,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.8 (Entries #117-#131) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.9 (Entries #132-#146) · Updated Dec 17, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -690,7 +686,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>26 MS DX12 + 26 bgfx + Godot 4.8 (Forward+/Editor), v0.4 102/102, 4K 351.6/297.0</td>
+              <td><span class="tag-pass">PASS</span>26 MS DX12 + 26 bgfx + Godot SSR/Editor + wgpu (MAE 0.0), v0.4.1 102/102 (4K Heavy 57.0 FPS / 68.65 dB)</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -702,7 +698,7 @@
               <td><strong>NVIDIA RTX 4070 12 GB</strong></td>
               <td>Nobara Linux 44</td>
               <td>@Duty188</td>
-              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), Vulkan validation</td>
+              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), PRs #60-#70 (scroll &amp; rumble)</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 3070 8 GB</strong></td>
@@ -759,7 +755,7 @@
 
         <svg viewBox="0 0 440 315" fill="none" aria-label="Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
           <!-- Section 1: LayerBench v0.4.0 Heavy Adaptive -->
-          <text x="4" y="18" font-size="11.5" font-weight="800" fill="#1E3A8A">LayerBench v0.4.0 Heavy (2.28M Tris · 80% Adaptive VRAM)</text>
+          <text x="4" y="18" font-size="11.5" font-weight="800" fill="#1E3A8A">LayerBench v0.4.0 Heavy (1080p–4K) &amp; v0.4.1 4K: 57.0 FPS (68.65 dB)</text>
 
           <!-- 1080p Heavy -->
           <text x="4" y="46" font-size="11.5" font-weight="700" fill="#111827">1080p</text>
@@ -817,7 +813,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.8 (Entries #117-#131) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.9 (Entries #132-#146) · Updated Dec 17, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -869,7 +865,7 @@
             <span class="comm-name">@Duty188</span>
             <span class="comm-role">Parity &amp; Linux GPU</span>
           </div>
-          <p class="comm-desc">Delivered D3D12-to-Vulkan parity, SM5 GS (#60), DXIL ResBind (#61), UAV/SRV (#62-#63), RDNA2 loops (#64), XInput (#65), Wayland focus (#66) &amp; RTX 4070 soaks.</p>
+          <p class="comm-desc">Delivered D3D12-to-Vulkan parity, SM5 GS (#60), DXIL ResBind (#61), UAV/SRV (#62-#63), RDNA2 loops (#64), XInput (#65), Wayland focus/scroll (#66-#67), Linux/Win64 rumble (#68-#70) &amp; RTX 4070 soaks.</p>
         </div>
       </div>
 
@@ -954,7 +950,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.8 (Entries #117-#131) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.9 (Entries #132-#146) · Updated Dec 17, 2026</span>
       <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
     </div>
   </section>

@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Progress - 26 bgfx Captures (D3D12/Vulkan Parity), Godot 4.8 Forward+ & Live Editor, 100% Linux HLE Across 7 Binaries, Live Linux CLI & 54 PRs (Entries #49-#131)",
-      "stage": "Build 2 Real Hardware & Linux Runtime: 26 MS DX12 + 26 bgfx Captures + Godot 4.8 Shadows & Live Editor, 7 Binaries 100% Linux HLE, Live Linux CLI & 54 PRs (Entries #49-#131)",
+      "title": "Day 3: Build 2 Progress - Godot 4.8 SSR/Fog, wgpu-native Bit-Exact, LayerBench v0.4.1 4K Tuning, 19 Binaries Linux HLE (14 Live incl. Go/esbuild), 5 Fuzz Suites & 58 PRs (Entries #49-#146)",
+      "stage": "Build 2 Real Hardware & Linux Runtime: Godot 4.8 SSR/Fog + wgpu-native Bit-Exact + LayerBench v0.4.1 4K 57 FPS, 19 Binaries Linux HLE (14 Live), 5 Fuzz Suites, 41 Green CI & 58 PRs (Entries #49-#146)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

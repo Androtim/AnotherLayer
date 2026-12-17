@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./tracker.css?v=131" />
+  <link rel="stylesheet" href="./tracker.css?v=146" />
 </head>
 <body>
   <header class="topbar">
@@ -115,11 +115,12 @@
             <span class="pill pill-pass">Verified</span>
           </div>
           <ul class="status-box-list">
-            <li><code>LayerBench v0.4.0</code> (102/102 checks on Windows and Linux AMD RX 6600)</li>
+            <li><code>LayerBench v0.4.1</code> &amp; <code>v0.4.0</code> (9/9 suites, 102/102 checks on Windows and Linux AMD RX 6600; <code>4K Heavy</code> tuned from <code>36.3 FPS</code> to <code>57.0 FPS</code> / <code>15.67 ms</code> GPU, <code>0.0027/255</code> MAE, <code>68.65 dB</code> PSNR)</li>
             <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers)</li>
-            <li>26 verified <code>bgfx</code> captures matching native D3D12 &amp; Vulkan (<code>09-hdr</code>, <code>21-deferred</code> depth quad, <code>08-update</code> custom border color via <code>VK_EXT_custom_border_color</code> at 656.8 FPS, <code>12-lod</code> 797.3 FPS, <code>15-shadowmaps-simple</code>, <code>16-shadowmaps</code>, <code>31-rsm</code>, <code>33-pom</code>, <code>36-sky</code>, <code>38-bloom</code>, <code>19-oit</code>, <code>20-nanovg</code>, <code>24-nbody</code>, <code>32-particles</code>, <code>18-ibl</code>, <code>14-shadowvolumes</code>)</li>
-            <li><code>Godot 4.8</code> shadow-mapped 3D PBR &amp; live Editor (<code>forward_plus</code> &amp; <code>mobile</code> matching native D3D12, plus full live sandboxed Editor at <code>2560x1411</code> with Scene tree, Inspector, FileSystem &amp; 3D shadows)</li>
-            <li>100% standalone Linux HLE import coverage (<code>unresolved=0</code> across 7 unmodified Win64 binaries: <code>Godot 4.8</code> <code>725/725</code>, <code>SDL3.dll</code> <code>360/360</code>, <code>Alacritty.exe</code> <code>281/281</code>, <code>raylib.dll</code> <code>217/217</code>, <code>jq</code> <code>214/214</code>, <code>wgpu_native.dll</code> <code>142/142</code>, <code>rg.exe</code> <code>132/132</code>) &amp; live native Linux runs (<code>Godot 4.8</code>, <code>Alacritty 0.17.0</code> in <code>100.19 ms</code>, <code>rg.exe</code> 5/5, <code>jq-1.8.2</code>)</li>
+            <li>26 verified <code>bgfx</code> captures matching native D3D12 &amp; Vulkan (<code>09-hdr</code>, <code>21-deferred</code> depth quad, <code>08-update</code> custom border color at 656.8 FPS, <code>12-lod</code> 797.3 FPS, shadow maps, RSM, POM, sky, bloom, OIT, NanoVG)</li>
+            <li><code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> shadow-mapped 3D PBR (<code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction at <code>39.93 dB</code> PSNR) + live sandboxed Editor (<code>2560x1411</code>)</li>
+            <li><code>wgpu-native v29.0.1.1</code> bit-exact live D3D12 compute (1,024-element Collatz WGSL) &amp; offscreen <code>256x256</code> render (<code>MAE = 0.0</code>, <code>PSNR = inf</code>) via sidecar DLL IAT patching &amp; SM5.1 HLSL</li>
+            <li>19 unmodified Win64 binaries at 100% standalone Linux HLE coverage (<code>unresolved=0</code>) &amp; 14 executing live natively on Linux (0 Wine/Proton, exit 0, incl. <code>Godot 4.8</code>, <code>Alacritty 0.17.0</code>, <code>rg</code>, <code>jq</code>, <code>DuckDB 2.0.1</code> SQL, <code>uv 0.13.17</code>, <code>ruff 0.17.8</code>, <code>zstd 1.6.0</code>, and Go runtime tools <code>yq 4.55.1</code> &amp; <code>esbuild 0.28.2</code>)</li>
           </ul>
         </article>
 
@@ -137,6 +138,55 @@
           </ul>
         </article>
       </section>
+
+      <article class="card engine-gallery-card" aria-label="Entries #132-#145 and PRs #67-#70 highlights">
+        <div class="status-box-head">
+          <h2 class="status-box-title">Entries #132-#145 &amp; PRs #67-#70: Godot 4.8 SSR/Fog, LayerBench v0.4.1 4K Tuning, wgpu-native &amp; 19 Linux HLE Binaries</h2>
+          <span class="pill pill-pass">57.0 FPS 4K + MAE 0.0 wgpu + 14 Live Linux</span>
+        </div>
+
+        <div class="engine-gallery-grid">
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/godot4-fp-ssr-fog.jpg"
+              alt="Unmodified Godot 4.8 forward_plus rendering triple shadows, SSAO, SSIL, SSR, VolumetricFog, glow, ACES, and glass refraction inside AnotherLayer"
+              width="1280"
+              height="720"
+              loading="lazy"
+            />
+            <figcaption><strong>Godot 4.8 <code>forward_plus</code> SSR &amp; Fog</strong>: Triple shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, <code>ACES</code> &amp; glass refraction matching native D3D12 (<code>MAE = 0.885/255</code>, <code>39.93 dB</code> PSNR, cold-cache, 0 leaks).</figcaption>
+          </figure>
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/lb041-heavy-4k-dcc.jpg"
+              alt="LayerBench v0.4.1 4K Heavy rendering at 57.0 FPS with 0.0027/255 MAE and 68.65 dB PSNR via real SM5 derivatives, integer pow, and Vulkan DCC image flags"
+              width="1920"
+              height="1080"
+              loading="lazy"
+            />
+            <figcaption><strong><code>LayerBench v0.4.1</code> 4K Heavy (57.0 FPS)</strong>: Real <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, fast integer <code>pow</code> &amp; Vulkan DCC image flags cut pixel error 350x to <code>0.0027/255</code> (<code>68.65 dB</code> PSNR, <code>102/102</code> checks).</figcaption>
+          </figure>
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/wgpu-native-d3d12-bitexact.jpg"
+              alt="Unmodified wgpu-native v29.0.1.1 offscreen 256x256 RGBA8 render triangle executing bit-exact over D3D12-to-Vulkan inside AnotherLayer"
+              width="1280"
+              height="720"
+              loading="lazy"
+            />
+            <figcaption><strong><code>wgpu-native v29.0.1.1</code> Bit-Exact D3D12</strong>: 1,024-element Collatz WGSL compute &amp; <code>256x256</code> render matching native D3D12 identically (<code>MAE = 0.0</code>, <code>PSNR = inf</code>, 0 errors).</figcaption>
+          </figure>
+        </div>
+
+        <div class="engine-capture-copy">
+          <p class="engine-capture-desc">
+            <strong>Entries #135, #138, #141 &amp; #143 (RTX 4060 Ti, <code>host_dx_passthrough=false</code>):</strong> Fixed concurrent <code>.alsc</code> shader cache races and added <code>Texture2D.SampleGrad</code> for cold-cache <code>Godot 4.8</code> <code>forward_plus</code> SSR/VolumetricFog/glass PBR (<code>39.93 dB</code> PSNR). Added recursive sidecar DLL IAT patching &amp; SM5.1 HLSL (<code>ConstantBuffer&lt;T&gt;</code>, <code>typedef</code>, <code>(T)0</code>) for bit-exact <code>wgpu-native v29.0.1.1</code> D3D12 compute/render (<code>MAE = 0.0</code>). Real SM5 <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, multiply-by-squaring <code>pow(x, 1..=16)</code>, and spec-accurate Vulkan DCC image flags (<code>VkImageFormatListCreateInfo</code>) boosted <code>LayerBench v0.4.1</code> 4K Heavy from <code>36.3</code> to <code>57.0 FPS</code> (<code>15.67 ms</code> GPU; 1080p Heavy <code>70.4 FPS</code>) and cut pixel error 350x to <code>0.0027/255</code> (<code>68.65 dB</code> PSNR, <code>9/9</code> suites / <code>102/102</code> checks).
+          </p>
+          <p class="engine-capture-meta">
+            <strong>Entries #132-#145 &amp; PRs #67-#70 (58 Merged PRs, 41 Green CI):</strong> Added 5 seeded CPU fuzz suites (24 tests across <code>al-loader</code>, <code>al-shader</code>, <code>al-core</code>, <code>al-rhi</code>, <code>al-hle</code>), unlocked the Go Windows runtime on Linux (<code>KUSER_SHARED_DATA</code>, <code>/proc/self/maps</code> <code>VirtualQuery</code>, Win32/NT dir listing, exit wakeup, multi-region <code>VirtualAlloc</code>), and brought <strong>19 unmodified Win64 binaries to 100% Linux HLE</strong> with <strong>14 running live natively on Linux</strong> (0 Wine/Proton, exit 0) incl. <code>DuckDB 2.0.1</code> SQL, <code>uv 0.13.17</code>, <code>ruff 0.17.8</code>, <code>zstd 1.6.0</code>, <code>yq 4.55.1</code> &amp; <code>esbuild 0.28.2</code> (60/60 runs), alongside <code>@Duty188</code> PRs #67-#70 (Wayland horizontal scroll &amp; full Linux/Win64 controller rumble) and 41 consecutive first-try green CI runs through <code>83ceeed</code>.
+          </p>
+        </div>
+      </article>
 
       <article class="card engine-gallery-card" aria-label="Entries #117, #124, #121-#130, and PRs #63, #65, #66 highlights">
         <div class="status-box-head">
@@ -354,7 +404,7 @@
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M12 16v-4M12 8h.01"></path>
         </svg>
-        <span id="trace-disclaimer-text">Verified across 10 Windows &amp; Linux GPUs: NVIDIA RTX 4060 Ti (26 unmodified external MIT MS DX12 apps + 26 bgfx captures + Godot 4.8 Forward+/mobile shadows &amp; live Editor, LayerBench v0.4.0 102/102, 720p-4K matrix, 100% Linux HLE across 7 binaries), Linux Wayland/CachyOS AMD RX 6600 Mesa RADV (@arthurvanl, LayerBench v0.4.0 102/102 &amp; PRs #57-#59), Nobara Linux 44 NVIDIA RTX 4070 (@Duty188, PRs #60-#66), Windows 11 x64 NVIDIA RTX 5090 (smkog &amp; Community Tester), CachyOS Linux NVIDIA RTX 3060 (@chemoc), Windows 11 RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), and Windows AMD RX 6800 (vl4d).</span>
+        <span id="trace-disclaimer-text">Verified across 10 Windows &amp; Linux GPUs: NVIDIA RTX 4060 Ti (26 unmodified external MIT MS DX12 apps + 26 bgfx captures + Godot 4.8 Forward+/SSR/Fog &amp; live Editor + wgpu-native v29.0.1.1 MAE 0.0, LayerBench v0.4.1 102/102 &amp; 4K Heavy 57.0 FPS, 720p-4K matrix, 19 Win64 binaries at 100% Linux HLE / 14 live on Linux), Linux Wayland/CachyOS AMD RX 6600 Mesa RADV (@arthurvanl, LayerBench v0.4.0 102/102 &amp; PRs #57-#59), Nobara Linux 44 NVIDIA RTX 4070 (@Duty188, PRs #60-#70), Windows 11 x64 NVIDIA RTX 5090 (smkog &amp; Community Tester), CachyOS Linux NVIDIA RTX 3060 (@chemoc), Windows 11 RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), and Windows AMD RX 6800 (vl4d).</span>
       </div>
 
       <article class="card rig-selector-card" id="rig-selector-card">
@@ -511,6 +561,6 @@
     </div>
   </div>
 
-  <script src="./tracker.js?v=131" defer></script>
+  <script src="./tracker.js?v=146" defer></script>
 </body>
 </html>
