@@ -2,6 +2,8 @@
 //! stateful runtime dispatch shims, RHI bootstrap bridge, and import coverage auditor.
 
 pub mod async_io;
+#[cfg(target_os = "linux")]
+pub mod audio_alsa;
 pub mod audio_apu;
 pub mod audio_input_com;
 pub mod audio_wasapi;
@@ -37,6 +39,8 @@ pub use async_io::{
     OverlappedResult, QueuedCompletionStatus, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE,
     ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, INVALID_HANDLE_VALUE,
 };
+#[cfg(target_os = "linux")]
+pub use audio_alsa::AlsaAudioSink;
 pub use audio_apu::{
     soft_limit_sample, AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime,
     AudioMixerEngine, AudioMixerStats, MixerRenderStats, MixerVoiceDesc, MixerVoiceHandle,
