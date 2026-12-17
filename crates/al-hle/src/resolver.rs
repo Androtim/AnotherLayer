@@ -118,6 +118,11 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
         ("ws2_32" | "wsock32", 115) => Some("WSAStartup"),
         ("ws2_32" | "wsock32", 116) => Some("WSACleanup"),
         ("ws2_32" | "wsock32", 151) => Some("__WSAFDIsSet"),
+        ("uxtheme", 104) => Some("RefreshImmersiveColorPolicyState"),
+        ("uxtheme", 132) => Some("ShouldAppsUseDarkMode"),
+        ("uxtheme", 133) => Some("AllowDarkModeForWindow"),
+        ("uxtheme", 135) => Some("SetPreferredAppMode"),
+        ("uxtheme", 136) => Some("FlushMenuThemes"),
         _ => None,
     }
 }

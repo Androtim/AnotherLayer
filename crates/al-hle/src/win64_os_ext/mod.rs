@@ -27,6 +27,7 @@ pub mod advapi32;
 pub mod bcrypt;
 pub mod crt_gdi_ext;
 pub mod engine_ui_sys;
+pub mod godot_batch2;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
@@ -73,7 +74,8 @@ pub const NTSTATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 
 /// Combined per-instance Win64 OS HLE context covering `advapi32`, `bcrypt`, `ole32`/`combase`,
-/// `shell32`/`shlwapi`, `mfplat`, Win64 engine UI/system extensions, and standalone `msvcrt`/`gdi32`/`shell32` extensions.
+/// `shell32`/`shlwapi`, `mfplat`, Win64 engine UI/system extensions, standalone `msvcrt`/`gdi32`/`shell32` extensions,
+/// and Godot batch-2 OS extensions (`winmm`, `dbghelp`, `imm32`, `crypt32`, `hid`, `avrt`, `iphlpapi`, `uxtheme`).
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -83,6 +85,7 @@ pub struct Win64OsExtContext {
     pub mfplat: mfplat::MfPlatState,
     pub engine_ui: engine_ui_sys::EngineUiSysState,
     pub crt_gdi: crt_gdi_ext::CrtGdiSandboxState,
+    pub godot_batch2: godot_batch2::GodotBatch2State,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -104,6 +107,7 @@ impl Win64OsExtContext {
             mfplat: mfplat::MfPlatState::new(),
             engine_ui: engine_ui_sys::EngineUiSysState::new(),
             crt_gdi: crt_gdi_ext::CrtGdiSandboxState::new(),
+            godot_batch2: godot_batch2::GodotBatch2State::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -111,6 +115,7 @@ impl Win64OsExtContext {
     /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
     pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
+        self.godot_batch2.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -136,11 +141,13 @@ impl Win64OsExtContext {
     /// Attaches an optional guest `SetLastError` callback.
     pub fn attach_last_error_setter(&self, setter: Option<fn(u32)>) {
         self.engine_ui.attach_last_error_setter(setter);
+        self.godot_batch2.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
     pub fn detach_runtime_hooks(&self) {
         self.engine_ui.detach_runtime_hooks();
+        self.godot_batch2.detach_runtime_hooks();
         *self
             .recorder
             .write()
@@ -301,6 +308,103 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             "oleaut32.dll",
             "SysAllocString" | "SysFreeString" | "SysStringLen" | "VariantInit" | "VariantClear",
         ) => Some(ImportResolution::HleImplemented),
+        (
+            "winmm.dll",
+            "timeGetTime"
+            | "timeBeginPeriod"
+            | "timeEndPeriod"
+            | "timeGetDevCaps"
+            | "midiInGetErrorTextA",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "winmm.dll",
+            "midiInGetNumDevs" | "midiInGetDevCapsA" | "midiInOpen" | "midiInClose" | "midiInStart"
+            | "midiInStop" | "joyGetNumDevs" | "joyGetPos" | "joyGetPosEx" | "joyGetDevCapsA",
+        ) => Some(ImportResolution::HleStubbed),
+        (
+            "dbghelp.dll",
+            "ImageDirectoryEntryToData"
+            | "ImageDirectoryEntryToDataEx"
+            | "ImageRvaToVa"
+            | "SymInitialize"
+            | "SymCleanup"
+            | "SymGetOptions"
+            | "SymSetOptions"
+            | "SymLoadModule64"
+            | "SymGetModuleInfo64",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "dbghelp.dll",
+            "SymFromAddr" | "SymGetLineFromAddr64" | "StackWalk64" | "MiniDumpWriteDump",
+        ) => Some(ImportResolution::HleStubbed),
+        (
+            "imm32.dll",
+            "ImmGetContext"
+            | "ImmReleaseContext"
+            | "ImmAssociateContext"
+            | "ImmGetCompositionStringW"
+            | "ImmSetCompositionWindow"
+            | "ImmSetCandidateWindow"
+            | "ImmSetCompositionFontA"
+            | "ImmSetCompositionFontW"
+            | "ImmNotifyIME",
+        ) => Some(ImportResolution::HleStubbed),
+        ("crypt32.dll", "CryptBinaryToStringA") => Some(ImportResolution::HleImplemented),
+        (
+            "crypt32.dll",
+            "CertOpenSystemStoreA"
+            | "CertOpenSystemStoreW"
+            | "CertEnumCertificatesInStore"
+            | "CertGetCertificateContextProperty"
+            | "CertCloseStore"
+            | "CertFreeCertificateContext"
+            | "CryptProtectData",
+        ) => Some(ImportResolution::HleStubbed),
+        ("hid.dll", "HidD_GetHidGuid") => Some(ImportResolution::HleImplemented),
+        (
+            "hid.dll",
+            "HidD_GetAttributes"
+            | "HidD_GetPreparsedData"
+            | "HidD_FreePreparsedData"
+            | "HidD_GetProductString"
+            | "HidD_GetManufacturerString"
+            | "HidD_GetSerialNumberString"
+            | "HidD_GetIndexedString"
+            | "HidD_GetFeature"
+            | "HidD_SetFeature"
+            | "HidD_GetInputReport"
+            | "HidD_SetOutputReport"
+            | "HidD_SetNumInputBuffers"
+            | "HidP_GetCaps"
+            | "HidP_GetButtonCaps"
+            | "HidP_GetValueCaps"
+            | "HidP_MaxDataListLength"
+            | "HidP_GetData",
+        ) => Some(ImportResolution::HleStubbed),
+        (
+            "avrt.dll",
+            "AvSetMmThreadCharacteristicsW"
+            | "AvSetMmThreadCharacteristicsA"
+            | "AvSetMmThreadPriority"
+            | "AvRevertMmThreadCharacteristics",
+        ) => Some(ImportResolution::HleImplemented),
+        ("iphlpapi.dll", "GetAdaptersAddresses" | "GetBestInterfaceEx" | "GetBestInterface") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        ("iphlpapi.dll", "GetAdaptersInfo") => Some(ImportResolution::HleStubbed),
+        (
+            "uxtheme.dll",
+            "SetWindowTheme"
+            | "ShouldAppsUseDarkMode"
+            | "AllowDarkModeForWindow"
+            | "OpenThemeData"
+            | "CloseThemeData"
+            | "SetPreferredAppMode"
+            | "RefreshImmersiveColorPolicyState"
+            | "FlushMenuThemes"
+            | "IsThemeActive"
+            | "IsAppThemed",
+        ) => Some(ImportResolution::HleStubbed),
         _ => None,
     }
 }
@@ -327,6 +431,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         | "kernel32.dll"
         | "kernelbase.dll"
         | "oleaut32.dll" => engine_ui_sys::lookup_export(&canonical, sym_name),
+        "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "crypt32.dll" | "hid.dll" | "avrt.dll"
+        | "iphlpapi.dll" | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name),
         _ => None,
     }
 }
