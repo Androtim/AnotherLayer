@@ -620,7 +620,12 @@ fn compute_spirv_key(
 ) -> ([u8; 32], String) {
     let source_hash = sha256(source_bytes);
     let mut key_buf = Vec::with_capacity(64 + compiler_version_tag.len() + shader_stage.len());
-    key_buf.extend_from_slice(b"ALSP-KEY-V1");
+    // ALSP can bypass the shader compiler entirely on a hit. Invalidate artifacts
+    // from before SM5 GS instancing and track the compiler as well as the executor.
+    key_buf.extend_from_slice(b"ALSP-KEY-V2");
+    let compiler = al_shader::DEFAULT_COMPILER_VERSION.as_bytes();
+    key_buf.extend_from_slice(&(compiler.len() as u32).to_le_bytes());
+    key_buf.extend_from_slice(compiler);
     key_buf.extend_from_slice(&(compiler_version_tag.len() as u32).to_le_bytes());
     key_buf.extend_from_slice(compiler_version_tag.as_bytes());
     key_buf.extend_from_slice(&(shader_stage.len() as u32).to_le_bytes());
