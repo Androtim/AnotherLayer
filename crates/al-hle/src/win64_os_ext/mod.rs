@@ -25,6 +25,7 @@ macro_rules! win64_abi_fn {
 
 pub mod advapi32;
 pub mod bcrypt;
+pub mod crt_gdi_ext;
 pub mod engine_ui_sys;
 pub mod mfplat;
 pub mod ole32;
@@ -72,7 +73,7 @@ pub const NTSTATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 
 /// Combined per-instance Win64 OS HLE context covering `advapi32`, `bcrypt`, `ole32`/`combase`,
-/// `shell32`/`shlwapi`, `mfplat`, and Win64 engine UI/system extensions.
+/// `shell32`/`shlwapi`, `mfplat`, Win64 engine UI/system extensions, and standalone `msvcrt`/`gdi32`/`shell32` extensions.
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -81,6 +82,7 @@ pub struct Win64OsExtContext {
     pub shell: shell32::ShellSandboxState,
     pub mfplat: mfplat::MfPlatState,
     pub engine_ui: engine_ui_sys::EngineUiSysState,
+    pub crt_gdi: crt_gdi_ext::CrtGdiSandboxState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -101,6 +103,7 @@ impl Win64OsExtContext {
             shell: shell32::ShellSandboxState::new(),
             mfplat: mfplat::MfPlatState::new(),
             engine_ui: engine_ui_sys::EngineUiSysState::new(),
+            crt_gdi: crt_gdi_ext::CrtGdiSandboxState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -114,9 +117,10 @@ impl Win64OsExtContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
     }
 
-    /// Attaches a sandboxed [`VfsRouter`] for `PathFileExistsW`.
+    /// Attaches a sandboxed [`VfsRouter`] for `PathFileExistsW` and standalone CRT stdio.
     pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
-        self.shell.attach_vfs(vfs);
+        self.shell.attach_vfs(Arc::clone(&vfs));
+        self.crt_gdi.attach_vfs(vfs);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
@@ -207,6 +211,27 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("shell32.dll", "SHGetKnownFolderPath" | "SHGetFolderPathW" | "CommandLineToArgvW") => {
             Some(ImportResolution::HleImplemented)
         }
+        ("shell32.dll", "DragQueryFileW" | "ShellExecuteA" | "ShellExecuteW") => {
+            Some(ImportResolution::HleStubbed)
+        }
+        (
+            "msvcrt.dll" | "ucrtbase.dll",
+            "fseek" | "_fseeki64" | "ftell" | "_ftelli64" | "feof" | "ferror" | "fgets" | "fopen_s"
+            | "_wfopen_s" | "_wstat64" | "_wchdir" | "_wgetcwd" | "strcpy" | "strncpy" | "strcpy_s"
+            | "strcat_s" | "strtol" | "tolower" | "qsort" | "bsearch" | "acos" | "acosf" | "asin"
+            | "asinf" | "atan" | "atanf",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "gdi32.dll",
+            "CreateCompatibleDC"
+            | "DeleteDC"
+            | "CreateCompatibleBitmap"
+            | "CreateDIBSection"
+            | "DeleteObject"
+            | "SelectObject"
+            | "BitBlt"
+            | "GetTextExtentPoint32W",
+        ) => Some(ImportResolution::HleImplemented),
         ("shlwapi.dll", "PathFileExistsW" | "PathRemoveFileSpecW" | "PathFindExtensionW") => {
             Some(ImportResolution::HleImplemented)
         }
@@ -288,7 +313,11 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "advapi32.dll" => advapi32::lookup_export(sym_name),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name),
-        "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name),
+        "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name)
+            .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name)),
+        "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
+            crt_gdi_ext::lookup_export(&canonical, sym_name)
+        }
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "comdlg32.dll"
         | "uiautomationcore.dll"

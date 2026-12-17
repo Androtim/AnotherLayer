@@ -593,6 +593,11 @@ impl LinuxExecEnv {
                 .get(&("vcruntime140.dll".to_owned(), resolved_sym.to_owned()))
                 .copied();
         }
+        if canonical_dll == "d3d12core.dll" {
+            return map
+                .get(&("d3d12.dll".to_owned(), resolved_sym.to_owned()))
+                .copied();
+        }
         None
     }
 }
@@ -7482,14 +7487,6 @@ unsafe extern "win64" fn hle_create_solid_brush(_color: u32) -> *mut c_void {
     0x0003_0002usize as *mut c_void
 }
 
-unsafe extern "win64" fn hle_delete_object(_obj: *mut c_void) -> i32 {
-    1
-}
-
-unsafe extern "win64" fn hle_select_object(_hdc: *mut c_void, obj: *mut c_void) -> *mut c_void {
-    obj
-}
-
 unsafe extern "win64" fn hle_get_device_caps(_hdc: *mut c_void, index: i32) -> i32 {
     match index {
         8 => 1920,
@@ -12031,8 +12028,6 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("user32.dll", "EndPaint") => hle_end_paint as *const () as usize,
         ("gdi32.dll", "GetStockObject") => hle_get_stock_object as *const () as usize,
         ("gdi32.dll", "CreateSolidBrush") => hle_create_solid_brush as *const () as usize,
-        ("gdi32.dll", "DeleteObject") => hle_delete_object as *const () as usize,
-        ("gdi32.dll", "SelectObject") => hle_select_object as *const () as usize,
         ("gdi32.dll", "GetDeviceCaps") => hle_get_device_caps as *const () as usize,
         ("gdi32.dll", "StretchDIBits") => hle_gdi32_stretch_dibits as *const () as usize,
         // BCrypt / Input / DX / Audio / DirectStorage
@@ -12064,13 +12059,21 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12SerializeRootSignature") => {
             hle_d3d12_serialize_root_signature as *const () as usize
         }
-        ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12SerializeVersionedRootSignature") => {
-            hle_d3d12_serialize_versioned_root_signature as *const () as usize
-        }
         (
-            "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
-            "D3D12GetDebugInterface" | "D3D12EnableExperimentalFeatures",
-        ) => hle_crt_ret_zero as *const () as usize,
+            "d3d12.dll" | "d3d12core.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+            "D3D12SerializeVersionedRootSignature",
+        ) => hle_d3d12_serialize_versioned_root_signature as *const () as usize,
+        (
+            "d3d12.dll" | "d3d12core.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+            "D3D12GetInterface"
+            | "D3D12GetDebugInterface"
+            | "D3D12EnableExperimentalFeatures"
+            | "D3D12CreateRootSignatureDeserializer"
+            | "D3D12CreateVersionedRootSignatureDeserializer"
+            | "D3D12SDKVersion",
+        ) => {
+            return al_hle::d3d12_agility::lookup_d3d12_agility_export(sym_name);
+        }
         ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile") => {
             hle_d3d_compile_abi as *const () as usize
         }
@@ -12517,6 +12520,13 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcrt.dll", "_wassert"),
     ("msvcrt.dll", "vswprintf_s"),
     ("d3d12.dll", "D3D12CreateDevice"),
+    ("d3d12.dll", "D3D12GetInterface"),
+    ("d3d12.dll", "D3D12GetDebugInterface"),
+    ("d3d12.dll", "D3D12SerializeRootSignature"),
+    ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
+    ("d3d12.dll", "D3D12CreateRootSignatureDeserializer"),
+    ("d3d12.dll", "D3D12CreateVersionedRootSignatureDeserializer"),
+    ("d3d12.dll", "D3D12EnableExperimentalFeatures"),
     ("d3d12_x.dll", "D3D12XboxCreateDevice"),
     ("d3dcompiler_47.dll", "D3DCompile"),
     ("d3dcompiler_47.dll", "D3DCompile2"),
@@ -12709,6 +12719,178 @@ fn build_crt_data(init: &CrtDataInit<'_>) -> CrtDataExports {
         _lconv_dot: lconv_dot,
         _lconv_empty: lconv_empty,
         lconv_buf,
+    }
+}
+
+fn crt_hook_fopen_path(path: &str, mode: &str) -> Result<*mut c_void, i32> {
+    let env = LinuxExecEnv::get_env().ok_or(22)?;
+    let fd = open_crt_fd_by_path(&env, path, mode)?;
+    set_crt_errno(&env, 0);
+    // SAFETY: `fd` was just inserted into `env.crt_fds`.
+    Ok(unsafe { alloc_crt_stream_for_fd(&env, fd) })
+}
+
+fn crt_hook_stream_seek(stream: *mut c_void, offset: i64, origin: i32) -> Result<i64, i32> {
+    let env = LinuxExecEnv::get_env().ok_or(22)?;
+    if crt_stream_std_fd(&env, stream).is_some() {
+        return Err(29);
+    }
+    let (fd, unget_len) = {
+        let streams = env
+            .crt_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(st) = streams.get(&(stream as usize)) else {
+            return Err(9);
+        };
+        (st.fd, st.unget_buf.len() as i64)
+    };
+    let eff_offset = if origin == 1 {
+        offset.checked_sub(unget_len).ok_or(22)?
+    } else {
+        offset
+    };
+    let new_pos = unsafe { hle_crt_lseeki64(fd, eff_offset, origin) };
+    if new_pos < 0 {
+        return Err(*env.crt_data.errno_val);
+    }
+    if let Some(st) = env
+        .crt_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&(stream as usize))
+    {
+        st.unget_buf.clear();
+        st.eof = false;
+    }
+    Ok(new_pos)
+}
+
+fn crt_hook_stream_tell(stream: *mut c_void) -> Result<i64, i32> {
+    let env = LinuxExecEnv::get_env().ok_or(22)?;
+    if crt_stream_std_fd(&env, stream).is_some() {
+        return Err(29);
+    }
+    let mut pos = 0i64;
+    if unsafe { hle_crt_fgetpos(stream, &mut pos) } == 0 {
+        Ok(pos)
+    } else {
+        Err(*env.crt_data.errno_val)
+    }
+}
+
+fn crt_hook_stream_eof(stream: *mut c_void) -> Option<i32> {
+    let env = LinuxExecEnv::get_env()?;
+    if crt_stream_std_fd(&env, stream).is_some() {
+        return Some(0);
+    }
+    let res = env
+        .crt_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(stream as usize))
+        .map(|st| i32::from(st.eof));
+    res
+}
+
+fn crt_hook_stream_error(stream: *mut c_void) -> Option<i32> {
+    let env = LinuxExecEnv::get_env()?;
+    if crt_stream_std_fd(&env, stream).is_some() {
+        return Some(0);
+    }
+    let res = env
+        .crt_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(stream as usize))
+        .map(|st| i32::from(st.err));
+    res
+}
+
+fn crt_hook_stream_read_byte(
+    stream: *mut c_void,
+) -> al_hle::win64_os_ext::crt_gdi_ext::CrtReadByte {
+    use al_hle::win64_os_ext::crt_gdi_ext::CrtReadByte;
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return CrtReadByte::UnknownStream;
+    };
+    if crt_stream_std_fd(&env, stream).is_some() {
+        return CrtReadByte::Eof;
+    }
+    let known = env
+        .crt_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&(stream as usize));
+    if !known {
+        return CrtReadByte::UnknownStream;
+    }
+    let mut b = [0u8; 1];
+    if unsafe { read_crt_stream(&env, stream, &mut b) } == 1 {
+        return CrtReadByte::Byte(b[0]);
+    }
+    let is_err = env
+        .crt_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(stream as usize))
+        .is_some_and(|st| st.err);
+    if is_err {
+        CrtReadByte::Error
+    } else {
+        CrtReadByte::Eof
+    }
+}
+
+fn crt_hook_resolve_host_path(raw_path: &str) -> Option<PathBuf> {
+    LinuxExecEnv::get_env().map(|env| resolve_linux_path(&env, raw_path))
+}
+
+fn crt_hook_malloc(size: usize) -> *mut c_void {
+    unsafe { hle_crt_malloc(size) }
+}
+
+fn crt_hook_set_errno(code: i32) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        set_crt_errno(&env, code);
+    }
+}
+
+fn crt_hook_chdir_w(raw: &str) -> Result<(), i32> {
+    let env = LinuxExecEnv::get_env().ok_or(22)?;
+    let host = resolve_linux_path(&env, raw);
+    if !host.is_dir() {
+        return Err(2);
+    }
+    std::env::set_current_dir(&host).map_err(|_| 2)
+}
+
+fn crt_hook_getcwd_w() -> Option<String> {
+    std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+static LINUX_CRT_HOOKS: al_hle::win64_os_ext::crt_gdi_ext::CrtRuntimeHooks =
+    al_hle::win64_os_ext::crt_gdi_ext::CrtRuntimeHooks {
+        fopen_path: crt_hook_fopen_path,
+        stream_seek: crt_hook_stream_seek,
+        stream_tell: crt_hook_stream_tell,
+        stream_eof: crt_hook_stream_eof,
+        stream_error: crt_hook_stream_error,
+        stream_read_byte: crt_hook_stream_read_byte,
+        resolve_host_path: crt_hook_resolve_host_path,
+        crt_malloc: crt_hook_malloc,
+        set_errno: crt_hook_set_errno,
+        set_last_error,
+        chdir_w: crt_hook_chdir_w,
+        getcwd_w: crt_hook_getcwd_w,
+    };
+
+struct LinuxCrtHooksGuard;
+impl Drop for LinuxCrtHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::crt_gdi_ext::set_runtime_crt_hooks(None);
     }
 }
 
@@ -12963,6 +13145,7 @@ pub(super) fn run_native_linux64(
         "comdlg32.dll",
         "uiautomationcore.dll",
         "d3d12.dll",
+        "d3d12core.dll",
         "d3d12_x.dll",
         "d3d12_xs.dll",
         "dxgi.dll",
@@ -13194,7 +13377,7 @@ pub(super) fn run_native_linux64(
         )
     })?;
 
-    // 5. Install ACTIVE_ENV + OS extension hooks + SIGSEGV/SIGBUS bridge + execute guest main thread
+    // 5. Install ACTIVE_ENV + OS extension / CRT hooks + SIGSEGV/SIGBUS bridge + execute guest main thread with GuestTeb
     struct OsExtRuntimeGuard;
     impl Drop for OsExtRuntimeGuard {
         fn drop(&mut self) {
@@ -13208,13 +13391,14 @@ pub(super) fn run_native_linux64(
     os_ext.attach_windows(Arc::clone(&env.windows));
     os_ext.attach_last_error_setter(Some(set_last_error));
     let _os_ext_guard = OsExtRuntimeGuard;
-
     {
         let mut active = ACTIVE_ENV
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *active = Some(Arc::clone(&env));
     }
+    al_hle::win64_os_ext::crt_gdi_ext::set_runtime_crt_hooks(Some(&LINUX_CRT_HOOKS));
+    let _crt_hooks_guard = LinuxCrtHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);

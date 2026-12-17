@@ -428,17 +428,19 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
     }
 
     // D3D12 / Xbox D3D12 bootstrap symbols
-    if matches!(module_stem, "d3d12" | "d3d12_x" | "d3d12_xs") {
+    if matches!(module_stem, "d3d12" | "d3d12core" | "d3d12_x" | "d3d12_xs") {
         return Some(match name {
             "D3D12CreateDevice"
             | "D3D12CreateDeviceX"
             | "D3D12XboxCreateDevice"
             | "D3D12CreateCommandQueue"
             | "D3D12CreateFence"
+            | "D3D12GetInterface"
             | "D3D12GetDebugInterface"
             | "D3D12SerializeRootSignature"
             | "D3D12SerializeVersionedRootSignature"
             | "D3D12CreateRootSignatureDeserializer"
+            | "D3D12CreateVersionedRootSignatureDeserializer"
             | "D3D12EnableExperimentalFeatures" => ImportResolution::HleImplemented,
             _ if name.starts_with("D3D12") => ImportResolution::HleStubbed,
             _ => ImportResolution::Unsupported,

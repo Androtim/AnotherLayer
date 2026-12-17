@@ -9,6 +9,7 @@ pub mod audio_input_com;
 pub mod audio_wasapi;
 pub mod bvh_builder;
 pub mod d3d11on12_d2d;
+pub mod d3d12_agility;
 pub mod d3d12_com;
 pub mod d3dcompiler;
 pub mod dstorage_com;
