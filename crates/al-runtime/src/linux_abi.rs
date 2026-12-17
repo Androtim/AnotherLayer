@@ -82,6 +82,9 @@ pub const TEB_THREAD_ID: usize = 0x48;
 pub const TEB_TLS_POINTER: usize = 0x58;
 pub const TEB_PEB_POINTER: usize = 0x60;
 pub const TEB_LAST_ERROR: usize = 0x68;
+// Spec: Windows x64 TEB (`winternl.h` / `ntddk.h`): `TlsSlots[64]` begins at `gs:[0x1480]`.
+pub const TEB_TLS_SLOTS: usize = 0x1480;
+pub const TEB_TLS_SLOT_COUNT: usize = 64;
 
 /// PEB and `RTL_USER_PROCESS_PARAMETERS` offsets (bytes) on Windows x64.
 pub const PEB_IMAGE_BASE_ADDRESS: usize = 0x10;
@@ -127,6 +130,7 @@ std::arch::global_asm!(
     "mov [rdi + 0x30], rsp",
     "lea rax, [rip + .Lal_guest_longjmp_land]",
     "mov [rdi + 0x38], rax",
+    "stmxcsr [rdi + 0x40]",
     "mov rax, rsi",
     "mov rcx, rdx",
     "cld",
@@ -147,6 +151,9 @@ std::arch::global_asm!(
     ".globl al_guest_longjmp",
     ".type al_guest_longjmp, @function",
     "al_guest_longjmp:",
+    // Spec: SysV AMD64 & Win64 ABI require DF=0 on function entry/return; restore saved MXCSR.
+    "cld",
+    "ldmxcsr [rdi + 0x40]",
     "mov rbx, [rdi + 0x00]",
     "mov rbp, [rdi + 0x08]",
     "mov r12, [rdi + 0x10]",
@@ -613,6 +620,22 @@ impl GuestTeb {
         }
     }
 
+    /// Mirrors a dynamic Win32 TLS slot (`TlsSetValue`, indices `0..64`) into `TEB.TlsSlots`
+    /// (`gs:[0x1480 + slot * 8]`) for guests that read inline `gs:[0x1480]` directly.
+    pub fn set_current_tls_slot(slot: u32, value: u64) {
+        if (slot as usize) < TEB_TLS_SLOT_COUNT {
+            let teb_addr = CURRENT_GUEST_TEB_ADDR.with(Cell::get);
+            if teb_addr != 0 {
+                // SAFETY: `CURRENT_GUEST_TEB_ADDR` points to an active `0x2000`-byte `TebPage`
+                // on this thread, and `TEB_TLS_SLOTS + 63 * 8 < 0x2000`.
+                unsafe {
+                    *((teb_addr as usize + TEB_TLS_SLOTS + (slot as usize) * 8) as *mut u64) =
+                        value;
+                }
+            }
+        }
+    }
+
     /// Returns the calling thread's Win32 thread ID (`gs:[0x48]`), or `gettid()` outside a TEB.
     #[must_use]
     pub fn current_thread_id() -> u32 {
@@ -953,6 +976,8 @@ pub fn proc_maps_perms_for(addr: u64) -> Result<Option<String>, AlError> {
 #[derive(Default)]
 struct GuestExitJumpBuf {
     regs: [u64; 8],
+    _mxcsr: u32,
+    _pad: u32,
 }
 
 /// Result of executing a Win64 guest function guarded by [`call_win64_with_exit_guard`].
@@ -1411,10 +1436,18 @@ fn take_guard_page_prot(fault_page: u64) -> Option<LinuxVmProt> {
         if slot.page_base.load(Ordering::Acquire) == fault_page
             && slot
                 .page_base
-                .compare_exchange(fault_page, 0, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    fault_page,
+                    GUARD_SLOT_CLAIMED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
         {
+            // Read `underlying_prot` while the slot is claimed so a concurrent
+            // `register_guard_pages` cannot reuse and overwrite this slot mid-read.
             let prot_u8 = slot.underlying_prot.load(Ordering::Acquire);
+            slot.page_base.store(0, Ordering::Release);
             return Some(LinuxVmProt::from_u8(prot_u8));
         }
     }
@@ -1470,7 +1503,7 @@ unsafe fn apply_win64_context_to_ucontext(uc: &mut UContext, ctx: &Win64Context)
 unsafe fn dispatch_guest_veh(
     code: u32,
     fault_addr: u64,
-    is_write: bool,
+    access_type: u64,
     uc: &mut UContext,
 ) -> bool {
     let bank = GUEST_VEH_ACTIVE_BANK.load(Ordering::Acquire) % VEH_BANKS;
@@ -1493,7 +1526,7 @@ unsafe fn dispatch_guest_veh(
         exception_information: [0; 15],
     };
     if code != EXCEPTION_ILLEGAL_INSTRUCTION {
-        rec.exception_information[0] = u64::from(is_write);
+        rec.exception_information[0] = access_type;
         rec.exception_information[1] = fault_addr;
     }
 
@@ -1539,7 +1572,16 @@ unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx
         (*info).si_addr
     };
     let fault_page = fault_addr & !((PAGE_SIZE - 1) as u64);
-    let is_write = (uc.gregs[REG_ERR] & 0x2) != 0;
+    // Spec: Intel SDM Vol. 3A §4.7 page-fault error code (bit 4 = I/D fetch, bit 1 = W/R write)
+    // mapped to Win32 EXCEPTION_ACCESS_VIOLATION ExceptionInformation[0]: 0=read, 1=write, 8=DEP.
+    let err = uc.gregs[REG_ERR] as u64;
+    let access_type = if (err & 0x10) != 0 {
+        8
+    } else if (err & 0x02) != 0 {
+        1
+    } else {
+        0
+    };
 
     if sig != SIGILL {
         if let Some(underlying) = take_guard_page_prot(fault_page) {
@@ -1549,7 +1591,7 @@ unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx
                 underlying.to_posix(),
             );
             GUARD_FAULTS_HANDLED.fetch_add(1, Ordering::Relaxed);
-            let _ = dispatch_guest_veh(EXCEPTION_GUARD_PAGE, fault_addr, is_write, uc);
+            let _ = dispatch_guest_veh(EXCEPTION_GUARD_PAGE, fault_addr, access_type, uc);
             return;
         }
     }
@@ -1560,7 +1602,7 @@ unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx
         EXCEPTION_ACCESS_VIOLATION
     };
 
-    if dispatch_guest_veh(win_code, fault_addr, is_write, uc) {
+    if dispatch_guest_veh(win_code, fault_addr, access_type, uc) {
         return;
     }
 
@@ -1929,5 +1971,26 @@ mod tests {
         assert_eq!(val, 0x55AA_1234);
         assert!(guard_faults_emulated() > before_faults);
         unregister_guard_pages(guard_map.base_addr(), PAGE_SIZE);
+    }
+
+    #[test]
+    fn teb_tls_slots_mirror_at_gs_0x1480_and_guard_slot_take_is_oneshot() {
+        let teb = GuestTeb::install().unwrap();
+        GuestTeb::set_current_tls_slot(5, 0xDEAD_BEEF_CAFE_BABE);
+        GuestTeb::set_current_tls_slot(64, 0x1111_2222_3333_4444); // out of inline range -> no-op
+                                                                   // SAFETY: `teb` is alive and `TEB_TLS_SLOTS + 5 * 8 < 0x2000`.
+        let mirrored = unsafe { *((teb.address() as usize + TEB_TLS_SLOTS + 5 * 8) as *const u64) };
+        assert_eq!(mirrored, 0xDEAD_BEEF_CAFE_BABE);
+
+        let guard_map = LinuxVmMapping::map_rw(PAGE_SIZE).unwrap();
+        register_guard_pages(guard_map.base_addr(), PAGE_SIZE, LinuxVmProt::ReadOnly).unwrap();
+        assert_eq!(
+            take_guard_page_prot(guard_map.base_addr()),
+            Some(LinuxVmProt::ReadOnly)
+        );
+        assert_eq!(take_guard_page_prot(guard_map.base_addr()), None);
+        guard_map
+            .protect_range(0, PAGE_SIZE, LinuxVmProt::ReadWrite)
+            .unwrap();
     }
 }

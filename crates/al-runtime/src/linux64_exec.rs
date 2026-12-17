@@ -129,6 +129,7 @@ static ACTIVE_ENV: Mutex<Option<Arc<LinuxExecEnv>>> = Mutex::new(None);
 thread_local! {
     static POSTED_QUIT: Cell<Option<u64>> = const { Cell::new(None) };
     static FLS_CALLBACKS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static THREAD_DETACH_RAN: Cell<bool> = const { Cell::new(false) };
 }
 
 #[repr(C)]
@@ -1071,7 +1072,9 @@ unsafe extern "win64" fn hle_exit_thread(exit_code: u32) -> ! {
             .record_hle_call("KERNEL32.dll", "ExitThread", HleCallDisposition::Handled);
         (env.guest_base, env.tls_callback_vas.clone())
     }) {
-        run_tls_callbacks(&cbs, base, 3);
+        if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
+            run_tls_callbacks(&cbs, base, 3);
+        }
     }
     exit_current_guest_thread(exit_code)
 }
@@ -2173,13 +2176,16 @@ unsafe extern "win64" fn hle_create_thread(
             };
             let tls_cbs = worker_args.env.tls_callback_vas.clone();
             let base = worker_args.env.guest_base;
+            THREAD_DETACH_RAN.with(|c| c.set(false));
             unsafe {
                 run_tls_callbacks(&tls_cbs, base, 2);
             }
             let outcome =
                 unsafe { call_win64_with_exit_guard(worker_args.start_addr, worker_args.param) };
-            unsafe {
-                run_tls_callbacks(&tls_cbs, base, 3);
+            if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
+                unsafe {
+                    run_tls_callbacks(&tls_cbs, base, 3);
+                }
             }
             worker_args.env.threading.cleanup_current_thread_tls_fls();
             match outcome {
@@ -3111,13 +3117,7 @@ unsafe extern "win64" fn hle_init_once_complete(
     } else {
         set_last_error(ERROR_INVALID_PARAMETER);
     }
-    if ok {
-        set_last_error(0);
-        1
-    } else {
-        set_last_error(1460); // ERROR_TIMEOUT
-        0
-    }
+    i32::from(ok)
 }
 
 unsafe extern "win64" fn hle_init_once_execute_once(
@@ -3166,7 +3166,11 @@ unsafe extern "win64" fn hle_tls_free(slot: u32) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(env.threading.tls_free(slot, &env.recorder))
+    let ok = env.threading.tls_free(slot, &env.recorder);
+    if ok {
+        GuestTeb::set_current_tls_slot(slot, 0);
+    }
+    i32::from(ok)
 }
 
 unsafe extern "win64" fn hle_tls_get_value(slot: u32) -> *mut c_void {
@@ -3181,10 +3185,13 @@ unsafe extern "win64" fn hle_tls_set_value(slot: u32, val: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(
-        env.threading
-            .tls_set_value(slot, val as usize as u64, &env.recorder),
-    )
+    let ok = env
+        .threading
+        .tls_set_value(slot, val as usize as u64, &env.recorder);
+    if ok {
+        GuestTeb::set_current_tls_slot(slot, val as usize as u64);
+    }
+    i32::from(ok)
 }
 
 unsafe extern "win64" fn hle_fls_alloc(callback: *const c_void) -> u32 {
@@ -5526,21 +5533,24 @@ unsafe extern "win64" fn hle_get_current_processor_number_ex(proc_num: *mut [u8;
 }
 
 unsafe extern "win64" fn hle_is_processor_feature_present(feature: u32) -> i32 {
+    // Spec: Windows SDK `winnt.h` `PF_*` processor feature IDs.
     let ok = match feature {
-        6 => std::is_x86_feature_detected!("sse2"),
-        10 => std::is_x86_feature_detected!("sse3"),
-        12 => std::is_x86_feature_detected!("cmpxchg16b"),
-        17 => std::is_x86_feature_detected!("xsave"),
-        23 => std::is_x86_feature_detected!("avx"),
+        6 => std::is_x86_feature_detected!("sse"), // PF_XMMI_INSTRUCTIONS_AVAILABLE
+        10 => std::is_x86_feature_detected!("sse2"), // PF_XMMI64_INSTRUCTIONS_AVAILABLE
+        12 => true,                                // PF_NX_ENABLED (always on x86_64 Linux)
+        13 => std::is_x86_feature_detected!("sse3"), // PF_SSE3_INSTRUCTIONS_AVAILABLE
+        14 => std::is_x86_feature_detected!("cmpxchg16b"), // PF_COMPARE_EXCHANGE128
+        17 => std::is_x86_feature_detected!("xsave"), // PF_XSAVE_ENABLED
+        23 => true,                                // PF_FASTFAIL_AVAILABLE
+        36 => std::is_x86_feature_detected!("ssse3"), // PF_SSSE3_INSTRUCTIONS_AVAILABLE
+        37 => std::is_x86_feature_detected!("sse4.1"), // PF_SSE4_1_INSTRUCTIONS_AVAILABLE
+        38 => std::is_x86_feature_detected!("sse4.2"), // PF_SSE4_2_INSTRUCTIONS_AVAILABLE
+        39 => std::is_x86_feature_detected!("avx"), // PF_AVX_INSTRUCTIONS_AVAILABLE
+        40 => std::is_x86_feature_detected!("avx2"), // PF_AVX2_INSTRUCTIONS_AVAILABLE
+        41 => std::is_x86_feature_detected!("avx512f"), // PF_AVX512F_INSTRUCTIONS_AVAILABLE
         _ => false,
     };
-    if ok {
-        set_last_error(0);
-        1
-    } else {
-        set_last_error(1460); // ERROR_TIMEOUT
-        0
-    }
+    i32::from(ok)
 }
 
 unsafe extern "win64" fn hle_rtl_get_version(ver: *mut u8) -> i32 {
@@ -8849,16 +8859,24 @@ where
                 i += 1;
             }
         }
+        // Spec: Windows x64 is LLP64 — `long` (`%ld`/`%lu`/`%lx`) is 32-bit, whereas
+        // `long long` (`%ll*`), `size_t` (`%z*`), `ptrdiff_t` (`%t*`), and `%I64*` are 64-bit.
         let mut is_64 = false;
         if bytes.get(i..i + 3) == Some(b"I64") {
             is_64 = true;
             i += 3;
         } else {
+            let mut l_count = 0usize;
             while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z' | b't') {
-                if bytes[i] == b'l' || bytes[i] == b'z' {
-                    is_64 = true;
+                match bytes[i] {
+                    b'l' => l_count += 1,
+                    b'z' | b't' => is_64 = true,
+                    _ => {}
                 }
                 i += 1;
+            }
+            if l_count >= 2 {
+                is_64 = true;
             }
         }
         if i >= bytes.len() {
@@ -12114,6 +12132,34 @@ mod tests {
                 -1
             );
             assert_eq!(small[5], 0);
+        }
+    }
+
+    #[test]
+    fn processor_features_and_llp64_printf_formatting_match_win64_spec() {
+        unsafe {
+            set_last_error(42);
+            assert_eq!(hle_is_processor_feature_present(6), 1); // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
+            assert_eq!(hle_is_processor_feature_present(10), 1); // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+            assert_eq!(hle_is_processor_feature_present(12), 1); // PF_NX_ENABLED
+            assert_eq!(hle_is_processor_feature_present(23), 1); // PF_FASTFAIL_AVAILABLE
+            assert_eq!(hle_is_processor_feature_present(999), 0);
+            assert_eq!(get_last_error(), 42);
+
+            let args = [
+                0xDEAD_BEEF_0000_002Au64,
+                0xCAFE_BABE_0000_002Au64,
+                0x0000_0001_0000_0005u64,
+                0x0000_0001_0000_0005u64,
+                0x0000_0001_0000_0005u64,
+            ];
+            let mut idx = 0usize;
+            let formatted = format_crt_printf_with_reader("%ld %lx %lld %zu %I64x", || {
+                let v = args.get(idx).copied();
+                idx += 1;
+                v
+            });
+            assert_eq!(formatted, "42 2a 4294967301 4294967301 100000005");
         }
     }
 }
