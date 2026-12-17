@@ -284,7 +284,7 @@ pub use wsi::{
 };
 pub use wsi_presenter::{
     build_swapchain_demo_frag_spv, build_swapchain_demo_vert_spv, drain_linux_virtual_hwnd_events,
-    linux_virtual_hwnd_key_down, post_close_to_linux_virtual_hwnd,
+    linux_virtual_hwnd_cursor_pos, linux_virtual_hwnd_key_down, post_close_to_linux_virtual_hwnd,
     query_external_hwnd_client_extent, register_linux_virtual_hwnd, run_swapchain_demo,
     unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
     update_linux_virtual_hwnd_title, CapturedSwapchainRgba8, LiveSwapchainConfig,
