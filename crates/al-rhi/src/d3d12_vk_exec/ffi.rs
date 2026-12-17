@@ -6,8 +6,7 @@ use crate::vulkan::{
     VkExtent2D, VkFence, VkFlags, VkImage, VkImageSubresourceLayers, VkImageSubresourceRange,
     VkImageView, VkPipeline, VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkQueue, VkRect2D,
     VkResult, VkSemaphore, VulkanDevice, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM,
-    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 };
 use al_core::AlError;
 use std::ffi::c_void;
@@ -88,6 +87,28 @@ pub(super) const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_0
 pub(super) const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: u32 =
     1_000_150_007;
 pub(super) const VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT: VkFlags = 0x0000_0001;
+
+pub(super) const VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: VkFlags = 0x0000_0008;
+pub(super) const VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: VkFlags = 0x0000_0010;
+pub(super) const VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT: VkFlags = 0x0000_0020;
+pub(super) const VK_IMAGE_CREATE_EXTENDED_USAGE_BIT: VkFlags = 0x0000_0100;
+pub(super) const VK_IMAGE_ASPECT_STENCIL_BIT: VkFlags = 0x0000_0004;
+
+pub(super) const VK_IMAGE_VIEW_TYPE_1D: u32 = 0;
+pub(super) const VK_IMAGE_VIEW_TYPE_2D_VAL: u32 = 1;
+pub(super) const VK_IMAGE_VIEW_TYPE_3D: u32 = 2;
+pub(super) const VK_IMAGE_VIEW_TYPE_CUBE: u32 = 3;
+pub(super) const VK_IMAGE_VIEW_TYPE_1D_ARRAY: u32 = 4;
+pub(super) const VK_IMAGE_VIEW_TYPE_2D_ARRAY: u32 = 5;
+pub(super) const VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: u32 = 6;
+
+pub(super) const VK_COMPONENT_SWIZZLE_IDENTITY: u32 = 0;
+pub(super) const VK_COMPONENT_SWIZZLE_ZERO: u32 = 1;
+pub(super) const VK_COMPONENT_SWIZZLE_ONE: u32 = 2;
+pub(super) const VK_COMPONENT_SWIZZLE_R: u32 = 3;
+pub(super) const VK_COMPONENT_SWIZZLE_G: u32 = 4;
+pub(super) const VK_COMPONENT_SWIZZLE_B: u32 = 5;
+pub(super) const VK_COMPONENT_SWIZZLE_A: u32 = 6;
 
 pub(super) const VK_FORMAT_R32_UINT: u32 = 98;
 pub(super) const VK_FORMAT_R32_SFLOAT: u32 = 100;
@@ -704,42 +725,62 @@ pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
         27 | 28 => VK_FORMAT_R8G8B8A8_UNORM,
         29 => VK_FORMAT_R8G8B8A8_SRGB,
         30 => 41, // VK_FORMAT_R8G8B8A8_UINT
-        87 | 90 => VK_FORMAT_B8G8R8A8_UNORM,
-        91 => 50, // VK_FORMAT_B8G8R8A8_SRGB
+        31 => 38, // VK_FORMAT_R8G8B8A8_SNORM
+        32 => 42, // VK_FORMAT_R8G8B8A8_SINT
+        87 | 88 | 90 | 92 => VK_FORMAT_B8G8R8A8_UNORM,
+        91 | 93 => 50, // VK_FORMAT_B8G8R8A8_SRGB
         9 | 10 => VK_FORMAT_R16G16B16A16_SFLOAT,
-        15 | 16 => 103, // VK_FORMAT_R32G32_SFLOAT
-        24 => 64,       // VK_FORMAT_A2B10G10R10_UNORM_PACK32
-        25 => 68,       // VK_FORMAT_A2B10G10R10_UINT_PACK32
-        26 => 122,      // VK_FORMAT_B10G11R11_UFLOAT_PACK32
-        33 | 34 => 83,  // VK_FORMAT_R16G16_SFLOAT
-        35 => 77,       // VK_FORMAT_R16G16_UNORM
-        36 => 81,       // VK_FORMAT_R16G16_UINT
-        48 | 49 => 16,  // VK_FORMAT_R8G8_UNORM
-        53 | 54 => 76,  // VK_FORMAT_R16_SFLOAT
-        55 => 124,      // VK_FORMAT_D16_UNORM
-        56 => 70,       // VK_FORMAT_R16_UNORM
-        60 | 61 => 9,   // VK_FORMAT_R8_UNORM
-        62 => 13,       // VK_FORMAT_R8_UINT
+        11 => 91,          // VK_FORMAT_R16G16B16A16_UNORM
+        12 => 95,          // VK_FORMAT_R16G16B16A16_UINT
+        13 => 92,          // VK_FORMAT_R16G16B16A16_SNORM
+        14 => 96,          // VK_FORMAT_R16G16B16A16_SINT
+        15 | 16 => 103,    // VK_FORMAT_R32G32_SFLOAT
+        17 => 101,         // VK_FORMAT_R32G32_UINT
+        18 => 102,         // VK_FORMAT_R32G32_SINT
+        23 | 24 => 64,     // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        25 => 68,          // VK_FORMAT_A2B10G10R10_UINT_PACK32
+        26 => 122,         // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        67 => 123,         // VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+        33 | 34 => 83,     // VK_FORMAT_R16G16_SFLOAT
+        35 => 77,          // VK_FORMAT_R16G16_UNORM
+        36 => 81,          // VK_FORMAT_R16G16_UINT
+        37 => 78,          // VK_FORMAT_R16G16_SNORM
+        38 => 82,          // VK_FORMAT_R16G16_SINT
+        48 | 49 => 16,     // VK_FORMAT_R8G8_UNORM
+        50 => 20,          // VK_FORMAT_R8G8_UINT
+        51 => 17,          // VK_FORMAT_R8G8_SNORM
+        52 => 21,          // VK_FORMAT_R8G8_SINT
+        53 | 54 => 76,     // VK_FORMAT_R16_SFLOAT
+        55 => 124,         // VK_FORMAT_D16_UNORM
+        56 => 70,          // VK_FORMAT_R16_UNORM
+        57 => 74,          // VK_FORMAT_R16_UINT
+        58 => 71,          // VK_FORMAT_R16_SNORM
+        59 => 75,          // VK_FORMAT_R16_SINT
+        60 | 61 | 65 => 9, // VK_FORMAT_R8_UNORM (A8_UNORM backed by R8_UNORM + component swizzle)
+        62 => 13,          // VK_FORMAT_R8_UINT
+        63 => 10,          // VK_FORMAT_R8_SNORM
+        64 => 14,          // VK_FORMAT_R8_SINT
         1 | 2 => VK_FORMAT_R32G32B32A32_SFLOAT,
         3 => 107, // VK_FORMAT_R32G32B32A32_UINT
         4 => 108, // VK_FORMAT_R32G32B32A32_SINT
         39 | 41 => VK_FORMAT_R32_SFLOAT,
         40 | 44 | 45 => VK_FORMAT_D32_SFLOAT,
         42 => VK_FORMAT_R32_UINT,
-        70 | 71 => 133, // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
-        72 => 134,      // VK_FORMAT_BC1_RGBA_SRGB_BLOCK
-        73 | 74 => 135, // VK_FORMAT_BC2_UNORM_BLOCK
-        75 => 136,      // VK_FORMAT_BC2_SRGB_BLOCK
-        76 | 77 => 137, // VK_FORMAT_BC3_UNORM_BLOCK
-        78 => 138,      // VK_FORMAT_BC3_SRGB_BLOCK
-        79 | 80 => 139, // VK_FORMAT_BC4_UNORM_BLOCK
-        81 => 140,      // VK_FORMAT_BC4_SNORM_BLOCK
-        82 | 83 => 141, // VK_FORMAT_BC5_UNORM_BLOCK
-        84 => 142,      // VK_FORMAT_BC5_SNORM_BLOCK
-        94 | 95 => 143, // VK_FORMAT_BC6H_UFLOAT_BLOCK
-        96 => 144,      // VK_FORMAT_BC6H_SFLOAT_BLOCK
-        97 | 98 => 145, // VK_FORMAT_BC7_UNORM_BLOCK
-        99 => 146,      // VK_FORMAT_BC7_SRGB_BLOCK
+        43 => VK_FORMAT_R32_SFLOAT - 1, // VK_FORMAT_R32_SINT (99)
+        70 | 71 => 133,                 // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+        72 => 134,                      // VK_FORMAT_BC1_RGBA_SRGB_BLOCK
+        73 | 74 => 135,                 // VK_FORMAT_BC2_UNORM_BLOCK
+        75 => 136,                      // VK_FORMAT_BC2_SRGB_BLOCK
+        76 | 77 => 137,                 // VK_FORMAT_BC3_UNORM_BLOCK
+        78 => 138,                      // VK_FORMAT_BC3_SRGB_BLOCK
+        79 | 80 => 139,                 // VK_FORMAT_BC4_UNORM_BLOCK
+        81 => 140,                      // VK_FORMAT_BC4_SNORM_BLOCK
+        82 | 83 => 141,                 // VK_FORMAT_BC5_UNORM_BLOCK
+        84 => 142,                      // VK_FORMAT_BC5_SNORM_BLOCK
+        94 | 95 => 143,                 // VK_FORMAT_BC6H_UFLOAT_BLOCK
+        96 => 144,                      // VK_FORMAT_BC6H_SFLOAT_BLOCK
+        97 | 98 => 145,                 // VK_FORMAT_BC7_UNORM_BLOCK
+        99 => 146,                      // VK_FORMAT_BC7_SRGB_BLOCK
         _ => VK_FORMAT_R8G8B8A8_UNORM,
     }
 }
@@ -833,19 +874,11 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
 
 pub(super) fn dxgi_to_vk_vertex_format(dxgi_format: u32) -> u32 {
     match dxgi_format {
-        2 => VK_FORMAT_R32G32B32A32_SFLOAT,
+        0 => VK_FORMAT_R32G32B32A32_SFLOAT,
         6 => VK_FORMAT_R32G32B32_SFLOAT,
-        10 => VK_FORMAT_R16G16B16A16_SFLOAT,
-        16 => VK_FORMAT_R32G32_SFLOAT,
-        17 => 104, // VK_FORMAT_R32G32_UINT
-        24 => 64,  // VK_FORMAT_A2B10G10R10_UNORM_PACK32
-        26 => 122, // VK_FORMAT_B10G11R11_UFLOAT_PACK32
-        28 => VK_FORMAT_R8G8B8A8_UNORM,
-        34 => 83, // VK_FORMAT_R16G16_SFLOAT
-        41 => VK_FORMAT_R32_SFLOAT,
-        42 => VK_FORMAT_R32_UINT,
-        87 => 44, // VK_FORMAT_B8G8R8A8_UNORM
-        _ => VK_FORMAT_R32G32B32A32_SFLOAT,
+        7 => 104, // VK_FORMAT_R32G32B32_UINT
+        8 => 105, // VK_FORMAT_R32G32B32_SINT
+        _ => dxgi_to_vk_image_format(dxgi_format, false),
     }
 }
 
@@ -854,7 +887,7 @@ pub(super) fn dxgi_format_byte_size(dxgi_format: u32) -> u32 {
         1..=4 => 16,
         6..=8 => 12,
         9..=22 => 8,
-        24..=45 | 87..=91 => 4,
+        23..=45 | 87..=91 => 4,
         48..=59 => 2,
         60..=65 => 1,
         _ => 4,
@@ -889,6 +922,14 @@ pub(super) fn d3d12_blend_to_vk(blend: u32) -> u32 {
         9 => 4,   // DEST_COLOR
         10 => 5,  // INV_DEST_COLOR
         11 => 14, // SRC_ALPHA_SAT
+        14 => 10, // BLEND_FACTOR -> CONSTANT_COLOR
+        15 => 11, // INV_BLEND_FACTOR -> ONE_MINUS_CONSTANT_COLOR
+        16 => 15, // SRC1_COLOR
+        17 => 16, // INV_SRC1_COLOR
+        18 => 17, // SRC1_ALPHA
+        19 => 18, // INV_SRC1_ALPHA
+        20 => 12, // ALPHA_FACTOR -> CONSTANT_ALPHA
+        21 => 13, // INV_ALPHA_FACTOR -> ONE_MINUS_CONSTANT_ALPHA
         _ => 1,
     }
 }
@@ -904,5 +945,128 @@ pub(super) fn d3d12_topology_to_vk(topo: u32) -> u32 {
         3 => VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
         5 => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
         _ => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    }
+}
+
+/// Decodes D3D12 `Shader4ComponentMapping` (`D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING`)
+/// into Vulkan `VkComponentMapping` `[r, g, b, a]` swizzles.
+///
+/// Handles `DXGI_FORMAT_A8_UNORM` (65, emulated via `VK_FORMAT_R8_UNORM` where alpha
+/// resides in memory channel R) and `DXGI_FORMAT_B8G8R8X8_*` (88, 93, where unused X8
+/// defaults to 1.0).
+pub(super) fn decode_d3d12_shader_4_component_mapping(mapping: u32, dxgi_format: u32) -> [u32; 4] {
+    let eff_mapping = if mapping == 0 { 0x1688 } else { mapping };
+    let is_a8 = dxgi_format == 65;
+    let is_bgrx = matches!(dxgi_format, 88 | 93);
+    let mut out = [0u32; 4];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let sel = (eff_mapping >> (i * 3)) & 0x7;
+        *dst = if is_a8 {
+            match sel {
+                0 | 1 | 2 | 4 => VK_COMPONENT_SWIZZLE_ZERO,
+                3 => VK_COMPONENT_SWIZZLE_R,
+                5 => VK_COMPONENT_SWIZZLE_ONE,
+                _ => VK_COMPONENT_SWIZZLE_IDENTITY,
+            }
+        } else {
+            match sel {
+                0 => VK_COMPONENT_SWIZZLE_R,
+                1 => VK_COMPONENT_SWIZZLE_G,
+                2 => VK_COMPONENT_SWIZZLE_B,
+                3 => {
+                    if is_bgrx {
+                        VK_COMPONENT_SWIZZLE_ONE
+                    } else {
+                        VK_COMPONENT_SWIZZLE_A
+                    }
+                }
+                4 => VK_COMPONENT_SWIZZLE_ZERO,
+                5 => VK_COMPONENT_SWIZZLE_ONE,
+                _ => VK_COMPONENT_SWIZZLE_IDENTITY,
+            }
+        };
+    }
+    if out
+        == [
+            VK_COMPONENT_SWIZZLE_R,
+            VK_COMPONENT_SWIZZLE_G,
+            VK_COMPONENT_SWIZZLE_B,
+            VK_COMPONENT_SWIZZLE_A,
+        ]
+    {
+        [VK_COMPONENT_SWIZZLE_IDENTITY; 4]
+    } else {
+        out
+    }
+}
+
+/// Maps `D3D12_SRV_DIMENSION` to `VkImageViewType`, clamped to the backing image's layer count.
+pub(super) fn d3d12_srv_view_type(
+    view_dimension: u32,
+    image_array_layers: u32,
+    is_3d: bool,
+) -> u32 {
+    match view_dimension {
+        2 => VK_IMAGE_VIEW_TYPE_1D,
+        3 => VK_IMAGE_VIEW_TYPE_1D_ARRAY,
+        5 | 7 => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        8 if is_3d => VK_IMAGE_VIEW_TYPE_3D,
+        9 if image_array_layers >= 6 => VK_IMAGE_VIEW_TYPE_CUBE,
+        10 if image_array_layers >= 6 => VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+        _ => VK_IMAGE_VIEW_TYPE_2D_VAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_4_component_mapping_decodes_identity_and_font_swizzles() {
+        assert_eq!(
+            decode_d3d12_shader_4_component_mapping(0x1688, 28),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(decode_d3d12_shader_4_component_mapping(0, 28), [0, 0, 0, 0]);
+        // (R, R, R, G) for R8G8_UNORM font atlas: D3D12_ENCODE(0, 0, 0, 1) = 0x1200
+        assert_eq!(
+            decode_d3d12_shader_4_component_mapping(0x1200, 49),
+            [
+                VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_G,
+            ]
+        );
+        // (1, 1, 1, R) for R8_UNORM font atlas: D3D12_ENCODE(5, 5, 5, 0) = 0x116D
+        assert_eq!(
+            decode_d3d12_shader_4_component_mapping(0x116D, 61),
+            [
+                VK_COMPONENT_SWIZZLE_ONE,
+                VK_COMPONENT_SWIZZLE_ONE,
+                VK_COMPONENT_SWIZZLE_ONE,
+                VK_COMPONENT_SWIZZLE_R,
+            ]
+        );
+        // (R, R, R, R) with ALWAYS_SET_BIT = 0x1000
+        assert_eq!(
+            decode_d3d12_shader_4_component_mapping(0x1000, 61),
+            [
+                VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_R,
+            ]
+        );
+        // A8_UNORM (65) default maps to (0, 0, 0, R)
+        assert_eq!(
+            decode_d3d12_shader_4_component_mapping(0x1688, 65),
+            [
+                VK_COMPONENT_SWIZZLE_ZERO,
+                VK_COMPONENT_SWIZZLE_ZERO,
+                VK_COMPONENT_SWIZZLE_ZERO,
+                VK_COMPONENT_SWIZZLE_R,
+            ]
+        );
     }
 }

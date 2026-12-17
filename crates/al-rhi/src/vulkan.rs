@@ -169,7 +169,9 @@ pub(crate) const VK_FORMAT_R32G32_SFLOAT: u32 = 103;
 pub(crate) const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 pub(crate) const VK_FORMAT_D32_SFLOAT: u32 = 126;
 
+pub(crate) const VK_IMAGE_TYPE_1D: u32 = 0;
 pub(crate) const VK_IMAGE_TYPE_2D: u32 = 1;
+pub(crate) const VK_IMAGE_TYPE_3D: u32 = 2;
 pub(crate) const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
 pub(crate) const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;

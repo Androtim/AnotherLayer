@@ -88,6 +88,7 @@ fn to_exec_bindings(bindings: &[DxbcSpirvBinding]) -> Vec<D3d12ExecShaderBinding
         .map(|b| D3d12ExecShaderBindingSpec {
             kind: binding_kind_code(b.kind),
             register: b.register,
+            space: b.space,
             spirv_binding: b.spirv_binding,
         })
         .collect()
@@ -815,21 +816,20 @@ fn sm66_dxil_bindless_heap_textures_and_buffers_execute_live_on_vulkan_gpu() {
         copy_cmds.push(D3d12ExecCommand::CopyBufferToTexture {
             dst_tex_id: tex_id,
             dst_mip: 0,
+            dst_array_slice: 0,
             dst_x: 0,
             dst_y: 0,
+            dst_z: 0,
             src_buf_id: up_tex_id,
             src_offset: 0,
             row_pitch: 16,
             width: 4,
             height: 4,
+            depth: 1,
         });
         tex_array_slots.push((
             i as u32,
-            D3d12ExecResolvedBinding::TextureSrv {
-                resource_id: tex_id,
-                most_detailed_mip: 0,
-                mip_levels: 1,
-            },
+            D3d12ExecResolvedBinding::texture_srv_2d(tex_id, 0, 1),
         ));
         buf_array_slots.push((
             i as u32,

@@ -1,7 +1,7 @@
 use al_rhi::d3d12_vk_exec::{
     compile_shader_container_to_spirv, D3d12ExecBoundSlot, D3d12ExecCommand,
     D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement,
-    D3d12ExecResolvedBinding, D3d12ExecResourceKind, D3d12ExecResourceSpec,
+    D3d12ExecRenderTarget, D3d12ExecResolvedBinding, D3d12ExecResourceKind, D3d12ExecResourceSpec,
     D3d12ExecShaderBindingSpec, D3d12VkExecutor,
 };
 use al_rhi::vulkan::VulkanDevice;
@@ -36,6 +36,7 @@ fn to_exec_bindings(bindings: &[al_shader::DxbcSpirvBinding]) -> Vec<D3d12ExecSh
         .map(|b| D3d12ExecShaderBindingSpec {
             kind: binding_kind_code(b.kind),
             register: b.register,
+            space: b.space,
             spirv_binding: b.spirv_binding,
         })
         .collect()
@@ -146,6 +147,7 @@ fn graphics_bindless_descriptor_array_transitions_uploaded_and_rendered_srvs() {
     gfx_bindings.push(D3d12ExecShaderBindingSpec {
         kind: 5, // BindlessTexArr
         register: 0,
+        space: 0,
         spirv_binding: 48,
     });
     gfx_bindings.sort_by_key(|b| b.spirv_binding);
@@ -254,17 +256,22 @@ fn graphics_bindless_descriptor_array_transitions_uploaded_and_rendered_srvs() {
                 D3d12ExecCommand::CopyBufferToTexture {
                     dst_tex_id: 3,
                     dst_mip: 0,
+                    dst_array_slice: 0,
                     dst_x: 0,
                     dst_y: 0,
+                    dst_z: 0,
                     src_buf_id: 6,
                     src_offset: 0,
                     row_pitch: 16,
                     width: 4,
                     height: 4,
+                    depth: 1,
                 },
                 D3d12ExecCommand::ClearRtv {
                     resource_id: 7,
                     mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 1,
                     color: [0.1, 0.2, 0.3, 1.0],
                     rects: Vec::new(),
                 },
@@ -283,7 +290,7 @@ fn graphics_bindless_descriptor_array_transitions_uploaded_and_rendered_srvs() {
                 &[],
                 &[
                     D3d12ExecCommand::SetRenderTargets {
-                        rtvs: vec![(4, 0)],
+                        rtvs: vec![D3d12ExecRenderTarget::mip(4, 0)],
                         dsv: None,
                     },
                     D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]),
@@ -300,22 +307,8 @@ fn graphics_bindless_descriptor_array_transitions_uploaded_and_rendered_srvs() {
                             kind: 5,
                             stages: 0x10,
                             payload: D3d12ExecResolvedBinding::DescriptorArray(vec![
-                                (
-                                    0,
-                                    D3d12ExecResolvedBinding::TextureSrv {
-                                        resource_id: 3,
-                                        most_detailed_mip: 0,
-                                        mip_levels: 1,
-                                    },
-                                ),
-                                (
-                                    1,
-                                    D3d12ExecResolvedBinding::TextureSrv {
-                                        resource_id: 7,
-                                        most_detailed_mip: 0,
-                                        mip_levels: 1,
-                                    },
-                                ),
+                                (0, D3d12ExecResolvedBinding::texture_srv_2d(3, 0, 1)),
+                                (1, D3d12ExecResolvedBinding::texture_srv_2d(7, 0, 1)),
                             ]),
                         }],
                         vertex_count: 3,
@@ -369,6 +362,7 @@ fn compute_bindless_descriptor_array_transitions_uploaded_srvs() {
     cmp_bindings.push(D3d12ExecShaderBindingSpec {
         kind: 5, // BindlessTexArr
         register: 0,
+        space: 0,
         spirv_binding: 48,
     });
     let cmp_pso = D3d12ExecComputePsoSpec {
@@ -464,13 +458,16 @@ fn compute_bindless_descriptor_array_transitions_uploaded_srvs() {
             &[D3d12ExecCommand::CopyBufferToTexture {
                 dst_tex_id: 3,
                 dst_mip: 0,
+                dst_array_slice: 0,
                 dst_x: 0,
                 dst_y: 0,
+                dst_z: 0,
                 src_buf_id: 6,
                 src_offset: 0,
                 row_pitch: 16,
                 width: 4,
                 height: 4,
+                depth: 1,
             }],
             None,
         )
@@ -522,11 +519,7 @@ fn compute_bindless_descriptor_array_transitions_uploaded_srvs() {
                             stages: 0x20,
                             payload: D3d12ExecResolvedBinding::DescriptorArray(vec![(
                                 0,
-                                D3d12ExecResolvedBinding::TextureSrv {
-                                    resource_id: 3,
-                                    most_detailed_mip: 0,
-                                    mip_levels: 1,
-                                },
+                                D3d12ExecResolvedBinding::texture_srv_2d(3, 0, 1),
                             )]),
                         },
                     ],
@@ -587,6 +580,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
     gfx_bindings.push(D3d12ExecShaderBindingSpec {
         kind: 5, // BindlessTexArr
         register: 0,
+        space: 0,
         spirv_binding: 48,
     });
     gfx_bindings.sort_by_key(|b| b.spirv_binding);
@@ -690,24 +684,29 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
             p1_cmds.push(D3d12ExecCommand::CopyBufferToTexture {
                 dst_tex_id: 3,
                 dst_mip: 0,
+                dst_array_slice: 0,
                 dst_x: 0,
                 dst_y: 0,
+                dst_z: 0,
                 src_buf_id: 6,
                 src_offset: 0,
                 row_pitch: 16,
                 width: 4,
                 height: 4,
+                depth: 1,
             });
         }
         p1_cmds.extend([
             D3d12ExecCommand::ClearRtv {
                 resource_id: 7,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 color: [0.86, 0.47, 0.19, 1.0],
                 rects: Vec::new(),
             },
             D3d12ExecCommand::SetRenderTargets {
-                rtvs: vec![(7, 0)],
+                rtvs: vec![D3d12ExecRenderTarget::mip(7, 0)],
                 dsv: None,
             },
             D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]),
@@ -734,11 +733,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
                         spirv_binding: 16,
                         kind: 1,
                         stages: 0x10,
-                        payload: D3d12ExecResolvedBinding::TextureSrv {
-                            resource_id: 3,
-                            most_detailed_mip: 0,
-                            mip_levels: 1,
-                        },
+                        payload: D3d12ExecResolvedBinding::texture_srv_2d(3, 0, 1),
                     },
                     D3d12ExecBoundSlot {
                         spirv_binding: 24,
@@ -787,7 +782,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
         // Pass 2: sample RT A (id 7, currently in COLOR_ATTACHMENT_OPTIMAL) via DescriptorArray while drawing into RT B (id 4)
         let mut p2_cmds = vec![
             D3d12ExecCommand::SetRenderTargets {
-                rtvs: vec![(4, 0)],
+                rtvs: vec![D3d12ExecRenderTarget::mip(4, 0)],
                 dsv: None,
             },
             D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]),
@@ -814,11 +809,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
                         spirv_binding: 16,
                         kind: 1,
                         stages: 0x10,
-                        payload: D3d12ExecResolvedBinding::TextureSrv {
-                            resource_id: 3,
-                            most_detailed_mip: 0,
-                            mip_levels: 1,
-                        },
+                        payload: D3d12ExecResolvedBinding::texture_srv_2d(3, 0, 1),
                     },
                     D3d12ExecBoundSlot {
                         spirv_binding: 48,
@@ -826,11 +817,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
                         stages: 0x10,
                         payload: D3d12ExecResolvedBinding::DescriptorArray(vec![(
                             0,
-                            D3d12ExecResolvedBinding::TextureSrv {
-                                resource_id: 7,
-                                most_detailed_mip: 0,
-                                mip_levels: 1,
-                            },
+                            D3d12ExecResolvedBinding::texture_srv_2d(7, 0, 1),
                         )]),
                     },
                 ],
@@ -850,6 +837,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
                 height: 64,
                 src_tex_id: 4,
                 src_mip: 0,
+                src_array_slice: 0,
             });
             &[(5, 64 * 64 * 4)]
         } else {

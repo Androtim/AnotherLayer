@@ -3146,6 +3146,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_CONSTANT_NULL
             | OP_FUNCTION
             | OP_VARIABLE
+            | 60 // OpImageTexelPointer
+            | 68 // OpArrayLength
             | OP_LOAD
             | OP_ACCESS_CHAIN
             | OP_COMPOSITE_CONSTRUCT
@@ -3156,6 +3158,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
             | OP_IMAGE_GATHER
+            | 97 // OpImageDrefGather
+            | 95 // OpImageFetch
+            | 98 // OpImageRead
+            | 103 // OpImageQuerySizeLod
+            | 104 // OpImageQuerySize
+            | 106 // OpImageQueryLevels
             | OP_CONVERT_F_TO_U
             | 110 // OpConvertFToS
             | 111 // OpConvertSToF
@@ -3204,7 +3212,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_BIT_FIELD_U_EXTRACT
             | 204 // OpBitReverse
             | 205 // OpBitCount
+            | 229 // OpAtomicExchange
             | OP_ATOMIC_I_ADD
+            | 235 // OpAtomicISub
+            | 236 // OpAtomicSMin
+            | 237 // OpAtomicUMin
+            | 238 // OpAtomicSMax
+            | 239 // OpAtomicUMax
+            | 240 // OpAtomicAnd
+            | 241 // OpAtomicOr
+            | 242 // OpAtomicXor
             | OP_PHI
             | OP_EXT_INST
             | OP_GROUP_NON_UNIFORM_ELECT

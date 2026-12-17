@@ -576,6 +576,7 @@ pub enum DxbcBindingKind {
 pub struct DxbcSpirvBinding {
     pub kind: DxbcBindingKind,
     pub register: u32,
+    pub space: u32,
     pub spirv_binding: u32,
     pub vec4_count_or_stride: u32,
 }
@@ -1815,7 +1816,7 @@ pub(crate) fn compile_dxbc_container_with_cache(
     } else if has_dxil {
         let (dxil_stage, _wg, _bindings) =
             crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;
-        (dxil_stage, "DXBC-DXIL-V2")
+        (dxil_stage, "DXBC-DXIL-V9")
     } else {
         return Err(AlError::parse(
             "shader::dxbc",

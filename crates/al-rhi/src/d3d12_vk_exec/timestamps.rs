@@ -807,6 +807,7 @@ mod tests {
             .map(|b| D3d12ExecShaderBindingSpec {
                 kind: super::super::types::binding_kind_to_exec_code(b.kind),
                 register: b.register,
+                space: b.space,
                 spirv_binding: b.spirv_binding,
             })
             .collect();

@@ -265,10 +265,13 @@ impl D3d12VkExecutor {
             image: img,
             memory: img_mem,
             owns_memory: true,
+            image_type: crate::vulkan::VK_IMAGE_TYPE_2D,
             vk_format: VK_FORMAT_R8G8B8A8_UNORM,
             dxgi_format: 28,
             width: 1,
             height: 1,
+            depth: 1,
+            array_layers: 1,
             mip_levels: 1,
             sample_count: 1,
             is_depth: false,
@@ -409,7 +412,7 @@ impl D3d12VkExecutor {
             entry.2 = entry.2.max(count);
         }
         let mut binding_remap = BTreeMap::new();
-        if seen.keys().any(|&b| b >= 1024) {
+        if seen.keys().any(|&b| b >= 400) {
             for (dense, &logical) in seen.keys().enumerate() {
                 binding_remap.insert(logical, dense as u32);
             }
@@ -574,9 +577,22 @@ impl D3d12VkExecutor {
         &mut self,
         resource_id: u64,
         mip_slice: u32,
+        first_array_slice: u32,
+        array_size: u32,
+        view_dimension: u32,
     ) -> Result<u64, AlError> {
         if self.images.contains_key(&resource_id) {
-            self.get_or_create_view_for_id(resource_id, mip_slice, 1)
+            let is_array_view = matches!(view_dimension, 3 | 5);
+            let is_3d_view = view_dimension == 8;
+            self.get_or_create_layered_view_for_id(
+                resource_id,
+                mip_slice,
+                1,
+                first_array_slice,
+                array_size,
+                is_array_view,
+                is_3d_view,
+            )
         } else {
             let dt = self.dummy_storage_tex.as_ref().unwrap();
             Ok(*dt.views.values().next().unwrap())
@@ -764,13 +780,23 @@ impl D3d12VkExecutor {
                                     resource_id,
                                     most_detailed_mip,
                                     mip_levels,
+                                    dxgi_format,
+                                    view_dimension,
+                                    shader_4_component_mapping,
+                                    first_array_slice,
+                                    array_size,
                                 },
                             ) => {
                                 let view = if self.images.contains_key(resource_id) {
-                                    self.get_or_create_view_for_id(
+                                    self.get_or_create_srv_view_for_id(
                                         *resource_id,
+                                        *dxgi_format,
+                                        *view_dimension,
+                                        *shader_4_component_mapping,
                                         *most_detailed_mip,
                                         *mip_levels,
+                                        *first_array_slice,
+                                        *array_size,
                                     )?
                                 } else {
                                     let dt = self.dummy_tex.as_ref().unwrap();
@@ -805,10 +831,18 @@ impl D3d12VkExecutor {
                                 D3d12ExecResolvedBinding::StorageImage {
                                     resource_id,
                                     mip_slice,
+                                    first_array_slice,
+                                    array_size,
+                                    view_dimension,
                                 },
                             ) => {
-                                let view =
-                                    self.resolve_storage_image_view(*resource_id, *mip_slice)?;
+                                let view = self.resolve_storage_image_view(
+                                    *resource_id,
+                                    *mip_slice,
+                                    *first_array_slice,
+                                    *array_size,
+                                    *view_dimension,
+                                )?;
                                 infos.push((
                                     binding,
                                     dst_idx,
@@ -939,11 +973,21 @@ impl D3d12VkExecutor {
                             resource_id,
                             most_detailed_mip,
                             mip_levels,
+                            dxgi_format,
+                            view_dimension,
+                            shader_4_component_mapping,
+                            first_array_slice,
+                            array_size,
                         }) if self.images.contains_key(resource_id) => self
-                            .get_or_create_view_for_id(
+                            .get_or_create_srv_view_for_id(
                                 *resource_id,
+                                *dxgi_format,
+                                *view_dimension,
+                                *shader_4_component_mapping,
                                 *most_detailed_mip,
                                 *mip_levels,
+                                *first_array_slice,
+                                *array_size,
                             )?,
                         _ => {
                             let dt = self.dummy_tex.as_ref().unwrap();
@@ -966,7 +1010,16 @@ impl D3d12VkExecutor {
                         Some(D3d12ExecResolvedBinding::StorageImage {
                             resource_id,
                             mip_slice,
-                        }) => self.resolve_storage_image_view(*resource_id, *mip_slice)?,
+                            first_array_slice,
+                            array_size,
+                            view_dimension,
+                        }) => self.resolve_storage_image_view(
+                            *resource_id,
+                            *mip_slice,
+                            *first_array_slice,
+                            *array_size,
+                            *view_dimension,
+                        )?,
                         _ => {
                             let dt = self.dummy_storage_tex.as_ref().unwrap();
                             *dt.views.values().next().unwrap()

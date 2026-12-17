@@ -119,7 +119,7 @@ pub(super) fn transition_image_layout_for_queue(
             base_mip_level: 0,
             level_count: img.mip_levels,
             base_array_layer: 0,
-            layer_count: 1,
+            layer_count: img.array_layers.max(1),
         },
     };
     unsafe {
@@ -172,7 +172,7 @@ impl D3d12VkExecutor {
                 base_mip_level: 0,
                 level_count: img.mip_levels,
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: img.array_layers.max(1),
             },
         };
         unsafe {

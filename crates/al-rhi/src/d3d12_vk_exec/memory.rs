@@ -2,16 +2,22 @@
 //! inline constant buffer management for [`super::D3d12VkExecutor`].
 
 use super::ffi::{
-    dxgi_to_vk_image_format, VkBindSparseInfo, VkExtent3D, VkImageSubresource, VkOffset3D,
-    VkSparseBufferMemoryBindInfo, VkSparseImageMemoryBind, VkSparseImageMemoryBindInfo,
-    VkSparseImageMemoryRequirements, VkSparseImageOpaqueMemoryBindInfo, VkSparseMemoryBind,
-    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+    bc_block_bytes, d3d12_srv_view_type, decode_d3d12_shader_4_component_mapping,
+    dxgi_format_byte_size, dxgi_to_vk_image_format, VkBindSparseInfo, VkExtent3D,
+    VkImageSubresource, VkOffset3D, VkSparseBufferMemoryBindInfo, VkSparseImageMemoryBind,
+    VkSparseImageMemoryBindInfo, VkSparseImageMemoryRequirements,
+    VkSparseImageOpaqueMemoryBindInfo, VkSparseMemoryBind, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
+    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+    VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_VIEW_TYPE_1D,
+    VK_IMAGE_VIEW_TYPE_1D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_VAL,
+    VK_IMAGE_VIEW_TYPE_3D,
 };
 use super::types::{
     compute_resource_tiling, D3d12ExecHeapSpec, D3d12ExecResourceKind, D3d12ExecResourceSpec,
-    D3d12ExecResourceTiling, D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate,
-    D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape,
-    D3d12PackedMipInfo, D3D12_STANDARD_TILE_SIZE_BYTES,
+    D3d12ExecResourceTiling, D3d12ExecSubresourceTiling, D3d12ExecTextureParams,
+    D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
+    D3d12ExecTileShape, D3d12PackedMipInfo, D3D12_STANDARD_TILE_SIZE_BYTES,
 };
 use super::D3d12VkExecutor;
 use crate::vulkan::{
@@ -23,9 +29,9 @@ use crate::vulkan::{
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
     VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
     VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
-    VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
-    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_VIEW_TYPE_2D,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE, VK_SAMPLE_COUNT_1_BIT,
     VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -46,19 +52,45 @@ pub(super) struct GpuBufferRes {
     pub host_visible: bool,
 }
 
+/// Allocated raw Vulkan image and geometry/memory requirements before binding backing storage.
+pub(super) struct RawTextureAlloc {
+    pub image: VkImage,
+    pub vk_format: u32,
+    pub is_depth: bool,
+    pub image_type: u32,
+    pub depth: u32,
+    pub array_layers: u32,
+    pub reqs: VkMemoryRequirements,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ImageViewKey {
+    pub view_type: u32,
+    pub vk_format: u32,
+    pub components: [u32; 4],
+    pub aspect_mask: u32,
+    pub base_mip: u32,
+    pub level_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+}
+
 pub(super) struct GpuImageRes {
     pub image: VkImage,
     pub memory: VkDeviceMemory,
     pub owns_memory: bool,
+    pub image_type: u32,
     pub vk_format: u32,
     pub dxgi_format: u32,
     pub width: u32,
     pub height: u32,
+    pub depth: u32,
+    pub array_layers: u32,
     pub mip_levels: u32,
     pub sample_count: u32,
     pub is_depth: bool,
     pub current_layout: u32,
-    pub views: BTreeMap<(u32, u32), VkImageView>, // (base_mip, level_count) -> VkImageView
+    pub views: BTreeMap<ImageViewKey, VkImageView>,
 }
 
 pub(super) struct GpuHeapRes {
@@ -323,9 +355,63 @@ impl D3d12VkExecutor {
         is_rtv: bool,
         create_flags: VkFlags,
     ) -> Result<(VkImage, u32, bool, VkMemoryRequirements), AlError> {
+        let alloc = self.alloc_raw_texture_with_flags(
+            D3d12ExecTextureParams {
+                dimension: 3,
+                width,
+                height,
+                depth_or_array_size: 1,
+                mip_levels,
+                sample_count,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            },
+            create_flags,
+        )?;
+        Ok((alloc.image, alloc.vk_format, alloc.is_depth, alloc.reqs))
+    }
+
+    pub(super) fn alloc_raw_texture_with_flags(
+        &self,
+        params: D3d12ExecTextureParams,
+        create_flags: VkFlags,
+    ) -> Result<RawTextureAlloc, AlError> {
+        let D3d12ExecTextureParams {
+            dimension,
+            width,
+            height,
+            depth_or_array_size,
+            mip_levels,
+            sample_count,
+            dxgi_format,
+            is_depth,
+            is_rtv,
+        } = params;
         let vk_format = dxgi_to_vk_image_format(dxgi_format, is_depth);
         let effective_depth = matches!(vk_format, 124..=130);
         let is_sparse = (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
+        let image_type = match dimension {
+            2 => VK_IMAGE_TYPE_1D,
+            4 => VK_IMAGE_TYPE_3D,
+            _ => VK_IMAGE_TYPE_2D,
+        };
+        let eff_w = width.max(1);
+        let eff_h = if image_type == VK_IMAGE_TYPE_1D {
+            1
+        } else {
+            height.max(1)
+        };
+        let eff_depth_dim = if image_type == VK_IMAGE_TYPE_3D {
+            depth_or_array_size.max(1)
+        } else {
+            1
+        };
+        let eff_layers = if image_type == VK_IMAGE_TYPE_3D {
+            1
+        } else {
+            depth_or_array_size.max(1)
+        };
         let sc = sample_count.max(1);
         let is_msaa = sc > 1;
         let vk_samples = match sc {
@@ -373,6 +459,8 @@ impl D3d12VkExecutor {
                         | 16
                         | 37
                         | 41
+                        | 64
+                        | 68
                         | 70
                         | 76
                         | 77
@@ -382,26 +470,45 @@ impl D3d12VkExecutor {
                         | 98
                         | 99
                         | 100
+                        | 101
+                        | 102
                         | 103
                         | 104
                         | 107
                         | 108
                         | 109
+                        | 122
                 )
             {
                 usage |= crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT;
             }
         }
+        let mut eff_create_flags = create_flags;
+        if !is_sparse && !effective_depth {
+            eff_create_flags |=
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            if image_type == VK_IMAGE_TYPE_3D {
+                eff_create_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+            }
+        }
+        if !is_sparse
+            && image_type == VK_IMAGE_TYPE_2D
+            && eff_layers >= 6
+            && eff_w == eff_h
+            && sc == 1
+        {
+            eff_create_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        }
         let (sharing_mode, qf_count, qf_ptr) = self.sharing_mode_params();
         let ci = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
-            flags: create_flags,
-            image_type: VK_IMAGE_TYPE_2D,
+            flags: eff_create_flags,
+            image_type,
             format: vk_format,
-            extent: [width.max(1), height.max(1), 1],
+            extent: [eff_w, eff_h, eff_depth_dim],
             mip_levels: mip_levels.max(1),
-            array_layers: 1,
+            array_layers: eff_layers,
             samples: vk_samples,
             tiling: VK_IMAGE_TILING_OPTIMAL,
             usage,
@@ -429,7 +536,15 @@ impl D3d12VkExecutor {
         unsafe {
             (dfns.get_image_memory_requirements)(dev, img, &mut reqs);
         }
-        Ok((img, vk_format, effective_depth, reqs))
+        Ok(RawTextureAlloc {
+            image: img,
+            vk_format,
+            is_depth: effective_depth,
+            image_type,
+            depth: eff_depth_dim,
+            array_layers: eff_layers,
+            reqs,
+        })
     }
 
     /// Queries real Vulkan memory requirements (`(size_bytes, alignment)`) for a resource descriptor.
@@ -450,50 +565,16 @@ impl D3d12VkExecutor {
                     reqs.alignment.max(65_536),
                 ))
             }
-            D3d12ExecResourceKind::Texture2D {
-                width,
-                height,
-                mip_levels,
-                dxgi_format,
-                is_depth,
-                is_rtv,
-            } => {
-                let (img, _, _, reqs) = self.alloc_raw_image(
-                    *width,
-                    *height,
-                    *mip_levels,
-                    *dxgi_format,
-                    *is_depth,
-                    *is_rtv,
-                )?;
-                unsafe {
-                    (dfns.destroy_image)(dev, img, ptr::null());
+            _ => {
+                if let Some(params) = kind.normalized_texture_params() {
+                    let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+                    unsafe {
+                        (dfns.destroy_image)(dev, alloc.image, ptr::null());
+                    }
+                    Ok((alloc.reqs.size.max(4096), alloc.reqs.alignment.max(4096)))
+                } else {
+                    Ok((4096, 4096))
                 }
-                Ok((reqs.size.max(4096), reqs.alignment.max(4096)))
-            }
-            D3d12ExecResourceKind::Texture2DMsaa {
-                width,
-                height,
-                mip_levels,
-                sample_count,
-                dxgi_format,
-                is_depth,
-                is_rtv,
-            } => {
-                let (img, _, _, reqs) = self.alloc_raw_image_with_samples_and_flags(
-                    *width,
-                    *height,
-                    *mip_levels,
-                    *sample_count,
-                    *dxgi_format,
-                    *is_depth,
-                    *is_rtv,
-                    0,
-                )?;
-                unsafe {
-                    (dfns.destroy_image)(dev, img, ptr::null());
-                }
-                Ok((reqs.size.max(4096), reqs.alignment.max(4096)))
             }
         }
     }
@@ -878,31 +959,30 @@ impl D3d12VkExecutor {
             D3d12ExecResourceKind::Buffer { size_bytes, .. } => {
                 self.create_reserved_buffer(res_id, size_bytes)
             }
-            D3d12ExecResourceKind::Texture2D {
-                width,
-                height,
-                mip_levels,
-                dxgi_format,
-                is_depth,
-                is_rtv,
+            _ => {
+                let params = kind
+                    .normalized_texture_params()
+                    .unwrap_or(D3d12ExecTextureParams {
+                        dimension: 3,
+                        width: 1,
+                        height: 1,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        sample_count: 1,
+                        dxgi_format: 28,
+                        is_depth: false,
+                        is_rtv: false,
+                    });
+                self.create_reserved_texture_2d_inner(
+                    res_id,
+                    params.width,
+                    params.height,
+                    params.mip_levels,
+                    params.dxgi_format,
+                    params.is_depth,
+                    params.is_rtv,
+                )
             }
-            | D3d12ExecResourceKind::Texture2DMsaa {
-                width,
-                height,
-                mip_levels,
-                dxgi_format,
-                is_depth,
-                is_rtv,
-                ..
-            } => self.create_reserved_texture_2d_inner(
-                res_id,
-                width,
-                height,
-                mip_levels,
-                dxgi_format,
-                is_depth,
-                is_rtv,
-            ),
         }
     }
 
@@ -1070,10 +1150,13 @@ impl D3d12VkExecutor {
                 image: img,
                 memory: VK_NULL_HANDLE,
                 owns_memory: false,
+                image_type: VK_IMAGE_TYPE_2D,
                 vk_format,
                 dxgi_format,
                 width: w,
                 height: h,
+                depth: 1,
+                array_layers: 1,
                 mip_levels: mips,
                 sample_count: 1,
                 is_depth: eff_depth,
@@ -1554,37 +1637,45 @@ impl D3d12VkExecutor {
                     },
                 );
             }
-            D3d12ExecResourceKind::Texture2D {
-                width,
-                height,
-                mip_levels,
-                dxgi_format,
-                is_depth,
-                is_rtv,
-            }
-            | D3d12ExecResourceKind::Texture2DMsaa {
-                width,
-                height,
-                mip_levels,
-                dxgi_format,
-                is_depth,
-                is_rtv,
-                ..
-            } => {
-                let sc = match &spec.kind {
-                    D3d12ExecResourceKind::Texture2DMsaa { sample_count, .. } => {
-                        (*sample_count).max(1)
-                    }
-                    _ => 1,
+            _ => {
+                let Some(mut params) = spec.kind.normalized_texture_params() else {
+                    return Ok(());
                 };
-                let w = (*width).max(1);
-                let h = (*height).max(1);
-                let mips = (*mip_levels).max(1);
+                let dim = params.dimension;
+                let w = params.width.max(1);
+                let h = if dim == 2 { 1 } else { params.height.max(1) };
+                let d_eff = params.depth_or_array_size.max(1);
+                let sc = params.sample_count.max(1);
+                let mips = params.mip_levels.max(1);
+                params.width = w;
+                params.height = h;
+                params.depth_or_array_size = d_eff;
+                params.sample_count = sc;
+                params.mip_levels = mips;
+                let dxgi_format = params.dxgi_format;
+                let expected_type = match dim {
+                    2 => VK_IMAGE_TYPE_1D,
+                    4 => VK_IMAGE_TYPE_3D,
+                    _ => VK_IMAGE_TYPE_2D,
+                };
+                let expected_depth = if expected_type == VK_IMAGE_TYPE_3D {
+                    d_eff
+                } else {
+                    1
+                };
+                let expected_layers = if expected_type == VK_IMAGE_TYPE_3D {
+                    1
+                } else {
+                    d_eff
+                };
                 if let Some(existing) = self.images.get(&spec.id) {
-                    if existing.width == w
+                    if existing.image_type == expected_type
+                        && existing.width == w
                         && existing.height == h
+                        && existing.depth == expected_depth
+                        && existing.array_layers == expected_layers
                         && existing.sample_count == sc
-                        && existing.dxgi_format == *dxgi_format
+                        && existing.dxgi_format == dxgi_format
                     {
                         return Ok(());
                     }
@@ -1594,40 +1685,33 @@ impl D3d12VkExecutor {
                 let dev = self.vk_dev.vk_device();
                 if let Some((heap_id, heap_offset)) = spec.placed_heap {
                     if let Some(heap) = self.heaps.get(&heap_id) {
-                        let (img, vk_format, eff_depth, reqs) = self
-                            .alloc_raw_image_with_samples_and_flags(
-                                w,
-                                h,
-                                mips,
-                                sc,
-                                *dxgi_format,
-                                *is_depth,
-                                *is_rtv,
-                                0,
-                            )?;
-                        let compat = (reqs.memory_type_bits & (1u32 << heap.memory_type_index))
-                            != 0
-                            && (heap_offset % reqs.alignment.max(1) == 0)
-                            && heap_offset.saturating_add(reqs.size) <= heap.size_bytes;
+                        let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+                        let compat =
+                            (alloc.reqs.memory_type_bits & (1u32 << heap.memory_type_index)) != 0
+                                && (heap_offset % alloc.reqs.alignment.max(1) == 0)
+                                && heap_offset.saturating_add(alloc.reqs.size) <= heap.size_bytes;
                         if compat
                             && unsafe {
-                                (dfns.bind_image_memory)(dev, img, heap.memory, heap_offset)
+                                (dfns.bind_image_memory)(dev, alloc.image, heap.memory, heap_offset)
                             } == VK_SUCCESS
                         {
                             self.placed_bound_count += 1;
                             self.images.insert(
                                 spec.id,
                                 GpuImageRes {
-                                    image: img,
+                                    image: alloc.image,
                                     memory: heap.memory,
                                     owns_memory: false,
-                                    vk_format,
-                                    dxgi_format: *dxgi_format,
+                                    image_type: alloc.image_type,
+                                    vk_format: alloc.vk_format,
+                                    dxgi_format,
                                     width: w,
                                     height: h,
+                                    depth: alloc.depth,
+                                    array_layers: alloc.array_layers,
                                     mip_levels: mips,
                                     sample_count: sc,
-                                    is_depth: eff_depth,
+                                    is_depth: alloc.is_depth,
                                     current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                                     views: BTreeMap::new(),
                                 },
@@ -1635,22 +1719,19 @@ impl D3d12VkExecutor {
                             return Ok(());
                         }
                         unsafe {
-                            (dfns.destroy_image)(dev, img, ptr::null());
+                            (dfns.destroy_image)(dev, alloc.image, ptr::null());
                         }
                         self.placed_fallback_count += 1;
                     }
                 }
-                let (img, vk_format, eff_depth, reqs) = self
-                    .alloc_raw_image_with_samples_and_flags(
-                        w,
-                        h,
-                        mips,
-                        sc,
-                        *dxgi_format,
-                        *is_depth,
-                        *is_rtv,
-                        0,
-                    )?;
+                let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+                let img = alloc.image;
+                let vk_format = alloc.vk_format;
+                let eff_depth = alloc.is_depth;
+                let image_type = alloc.image_type;
+                let eff_depth_dim = alloc.depth;
+                let eff_layers = alloc.array_layers;
+                let reqs = alloc.reqs;
                 let mem_idx = match self.vk_dev.find_memory_type(
                     reqs.memory_type_bits,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -1692,10 +1773,13 @@ impl D3d12VkExecutor {
                         image: img,
                         memory,
                         owns_memory,
+                        image_type,
                         vk_format,
-                        dxgi_format: *dxgi_format,
+                        dxgi_format,
                         width: w,
                         height: h,
+                        depth: eff_depth_dim,
+                        array_layers: eff_layers,
                         mip_levels: mips,
                         sample_count: sc,
                         is_depth: eff_depth,
@@ -1708,11 +1792,63 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
-    pub(super) fn get_or_create_view(
+    fn create_cached_image_view(
+        &self,
+        img: &mut GpuImageRes,
+        key: ImageViewKey,
+    ) -> Result<VkImageView, AlError> {
+        if let Some(&v) = img.views.get(&key) {
+            return Ok(v);
+        }
+        let ci = VkImageViewCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image: img.image,
+            view_type: key.view_type,
+            format: key.vk_format,
+            components: key.components,
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: key.aspect_mask,
+                base_mip_level: key.base_mip,
+                level_count: key.level_count,
+                base_array_layer: key.base_layer,
+                layer_count: key.layer_count,
+            },
+        };
+        let mut view: VkImageView = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.vk_dev.device_fns().create_image_view)(
+                self.vk_dev.vk_device(),
+                &ci,
+                ptr::null(),
+                &mut view,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "vkCreateImageView failed ({res}): fmt={} img_fmt={} view_type={} swizzle={:?}",
+                    key.vk_format, img.vk_format, key.view_type, key.components
+                ),
+            ));
+        }
+        img.views.insert(key, view);
+        Ok(view)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_create_layered_view(
         &self,
         img: &mut GpuImageRes,
         base_mip: u32,
         level_count: u32,
+        first_array_slice: u32,
+        array_size: u32,
+        is_array_view: bool,
+        is_3d_view: bool,
     ) -> Result<VkImageView, AlError> {
         let base = base_mip.min(img.mip_levels.saturating_sub(1));
         let max_avail = img.mip_levels.saturating_sub(base).max(1);
@@ -1721,48 +1857,60 @@ impl D3d12VkExecutor {
         } else {
             level_count.min(max_avail)
         };
-        if let Some(&v) = img.views.get(&(base, levels)) {
-            return Ok(v);
-        }
         let aspect = if img.is_depth {
             VK_IMAGE_ASPECT_DEPTH_BIT
         } else {
             VK_IMAGE_ASPECT_COLOR_BIT
         };
-        let ci = VkImageViewCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            image: img.image,
-            view_type: VK_IMAGE_VIEW_TYPE_2D,
-            format: img.vk_format,
+        let (view_type, base_layer, layer_count) =
+            if is_3d_view && img.image_type == VK_IMAGE_TYPE_3D {
+                (VK_IMAGE_VIEW_TYPE_3D, 0, 1)
+            } else {
+                let max_layers = if img.image_type == VK_IMAGE_TYPE_3D {
+                    (img.depth >> base).max(1)
+                } else {
+                    img.array_layers.max(1)
+                };
+                let bl = first_array_slice.min(max_layers - 1);
+                let avail = max_layers - bl;
+                let lc = if array_size == 0 || array_size == u32::MAX {
+                    avail
+                } else {
+                    array_size.min(avail).max(1)
+                };
+                let vt = if img.image_type == VK_IMAGE_TYPE_1D {
+                    if is_array_view || lc > 1 {
+                        VK_IMAGE_VIEW_TYPE_1D_ARRAY
+                    } else {
+                        VK_IMAGE_VIEW_TYPE_1D
+                    }
+                } else if is_array_view || lc > 1 {
+                    VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                } else {
+                    VK_IMAGE_VIEW_TYPE_2D_VAL
+                };
+                (vt, bl, lc)
+            };
+        let key = ImageViewKey {
+            view_type,
+            vk_format: img.vk_format,
             components: [0, 0, 0, 0],
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: base,
-                level_count: levels,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
+            aspect_mask: aspect,
+            base_mip: base,
+            level_count: levels,
+            base_layer,
+            layer_count,
         };
-        let mut view: VkImageView = VK_NULL_HANDLE;
-        if unsafe {
-            (self.vk_dev.device_fns().create_image_view)(
-                self.vk_dev.vk_device(),
-                &ci,
-                ptr::null(),
-                &mut view,
-            )
-        } != VK_SUCCESS
-        {
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::d3d12_vk_exec",
-                "vkCreateImageView failed",
-            ));
-        }
-        img.views.insert((base, levels), view);
-        Ok(view)
+        self.create_cached_image_view(img, key)
+    }
+
+    pub(super) fn get_or_create_view(
+        &self,
+        img: &mut GpuImageRes,
+        base_mip: u32,
+        level_count: u32,
+    ) -> Result<VkImageView, AlError> {
+        self.get_or_create_layered_view(img, base_mip, level_count, 0, 1, false, false)
     }
 
     pub(super) fn get_or_create_view_for_id(
@@ -1771,61 +1919,135 @@ impl D3d12VkExecutor {
         base_mip: u32,
         level_count: u32,
     ) -> Result<VkImageView, AlError> {
-        let img = self.images.get(&res_id).ok_or_else(|| {
+        self.get_or_create_layered_view_for_id(res_id, base_mip, level_count, 0, 1, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_create_layered_view_for_id(
+        &mut self,
+        res_id: u64,
+        base_mip: u32,
+        level_count: u32,
+        first_array_slice: u32,
+        array_size: u32,
+        is_array_view: bool,
+        is_3d_view: bool,
+    ) -> Result<VkImageView, AlError> {
+        let mut img = self.images.remove(&res_id).ok_or_else(|| {
             AlError::invalid_input("rhi::d3d12_vk_exec", format!("missing image {res_id}"))
         })?;
-        let base = base_mip.min(img.mip_levels.saturating_sub(1));
+        let out = self.get_or_create_layered_view(
+            &mut img,
+            base_mip,
+            level_count,
+            first_array_slice,
+            array_size,
+            is_array_view,
+            is_3d_view,
+        );
+        self.images.insert(res_id, img);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_create_srv_view_for_id(
+        &mut self,
+        res_id: u64,
+        srv_dxgi_format: u32,
+        view_dimension: u32,
+        shader_4_component_mapping: u32,
+        most_detailed_mip: u32,
+        mip_levels: u32,
+        first_array_slice: u32,
+        array_size: u32,
+    ) -> Result<VkImageView, AlError> {
+        let mut img = self.images.remove(&res_id).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", format!("missing image {res_id}"))
+        })?;
+        let base = most_detailed_mip.min(img.mip_levels.saturating_sub(1));
         let max_avail = img.mip_levels.saturating_sub(base).max(1);
-        let levels = if level_count == 0 || level_count == u32::MAX {
+        let levels = if mip_levels == 0 || mip_levels == u32::MAX {
             max_avail
         } else {
-            level_count.min(max_avail)
+            mip_levels.min(max_avail)
         };
-        if let Some(&v) = img.views.get(&(base, levels)) {
-            return Ok(v);
-        }
-        let ci = VkImageViewCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            image: img.image,
-            view_type: VK_IMAGE_VIEW_TYPE_2D,
-            format: img.vk_format,
-            components: [0, 0, 0, 0],
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask: if img.is_depth {
-                    VK_IMAGE_ASPECT_DEPTH_BIT
-                } else {
-                    VK_IMAGE_ASPECT_COLOR_BIT
-                },
-                base_mip_level: base,
-                level_count: levels,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
+        let eff_dxgi = if srv_dxgi_format == 0 {
+            img.dxgi_format
+        } else {
+            srv_dxgi_format
         };
-        let mut view: VkImageView = VK_NULL_HANDLE;
-        if unsafe {
-            (self.vk_dev.device_fns().create_image_view)(
-                self.vk_dev.vk_device(),
-                &ci,
-                ptr::null(),
-                &mut view,
-            )
-        } != VK_SUCCESS
-        {
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::d3d12_vk_exec",
-                "vkCreateImageView failed",
-            ));
-        }
-        self.images
-            .get_mut(&res_id)
-            .unwrap()
-            .views
-            .insert((base, levels), view);
-        Ok(view)
+        let (vk_format, aspect_mask) = if img.is_depth {
+            let aspect = if matches!(eff_dxgi, 22 | 47) && matches!(img.vk_format, 129 | 130) {
+                VK_IMAGE_ASPECT_STENCIL_BIT
+            } else {
+                VK_IMAGE_ASPECT_DEPTH_BIT
+            };
+            (img.vk_format, aspect)
+        } else {
+            let same_class = eff_dxgi == img.dxgi_format
+                || (bc_block_bytes(eff_dxgi) == bc_block_bytes(img.dxgi_format)
+                    && (bc_block_bytes(eff_dxgi).is_some()
+                        || dxgi_format_byte_size(eff_dxgi)
+                            == dxgi_format_byte_size(img.dxgi_format)));
+            let fmt = if same_class && eff_dxgi != 0 {
+                dxgi_to_vk_image_format(eff_dxgi, false)
+            } else {
+                img.vk_format
+            };
+            (fmt, VK_IMAGE_ASPECT_COLOR_BIT)
+        };
+        let components =
+            decode_d3d12_shader_4_component_mapping(shader_4_component_mapping, eff_dxgi);
+        let view_type = d3d12_srv_view_type(
+            view_dimension,
+            img.array_layers,
+            img.image_type == VK_IMAGE_TYPE_3D,
+        );
+        let (base_layer, layer_count) = if img.image_type == VK_IMAGE_TYPE_3D {
+            (0, 1)
+        } else {
+            let max_layers = img.array_layers.max(1);
+            let bl = first_array_slice.min(max_layers - 1);
+            let avail = max_layers - bl;
+            let lc = match view_type {
+                super::ffi::VK_IMAGE_VIEW_TYPE_2D_VAL | super::ffi::VK_IMAGE_VIEW_TYPE_1D => 1,
+                super::ffi::VK_IMAGE_VIEW_TYPE_CUBE => 6.min(avail),
+                super::ffi::VK_IMAGE_VIEW_TYPE_CUBE_ARRAY => {
+                    let req = if array_size == 0 || array_size == u32::MAX {
+                        avail
+                    } else {
+                        array_size.min(avail)
+                    };
+                    let mult6 = (req / 6) * 6;
+                    if mult6 >= 6 {
+                        mult6
+                    } else {
+                        avail
+                    }
+                }
+                _ => {
+                    if array_size == 0 || array_size == u32::MAX {
+                        avail
+                    } else {
+                        array_size.min(avail).max(1)
+                    }
+                }
+            };
+            (bl, lc)
+        };
+        let key = ImageViewKey {
+            view_type,
+            vk_format,
+            components,
+            aspect_mask,
+            base_mip: base,
+            level_count: levels,
+            base_layer,
+            layer_count,
+        };
+        let out = self.create_cached_image_view(&mut img, key);
+        self.images.insert(res_id, img);
+        out
     }
 
     pub(super) fn upload_bytes_to_buffer(&self, res_id: u64, data: &[u8]) -> Result<(), AlError> {

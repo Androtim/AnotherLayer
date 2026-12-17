@@ -29,14 +29,15 @@ use al_rhi::{
     reference_3d_scene_with_clear_and_mesh_rgba8, validate_and_lower_command_list,
     AdaptiveBudgetConfig, AdaptiveVramController, CapturedSwapchainRgba8, D3d12ExecBoundSlot,
     D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec,
-    D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecResolvedBinding, D3d12ExecResourceKind,
-    D3d12ExecResourceSpec, D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion,
-    D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
-    D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12VkExecutor, ExecCacheStats,
-    GraphicsDevice, GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand,
-    GuestCommandList, GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc,
-    GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget,
-    LiveSwapchainConfig, LiveSwapchainMetrics, MemoryBudgetSnapshot, PresentMode, RhiCapabilities,
+    D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecRenderTarget, D3d12ExecResolvedBinding,
+    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
+    D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec,
+    D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
+    D3d12ExecShaderBindingSpec, D3d12VkExecutor, ExecCacheStats, GraphicsDevice, GuestBarrier,
+    GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand, GuestCommandList,
+    GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc, GuestPipelineId,
+    GuestPipelineKind, GuestResourceState, GuestResourceTarget, LiveSwapchainConfig,
+    LiveSwapchainMetrics, MemoryBudgetSnapshot, PresentMode, RhiCapabilities,
     SwapchainPresentOutcome, SwapchainSurfaceTarget, Vertex3d, VulkanDevice,
 };
 use al_shader::{
@@ -1780,17 +1781,23 @@ enum D3d12DescriptorEntry {
     },
     Srv {
         resource_id: u64,
-        dimension: u32, // 1=Buffer, 4=Texture2D
+        dimension: u32, // D3D12_SRV_DIMENSION (1=Buffer, 2..10=Textures, 11=RTAS)
+        format: u32,
+        shader_4_component_mapping: u32,
         most_detailed_mip: u32,
         mip_levels: u32,
+        first_array_slice: u32,
+        array_size: u32,
         first_element: u64,
         num_elements: u32,
         struct_stride: u32,
     },
     Uav {
         resource_id: u64,
-        dimension: u32, // 1=Buffer, 4=Texture2D
+        dimension: u32, // D3D12_UAV_DIMENSION (1=Buffer, 2=Tex1D, 3=Tex1DArray, 4=Tex2D, 5=Tex2DArray, 8=Tex3D)
         mip_slice: u32,
+        first_array_slice: u32,
+        array_size: u32,
         first_element: u64,
         num_elements: u32,
         struct_stride: u32,
@@ -2241,8 +2248,8 @@ struct BridgeState {
     cmd_lists: BTreeMap<u64, CommandListEntry>,
     descriptor_heaps: BTreeMap<u64, DescriptorHeapEntry>,
     rtv_bindings: BTreeMap<u64, u64>,
-    rtv_mips: BTreeMap<u64, u32>,
-    dsv_bindings: BTreeMap<u64, (u64, u32)>,
+    rtv_mips: BTreeMap<u64, (u32, u32, u32)>,
+    dsv_bindings: BTreeMap<u64, (u64, u32, u32, u32)>,
     descriptors: BTreeMap<u64, D3d12DescriptorEntry>,
     resources: BTreeMap<u64, ResourceEntry>,
     heaps: BTreeMap<u64, HeapEntry>,
@@ -2784,6 +2791,8 @@ impl D3D12ComBridge {
                     cmds.push(D3d12ExecCommand::ClearRtv {
                         resource_id: *rid,
                         mip_slice: 0,
+                        first_array_slice: 0,
+                        array_size: 1,
                         color: *color,
                         rects: rects.clone(),
                     });
@@ -3946,18 +3955,33 @@ impl D3D12ComBridge {
                             let mut resolved_rtvs = Vec::with_capacity(rtvs.len());
                             for &ptr_val in rtvs {
                                 if let Some(&rid) = st.rtv_bindings.get(&ptr_val) {
-                                    let mip = st.rtv_mips.get(&ptr_val).copied().unwrap_or(0);
+                                    let (mip, first_slice, slice_cnt) =
+                                        st.rtv_mips.get(&ptr_val).copied().unwrap_or((0, 0, 1));
                                     referenced_ids.push(rid);
-                                    resolved_rtvs.push((rid, mip));
+                                    resolved_rtvs.push(D3d12ExecRenderTarget {
+                                        resource_id: rid,
+                                        mip_slice: mip,
+                                        first_array_slice: first_slice,
+                                        array_size: slice_cnt,
+                                    });
                                     if let Some(r) = st.resources.get(&rid) {
                                         last_vp_size =
                                             ((r.desc.width as u32).max(1), r.desc.height.max(1));
                                     }
                                 }
                             }
-                            let resolved_dsv = dsv.and_then(|d| st.dsv_bindings.get(&d).copied());
-                            if let Some((dsv_rid, _)) = resolved_dsv {
-                                referenced_ids.push(dsv_rid);
+                            let resolved_dsv = dsv.and_then(|d| {
+                                st.dsv_bindings.get(&d).copied().map(
+                                    |(rid, mip, first_slice, slice_cnt)| D3d12ExecRenderTarget {
+                                        resource_id: rid,
+                                        mip_slice: mip,
+                                        first_array_slice: first_slice,
+                                        array_size: slice_cnt,
+                                    },
+                                )
+                            });
+                            if let Some(d) = resolved_dsv {
+                                referenced_ids.push(d.resource_id);
                             }
                             exec_commands.push(D3d12ExecCommand::SetRenderTargets {
                                 rtvs: resolved_rtvs,
@@ -3971,11 +3995,14 @@ impl D3D12ComBridge {
                         } => {
                             last_clear_color = *color;
                             if let Some(&rid) = st.rtv_bindings.get(rtv_ptr) {
-                                let mip = st.rtv_mips.get(rtv_ptr).copied().unwrap_or(0);
+                                let (mip, first_slice, slice_cnt) =
+                                    st.rtv_mips.get(rtv_ptr).copied().unwrap_or((0, 0, 1));
                                 referenced_ids.push(rid);
                                 exec_commands.push(D3d12ExecCommand::ClearRtv {
                                     resource_id: rid,
                                     mip_slice: mip,
+                                    first_array_slice: first_slice,
+                                    array_size: slice_cnt,
                                     color: *color,
                                     rects: rects
                                         .iter()
@@ -3989,11 +4016,15 @@ impl D3D12ComBridge {
                             depth,
                             stencil,
                         } => {
-                            if let Some(&(rid, mip)) = st.dsv_bindings.get(dsv_ptr) {
+                            if let Some(&(rid, mip, first_slice, slice_cnt)) =
+                                st.dsv_bindings.get(dsv_ptr)
+                            {
                                 referenced_ids.push(rid);
                                 exec_commands.push(D3d12ExecCommand::ClearDsv {
                                     resource_id: rid,
                                     mip_slice: mip,
+                                    first_array_slice: first_slice,
+                                    array_size: slice_cnt,
                                     depth: *depth,
                                     stencil: *stencil,
                                 });
@@ -4074,16 +4105,30 @@ impl D3D12ComBridge {
                                 &mut readback_targets,
                             );
                             if !dst_is_footprint && *src_is_footprint {
-                                let (dst_w, dst_h, dst_mips, dst_fmt) =
-                                    st.resources.get(dst_id).map_or((1, 1, 1, 28), |r| {
+                                let (dst_w, dst_h, dst_d, dst_mips, dst_arr, dst_fmt, dst_dim) = st
+                                    .resources
+                                    .get(dst_id)
+                                    .map_or((1, 1, 1, 1, 1, 28, 3), |r| {
                                         (
                                             (r.desc.width as u32).max(1),
                                             r.desc.height.max(1),
+                                            if r.desc.dimension == 4 {
+                                                u32::from(r.desc.depth_or_array_size.max(1))
+                                            } else {
+                                                1
+                                            },
                                             u32::from(r.desc.mip_levels.max(1)),
+                                            if r.desc.dimension == 4 {
+                                                1
+                                            } else {
+                                                u32::from(r.desc.depth_or_array_size.max(1))
+                                            },
                                             r.desc.format,
+                                            r.desc.dimension,
                                         )
                                     });
                                 let mip = *dst_subresource % dst_mips.max(1);
+                                let slice = (*dst_subresource / dst_mips.max(1)) % dst_arr.max(1);
                                 let fp_w = if src_footprint.footprint.width > 0 {
                                     src_footprint.footprint.width
                                 } else {
@@ -4094,16 +4139,31 @@ impl D3D12ComBridge {
                                 } else {
                                     (dst_h >> mip).max(1)
                                 };
+                                let fp_d = if src_footprint.footprint.depth > 0 {
+                                    src_footprint.footprint.depth
+                                } else if dst_dim == 4 {
+                                    (dst_d >> mip).max(1)
+                                } else {
+                                    1
+                                };
                                 let fmt = if src_footprint.footprint.format != 0 {
                                     src_footprint.footprint.format
                                 } else {
                                     dst_fmt
                                 };
-                                let (mw, mh, bx, by) = if let Some([l, t, _, r, b, _]) = *src_box {
-                                    (r.saturating_sub(l).max(1), b.saturating_sub(t).max(1), l, t)
-                                } else {
-                                    (fp_w, fp_h, 0, 0)
-                                };
+                                let (mw, mh, md, bx, by, bz) =
+                                    if let Some([l, t, f, r, b, k]) = *src_box {
+                                        (
+                                            r.saturating_sub(l).max(1),
+                                            b.saturating_sub(t).max(1),
+                                            k.saturating_sub(f).max(1),
+                                            l,
+                                            t,
+                                            f,
+                                        )
+                                    } else {
+                                        (fp_w, fp_h, fp_d, 0, 0, 0)
+                                    };
                                 let min_pitch = if let Some(bb) = bc_block_bytes_for_format(fmt) {
                                     fp_w.div_ceil(4) * bb
                                 } else {
@@ -4113,34 +4173,42 @@ impl D3D12ComBridge {
                                 let box_byte_shift = if let Some(bb) =
                                     bc_block_bytes_for_format(fmt)
                                 {
-                                    u64::from(by / 4) * u64::from(pitch)
+                                    let rows_per_slice = fp_h.div_ceil(4);
+                                    (u64::from(bz) * u64::from(rows_per_slice) + u64::from(by / 4))
+                                        * u64::from(pitch)
                                         + u64::from(bx / 4) * u64::from(bb)
                                 } else {
-                                    u64::from(by) * u64::from(pitch)
+                                    (u64::from(bz) * u64::from(fp_h) + u64::from(by))
+                                        * u64::from(pitch)
                                         + u64::from(bx) * u64::from(bytes_per_pixel_for_format(fmt))
                                 };
                                 exec_commands.push(D3d12ExecCommand::CopyBufferToTexture {
                                     dst_tex_id: *dst_id,
                                     dst_mip: mip,
+                                    dst_array_slice: slice,
                                     dst_x: *dst_x,
                                     dst_y: *dst_y,
+                                    dst_z: *dst_z,
                                     src_buf_id: *src_id,
                                     src_offset: src_footprint.offset.saturating_add(box_byte_shift),
                                     row_pitch: pitch,
                                     width: mw,
                                     height: mh,
+                                    depth: md,
                                 });
                             } else if *dst_is_footprint && !src_is_footprint {
-                                let (src_w, src_h, src_mips, src_fmt) =
-                                    st.resources.get(src_id).map_or((1, 1, 1, 28), |r| {
+                                let (src_w, src_h, src_mips, src_arr, src_fmt) =
+                                    st.resources.get(src_id).map_or((1, 1, 1, 1, 28), |r| {
                                         (
                                             (r.desc.width as u32).max(1),
                                             r.desc.height.max(1),
                                             u32::from(r.desc.mip_levels.max(1)),
+                                            u32::from(r.desc.depth_or_array_size.max(1)),
                                             r.desc.format,
                                         )
                                     });
                                 let mip = *src_subresource % src_mips.max(1);
+                                let slice = (*src_subresource / src_mips.max(1)) % src_arr.max(1);
                                 let fp_w = if dst_footprint.footprint.width > 0 {
                                     dst_footprint.footprint.width
                                 } else {
@@ -4175,26 +4243,43 @@ impl D3D12ComBridge {
                                     height: mh,
                                     src_tex_id: *src_id,
                                     src_mip: mip,
+                                    src_array_slice: slice,
                                 });
                             } else if !dst_is_footprint && !src_is_footprint {
-                                let dst_mips = st
-                                    .resources
-                                    .get(dst_id)
-                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
-                                let src_mips = st
-                                    .resources
-                                    .get(src_id)
-                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                                let (dst_mips, dst_arr) =
+                                    st.resources.get(dst_id).map_or((1, 1), |r| {
+                                        let m = u32::from(r.desc.mip_levels.max(1));
+                                        let a = if r.desc.dimension == 4 {
+                                            1
+                                        } else {
+                                            u32::from(r.desc.depth_or_array_size.max(1))
+                                        };
+                                        (m, a)
+                                    });
+                                let (src_mips, src_arr) =
+                                    st.resources.get(src_id).map_or((1, 1), |r| {
+                                        let m = u32::from(r.desc.mip_levels.max(1));
+                                        let a = if r.desc.dimension == 4 {
+                                            1
+                                        } else {
+                                            u32::from(r.desc.depth_or_array_size.max(1))
+                                        };
+                                        (m, a)
+                                    });
                                 let dm = *dst_subresource % dst_mips;
+                                let d_slice = (*dst_subresource / dst_mips) % dst_arr;
                                 let sm = *src_subresource % src_mips;
+                                let s_slice = (*src_subresource / src_mips) % src_arr;
                                 if let Some([l, t, f, r, b, k]) = *src_box {
                                     exec_commands.push(
                                         D3d12ExecCommand::CopyTextureToTextureRegion {
                                             dst_id: *dst_id,
                                             dst_mip: dm,
+                                            dst_array_slice: d_slice,
                                             dst_offset: [*dst_x, *dst_y, *dst_z],
                                             src_id: *src_id,
                                             src_mip: sm,
+                                            src_array_slice: s_slice,
                                             src_offset: [l, t, f],
                                             extent: [
                                                 r.saturating_sub(l).max(1),
@@ -4204,21 +4289,31 @@ impl D3D12ComBridge {
                                         },
                                     );
                                 } else if *dst_x != 0 || *dst_y != 0 || *dst_z != 0 {
-                                    let (sw, sh) = st.resources.get(src_id).map_or((1, 1), |r| {
-                                        (
-                                            ((r.desc.width as u32) >> sm).max(1),
-                                            (r.desc.height >> sm).max(1),
-                                        )
-                                    });
+                                    let (sw, sh, sd) =
+                                        st.resources.get(src_id).map_or((1, 1, 1), |r| {
+                                            (
+                                                ((r.desc.width as u32) >> sm).max(1),
+                                                (r.desc.height >> sm).max(1),
+                                                if r.desc.dimension == 4 {
+                                                    (u32::from(r.desc.depth_or_array_size.max(1))
+                                                        >> sm)
+                                                        .max(1)
+                                                } else {
+                                                    1
+                                                },
+                                            )
+                                        });
                                     exec_commands.push(
                                         D3d12ExecCommand::CopyTextureToTextureRegion {
                                             dst_id: *dst_id,
                                             dst_mip: dm,
+                                            dst_array_slice: d_slice,
                                             dst_offset: [*dst_x, *dst_y, *dst_z],
                                             src_id: *src_id,
                                             src_mip: sm,
+                                            src_array_slice: s_slice,
                                             src_offset: [0, 0, 0],
-                                            extent: [sw, sh, 1],
+                                            extent: [sw, sh, sd],
                                         },
                                     );
                                 } else {
@@ -4226,7 +4321,9 @@ impl D3D12ComBridge {
                                         dst_id: *dst_id,
                                         src_id: *src_id,
                                         dst_mip: dm,
+                                        dst_array_slice: d_slice,
                                         src_mip: sm,
+                                        src_array_slice: s_slice,
                                     });
                                 }
                             }
@@ -4253,12 +4350,29 @@ impl D3D12ComBridge {
                                     num_bytes: len,
                                 });
                             } else {
-                                exec_commands.push(D3d12ExecCommand::CopyTextureToTexture {
-                                    dst_id: *dst_id,
-                                    src_id: *src_id,
-                                    dst_mip: 0,
-                                    src_mip: 0,
+                                let (mips, arr) = st.resources.get(src_id).map_or((1, 1), |r| {
+                                    let m = u32::from(r.desc.mip_levels.max(1));
+                                    let a = if r.desc.dimension == 4 {
+                                        1
+                                    } else {
+                                        u32::from(r.desc.depth_or_array_size.max(1))
+                                    };
+                                    (m, a)
                                 });
+                                for slice in 0..arr {
+                                    for mip in 0..mips {
+                                        exec_commands.push(
+                                            D3d12ExecCommand::CopyTextureToTexture {
+                                                dst_id: *dst_id,
+                                                src_id: *src_id,
+                                                dst_mip: mip,
+                                                dst_array_slice: slice,
+                                                src_mip: mip,
+                                                src_array_slice: slice,
+                                            },
+                                        );
+                                    }
+                                }
                             }
                         }
                         RecordedD3d12Op::DrawInstanced {
@@ -4822,14 +4936,22 @@ impl D3D12ComBridge {
                             dst_box,
                         } => {
                             referenced_ids.push(*dst_id);
-                            let dst_mips = st
-                                .resources
-                                .get(dst_id)
-                                .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                            let (dst_mips, dst_arr) =
+                                st.resources.get(dst_id).map_or((1, 1), |r| {
+                                    let m = u32::from(r.desc.mip_levels.max(1));
+                                    let a = if r.desc.dimension == 4 {
+                                        1
+                                    } else {
+                                        u32::from(r.desc.depth_or_array_size.max(1))
+                                    };
+                                    (m, a)
+                                });
                             let mip = *subresource % dst_mips;
+                            let slice = (*subresource / dst_mips) % dst_arr;
                             exec_commands.push(D3d12ExecCommand::ClearTextureRegion {
                                 dst_id: *dst_id,
                                 mip_slice: mip,
+                                array_slice: slice,
                                 color_bits: *color_bits,
                                 dst_box: *dst_box,
                             });
@@ -4845,15 +4967,19 @@ impl D3D12ComBridge {
                                 let Some(&rid) = st.rtv_bindings.get(&rtv_ptr) else {
                                     continue;
                                 };
-                                let mip = st.rtv_mips.get(&rtv_ptr).copied().unwrap_or(0);
+                                let (mip, first_slice, slice_cnt) =
+                                    st.rtv_mips.get(&rtv_ptr).copied().unwrap_or((0, 0, 1));
                                 referenced_ids.push(rid);
                                 if let Some(b) = payload.regions[slot] {
-                                    exec_commands.push(D3d12ExecCommand::ClearTextureRegion {
-                                        dst_id: rid,
-                                        mip_slice: mip,
-                                        color_bits: payload.clear_values[slot],
-                                        dst_box: Some(b),
-                                    });
+                                    for sl in first_slice..first_slice.saturating_add(slice_cnt) {
+                                        exec_commands.push(D3d12ExecCommand::ClearTextureRegion {
+                                            dst_id: rid,
+                                            mip_slice: mip,
+                                            array_slice: sl,
+                                            color_bits: payload.clear_values[slot],
+                                            dst_box: Some(b),
+                                        });
+                                    }
                                 } else {
                                     let floats = [
                                         f32::from_bits(payload.clear_values[slot][0]),
@@ -4865,6 +4991,8 @@ impl D3D12ComBridge {
                                     exec_commands.push(D3d12ExecCommand::ClearRtv {
                                         resource_id: rid,
                                         mip_slice: mip,
+                                        first_array_slice: first_slice,
+                                        array_size: slice_cnt,
                                         color: floats,
                                         rects: Vec::new(),
                                     });
@@ -4873,11 +5001,15 @@ impl D3D12ComBridge {
                         }
                         RecordedD3d12Op::ClearBoundDepthStencilView { depth, stencil } => {
                             if let Some(dptr) = active_dsv_ptr {
-                                if let Some(&(rid, mip)) = st.dsv_bindings.get(&dptr) {
+                                if let Some(&(rid, mip, first_slice, slice_cnt)) =
+                                    st.dsv_bindings.get(&dptr)
+                                {
                                     referenced_ids.push(rid);
                                     exec_commands.push(D3d12ExecCommand::ClearDsv {
                                         resource_id: rid,
                                         mip_slice: mip,
+                                        first_array_slice: first_slice,
+                                        array_size: slice_cnt,
                                         depth: *depth,
                                         stencil: *stencil,
                                     });
@@ -4895,14 +5027,30 @@ impl D3D12ComBridge {
                         } => {
                             referenced_ids.push(*dst_id);
                             referenced_ids.push(*src_id);
-                            let dm = *dst_subresource
-                                % st.resources
-                                    .get(dst_id)
-                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
-                            let sm = *src_subresource
-                                % st.resources
-                                    .get(src_id)
-                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                            let (dst_mips, dst_arr) =
+                                st.resources.get(dst_id).map_or((1, 1), |r| {
+                                    let m = u32::from(r.desc.mip_levels.max(1));
+                                    let a = if r.desc.dimension == 4 {
+                                        1
+                                    } else {
+                                        u32::from(r.desc.depth_or_array_size.max(1))
+                                    };
+                                    (m, a)
+                                });
+                            let (src_mips, src_arr) =
+                                st.resources.get(src_id).map_or((1, 1), |r| {
+                                    let m = u32::from(r.desc.mip_levels.max(1));
+                                    let a = if r.desc.dimension == 4 {
+                                        1
+                                    } else {
+                                        u32::from(r.desc.depth_or_array_size.max(1))
+                                    };
+                                    (m, a)
+                                });
+                            let dm = *dst_subresource % dst_mips;
+                            let d_slice = (*dst_subresource / dst_mips) % dst_arr;
+                            let sm = *src_subresource % src_mips;
+                            let s_slice = (*src_subresource / src_mips) % src_arr;
                             let (src_off, ext) = if let Some([l, t, r, b]) = *src_rect {
                                 let sx = l.max(0) as u32;
                                 let sy = t.max(0) as u32;
@@ -4915,9 +5063,11 @@ impl D3D12ComBridge {
                             exec_commands.push(D3d12ExecCommand::ResolveSubresource {
                                 dst_id: *dst_id,
                                 dst_mip: dm,
+                                dst_array_slice: d_slice,
                                 dst_offset: [*dst_x, *dst_y],
                                 src_id: *src_id,
                                 src_mip: sm,
+                                src_array_slice: s_slice,
                                 src_offset: src_off,
                                 extent: ext,
                             });
@@ -5281,7 +5431,7 @@ fn build_bound_slots_for_pso(
         && pso
             .bindings
             .iter()
-            .any(|b| b.spirv_binding >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET);
+            .any(|b| (b.spirv_binding % 1000) >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET);
     build_bound_slots_for_bindings(
         st,
         &pso.bindings,
@@ -5338,12 +5488,16 @@ fn build_bound_slots_for_bindings(
                                 5,
                                 D3d12DescriptorEntry::Srv {
                                     resource_id,
-                                    dimension: 4,
+                                    dimension,
+                                    format,
+                                    shader_4_component_mapping,
                                     most_detailed_mip,
                                     mip_levels,
+                                    first_array_slice,
+                                    array_size,
                                     ..
                                 },
-                            ) => {
+                            ) if *dimension != 1 && *dimension != 11 => {
                                 referenced_ids.push(*resource_id);
                                 items.push((
                                     idx,
@@ -5351,6 +5505,11 @@ fn build_bound_slots_for_bindings(
                                         resource_id: *resource_id,
                                         most_detailed_mip: *most_detailed_mip,
                                         mip_levels: *mip_levels,
+                                        dxgi_format: *format,
+                                        view_dimension: *dimension,
+                                        shader_4_component_mapping: *shader_4_component_mapping,
+                                        first_array_slice: *first_array_slice,
+                                        array_size: *array_size,
                                     },
                                 ));
                             }
@@ -5446,7 +5605,7 @@ fn build_bound_slots_for_bindings(
             if sb.kind == 3 {
                 // Static sampler check first.
                 for ss in &rs.static_samplers {
-                    if ss.shader_reg == sb.register && ss.reg_space == 0 {
+                    if ss.shader_reg == sb.register && ss.reg_space == sb.space {
                         resolved = Some(D3d12ExecResolvedBinding::Sampler {
                             filter: ss.filter,
                             address_u: ss.address_u,
@@ -5464,14 +5623,15 @@ fn build_bound_slots_for_bindings(
             }
 
             if resolved.is_none() {
+                let stage_rem = sb.spirv_binding % 1000;
                 let matches_vis = |vis: u32| -> bool {
                     if is_compute_or_rt || !has_shifted_stages {
                         vis == 0 || vis == 1 || vis == 4 || vis == 5 || vis == 6 || vis == 7
-                    } else if sb.spirv_binding >= al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET {
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET {
                         vis == 0 || vis == 6
-                    } else if sb.spirv_binding >= al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET {
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET {
                         vis == 0 || vis == 4
-                    } else if sb.spirv_binding >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET {
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET {
                         vis == 0 || vis == 5
                     } else {
                         vis == 0 || vis == 1 || vis == 7
@@ -5492,7 +5652,10 @@ fn build_bound_slots_for_bindings(
                             shader_reg,
                             reg_space,
                             ..
-                        } if sb.kind == 0 && *shader_reg == sb.register && *reg_space == 0 => {
+                        } if sb.kind == 0
+                            && *shader_reg == sb.register
+                            && *reg_space == sb.space =>
+                        {
                             if let Some(words) = consts.get(&pidx) {
                                 resolved = Some(D3d12ExecResolvedBinding::InlineConstants {
                                     words: words.clone(),
@@ -5505,7 +5668,7 @@ fn build_bound_slots_for_bindings(
                             shader_reg,
                             reg_space,
                             ..
-                        } if *reg_space == 0 && *shader_reg == sb.register => {
+                        } if *reg_space == sb.space && *shader_reg == sb.register => {
                             let expected_kind = match sb.kind {
                                 0 => 2,          // CBV
                                 1 | 2 | 11 => 3, // SRV (including AccelerationStructure)
@@ -5553,7 +5716,7 @@ fn build_bound_slots_for_bindings(
                             };
                             for range in ranges {
                                 if range.range_type == target_range_type
-                                    && range.reg_space == 0
+                                    && range.reg_space == sb.space
                                     && sb.register >= range.base_shader_reg
                                     && u64::from(sb.register - range.base_shader_reg)
                                         < u64::from(range.num_descriptors.max(1))
@@ -5582,11 +5745,15 @@ fn build_bound_slots_for_bindings(
                                                 match st.descriptors.get(&h) {
                                                     Some(D3d12DescriptorEntry::Srv {
                                                         resource_id,
-                                                        dimension: 4,
+                                                        dimension,
+                                                        format,
+                                                        shader_4_component_mapping,
                                                         most_detailed_mip,
                                                         mip_levels,
+                                                        first_array_slice,
+                                                        array_size,
                                                         ..
-                                                    }) => {
+                                                    }) if *dimension != 1 && *dimension != 11 => {
                                                         referenced_ids.push(*resource_id);
                                                         items.push((
                                                             k,
@@ -5595,6 +5762,13 @@ fn build_bound_slots_for_bindings(
                                                                 most_detailed_mip:
                                                                     *most_detailed_mip,
                                                                 mip_levels: *mip_levels,
+                                                                dxgi_format: *format,
+                                                                view_dimension: *dimension,
+                                                                shader_4_component_mapping:
+                                                                    *shader_4_component_mapping,
+                                                                first_array_slice:
+                                                                    *first_array_slice,
+                                                                array_size: *array_size,
                                                             },
                                                         ));
                                                     }
@@ -5644,18 +5818,28 @@ fn build_bound_slots_for_bindings(
                                                     1,
                                                     D3d12DescriptorEntry::Srv {
                                                         resource_id,
-                                                        dimension: 4,
+                                                        dimension,
+                                                        format,
+                                                        shader_4_component_mapping,
                                                         most_detailed_mip,
                                                         mip_levels,
+                                                        first_array_slice,
+                                                        array_size,
                                                         ..
                                                     },
-                                                ) => {
+                                                ) if *dimension != 1 && *dimension != 11 => {
                                                     referenced_ids.push(*resource_id);
                                                     resolved = Some(
                                                         D3d12ExecResolvedBinding::TextureSrv {
                                                             resource_id: *resource_id,
                                                             most_detailed_mip: *most_detailed_mip,
                                                             mip_levels: *mip_levels,
+                                                            dxgi_format: *format,
+                                                            view_dimension: *dimension,
+                                                            shader_4_component_mapping:
+                                                                *shader_4_component_mapping,
+                                                            first_array_slice: *first_array_slice,
+                                                            array_size: *array_size,
                                                         },
                                                     );
                                                     break 'param_search;
@@ -5763,8 +5947,10 @@ fn build_bound_slots_for_bindings(
                                                     10,
                                                     D3d12DescriptorEntry::Uav {
                                                         resource_id,
-                                                        dimension: 4,
+                                                        dimension: dim @ (2 | 3 | 4 | 5 | 8),
                                                         mip_slice,
+                                                        first_array_slice,
+                                                        array_size,
                                                         ..
                                                     },
                                                 ) => {
@@ -5773,6 +5959,9 @@ fn build_bound_slots_for_bindings(
                                                         D3d12ExecResolvedBinding::StorageImage {
                                                             resource_id: *resource_id,
                                                             mip_slice: *mip_slice,
+                                                            first_array_slice: *first_array_slice,
+                                                            array_size: *array_size,
+                                                            view_dimension: *dim,
                                                         },
                                                     );
                                                     break 'param_search;
@@ -6364,8 +6553,8 @@ struct PendingGpuIndirectExpand {
 
 #[derive(Clone)]
 struct SavedRenderTargets {
-    rtvs: Vec<(u64, u32)>,
-    dsv: Option<(u64, u32)>,
+    rtvs: Vec<D3d12ExecRenderTarget>,
+    dsv: Option<D3d12ExecRenderTarget>,
 }
 
 #[derive(Default)]
@@ -6761,6 +6950,51 @@ fn collect_exec_resource_specs_for_batch(
     specs
 }
 
+fn make_texture_exec_kind(
+    desc: &D3d12ResourceDesc,
+    is_swapchain_backbuffer: bool,
+) -> D3d12ExecResourceKind {
+    let is_depth = (desc.flags & 0x2) != 0 || matches!(desc.format, 40 | 45 | 55);
+    let is_rtv = (desc.flags & 0x1) != 0 || is_swapchain_backbuffer;
+    let sample_count = desc.sample_desc.count.max(1);
+    let width = (desc.width as u32).max(1);
+    let height = desc.height.max(1);
+    let depth_or_array_size = u32::from(desc.depth_or_array_size.max(1));
+    let mip_levels = u32::from(desc.mip_levels.max(1));
+    if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || depth_or_array_size > 1 {
+        D3d12ExecResourceKind::Texture {
+            dimension: desc.dimension,
+            width,
+            height,
+            depth_or_array_size,
+            mip_levels,
+            sample_count,
+            dxgi_format: desc.format,
+            is_depth,
+            is_rtv,
+        }
+    } else if sample_count > 1 {
+        D3d12ExecResourceKind::Texture2DMsaa {
+            width,
+            height,
+            mip_levels,
+            sample_count,
+            dxgi_format: desc.format,
+            is_depth,
+            is_rtv,
+        }
+    } else {
+        D3d12ExecResourceKind::Texture2D {
+            width,
+            height,
+            mip_levels,
+            dxgi_format: desc.format,
+            is_depth,
+            is_rtv,
+        }
+    }
+}
+
 fn make_exec_resource_spec(
     rid: u64,
     res: &ResourceEntry,
@@ -6782,29 +7016,7 @@ fn make_exec_resource_spec(
             placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
         }
     } else {
-        let is_depth = (res.desc.flags & 0x2) != 0 || matches!(res.desc.format, 40 | 45 | 55);
-        let is_rtv = (res.desc.flags & 0x1) != 0 || res.is_swapchain_backbuffer;
-        let sample_count = res.desc.sample_desc.count.max(1);
-        let kind = if sample_count > 1 {
-            D3d12ExecResourceKind::Texture2DMsaa {
-                width: (res.desc.width as u32).max(1),
-                height: res.desc.height.max(1),
-                mip_levels: u32::from(res.desc.mip_levels.max(1)),
-                sample_count,
-                dxgi_format: res.desc.format,
-                is_depth,
-                is_rtv,
-            }
-        } else {
-            D3d12ExecResourceKind::Texture2D {
-                width: (res.desc.width as u32).max(1),
-                height: res.desc.height.max(1),
-                mip_levels: u32::from(res.desc.mip_levels.max(1)),
-                dxgi_format: res.desc.format,
-                is_depth,
-                is_rtv,
-            }
-        };
+        let kind = make_texture_exec_kind(&res.desc, res.is_swapchain_backbuffer);
         D3d12ExecResourceSpec {
             id: rid,
             kind,
@@ -6815,12 +7027,12 @@ fn make_exec_resource_spec(
 
 fn bytes_per_pixel_for_format(format: u32) -> u32 {
     match format {
-        2 => 16,           // R32G32B32A32_FLOAT
-        6 => 12,           // R32G32B32_FLOAT
-        10 => 8,           // R16G16B16A16_FLOAT
-        49 | 54 | 57 => 2, // R8G8_UNORM / R16_FLOAT / R16_UINT
-        61 | 62 => 1,      // R8_UNORM / R8_UINT
-        _ => 4,            // R8G8B8A8_UNORM / R10G10B10A2_UNORM / D32_FLOAT / R32_FLOAT / etc.
+        2 => 16,                // R32G32B32A32_FLOAT
+        6 => 12,                // R32G32B32_FLOAT
+        10 => 8,                // R16G16B16A16_FLOAT
+        49..=52 | 54 | 57 => 2, // R8G8_* / R16_FLOAT / R16_UINT
+        61..=65 => 1,           // R8_* / A8_UNORM
+        _ => 4,                 // R8G8B8A8_UNORM / R10G10B10A2_UNORM / D32_FLOAT / R32_FLOAT / etc.
     }
 }
 
@@ -9750,6 +9962,7 @@ fn collect_dedup_stage_bindings(
                 out.push(D3d12ExecShaderBindingSpec {
                     kind: binding_kind_to_exec(b.kind),
                     register: b.register,
+                    space: b.space,
                     spirv_binding: spv_b,
                 });
             }
@@ -11499,18 +11712,55 @@ unsafe fn d3d12_dev_create_srv_impl(
         .unwrap_or_default();
     let entry = if p_desc.is_null() {
         let is_buf = res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        let dim = if is_buf {
+            1
+        } else if res_desc.dimension == 2 {
+            if res_desc.depth_or_array_size > 1 {
+                3
+            } else {
+                2
+            }
+        } else if res_desc.dimension == 4 {
+            8
+        } else if res_desc.sample_desc.count > 1 {
+            if res_desc.depth_or_array_size > 1 {
+                7
+            } else {
+                6
+            }
+        } else if res_desc.depth_or_array_size > 1 {
+            5
+        } else {
+            4
+        };
+        let arr_sz = if res_desc.dimension == 4 || is_buf {
+            1
+        } else {
+            u32::from(res_desc.depth_or_array_size.max(1))
+        };
         D3d12DescriptorEntry::Srv {
             resource_id: res.id,
-            dimension: if is_buf { 1 } else { 4 },
+            dimension: dim,
+            format: res_desc.format,
+            shader_4_component_mapping: 0x1688,
             most_detailed_mip: 0,
             mip_levels: u32::from(res_desc.mip_levels.max(1)),
+            first_array_slice: 0,
+            array_size: arr_sz,
             first_element: 0,
             num_elements: (res_desc.width as u32).max(1),
             struct_stride: 4,
         }
     } else {
         let base = p_desc.cast::<u8>();
+        let raw_fmt = ptr::read_unaligned(base.cast::<u32>());
+        let format = if raw_fmt == 0 {
+            res_desc.format
+        } else {
+            raw_fmt
+        };
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
+        let mapping = ptr::read_unaligned(base.add(8).cast::<u32>());
         if view_dim == 1 {
             // Buffer SRV (+16 first_element:u64, +24 num_elements:u32, +28 struct_stride:u32)
             let first = ptr::read_unaligned(base.add(16).cast::<u64>());
@@ -11519,28 +11769,89 @@ unsafe fn d3d12_dev_create_srv_impl(
             D3d12DescriptorEntry::Srv {
                 resource_id: res.id,
                 dimension: 1,
+                format,
+                shader_4_component_mapping: mapping,
                 most_detailed_mip: 0,
                 mip_levels: 1,
+                first_array_slice: 0,
+                array_size: 1,
                 first_element: first,
                 num_elements: count,
                 struct_stride: stride,
             }
         } else {
-            // Texture2D SRV (+16 most_detailed_mip:u32, +20 mip_levels:u32)
-            let mdm = ptr::read_unaligned(base.add(16).cast::<u32>());
-            let raw_mips = ptr::read_unaligned(base.add(20).cast::<u32>());
-            let mips = if raw_mips == 0 || raw_mips == u32::MAX {
-                u32::from(res_desc.mip_levels.max(1))
-                    .saturating_sub(mdm)
-                    .max(1)
-            } else {
-                raw_mips
+            let max_slices = u32::from(res_desc.depth_or_array_size.max(1));
+            let resolve_mips = |mdm: u32, raw_mips: u32| -> u32 {
+                if raw_mips == 0 || raw_mips == u32::MAX {
+                    u32::from(res_desc.mip_levels.max(1))
+                        .saturating_sub(mdm)
+                        .max(1)
+                } else {
+                    raw_mips
+                }
+            };
+            let (mdm, mips, first_slice, array_size) = match view_dim {
+                // Texture1DArray (3) / Texture2DArray (5)
+                3 | 5 => {
+                    let mdm = ptr::read_unaligned(base.add(16).cast::<u32>());
+                    let raw_mips = ptr::read_unaligned(base.add(20).cast::<u32>());
+                    let first = ptr::read_unaligned(base.add(24).cast::<u32>());
+                    let raw_cnt = ptr::read_unaligned(base.add(28).cast::<u32>());
+                    let cnt = if raw_cnt == 0 || raw_cnt == u32::MAX {
+                        max_slices.saturating_sub(first).max(1)
+                    } else {
+                        raw_cnt
+                    };
+                    (mdm, resolve_mips(mdm, raw_mips), first, cnt)
+                }
+                // Texture2DMS (6)
+                6 => (0, 1, 0, 1),
+                // Texture2DMSArray (7)
+                7 => {
+                    let first = ptr::read_unaligned(base.add(16).cast::<u32>());
+                    let raw_cnt = ptr::read_unaligned(base.add(20).cast::<u32>());
+                    let cnt = if raw_cnt == 0 || raw_cnt == u32::MAX {
+                        max_slices.saturating_sub(first).max(1)
+                    } else {
+                        raw_cnt
+                    };
+                    (0, 1, first, cnt)
+                }
+                // TextureCube (9)
+                9 => {
+                    let mdm = ptr::read_unaligned(base.add(16).cast::<u32>());
+                    let raw_mips = ptr::read_unaligned(base.add(20).cast::<u32>());
+                    (mdm, resolve_mips(mdm, raw_mips), 0, 6)
+                }
+                // TextureCubeArray (10)
+                10 => {
+                    let mdm = ptr::read_unaligned(base.add(16).cast::<u32>());
+                    let raw_mips = ptr::read_unaligned(base.add(20).cast::<u32>());
+                    let first = ptr::read_unaligned(base.add(24).cast::<u32>());
+                    let raw_cubes = ptr::read_unaligned(base.add(28).cast::<u32>());
+                    let cnt = if raw_cubes == 0 || raw_cubes == u32::MAX {
+                        max_slices.saturating_sub(first).max(6)
+                    } else {
+                        raw_cubes.saturating_mul(6).max(6)
+                    };
+                    (mdm, resolve_mips(mdm, raw_mips), first, cnt)
+                }
+                // Texture1D (2), Texture2D (4), Texture3D (8), fallback
+                _ => {
+                    let mdm = ptr::read_unaligned(base.add(16).cast::<u32>());
+                    let raw_mips = ptr::read_unaligned(base.add(20).cast::<u32>());
+                    (mdm, resolve_mips(mdm, raw_mips), 0, 1)
+                }
             };
             D3d12DescriptorEntry::Srv {
                 resource_id: res.id,
-                dimension: 4,
+                dimension: if view_dim == 0 { 4 } else { view_dim },
+                format,
+                shader_4_component_mapping: mapping,
                 most_detailed_mip: mdm,
                 mip_levels: mips,
+                first_array_slice: first_slice,
+                array_size,
                 first_element: 0,
                 num_elements: 0,
                 struct_stride: 0,
@@ -11594,77 +11905,119 @@ unsafe fn d3d12_dev_create_uav_impl(
         .get(&res.id)
         .map(|r| r.desc)
         .unwrap_or_default();
+    let default_uav_dim = || -> (u32, u32, u32) {
+        let depth_or_arr = u32::from(res_desc.depth_or_array_size.max(1));
+        match res_desc.dimension {
+            D3D12_RESOURCE_DIMENSION_BUFFER => (1, 0, 1),
+            2 => (if depth_or_arr > 1 { 3 } else { 2 }, 0, depth_or_arr),
+            4 => (8, 0, depth_or_arr),
+            _ => (if depth_or_arr > 1 { 5 } else { 4 }, 0, depth_or_arr),
+        }
+    };
     let entry = if p_desc.is_null() {
-        if res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            D3d12DescriptorEntry::Uav {
-                resource_id: res.id,
-                dimension: 1,
-                mip_slice: 0,
-                first_element: 0,
-                num_elements: (res_desc.width as u32 / 4).max(1),
-                struct_stride: 4,
-                counter_resource_id,
-                counter_offset: 0,
-            }
-        } else {
-            D3d12DescriptorEntry::Uav {
-                resource_id: res.id,
-                dimension: 4,
-                mip_slice: 0,
-                first_element: 0,
-                num_elements: 0,
-                struct_stride: 0,
-                counter_resource_id,
-                counter_offset: 0,
-            }
+        let (dim, first_slice, array_sz) = default_uav_dim();
+        D3d12DescriptorEntry::Uav {
+            resource_id: res.id,
+            dimension: dim,
+            mip_slice: 0,
+            first_array_slice: first_slice,
+            array_size: array_sz,
+            first_element: 0,
+            num_elements: if dim == 1 {
+                (res_desc.width as u32 / 4).max(1)
+            } else {
+                0
+            },
+            struct_stride: if dim == 1 { 4 } else { 0 },
+            counter_resource_id,
+            counter_offset: 0,
         }
     } else {
         let base = p_desc.cast::<u8>();
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
-        if view_dim == 1 {
-            // Buffer UAV (+8 first_element:u64, +16 num_elements:u32, +20 struct_stride:u32, +24 counter_offset:u64)
-            let first = ptr::read_unaligned(base.add(8).cast::<u64>());
-            let count = ptr::read_unaligned(base.add(16).cast::<u32>());
-            let stride = ptr::read_unaligned(base.add(20).cast::<u32>());
-            let counter_offset = ptr::read_unaligned(base.add(24).cast::<u64>());
-            D3d12DescriptorEntry::Uav {
-                resource_id: res.id,
-                dimension: 1,
-                mip_slice: 0,
-                first_element: first,
-                num_elements: count,
-                struct_stride: stride,
-                counter_resource_id,
-                counter_offset,
+        let max_slices = u32::from(res_desc.depth_or_array_size.max(1));
+        match view_dim {
+            1 => {
+                // Buffer UAV (+8 first_element:u64, +16 num_elements:u32, +20 struct_stride:u32, +24 counter_offset:u64)
+                let first = ptr::read_unaligned(base.add(8).cast::<u64>());
+                let count = ptr::read_unaligned(base.add(16).cast::<u32>());
+                let stride = ptr::read_unaligned(base.add(20).cast::<u32>());
+                let counter_offset = ptr::read_unaligned(base.add(24).cast::<u64>());
+                D3d12DescriptorEntry::Uav {
+                    resource_id: res.id,
+                    dimension: 1,
+                    mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 1,
+                    first_element: first,
+                    num_elements: count,
+                    struct_stride: stride,
+                    counter_resource_id,
+                    counter_offset,
+                }
             }
-        } else if view_dim == 4 {
-            // Texture2D UAV (+8 MipSlice:u32)
-            let mip_slice = ptr::read_unaligned(base.add(8).cast::<u32>());
-            D3d12DescriptorEntry::Uav {
-                resource_id: res.id,
-                dimension: 4,
-                mip_slice,
-                first_element: 0,
-                num_elements: 0,
-                struct_stride: 0,
-                counter_resource_id,
-                counter_offset: 0,
+            2 | 4 => {
+                // Texture1D (2) / Texture2D (4) UAV (+8 MipSlice:u32)
+                let mip_slice = ptr::read_unaligned(base.add(8).cast::<u32>());
+                D3d12DescriptorEntry::Uav {
+                    resource_id: res.id,
+                    dimension: view_dim,
+                    mip_slice,
+                    first_array_slice: 0,
+                    array_size: 1,
+                    first_element: 0,
+                    num_elements: 0,
+                    struct_stride: 0,
+                    counter_resource_id,
+                    counter_offset: 0,
+                }
             }
-        } else {
-            let dim = if res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                1
-            } else {
-                4
-            };
-            D3d12DescriptorEntry::Uav {
-                resource_id: res.id,
-                dimension: dim,
-                mip_slice: 0,
-                first_element: 0,
-                num_elements: (res_desc.width as u32 / 4).max(1),
-                struct_stride: 4,
-                counter_resource_id,
-                counter_offset: 0,
+            3 | 5 | 8 => {
+                // Texture1DArray (3) / Texture2DArray (5) / Texture3D (8): +8 MipSlice, +12 FirstSlice/FirstWSlice, +16 ArraySize/WSize
+                let mip_slice = ptr::read_unaligned(base.add(8).cast::<u32>());
+                let first = ptr::read_unaligned(base.add(12).cast::<u32>());
+                let raw_cnt = ptr::read_unaligned(base.add(16).cast::<u32>());
+                let avail_slices = if view_dim == 8 {
+                    (max_slices >> mip_slice).max(1)
+                } else {
+                    max_slices
+                };
+                let cnt = if raw_cnt == 0 || raw_cnt == u32::MAX {
+                    avail_slices.saturating_sub(first).max(1)
+                } else {
+                    raw_cnt
+                };
+                D3d12DescriptorEntry::Uav {
+                    resource_id: res.id,
+                    dimension: view_dim,
+                    mip_slice,
+                    first_array_slice: first,
+                    array_size: cnt,
+                    first_element: 0,
+                    num_elements: 0,
+                    struct_stride: 0,
+                    counter_resource_id,
+                    counter_offset: 0,
+                }
+            }
+            _ => {
+                let (dim, first_slice, array_sz) = default_uav_dim();
+                D3d12DescriptorEntry::Uav {
+                    resource_id: res.id,
+                    dimension: dim,
+                    mip_slice: 0,
+                    first_array_slice: first_slice,
+                    array_size: array_sz,
+                    first_element: 0,
+                    num_elements: if dim == 1 {
+                        (res_desc.width as u32 / 4).max(1)
+                    } else {
+                        0
+                    },
+                    struct_stride: if dim == 1 { 4 } else { 0 },
+                    counter_resource_id,
+                    counter_offset: 0,
+                }
             }
         }
     };
@@ -11683,24 +12036,56 @@ unsafe fn d3d12_dev_create_rtv_impl(
     let Some(res) = valid_obj(p_resource) else {
         return;
     };
-    let mip_slice = if !p_desc.is_null() {
-        let base = p_desc.cast::<u8>();
-        let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
-        if view_dim == 4 {
-            ptr::read_unaligned(base.add(8).cast::<u32>())
-        } else {
-            0
-        }
-    } else {
-        0
-    };
     let mut st = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let res_desc = st
+        .resources
+        .get(&res.id)
+        .map(|r| r.desc)
+        .unwrap_or_default();
+    let max_slices = u32::from(res_desc.depth_or_array_size.max(1));
+    let rtv_tuple = if !p_desc.is_null() {
+        let base = p_desc.cast::<u8>();
+        let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
+        match view_dim {
+            2 | 4 => (ptr::read_unaligned(base.add(8).cast::<u32>()), 0, 1),
+            3 | 5 | 8 => {
+                let mip = ptr::read_unaligned(base.add(8).cast::<u32>());
+                let first = ptr::read_unaligned(base.add(12).cast::<u32>());
+                let raw_cnt = ptr::read_unaligned(base.add(16).cast::<u32>());
+                let avail = if view_dim == 8 {
+                    (max_slices >> mip).max(1)
+                } else {
+                    max_slices
+                };
+                let cnt = if raw_cnt == 0 || raw_cnt == u32::MAX {
+                    avail.saturating_sub(first).max(1)
+                } else {
+                    raw_cnt
+                };
+                (mip, first, cnt)
+            }
+            7 => {
+                let first = ptr::read_unaligned(base.add(8).cast::<u32>());
+                let raw_cnt = ptr::read_unaligned(base.add(12).cast::<u32>());
+                let cnt = if raw_cnt == 0 || raw_cnt == u32::MAX {
+                    max_slices.saturating_sub(first).max(1)
+                } else {
+                    raw_cnt
+                };
+                (0, first, cnt)
+            }
+            6 => (0, 0, 1),
+            _ => (0, 0, max_slices),
+        }
+    } else {
+        (0, 0, max_slices)
+    };
     st.rtv_bindings.insert(dest_descriptor.ptr, res.id);
-    st.rtv_mips.insert(dest_descriptor.ptr, mip_slice);
+    st.rtv_mips.insert(dest_descriptor.ptr, rtv_tuple);
     drop(st);
     obj.bridge.recorder.record_hle_call(
         "d3d12.dll",
@@ -11721,24 +12106,53 @@ unsafe fn d3d12_dev_create_dsv_impl(
     let Some(res) = valid_obj(p_resource) else {
         return;
     };
-    let mip_slice = if !p_desc.is_null() {
-        let base = p_desc.cast::<u8>();
-        let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
-        if view_dim == 3 {
-            ptr::read_unaligned(base.add(12).cast::<u32>())
-        } else {
-            0
-        }
-    } else {
-        0
-    };
     let mut st = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    st.dsv_bindings
-        .insert(dest_descriptor.ptr, (res.id, mip_slice));
+    let res_desc = st
+        .resources
+        .get(&res.id)
+        .map(|r| r.desc)
+        .unwrap_or_default();
+    let max_slices = u32::from(res_desc.depth_or_array_size.max(1));
+    let (mip_slice, first_slice, slice_cnt) = if !p_desc.is_null() {
+        let base = p_desc.cast::<u8>();
+        let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
+        match view_dim {
+            1 | 3 => (ptr::read_unaligned(base.add(12).cast::<u32>()), 0, 1),
+            2 | 4 => {
+                let mip = ptr::read_unaligned(base.add(12).cast::<u32>());
+                let first = ptr::read_unaligned(base.add(16).cast::<u32>());
+                let raw_cnt = ptr::read_unaligned(base.add(20).cast::<u32>());
+                let cnt = if raw_cnt == 0 || raw_cnt == u32::MAX {
+                    max_slices.saturating_sub(first).max(1)
+                } else {
+                    raw_cnt
+                };
+                (mip, first, cnt)
+            }
+            6 => {
+                let first = ptr::read_unaligned(base.add(12).cast::<u32>());
+                let raw_cnt = ptr::read_unaligned(base.add(16).cast::<u32>());
+                let cnt = if raw_cnt == 0 || raw_cnt == u32::MAX {
+                    max_slices.saturating_sub(first).max(1)
+                } else {
+                    raw_cnt
+                };
+                (0, first, cnt)
+            }
+            5 => (0, 0, 1),
+            _ => (0, 0, max_slices),
+        }
+    } else {
+        (0, 0, max_slices)
+    };
+    st.dsv_bindings.insert(
+        dest_descriptor.ptr,
+        (res.id, mip_slice, first_slice, slice_cnt),
+    );
 }
 
 unsafe fn d3d12_dev_create_sampler_impl(
@@ -12775,28 +13189,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
                         is_readback: false,
                     }
                 } else {
-                    let is_depth = (desc.flags & 0x2) != 0 || matches!(desc.format, 40 | 45 | 55);
-                    let is_rtv = (desc.flags & 0x1) != 0;
-                    if desc.sample_desc.count > 1 {
-                        D3d12ExecResourceKind::Texture2DMsaa {
-                            width: (desc.width as u32).max(1),
-                            height: desc.height.max(1),
-                            mip_levels: u32::from(desc.mip_levels.max(1)),
-                            sample_count: desc.sample_desc.count,
-                            dxgi_format: desc.format,
-                            is_depth,
-                            is_rtv,
-                        }
-                    } else {
-                        D3d12ExecResourceKind::Texture2D {
-                            width: (desc.width as u32).max(1),
-                            height: desc.height.max(1),
-                            mip_levels: u32::from(desc.mip_levels.max(1)),
-                            dxgi_format: desc.format,
-                            is_depth,
-                            is_rtv,
-                        }
-                    }
+                    make_texture_exec_kind(&desc, false)
                 };
                 exec.0.query_resource_allocation_info(&kind).ok()
             });
@@ -13162,16 +13555,7 @@ unsafe fn d3d12_dev_create_reserved_resource_core(
             is_readback: false,
         }
     } else {
-        let is_depth = (desc.flags & 0x2) != 0 || matches!(desc.format, 40 | 45 | 55);
-        let is_rtv = (desc.flags & 0x1) != 0;
-        D3d12ExecResourceKind::Texture2D {
-            width: (desc.width as u32).max(1),
-            height: desc.height.max(1),
-            mip_levels: u32::from(desc.mip_levels.max(1)),
-            dxgi_format: desc.format,
-            is_depth,
-            is_rtv,
-        }
+        make_texture_exec_kind(&desc, false)
     };
     let (id, gpu_va) = {
         let mut st = obj
@@ -16506,7 +16890,7 @@ unsafe fn d3d12_cl_clear_uav_bits_impl(
         return;
     }
     let vals = ptr::read_unaligned(p_values);
-    let (is_buf, buf_width, uav_info) = {
+    let (is_buf, buf_width, tex_mips, uav_info) = {
         let st = res
             .bridge
             .state
@@ -16515,20 +16899,30 @@ unsafe fn d3d12_cl_clear_uav_bits_impl(
         let r = st.resources.get(&res.id);
         let is_buf = r.is_some_and(|e| e.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         let width = r.map_or(0, |e| e.desc.width);
+        let mips = r.map_or(1, |e| u32::from(e.desc.mip_levels.max(1)));
         let uav = match st.descriptors.get(&cpu_handle) {
             Some(D3d12DescriptorEntry::Uav {
+                dimension,
                 mip_slice,
+                first_array_slice,
                 first_element,
                 num_elements,
                 struct_stride,
                 ..
-            }) => Some((*mip_slice, *first_element, *num_elements, *struct_stride)),
+            }) => Some((
+                *dimension,
+                *mip_slice,
+                *first_array_slice,
+                *first_element,
+                *num_elements,
+                *struct_stride,
+            )),
             _ => None,
         };
-        (is_buf, width, uav)
+        (is_buf, width, mips, uav)
     };
     if is_buf {
-        let (off, bytes, pattern) = if let Some((_, first, num, stride)) = uav_info {
+        let (off, bytes, pattern) = if let Some((_, _, _, first, num, stride)) = uav_info {
             let s = u64::from(stride.max(4));
             let o = first.saturating_mul(s);
             let n = if num > 0 {
@@ -16557,7 +16951,12 @@ unsafe fn d3d12_cl_clear_uav_bits_impl(
             },
         );
     } else {
-        let mip = uav_info.map_or(0, |(m, _, _, _)| m);
+        let (dim, mip, first_slice) = uav_info.map_or((4, 0, 0), |(d, m, f, _, _, _)| (d, m, f));
+        let subres = if dim == 8 {
+            mip
+        } else {
+            mip.saturating_add(first_slice.saturating_mul(tex_mips))
+        };
         if num_rects > 0 && !p_rects.is_null() {
             for ri in 0..(num_rects as usize).min(256) {
                 let r = ptr::read_unaligned(p_rects.add(ri));
@@ -16573,7 +16972,7 @@ unsafe fn d3d12_cl_clear_uav_bits_impl(
                     this,
                     RecordedD3d12Op::ClearTextureRegion {
                         dst_id: res.id,
-                        subresource: mip,
+                        subresource: subres,
                         color_bits: vals,
                         dst_box: Some(b),
                     },
@@ -16584,7 +16983,7 @@ unsafe fn d3d12_cl_clear_uav_bits_impl(
                 this,
                 RecordedD3d12Op::ClearTextureRegion {
                     dst_id: res.id,
-                    subresource: mip,
+                    subresource: subres,
                     color_bits: vals,
                     dst_box: None,
                 },
@@ -20567,8 +20966,8 @@ mod tests {
         let mut split = IndirectSplitRenderState::default();
         let pre_cmds = vec![
             D3d12ExecCommand::SetRenderTargets {
-                rtvs: vec![(7, 0)],
-                dsv: Some((8, 0)),
+                rtvs: vec![D3d12ExecRenderTarget::mip(7, 0)],
+                dsv: Some(D3d12ExecRenderTarget::mip(8, 0)),
             },
             D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 1280.0, 720.0, 0.0, 1.0]]),
             D3d12ExecCommand::SetScissors(vec![[320, 0, 960, 720]]),
@@ -21189,6 +21588,7 @@ mod tests {
             let gs_bind = vec![al_shader::DxbcSpirvBinding {
                 kind: al_shader::DxbcBindingKind::ConstantBuffer,
                 register: 0,
+                space: 0,
                 spirv_binding: 0,
                 vec4_count_or_stride: 4,
             }];

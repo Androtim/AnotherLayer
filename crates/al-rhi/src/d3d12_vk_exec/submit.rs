@@ -16,7 +16,9 @@ use super::timestamps::{
     PendingQueryResolve, D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
     D3D12_QUERY_TYPE_TIMESTAMP,
 };
-use super::types::{D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecQueueKind};
+use super::types::{
+    D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecRenderTarget,
+};
 use super::D3d12VkExecutor;
 use crate::vulkan::{
     FnWaitSemaphores, VkBuffer, VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool,
@@ -25,7 +27,7 @@ use crate::vulkan::{
     VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    VK_IMAGE_LAYOUT_UNDEFINED, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TYPE_3D, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE,
     VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
@@ -585,8 +587,8 @@ impl D3d12VkExecutor {
         let mut pending_query_resolves = Vec::new();
         let mut wrote_gpu_work = false;
 
-        let mut cur_rtvs: Vec<(u64, u32)> = Vec::new();
-        let mut cur_dsv: Option<(u64, u32)> = None;
+        let mut cur_rtvs: Vec<D3d12ExecRenderTarget> = Vec::new();
+        let mut cur_dsv: Option<D3d12ExecRenderTarget> = None;
         let mut in_render_pass = false;
         let mut deferred_occlusion_begins: Vec<(u64, u32, u32)> = Vec::new();
         let mut active_occlusion_queries: Vec<(u64, u32, u32)> = Vec::new();
@@ -764,6 +766,8 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::ClearRtv {
                     resource_id,
                     mip_slice,
+                    first_array_slice,
+                    array_size,
                     color,
                     rects,
                 } => {
@@ -774,10 +778,29 @@ impl D3d12VkExecutor {
                             &mut active_occlusion_queries,
                         );
                     }
-                    if rects.is_empty() {
-                        if let Some(img) = self.images.get_mut(resource_id) {
-                            let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
-                            let img_handle = img.image;
+                    let clear_dims = self.images.get(resource_id).map(|img| {
+                        let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
+                        let mw = (img.width >> base).max(1);
+                        let mh = (img.height >> base).max(1);
+                        let is_3d = img.image_type == VK_IMAGE_TYPE_3D;
+                        let max_layers = if is_3d {
+                            (img.depth >> base).max(1)
+                        } else {
+                            img.array_layers.max(1)
+                        };
+                        let bl = (*first_array_slice).min(max_layers.saturating_sub(1));
+                        let avail = max_layers.saturating_sub(bl).max(1);
+                        let lc = if *array_size == 0 || *array_size == u32::MAX {
+                            avail
+                        } else {
+                            (*array_size).min(avail).max(1)
+                        };
+                        (img.image, base, mw, mh, is_3d, max_layers, bl, lc)
+                    });
+                    if let Some((img_handle, base, mw, mh, is_3d, max_layers, bl, lc)) = clear_dims
+                    {
+                        if rects.is_empty() && (!is_3d || (bl == 0 && lc >= max_layers)) {
+                            let img = self.images.get_mut(resource_id).unwrap();
                             transition_image_layout_for_queue(
                                 &self.vk_dev,
                                 vk_cmd,
@@ -786,12 +809,13 @@ impl D3d12VkExecutor {
                                 queue_kind,
                                 &mut vk_barriers,
                             );
+                            let (range_bl, range_lc) = if is_3d { (0, 1) } else { (bl, lc) };
                             let range = VkImageSubresourceRange {
                                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                                 base_mip_level: base,
                                 level_count: 1,
-                                base_array_layer: 0,
-                                layer_count: 1,
+                                base_array_layer: range_bl,
+                                layer_count: range_lc,
                             };
                             let cv = VkClearColorValue { float32: *color };
                             unsafe {
@@ -804,43 +828,55 @@ impl D3d12VkExecutor {
                                     &range,
                                 );
                             }
-                        }
-                    } else {
-                        let target_dims = if let Some(img) = self.images.get_mut(resource_id) {
-                            let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
-                            let mw = (img.width >> base).max(1);
-                            let mh = (img.height >> base).max(1);
-                            transition_image_layout_for_queue(
-                                &self.vk_dev,
-                                vk_cmd,
-                                img,
-                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                queue_kind,
-                                &mut vk_barriers,
-                            );
-                            Some((base, mw, mh))
                         } else {
-                            None
-                        };
-                        if let Some((base, mw, mh)) = target_dims {
-                            let view = self.get_or_create_view_for_id(*resource_id, base, 1)?;
-                            let mut clear_rects = Vec::with_capacity(rects.len());
-                            for r in rects {
-                                let x0 = r[0].clamp(0, mw as i32);
-                                let y0 = r[1].clamp(0, mh as i32);
-                                let x1 = r[2].clamp(x0, mw as i32);
-                                let y1 = r[3].clamp(y0, mh as i32);
-                                let w = (x1 - x0) as u32;
-                                let h = (y1 - y0) as u32;
-                                if w > 0 && h > 0 {
-                                    clear_rects.push(VkClearRect {
-                                        rect: VkRect2D {
-                                            offset: [x0, y0],
-                                            extent: [w, h],
-                                        },
-                                        base_array_layer: 0,
-                                        layer_count: 1,
-                                    });
+                            {
+                                let img = self.images.get_mut(resource_id).unwrap();
+                                transition_image_layout_for_queue(
+                                    &self.vk_dev,
+                                    vk_cmd,
+                                    img,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    queue_kind,
+                                    &mut vk_barriers,
+                                );
+                            }
+                            let view = self.get_or_create_layered_view_for_id(
+                                *resource_id,
+                                base,
+                                1,
+                                bl,
+                                lc,
+                                lc > 1,
+                                false,
+                            )?;
+                            let mut clear_rects = Vec::with_capacity(rects.len().max(1));
+                            if rects.is_empty() {
+                                clear_rects.push(VkClearRect {
+                                    rect: VkRect2D {
+                                        offset: [0, 0],
+                                        extent: [mw, mh],
+                                    },
+                                    base_array_layer: 0,
+                                    layer_count: lc,
+                                });
+                            } else {
+                                for r in rects {
+                                    let x0 = r[0].clamp(0, mw as i32);
+                                    let y0 = r[1].clamp(0, mh as i32);
+                                    let x1 = r[2].clamp(x0, mw as i32);
+                                    let y1 = r[3].clamp(y0, mh as i32);
+                                    let w = (x1 - x0) as u32;
+                                    let h = (y1 - y0) as u32;
+                                    if w > 0 && h > 0 {
+                                        clear_rects.push(VkClearRect {
+                                            rect: VkRect2D {
+                                                offset: [x0, y0],
+                                                extent: [w, h],
+                                            },
+                                            base_array_layer: 0,
+                                            layer_count: lc,
+                                        });
+                                    }
                                 }
                             }
                             if !clear_rects.is_empty() {
@@ -866,7 +902,7 @@ impl D3d12VkExecutor {
                                         offset: [0, 0],
                                         extent: [mw, mh],
                                     },
-                                    layer_count: 1,
+                                    layer_count: lc,
                                     view_mask: 0,
                                     color_attachment_count: 1,
                                     p_color_attachments: &att_info,
@@ -901,6 +937,8 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::ClearDsv {
                     resource_id,
                     mip_slice,
+                    first_array_slice,
+                    array_size,
                     depth,
                     stencil,
                 } => {
@@ -913,6 +951,19 @@ impl D3d12VkExecutor {
                     }
                     if let Some(img) = self.images.get_mut(resource_id) {
                         let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
+                        let (bl, lc) = if img.image_type == VK_IMAGE_TYPE_3D {
+                            (0u32, 1u32)
+                        } else {
+                            let max_layers = img.array_layers.max(1);
+                            let bl = (*first_array_slice).min(max_layers.saturating_sub(1));
+                            let avail = max_layers.saturating_sub(bl).max(1);
+                            let lc = if *array_size == 0 || *array_size == u32::MAX {
+                                avail
+                            } else {
+                                (*array_size).min(avail).max(1)
+                            };
+                            (bl, lc)
+                        };
                         let img_handle = img.image;
                         transition_image_layout_for_queue(
                             &self.vk_dev,
@@ -926,8 +977,8 @@ impl D3d12VkExecutor {
                             aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
                             base_mip_level: base,
                             level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
+                            base_array_layer: bl,
+                            layer_count: lc,
                         };
                         let cd = VkClearDepthStencilValue {
                             depth: *depth,
@@ -987,13 +1038,16 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::CopyBufferToTexture {
                     dst_tex_id,
                     dst_mip,
+                    dst_array_slice,
                     dst_x,
                     dst_y,
+                    dst_z,
                     src_buf_id,
                     src_offset,
                     row_pitch,
                     width,
                     height,
+                    depth,
                 } => {
                     if in_render_pass {
                         self.end_render_pass_with_queries(
@@ -1013,12 +1067,17 @@ impl D3d12VkExecutor {
                             i.dxgi_format,
                             i.width,
                             i.height,
+                            i.depth,
+                            i.array_layers,
                             i.mip_levels,
                             i.is_depth,
+                            i.image_type,
                         )
                     });
-                    if let (Some((sb, s_sz)), Some((di, dxgi, iw, ih, imips, is_d))) =
-                        (src_buf, dst_meta)
+                    if let (
+                        Some((sb, s_sz)),
+                        Some((di, dxgi, iw, ih, idepth, ilayers, imips, is_d, img_type)),
+                    ) = (src_buf, dst_meta)
                     {
                         let img_ref = self.images.get_mut(dst_tex_id).unwrap();
                         transition_image_layout_for_queue(
@@ -1032,8 +1091,25 @@ impl D3d12VkExecutor {
                         let mip = (*dst_mip).min(imips.saturating_sub(1));
                         let mw = (iw >> mip).max(1);
                         let mh = (ih >> mip).max(1);
+                        let is_3d = img_type == VK_IMAGE_TYPE_3D;
+                        let md = if is_3d { (idepth >> mip).max(1) } else { 1 };
                         let cw = (*width).max(1).min(mw.saturating_sub(*dst_x));
                         let ch = (*height).max(1).min(mh.saturating_sub(*dst_y));
+                        let dz = if is_3d {
+                            (*dst_z).min(md.saturating_sub(1))
+                        } else {
+                            0
+                        };
+                        let cd = if is_3d {
+                            (*depth).max(1).min(md.saturating_sub(dz))
+                        } else {
+                            1
+                        };
+                        let base_layer = if is_3d {
+                            0
+                        } else {
+                            (*dst_array_slice).min(ilayers.saturating_sub(1))
+                        };
                         let (row_len_texels, buf_img_h, min_copy_bytes) = if let Some(block_bytes) =
                             super::ffi::bc_block_bytes(dxgi)
                         {
@@ -1047,13 +1123,17 @@ impl D3d12VkExecutor {
                                 blocks_x
                             };
                             let row_stride_bytes = u64::from(row_blocks) * u64::from(block_bytes);
-                            let min_b = if blocks_y == 0 {
+                            let slice_bytes = u64::from(blocks_y).saturating_mul(row_stride_bytes);
+                            let single_min_b = if blocks_y == 0 {
                                 0
                             } else {
                                 u64::from(blocks_y - 1)
                                     .saturating_mul(row_stride_bytes)
                                     .saturating_add(u64::from(blocks_x) * u64::from(block_bytes))
                             };
+                            let min_b = u64::from(cd.saturating_sub(1))
+                                .saturating_mul(slice_bytes)
+                                .saturating_add(single_min_b);
                             (row_blocks * 4, blocks_y * 4, min_b)
                         } else {
                             let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(1);
@@ -1063,17 +1143,22 @@ impl D3d12VkExecutor {
                                 cw
                             };
                             let row_stride_bytes = u64::from(row_len) * u64::from(bpp);
-                            let min_b = if ch == 0 {
+                            let slice_bytes = u64::from(ch).saturating_mul(row_stride_bytes);
+                            let single_min_b = if ch == 0 {
                                 0
                             } else {
                                 u64::from(ch - 1)
                                     .saturating_mul(row_stride_bytes)
                                     .saturating_add(u64::from(cw) * u64::from(bpp))
                             };
+                            let min_b = u64::from(cd.saturating_sub(1))
+                                .saturating_mul(slice_bytes)
+                                .saturating_add(single_min_b);
                             (row_len, ch, min_b)
                         };
                         if cw > 0
                             && ch > 0
+                            && cd > 0
                             && *src_offset < s_sz
                             && src_offset.saturating_add(min_copy_bytes) <= s_sz
                         {
@@ -1088,11 +1173,11 @@ impl D3d12VkExecutor {
                                         VK_IMAGE_ASPECT_COLOR_BIT
                                     },
                                     mip_level: mip,
-                                    base_array_layer: 0,
+                                    base_array_layer: base_layer,
                                     layer_count: 1,
                                 },
-                                image_offset: [*dst_x as i32, *dst_y as i32, 0],
-                                image_extent: [cw, ch, 1],
+                                image_offset: [*dst_x as i32, *dst_y as i32, dz as i32],
+                                image_extent: [cw, ch, cd],
                             };
                             unsafe {
                                 (self.vk_dev.device_fns().cmd_copy_buffer_to_image)(
@@ -1121,6 +1206,7 @@ impl D3d12VkExecutor {
                     height,
                     src_tex_id,
                     src_mip,
+                    src_array_slice,
                 } => {
                     if in_render_pass {
                         self.end_render_pass_with_queries(
@@ -1140,12 +1226,17 @@ impl D3d12VkExecutor {
                             i.dxgi_format,
                             i.width,
                             i.height,
+                            i.depth,
+                            i.array_layers,
                             i.mip_levels,
                             i.is_depth,
+                            i.image_type,
                         )
                     });
-                    if let (Some((db, d_sz)), Some((si, dxgi, iw, ih, imips, is_d))) =
-                        (dst_buf, src_meta)
+                    if let (
+                        Some((db, d_sz)),
+                        Some((si, dxgi, iw, ih, idepth, ilayers, imips, is_d, img_type)),
+                    ) = (dst_buf, src_meta)
                     {
                         let img_ref = self.images.get_mut(src_tex_id).unwrap();
                         transition_image_layout_for_queue(
@@ -1161,6 +1252,13 @@ impl D3d12VkExecutor {
                         let mh = (ih >> mip).max(1);
                         let cw = (*width).max(1).min(mw);
                         let ch = (*height).max(1).min(mh);
+                        let is_3d = img_type == VK_IMAGE_TYPE_3D;
+                        let (base_layer, src_z) = if is_3d {
+                            let md = (idepth >> mip).max(1);
+                            (0, (*src_array_slice).min(md.saturating_sub(1)) as i32)
+                        } else {
+                            ((*src_array_slice).min(ilayers.saturating_sub(1)), 0)
+                        };
                         let (row_len_texels, buf_img_h) =
                             if let Some(block_bytes) = super::ffi::bc_block_bytes(dxgi) {
                                 let blocks_x = cw.div_ceil(4);
@@ -1194,10 +1292,10 @@ impl D3d12VkExecutor {
                                         VK_IMAGE_ASPECT_COLOR_BIT
                                     },
                                     mip_level: mip,
-                                    base_array_layer: 0,
+                                    base_array_layer: base_layer,
                                     layer_count: 1,
                                 },
-                                image_offset: [0, 0, 0],
+                                image_offset: [0, 0, src_z],
                                 image_extent: [cw, ch, 1],
                             };
                             unsafe {
@@ -1223,7 +1321,9 @@ impl D3d12VkExecutor {
                     dst_id,
                     src_id,
                     dst_mip,
+                    dst_array_slice,
                     src_mip,
+                    src_array_slice,
                 } => {
                     if in_render_pass {
                         self.end_render_pass_with_queries(
@@ -1238,9 +1338,11 @@ impl D3d12VkExecutor {
                         &mut vk_barriers,
                         *dst_id,
                         *dst_mip,
+                        *dst_array_slice,
                         [0, 0, 0],
                         *src_id,
                         *src_mip,
+                        *src_array_slice,
                         [0, 0, 0],
                         None,
                         &mut wrote_gpu_work,
@@ -1249,9 +1351,11 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::CopyTextureToTextureRegion {
                     dst_id,
                     dst_mip,
+                    dst_array_slice,
                     dst_offset,
                     src_id,
                     src_mip,
+                    src_array_slice,
                     src_offset,
                     extent,
                 } => {
@@ -1268,9 +1372,11 @@ impl D3d12VkExecutor {
                         &mut vk_barriers,
                         *dst_id,
                         *dst_mip,
+                        *dst_array_slice,
                         *dst_offset,
                         *src_id,
                         *src_mip,
+                        *src_array_slice,
                         *src_offset,
                         Some(*extent),
                         &mut wrote_gpu_work,
@@ -1303,6 +1409,7 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::ClearTextureRegion {
                     dst_id,
                     mip_slice,
+                    array_slice,
                     color_bits,
                     dst_box,
                 } => {
@@ -1320,6 +1427,7 @@ impl D3d12VkExecutor {
                         &mut clear_staging_cache,
                         *dst_id,
                         *mip_slice,
+                        *array_slice,
                         *color_bits,
                         *dst_box,
                         &mut wrote_gpu_work,
@@ -1328,9 +1436,11 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::ResolveSubresource {
                     dst_id,
                     dst_mip,
+                    dst_array_slice,
                     dst_offset,
                     src_id,
                     src_mip,
+                    src_array_slice,
                     src_offset,
                     extent,
                 } => {
@@ -1347,9 +1457,11 @@ impl D3d12VkExecutor {
                         &mut vk_barriers,
                         *dst_id,
                         *dst_mip,
+                        *dst_array_slice,
                         *dst_offset,
                         *src_id,
                         *src_mip,
+                        *src_array_slice,
                         *src_offset,
                         *extent,
                         &mut wrote_gpu_work,
@@ -1512,8 +1624,10 @@ impl D3d12VkExecutor {
                     let mut rt_infos = Vec::new();
                     let mut area_w = u32::MAX;
                     let mut area_h = u32::MAX;
-                    for &(rtv_id, mip) in &cur_rtvs {
-                        let (fmt, w, h) = {
+                    let mut min_att_layers = u32::MAX;
+                    for rtv in &cur_rtvs {
+                        let rtv_id = rtv.resource_id;
+                        let (fmt, w, h, base, bl, lc) = {
                             let img = self.images.get_mut(&rtv_id).ok_or_else(|| {
                                 AlError::invalid_input(
                                     "rhi::d3d12_vk_exec",
@@ -1530,15 +1644,35 @@ impl D3d12VkExecutor {
                                     &mut vk_barriers,
                                 );
                             }
-                            let mw =
-                                (img.width >> mip.min(img.mip_levels.saturating_sub(1))).max(1);
-                            let mh =
-                                (img.height >> mip.min(img.mip_levels.saturating_sub(1))).max(1);
-                            (img.vk_format, mw, mh)
+                            let base = rtv.mip_slice.min(img.mip_levels.saturating_sub(1));
+                            let mw = (img.width >> base).max(1);
+                            let mh = (img.height >> base).max(1);
+                            let max_layers = if img.image_type == VK_IMAGE_TYPE_3D {
+                                (img.depth >> base).max(1)
+                            } else {
+                                img.array_layers.max(1)
+                            };
+                            let bl = rtv.first_array_slice.min(max_layers.saturating_sub(1));
+                            let avail = max_layers.saturating_sub(bl).max(1);
+                            let lc = if rtv.array_size == 0 || rtv.array_size == u32::MAX {
+                                avail
+                            } else {
+                                rtv.array_size.min(avail).max(1)
+                            };
+                            (img.vk_format, mw, mh, base, bl, lc)
                         };
-                        let view = self.get_or_create_view_for_id(rtv_id, mip, 1)?;
+                        let view = self.get_or_create_layered_view_for_id(
+                            rtv_id,
+                            base,
+                            1,
+                            bl,
+                            lc,
+                            lc > 1,
+                            false,
+                        )?;
                         area_w = area_w.min(w);
                         area_h = area_h.min(h);
+                        min_att_layers = min_att_layers.min(lc);
                         rt_formats.push(fmt);
                         rt_infos.push(VkRenderingAttachmentInfo {
                             s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
@@ -1556,8 +1690,9 @@ impl D3d12VkExecutor {
                         });
                     }
                     let mut depth_format = 0u32;
-                    let depth_att = if let Some((dsv_id, mip)) = cur_dsv {
-                        let (fmt, w, h) = {
+                    let depth_att = if let Some(dsv) = cur_dsv {
+                        let dsv_id = dsv.resource_id;
+                        let (fmt, w, h, base, bl, lc) = {
                             let img = self.images.get_mut(&dsv_id).ok_or_else(|| {
                                 AlError::invalid_input(
                                     "rhi::d3d12_vk_exec",
@@ -1574,15 +1709,35 @@ impl D3d12VkExecutor {
                                     &mut vk_barriers,
                                 );
                             }
-                            let mw =
-                                (img.width >> mip.min(img.mip_levels.saturating_sub(1))).max(1);
-                            let mh =
-                                (img.height >> mip.min(img.mip_levels.saturating_sub(1))).max(1);
-                            (img.vk_format, mw, mh)
+                            let base = dsv.mip_slice.min(img.mip_levels.saturating_sub(1));
+                            let mw = (img.width >> base).max(1);
+                            let mh = (img.height >> base).max(1);
+                            let max_layers = if img.image_type == VK_IMAGE_TYPE_3D {
+                                (img.depth >> base).max(1)
+                            } else {
+                                img.array_layers.max(1)
+                            };
+                            let bl = dsv.first_array_slice.min(max_layers.saturating_sub(1));
+                            let avail = max_layers.saturating_sub(bl).max(1);
+                            let lc = if dsv.array_size == 0 || dsv.array_size == u32::MAX {
+                                avail
+                            } else {
+                                dsv.array_size.min(avail).max(1)
+                            };
+                            (img.vk_format, mw, mh, base, bl, lc)
                         };
-                        let view = self.get_or_create_view_for_id(dsv_id, mip, 1)?;
+                        let view = self.get_or_create_layered_view_for_id(
+                            dsv_id,
+                            base,
+                            1,
+                            bl,
+                            lc,
+                            lc > 1,
+                            false,
+                        )?;
                         area_w = area_w.min(w);
                         area_h = area_h.min(h);
+                        min_att_layers = min_att_layers.min(lc);
                         depth_format = fmt;
                         Some(VkRenderingAttachmentInfo {
                             s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
@@ -1605,6 +1760,11 @@ impl D3d12VkExecutor {
                         area_w = 1;
                         area_h = 1;
                     }
+                    let pass_layers = if min_att_layers == u32::MAX {
+                        1
+                    } else {
+                        min_att_layers.max(1)
+                    };
 
                     if !in_render_pass {
                         let ri = VkRenderingInfo {
@@ -1615,7 +1775,7 @@ impl D3d12VkExecutor {
                                 offset: [0, 0],
                                 extent: [area_w, area_h],
                             },
-                            layer_count: 1,
+                            layer_count: pass_layers,
                             view_mask: 0,
                             color_attachment_count: rt_infos.len() as u32,
                             p_color_attachments: if rt_infos.is_empty() {
@@ -2007,9 +2167,11 @@ impl D3d12VkExecutor {
         vk_barriers: &mut usize,
         dst_id: u64,
         dst_mip: u32,
+        dst_array_slice: u32,
         dst_offset: [u32; 3],
         src_id: u64,
         src_mip: u32,
+        src_array_slice: u32,
         src_offset: [u32; 3],
         extent: Option<[u32; 3]>,
         wrote_gpu_work: &mut bool,
@@ -2031,7 +2193,16 @@ impl D3d12VkExecutor {
                 queue_kind,
                 vk_barriers,
             );
-            (s.image, s.width, s.height, s.mip_levels, s.is_depth)
+            (
+                s.image,
+                s.width,
+                s.height,
+                s.depth,
+                s.array_layers,
+                s.mip_levels,
+                s.is_depth,
+                s.image_type,
+            )
         };
         let dst_meta = {
             let d = self.images.get_mut(&dst_id).unwrap();
@@ -2043,49 +2214,91 @@ impl D3d12VkExecutor {
                 queue_kind,
                 vk_barriers,
             );
-            (d.image, d.width, d.height, d.mip_levels, d.is_depth)
+            (
+                d.image,
+                d.width,
+                d.height,
+                d.depth,
+                d.array_layers,
+                d.mip_levels,
+                d.is_depth,
+                d.image_type,
+            )
         };
-        let sm = src_mip.min(src_meta.3.saturating_sub(1));
-        let dm = dst_mip.min(dst_meta.3.saturating_sub(1));
+        let sm = src_mip.min(src_meta.5.saturating_sub(1));
+        let dm = dst_mip.min(dst_meta.5.saturating_sub(1));
+        let src_is_3d = src_meta.7 == VK_IMAGE_TYPE_3D;
+        let dst_is_3d = dst_meta.7 == VK_IMAGE_TYPE_3D;
+        let src_base_layer = if src_is_3d {
+            0
+        } else {
+            src_array_slice.min(src_meta.4.saturating_sub(1))
+        };
+        let dst_base_layer = if dst_is_3d {
+            0
+        } else {
+            dst_array_slice.min(dst_meta.4.saturating_sub(1))
+        };
         let max_sw = (src_meta.1 >> sm).max(1).saturating_sub(src_offset[0]);
         let max_sh = (src_meta.2 >> sm).max(1).saturating_sub(src_offset[1]);
+        let src_z = if src_is_3d {
+            src_offset[2].min((src_meta.3 >> sm).max(1).saturating_sub(1))
+        } else {
+            0
+        };
+        let max_sd = if src_is_3d {
+            (src_meta.3 >> sm).max(1).saturating_sub(src_z)
+        } else {
+            1
+        };
         let max_dw = (dst_meta.1 >> dm).max(1).saturating_sub(dst_offset[0]);
         let max_dh = (dst_meta.2 >> dm).max(1).saturating_sub(dst_offset[1]);
-        let (rw, rh) = if let Some(ext) = extent {
+        let dst_z = if dst_is_3d {
+            dst_offset[2].min((dst_meta.3 >> dm).max(1).saturating_sub(1))
+        } else {
+            0
+        };
+        let max_dd = if dst_is_3d {
+            (dst_meta.3 >> dm).max(1).saturating_sub(dst_z)
+        } else {
+            1
+        };
+        let (rw, rh, rd) = if let Some(ext) = extent {
             (
                 ext[0].min(max_sw).min(max_dw),
                 ext[1].min(max_sh).min(max_dh),
+                ext[2].max(1).min(max_sd).min(max_dd),
             )
         } else {
-            (max_sw.min(max_dw), max_sh.min(max_dh))
+            (max_sw.min(max_dw), max_sh.min(max_dh), max_sd.min(max_dd))
         };
-        if rw == 0 || rh == 0 {
+        if rw == 0 || rh == 0 || rd == 0 {
             return;
         }
         let ic = VkImageCopy {
             src_subresource: VkImageSubresourceLayers {
-                aspect_mask: if src_meta.4 {
+                aspect_mask: if src_meta.6 {
                     VK_IMAGE_ASPECT_DEPTH_BIT
                 } else {
                     VK_IMAGE_ASPECT_COLOR_BIT
                 },
                 mip_level: sm,
-                base_array_layer: 0,
+                base_array_layer: src_base_layer,
                 layer_count: 1,
             },
-            src_offset: [src_offset[0] as i32, src_offset[1] as i32, 0],
+            src_offset: [src_offset[0] as i32, src_offset[1] as i32, src_z as i32],
             dst_subresource: VkImageSubresourceLayers {
-                aspect_mask: if dst_meta.4 {
+                aspect_mask: if dst_meta.6 {
                     VK_IMAGE_ASPECT_DEPTH_BIT
                 } else {
                     VK_IMAGE_ASPECT_COLOR_BIT
                 },
                 mip_level: dm,
-                base_array_layer: 0,
+                base_array_layer: dst_base_layer,
                 layer_count: 1,
             },
-            dst_offset: [dst_offset[0] as i32, dst_offset[1] as i32, 0],
-            extent: [rw, rh, 1],
+            dst_offset: [dst_offset[0] as i32, dst_offset[1] as i32, dst_z as i32],
+            extent: [rw, rh, rd],
         };
         unsafe {
             (self.fns.cmd_copy_image)(
@@ -2174,19 +2387,23 @@ impl D3d12VkExecutor {
         clear_staging_cache: &mut BTreeMap<(u64, [u32; 4], u32), VkBuffer>,
         dst_id: u64,
         mip_slice: u32,
+        array_slice: u32,
         color_bits: [u32; 4],
         dst_box: Option<[u32; 6]>,
         wrote_gpu_work: &mut bool,
     ) -> Result<(), AlError> {
-        let Some((img_handle, dxgi_fmt, iw, ih, imips, is_depth)) =
+        let Some((img_handle, dxgi_fmt, iw, ih, idepth, ilayers, imips, is_depth, img_type)) =
             self.images.get(&dst_id).map(|i| {
                 (
                     i.image,
                     i.dxgi_format,
                     i.width,
                     i.height,
+                    i.depth,
+                    i.array_layers,
                     i.mip_levels,
                     i.is_depth,
+                    i.image_type,
                 )
             })
         else {
@@ -2195,14 +2412,23 @@ impl D3d12VkExecutor {
         let base = mip_slice.min(imips.saturating_sub(1));
         let mw = (iw >> base).max(1);
         let mh = (ih >> base).max(1);
-        let (x, y, cw, ch) = if let Some(b) = dst_box {
+        let is_3d = img_type == VK_IMAGE_TYPE_3D;
+        let md = if is_3d { (idepth >> base).max(1) } else { 1 };
+        let base_layer = if is_3d {
+            0
+        } else {
+            array_slice.min(ilayers.saturating_sub(1))
+        };
+        let (x, y, z, cw, ch, cd) = if let Some(b) = dst_box {
             let ox = b[0].min(mw);
             let oy = b[1].min(mh);
-            (ox, oy, b[3].min(mw - ox), b[4].min(mh - oy))
+            let oz = if is_3d { b[2].min(md) } else { 0 };
+            let ed = if is_3d { b[5].min(md - oz) } else { 1 };
+            (ox, oy, oz, b[3].min(mw - ox), b[4].min(mh - oy), ed)
         } else {
-            (0, 0, mw, mh)
+            (0, 0, 0, mw, mh, md)
         };
-        if cw == 0 || ch == 0 {
+        if cw == 0 || ch == 0 || cd == 0 {
             return Ok(());
         }
         self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
@@ -2217,7 +2443,8 @@ impl D3d12VkExecutor {
                 vk_barriers,
             );
         }
-        if x == 0 && y == 0 && cw == mw && ch == mh && !is_depth {
+        if x == 0 && y == 0 && cw == mw && ch == mh && (!is_3d || (z == 0 && cd == md)) && !is_depth
+        {
             let floats = [
                 f32::from_bits(color_bits[0]),
                 f32::from_bits(color_bits[1]),
@@ -2229,7 +2456,7 @@ impl D3d12VkExecutor {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                 base_mip_level: base,
                 level_count: 1,
-                base_array_layer: 0,
+                base_array_layer: base_layer,
                 layer_count: 1,
             };
             unsafe {
@@ -2251,7 +2478,7 @@ impl D3d12VkExecutor {
                 aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
                 base_mip_level: base,
                 level_count: 1,
-                base_array_layer: 0,
+                base_array_layer: base_layer,
                 layer_count: 1,
             };
             unsafe {
@@ -2266,7 +2493,7 @@ impl D3d12VkExecutor {
             }
         } else {
             let texel = encode_dxgi_clear_texel(dxgi_fmt, color_bits);
-            let px_count = u64::from(cw) * u64::from(ch);
+            let px_count = u64::from(cw) * u64::from(ch) * u64::from(cd);
             let total_bytes = px_count * (texel.len() as u64);
             let key = (px_count, color_bits, dxgi_fmt);
             let staging = if let Some(&existing) = clear_staging_cache.get(&key) {
@@ -2283,11 +2510,11 @@ impl D3d12VkExecutor {
                 image_subresource: VkImageSubresourceLayers {
                     aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                     mip_level: base,
-                    base_array_layer: 0,
+                    base_array_layer: base_layer,
                     layer_count: 1,
                 },
-                image_offset: [x as i32, y as i32, 0],
-                image_extent: [cw, ch, 1],
+                image_offset: [x as i32, y as i32, z as i32],
+                image_extent: [cw, ch, cd],
             };
             unsafe {
                 (self.vk_dev.device_fns().cmd_copy_buffer_to_image)(
@@ -2313,9 +2540,11 @@ impl D3d12VkExecutor {
         vk_barriers: &mut usize,
         dst_id: u64,
         dst_mip: u32,
+        dst_array_slice: u32,
         dst_offset: [u32; 2],
         src_id: u64,
         src_mip: u32,
+        src_array_slice: u32,
         src_offset: [u32; 2],
         extent: [u32; 2],
         wrote_gpu_work: &mut bool,
@@ -2341,9 +2570,11 @@ impl D3d12VkExecutor {
                 vk_barriers,
                 dst_id,
                 dst_mip,
+                dst_array_slice,
                 [dst_offset[0], dst_offset[1], 0],
                 src_id,
                 src_mip,
+                src_array_slice,
                 [src_offset[0], src_offset[1], 0],
                 ext,
                 wrote_gpu_work,
@@ -2360,7 +2591,14 @@ impl D3d12VkExecutor {
                 queue_kind,
                 vk_barriers,
             );
-            (s.image, s.width, s.height, s.mip_levels, s.is_depth)
+            (
+                s.image,
+                s.width,
+                s.height,
+                s.array_layers,
+                s.mip_levels,
+                s.is_depth,
+            )
         };
         let dst_meta = {
             let d = self.images.get_mut(&dst_id).unwrap();
@@ -2372,10 +2610,19 @@ impl D3d12VkExecutor {
                 queue_kind,
                 vk_barriers,
             );
-            (d.image, d.width, d.height, d.mip_levels, d.is_depth)
+            (
+                d.image,
+                d.width,
+                d.height,
+                d.array_layers,
+                d.mip_levels,
+                d.is_depth,
+            )
         };
-        let sm = src_mip.min(src_meta.3.saturating_sub(1));
-        let dm = dst_mip.min(dst_meta.3.saturating_sub(1));
+        let sm = src_mip.min(src_meta.4.saturating_sub(1));
+        let dm = dst_mip.min(dst_meta.4.saturating_sub(1));
+        let src_layer = src_array_slice.min(src_meta.3.saturating_sub(1));
+        let dst_layer = dst_array_slice.min(dst_meta.3.saturating_sub(1));
         let max_sw = (src_meta.1 >> sm).max(1).saturating_sub(src_offset[0]);
         let max_sh = (src_meta.2 >> sm).max(1).saturating_sub(src_offset[1]);
         let max_dw = (dst_meta.1 >> dm).max(1).saturating_sub(dst_offset[0]);
@@ -2395,24 +2642,24 @@ impl D3d12VkExecutor {
         }
         let region = VkImageResolve {
             src_subresource: VkImageSubresourceLayers {
-                aspect_mask: if src_meta.4 {
+                aspect_mask: if src_meta.5 {
                     VK_IMAGE_ASPECT_DEPTH_BIT
                 } else {
                     VK_IMAGE_ASPECT_COLOR_BIT
                 },
                 mip_level: sm,
-                base_array_layer: 0,
+                base_array_layer: src_layer,
                 layer_count: 1,
             },
             src_offset: [src_offset[0] as i32, src_offset[1] as i32, 0],
             dst_subresource: VkImageSubresourceLayers {
-                aspect_mask: if dst_meta.4 {
+                aspect_mask: if dst_meta.5 {
                     VK_IMAGE_ASPECT_DEPTH_BIT
                 } else {
                     VK_IMAGE_ASPECT_COLOR_BIT
                 },
                 mip_level: dm,
-                base_array_layer: 0,
+                base_array_layer: dst_layer,
                 layer_count: 1,
             },
             dst_offset: [dst_offset[0] as i32, dst_offset[1] as i32, 0],

@@ -1571,6 +1571,7 @@ mod tests {
                     .map(|b| D3d12ExecShaderBindingSpec {
                         kind: super::super::types::binding_kind_to_exec_code(b.kind),
                         register: b.register,
+                        space: b.space,
                         spirv_binding: b.spirv_binding,
                     })
                     .collect(),
@@ -1750,6 +1751,9 @@ mod tests {
                 10 => super::super::types::D3d12ExecResolvedBinding::StorageImage {
                     resource_id: 9,
                     mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 1,
+                    view_dimension: 4,
                 },
                 11 => super::super::types::D3d12ExecResolvedBinding::AccelerationStructure {
                     resource_id: 3,
@@ -1819,6 +1823,7 @@ mod tests {
                 height: 16,
                 src_tex_id: 9,
                 src_mip: 0,
+                src_array_slice: 0,
             },
         ];
 

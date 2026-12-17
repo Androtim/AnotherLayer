@@ -29,7 +29,7 @@ const ALPC_MAGIC: [u8; 4] = *b"ALPC";
 const ALPC_VERSION: u32 = 1;
 const ALPC_HEADER_BYTES: usize = 4 + 4 + 4 + 4 + 4 + 16 + 8; // 44 bytes
 const ALSP_MAGIC: [u8; 4] = *b"ALSP";
-const ALSP_VERSION: u32 = 1;
+const ALSP_VERSION: u32 = 2;
 const TRAILER_SHA256_BYTES: usize = 32;
 
 /// Default compiler version tag embedded in persistent DXBC/DXIL -> SPIR-V cache keys.
@@ -810,6 +810,7 @@ fn encode_spirv_blob(
     for b in &compiled.bindings {
         out.push(binding_kind_to_u8(b.kind));
         out.extend_from_slice(&b.register.to_le_bytes());
+        out.extend_from_slice(&b.space.to_le_bytes());
         out.extend_from_slice(&b.spirv_binding.to_le_bytes());
         out.extend_from_slice(&b.vec4_count_or_stride.to_le_bytes());
     }
@@ -875,11 +876,13 @@ fn decode_spirv_blob(
     for _ in 0..binding_count {
         let bk = u8_to_binding_kind(read_u8(body, &mut cur)?)?;
         let register = read_u32(body, &mut cur)?;
+        let space = read_u32(body, &mut cur)?;
         let spirv_binding = read_u32(body, &mut cur)?;
         let vec4_count_or_stride = read_u32(body, &mut cur)?;
         bindings.push(DxbcSpirvBinding {
             kind: bk,
             register,
+            space,
             spirv_binding,
             vec4_count_or_stride,
         });
@@ -1240,7 +1243,7 @@ mod tests {
                 &[],
                 &[
                     super::super::types::D3d12ExecCommand::SetRenderTargets {
-                        rtvs: vec![(1, 0)],
+                        rtvs: vec![super::super::types::D3d12ExecRenderTarget::mip(1, 0)],
                         dsv: None,
                     },
                     super::super::types::D3d12ExecCommand::DrawInstanced {

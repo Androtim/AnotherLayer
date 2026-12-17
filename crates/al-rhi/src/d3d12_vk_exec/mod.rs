@@ -35,15 +35,16 @@ pub use types::{
     compile_shader_container_to_spirv, compute_resource_tiling, detect_shader_container_kind,
     dxgi_format_tile_shape, D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand,
     D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec, D3d12ExecInputElement,
-    D3d12ExecQueueKind, D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind,
-    D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec, D3d12ExecRtAsInputs,
-    D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec, D3d12ExecRtHitGroupSpec,
-    D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
-    D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12ExecSubresourceTiling,
-    D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
-    D3d12ExecTileShape, D3d12PackedMipInfo, D3d12ShaderContainerKind, SwapchainEventTuple,
-    AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES,
-    GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
+    D3d12ExecQueueKind, D3d12ExecRenderTarget, D3d12ExecResolvedBinding, D3d12ExecResolvedQuery,
+    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec,
+    D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec,
+    D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec,
+    D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
+    D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
+    D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape, D3d12PackedMipInfo,
+    D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
+    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, GS_SPIRV_BINDING_OFFSET,
+    PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -900,6 +901,7 @@ mod tests {
         let to_spec = |b: &al_shader::DxbcSpirvBinding| D3d12ExecShaderBindingSpec {
             kind: binding_kind_to_exec_code(b.kind),
             register: b.register,
+            space: b.space,
             spirv_binding: b.spirv_binding,
         };
         let mut gfx_bindings: Vec<D3d12ExecShaderBindingSpec> = vs
@@ -1102,22 +1104,27 @@ mod tests {
             D3d12ExecCommand::CopyBufferToTexture {
                 dst_tex_id: 3,
                 dst_mip: 0,
+                dst_array_slice: 0,
                 dst_x: 0,
                 dst_y: 0,
+                dst_z: 0,
                 src_buf_id: 6,
                 src_offset: 0,
                 row_pitch: 16,
                 width: 4,
                 height: 4,
+                depth: 1,
             },
             D3d12ExecCommand::ClearRtv {
                 resource_id: 4,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 color: [0.02, 0.02, 0.04, 1.0],
                 rects: Vec::new(),
             },
             D3d12ExecCommand::SetRenderTargets {
-                rtvs: vec![(4, 0)],
+                rtvs: vec![D3d12ExecRenderTarget::mip(4, 0)],
                 dsv: None,
             },
             D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]),
@@ -1144,11 +1151,7 @@ mod tests {
                         spirv_binding: 16,
                         kind: 1,
                         stages: VK_SHADER_STAGE_FRAGMENT_BIT,
-                        payload: D3d12ExecResolvedBinding::TextureSrv {
-                            resource_id: 3,
-                            most_detailed_mip: 0,
-                            mip_levels: 1,
-                        },
+                        payload: D3d12ExecResolvedBinding::texture_srv_2d(3, 0, 1),
                     },
                     D3d12ExecBoundSlot {
                         spirv_binding: 48,
@@ -1180,6 +1183,7 @@ mod tests {
                 height: 64,
                 src_tex_id: 4,
                 src_mip: 0,
+                src_array_slice: 0,
             },
             D3d12ExecCommand::Dispatch {
                 pso_id: 200,
@@ -1406,6 +1410,8 @@ mod tests {
                 D3d12ExecCommand::ClearRtv {
                     resource_id: 4,
                     mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 1,
                     color: [0.1, 0.2, 0.8, 1.0],
                     rects: Vec::new(),
                 },
@@ -1416,6 +1422,8 @@ mod tests {
                 D3d12ExecCommand::ClearRtv {
                     resource_id: 5,
                     mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 1,
                     color: [0.25, 0.85, 0.35, 1.0],
                     rects: Vec::new(),
                 },
@@ -1681,25 +1689,14 @@ mod tests {
                 spirv_binding: 16,
                 kind: 1,
                 stages: 0x10,
-                payload: D3d12ExecResolvedBinding::TextureSrv {
-                    resource_id: 3,
-                    most_detailed_mip: 0,
-                    mip_levels: 1,
-                },
+                payload: D3d12ExecResolvedBinding::texture_srv_2d(3, 0, 1),
             },
             D3d12ExecBoundSlot {
                 spirv_binding: 48,
                 kind: 5,
                 stages: 0x10,
                 payload: D3d12ExecResolvedBinding::DescriptorArray(vec![
-                    (
-                        0,
-                        D3d12ExecResolvedBinding::TextureSrv {
-                            resource_id: 7,
-                            most_detailed_mip: 0,
-                            mip_levels: 1,
-                        },
-                    ),
+                    (0, D3d12ExecResolvedBinding::texture_srv_2d(7, 0, 1)),
                     (
                         1,
                         D3d12ExecResolvedBinding::StorageBuffer {
@@ -1708,14 +1705,7 @@ mod tests {
                             size: 64,
                         },
                     ),
-                    (
-                        2,
-                        D3d12ExecResolvedBinding::TextureSrv {
-                            resource_id: 11,
-                            most_detailed_mip: 0,
-                            mip_levels: 1,
-                        },
-                    ),
+                    (2, D3d12ExecResolvedBinding::texture_srv_2d(11, 0, 1)),
                 ]),
             },
         ];
@@ -1853,6 +1843,7 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
         let to_spec = |b: &al_shader::DxbcSpirvBinding| D3d12ExecShaderBindingSpec {
             kind: binding_kind_to_exec_code(b.kind),
             register: b.register,
+            space: b.space,
             spirv_binding: b.spirv_binding,
         };
         let mut gfx_bindings: Vec<D3d12ExecShaderBindingSpec> = vs
@@ -2204,12 +2195,14 @@ float4 PSMain() : SV_TARGET { return tint; }
         ];
         let cmds = vec![
             D3d12ExecCommand::SetRenderTargets {
-                rtvs: vec![(7100, 0)],
+                rtvs: vec![D3d12ExecRenderTarget::mip(7100, 0)],
                 dsv: None,
             },
             D3d12ExecCommand::ClearRtv {
                 resource_id: 7100,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 color: [0.0, 0.0, 0.0, 1.0],
                 rects: Vec::new(),
             },
@@ -2389,12 +2382,16 @@ float4 PSMain() : SV_TARGET { return tint; }
             D3d12ExecCommand::ClearRtv {
                 resource_id: 3001,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 color: [0.0, 0.0, 0.0, 1.0],
                 rects: Vec::new(),
             },
             D3d12ExecCommand::ClearRtv {
                 resource_id: 3001,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 color: [1.0, 0.25, 0.0, 1.0],
                 rects: vec![[2, 2, 6, 6]],
             },
@@ -2411,6 +2408,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 height: 8,
                 src_tex_id: 3001,
                 src_mip: 0,
+                src_array_slice: 0,
             },
         ];
         let res = exec
@@ -2649,18 +2647,22 @@ float4 PSMain() : SV_TARGET { return tint; }
             D3d12ExecCommand::ClearRtv {
                 resource_id: 4101,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 color: [0.0, 0.0, 0.0, 1.0],
                 rects: Vec::new(),
             },
             D3d12ExecCommand::ClearDsv {
                 resource_id: 4102,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 depth: 1.0,
                 stencil: 0,
             },
             D3d12ExecCommand::SetRenderTargets {
-                rtvs: vec![(4101, 0)],
-                dsv: Some((4102, 0)),
+                rtvs: vec![D3d12ExecRenderTarget::mip(4101, 0)],
+                dsv: Some(D3d12ExecRenderTarget::mip(4102, 0)),
             },
             D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 16.0, 16.0, 0.0, 1.0]]),
             D3d12ExecCommand::SetScissors(vec![[0, 0, 16, 16]]),
@@ -2685,6 +2687,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 height: 16,
                 src_tex_id: 4101,
                 src_mip: 0,
+                src_array_slice: 0,
             },
         ];
         exec.execute_batch(
@@ -2928,6 +2931,7 @@ float4 PSMain() : SV_TARGET { return tint; }
             D3d12ExecCommand::ClearTextureRegion {
                 dst_id: 4303,
                 mip_slice: 0,
+                array_slice: 0,
                 color_bits: [
                     0.0f32.to_bits(),
                     0.0f32.to_bits(),
@@ -2939,6 +2943,7 @@ float4 PSMain() : SV_TARGET { return tint; }
             D3d12ExecCommand::ClearTextureRegion {
                 dst_id: 4303,
                 mip_slice: 0,
+                array_slice: 0,
                 color_bits: [
                     1.0f32.to_bits(),
                     0.0f32.to_bits(),
@@ -2955,19 +2960,24 @@ float4 PSMain() : SV_TARGET { return tint; }
                 height: 8,
                 src_tex_id: 4303,
                 src_mip: 0,
+                src_array_slice: 0,
             },
             D3d12ExecCommand::ClearRtv {
                 resource_id: 4305,
                 mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
                 color: [0.0, 1.0, 0.0, 1.0],
                 rects: Vec::new(),
             },
             D3d12ExecCommand::ResolveSubresource {
                 dst_id: 4306,
                 dst_mip: 0,
+                dst_array_slice: 0,
                 dst_offset: [0, 0],
                 src_id: 4305,
                 src_mip: 0,
+                src_array_slice: 0,
                 src_offset: [0, 0],
                 extent: [8, 8],
             },
@@ -2979,6 +2989,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 height: 8,
                 src_tex_id: 4306,
                 src_mip: 0,
+                src_array_slice: 0,
             },
             D3d12ExecCommand::EndQuery {
                 query_heap_id: 4399,
@@ -3074,11 +3085,13 @@ float4 PSMain() : SV_TARGET { return tint; }
             D3d12ExecShaderBindingSpec {
                 kind: 2,
                 register: 300_000,
+                space: 0,
                 spirv_binding: 300_016,
             },
             D3d12ExecShaderBindingSpec {
                 kind: 0,
                 register: 1_700_000_000,
+                space: 0,
                 spirv_binding: 1_700_000_000,
             },
         ];

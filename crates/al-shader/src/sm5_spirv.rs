@@ -637,6 +637,7 @@ fn bindings_from_decls(decls: &ProgramDecls) -> Vec<DxbcSpirvBinding> {
         out.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::ConstantBuffer,
             register: slot,
+            space: 0,
             spirv_binding: spirv_binding_for_cbv(slot),
             vec4_count_or_stride: vec4s,
         });
@@ -645,6 +646,7 @@ fn bindings_from_decls(decls: &ProgramDecls) -> Vec<DxbcSpirvBinding> {
         out.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::TextureSrv,
             register: slot,
+            space: 0,
             spirv_binding: spirv_binding_for_srv(slot),
             vec4_count_or_stride: 0,
         });
@@ -653,6 +655,7 @@ fn bindings_from_decls(decls: &ProgramDecls) -> Vec<DxbcSpirvBinding> {
         out.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::StructuredSrv,
             register: slot,
+            space: 0,
             spirv_binding: spirv_binding_for_srv(slot),
             vec4_count_or_stride: stride,
         });
@@ -661,6 +664,7 @@ fn bindings_from_decls(decls: &ProgramDecls) -> Vec<DxbcSpirvBinding> {
         out.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::Sampler,
             register: slot,
+            space: 0,
             spirv_binding: spirv_binding_for_sampler(slot),
             vec4_count_or_stride: 0,
         });
@@ -669,6 +673,7 @@ fn bindings_from_decls(decls: &ProgramDecls) -> Vec<DxbcSpirvBinding> {
         out.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::StructuredUav,
             register: slot,
+            space: 0,
             spirv_binding: spirv_binding_for_uav(slot),
             vec4_count_or_stride: stride,
         });

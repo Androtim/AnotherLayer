@@ -28,6 +28,99 @@ pub enum D3d12ExecResourceKind {
         is_depth: bool,
         is_rtv: bool,
     },
+    Texture {
+        dimension: u32, // 2=TEX1D, 3=TEX2D, 4=TEX3D
+        width: u32,
+        height: u32,
+        depth_or_array_size: u32,
+        mip_levels: u32,
+        sample_count: u32,
+        dxgi_format: u32,
+        is_depth: bool,
+        is_rtv: bool,
+    },
+}
+
+/// Normalized texture creation parameters extracted from [`D3d12ExecResourceKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecTextureParams {
+    pub dimension: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_array_size: u32,
+    pub mip_levels: u32,
+    pub sample_count: u32,
+    pub dxgi_format: u32,
+    pub is_depth: bool,
+    pub is_rtv: bool,
+}
+
+impl D3d12ExecResourceKind {
+    /// Returns normalized texture parameters for texture resource specs, or `None` for buffers.
+    #[must_use]
+    pub const fn normalized_texture_params(&self) -> Option<D3d12ExecTextureParams> {
+        match *self {
+            Self::Buffer { .. } => None,
+            Self::Texture2D {
+                width,
+                height,
+                mip_levels,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            } => Some(D3d12ExecTextureParams {
+                dimension: 3,
+                width,
+                height,
+                depth_or_array_size: 1,
+                mip_levels,
+                sample_count: 1,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            }),
+            Self::Texture2DMsaa {
+                width,
+                height,
+                mip_levels,
+                sample_count,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            } => Some(D3d12ExecTextureParams {
+                dimension: 3,
+                width,
+                height,
+                depth_or_array_size: 1,
+                mip_levels,
+                sample_count,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            }),
+            Self::Texture {
+                dimension,
+                width,
+                height,
+                depth_or_array_size,
+                mip_levels,
+                sample_count,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            } => Some(D3d12ExecTextureParams {
+                dimension,
+                width,
+                height,
+                depth_or_array_size,
+                mip_levels,
+                sample_count,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            }),
+        }
+    }
 }
 
 /// Standard D3D12 sparse tile byte size (`64 KiB`).
@@ -390,6 +483,7 @@ pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32
 pub struct D3d12ExecShaderBindingSpec {
     pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr, 8=TexSRVArray, 9=UavCounter, 10=StorageImage, 11=AccelerationStructure
     pub register: u32,
+    pub space: u32,
     pub spirv_binding: u32,
 }
 
@@ -512,6 +606,7 @@ impl D3d12ExecGraphicsPsoSpec {
             .map(|b| D3d12ExecShaderBindingSpec {
                 kind: binding_kind_to_exec_code(b.kind),
                 register: b.register,
+                space: b.space,
                 spirv_binding: b.spirv_binding,
             })
             .collect();
@@ -527,6 +622,7 @@ impl D3d12ExecGraphicsPsoSpec {
             bindings.extend(ps.bindings.iter().map(|b| D3d12ExecShaderBindingSpec {
                 kind: binding_kind_to_exec_code(b.kind),
                 register: b.register,
+                space: b.space,
                 spirv_binding: b.spirv_binding.saturating_add(PS_SPIRV_BINDING_OFFSET),
             }));
             let mut ps_words = ps.spirv.words;
@@ -604,6 +700,7 @@ impl D3d12ExecComputePsoSpec {
             .map(|b| D3d12ExecShaderBindingSpec {
                 kind: binding_kind_to_exec_code(b.kind),
                 register: b.register,
+                space: b.space,
                 spirv_binding: b.spirv_binding,
             })
             .collect();
@@ -633,6 +730,11 @@ pub enum D3d12ExecResolvedBinding {
         resource_id: u64,
         most_detailed_mip: u32,
         mip_levels: u32,
+        dxgi_format: u32,
+        view_dimension: u32,
+        shader_4_component_mapping: u32,
+        first_array_slice: u32,
+        array_size: u32,
     },
     StorageBuffer {
         resource_id: u64,
@@ -642,6 +744,9 @@ pub enum D3d12ExecResolvedBinding {
     StorageImage {
         resource_id: u64,
         mip_slice: u32,
+        first_array_slice: u32,
+        array_size: u32,
+        view_dimension: u32,
     },
     AccelerationStructure {
         resource_id: u64,
@@ -659,6 +764,23 @@ pub enum D3d12ExecResolvedBinding {
         max_lod: f32,
     },
     DescriptorArray(Vec<(u32, D3d12ExecResolvedBinding)>),
+}
+
+impl D3d12ExecResolvedBinding {
+    /// Builds a default-mapped 2D texture SRV binding covering all mips from `most_detailed_mip`.
+    #[must_use]
+    pub const fn texture_srv_2d(resource_id: u64, most_detailed_mip: u32, mip_levels: u32) -> Self {
+        Self::TextureSrv {
+            resource_id,
+            most_detailed_mip,
+            mip_levels,
+            dxgi_format: 0,
+            view_dimension: 4,
+            shader_4_component_mapping: 0x1688,
+            first_array_slice: 0,
+            array_size: 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -767,18 +889,43 @@ pub struct D3d12ExecBoundSlot {
     pub payload: D3d12ExecResolvedBinding,
 }
 
+/// Render target or depth-stencil subresource target bound in `SetRenderTargets`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecRenderTarget {
+    pub resource_id: u64,
+    pub mip_slice: u32,
+    pub first_array_slice: u32,
+    pub array_size: u32,
+}
+
+impl D3d12ExecRenderTarget {
+    #[must_use]
+    pub const fn mip(resource_id: u64, mip_slice: u32) -> Self {
+        Self {
+            resource_id,
+            mip_slice,
+            first_array_slice: 0,
+            array_size: 1,
+        }
+    }
+}
+
 /// Lowered GPU command emitted by `D3D12ComBridge::execute_recorded_lists` into [`super::D3d12VkExecutor`].
 #[derive(Debug, Clone)]
 pub enum D3d12ExecCommand {
     ClearRtv {
         resource_id: u64,
         mip_slice: u32,
+        first_array_slice: u32,
+        array_size: u32,
         color: [f32; 4],
         rects: Vec<[i32; 4]>,
     },
     ClearDsv {
         resource_id: u64,
         mip_slice: u32,
+        first_array_slice: u32,
+        array_size: u32,
         depth: f32,
         stencil: u8,
     },
@@ -792,13 +939,16 @@ pub enum D3d12ExecCommand {
     CopyBufferToTexture {
         dst_tex_id: u64,
         dst_mip: u32,
+        dst_array_slice: u32,
         dst_x: u32,
         dst_y: u32,
+        dst_z: u32,
         src_buf_id: u64,
         src_offset: u64,
         row_pitch: u32,
         width: u32,
         height: u32,
+        depth: u32,
     },
     CopyTextureToBuffer {
         dst_buf_id: u64,
@@ -808,19 +958,24 @@ pub enum D3d12ExecCommand {
         height: u32,
         src_tex_id: u64,
         src_mip: u32,
+        src_array_slice: u32,
     },
     CopyTextureToTexture {
         dst_id: u64,
         src_id: u64,
         dst_mip: u32,
+        dst_array_slice: u32,
         src_mip: u32,
+        src_array_slice: u32,
     },
     CopyTextureToTextureRegion {
         dst_id: u64,
         dst_mip: u32,
+        dst_array_slice: u32,
         dst_offset: [u32; 3],
         src_id: u64,
         src_mip: u32,
+        src_array_slice: u32,
         src_offset: [u32; 3],
         extent: [u32; 3],
     },
@@ -833,21 +988,24 @@ pub enum D3d12ExecCommand {
     ClearTextureRegion {
         dst_id: u64,
         mip_slice: u32,
+        array_slice: u32,
         color_bits: [u32; 4],
         dst_box: Option<[u32; 6]>,
     },
     ResolveSubresource {
         dst_id: u64,
         dst_mip: u32,
+        dst_array_slice: u32,
         dst_offset: [u32; 2],
         src_id: u64,
         src_mip: u32,
+        src_array_slice: u32,
         src_offset: [u32; 2],
         extent: [u32; 2],
     },
     SetRenderTargets {
-        rtvs: Vec<(u64, u32)>,
-        dsv: Option<(u64, u32)>,
+        rtvs: Vec<D3d12ExecRenderTarget>,
+        dsv: Option<D3d12ExecRenderTarget>,
     },
     SetViewports(Vec<[f32; 6]>),
     SetScissors(Vec<[i32; 4]>),

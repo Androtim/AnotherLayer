@@ -13,7 +13,7 @@ pub const ALPB_MAGIC: [u8; 4] = *b"ALPB";
 /// File magic for serialized `ID3D12PipelineLibrary` archives.
 pub const ALPL_MAGIC: [u8; 4] = *b"ALPL";
 /// Current binary format version for both `ALPB` and `ALPL`.
-pub const PIPELINE_BLOB_VERSION: u32 = 1;
+pub const PIPELINE_BLOB_VERSION: u32 = 2;
 
 pub const HRESULT_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 pub const D3D12_ERROR_ADAPTER_NOT_FOUND: i32 = 0x887E_0001u32 as i32;
@@ -229,6 +229,7 @@ fn encode_payload_body(out: &mut Vec<u8>, p: &CachedPsoPayload) {
     for b in &p.bindings {
         out.extend_from_slice(&b.kind.to_le_bytes());
         out.extend_from_slice(&b.register.to_le_bytes());
+        out.extend_from_slice(&b.space.to_le_bytes());
         out.extend_from_slice(&b.spirv_binding.to_le_bytes());
     }
 
@@ -287,7 +288,7 @@ fn decode_payload_body(cur: &mut Cursor<'_>) -> Result<CachedPsoPayload, i32> {
     let cs_spirv = cur.opt_words()?;
 
     let binding_count = cur.u32()? as usize;
-    if binding_count > cur.bytes.len().saturating_sub(cur.pos) / 12 {
+    if binding_count > cur.bytes.len().saturating_sub(cur.pos) / 16 {
         return Err(HRESULT_INVALIDARG);
     }
     let mut bindings = Vec::with_capacity(binding_count);
@@ -295,6 +296,7 @@ fn decode_payload_body(cur: &mut Cursor<'_>) -> Result<CachedPsoPayload, i32> {
         bindings.push(D3d12ExecShaderBindingSpec {
             kind: cur.u32()?,
             register: cur.u32()?,
+            space: cur.u32()?,
             spirv_binding: cur.u32()?,
         });
     }
@@ -517,6 +519,7 @@ mod tests {
             bindings: vec![D3d12ExecShaderBindingSpec {
                 kind: 0,
                 register: 0,
+                space: 0,
                 spirv_binding: 0,
             }],
             vs_inputs: vec![("POSITION".to_owned(), 0, 0)],
