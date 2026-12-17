@@ -16,6 +16,7 @@ pub mod passes;
 pub mod rdna2;
 pub mod sm5_spirv;
 pub mod spirv;
+pub mod tessellation;
 
 pub use async_pool::{
     build_m6_shader_pool_corpus, AsyncShaderCompilerPool, AsyncShaderPoolStats, CompilePriority,

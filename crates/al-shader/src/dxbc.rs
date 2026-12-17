@@ -121,7 +121,12 @@ const SM5_OP_DCL_OUTPUT: u16 = 0x65;
 const SM5_OP_DCL_OUTPUT_SGV: u16 = 0x66;
 const SM5_OP_DCL_OUTPUT_SIV: u16 = 0x67;
 const SM5_OP_DCL_TEMPS: u16 = 0x68;
+const SM5_OP_DCL_INDEX_RANGE: u16 = 0x69;
 const SM5_OP_DCL_GLOBAL_FLAGS: u16 = 0x6A;
+const SM5_OP_HS_DECLS: u16 = 0x71;
+const SM5_OP_HS_CONTROL_POINT_PHASE: u16 = 0x72;
+const SM5_OP_HS_FORK_PHASE: u16 = 0x73;
+const SM5_OP_HS_JOIN_PHASE: u16 = 0x74;
 const SM5_OP_EMIT_STREAM: u16 = 0x75;
 const SM5_OP_CUT_STREAM: u16 = 0x76;
 const SM5_OP_EMIT_THEN_CUT_STREAM: u16 = 0x77;
@@ -134,6 +139,14 @@ const SM5_OP_IBFE: u16 = 0x8B;
 const SM5_OP_BFI: u16 = 0x8C;
 const SM5_OP_BFREV: u16 = 0x8D;
 const SM5_OP_DCL_STREAM: u16 = 0x8F;
+const SM5_OP_DCL_INPUT_CONTROL_POINT_COUNT: u16 = 0x93;
+const SM5_OP_DCL_OUTPUT_CONTROL_POINT_COUNT: u16 = 0x94;
+const SM5_OP_DCL_TESS_DOMAIN: u16 = 0x95;
+const SM5_OP_DCL_TESS_PARTITIONING: u16 = 0x96;
+const SM5_OP_DCL_TESS_OUTPUT_PRIMITIVE: u16 = 0x97;
+const SM5_OP_DCL_HS_MAX_TESSFACTOR: u16 = 0x98;
+const SM5_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT: u16 = 0x99;
+const SM5_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT: u16 = 0x9A;
 const SM5_OP_DCL_THREAD_GROUP: u16 = 0x9B;
 const SM5_OP_DCL_UAV_STRUCTURED: u16 = 0x9E;
 const SM5_OP_DCL_TGSM_STRUCTURED: u16 = 0xA0;
@@ -150,8 +163,16 @@ const REG_IMMEDIATE32: u8 = 4;
 const REG_SAMPLER: u8 = 6;
 const REG_RESOURCE: u8 = 7;
 const REG_CONSTANT_BUFFER: u8 = 8;
+const REG_INPUT_PRIMITIVE_ID: u8 = 11;
 const REG_OUTPUT_DEPTH: u8 = 12;
 const REG_NULL: u8 = 13;
+const REG_OUTPUT_CONTROL_POINT_ID: u8 = 22;
+const REG_INPUT_FORK_INSTANCE_ID: u8 = 23;
+const REG_INPUT_JOIN_INSTANCE_ID: u8 = 24;
+const REG_INPUT_CONTROL_POINT: u8 = 25;
+const REG_OUTPUT_CONTROL_POINT: u8 = 26;
+const REG_INPUT_PATCH_CONSTANT: u8 = 27;
+const REG_INPUT_DOMAIN_POINT: u8 = 28;
 const REG_UNORDERED_ACCESS_VIEW: u8 = 30;
 const REG_TGSM: u8 = 31;
 const REG_THREAD_ID: u8 = 32;
@@ -330,8 +351,16 @@ pub enum Sm5RegType {
     Sampler,
     Resource,
     ConstantBuffer,
+    InputPrimitiveId,
     OutputDepth,
     Null,
+    OutputControlPointId,
+    InputForkInstanceId,
+    InputJoinInstanceId,
+    InputControlPoint,
+    OutputControlPoint,
+    InputPatchConstant,
+    InputDomainPoint,
     UnorderedAccessView,
     ThreadGroupSharedMemory,
     ThreadId,
@@ -351,8 +380,16 @@ impl Sm5RegType {
             REG_SAMPLER => Self::Sampler,
             REG_RESOURCE => Self::Resource,
             REG_CONSTANT_BUFFER => Self::ConstantBuffer,
+            REG_INPUT_PRIMITIVE_ID => Self::InputPrimitiveId,
             REG_OUTPUT_DEPTH => Self::OutputDepth,
             REG_NULL => Self::Null,
+            REG_OUTPUT_CONTROL_POINT_ID => Self::OutputControlPointId,
+            REG_INPUT_FORK_INSTANCE_ID => Self::InputForkInstanceId,
+            REG_INPUT_JOIN_INSTANCE_ID => Self::InputJoinInstanceId,
+            REG_INPUT_CONTROL_POINT => Self::InputControlPoint,
+            REG_OUTPUT_CONTROL_POINT => Self::OutputControlPoint,
+            REG_INPUT_PATCH_CONSTANT => Self::InputPatchConstant,
+            REG_INPUT_DOMAIN_POINT => Self::InputDomainPoint,
             REG_UNORDERED_ACCESS_VIEW => Self::UnorderedAccessView,
             REG_TGSM => Self::ThreadGroupSharedMemory,
             REG_THREAD_ID => Self::ThreadId,
@@ -397,11 +434,24 @@ pub enum Sm5Opcode {
     DclOutputSgv,
     DclOutputSiv,
     DclTemps,
+    DclIndexRange,
     DclThreadGroup,
     DclGsInputPrimitive,
     DclOutputTopology,
     DclMaxOutputVertexCount,
     DclGsInstanceCount,
+    DclInputControlPointCount,
+    DclOutputControlPointCount,
+    DclTessellatorDomain,
+    DclTessellatorPartitioning,
+    DclTessellatorOutputPrimitive,
+    DclHsMaxTessfactor,
+    DclHsForkPhaseInstanceCount,
+    DclHsJoinPhaseInstanceCount,
+    HsDecls,
+    HsControlPointPhase,
+    HsForkPhase,
+    HsJoinPhase,
     EmitThenCut,
     DclStream,
     Emit,
@@ -1257,7 +1307,20 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_DCL_OUTPUT_SGV => Sm5Opcode::DclOutputSgv,
         SM5_OP_DCL_OUTPUT_SIV => Sm5Opcode::DclOutputSiv,
         SM5_OP_DCL_TEMPS => Sm5Opcode::DclTemps,
+        SM5_OP_DCL_INDEX_RANGE => Sm5Opcode::DclIndexRange,
         SM5_OP_DCL_GLOBAL_FLAGS => Sm5Opcode::DclGlobalFlags,
+        SM5_OP_HS_DECLS => Sm5Opcode::HsDecls,
+        SM5_OP_HS_CONTROL_POINT_PHASE => Sm5Opcode::HsControlPointPhase,
+        SM5_OP_HS_FORK_PHASE => Sm5Opcode::HsForkPhase,
+        SM5_OP_HS_JOIN_PHASE => Sm5Opcode::HsJoinPhase,
+        SM5_OP_DCL_INPUT_CONTROL_POINT_COUNT => Sm5Opcode::DclInputControlPointCount,
+        SM5_OP_DCL_OUTPUT_CONTROL_POINT_COUNT => Sm5Opcode::DclOutputControlPointCount,
+        SM5_OP_DCL_TESS_DOMAIN => Sm5Opcode::DclTessellatorDomain,
+        SM5_OP_DCL_TESS_PARTITIONING => Sm5Opcode::DclTessellatorPartitioning,
+        SM5_OP_DCL_TESS_OUTPUT_PRIMITIVE => Sm5Opcode::DclTessellatorOutputPrimitive,
+        SM5_OP_DCL_HS_MAX_TESSFACTOR => Sm5Opcode::DclHsMaxTessfactor,
+        SM5_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT => Sm5Opcode::DclHsForkPhaseInstanceCount,
+        SM5_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT => Sm5Opcode::DclHsJoinPhaseInstanceCount,
         SM5_OP_RCP => Sm5Opcode::Rcp,
         SM5_OP_COUNTBITS => Sm5Opcode::Countbits,
         SM5_OP_FIRSTBIT_HI => Sm5Opcode::FirstbitHi,
@@ -1499,6 +1562,15 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
         let mut scalar_args = Vec::new();
         match opcode {
             Sm5Opcode::DclGlobalFlags
+            | Sm5Opcode::HsDecls
+            | Sm5Opcode::HsControlPointPhase
+            | Sm5Opcode::HsForkPhase
+            | Sm5Opcode::HsJoinPhase
+            | Sm5Opcode::DclInputControlPointCount
+            | Sm5Opcode::DclOutputControlPointCount
+            | Sm5Opcode::DclTessellatorDomain
+            | Sm5Opcode::DclTessellatorPartitioning
+            | Sm5Opcode::DclTessellatorOutputPrimitive
             | Sm5Opcode::Ret
             | Sm5Opcode::Emit
             | Sm5Opcode::Cut
@@ -1514,7 +1586,19 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             | Sm5Opcode::DclGsInputPrimitive
             | Sm5Opcode::DclOutputTopology
             | Sm5Opcode::DclMaxOutputVertexCount
-            | Sm5Opcode::DclGsInstanceCount => {
+            | Sm5Opcode::DclGsInstanceCount
+            | Sm5Opcode::DclHsMaxTessfactor
+            | Sm5Opcode::DclHsForkPhaseInstanceCount
+            | Sm5Opcode::DclHsJoinPhaseInstanceCount => {
+                while cursor < inst_end {
+                    scalar_args.push(words[cursor]);
+                    cursor += 1;
+                }
+            }
+            Sm5Opcode::DclIndexRange => {
+                if cursor < inst_end {
+                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                }
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
                     cursor += 1;
