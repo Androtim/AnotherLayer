@@ -148,7 +148,7 @@
 
           <article class="feature-block accent-cyan">
             <h3>Vulkan 1.4, DXR &amp; Live Memory</h3>
-            <p>Translates DirectX 12—including DXR 1.0/1.1, Mesh Shaders, VRS/HDR, and Sparse/Depth-Bounds—to Vulkan 1.4 with live <code>VK_EXT_memory_budget</code> control.</p>
+            <p>Translates DirectX 12 (including DXR 1.0/1.1, Mesh Shaders, VRS/HDR, and Sparse/Depth-Bounds) to Vulkan 1.4 with live <code>VK_EXT_memory_budget</code> control.</p>
           </article>
 
           <article class="feature-block accent-emerald">
@@ -286,10 +286,10 @@
               <summary>What the 86 checks &amp; Build 2 (Entry #56) cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>Build 2 Landmarks (Entry #56):</strong> 22 unmodified external MIT Microsoft DirectX 12 apps live on Vulkan 1.4—18 across both Windows and Linux (11 raster/compute/GS, 3 Modern Rendering Trio VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds Quartet apps), plus 2 Hardware DXR 1.0/1.1 ray tracing apps and 2 DX12 Ultimate Mesh Shader apps on RTX 4060 Ti, with pure-Rust <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
+                  <li><strong>Build 2 Landmarks (Entry #56):</strong> 22 unmodified external MIT Microsoft DirectX 12 apps live on Vulkan 1.4: 18 across both Windows and Linux (11 raster/compute/GS, 3 Modern Rendering Trio VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds Quartet apps), plus 2 Hardware DXR 1.0/1.1 ray tracing apps and 2 DX12 Ultimate Mesh Shader apps on RTX 4060 Ti, with pure-Rust <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
                   <li><strong>LayerBench v0.4.0 &amp; Heavy:</strong> 102/102 checks passing on Windows and Linux AMD RADV (CachyOS RX 6600) plus 2.28M-triangle Heavy Citadel (151.3 FPS 1080p / 51.7 FPS 4K).</li>
                   <li><strong>PE64, D3D12 &amp; Shaders:</strong> Maps W^X sections, compiles HLSL/DXBC/DXIL/RDNA2 to SPIR-V 1.5 with persistent disk caching, and drives live Vulkan 1.4 queues and swapchains.</li>
-                  <li><strong>Test Suite &amp; Audio/Input:</strong> 523 Windows and 545 Linux tests passing, 46 merged community PRs, 48 kHz audio, GameInput/XInput/evdev/Wayland pointer input, and 30-minute memory surge recovery.</li>
+                  <li><strong>Test Suite &amp; Audio/Input:</strong> 523 Windows and 545 Linux tests passing, 47 merged community PRs, 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev/Wayland pointer input, and 30-minute memory surge recovery.</li>
                 </ul>
               </div>
             </details>
@@ -327,7 +327,7 @@
                 <td class="hw-os">Linux Wayland (RADV)</td>
                 <td class="hw-gpu"><strong>AMD Radeon RX 6600 8 GB</strong><span class="hw-sub">Vulkan 1.4.363</span></td>
                 <td class="hw-tester"><code>@arthurvanl</code></td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench v0.4 102/102, 4K RT (SSIM 1.0000), PRs #57–#58 (&lt;0.2% jitter)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench v0.4 102/102, 4K RT (SSIM 1.0000), PRs #57–#59 (&lt;0.2% jitter, ALSA)</td>
               </tr>
               <tr>
                 <td class="hw-os">Windows 11 Pro 25H2</td>

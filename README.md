@@ -4,7 +4,7 @@
 
 **AnotherLayer** is an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
 
-> **Naming & Beta Releases:** The project name is **AnotherLayer**, with public beta releases named **`AnotherLayer Build 1`**, **`Build 2`**, **`Build 3`**, and so on via [`progress/config.json`](./progress/config.json). Workspace crates and CLI binaries use the `al-*` prefix (`al-core`, `al-run`, etc.).
+> **Naming & Alpha Releases:** The project name is **AnotherLayer**, with public alpha releases named **`AnotherLayer Build 1`**, **`Build 2`**, **`Build 3`**, and so on via [`progress/config.json`](./progress/config.json). Workspace crates and CLI binaries use the `al-*` prefix (`al-core`, `al-run`, etc.).
 
 ## Workspace Layout
 
@@ -22,7 +22,7 @@
 ## Progress Tracking & Live Dashboard (`progress/` & `site/`)
 
 - [`progress/config.json`](./progress/config.json) — Display branding (`display_name`, `release_name: "AnotherLayer"`, `first_beta_release: "AnotherLayer Build 1"`), current milestone stage, and hardware rig definitions.
-- [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
+- [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** alpha, followed by `Build 2`, `Build 3`, ...).
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
 - [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `al-rhi` + `al-bench`.
 - Main Website: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)** — published from [`site/`](./site/index.html) (product overview, LayerBench benchmarks, hardware matrix, and quick-start).
@@ -93,7 +93,7 @@ cargo deny check licenses
 ## Architecture, Documentation & Starter Issues
 
 - **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)** — *How AnotherLayer works*: 12-page visual guide with vector diagrams, "Why on Windows vs. Linux" overview, and trade-off takeaways (`AL-ARCH-001`, Rev 2.2).
-- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)** — *Verified rigs & Build 1/2 snapshot*: 3-page summary across 10 Windows & Linux GPUs, 22 MS DX12 apps (incl. DXR 1.0/1.1, Mesh Shaders, VRS/HDR & Quartet), 523 Win / 545 Linux tests, and 46 community PRs (`AL-SUM-002`, Rev 2.2).
+- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)** — *Verified rigs & Build 1/2 snapshot*: 3-page summary across 10 Windows & Linux GPUs, 22 MS DX12 apps (incl. DXR 1.0/1.1, Mesh Shaders, VRS/HDR & Quartet), 523 Win / 545 Linux tests, and 47 community PRs (`AL-SUM-002`, Rev 2.2).
 - **[Architecture Decision Records (`docs/decisions/`)](./docs/decisions/README.md)** — *Why key design choices were made* (zero dependencies, shared Vulkan 1.4 core, closed-loop VRAM, native PE64 loader).
 - **[Chronological Progress Log (`progress/devlog/` & `https://anotherlayer.dev/progress/`)](./progress/devlog/README.md)** — Daily verified engineering updates and live milestone tracker (also indexed in [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md)).
 - **[`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md)** — Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).

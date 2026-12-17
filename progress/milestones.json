@@ -270,7 +270,7 @@
       "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "Verified NVIDIA, AMD (Windows + Linux Mesa RADV), and D3D12/Vulkan parity with repeatable 720p-4K FPS, frame-pacing, and visual parity checks.",
-      "summary": "Stage 9 (M8) COMPLETE! Multi-vendor verification across Windows & Linux NVIDIA (RTX 3060, 3060 Ti, 3070, 3070 Laptop, 4060 Ti, 4070, 5090) and AMD (Linux RX 6600 Mesa RADV & Windows RX 6800 Wave64), @PEVsufferer PR #25 (RDNA2 MIMG NSA decoding & parallel test isolation), @Duty188 PR #26 (bit-exact D3D12<->Vulkan gradient triangle & textured quad parity, SSIM 1.000000), and Entry #41 live interactive windowed LayerBench.exe execution + 720p-4K matrix (351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON — 89-94% of native DX12).",
+      "summary": "Stage 9 (M8) COMPLETE! Multi-vendor verification across Windows & Linux NVIDIA (RTX 3060, 3060 Ti, 3070, 3070 Laptop, 4060 Ti, 4070, 5090) and AMD (Linux RX 6600 Mesa RADV & Windows RX 6800 Wave64), @PEVsufferer PR #25 (RDNA2 MIMG NSA decoding & parallel test isolation), @Duty188 PR #26 (bit-exact D3D12<->Vulkan gradient triangle & textured quad parity, SSIM 1.000000), and Entry #41 live interactive windowed LayerBench.exe execution + 720p-4K matrix (351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON, 89-94% of native DX12).",
       "exit_criteria": "Full regression and N >= 3 paired ABBA FPS + 1% low frame-pacing benchmarks green across NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with 4K RT OFF/ON visual parity SSIM >= 0.990.",
       "gates": [
         {
@@ -291,11 +291,11 @@
     },
     {
       "id": "M9",
-      "title": "First Public Beta (AnotherLayer Build 1)",
+      "title": "First Public Alpha (AnotherLayer Build 1)",
       "target_brand": "AnotherLayer",
       "status": "pass",
-      "plain_description": "AnotherLayer Build 1 is live! Automated Windows + Linux release packaging, checksums, release notes, and public beta rollout.",
-      "summary": "Stage 10 (M9) COMPLETE — AnotherLayer Build 1 is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-1! Automated Windows .zip + Linux .tar.gz + SHA256SUMS.txt release workflow (.github/workflows/release.yml), LICENSE v1.0 & policy checks green, LayerBench v0.3.0 86/86 full-HLE verification, and public release notes published.",
+      "plain_description": "AnotherLayer Build 1 is live! Automated Windows + Linux release packaging, checksums, release notes, and public alpha rollout.",
+      "summary": "Stage 10 (M9) COMPLETE: AnotherLayer Build 1 is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-1! Automated Windows .zip + Linux .tar.gz + SHA256SUMS.txt release workflow (.github/workflows/release.yml), LICENSE v1.0 & policy checks green, LayerBench v0.3.0 86/86 full-HLE verification, and public release notes published.",
       "exit_criteria": "Automated reproducible release build, LICENSE v1.0 manifest verification, launcher support, release notes, and maintainer tag for AnotherLayer Build 1 (followed by Build 2, Build 3, ...).",
       "gates": [
         {
@@ -307,9 +307,9 @@
         },
         {
           "id": "M9-G2",
-          "label": "Public Beta Cutover (AnotherLayer Build 1)",
+          "label": "Public Alpha Cutover (AnotherLayer Build 1)",
           "status": "pass",
-          "acceptance_criteria": "Publish release notes and tag the AnotherLayer Build 1 public beta (followed by Build 2, Build 3, ...).",
+          "acceptance_criteria": "Publish release notes and tag the AnotherLayer Build 1 public alpha (followed by Build 2, Build 3, ...).",
           "evidence": "Published live AnotherLayer Build 1 GitHub Release (https://github.com/Androtim/AnotherLayer/releases/tag/build-1) following Entry #41 (live interactive windowed LayerBench.exe + 720p-4K matrix), PR #25 (@PEVsufferer), PR #26 (@Duty188), and all M0-M8 hardware verifications."
         }
       ]

@@ -151,7 +151,7 @@
       stage: "Stage 7 (M6)",
       path: "traces/m6-async-endurance-hardware.json",
       defaultTick: 25,
-      desc: "Live 120-second (7,241-frame) RTX 4060 Ti Async Compute (QF=2) + MipStreamManager endurance run — dynamic mip eviction and 2/2 full mip0 recoveries under +1,600 MiB external surges.",
+      desc: "Live 120-second (7,241-frame) RTX 4060 Ti Async Compute (QF=2) + MipStreamManager endurance run: dynamic mip eviction and 2/2 full mip0 recoveries under +1,600 MiB external surges.",
     },
     {
       id: "m6_boot",
@@ -210,7 +210,7 @@
       stage: "Stage 6 (M5)",
       path: "traces/m5-30min-soak-hardware.json",
       defaultTick: 4,
-      desc: "Live 30-minute unattended RTX 4060 Ti soak across 6 back-to-back 1.9 GB external memory surges — sheds idle slabs smoothly, recovers 6/6 times, and holds +0.0000 MiB/min drift.",
+      desc: "Live 30-minute unattended RTX 4060 Ti soak across 6 back-to-back 1.9 GB external memory surges: sheds idle slabs smoothly, recovers 6/6 times, and holds +0.0000 MiB/min drift.",
     },
     {
       id: "m5_soak",
@@ -228,7 +228,7 @@
       quick: true,
       stage: "Stage 4 (M3)",
       path: "traces/m4-4k-parity-hardware.json",
-      desc: "Full 3840x2160 (8.29M pixels) RT OFF vs RT ON (inline RayQuery BLAS/TLAS) comparison on RTX 4060 Ti — both passes hit SSIM 1.000000 with 0.783 ms RT ON GPU execution.",
+      desc: "Full 3840x2160 (8.29M pixels) RT OFF vs RT ON (inline RayQuery BLAS/TLAS) comparison on RTX 4060 Ti: both passes hit SSIM 1.000000 with 0.783 ms RT ON GPU execution.",
     },
     {
       id: "m3",
@@ -238,7 +238,7 @@
       stage: "Stage 4 (M3)",
       path: "traces/m3-live-vram-pressure.json",
       defaultTick: 24,
-      desc: "Live 1-minute RTX 4060 Ti test while another app uses 1.9 GB of video memory — frees unused pool slabs automatically and bounces back to 100% once load clears.",
+      desc: "Live 1-minute RTX 4060 Ti test while another app uses 1.9 GB of video memory: frees unused pool slabs automatically and bounces back to 100% once load clears.",
     },
     {
       id: "m0",
@@ -247,7 +247,7 @@
       stage: "Stage 1 (M0)",
       path: "traces/m0-adaptive-vram-trace.json",
       defaultTick: 34,
-      desc: "Simulated stress test showing another app using over 2 GB of video memory — the adaptive memory manager adjusts smoothly and recovers automatically.",
+      desc: "Simulated stress test showing another app using over 2 GB of video memory: the adaptive memory manager adjusts smoothly and recovers automatically.",
     },
   ];
 
@@ -268,7 +268,7 @@
             ["M5 RenderGraph", "SSIM 0.999995 · 4.56x", "is-violet"],
             ["RDNA2 & Align", "Wave64 · 4096 B", "is-amber"],
           ],
-          chartTitle: "AMD Radeon RX 6600 — Verified Linux Mesa RADV Suite",
+          chartTitle: "AMD Radeon RX 6600: Verified Linux Mesa RADV Suite",
           chartSubtitle: "Reported by @arthurvanl on Linux Wayland (Vulkan 1.4.363) · PRs #8–#14, #16–#18, #20–#23",
           bars: [
             { label: "4K RT ON Parity (3840x2160)", pct: 100, valueText: "SSIM 1.000000 · Pass", tone: "var(--chart-workload)" },
@@ -341,7 +341,7 @@
             ["Wave Target", "Wave64 (true)", "is-violet"],
             ["Vendor Alignment", "4096 B", "is-amber"],
           ],
-          chartTitle: "RX 6600 — 4K RT ON & Shader Parity Breakdown",
+          chartTitle: "RX 6600: 4K RT ON & Shader Parity Breakdown",
           chartSubtitle: "Mesa RADV Vulkan 1.4.363 · VK_EXT_subgroup_size_control=true",
           bars: [
             { label: "4K RT ON RayQuery Parity", pct: 100, valueText: "SSIM 1.000000", tone: "var(--chart-workload)" },
@@ -394,7 +394,7 @@
             ["Watchdog Verdict", "Healthy", "is-violet"],
             ["Vendor Alignment", "4096 B", "is-amber"],
           ],
-          chartTitle: "RX 6600 — 30-Minute Endurance Soak Verification",
+          chartTitle: "RX 6600: 30-Minute Endurance Soak Verification",
           chartSubtitle: "Linux Wayland Mesa RADV (8 GB VRAM) · 6 external pressure surge & recovery cycles",
           bars: [
             { label: "Cycle Recovery Completion", pct: 100, valueText: "6 / 6 cycles recovered", tone: "var(--chart-workload)" },
@@ -443,7 +443,7 @@
             ["al-e2e Frames", "3 / 3 Pass", "is-violet"],
             ["Linux evdev Stack", "PRs #20–#23", "is-amber"],
           ],
-          chartTitle: "RX 6600 — M5 RenderGraph, E2E & Input Verification",
+          chartTitle: "RX 6600: M5 RenderGraph, E2E & Input Verification",
           chartSubtitle: "Mesa RADV Vulkan 1.4.363 + Linux Wayland + evdev gamepad probe",
           bars: [
             { label: "--m5-render-graph Visual Parity", pct: 99.9995, valueText: "SSIM 0.999995", tone: "var(--chart-workload)" },
@@ -501,7 +501,7 @@
             ["Lowest Free Space", "1,356 MiB", "is-amber"],
             ["Recoveries & Slope", "6/6 · +0.0000 MiB/min", "is-violet"],
           ],
-          chartTitle: "NVIDIA RTX 4070 12 GB — 30-Min Adaptive Budget Soak (Nobara Linux 44)",
+          chartTitle: "NVIDIA RTX 4070 12 GB: 30-Min Adaptive Budget Soak (Nobara Linux 44)",
           chartSubtitle: "Verified by @Duty188 · PR #19 live-budget surge scaling across 12 GB VRAM",
           bars: [
             { label: "Peak VRAM Used (of 12 GB class)", pct: 74.3, valueText: "9,130 MiB peak", tone: "var(--chart-used)" },
@@ -555,7 +555,7 @@
             ["Lowest Free Space", "1,356 MiB", "is-amber"],
             ["Recovery Cycles", "2 / 2 · Healthy", "is-violet"],
           ],
-          chartTitle: "NVIDIA RTX 4070 12 GB — 5-Min Adaptive Budget Soak (Nobara Linux 44)",
+          chartTitle: "NVIDIA RTX 4070 12 GB: 5-Min Adaptive Budget Soak (Nobara Linux 44)",
           chartSubtitle: "Verified by @Duty188 · 2/2 surge-and-recovery cycles before 30-min soak",
           bars: [
             { label: "Peak VRAM Used", pct: 74.3, valueText: "9,130 MiB peak", tone: "var(--chart-used)" },
@@ -612,7 +612,7 @@
             ["Watchdog Verdict", "Healthy", "is-violet"],
             ["Telemetry Loss", "rows_lost = 0", "is-amber"],
           ],
-          chartTitle: "NVIDIA RTX 5090 32 GB — 30-Min Endurance Soak (Windows 11 x64)",
+          chartTitle: "NVIDIA RTX 5090 32 GB: 30-Min Endurance Soak (Windows 11 x64)",
           chartSubtitle: "Verified by Community Tester · Driver 621.47 · Commit 516c98c",
           bars: [
             { label: "Recovery Cycles Completed", pct: 100, valueText: "6 / 6 recoveries · PASS", tone: "var(--chart-workload)" },
@@ -672,7 +672,7 @@
             ["Pool Evictions", "100 evictions", "is-amber"],
             ["OLS & Watchdog", "+0.0000 MiB/min · Healthy", "is-violet"],
           ],
-          chartTitle: "NVIDIA RTX 3060 12 GB — 30-Min Endurance Soak (CachyOS Linux)",
+          chartTitle: "NVIDIA RTX 3060 12 GB: 30-Min Endurance Soak (CachyOS Linux)",
           chartSubtitle: "Verified by @chemoc · Driver 620.85.02 · Vulkan 1.4.357",
           bars: [
             { label: "Peak VRAM Used (of 12 GB class)", pct: 66.0, valueText: "8,106.31 MiB peak", tone: "var(--chart-used)" },
@@ -734,7 +734,7 @@
             ["Min Headroom", "1,065.52 MiB", "is-amber"],
             ["OLS & Watchdog", "+0.0000 MiB/min · Healthy", "is-violet"],
           ],
-          chartTitle: "NVIDIA RTX 3070 8 GB — 30-Min Endurance Soak (Windows 11 Pro 25H2)",
+          chartTitle: "NVIDIA RTX 3070 8 GB: 30-Min Endurance Soak (Windows 11 Pro 25H2)",
           chartSubtitle: "Verified by NERO · Ryzen 5 3600 (6C/12T) · Driver 621.47 · Vulkan 1.4.357",
           bars: [
             { label: "Peak VRAM Used (of 7,249 MiB live budget)", pct: 80.2, valueText: "5,815.11 MiB peak (+1,856 MiB surges)", tone: "var(--chart-used)" },
@@ -790,7 +790,7 @@
             ["Mean GPU Time", "299.1 µs", "is-violet"],
             ["Compat Report", "READY (WASAPI + XInput)", "is-amber"],
           ],
-          chartTitle: "NVIDIA RTX 3070 8 GB — Live Window (600 Frames) & System Readiness",
+          chartTitle: "NVIDIA RTX 3070 8 GB: Live Window (600 Frames) & System Readiness",
           chartSubtitle: "Verified by NERO · al-run --demo-window & al-run --compat-report",
           bars: [
             { label: "Steady-State Swapchain Target (600 frames)", pct: 100, valueText: "60.00 AVG FPS · 1% Low 56.41", tone: "var(--chart-workload)" },
@@ -846,7 +846,7 @@
             ["Min Headroom", "3,344.71 MiB", "is-amber"],
             ["OLS & Watchdog", "+0.0000 MiB/min · Healthy", "is-violet"],
           ],
-          chartTitle: "NVIDIA RTX 5090 FE 32 GB — 30-Min Endurance Soak (Windows 11)",
+          chartTitle: "NVIDIA RTX 5090 FE 32 GB: 30-Min Endurance Soak (Windows 11)",
           chartSubtitle: "Verified by smkog · Ryzen 9 9950X3D · Driver 616.92 · Vulkan 1.4.351",
           bars: [
             { label: "Peak VRAM Used (of 31,419 MiB live budget)", pct: 83.7, valueText: "26,309.93 MiB peak (+8,064 MiB surges)", tone: "var(--chart-used)" },
@@ -902,7 +902,7 @@
             ["Mean GPU Time", "406.8 µs", "is-violet"],
             ["Compat Report", "READY (31,419 MiB)", "is-amber"],
           ],
-          chartTitle: "NVIDIA RTX 5090 FE 32 GB — Live Window (600 Frames) & System Readiness",
+          chartTitle: "NVIDIA RTX 5090 FE 32 GB: Live Window (600 Frames) & System Readiness",
           chartSubtitle: "Verified by smkog · al-run --demo-window & al-run --compat-report",
           bars: [
             { label: "Steady-State Swapchain Target (600 frames)", pct: 100, valueText: "60.00 AVG FPS · 1% Low 59.41", tone: "var(--chart-workload)" },
@@ -958,7 +958,7 @@
             ["Min Headroom", "1,931.52 MiB", "is-amber"],
             ["OLS & Watchdog", "+0.0000 MiB/min · Healthy", "is-violet"],
           ],
-          chartTitle: "AMD Radeon RX 6800 16 GB — 30-Min Endurance Soak (Windows 11)",
+          chartTitle: "AMD Radeon RX 6800 16 GB: 30-Min Endurance Soak (Windows 11)",
           chartSubtitle: "Verified by vl4d · Ryzen 9 7900X (64 GB RAM) · Driver 32.0.21045.29003 · Vulkan 1.4.315",
           bars: [
             { label: "Peak VRAM Used (of 15,569.21 MiB live budget)", pct: 81.6, valueText: "12,700.89 MiB peak (+3,968.0 MiB surges)", tone: "var(--chart-used)" },
@@ -1014,7 +1014,7 @@
             ["Subgroup / Align", "Native Wave64 · 16B UBO", "is-blue"],
             ["Compat Report", "READY (HW RayQuery)", "is-amber"],
           ],
-          chartTitle: "AMD Radeon RX 6800 16 GB — Live Window (1,959 Frames) & Native Wave64 Readiness",
+          chartTitle: "AMD Radeon RX 6800 16 GB: Live Window (1,959 Frames) & Native Wave64 Readiness",
           chartSubtitle: "Verified by vl4d · al-run --demo-window & al-run --compat-report",
           bars: [
             { label: "Live Swapchain Presentation (1,959 frames)", pct: 100, valueText: "1,959 frames · 63.0 µs mean GPU · clean_shutdown=true", tone: "var(--chart-workload)" },
@@ -1071,7 +1071,7 @@
             ["Min Headroom", "864.68 MiB", "is-amber"],
             ["OLS & Watchdog", "+0.0000 MiB/min · Healthy", "is-violet"],
           ],
-          chartTitle: "NVIDIA RTX 3070 Laptop GPU 8 GB — 30-Min Endurance Soak (Windows 11)",
+          chartTitle: "NVIDIA RTX 3070 Laptop GPU 8 GB: 30-Min Endurance Soak (Windows 11)",
           chartSubtitle: "Verified by Praisser · Ryzen 7 6800H (16 GB RAM) · Vulkan 1.4.357 · D3D12 SM 6.7",
           bars: [
             { label: "Peak VRAM Used (of 7,250.0 MiB live budget)", pct: 86.5, valueText: "6,268.40 MiB peak (+1,920.0 MiB surges)", tone: "var(--chart-used)" },
@@ -1127,7 +1127,7 @@
             ["VRAM Budget", "7,250.0 MiB", "is-blue"],
             ["Audio / Input", "WASAPI + XInput", "is-amber"],
           ],
-          chartTitle: "NVIDIA RTX 3070 Laptop GPU 8 GB — Compatibility Readiness (--compat-report)",
+          chartTitle: "NVIDIA RTX 3070 Laptop GPU 8 GB: Compatibility Readiness (--compat-report)",
           chartSubtitle: "Verified by Praisser · al-run --compat-report READY",
           bars: [
             { label: "Vulkan 1.4.357 + Inline Hardware RT", pct: 100, valueText: "Wave32 · hardware_ray_query · 7,250.0 MiB budget", tone: "var(--chart-workload)" },
@@ -1280,7 +1280,7 @@
     for (const r of runs) {
       const opt = document.createElement("option");
       opt.value = r.id;
-      opt.textContent = r.stage ? `${r.stage} — ${r.label}` : r.label;
+      opt.textContent = r.stage ? `${r.stage}: ${r.label}` : r.label;
       if (r.id === activeRunId) opt.selected = true;
       selectEl.appendChild(opt);
     }
@@ -1568,7 +1568,7 @@
         ? ["Recoveries & Leak Slope", `${m30.recovery_cycles_completed}/${m30.recovery_cycles_target} · ${m30.watchdog_steady_state_ols_slope_mib_per_min >= 0 ? "+" : ""}${m30.watchdog_steady_state_ols_slope_mib_per_min.toFixed(4)} MiB/min`, "is-violet"]
         : m5s
         ? ["Recoveries & ABBA", `${m5s.recovery_cycles_completed}/${m5s.recovery_cycles_target} · ${Math.abs(data.abba_benchmark?.vram_delta_pct || 93.75).toFixed(1)}% saved`, "is-violet"]
-        : ["Full Auto-Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Step ${sum.recovery_tick}` : "—", "is-violet"];
+        : ["Full Auto-Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Step ${sum.recovery_tick}` : "-", "is-violet"];
       stats = [
         [run.id === "m0" ? "Simulated Memory Limit" : "Available Video Memory", formatPlainGbMb(budgetVal), "is-blue"],
         ["Peak Memory Used", formatPlainGbMb(sum.peak_vram_mib || 0), "is-emerald"],
@@ -1965,7 +1965,7 @@
       const k30 = b.keyframes?.[1]?.ssim || 0.99996;
       const k59 = b.keyframes?.[2]?.ssim || 0.999971;
       return {
-        title: "M6 60-Frame Full-Stack Boot — Phase & Timing Breakdown",
+        title: "M6 60-Frame Full-Stack Boot: Phase & Timing Breakdown",
         subtitle: `${b.crates_united} crates united · ${b.frames_presented} frames (${b.width}x${b.height}) · ${b.total_wall_ms.toFixed(1)} ms total wall`,
         bars: [
           { label: "Frame 0 Keyframe SSIM", pct: k0 * 100, valueText: `SSIM ${k0.toFixed(6)}`, tone: "var(--chart-workload)" },
@@ -2183,7 +2183,7 @@
     if (selectedBadge) selectedBadge.textContent = `Showing: ${rig.label}`;
     if (titleEl) titleEl.textContent = rig.label;
     if (osPill) osPill.textContent = `${rig.os || "Windows + Linux"} · Target Hardware`;
-    if (descEl) descEl.textContent = "Upcoming multi-vendor hardware target — community hardware reports are welcomed as we build toward Stage 9 (M8) multi-vendor parity.";
+    if (descEl) descEl.textContent = "Upcoming multi-vendor hardware target: community hardware reports are welcomed as we build toward Stage 9 (M8) multi-vendor parity.";
     if (bar) bar.classList.add("hidden");
 
     setTelemetrySurfaceMode("upcoming");
@@ -2533,9 +2533,9 @@
     const heroTitle = document.getElementById("hero-title");
     if (isBetaActive) {
       eyebrow.textContent = `${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
-      heroTitle.textContent = `${firstBeta} — Working Beta`;
+      heroTitle.textContent = `${firstBeta} - Public Alpha`;
     } else {
-      eyebrow.textContent = `${brand} · Next beta: ${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
+      eyebrow.textContent = `${brand} · Next alpha: ${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
       heroTitle.textContent = `Building ${brand} from scratch`;
     }
 
@@ -2652,7 +2652,7 @@
       { id: "M6", label: "First Boot & Early Rendering", state: "pending", sub: "M6 · Upcoming" },
       { id: "M7", label: "Full Graphics, Audio & Stability Fixes", state: "pending", sub: "M7 · Upcoming" },
       { id: "M8", label: "Multi-Vendor Parity & Performance Tuning", state: "pending", sub: "M8 · Upcoming" },
-      { id: "M9", label: `First Public Beta (${firstBeta})`, state: "pending", sub: "M9 · Upcoming" },
+      { id: "M9", label: `First Public Alpha (${firstBeta})`, state: "pending", sub: "M9 · Upcoming" },
     ];
   }
 
@@ -2786,7 +2786,7 @@
         for (const v of entry.verified) {
           const li = el("li");
           li.appendChild(el("code", null, v.command));
-          li.appendChild(document.createTextNode(` — ${v.result}`));
+          li.appendChild(document.createTextNode(`: ${v.result}`));
           vList.appendChild(li);
         }
         verSec.appendChild(vList);
@@ -2847,7 +2847,7 @@
       titleRow.appendChild(el("span", `stage-code mono is-${m.status}`, m.id));
       titleRow.appendChild(el("h2", "roadmap-title", m.title));
       if (m.id === (STATE.config?.beta_milestone || "M9")) {
-        titleRow.appendChild(el("span", "pill pill-blue", "Build 1 Beta Target"));
+        titleRow.appendChild(el("span", "pill pill-blue", "Build 1 Alpha Target"));
       }
       head.appendChild(titleRow);
 
@@ -3306,7 +3306,7 @@
     const descEl = document.getElementById("health-card-desc");
     if (!grid || !rawBody) return;
 
-    if (titleEl) titleEl.textContent = `System Health Check — ${comm.shortTitle}`;
+    if (titleEl) titleEl.textContent = `System Health Check: ${comm.shortTitle}`;
     if (descEl) descEl.textContent = `Verified hardware results reported on ${comm.osBadge}.`;
     if (pill) {
       pill.textContent = "Hardware Verified";
@@ -3365,8 +3365,8 @@
     const descEl = document.getElementById("health-card-desc");
     if (!grid || !rawBody) return;
 
-    if (titleEl) titleEl.textContent = "System Health Check — NVIDIA RTX 4060 Ti 8 GB";
-    if (descEl) descEl.textContent = `Snapshot from ${run?.label || "selected run"} — checking program loading, memory pools, frame timing, and zero lost test logs.`;
+    if (titleEl) titleEl.textContent = "System Health Check: NVIDIA RTX 4060 Ti 8 GB";
+    if (descEl) descEl.textContent = `Snapshot from ${run?.label || "selected run"}: checking program loading, memory pools, frame timing, and zero lost test logs.`;
 
     grid.innerHTML = "";
     rawBody.innerHTML = "";
@@ -3650,10 +3650,10 @@
       const vk = flight.hardware_probe.vulkan;
       const dx = flight.hardware_probe.d3d12 || {};
       const pairs = [
-        ["Vulkan Device", vk.device_name || "—"],
-        ["Vulkan API", vk.api_version || "—"],
-        ["Vendor / Device ID", `${vk.vendor_id || "—"} / ${vk.device_id || "—"}`],
-        ["D3D12 Shader Model", dx.shader_model || "—"],
+        ["Vulkan Device", vk.device_name || "-"],
+        ["Vulkan API", vk.api_version || "-"],
+        ["Vendor / Device ID", `${vk.vendor_id || "-"} / ${vk.device_id || "-"}`],
+        ["D3D12 Shader Model", dx.shader_model || "-"],
         ["DXGI Budget", formatPlainBytesGbMb(vk.memory_budget_bytes || 0)],
       ];
       for (const [k, v] of pairs) {
@@ -3705,7 +3705,7 @@
         tr.appendChild(el("td", "mono", ev.seq));
         tr.appendChild(el("td", "mono", ev.domain));
         tr.appendChild(el("td", "mono", ev.kind));
-        tr.appendChild(el("td", "mono", ev.duration_us !== null && ev.duration_us !== undefined ? `${ev.duration_us} µs` : "—"));
+        tr.appendChild(el("td", "mono", ev.duration_us !== null && ev.duration_us !== undefined ? `${ev.duration_us} µs` : "-"));
         tr.appendChild(el("td", null, ev.message));
         evTbody.appendChild(tr);
       }
@@ -3763,7 +3763,7 @@
         ? "Live RTX 4060 Ti telemetry across Stages M0-M7 (Full-Stack, Meshlet+LOD, RT Hybrid, TAA+IBL, HDR+DRS, 4K RT)"
         : comm
         ? comm.summaryLine
-        : "Upcoming multi-vendor target — submit hardware results on GitHub";
+        : "Upcoming multi-vendor target: submit hardware results on GitHub";
       card.appendChild(el("div", "rig-card-summary", summaryText));
 
       const badges = el("div", "rig-card-badges");

@@ -6,14 +6,14 @@
   "beta_series": "Build 1, Build 2, ...",
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
-  "current_stage": "M9 (Stage 10) Complete — AnotherLayer Build 1 Live",
-  "status_note": "AnotherLayer Build 1 is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-1 (10/10 Stages Complete — M0–M9 Done)! Pre-built Windows (.zip) and Linux (.tar.gz) archives + SHA256SUMS.txt are available via .github/workflows/release.yml with no Rust toolchain needed. Highlights: Entry #41 live interactive windowed LayerBench.exe (60 Mailbox frames, 0 leaks/errors, 86/86 checks PASS, 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON = 89–94% of native DX12), PR #25 (@PEVsufferer RDNA2 MIMG NSA decoding), and PR #26 (@Duty188 bit-exact D3D12<->Vulkan parity, SSIM 1.000000).",
-  "plain_status_note": "AnotherLayer Build 1 is now live (10 of 10 stages complete)! Grab the pre-built Windows (.zip) or Linux (.tar.gz) download on GitHub Releases to test with zero Rust setup needed. Includes live desktop window rendering of LayerBench.exe (up to 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON — 89–94% of native DX12, 86/86 checks passing) plus PR #25 (@PEVsufferer) and PR #26 (@Duty188).",
+  "current_stage": "M9 (Stage 10) Complete - AnotherLayer Build 1 Live",
+  "status_note": "AnotherLayer Build 1 is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-1 (10/10 Stages Complete, M0-M9 Done)! Pre-built Windows (.zip) and Linux (.tar.gz) archives + SHA256SUMS.txt are available via .github/workflows/release.yml with no Rust toolchain needed. Highlights: Entry #41 live interactive windowed LayerBench.exe (60 Mailbox frames, 0 leaks/errors, 86/86 checks PASS, 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON = 89-94% of native DX12), PR #25 (@PEVsufferer RDNA2 MIMG NSA decoding), and PR #26 (@Duty188 bit-exact D3D12<->Vulkan parity, SSIM 1.000000).",
+  "plain_status_note": "AnotherLayer Build 1 is now live (10 of 10 stages complete)! Grab the pre-built Windows (.zip) or Linux (.tar.gz) download on GitHub Releases to test with zero Rust setup needed. Includes live desktop window rendering of LayerBench.exe (up to 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON, 89-94% of native DX12, 86/86 checks passing) plus PR #25 (@PEVsufferer) and PR #26 (@Duty188).",
   "repo_visibility": "public",
   "contact_email": "contact@anotherlayer.dev",
   "planned_public_domain": "anotherlayer.dev",
   "hosting_provider": "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)",
-  "brand_transition_rule": "Official project name is AnotherLayer; public beta releases are named AnotherLayer Build 1, Build 2, Build 3, etc. starting at M9.",
+  "brand_transition_rule": "Official project name is AnotherLayer; public alpha releases are named AnotherLayer Build 1, Build 2, Build 3, etc. starting at M9.",
   "verification_rigs": [
     {
       "id": "rig1-nvidia",
@@ -42,7 +42,7 @@
           "quick": true,
           "stage": "Stage 9 (M8)",
           "path": "traces/m8-entry41-windowed-exec-hardware.json",
-          "desc": "Stage 9 (M8 Entry #41 — Build 1 Alpha Finale) live interactive windowed external PE64 execution (al-run --exec LayerBench.exe --guest-args \"--interactive\" --max-frames 60 --capture) and 720p–4K Native vs AnotherLayer matrix on RTX 4060 Ti: renders 60 live Win32 VK_KHR_win32_surface Mailbox frames (1280x720, 921,600 non-black capture px, exit_code=0, 0 HLE/Vulkan errors, 0 COM leaks), re-passes 8/8 suites & 86/86 checks under host_dx_passthrough=false, and completes 720p/1080p/1440p/4K RT OFF & RT ON parity (4K 351.6 FPS RT OFF / 297.0 FPS RT ON, SSIM=0.9819 / 0.9415)."
+          "desc": "Stage 9 (M8 Entry #41, Build 1 Alpha Finale) live interactive windowed external PE64 execution (al-run --exec LayerBench.exe --guest-args \"--interactive\" --max-frames 60 --capture) and 720p–4K Native vs AnotherLayer matrix on RTX 4060 Ti: renders 60 live Win32 VK_KHR_win32_surface Mailbox frames (1280x720, 921,600 non-black capture px, exit_code=0, 0 HLE/Vulkan errors, 0 COM leaks), re-passes 8/8 suites & 86/86 checks under host_dx_passthrough=false, and completes 720p/1080p/1440p/4K RT OFF & RT ON parity (4K 351.6 FPS RT OFF / 297.0 FPS RT ON, SSIM=0.9819 / 0.9415)."
         },
         {
           "id": "m8_dxgi_vk_window",
@@ -232,7 +232,7 @@
           "stage": "Stage 7 (M6)",
           "path": "traces/m6-async-endurance-hardware.json",
           "defaultTick": 25,
-          "desc": "Live 120-second (7,241-frame) RTX 4060 Ti Async Compute (QF=2) + MipStreamManager endurance run — dynamic mip eviction and 2/2 full mip0 recoveries under +1,600 MiB external surges."
+          "desc": "Live 120-second (7,241-frame) RTX 4060 Ti Async Compute (QF=2) + MipStreamManager endurance run: dynamic mip eviction and 2/2 full mip0 recoveries under +1,600 MiB external surges."
         }
       ],
       "runtime_fps_status": "in_progress",

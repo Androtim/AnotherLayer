@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AnotherLayer — How It Works (Architecture &amp; Engineering Handbook)</title>
+  <title>AnotherLayer: How It Works (Architecture &amp; Engineering Handbook)</title>
   <style>
     :root {
       --bg: #FAF9F6;
@@ -526,13 +526,13 @@
     <div class="cover-hero">
       <div>
         <span class="cover-eyebrow">System Architecture Guide</span>
-        <h1 class="cover-title">AnotherLayer —<br/>How It Works</h1>
+        <h1 class="cover-title">AnotherLayer:<br/>How It Works</h1>
         <p class="cover-sub">
           A source-available 64-bit compatibility layer written from scratch in pure Rust that lets Windows programs and DirectX 12 graphics run natively on Windows and Linux via Vulkan 1.4.
         </p>
         <div class="cover-note">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
-          Plain-English guide to every subsystem — from loading an executable to rendering 4K frames.
+          Plain-English guide to every subsystem, from loading an executable to rendering 4K frames.
         </div>
       </div>
 
@@ -578,7 +578,7 @@
       </div>
       <div class="pillar teal">
         <div class="pillar-num">0 External Dependencies</div>
-        <p class="pillar-desc">Uses only the Rust standard library across the entire engine—keeping builds fast, compact, and straightforward to audit.</p>
+        <p class="pillar-desc">Uses only the Rust standard library across the entire engine, keeping builds fast, compact, and straightforward to audit.</p>
       </div>
       <div class="pillar emerald">
         <div class="pillar-num">Windows &amp; Linux Vulkan 1.4</div>
@@ -616,7 +616,7 @@
 
       <div class="title-block">
         <h1>Handbook Contents &amp; Architecture Tracks</h1>
-        <p class="takeaway">Ten focused chapters organized into three tracks—jump straight to how apps launch, how graphics and video memory scale, or how everything is verified.</p>
+        <p class="takeaway">Ten focused chapters organized into three tracks. Jump straight to how apps launch, how graphics and video memory scale, or how everything is verified.</p>
       </div>
     </div>
 
@@ -633,7 +633,7 @@
               <span class="toc-item-name">01 · The Big Picture</span>
               <span class="toc-page-num">p. 3</span>
             </div>
-            <p class="toc-item-desc">End-to-end journey from an unmodified Windows app to native execution—plus why AnotherLayer runs on both Windows and Linux.</p>
+            <p class="toc-item-desc">End-to-end journey from an unmodified Windows app to native execution, plus why AnotherLayer runs on both Windows and Linux.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
@@ -716,7 +716,7 @@
               <span class="toc-item-name">10 · Philosophy &amp; Roadmap</span>
               <span class="toc-page-num">p. 12</span>
             </div>
-            <p class="toc-item-desc">Zero external crates, public-spec engineering, 46 community PRs, and progress from Build 1 through Build 2 onward.</p>
+            <p class="toc-item-desc">Zero external crates, public-spec engineering, 47 community PRs, and progress from Build 1 through Build 2 onward.</p>
           </div>
         </div>
       </div>
@@ -861,11 +861,11 @@
     <div class="callouts two">
       <div class="callout">
         <h3>Why on Windows?</h3>
-        <p>Translates DirectX 12 to Vulkan 1.4 inside strict memory, file, and loopback network sandboxes—delivering closed-loop adaptive VRAM management, deterministic testing &amp; GPU debugging, and a clean foundation for specialized 64-bit workloads at native CPU speed.</p>
+        <p>Translates DirectX 12 to Vulkan 1.4 inside strict memory, file, and loopback network sandboxes, delivering closed-loop adaptive VRAM management, deterministic testing &amp; GPU debugging, and a clean foundation for specialized 64-bit workloads at native CPU speed.</p>
       </div>
       <div class="callout emerald">
         <h3>Why on Linux?</h3>
-        <p>Runs unmodified 64-bit Windows executables natively on Linux over Vulkan 1.4, Wayland/X11, and evdev without Wine or Proton—sharing the exact same pure-Rust runtime, persistent shader cache, and safety jail with zero external crate dependencies.</p>
+        <p>Runs unmodified 64-bit Windows executables natively on Linux over Vulkan 1.4, Wayland/X11, and evdev without Wine or Proton, sharing the exact same pure-Rust runtime, persistent shader cache, and safety jail with zero external crate dependencies.</p>
       </div>
     </div>
   </section>
@@ -977,7 +977,7 @@
     <div class="callouts">
       <div class="callout">
         <h3>Never Writable &amp; Executable</h3>
-        <p>Relocations and instruction rewrites finish before memory permissions lock—code pages are never writable and executable at once.</p>
+        <p>Relocations and instruction rewrites finish before memory permissions lock, so code pages are never writable and executable at once.</p>
       </div>
       <div class="callout teal">
         <h3>Virtual DLLs &amp; Delay-Loads</h3>
@@ -1006,7 +1006,7 @@
 
       <div class="title-block">
         <h1>CPU Instructions, Calling Bridges &amp; Safety Nets</h1>
-        <p class="takeaway teal">Even on the exact same processor, Windows and Linux hand arguments to functions differently—like two teams reading from different seating charts.</p>
+        <p class="takeaway teal">Even on the exact same processor, Windows and Linux hand arguments to functions differently, like two teams reading from different seating charts.</p>
       </div>
     </div>
 
@@ -1225,7 +1225,7 @@
         <rect x="728" y="258" width="240" height="64" rx="10" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
         <text x="848" y="281" text-anchor="middle" class="svg-label" fill="#115E59">3. Trim &amp; Stream Down</text>
         <text x="848" y="299" text-anchor="middle" class="svg-sub">Evicts idle slabs &amp; lowers mip</text>
-        <text x="848" y="314" text-anchor="middle" class="svg-sub">detail — zero crashes or OOM</text>
+        <text x="848" y="314" text-anchor="middle" class="svg-sub">detail (zero crashes or OOM)</text>
 
         <!-- Arrow 3 -> 4 (Left) -->
         <path d="M 728 289 L 679 289 L 679 224" stroke="#10B981" stroke-width="2.4" marker-end="url(#arr5e)"/>
@@ -1481,7 +1481,7 @@
 
         <!-- Cold Run -->
         <rect x="34" y="232" width="510" height="98" rx="10" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.5"/>
-        <text x="52" y="254" class="svg-label" fill="#92400E">First (Cold) Run — Compile &amp; Save</text>
+        <text x="52" y="254" class="svg-label" fill="#92400E">First (Cold) Run: Compile &amp; Save</text>
         <rect x="52" y="268" width="128" height="46" rx="7" fill="#FFFFFF" stroke="#FDE68A"/>
         <text x="116" y="295" text-anchor="middle" class="svg-sub">App asks for shader</text>
         <line x1="180" y1="291" x2="206" y2="291" stroke="#D97706" stroke-width="2" marker-end="url(#arr7t)"/>
@@ -1495,7 +1495,7 @@
 
         <!-- Warm Run -->
         <rect x="564" y="232" width="542" height="98" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.5"/>
-        <text x="582" y="254" class="svg-label" fill="#065F46">Next (Warm) Run — Instant Disk Reload (Zero Compile Stutter)</text>
+        <text x="582" y="254" class="svg-label" fill="#065F46">Next (Warm) Run: Instant Disk Reload (Zero Compile Stutter)</text>
         <rect x="582" y="268" width="136" height="46" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
         <text x="650" y="295" text-anchor="middle" class="svg-sub">App asks for shader</text>
         <line x1="718" y1="291" x2="744" y2="291" stroke="#10B981" stroke-width="2" marker-end="url(#arr7e)"/>
@@ -1541,7 +1541,7 @@
 
       <div class="title-block">
         <h1>Windowing, Audio, Controllers &amp; Safe Sandboxing</h1>
-        <p class="takeaway emerald">The core engine speaks one clean internal language for windows, audio, and gamepads—thin OS adapters plug in at each edge while a safety jail guards files and networking.</p>
+        <p class="takeaway emerald">The core engine speaks one clean internal language for windows, audio, and gamepads, while thin OS adapters plug in at each edge and a safety jail guards files and networking.</p>
       </div>
     </div>
 
@@ -1660,7 +1660,7 @@
 
       <div class="title-block">
         <h1>One Core, Two Operating Systems</h1>
-        <p class="takeaway">Roughly 90% of AnotherLayer is identical, platform-independent Rust code—only a thin outer edge translates OS-specific handles for Windows or Linux.</p>
+        <p class="takeaway">Roughly 90% of AnotherLayer is identical, platform-independent Rust code; only a thin outer edge translates OS-specific handles for Windows or Linux.</p>
       </div>
     </div>
 
@@ -1759,7 +1759,7 @@
       </div>
       <div class="callout teal">
         <h3>Native Linux Compatibility</h3>
-        <p>Unmodified Windows executables—including official Visual C++ release binaries—run directly on Linux x86-64.</p>
+        <p>Unmodified Windows executables (including official Visual C++ release binaries) run directly on Linux x86-64.</p>
       </div>
       <div class="callout emerald">
         <h3>Why This Approach: Thin Edges, 0 Crates</h3>
@@ -1841,7 +1841,7 @@
 
         <!-- Bottom Banner: Multi-Vendor & Lossless Telemetry -->
         <rect x="16" y="272" width="1108" height="72" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
-        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 10 Real Community &amp; Developer GPUs (Windows &amp; Linux · 46 Community PRs)</text>
+        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 10 Real Community &amp; Developer GPUs (Windows &amp; Linux · 47 Community PRs)</text>
         <text x="570" y="324" text-anchor="middle" class="svg-sub">NVIDIA RTX 2060 Laptop / 3060 / 3060 Ti / 3070 / 3070 Laptop / 4060 Ti / 4070 / 5090 FE · AMD Radeon RX 6600 (RADV) &amp; RX 6800 (Wave64)</text>
       </svg>
     </div>
@@ -1919,7 +1919,7 @@
         <text x="417" y="214" class="svg-sub">• DXR 1.0/1.1 &amp; Mesh Shaders over Vulkan</text>
         <text x="417" y="236" class="svg-sub">• VRS/HDR Trio, Quartet &amp; D2D/DWrite UI</text>
         <text x="417" y="258" class="svg-sub">• Pure-Rust HLSL + ALSC/ALPL disk caches</text>
-        <text x="417" y="280" class="svg-sub">• 46 community PRs · 10 verified GPUs</text>
+        <text x="417" y="280" class="svg-sub">• 47 community PRs · 10 verified GPUs</text>
         <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">523 Win / 545 Linux Tests · 102/102 LayerBench</text>
 
         <line x1="741" y1="218" x2="767" y2="218" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr11)"/>
@@ -1946,7 +1946,7 @@
       </div>
       <div class="callout teal">
         <h3>Public-Spec Engineering</h3>
-        <p>Built strictly from published Microsoft, Khronos Vulkan/SPIR-V, and AMD ISA specifications—fully independent and transparent.</p>
+        <p>Built strictly from published Microsoft, Khronos Vulkan/SPIR-V, and AMD ISA specifications: fully independent and transparent.</p>
       </div>
       <div class="callout emerald">
         <h3>Built With the Community</h3>
