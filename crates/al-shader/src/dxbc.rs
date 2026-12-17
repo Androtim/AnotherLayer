@@ -1619,7 +1619,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             }
             Sm5Opcode::DclIndexRange => {
                 if cursor < inst_end {
-                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                    operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
