@@ -12420,7 +12420,7 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("shell32.dll", "CommandLineToArgvW") => {
             hle_shell_command_line_to_argv_w as *const () as usize
         }
-        _ => return None,
+        _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
     };
     Some(addr as u64)
 }

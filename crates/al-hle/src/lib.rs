@@ -30,6 +30,7 @@ pub mod veh;
 pub mod vfs;
 pub mod video_bridge;
 pub mod vmem;
+pub mod win64_os_ext;
 pub mod window;
 pub mod winsock_sandbox;
 pub mod xg_layout;

@@ -391,7 +391,7 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "__WSAFDIsSet"
             | "getaddrinfo"
             | "freeaddrinfo" => return Some(ImportResolution::HleImplemented),
-            _ => return None,
+            _ => return crate::win64_os_ext::classify_win64_os_symbol(module_stem, name),
         }
     }
 

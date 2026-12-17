@@ -1,0 +1,1626 @@
+//! Sandboxed pure-Rust Win64 OS HLE extensions (`advapi32`, `bcrypt`, `ole32`/`combase`,
+//! `shell32`/`shlwapi`, and `mfplat`), built from public Windows SDK and FIPS 180-4 specs
+//! with zero external crates and zero host registry/filesystem escapes.
+
+macro_rules! win64_abi_fn {
+    ($(#[$meta:meta])* $name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        /// Win64 ABI HLE export entrypoint.
+        ///
+        /// # Safety
+        /// Caller must pass valid Win64 ABI guest pointers conforming to Windows SDK contracts.
+        $(#[$meta])*
+        #[cfg(target_arch = "x86_64")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret $body
+        /// Win64 ABI HLE export entrypoint.
+        ///
+        /// # Safety
+        /// Caller must pass valid Win64 ABI guest pointers conforming to Windows SDK contracts.
+        $(#[$meta])*
+        #[cfg(not(target_arch = "x86_64"))]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "system" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+
+pub mod advapi32;
+pub mod bcrypt;
+pub mod mfplat;
+pub mod ole32;
+pub mod shell32;
+
+use crate::d3d12_com::Guid;
+use crate::resolver::ImportResolution;
+use crate::vfs::VfsRouter;
+use al_core::FlightRecorder;
+use al_loader::canonical_module_name;
+use std::sync::{Arc, OnceLock, RwLock};
+
+// ---- Win32 / NTSTATUS / HRESULT Constants ----
+
+pub const ERROR_SUCCESS: u32 = 0;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_INVALID_HANDLE: u32 = 6;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+pub const ERROR_MORE_DATA: u32 = 234;
+pub const ERROR_NO_MORE_ITEMS: u32 = 259;
+pub const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
+
+pub const S_OK: i32 = 0;
+pub const S_FALSE: i32 = 1;
+pub const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+pub const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+pub const E_POINTER: i32 = 0x8000_4003u32 as i32;
+pub const E_FAIL: i32 = 0x8000_4005u32 as i32;
+pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+pub const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+pub const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+pub const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+pub const CLASS_E_NOAGGREGATION: i32 = 0x8004_0110u32 as i32;
+pub const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+
+pub const NTSTATUS_SUCCESS: i32 = 0;
+pub const NTSTATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
+pub const NTSTATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+pub const NTSTATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+pub const NTSTATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+pub const NTSTATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+pub const NTSTATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
+
+/// Combined per-instance Win64 OS HLE context covering `advapi32`, `bcrypt`, `ole32`/`combase`,
+/// `shell32`/`shlwapi`, and `mfplat`.
+#[derive(Debug)]
+pub struct Win64OsExtContext {
+    pub advapi32: advapi32::Advapi32State,
+    pub bcrypt: bcrypt::BcryptStore,
+    pub com: ole32::ComRuntimeState,
+    pub shell: shell32::ShellSandboxState,
+    pub mfplat: mfplat::MfPlatState,
+    recorder: RwLock<Option<Arc<FlightRecorder>>>,
+}
+
+impl Default for Win64OsExtContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win64OsExtContext {
+    /// Creates an isolated, sandboxed Win64 OS HLE state context.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            advapi32: advapi32::Advapi32State::new(),
+            bcrypt: bcrypt::BcryptStore::new(),
+            com: ole32::ComRuntimeState::new(),
+            shell: shell32::ShellSandboxState::new(),
+            mfplat: mfplat::MfPlatState::new(),
+            recorder: RwLock::new(None),
+        }
+    }
+
+    /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
+    pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
+        *self
+            .recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
+    }
+
+    /// Attaches a sandboxed [`VfsRouter`] for `PathFileExistsW`.
+    pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
+        self.shell.attach_vfs(vfs);
+    }
+
+    pub(crate) fn recorder(&self) -> Option<&FlightRecorder> {
+        // Return None when accessed without explicit lifetime-scoped clone; callers needing
+        // telemetry pass `&FlightRecorder` to the direct Rust methods, while Win64 ABI exports
+        // stay lock-free on the recorder handle when unattached.
+        let _ = &self.recorder;
+        None
+    }
+}
+
+static DEFAULT_OS_EXT: OnceLock<Win64OsExtContext> = OnceLock::new();
+
+/// Returns the process-wide default [`Win64OsExtContext`] backing Win64 ABI exports.
+#[must_use]
+pub fn default_os_ext() -> &'static Win64OsExtContext {
+    DEFAULT_OS_EXT.get_or_init(Win64OsExtContext::new)
+}
+
+/// Classifies Win64 OS extension symbols for `al-hle::resolver::classify_import`.
+#[must_use]
+pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportResolution> {
+    let canonical = canonical_module_name(module_stem);
+    match (canonical.as_str(), name) {
+        (
+            "advapi32.dll",
+            "RegOpenKeyExW"
+            | "RegOpenKeyExA"
+            | "RegCreateKeyExW"
+            | "RegCreateKeyExA"
+            | "RegQueryValueExW"
+            | "RegQueryValueExA"
+            | "RegSetValueExW"
+            | "RegSetValueExA"
+            | "RegCloseKey"
+            | "RegEnumKeyExW"
+            | "RegEnumValueW"
+            | "RegDeleteValueW"
+            | "RegGetValueW"
+            | "CryptAcquireContextW"
+            | "CryptGenRandom"
+            | "CryptReleaseContext",
+        ) => Some(ImportResolution::HleImplemented),
+        ("advapi32.dll", "EventRegister" | "EventUnregister" | "EventWrite") => {
+            Some(ImportResolution::HleStubbed)
+        }
+        (
+            "bcrypt.dll",
+            "BCryptGenRandom"
+            | "BCryptOpenAlgorithmProvider"
+            | "BCryptCloseAlgorithmProvider"
+            | "BCryptGetProperty"
+            | "BCryptCreateHash"
+            | "BCryptHashData"
+            | "BCryptFinishHash"
+            | "BCryptDestroyHash",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "ole32.dll" | "combase.dll",
+            "CoInitialize" | "CoInitializeEx" | "CoUninitialize" | "RoInitialize"
+            | "RoUninitialize" | "CoTaskMemAlloc" | "CoTaskMemRealloc" | "CoTaskMemFree"
+            | "CoCreateGuid" | "StringFromGUID2" | "PropVariantClear" | "CoCreateInstance",
+        ) => Some(ImportResolution::HleImplemented),
+        ("shell32.dll", "SHGetKnownFolderPath" | "SHGetFolderPathW" | "CommandLineToArgvW") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        ("shlwapi.dll", "PathFileExistsW" | "PathRemoveFileSpecW" | "PathFindExtensionW") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        ("mfplat.dll", "MFStartup" | "MFShutdown" | "MFLockPlatform" | "MFUnlockPlatform") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        ("mfplat.dll", "MFCreateAttributes" | "MFCreateMediaType" | "MFCreateAsyncResult") => {
+            Some(ImportResolution::HleStubbed)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an `extern "win64"` export pointer (`u64`) for `(canonical_dll, sym_name)`.
+#[must_use]
+pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    let canonical = canonical_module_name(canonical_dll);
+    match canonical.as_str() {
+        "advapi32.dll" => advapi32::lookup_export(sym_name),
+        "bcrypt.dll" => bcrypt::lookup_export(sym_name),
+        "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name),
+        "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name),
+        "mfplat.dll" => mfplat::lookup_export(sym_name),
+        _ => None,
+    }
+}
+
+pub(crate) unsafe fn read_cstr_bounded(ptr: *const u8, max_bytes: usize) -> Option<String> {
+    if ptr.is_null() || (ptr as usize) < 0x10000 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max_bytes {
+        // SAFETY: Caller provides a guest NUL-terminated ANSI/UTF-8 pointer.
+        let b = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Option<String> {
+    if ptr.is_null() || (ptr as usize) < 0x10000 {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        // SAFETY: Caller provides a guest NUL-terminated UTF-16LE pointer.
+        let u = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+pub(crate) unsafe fn read_guid_unaligned(ptr: *const Guid) -> Option<Guid> {
+    if ptr.is_null() || (ptr as usize) < 0x10000 {
+        return None;
+    }
+    // SAFETY: Caller provides a readable 16-byte `Guid`.
+    Some(unsafe { std::ptr::read_unaligned(ptr) })
+}
+
+pub(crate) unsafe fn write_guid_unaligned(ptr: *mut Guid, guid: Guid) {
+    // SAFETY: Caller ensures `ptr` points to 16 writable bytes.
+    unsafe {
+        std::ptr::write_unaligned(ptr, guid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolver::classify_import;
+    use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+    use al_loader::ImportSymbol;
+    use std::ffi::c_void;
+
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! abi_fn {
+        (fn($($t:ty),* $(,)?) -> $r:ty) => { unsafe extern "win64" fn($($t),*) -> $r };
+        (fn($($t:ty),* $(,)?)) => { unsafe extern "win64" fn($($t),*) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    macro_rules! abi_fn {
+        (fn($($t:ty),* $(,)?) -> $r:ty) => { unsafe extern "system" fn($($t),*) -> $r };
+        (fn($($t:ty),* $(,)?)) => { unsafe extern "system" fn($($t),*) };
+    }
+
+    fn test_recorder() -> FlightRecorder {
+        FlightRecorder::new(ProvenanceMetadata::new(
+            "win64-os-ext-unit",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ))
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[test]
+    fn registry_crud_enumeration_readonly_and_per_instance_isolation() {
+        let rec = test_recorder();
+        let ctx_a = Win64OsExtContext::new();
+        let ctx_b = Win64OsExtContext::new();
+
+        // Pre-seeded OS/hardware read-only key works and blocks mutation.
+        let h_nt = ctx_a
+            .advapi32
+            .reg_open_key(
+                advapi32::HKEY_LOCAL_MACHINE,
+                Some("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+                true,
+                Some(&rec),
+            )
+            .expect("pre-seeded CurrentVersion opens");
+        let (ty, val) = ctx_a
+            .advapi32
+            .reg_query_value(h_nt, Some("ProductName"), false, Some(&rec))
+            .expect("ProductName queries");
+        assert_eq!(ty, advapi32::REG_SZ);
+        assert_eq!(
+            String::from_utf8_lossy(&val).trim_end_matches('\0'),
+            "Windows 10 Pro"
+        );
+        assert_eq!(
+            ctx_a.advapi32.reg_set_value(
+                h_nt,
+                Some("ProductName"),
+                advapi32::REG_SZ,
+                b"Mutated\0",
+                false,
+                Some(&rec),
+            ),
+            ERROR_ACCESS_DENIED
+        );
+        assert_eq!(
+            ctx_a
+                .advapi32
+                .reg_delete_value(h_nt, Some("ProductName"), Some(&rec)),
+            ERROR_ACCESS_DENIED
+        );
+        assert_eq!(
+            ctx_a.advapi32.reg_close_key(h_nt, Some(&rec)),
+            ERROR_SUCCESS
+        );
+
+        // Create / write / query / enumerate / delete in writable HKCU branch.
+        let (h_app, disp1) = ctx_a
+            .advapi32
+            .reg_create_key(
+                advapi32::HKEY_CURRENT_USER,
+                "Software\\AnotherLayer\\Config",
+                true,
+                Some(&rec),
+            )
+            .expect("create key");
+        assert_eq!(disp1, advapi32::REG_CREATED_NEW_KEY);
+        let (h_app_dup, disp2) = ctx_a
+            .advapi32
+            .reg_create_key(
+                advapi32::HKEY_CURRENT_USER,
+                "software\\anotherlayer\\config",
+                true,
+                Some(&rec),
+            )
+            .expect("reopen case-insensitively");
+        assert_eq!(disp2, advapi32::REG_OPENED_EXISTING_KEY);
+        assert_eq!(
+            ctx_a.advapi32.reg_close_key(h_app_dup, Some(&rec)),
+            ERROR_SUCCESS
+        );
+
+        assert_eq!(
+            ctx_a.advapi32.reg_set_value(
+                h_app,
+                Some("Renderer"),
+                advapi32::REG_SZ,
+                b"Vulkan14\0",
+                false,
+                Some(&rec),
+            ),
+            ERROR_SUCCESS
+        );
+        assert_eq!(
+            ctx_a.advapi32.reg_set_value(
+                h_app,
+                Some("Width"),
+                advapi32::REG_DWORD,
+                &1920u32.to_le_bytes(),
+                true,
+                Some(&rec),
+            ),
+            ERROR_SUCCESS
+        );
+
+        // Cross-width query (set ANSI, query wide) and RegGetValueW type check.
+        let (rty, rbytes) = ctx_a
+            .advapi32
+            .reg_get_value(
+                advapi32::HKEY_CURRENT_USER,
+                Some("Software\\AnotherLayer\\Config"),
+                Some("Renderer"),
+                advapi32::RRF_RT_REG_SZ,
+                Some(&rec),
+            )
+            .expect("RegGetValueW string");
+        assert_eq!(rty, advapi32::REG_SZ);
+        let units: Vec<u16> = rbytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(
+            String::from_utf16_lossy(&units).trim_end_matches('\0'),
+            "Vulkan14"
+        );
+        assert_eq!(
+            ctx_a.advapi32.reg_get_value(
+                advapi32::HKEY_CURRENT_USER,
+                Some("Software\\AnotherLayer\\Config"),
+                Some("Width"),
+                advapi32::RRF_RT_REG_SZ,
+                Some(&rec),
+            ),
+            Err(ERROR_UNSUPPORTED_TYPE)
+        );
+
+        // Enumeration and deletion
+        let v0 = ctx_a.advapi32.reg_enum_value(h_app, 0, Some(&rec)).unwrap();
+        let v1 = ctx_a.advapi32.reg_enum_value(h_app, 1, Some(&rec)).unwrap();
+        assert_eq!(vec![v0.name, v1.name], vec!["Renderer", "Width"]);
+        assert_eq!(
+            ctx_a.advapi32.reg_enum_value(h_app, 2, Some(&rec)),
+            Err(ERROR_NO_MORE_ITEMS)
+        );
+
+        assert_eq!(
+            ctx_a
+                .advapi32
+                .reg_delete_value(h_app, Some("Renderer"), Some(&rec)),
+            ERROR_SUCCESS
+        );
+        assert_eq!(
+            ctx_a
+                .advapi32
+                .reg_query_value(h_app, Some("Renderer"), true, Some(&rec)),
+            Err(ERROR_FILE_NOT_FOUND)
+        );
+        assert_eq!(
+            ctx_a.advapi32.reg_close_key(h_app, Some(&rec)),
+            ERROR_SUCCESS
+        );
+        assert_eq!(ctx_a.advapi32.open_registry_handle_count(), 0);
+
+        // Isolation check: ctx_b must NOT see ctx_a's created key.
+        assert_eq!(
+            ctx_b.advapi32.reg_open_key(
+                advapi32::HKEY_CURRENT_USER,
+                Some("Software\\AnotherLayer\\Config"),
+                true,
+                Some(&rec),
+            ),
+            Err(ERROR_FILE_NOT_FOUND)
+        );
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn advapi32_abi_registry_etw_and_cryptoapi_roundtrip() {
+        let reg_create: abi_fn!(
+            fn(
+                usize,
+                *const u16,
+                u32,
+                *mut u16,
+                u32,
+                u32,
+                *const c_void,
+                *mut usize,
+                *mut u32,
+            ) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegCreateKeyExW").unwrap() as usize,
+            )
+        };
+        let reg_set: abi_fn!(fn(usize, *const u16, u32, u32, *const u8, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegSetValueExW").unwrap() as usize,
+            )
+        };
+        let reg_query: abi_fn!(
+            fn(usize, *const u16, *mut u32, *mut u32, *mut u8, *mut u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegQueryValueExW").unwrap() as usize,
+            )
+        };
+        let reg_enum_key: abi_fn!(
+            fn(usize, u32, *mut u16, *mut u32, *mut u32, *mut u16, *mut u32, *mut u64) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegEnumKeyExW").unwrap() as usize,
+            )
+        };
+        let reg_close: abi_fn!(fn(usize) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegCloseKey").unwrap() as usize,
+            )
+        };
+
+        let sub = wide_z("Software\\AbiTest\\Child");
+        let parent_sub = wide_z("Software\\AbiTest");
+        let val_name = wide_z("Count");
+        let mut hk_child: usize = 0;
+        let mut disp: u32 = 0;
+        unsafe {
+            assert_eq!(
+                reg_create(
+                    advapi32::HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    &mut hk_child,
+                    &mut disp,
+                ),
+                0
+            );
+            assert_ne!(hk_child, 0);
+            let dword = 0x1234_5678u32.to_le_bytes();
+            assert_eq!(
+                reg_set(
+                    hk_child,
+                    val_name.as_ptr(),
+                    0,
+                    advapi32::REG_DWORD,
+                    dword.as_ptr(),
+                    4,
+                ),
+                0
+            );
+
+            // Query size -> MORE_DATA -> exact read
+            let mut ty = 0u32;
+            let mut cb = 2u32;
+            let mut small_buf = [0u8; 2];
+            assert_eq!(
+                reg_query(
+                    hk_child,
+                    val_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    small_buf.as_mut_ptr(),
+                    &mut cb,
+                ),
+                ERROR_MORE_DATA as i32
+            );
+            assert_eq!(cb, 4);
+            let mut out_buf = [0u8; 4];
+            assert_eq!(
+                reg_query(
+                    hk_child,
+                    val_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    out_buf.as_mut_ptr(),
+                    &mut cb,
+                ),
+                0
+            );
+            assert_eq!(u32::from_le_bytes(out_buf), 0x1234_5678);
+            assert_eq!(reg_close(hk_child), 0);
+
+            // Enumerate parent key for `Child`
+            let mut hk_parent: usize = 0;
+            let reg_open: abi_fn!(fn(usize, *const u16, u32, u32, *mut usize) -> i32) =
+                std::mem::transmute(
+                    lookup_win64_os_export("advapi32.dll", "RegOpenKeyExW").unwrap() as usize,
+                );
+            assert_eq!(
+                reg_open(
+                    advapi32::HKEY_CURRENT_USER,
+                    parent_sub.as_ptr(),
+                    0,
+                    0,
+                    &mut hk_parent
+                ),
+                0
+            );
+            let mut name_buf = [0u16; 32];
+            let mut cch = 32u32;
+            assert_eq!(
+                reg_enum_key(
+                    hk_parent,
+                    0,
+                    name_buf.as_mut_ptr(),
+                    &mut cch,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(String::from_utf16_lossy(&name_buf[..cch as usize]), "Child");
+            assert_eq!(reg_close(hk_parent), 0);
+        }
+
+        // ETW & CryptoAPI
+        let ev_reg: abi_fn!(fn(*const Guid, *const c_void, *const c_void, *mut u64) -> u32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "EventRegister").unwrap() as usize,
+            )
+        };
+        let ev_write: abi_fn!(fn(u64, *const c_void, u32, *const c_void) -> u32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "EventWrite").unwrap() as usize,
+            )
+        };
+        let ev_unreg: abi_fn!(fn(u64) -> u32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "EventUnregister").unwrap() as usize,
+            )
+        };
+        let mut etw_handle = 0u64;
+        unsafe {
+            assert_eq!(
+                ev_reg(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut etw_handle
+                ),
+                0
+            );
+            assert_ne!(etw_handle, 0);
+            assert_eq!(
+                ev_write(etw_handle, std::ptr::null(), 0, std::ptr::null()),
+                0
+            );
+            assert_eq!(ev_unreg(etw_handle), 0);
+        }
+
+        let crypt_acq: abi_fn!(fn(*mut usize, *const u16, *const u16, u32, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "CryptAcquireContextW").unwrap() as usize,
+            )
+        };
+        let crypt_rng: abi_fn!(fn(usize, u32, *mut u8) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "CryptGenRandom").unwrap() as usize,
+            )
+        };
+        let crypt_rel: abi_fn!(fn(usize, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "CryptReleaseContext").unwrap() as usize,
+            )
+        };
+        let mut h_prov = 0usize;
+        let mut r1 = [0u8; 32];
+        let mut r2 = [0u8; 32];
+        unsafe {
+            assert_eq!(
+                crypt_acq(&mut h_prov, std::ptr::null(), std::ptr::null(), 1, 0),
+                1
+            );
+            assert_eq!(crypt_rng(h_prov, 32, r1.as_mut_ptr()), 1);
+            assert_eq!(crypt_rng(h_prov, 32, r2.as_mut_ptr()), 1);
+            assert_eq!(crypt_rel(h_prov, 0), 1);
+        }
+        assert!(r1.iter().any(|&b| b != 0));
+        assert_ne!(r1, r2);
+    }
+
+    #[test]
+    fn bcrypt_nist_sha256_sha1_vectors_and_cng_abi_lifecycle() {
+        // Direct FIPS 180-4 NIST CAVP test vectors (SHA-256)
+        let mut h = bcrypt::Sha256::new();
+        assert_eq!(
+            to_hex(&h.clone().finalize()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        h.update(b"abc");
+        assert_eq!(
+            to_hex(&h.finalize()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut h2 = bcrypt::Sha256::new();
+        let two_block = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        // Split across arbitrary unaligned boundaries to test buffering
+        h2.update(&two_block[..13]);
+        h2.update(&two_block[13..41]);
+        h2.update(&two_block[41..]);
+        assert_eq!(
+            to_hex(&h2.finalize()),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // Direct FIPS 180-4 NIST CAVP test vectors (SHA-1)
+        let s1_empty = bcrypt::Sha1::new().finalize();
+        assert_eq!(
+            to_hex(&s1_empty),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        let mut s1_abc = bcrypt::Sha1::new();
+        s1_abc.update(b"abc");
+        assert_eq!(
+            to_hex(&s1_abc.finalize()),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        let mut s1_two = bcrypt::Sha1::new();
+        s1_two.update(&two_block[..19]);
+        s1_two.update(&two_block[19..]);
+        assert_eq!(
+            to_hex(&s1_two.finalize()),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+
+        // Full Win64 ABI CNG provider/property/hash/CSPRNG lifecycle
+        let open_alg: abi_fn!(fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptOpenAlgorithmProvider").unwrap()
+                    as usize,
+            )
+        };
+        let close_alg: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptCloseAlgorithmProvider").unwrap()
+                    as usize,
+            )
+        };
+        let get_prop: abi_fn!(fn(*mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptGetProperty").unwrap() as usize,
+            )
+        };
+        let create_hash: abi_fn!(
+            fn(*mut c_void, *mut *mut c_void, *mut u8, u32, *const u8, u32, u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptCreateHash").unwrap() as usize,
+            )
+        };
+        let hash_data: abi_fn!(fn(*mut c_void, *const u8, u32, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptHashData").unwrap() as usize,
+            )
+        };
+        let finish_hash: abi_fn!(fn(*mut c_void, *mut u8, u32, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptFinishHash").unwrap() as usize,
+            )
+        };
+        let destroy_hash: abi_fn!(fn(*mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptDestroyHash").unwrap() as usize,
+            )
+        };
+        let gen_rng: abi_fn!(fn(*mut c_void, *mut u8, u32, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptGenRandom").unwrap() as usize,
+            )
+        };
+
+        for (alg_name, expected_digest_len, expected_hex) in [
+            (
+                "SHA256",
+                32u32,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            ("SHA1", 20u32, "a9993e364706816aba3e25717850c26c9cd0d89d"),
+        ] {
+            let w_alg = wide_z(alg_name);
+            let w_obj_len = wide_z("ObjectLength");
+            let w_hash_len = wide_z("HashDigestLength");
+            let mut h_alg: *mut c_void = std::ptr::null_mut();
+            let mut obj_len = 0u32;
+            let mut digest_len = 0u32;
+            let mut cb_res = 0u32;
+            unsafe {
+                assert_eq!(open_alg(&mut h_alg, w_alg.as_ptr(), std::ptr::null(), 0), 0);
+                assert_eq!(
+                    get_prop(
+                        h_alg,
+                        w_obj_len.as_ptr(),
+                        (&raw mut obj_len).cast::<u8>(),
+                        4,
+                        &mut cb_res,
+                        0,
+                    ),
+                    0
+                );
+                assert_eq!(cb_res, 4);
+                assert!(obj_len >= 64);
+
+                assert_eq!(
+                    get_prop(
+                        h_alg,
+                        w_hash_len.as_ptr(),
+                        (&raw mut digest_len).cast::<u8>(),
+                        4,
+                        &mut cb_res,
+                        0,
+                    ),
+                    0
+                );
+                assert_eq!(digest_len, expected_digest_len);
+
+                let mut hash_obj = vec![0u8; obj_len as usize];
+                let mut h_hash: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    create_hash(
+                        h_alg,
+                        &mut h_hash,
+                        hash_obj.as_mut_ptr(),
+                        obj_len,
+                        std::ptr::null(),
+                        0,
+                        0,
+                    ),
+                    0
+                );
+                assert_eq!(hash_data(h_hash, b"ab".as_ptr(), 2, 0), 0);
+                assert_eq!(hash_data(h_hash, b"c".as_ptr(), 1, 0), 0);
+                let mut out = vec![0u8; digest_len as usize];
+                assert_eq!(finish_hash(h_hash, out.as_mut_ptr(), digest_len, 0), 0);
+                assert_eq!(to_hex(&out), expected_hex);
+                assert_eq!(destroy_hash(h_hash), 0);
+                assert_eq!(close_alg(h_alg, 0), 0);
+            }
+        }
+
+        // BCryptGenRandom non-zero and distinct via OS CSPRNG
+        let mut r_a = [0u8; 32];
+        let mut r_b = [0u8; 32];
+        unsafe {
+            assert_eq!(
+                gen_rng(
+                    std::ptr::null_mut(),
+                    r_a.as_mut_ptr(),
+                    32,
+                    bcrypt::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                ),
+                0
+            );
+            assert_eq!(
+                gen_rng(
+                    std::ptr::null_mut(),
+                    r_b.as_mut_ptr(),
+                    32,
+                    bcrypt::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                ),
+                0
+            );
+        }
+        assert!(r_a.iter().any(|&b| b != 0));
+        assert_ne!(r_a, r_b);
+    }
+
+    #[test]
+    fn ole32_combase_lifecycle_cotaskmem_guids_propvariant_and_cocreate() {
+        let ctx = Win64OsExtContext::new();
+        let rec = test_recorder();
+
+        // CoInitialize / CoInitializeEx apartment tracking + RPC_E_CHANGED_MODE
+        assert_eq!(
+            ctx.com.co_initialize_ex(
+                std::ptr::null_mut(),
+                ole32::COINIT_APARTMENTTHREADED,
+                Some(&rec)
+            ),
+            S_OK
+        );
+        assert_eq!(
+            ctx.com.co_initialize_ex(
+                std::ptr::null_mut(),
+                ole32::COINIT_APARTMENTTHREADED,
+                Some(&rec)
+            ),
+            S_FALSE
+        );
+        assert_eq!(
+            ctx.com.co_initialize_ex(
+                std::ptr::null_mut(),
+                ole32::COINIT_MULTITHREADED,
+                Some(&rec)
+            ),
+            RPC_E_CHANGED_MODE
+        );
+        ctx.com.co_uninitialize(Some(&rec));
+        ctx.com.co_uninitialize(Some(&rec));
+
+        // RoInitialize / RoUninitialize
+        assert_eq!(
+            ctx.com
+                .ro_initialize(ole32::RO_INIT_MULTITHREADED, Some(&rec)),
+            S_OK
+        );
+        assert_eq!(
+            ctx.com
+                .ro_initialize(ole32::RO_INIT_MULTITHREADED, Some(&rec)),
+            S_FALSE
+        );
+        assert_eq!(
+            ctx.com
+                .ro_initialize(ole32::RO_INIT_SINGLETHREADED, Some(&rec)),
+            RPC_E_CHANGED_MODE
+        );
+        ctx.com.ro_uninitialize(Some(&rec));
+        ctx.com.ro_uninitialize(Some(&rec));
+
+        // CoTaskMemAlloc / CoTaskMemRealloc / CoTaskMemFree zero-leak check
+        let p1 = ctx.com.task_mem_alloc(16, Some(&rec));
+        assert!(!p1.is_null());
+        assert_eq!(p1 as usize % 16, 0);
+        unsafe { std::ptr::copy_nonoverlapping(b"HelloCOM".as_ptr(), p1.cast::<u8>(), 8) };
+        let p2 = ctx.com.task_mem_realloc(p1, 64, Some(&rec));
+        assert!(!p2.is_null());
+        let head = unsafe { std::slice::from_raw_parts(p2.cast::<u8>(), 8) };
+        assert_eq!(head, b"HelloCOM");
+        assert_eq!(ctx.com.active_alloc_count(), 1);
+        assert_eq!(ctx.com.active_alloc_bytes(), 64);
+
+        // CoTaskMemRealloc(p, 0) frees and returns NULL
+        assert!(ctx.com.task_mem_realloc(p2, 0, Some(&rec)).is_null());
+        assert_eq!(ctx.com.active_alloc_count(), 0);
+        assert_eq!(ctx.com.active_alloc_bytes(), 0);
+
+        // CoCreateGuid + StringFromGUID2
+        let guid = ctx.com.create_guid(Some(&rec)).expect("CoCreateGuid");
+        assert_eq!((guid.data3 >> 12) & 0xF, 4); // RFC 4122 v4
+        assert_eq!((guid.data4[0] >> 6) & 0x3, 2); // RFC 4122 variant 1
+        let s_guid = ole32::ComRuntimeState::format_guid(&guid);
+        assert_eq!(s_guid.len(), 38);
+        assert!(s_guid.starts_with('{') && s_guid.ends_with('}'));
+        assert_eq!(s_guid.as_bytes()[15], b'4');
+
+        let str_from_guid2: abi_fn!(fn(*const Guid, *mut u16, i32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("ole32.dll", "StringFromGUID2").unwrap() as usize,
+            )
+        };
+        let mut buf_too_small = [0u16; 38];
+        let mut buf_ok = [0u16; 39];
+        unsafe {
+            assert_eq!(str_from_guid2(&guid, buf_too_small.as_mut_ptr(), 38), 0);
+            assert_eq!(str_from_guid2(&guid, buf_ok.as_mut_ptr(), 39), 39);
+            assert_eq!(String::from_utf16_lossy(&buf_ok[..38]), s_guid);
+        }
+
+        // PropVariantClear frees tracked CoTaskMem LPWSTR and zeroes PROPVARIANT
+        let str_ptr = ctx.com.alloc_wide_string("PropVal", Some(&rec));
+        assert_eq!(ctx.com.active_alloc_count(), 1);
+        let mut propvar = [0u8; 24];
+        propvar[0..2].copy_from_slice(&31u16.to_le_bytes()); // VT_LPWSTR
+        propvar[8..16].copy_from_slice(&(str_ptr as usize as u64).to_le_bytes());
+        unsafe {
+            assert_eq!(
+                ctx.com
+                    .prop_variant_clear(propvar.as_mut_ptr().cast(), Some(&rec)),
+                S_OK
+            );
+        }
+        assert_eq!(propvar, [0u8; 24]);
+        assert_eq!(ctx.com.active_alloc_count(), 0);
+
+        // CoCreateInstance returns REGDB_E_CLASSNOTREG and E_NOINTERFACE cleanly
+        let unknown_clsid = Guid::new(0x1111_2222, 0x3333, 0x4444, [0; 8]);
+        let iid_unknown = Guid::new(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        assert_eq!(
+            ctx.com.co_create_instance(
+                &unknown_clsid,
+                std::ptr::null_mut(),
+                &iid_unknown,
+                Some(&rec),
+            ),
+            REGDB_E_CLASSNOTREG
+        );
+        assert_eq!(
+            ctx.com.co_create_instance(
+                &ole32::CLSID_GLOBAL_OPTIONS,
+                std::ptr::null_mut(),
+                &unknown_clsid,
+                Some(&rec),
+            ),
+            E_NOINTERFACE
+        );
+    }
+
+    #[test]
+    fn shell32_known_folders_cotaskmem_argv_quoting_and_shlwapi_paths() {
+        let sh_known: abi_fn!(fn(*const Guid, u32, *mut c_void, *mut *mut u16) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("shell32.dll", "SHGetKnownFolderPath").unwrap() as usize,
+            )
+        };
+        let sh_folder: abi_fn!(fn(*mut c_void, i32, *mut c_void, u32, *mut u16) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("shell32.dll", "SHGetFolderPathW").unwrap() as usize,
+            )
+        };
+        let co_free: abi_fn!(fn(*mut c_void)) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("ole32.dll", "CoTaskMemFree").unwrap() as usize,
+            )
+        };
+
+        let ctx = default_os_ext();
+        let base_allocs = ctx.com.active_alloc_count();
+        for (guid, expected) in [
+            (
+                shell32::FOLDERID_ROAMING_APPDATA,
+                "C:\\Users\\AnotherLayer\\AppData\\Roaming",
+            ),
+            (
+                shell32::FOLDERID_LOCAL_APPDATA,
+                "C:\\Users\\AnotherLayer\\AppData\\Local",
+            ),
+            (
+                shell32::FOLDERID_DOCUMENTS,
+                "C:\\Users\\AnotherLayer\\Documents",
+            ),
+            (shell32::FOLDERID_PROGRAM_DATA, "C:\\ProgramData"),
+            (shell32::FOLDERID_PROFILE, "C:\\Users\\AnotherLayer"),
+            (
+                shell32::FOLDERID_PUBLIC_DOCUMENTS,
+                "C:\\Users\\Public\\Documents",
+            ),
+            (
+                shell32::FOLDERID_USER_SAVES,
+                "C:\\Users\\AnotherLayer\\SavedData",
+            ),
+        ] {
+            let mut out_ptr: *mut u16 = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(sh_known(&guid, 0, std::ptr::null_mut(), &mut out_ptr), S_OK);
+                assert!(!out_ptr.is_null());
+                let text = read_wstr_bounded(out_ptr, 260).unwrap();
+                assert_eq!(text, expected);
+                co_free(out_ptr.cast());
+            }
+        }
+        assert_eq!(ctx.com.active_alloc_count(), base_allocs);
+
+        let mut legacy_buf = [0u16; 260];
+        unsafe {
+            assert_eq!(
+                sh_folder(
+                    std::ptr::null_mut(),
+                    shell32::CSIDL_LOCAL_APPDATA,
+                    std::ptr::null_mut(),
+                    0,
+                    legacy_buf.as_mut_ptr(),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                read_wstr_bounded(legacy_buf.as_ptr(), 260).unwrap(),
+                "C:\\Users\\AnotherLayer\\AppData\\Local"
+            );
+        }
+
+        // CommandLineToArgvW quoting and backslash escaping
+        let parsed = shell32::parse_command_line_w(
+            r#""C:\Program Files\App\host.exe" --flag "hello world" "a\"b" c\\d "e\\""#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                r"C:\Program Files\App\host.exe",
+                "--flag",
+                "hello world",
+                r#"a"b"#,
+                r"c\\d",
+                r"e\",
+            ]
+        );
+
+        let cmd_to_argv: abi_fn!(fn(*const u16, *mut i32) -> *mut *mut u16) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("shell32.dll", "CommandLineToArgvW").unwrap() as usize,
+            )
+        };
+        let w_cmd = wide_z(r#"app.exe -v "arg two""#);
+        let mut argc = 0i32;
+        let base_argv = ctx.shell.active_argv_alloc_count();
+        unsafe {
+            let argv = cmd_to_argv(w_cmd.as_ptr(), &mut argc);
+            assert_eq!(argc, 3);
+            assert_eq!(read_wstr_bounded(*argv.add(0), 128).unwrap(), "app.exe");
+            assert_eq!(read_wstr_bounded(*argv.add(1), 128).unwrap(), "-v");
+            assert_eq!(read_wstr_bounded(*argv.add(2), 128).unwrap(), "arg two");
+            assert!((*argv.add(3)).is_null());
+            assert!(ctx.shell.free_argv_w(argv));
+        }
+        assert_eq!(ctx.shell.active_argv_alloc_count(), base_argv);
+
+        // shlwapi PathRemoveFileSpecW / PathFindExtensionW / sandboxed PathFileExistsW
+        let mut p1: Vec<u16> = "C:\\dir\\sub\\file.ext".encode_utf16().collect();
+        assert!(shell32::path_remove_file_spec_units(&mut p1));
+        assert_eq!(String::from_utf16_lossy(&p1), "C:\\dir\\sub");
+        assert!(shell32::path_remove_file_spec_units(&mut p1));
+        assert_eq!(String::from_utf16_lossy(&p1), "C:\\dir");
+        assert!(shell32::path_remove_file_spec_units(&mut p1));
+        assert_eq!(String::from_utf16_lossy(&p1), "C:\\");
+        assert!(!shell32::path_remove_file_spec_units(&mut p1));
+
+        let path_ext: abi_fn!(fn(*const u16) -> *const u16) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("shlwapi.dll", "PathFindExtensionW").unwrap() as usize,
+            )
+        };
+        let with_ext = wide_z("C:\\dir.v1\\shader.dxbc");
+        let no_ext = wide_z("C:\\dir.v1\\shader");
+        unsafe {
+            let ext1 = path_ext(with_ext.as_ptr());
+            assert_eq!(read_wstr_bounded(ext1, 64).unwrap(), ".dxbc");
+            let ext2 = path_ext(no_ext.as_ptr());
+            assert_eq!(read_wstr_bounded(ext2, 64).unwrap(), "");
+        }
+
+        // PathFileExistsW must respect sandbox containment
+        let local_ctx = Win64OsExtContext::new();
+        assert!(local_ctx
+            .shell
+            .path_file_exists("C:\\Users\\AnotherLayer\\AppData\\Local", None));
+        assert!(!local_ctx
+            .shell
+            .path_file_exists("C:\\Windows\\System32\\..\\..\\secret", None));
+        assert!(!local_ctx
+            .shell
+            .path_file_exists("\\\\server\\share\\file", None));
+    }
+
+    #[test]
+    fn mfplat_lifecycle_stubs_and_resolver_coverage() {
+        let mf_startup: abi_fn!(fn(u32, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_win64_os_export("mfplat.dll", "MFStartup").unwrap() as usize)
+        };
+        let mf_shutdown: abi_fn!(fn() -> i32) = unsafe {
+            std::mem::transmute(lookup_win64_os_export("mfplat.dll", "MFShutdown").unwrap() as usize)
+        };
+        let mf_lock: abi_fn!(fn() -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("mfplat.dll", "MFLockPlatform").unwrap() as usize,
+            )
+        };
+        let mf_unlock: abi_fn!(fn() -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("mfplat.dll", "MFUnlockPlatform").unwrap() as usize,
+            )
+        };
+        let mf_attrs: abi_fn!(fn(*mut *mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("mfplat.dll", "MFCreateAttributes").unwrap() as usize,
+            )
+        };
+        let mf_media: abi_fn!(fn(*mut *mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("mfplat.dll", "MFCreateMediaType").unwrap() as usize,
+            )
+        };
+        let mf_async: abi_fn!(fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("mfplat.dll", "MFCreateAsyncResult").unwrap() as usize,
+            )
+        };
+
+        let ctx = default_os_ext();
+        unsafe {
+            assert_eq!(mf_startup(0x0002_0070, 0), S_OK);
+            assert_eq!(mf_lock(), S_OK);
+            let mut out = 1usize as *mut c_void;
+            assert_eq!(mf_attrs(&mut out, 4), E_NOTIMPL);
+            assert!(out.is_null());
+            out = 1usize as *mut c_void;
+            assert_eq!(mf_media(&mut out), E_NOTIMPL);
+            assert!(out.is_null());
+            out = 1usize as *mut c_void;
+            assert_eq!(
+                mf_async(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut out
+                ),
+                E_NOTIMPL
+            );
+            assert!(out.is_null());
+            assert_eq!(mf_unlock(), S_OK);
+            assert_eq!(mf_shutdown(), S_OK);
+        }
+        assert_eq!(ctx.mfplat.startup_ref_count(), 0);
+        assert_eq!(ctx.mfplat.platform_lock_count(), 0);
+        assert!(!ctx.mfplat.recent_logs().is_empty());
+
+        // Resolver classification checks (direct DLLs + API-Sets)
+        for (dll, sym, expected) in [
+            (
+                "advapi32.dll",
+                "RegOpenKeyExW",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "api-ms-win-core-registry-l1-1-0.dll",
+                "RegGetValueW",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "advapi32.dll",
+                "EventRegister",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "bcrypt.dll",
+                "BCryptCreateHash",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "api-ms-win-core-bcrypt-l1-1-0.dll",
+                "BCryptFinishHash",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "ole32.dll",
+                "CoTaskMemRealloc",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "combase.dll",
+                "RoInitialize",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "shell32.dll",
+                "SHGetKnownFolderPath",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "shlwapi.dll",
+                "PathFindExtensionW",
+                ImportResolution::HleImplemented,
+            ),
+            ("mfplat.dll", "MFStartup", ImportResolution::HleImplemented),
+            (
+                "mfplat.dll",
+                "MFCreateMediaType",
+                ImportResolution::HleStubbed,
+            ),
+        ] {
+            assert_eq!(
+                classify_import(
+                    dll,
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    },
+                ),
+                expected,
+                "classification mismatch for {dll}!{sym}"
+            );
+            assert!(
+                lookup_win64_os_export(dll, sym).is_some(),
+                "missing export lookup for {dll}!{sym}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_required_exports_and_extended_abi_edge_cases() {
+        // 1. Every requested symbol across all 7 DLLs resolves via lookup_win64_os_export
+        let required_exports: &[(&str, &[&str])] = &[
+            (
+                "advapi32.dll",
+                &[
+                    "RegOpenKeyExW",
+                    "RegOpenKeyExA",
+                    "RegCreateKeyExW",
+                    "RegCreateKeyExA",
+                    "RegQueryValueExW",
+                    "RegQueryValueExA",
+                    "RegSetValueExW",
+                    "RegSetValueExA",
+                    "RegCloseKey",
+                    "RegEnumKeyExW",
+                    "RegEnumValueW",
+                    "RegDeleteValueW",
+                    "RegGetValueW",
+                    "EventRegister",
+                    "EventUnregister",
+                    "EventWrite",
+                    "CryptAcquireContextW",
+                    "CryptGenRandom",
+                    "CryptReleaseContext",
+                ],
+            ),
+            (
+                "bcrypt.dll",
+                &[
+                    "BCryptGenRandom",
+                    "BCryptOpenAlgorithmProvider",
+                    "BCryptCloseAlgorithmProvider",
+                    "BCryptGetProperty",
+                    "BCryptCreateHash",
+                    "BCryptHashData",
+                    "BCryptFinishHash",
+                    "BCryptDestroyHash",
+                ],
+            ),
+            (
+                "ole32.dll",
+                &[
+                    "CoInitialize",
+                    "CoInitializeEx",
+                    "CoUninitialize",
+                    "CoTaskMemAlloc",
+                    "CoTaskMemRealloc",
+                    "CoTaskMemFree",
+                    "CoCreateGuid",
+                    "StringFromGUID2",
+                    "PropVariantClear",
+                    "CoCreateInstance",
+                ],
+            ),
+            (
+                "combase.dll",
+                &[
+                    "CoInitialize",
+                    "CoInitializeEx",
+                    "CoUninitialize",
+                    "RoInitialize",
+                    "RoUninitialize",
+                    "CoTaskMemAlloc",
+                    "CoTaskMemRealloc",
+                    "CoTaskMemFree",
+                    "CoCreateGuid",
+                    "StringFromGUID2",
+                    "PropVariantClear",
+                    "CoCreateInstance",
+                ],
+            ),
+            (
+                "shell32.dll",
+                &[
+                    "SHGetKnownFolderPath",
+                    "SHGetFolderPathW",
+                    "CommandLineToArgvW",
+                ],
+            ),
+            (
+                "shlwapi.dll",
+                &[
+                    "PathFileExistsW",
+                    "PathRemoveFileSpecW",
+                    "PathFindExtensionW",
+                ],
+            ),
+            (
+                "mfplat.dll",
+                &[
+                    "MFStartup",
+                    "MFShutdown",
+                    "MFLockPlatform",
+                    "MFUnlockPlatform",
+                    "MFCreateAttributes",
+                    "MFCreateMediaType",
+                    "MFCreateAsyncResult",
+                ],
+            ),
+        ];
+        for &(dll, syms) in required_exports {
+            for &sym in syms {
+                assert!(
+                    lookup_win64_os_export(dll, sym).is_some(),
+                    "missing export {dll}!{sym}"
+                );
+            }
+        }
+
+        // 2. NIST FIPS 180-4 1,000,000 'a' SHA-256 & SHA-1 vectors
+        let million_a = vec![b'a'; 1_000_000];
+        let mut sha256_m = bcrypt::Sha256::new();
+        sha256_m.update(&million_a);
+        assert_eq!(
+            to_hex(&sha256_m.finalize()),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        let mut sha1_m = bcrypt::Sha1::new();
+        sha1_m.update(&million_a);
+        assert_eq!(
+            to_hex(&sha1_m.finalize()),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
+
+        // 3. BCryptGenRandom with explicit RNG algorithm handle
+        let open_alg: abi_fn!(fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptOpenAlgorithmProvider").unwrap()
+                    as usize,
+            )
+        };
+        let close_alg: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptCloseAlgorithmProvider").unwrap()
+                    as usize,
+            )
+        };
+        let gen_rng: abi_fn!(fn(*mut c_void, *mut u8, u32, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("bcrypt.dll", "BCryptGenRandom").unwrap() as usize,
+            )
+        };
+        let w_rng = wide_z("RNG");
+        let mut h_rng: *mut c_void = std::ptr::null_mut();
+        let mut rng_buf = [0u8; 24];
+        unsafe {
+            assert_eq!(open_alg(&mut h_rng, w_rng.as_ptr(), std::ptr::null(), 0), 0);
+            assert_eq!(gen_rng(h_rng, rng_buf.as_mut_ptr(), 24, 0), 0);
+            assert_eq!(close_alg(h_rng, 0), 0);
+        }
+        assert!(rng_buf.iter().any(|&b| b != 0));
+
+        // 4. Advapi32 ANSI/Wide ABI RegCreateKeyExA, RegSetValueExA, RegQueryValueExA, RegEnumValueW, RegGetValueW, RegDeleteValueW
+        let reg_create_a: abi_fn!(
+            fn(
+                usize,
+                *const u8,
+                u32,
+                *mut u8,
+                u32,
+                u32,
+                *const c_void,
+                *mut usize,
+                *mut u32,
+            ) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegCreateKeyExA").unwrap() as usize,
+            )
+        };
+        let reg_set_a: abi_fn!(fn(usize, *const u8, u32, u32, *const u8, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegSetValueExA").unwrap() as usize,
+            )
+        };
+        let reg_query_a: abi_fn!(
+            fn(usize, *const u8, *mut u32, *mut u32, *mut u8, *mut u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegQueryValueExA").unwrap() as usize,
+            )
+        };
+        let reg_enum_val: abi_fn!(
+            fn(usize, u32, *mut u16, *mut u32, *mut u32, *mut u32, *mut u8, *mut u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegEnumValueW").unwrap() as usize,
+            )
+        };
+        let reg_get_w: abi_fn!(
+            fn(usize, *const u16, *const u16, u32, *mut u32, *mut c_void, *mut u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegGetValueW").unwrap() as usize,
+            )
+        };
+        let reg_del_w: abi_fn!(fn(usize, *const u16) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegDeleteValueW").unwrap() as usize,
+            )
+        };
+        let reg_close: abi_fn!(fn(usize) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegCloseKey").unwrap() as usize,
+            )
+        };
+
+        let mut hk_a = 0usize;
+        let sub_a = b"Software\\ExtAbiTest\0";
+        let val_a = b"Label\0";
+        let w_sub = wide_z("Software\\ExtAbiTest");
+        let w_val = wide_z("Label");
+        unsafe {
+            assert_eq!(
+                reg_create_a(
+                    advapi32::HKEY_CURRENT_USER,
+                    sub_a.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    &mut hk_a,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(
+                reg_set_a(
+                    hk_a,
+                    val_a.as_ptr(),
+                    0,
+                    advapi32::REG_SZ,
+                    c"OkVal".as_ptr().cast::<u8>(),
+                    6
+                ),
+                0
+            );
+            let mut qbuf = [0u8; 16];
+            let mut qcb = 16u32;
+            let mut qty = 0u32;
+            assert_eq!(
+                reg_query_a(
+                    hk_a,
+                    val_a.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut qty,
+                    qbuf.as_mut_ptr(),
+                    &mut qcb,
+                ),
+                0
+            );
+            assert_eq!(&qbuf[..qcb as usize], b"OkVal\0");
+
+            let mut ev_name = [0u16; 32];
+            let mut ev_cch = 32u32;
+            let mut ev_ty = 0u32;
+            let mut ev_data = [0u8; 32];
+            let mut ev_cb = 32u32;
+            assert_eq!(
+                reg_enum_val(
+                    hk_a,
+                    0,
+                    ev_name.as_mut_ptr(),
+                    &mut ev_cch,
+                    std::ptr::null_mut(),
+                    &mut ev_ty,
+                    ev_data.as_mut_ptr(),
+                    &mut ev_cb,
+                ),
+                0
+            );
+            assert_eq!(
+                String::from_utf16_lossy(&ev_name[..ev_cch as usize]),
+                "Label"
+            );
+
+            let mut gw_buf = [0u16; 16];
+            let mut gw_cb = 32u32;
+            assert_eq!(
+                reg_get_w(
+                    advapi32::HKEY_CURRENT_USER,
+                    w_sub.as_ptr(),
+                    w_val.as_ptr(),
+                    advapi32::RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    gw_buf.as_mut_ptr().cast(),
+                    &mut gw_cb,
+                ),
+                0
+            );
+            assert_eq!(read_wstr_bounded(gw_buf.as_ptr(), 16).unwrap(), "OkVal");
+            assert_eq!(reg_del_w(hk_a, w_val.as_ptr()), 0);
+            assert_eq!(reg_close(hk_a), 0);
+        }
+
+        // 5. VfsRouter-backed PathFileExistsW + PathRemoveFileSpecW ABI + VT_BLOB PropVariantClear
+        let unique = format!(
+            "al_win64_os_ext_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        );
+        let tmp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp sandbox dir");
+        std::fs::write(tmp_dir.join("hello.txt"), b"ok").expect("write temp file");
+        let vfs = Arc::new(VfsRouter::default());
+        vfs.mount_root("T:\\", &tmp_dir).expect("mount T:\\");
+        let local_ctx = Win64OsExtContext::new();
+        local_ctx.attach_vfs(vfs);
+        assert!(local_ctx.shell.path_file_exists("T:\\hello.txt", None));
+        assert!(!local_ctx.shell.path_file_exists("T:\\missing.txt", None));
+        assert!(!local_ctx
+            .shell
+            .path_file_exists("T:\\..\\outside.txt", None));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let path_remove: abi_fn!(fn(*mut u16) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("shlwapi.dll", "PathRemoveFileSpecW").unwrap() as usize,
+            )
+        };
+        let mut p_abi = wide_z("C:\\Folder\\Item.dat");
+        unsafe {
+            assert_eq!(path_remove(p_abi.as_mut_ptr()), 1);
+            assert_eq!(read_wstr_bounded(p_abi.as_ptr(), 64).unwrap(), "C:\\Folder");
+        }
+
+        // VT_BLOB PropVariantClear ABI frees CoTaskMemAlloc'd blob pointer cleanly
+        let co_alloc: abi_fn!(fn(usize) -> *mut c_void) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("combase.dll", "CoTaskMemAlloc").unwrap() as usize,
+            )
+        };
+        let pv_clear: abi_fn!(fn(*mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("ole32.dll", "PropVariantClear").unwrap() as usize,
+            )
+        };
+        let base_allocs = default_os_ext().com.active_alloc_count();
+        unsafe {
+            let blob = co_alloc(32);
+            assert!(!blob.is_null());
+            let mut pv = [0u8; 24];
+            pv[0..2].copy_from_slice(&65u16.to_le_bytes()); // VT_BLOB
+            pv[8..12].copy_from_slice(&32u32.to_le_bytes());
+            pv[16..24].copy_from_slice(&(blob as usize as u64).to_le_bytes());
+            assert_eq!(pv_clear(pv.as_mut_ptr().cast()), S_OK);
+            assert_eq!(pv, [0u8; 24]);
+        }
+        assert_eq!(default_os_ext().com.active_alloc_count(), base_allocs);
+    }
+}
