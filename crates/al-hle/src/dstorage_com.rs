@@ -202,7 +202,9 @@ pub struct Win32ByHandleFileInformation {
     pub file_index_low: u32,
 }
 
-/// Win64 `DSTORAGE_ERROR_RECORD` written by `IDStorageQueue::RetrieveErrorRecord` (128 bytes).
+/// Win64 `DSTORAGE_ERROR_RECORD` written by `IDStorageQueue::RetrieveErrorRecord` (904 bytes).
+// Spec: Microsoft DirectStorage SDK `dstorage.h` (`DSTORAGE_ERROR_RECORD` +
+// `DSTORAGE_ERROR_FIRST_FAILURE` + `DSTORAGE_ERROR_PARAMETERS_REQUEST`, MAX_PATH = 260).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DStorageErrorRecord {
@@ -210,9 +212,13 @@ pub struct DStorageErrorRecord {
     pub _pad: u32,
     pub first_failure_hresult: i32,
     pub first_failure_command_type: u32,
+    pub filename: [u16; 260],
+    pub request_name: [u8; 260],
+    pub _pad_req: u32,
     pub failed_request: DStorageRequestRaw,
-    pub filename: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<DStorageErrorRecord>() == 904);
 
 impl Default for DStorageErrorRecord {
     fn default() -> Self {
@@ -221,8 +227,10 @@ impl Default for DStorageErrorRecord {
             _pad: 0,
             first_failure_hresult: S_OK,
             first_failure_command_type: 0,
+            filename: [0; 260],
+            request_name: [0; 260],
+            _pad_req: 0,
             failed_request: DStorageRequestRaw::default(),
-            filename: 0,
         }
     }
 }
@@ -334,11 +342,14 @@ enum QueuedCommand {
 struct QueueState {
     desc: DStorageQueueDesc,
     pending: VecDeque<QueuedCommand>,
+    submitted_batches: VecDeque<Vec<QueuedCommand>>,
+    worker_active: bool,
+    pending_status_hr: i32,
     in_flight: usize,
     closed: bool,
     error_event_handle: u64,
     error_count: u32,
-    first_error: Option<(i32, u32, DStorageRequestRaw)>,
+    first_error: Option<(i32, u32, DStorageRequestRaw, Option<String>)>,
 }
 
 #[derive(Debug, Default)]
@@ -586,6 +597,64 @@ win64_abi_fn!(ds_release(this: *mut DStorageComObject) -> u32 {
     let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
         let boxed = Box::from_raw(this);
+        match boxed.kind {
+            DStorageComKind::File => {
+                let removed = boxed
+                    .bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .files
+                    .remove(&boxed.id);
+                if let Some(entry_arc) = removed {
+                    let mut g = entry_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !g.closed {
+                        g.closed = true;
+                        let h = g.vfs_handle;
+                        drop(g);
+                        let _ = boxed.bridge.vfs.close_handle(h, &boxed.bridge.recorder);
+                    }
+                }
+            }
+            DStorageComKind::Queue => {
+                let removed = boxed
+                    .bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queues
+                    .remove(&boxed.id);
+                if let Some(q_arc) = removed {
+                    let ev = {
+                        let mut q = q_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        q.closed = true;
+                        q.pending.clear();
+                        let h = q.error_event_handle;
+                        q.error_event_handle = 0;
+                        h
+                    };
+                    if ev != 0 {
+                        if let Some(thr) = &boxed.bridge.threading {
+                            let _ = thr.close_handle(ev, &boxed.bridge.recorder);
+                        }
+                    }
+                }
+            }
+            DStorageComKind::StatusArray => {
+                boxed
+                    .bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .status_arrays
+                    .remove(&boxed.id);
+            }
+            DStorageComKind::Factory => {}
+        }
         boxed.bridge.live_com_objects.fetch_sub(1, Ordering::Relaxed);
         boxed.bridge.total_com_released.fetch_add(1, Ordering::Relaxed);
         0
@@ -629,6 +698,9 @@ win64_abi_fn!(ds_factory_create_queue(
     let q_state = Arc::new(Mutex::new(QueueState {
         desc,
         pending: VecDeque::with_capacity(desc.capacity as usize),
+        submitted_batches: VecDeque::new(),
+        worker_active: false,
+        pending_status_hr: S_OK,
         in_flight: 0,
         closed: false,
         error_event_handle: err_ev,
@@ -989,7 +1061,10 @@ fn dispatch_queue_batch(
     queue_id: u64,
     q_arc: Arc<Mutex<QueueState>>,
 ) {
-    let (batch, capacity) = {
+    // Spec: DirectStorage `IDStorageQueue` commands (including `EnqueueStatus`, `EnqueueSignal`,
+    // and `EnqueueSetEvent`) must execute in strict FIFO submission order per queue, and errors
+    // from an earlier auto-submitted batch must propagate to the next `EnqueueStatus` entry.
+    let (batch_count, capacity, should_spawn) = {
         let mut q = q_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -997,16 +1072,36 @@ fn dispatch_queue_batch(
             return;
         }
         let batch: Vec<QueuedCommand> = q.pending.drain(..).collect();
-        q.in_flight += batch.len();
-        (batch, q.desc.capacity)
+        let count = batch.len();
+        q.in_flight += count;
+        q.submitted_batches.push_back(batch);
+        let spawn = !q.worker_active;
+        if spawn {
+            q.worker_active = true;
+        }
+        (count, q.desc.capacity, spawn)
     };
-    let batch_count = batch.len();
     bridge
         .requests_submitted
         .fetch_add(batch_count as u64, Ordering::Relaxed);
+    if !should_spawn {
+        return;
+    }
     let b = Arc::clone(bridge);
-    bridge.worker_pool.submit(Box::new(move || {
-        let mut batch_hr = S_OK;
+    bridge.worker_pool.submit(Box::new(move || loop {
+        let batch = {
+            let mut q = q_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match q.submitted_batches.pop_front() {
+                Some(next) => next,
+                None => {
+                    q.worker_active = false;
+                    return;
+                }
+            }
+        };
+        let cur_count = batch.len();
         let mut streamed_bytes = 0u64;
         for cmd in &batch {
             match cmd {
@@ -1023,16 +1118,32 @@ fn dispatch_queue_batch(
                             b.bytes_streamed.fetch_add(n as u64, Ordering::Relaxed);
                         }
                         Err(hr) => {
-                            if batch_hr == S_OK {
-                                batch_hr = hr;
-                            }
+                            let failed_filename = match source {
+                                QueuedSource::File { file_id, .. } => b
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .files
+                                    .get(file_id)
+                                    .cloned()
+                                    .map(|f| {
+                                        f.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .guest_path
+                                            .clone()
+                                    }),
+                                _ => None,
+                            };
                             b.error_count.fetch_add(1, Ordering::Relaxed);
                             let mut q = q_arc
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if q.pending_status_hr == S_OK {
+                                q.pending_status_hr = hr;
+                            }
                             q.error_count += 1;
                             if q.first_error.is_none() {
-                                q.first_error = Some((hr, 0, *raw));
+                                q.first_error = Some((hr, 0, *raw, failed_filename));
                             }
                             let ev = q.error_event_handle;
                             drop(q);
@@ -1051,6 +1162,14 @@ fn dispatch_queue_batch(
                     }
                 }
                 QueuedCommand::Status { array_id, index } => {
+                    let status_hr = {
+                        let mut q = q_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let hr = q.pending_status_hr;
+                        q.pending_status_hr = S_OK;
+                        hr
+                    };
                     let arr = b
                         .state
                         .lock()
@@ -1063,11 +1182,10 @@ fn dispatch_queue_batch(
                             *slot
                                 .hresult
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = batch_hr;
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = status_hr;
                             slot.completed.store(true, Ordering::Release);
                         }
                     }
-                    batch_hr = S_OK;
                 }
                 QueuedCommand::SetEvent { event_handle } => {
                     if let Some(thr) = &b.threading {
@@ -1079,15 +1197,12 @@ fn dispatch_queue_batch(
         let mut q = q_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.in_flight = q.in_flight.saturating_sub(batch_count);
+        q.in_flight = q.in_flight.saturating_sub(cur_count);
         drop(q);
 
         let mut fields = BTreeMap::new();
         fields.insert("queue_id".to_owned(), TelemetryValue::U64(queue_id));
-        fields.insert(
-            "commands".to_owned(),
-            TelemetryValue::U64(batch_count as u64),
-        );
+        fields.insert("commands".to_owned(), TelemetryValue::U64(cur_count as u64));
         fields.insert(
             "bytes_streamed".to_owned(),
             TelemetryValue::U64(streamed_bytes),
@@ -1101,7 +1216,7 @@ fn dispatch_queue_batch(
             "hle.dstorage_submit",
             None,
             format!(
-                "IDStorageQueue::Submit(q={queue_id}, cmds={batch_count}, bytes={streamed_bytes})"
+                "IDStorageQueue::Submit(q={queue_id}, cmds={cur_count}, bytes={streamed_bytes})"
             ),
             fields,
         );
@@ -1399,18 +1514,27 @@ win64_abi_fn!(ds_queue_retrieve_error_record(
         .cloned();
     if let Some(q_arc) = q_arc {
         let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (hr, cmd_ty, req) = q.first_error.unwrap_or((S_OK, 0, DStorageRequestRaw::default()));
-        let rec = DStorageErrorRecord {
+        let (hr, cmd_ty, req, fname) = q
+            .first_error
+            .take()
+            .unwrap_or((S_OK, 0, DStorageRequestRaw::default(), None));
+        let mut rec = DStorageErrorRecord {
             failure_count: q.error_count,
             _pad: 0,
             first_failure_hresult: hr,
             first_failure_command_type: cmd_ty,
+            filename: [0; 260],
+            request_name: [0; 260],
+            _pad_req: 0,
             failed_request: req,
-            filename: 0,
         };
+        if let Some(path) = fname {
+            for (dst, ch) in rec.filename[..259].iter_mut().zip(path.encode_utf16()) {
+                *dst = ch;
+            }
+        }
         ptr::write_unaligned(record_ptr, rec);
         q.error_count = 0;
-        q.first_error = None;
         let ev = q.error_event_handle;
         drop(q);
         if ev != 0 {
@@ -1456,24 +1580,31 @@ win64_abi_fn!(ds_queue_query(
     }
 });
 
+// Spec: Microsoft DirectStorage SDK `dstorage.h` `IDStorageFactory` vtable:
+// 0: QueryInterface, 1: AddRef, 2: Release, 3: CreateQueue,
+// 4: OpenFile, 5: CreateStatusArray, 6: SetDebugFlags, 7: SetStagingBufferSize.
 static VTBL_DSTORAGE_FACTORY: ComVTable<8> = ComVTable([
     ds_qi as *const () as *const c_void,
     ds_add_ref as *const () as *const c_void,
     ds_release as *const () as *const c_void,
     ds_factory_create_queue as *const () as *const c_void,
-    ds_factory_create_status_array as *const () as *const c_void,
     ds_factory_open_file as *const () as *const c_void,
+    ds_factory_create_status_array as *const () as *const c_void,
     ds_factory_set_debug_flags as *const () as *const c_void,
     ds_factory_set_staging_size as *const () as *const c_void,
 ]);
 
+// Spec: Microsoft DirectStorage SDK `dstorage.h` `IDStorageQueue` / `IDStorageQueue1` vtable:
+// 0: QueryInterface, 1: AddRef, 2: Release, 3: EnqueueRequest,
+// 4: EnqueueStatus, 5: EnqueueSignal, 6: Submit, 7: CancelRequestsWithTag,
+// 8: Close, 9: GetErrorEvent, 10: RetrieveErrorRecord, 11: Query, 12: EnqueueSetEvent.
 static VTBL_DSTORAGE_QUEUE: ComVTable<13> = ComVTable([
     ds_qi as *const () as *const c_void,
     ds_add_ref as *const () as *const c_void,
     ds_release as *const () as *const c_void,
     ds_queue_enqueue_request as *const () as *const c_void,
-    ds_queue_enqueue_signal as *const () as *const c_void,
     ds_queue_enqueue_status as *const () as *const c_void,
+    ds_queue_enqueue_signal as *const () as *const c_void,
     ds_queue_submit as *const () as *const c_void,
     ds_queue_cancel_with_tag as *const () as *const c_void,
     ds_queue_close as *const () as *const c_void,
@@ -1647,7 +1778,7 @@ mod tests {
             let queue = q_raw.cast::<DStorageComObject>();
 
             let mut st_raw = ptr::null_mut();
-            let f_create_st: AbiCreateStatus = vslot(factory, 4);
+            let f_create_st: AbiCreateStatus = vslot(factory, 5);
             assert_eq!(
                 f_create_st(
                     factory,
@@ -1662,7 +1793,7 @@ mod tests {
 
             let path_w: Vec<u16> = "D:\\chunk.bin\0".encode_utf16().collect();
             let mut file_raw = ptr::null_mut();
-            let f_open: AbiOpenFile = vslot(factory, 5);
+            let f_open: AbiOpenFile = vslot(factory, 4);
             assert_eq!(
                 f_open(factory, path_w.as_ptr(), &IID_IDSTORAGE_FILE, &mut file_raw),
                 S_OK
@@ -1845,8 +1976,8 @@ mod tests {
 
             let done_ev = thr.create_event(true, false, &rec);
             let f_enq_req: AbiEnqReq = vslot(queue, 3);
-            let f_enq_sig: AbiEnqSig = vslot(queue, 4);
-            let f_enq_st: AbiEnqSt = vslot(queue, 5);
+            let f_enq_st: AbiEnqSt = vslot(queue, 4);
+            let f_enq_sig: AbiEnqSig = vslot(queue, 5);
             let f_submit: AbiSubmit = vslot(queue, 6);
             let f_err_ev: AbiErrEv = vslot(queue, 9);
             let f_err_rec: AbiErrRec = vslot(queue, 10);
@@ -1902,11 +2033,31 @@ mod tests {
             // trailing `QueuedCommand::Status` entry completes on the worker thread.
             wait_status(1);
             let mut err_rec = DStorageErrorRecord::default();
+            assert_eq!(std::mem::size_of::<DStorageErrorRecord>(), 904);
             f_err_rec(queue, &mut err_rec);
             assert_eq!(err_rec.failure_count, 1);
             assert_ne!(err_rec.first_failure_hresult, S_OK);
+            let nul_pos = err_rec
+                .filename
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(err_rec.filename.len());
+            assert_eq!(
+                String::from_utf16_lossy(&err_rec.filename[..nul_pos]),
+                "D:\\chunk.bin"
+            );
             assert!(f_st_comp(status, 1));
             assert_ne!(f_st_hr(status, 1), S_OK);
+
+            // Cross-batch error propagation: failing request in batch 1 must be visible to
+            // a Status entry submitted separately in batch 2.
+            f_enq_req(queue, &bad_req);
+            f_submit(queue);
+            f_enq_st(queue, status, 2);
+            f_submit(queue);
+            wait_status(2);
+            assert!(f_st_comp(status, 2));
+            assert_ne!(f_st_hr(status, 2), S_OK);
 
             for o in [gpu_buf, fence, dev] {
                 f_d3d_rel(o);
@@ -1917,11 +2068,23 @@ mod tests {
         }
         assert_eq!(d3d12.leaked_com_object_count(), 0);
         assert_eq!(ds.leaked_com_object_count(), 0);
+        {
+            let guard = ds
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(guard.files.is_empty(), "released files must be removed");
+            assert!(guard.queues.is_empty(), "released queues must be removed");
+            assert!(
+                guard.status_arrays.is_empty(),
+                "released status arrays must be removed"
+            );
+        }
         let st = ds.stats();
         assert_eq!(st.files_opened, 1);
         assert!(st.bytes_streamed >= 768);
         assert_eq!(st.fence_signals, 1);
-        assert_eq!(st.error_count, 1);
+        assert_eq!(st.error_count, 2);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
