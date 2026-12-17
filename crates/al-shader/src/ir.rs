@@ -662,6 +662,8 @@ pub fn lift_rdna2_to_ir_with_inputs(
         word_to_idx.insert(insn.word_offset, idx);
     }
 
+    let mut entry_is_target = false;
+    let mut bottom_latches = BTreeMap::<usize, Vec<usize>>::new();
     let mut leaders = std::collections::BTreeSet::new();
     leaders.insert(0usize);
     for (idx, insn) in insns.iter().enumerate() {
@@ -675,6 +677,13 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     let target_word = ((insn.word_offset + insn.word_len) as isize
                         + isize::from(simm16)) as usize;
                     if let Some(&target_idx) = word_to_idx.get(&target_word) {
+                        entry_is_target |= target_idx == 0;
+                        if target_idx <= idx && op != ScalarCtrlOp::SBranch {
+                            bottom_latches
+                                .entry(target_idx)
+                                .or_default()
+                                .push(insn.word_offset);
+                        }
                         leaders.insert(target_idx);
                     }
                     if idx + 1 < insns.len() {
@@ -691,12 +700,34 @@ pub fn lift_rdna2_to_ir_with_inputs(
 
     let leader_vec: Vec<usize> = leaders.into_iter().collect();
     let mut ranges = Vec::with_capacity(leader_vec.len());
+    // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpFunction
+    // A branch cannot target the function entry. Keep invocation inputs in
+    // their own fall-through block when the first instruction starts a loop.
+    if entry_is_target {
+        ranges.push((0, 0));
+    }
     let mut start_idx_to_block = BTreeMap::new();
+    let mut inner_targets = BTreeMap::new();
     for (b_idx, &start) in leader_vec.iter().enumerate() {
         let end = leader_vec.get(b_idx + 1).copied().unwrap_or(insns.len());
+        start_idx_to_block.insert(start, BlockId(ranges.len() as u32));
+        // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#StructuredControlFlow
+        // Nested bottom tests can jump to the same instruction. Give each
+        // outer loop an empty header before lifting its loop-carried values.
+        if let Some(latches) = bottom_latches.get(&start) {
+            for &offset in latches.iter().rev().skip(1) {
+                ranges.push((start, start));
+                inner_targets.insert(offset, BlockId(ranges.len() as u32));
+            }
+        }
         ranges.push((start, end));
-        start_idx_to_block.insert(start, BlockId(b_idx as u32));
     }
+    let target_block = |insn: &Rdna2Instruction, simm16| {
+        if let Some(&inner) = inner_targets.get(&insn.word_offset) {
+            return Ok(inner);
+        }
+        resolve_branch_target(insn, simm16, &word_to_idx, &start_idx_to_block)
+    };
 
     let mut module = ShaderModule::new(name, stage, workgroup_size, bindings);
     module.blocks.clear();
@@ -716,8 +747,12 @@ pub fn lift_rdna2_to_ir_with_inputs(
 
     // Compute predecessor lists for Phi insertion across structured branches.
     let mut preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
-    for (b_idx, &(_, end)) in ranges.iter().enumerate() {
+    for (b_idx, &(start, end)) in ranges.iter().enumerate() {
         let cur = BlockId(b_idx as u32);
+        if start == end {
+            preds.entry(BlockId(cur.0 + 1)).or_default().push(cur);
+            continue;
+        }
         let last = &insns[end - 1];
         let next_blk = (b_idx + 1 < ranges.len()).then(|| BlockId((b_idx + 1) as u32));
         match last.kind {
@@ -729,8 +764,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 op: ScalarCtrlOp::SBranch,
                 simm16,
             } => {
-                let target =
-                    resolve_branch_target(last, simm16, &word_to_idx, &start_idx_to_block)?;
+                let target = target_block(last, simm16)?;
                 preds.entry(target).or_default().push(cur);
             }
             Rdna2InsnKind::ScalarCtrl {
@@ -741,8 +775,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     | ScalarCtrlOp::SCbranchVccnz,
                 simm16,
             } => {
-                let target =
-                    resolve_branch_target(last, simm16, &word_to_idx, &start_idx_to_block)?;
+                let target = target_block(last, simm16)?;
                 preds.entry(target).or_default().push(cur);
                 if let Some(fall) = next_blk {
                     preds.entry(fall).or_default().push(cur);
@@ -763,16 +796,18 @@ pub fn lift_rdna2_to_ir_with_inputs(
     let mut while_loops: Vec<(BlockId, BlockId)> = Vec::new();
     let mut dowhile_loops: Vec<(BlockId, BlockId)> = Vec::new();
     let mut loop_header_latches: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
-    for (b_idx, &(_, end)) in ranges.iter().enumerate() {
+    for (b_idx, &(start, end)) in ranges.iter().enumerate() {
         let cur = BlockId(b_idx as u32);
+        if start == end {
+            continue;
+        }
         let last = &insns[end - 1];
         match last.kind {
             Rdna2InsnKind::ScalarCtrl {
                 op: ScalarCtrlOp::SBranch,
                 simm16,
             } => {
-                let target =
-                    resolve_branch_target(last, simm16, &word_to_idx, &start_idx_to_block)?;
+                let target = target_block(last, simm16)?;
                 if target.0 <= cur.0 {
                     while_loops.push((target, cur));
                     loop_header_latches.entry(target).or_default().push(cur);
@@ -786,8 +821,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     | ScalarCtrlOp::SCbranchVccnz,
                 simm16,
             } => {
-                let target =
-                    resolve_branch_target(last, simm16, &word_to_idx, &start_idx_to_block)?;
+                let target = target_block(last, simm16)?;
                 if target.0 <= cur.0 {
                     dowhile_loops.push((target, cur));
                     loop_header_latches.entry(target).or_default().push(cur);
@@ -797,12 +831,66 @@ pub fn lift_rdna2_to_ir_with_inputs(
         }
     }
 
-    type PendingLoopPhi = (BlockId, ValueId, bool, u8, IrType);
+    let bottom_exits: BTreeMap<_, _> = dowhile_loops
+        .iter()
+        .map(|&(header, latch)| (BlockId(latch.0 + 1), header))
+        .collect();
+
+    enum LoopValue {
+        Vgpr(u8),
+        Sgpr(u8),
+        Scc,
+        Vcc,
+    }
+    type PendingLoopPhi = (BlockId, ValueId, LoopValue);
     let mut pending_loop_phis: BTreeMap<BlockId, Vec<PendingLoopPhi>> = BTreeMap::new();
 
     for (b_idx, &(start, end)) in ranges.iter().enumerate() {
         let cur_blk = BlockId(b_idx as u32);
-        let blk_preds = preds.get(&cur_blk).cloned().unwrap_or_default();
+        let mut blk_preds = preds.remove(&cur_blk).unwrap_or_default();
+        blk_preds.dedup();
+        // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#StructuredControlFlow
+        // Guards may enter a loop, skip part of its body or bypass it entirely.
+        // Direct breaks share the loop's exit, so group them before any guards.
+        let is_header = loop_header_latches.contains_key(&cur_blk);
+        let mut join_guards = is_header;
+        if let Some(&header) = bottom_exits.get(&cur_blk) {
+            if blk_preds.iter().any(|&p| p < header) {
+                let (exits, mut outside): (Vec<_>, Vec<_>) = blk_preds
+                    .into_iter()
+                    .partition(|&p| p >= header && p < cur_blk);
+                outside.push(join_forward_edges(
+                    &mut module,
+                    cur_blk,
+                    &exits,
+                    &mut exit_states,
+                )?);
+                blk_preds = outside;
+                join_guards = true;
+            }
+        } else if blk_preds.len() > 2 {
+            join_guards |= dowhile_loops
+                .iter()
+                .any(|&(head, latch)| head < cur_blk && cur_blk <= latch);
+        }
+
+        if join_guards {
+            // Merge innermost guards first. The target can merge the outermost
+            // pair unless it is a loop header, which needs one forward input.
+            blk_preds.retain(|p| exit_states.contains_key(p));
+            let keep = if is_header { 1 } else { 2 };
+            while blk_preds.len() > keep {
+                let split = blk_preds.len() - 2;
+                let join = join_forward_edges(
+                    &mut module,
+                    cur_blk,
+                    &blk_preds[split..],
+                    &mut exit_states,
+                )?;
+                blk_preds.truncate(split);
+                blk_preds.push(join);
+            }
+        }
 
         let mut state = if b_idx == 0 {
             let mut s = LifterRegState::default();
@@ -874,54 +962,56 @@ pub fn lift_rdna2_to_ir_with_inputs(
             }
             s
         } else if let Some(latches) = loop_header_latches.get(&cur_blk) {
-            let pre_preds: Vec<BlockId> = blk_preds
-                .iter()
-                .copied()
-                .filter(|p| p.0 < cur_blk.0)
-                .collect();
-            let pre_state = if pre_preds.len() == 1 {
-                exit_states.get(&pre_preds[0]).cloned().unwrap_or_default()
-            } else {
-                merge_predecessor_states(&mut module, cur_blk, &pre_preds, &exit_states)
-            };
-            let max_latch_idx = latches.iter().map(|l| l.0 as usize).max().unwrap_or(b_idx);
-            let loop_end_insn = ranges[max_latch_idx].1;
-            let (written_vgprs, written_sgprs) = collect_written_regs(&insns[start..loop_end_insn]);
-            let mut loop_state = pre_state.clone();
-            let primary_latch = latches[0];
-            if let Some(&pre_pred) = pre_preds.first() {
-                for (&reg, &(init_val, ty)) in &pre_state.vgpr_val {
+            let pre_pred = blk_preds.first().copied();
+            let mut loop_state = pre_pred
+                .and_then(|id| exit_states.get(&id))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(pre_pred) = pre_pred {
+                let max_latch_idx = latches.iter().map(|l| l.0 as usize).max().unwrap_or(b_idx);
+                let body = &insns[start..ranges[max_latch_idx].1];
+                let (written_vgprs, written_sgprs) = collect_written_regs(body);
+                let mut carry = |source, initial, ty| {
+                    let phi = module.push_op(
+                        cur_blk,
+                        ty,
+                        IrOp::Phi {
+                            incoming: vec![(pre_pred, initial)],
+                        },
+                        StageTag::Shared,
+                    );
+                    pending_loop_phis
+                        .entry(latches[0])
+                        .or_default()
+                        .push((cur_blk, phi, source));
+                    phi
+                };
+                for (&reg, (value, ty)) in &mut loop_state.vgpr_val {
                     if written_vgprs.contains(&reg) {
-                        let phi_id = module.push_op(
-                            cur_blk,
-                            ty,
-                            IrOp::Phi {
-                                incoming: vec![(pre_pred, init_val)],
-                            },
-                            StageTag::Shared,
-                        );
-                        loop_state.vgpr_val.insert(reg, (phi_id, ty));
-                        pending_loop_phis
-                            .entry(primary_latch)
-                            .or_default()
-                            .push((cur_blk, phi_id, true, reg, ty));
+                        *value = carry(LoopValue::Vgpr(reg), *value, *ty);
                     }
                 }
-                for (&reg, &(init_val, ty)) in &pre_state.sgpr_val {
+                for (&reg, (value, ty)) in &mut loop_state.sgpr_val {
                     if written_sgprs.contains(&reg) {
-                        let phi_id = module.push_op(
-                            cur_blk,
-                            ty,
-                            IrOp::Phi {
-                                incoming: vec![(pre_pred, init_val)],
-                            },
-                            StageTag::Shared,
-                        );
-                        loop_state.sgpr_val.insert(reg, (phi_id, ty));
-                        pending_loop_phis
-                            .entry(primary_latch)
-                            .or_default()
-                            .push((cur_blk, phi_id, false, reg, ty));
+                        *value = carry(LoopValue::Sgpr(reg), *value, *ty);
+                    }
+                }
+                // A branch can read the previous iteration's predicate before
+                // the next comparison overwrites it.
+                if let Some(value) = &mut loop_state.scc_cond {
+                    if body
+                        .iter()
+                        .any(|i| matches!(i.kind, Rdna2InsnKind::ScalarCmp { .. }))
+                    {
+                        *value = carry(LoopValue::Scc, *value, IrType::Bool);
+                    }
+                }
+                if let Some(value) = &mut loop_state.vcc_cond {
+                    if body
+                        .iter()
+                        .any(|i| matches!(i.kind, Rdna2InsnKind::VectorCmp { .. }))
+                    {
+                        *value = carry(LoopValue::Vcc, *value, IrType::Bool);
                     }
                 }
             }
@@ -1820,22 +1910,12 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         break;
                     }
                     ScalarCtrlOp::SBranch => {
-                        let target = resolve_branch_target(
-                            insn,
-                            *simm16,
-                            &word_to_idx,
-                            &start_idx_to_block,
-                        )?;
+                        let target = target_block(insn, *simm16)?;
                         term = IrTerminator::Branch(target);
                         break;
                     }
                     ScalarCtrlOp::SCbranchVccz | ScalarCtrlOp::SCbranchVccnz => {
-                        let target = resolve_branch_target(
-                            insn,
-                            *simm16,
-                            &word_to_idx,
-                            &start_idx_to_block,
-                        )?;
+                        let target = target_block(insn, *simm16)?;
                         let fall = BlockId((b_idx + 1) as u32);
                         let cond = state.vcc_cond.unwrap_or_else(|| {
                             module.push_op(
@@ -1860,12 +1940,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         break;
                     }
                     ScalarCtrlOp::SCbranchScc0 | ScalarCtrlOp::SCbranchScc1 => {
-                        let target = resolve_branch_target(
-                            insn,
-                            *simm16,
-                            &word_to_idx,
-                            &start_idx_to_block,
-                        )?;
+                        let target = target_block(insn, *simm16)?;
                         let fall = BlockId((b_idx + 1) as u32);
                         let cond = state.scc_cond.unwrap_or_else(|| {
                             module.push_op(
@@ -1900,11 +1975,12 @@ pub fn lift_rdna2_to_ir_with_inputs(
             blk.terminator = term;
         }
         if let Some(pending) = pending_loop_phis.remove(&cur_blk) {
-            for (hdr_blk, phi_id, is_vgpr, reg, _ty) in pending {
-                let latch_val = if is_vgpr {
-                    state.vgpr_val.get(&reg).map(|(v, _)| *v)
-                } else {
-                    state.sgpr_val.get(&reg).map(|(v, _)| *v)
+            for (hdr_blk, phi_id, source) in pending {
+                let latch_val = match source {
+                    LoopValue::Vgpr(reg) => state.vgpr_val.get(&reg).map(|(v, _)| *v),
+                    LoopValue::Sgpr(reg) => state.sgpr_val.get(&reg).map(|(v, _)| *v),
+                    LoopValue::Scc => state.scc_cond,
+                    LoopValue::Vcc => state.vcc_cond,
                 };
                 if let Some(val) = latch_val {
                     if let Some(hdr) = module.blocks.iter_mut().find(|b| b.id == hdr_blk) {
@@ -1949,6 +2025,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
         }
     }
 
+    let mut split_headers = BTreeMap::new();
     for (hdr_blk, latch_blk) in dowhile_loops {
         let Some(latch_idx) = module.blocks.iter().position(|b| b.id == latch_blk) else {
             continue;
@@ -2016,6 +2093,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
             continue_target: cont_id,
         };
 
+        split_headers.insert(hdr_blk, body_id);
         module.blocks.insert(
             hdr_idx + 1,
             IrBlock {
@@ -2025,8 +2103,9 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 terminator: body_term,
             },
         );
+        // The latch dominates the continue block, including in multi-block loops.
         module.blocks.insert(
-            hdr_idx + 2,
+            latch_idx + 2,
             IrBlock {
                 id: cont_id,
                 label: format!("loop_cont_{}", hdr_blk.0),
@@ -2034,6 +2113,23 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 terminator: IrTerminator::Branch(hdr_blk),
             },
         );
+    }
+
+    // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpPhi
+    // Original outgoing edges now start in the split bodies. Update their
+    // successors, including any nested loop headers, in one pass.
+    if !split_headers.is_empty() {
+        for block in &mut module.blocks {
+            for inst in &mut block.ops {
+                if let IrOp::Phi { incoming } = &mut inst.op {
+                    for (pred, _) in incoming {
+                        if let Some(&body) = split_headers.get(pred) {
+                            *pred = body;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(module)
@@ -2150,6 +2246,63 @@ fn collect_written_regs(
     (vgprs, sgprs)
 }
 
+// Split a set of already lifted incoming edges and merge their SSA values
+// before the target. No loop terminators have been introduced at this stage.
+fn join_forward_edges(
+    module: &mut ShaderModule,
+    target: BlockId,
+    preds: &[BlockId],
+    exit_states: &mut BTreeMap<BlockId, LifterRegState>,
+) -> Result<BlockId, AlError> {
+    let join = BlockId(module.blocks.len() as u32);
+    let sources: std::collections::BTreeSet<_> = preds.iter().copied().collect();
+    let redirect = |edge: &mut BlockId| {
+        if *edge == target {
+            *edge = join;
+        }
+    };
+    for block in &mut module.blocks {
+        if sources.contains(&block.id) {
+            match &mut block.terminator {
+                IrTerminator::Branch(edge) => redirect(edge),
+                IrTerminator::CondBranch {
+                    true_target,
+                    false_target,
+                    ..
+                } => {
+                    redirect(true_target);
+                    redirect(false_target);
+                }
+                _ => {}
+            }
+        }
+    }
+    let index = module
+        .blocks
+        .iter()
+        .position(|b| b.id == target)
+        .ok_or_else(|| AlError::invalid_input("shader::ir", "missing loop join target"))?;
+    module.blocks.insert(
+        index,
+        IrBlock {
+            id: join,
+            label: format!("loop_join_{}", join.0),
+            ops: Vec::new(),
+            terminator: IrTerminator::Branch(target),
+        },
+    );
+    let state = if let [pred] = preds {
+        exit_states
+            .get(pred)
+            .cloned()
+            .ok_or_else(|| AlError::invalid_input("shader::ir", "missing loop exit state"))?
+    } else {
+        merge_predecessor_states(module, join, preds, exit_states)
+    };
+    exit_states.insert(join, state);
+    Ok(join)
+}
+
 fn merge_predecessor_states(
     module: &mut ShaderModule,
     cur_blk: BlockId,
@@ -2167,6 +2320,28 @@ fn merge_predecessor_states(
     }
 
     let first_state = &exit_states[&ready_preds[0]];
+    // SCC and VCC can be live through a conditional join into the latch.
+    // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpPhi
+    let mut merge_flag = |flag: fn(&LifterRegState) -> Option<ValueId>| {
+        let first = flag(first_state)?;
+        let mut incoming = Vec::with_capacity(ready_preds.len());
+        for &pred in &ready_preds {
+            incoming.push((pred, flag(&exit_states[&pred])?));
+        }
+        if incoming.iter().all(|&(_, value)| value == first) {
+            Some(first)
+        } else {
+            Some(module.push_op(
+                cur_blk,
+                IrType::Bool,
+                IrOp::Phi { incoming },
+                StageTag::Shared,
+            ))
+        }
+    };
+    merged.scc_cond = merge_flag(|s| s.scc_cond);
+    merged.vcc_cond = merge_flag(|s| s.vcc_cond);
+
     for (&reg, &(first_val, first_ty)) in &first_state.vgpr_val {
         let mut incoming = Vec::with_capacity(ready_preds.len());
         let mut all_present = true;

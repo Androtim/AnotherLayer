@@ -543,6 +543,7 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), AlError> {
     }
 
     let mut succs: BTreeMap<crate::ir::BlockId, Vec<crate::ir::BlockId>> = BTreeMap::new();
+    let mut bottom_tested = BTreeMap::new();
     for blk in &module.blocks {
         let mut s = Vec::new();
         match &blk.terminator {
@@ -563,7 +564,12 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), AlError> {
                 s.push(*true_target);
                 s.push(*false_target);
             }
-            IrTerminator::LoopHeaderBranch { target, .. } => {
+            IrTerminator::LoopHeaderBranch {
+                target,
+                merge_block,
+                continue_target,
+            } => {
+                bottom_tested.insert(*merge_block, (blk.id, *continue_target));
                 s.push(*target);
             }
             IrTerminator::Return => {}
@@ -583,6 +589,21 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), AlError> {
                 ..
             } => {
                 if merge_block.is_none() {
+                    // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#StructuredControlFlow
+                    // A bottom test branches to the continue target or exits the loop.
+                    // An early break also exits directly. Neither declares a selection
+                    // sharing the loop's merge block.
+                    let exits_loop = |exit, other| {
+                        bottom_tested.get(&exit).is_some_and(|&(header, cont)| {
+                            other == cont
+                                || bfs_distances(&succs, header, exit).contains_key(&blk_id)
+                        })
+                    };
+                    if exits_loop(*true_target, *false_target)
+                        || exits_loop(*false_target, *true_target)
+                    {
+                        continue;
+                    }
                     let ipdom =
                         find_nearest_common_reachable(&succs, blk_id, *true_target, *false_target);
                     *merge_block = Some(ipdom.or(fallback_merge).unwrap_or(*false_target));
