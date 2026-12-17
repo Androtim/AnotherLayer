@@ -211,8 +211,7 @@ pub struct GodotKernel32FinalRuntimeHooks {
     pub is_open_pipe_handle: fn(handle: u64) -> bool,
     pub peek_pipe: fn(handle: u64, out: Option<&mut [u8]>) -> Option<usize>,
     pub is_open_file_or_device_handle: fn(handle: u64) -> bool,
-    pub complete_overlapped:
-        fn(file_handle: u64, overlapped: *mut c_void, status: u64, bytes: u32),
+    pub complete_overlapped: fn(file_handle: u64, overlapped: *mut c_void, status: u64, bytes: u32),
     pub module_file_name: fn(h_module: *mut c_void) -> Option<String>,
     pub module_info: fn(h_module: *mut c_void) -> Option<(usize, u32, usize)>,
     pub is_known_thread_handle: fn(handle: u64) -> bool,
@@ -675,7 +674,11 @@ impl GodotKernel32FinalState {
         h_named_pipe: *mut c_void,
         lp_overlapped: *mut c_void,
     ) -> i32 {
-        self.record_call(KERNEL32_DLL, "ConnectNamedPipe", HleCallDisposition::Handled);
+        self.record_call(
+            KERNEL32_DLL,
+            "ConnectNamedPipe",
+            HleCallDisposition::Handled,
+        );
         let h = h_named_pipe as usize as u64;
         if h_named_pipe.is_null() || h == u64::MAX || !self.is_known_pipe(h) {
             self.set_last_error(ERROR_INVALID_HANDLE);
@@ -1387,14 +1390,14 @@ impl GodotKernel32FinalState {
             return 0;
         };
 
-        let target_for_os = match validate_symlink_target(&vfs, &mount_root, &link_host, &target_raw)
-        {
-            Ok(p) => p,
-            Err(code) => {
-                self.set_last_error(code);
-                return 0;
-            }
-        };
+        let target_for_os =
+            match validate_symlink_target(&vfs, &mount_root, &link_host, &target_raw) {
+                Ok(p) => p,
+                Err(code) => {
+                    self.set_last_error(code);
+                    return 0;
+                }
+            };
 
         if fs::symlink_metadata(&link_host).is_ok() {
             self.set_last_error(ERROR_ALREADY_EXISTS);
@@ -1437,7 +1440,11 @@ impl GodotKernel32FinalState {
         u_unique: u32,
         lp_temp_file_name: *mut u8,
     ) -> u32 {
-        self.record_call(KERNEL32_DLL, "GetTempFileNameA", HleCallDisposition::Handled);
+        self.record_call(
+            KERNEL32_DLL,
+            "GetTempFileNameA",
+            HleCallDisposition::Handled,
+        );
         if !is_valid_guest_ptr(lp_path_name)
             || !is_valid_guest_ptr(lp_prefix_string)
             || !is_valid_guest_mut_ptr(lp_temp_file_name)
@@ -1522,7 +1529,11 @@ impl GodotKernel32FinalState {
                 return 0;
             }
             let host_file = host_dir.join(&file_name);
-            match OpenOptions::new().write(true).create_new(true).open(&host_file) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&host_file)
+            {
                 Ok(_) => {
                     // SAFETY: `lp_temp_file_name` is a validated `MAX_PATH` output buffer.
                     unsafe { write_cstr_exact(lp_temp_file_name, &formatted) };
@@ -1598,7 +1609,10 @@ impl GodotKernel32FinalState {
             return 0;
         };
 
-        let leaf = file_trimmed.rsplit(['\\', '/']).next().unwrap_or(file_trimmed);
+        let leaf = file_trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(file_trimmed);
         let candidate_name = if !leaf.contains('.') {
             if let Some(ref e) = ext {
                 format!("{file_trimmed}{e}")
@@ -1746,7 +1760,11 @@ impl GodotKernel32FinalState {
         cch_name: i32,
         dw_flags: u32,
     ) -> i32 {
-        self.record_call(KERNEL32_DLL, "LCIDToLocaleName", HleCallDisposition::Handled);
+        self.record_call(
+            KERNEL32_DLL,
+            "LCIDToLocaleName",
+            HleCallDisposition::Handled,
+        );
         if (dw_flags & !LOCALE_ALLOW_NEUTRAL_NAMES) != 0
             || cch_name < 0
             || (cch_name > 0 && !is_valid_guest_mut_ptr(lp_name))
@@ -1777,7 +1795,11 @@ impl GodotKernel32FinalState {
     /// # Safety
     /// If non-null, `lp_name` must point to a valid NUL-terminated UTF-16LE string.
     pub unsafe fn locale_name_to_lcid(&self, lp_name: *const u16, dw_flags: u32) -> u32 {
-        self.record_call(KERNEL32_DLL, "LocaleNameToLCID", HleCallDisposition::Handled);
+        self.record_call(
+            KERNEL32_DLL,
+            "LocaleNameToLCID",
+            HleCallDisposition::Handled,
+        );
         if (dw_flags & !LOCALE_ALLOW_NEUTRAL_NAMES) != 0 {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
@@ -1930,7 +1952,8 @@ impl GodotKernel32FinalState {
             return 0;
         };
         // SAFETY: `lp_filename` is valid for `n_size` bytes.
-        let (written, truncated) = unsafe { write_cstr_truncated(lp_filename, n_size as usize, &path) };
+        let (written, truncated) =
+            unsafe { write_cstr_truncated(lp_filename, n_size as usize, &path) };
         self.set_last_error(if truncated {
             ERROR_INSUFFICIENT_BUFFER
         } else {
@@ -1972,7 +1995,8 @@ impl GodotKernel32FinalState {
             return 0;
         };
         // SAFETY: `lp_filename` is valid for `n_size` `u16` elements.
-        let (written, truncated) = unsafe { write_wstr_truncated(lp_filename, n_size as usize, &path) };
+        let (written, truncated) =
+            unsafe { write_wstr_truncated(lp_filename, n_size as usize, &path) };
         self.set_last_error(if truncated {
             ERROR_INSUFFICIENT_BUFFER
         } else {
@@ -2067,8 +2091,8 @@ impl GodotKernel32FinalState {
             self.set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return 0;
         }
-        let (handles, threads) = active_hooks()
-            .map_or((64, 1), |hk| (hk.process_handle_thread_counts)());
+        let (handles, threads) =
+            active_hooks().map_or((64, 1), |hk| (hk.process_handle_thread_counts)());
         let commit_total = (TOTAL_PAGE_FILE_BYTES - AVAIL_PAGE_FILE_BYTES) / VIRTUAL_PAGE_SIZE;
         let info = PerformanceInformation {
             cb: min_cb,
@@ -2209,7 +2233,11 @@ impl GodotKernel32FinalState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&h)
         {
-            Some((entry.created_at, entry.created_filetime, entry.exit_filetime))
+            Some((
+                entry.created_at,
+                entry.created_filetime,
+                entry.exit_filetime,
+            ))
         } else if active_hooks().is_some_and(|hk| (hk.is_known_thread_handle)(h))
             || self
                 .threading()
@@ -2245,7 +2273,11 @@ impl GodotKernel32FinalState {
 
     /// `SetPriorityClass` recording the sandboxed process priority class without altering the host OS process.
     pub fn set_priority_class(&self, h_process: *mut c_void, dw_priority_class: u32) -> i32 {
-        self.record_call(KERNEL32_DLL, "SetPriorityClass", HleCallDisposition::Handled);
+        self.record_call(
+            KERNEL32_DLL,
+            "SetPriorityClass",
+            HleCallDisposition::Handled,
+        );
         if !self.is_valid_process_handle(h_process) {
             self.set_last_error(ERROR_INVALID_HANDLE);
             return 0;
@@ -2572,7 +2604,10 @@ fn guest_path_to_nt_device_path(guest_path: &str) -> String {
             format!("{vol}\\{rest}")
         }
     } else {
-        format!(r"\Device\HarddiskVolume3\{}", win_slashes.trim_start_matches('\\'))
+        format!(
+            r"\Device\HarddiskVolume3\{}",
+            win_slashes.trim_start_matches('\\')
+        )
     }
 }
 
@@ -3008,8 +3043,11 @@ const LOCALE_TABLE: &[LocaleSpec] = &[
 fn lookup_locale_by_lcid(lcid: u32, allow_neutral: bool) -> Option<&'static LocaleSpec> {
     let base = lcid & 0xFFFF;
     let effective = match base {
-        LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT | LOCALE_CUSTOM_DEFAULT
-        | LOCALE_CUSTOM_UNSPECIFIED | LOCALE_CUSTOM_UI_DEFAULT => 0x0409,
+        LOCALE_USER_DEFAULT
+        | LOCALE_SYSTEM_DEFAULT
+        | LOCALE_CUSTOM_DEFAULT
+        | LOCALE_CUSTOM_UNSPECIFIED
+        | LOCALE_CUSTOM_UI_DEFAULT => 0x0409,
         0x040A => 0x0C0A,
         other => other,
     };
@@ -3030,14 +3068,14 @@ fn is_valid_bcp47_tag(tag: &str) -> bool {
 
 fn locale_number_value(spec: &LocaleSpec, base_type: u32) -> Option<u32> {
     match base_type {
-        0x0001 => Some(spec.lcid),        // LOCALE_ILANGUAGE
-        0x000B => Some(spec.oemcp),       // LOCALE_IDEFAULTCODEPAGE
-        0x1004 => Some(spec.acp),         // LOCALE_IDEFAULTANSICODEPAGE
-        0x100C => Some(spec.first_dow),   // LOCALE_IFIRSTDAYOFWEEK
-        0x000D => Some(spec.imeasure),    // LOCALE_IMEASURE
-        0x0070 => Some(0),                // LOCALE_IREADINGLAYOUT
-        0x100B => Some(2),                // LOCALE_IDIGITS
-        0x0011 => Some(1),                // LOCALE_INEGNUMBER
+        0x0001 => Some(spec.lcid),      // LOCALE_ILANGUAGE
+        0x000B => Some(spec.oemcp),     // LOCALE_IDEFAULTCODEPAGE
+        0x1004 => Some(spec.acp),       // LOCALE_IDEFAULTANSICODEPAGE
+        0x100C => Some(spec.first_dow), // LOCALE_IFIRSTDAYOFWEEK
+        0x000D => Some(spec.imeasure),  // LOCALE_IMEASURE
+        0x0070 => Some(0),              // LOCALE_IREADINGLAYOUT
+        0x100B => Some(2),              // LOCALE_IDIGITS
+        0x0011 => Some(1),              // LOCALE_INEGNUMBER
         _ => None,
     }
 }
@@ -3299,22 +3337,22 @@ const GEO_TABLE: &[GeoSpec] = &[
 fn lookup_geo_field(location: i32, geo_type: u32) -> Option<String> {
     let spec = GEO_TABLE.iter().find(|g| g.geoid == location)?;
     let s = match geo_type {
-        1 => spec.geoid.to_string(),         // GEO_NATION
-        2 => spec.lat.to_owned(),            // GEO_LATITUDE
-        3 => spec.lon.to_owned(),            // GEO_LONGITUDE
-        4 | 17 => spec.iso2.to_owned(),      // GEO_ISO2 | GEO_NAME
-        5 => spec.iso3.to_owned(),           // GEO_ISO3
-        6 => spec.rfc1766.to_owned(),        // GEO_RFC1766
-        7 => spec.lcid_hex.to_owned(),       // GEO_LCID
-        8 => spec.friendly.to_owned(),       // GEO_FRIENDLYNAME
-        9 => spec.official.to_owned(),       // GEO_OFFICIALNAME
-        10 => "UTC".to_owned(),              // GEO_TIMEZONES
-        11 => spec.langs.to_owned(),         // GEO_OFFICIALLANGUAGES
-        12 => spec.iso_num.to_owned(),       // GEO_ISO_UN_NUMBER
-        13 => spec.parent.to_owned(),        // GEO_PARENT
-        14 => spec.dial.to_owned(),          // GEO_DIALINGCODE
-        15 => spec.curr_code.to_owned(),     // GEO_CURRENCYCODE
-        16 => spec.curr_sym.to_owned(),      // GEO_CURRENCYSYMBOL
+        1 => spec.geoid.to_string(),     // GEO_NATION
+        2 => spec.lat.to_owned(),        // GEO_LATITUDE
+        3 => spec.lon.to_owned(),        // GEO_LONGITUDE
+        4 | 17 => spec.iso2.to_owned(),  // GEO_ISO2 | GEO_NAME
+        5 => spec.iso3.to_owned(),       // GEO_ISO3
+        6 => spec.rfc1766.to_owned(),    // GEO_RFC1766
+        7 => spec.lcid_hex.to_owned(),   // GEO_LCID
+        8 => spec.friendly.to_owned(),   // GEO_FRIENDLYNAME
+        9 => spec.official.to_owned(),   // GEO_OFFICIALNAME
+        10 => "UTC".to_owned(),          // GEO_TIMEZONES
+        11 => spec.langs.to_owned(),     // GEO_OFFICIALLANGUAGES
+        12 => spec.iso_num.to_owned(),   // GEO_ISO_UN_NUMBER
+        13 => spec.parent.to_owned(),    // GEO_PARENT
+        14 => spec.dial.to_owned(),      // GEO_DIALINGCODE
+        15 => spec.curr_code.to_owned(), // GEO_CURRENCYCODE
+        16 => spec.curr_sym.to_owned(),  // GEO_CURRENCYSYMBOL
         _ => return None,
     };
     Some(s)
@@ -3714,25 +3752,17 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (KERNEL32_DLL | KERNELBASE_DLL, "DeviceIoControl") => {
             hle_device_io_control as *const () as usize
         }
-        (KERNEL32_DLL | KERNELBASE_DLL, "CopyFileExW") => {
-            hle_copy_file_ex_w as *const () as usize
-        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "CopyFileExW") => hle_copy_file_ex_w as *const () as usize,
         (KERNEL32_DLL | KERNELBASE_DLL, "MoveFileW") => hle_move_file_w as *const () as usize,
-        (KERNEL32_DLL | KERNELBASE_DLL, "MoveFileExA") => {
-            hle_move_file_ex_a as *const () as usize
-        }
-        (KERNEL32_DLL | KERNELBASE_DLL, "ReplaceFileW") => {
-            hle_replace_file_w as *const () as usize
-        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "MoveFileExA") => hle_move_file_ex_a as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "ReplaceFileW") => hle_replace_file_w as *const () as usize,
         (KERNEL32_DLL | KERNELBASE_DLL, "CreateSymbolicLinkW") => {
             hle_create_symbolic_link_w as *const () as usize
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "GetTempFileNameA") => {
             hle_get_temp_file_name_a as *const () as usize
         }
-        (KERNEL32_DLL | KERNELBASE_DLL, "SearchPathW") => {
-            hle_search_path_w as *const () as usize
-        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "SearchPathW") => hle_search_path_w as *const () as usize,
         (KERNEL32_DLL | KERNELBASE_DLL, "GetLocaleInfoW") => {
             hle_get_locale_info_w as *const () as usize
         }
@@ -3745,9 +3775,7 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (KERNEL32_DLL | KERNELBASE_DLL, "GetUserGeoID") => {
             hle_get_user_geo_id as *const () as usize
         }
-        (KERNEL32_DLL | KERNELBASE_DLL, "GetGeoInfoW") => {
-            hle_get_geo_info_w as *const () as usize
-        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetGeoInfoW") => hle_get_geo_info_w as *const () as usize,
         (KERNEL32_DLL | KERNELBASE_DLL, "K32GetModuleFileNameExA") => {
             hle_k32_get_module_file_name_ex_a as *const () as usize
         }
@@ -3898,7 +3926,9 @@ mod tests {
                 lookup_win64_os_export("kernel32.dll", "ConnectNamedPipe").unwrap() as usize,
             )
         };
-        let f_peek: abi_fn!(fn(*mut c_void, *mut c_void, u32, *mut u32, *mut u32, *mut u32) -> i32) = unsafe {
+        let f_peek: abi_fn!(
+            fn(*mut c_void, *mut c_void, u32, *mut u32, *mut u32, *mut u32) -> i32
+        ) = unsafe {
             std::mem::transmute(
                 lookup_win64_os_export("kernel32.dll", "PeekNamedPipe").unwrap() as usize,
             )
@@ -3909,7 +3939,16 @@ mod tests {
             )
         };
         let f_ioctl: abi_fn!(
-            fn(*mut c_void, u32, *const c_void, u32, *mut c_void, u32, *mut u32, *mut c_void) -> i32
+            fn(
+                *mut c_void,
+                u32,
+                *const c_void,
+                u32,
+                *mut c_void,
+                u32,
+                *mut u32,
+                *mut c_void,
+            ) -> i32
         ) = unsafe {
             std::mem::transmute(
                 lookup_win64_os_export("kernel32.dll", "DeviceIoControl").unwrap() as usize,
@@ -3951,14 +3990,7 @@ mod tests {
             let mut read = 99u32;
             let mut left = 99u32;
             assert_eq!(
-                f_peek(
-                    pipe,
-                    ptr::null_mut(),
-                    0,
-                    &mut read,
-                    &mut avail,
-                    &mut left
-                ),
+                f_peek(pipe, ptr::null_mut(), 0, &mut read, &mut avail, &mut left),
                 1
             );
             assert_eq!(read, 0);
@@ -3979,10 +4011,7 @@ mod tests {
             assert_eq!(f_set_state(pipe, &mode, &max_col, &timeout), 1);
             assert_eq!(st.pipe_config(pipe), Some((mode, Some(256), Some(50))));
             let bad_mode = 0x8000u32;
-            assert_eq!(
-                f_set_state(pipe, &bad_mode, ptr::null(), ptr::null()),
-                0
-            );
+            assert_eq!(f_set_state(pipe, &bad_mode, ptr::null(), ptr::null()), 0);
             assert_eq!(thread_last_error(), ERROR_INVALID_PARAMETER);
 
             let mut buf = [0u8; 5];
@@ -4115,18 +4144,26 @@ mod tests {
         let f_copy: abi_fn!(
             fn(*const u16, *const u16, *const c_void, *mut c_void, *mut i32, u32) -> i32
         ) = unsafe {
-            std::mem::transmute(lookup_win64_os_export("kernel32.dll", "CopyFileExW").unwrap() as usize)
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "CopyFileExW").unwrap() as usize,
+            )
         };
         let f_move_w: abi_fn!(fn(*const u16, *const u16) -> i32) = unsafe {
-            std::mem::transmute(lookup_win64_os_export("kernel32.dll", "MoveFileW").unwrap() as usize)
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "MoveFileW").unwrap() as usize
+            )
         };
         let f_move_ex_a: abi_fn!(fn(*const u8, *const u8, u32) -> i32) = unsafe {
-            std::mem::transmute(lookup_win64_os_export("kernel32.dll", "MoveFileExA").unwrap() as usize)
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "MoveFileExA").unwrap() as usize,
+            )
         };
         let f_replace: abi_fn!(
             fn(*const u16, *const u16, *const u16, u32, *mut c_void, *mut c_void) -> i32
         ) = unsafe {
-            std::mem::transmute(lookup_win64_os_export("kernel32.dll", "ReplaceFileW").unwrap() as usize)
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "ReplaceFileW").unwrap() as usize,
+            )
         };
         let f_symlink: abi_fn!(fn(*const u16, *const u16, u32) -> u8) = unsafe {
             std::mem::transmute(
@@ -4141,7 +4178,9 @@ mod tests {
         let f_search: abi_fn!(
             fn(*const u16, *const u16, *const u16, u32, *mut u16, *mut *mut u16) -> u32
         ) = unsafe {
-            std::mem::transmute(lookup_win64_os_export("kernel32.dll", "SearchPathW").unwrap() as usize)
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "SearchPathW").unwrap() as usize,
+            )
         };
 
         unsafe extern "win64" fn cancel_cb(
@@ -4164,10 +4203,20 @@ mod tests {
             let dst = wide_z("T:\\copied.txt");
             let escape = wide_z("T:\\..\\outside.txt");
             assert_eq!(
-                f_copy(src.as_ptr(), dst.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null_mut(), 0),
+                f_copy(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0
+                ),
                 1
             );
-            assert_eq!(fs::read(sb.root.join("copied.txt")).unwrap(), b"hello-godot");
+            assert_eq!(
+                fs::read(sb.root.join("copied.txt")).unwrap(),
+                b"hello-godot"
+            );
             assert_eq!(
                 f_copy(
                     src.as_ptr(),
@@ -4263,8 +4312,14 @@ mod tests {
                 ),
                 1
             );
-            assert_eq!(fs::read(sb.root.join("existing.txt")).unwrap(), b"new-content");
-            assert_eq!(fs::read(sb.root.join("backup.txt")).unwrap(), b"old-content");
+            assert_eq!(
+                fs::read(sb.root.join("existing.txt")).unwrap(),
+                b"new-content"
+            );
+            assert_eq!(
+                fs::read(sb.root.join("backup.txt")).unwrap(),
+                b"old-content"
+            );
             assert!(!sb.root.join("replacement.txt").exists());
             assert_eq!(
                 f_replace(
@@ -4291,7 +4346,10 @@ mod tests {
                 0
             );
             assert_eq!(thread_last_error(), ERROR_ACCESS_DENIED);
-            assert_eq!(f_symlink(link_w.as_ptr(), wide_z("..\\src.txt").as_ptr(), 0x80), 0);
+            assert_eq!(
+                f_symlink(link_w.as_ptr(), wide_z("..\\src.txt").as_ptr(), 0x80),
+                0
+            );
             assert_eq!(thread_last_error(), ERROR_INVALID_PARAMETER);
 
             let rel_ok = wide_z("..\\src.txt");
@@ -4434,14 +4492,22 @@ mod tests {
             let mut buf = [0u16; 64];
             let qlen = f_loc_info(LOCALE_USER_DEFAULT, 0x005C, ptr::null_mut(), 0);
             assert_eq!(qlen, 6); // "en-US\0"
-            assert_eq!(f_loc_info(LOCALE_USER_DEFAULT, 0x005C, buf.as_mut_ptr(), 3), 0);
+            assert_eq!(
+                f_loc_info(LOCALE_USER_DEFAULT, 0x005C, buf.as_mut_ptr(), 3),
+                0
+            );
             assert_eq!(thread_last_error(), ERROR_INSUFFICIENT_BUFFER);
             assert_eq!(f_loc_info(0x0409, 0x005C, buf.as_mut_ptr(), 64), 6);
             assert_eq!(String::from_utf16_lossy(&buf[..5]), "en-US");
 
             let mut num_buf = [0u16; 2];
             assert_eq!(
-                f_loc_info(0x0409, 0x1004 | LOCALE_RETURN_NUMBER, num_buf.as_mut_ptr(), 2),
+                f_loc_info(
+                    0x0409,
+                    0x1004 | LOCALE_RETURN_NUMBER,
+                    num_buf.as_mut_ptr(),
+                    2
+                ),
                 2
             );
             assert_eq!(ptr::read_unaligned(num_buf.as_ptr().cast::<u32>()), 1252);
@@ -4471,7 +4537,10 @@ mod tests {
             // GetUserGeoID + GetGeoInfoW
             let nation = f_user_geo(GEOCLASS_NATION);
             assert_eq!(nation, DEFAULT_GEO_NATION_US);
-            assert_eq!(f_user_geo(GEOCLASS_REGION), DEFAULT_GEO_REGION_NORTHERN_AMERICA);
+            assert_eq!(
+                f_user_geo(GEOCLASS_REGION),
+                DEFAULT_GEO_REGION_NORTHERN_AMERICA
+            );
             assert_eq!(f_user_geo(999), GEOID_NOT_AVAILABLE);
             assert_eq!(thread_last_error(), ERROR_INVALID_PARAMETER);
 
@@ -4483,7 +4552,10 @@ mod tests {
                 String::from_utf16_lossy(&buf[..(flen as usize) - 1]),
                 "United States"
             );
-            assert_eq!(f_geo_info(GEOID_NOT_AVAILABLE, 4, buf.as_mut_ptr(), 64, 0), 0);
+            assert_eq!(
+                f_geo_info(GEOID_NOT_AVAILABLE, 4, buf.as_mut_ptr(), 64, 0),
+                0
+            );
             assert_eq!(thread_last_error(), ERROR_INVALID_PARAMETER);
         }
     }
@@ -4603,7 +4675,10 @@ mod tests {
                 size_of_image: 0,
                 entry_point: ptr::null_mut(),
             };
-            assert_eq!(f_mod_info(cur_proc, 0x7100_0000usize as *mut c_void, &mut mi, 8), 0);
+            assert_eq!(
+                f_mod_info(cur_proc, 0x7100_0000usize as *mut c_void, &mut mi, 8),
+                0
+            );
             assert_eq!(thread_last_error(), ERROR_INSUFFICIENT_BUFFER);
             assert_eq!(
                 f_mod_info(
@@ -4630,7 +4705,10 @@ mod tests {
                 1
             );
             assert_eq!(perf.page_size, VIRTUAL_PAGE_SIZE);
-            assert_eq!(perf.physical_total, TOTAL_PHYS_RAM_BYTES / VIRTUAL_PAGE_SIZE);
+            assert_eq!(
+                perf.physical_total,
+                TOTAL_PHYS_RAM_BYTES / VIRTUAL_PAGE_SIZE
+            );
             assert_eq!(perf.process_count, 1);
 
             // QueryFullProcessImageNameW (Win32 & PROCESS_NAME_NATIVE)
@@ -4660,16 +4738,25 @@ mod tests {
                 FileTime::default(),
                 FileTime::default(),
             );
-            assert_eq!(f_proc_times(ptr::null_mut(), &mut ct, &mut et, &mut kt, &mut ut), 0);
+            assert_eq!(
+                f_proc_times(ptr::null_mut(), &mut ct, &mut et, &mut kt, &mut ut),
+                0
+            );
             assert_eq!(thread_last_error(), ERROR_INVALID_HANDLE);
-            assert_eq!(f_proc_times(cur_proc, &mut ct, &mut et, &mut kt, &mut ut), 1);
+            assert_eq!(
+                f_proc_times(cur_proc, &mut ct, &mut et, &mut kt, &mut ut),
+                1
+            );
             assert!(ct.to_u64() >= WINDOWS_TO_UNIX_EPOCH_100NS);
             assert_eq!(et.to_u64(), 0);
             assert!(kt.to_u64() > 0 && ut.to_u64() > 0);
 
             assert_eq!(f_thr_times(cur_thr, &mut ct, &mut et, &mut kt, &mut ut), 1);
             assert!(ct.to_u64() >= WINDOWS_TO_UNIX_EPOCH_100NS);
-            assert_eq!(f_thr_times(ptr::null_mut(), &mut ct, &mut et, &mut kt, &mut ut), 0);
+            assert_eq!(
+                f_thr_times(ptr::null_mut(), &mut ct, &mut et, &mut kt, &mut ut),
+                0
+            );
             assert_eq!(thread_last_error(), ERROR_INVALID_HANDLE);
 
             // SetPriorityClass
@@ -4684,7 +4771,10 @@ mod tests {
             assert_eq!(thread_last_error(), ERROR_INVALID_HANDLE);
             assert_eq!(f_term_thr(worker_thr, 77), 1);
             assert_eq!(st.test_thread_status(worker_thr), Some((true, 77)));
-            assert_eq!(f_thr_times(worker_thr, &mut ct, &mut et, &mut kt, &mut ut), 1);
+            assert_eq!(
+                f_thr_times(worker_thr, &mut ct, &mut et, &mut kt, &mut ut),
+                1
+            );
             assert!(et.to_u64() >= WINDOWS_TO_UNIX_EPOCH_100NS);
         }
         st.unregister_test_thread(worker_thr);

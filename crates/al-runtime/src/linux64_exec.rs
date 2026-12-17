@@ -13717,7 +13717,8 @@ impl Drop for LinuxGodotKernel32Batch6HooksGuard {
     }
 }
 
-static LINUX_GODOT_USER32_BATCH6_HOOKS: al_hle::win64_os_ext::godot_user32_batch6::GodotUser32Batch6RuntimeHooks =
+static LINUX_GODOT_USER32_BATCH6_HOOKS:
+    al_hle::win64_os_ext::godot_user32_batch6::GodotUser32Batch6RuntimeHooks =
     al_hle::win64_os_ext::godot_user32_batch6::GodotUser32Batch6RuntimeHooks {
         current_thread_id: GuestTeb::current_thread_id,
     };

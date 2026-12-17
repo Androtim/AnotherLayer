@@ -1157,7 +1157,9 @@ impl GodotUser32Batch6State {
         if !topology_mode && !current_topology_id.is_null() {
             return ERROR_INVALID_PARAMETER as i32;
         }
-        if topology_mode && !current_topology_id.is_null() && !is_valid_guest_ptr(current_topology_id)
+        if topology_mode
+            && !current_topology_id.is_null()
+            && !is_valid_guest_ptr(current_topology_id)
         {
             return ERROR_INVALID_PARAMETER as i32;
         }
@@ -1258,8 +1260,7 @@ impl GodotUser32Batch6State {
                     };
                 }
                 let pkt = request_packet.cast::<DisplayConfigTargetPreferredMode>();
-                let mut out: DisplayConfigTargetPreferredMode =
-                    unsafe { ptr::read_unaligned(pkt) };
+                let mut out: DisplayConfigTargetPreferredMode = unsafe { ptr::read_unaligned(pkt) };
                 out.width = PRIMARY_DISPLAY_WIDTH;
                 out.height = PRIMARY_DISPLAY_HEIGHT;
                 out.target_mode = primary_video_signal_info();
@@ -1296,8 +1297,7 @@ impl GodotUser32Batch6State {
                 ERROR_SUCCESS as i32
             }
             DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION => {
-                let needed =
-                    std::mem::size_of::<DisplayConfigSupportVirtualResolution>() as u32;
+                let needed = std::mem::size_of::<DisplayConfigSupportVirtualResolution>() as u32;
                 if hdr.size < needed || hdr.id != PRIMARY_TARGET_ID {
                     return if hdr.size < needed {
                         ERROR_INSUFFICIENT_BUFFER as i32
@@ -1474,10 +1474,8 @@ impl GodotUser32Batch6State {
                     return u32::MAX;
                 }
                 if wide {
-                    let units: Vec<u16> = dev_name
-                        .encode_utf16()
-                        .chain(std::iter::once(0))
-                        .collect();
+                    let units: Vec<u16> =
+                        dev_name.encode_utf16().chain(std::iter::once(0)).collect();
                     unsafe {
                         ptr::copy_nonoverlapping(units.as_ptr(), p_data.cast::<u16>(), units.len());
                     }
@@ -2061,7 +2059,11 @@ fn build_primary_display_modes() -> [DisplayConfigModeInfo; 2] {
 
 fn write_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
     dst.fill(0);
-    for (slot, unit) in dst.iter_mut().take(N.saturating_sub(1)).zip(text.encode_utf16()) {
+    for (slot, unit) in dst
+        .iter_mut()
+        .take(N.saturating_sub(1))
+        .zip(text.encode_utf16())
+    {
         *slot = unit;
     }
 }
@@ -2415,7 +2417,9 @@ mod tests {
         l_param: isize,
     ) -> isize {
         if msg == 0x0401 {
-            return (hwnd as isize).wrapping_add(w_param as isize).wrapping_add(l_param);
+            return (hwnd as isize)
+                .wrapping_add(w_param as isize)
+                .wrapping_add(l_param);
         }
         42
     }
@@ -2428,7 +2432,9 @@ mod tests {
         l_param: isize,
     ) -> isize {
         if msg == 0x0401 {
-            return (hwnd as isize).wrapping_add(w_param as isize).wrapping_add(l_param);
+            return (hwnd as isize)
+                .wrapping_add(w_param as isize)
+                .wrapping_add(l_param);
         }
         42
     }
@@ -2513,11 +2519,16 @@ mod tests {
 
         unsafe {
             // Null & invalid HWND rejection
-            assert_eq!(st.set_prop_w(ptr::null_mut(), prop_upper.as_ptr(), payload), 0);
+            assert_eq!(
+                st.set_prop_w(ptr::null_mut(), prop_upper.as_ptr(), payload),
+                0
+            );
             assert_eq!(st.last_error(), ERROR_INVALID_WINDOW_HANDLE);
             assert_eq!(st.set_prop_w(bad_hwnd, prop_upper.as_ptr(), payload), 0);
             assert_eq!(st.last_error(), ERROR_INVALID_WINDOW_HANDLE);
-            assert!(st.get_prop_w(ptr::null_mut(), prop_upper.as_ptr()).is_null());
+            assert!(st
+                .get_prop_w(ptr::null_mut(), prop_upper.as_ptr())
+                .is_null());
             assert_eq!(st.last_error(), ERROR_INVALID_WINDOW_HANDLE);
             assert!(st.remove_prop_w(bad_hwnd, prop_upper.as_ptr()).is_null());
             assert_eq!(st.last_error(), ERROR_INVALID_WINDOW_HANDLE);
@@ -2552,7 +2563,13 @@ mod tests {
         };
         unsafe {
             assert_eq!(
-                abi_call(sample_wndproc as *const () as usize, ptr::null_mut(), 9, 0, 0),
+                abi_call(
+                    sample_wndproc as *const () as usize,
+                    ptr::null_mut(),
+                    9,
+                    0,
+                    0
+                ),
                 42
             );
         }
@@ -2735,10 +2752,16 @@ mod tests {
             assert_eq!(small_paths[0].flags, DISPLAYCONFIG_PATH_ACTIVE);
             assert_eq!(small_paths[0].target_info.refresh_rate.numerator, 60);
             assert_eq!(small_paths[0].target_info.refresh_rate.denominator, 1);
-            assert_eq!(small_modes[0].info_type, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
+            assert_eq!(
+                small_modes[0].info_type,
+                DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            );
             assert_eq!(small_modes[0].mode.source_mode.width, 1920);
             assert_eq!(small_modes[0].mode.source_mode.height, 1080);
-            assert_eq!(small_modes[1].info_type, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET);
+            assert_eq!(
+                small_modes[1].info_type,
+                DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+            );
             assert_eq!(
                 small_modes[1].mode.target_mode.active_size,
                 DisplayConfig2DRegion { cx: 1920, cy: 1080 }
@@ -2877,7 +2900,12 @@ mod tests {
             let kbd_h = list[1].h_device as *mut c_void;
             let mut sz = 0u32;
             assert_eq!(
-                st.get_raw_input_device_info_a(ptr::null_mut(), RIDI_DEVICENAME, ptr::null_mut(), &mut sz),
+                st.get_raw_input_device_info_a(
+                    ptr::null_mut(),
+                    RIDI_DEVICENAME,
+                    ptr::null_mut(),
+                    &mut sz
+                ),
                 u32::MAX
             );
             assert_eq!(st.last_error(), ERROR_INVALID_HANDLE);
@@ -2895,7 +2923,10 @@ mod tests {
                 &mut sz,
             );
             assert_eq!(copied_a, sz);
-            assert_eq!(&a_buf[..VIRTUAL_RAW_MOUSE_NAME.len()], VIRTUAL_RAW_MOUSE_NAME.as_bytes());
+            assert_eq!(
+                &a_buf[..VIRTUAL_RAW_MOUSE_NAME.len()],
+                VIRTUAL_RAW_MOUSE_NAME.as_bytes()
+            );
             assert_eq!(*a_buf.last().unwrap(), 0);
 
             let mut w_sz = 0u32;
@@ -2947,10 +2978,7 @@ mod tests {
             st.push_raw_input_buffer_packet(vec![0xBB; 32]);
             assert_eq!(st.queued_raw_input_buffer_count(), 2);
 
-            assert_eq!(
-                st.get_raw_input_buffer(ptr::null_mut(), &mut buf_sz, 24),
-                0
-            );
+            assert_eq!(st.get_raw_input_buffer(ptr::null_mut(), &mut buf_sz, 24), 0);
             assert_eq!(buf_sz, 32);
 
             let mut tiny = [0u8; 8];
@@ -3056,7 +3084,10 @@ mod tests {
 
             // Invalid HWND & PID/TID check
             let mut pid = 0u32;
-            assert_eq!(st.get_window_thread_process_id(ptr::null_mut(), &mut pid), 0);
+            assert_eq!(
+                st.get_window_thread_process_id(ptr::null_mut(), &mut pid),
+                0
+            );
             assert_eq!(st.last_error(), ERROR_INVALID_WINDOW_HANDLE);
             let tid = st.get_window_thread_process_id(parent, &mut pid);
             assert_ne!(tid, 0);
@@ -3121,7 +3152,10 @@ mod tests {
         let _ = st.create_caret(parent, ptr::null_mut(), 2, 16);
         let prop = wide_z("CleanupProp");
         unsafe {
-            assert_eq!(st.set_prop_w(parent, prop.as_ptr(), 0x123usize as *mut c_void), 1);
+            assert_eq!(
+                st.set_prop_w(parent, prop.as_ptr(), 0x123usize as *mut c_void),
+                1
+            );
         }
         st.note_window_destroyed(parent_u64);
         assert!(windows.destroy_window(parent_u64, &rec));
@@ -3158,7 +3192,7 @@ mod tests {
         };
         let abi_rem_prop: abi_fn!(fn(*mut c_void, *const u16) -> *mut c_void) = unsafe {
             std::mem::transmute(
-                lookup_win64_os_export("user32.dll", "RemovePropW").unwrap() as usize,
+                lookup_win64_os_export("user32.dll", "RemovePropW").unwrap() as usize
             )
         };
         let abi_tme: abi_fn!(fn(*mut TrackMouseEventData) -> i32) = unsafe {
@@ -3255,18 +3289,16 @@ mod tests {
             )
         };
         let abi_parent: abi_fn!(fn(*mut c_void) -> *mut c_void) = unsafe {
-            std::mem::transmute(
-                lookup_win64_os_export("user32.dll", "GetParent").unwrap() as usize,
-            )
+            std::mem::transmute(lookup_win64_os_export("user32.dll", "GetParent").unwrap() as usize)
         };
         let abi_create_caret: abi_fn!(fn(*mut c_void, *mut c_void, i32, i32) -> i32) = unsafe {
             std::mem::transmute(
-                lookup_win64_os_export("user32.dll", "CreateCaret").unwrap() as usize,
+                lookup_win64_os_export("user32.dll", "CreateCaret").unwrap() as usize
             )
         };
         let abi_set_caret: abi_fn!(fn(i32, i32) -> i32) = unsafe {
             std::mem::transmute(
-                lookup_win64_os_export("user32.dll", "SetCaretPos").unwrap() as usize,
+                lookup_win64_os_export("user32.dll", "SetCaretPos").unwrap() as usize
             )
         };
         let abi_destroy_caret: abi_fn!(fn() -> i32) = unsafe {
@@ -3281,7 +3313,7 @@ mod tests {
         };
         let abi_destroy_icon: abi_fn!(fn(*mut c_void) -> i32) = unsafe {
             std::mem::transmute(
-                lookup_win64_os_export("user32.dll", "DestroyIcon").unwrap() as usize,
+                lookup_win64_os_export("user32.dll", "DestroyIcon").unwrap() as usize
             )
         };
 
