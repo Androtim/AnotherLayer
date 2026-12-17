@@ -5,6 +5,7 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 
 pub mod apiset;
+pub mod debug_exports;
 pub mod delay_import;
 pub mod pdata_isa;
 pub mod reloc;
