@@ -463,6 +463,19 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
         return Some(ImportResolution::HleImplemented);
     }
 
+    // OpenGL WGL bootstrap symbols (stubbed cleanly when non-GL backends are active)
+    if module_stem == "opengl32" {
+        return Some(match name {
+            "wglCreateContext"
+            | "wglDeleteContext"
+            | "wglGetCurrentContext"
+            | "wglGetProcAddress"
+            | "wglMakeCurrent" => ImportResolution::HleStubbed,
+            _ if name.starts_with("wgl") || name.starts_with("gl") => ImportResolution::HleStubbed,
+            _ => ImportResolution::Unsupported,
+        });
+    }
+
     // DirectStorage bootstrap symbols
     if matches!(
         module_stem,

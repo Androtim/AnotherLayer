@@ -24,6 +24,7 @@ macro_rules! win64_abi_fn {
 }
 
 pub mod advapi32;
+pub mod api_set_ext;
 pub mod bcrypt;
 pub mod crt_gdi_ext;
 pub mod engine_ui_sys;
@@ -91,6 +92,7 @@ pub struct Win64OsExtContext {
     pub godot_batch2: godot_batch2::GodotBatch2State,
     pub godot_batch3: godot_batch3::GodotBatch3State,
     pub godot_batch4: godot_batch4::GodotBatch4State,
+    pub api_set_ext: api_set_ext::ApiSetExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -115,6 +117,7 @@ impl Win64OsExtContext {
             godot_batch2: godot_batch2::GodotBatch2State::new(),
             godot_batch3: godot_batch3::GodotBatch3State::new(),
             godot_batch4: godot_batch4::GodotBatch4State::new(),
+            api_set_ext: api_set_ext::ApiSetExtState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -125,6 +128,7 @@ impl Win64OsExtContext {
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
         self.godot_batch3.attach_recorder(Arc::clone(&recorder));
         self.godot_batch4.attach_recorder(Arc::clone(&recorder));
+        self.api_set_ext.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -155,6 +159,7 @@ impl Win64OsExtContext {
         self.godot_batch2.attach_last_error_setter(setter);
         self.godot_batch3.attach_last_error_setter(setter);
         self.godot_batch4.attach_last_error_setter(setter);
+        self.api_set_ext.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -163,6 +168,7 @@ impl Win64OsExtContext {
         self.godot_batch2.detach_runtime_hooks();
         self.godot_batch3.detach_runtime_hooks();
         self.godot_batch4.detach_runtime_hooks();
+        self.api_set_ext.detach_runtime_hooks();
         *self
             .recorder
             .write()
@@ -486,6 +492,45 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "ReleaseStgMedium",
         ) => Some(ImportResolution::HleImplemented),
         ("ntdll.dll", "NtQueryInformationFile") => Some(ImportResolution::HleImplemented),
+        (
+            "combase.dll",
+            "WindowsCreateString"
+            | "WindowsCreateStringReference"
+            | "WindowsDeleteString"
+            | "WindowsDuplicateString"
+            | "WindowsGetStringRawBuffer"
+            | "WindowsGetStringLen",
+        ) => Some(ImportResolution::HleImplemented),
+        ("combase.dll" | "ole32.dll", "CoCreateFreeThreadedMarshaler") => {
+            Some(ImportResolution::HleStubbed)
+        }
+        (
+            "advapi32.dll",
+            "RegQueryInfoKeyW"
+            | "RegOpenKeyW"
+            | "OpenProcessToken"
+            | "GetTokenInformation"
+            | "GetSidSubAuthority"
+            | "GetSidSubAuthorityCount"
+            | "AllocateAndInitializeSid"
+            | "CheckTokenMembership"
+            | "FreeSid"
+            | "LookupPrivilegeValueW",
+        ) => Some(ImportResolution::HleImplemented),
+        ("advapi32.dll", "AdjustTokenPrivileges" | "GetCurrentHwProfileA") => {
+            Some(ImportResolution::HleStubbed)
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OpenProcessToken") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        (
+            "opengl32.dll",
+            "wglCreateContext"
+            | "wglDeleteContext"
+            | "wglGetCurrentContext"
+            | "wglGetProcAddress"
+            | "wglMakeCurrent",
+        ) => Some(ImportResolution::HleStubbed),
         _ => None,
     }
 }
@@ -495,11 +540,12 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
 pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
     let canonical = canonical_module_name(canonical_dll);
     match canonical.as_str() {
-        "advapi32.dll" => advapi32::lookup_export(sym_name),
+        "advapi32.dll" => advapi32::lookup_export(sym_name)
+            .or_else(|| api_set_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
-        "ole32.dll" => ole32::lookup_export(&canonical, sym_name)
-            .or_else(|| godot_batch4::lookup_export(&canonical, sym_name)),
-        "combase.dll" => ole32::lookup_export(&canonical, sym_name),
+        "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
+            .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
+            .or_else(|| api_set_ext::lookup_export(&canonical, sym_name)),
         "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name)
             .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name)),
         "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
@@ -516,9 +562,11 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "user32.dll" | "kernel32.dll" | "kernelbase.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
                 .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))
+                .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
         }
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "crypt32.dll" | "hid.dll" | "avrt.dll"
         | "iphlpapi.dll" | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name),
+        "opengl32.dll" => api_set_ext::lookup_export(&canonical, sym_name),
         _ => None,
     }
 }

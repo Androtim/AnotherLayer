@@ -4360,7 +4360,10 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
     let ok = env.threading.close_handle(h, &env.recorder)
         || al_hle::win64_os_ext::default_os_ext()
             .godot_batch3
-            .close_power_request_handle(h);
+            .close_power_request_handle(h)
+        || al_hle::win64_os_ext::default_os_ext()
+            .api_set_ext
+            .close_token_handle(h);
     set_last_error(if ok { 0 } else { ERROR_INVALID_HANDLE });
     if ok {
         set_last_error(0);
@@ -12794,6 +12797,31 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ole32.dll", "RevokeDragDrop"),
     ("ole32.dll", "ReleaseStgMedium"),
     ("ntdll.dll", "NtQueryInformationFile"),
+    ("combase.dll", "WindowsCreateString"),
+    ("combase.dll", "WindowsCreateStringReference"),
+    ("combase.dll", "WindowsDeleteString"),
+    ("combase.dll", "WindowsDuplicateString"),
+    ("combase.dll", "WindowsGetStringRawBuffer"),
+    ("combase.dll", "WindowsGetStringLen"),
+    ("combase.dll", "CoCreateFreeThreadedMarshaler"),
+    ("kernel32.dll", "OpenProcessToken"),
+    ("advapi32.dll", "OpenProcessToken"),
+    ("advapi32.dll", "GetTokenInformation"),
+    ("advapi32.dll", "AdjustTokenPrivileges"),
+    ("advapi32.dll", "GetSidSubAuthority"),
+    ("advapi32.dll", "GetSidSubAuthorityCount"),
+    ("advapi32.dll", "AllocateAndInitializeSid"),
+    ("advapi32.dll", "CheckTokenMembership"),
+    ("advapi32.dll", "FreeSid"),
+    ("advapi32.dll", "LookupPrivilegeValueW"),
+    ("advapi32.dll", "RegQueryInfoKeyW"),
+    ("advapi32.dll", "RegOpenKeyW"),
+    ("advapi32.dll", "GetCurrentHwProfileA"),
+    ("opengl32.dll", "wglCreateContext"),
+    ("opengl32.dll", "wglDeleteContext"),
+    ("opengl32.dll", "wglGetCurrentContext"),
+    ("opengl32.dll", "wglGetProcAddress"),
+    ("opengl32.dll", "wglMakeCurrent"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -13426,6 +13454,7 @@ pub(super) fn run_native_linux64(
         "avrt.dll",
         "iphlpapi.dll",
         "uxtheme.dll",
+        "opengl32.dll",
         "d3d12.dll",
         "d3d12core.dll",
         "d3d12_x.dll",
