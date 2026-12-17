@@ -23,6 +23,7 @@ pub mod plugin_host;
 pub mod seh;
 pub mod seh_dispatch;
 pub mod seh_unwind;
+pub mod seh_unwind_ex;
 
 pub use al_rhi::{
     benchmark_frame_arena_zero_alloc, build_simulated_draw_command_list,

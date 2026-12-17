@@ -6,16 +6,33 @@
 //! - Static PE64 `.pdata` image registration and RAII unregistration (`ImagePdataGuard`)
 //! - Dynamic tables (`RtlAddFunctionTable`, `RtlDeleteFunctionTable`, `RtlLookupFunctionEntry`)
 //! - Stack frame virtual unwinding (`RtlVirtualUnwind`)
+//! - Context capture (`RtlCaptureContext`), target/collided unwind (`RtlUnwindEx`,
+//!   `RtlUnwind`), and `__C_specific_handler` (`SCOPE_TABLE`) dispatch
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtldeletefunctiontable
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtllookupfunctionentry
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlvirtualunwind
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlcapturecontext
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlunwindex
 // Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64
 
 use crate::seh::RuntimeFunctionEntry;
 use crate::seh_unwind::{
     virtual_unwind_step, GuestMemReader, GuestMemoryMap, SharedFunctionTableRegistry,
     UnwindContext, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
+};
+pub use crate::seh_unwind_ex::{
+    c_specific_handler_dispatch, c_specific_handler_unwind, read_captured_context_snapshot,
+    rtl_capture_context, CScopeEntry, CScopeTable, CSpecificHandlerOutcome, CaptureContextSnapshot,
+    ExceptionDisposition, RtlUnwindExReport, RtlUnwindExStopReason, ScopeFilterOutcome,
+    ScopeTerminationOutcome, UnwindHandlerInvocation, Win64DispatcherContext, Win64ExceptionRecord,
+    CONTEXT_AMD64, CONTEXT_CONTROL, CONTEXT_DEBUG_REGISTERS, CONTEXT_FLOATING_POINT, CONTEXT_FULL,
+    CONTEXT_INTEGER, CONTEXT_SEGMENTS, EXCEPTION_COLLIDED_UNWIND, EXCEPTION_CONTINUE_EXECUTION,
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER, EXCEPTION_EXIT_UNWIND,
+    EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_NESTED_CALL, EXCEPTION_NONCONTINUABLE,
+    EXCEPTION_STACK_INVALID, EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWIND, EXCEPTION_UNWINDING,
+    MAX_SCOPE_TABLE_ENTRIES, MAX_UNWIND_EX_FRAMES, STATUS_UNWIND, UNWIND_HISTORY_TABLE_ENTRY_COUNT,
+    WIN64_DISPATCHER_CONTEXT_SIZE, WIN64_EXCEPTION_RECORD_SIZE, WIN64_UNWIND_HISTORY_TABLE_SIZE,
 };
 use al_loader::RuntimeFunction;
 use std::collections::BTreeMap;
@@ -39,10 +56,10 @@ const RUNTIME_FUNCTION_SIZE: usize = 12;
 const MAX_INDIRECTION_DEPTH: usize = 16;
 const MAX_CHAININFO_DEPTH: usize = 32;
 
-const CTX_OFF_EFLAGS: usize = 0x44;
-const CTX_OFF_RIP: usize = 0xF8;
-const CTX_OFF_XMM0: usize = 0x1A0;
-const CTX_GP_OFFSETS: [usize; 16] = [
+pub(crate) const CTX_OFF_EFLAGS: usize = 0x44;
+pub(crate) const CTX_OFF_RIP: usize = 0xF8;
+pub(crate) const CTX_OFF_XMM0: usize = 0x1A0;
+pub(crate) const CTX_GP_OFFSETS: [usize; 16] = [
     0x78, // RAX
     0x80, // RCX
     0x88, // RDX
@@ -363,11 +380,11 @@ impl GuestMemAccess for HostCheckedMemory {
     }
 }
 
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+pub(crate) fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+pub(crate) fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
         buf[off],
         buf[off + 1],
@@ -380,7 +397,7 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-fn read_u128_le(buf: &[u8], off: usize) -> u128 {
+pub(crate) fn read_u128_le(buf: &[u8], off: usize) -> u128 {
     let mut b = [0u8; 16];
     b.copy_from_slice(&buf[off..off + 16]);
     u128::from_le_bytes(b)
@@ -441,7 +458,7 @@ fn read_runtime_function<M: GuestMemReader + ?Sized>(
     Some(parse_runtime_function_bytes(&raw))
 }
 
-fn resolve_terminal_unwind_flags<M: GuestMemReader + ?Sized>(
+pub(crate) fn resolve_terminal_unwind_flags<M: GuestMemReader + ?Sized>(
     mem: &M,
     image_base: u64,
     mut rf: RuntimeFunction,
@@ -608,6 +625,27 @@ impl SehDispatcher {
         self.registry.rtl_delete_function_table(function_table_addr)
     }
 
+    fn pin_runtime_function(&self, base: u64, rf: RuntimeFunction) -> *const RuntimeFunctionEntry {
+        let key = (base, rf.begin_rva, rf.end_rva, rf.unwind_info_rva);
+        let mut store = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = store.by_key.get(&key) {
+            &raw const **existing
+        } else {
+            let entry = Box::pin(RuntimeFunctionEntry {
+                begin_address: rf.begin_rva,
+                end_address: rf.end_rva,
+                unwind_info_address: rf.unwind_info_rva,
+            });
+            let raw_ptr = &raw const *entry;
+            store.by_key.insert(key, entry);
+            store.by_addr.insert(raw_ptr as usize as u64, rf);
+            raw_ptr
+        }
+    }
+
     /// Runtime bridge for Win64 `RtlLookupFunctionEntry`.
     ///
     /// When `control_pc` matches a static or dynamic entry, writes `base` into
@@ -629,25 +667,7 @@ impl SehDispatcher {
         if image_base_out != 0 && !mem.write_u64(image_base_out, base) {
             return ptr::null();
         }
-        let key = (base, rf.begin_rva, rf.end_rva, rf.unwind_info_rva);
-        let mut store = self
-            .pinned
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let addr = if let Some(existing) = store.by_key.get(&key) {
-            (&raw const **existing)
-        } else {
-            let entry = Box::pin(RuntimeFunctionEntry {
-                begin_address: rf.begin_rva,
-                end_address: rf.end_rva,
-                unwind_info_address: rf.unwind_info_rva,
-            });
-            let raw_ptr = &raw const *entry;
-            store.by_key.insert(key, entry);
-            store.by_addr.insert(raw_ptr as usize as u64, rf);
-            raw_ptr
-        };
-        addr
+        self.pin_runtime_function(base, rf)
     }
 
     fn lookup_pinned_entry(&self, addr: u64) -> Option<RuntimeFunction> {
@@ -754,6 +774,142 @@ impl SehDispatcher {
             return 0;
         }
         handler_va
+    }
+
+    /// Runtime bridge for Win64 `RtlCaptureContext`.
+    ///
+    /// Populates a 1232-byte Win64 `CONTEXT` at `context_addr` from `snapshot` with
+    /// `ContextFlags = CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT`.
+    pub fn rtl_capture_context<M: GuestMemAccess + ?Sized>(
+        &self,
+        mem: &M,
+        context_addr: u64,
+        snapshot: &CaptureContextSnapshot,
+    ) -> bool {
+        rtl_capture_context(mem, context_addr, snapshot)
+    }
+
+    /// Runtime bridge for Win64 `RtlUnwindEx`.
+    ///
+    /// Unwinds frames using `self.registry()` + `virtual_unwind_step` up to `target_frame` /
+    /// `target_ip` (or leaf/zero-RIP/cycle/max-depth guard), sets `EXCEPTION_UNWINDING` /
+    /// `EXCEPTION_TARGET_UNWIND` in `EXCEPTION_RECORD`, invokes `handler` for each frame with
+    /// `UNW_FLAG_UHANDLER`, and sets `rax = return_value` and `rip = target_ip` at the target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rtl_unwind_ex<M, F>(
+        &self,
+        mem: &M,
+        target_frame: u64,
+        target_ip: u64,
+        exception_record_addr: u64,
+        return_value: u64,
+        context_record_addr: u64,
+        history_table_addr: u64,
+        handler: F,
+    ) -> RtlUnwindExReport
+    where
+        M: GuestMemAccess + ?Sized,
+        F: FnMut(&mut UnwindHandlerInvocation<'_>) -> ExceptionDisposition,
+    {
+        self.rtl_unwind_ex_with_limit(
+            mem,
+            target_frame,
+            target_ip,
+            exception_record_addr,
+            return_value,
+            context_record_addr,
+            history_table_addr,
+            MAX_UNWIND_EX_FRAMES,
+            handler,
+        )
+    }
+
+    /// Bounded variant of [`Self::rtl_unwind_ex`] allowing callers to specify `max_frames`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rtl_unwind_ex_with_limit<M, F>(
+        &self,
+        mem: &M,
+        target_frame: u64,
+        target_ip: u64,
+        exception_record_addr: u64,
+        return_value: u64,
+        context_record_addr: u64,
+        history_table_addr: u64,
+        max_frames: usize,
+        handler: F,
+    ) -> RtlUnwindExReport
+    where
+        M: GuestMemAccess + ?Sized,
+        F: FnMut(&mut UnwindHandlerInvocation<'_>) -> ExceptionDisposition,
+    {
+        crate::seh_unwind_ex::execute_rtl_unwind_ex(
+            &self.registry,
+            mem,
+            |base, rf| self.pin_runtime_function(base, rf),
+            target_frame,
+            target_ip,
+            exception_record_addr,
+            return_value,
+            context_record_addr,
+            history_table_addr,
+            max_frames,
+            handler,
+        )
+    }
+
+    /// Runtime bridge for Win64 `RtlUnwind` starting from a captured [`CaptureContextSnapshot`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn rtl_unwind<M, F>(
+        &self,
+        mem: &M,
+        target_frame: u64,
+        target_ip: u64,
+        exception_record_addr: u64,
+        return_value: u64,
+        snapshot: &CaptureContextSnapshot,
+        handler: F,
+    ) -> RtlUnwindExReport
+    where
+        M: GuestMemAccess + ?Sized,
+        F: FnMut(&mut UnwindHandlerInvocation<'_>) -> ExceptionDisposition,
+    {
+        crate::seh_unwind_ex::execute_rtl_unwind(
+            &self.registry,
+            mem,
+            |base, rf| self.pin_runtime_function(base, rf),
+            target_frame,
+            target_ip,
+            exception_record_addr,
+            return_value,
+            snapshot,
+            MAX_UNWIND_EX_FRAMES,
+            handler,
+        )
+    }
+
+    /// Runtime bridge for Win64 `__C_specific_handler` (`SCOPE_TABLE` dispatch).
+    pub fn c_specific_handler_dispatch<M, FF, TF>(
+        &self,
+        mem: &M,
+        exception_record: &Win64ExceptionRecord,
+        establisher_frame: u64,
+        dispatcher: &mut Win64DispatcherContext,
+        on_filter: FF,
+        on_termination: TF,
+    ) -> CSpecificHandlerOutcome
+    where
+        M: GuestMemReader + ?Sized,
+        FF: FnMut(u64, u64, u32, CScopeEntry) -> ScopeFilterOutcome,
+        TF: FnMut(u64, bool, u64, u32, CScopeEntry) -> ScopeTerminationOutcome,
+    {
+        c_specific_handler_dispatch(
+            mem,
+            exception_record,
+            establisher_frame,
+            dispatcher,
+            on_filter,
+            on_termination,
+        )
     }
 }
 
@@ -1313,5 +1469,290 @@ ffffffffff600000-ffffffffff601000 r-xp 00000000 00:00 0  [vsyscall]\n";
             assert!(!live.can_write(0x10, 8));
             assert!(live.read_u64(0).is_none());
         }
+    }
+
+    #[test]
+    fn dispatcher_end_to_end_seh_except_filter_and_finally_unwind() {
+        use crate::seh_unwind::UWOP_PUSH_MACHFRAME;
+
+        let disp = SehDispatcher::new();
+        let base = 0x0000_0001_4000_0000u64;
+        let stack_base = 0x0000_0000_00D0_0000u64;
+        let mut raw_mem = GuestMemoryMap::new();
+        raw_mem.map_region(base, 0x1_0000);
+        raw_mem.map_region(stack_base, 0x6000);
+
+        // Build 3 frames:
+        // Frame 0 [0x1000..0x1080): has __finally @ 0x7000
+        // Frame 1 [0x2000..0x2080): has __finally @ 0x7100
+        // Frame 2 [0x3000..0x3100): has inner __finally @ 0x7200 and outer __except(inline 1) -> JumpTarget 0x30C0
+        let build_uw_with_scope = |mem: &mut GuestMemoryMap,
+                                   uw_rva: u32,
+                                   alloc_info: u8,
+                                   flags: u8,
+                                   handler_rva: u32,
+                                   scope: &CScopeTable| {
+            let mut uw = vec![1 | (flags << 3), 4, 1, 0];
+            uw.extend_from_slice(&encode_unwind_code(4, UWOP_ALLOC_SMALL, alloc_info));
+            uw.extend_from_slice(&[0u8, 0u8]);
+            uw.extend_from_slice(&handler_rva.to_le_bytes());
+            uw.extend_from_slice(&scope.to_bytes());
+            mem.write_bytes(base + u64::from(uw_rva), &uw);
+        };
+
+        let scope0 = CScopeTable {
+            entries: vec![CScopeEntry {
+                begin_address: 0x1000,
+                end_address: 0x1080,
+                handler_address: 0x7000,
+                jump_target: 0,
+            }],
+        };
+        let scope1 = CScopeTable {
+            entries: vec![CScopeEntry {
+                begin_address: 0x2000,
+                end_address: 0x2080,
+                handler_address: 0x7100,
+                jump_target: 0,
+            }],
+        };
+        let scope2 = CScopeTable {
+            entries: vec![
+                CScopeEntry {
+                    begin_address: 0x3020,
+                    end_address: 0x3080,
+                    handler_address: 0x7200,
+                    jump_target: 0,
+                },
+                CScopeEntry {
+                    begin_address: 0x3010,
+                    end_address: 0x30B0,
+                    handler_address: 1,
+                    jump_target: 0x30C0,
+                },
+            ],
+        };
+
+        build_uw_with_scope(
+            &mut raw_mem,
+            0x5000,
+            1, // 0x10 bytes
+            UNW_FLAG_UHANDLER,
+            0x8000,
+            &scope0,
+        );
+        build_uw_with_scope(
+            &mut raw_mem,
+            0x5200,
+            3, // 0x20 bytes
+            UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER,
+            0x8000,
+            &scope1,
+        );
+        build_uw_with_scope(
+            &mut raw_mem,
+            0x5400,
+            5, // 0x30 bytes
+            UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER,
+            0x8000,
+            &scope2,
+        );
+
+        let rsp0 = stack_base + 0x1000;
+        let rsp1 = rsp0 + 0x18;
+        let rsp2 = rsp1 + 0x28;
+        raw_mem.write_u64(rsp0 + 0x10, base + 0x2030);
+        raw_mem.write_u64(rsp1 + 0x20, base + 0x3040);
+        raw_mem.write_u64(rsp2 + 0x30, 0);
+
+        let ctx_addr = stack_base + 0x3000;
+        let exc_addr = stack_base + 0x3800;
+        let mem = SafeGuestMemory::new(raw_mem);
+
+        disp.register_image_pdata(
+            base,
+            0x1_0000,
+            &[
+                RuntimeFunction {
+                    begin_rva: 0x1000,
+                    end_rva: 0x1080,
+                    unwind_info_rva: 0x5000,
+                },
+                RuntimeFunction {
+                    begin_rva: 0x2000,
+                    end_rva: 0x2080,
+                    unwind_info_rva: 0x5200,
+                },
+                RuntimeFunction {
+                    begin_rva: 0x3000,
+                    end_rva: 0x3100,
+                    unwind_info_rva: 0x5400,
+                },
+            ],
+        );
+
+        let exc = Win64ExceptionRecord::new(0xC000_0005, 0, base + 0x1020, &[]);
+        assert!(exc.write_to_guest(&mem, exc_addr));
+
+        // Capture initial context in Frame 0.
+        let snap = CaptureContextSnapshot::from_unwind_context(UnwindContext {
+            rip: base + 0x1020,
+            rsp: rsp0,
+            ..Default::default()
+        });
+        assert!(disp.rtl_capture_context(&mem, ctx_addr, &snap));
+
+        // Pass 1: find matching __except in Frame 2 by inspecting ScopeTables along the stack.
+        let mut search_ctx = snap.unwind;
+        let mut target: Option<(u64, u64)> = None;
+        for _ in 0..8 {
+            let Some((img_base, rf)) = disp.registry().lookup(search_ctx.rip) else {
+                break;
+            };
+            let frame_rip = search_ctx.rip;
+            let step = virtual_unwind_step(&mem, img_base, rf, &mut search_ctx).unwrap();
+            if let Some(hdata_rva) = step.handler_data_rva {
+                let mut dc = Win64DispatcherContext {
+                    control_pc: frame_rip,
+                    image_base: img_base,
+                    handler_data: img_base + u64::from(hdata_rva),
+                    ..Default::default()
+                };
+                if let CSpecificHandlerOutcome::ExecuteHandler { jump_target_va, .. } = disp
+                    .c_specific_handler_dispatch(
+                        &mem,
+                        &exc,
+                        step.establisher_frame,
+                        &mut dc,
+                        |_, _, _, _| ScopeFilterOutcome::ContinueSearch,
+                        |_, _, _, _, _| ScopeTerminationOutcome::Completed,
+                    )
+                {
+                    target = Some((step.establisher_frame, jump_target_va));
+                    break;
+                }
+            }
+        }
+        let (target_frame, target_ip) = target.expect("Frame 2 __except must match");
+        assert_eq!(target_frame, rsp2);
+        assert_eq!(target_ip, base + 0x30C0);
+
+        // Pass 2: RtlUnwindEx drives __C_specific_handler across Frame 0, Frame 1, and Frame 2!
+        let mut finally_log = Vec::new();
+        let report = disp.rtl_unwind_ex(
+            &mem,
+            target_frame,
+            target_ip,
+            exc_addr,
+            u64::from(exc.exception_code),
+            ctx_addr,
+            0,
+            |inv| {
+                c_specific_handler_unwind(
+                    &mem,
+                    inv.exception_record,
+                    inv.establisher_frame,
+                    inv.dispatcher,
+                    |term_va, abnormal, frame, _, _| {
+                        finally_log.push((term_va, abnormal, frame));
+                        ScopeTerminationOutcome::Completed
+                    },
+                )
+            },
+        );
+
+        assert_eq!(report.stop_reason, RtlUnwindExStopReason::TargetReached);
+        assert_eq!(report.frames_unwound, 2);
+        assert_eq!(report.final_context.rax, 0xC000_0005);
+        assert_eq!(report.final_context.rip, base + 0x30C0);
+        assert_eq!(report.final_context.rsp, rsp2);
+        assert_eq!(
+            finally_log,
+            vec![
+                (base + 0x7000, true, rsp0),
+                (base + 0x7100, true, rsp1),
+                (base + 0x7200, true, rsp2),
+            ]
+        );
+
+        // Also verify ZeroRip, LeafFrame, and CycleDetected guards in SehDispatcher::rtl_unwind.
+        let mut zero_mem = GuestMemoryMap::new();
+        zero_mem.map_region(base, 0x6000);
+        zero_mem.map_region(stack_base, 0x2000);
+        let uw_leaf = [1 | (UNW_FLAG_NHANDLER << 3), 0, 0, 0];
+        zero_mem.write_bytes(base + 0x5000, &uw_leaf);
+        // Cycle frame via UWOP_PUSH_MACHFRAME jumping back to itself.
+        let mut uw_cycle = vec![1 | (UNW_FLAG_NHANDLER << 3), 0, 1, 0];
+        uw_cycle.extend_from_slice(&encode_unwind_code(0, UWOP_PUSH_MACHFRAME, 0));
+        zero_mem.write_bytes(base + 0x5100, &uw_cycle);
+        zero_mem.write_u64(stack_base + 0x800, 0); // ZeroRip after 1 frame
+        zero_mem.write_u64(stack_base + 0x900, base + 0x2010); // Cycle RIP
+        zero_mem.write_u64(stack_base + 0x918, stack_base + 0x900); // Cycle RSP
+
+        let zmem = SafeGuestMemory::new(zero_mem);
+        let zdisp = SehDispatcher::new();
+        zdisp.register_image_pdata(
+            base,
+            0x6000,
+            &[
+                RuntimeFunction {
+                    begin_rva: 0x1000,
+                    end_rva: 0x1040,
+                    unwind_info_rva: 0x5000,
+                },
+                RuntimeFunction {
+                    begin_rva: 0x2000,
+                    end_rva: 0x2040,
+                    unwind_info_rva: 0x5100,
+                },
+            ],
+        );
+
+        let zero_rep = zdisp.rtl_unwind(
+            &zmem,
+            0,
+            0,
+            0,
+            7,
+            &CaptureContextSnapshot::from_unwind_context(UnwindContext {
+                rip: base + 0x1010,
+                rsp: stack_base + 0x800,
+                ..Default::default()
+            }),
+            |_| ExceptionDisposition::ExceptionContinueSearch,
+        );
+        assert_eq!(zero_rep.stop_reason, RtlUnwindExStopReason::ZeroRip);
+        assert_eq!(zero_rep.frames_unwound, 1);
+        assert_eq!(zero_rep.final_context.rax, 7);
+
+        let leaf_rep = zdisp.rtl_unwind(
+            &zmem,
+            0,
+            0,
+            0,
+            0,
+            &CaptureContextSnapshot::from_unwind_context(UnwindContext {
+                rip: base + 0x4000, // outside registered .pdata
+                rsp: stack_base + 0x800,
+                ..Default::default()
+            }),
+            |_| ExceptionDisposition::ExceptionContinueSearch,
+        );
+        assert_eq!(leaf_rep.stop_reason, RtlUnwindExStopReason::LeafFrame);
+
+        let cycle_rep = zdisp.rtl_unwind(
+            &zmem,
+            0,
+            0,
+            0,
+            0,
+            &CaptureContextSnapshot::from_unwind_context(UnwindContext {
+                rip: base + 0x2010,
+                rsp: stack_base + 0x900,
+                ..Default::default()
+            }),
+            |_| ExceptionDisposition::ExceptionContinueSearch,
+        );
+        assert_eq!(cycle_rep.stop_reason, RtlUnwindExStopReason::CycleDetected);
     }
 }
