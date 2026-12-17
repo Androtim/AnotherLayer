@@ -2,7 +2,7 @@
 
 <img src="./site/anotherlayer-logo.svg" alt="AnotherLayer logo" width="88" align="right" />
 
-**AnotherLayer** is an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
+**AnotherLayer** is a Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies.
 
 > **Naming & Alpha Releases:** The project name is **AnotherLayer**, with public alpha releases named **`AnotherLayer Build 1`**, **`Build 2`**, **`Build 3`**, and so on via [`progress/config.json`](./progress/config.json). Workspace crates and CLI binaries use the `al-*` prefix (`al-core`, `al-run`, etc.).
 
@@ -12,9 +12,9 @@
 | :--- | :--- |
 | [`xtask`](./xtask) | Repository policy enforcement (`policy`), progress/devlog schema validation (`devlog-check`), and repo tooling. |
 | [`crates/al-core`](./crates/al-core) | Shared build metadata, structured `AlError` types, platform capability summaries, and telemetry records. |
-| [`crates/al-loader`](./crates/al-loader) | From-scratch PE32+ (PE64) header, section, exception directory, and import table parser. |
-| [`crates/al-rhi`](./crates/al-rhi) | Thin graphics backend traits (Vulkan 1.3/1.4 + Hardware DXR 1.0/1.1 &amp; Mesh Shaders + D3D12), memory ownership classes, and closed-loop adaptive VRAM controller. |
-| [`crates/al-shader`](./crates/al-shader) | Pure-Rust HLSL (`d3dcompiler_47`), SM5 DXBC, SM6 DXIL (`lib_6_3` DXR, `as`/`ms_6_5` Mesh &amp; GS), and RDNA2 (`GFX10.3`) -> SPIR-V 1.5 compiler with persistent ALSC caching. |
+| [`crates/al-loader`](./crates/al-loader) | PE32+ (PE64) header, section, exception directory, and import table parser. |
+| [`crates/al-rhi`](./crates/al-rhi) | Graphics backend traits (Vulkan 1.3/1.4, Hardware DXR 1.0/1.1, Mesh Shaders, D3D12), memory ownership classes, and adaptive VRAM controller. |
+| [`crates/al-shader`](./crates/al-shader) | HLSL (`d3dcompiler_47`), SM5 DXBC, SM6 DXIL (`lib_6_3` DXR, `as`/`ms_6_5` Mesh &amp; GS), and RDNA2 (`GFX10.3`) to SPIR-V 1.5 compiler with ALSC disk caching. |
 | [`crates/al-hle`](./crates/al-hle) | Win64 API-Set & GDK runtime shims (full non-security symbol coverage across dozens of system libraries), XG layout, FidelityFX, audio APU, and BVH builder. |
 | [`crates/al-runtime`](./crates/al-runtime) | Live `W^X` PE64 virtual memory mapper, `.reloc`/TLS/`.pdata` binder, and Win64 ABI IAT trampolines. |
 | [`crates/al-bench`](./crates/al-bench) | Independent JSON benchmark/telemetry report schema (`schema_version: 1`) and paired `A-B-B-A` statistics calculator. |
@@ -31,7 +31,7 @@
 
 ## Conformance & Stress Workload (`LayerBench`)
 
-**[LayerBench](https://github.com/Androtim/LayerBench)** (dual-licensed **MIT / Apache-2.0**, pre-compiled binaries on **[LayerBench Releases](https://github.com/Androtim/LayerBench/releases)**) is our independent, 100% original 720p-4K conformance and 3D stress workload (`86` checks in `v0.3.0`, `102` checks in `v0.4.0` across Windows &amp; Linux AMD RADV) used alongside **26 unmodified external MIT Microsoft DirectX-Graphics-Samples apps** (13 raster/compute/async-compute/GS/fullscreen, 4 Hardware DXR 1.0/1.1 incl. Procedural Geometry &amp; Library Subobjects, 2 DX12 Ultimate Mesh/Amplification Shaders, 3 Modern Rendering Trio VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds Quartet apps, with pure-Rust `D3D11On12`/`Direct2D`/`DirectWrite` UI overlays) plus sandboxed Win64 OS, Agility SDK, UI/DPI, and adaptive `ALPW` PSO pre-warming shims to verify AnotherLayer across PE64 loading, D3D12/DXGI COM bridges, SM5/SM6 shaders, hardware ray tracing, audio, input, and VRAM surge recovery.
+**[LayerBench](https://github.com/Androtim/LayerBench)** (dual-licensed **MIT / Apache-2.0**, binaries on **[LayerBench Releases](https://github.com/Androtim/LayerBench/releases)**) is a standalone 720p-4K test and 3D stress suite (`86` checks in `v0.3.0`, `102` checks in `v0.4.0` across Windows and Linux AMD RADV). Alongside LayerBench, we test **26 unmodified MIT Microsoft DirectX-Graphics-Samples apps** (13 raster/compute/async-compute/GS/fullscreen, 4 Hardware DXR 1.0/1.1 incl. Procedural Geometry and Library Subobjects, 2 DX12 Ultimate Mesh/Amplification Shaders, 3 VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds apps, with `D3D11On12`/`Direct2D`/`DirectWrite` UI overlays), plus Win64 OS, Agility SDK, UI/DPI, and `ALPW` PSO pre-warming shims across PE64 loading, D3D12/DXGI, SM5/SM6 shaders, ray tracing, audio, input, and VRAM surge recovery.
 
 Run the automated conformance suite directly through AnotherLayer:
 
@@ -92,11 +92,11 @@ cargo deny check licenses
 
 ## Architecture, Documentation & Starter Issues
 
-- **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)**: *How AnotherLayer works*, 12-page visual guide with vector diagrams, "Why on Windows vs. Linux" overview, and trade-off takeaways (`AL-ARCH-001`, Rev 2.3).
-- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)**: *Verified rigs & Build 1/2 snapshot*, 3-page summary across 10 Windows & Linux GPUs, 26 MS DX12 apps (incl. 4 DXR 1.0/1.1 w/ Procedural Geometry, 2 Mesh Shaders, VRS/HDR & Quartet), 523+ Win / 545+ Linux tests, 0 external crates, and 47 community PRs (`AL-SUM-002`, Rev 2.3).
-- **[Architecture Decision Records (`docs/decisions/`)](./docs/decisions/README.md)**: *Why key design choices were made* (zero dependencies, shared Vulkan 1.4 core, closed-loop VRAM, native PE64 loader).
-- **[Chronological Progress Log (`progress/devlog/` & `https://anotherlayer.dev/progress/`)](./progress/devlog/README.md)**: Daily verified engineering updates and live milestone tracker (also indexed in [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md)).
-- **[`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md)**: Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
+- **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)**: 12-page guide with architecture diagrams, Windows vs. Linux notes, and design trade-offs (`AL-ARCH-001`, Rev 2.3).
+- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)**: 3-page summary across 10 Windows & Linux GPUs, 26 MS DX12 apps (incl. 4 DXR 1.0/1.1 w/ Procedural Geometry, 2 Mesh Shaders, VRS/HDR & Quartet), 523+ Win / 545+ Linux tests, 0 external crates, and 47 community PRs (`AL-SUM-002`, Rev 2.3).
+- **[Architecture Decision Records (`docs/decisions/`)](./docs/decisions/README.md)**: Notes on core design choices (zero dependencies, shared Vulkan 1.4 core, adaptive VRAM, native PE64 loader).
+- **[Chronological Progress Log (`progress/devlog/` & `https://anotherlayer.dev/progress/`)](./progress/devlog/README.md)**: Daily engineering updates and milestone tracker (also indexed in [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md)).
+- **[`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md)**: Scoped starter issues for contributors (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
 
 ## Documentation & Governance
 

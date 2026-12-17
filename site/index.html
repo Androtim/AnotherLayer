@@ -3,15 +3,33 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AnotherLayer | Source-Available 64-Bit Compatibility Layer in Pure Rust</title>
-  <meta name="description" content="A source-available compatibility layer written from scratch in pure Rust, with zero external dependencies, translating Win64 software and DirectX 12 to native Vulkan 1.4." />
+  <title>AnotherLayer | 64-Bit Windows &amp; Linux Compatibility Layer in Rust</title>
+  <meta name="description" content="Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies." />
   <link rel="canonical" href="https://anotherlayer.dev/" />
-  <meta property="og:title" content="AnotherLayer | Source-Available 64-Bit Compatibility Layer in Pure Rust" />
-  <meta property="og:description" content="Run 64-bit apps across Windows & Linux. Written from scratch in pure Rust with zero external dependencies." />
+  <meta property="og:title" content="AnotherLayer | 64-Bit Windows &amp; Linux Compatibility Layer in Rust" />
+  <meta property="og:description" content="Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://anotherlayer.dev/" />
   <meta property="og:image" content="https://anotherlayer.dev/assets/layerbench-4k.png" />
   <meta name="twitter:card" content="summary_large_image" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "AnotherLayer",
+    "operatingSystem": "Windows, Linux",
+    "applicationCategory": "DeveloperApplication",
+    "url": "https://anotherlayer.dev/",
+    "codeRepository": "https://github.com/Androtim/AnotherLayer",
+    "softwareVersion": "Build 1 (Public Alpha)",
+    "description": "Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies.",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
   <link rel="icon" type="image/svg+xml" href="./assets/anotherlayer-logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -91,7 +109,7 @@
           <p class="hero-eyebrow">Build 1 Public Alpha Live · Build 2 Active (Entries #57-#62)</p>
           <h1>Run 64-bit apps across Windows &amp; Linux.</h1>
           <p class="hero-subtitle">
-            A source-available compatibility layer written from scratch in pure Rust, with zero external dependencies (LICENSE v1.0).
+            Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies (LICENSE v1.0).
           </p>
 
           <div class="hero-cta">
@@ -136,29 +154,29 @@
     <section class="section section-alt" aria-labelledby="why-heading">
       <div class="container">
         <div class="section-head">
-          <h2 id="why-heading">Simple, fast, and easy to audit.</h2>
-          <p>Four design choices keep the codebase small and predictable.</p>
+          <h2 id="why-heading">How it is built</h2>
+          <p>Four core parts keep the runtime small and self-contained.</p>
         </div>
 
         <div class="features-grid">
           <article class="feature-block accent-cobalt">
             <h3>Zero External Dependencies</h3>
-            <p>Pure Rust <code>std</code> across all 8 workspace crates in <code>Cargo.lock</code>. Fast to build and free of third-party crate bloat.</p>
+            <p>Only Rust <code>std</code> across all 8 workspace crates in <code>Cargo.lock</code>. Nothing external to pull, audit, or break builds.</p>
           </article>
 
           <article class="feature-block accent-cyan">
             <h3>Vulkan 1.4, DXR &amp; Live Memory</h3>
-            <p>Translates DirectX 12 (including Procedural DXR 1.0/1.1, Mesh Shaders, VRS/HDR, and Sparse/Depth-Bounds) to Vulkan 1.4 with live <code>VK_EXT_memory_budget</code> and adaptive <code>ALPW</code> PSO pre-warming.</p>
+            <p>Translates DirectX 12 (Procedural DXR 1.0/1.1, Mesh Shaders, VRS/HDR, Sparse/Depth-Bounds) to Vulkan 1.4 with live <code>VK_EXT_memory_budget</code> tracking and <code>ALPW</code> PSO pre-warming.</p>
           </article>
 
           <article class="feature-block accent-emerald">
             <h3>PE64 Loader, OS Shims &amp; Shaders</h3>
-            <p>Built-in PE64 loader, sandboxed Win64 OS/UI/Agility shims, HLSL (<code>d3dcompiler_47</code>), DXBC, DXIL, and RDNA2 compilers, pure-Rust <code>D3D11On12</code>/<code>D2D</code>/<code>DWrite</code> UI, and persistent disk caching.</p>
+            <p>Built-in PE64 loader, Win64 OS/UI/Agility shims, HLSL (<code>d3dcompiler_47</code>), DXBC, DXIL, and RDNA2 compilers, <code>D3D11On12</code>/<code>D2D</code>/<code>DWrite</code> UI overlays, and disk shader caching.</p>
           </article>
 
           <article class="feature-block accent-amber">
             <h3>Open Suite &amp; 26 MS DX12 Apps</h3>
-            <p>Verified against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows &amp; Linux AMD RADV) plus 26 unmodified external MIT Microsoft DirectX 12 apps.</p>
+            <p>Tested against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows and Linux AMD RADV) plus 26 unmodified MIT Microsoft DirectX 12 apps.</p>
           </article>
         </div>
       </div>
@@ -286,10 +304,10 @@
               <summary>What the 86 checks &amp; Build 2 (Entries #57-#62) cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>Build 2 Landmarks (Entry #58):</strong> 26 unmodified external MIT Microsoft DirectX 12 apps live on Vulkan 1.4: 20 raster/compute/async/fullscreen apps (18 verified on both Windows and Linux, plus <code>D3D12Fullscreen</code> and <code>D3D12AsyncCommands</code>), 4 Hardware DXR 1.0/1.1 apps (incl. <code>D3D12RaytracingLibrarySubobjects</code> and <code>D3D12RaytracingProceduralGeometry</code> with AABB BLAS and intersection shaders), and 2 DX12 Ultimate Mesh Shader apps, plus pure-Rust <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
-                  <li><strong>Engine Bring-Up &amp; Pre-Warming (Entries #59-#62):</strong> Sandboxed Win64 OS HLE (<code>advapi32</code>, <code>bcrypt</code>, <code>ole32</code>, <code>shell32</code>, <code>mfplat</code>), Top-20 UI/DPI/UIA/CRT/GDI shims, <code>D3D12GetInterface</code> Agility SDK &amp; root-signature deserializer probes, and adaptive async <code>ALPW</code> PSO pre-warming audited against <code>bgfx</code> (99.3%), <code>Godot 4.8</code> (99.0%), and <code>wgpu-native</code> (96.5%).</li>
+                  <li><strong>DirectX 12 Apps (Entry #58):</strong> 26 unmodified external MIT Microsoft DirectX 12 apps running on Vulkan 1.4: 20 raster/compute/async/fullscreen apps (18 tested on both Windows and Linux, plus <code>D3D12Fullscreen</code> and <code>D3D12AsyncCommands</code>), 4 Hardware DXR 1.0/1.1 apps (incl. <code>D3D12RaytracingLibrarySubobjects</code> and <code>D3D12RaytracingProceduralGeometry</code> with AABB BLAS and intersection shaders), and 2 DX12 Ultimate Mesh Shader apps, plus <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
+                  <li><strong>Engine Bring-Up &amp; Pre-Warming (Entries #59-#62):</strong> Win64 OS HLE (<code>advapi32</code>, <code>bcrypt</code>, <code>ole32</code>, <code>shell32</code>, <code>mfplat</code>), UI/DPI/UIA/CRT/GDI shims, <code>D3D12GetInterface</code> Agility SDK and root-signature probes, and async <code>ALPW</code> PSO pre-warming tested against <code>bgfx</code> (99.3%), <code>Godot 4.8</code> (99.0%), and <code>wgpu-native</code> (96.5%).</li>
                   <li><strong>LayerBench v0.4.0 &amp; Heavy:</strong> 102/102 checks passing on Windows and Linux AMD RADV (CachyOS RX 6600) plus 2.28M-triangle Heavy Citadel (151.3 FPS 1080p / 51.7 FPS 4K).</li>
-                  <li><strong>Test Suite &amp; Audio/Input:</strong> 523+ Windows and 545+ Linux tests, 47 merged community PRs (incl. @arthurvanl PRs #57-#59 for &lt;0.2% Linux jitter, Wayland pointer, and live Linux ALSA audio), 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev input, and 30-minute memory surge recovery.</li>
+                  <li><strong>Test Suite &amp; Audio/Input:</strong> 523+ Windows and 545+ Linux tests, 47 merged community PRs (incl. @arthurvanl PRs #57-#59 for &lt;0.2% Linux jitter, Wayland pointer, and Linux ALSA audio), 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev input, and 30-minute memory surge recovery.</li>
                 </ul>
               </div>
             </details>
@@ -303,7 +321,7 @@
         <div class="section-head">
           <p class="section-kicker">Verified Rigs</p>
           <h2 id="hardware-heading">Community Hardware (10 Verified GPUs)</h2>
-          <p>Live test runs across 10 verified GPUs on Windows and Linux. Full JSON traces live in the <a href="./progress/">Progress Tracker</a>.</p>
+          <p>Test runs across 10 GPUs on Windows and Linux. Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
         </div>
 
         <div class="table-container">
@@ -449,7 +467,7 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
             <div class="download-card-top">
               <span class="release-tag tag-emerald">MIT / Apache-2.0, v0.3.0</span>
               <h3>LayerBench v0.3.0</h3>
-              <p>Standalone 3D stress workload and 86-check test binary used to verify AnotherLayer.</p>
+              <p>Standalone 3D stress workload and 86-check test binary for AnotherLayer.</p>
             </div>
 
             <ul class="suite-highlights">
@@ -476,7 +494,7 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
             <img src="./assets/anotherlayer-logo.svg" alt="" width="28" height="28" class="brand-logo" />
             <span class="brand-wordmark">AnotherLayer</span>
           </div>
-          <p>Source-available 64-bit Windows and Linux compatibility layer in pure Rust.</p>
+          <p>Source-available Windows and Linux compatibility layer for 64-bit software, written in Rust.</p>
         </div>
 
         <div class="footer-links-grid">
@@ -519,7 +537,7 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
 
       <div class="footer-bottom">
         <span>&copy; 2026 AnotherLayer Contributors. AnotherLayer: LICENSE v1.0, LayerBench: MIT / Apache-2.0.</span>
-        <span>Built from scratch in pure Rust.</span>
+        <span>Written in Rust, zero external crates.</span>
       </div>
     </div>
   </footer>
