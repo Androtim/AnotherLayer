@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 At a Glance</h1>
-        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to 13 unmodified Microsoft DirectX 12 apps, Hardware DXR 1.0/1.1 ray tracing, pure-Rust HLSL compilation, and native Linux execution (Build 2).</p>
+        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to 22 unmodified external MIT Microsoft DirectX 12 apps, Hardware DXR 1.0/1.1, Mesh Shaders, Tier 1 VRS/HDR, D3D11On12/D2D/DWrite UI, and native Linux execution (Build 2).</p>
       </div>
     </div>
 
@@ -600,38 +600,38 @@
           </div>
           <ul class="ms-list">
             <li>
-              <strong>Hardware DXR 1.0/1.1 Ray Tracing Live Over Vulkan</strong>
-              Runs <code>D3D12RaytracingHelloWorld</code> &amp; <code>SimpleLighting</code> on RTX 4060 Ti via <code>VK_KHR_ray_tracing_pipeline</code> &amp; <code>lib_6_3</code> DXIL.
+              <strong>Hardware DXR 1.0/1.1 &amp; Mesh Shaders Over Vulkan</strong>
+              Runs <code>RaytracingHelloWorld</code>/<code>SimpleLighting</code> &amp; <code>MeshletRender</code>/<code>Cull</code> on RTX 4060 Ti via Vulkan KHR RT &amp; <code>VK_EXT_mesh_shader</code>.
             </li>
             <li>
-              <strong>11 Raster, Async Compute &amp; GS MS DX12 Apps</strong>
-              Unmodified MIT Microsoft samples (incl. <code>nBodyGravity</code>, <code>PredicationQueries</code>, <code>Multithreading</code>) live on Windows &amp; Linux.
+              <strong>18 Cross-Platform MS DX12 Apps (Win &amp; Linux)</strong>
+              11 raster/compute/GS, 3 Modern Rendering Trio (VRS/HDR/Wave), and 4 Memory/Streaming/Depth-Bounds Quartet apps live on both OSes.
             </li>
             <li>
-              <strong>Pure-Rust <code>d3dcompiler_47.dll</code> HLSL &amp; Persistent Cache</strong>
-              Compiles guest HLSL to SPIR-V on-the-fly and saves pipelines to disk (156/156 warm hits, zero external tools).
+              <strong>Pure-Rust <code>d3dcompiler_47</code>, <code>D3D11On12</code> &amp; Cache</strong>
+              Built-in HLSL compiler, <code>D2D</code>/<code>DWrite</code> 5x7 UI overlays, and persistent ALSC/ALPL pipeline libraries with zero external tools.
             </li>
             <li>
-              <strong>Real GPU Timers, SM6.6 &amp; Native Linux MSVC</strong>
-              Hardware Vulkan timestamps, 32/64-lane Wave shaders, and official MSVC <code>LayerBench.exe</code> native on Linux (101–102/102).
+              <strong>Real GPU Timers, SM6.6 &amp; Linux AMD RADV</strong>
+              Hardware Vulkan timestamps, 32/64-lane Wave/Quad ops, and <code>LayerBench v0.4.0</code> 102/102 on Windows &amp; Linux AMD RX 6600.
             </li>
             <li>
-              <strong>Zero External Dependencies &amp; 39 Community PRs</strong>
-              Strictly 8 workspace crates in <code>Cargo.lock</code> with 500 Windows &amp; 521 Linux tests passing and zero warnings.
+              <strong>Zero External Crates &amp; 46 Community PRs</strong>
+              Strictly 8 workspace crates in <code>Cargo.lock</code> with 523 Windows &amp; 545 Linux tests passing and zero warnings.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">13 Apps</div>
-            <div class="kpi-lbl">MS DX12 (2 DXR)</div>
+            <div class="kpi-val">22 Apps</div>
+            <div class="kpi-lbl">MS DX12 (DXR+Mesh)</div>
           </div>
           <div class="kpi-box blue">
             <div class="kpi-val">102 / 102</div>
             <div class="kpi-lbl">LayerBench v0.4</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">500 / 521</div>
+            <div class="kpi-val">523 / 545</div>
             <div class="kpi-lbl">Win / Linux Tests</div>
           </div>
         </div>
@@ -644,7 +644,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.1 (Entry #52) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.2 (Entry #56) · Updated Dec 17, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -690,7 +690,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>13 MS DX12 apps (2 DXR), v0.4 102/102, 4K 351.6/297.0</td>
+              <td><span class="tag-pass">PASS</span>22 MS DX12 apps (2 DXR, 2 Mesh), v0.4 102/102, 4K 351.6/297.0</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -714,7 +714,7 @@
               <td><strong>NVIDIA RTX 3070 Laptop 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>@Praisser</td>
-              <td><span class="tag-pass">PASS</span>Compat READY, 30-min soak (6/6), PRs #48–#51</td>
+              <td><span class="tag-pass">PASS</span>Compat READY, 30-min soak (6/6), 13 PRs (#48–#56)</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 3060 12 GB</strong></td>
@@ -744,7 +744,7 @@
               <td><strong>AMD Radeon RX 6600 8 GB</strong></td>
               <td>Linux Wayland (RADV)</td>
               <td>@arthurvanl</td>
-              <td><span class="tag-pass">PASS</span>4K RT ON (SSIM 1.0000), 30-min soak (6/6)</td>
+              <td><span class="tag-pass">PASS</span>v0.4 102/102, 4K RT (SSIM 1.0), jitter &lt;0.2%, PRs #57–#58</td>
             </tr>
           </tbody>
         </table>
@@ -817,7 +817,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.1 (Entry #52) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.2 (Entry #56) · Updated Dec 17, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -859,7 +859,7 @@
             <span class="comm-name">@arthurvanl (Arthur)</span>
             <span class="comm-role">Linux &amp; AMD RADV</span>
           </div>
-          <p class="comm-desc">Led Linux AMD RX 6600 Mesa RADV testing (4K RT ON SSIM 1.0000), authored the Linux evdev gamepad stack, Wayland fixes, and MSVC Linux diagnostics.</p>
+          <p class="comm-desc">Led Linux AMD RX 6600 Mesa RADV testing (LayerBench v0.4 102/102, 4K RT SSIM 1.0), authored evdev gamepad, frame-pacer (#57, &lt;0.2% jitter) &amp; wl_pointer (#58).</p>
         </div>
       </div>
 
@@ -889,7 +889,7 @@
             <span class="comm-name">@Praisser</span>
             <span class="comm-role">DXIL, HLSL, Vulkan &amp; ABI</span>
           </div>
-          <p class="comm-desc">Authored 8 PRs (#33–#35, #37, #48–#51) spanning DXIL/GS SPIR-V, Vulkan 1.4 VUIDs, pure-Rust HLSL, Linux64 ABI/TLS, plus Laptop RTX 3070 soak.</p>
+          <p class="comm-desc">Authored 13 PRs (9-for-9 streak #48–#56) spanning DXIL/GS SPIR-V, Vulkan VUIDs, HLSL, loader/DirectStorage/D3D12/audio &amp; sandbox, plus Laptop RTX 3070 soak.</p>
         </div>
       </div>
 
@@ -954,7 +954,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.1 (Entry #52) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.2 (Entry #56) · Updated Dec 17, 2026</span>
       <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
     </div>
   </section>

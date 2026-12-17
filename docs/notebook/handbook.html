@@ -590,7 +590,7 @@
       <div class="doc-ctrl">
         <span><strong>Document ID:</strong> AL-ARCH-001</span>
         <span class="doc-sep">·</span>
-        <span><strong>Revision:</strong> 2.1 (Build 2 · Entry #52)</span>
+        <span><strong>Revision:</strong> 2.2 (Build 2 · Entry #56)</span>
         <span class="doc-sep">·</span>
         <span><strong>Targets:</strong> Windows &amp; Linux x86-64</span>
         <span class="doc-sep">·</span>
@@ -671,14 +671,14 @@
               <span class="toc-item-name">05 · Graphics Pipeline (DX12 → Vk)</span>
               <span class="toc-page-num">p. 7</span>
             </div>
-            <p class="toc-item-desc">Smart barrier merging, Async Compute, Geometry Shaders, Predication, DXR 1.0/1.1, and Vulkan 1.4 submission.</p>
+            <p class="toc-item-desc">Smart barrier merging, Async Compute, GS, Predication, DXR 1.0/1.1, Mesh Shaders, VRS/HDR &amp; Vulkan 1.4.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
               <span class="toc-item-name">06 · Shaders &amp; Caching</span>
               <span class="toc-page-num">p. 8</span>
             </div>
-            <p class="toc-item-desc">HLSL, DXBC, DXIL (incl. lib_6_3 DXR), and RDNA2 translation to SPIR-V with a driver-aware compressed disk cache.</p>
+            <p class="toc-item-desc">HLSL, DXBC, DXIL (DXR &amp; Mesh), and RDNA2 to SPIR-V with persistent ALSC &amp; ALPL/ALPB disk caches.</p>
           </div>
         </div>
       </div>
@@ -709,14 +709,14 @@
               <span class="toc-item-name">09 · Verification &amp; Quality</span>
               <span class="toc-page-num">p. 11</span>
             </div>
-            <p class="toc-item-desc">13 MS DX12 apps (incl. DXR 1.0/1.1), LayerBench 102/102, 10 verified GPUs, 30-min zero-leak soaks, and 0.9996–1.0000 SSIM.</p>
+            <p class="toc-item-desc">22 MS DX12 apps (DXR, Mesh, VRS/HDR &amp; Quartet), LayerBench 102/102, 10 GPUs, 30-min soaks &amp; 0.9996–1.0000 SSIM.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
               <span class="toc-item-name">10 · Philosophy &amp; Roadmap</span>
               <span class="toc-page-num">p. 12</span>
             </div>
-            <p class="toc-item-desc">Zero external crates, public-spec engineering, 39 community PRs, and progress from Build 1 through Build 2 onward.</p>
+            <p class="toc-item-desc">Zero external crates, public-spec engineering, 46 community PRs, and progress from Build 1 through Build 2 onward.</p>
           </div>
         </div>
       </div>
@@ -1388,7 +1388,7 @@
     <div class="callouts">
       <div class="callout">
         <h3>Fewer Pipeline Bubbles</h3>
-        <p>Adjacent resource barriers are merged across graphics, Async Compute, Geometry Shaders, and Occlusion Predication queues.</p>
+        <p>Adjacent resource barriers merge across Graphics, Async Compute, Mesh/GS, Predication, and Sparse queues.</p>
       </div>
       <div class="callout teal">
         <h3>Safe Indirects &amp; Real GPU Timers</h3>
@@ -1396,7 +1396,7 @@
       </div>
       <div class="callout emerald">
         <h3>Why This Approach: Shared Vulkan 1.4 Core</h3>
-        <p>Translating DirectX 12 (including DXR 1.0/1.1 ray tracing) directly to Vulkan 1.4 lets one engine hit 80–94% native speed across both OSes.</p>
+        <p>Translating DirectX 12 (incl. DXR 1.0/1.1, Mesh Shaders, VRS/HDR &amp; Depth-Bounds) directly to Vulkan 1.4 hits 80–94% native speed across OSes.</p>
       </div>
     </div>
   </section>
@@ -1512,7 +1512,7 @@
     <div class="callouts">
       <div class="callout">
         <h3>Modern HLSL, SM6.6 &amp; DXR 1.0/1.1</h3>
-        <p>Built-in pure-Rust HLSL (d3dcompiler_47), SM5/SM6, and DXIL lib_6_3 ray-tracing compilation with bindless heaps, Geometry Shaders, and Wave math.</p>
+        <p>Pure-Rust HLSL (d3dcompiler_47), SM5/SM6, DXIL lib_6_3 DXR &amp; as/ms_6_5 Mesh shaders with bindless heaps, GS, and Wave/Quad math.</p>
       </div>
       <div class="callout teal">
         <h3>Two-Layer Persistent Cache</h3>
@@ -1794,13 +1794,13 @@
         <rect x="16" y="20" width="262" height="234" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
         <rect x="34" y="38" width="96" height="22" rx="11" fill="#2563EB"/>
         <text x="82" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 1</text>
-        <text x="34" y="88" class="svg-title" fill="#1E3A8A">102 + 13 App Checks</text>
+        <text x="34" y="88" class="svg-title" fill="#1E3A8A">102 + 22 App Checks</text>
         <text x="34" y="108" class="svg-sub">LayerBench v0.4 &amp; MS DX12 Apps</text>
         <line x1="34" y1="122" x2="260" y2="122" stroke="#BFDBFE" stroke-width="1.5"/>
-        <text x="34" y="144" class="svg-sub">• LayerBench 102/102 · 500/521 tests</text>
-        <text x="34" y="166" class="svg-sub">• 13 unmodified MIT MS DX12 apps</text>
-        <text x="34" y="188" class="svg-sub">• 2 Hardware DXR 1.0/1.1 RT apps</text>
-        <text x="34" y="210" class="svg-sub">• Async Compute, GS &amp; Predication</text>
+        <text x="34" y="144" class="svg-sub">• LayerBench 102/102 · 523/545 tests</text>
+        <text x="34" y="166" class="svg-sub">• 22 unmodified MIT MS DX12 apps</text>
+        <text x="34" y="188" class="svg-sub">• 2 DXR 1.0/1.1 + 2 Mesh Shader apps</text>
+        <text x="34" y="210" class="svg-sub">• VRS/HDR Trio, Quartet &amp; D2D/DWrite</text>
         <text x="34" y="236" font-size="12" font-weight="800" fill="#1D4ED8">Result: 0 Unresolved / 0 Leaks</text>
 
         <rect x="298" y="20" width="262" height="234" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
@@ -1841,7 +1841,7 @@
 
         <!-- Bottom Banner: Multi-Vendor & Lossless Telemetry -->
         <rect x="16" y="272" width="1108" height="72" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
-        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 10 Real Community &amp; Developer GPUs (Windows &amp; Linux · 39 Community PRs)</text>
+        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 10 Real Community &amp; Developer GPUs (Windows &amp; Linux · 46 Community PRs)</text>
         <text x="570" y="324" text-anchor="middle" class="svg-sub">NVIDIA RTX 2060 Laptop / 3060 / 3060 Ti / 3070 / 3070 Laptop / 4060 Ti / 4070 / 5090 FE · AMD Radeon RX 6600 (RADV) &amp; RX 6800 (Wave64)</text>
       </svg>
     </div>
@@ -1914,13 +1914,13 @@
         <rect x="399" y="100" width="342" height="236" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2.2"/>
         <rect x="417" y="118" width="118" height="24" rx="12" fill="#2563EB"/>
         <text x="476" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 2 · ACTIVE</text>
-        <text x="417" y="168" class="svg-title" fill="#1E3A8A">DXR 1.0/1.1, MS DX12 &amp; Linux</text>
-        <text x="417" y="192" class="svg-sub">• 13 unmodified MS DX12 apps (Win &amp; Linux)</text>
-        <text x="417" y="214" class="svg-sub">• Hardware DXR 1.0/1.1 over Vulkan KHR</text>
-        <text x="417" y="236" class="svg-sub">• Async Compute, GS &amp; Predication live</text>
-        <text x="417" y="258" class="svg-sub">• Pure-Rust HLSL compiler + persistent cache</text>
-        <text x="417" y="280" class="svg-sub">• 39 community PRs · 10 verified GPUs</text>
-        <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">500 Win / 521 Linux Tests · 102/102 LayerBench</text>
+        <text x="417" y="168" class="svg-title" fill="#1E3A8A">DXR, Mesh, VRS/HDR &amp; 22 MS Apps</text>
+        <text x="417" y="192" class="svg-sub">• 22 unmodified MS DX12 apps (18 Win+Linux)</text>
+        <text x="417" y="214" class="svg-sub">• DXR 1.0/1.1 &amp; Mesh Shaders over Vulkan</text>
+        <text x="417" y="236" class="svg-sub">• VRS/HDR Trio, Quartet &amp; D2D/DWrite UI</text>
+        <text x="417" y="258" class="svg-sub">• Pure-Rust HLSL + ALSC/ALPL disk caches</text>
+        <text x="417" y="280" class="svg-sub">• 46 community PRs · 10 verified GPUs</text>
+        <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">523 Win / 545 Linux Tests · 102/102 LayerBench</text>
 
         <line x1="741" y1="218" x2="767" y2="218" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr11)"/>
 
