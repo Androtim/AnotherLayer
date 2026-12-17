@@ -98,6 +98,7 @@ const PAGE_READWRITE: u32 = 0x04;
 const PAGE_GUARD: u32 = 0x100;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -758,6 +759,21 @@ fn split_win32_drive(path: &str) -> (char, Vec<&str>) {
     }
 }
 
+fn push_posix_segments<'a>(parts: &mut Vec<&'a str>, raw: &'a str) -> Result<(), ()> {
+    for seg in raw.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(());
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    Ok(())
+}
+
 fn normalize_guest_path(cwd: &str, raw: &str) -> Result<NormalizedGuestPath, ()> {
     let trimmed = raw.trim_end_matches('\0').trim();
     if trimmed.is_empty() {
@@ -777,29 +793,30 @@ fn normalize_guest_path(cwd: &str, raw: &str) -> Result<NormalizedGuestPath, ()>
         (true, rest)
     } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
         (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("//?/") {
+        (true, rest)
     } else {
         (false, trimmed)
     };
-    if !had_nt_prefix && (after_prefix.starts_with(r"\\") || after_prefix.starts_with("//")) {
+    if after_prefix.starts_with(r"\\") || after_prefix.starts_with("//") {
         return Err(());
     }
-    if had_nt_prefix && (after_prefix.starts_with("UNC\\") || after_prefix.starts_with("unc\\")) {
+    if had_nt_prefix
+        && (after_prefix.starts_with("UNC\\")
+            || after_prefix.starts_with("unc\\")
+            || after_prefix.starts_with("UNC/")
+            || after_prefix.starts_with("unc/"))
+    {
         return Err(());
     }
-    // Preserve explicit host POSIX paths (e.g., `--path /tmp/proj`) without `..` traversal.
-    if !had_nt_prefix && after_prefix.starts_with('/') {
+    // Preserve explicit host POSIX paths (e.g., `--path /tmp/proj`), including when a Win64
+    // runtime normalizes slashes and prepends `\\?\` (`\\?\\tmp\proj` or `//?//tmp/proj`).
+    let is_explicit_posix = (!had_nt_prefix && after_prefix.starts_with('/'))
+        || (had_nt_prefix && after_prefix.starts_with(['\\', '/']))
+        || (cwd.starts_with('/') && after_prefix.starts_with('\\'));
+    if is_explicit_posix {
         let mut posix_parts: Vec<&str> = Vec::new();
-        for seg in after_prefix.split(['/', '\\']) {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    if posix_parts.pop().is_none() {
-                        return Err(());
-                    }
-                }
-                normal => posix_parts.push(normal),
-            }
-        }
+        push_posix_segments(&mut posix_parts, after_prefix)?;
         return Ok(NormalizedGuestPath::Posix(format!(
             "/{}",
             posix_parts.join("/")
@@ -817,17 +834,7 @@ fn normalize_guest_path(cwd: &str, raw: &str) -> Result<NormalizedGuestPath, ()>
             .split('/')
             .filter(|seg| !seg.is_empty() && *seg != ".")
             .collect();
-        for seg in after_prefix.split(['/', '\\']) {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    if posix_parts.pop().is_none() {
-                        return Err(());
-                    }
-                }
-                normal => posix_parts.push(normal),
-            }
-        }
+        push_posix_segments(&mut posix_parts, after_prefix)?;
         return Ok(NormalizedGuestPath::Posix(format!(
             "/{}",
             posix_parts.join("/")
@@ -5445,11 +5452,20 @@ fn enumerate_pattern_entries(
     raw_pattern: &str,
 ) -> Result<Vec<al_hle::VfsFindData>, u32> {
     let norm = raw_pattern.replace('\\', "/");
-    let (dir_str, file_pat) = match norm.rsplit_once('/') {
-        Some((d, f)) => (if d.is_empty() { "/" } else { d }, f),
-        None => (".", norm.as_str()),
+    let (dir_owned, file_pat) = match norm.rsplit_once('/') {
+        Some((d, f)) => {
+            let dir = if d.is_empty() {
+                "/".to_owned()
+            } else if d.ends_with(':') {
+                format!("{d}/")
+            } else {
+                d.to_owned()
+            };
+            (dir, f)
+        }
+        None => (".".to_owned(), norm.as_str()),
     };
-    let host_dir = resolve_linux_path(env, dir_str);
+    let host_dir = resolve_linux_path(env, &dir_owned);
     let rd = fs::read_dir(&host_dir).map_err(|e| io_err_to_win32(&e))?;
     let mut matches = Vec::new();
     for entry in rd.flatten() {
@@ -5892,6 +5908,228 @@ unsafe extern "win64" fn hle_create_directory_a(path: *const u8, _sec: *mut c_vo
         }
         Err(err) => {
             set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
+}
+
+const MOVEFILE_REPLACE_EXISTING_FLAG: u32 = 0x1;
+const MOVEFILE_COPY_ALLOWED_FLAG: u32 = 0x2;
+const MOVEFILE_DELAY_UNTIL_REBOOT_FLAG: u32 = 0x4;
+const MOVEFILE_VALID_FLAGS_MASK: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
+const REPLACEFILE_VALID_FLAGS_MASK: u32 = 0x1 | 0x2 | 0x4;
+
+fn rename_or_copy_replace(src: &Path, dst: &Path, allow_copy: bool) -> std::io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_err) if allow_copy && src.is_file() => {
+            fs::copy(src, dst)?;
+            fs::remove_file(src)?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn move_host_path(src_host: &Path, dst_host: Option<&Path>, flags: u32) -> Result<(), u32> {
+    if (flags & !MOVEFILE_VALID_FLAGS_MASK) != 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if src_host == Path::new(INVALID_GUEST_HOST_PATH) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let Some(dst) = dst_host else {
+        if (flags & MOVEFILE_DELAY_UNTIL_REBOOT_FLAG) == 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        return if src_host.exists() {
+            Ok(())
+        } else {
+            Err(ERROR_FILE_NOT_FOUND)
+        };
+    };
+    if dst == Path::new(INVALID_GUEST_HOST_PATH) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    if !src_host.exists() {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    let replace_existing = (flags & MOVEFILE_REPLACE_EXISTING_FLAG) != 0;
+    if !replace_existing && dst.exists() {
+        return Err(ERROR_ALREADY_EXISTS);
+    }
+    let allow_copy = (flags & MOVEFILE_COPY_ALLOWED_FLAG) != 0;
+    rename_or_copy_replace(src_host, dst, allow_copy).map_err(|err| io_err_to_win32(&err))
+}
+
+fn replace_host_file(
+    replaced_host: &Path,
+    replacement_host: &Path,
+    backup_host: Option<&Path>,
+    flags: u32,
+) -> Result<(), u32> {
+    if (flags & !REPLACEFILE_VALID_FLAGS_MASK) != 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if replaced_host == Path::new(INVALID_GUEST_HOST_PATH)
+        || replacement_host == Path::new(INVALID_GUEST_HOST_PATH)
+        || backup_host.is_some_and(|b| b == Path::new(INVALID_GUEST_HOST_PATH))
+    {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let replaced_meta = fs::metadata(replaced_host).map_err(|err| io_err_to_win32(&err))?;
+    let replacement_meta = fs::metadata(replacement_host).map_err(|err| io_err_to_win32(&err))?;
+    if replaced_meta.is_dir() || replacement_meta.is_dir() {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    if let Some(backup) = backup_host {
+        if !backup.parent().is_some_and(Path::exists) {
+            return Err(ERROR_PATH_NOT_FOUND);
+        }
+        fs::copy(replaced_host, backup).map_err(|err| io_err_to_win32(&err))?;
+    }
+    rename_or_copy_replace(replacement_host, replaced_host, true)
+        .map_err(|err| io_err_to_win32(&err))
+}
+
+unsafe fn move_file_impl(
+    env: &LinuxExecEnv,
+    api_name: &'static str,
+    src_raw: Option<String>,
+    dst_ptr_is_null: bool,
+    dst_raw: Option<String>,
+    flags: u32,
+) -> i32 {
+    env.recorder
+        .record_hle_call("KERNEL32.dll", api_name, HleCallDisposition::Handled);
+    let Some(src) = src_raw.filter(|s| !s.trim().is_empty()) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let dst = if dst_ptr_is_null {
+        None
+    } else {
+        let Some(d) = dst_raw.filter(|s| !s.trim().is_empty()) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        Some(resolve_linux_path(env, &d))
+    };
+    let src_host = resolve_linux_path(env, &src);
+    match move_host_path(&src_host, dst.as_deref(), flags) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(code) => {
+            set_last_error(code);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_move_file_w(src: *const u16, dst: *const u16) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    if dst.is_null() {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", "MoveFileW", HleCallDisposition::Handled);
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    move_file_impl(&env, "MoveFileW", read_wstr(src), false, read_wstr(dst), 0)
+}
+
+unsafe extern "win64" fn hle_move_file_a(src: *const u8, dst: *const u8) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    if dst.is_null() {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", "MoveFileA", HleCallDisposition::Handled);
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    move_file_impl(&env, "MoveFileA", read_cstr(src), false, read_cstr(dst), 0)
+}
+
+unsafe extern "win64" fn hle_move_file_ex_w(src: *const u16, dst: *const u16, flags: u32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    move_file_impl(
+        &env,
+        "MoveFileExW",
+        read_wstr(src),
+        dst.is_null(),
+        if dst.is_null() { None } else { read_wstr(dst) },
+        flags,
+    )
+}
+
+unsafe extern "win64" fn hle_move_file_ex_a(src: *const u8, dst: *const u8, flags: u32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    move_file_impl(
+        &env,
+        "MoveFileExA",
+        read_cstr(src),
+        dst.is_null(),
+        if dst.is_null() { None } else { read_cstr(dst) },
+        flags,
+    )
+}
+
+unsafe extern "win64" fn hle_replace_file_w(
+    replaced: *const u16,
+    replacement: *const u16,
+    backup: *const u16,
+    flags: u32,
+    exclude: *mut c_void,
+    reserved: *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "ReplaceFileW", HleCallDisposition::Handled);
+    if !exclude.is_null() || !reserved.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(replaced_raw) = read_wstr(replaced).filter(|s| !s.trim().is_empty()) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(replacement_raw) = read_wstr(replacement).filter(|s| !s.trim().is_empty()) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let backup_host = if backup.is_null() {
+        None
+    } else {
+        let Some(b_raw) = read_wstr(backup).filter(|s| !s.trim().is_empty()) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        Some(resolve_linux_path(&env, &b_raw))
+    };
+    let replaced_host = resolve_linux_path(&env, &replaced_raw);
+    let replacement_host = resolve_linux_path(&env, &replacement_raw);
+    match replace_host_file(
+        &replaced_host,
+        &replacement_host,
+        backup_host.as_deref(),
+        flags,
+    ) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(code) => {
+            set_last_error(code);
             0
         }
     }
@@ -12959,6 +13197,17 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         ("kernel32.dll" | "kernelbase.dll", "CreateDirectoryA") => {
             hle_create_directory_a as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileW") => hle_move_file_w as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileA") => hle_move_file_a as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileExW") => {
+            hle_move_file_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileExA") => {
+            hle_move_file_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReplaceFileW") => {
+            hle_replace_file_w as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "QueryPerformanceCounter") => {
             hle_query_performance_counter as *const () as usize
         }
@@ -16692,14 +16941,39 @@ mod tests {
             Ok(NormalizedGuestPath::Posix(ref p)) if p == "/tmp/godot_proj"
         ));
         assert!(matches!(
+            normalize_guest_path(r"D:\", r"\\?\\tmp\godot_proj\project.godot"),
+            Ok(NormalizedGuestPath::Posix(ref p)) if p == "/tmp/godot_proj/project.godot"
+        ));
+        assert!(matches!(
+            normalize_guest_path(r"D:\", "//?//tmp/godot_proj"),
+            Ok(NormalizedGuestPath::Posix(ref p)) if p == "/tmp/godot_proj"
+        ));
+        assert!(matches!(
+            normalize_guest_path(r"D:\", "//?/C:/Users/AnotherLayer/AppData/Roaming"),
+            Ok(NormalizedGuestPath::Win32 { ref canonical, trailing_sep: false })
+                if canonical == r"C:\Users\AnotherLayer\AppData\Roaming"
+        ));
+        assert!(matches!(
+            normalize_guest_path("/tmp/godot_proj", r"\tmp\godot_proj"),
+            Ok(NormalizedGuestPath::Posix(ref p)) if p == "/tmp/godot_proj"
+        ));
+        assert!(matches!(
+            normalize_guest_path("/tmp/godot_proj", "project.godot"),
+            Ok(NormalizedGuestPath::Posix(ref p)) if p == "/tmp/godot_proj/project.godot"
+        ));
+        assert!(matches!(
             normalize_guest_path(r"D:\", "nul:"),
             Ok(NormalizedGuestPath::DeviceNull)
         ));
         assert!(normalize_guest_path(r"D:\proj", r"..\..\etc\passwd").is_err());
         assert!(normalize_guest_path(r"T:\", r"T:\..\outside").is_err());
         assert!(normalize_guest_path(r"D:\", r"\\server\share\file").is_err());
+        assert!(normalize_guest_path(r"D:\", "//server/share/file").is_err());
         assert!(normalize_guest_path(r"D:\", r"\\?\UNC\server\share").is_err());
+        assert!(normalize_guest_path(r"D:\", "//?/UNC/server/share").is_err());
+        assert!(normalize_guest_path(r"D:\", r"\\?\\\server\share").is_err());
         assert!(normalize_guest_path(r"D:\", "/tmp/../../etc/passwd").is_err());
+        assert!(normalize_guest_path(r"D:\", r"\\?\\tmp\..\..\etc\passwd").is_err());
 
         let c_root = create_sandbox_c_root().expect("create sandbox C root");
         let vfs = VfsRouter::new(Arc::new(AtomicU64::new(0x7100_0000)));
@@ -17216,5 +17490,57 @@ mod tests {
         unsafe {
             f_unwind(0, 0, exc_addr as usize as *mut u8, 0x77);
         }
+    }
+
+    #[test]
+    fn move_and_replace_host_file_semantics_and_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "al_entry97_move_replace_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let src = dir.join("src.tmp");
+        let dst = dir.join("dst.cfg");
+        let bak = dir.join("dst.bak");
+        fs::write(&src, b"v1").expect("write src");
+
+        assert_eq!(
+            move_host_path(Path::new(INVALID_GUEST_HOST_PATH), Some(&dst), 0),
+            Err(ERROR_ACCESS_DENIED)
+        );
+        assert_eq!(
+            move_host_path(&src, Some(Path::new(INVALID_GUEST_HOST_PATH)), 0),
+            Err(ERROR_ACCESS_DENIED)
+        );
+
+        move_host_path(&src, Some(&dst), 0).expect("move into new dst");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).expect("read dst"), b"v1");
+
+        fs::write(&src, b"v2").expect("write src v2");
+        assert_eq!(
+            move_host_path(&src, Some(&dst), 0),
+            Err(ERROR_ALREADY_EXISTS)
+        );
+        move_host_path(&src, Some(&dst), MOVEFILE_REPLACE_EXISTING_FLAG)
+            .expect("replace existing dst");
+        assert_eq!(fs::read(&dst).expect("read dst v2"), b"v2");
+
+        fs::write(&src, b"v3").expect("write src v3");
+        replace_host_file(&dst, &src, Some(&bak), 0).expect("replace with backup");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).expect("read dst v3"), b"v3");
+        assert_eq!(fs::read(&bak).expect("read backup v2"), b"v2");
+
+        assert_eq!(
+            replace_host_file(&dir.join("missing.cfg"), &dst, None, 0),
+            Err(ERROR_FILE_NOT_FOUND)
+        );
+        assert_eq!(move_host_path(&dst, None, 0), Err(ERROR_INVALID_PARAMETER));
+        move_host_path(&dst, None, MOVEFILE_DELAY_UNTIL_REBOOT_FLAG).expect("delay until reboot");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
