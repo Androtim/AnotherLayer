@@ -10,8 +10,8 @@ use super::x64_shared::{
     capture_present_png, collect_counter_stats, emit_counter_tail_jump, find_exec_slack_rva,
     format_guest_cmdline, is_direct_unwind_intrinsic, parse_ordinal_hint, read_cstr, read_wstr,
     run_tls_callbacks, sanitize_vmem_protect, to_wide_z, write_cstr_buf, write_wstr_buf,
-    CounterSlot, LoopbackHostentStorage, RawXInputGamepad, RawXInputState, RawXInputVibration,
-    Win64Hostent,
+    CounterSlot, LoopbackHostentStorage, RawXInputCapabilities, RawXInputGamepad, RawXInputState,
+    RawXInputVibration, Win64Hostent,
 };
 use super::{
     detect_host_cpu_features, is_known_crt_data_export, ExternalExecConfig, ExternalExecReport,
@@ -9765,7 +9765,7 @@ unsafe extern "win64" fn hle_xinput_set_state(
 unsafe extern "win64" fn hle_xinput_get_capabilities(
     user_index: u32,
     flags: u32,
-    p_caps: *mut [u8; 20],
+    p_caps: *mut RawXInputCapabilities,
 ) -> u32 {
     if p_caps.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -9778,11 +9778,8 @@ unsafe extern "win64" fn hle_xinput_get_capabilities(
         .xinput_get_capabilities(user_index, flags, &env.recorder)
     {
         Ok(caps) => {
-            let mut raw = [0u8; 20];
-            raw[0] = caps.dev_type;
-            raw[1] = caps.sub_type;
-            raw[2..4].copy_from_slice(&caps.flags.to_le_bytes());
-            ptr::write_unaligned(p_caps, raw);
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_capabilities
+            ptr::write_unaligned(p_caps, RawXInputCapabilities::from_input(caps));
             0
         }
         Err(code) => code,
@@ -20279,6 +20276,30 @@ mod tests {
                 std::mem::transmute(p_xinput_get_state);
             let mut xstate = RawXInputState::default();
             assert_eq!(f_xinput_get_state(0, &mut xstate), 1167);
+
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_capabilities
+            let address = hle_get_proc_address(h_xinput, c"XInputGetCapabilities".as_ptr().cast());
+            assert!(!address.is_null());
+            let get_caps: unsafe extern "win64" fn(u32, u32, *mut u8) -> u32 =
+                std::mem::transmute(address);
+            let mut buffer = [0xAAu8; 22];
+            let out = buffer.as_mut_ptr().add(1);
+            assert_eq!(get_caps(0, 0, out), al_hle::ERROR_DEVICE_NOT_CONNECTED);
+            assert_eq!(buffer, [0xAA; 22]);
+            assert!(env.input_runtime.set_connected(0, true));
+            assert_eq!(get_caps(0, 0, ptr::null_mut()), ERROR_INVALID_PARAMETER);
+            assert_eq!(get_caps(0, 1, out), 0);
+            assert_eq!(
+                buffer,
+                [
+                    0xAA, // leading guard
+                    1, 1, 0, 0, // type, subtype, flags
+                    0xFF, 0xF3, 0xFF, 0xFF, // buttons and triggers
+                    0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x7F, // sticks
+                    0xFF, 0xFF, 0xFF, 0xFF, // motors
+                    0xAA, // trailing guard
+                ]
+            );
 
             let f_xinput_enable: unsafe extern "win64" fn(i32) =
                 std::mem::transmute(p_xinput_enable);
