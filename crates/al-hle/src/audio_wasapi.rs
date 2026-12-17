@@ -22,7 +22,7 @@ pub trait AudioSink: Send {
     fn underrun_count(&self) -> u64;
     /// Total stereo frames accepted by the sink.
     fn frames_written(&self) -> u64;
-    /// Active audio backend identifier (`"wasapi"` or `"capture_ring"`).
+    /// Active audio backend identifier (`"wasapi"`, `"alsa"` or `"capture_ring"`).
     fn backend_name(&self) -> &'static str {
         "capture_ring"
     }
@@ -177,6 +177,12 @@ pub fn open_default_audio_sink() -> Box<dyn AudioSink> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
         if let Ok(sink) = WasapiAudioSink::try_open_default() {
+            return Box::new(sink);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(sink) = crate::audio_alsa::AlsaAudioSink::try_open_default() {
             return Box::new(sink);
         }
     }
@@ -623,6 +629,13 @@ pub use win32_wasapi::WasapiAudioSink;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_sink_accepts_silence_with_or_without_a_device() {
+        let mut sink = open_default_audio_sink();
+        assert_eq!((sink.sample_rate_hz(), sink.channels()), (48_000, 2));
+        assert!(sink.write_stereo_f32(&[0.0; 960]).is_ok());
+    }
 
     #[test]
     fn capture_audio_sink_tracks_frames_rms_overruns_and_underruns() {
