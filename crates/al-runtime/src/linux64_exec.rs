@@ -13109,6 +13109,46 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "GetThreadTimes"),
     ("kernel32.dll", "SetPriorityClass"),
     ("kernel32.dll", "TerminateThread"),
+    ("msvcrt.dll", "_assert"),
+    ("msvcrt.dll", "_chsize"),
+    ("msvcrt.dll", "_fstat"),
+    ("msvcrt.dll", "_getmaxstdio"),
+    ("msvcrt.dll", "_getpid"),
+    ("msvcrt.dll", "_gmtime64"),
+    ("msvcrt.dll", "_itoa_s"),
+    ("msvcrt.dll", "_memicmp"),
+    ("msvcrt.dll", "_nextafter"),
+    ("msvcrt.dll", "_open"),
+    ("msvcrt.dll", "_set_error_mode"),
+    ("msvcrt.dll", "_setmaxstdio"),
+    ("msvcrt.dll", "_tzset"),
+    ("msvcrt.dll", "_vsnprintf_s"),
+    ("msvcrt.dll", "_wfsopen"),
+    ("msvcrt.dll", "clock"),
+    ("msvcrt.dll", "fwprintf"),
+    ("msvcrt.dll", "perror"),
+    ("msvcrt.dll", "remove"),
+    ("msvcrt.dll", "rewind"),
+    ("msvcrt.dll", "setbuf"),
+    ("msvcrt.dll", "strcat"),
+    ("msvcrt.dll", "strcspn"),
+    ("msvcrt.dll", "strncat"),
+    ("msvcrt.dll", "strpbrk"),
+    ("msvcrt.dll", "wcscpy"),
+    ("msvcrt.dll", "wcscpy_s"),
+    ("msvcrt.dll", "wcstol"),
+    ("gdi32.dll", "ChoosePixelFormat"),
+    ("gdi32.dll", "CombineRgn"),
+    ("gdi32.dll", "CreateBitmap"),
+    ("gdi32.dll", "CreatePolygonRgn"),
+    ("gdi32.dll", "CreateRectRgn"),
+    ("gdi32.dll", "GetDIBits"),
+    ("gdi32.dll", "GetPixel"),
+    ("gdi32.dll", "SetDIBitsToDevice"),
+    ("gdi32.dll", "SetPixelFormat"),
+    ("gdi32.dll", "SwapBuffers"),
+    ("ws2_32.dll", "getaddrinfo"),
+    ("ws2_32.dll", "freeaddrinfo"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -13929,6 +13969,223 @@ impl Drop for LinuxGodotKernel32FinalHooksGuard {
     }
 }
 
+fn gfinal_hook_get_errno() -> i32 {
+    LinuxExecEnv::get_env().map_or(0, |env| *env.crt_data.errno_val)
+}
+
+fn gfinal_hook_open_fd_flags(raw_path: &str, oflag: i32, _pmode: i32) -> Result<i32, i32> {
+    let env = LinuxExecEnv::get_env().ok_or(22)?;
+    let norm = raw_path
+        .trim()
+        .trim_start_matches(r"\\.\")
+        .trim_start_matches(r"\\?\");
+    if norm.eq_ignore_ascii_case("CONOUT$") {
+        return Ok(1);
+    }
+    if norm.eq_ignore_ascii_case("CONERR$") {
+        return Ok(2);
+    }
+    if norm.eq_ignore_ascii_case("CONIN$") {
+        return Ok(0);
+    }
+    let acc = oflag & 0x0003;
+    if acc == 0x0003 {
+        return Err(22);
+    }
+    let read = acc != 0x0001;
+    let write = acc == 0x0001 || acc == 0x0002;
+    let append = (oflag & 0x0008) != 0;
+    let creat = (oflag & 0x0100) != 0;
+    let trunc = (oflag & 0x0200) != 0;
+    let excl = (oflag & 0x0400) != 0;
+    let delete_on_close = (oflag & 0x0040) != 0;
+
+    let mut opts = OpenOptions::new();
+    opts.read(read).write(write || append);
+    if append {
+        opts.append(true);
+    }
+    if creat && excl {
+        opts.create_new(true);
+    } else if creat {
+        opts.create(true);
+    }
+    if trunc && write {
+        opts.truncate(true);
+    }
+    let host_path = if norm.eq_ignore_ascii_case("NUL") {
+        PathBuf::from("/dev/null")
+    } else {
+        resolve_linux_path(&env, raw_path)
+    };
+    let mut file = opts.open(&host_path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => 2,
+        std::io::ErrorKind::PermissionDenied => 13,
+        std::io::ErrorKind::AlreadyExists => 17,
+        _ => 22,
+    })?;
+    let init_cursor = if append {
+        file.seek(SeekFrom::End(0)).unwrap_or(0)
+    } else {
+        0
+    };
+    let win_handle = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    let open_arc = Arc::new(Mutex::new(LinuxOpenFile {
+        file,
+        cursor: init_cursor,
+        host_path,
+        delete_on_close,
+    }));
+    env.files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(win_handle, Arc::clone(&open_arc));
+    let fd = env.next_crt_fd.fetch_add(1, Ordering::Relaxed);
+    env.crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            fd,
+            CrtFdEntry {
+                file: open_arc,
+                win_handle,
+            },
+        );
+    Ok(fd)
+}
+
+fn gfinal_hook_chsize_fd(fd: i32, size: i32) -> Result<(), i32> {
+    if size < 0 {
+        return Err(22);
+    }
+    let env = LinuxExecEnv::get_env().ok_or(9)?;
+    let file_arc = env
+        .crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&fd)
+        .map(|e| Arc::clone(&e.file))
+        .ok_or(9)?;
+    let g = file_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.file.set_len(size as u64).map_err(|_| 22)
+}
+
+fn gfinal_hook_fstat_fd(
+    fd: i32,
+) -> Result<al_hle::win64_os_ext::godot_msvcrt_gdi_final::CrtStat32, i32> {
+    let env = LinuxExecEnv::get_env().ok_or(9)?;
+    let file_arc = env
+        .crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&fd)
+        .map(|e| Arc::clone(&e.file))
+        .ok_or(9)?;
+    let g = file_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let meta = g.file.metadata().map_err(|_| 9)?;
+    let st_mode = if meta.is_dir() { 0o040755 } else { 0o100644 };
+    let to_i32_ts = |t: Result<SystemTime, std::io::Error>| -> i32 {
+        system_time_to_unix_secs(t).clamp(0, i64::from(i32::MAX)) as i32
+    };
+    Ok(al_hle::win64_os_ext::godot_msvcrt_gdi_final::CrtStat32 {
+        st_dev: 0,
+        st_ino: 0,
+        st_mode,
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        _pad0: 0,
+        st_rdev: 0,
+        st_size: meta.len().min(i32::MAX as u64) as i32,
+        st_atime: to_i32_ts(meta.accessed()),
+        st_mtime: to_i32_ts(meta.modified()),
+        st_ctime: to_i32_ts(meta.created().or_else(|_| meta.modified())),
+    })
+}
+
+fn gfinal_hook_stream_rewind(stream: *mut c_void) -> Result<(), i32> {
+    crt_hook_stream_seek(stream, 0, 0)?;
+    if let Some(env) = LinuxExecEnv::get_env() {
+        if let Some(st) = env
+            .crt_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&(stream as usize))
+        {
+            st.err = false;
+            st.eof = false;
+        }
+    }
+    Ok(())
+}
+
+fn gfinal_hook_stream_exists(stream: *mut c_void) -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    crt_stream_std_fd(&env, stream).is_some()
+        || env
+            .crt_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&(stream as usize))
+}
+
+fn gfinal_hook_stream_write(stream: *mut c_void, bytes: &[u8]) -> bool {
+    // SAFETY: `write_crt_stream` validates `stream` against `env.crt_streams` and stdio slots.
+    unsafe { write_crt_stream(stream, bytes) }
+}
+
+fn gfinal_hook_assert_abort(_msg: &str, _file: &str, _line: u32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("msvcrt.dll", "_assert", HleCallDisposition::Handled);
+        LinuxExecEnv::record_exit_and_clean_env(env, 3, "crt_assert");
+    }
+    // SAFETY: `_assert` was invoked on an active guest thread and terminates guest execution cleanly.
+    unsafe { exit_current_guest_thread(3) }
+}
+
+fn gfinal_hook_winsock_getaddrinfo(
+    node: Option<&str>,
+    service: Option<&str>,
+    af_hint: i32,
+    sock_type_hint: i32,
+) -> Result<Vec<al_hle::SandboxAddrInfo>, i32> {
+    let env = LinuxExecEnv::get_env().ok_or(WSAEINVAL)?;
+    env.winsock
+        .getaddrinfo(node, service, af_hint, sock_type_hint, &env.recorder)
+}
+
+static LINUX_GODOT_MSVCRT_GDI_FINAL_HOOKS:
+    al_hle::win64_os_ext::godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalRuntimeHooks =
+    al_hle::win64_os_ext::godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalRuntimeHooks {
+        set_errno: crt_hook_set_errno,
+        get_errno: gfinal_hook_get_errno,
+        open_fd_flags: gfinal_hook_open_fd_flags,
+        fopen_path: crt_hook_fopen_path,
+        chsize_fd: gfinal_hook_chsize_fd,
+        fstat_fd: gfinal_hook_fstat_fd,
+        resolve_host_path: crt_hook_resolve_host_path,
+        stream_rewind: gfinal_hook_stream_rewind,
+        stream_exists: gfinal_hook_stream_exists,
+        stream_write: gfinal_hook_stream_write,
+        assert_abort: gfinal_hook_assert_abort,
+        winsock_getaddrinfo: gfinal_hook_winsock_getaddrinfo,
+        winsock_set_last_error: gb4_hook_winsock_set_last_error,
+    };
+
+struct LinuxGodotMsvcrtGdiFinalHooksGuard;
+impl Drop for LinuxGodotMsvcrtGdiFinalHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_msvcrt_gdi_final::set_runtime_hooks(None);
+    }
+}
+
 pub(super) fn run_native_linux64(
     pe_bytes: &[u8],
     mut inspection: ExternalPe64Inspection,
@@ -14471,6 +14728,10 @@ pub(super) fn run_native_linux64(
         &LINUX_GODOT_KERNEL32_FINAL_HOOKS,
     ));
     let _k32_final_hooks_guard = LinuxGodotKernel32FinalHooksGuard;
+    al_hle::win64_os_ext::godot_msvcrt_gdi_final::set_runtime_hooks(Some(
+        &LINUX_GODOT_MSVCRT_GDI_FINAL_HOOKS,
+    ));
+    let _gfinal_hooks_guard = LinuxGodotMsvcrtGdiFinalHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
