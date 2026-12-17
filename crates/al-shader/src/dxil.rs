@@ -3533,8 +3533,11 @@ fn decode_register_handle_and_resource<'a>(
                 resource,
             ));
         }
-        // The exclusive upper bound can overflow for unbounded ranges starting above zero.
-        if reg < r.reg || reg - r.reg >= r.range_size.max(1) {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_descriptor_range
+        // An unbounded buffer SRV includes the last register even when starting at t0.
+        let unbounded_buffer_srv =
+            class == DxilResClass::Srv && matches!(r.shape, 10..=12) && r.range_size == u32::MAX;
+        if reg < r.reg || (!unbounded_buffer_srv && reg - r.reg >= r.range_size.max(1)) {
             reg = r.reg;
         }
     }
@@ -3696,6 +3699,16 @@ fn resolve_dxil_resource_slots_scoped(
                 DxilLoweredVal::Handle { class, space, reg } => {
                     let key = (space, reg);
                     handles.insert(*id, (class, space, reg));
+                    // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#shader-resources
+                    // Shape and stride describe the entire range. Materialize only
+                    // referenced registers, even for an unbounded declaration.
+                    if let Some(res) = resource
+                        .filter(|r| r.class == DxilResClass::Srv && matches!(r.shape, 10..=12))
+                    {
+                        slots
+                            .srv_buf_slots
+                            .insert(key, (res.stride_bytes, res.shape));
+                    }
                     match class {
                         DxilResClass::Srv
                             if !slots.srv_buf_slots.contains_key(&key)
@@ -16234,6 +16247,9 @@ mod tests {
             LlvmConstant::Int(3),
             LlvmConstant::Int(u32::MAX.into()),
             LlvmConstant::Aggregate(vec![2, 4, 1, 1]),
+            LlvmConstant::Aggregate(vec![1, 4, 1, 1]), // t0..unbounded
+            LlvmConstant::Aggregate(vec![1, 2, 1, 1]), // t0..t2
+            LlvmConstant::Int(DXOP_CREATE_HANDLE.into()),
         ]
         .into_iter()
         .map(|val| LlvmValue {
@@ -16245,7 +16261,7 @@ mod tests {
         let mut ctx = DxilSpirvCtx::new(&module);
         for (index, expected) in [(2, 2), (3, 3), (4, u32::MAX), (1, 2)] {
             ctx.emit_dxil_call(
-                Some(6),
+                Some(9),
                 0,
                 "dx.op.createHandleFromBinding",
                 &[0, 5, index, 1],
@@ -16253,13 +16269,30 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                ctx.val_map[&6],
+                ctx.val_map[&9],
                 DxilLoweredVal::Handle {
                     class: DxilResClass::Srv,
                     reg,
                     ..
                 } if reg == expected
             ));
+        }
+
+        // Only the unbounded declaration includes UINT_MAX at base zero.
+        module.resources[0].reg = 0;
+        for (size, binding, expected) in [(u32::MAX, 6, u32::MAX), (3, 7, 0)] {
+            module.resources[0].range_size = size;
+            for (opcode, args) in [
+                (DXOP_CREATE_HANDLE_FROM_BINDING, &[0, binding, 4, 1][..]),
+                (DXOP_CREATE_HANDLE, &[8, 1, 1, 4, 1]),
+            ] {
+                let handle =
+                    decode_register_handle(opcode, args, &values, &module.resources).unwrap();
+                let DxilLoweredVal::Handle { reg, .. } = handle else {
+                    panic!("expected a structured-buffer handle");
+                };
+                assert_eq!(reg, expected);
+            }
         }
     }
 
@@ -16288,6 +16321,353 @@ mod tests {
                     non_uniform: true
                 })
             ));
+        }
+    }
+
+    // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#rawbufferload
+    // Model both direct and annotated reads of t2[1].y and t3[1].y.
+    fn structured_array_bitcode(annotate: bool) -> Vec<u8> {
+        let mut w = BitcodeWriter::new();
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[15]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]);
+        for bits in [32, 8, 1] {
+            w.write_unabbrev(4, TYPE_CODE_INTEGER, &[bits]);
+        }
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[2, 0]);
+        for (name, fields) in [
+            ("dx.types.Handle", &[0, 4][..]),
+            ("dx.types.ResBind", &[0, 1, 1, 1, 2]),
+            ("dx.types.ResourceProperties", &[0, 1, 1]),
+            ("dx.types.ResRet.i32", &[0, 1, 1, 1, 1, 1]),
+            ("dx.types.Dimensions", &[0, 1, 1, 1, 1]),
+        ] {
+            write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, name);
+            w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, fields);
+        }
+        let funcs: [(&str, &[u64]); 5] = [
+            ("main", &[0, 0]),
+            ("dx.op.createHandleFromBinding", &[0, 5, 1, 6, 1, 3]),
+            ("dx.op.annotateHandle", &[0, 5, 1, 5, 7]),
+            ("dx.op.rawBufferLoad.i32", &[0, 8, 1, 5, 1, 1, 2, 1]),
+            ("dx.op.getDimensions", &[0, 9, 1, 5, 1]),
+        ];
+        for (_, sig) in funcs {
+            w.write_unabbrev(4, TYPE_CODE_FUNCTION, sig);
+        }
+        w.end_subblock(4, tb);
+        for id in 0..5 {
+            w.write_unabbrev(
+                4,
+                MODULE_CODE_FUNCTION,
+                &[10 + id, 0, u64::from(id != 0), 0],
+            );
+        }
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        for (ty, ints) in [
+            (1, &[0i64, 1, 2, 3, 4, 12, 16, 217, 216, 139, 72, 524][..]), // IDs 5..=16
+            (2, &[0, 1]),                                                 // class, mask
+            (3, &[0]),                                                    // uniform
+        ] {
+            w.write_unabbrev(4, CST_CODE_SETTYPE, &[ty]);
+            for &v in ints {
+                w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(v)]);
+            }
+        }
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[6]);
+        w.write_unabbrev(4, CST_CODE_AGGREGATE, &[7, 8, 5, 17]); // 20: t2..t3
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[7]);
+        w.write_unabbrev(4, CST_CODE_AGGREGATE, &[16, 11]); // 21: structured, stride 16
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_UNDEF, &[]); // 22: no mip level
+        w.end_subblock(4, cb);
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (id, (name, _)) in funcs.iter().enumerate() {
+            let mut fields = vec![id as u64];
+            fields.extend(name.bytes().map(u64::from));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &fields);
+        }
+        w.end_subblock(4, vst);
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut next = 23;
+        let mut call = |fields: &[u64]| {
+            let mut args = vec![0, 0];
+            args.extend(fields.iter().map(|operand| next - operand));
+            w.write_unabbrev(4, FUNC_CODE_INST_CALL, &args);
+            next += 1;
+            next - 1
+        };
+        for index in [7, 8] {
+            let handle = call(&[1, 12, 20, index, 19]);
+            let srv = if annotate {
+                call(&[2, 13, handle, 21])
+            } else {
+                handle
+            };
+            call(&[3, 14, srv, 6, 9, 18, 9]);
+            call(&[4, 15, srv, 22]);
+        }
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        let md = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        for value in [5, 6, 7, 10, 11] {
+            w.write_unabbrev(4, METADATA_VALUE, &[1, value]);
+        }
+        w.write_unabbrev(4, METADATA_NODE, &[2, 5]); // tag 1, stride 16
+        w.write_unabbrev(4, METADATA_NODE, &[1, 0, 0, 1, 3, 3, 4, 1, 6]); // t2[2]
+        w.write_unabbrev(4, METADATA_NODE, &[7]);
+        w.write_unabbrev(4, METADATA_NODE, &[8, 0, 0, 0]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.resources");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[8]);
+        w.end_subblock(4, md);
+        w.end_subblock(2, mb);
+        w.finish()
+    }
+
+    // Follow every loaded SSBO pointer, evaluating its actual word offset.
+    fn buffer_load_words(words: &[u32], variant: &str) -> Vec<(u32, u32)> {
+        let mut bindings = BTreeMap::new();
+        let mut values = BTreeMap::<u32, u32>::new();
+        let mut addresses = BTreeMap::new();
+        let mut loads = Vec::new();
+        for (op, a) in decode_spv_insts(words) {
+            let operand = |instruction: &str, id: u32| {
+                *values.get(&id).unwrap_or_else(|| {
+                    panic!(
+                        "{variant}, {instruction} %{} missing word operand %{id}",
+                        a[1]
+                    )
+                })
+            };
+            let value = match op {
+                OP_CONSTANT => a[2],
+                OP_I_ADD => operand("OpIAdd", a[2]) + operand("OpIAdd", a[3]),
+                OP_I_MUL => operand("OpIMul", a[2]) * operand("OpIMul", a[3]),
+                OP_SHIFT_RIGHT_LOGICAL => {
+                    operand("OpShiftRightLogical", a[2]) >> operand("OpShiftRightLogical", a[3])
+                }
+                OP_DECORATE if a[1] == DEC_BINDING => {
+                    bindings.insert(a[0], a[2]);
+                    continue;
+                }
+                OP_ACCESS_CHAIN => {
+                    assert_eq!(a.len(), 5, "{variant}, OpAccessChain operands {a:?}");
+                    assert_eq!(
+                        operand("OpAccessChain", a[3]),
+                        0,
+                        "{variant}, OpAccessChain %{} member",
+                        a[1]
+                    );
+                    let binding = *bindings.get(&a[2]).unwrap_or_else(|| {
+                        panic!(
+                            "{variant}, OpAccessChain %{} missing Binding for %{}",
+                            a[1], a[2]
+                        )
+                    });
+                    addresses.insert(a[1], (binding, operand("OpAccessChain", a[4])));
+                    continue;
+                }
+                OP_LOAD => {
+                    loads.push(*addresses.get(&a[2]).unwrap_or_else(|| {
+                        panic!(
+                            "{variant}, OpLoad %{} missing OpAccessChain %{}",
+                            a[1], a[2]
+                        )
+                    }));
+                    continue;
+                }
+                _ => continue,
+            };
+            values.insert(a[1], value);
+        }
+        loads
+    }
+
+    #[test]
+    fn dxil_structured_array_reflects_and_loads_each_member() {
+        for annotate in [false, true] {
+            let bc = structured_array_bitcode(annotate);
+            let chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &bc);
+            let bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &chunk)]);
+            let container = parse_dxbc_container(&bytes).unwrap();
+            let (_, _, reflection) = extract_dxil_spirv_bindings_and_wg(&container).unwrap();
+            let (compiled, _) = compile_dxil_to_spirv(
+                &bytes,
+                "structured_array",
+                WaveTarget::Wave32,
+                None,
+                (0, 0, 0),
+                None,
+            )
+            .unwrap();
+            assert_eq!(compiled.bindings, reflection);
+            assert_eq!(reflection.len(), 2);
+            for (srv, reg) in reflection.iter().zip([2, 3]) {
+                assert_eq!(srv.kind, DxbcBindingKind::StructuredSrv);
+                assert_eq!(
+                    (srv.space, srv.register, srv.spirv_binding),
+                    (0, reg, 16 + reg)
+                );
+                assert_eq!(srv.vec4_count_or_stride, 16, "t{reg}, annotate={annotate}");
+            }
+            let words = &compiled.spirv.words;
+            let variant = format!("annotate={annotate}");
+            assert_eq!(
+                buffer_load_words(words, &variant),
+                [(18, 5), (19, 5)],
+                "{variant}, OpLoad binding and word"
+            );
+            let insts = decode_spv_insts(words);
+            let mut queried = BTreeSet::new();
+            for (_, length) in insts.iter().filter(|(op, _)| *op == OP_ARRAY_LENGTH) {
+                let (_, decoration) = insts
+                    .iter()
+                    .find(|(op, a)| *op == OP_DECORATE && a[0] == length[2] && a[1] == DEC_BINDING)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{variant}, OpArrayLength missing Binding for %{}",
+                            length[2]
+                        )
+                    });
+                let binding = decoration[2];
+                queried.insert(binding);
+                let (_, division) = insts
+                    .iter()
+                    .find(|(op, a)| *op == OP_U_DIV && a[2] == length[1])
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{variant}, binding {binding} missing OpUDiv for OpArrayLength %{}",
+                            length[1]
+                        )
+                    });
+                let (_, divisor) = insts
+                    .iter()
+                    .find(|(op, a)| *op == OP_CONSTANT && a[1] == division[3])
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{variant}, binding {binding} missing OpConstant %{} for OpUDiv",
+                            division[3]
+                        )
+                    });
+                assert_eq!(
+                    divisor[2], 4,
+                    "{variant}, binding {binding} GetDimensions OpUDiv divisor %{}",
+                    division[3]
+                );
+            }
+            assert_eq!(
+                queried,
+                BTreeSet::from([18, 19]),
+                "{variant}, OpArrayLength bindings"
+            );
+        }
+    }
+
+    #[test]
+    fn dxil_structured_array_legacy_slots_are_sparse_and_space_scoped() {
+        for (base, count, reg, stride) in [
+            (2, 1, 2, 4),
+            (2, 2, 3, 4),
+            (0, 3, 0, 8),
+            (4, 3, 5, 12),
+            (7, 3, 9, 16),
+            (u32::MAX - 2, 3, u32::MAX, 32),
+            (2, u32::MAX, u32::MAX, 16),
+            (0, u32::MAX, u32::MAX, 16),
+        ] {
+            let mut module = parse_dxil_module(
+                &structured_array_bitcode(false),
+                Some((ShaderStage::Compute, 6, 6)),
+                &[],
+                &[],
+            )
+            .unwrap();
+            let srv = &mut module.resources[0];
+            srv.reg = base;
+            srv.range_size = count;
+            srv.stride_bytes = stride;
+            // Keep a ByteAddressBuffer at the very same register in space 1.
+            let raw = DxilResDesc {
+                range_id: 1,
+                space: 1,
+                shape: 11,
+                stride_bytes: 4,
+                ..srv.clone()
+            };
+            module.resources.push(raw);
+            let f = module.entry_function.as_mut().unwrap();
+            let mut constant = |v: u32| {
+                let id = f.values.len();
+                f.values.push(LlvmValue {
+                    ty: 1,
+                    name: None,
+                    kind: LlvmValueKind::Constant {
+                        ty: 1,
+                        val: LlvmConstant::Int(v.into()),
+                    },
+                });
+                id
+            };
+            let [zero, one, four, index, create, load] =
+                [0, 1, 4, reg, DXOP_CREATE_HANDLE, DXOP_RAW_BUFFER_LOAD].map(&mut constant);
+            let h = f.values.len();
+            let call = |id, ret_ty, name: &str, args: &[usize]| IrInstruction::Call {
+                res_id: Some(id),
+                ret_ty,
+                callee_id: 0,
+                callee_name: format!("dx.op.{name}"),
+                args: args.to_vec(),
+            };
+            f.blocks = vec![vec![
+                call(h, 5, "createHandle", &[create, zero, zero, index, zero]),
+                call(
+                    h + 1,
+                    8,
+                    "rawBufferLoad.i32",
+                    &[load, h, one, zero, one, four],
+                ),
+                call(h + 2, 5, "createHandle", &[create, zero, one, index, zero]),
+                call(
+                    h + 3,
+                    8,
+                    "rawBufferLoad.i32",
+                    &[load, h + 2, four, zero, one, four],
+                ),
+                IrInstruction::Ret { val: None },
+            ]];
+            let slots = resolve_dxil_resource_slots_scoped(
+                &module.resources,
+                Some(f),
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(slots.tex_slots.is_empty());
+            assert_eq!(slots.srv_buf_slots.len(), if base == reg { 2 } else { 4 });
+            assert_eq!(slots.srv_buf_slots[&(0, reg)], (stride, 12));
+            assert_eq!(slots.srv_buf_slots[&(1, reg)], (4, 11));
+
+            let reflected = collect_dxil_bindings(&module).unwrap();
+            let binding = |space| {
+                reflected
+                    .iter()
+                    .find(|b| b.space == space && b.register == reg)
+                    .unwrap()
+                    .spirv_binding
+            };
+            assert_ne!(binding(0), binding(1));
+            let mut ctx = DxilSpirvCtx::new(&module);
+            ctx.lower_function(module.entry_function.as_ref().unwrap())
+                .unwrap();
+            let words = ctx.spv.finish();
+            validate_spirv(&words).unwrap();
+            assert_eq!(
+                buffer_load_words(&words, &format!("legacy t{reg}, stride={stride}")),
+                [(binding(0), stride / 4), (binding(1), 1)]
+            );
         }
     }
 
