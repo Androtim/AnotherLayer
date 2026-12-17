@@ -1247,7 +1247,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "version.dll" => version_rsrc::lookup_export(sym_name)
             .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)),
         "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" => {
-            xinput_ext::lookup_export(sym_name)
+            xinput_ext::lookup_export(&canonical, sym_name)
         }
         "winhttp.dll" => winhttp_ext::lookup_export(sym_name),
         "wininet.dll" => wininet_ext::lookup_export(sym_name),

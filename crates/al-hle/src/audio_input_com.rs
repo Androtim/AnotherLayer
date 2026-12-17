@@ -278,6 +278,8 @@ pub struct AudioInputComBridge {
     xinput_poller: Option<Win32XInputPoller>,
     #[cfg(target_os = "linux")]
     evdev_poller: Option<Mutex<crate::evdev_poll::EvdevPoller>>,
+    #[cfg(target_os = "linux")]
+    guest_output: std::sync::atomic::AtomicBool,
 }
 
 // Bridge pointers stored inside `AudioInputComObject` remain valid as long as `Arc<AudioInputComBridge>` lives.
@@ -368,18 +370,27 @@ impl AudioInputComBridge {
             xinput_poller,
             #[cfg(target_os = "linux")]
             evdev_poller: poll_hardware.then(Mutex::default),
+            #[cfg(target_os = "linux")]
+            guest_output: Default::default(),
         })
     }
 
     /// Opt in before the first guest scan. Existing read-only bindings are never reopened.
     #[cfg(target_os = "linux")]
     pub fn enable_guest_output(&self) {
-        if let Some(poller) = &self.evdev_poller {
-            poller
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .guest_output = true;
+        self.guest_output.store(true, Ordering::Release);
+    }
+
+    // Only attached bridges require provenance, even when hardware polling is off.
+    // Return the checked mode so a concurrent attach cannot upgrade an in-flight poll.
+    #[cfg(target_os = "linux")]
+    fn input_access(&self) -> Result<bool, i32> {
+        use crate::win64_os_ext::xinput_ext::GuestThreadGuard;
+        let guest = self.guest_output.load(Ordering::Acquire);
+        if guest && (!GuestThreadGuard::owns(&self.input) || self.input.output_closed()) {
+            return Err(E_FAIL);
         }
+        Ok(guest)
     }
 
     /// Keep a setter tied to the pad addressed before polling. A first call can
@@ -395,12 +406,15 @@ impl AudioInputComBridge {
         if user_index >= crate::XINPUT_MAX_SLOTS as u32 || self.input.output_closed() {
             return Err(crate::input::ERROR_DEVICE_NOT_CONNECTED);
         }
+        let guest = self
+            .input_access()
+            .map_err(|_| crate::input::ERROR_DEVICE_NOT_CONNECTED)?;
         let expected = self.evdev_poller.as_ref().and_then(|poller| {
             let previous = self.input.evdev_generation(user_index);
             let mut poller = poller
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            poller.poll_into(&self.input);
+            poller.poll_into(&self.input, guest);
             previous.or_else(|| self.input.evdev_generation(user_index))
         });
         // set_for_generation also flushes the poller's pending stops outside its lock.
@@ -471,7 +485,14 @@ impl AudioInputComBridge {
 
     /// Allocates a real `IGameInput` COM pointer (`AddRef` = 1) for Win64 guests.
     pub fn alloc_game_input_com(self: &Arc<Self>) -> *mut AudioInputComObject {
+        #[cfg(target_os = "linux")]
+        if self.input_access().is_err() {
+            return ptr::null_mut();
+        }
         let id = self.create_game_input();
+        if id == 0 {
+            return ptr::null_mut();
+        }
         self.alloc_com_object(AudioInputComKind::GameInput, id)
     }
 
@@ -1031,6 +1052,10 @@ impl AudioInputComBridge {
 
     /// Creates a new `IGameInput` handle backed by [`InputRuntime`].
     pub fn create_game_input(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        if self.input_access().is_err() {
+            return 0;
+        }
         let handle = self.input.game_input_create(&self.recorder);
         let mut g = self
             .state
@@ -1058,6 +1083,10 @@ impl AudioInputComBridge {
     #[must_use]
     pub fn game_input_current_timestamp(&self) -> u64 {
         #[cfg(target_os = "linux")]
+        if self.input_access().is_err() {
+            return 0;
+        }
+        #[cfg(target_os = "linux")]
         if self.evdev_poller.is_some() {
             // Switching to an idle controller can expose an older reading timestamp.
             return self.input.monotonic_timestamp_us();
@@ -1074,6 +1103,8 @@ impl AudioInputComBridge {
         if (input_kind & GAMEINPUT_KIND_GAMEPAD) == 0 && input_kind != 0 {
             return Err(E_INVALIDARG);
         }
+        #[cfg(target_os = "linux")]
+        self.input_access()?;
         self.sync_live_hardware_non_clobbering();
         let reading = self
             .input
@@ -1109,6 +1140,10 @@ impl AudioInputComBridge {
     /// Queries input kind bitmask on an `IGameInputReading`.
     #[must_use]
     pub fn reading_get_input_kind(&self, id: u64) -> u32 {
+        #[cfg(target_os = "linux")]
+        if self.input_access().is_err() {
+            return 0;
+        }
         let g = self
             .state
             .lock()
@@ -1123,6 +1158,10 @@ impl AudioInputComBridge {
     /// Queries microsecond timestamp on an `IGameInputReading`.
     #[must_use]
     pub fn reading_get_timestamp(&self, id: u64) -> u64 {
+        #[cfg(target_os = "linux")]
+        if self.input_access().is_err() {
+            return 0;
+        }
         let g = self
             .state
             .lock()
@@ -1133,6 +1172,10 @@ impl AudioInputComBridge {
     /// Queries packet sequence number on an `IGameInputReading`.
     #[must_use]
     pub fn reading_get_sequence_number(&self, id: u64) -> u64 {
+        #[cfg(target_os = "linux")]
+        if self.input_access().is_err() {
+            return 0;
+        }
         let g = self
             .state
             .lock()
@@ -1144,6 +1187,10 @@ impl AudioInputComBridge {
 
     /// Reads [`GameInputGamepadState`] from an `IGameInputReading`.
     pub fn reading_get_gamepad_state(&self, id: u64) -> Option<GameInputGamepadState> {
+        #[cfg(target_os = "linux")]
+        if self.input_access().is_err() {
+            return None;
+        }
         let mut g = self
             .state
             .lock()
@@ -1160,10 +1207,13 @@ impl AudioInputComBridge {
     pub fn sync_live_hardware_non_clobbering(&self) {
         #[cfg(target_os = "linux")]
         if let Some(poller) = &self.evdev_poller {
+            let Ok(guest) = self.input_access() else {
+                return;
+            };
             poller
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .poll_into(&self.input);
+                .poll_into(&self.input, guest);
             self.input.flush_output();
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1965,6 +2015,50 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn evdev_attached_bridge_blocks_missing_stale_and_closed_readers() {
+        use crate::win64_os_ext::xinput_ext::GuestThreadGuard;
+        let input = Arc::new(InputRuntime::new());
+        input.set_connected(0, false);
+        let rec = test_recorder();
+        let bridge = AudioInputComBridge::with_simulated_gamepad(
+            rec.clone(),
+            input.clone(),
+            XInputGamepad::default(),
+            None,
+        );
+        bridge.enable_guest_output();
+        let blocked = || {
+            bridge.sync_live_hardware_non_clobbering();
+            assert!(bridge.alloc_game_input_com().is_null());
+            assert_eq!(bridge.game_input_get_current_reading_handle(0), Err(E_FAIL));
+            assert_eq!(bridge.game_input_current_timestamp(), 0);
+            assert_eq!(
+                bridge.xinput_set_state(0, 1, 2, &rec),
+                Err(crate::input::ERROR_DEVICE_NOT_CONNECTED)
+            );
+        };
+        blocked();
+        let other = Arc::new(InputRuntime::new());
+        let _foreign = GuestThreadGuard::enter(&other, false);
+        blocked();
+        assert!(!input.is_connected(0));
+        let id = {
+            let _current = GuestThreadGuard::enter(&input, true);
+            let id = bridge.game_input_get_current_reading_handle(0).unwrap();
+            assert!(input.is_connected(0));
+            assert!(bridge.reading_get_gamepad_state(id).is_some());
+            id
+        };
+        blocked();
+        assert!(bridge.reading_get_gamepad_state(id).is_none());
+        let _current = GuestThreadGuard::enter(&input, true);
+        input.shutdown_output();
+        blocked();
+        assert!(bridge.reading_get_gamepad_state(id).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn evdev_gameinput_stays_live_during_disable_and_bridge_drop_stops_output() {
         use std::time::Duration;
         let input = Arc::new(InputRuntime::new());
@@ -1976,6 +2070,8 @@ mod tests {
         };
         let bridge =
             AudioInputComBridge::with_simulated_gamepad(rec.clone(), input.clone(), pad, Some(tx));
+        bridge.enable_guest_output();
+        let _guest = crate::win64_os_ext::xinput_ext::GuestThreadGuard::enter(&input, true);
         let read = || {
             let id = bridge
                 .game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD)

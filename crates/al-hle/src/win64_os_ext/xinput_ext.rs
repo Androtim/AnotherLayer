@@ -287,12 +287,106 @@ impl Default for XInputSlotState {
     }
 }
 
+// ACTIVE_ENV identifies the running guest, not the origin of a caller. A
+// worker can outlive the 250 ms join window. Its Weak preserves allocation
+// identity without keeping the controller session alive.
+#[cfg(target_os = "linux")]
+mod origin {
+    use super::*;
+    use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Weak};
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Thread>> = const { RefCell::new(None) };
+    }
+
+    struct Thread {
+        input: Weak<InputRuntime>,
+        main: bool,
+    }
+
+    /// Scoped to one guest thread, including its TLS callbacks. Must be
+    /// dropped on that same host thread, outside any guest exit jump.
+    #[must_use]
+    pub struct GuestThreadGuard(Option<Thread>, PhantomData<Rc<()>>);
+
+    impl GuestThreadGuard {
+        pub fn enter(input: &Arc<InputRuntime>, main: bool) -> Self {
+            let thread = Thread {
+                input: Arc::downgrade(input),
+                main,
+            };
+            Self(CURRENT.with(|slot| slot.replace(Some(thread))), PhantomData)
+        }
+
+        pub fn owns(input: &Arc<InputRuntime>) -> bool {
+            CURRENT.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|thread| thread.input.ptr_eq(&Arc::downgrade(input)))
+            })
+        }
+
+        pub(super) fn present() -> bool {
+            CURRENT.with(|slot| slot.borrow().is_some())
+        }
+
+        /// ExitThread ends the guest only on its main thread.
+        pub fn stop_main_thread_output() {
+            let input = CURRENT.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .filter(|thread| thread.main)?
+                    .input
+                    .upgrade()
+            });
+            if let Some(input) = input {
+                input.shutdown_output();
+            }
+        }
+    }
+
+    impl Drop for GuestThreadGuard {
+        fn drop(&mut self) {
+            CURRENT.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use origin::GuestThreadGuard;
+
+// A Linux guest never uses the standalone attachment. Keep its bridge, recorder
+// and runtime together so a session switch cannot mix them up.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct LinuxGuest {
+    bridge: Arc<crate::AudioInputComBridge>,
+    recorder: FlightRecorder,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxGuest {
+    fn input(&self) -> Option<Arc<InputRuntime>> {
+        let input = self.bridge.input_runtime();
+        (GuestThreadGuard::owns(&input) && !input.output_closed()).then_some(input)
+    }
+
+    fn poll(&self, slot: u32) -> Option<Arc<InputRuntime>> {
+        slot_index(slot)?;
+        let input = self.input()?;
+        self.bridge.sync_live_hardware_non_clobbering();
+        (!input.output_closed()).then_some(input)
+    }
+}
+
 /// Thread-safe Win64 `xinput1_4.dll` / `xinput1_3.dll` / `xinput9_1_0.dll` controller state.
 ///
 /// All 4 virtual slots (`0..4`) default to disconnected (`ERROR_DEVICE_NOT_CONNECTED`) and can be
 /// populated via injection helpers or backed by an attached [`crate::input::InputRuntime`].
 #[derive(Debug)]
 pub struct XInputExtState {
+    #[cfg(target_os = "linux")]
+    guest: RwLock<Option<Arc<LinuxGuest>>>,
     enabled: AtomicBool,
     slots: Mutex<[XInputSlotState; XUSER_MAX_COUNT]>,
     attached_input: RwLock<Option<Arc<InputRuntime>>>,
@@ -311,6 +405,8 @@ impl XInputExtState {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            guest: RwLock::new(None),
             enabled: AtomicBool::new(true),
             slots: Mutex::new(std::array::from_fn(|_| XInputSlotState::default())),
             attached_input: RwLock::new(None),
@@ -324,6 +420,41 @@ impl XInputExtState {
                 RunKind::SyntheticUnitHarness,
             )),
         }
+    }
+
+    /// Installs the Linux execution session, independent of standalone test inputs.
+    #[cfg(target_os = "linux")]
+    pub fn attach_linux_guest(
+        &self,
+        bridge: Arc<crate::AudioInputComBridge>,
+        recorder: FlightRecorder,
+    ) {
+        bridge.enable_guest_output();
+        let guest = Arc::new(LinuxGuest { bridge, recorder });
+        let old = self
+            .guest
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(guest);
+        drop(old);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_guest(&self) -> Option<Arc<LinuxGuest>> {
+        self.guest
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    // Accessory queries need the live connection flags too. Keep this helper
+    // separate from the standalone setter and enable paths.
+    fn accessory_input(&self) -> Option<Arc<InputRuntime>> {
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = self.linux_guest() {
+            return guest.input();
+        }
+        self.attached_input()
     }
 
     /// Attaches an optional [`InputRuntime`] for live controller state/rumble delegation.
@@ -352,6 +483,15 @@ impl XInputExtState {
 
     /// Detaches runtime-scoped [`InputRuntime`] and [`FlightRecorder`] hooks.
     pub fn detach_runtime_hooks(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let old = self
+                .guest
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(old);
+        }
         *self
             .attached_input
             .write()
@@ -377,6 +517,10 @@ impl XInputExtState {
     /// Returns whether XInput input/vibration reporting is currently enabled.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = self.linux_guest() {
+            return guest.input().is_some_and(|input| input.xinput_enabled());
+        }
         self.enabled.load(Ordering::Acquire)
     }
 
@@ -575,6 +719,24 @@ impl XInputExtState {
             return ERROR_INVALID_PARAMETER;
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = self.linux_guest() {
+            let Some(input) = guest.poll(dw_user_index) else {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            };
+            return match input.xinput_get_state(dw_user_index, &guest.recorder) {
+                Ok(state) => {
+                    // SAFETY: The caller provides 16 writable bytes. Alignment is optional.
+                    unsafe { ptr::write_unaligned(p_state, XINPUT_STATE::from_input(state)) };
+                    ERROR_SUCCESS
+                }
+                Err(code) => code,
+            };
+        } else if GuestThreadGuard::present() {
+            // A late worker must not fall through to a standalone attachment.
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
+
         let enabled = self.is_enabled();
         let res = if let Some(input) = self.attached_input() {
             let rec_holder = self.attached_recorder();
@@ -647,6 +809,28 @@ impl XInputExtState {
             return ERROR_INVALID_PARAMETER;
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = self.linux_guest() {
+            if slot_index(dw_user_index).is_none() || guest.input().is_none() {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            }
+            // SAFETY: The caller provides four readable bytes, possibly unaligned.
+            let value = unsafe { ptr::read_unaligned(p_vibration) };
+            // The bridge snapshots the addressed generation before it polls.
+            return guest
+                .bridge
+                .xinput_set_state(
+                    dw_user_index,
+                    value.w_left_motor_speed.into(),
+                    value.w_right_motor_speed.into(),
+                    &guest.recorder,
+                )
+                .map_or_else(|code| code, |_| ERROR_SUCCESS);
+        } else if GuestThreadGuard::present() {
+            // A late worker must not fall through to a standalone attachment.
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
+
         // SAFETY: `p_vibration` passed `is_valid_guest_ptr` validation above.
         let requested = unsafe { ptr::read_unaligned(p_vibration) };
         let enabled = self.is_enabled();
@@ -714,6 +898,26 @@ impl XInputExtState {
             return ERROR_INVALID_PARAMETER;
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = self.linux_guest() {
+            let Some(input) = guest.poll(dw_user_index) else {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            };
+            return match input.xinput_get_capabilities(dw_user_index, dw_flags, &guest.recorder) {
+                Ok(caps) => {
+                    // SAFETY: The caller provides 20 writable bytes. Alignment is optional.
+                    unsafe {
+                        ptr::write_unaligned(p_capabilities, XINPUT_CAPABILITIES::from_input(caps))
+                    };
+                    ERROR_SUCCESS
+                }
+                Err(code) => code,
+            };
+        } else if GuestThreadGuard::present() {
+            // A late worker must not fall through to a standalone attachment.
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
+
         let res = if let Some(input) = self.attached_input() {
             let rec_holder = self.attached_recorder();
             let rec = rec_holder.as_deref().unwrap_or(&self.fallback_recorder);
@@ -759,6 +963,25 @@ impl XInputExtState {
     /// `XInputEnable(enable)`: toggles controller input reporting and zeroes active rumble when disabled.
     pub fn enable(&self, enable: i32) {
         let on = enable != 0;
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = self.linux_guest() {
+            if let Some(input) = guest.input() {
+                if on {
+                    // Invalidate unplugged bindings before resuming a saved request.
+                    guest.bridge.sync_live_hardware_non_clobbering();
+                }
+                input.xinput_enable(on);
+                guest.recorder.record_hle_call(
+                    XINPUT_DLL,
+                    "XInputEnable",
+                    HleCallDisposition::Handled,
+                );
+            }
+            return;
+        } else if GuestThreadGuard::present() {
+            // A late worker must not fall through to a standalone attachment.
+            return;
+        }
         self.enabled.store(on, Ordering::Release);
         if !on {
             {
@@ -819,7 +1042,7 @@ impl XInputExtState {
         };
 
         let connected_via_input = self
-            .attached_input()
+            .accessory_input()
             .map(|input| input.is_connected(dw_user_index));
 
         let info = {
@@ -886,7 +1109,7 @@ impl XInputExtState {
         }
 
         let enabled = self.is_enabled();
-        let attached_input = self.attached_input();
+        let attached_input = self.accessory_input();
 
         let outcome = {
             let mut guard = self
@@ -1002,7 +1225,7 @@ impl XInputExtState {
             return ERROR_DEVICE_NOT_CONNECTED;
         };
 
-        let attached_input = self.attached_input();
+        let attached_input = self.accessory_input();
         let (connected, render_id, capture_id) = {
             let guard = self
                 .slots
@@ -1117,6 +1340,31 @@ win64_abi_fn!(hle_xinput_get_capabilities(
     }
 });
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/xinput/xinput-versions
+// 9.1.0 always reports the fixed gamepad profile for a connected slot.
+#[cfg(target_os = "linux")]
+win64_abi_fn!(hle_xinput_get_capabilities_910(slot: u32, flags: u32, out: *mut XINPUT_CAPABILITIES) -> u32 {
+    let ext = &default_os_ext().xinput_ext;
+    if let Some(guest) = ext.linux_guest() {
+        if !is_valid_guest_mut_ptr(out) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let Some(input) = guest.poll(slot) else {
+            return ERROR_DEVICE_NOT_CONNECTED;
+        };
+        return match input.xinput_get_capabilities(slot, flags, &guest.recorder) {
+            Ok(_) => {
+                // SAFETY: The guest provides a 20-byte writable capability structure.
+                unsafe { ptr::write_unaligned(out, XINPUT_CAPABILITIES::default()) };
+                ERROR_SUCCESS
+            }
+            Err(code) => code,
+        };
+    }
+    // SAFETY: The regular helper performs the same guest pointer checks.
+    unsafe { ext.get_capabilities(slot, flags, out) }
+});
+
 win64_abi_fn!(hle_xinput_enable(enable: i32) -> () {
     default_os_ext().xinput_ext.enable(enable);
 });
@@ -1167,10 +1415,14 @@ win64_abi_fn!(hle_xinput_get_audio_device_ids(
     }
 });
 
-pub(super) fn lookup_export(sym: &str) -> Option<u64> {
+pub(super) fn lookup_export(_dll: &str, sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "XInputGetState" => hle_xinput_get_state as *const () as usize,
         "XInputSetState" => hle_xinput_set_state as *const () as usize,
+        #[cfg(target_os = "linux")]
+        "XInputGetCapabilities" if _dll == "xinput9_1_0.dll" => {
+            hle_xinput_get_capabilities_910 as *const () as usize
+        }
         "XInputGetCapabilities" => hle_xinput_get_capabilities as *const () as usize,
         "XInputEnable" => hle_xinput_enable as *const () as usize,
         "XInputGetBatteryInformation" => hle_xinput_get_battery_information as *const () as usize,
