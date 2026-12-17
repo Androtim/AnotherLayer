@@ -108,8 +108,6 @@ const SM5_OP_DCL_CONSTANT_BUFFER: u16 = 0x59;
 const SM5_OP_DCL_SAMPLER: u16 = 0x5A;
 const SM5_OP_DCL_OUTPUT_TOPOLOGY: u16 = 0x5C;
 const SM5_OP_DCL_INPUT_PRIMITIVE: u16 = 0x5D;
-// Spec: d3d11TokenizedProgramFormat.hpp
-const SM5_OP_DCL_GS_INSTANCE_COUNT: u16 = 0x90;
 const SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT: u16 = 0x5E;
 const SM5_OP_DCL_INPUT: u16 = 0x5F;
 const SM5_OP_DCL_INPUT_SGV: u16 = 0x60;
@@ -154,6 +152,9 @@ const SM5_OP_DCL_RESOURCE_STRUCTURED: u16 = 0xA2;
 const SM5_OP_LD_STRUCTURED: u16 = 0xA7;
 const SM5_OP_STORE_STRUCTURED: u16 = 0xA8;
 const SM5_OP_SYNC: u16 = 0xBE;
+// Spec: https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp#L300-L368
+// 0x90 is reserved for DCL_FUNCTION_BODY.
+const SM5_OP_DCL_GS_INSTANCE_COUNT: u16 = 0xCE;
 
 // SM4/SM5 operand register file types (`D3D10_SB_OPERAND_TYPE` / `D3D11_SB_OPERAND_TYPE`).
 const REG_TEMP: u8 = 0;
@@ -179,6 +180,8 @@ const REG_THREAD_ID: u8 = 32;
 const REG_THREAD_GROUP_ID: u8 = 33;
 const REG_THREAD_ID_IN_GROUP: u8 = 34;
 const REG_THREAD_ID_IN_GROUP_FLATTENED: u8 = 36;
+// Spec: https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp#L955
+const REG_INPUT_GS_INSTANCE_ID: u8 = 37;
 
 /// DXBC shader program stage encoded in `SHEX`/`SHDR`/`DXIL` version headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,6 +370,7 @@ pub enum Sm5RegType {
     ThreadGroupId,
     ThreadIdInGroup,
     ThreadIdInGroupFlattened,
+    GsInstanceId,
     Other(u8),
 }
 
@@ -396,6 +400,7 @@ impl Sm5RegType {
             REG_THREAD_GROUP_ID => Self::ThreadGroupId,
             REG_THREAD_ID_IN_GROUP => Self::ThreadIdInGroup,
             REG_THREAD_ID_IN_GROUP_FLATTENED => Self::ThreadIdInGroupFlattened,
+            REG_INPUT_GS_INSTANCE_ID => Self::GsInstanceId,
             other => Self::Other(other),
         }
     }
@@ -1340,7 +1345,11 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
     }
 }
 
-fn parse_operand(words: &[u32], cursor: &mut usize) -> Result<Sm5Operand, AlError> {
+fn parse_operand(
+    words: &[u32],
+    cursor: &mut usize,
+    stage: DxbcProgramStage,
+) -> Result<Sm5Operand, AlError> {
     let token = *words
         .get(*cursor)
         .ok_or_else(|| AlError::parse("shader::dxbc", "truncated SM5 operand token"))?;
@@ -1410,6 +1419,19 @@ fn parse_operand(words: &[u32], cursor: &mut usize) -> Result<Sm5Operand, AlErro
     let mut indices = Vec::with_capacity(index_dim);
     for dim in 0..index_dim {
         let rep = (token >> (22 + dim * 3)) & 0x7;
+        // Spec: https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
+        // GS inputs can select a vertex dynamically. Sm5Operand retains only immediate
+        // indices, so discarding the relative term here would select the wrong vertex.
+        if stage == DxbcProgramStage::Geometry
+            && reg_type == Sm5RegType::Input
+            && matches!(rep, 2 | 3)
+        {
+            return Err(AlError::new(
+                al_core::ErrorKind::Unsupported,
+                "shader::dxbc",
+                "relative GS input addressing requires dynamic index lowering",
+            ));
+        }
         match rep {
             0 => {
                 let idx = *words
@@ -1420,7 +1442,7 @@ fn parse_operand(words: &[u32], cursor: &mut usize) -> Result<Sm5Operand, AlErro
             }
             2 => {
                 // Relative indexing `[reg]`
-                let _rel = parse_operand(words, cursor)?;
+                let _rel = parse_operand(words, cursor, stage)?;
                 indices.push(0);
             }
             3 => {
@@ -1430,7 +1452,7 @@ fn parse_operand(words: &[u32], cursor: &mut usize) -> Result<Sm5Operand, AlErro
                     AlError::parse("shader::dxbc", "truncated SM5 relative offset")
                 })?;
                 *cursor += 1;
-                let _rel = parse_operand(words, cursor)?;
+                let _rel = parse_operand(words, cursor, stage)?;
                 indices.push(idx);
             }
             _ => {
@@ -1606,12 +1628,12 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             }
             Sm5Opcode::DclConstantBuffer | Sm5Opcode::DclSampler => {
                 if cursor < inst_end {
-                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                    operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
             }
             Sm5Opcode::DclResource => {
                 if cursor < inst_end {
-                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                    operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
@@ -1622,7 +1644,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             | Sm5Opcode::DclUavStructured
             | Sm5Opcode::DclTgsmStructured => {
                 if cursor < inst_end {
-                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                    operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
@@ -1631,7 +1653,18 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             }
             Sm5Opcode::DclInput | Sm5Opcode::DclInputPs | Sm5Opcode::DclOutput => {
                 if cursor < inst_end {
-                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                    let operand = parse_operand(&words[..inst_end], &mut cursor, stage)?;
+                    if operand.reg_type == Sm5RegType::GsInstanceId
+                        && (opcode != Sm5Opcode::DclInput
+                            || operand.num_components != 1
+                            || cursor != inst_end)
+                    {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "expected a single scalar dcl_input vGSInstanceID",
+                        ));
+                    }
+                    operands.push(operand);
                 }
             }
             Sm5Opcode::DclInputSgv
@@ -1641,7 +1674,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             | Sm5Opcode::DclOutputSgv
             | Sm5Opcode::DclOutputSiv => {
                 if cursor < inst_end {
-                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                    operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
@@ -1650,7 +1683,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             }
             _ => {
                 while cursor < inst_end {
-                    operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
+                    operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
             }
         }
@@ -1778,7 +1811,7 @@ pub(crate) fn compile_dxbc_container_with_cache(
                     format!("unsupported DXBC stage `{msg}`"),
                 )
             })?;
-        (st, "DXBC-SM5-V2")
+        (st, "DXBC-SM5-V3")
     } else if has_dxil {
         let (dxil_stage, _wg, _bindings) =
             crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;

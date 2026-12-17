@@ -174,6 +174,8 @@ const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 
 const BUILTIN_POSITION: u32 = 0;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#InvocationId
+const BUILTIN_INVOCATION_ID: u32 = 8;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
@@ -244,6 +246,7 @@ struct ProgramDecls {
     gs_output_topology: u32,
     gs_max_vertex_count: u32,
     gs_instance_count: u32,
+    uses_gs_instance_id: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -304,7 +307,10 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut gs_input_primitive = 1u32;
     let mut gs_output_topology = 5u32;
     let mut gs_max_vertex_count = 4u32;
-    let mut gs_instance_count = 1u32;
+    let mut gs_instance_count = None;
+    let mut declares_gs_instance_id = false;
+    let mut uses_gs_instance_id = false;
+    let is_sm5_gs = stage == ShaderStage::Geometry && prog.sm_major == 5;
 
     for sig in &container.input_signature {
         let e = input_regs.entry(sig.register).or_default();
@@ -364,8 +370,22 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 }
             }
             Sm5Opcode::DclGsInstanceCount => {
-                if let Some(&n) = insn.scalar_args.first() {
-                    gs_instance_count = n.max(1);
+                // Spec: https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp#L1857-L1869
+                // Spec: https://learn.microsoft.com/windows/win32/direct3dhlsl/dcl-input-vgsinstanceid--sm5---asm-
+                if !is_sm5_gs || gs_instance_count.is_some() {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "dcl_gs_instance_count is allowed once in an SM5 geometry shader",
+                    ));
+                }
+                match insn.scalar_args.as_slice() {
+                    &[n @ 1..=32] if insn.raw_words.len() == 2 => gs_instance_count = Some(n),
+                    _ => {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "dcl_gs_instance_count expects one count in 1..=32",
+                        ))
+                    }
                 }
             }
             Sm5Opcode::DclConstantBuffer => {
@@ -418,6 +438,15 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         Sm5RegType::ThreadGroupId => uses_group_id = true,
                         Sm5RegType::ThreadIdInGroup => uses_local_id = true,
                         Sm5RegType::ThreadIdInGroupFlattened => uses_local_index = true,
+                        Sm5RegType::GsInstanceId => {
+                            if insn.opcode != Sm5Opcode::DclInput || declares_gs_instance_id {
+                                return Err(AlError::parse(
+                                    "shader::dxbc",
+                                    "invalid or duplicate dcl_input vGSInstanceID",
+                                ));
+                            }
+                            declares_gs_instance_id = true;
+                        }
                         Sm5RegType::Input => {
                             let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
                                 op.indices[1]
@@ -514,9 +543,33 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 Sm5RegType::ThreadGroupId => uses_group_id = true,
                 Sm5RegType::ThreadIdInGroup => uses_local_id = true,
                 Sm5RegType::ThreadIdInGroupFlattened => uses_local_index = true,
+                Sm5RegType::GsInstanceId => {
+                    if !is_sm5_gs || !op.indices.is_empty() {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "vGSInstanceID is a standalone SM5 geometry shader input",
+                        ));
+                    }
+                    uses_gs_instance_id = true;
+                }
                 Sm5RegType::OutputDepth => uses_depth_out = true,
                 _ => {}
             }
+        }
+    }
+
+    // The GS instance count declaration itself makes vGSInstanceID available.
+    if uses_gs_instance_id && !declares_gs_instance_id && gs_instance_count.is_none() {
+        return Err(AlError::parse("shader::dxbc", "undeclared vGSInstanceID"));
+    }
+    // Spec: https://learn.microsoft.com/windows/win32/direct3dhlsl/dcl-input-vgsinstanceid--sm5---asm-
+    // dcl_maxout is per invocation. Divide first to avoid overflowing on malformed inputs.
+    if let Some(count) = gs_instance_count {
+        if gs_max_vertex_count > 1024 / count {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "GS instances exceed 1024 total output vertices",
+            ));
         }
     }
 
@@ -552,7 +605,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         gs_input_primitive,
         gs_output_topology,
         gs_max_vertex_count,
-        gs_instance_count,
+        gs_instance_count: gs_instance_count.unwrap_or(1),
+        uses_gs_instance_id,
     })
 }
 
@@ -768,6 +822,7 @@ struct LowerCtx<'a> {
     out_depth_var: Option<u32>,
     in_vertex_id: Option<u32>,
     in_instance_id: Option<u32>,
+    in_gs_instance_id: Option<u32>,
     in_global_id: Option<u32>,
     in_group_id: Option<u32>,
     in_local_id: Option<u32>,
@@ -893,6 +948,7 @@ impl<'a> LowerCtx<'a> {
             out_depth_var: None,
             in_vertex_id: None,
             in_instance_id: None,
+            in_gs_instance_id: None,
             in_global_id: None,
             in_group_id: None,
             in_local_id: None,
@@ -1180,6 +1236,20 @@ impl<'a> LowerCtx<'a> {
             iface_vars.push(v);
         }
 
+        // Spec: https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-builtin-variables-invocationid
+        // SV_GSInstanceID is a scalar per invocation, separate from the per-vertex inputs.
+        if self.decls.uses_gs_instance_id {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_INVOCATION_ID]);
+            self.in_gs_instance_id = Some(v);
+            iface_vars.push(v);
+        }
+
         // Stage inputs v#
         let is_gs = self.stage == ShaderStage::Geometry;
         let gs_in_verts = match self.decls.gs_input_primitive {
@@ -1360,11 +1430,7 @@ impl<'a> LowerCtx<'a> {
                 SpvBuilder::push_inst(
                     &mut self.b.exec_modes,
                     OP_EXECUTION_MODE,
-                    &[
-                        main_id,
-                        EXEC_MODE_INVOCATIONS,
-                        self.decls.gs_instance_count.max(1),
-                    ],
+                    &[main_id, EXEC_MODE_INVOCATIONS, self.decls.gs_instance_count],
                 );
                 SpvBuilder::push_inst(
                     &mut self.b.exec_modes,
@@ -1583,7 +1649,6 @@ impl<'a> LowerCtx<'a> {
             .is_some_and(|i| i.is_sys_pos)
         {
             if let Some(pos_var) = self.in_pos_var {
-                let c0 = self.const_u32(0);
                 let ptr_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
                 let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[pos_var, c_vtx, c0]);
                 let fv = self.load(self.t_v4f32, elem);
@@ -1696,6 +1761,12 @@ impl<'a> LowerCtx<'a> {
             Sm5RegType::ThreadIdInGroupFlattened => {
                 let x = self.load(self.t_u32, self.in_local_index.unwrap());
                 [x, x, x, x]
+            }
+            Sm5RegType::GsInstanceId => {
+                let var = self
+                    .in_gs_instance_id
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "missing vGSInstanceID input"))?;
+                [self.load(self.t_u32, var); 4]
             }
             other => {
                 return Err(AlError::parse(
@@ -3671,6 +3742,182 @@ mod tests {
         assert!(spv.lowered_ir_ops >= 6);
     }
 
+    fn spv_instructions(words: &[u32]) -> Vec<(u16, &[u32])> {
+        let mut instructions = Vec::new();
+        let mut rest = &words[5..];
+        while let Some(&head) = rest.first() {
+            let count = (head >> 16) as usize;
+            instructions.push((head as u16, &rest[1..count]));
+            rest = &rest[count..];
+        }
+        instructions
+    }
+
+    fn lower_shex_body(stage_ver: u32, instructions: &[u32]) -> Result<Vec<u32>, AlError> {
+        let mut body = instructions.to_vec();
+        body.push(0x0100_003E); // ret
+        let shex = pack_shex(stage_ver, &body);
+        let dxbc = build_dxbc_container(&[(b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc)?;
+        Ok(
+            lower_dxbc_to_spirv(&container, "decls", WaveTarget::Wave32, None)?
+                .spirv
+                .words,
+        )
+    }
+
+    #[test]
+    fn sm5_gs_instance_count_uses_its_own_opcode() {
+        // Spec: https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp#L300-L368
+        let shex = pack_shex(0x0002_0050, &[0x0200_0090, 2, 0x0200_00CE, 2]);
+        let prog = crate::dxbc::parse_sm5_program(&shex).unwrap();
+        // DCL_FUNCTION_BODY must never change the invocation count.
+        assert_ne!(prog.instructions[0].opcode, Sm5Opcode::DclGsInstanceCount);
+        assert_eq!(prog.instructions[1].opcode, Sm5Opcode::DclGsInstanceCount);
+        assert_eq!(prog.instructions[1].scalar_args, [2]);
+    }
+
+    #[test]
+    fn sm5_gs_instance_count_defaults_to_one_and_accepts_both_limits() {
+        for (decls, count) in [
+            (&[][..], 1),
+            (&[0x0200_00CE, 1], 1),
+            (&[0x0200_00CE, 32, 0x0200_005E, 32], 32),
+        ] {
+            let words = lower_shex_body(0x0002_0050, decls).unwrap();
+            let insts = spv_instructions(&words);
+            assert!(insts.iter().any(
+                |&(op, a)| op == OP_EXECUTION_MODE && a[1..] == [EXEC_MODE_INVOCATIONS, count]
+            ));
+            assert!(!insts
+                .iter()
+                .any(|&(op, a)| op == OP_DECORATE && a[1..] == [DEC_BUILTIN, 8]));
+        }
+    }
+
+    #[test]
+    fn sm5_gs_instance_count_makes_the_scalar_id_available() {
+        let words = lower_shex_body(
+            0x0002_0050,
+            &[
+                0x0200_00CE,
+                2, // dcl_gs_instance_count 2
+                0x0200_0068,
+                1, // dcl_temps 1
+                0x0400_0036,
+                0x0010_0012,
+                0,
+                0x0002_5001, // mov r0.x, vGSInstanceID
+            ],
+        )
+        .unwrap();
+        let insts = spv_instructions(&words);
+        let id = insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_DECORATE && a[1..] == [DEC_BUILTIN, 8]).then_some(a))
+            .expect("InvocationId")[0];
+        assert!(insts.iter().any(|&(op, a)| op == OP_LOAD && a[2] == id));
+    }
+
+    #[test]
+    fn sm5_gs_rejects_relative_vertex_selection_instead_of_loading_vertex_zero() {
+        // dcl_inputprimitive line, dcl_outputtopology pointlist, dcl_maxout 1
+        let mut body = vec![
+            0x0100_105D,
+            0x0100_085C,
+            0x0200_005E,
+            1,
+            0x0200_00CE,
+            2, // dcl_gs_instance_count 2
+            0x0200_005F,
+            0x0002_5001, // dcl_input vGSInstanceID
+            0x0500_0061,
+            0x0020_10F2,
+            2,
+            0,
+            1, // dcl_input_siv v[2][0], position
+            0x0400_0067,
+            0x0010_20F2,
+            0,
+            1, // dcl_output_siv o0, position
+            0x0200_0068,
+            1, // dcl_temps 1
+            0x0400_0036,
+            0x0010_0012,
+            0,
+            0x0002_5001, // mov r0.x, vGSInstanceID
+        ];
+        let prefix = body.len();
+        for src in [
+            &[0x00A0_1E46, 0x0010_000A, 0, 0][..], // v[r0.x][0]
+            &[0x00E0_1E46, 0, 0x0010_000A, 0, 0],  // v[0 + r0.x][0]
+        ] {
+            body.truncate(prefix);
+            body.extend([((3 + src.len() as u32) << 24) | 0x36, 0x0010_20F2, 0]); // mov o0, ...
+            body.extend_from_slice(src);
+            body.extend([0x0100_0014, 0x0100_003E]); // emitThenCut, ret
+            let shex = pack_shex(0x0002_0050, &body);
+            let bytes = build_dxbc_container(&[(b"SHEX", &shex)]);
+            let error = crate::dxbc::compile_dxbc_to_spirv(
+                &bytes,
+                "gs_relative",
+                WaveTarget::Wave32,
+                None,
+                (0, 0, 0),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert!(error.message().contains("relative GS input"));
+        }
+    }
+
+    #[test]
+    fn sm5_gs_instance_id_declaration_requires_one_scalar() {
+        for decl in [
+            &[0x0300_005F, 0x0002_5001, 77][..], // trailing data
+            &[0x0200_005F, 0x0002_50F2],         // vector
+            &[0x0200_005F, 0x0002_5000],         // zero components
+        ] {
+            let mut body = vec![0x0200_00CE, 2];
+            body.extend_from_slice(decl);
+            let error = lower_shex_body(0x0002_0050, &body).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ParseError, "{decl:x?}");
+        }
+    }
+
+    #[test]
+    fn sm5_gs_rejects_malformed_instancing() {
+        // Spec: https://learn.microsoft.com/windows/win32/direct3dhlsl/dcl-input-vgsinstanceid--sm5---asm-
+        const GS: u32 = 0x0002_0050;
+        const VS: u32 = 0x0001_0050;
+        const GS_41: u32 = 0x0002_0041;
+        for (version, decls) in [
+            (GS, &[0x0100_00CE][..]),   // missing count
+            (GS, &[0x0300_00CE, 2, 3]), // extra argument
+            (GS, &[0x8300_00CE, 0, 2]), // unexpected extended opcode
+            (GS, &[0x0200_00CE, 0]),
+            (GS, &[0x0200_00CE, 33]),
+            (GS, &[0x0200_00CE, 1, 0x0200_00CE, 2]), // duplicate
+            (GS, &[0x0200_005E, 33, 0x0200_00CE, 32]), // >1024 vertices
+            (GS, &[0x0200_00CE, 2, 0x0200_005E, u32::MAX]),
+            (VS, &[0x0200_00CE, 2]),
+            (GS_41, &[0x0200_00CE, 2]),
+            (VS, &[0x0200_005F, 0x0002_5001]), // dcl_input vGSInstanceID
+            (GS_41, &[0x0200_005F, 0x0002_5001]),
+            (GS, &[0x0300_005F, 0x0012_5001, 1]), // indexed
+            (GS, &[0x0400_0036, 0x0010_0012, 0, 0x0002_5001]), // undeclared source
+            (GS, &[0x0200_005F, 0x0002_5001, 0x0200_005F, 0x0002_5001]),
+        ] {
+            let error = lower_shex_body(version, decls).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                ErrorKind::ParseError,
+                "{version:x} {decls:x?}"
+            );
+        }
+    }
+
     #[test]
     fn lowers_sm5_gs50_point_to_triangle_strip_with_emit_cut() {
         let isgn = encode_dxbc_signature_chunk(&[
@@ -3748,15 +3995,7 @@ mod tests {
             .expect("lower gs_5_0 to SPIR-V");
         assert_eq!(spv.stage, ShaderStage::Geometry);
         let _report = crate::spirv::validate_spirv(&spv.spirv.words).expect("valid GS SPIR-V");
-        let mut insts: Vec<(u16, Vec<u32>)> = Vec::new();
-        let words = &spv.spirv.words;
-        let mut idx = 5usize;
-        while idx < words.len() {
-            let wc = ((words[idx] >> 16) as usize).max(1);
-            let op = (words[idx] & 0xFFFF) as u16;
-            insts.push((op, words[idx + 1..idx + wc].to_vec()));
-            idx += wc;
-        }
+        let insts = spv_instructions(&spv.spirv.words);
         assert!(insts
             .iter()
             .any(|(op, ops)| *op == OP_CAPABILITY && ops == &[CAP_GEOMETRY]));
@@ -3779,20 +4018,20 @@ mod tests {
         let shex = pack_shex(
             0x0002_0050,
             &[
-                // dcl_inputprimitive point (1)
-                0x0100_085D,
-                // dcl_outputtopology trianglestrip (5)
-                0x0100_285C,
-                // dcl_maxout 3
+                // dcl_inputprimitive line, dcl_outputtopology pointlist, dcl_maxout 1
+                0x0100_105D,
+                0x0100_085C,
                 0x0200_005E,
-                3,
-                // dcl_gs_instance_count 2 (0x90)
-                0x0200_0090,
+                1,
+                // dcl_gs_instance_count 2, dcl_input vGSInstanceID
+                0x0200_00CE,
                 2,
-                // dcl_input_siv v[1][0].xyzw, position (1)
+                0x0200_005F,
+                0x0002_5001,
+                // dcl_input_siv v[2][0].xyzw, position
                 0x0500_0061,
                 0x0020_10F2,
-                1,
+                2,
                 0,
                 1,
                 // dcl_output_siv o0.xyzw, position (1)
@@ -3800,13 +4039,18 @@ mod tests {
                 0x0010_20F2,
                 0,
                 1,
-                // mov o0.xyzw, v[0][0].xyzw
+                // mov o0.xyzw, v[1][0].xyzw (vertex 1 distinguishes it from member 0)
                 0x0600_0036,
                 0x0010_20F2,
                 0,
                 0x0020_1E46,
+                1,
                 0,
+                // utof o0.x, vGSInstanceID
+                0x0400_0056,
+                0x0010_2012,
                 0,
+                0x0002_5001,
                 // emitThenCut (0x14)
                 0x0100_0014,
                 // ret
@@ -3818,42 +4062,42 @@ mod tests {
         let spv = lower_dxbc_to_spirv(&container, "gs_inst_test", WaveTarget::Wave32, None)
             .expect("lower instanced GS");
         crate::spirv::validate_spirv(&spv.spirv.words).expect("valid instanced GS SPIR-V");
-        let words = &spv.spirv.words;
-        let mut saw_invocations_2 = false;
-        let mut saw_member_pos = false;
-        let mut saw_emit = false;
-        let mut saw_cut = false;
-        let mut idx = 5usize;
-        while idx < words.len() {
-            let wc = ((words[idx] >> 16) as usize).max(1);
-            let op = (words[idx] & 0xFFFF) as u16;
-            if op == OP_EXECUTION_MODE
-                && wc >= 4
-                && words[idx + 2] == EXEC_MODE_INVOCATIONS
-                && words[idx + 3] == 2
-            {
-                saw_invocations_2 = true;
-            } else if op == OP_MEMBER_DECORATE
-                && wc >= 5
-                && words[idx + 3] == DEC_BUILTIN
-                && words[idx + 4] == BUILTIN_POSITION
-            {
-                saw_member_pos = true;
-            } else if op == OP_EMIT_VERTEX {
-                saw_emit = true;
-            } else if op == OP_END_PRIMITIVE {
-                saw_cut = true;
-            }
-            idx += wc;
-        }
-        assert!(saw_invocations_2, "expected OpExecutionMode Invocations 2");
-        assert!(
-            saw_member_pos,
-            "GS Input BuiltIn Position must use OpMemberDecorate on Block struct"
-        );
-        assert!(
-            saw_emit && saw_cut,
-            "emitThenCut must emit OpEmitVertex + OpEndPrimitive"
-        );
+        let insts = spv_instructions(&spv.spirv.words);
+        let find = |opcode, predicate: &dyn Fn(&[u32]) -> bool| {
+            insts
+                .iter()
+                .find_map(|&(op, a)| (op == opcode && predicate(a)).then_some(a))
+                .unwrap_or_else(|| panic!("missing expected SPIR-V instruction {opcode}"))
+        };
+        let entry = find(OP_ENTRY_POINT, &|a| a[0] == EXEC_MODEL_GEOMETRY);
+        assert!(insts.contains(&(OP_EXECUTION_MODE, &[entry[1], EXEC_MODE_INVOCATIONS, 2][..])));
+
+        // InvocationId must be a scalar uint input, included in the entry point
+        // and actually used by the conversion. InstanceIndex is a VS built-in.
+        // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#InvocationId
+        let invocation = find(OP_DECORATE, &|a| a[1..] == [DEC_BUILTIN, 8])[0];
+        assert!(entry[4..].contains(&invocation)); // "main" occupies two words
+        let uint = find(OP_TYPE_INT, &|a| a[1..] == [32, 0])[0];
+        let ptr = find(OP_TYPE_POINTER, &|a| a[1..] == [SC_INPUT, uint])[0];
+        assert!(insts.contains(&(OP_VARIABLE, &[ptr, invocation, SC_INPUT][..])));
+        let id = find(OP_LOAD, &|a| a[0] == uint && a[2] == invocation)[1];
+        find(OP_CONVERT_U_TO_F, &|a| a[2] == id);
+
+        // Follow the position Block all the way to its [vertex, member] load.
+        let block = find(OP_MEMBER_DECORATE, &|a| {
+            a[1..] == [0, DEC_BUILTIN, BUILTIN_POSITION]
+        })[0];
+        assert!(insts.contains(&(OP_DECORATE, &[block, DEC_BLOCK][..])));
+        let constant = |value| find(OP_CONSTANT, &|a| a[0] == uint && a[2] == value)[1];
+        let array = find(OP_TYPE_ARRAY, &|a| a[1..] == [block, constant(2)])[0];
+        let ptr = find(OP_TYPE_POINTER, &|a| a[1..] == [SC_INPUT, array])[0];
+        let position = find(OP_VARIABLE, &|a| a[0] == ptr && a[2] == SC_INPUT)[1];
+        let elem = find(OP_ACCESS_CHAIN, &|a| {
+            a[2..] == [position, constant(1), constant(0)]
+        })[1];
+        find(OP_LOAD, &|a| a[2] == elem);
+        assert!(insts
+            .windows(2)
+            .any(|pair| pair[0].0 == OP_EMIT_VERTEX && pair[1].0 == OP_END_PRIMITIVE));
     }
 }
