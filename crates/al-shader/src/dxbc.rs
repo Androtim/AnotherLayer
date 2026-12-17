@@ -844,11 +844,16 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
                 let idx_pos = w1 as usize;
                 if let Some(&exp_count) = index_arrays.get(idx_pos) {
                     let count = exp_count as usize;
-                    for ei in 0..count {
-                        if let Some(&str_off) = index_arrays.get(idx_pos + 1 + ei) {
-                            if let Some(exp_name) = non_empty_c_str(string_buf, str_off as usize)? {
-                                exports.push(exp_name);
-                            }
+                    let avail = index_arrays.get(idx_pos + 1..).unwrap_or(&[]);
+                    if count > avail.len() {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "DXIL RDAT SubobjectToExportsAssociation export list exceeds IndexArrays",
+                        ));
+                    }
+                    for &str_off in &avail[..count] {
+                        if let Some(exp_name) = non_empty_c_str(string_buf, str_off as usize)? {
+                            exports.push(exp_name);
                         }
                     }
                 }
@@ -1573,7 +1578,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
                 .get(pc + 1)
                 .ok_or_else(|| AlError::parse("shader::dxbc", "truncated SM5 CUSTOMDATA length"))?
                 as usize;
-            if inst_len < 2 || pc + inst_len > declared_len {
+            if inst_len < 2 || inst_len > declared_len - pc {
                 return Err(AlError::parse(
                     "shader::dxbc",
                     format!(
@@ -1591,7 +1596,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             pc += inst_len;
             continue;
         }
-        if inst_len == 0 || pc + inst_len > declared_len {
+        if inst_len == 0 || inst_len > declared_len - pc {
             return Err(AlError::parse(
                 "shader::dxbc",
                 format!(

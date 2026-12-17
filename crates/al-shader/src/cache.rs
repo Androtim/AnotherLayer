@@ -877,7 +877,12 @@ pub fn compress_lz_bytes(input: &[u8]) -> Vec<u8> {
 /// Decompresses an `ALZ1` byte stream produced by [`compress_lz_bytes`], strictly validating
 /// offsets, bounds, and exact `expected_len`.
 pub fn decompress_lz_bytes(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expected_len);
+    // Each 3-byte match token expands to at most 131 bytes, so cap pre-allocation
+    // against malformed or huge `expected_len` values.
+    let initial_cap = expected_len
+        .min(compressed.len().saturating_mul(44).saturating_add(128))
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut i = 0usize;
     while i < compressed.len() {
         let tag = compressed[i];
@@ -887,7 +892,7 @@ pub fn decompress_lz_bytes(compressed: &[u8], expected_len: usize) -> Result<Vec
             if i + lit_len > compressed.len() {
                 return Err("ALZ1 truncated literal run".to_owned());
             }
-            if out.len() + lit_len > expected_len {
+            if lit_len > expected_len - out.len() {
                 return Err("ALZ1 decompressed literal exceeds expected length".to_owned());
             }
             out.extend_from_slice(&compressed[i..i + lit_len]);
@@ -905,7 +910,7 @@ pub fn decompress_lz_bytes(compressed: &[u8], expected_len: usize) -> Result<Vec
                     out.len()
                 ));
             }
-            if out.len() + match_len > expected_len {
+            if match_len > expected_len - out.len() {
                 return Err("ALZ1 decompressed match exceeds expected length".to_owned());
             }
             for _ in 0..match_len {

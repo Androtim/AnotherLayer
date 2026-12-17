@@ -876,13 +876,18 @@ impl<'a> BitstreamReader<'a> {
             match op {
                 AbbrevOp::Array(elem_op) => {
                     let len = self.read_vbr(6, end_bits)? as usize;
-                    if len > 262_144 {
+                    let max_array_len = if matches!(&**elem_op, AbbrevOp::Literal(_)) {
+                        1024
+                    } else {
+                        262_144
+                    };
+                    if len > max_array_len {
                         return Err(AlError::parse(
                             "shader::dxil",
                             "bitcode array length overflow",
                         ));
                     }
-                    ops.reserve(len);
+                    ops.reserve(len.min(1024));
                     for _ in 0..len {
                         ops.push(self.read_abbrev_scalar(elem_op, end_bits)?);
                     }
@@ -1073,7 +1078,7 @@ fn parse_subblock(
                         "unabbrev operand count overflow",
                     ));
                 }
-                let mut ops = Vec::with_capacity(num_ops);
+                let mut ops = Vec::with_capacity(num_ops.min(1024));
                 for _ in 0..num_ops {
                     ops.push(r.read_vbr(6, block_end_bits)?);
                 }
@@ -1457,7 +1462,7 @@ fn parse_types_block(blk: &BitcodeBlock, types: &mut Vec<LlvmType>) -> Result<()
                         "NUMENTRY exceeds type safety cap",
                     ));
                 }
-                types.reserve(n);
+                types.reserve(n.min(1024));
             }
             TYPE_CODE_VOID => types.push(LlvmType::Void),
             TYPE_CODE_HALF => types.push(LlvmType::Half),
@@ -2307,7 +2312,14 @@ fn read_val_id_rel(
     values: &[LlvmValue],
 ) -> Result<usize, AlError> {
     if !use_relative {
-        let idx = raw_op as usize;
+        let idx = usize::try_from(raw_op)
+            .map_err(|_| AlError::parse("shader::dxil", "value ID overflows usize"))?;
+        if idx >= MAX_VALUES {
+            return Err(AlError::parse(
+                "shader::dxil",
+                format!("out-of-range value ID {idx} (limit {MAX_VALUES})"),
+            ));
+        }
         return Ok(idx);
     }
     let delta = raw_op as usize;
@@ -2928,7 +2940,19 @@ fn parse_function_block(
                                 }
                                 computed as usize
                             } else {
-                                raw_v as usize
+                                let id = usize::try_from(raw_v).map_err(|_| {
+                                    AlError::parse(
+                                        "shader::dxil",
+                                        "PHI incoming value ID out of bounds",
+                                    )
+                                })?;
+                                if id >= MAX_VALUES {
+                                    return Err(AlError::parse(
+                                        "shader::dxil",
+                                        "PHI incoming value ID out of bounds",
+                                    ));
+                                }
+                                id
                             };
                             while values.len() <= val_id {
                                 values.push(LlvmValue {
@@ -6948,6 +6972,45 @@ impl<'a> DxilSpirvCtx<'a> {
                 );
             }
             _ => {}
+        }
+
+        // Validate all CFG branch targets are within `func.blocks` before lowering.
+        let num_blocks = func.blocks.len();
+        for blk in &func.blocks {
+            for inst in blk {
+                let bad_target = match inst {
+                    IrInstruction::Br { target_bb } => {
+                        (*target_bb >= num_blocks).then_some(*target_bb)
+                    }
+                    IrInstruction::CondBr {
+                        true_bb, false_bb, ..
+                    } => {
+                        if *true_bb >= num_blocks {
+                            Some(*true_bb)
+                        } else if *false_bb >= num_blocks {
+                            Some(*false_bb)
+                        } else {
+                            None
+                        }
+                    }
+                    IrInstruction::Switch {
+                        default_bb, cases, ..
+                    } => {
+                        if *default_bb >= num_blocks {
+                            Some(*default_bb)
+                        } else {
+                            cases.iter().map(|&(_, bb)| bb).find(|&bb| bb >= num_blocks)
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(target_bb) = bad_target {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("DXIL branch target block {target_bb} >= block count {num_blocks}"),
+                    ));
+                }
+            }
         }
 
         // Pre-allocate Function-scope variables for PHIs and Allocas

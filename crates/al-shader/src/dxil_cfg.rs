@@ -37,7 +37,10 @@ impl CfgAnalysis {
         let mut succs = vec![Vec::new(); n];
         for (i, blk) in blocks.iter().enumerate() {
             for s in block_successors(blk) {
-                if s < n && !succs[i].contains(&s) {
+                if s >= n {
+                    return None;
+                }
+                if !succs[i].contains(&s) {
                     succs[i].push(s);
                 }
             }
@@ -421,7 +424,7 @@ impl<'a> RegionBuilder<'a> {
         stop_bb: Option<usize>,
         active_loop: Option<usize>,
     ) -> bool {
-        if Some(target_bb) == stop_bb {
+        if target_bb >= self.analysis.n || Some(target_bb) == stop_bb {
             return true;
         }
         if let Some(h) = active_loop {

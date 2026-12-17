@@ -220,22 +220,22 @@ pub const fn spirv_binding_for_cbv(slot: u32) -> u32 {
 
 /// Converts a DXBC `t#` slot index into its fixed Set 0 SPIR-V binding index.
 pub const fn spirv_binding_for_srv(slot: u32) -> u32 {
-    16 + slot
+    slot.saturating_add(16)
 }
 
 /// Converts a DXBC `s#` slot index into its fixed Set 0 SPIR-V binding index.
 pub const fn spirv_binding_for_sampler(slot: u32) -> u32 {
-    48 + slot
+    slot.saturating_add(48)
 }
 
 /// Converts a DXBC `u#` slot index into its fixed Set 0 SPIR-V binding index.
 pub const fn spirv_binding_for_uav(slot: u32) -> u32 {
-    64 + slot
+    slot.saturating_add(64)
 }
 
 /// Converts a DXBC `u#` UAV hidden atomic counter into its fixed Set 0 SPIR-V binding index.
 pub const fn spirv_binding_for_uav_counter(slot: u32) -> u32 {
-    84 + slot
+    slot.saturating_add(84)
 }
 
 /// Set 0 SPIR-V binding index for SM 6.6 `ResourceDescriptorHeap[]` sampled 2D images.
@@ -470,6 +470,12 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         match insn.opcode {
             Sm5Opcode::DclTemps => {
                 if let Some(&n) = insn.scalar_args.first() {
+                    if n > 4096 {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!("SM5 dcl_temps count {n} exceeds 4096 limit"),
+                        ));
+                    }
                     num_temps = num_temps.max(n as usize);
                 }
             }
@@ -680,8 +686,14 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         for op in &insn.operands {
             match op.reg_type {
                 Sm5RegType::Temp => {
-                    let r = op.indices.first().copied().unwrap_or(0) as usize;
-                    num_temps = num_temps.max(r + 1);
+                    let r = op.indices.first().copied().unwrap_or(0);
+                    if r >= 4096 {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!("SM5 temp register r{r} exceeds 4096 limit"),
+                        ));
+                    }
+                    num_temps = num_temps.max((r as usize) + 1);
                 }
                 Sm5RegType::ThreadId => uses_global_id = true,
                 Sm5RegType::ThreadGroupId => uses_group_id = true,

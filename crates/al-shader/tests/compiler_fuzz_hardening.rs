@@ -1,0 +1,1046 @@
+//! Deterministic CPU-only mutation, boundary, and corruption stress suite for `al-shader`.
+//!
+//! Exercises every public parser, decoder, validator, lowerer, and `ALSC` shader cache entrypoint
+//! with a deterministic `splitmix64` PRNG, malformed headers/offsets (`0xFFFF_FFFF`), truncations,
+//! and corrupted `ALZ1` / `DXBC` / `DXIL` / `SM5` / `RDNA2` / `SPIR-V` payloads.
+
+use al_core::sha256;
+use al_shader::tessellation::{
+    build_sm5_domain_dxbc, build_sm5_domain_shex, build_sm5_hull_dxbc, build_sm5_hull_shex,
+    parse_ds_dxbc_bytes, parse_dxbc_domain_metadata, parse_dxbc_hull_metadata, parse_hs_dxbc_bytes,
+    parse_shex_domain_metadata, parse_shex_hull_metadata, validate_tessellation_spirv,
+    Sm5DomainSpec, Sm5HullSpec, TessellatorDomain, TessellatorOutputPrimitive,
+    TessellatorPartitioning,
+};
+use al_shader::{
+    build_dxbc_container, build_m10_dxil_raytracing_lib_dxbc, build_m8_3d_pixel_dxbc,
+    build_m8_3d_vertex_dxbc, build_m8_compute_mad_dxbc, build_m8_dxil_compute_dxbc,
+    build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc, build_rdna2_compute_alu_program,
+    build_rdna2_ubo_compute_program, compile_dxbc_to_spirv, compile_dxil_library_entry_to_spirv,
+    compile_dxil_to_spirv, compile_hlsl_to_dxbc, compile_m4_compute_alu_shader,
+    compile_rdna2_to_spirv, compress_lz_bytes, crc32_ieee, decompress_lz_bytes,
+    extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size, extract_dxil_spirv_bindings_and_wg,
+    inspect_dxil_library_entries, lift_rdna2_to_ir, lower_dxbc_to_spirv,
+    lower_dxil_container_to_spirv, m4_ubo_compute_bindings, parse_dxbc_container,
+    parse_dxil_rdat_subobjects, parse_rdat_subobjects_payload, parse_sm5_program,
+    shift_spirv_bindings, transform_spirv_bindings, validate_spirv, wrap_bitcode_as_dxil_chunk,
+    BitcodeWriter, DxbcProgramStage, HlslCompileOptions, HlslDefine, LocalShaderCache,
+    Rdna2Decoder, ShaderCacheBytesKeyInput, ShaderCacheKeyInput, ShaderStage, WaveTarget,
+    ALSC_CODEC_LZ, ALSC_CODEC_RAW, DEFAULT_COMPILER_VERSION, DXBC_MAGIC, SHADER_CACHE_MAGIC,
+    SHADER_CACHE_VERSION, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Deterministic 64-bit `splitmix64` PRNG for reproducible mutation stress testing.
+#[derive(Clone)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % bound
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+
+    fn mutate_bytes(&mut self, seed_buf: &[u8]) -> Vec<u8> {
+        if seed_buf.is_empty() {
+            return Vec::new();
+        }
+        let mut out = seed_buf.to_vec();
+        let op = self.next_usize(7);
+        match op {
+            0 => {
+                // Flip 1..=8 random bits.
+                let flips = 1 + self.next_usize(8);
+                for _ in 0..flips {
+                    let idx = self.next_usize(out.len());
+                    let bit = 1u8 << self.next_usize(8);
+                    out[idx] ^= bit;
+                }
+            }
+            1 => {
+                // Overwrite a contiguous span with random bytes.
+                let start = self.next_usize(out.len());
+                let len = 1 + self.next_usize(32.min(out.len() - start));
+                for b in &mut out[start..start + len] {
+                    *b = self.next_u64() as u8;
+                }
+            }
+            2 => {
+                // Inject boundary 32-bit integers (`0xFFFF_FFFF`, `0x8000_0000`, `0x7FFF_FFFF`, `0`).
+                let poisons = [0xFFFF_FFFFu32, 0x8000_0000u32, 0x7FFF_FFFFu32, 0u32];
+                let count = 1 + self.next_usize(4);
+                for _ in 0..count {
+                    if out.len() >= 4 {
+                        let max_aligned = (out.len() - 4) / 4 + 1;
+                        let off = self.next_usize(max_aligned) * 4;
+                        let val = poisons[self.next_usize(poisons.len())];
+                        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    }
+                }
+            }
+            3 => {
+                // Truncate to an arbitrary boundary.
+                let new_len = self.next_usize(out.len());
+                out.truncate(new_len);
+            }
+            4 => {
+                // Duplicate or splice a slice inside the buffer.
+                if out.len() >= 8 {
+                    let src = self.next_usize(out.len() - 4);
+                    let dst = self.next_usize(out.len() - 4);
+                    let span = 1 + self.next_usize((out.len() - src.max(dst)).min(24));
+                    let chunk = out[src..src + span].to_vec();
+                    out[dst..dst + span].copy_from_slice(&chunk);
+                }
+            }
+            5 => {
+                // Append trailing garbage or truncate slightly.
+                let extra = 1 + self.next_usize(64);
+                for _ in 0..extra {
+                    out.push(self.next_u64() as u8);
+                }
+            }
+            _ => {
+                // Mixed aligned poison + bitflip.
+                if out.len() >= 4 {
+                    let off = self.next_usize(out.len() - 3);
+                    out[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                }
+                let idx = self.next_usize(out.len());
+                out[idx] ^= 0xFF;
+            }
+        }
+        out
+    }
+
+    fn random_bytes(&mut self, max_len: usize) -> Vec<u8> {
+        let len = self.next_usize(max_len + 1);
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let v = self.next_u64().to_le_bytes();
+            let take = (len - out.len()).min(8);
+            out.extend_from_slice(&v[..take]);
+        }
+        out
+    }
+}
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "al_shader_fuzz_{label}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn build_hlsl_dxbc_seeds() -> Vec<Vec<u8>> {
+    let vs_hlsl = r#"
+        cbuffer FrameCB : register(b0) { float4 u_scale; };
+        struct VSIn { float3 pos : POSITION; float2 uv : TEXCOORD0; };
+        struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+        VSOut VS_Main(VSIn v) {
+            VSOut o;
+            o.pos = float4(v.pos * u_scale.xyz, 1.0f);
+            o.uv = v.uv;
+            return o;
+        }
+    "#;
+    let ps_hlsl = r#"
+        Texture2D<float4> tex0 : register(t0);
+        SamplerState samp0 : register(s0);
+        float4 PS_Main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            float4 c = tex0.Sample(samp0, uv);
+            if (c.w < 0.1f) discard;
+            return c;
+        }
+    "#;
+    let cs_hlsl = r#"
+        RWStructuredBuffer<uint> buf0 : register(u0);
+        [numthreads(8, 1, 1)]
+        void CS_Main(uint3 tid : SV_DispatchThreadID) {
+            buf0[tid.x] = tid.x * 3u + 1u;
+        }
+    "#;
+
+    vec![
+        compile_hlsl_to_dxbc(
+            vs_hlsl,
+            &HlslCompileOptions {
+                source_name: "seed_vs.hlsl",
+                entry_point: "VS_Main",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("seed VS compiles"),
+        compile_hlsl_to_dxbc(
+            ps_hlsl,
+            &HlslCompileOptions {
+                source_name: "seed_ps.hlsl",
+                entry_point: "PS_Main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("seed PS compiles"),
+        compile_hlsl_to_dxbc(
+            cs_hlsl,
+            &HlslCompileOptions {
+                source_name: "seed_cs.hlsl",
+                entry_point: "CS_Main",
+                target: "cs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("seed CS compiles"),
+    ]
+}
+
+fn default_hull_spec() -> Sm5HullSpec {
+    Sm5HullSpec {
+        input_control_point_count: 3,
+        output_control_point_count: 3,
+        domain: TessellatorDomain::Tri,
+        partitioning: TessellatorPartitioning::FractionalOdd,
+        output_primitive: TessellatorOutputPrimitive::TriangleCw,
+        max_tessfactor: Some(16.0),
+        include_control_point_phase: true,
+        fork_phase_instance_counts: vec![Some(3)],
+        join_phase_instance_counts: vec![],
+    }
+}
+
+fn default_domain_spec() -> Sm5DomainSpec {
+    Sm5DomainSpec {
+        domain: TessellatorDomain::Tri,
+        input_control_point_count: Some(3),
+        emit_tess_factor_siv_input: true,
+    }
+}
+
+fn build_synthetic_dxbc_with_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    build_dxbc_container(&[(fourcc, payload)])
+}
+
+fn build_raw_incompressible_spirv(rng: &mut SplitMix64) -> Vec<u32> {
+    // Emit a minimal valid compute SPIR-V module with an incompressible `OpString`
+    // payload (~12 KiB of non-repeating bytes so ALZ1 literal headers exceed header
+    // savings and `LocalShaderCache` selects `ALSC_CODEC_RAW`).
+    let mut words = Vec::new();
+    let str_words = 3000u32;
+    let id_main = 1u32;
+    let id_void = 2u32;
+    let id_fn = 3u32;
+    let id_lbl = 4u32;
+    let id_str = 5u32;
+    let bound = 6u32;
+
+    words.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, bound, 0]);
+    // OpCapability Shader
+    words.extend_from_slice(&[(2 << 16) | 17, 1]);
+    // OpMemoryModel Logical GLSL450
+    words.extend_from_slice(&[(3 << 16) | 14, 0, 1]);
+    // OpEntryPoint GLCompute %main "main"
+    words.extend_from_slice(&[(5 << 16) | 15, 5, id_main, u32::from_le_bytes(*b"main"), 0]);
+    // OpExecutionMode %main LocalSize 1 1 1
+    words.extend_from_slice(&[(6 << 16) | 16, id_main, 17, 1, 1, 1]);
+    // OpString %id_str <incompressible bytes>
+    words.push(((2 + str_words) << 16) | 7);
+    words.push(id_str);
+    for wi in 0..str_words {
+        if wi + 1 == str_words {
+            words.push(0); // NUL-terminated
+        } else {
+            let mut b = [0u8; 4];
+            for slot in &mut b {
+                *slot = 1 + (rng.next_u32() % 255) as u8;
+            }
+            words.push(u32::from_le_bytes(b));
+        }
+    }
+    // OpTypeVoid %void
+    words.extend_from_slice(&[(2 << 16) | 19, id_void]);
+    // OpTypeFunction %fn %void
+    words.extend_from_slice(&[(3 << 16) | 33, id_fn, id_void]);
+    // OpFunction %void %main 0 %fn
+    words.extend_from_slice(&[(5 << 16) | 54, id_void, id_main, 0, id_fn]);
+    // OpLabel %lbl
+    words.extend_from_slice(&[(2 << 16) | 248, id_lbl]);
+    // OpReturn
+    words.extend_from_slice(&[(1 << 16) | 253]);
+    // OpFunctionEnd
+    words.extend_from_slice(&[(1 << 16) | 56]);
+
+    validate_spirv(&words).expect("synthetic raw SPIR-V must validate");
+    words
+}
+
+fn build_rdat_with_subobject_export_count(exp_count: u32) -> Vec<u8> {
+    // RDAT header: version=0x10, part_count=3 (StringBuffer=1, IndexArrays=2, SubobjectTable=6).
+    let mut rdat = Vec::new();
+    let table_end = 8u32 + 3 * 4; // 20
+    let p0_off = table_end;
+    let p0_data = b"subobj\0";
+    let p1_off = p0_off + 8 + p0_data.len() as u32;
+    let p1_data: Vec<u32> = vec![exp_count, 0];
+    let p2_off = p1_off + 8 + (p1_data.len() as u32) * 4;
+
+    rdat.extend_from_slice(&0x10u32.to_le_bytes());
+    rdat.extend_from_slice(&3u32.to_le_bytes());
+    rdat.extend_from_slice(&p0_off.to_le_bytes());
+    rdat.extend_from_slice(&p1_off.to_le_bytes());
+    rdat.extend_from_slice(&p2_off.to_le_bytes());
+
+    // Part 0: StringBuffer (type=1)
+    rdat.extend_from_slice(&1u32.to_le_bytes());
+    rdat.extend_from_slice(&(p0_data.len() as u32).to_le_bytes());
+    rdat.extend_from_slice(p0_data);
+
+    // Part 1: IndexArrays (type=2)
+    rdat.extend_from_slice(&2u32.to_le_bytes());
+    rdat.extend_from_slice(&((p1_data.len() * 4) as u32).to_le_bytes());
+    for w in &p1_data {
+        rdat.extend_from_slice(&w.to_le_bytes());
+    }
+
+    // Part 2: SubobjectTable (type=6), 1 record of stride 24, kind=7 (SubobjectToExportsAssociation)
+    rdat.extend_from_slice(&6u32.to_le_bytes());
+    rdat.extend_from_slice(&(8u32 + 24).to_le_bytes());
+    rdat.extend_from_slice(&1u32.to_le_bytes()); // record_count
+    rdat.extend_from_slice(&24u32.to_le_bytes()); // record_stride
+    rdat.extend_from_slice(&7u32.to_le_bytes()); // kind_raw = 7
+    rdat.extend_from_slice(&0u32.to_le_bytes()); // name_off
+    rdat.extend_from_slice(&0u32.to_le_bytes()); // w0 = target_name off
+    rdat.extend_from_slice(&0u32.to_le_bytes()); // w1 = index_arrays pos 0
+    rdat.extend_from_slice(&0u32.to_le_bytes());
+    rdat.extend_from_slice(&0u32.to_le_bytes());
+    rdat
+}
+
+#[test]
+fn dxbc_container_sm5_and_spirv_lowering_mutation_stress() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1340_0001_CAFE_BABE);
+
+    let mut seeds = vec![
+        build_m8_3d_vertex_dxbc(),
+        build_m8_3d_pixel_dxbc(),
+        build_m8_compute_mad_dxbc(),
+        build_sm5_hull_dxbc(&default_hull_spec()),
+        build_sm5_domain_dxbc(&default_domain_spec()),
+    ];
+    seeds.extend(build_hlsl_dxbc_seeds());
+
+    // Explicit malformed DXBC header / offset / slot / temp-count traps (`0xFFFF_FFFF`).
+    let mut malformed_cases = vec![
+        Vec::new(),
+        b"DXBC".to_vec(),
+        vec![0xFF; 32],
+        {
+            // Chunk count = 0xFFFF_FFFF
+            let mut b = seeds[0].clone();
+            b[28..32].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b
+        },
+        {
+            // Total size = 0xFFFF_FFFF
+            let mut b = seeds[0].clone();
+            b[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b
+        },
+        {
+            // Chunk offset = 0xFFFF_FFFF
+            let mut b = seeds[0].clone();
+            b[32..36].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b
+        },
+        {
+            // Chunk payload size = 0xFFFF_FFFF inside container
+            let mut b = vec![0u8; 48];
+            b[0..4].copy_from_slice(&DXBC_MAGIC);
+            b[20..24].copy_from_slice(&1u32.to_le_bytes());
+            b[24..28].copy_from_slice(&48u32.to_le_bytes());
+            b[28..32].copy_from_slice(&1u32.to_le_bytes());
+            b[32..36].copy_from_slice(&36u32.to_le_bytes());
+            b[36..40].copy_from_slice(b"SHEX");
+            b[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b
+        },
+        {
+            // `dcl_temps 0xFFFF_FFFF` in a valid DXBC/SHEX container
+            let shex: Vec<u8> = [0x0005_0050u32, 5, 0x0200_0068, 0xFFFF_FFFF, 0x0100_003E]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            build_synthetic_dxbc_with_chunk(b"SHEX", &shex)
+        },
+        {
+            // `dcl_resource t[0xFFFF_FFFF]` (checks overflow in `spirv_binding_for_srv`)
+            let shex: Vec<u8> = [
+                0x0000_0050u32,
+                7,
+                0x0400_1858,
+                0x0010_7000,
+                0xFFFF_FFFF,
+                0x5555,
+                0x0100_003E,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+            build_synthetic_dxbc_with_chunk(b"SHEX", &shex)
+        },
+        {
+            // Temp register index `0xFFFF_FFFF`
+            let shex: Vec<u8> = [
+                0x0005_0050u32,
+                7,
+                0x0400_0036,
+                0x0010_0012,
+                0xFFFF_FFFF,
+                0x0000_4001,
+                0,
+                0x0100_003E,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+            // Fix declared_len = 8 words
+            let mut words = [
+                0x0005_0050u32,
+                8,
+                0x0400_0036,
+                0x0010_0012,
+                0xFFFF_FFFF,
+                0x0000_4001,
+                0,
+                0x0100_003E,
+            ];
+            words[1] = words.len() as u32;
+            let _ = shex;
+            let payload: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            build_synthetic_dxbc_with_chunk(b"SHEX", &payload)
+        },
+    ];
+
+    for case in malformed_cases.drain(..) {
+        let _ = compile_dxbc_to_spirv(
+            &case,
+            "malformed_dxbc",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        );
+        let _ = parse_hs_dxbc_bytes(&case);
+        let _ = parse_ds_dxbc_bytes(&case);
+    }
+
+    for iter in 0..1400usize {
+        let buf = if iter % 5 == 0 {
+            rng.random_bytes(512)
+        } else {
+            let seed = &seeds[rng.next_usize(seeds.len())];
+            rng.mutate_bytes(seed)
+        };
+
+        if let Ok(container) = parse_dxbc_container(&buf) {
+            let _ = extract_dxbc_spirv_bindings(&container);
+            let _ = extract_dxbc_workgroup_size(&container);
+            let _ = parse_dxbc_hull_metadata(&container);
+            let _ = parse_dxbc_domain_metadata(&container);
+            if let Ok(compiled) =
+                lower_dxbc_to_spirv(&container, "fuzz_dxbc", WaveTarget::Wave32, None)
+            {
+                validate_spirv(&compiled.spirv.words)
+                    .expect("lowered DXBC SPIR-V output must validate");
+            }
+        }
+        let _ = compile_dxbc_to_spirv(
+            &buf,
+            "fuzz_dxbc",
+            WaveTarget::Wave64,
+            None,
+            (0x10DE, 1, 1),
+            None,
+        );
+        let _ = parse_hs_dxbc_bytes(&buf);
+        let _ = parse_ds_dxbc_bytes(&buf);
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 3.0,
+        "DXBC stress took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn sm5_bytecode_stream_and_rdat_mutation_stress() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1340_0002_DEAD_BEEF);
+
+    let hs_shex = build_sm5_hull_shex(&default_hull_spec());
+    let ds_shex = build_sm5_domain_shex(&default_domain_spec());
+    let dxbc_seeds = [
+        build_m8_3d_vertex_dxbc(),
+        build_m8_3d_pixel_dxbc(),
+        build_m8_compute_mad_dxbc(),
+    ];
+    let mut shex_seeds = vec![hs_shex, ds_shex];
+    for d in &dxbc_seeds {
+        let c = parse_dxbc_container(d).expect("seed dxbc parses");
+        for ch in c.chunks {
+            if &ch.fourcc == b"SHEX" || &ch.fourcc == b"SHDR" {
+                shex_seeds.push(ch.payload);
+            }
+        }
+    }
+
+    // Regression: RDAT SubobjectToExportsAssociation with `exp_count = 0xFFFF_FFFF` must fail fast.
+    let poisoned_rdat = build_rdat_with_subobject_export_count(0xFFFF_FFFF);
+    assert!(parse_rdat_subobjects_payload(&poisoned_rdat).is_err());
+    let poisoned_rdat_dxbc = build_synthetic_dxbc_with_chunk(b"RDAT", &poisoned_rdat);
+    assert!(parse_dxil_rdat_subobjects(&poisoned_rdat_dxbc).is_err());
+
+    // Malformed SM5 CUSTOMDATA (`0x6B`) and extended opcodes.
+    let customdata_poison: Vec<u8> = [0x0000_0050u32, 5, 0x0000_006B, 0xFFFF_FFFF, 0x0100_003E]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(parse_sm5_program(&customdata_poison).is_err());
+
+    let ext_loop_poison: Vec<u8> = [0x0000_0050u32, 5, 0x8200_0036, 0x8000_0000, 0x8000_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(parse_sm5_program(&ext_loop_poison).is_err());
+
+    for iter in 0..1400usize {
+        let shex = if iter % 4 == 0 {
+            rng.random_bytes(256)
+        } else {
+            let seed = &shex_seeds[rng.next_usize(shex_seeds.len())];
+            rng.mutate_bytes(seed)
+        };
+        let _ = parse_sm5_program(&shex);
+        let _ = parse_shex_hull_metadata(&shex);
+        let _ = parse_shex_domain_metadata(&shex);
+
+        let rdat = if iter % 3 == 0 {
+            rng.random_bytes(256)
+        } else {
+            rng.mutate_bytes(&poisoned_rdat)
+        };
+        let _ = parse_rdat_subobjects_payload(&rdat);
+        let _ = parse_dxil_rdat_subobjects(&rdat);
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 3.0,
+        "SM5/RDAT stress took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn dxil_bitcode_and_container_mutation_stress() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1340_0003_BADC_0FFE);
+
+    let dxil_dxbc_seeds = vec![
+        build_m8_dxil_vertex_dxbc(),
+        build_m8_dxil_pixel_dxbc(),
+        build_m8_dxil_compute_dxbc(),
+        build_m10_dxil_raytracing_lib_dxbc(),
+    ];
+
+    let mut raw_bitcode_seeds = Vec::new();
+    for s in &dxil_dxbc_seeds {
+        let c = parse_dxbc_container(s).expect("seed DXIL DXBC parses");
+        if let Some(chunk) = c.chunks.iter().find(|ch| &ch.fourcc == b"DXIL") {
+            if let Some(info) = &c.dxil_info {
+                let start_off = 8usize + info.bitcode_offset as usize;
+                let end_off = start_off + info.bitcode_size as usize;
+                if end_off <= chunk.payload.len() {
+                    raw_bitcode_seeds.push(chunk.payload[start_off..end_off].to_vec());
+                }
+            }
+        }
+    }
+
+    // Regression: Bitcode with `MODULE_CODE_VERSION = 0` (`use_relative = false`) and huge value ID
+    // (`0xFFFF_FFFF`) in `FUNC_CODE_INST_BINOP` and `FUNC_CODE_INST_PHI` must return `Err`, not OOM.
+    {
+        let mut bw = BitcodeWriter::new();
+        let mod_pos = bw.enter_subblock(2, 8, 3);
+        bw.write_unabbrev(3, 1, &[0]); // MODULE_CODE_VERSION = 0 (absolute IDs)
+        let ty_pos = bw.enter_subblock(3, 17, 3);
+        bw.write_unabbrev(3, 2, &[]); // Void (ty 0)
+        bw.write_unabbrev(3, 7, &[32]); // i32 (ty 1)
+        bw.write_unabbrev(3, 21, &[0, 0]); // void() (ty 2)
+        bw.end_subblock(3, ty_pos);
+        bw.write_unabbrev(3, 8, &[2, 0, 0, 0]); // MODULE_CODE_FUNCTION (defined)
+        let fn_pos = bw.enter_subblock(3, 12, 3);
+        bw.write_unabbrev(3, 1, &[1]); // FUNC_CODE_DECLAREBLOCKS
+        bw.write_unabbrev(3, 2, &[0xFFFF_FFFF, 1, 0xFFFF_FFFF, 0]); // BINOP with 0xFFFF_FFFF ID
+        bw.write_unabbrev(3, 16, &[1, 0xFFFF_FFFF, 0]); // PHI with 0xFFFF_FFFF ID
+        bw.write_unabbrev(3, 10, &[]); // RET
+        bw.end_subblock(3, fn_pos);
+        bw.end_subblock(2, mod_pos);
+        let bc = bw.finish();
+        assert!(compile_dxil_to_spirv(
+            &bc,
+            "abs_id_oom_guard",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None
+        )
+        .is_err());
+    }
+
+    // Regression: `DEFINE_ABBREV` with `Array(Literal(0))` amplification attempt must reject cleanly.
+    {
+        let mut bw = BitcodeWriter::new();
+        let mod_pos = bw.enter_subblock(2, 8, 3);
+        // DEFINE_ABBREV: 3 ops => Literal(1), Array(Literal(0))
+        bw.write_bits(2, 3); // DEFINE_ABBREV
+        bw.write_vbr(3, 5); // num_ops = 3
+        bw.write_bits(1, 1); // op0 literal
+        bw.write_vbr(1, 8);
+        bw.write_bits(0, 1); // op1 non-literal
+        bw.write_bits(3, 3); // Array
+        bw.write_bits(1, 1); // elem literal
+        bw.write_vbr(0, 8);
+        // Emit abbrev_id = 4 with len = 262_144
+        bw.write_bits(4, 3);
+        bw.write_vbr(262_144, 6);
+        bw.end_subblock(2, mod_pos);
+        let bc = bw.finish();
+        assert!(compile_dxil_to_spirv(
+            &bc,
+            "array_lit_amp",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None
+        )
+        .is_err());
+    }
+
+    for iter in 0..1100usize {
+        let mutated_dxbc = if iter % 6 == 0 {
+            rng.random_bytes(512)
+        } else {
+            let seed = &dxil_dxbc_seeds[rng.next_usize(dxil_dxbc_seeds.len())];
+            rng.mutate_bytes(seed)
+        };
+
+        let _ = compile_dxil_to_spirv(
+            &mutated_dxbc,
+            "fuzz_dxil",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        );
+        let _ = inspect_dxil_library_entries(&mutated_dxbc);
+        let _ = compile_dxil_library_entry_to_spirv(
+            &mutated_dxbc,
+            "RayGen",
+            &BTreeMap::new(),
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        );
+        if let Ok(c) = parse_dxbc_container(&mutated_dxbc) {
+            let _ = extract_dxil_spirv_bindings_and_wg(&c);
+            if let Ok(lowered) =
+                lower_dxil_container_to_spirv(&c, "fuzz_dxil", WaveTarget::Wave32, None)
+            {
+                validate_spirv(&lowered.spirv.words).expect("lowered DXIL SPIR-V must validate");
+            }
+        }
+
+        if !raw_bitcode_seeds.is_empty() {
+            let bc = if iter % 5 == 0 {
+                let mut v = vec![0x42, 0x43, 0xC0, 0xDE];
+                v.extend_from_slice(&rng.random_bytes(256));
+                v
+            } else {
+                let seed = &raw_bitcode_seeds[rng.next_usize(raw_bitcode_seeds.len())];
+                rng.mutate_bytes(seed)
+            };
+            let _ = compile_dxil_to_spirv(
+                &bc,
+                "fuzz_raw_bc",
+                WaveTarget::Wave64,
+                None,
+                (0, 0, 0),
+                None,
+            );
+            let _ = inspect_dxil_library_entries(&bc);
+            if iter % 3 == 0 {
+                let wrapped = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 0, &bc);
+                let dxbc = build_synthetic_dxbc_with_chunk(b"DXIL", &wrapped);
+                let _ = compile_dxbc_to_spirv(
+                    &dxbc,
+                    "fuzz_wrapped",
+                    WaveTarget::Wave32,
+                    None,
+                    (0, 0, 0),
+                    None,
+                );
+            }
+        }
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 3.0,
+        "DXIL stress took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn alsc_shader_cache_boundary_smoke_and_corruption_stress() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1340_0004_A15C_7777);
+    let tmp = TempTestDir::new("alsc");
+    let cache = LocalShaderCache::new(&tmp.path).expect("create local shader cache");
+
+    // 1. Empty / boundary `ALZ1` codec & CRC32 checks.
+    assert_eq!(crc32_ieee(&[]), 0);
+    let empty_lz = compress_lz_bytes(&[]);
+    assert!(empty_lz.is_empty());
+    assert_eq!(
+        decompress_lz_bytes(&empty_lz, 0).expect("empty ALZ1"),
+        Vec::<u8>::new()
+    );
+    assert!(decompress_lz_bytes(&empty_lz, 1).is_err());
+    assert!(decompress_lz_bytes(&[0x00], 0).is_err());
+    assert!(decompress_lz_bytes(&[0x00, 0x41], usize::MAX).is_err());
+    assert!(decompress_lz_bytes(&[0x80, 0x00, 0x00], 100_000_000).is_err());
+
+    // 2. Raw (`ALSC_CODEC_RAW`) roundtrip via incompressible SPIR-V.
+    let raw_words = build_raw_incompressible_spirv(&mut rng);
+    let raw_key = ShaderCacheBytesKeyInput {
+        source_tag: "RAW-SMOKE",
+        source_bytes: b"raw_smoke_seed",
+        wave_target: WaveTarget::Wave32,
+        compiler_version: DEFAULT_COMPILER_VERSION,
+        device_vendor_id: 0x10DE,
+        device_id: 0x2803,
+        driver_version: 100,
+    };
+    let raw_cold = cache
+        .load_or_compile_bytes("raw_smoke", &raw_key, None, || {
+            let val = validate_spirv(&raw_words)?;
+            Ok((10, raw_words.clone(), val))
+        })
+        .expect("raw cold compile");
+    assert!(!raw_cold.cache_hit);
+    assert_eq!(raw_cold.compression_codec, ALSC_CODEC_RAW);
+    let raw_warm = cache
+        .load_or_compile_bytes("raw_smoke", &raw_key, None, || {
+            unreachable!("warm raw hit should not recompile")
+        })
+        .expect("raw warm reload");
+    assert!(raw_warm.cache_hit);
+    assert_eq!(raw_warm.compression_codec, ALSC_CODEC_RAW);
+    assert_eq!(raw_warm.spirv_words, raw_words);
+
+    // 3. `ALZ1` (`ALSC_CODEC_LZ`) roundtrip via RDNA2 shader compilation.
+    let rdna_words = build_rdna2_ubo_compute_program();
+    let rdna_bindings = m4_ubo_compute_bindings();
+    let lz_key = ShaderCacheKeyInput {
+        rdna2_words: &rdna_words,
+        stage: ShaderStage::Compute,
+        wave_target: WaveTarget::Wave32,
+        workgroup_size: [64, 1, 1],
+        bindings: &rdna_bindings,
+        stage_inputs: &[],
+        compiler_version: DEFAULT_COMPILER_VERSION,
+        device_vendor_id: 0x10DE,
+        device_id: 0x2803,
+        driver_version: 200,
+    };
+    let lz_cold = cache
+        .load_or_compile("lz_smoke", &lz_key, None)
+        .expect("lz cold compile");
+    assert!(!lz_cold.cache_hit);
+    assert_eq!(lz_cold.compression_codec, ALSC_CODEC_LZ);
+    let lz_warm = cache
+        .load_or_compile("lz_smoke", &lz_key, None)
+        .expect("lz warm hit");
+    assert!(lz_warm.cache_hit);
+    assert_eq!(lz_warm.spirv_words, lz_cold.spirv_words);
+
+    let orig_alsc = fs::read(&lz_cold.entry_path).expect("read valid ALSC file");
+    assert_eq!(&orig_alsc[0..4], &SHADER_CACHE_MAGIC);
+
+    // 4. Boundary corruption cases: empty payload, truncated trailer/header, bad SHA-256,
+    //    version mismatch (both raw and re-signed SHA-256), and `0xFFFF_FFFF` header fields.
+    let resign_alsc = |mut buf: Vec<u8>| -> Vec<u8> {
+        if buf.len() >= 32 {
+            let body_end = buf.len() - 32;
+            let digest = sha256(&buf[..body_end]);
+            buf[body_end..].copy_from_slice(&digest);
+        }
+        buf
+    };
+
+    let mut corrupt_cases: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        orig_alsc[..1].to_vec(),
+        orig_alsc[..71].to_vec(),
+        orig_alsc[..72].to_vec(),
+        orig_alsc[..orig_alsc.len() - 32].to_vec(),
+        orig_alsc[..orig_alsc.len() - 1].to_vec(),
+        {
+            // Bad SHA-256 trailer
+            let mut b = orig_alsc.clone();
+            let last = b.len() - 1;
+            b[last] ^= 0x5A;
+            b
+        },
+        {
+            // Version mismatch (with forged valid SHA-256)
+            let mut b = orig_alsc.clone();
+            b[4..8].copy_from_slice(&(SHADER_CACHE_VERSION + 1).to_le_bytes());
+            resign_alsc(b)
+        },
+        {
+            // word_count = 4 (< 5-word SPIR-V header)
+            let mut b = orig_alsc.clone();
+            b[52..56].copy_from_slice(&4u32.to_le_bytes());
+            resign_alsc(b)
+        },
+        {
+            // word_count = 0xFFFF_FFFF
+            let mut b = orig_alsc.clone();
+            b[52..56].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            resign_alsc(b)
+        },
+        {
+            // stored_len = 0xFFFF_FFFF
+            let mut b = orig_alsc.clone();
+            b[56..60].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            resign_alsc(b)
+        },
+        {
+            // unsupported codec tag = 99
+            let mut b = orig_alsc.clone();
+            b[60..64].copy_from_slice(&99u32.to_le_bytes());
+            resign_alsc(b)
+        },
+    ];
+
+    for bad in corrupt_cases.drain(..) {
+        fs::write(&lz_cold.entry_path, &bad).expect("write corrupt ALSC");
+        let healed = cache
+            .load_or_compile("lz_smoke", &lz_key, None)
+            .expect("corrupt ALSC must auto-evict and heal");
+        assert!(!healed.cache_hit);
+        assert!(healed.evicted_corrupt);
+        assert_eq!(healed.spirv_words, lz_cold.spirv_words);
+    }
+
+    // 5. `splitmix64` mutation stress on `ALSC` disk entries and `ALZ1` compressed streams.
+    for iter in 0..120usize {
+        let mut mutated = rng.mutate_bytes(&orig_alsc);
+        if iter % 4 == 0 && mutated.len() >= 105 {
+            // Periodically re-sign SHA-256 so parser reaches inner CRC / codec / SPIR-V checks.
+            mutated = resign_alsc(mutated);
+        }
+        fs::write(&lz_cold.entry_path, &mutated).expect("write mutated ALSC");
+        let recovered = cache
+            .load_or_compile("lz_smoke", &lz_key, None)
+            .expect("mutated ALSC must never panic or poison cache");
+        assert_eq!(recovered.spirv_words, lz_cold.spirv_words);
+    }
+
+    let valid_lz = compress_lz_bytes(&[0xAA, 0xBB, 0xAA, 0xBB, 0xAA, 0xBB, 0xAA, 0xBB, 1, 2, 3, 4]);
+    for iter in 0..2000usize {
+        let stream = if iter % 3 == 0 {
+            rng.random_bytes(128)
+        } else {
+            rng.mutate_bytes(&valid_lz)
+        };
+        let expected_len = match iter % 5 {
+            0 => 0,
+            1 => 12,
+            2 => 64,
+            3 => 4096,
+            _ => usize::MAX,
+        };
+        let _ = decompress_lz_bytes(&stream, expected_len);
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 3.0,
+        "ALSC/ALZ1 stress took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn spirv_rdna2_and_hlsl_mutation_stress() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1340_0005_51A2_D4A2);
+
+    let spirv_seed = compile_m4_compute_alu_shader(WaveTarget::Wave32, None)
+        .expect("compute alu compiles")
+        .spirv
+        .words;
+    let rdna_seed = build_rdna2_compute_alu_program();
+    let rdna_bindings = m4_ubo_compute_bindings();
+
+    // Explicit SPIR-V word-count=0 and huge-bound traps.
+    let mut bad_spv = spirv_seed.clone();
+    bad_spv[5] = 0; // wc = 0
+    assert!(validate_spirv(&bad_spv).is_err());
+    shift_spirv_bindings(&mut bad_spv, 10);
+    let mut huge_wc_spv = spirv_seed.clone();
+    huge_wc_spv[5] = 0xFFFF_0011;
+    assert!(validate_spirv(&huge_wc_spv).is_err());
+    assert!(validate_tessellation_spirv(&spirv_seed).is_err());
+
+    for iter in 0..1000usize {
+        // Mutate SPIR-V words.
+        let mut spv = spirv_seed.clone();
+        let edits = 1 + rng.next_usize(4);
+        for _ in 0..edits {
+            if !spv.is_empty() {
+                let idx = rng.next_usize(spv.len());
+                spv[idx] = match rng.next_usize(4) {
+                    0 => 0,
+                    1 => 0xFFFF_FFFF,
+                    2 => spv[idx] ^ (1u32 << rng.next_usize(32)),
+                    _ => rng.next_u32(),
+                };
+            }
+        }
+        if iter % 8 == 0 {
+            let cut = rng.next_usize(spv.len() + 1);
+            spv.truncate(cut);
+        }
+        let _ = validate_spirv(&spv);
+        let _ = validate_tessellation_spirv(&spv);
+        shift_spirv_bindings(&mut spv, 16);
+        transform_spirv_bindings(&mut spv, |b| b.wrapping_add(1));
+
+        // Mutate RDNA2 machine words.
+        let mut rwords = if iter % 5 == 0 {
+            let len = rng.next_usize(32);
+            (0..len).map(|_| rng.next_u32()).collect()
+        } else {
+            let mut w = rdna_seed.clone();
+            let flips = 1 + rng.next_usize(3);
+            for _ in 0..flips {
+                let idx = rng.next_usize(w.len());
+                w[idx] ^= rng.next_u32();
+            }
+            if iter % 7 == 0 {
+                w.truncate(rng.next_usize(w.len() + 1));
+            }
+            w
+        };
+        if let Ok(insns) = Rdna2Decoder::decode(&rwords) {
+            let _ = lift_rdna2_to_ir(
+                "fuzz_rdna",
+                ShaderStage::Compute,
+                [64, 1, 1],
+                rdna_bindings.clone(),
+                &insns,
+            );
+        }
+        let _ = compile_rdna2_to_spirv(
+            "fuzz_rdna",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            rdna_bindings.clone(),
+            &rwords,
+            WaveTarget::Wave32,
+            None,
+        );
+        rwords.clear();
+    }
+
+    // HLSL preprocessor / parser / lowerer stress.
+    let hlsl_seed =
+        b"#define K 2.0f\nfloat4 Main(float4 p : SV_Position) : SV_Target { return p * K; }\n";
+    let defs = [HlslDefine {
+        name: "EXTRA".to_owned(),
+        value: "1".to_owned(),
+    }];
+    for iter in 0..400usize {
+        let raw = if iter % 4 == 0 {
+            rng.random_bytes(160)
+        } else {
+            rng.mutate_bytes(hlsl_seed)
+        };
+        let src = String::from_utf8_lossy(&raw);
+        let _ = compile_hlsl_to_dxbc(
+            &src,
+            &HlslCompileOptions {
+                source_name: "fuzz.hlsl",
+                entry_point: "Main",
+                target: if iter % 2 == 0 { "ps_5_0" } else { "cs_5_0" },
+                defines: &defs,
+                flags: 0,
+            },
+        );
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 3.0,
+        "SPIR-V/RDNA2/HLSL stress took {:?}",
+        start.elapsed()
+    );
+}
