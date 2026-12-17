@@ -8,6 +8,7 @@ pub mod apiset;
 pub mod delay_import;
 pub mod pdata_isa;
 pub mod reloc;
+pub mod resources;
 pub mod tls;
 
 pub use apiset::{
