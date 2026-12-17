@@ -1090,7 +1090,8 @@ impl GodotKernel32FinalState {
                                 return 0;
                             }
                             PROGRESS_QUIET => quiet = true,
-                            PROGRESS_CONTINUE | _ => {}
+                            PROGRESS_CONTINUE => {}
+                            _ => {}
                         }
                     }
                 }
@@ -2409,9 +2410,8 @@ fn validate_symlink_target(
         return Err(ERROR_ACCESS_DENIED);
     }
     let norm = trimmed.replace('\\', "/");
-    let looks_drive_abs = norm.as_bytes().len() >= 2
-        && norm.as_bytes()[0].is_ascii_alphabetic()
-        && norm.as_bytes()[1] == b':';
+    let looks_drive_abs =
+        norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':';
     if looks_drive_abs || norm.starts_with('/') {
         let Ok((_, target_host)) = resolve_guest_in_vfs(vfs, trimmed) else {
             return Err(ERROR_ACCESS_DENIED);

@@ -3056,7 +3056,7 @@ mod tests {
         assert_eq!(st.is_zoomed(invalid), 0);
         assert_eq!(st.last_error(), ERROR_INVALID_WINDOW_HANDLE);
 
-        assert!(windows.show_window(child_u64, SW_SHOWNORMAL, &rec) == false);
+        assert!(!windows.show_window(child_u64, SW_SHOWNORMAL, &rec));
         assert_eq!(st.is_window_visible(child), 1);
         let _ = windows.show_window(child_u64, SW_HIDE, &rec);
         assert_eq!(st.is_window_visible(child), 0);
