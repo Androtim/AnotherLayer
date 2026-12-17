@@ -135,6 +135,10 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: u32 = 1_00
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 = 1_000_150_013;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayQueryFeaturesKHR.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayTracingPipelineFeaturesKHR.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR: u32 = 1_000_347_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayTracingPipelinePropertiesKHR.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR: u32 = 1_000_347_001;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceConditionalRenderingFeaturesEXT.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: u32 = 1_000_081_001;
 
@@ -163,6 +167,7 @@ pub(crate) const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
 pub(crate) const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x0000_0004;
+pub(crate) const VK_IMAGE_USAGE_STORAGE_BIT: VkFlags = 0x0000_0008;
 pub(crate) const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: VkFlags = 0x0000_0010;
 pub(crate) const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: VkFlags = 0x0000_0020;
 pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
@@ -505,6 +510,31 @@ pub(crate) struct VkPhysicalDeviceRayQueryFeaturesKHR {
     pub(crate) s_type: u32,
     pub(crate) p_next: *mut c_void,
     pub(crate) ray_query: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceRayTracingPipelineFeaturesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) ray_tracing_pipeline: VkBool32,
+    pub(crate) ray_tracing_pipeline_shader_group_handle_capture_replay: VkBool32,
+    pub(crate) ray_tracing_pipeline_shader_group_handle_capture_replay_mixed: VkBool32,
+    pub(crate) ray_tracing_pipeline_trace_rays_indirect: VkBool32,
+    pub(crate) ray_traversal_primitive_culling: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceRayTracingPipelinePropertiesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) shader_group_handle_size: u32,
+    pub(crate) max_ray_recursion_depth: u32,
+    pub(crate) max_shader_group_stride: u32,
+    pub(crate) shader_group_base_alignment: u32,
+    pub(crate) shader_group_handle_capture_replay_size: u32,
+    pub(crate) max_ray_dispatch_invocation_count: u32,
+    pub(crate) shader_group_handle_alignment: u32,
+    pub(crate) max_ray_hit_attribute_size: u32,
 }
 
 #[repr(C)]
@@ -1455,6 +1485,10 @@ pub struct VulkanAdapterInfo {
     pub compute_timestamp_valid_bits: u32,
     pub transfer_timestamp_valid_bits: u32,
     pub ray_tracing_supported: bool,
+    pub rt_shader_group_handle_size: u32,
+    pub rt_shader_group_base_alignment: u32,
+    pub rt_shader_group_handle_alignment: u32,
+    pub rt_max_ray_recursion_depth: u32,
     pub vk_khr_swapchain: bool,
     pub vk_ext_hdr_metadata: bool,
     pub draw_indirect_count: bool,
@@ -1709,8 +1743,11 @@ pub(crate) fn inspect_physical_device(
 
     // Subgroup size properties are only filled in when the driver supports them; zero means
     // "not reported" (e.g. no VK_EXT_subgroup_size_control).
+    let mut rt_pipe_props: VkPhysicalDeviceRayTracingPipelinePropertiesKHR = unsafe { zeroed() };
+    rt_pipe_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
     let mut sg_ctrl_props: VkPhysicalDeviceSubgroupSizeControlProperties = unsafe { zeroed() };
     sg_ctrl_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+    sg_ctrl_props.p_next = (&raw mut rt_pipe_props).cast();
     let mut sg_props: VkPhysicalDeviceSubgroupProperties = unsafe { zeroed() };
     sg_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
     sg_props.p_next = (&raw mut sg_ctrl_props).cast();
@@ -1724,9 +1761,13 @@ pub(crate) fn inspect_physical_device(
     let mut cond_feats: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
     cond_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
 
+    let mut rt_pipe_feats: VkPhysicalDeviceRayTracingPipelineFeaturesKHR = unsafe { zeroed() };
+    rt_pipe_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+    rt_pipe_feats.p_next = (&raw mut cond_feats).cast();
+
     let mut rq_feats: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { zeroed() };
     rq_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-    rq_feats.p_next = (&raw mut cond_feats).cast();
+    rq_feats.p_next = (&raw mut rt_pipe_feats).cast();
 
     let mut accel_feats: VkPhysicalDeviceAccelerationStructureFeaturesKHR = unsafe { zeroed() };
     accel_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
@@ -1790,6 +1831,10 @@ pub(crate) fn inspect_physical_device(
         && has_ext("VK_KHR_deferred_host_operations")
         && accel_feats.acceleration_structure == VK_TRUE
         && rq_feats.ray_query == VK_TRUE;
+    let ray_tracing_pipeline = ray_tracing_supported
+        && has_ext("VK_KHR_ray_tracing_pipeline")
+        && has_ext("VK_KHR_pipeline_library")
+        && rt_pipe_feats.ray_tracing_pipeline == VK_TRUE;
     let subgroup_size_control =
         vk13.subgroup_size_control == VK_TRUE || has_ext("VK_EXT_subgroup_size_control");
     let conditional_rendering =
@@ -1809,6 +1854,7 @@ pub(crate) fn inspect_physical_device(
         memory_priority,
         pageable_device_local_memory,
         ray_query,
+        ray_tracing_pipeline,
         subgroup_size_control,
         subgroup_size: sg_props.subgroup_size,
         min_subgroup_size: sg_ctrl_props.min_subgroup_size,
@@ -1939,6 +1985,26 @@ pub(crate) fn inspect_physical_device(
         compute_timestamp_valid_bits,
         transfer_timestamp_valid_bits,
         ray_tracing_supported,
+        rt_shader_group_handle_size: if ray_tracing_pipeline {
+            rt_pipe_props.shader_group_handle_size
+        } else {
+            0
+        },
+        rt_shader_group_base_alignment: if ray_tracing_pipeline {
+            rt_pipe_props.shader_group_base_alignment
+        } else {
+            0
+        },
+        rt_shader_group_handle_alignment: if ray_tracing_pipeline {
+            rt_pipe_props.shader_group_handle_alignment
+        } else {
+            0
+        },
+        rt_max_ray_recursion_depth: if ray_tracing_pipeline {
+            rt_pipe_props.max_ray_recursion_depth
+        } else {
+            0
+        },
         vk_khr_swapchain,
         vk_ext_hdr_metadata,
         draw_indirect_count: vk12.draw_indirect_count == VK_TRUE,
@@ -2544,10 +2610,15 @@ impl VulkanDevice {
         }
 
         let ray_tracing_enabled = adapter_info.ray_tracing_supported;
+        let rt_pipeline_enabled = adapter_info.capabilities.ray_tracing_pipeline;
         if ray_tracing_enabled {
             ext_names.push(c"VK_KHR_acceleration_structure".as_ptr().cast());
             ext_names.push(c"VK_KHR_ray_query".as_ptr().cast());
             ext_names.push(c"VK_KHR_deferred_host_operations".as_ptr().cast());
+            if rt_pipeline_enabled {
+                ext_names.push(c"VK_KHR_ray_tracing_pipeline".as_ptr().cast());
+                ext_names.push(c"VK_KHR_pipeline_library".as_ptr().cast());
+            }
             let mut ext_count = 0u32;
             let _ = unsafe {
                 (instance_fns.enumerate_device_extension_properties)(
@@ -2582,6 +2653,10 @@ impl VulkanDevice {
             }
         }
 
+        let mut rt_pipe_enable: VkPhysicalDeviceRayTracingPipelineFeaturesKHR = unsafe { zeroed() };
+        rt_pipe_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+        rt_pipe_enable.ray_tracing_pipeline = VkBool32::from(rt_pipeline_enabled);
+
         let mut rq_enable: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { zeroed() };
         rq_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
         rq_enable.ray_query = VkBool32::from(ray_tracing_enabled);
@@ -2598,6 +2673,10 @@ impl VulkanDevice {
         if adapter_info.conditional_rendering {
             cond_enable.p_next = vk13_next;
             vk13_next = (&raw mut cond_enable).cast();
+        }
+        if rt_pipeline_enabled {
+            rt_pipe_enable.p_next = vk13_next;
+            vk13_next = (&raw mut rt_pipe_enable).cast();
         }
         if ray_tracing_enabled {
             rq_enable.p_next = vk13_next;
@@ -2624,10 +2703,15 @@ impl VulkanDevice {
             vk12_avail.shader_sampled_image_array_non_uniform_indexing;
         vk12_enable.shader_storage_buffer_array_non_uniform_indexing =
             vk12_avail.shader_storage_buffer_array_non_uniform_indexing;
+        vk12_enable.shader_storage_image_array_non_uniform_indexing =
+            vk12_avail.shader_storage_image_array_non_uniform_indexing;
         vk12_enable.descriptor_binding_sampled_image_update_after_bind =
             VkBool32::from(adapter_info.capabilities.update_after_bind);
+        vk12_enable.descriptor_binding_storage_image_update_after_bind =
+            vk12_avail.descriptor_binding_storage_image_update_after_bind;
         vk12_enable.descriptor_binding_storage_buffer_update_after_bind =
             vk12_avail.descriptor_binding_storage_buffer_update_after_bind;
+        vk12_enable.scalar_block_layout = vk12_avail.scalar_block_layout;
         vk12_enable.descriptor_binding_partially_bound =
             VkBool32::from(adapter_info.capabilities.partially_bound);
         vk12_enable.descriptor_binding_variable_descriptor_count =
@@ -2662,6 +2746,9 @@ impl VulkanDevice {
             25, // vertexPipelineStoresAndAtomics
             26, // fragmentStoresAndAtomics
             28, // shaderImageGatherExtended
+            29, // shaderStorageImageExtendedFormats
+            31, // shaderStorageImageReadWithoutFormat
+            32, // shaderStorageImageWriteWithoutFormat
             33, // shaderUniformBufferArrayDynamicIndexing
             34, // shaderSampledImageArrayDynamicIndexing
             35, // shaderStorageBufferArrayDynamicIndexing

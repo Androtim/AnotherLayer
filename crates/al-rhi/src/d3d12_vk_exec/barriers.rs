@@ -53,6 +53,10 @@ pub(super) fn layout_stage_access_for_queue(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT,
         ),
+        (D3d12ExecQueueKind::Compute, super::ffi::VK_IMAGE_LAYOUT_GENERAL) => (
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT | super::ffi::VK_ACCESS_SHADER_WRITE_BIT,
+        ),
         (D3d12ExecQueueKind::Compute, _) => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0),
         (D3d12ExecQueueKind::Direct, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) => {
             (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)
@@ -74,6 +78,10 @@ pub(super) fn layout_stage_access_for_queue(
                 | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
                 | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT,
+        ),
+        (D3d12ExecQueueKind::Direct, super::ffi::VK_IMAGE_LAYOUT_GENERAL) => (
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_ACCESS_SHADER_READ_BIT | super::ffi::VK_ACCESS_SHADER_WRITE_BIT,
         ),
         (D3d12ExecQueueKind::Direct, _) => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0),
     }

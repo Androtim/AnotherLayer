@@ -21,6 +21,12 @@ pub enum ShaderStage {
     Fragment,
     MergedVsHs,
     MergedVsGs,
+    RayGeneration,
+    Intersection,
+    AnyHit,
+    ClosestHit,
+    Miss,
+    Callable,
 }
 
 /// Tag annotating which de-merged stage owns an IR instruction.

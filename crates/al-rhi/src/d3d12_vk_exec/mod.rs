@@ -13,6 +13,7 @@ mod ffi;
 mod indirect;
 mod memory;
 mod pipelines;
+mod rt;
 mod submit;
 pub mod timestamps;
 mod types;
@@ -32,7 +33,9 @@ pub use types::{
     compile_shader_container_to_spirv, detect_shader_container_kind, D3d12ExecBatchResult,
     D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec,
     D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecResolvedBinding,
-    D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
+    D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
+    D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo,
+    D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
     D3d12ExecShaderBindingSpec, D3d12ShaderContainerKind, SwapchainEventTuple,
     GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
@@ -45,8 +48,9 @@ use descriptors::{BatchDescriptorPoolBudget, SamplerKey};
 use ffi::{
     D3d12VkFns, VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize,
     VkPipelineCache, VkSampler, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
-    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+    VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 };
 use memory::{GpuBufferRes, GpuHeapRes, GpuImageRes};
@@ -99,6 +103,10 @@ pub struct D3d12VkExecutor {
     inline_ubo_bufs: Vec<GpuBufferRes>,
     dummy_buf: Option<GpuBufferRes>,
     dummy_tex: Option<GpuImageRes>,
+    dummy_storage_tex: Option<GpuImageRes>,
+    rt_fns: rt::D3d12RtFns,
+    rt_pipelines: BTreeMap<u64, rt::CachedRtPipe>,
+    accel_structs: BTreeMap<(u64, u64), rt::GpuAccelStructRes>,
     default_sampler: VkSampler,
     pipeline_cache: VkPipelineCache,
     pipeline_cache_key: PipelineCacheDeviceKey,
@@ -186,6 +194,7 @@ impl D3d12VkExecutor {
         let disk_cache = ExecDiskCache::new(cache_dir.as_ref().to_path_buf());
         let pipeline_cache_key = PipelineCacheDeviceKey::from_vulkan_device(&vk_dev);
         let mut stats = ExecCacheStats::default();
+        let rt_fns = unsafe { rt::D3d12RtFns::load(&vk_dev) };
         let pipeline_cache =
             create_vk_pipeline_cache(&vk_dev, &fns, &disk_cache, &pipeline_cache_key, &mut stats);
 
@@ -213,6 +222,10 @@ impl D3d12VkExecutor {
             inline_ubo_bufs: Vec::new(),
             dummy_buf: None,
             dummy_tex: None,
+            dummy_storage_tex: None,
+            rt_fns,
+            rt_pipelines: BTreeMap::new(),
+            accel_structs: BTreeMap::new(),
             default_sampler: VK_NULL_HANDLE,
             pipeline_cache,
             pipeline_cache_key,
@@ -507,10 +520,22 @@ impl D3d12VkExecutor {
                         budget.add_fallback_slots(bindings);
                     }
                 }
+                D3d12ExecCommand::TraceRays {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(rp) = self.rt_pipelines.get(pso_id) {
+                        budget.add_layout(
+                            rp.layout.descriptor_counts,
+                            rp.layout.uses_update_after_bind,
+                        );
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                }
                 _ => {}
             }
         }
-        let pool_sizes = [
+        let mut pool_sizes = vec![
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 descriptor_count: budget.ubo_cnt.max(16),
@@ -527,7 +552,17 @@ impl D3d12VkExecutor {
                 ty: VK_DESCRIPTOR_TYPE_SAMPLER,
                 descriptor_count: budget.samp_cnt.max(16),
             },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptor_count: budget.storage_img_cnt.max(16),
+            },
         ];
+        if self.vk_dev.adapter_info().ray_tracing_supported {
+            pool_sizes.push(VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                descriptor_count: budget.as_cnt.max(4),
+            });
+        }
         let dp_ci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
@@ -698,6 +733,19 @@ impl Drop for D3d12VkExecutor {
                 (dfns.destroy_pipeline_layout)(dev, cp.layout.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, cp.layout.set_layout, ptr::null());
             }
+            for rp in self.rt_pipelines.values() {
+                (dfns.destroy_pipeline)(dev, rp.pipeline, ptr::null());
+                for &sm in &rp.shader_modules {
+                    (dfns.destroy_shader_module)(dev, sm, ptr::null());
+                }
+                (dfns.destroy_pipeline_layout)(dev, rp.layout.pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, rp.layout.set_layout, ptr::null());
+            }
+            if let Some(destroy_as) = self.rt_fns.destroy_as {
+                for as_res in self.accel_structs.values() {
+                    destroy_as(dev, as_res.handle, ptr::null());
+                }
+            }
             if self.pipeline_cache != VK_NULL_HANDLE {
                 (self.fns.destroy_pipeline_cache)(dev, self.pipeline_cache, ptr::null());
                 self.pipeline_cache = VK_NULL_HANDLE;
@@ -710,7 +758,10 @@ impl Drop for D3d12VkExecutor {
             for &s in self.samplers.values() {
                 (self.fns.destroy_sampler)(dev, s, ptr::null());
             }
-            if let Some(dt) = self.dummy_tex.take() {
+            for dt in [self.dummy_tex.take(), self.dummy_storage_tex.take()]
+                .into_iter()
+                .flatten()
+            {
                 for &v in dt.views.values() {
                     (dfns.destroy_image_view)(dev, v, ptr::null());
                 }
@@ -1550,7 +1601,7 @@ mod tests {
     {
         let mut cmp_budget = BatchDescriptorPoolBudget::default();
         for _ in 0..64 {
-            cmp_budget.add_layout([1, 2, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, 0], true);
+            cmp_budget.add_layout([1, 2, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, 0, 0, 0], true);
         }
         assert_eq!(cmp_budget.set_count, 64);
         assert_eq!(cmp_budget.ubo_cnt, 64);
@@ -1561,7 +1612,7 @@ mod tests {
 
         let mut gfx_budget = BatchDescriptorPoolBudget::default();
         for _ in 0..64 {
-            gfx_budget.add_layout([8, 0, 12, 4], false);
+            gfx_budget.add_layout([8, 0, 12, 4, 0, 0], false);
         }
         assert_eq!(gfx_budget.set_count, 64);
         assert_eq!(gfx_budget.ubo_cnt, 512);

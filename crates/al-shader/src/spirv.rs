@@ -159,8 +159,9 @@ const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadSwap (opcode 366)
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 
-// SPV_KHR_ray_query opcodes
+// SPV_KHR_ray_tracing / SPV_KHR_ray_query opcodes
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+const OP_TRACE_RAY_KHR: u16 = 4445;
 const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
 const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
@@ -183,6 +184,7 @@ const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
+const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
@@ -199,6 +201,12 @@ pub const EXEC_MODEL_VERTEX: u32 = 0;
 pub const EXEC_MODEL_GEOMETRY: u32 = 3;
 pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXEC_MODEL_RAY_GENERATION_KHR: u32 = 5313;
+pub const EXEC_MODEL_INTERSECTION_KHR: u32 = 5314;
+pub const EXEC_MODEL_ANY_HIT_KHR: u32 = 5315;
+pub const EXEC_MODEL_CLOSEST_HIT_KHR: u32 = 5316;
+pub const EXEC_MODEL_MISS_KHR: u32 = 5317;
+pub const EXEC_MODEL_CALLABLE_KHR: u32 = 5318;
 
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
@@ -2889,6 +2897,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_geometry_cap = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
+    let mut has_ray_tracing_cap = false;
+    let mut has_ray_tracing_ext = false;
     let mut has_non_uniform_cap = false;
     let mut has_runtime_desc_array_cap = false;
     let mut has_desc_indexing_ext = false;
@@ -2898,6 +2908,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_output_vertices = false;
     let mut uses_geometry_ops = false;
     let mut uses_ray_query = false;
+    let mut uses_ray_tracing = false;
+    let mut uses_accel_type = false;
     let mut uses_subgroup_ops = false;
     let mut uses_image_sampling = false;
     let mut uses_uniform_buffers = false;
@@ -2943,6 +2955,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_geometry_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
+                    } else if cap == CAP_RAY_TRACING_KHR {
+                        has_ray_tracing_cap = true;
                     } else if cap == CAP_GROUP_NON_UNIFORM
                         || cap == CAP_GROUP_NON_UNIFORM_VOTE
                         || cap == CAP_GROUP_NON_UNIFORM_ARITHMETIC
@@ -2974,6 +2988,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_EXTENSION => {
                 if ops == encode_spirv_string("SPV_KHR_ray_query").as_slice() {
                     has_ray_query_ext = true;
+                } else if ops == encode_spirv_string("SPV_KHR_ray_tracing").as_slice() {
+                    has_ray_tracing_ext = true;
                 } else if ops == encode_spirv_string("SPV_EXT_descriptor_indexing").as_slice() {
                     has_desc_indexing_ext = true;
                 }
@@ -3011,9 +3027,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
-            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
-            | OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
+            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR => {
                 uses_ray_query = true;
+            }
+            OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                uses_accel_type = true;
+            }
+            OP_TRACE_RAY_KHR => {
+                uses_ray_tracing = true;
             }
             OP_GROUP_NON_UNIFORM_ELECT
             | OP_GROUP_NON_UNIFORM_ALL
@@ -3255,6 +3276,32 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "RayQuery instructions require OpCapability RayQueryKHR and SPV_KHR_ray_query",
+        ));
+    }
+    if uses_accel_type
+        && !((has_ray_query_cap && has_ray_query_ext)
+            || (has_ray_tracing_cap && has_ray_tracing_ext))
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpTypeAccelerationStructureKHR requires RayQueryKHR or RayTracingKHR",
+        ));
+    }
+    let is_rt_model = matches!(
+        execution_model,
+        EXEC_MODEL_RAY_GENERATION_KHR
+            | EXEC_MODEL_INTERSECTION_KHR
+            | EXEC_MODEL_ANY_HIT_KHR
+            | EXEC_MODEL_CLOSEST_HIT_KHR
+            | EXEC_MODEL_MISS_KHR
+            | EXEC_MODEL_CALLABLE_KHR
+    );
+    if (uses_ray_tracing || (has_entry_point && is_rt_model))
+        && (!has_ray_tracing_cap || !has_ray_tracing_ext)
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "RayTracingKHR pipeline shaders require OpCapability RayTracingKHR and SPV_KHR_ray_tracing",
         ));
     }
     if uses_non_uniform_descriptors

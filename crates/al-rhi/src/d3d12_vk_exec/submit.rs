@@ -2,7 +2,7 @@
 //! and batch retirement for [`super::D3d12VkExecutor`].
 
 use super::barriers::transition_image_layout_for_queue;
-use super::descriptors::for_each_srv_texture_id;
+use super::descriptors::{for_each_srv_texture_id, for_each_storage_image_id};
 use super::ffi::{
     VkClearDepthStencilValue, VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy,
     VK_ATTACHMENT_LOAD_OP_LOAD, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT,
@@ -1230,6 +1230,65 @@ impl D3d12VkExecutor {
                     compute_dispatches += 1;
                     wrote_gpu_work = true;
                 }
+                D3d12ExecCommand::BuildRaytracingAs {
+                    dst_res_id,
+                    dst_offset,
+                    scratch_res_id,
+                    scratch_offset,
+                    inputs,
+                } => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
+                    self.record_build_raytracing_as(
+                        vk_cmd,
+                        (*dst_res_id, *dst_offset),
+                        (*scratch_res_id, *scratch_offset),
+                        inputs,
+                        &mut vk_barriers,
+                    )?;
+                    wrote_gpu_work = true;
+                }
+                D3d12ExecCommand::TraceRays {
+                    pso_id,
+                    bindings,
+                    raygen,
+                    miss,
+                    hit_group,
+                    callable,
+                    width,
+                    height,
+                    depth,
+                } => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
+                    self.record_trace_rays(
+                        vk_cmd,
+                        queue_kind,
+                        batch_pool,
+                        *pso_id,
+                        bindings,
+                        raygen,
+                        miss,
+                        hit_group,
+                        callable,
+                        *width,
+                        *height,
+                        *depth,
+                        &mut vk_barriers,
+                    )?;
+                    compute_dispatches += 1;
+                    wrote_gpu_work = true;
+                }
                 D3d12ExecCommand::DrawInstanced {
                     pso_id, bindings, ..
                 }
@@ -1630,6 +1689,20 @@ impl D3d12VkExecutor {
         bindings: &[D3d12ExecBoundSlot],
         vk_barriers: &mut usize,
     ) -> Result<(), AlError> {
+        let mut uav_ids = Vec::new();
+        for_each_storage_image_id(bindings, |id| uav_ids.push(id));
+        for rid in uav_ids {
+            if let Some(img) = self.images.get_mut(&rid) {
+                transition_image_layout_for_queue(
+                    &self.vk_dev,
+                    vk_cmd,
+                    img,
+                    super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+                    queue_kind,
+                    vk_barriers,
+                );
+            }
+        }
         let mut srv_ids = Vec::new();
         for_each_srv_texture_id(bindings, |id| srv_ids.push(id));
         self.transition_srv_textures_to_shader_read(vk_cmd, queue_kind, &srv_ids, vk_barriers);

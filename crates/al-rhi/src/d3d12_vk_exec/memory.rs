@@ -62,6 +62,7 @@ impl D3d12VkExecutor {
         &self,
         size_bytes: u64,
     ) -> Result<(VkBuffer, VkMemoryRequirements), AlError> {
+        let info = self.vk_dev.adapter_info();
         let mut usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
             | VK_BUFFER_USAGE_TRANSFER_DST_BIT
             | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
@@ -69,6 +70,17 @@ impl D3d12VkExecutor {
             | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        if info.capabilities.buffer_device_address {
+            usage |= super::ffi::VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        }
+        if info.ray_tracing_supported {
+            usage |=
+                super::ffi::VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+                    | super::ffi::VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+        }
+        if info.capabilities.ray_tracing_pipeline {
+            usage |= super::ffi::VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
+        }
         if self.vk_dev.supports_conditional_rendering() {
             usage |= super::ffi::VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
         }
@@ -121,8 +133,13 @@ impl D3d12VkExecutor {
             | VK_IMAGE_USAGE_SAMPLED_BIT;
         if effective_depth {
             usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-        } else if is_rtv || matches!(vk_format, 37 | 43 | 44 | 97 | 100 | 109) {
-            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        } else {
+            if is_rtv || matches!(vk_format, 37 | 43 | 44 | 97 | 100 | 109) {
+                usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            }
+            if matches!(vk_format, 37 | 97 | 98 | 100 | 109) {
+                usage |= crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT;
+            }
         }
         let (sharing_mode, qf_count, qf_ptr) = self.sharing_mode_params();
         let ci = VkImageCreateInfo {
@@ -246,9 +263,25 @@ impl D3d12VkExecutor {
                 )
             })?;
         let alloc_size = spec.size_bytes.max(65_536);
+        let flags_info = super::rt::VkMemoryAllocateFlagsInfo {
+            s_type: super::ffi::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            p_next: ptr::null(),
+            flags: super::ffi::VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            device_mask: 0,
+        };
+        let p_next = if self
+            .vk_dev
+            .adapter_info()
+            .capabilities
+            .buffer_device_address
+        {
+            (&raw const flags_info).cast()
+        } else {
+            ptr::null()
+        };
         let ai = VkMemoryAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next: ptr::null(),
+            p_next,
             allocation_size: alloc_size,
             memory_type_index,
         };
@@ -326,9 +359,27 @@ impl D3d12VkExecutor {
         let _ = self.wait_all_pending_submissions();
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
-        if self.buffers.contains_key(&res_id) || self.images.contains_key(&res_id) {
+        let as_keys: Vec<(u64, u64)> = self
+            .accel_structs
+            .keys()
+            .copied()
+            .filter(|(rid, _)| *rid == res_id)
+            .collect();
+        if self.buffers.contains_key(&res_id)
+            || self.images.contains_key(&res_id)
+            || !as_keys.is_empty()
+        {
             unsafe {
                 (dfns.device_wait_idle)(dev);
+            }
+        }
+        for key in as_keys {
+            if let Some(as_res) = self.accel_structs.remove(&key) {
+                if let Some(destroy_as) = self.rt_fns.destroy_as {
+                    unsafe {
+                        destroy_as(dev, as_res.handle, ptr::null());
+                    }
+                }
             }
         }
         if let Some(b) = self.buffers.remove(&res_id) {
@@ -420,9 +471,25 @@ impl D3d12VkExecutor {
                             ));
                         }
                     };
+                let flags_info = super::rt::VkMemoryAllocateFlagsInfo {
+                    s_type: super::ffi::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                    p_next: ptr::null(),
+                    flags: super::ffi::VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                    device_mask: 0,
+                };
+                let p_next = if self
+                    .vk_dev
+                    .adapter_info()
+                    .capabilities
+                    .buffer_device_address
+                {
+                    (&raw const flags_info).cast()
+                } else {
+                    ptr::null()
+                };
                 let ai = VkMemoryAllocateInfo {
                     s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                    p_next: ptr::null(),
+                    p_next,
                     allocation_size: reqs.size.max(alloc_bytes),
                     memory_type_index: mem_idx,
                 };

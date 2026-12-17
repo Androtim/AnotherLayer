@@ -36,9 +36,11 @@ pub use dxbc::{
     DXIL_LLVM_BITCODE_MAGIC, DXIL_PROGRAM_MAGIC,
 };
 pub use dxil::{
-    build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc,
-    compile_dxil_to_spirv, extract_dxil_spirv_bindings_and_wg, lower_dxil_container_to_spirv,
-    wrap_bitcode_as_dxil_chunk, BitcodeWriter, LoweredDxilShader,
+    build_m10_dxil_raytracing_lib_dxbc, build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc,
+    build_m8_dxil_vertex_dxbc, compile_dxil_library_entry_to_spirv, compile_dxil_to_spirv,
+    extract_dxil_spirv_bindings_and_wg, inspect_dxil_library_entries,
+    lower_dxil_container_to_spirv, wrap_bitcode_as_dxil_chunk, BitcodeWriter, DxilLibraryEntryDesc,
+    LoweredDxilShader,
 };
 pub use hlsl::{compile_hlsl_to_dxbc, HlslCompileError, HlslCompileOptions, HlslDefine};
 pub use sm5_spirv::{
@@ -94,9 +96,11 @@ pub use spirv::{
     reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
     shift_spirv_bindings, validate_spirv, CompiledRdna2Shader, M6WaveBallotReference,
     M7BitfieldFrexpLdexpReference, M7DepthGatherReference, SpirvCompileResult,
-    SpirvValidationReport, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX,
-    M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES, M6_WAVE_BALLOT_THRESHOLD,
-    SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    SpirvValidationReport, EXEC_MODEL_ANY_HIT_KHR, EXEC_MODEL_CALLABLE_KHR,
+    EXEC_MODEL_CLOSEST_HIT_KHR, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE,
+    EXEC_MODEL_INTERSECTION_KHR, EXEC_MODEL_MISS_KHR, EXEC_MODEL_RAY_GENERATION_KHR,
+    EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES,
+    M6_WAVE_BALLOT_THRESHOLD, SPIRV_MAGIC, SPIRV_VERSION_1_5,
 };
 
 #[cfg(test)]

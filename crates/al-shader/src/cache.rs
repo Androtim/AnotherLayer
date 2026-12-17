@@ -940,6 +940,12 @@ const fn stage_tag(stage: ShaderStage) -> u8 {
         ShaderStage::Fragment => 6,
         ShaderStage::MergedVsHs => 7,
         ShaderStage::MergedVsGs => 8,
+        ShaderStage::RayGeneration => 9,
+        ShaderStage::Intersection => 10,
+        ShaderStage::AnyHit => 11,
+        ShaderStage::ClosestHit => 12,
+        ShaderStage::Miss => 13,
+        ShaderStage::Callable => 14,
     }
 }
 

@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Real Engine Frontier — Heavy 3D & Async-Compute Microsoft DX12 Apps (nBodyGravity, PredicationQueries & SmallResources) Live Over Vulkan 1.4 on Windows & Linux (Entries #49–#51)",
-      "stage": "Build 2 Real Engine & Async-Compute DirectX 12 Frontier Verified (Entries #49–#51)",
+      "title": "Day 3: Build 2 Landmark — Hardware DXR Ray Tracing (HelloWorld & SimpleLighting) + 11 DirectX 12 Apps Live Over Vulkan 1.4 (Entries #49–#52)",
+      "stage": "Build 2 Real Hardware DXR 1.0/1.1 Ray Tracing & Engine Frontier Verified (Entries #49–#52)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

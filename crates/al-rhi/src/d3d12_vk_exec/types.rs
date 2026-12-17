@@ -144,13 +144,15 @@ pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32
         al_shader::DxbcBindingKind::BindlessSamplerArray => 7,
         al_shader::DxbcBindingKind::TextureSrvArray => 8,
         al_shader::DxbcBindingKind::UavCounter => 9,
+        al_shader::DxbcBindingKind::StorageImage => 10,
+        al_shader::DxbcBindingKind::AccelerationStructure => 11,
     }
 }
 
 /// Set 0 SPIR-V binding declaration extracted from compiled DXBC/DXIL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct D3d12ExecShaderBindingSpec {
-    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr, 8=TexSRVArray, 9=UavCounter
+    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr, 8=TexSRVArray, 9=UavCounter, 10=StorageImage, 11=AccelerationStructure
     pub register: u32,
     pub spirv_binding: u32,
 }
@@ -386,6 +388,14 @@ pub enum D3d12ExecResolvedBinding {
         offset: u64,
         size: u64,
     },
+    StorageImage {
+        resource_id: u64,
+        mip_slice: u32,
+    },
+    AccelerationStructure {
+        resource_id: u64,
+        offset: u64,
+    },
     Sampler {
         filter: u32,
         address_u: u32,
@@ -400,11 +410,92 @@ pub enum D3d12ExecResolvedBinding {
     DescriptorArray(Vec<(u32, D3d12ExecResolvedBinding)>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D3d12ExecRtShaderStage {
+    RayGeneration,
+    Miss,
+    ClosestHit,
+    AnyHit,
+    Intersection,
+    Callable,
+}
+
+#[derive(Debug, Clone)]
+pub struct D3d12ExecRtShaderSpec {
+    pub export_name: String,
+    pub stage: D3d12ExecRtShaderStage,
+    pub spirv: Vec<u32>,
+    pub bindings: Vec<D3d12ExecShaderBindingSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct D3d12ExecRtHitGroupSpec {
+    pub name: String,
+    /// `0` = Triangles (`VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR`),
+    /// `1` = Procedural (`VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR`).
+    pub group_type: u32,
+    pub closest_hit_export: Option<String>,
+    pub any_hit_export: Option<String>,
+    pub intersection_export: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct D3d12ExecRtPsoSpec {
+    pub id: u64,
+    pub shaders: Vec<D3d12ExecRtShaderSpec>,
+    pub hit_groups: Vec<D3d12ExecRtHitGroupSpec>,
+    pub max_recursion_depth: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct D3d12ExecRtTriangleGeomSpec {
+    pub vertex_res_id: u64,
+    pub vertex_offset: u64,
+    pub vertex_count: u32,
+    pub vertex_stride: u32,
+    /// DXGI_FORMAT (`2` = R32G32B32A32_FLOAT, `6` = R32G32B32_FLOAT).
+    pub vertex_format: u32,
+    pub index_res_id: Option<u64>,
+    pub index_offset: u64,
+    pub index_count: u32,
+    /// DXGI_FORMAT (`57` = R16_UINT, `42` = R32_UINT, `0` = none).
+    pub index_format: u32,
+    pub opaque: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum D3d12ExecRtAsInputs {
+    BottomLevelTriangles(Vec<D3d12ExecRtTriangleGeomSpec>),
+    TopLevelInstances {
+        instance_buf_id: u64,
+        instance_buf_offset: u64,
+        instance_count: u32,
+        /// Resolved `(blas_res_id, blas_offset)` for each TLAS instance whose guest D3D12
+        /// `AccelerationStructure` VA must be translated to a Vulkan BLAS device address.
+        instance_blas_targets: Vec<(u64, u64)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d12ExecRtPrebuildInfo {
+    pub result_data_max_size_bytes: u64,
+    pub scratch_data_size_bytes: u64,
+    pub update_scratch_data_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d12ExecRtDispatchTableRegion {
+    pub res_id: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub stride: u64,
+}
+
 /// Pre-resolved binding entry for one Set 0 SPIR-V binding slot.
 #[derive(Debug, Clone)]
 pub struct D3d12ExecBoundSlot {
     pub spirv_binding: u32,
-    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr
+    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr, 10=StorageImage, 11=AccelerationStructure
     pub stages: u32,
     pub payload: D3d12ExecResolvedBinding,
 }
@@ -544,6 +635,24 @@ pub enum D3d12ExecCommand {
         buffer_res_id: u64,
         offset: u64,
         op: u32,
+    },
+    BuildRaytracingAs {
+        dst_res_id: u64,
+        dst_offset: u64,
+        scratch_res_id: u64,
+        scratch_offset: u64,
+        inputs: D3d12ExecRtAsInputs,
+    },
+    TraceRays {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        raygen: D3d12ExecRtDispatchTableRegion,
+        miss: D3d12ExecRtDispatchTableRegion,
+        hit_group: D3d12ExecRtDispatchTableRegion,
+        callable: D3d12ExecRtDispatchTableRegion,
+        width: u32,
+        height: u32,
+        depth: u32,
     },
 }
 

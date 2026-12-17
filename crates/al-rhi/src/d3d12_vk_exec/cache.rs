@@ -645,6 +645,12 @@ fn stage_to_code(stage: ShaderStage) -> u8 {
         ShaderStage::Fragment => 5,
         ShaderStage::MergedVsHs => 6,
         ShaderStage::MergedVsGs => 7,
+        ShaderStage::RayGeneration => 8,
+        ShaderStage::Intersection => 9,
+        ShaderStage::AnyHit => 10,
+        ShaderStage::ClosestHit => 11,
+        ShaderStage::Miss => 12,
+        ShaderStage::Callable => 13,
     }
 }
 
@@ -658,6 +664,12 @@ fn code_to_stage(code: u8) -> Option<ShaderStage> {
         5 => Some(ShaderStage::Fragment),
         6 => Some(ShaderStage::MergedVsHs),
         7 => Some(ShaderStage::MergedVsGs),
+        8 => Some(ShaderStage::RayGeneration),
+        9 => Some(ShaderStage::Intersection),
+        10 => Some(ShaderStage::AnyHit),
+        11 => Some(ShaderStage::ClosestHit),
+        12 => Some(ShaderStage::Miss),
+        13 => Some(ShaderStage::Callable),
         _ => None,
     }
 }
@@ -674,6 +686,8 @@ fn binding_kind_to_u8(kind: DxbcBindingKind) -> u8 {
         DxbcBindingKind::BindlessSamplerArray => 7,
         DxbcBindingKind::TextureSrvArray => 8,
         DxbcBindingKind::UavCounter => 9,
+        DxbcBindingKind::StorageImage => 10,
+        DxbcBindingKind::AccelerationStructure => 11,
     }
 }
 
@@ -689,6 +703,8 @@ fn u8_to_binding_kind(code: u8) -> Option<DxbcBindingKind> {
         7 => Some(DxbcBindingKind::BindlessSamplerArray),
         8 => Some(DxbcBindingKind::TextureSrvArray),
         9 => Some(DxbcBindingKind::UavCounter),
+        10 => Some(DxbcBindingKind::StorageImage),
+        11 => Some(DxbcBindingKind::AccelerationStructure),
         _ => None,
     }
 }

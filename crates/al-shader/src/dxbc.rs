@@ -168,6 +168,7 @@ pub enum DxbcProgramStage {
     Hull,
     Domain,
     Compute,
+    Library,
 }
 
 impl DxbcProgramStage {
@@ -179,6 +180,7 @@ impl DxbcProgramStage {
             3 => Ok(Self::Hull),
             4 => Ok(Self::Domain),
             5 => Ok(Self::Compute),
+            6 => Ok(Self::Library),
             other => Err(AlError::parse(
                 "shader::dxbc",
                 format!("unsupported DXBC shader program type {other}"),
@@ -195,6 +197,7 @@ impl DxbcProgramStage {
             Self::Geometry => Ok(ShaderStage::Geometry),
             Self::Hull => Ok(ShaderStage::Hull),
             Self::Domain => Ok(ShaderStage::Domain),
+            Self::Library => Err("DXIL shader library has no single pipeline stage"),
         }
     }
 }
@@ -462,6 +465,10 @@ pub enum DxbcBindingKind {
     TextureSrvArray,
     /// Hidden 32-bit atomic counter buffer associated with an `AppendStructuredBuffer`/`ConsumeStructuredBuffer` UAV (`u#`).
     UavCounter,
+    /// Unordered-access 2D storage image (`RWTexture2D<T>` at `u#`).
+    StorageImage,
+    /// Top-level ray tracing acceleration structure (`RaytracingAccelerationStructure` at `t#`).
+    AccelerationStructure,
 }
 
 /// Single Set 0 SPIR-V binding entry extracted from a DXBC shader.

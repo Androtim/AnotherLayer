@@ -8,13 +8,15 @@ use super::ffi::{
     VkDescriptorSetLayoutCreateInfo, VkSampler, VkSamplerCreateInfo, VkWriteDescriptorSet,
     BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
     VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
-    VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+    VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+    VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_IMAGE_LAYOUT_GENERAL,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
     VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
 };
 use super::memory::{GpuBufferRes, GpuImageRes};
 use super::types::{D3d12ExecBoundSlot, D3d12ExecResolvedBinding, D3d12ExecShaderBindingSpec};
@@ -23,8 +25,9 @@ use crate::vulkan::{
     VkPipelineLayout, VkPipelineLayoutCreateInfo, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_FORMAT_R8G8B8A8_UNORM,
-    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL, VK_SUCCESS, VK_WHOLE_SIZE,
 };
 use al_core::{AlError, ErrorKind};
@@ -80,7 +83,7 @@ pub(super) struct CompiledPsoSetLayout {
     pub set_layout: VkDescriptorSetLayout,
     pub pipe_layout: VkPipelineLayout,
     pub binding_defs: Vec<(u32, u32, u32)>, // (binding, vk_desc_type, stage_flags)
-    pub descriptor_counts: [u32; 4],        // [ubo, ssbo, sampled_image, sampler]
+    pub descriptor_counts: [u32; 6], // [ubo, ssbo, sampled_image, sampler, storage_image, accel_struct]
     pub uses_update_after_bind: bool,
 }
 
@@ -91,17 +94,21 @@ pub(super) struct BatchDescriptorPoolBudget {
     pub ssbo_cnt: u32,
     pub img_cnt: u32,
     pub samp_cnt: u32,
+    pub storage_img_cnt: u32,
+    pub as_cnt: u32,
     pub needs_update_after_bind: bool,
 }
 
 impl BatchDescriptorPoolBudget {
-    pub(super) fn add_layout(&mut self, descriptor_counts: [u32; 4], uses_update_after_bind: bool) {
+    pub(super) fn add_layout(&mut self, descriptor_counts: [u32; 6], uses_update_after_bind: bool) {
         if descriptor_counts.iter().any(|&c| c > 0) {
             self.set_count = self.set_count.saturating_add(1);
             self.ubo_cnt = self.ubo_cnt.saturating_add(descriptor_counts[0]);
             self.ssbo_cnt = self.ssbo_cnt.saturating_add(descriptor_counts[1]);
             self.img_cnt = self.img_cnt.saturating_add(descriptor_counts[2]);
             self.samp_cnt = self.samp_cnt.saturating_add(descriptor_counts[3]);
+            self.storage_img_cnt = self.storage_img_cnt.saturating_add(descriptor_counts[4]);
+            self.as_cnt = self.as_cnt.saturating_add(descriptor_counts[5]);
             self.needs_update_after_bind |= uses_update_after_bind;
         }
     }
@@ -113,6 +120,8 @@ impl BatchDescriptorPoolBudget {
                 0 => self.ubo_cnt = self.ubo_cnt.saturating_add(1),
                 1 => self.img_cnt = self.img_cnt.saturating_add(1),
                 2 | 4 | 9 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
+                10 => self.storage_img_cnt = self.storage_img_cnt.saturating_add(1),
+                11 => self.as_cnt = self.as_cnt.saturating_add(1),
                 5 | 8 => {
                     self.needs_update_after_bind = true;
                     self.img_cnt = self
@@ -137,21 +146,39 @@ impl BatchDescriptorPoolBudget {
     }
 }
 
-pub(super) fn for_each_srv_texture_id(bindings: &[D3d12ExecBoundSlot], mut f: impl FnMut(u64)) {
-    fn visit(payload: &D3d12ExecResolvedBinding, f: &mut impl FnMut(u64)) {
+fn visit_bound_payloads(
+    bindings: &[D3d12ExecBoundSlot],
+    mut f: impl FnMut(&D3d12ExecResolvedBinding),
+) {
+    fn visit(payload: &D3d12ExecResolvedBinding, f: &mut impl FnMut(&D3d12ExecResolvedBinding)) {
         match payload {
-            D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } => f(*resource_id),
             D3d12ExecResolvedBinding::DescriptorArray(items) => {
                 for (_, sub) in items {
                     visit(sub, f);
                 }
             }
-            _ => {}
+            other => f(other),
         }
     }
     for slot in bindings {
         visit(&slot.payload, &mut f);
     }
+}
+
+pub(super) fn for_each_srv_texture_id(bindings: &[D3d12ExecBoundSlot], mut f: impl FnMut(u64)) {
+    visit_bound_payloads(bindings, |payload| {
+        if let D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } = payload {
+            f(*resource_id);
+        }
+    });
+}
+
+pub(super) fn for_each_storage_image_id(bindings: &[D3d12ExecBoundSlot], mut f: impl FnMut(u64)) {
+    visit_bound_payloads(bindings, |payload| {
+        if let D3d12ExecResolvedBinding::StorageImage { resource_id, .. } = payload {
+            f(*resource_id);
+        }
+    });
 }
 
 impl D3d12VkExecutor {
@@ -177,6 +204,39 @@ impl D3d12VkExecutor {
         });
 
         let img_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        let mut img_res = self.create_fallback_image_1x1(img_usage)?;
+        let storage_usage = VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_STORAGE_BIT
+            | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        let mut storage_img_res = self.create_fallback_image_1x1(storage_usage)?;
+        let cmd = self.vk_dev.alloc_and_begin_cmd()?;
+        let mut vb = 0usize;
+        self.transition_image_layout(
+            cmd,
+            &mut img_res,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            &mut vb,
+        );
+        self.transition_image_layout(cmd, &mut storage_img_res, VK_IMAGE_LAYOUT_GENERAL, &mut vb);
+        self.vk_dev.submit_and_wait(cmd)?;
+        self.dummy_tex = Some(img_res);
+        self.dummy_storage_tex = Some(storage_img_res);
+
+        self.default_sampler = self.get_or_create_sampler(&D3d12ExecResolvedBinding::Sampler {
+            filter: 0x15,
+            address_u: 3,
+            address_v: 3,
+            address_w: 3,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison_func: 1,
+            min_lod: 0.0,
+            max_lod: 1000.0,
+        })?;
+        Ok(())
+    }
+
+    fn create_fallback_image_1x1(&mut self, img_usage: u32) -> Result<GpuImageRes, AlError> {
         let (img, img_mem) = self.vk_dev.create_image_2d_with_mips_and_format(
             1,
             1,
@@ -198,29 +258,7 @@ impl D3d12VkExecutor {
             views: BTreeMap::new(),
         };
         self.get_or_create_view(&mut img_res, 0, 1)?;
-        let cmd = self.vk_dev.alloc_and_begin_cmd()?;
-        let mut vb = 0usize;
-        self.transition_image_layout(
-            cmd,
-            &mut img_res,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            &mut vb,
-        );
-        self.vk_dev.submit_and_wait(cmd)?;
-        self.dummy_tex = Some(img_res);
-
-        self.default_sampler = self.get_or_create_sampler(&D3d12ExecResolvedBinding::Sampler {
-            filter: 0x15,
-            address_u: 3,
-            address_v: 3,
-            address_w: 3,
-            mip_lod_bias: 0.0,
-            max_anisotropy: 1,
-            comparison_func: 1,
-            min_lod: 0.0,
-            max_lod: 1000.0,
-        })?;
-        Ok(())
+        Ok(img_res)
     }
 
     pub(super) fn get_or_create_sampler(
@@ -309,6 +347,8 @@ impl D3d12VkExecutor {
                 1 => (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1),
                 2 | 4 | 9 => (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1),
                 3 => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
+                10 => (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1),
+                11 => (VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1),
                 5 | 8 => {
                     any_bindless = true;
                     (
@@ -453,7 +493,7 @@ impl D3d12VkExecutor {
         }
         let uses_update_after_bind =
             has_binding_flags && self.vk_dev.adapter_info().capabilities.update_after_bind;
-        let mut descriptor_counts = [0u32; 4];
+        let mut descriptor_counts = [0u32; 6];
         for &(_, ty, _, count) in &seen
             .iter()
             .map(|(&b, &(ty, st, c))| (b, ty, st, c))
@@ -468,6 +508,12 @@ impl D3d12VkExecutor {
                 }
                 VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
                     descriptor_counts[2] = descriptor_counts[2].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE => {
+                    descriptor_counts[4] = descriptor_counts[4].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    descriptor_counts[5] = descriptor_counts[5].saturating_add(count);
                 }
                 _ => {
                     descriptor_counts[3] = descriptor_counts[3].saturating_add(count);
@@ -485,6 +531,39 @@ impl D3d12VkExecutor {
             descriptor_counts,
             uses_update_after_bind,
         })
+    }
+
+    fn resolve_storage_image_view(
+        &mut self,
+        resource_id: u64,
+        mip_slice: u32,
+    ) -> Result<u64, AlError> {
+        if self.images.contains_key(&resource_id) {
+            self.get_or_create_view_for_id(resource_id, mip_slice, 1)
+        } else {
+            let dt = self.dummy_storage_tex.as_ref().unwrap();
+            Ok(*dt.views.values().next().unwrap())
+        }
+    }
+
+    fn resolve_accel_handle_for_res(&self, resource_id: u64, byte_offset: u64) -> u64 {
+        if resource_id != 0 {
+            if let Some(a) = self.accel_structs.get(&(resource_id, byte_offset)) {
+                return a.handle;
+            }
+            if let Some((_, a)) = self
+                .accel_structs
+                .iter()
+                .find(|((rid, _), _)| *rid == resource_id)
+            {
+                return a.handle;
+            }
+        }
+        self.accel_structs
+            .values()
+            .next()
+            .map(|a| a.handle)
+            .unwrap_or(0)
     }
 
     pub(super) fn allocate_and_write_descriptor_set(
@@ -517,9 +596,17 @@ impl D3d12VkExecutor {
         }
 
         // Pre-allocate storage so pointers in VkWriteDescriptorSet stay valid until update_descriptor_sets.
+        #[repr(C)]
+        struct VkWriteDescriptorSetAccelerationStructureKHR {
+            s_type: u32,
+            p_next: *const std::ffi::c_void,
+            acceleration_structure_count: u32,
+            p_acceleration_structures: *const u64,
+        }
         enum InfoKind {
             Buf(VkDescriptorBufferInfo),
             Img(VkDescriptorImageInfo),
+            Accel(u64),
         }
         let mut infos: Vec<(u32, u32, u32, InfoKind)> = Vec::with_capacity(binding_defs.len());
 
@@ -557,6 +644,26 @@ impl D3d12VkExecutor {
                                     image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 }),
                             ));
+                        }
+                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE => {
+                            let dt = self.dummy_storage_tex.as_ref().unwrap();
+                            let view = *dt.views.values().next().unwrap();
+                            infos.push((
+                                binding,
+                                0,
+                                vk_ty,
+                                InfoKind::Img(VkDescriptorImageInfo {
+                                    sampler: 0,
+                                    image_view: view,
+                                    image_layout: VK_IMAGE_LAYOUT_GENERAL,
+                                }),
+                            ));
+                        }
+                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                            let h = self.resolve_accel_handle_for_res(0, 0);
+                            if h != 0 {
+                                infos.push((binding, 0, vk_ty, InfoKind::Accel(h)));
+                            }
                         }
                         _ => {
                             infos.push((
@@ -655,6 +762,46 @@ impl D3d12VkExecutor {
                                         image_layout: 0,
                                     }),
                                 ));
+                            }
+                            (
+                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                D3d12ExecResolvedBinding::StorageImage {
+                                    resource_id,
+                                    mip_slice,
+                                },
+                            ) => {
+                                let view =
+                                    self.resolve_storage_image_view(*resource_id, *mip_slice)?;
+                                infos.push((
+                                    binding,
+                                    dst_idx,
+                                    vk_ty,
+                                    InfoKind::Img(VkDescriptorImageInfo {
+                                        sampler: 0,
+                                        image_view: view,
+                                        image_layout: VK_IMAGE_LAYOUT_GENERAL,
+                                    }),
+                                ));
+                            }
+                            (
+                                VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                                D3d12ExecResolvedBinding::AccelerationStructure {
+                                    resource_id,
+                                    offset,
+                                },
+                            )
+                            | (
+                                VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                                D3d12ExecResolvedBinding::StorageBuffer {
+                                    resource_id,
+                                    offset,
+                                    ..
+                                },
+                            ) => {
+                                let h = self.resolve_accel_handle_for_res(*resource_id, *offset);
+                                if h != 0 {
+                                    infos.push((binding, dst_idx, vk_ty, InfoKind::Accel(h)));
+                                }
                             }
                             _ => {}
                         }
@@ -777,6 +924,45 @@ impl D3d12VkExecutor {
                         }),
                     ));
                 }
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE => {
+                    let view = match matched.map(|m| &m.payload) {
+                        Some(D3d12ExecResolvedBinding::StorageImage {
+                            resource_id,
+                            mip_slice,
+                        }) => self.resolve_storage_image_view(*resource_id, *mip_slice)?,
+                        _ => {
+                            let dt = self.dummy_storage_tex.as_ref().unwrap();
+                            *dt.views.values().next().unwrap()
+                        }
+                    };
+                    infos.push((
+                        binding,
+                        0,
+                        vk_ty,
+                        InfoKind::Img(VkDescriptorImageInfo {
+                            sampler: 0,
+                            image_view: view,
+                            image_layout: VK_IMAGE_LAYOUT_GENERAL,
+                        }),
+                    ));
+                }
+                VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    let h = match matched.map(|m| &m.payload) {
+                        Some(D3d12ExecResolvedBinding::AccelerationStructure {
+                            resource_id,
+                            offset,
+                        })
+                        | Some(D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id,
+                            offset,
+                            ..
+                        }) => self.resolve_accel_handle_for_res(*resource_id, *offset),
+                        _ => self.resolve_accel_handle_for_res(0, 0),
+                    };
+                    if h != 0 {
+                        infos.push((binding, 0, vk_ty, InfoKind::Accel(h)));
+                    }
+                }
                 _ => {
                     let samp = match matched {
                         Some(slot) => self.get_or_create_sampler(&slot.payload)?,
@@ -796,6 +982,18 @@ impl D3d12VkExecutor {
             }
         }
 
+        let mut accel_writes = Vec::new();
+        for (_, _, _, info) in &infos {
+            if let InfoKind::Accel(h) = info {
+                accel_writes.push(VkWriteDescriptorSetAccelerationStructureKHR {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                    p_next: ptr::null(),
+                    acceleration_structure_count: 1,
+                    p_acceleration_structures: (h as *const u64),
+                });
+            }
+        }
+        let mut accel_cursor = 0usize;
         let mut writes = Vec::with_capacity(infos.len());
         for (binding, arr_idx, vk_ty, info) in &infos {
             match info {
@@ -823,16 +1021,34 @@ impl D3d12VkExecutor {
                     p_buffer_info: ptr::null(),
                     p_texel_buffer_view: ptr::null(),
                 }),
+                InfoKind::Accel(_) => {
+                    let p_as = (&raw const accel_writes[accel_cursor]).cast();
+                    accel_cursor += 1;
+                    writes.push(VkWriteDescriptorSet {
+                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        p_next: p_as,
+                        dst_set: dset,
+                        dst_binding: *binding,
+                        dst_array_element: *arr_idx,
+                        descriptor_count: 1,
+                        descriptor_type: *vk_ty,
+                        p_image_info: ptr::null(),
+                        p_buffer_info: ptr::null(),
+                        p_texel_buffer_view: ptr::null(),
+                    });
+                }
             }
         }
-        unsafe {
-            (self.fns.update_descriptor_sets)(
-                self.vk_dev.vk_device(),
-                writes.len() as u32,
-                writes.as_ptr(),
-                0,
-                ptr::null(),
-            );
+        if !writes.is_empty() {
+            unsafe {
+                (self.fns.update_descriptor_sets)(
+                    self.vk_dev.vk_device(),
+                    writes.len() as u32,
+                    writes.as_ptr(),
+                    0,
+                    ptr::null(),
+                );
+            }
         }
         Ok(dset)
     }

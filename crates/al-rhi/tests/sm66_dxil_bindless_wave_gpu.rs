@@ -77,6 +77,8 @@ fn binding_kind_code(kind: DxbcBindingKind) -> u32 {
         DxbcBindingKind::BindlessSamplerArray => 7,
         DxbcBindingKind::TextureSrvArray => 8,
         DxbcBindingKind::UavCounter => 9,
+        DxbcBindingKind::StorageImage => 10,
+        DxbcBindingKind::AccelerationStructure => 11,
     }
 }
 
