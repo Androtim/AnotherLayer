@@ -312,10 +312,16 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "BCryptOpenAlgorithmProvider"
             | "BCryptCloseAlgorithmProvider"
             | "BCryptGetProperty"
+            | "BCryptSetProperty"
             | "BCryptCreateHash"
             | "BCryptHashData"
             | "BCryptFinishHash"
-            | "BCryptDestroyHash",
+            | "BCryptDestroyHash"
+            | "BCryptGenerateSymmetricKey"
+            | "BCryptDestroyKey"
+            | "BCryptEncrypt"
+            | "BCryptDecrypt"
+            | "BCryptDeriveKeyPBKDF2",
         ) => Some(ImportResolution::HleImplemented),
         (
             "ole32.dll" | "combase.dll",
