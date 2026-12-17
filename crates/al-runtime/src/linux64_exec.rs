@@ -7499,22 +7499,16 @@ unsafe extern "win64" fn hle_end_paint(_hwnd: *mut c_void, _ps: *const u8) -> i3
     1
 }
 
-unsafe extern "win64" fn hle_get_stock_object(_i: i32) -> *mut c_void {
-    0x0003_0001usize as *mut c_void
+unsafe extern "win64" fn hle_get_stock_object(i: i32) -> *mut c_void {
+    al_hle::win64_os_ext::godot_batch4::hle_gdi32_get_stock_object(i)
 }
 
-unsafe extern "win64" fn hle_create_solid_brush(_color: u32) -> *mut c_void {
-    0x0003_0002usize as *mut c_void
+unsafe extern "win64" fn hle_create_solid_brush(color: u32) -> *mut c_void {
+    al_hle::win64_os_ext::godot_batch4::hle_gdi32_create_solid_brush(color)
 }
 
-unsafe extern "win64" fn hle_get_device_caps(_hdc: *mut c_void, index: i32) -> i32 {
-    match index {
-        8 => 1920,
-        10 => 1080,
-        12 => 32,
-        88 | 90 => 96,
-        _ => 1,
-    }
+unsafe extern "win64" fn hle_get_device_caps(hdc: *mut c_void, index: i32) -> i32 {
+    al_hle::win64_os_ext::godot_batch4::hle_gdi32_get_device_caps(hdc, index)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12768,6 +12762,38 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "GetKeyboardState"),
     ("user32.dll", "FlashWindowEx"),
     ("user32.dll", "GetSystemMetricsForDpi"),
+    ("msvcrt.dll", "strtod"),
+    ("msvcrt.dll", "strtoull"),
+    ("msvcrt.dll", "strtoll"),
+    ("msvcrt.dll", "atoi"),
+    ("msvcrt.dll", "atol"),
+    ("msvcrt.dll", "atof"),
+    ("msvcrt.dll", "sscanf"),
+    ("msvcrt.dll", "toupper"),
+    ("msvcrt.dll", "isspace"),
+    ("msvcrt.dll", "isdigit"),
+    ("msvcrt.dll", "isalpha"),
+    ("msvcrt.dll", "isalnum"),
+    ("msvcrt.dll", "strrchr"),
+    ("msvcrt.dll", "strstr"),
+    ("msvcrt.dll", "_strnicmp"),
+    ("gdi32.dll", "GetDeviceCaps"),
+    ("gdi32.dll", "GetObjectW"),
+    ("gdi32.dll", "CreateFontIndirectW"),
+    ("gdi32.dll", "CreateSolidBrush"),
+    ("gdi32.dll", "GetStockObject"),
+    ("gdi32.dll", "SetBkMode"),
+    ("gdi32.dll", "SetTextColor"),
+    ("ws2_32.dll", "WSAConnect"),
+    ("ws2_32.dll", "getnameinfo"),
+    ("ws2_32.dll", "inet_pton"),
+    ("ws2_32.dll", "inet_ntop"),
+    ("ole32.dll", "OleInitialize"),
+    ("ole32.dll", "OleUninitialize"),
+    ("ole32.dll", "RegisterDragDrop"),
+    ("ole32.dll", "RevokeDragDrop"),
+    ("ole32.dll", "ReleaseStgMedium"),
+    ("ntdll.dll", "NtQueryInformationFile"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -13086,6 +13112,59 @@ struct LinuxGodotBatch3HooksGuard;
 impl Drop for LinuxGodotBatch3HooksGuard {
     fn drop(&mut self) {
         al_hle::win64_os_ext::godot_batch3::set_runtime_hooks(None);
+    }
+}
+
+fn gb4_hook_winsock_connect(sock: u64, addr: SandboxSockAddr) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    env.winsock.connect(sock, addr, &env.recorder)
+}
+
+fn gb4_hook_winsock_set_last_error(err: i32) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.winsock.set_last_error(err);
+    }
+}
+
+fn gb4_hook_query_open_file_info(
+    handle: u64,
+) -> Option<al_hle::win64_os_ext::godot_batch4::OpenFileBasicMeta> {
+    let env = LinuxExecEnv::get_env()?;
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&handle)
+        .cloned()?;
+    let guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let meta = guard.file.metadata().ok()?;
+    Some(al_hle::win64_os_ext::godot_batch4::OpenFileBasicMeta {
+        size: meta.len(),
+        cursor: guard.cursor,
+        delete_on_close: guard.delete_on_close,
+        is_dir: meta.is_dir(),
+        created_100ns: system_time_to_filetime_100ns(meta.created().ok()),
+        accessed_100ns: system_time_to_filetime_100ns(meta.accessed().ok()),
+        modified_100ns: system_time_to_filetime_100ns(meta.modified().ok()),
+    })
+}
+
+static LINUX_GODOT_BATCH4_HOOKS: al_hle::win64_os_ext::godot_batch4::GodotBatch4RuntimeHooks =
+    al_hle::win64_os_ext::godot_batch4::GodotBatch4RuntimeHooks {
+        set_errno: crt_hook_set_errno,
+        winsock_connect: gb4_hook_winsock_connect,
+        winsock_set_last_error: gb4_hook_winsock_set_last_error,
+        query_open_file_info: gb4_hook_query_open_file_info,
+    };
+
+struct LinuxGodotBatch4HooksGuard;
+impl Drop for LinuxGodotBatch4HooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_batch4::set_runtime_hooks(None);
     }
 }
 
@@ -13604,6 +13683,8 @@ pub(super) fn run_native_linux64(
     let _crt_hooks_guard = LinuxCrtHooksGuard;
     al_hle::win64_os_ext::godot_batch3::set_runtime_hooks(Some(&LINUX_GODOT_BATCH3_HOOKS));
     let _gb3_hooks_guard = LinuxGodotBatch3HooksGuard;
+    al_hle::win64_os_ext::godot_batch4::set_runtime_hooks(Some(&LINUX_GODOT_BATCH4_HOOKS));
+    let _gb4_hooks_guard = LinuxGodotBatch4HooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
