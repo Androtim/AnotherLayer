@@ -45,6 +45,7 @@ pub mod mfplat;
 pub mod ole32;
 pub mod secur32_ext;
 pub mod shell32;
+pub mod userenv_net_ext;
 pub mod version_rsrc;
 pub mod winhttp_ext;
 pub mod wininet_ext;
@@ -128,6 +129,7 @@ pub struct Win64OsExtContext {
     pub winhttp_ext: winhttp_ext::WinHttpState,
     pub wininet_ext: wininet_ext::WinInetState,
     pub secur32_ext: secur32_ext::Secur32State,
+    pub userenv_net_ext: userenv_net_ext::UserEnvNetState,
     pub xinput_ext: xinput_ext::XInputExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
@@ -168,6 +170,7 @@ impl Win64OsExtContext {
             winhttp_ext: winhttp_ext::WinHttpState::new(),
             wininet_ext: wininet_ext::WinInetState::new(),
             secur32_ext: secur32_ext::Secur32State::new(),
+            userenv_net_ext: userenv_net_ext::UserEnvNetState::new(),
             xinput_ext: xinput_ext::XInputExtState::new(),
             recorder: RwLock::new(None),
         }
@@ -182,6 +185,7 @@ impl Win64OsExtContext {
         self.winhttp_ext.attach_recorder(Arc::clone(&recorder));
         self.wininet_ext.attach_recorder(Arc::clone(&recorder));
         self.secur32_ext.attach_recorder(Arc::clone(&recorder));
+        self.userenv_net_ext.attach_recorder(Arc::clone(&recorder));
         self.xinput_ext.attach_recorder(Arc::clone(&recorder));
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
@@ -265,6 +269,7 @@ impl Win64OsExtContext {
         self.winhttp_ext.attach_last_error_setter(setter);
         self.wininet_ext.attach_last_error_setter(setter);
         self.secur32_ext.attach_last_error_setter(setter);
+        self.userenv_net_ext.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -276,6 +281,7 @@ impl Win64OsExtContext {
         self.winhttp_ext.detach_runtime_hooks();
         self.wininet_ext.detach_runtime_hooks();
         self.secur32_ext.detach_runtime_hooks();
+        self.userenv_net_ext.detach_runtime_hooks();
         self.xinput_ext.detach_runtime_hooks();
         self.engine_ui.detach_runtime_hooks();
         self.godot_batch2.detach_runtime_hooks();
@@ -1007,6 +1013,36 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "QuerySecurityPackageInfoW"
             | "FreeContextBuffer",
         ) => Some(ImportResolution::HleImplemented),
+        (
+            "userenv.dll",
+            "GetUserProfileDirectoryA"
+            | "GetUserProfileDirectoryW"
+            | "GetDefaultUserProfileDirectoryA"
+            | "GetDefaultUserProfileDirectoryW"
+            | "GetProfilesDirectoryA"
+            | "GetProfilesDirectoryW"
+            | "GetAllUsersProfileDirectoryA"
+            | "GetAllUsersProfileDirectoryW"
+            | "CreateEnvironmentBlock"
+            | "DestroyEnvironmentBlock",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "netapi32.dll",
+            "NetApiBufferAllocate"
+            | "NetApiBufferFree"
+            | "NetGetJoinInformation"
+            | "NetWkstaGetInfo"
+            | "NetUserGetInfo",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "dnsapi.dll",
+            "DnsQuery_A"
+            | "DnsQuery_W"
+            | "DnsQuery_UTF8"
+            | "DnsRecordListFree"
+            | "DnsFree"
+            | "DnsFlushResolverCache",
+        ) => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }
@@ -1072,6 +1108,9 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "winhttp.dll" => winhttp_ext::lookup_export(sym_name),
         "wininet.dll" => wininet_ext::lookup_export(sym_name),
         "secur32.dll" | "sspicli.dll" => secur32_ext::lookup_export(sym_name),
+        "userenv.dll" | "netapi32.dll" | "dnsapi.dll" => {
+            userenv_net_ext::lookup_export(&canonical, sym_name)
+        }
         _ => None,
     }
 }
