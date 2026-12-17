@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Progress - bgfx Wave 2 & Shadow Maps, Enhanced Barriers, ALPW Prewarm, Offline Win64 OS/Resource/Network Modules, Godot 4.8 & PRs #62/#64 (Entries #49-#115)",
-      "stage": "Build 2 Real Hardware & Linux Runtime: 26 MS DX12 + 17 bgfx Captures (Shadow Maps/OIT/POM/RSM) + Godot 4.8, Enhanced Barriers, ALPW Prewarm, Offline Win64 Modules & 51 PRs (Entries #49-#115)",
+      "title": "Day 3: Build 2 Progress - 26 bgfx Captures (D3D12/Vulkan Parity), Godot 4.8 Forward+ & Live Editor, 100% Linux HLE Across 7 Binaries, Live Linux CLI & 54 PRs (Entries #49-#131)",
+      "stage": "Build 2 Real Hardware & Linux Runtime: 26 MS DX12 + 26 bgfx Captures + Godot 4.8 Shadows & Live Editor, 7 Binaries 100% Linux HLE, Live Linux CLI & 54 PRs (Entries #49-#131)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {
