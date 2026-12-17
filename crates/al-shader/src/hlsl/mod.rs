@@ -628,4 +628,63 @@ mod tests {
         );
         compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
     }
+
+    #[test]
+    fn constant_buffer_struct_typedef_and_zero_init_cast_compile() {
+        let cs_hlsl = r#"
+            struct NagaConstants {
+                int first_vertex;
+                int first_instance;
+                uint other;
+            };
+            ConstantBuffer<NagaConstants> _NagaConstants : register(b0);
+            ByteAddressBuffer src : register(t0);
+            RWByteAddressBuffer dst : register(u0);
+
+            [numthreads(64, 1, 1)]
+            void main(uint3 gid : SV_DispatchThreadID) {
+                uint n = (uint)0;
+                bool done = (bool)0;
+                if (gid.x >= 64u || done) {
+                    return;
+                }
+                n = asuint(src.Load(gid.x * 4u)) + uint(_NagaConstants.other);
+                dst.Store(gid.x * 4u, asuint(n));
+            }
+        "#;
+        compile_and_validate_spirv(cs_hlsl, "main", "cs_5_1", &[]);
+
+        let vs_hlsl = r#"
+            struct NagaConstants {
+                int first_vertex;
+                int first_instance;
+                uint other;
+            };
+            ConstantBuffer<NagaConstants> _NagaConstants : register(b1);
+            struct Uniforms {
+                float4 tint;
+                float4 params;
+            };
+            cbuffer u : register(b0) { Uniforms u; }
+            struct VsOut {
+                float4 pos : SV_Position;
+                float4 color : LOC0;
+            };
+            typedef float2 ret_arr3_f2[3];
+            ret_arr3_f2 make_pos(float2 a, float2 b, float2 c) {
+                float2 ret[3] = { a, b, c };
+                return ret;
+            }
+            VsOut vs_main(uint vid : SV_VertexID) {
+                float2 positions[3] = make_pos(float2(-0.5, -0.5), float2(0.5, -0.5), float2(0.0, 0.5));
+                VsOut out_ = (VsOut)0;
+                uint idx = min(uint(_NagaConstants.first_vertex + vid), 2u);
+                out_.pos = float4(positions[idx], 0.0, 1.0);
+                out_.color = u.tint + u.params * 0.05;
+                const VsOut vsout = out_;
+                return vsout;
+            }
+        "#;
+        compile_and_validate_spirv(vs_hlsl, "vs_main", "vs_5_1", &[]);
+    }
 }

@@ -2,7 +2,7 @@
 
 use super::ast::*;
 use super::HlslCompileError;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq)]
 enum TokKind {
@@ -365,6 +365,7 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     struct_names: BTreeSet<String>,
+    typedefs: BTreeMap<String, Ty>,
     default_row_major: bool,
 }
 
@@ -427,9 +428,15 @@ impl<'a> Parser<'a> {
         parse_builtin_type_name(name).is_some()
             || matches!(
                 name,
-                "Texture2D" | "StructuredBuffer" | "RWStructuredBuffer" | "vector" | "matrix"
+                "Texture2D"
+                    | "StructuredBuffer"
+                    | "RWStructuredBuffer"
+                    | "ConstantBuffer"
+                    | "vector"
+                    | "matrix"
             )
             || self.struct_names.contains(name)
+            || self.typedefs.contains_key(name)
     }
 
     fn parse_attrs(&mut self) -> Result<Vec<Attr>, HlslCompileError> {
@@ -513,6 +520,12 @@ impl<'a> Parser<'a> {
                 self.expect(&TokKind::Gt, "`>`")?;
                 Ok(Ty::RwStructuredBuffer(Box::new(elem)))
             }
+            "ConstantBuffer" => {
+                self.expect(&TokKind::Lt, "`<`")?;
+                let elem = self.parse_type()?;
+                self.expect(&TokKind::Gt, "`>`")?;
+                Ok(Ty::ConstantBuffer(Box::new(elem)))
+            }
             "vector" => {
                 self.expect(&TokKind::Lt, "`<`")?;
                 let elem = self.parse_type()?;
@@ -542,6 +555,7 @@ impl<'a> Parser<'a> {
                 })
             }
             other if self.struct_names.contains(other) => Ok(Ty::Struct(other.to_owned())),
+            other if self.typedefs.contains_key(other) => Ok(self.typedefs[other].clone()),
             other => Err(self.err(span, "X3000", format!("unknown type `{other}`"))),
         }
     }
@@ -630,6 +644,9 @@ impl<'a> Parser<'a> {
                 TokKind::Ident(s) if s == "cbuffer" || s == "tbuffer" => {
                     decls.push(TopDecl::CBuffer(self.parse_cbuffer_decl()?));
                 }
+                TokKind::Ident(s) if s == "typedef" => {
+                    self.parse_typedef_decl()?;
+                }
                 _ => {
                     // Distinguish global var / resource vs function declaration.
                     let mut groupshared = false;
@@ -664,6 +681,7 @@ impl<'a> Parser<'a> {
                             | Ty::SamplerState { .. }
                             | Ty::StructuredBuffer(_)
                             | Ty::RwStructuredBuffer(_)
+                            | Ty::ConstantBuffer(_)
                             | Ty::ByteAddressBuffer { .. }
                     ) {
                         let register = self.parse_optional_register()?;
@@ -697,6 +715,26 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(TranslationUnit { decls })
+    }
+
+    fn parse_typedef_decl(&mut self) -> Result<(), HlslCompileError> {
+        self.pos += 1; // "typedef"
+        let base_ty = self.parse_type()?;
+        loop {
+            let (alias_name, _) = self.expect_ident("typedef alias name")?;
+            let array_len = self.parse_optional_array_dim()?;
+            let resolved = if let Some(len) = array_len {
+                Ty::Array(Box::new(base_ty.clone()), len)
+            } else {
+                base_ty.clone()
+            };
+            self.typedefs.insert(alias_name, resolved);
+            if !self.eat(&TokKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokKind::Semi, "`;`")?;
+        Ok(())
     }
 
     fn parse_struct_decl(&mut self) -> Result<StructDecl, HlslCompileError> {
@@ -1487,6 +1525,7 @@ pub(crate) fn parse_hlsl(
         toks,
         pos: 0,
         struct_names: BTreeSet::new(),
+        typedefs: BTreeMap::new(),
         default_row_major,
     };
     p.parse_translation_unit()

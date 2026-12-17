@@ -571,6 +571,11 @@ impl ExternalExecReport {
             );
             out.push_str("    },\n");
         }
+        let _ = writeln!(
+            out,
+            "    \"live_com_objects_leaked\": {},",
+            self.live_com_objects_leaked
+        );
         let _ = writeln!(out, "    \"rows_lost\": {},", self.rows_lost);
         let _ = writeln!(out, "    \"wall_time_us\": {}", self.wall_time_us);
         out.push_str("  },\n");
@@ -2291,6 +2296,7 @@ mod win64_exec {
     use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
     use al_rhi::{resolve_cache_root, D3D12Device, GraphicsDevice, VulkanDevice};
     use al_shader::LocalShaderCache;
+    use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::pin::Pin;
     use std::ptr;
@@ -2368,6 +2374,12 @@ mod win64_exec {
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn VirtualProtect(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_new_protect: u32,
+            lpfl_old_protect: *mut u32,
+        ) -> i32;
         fn VirtualQuery(
             lp_address: *const c_void,
             lp_buffer: *mut MemoryBasicInformation,
@@ -2680,6 +2692,7 @@ mod win64_exec {
         hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
         synthetic_hmods: Mutex<BTreeMap<String, u64>>,
         hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
+        patched_sidecar_hmods: Mutex<BTreeSet<u64>>,
         guest_veh_handles: Mutex<Vec<usize>>,
         orig_unhandled_filter: Mutex<Option<usize>>,
         guest_fls_indices: Mutex<Vec<u32>>,
@@ -2992,6 +3005,176 @@ mod win64_exec {
         GetModuleFileNameW(h_module, buf, size)
     }
 
+    pub(super) fn is_system_module_path(path: &str) -> bool {
+        let normalized = path
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(|v| {
+                let mut s = v
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                if !s.ends_with('\\') {
+                    s.push('\\');
+                }
+                s
+            })
+            .unwrap_or_else(|| "c:\\windows\\".to_owned());
+        normalized.starts_with(&sys_root) || normalized.contains("\\windows\\system32\\")
+    }
+
+    unsafe fn patch_loaded_sidecar_iat(env: &ExternalExecEnv, hmod: *mut c_void) {
+        if hmod.is_null() || ((hmod as usize) & 3) != 0 {
+            return;
+        }
+        let hmod_u64 = hmod as usize as u64;
+        let host_exe_hmod = GetModuleHandleW(ptr::null()) as usize as u64;
+        if hmod_u64 == env.guest_base || hmod_u64 == host_exe_hmod {
+            return;
+        }
+        let is_syn = env
+            .synthetic_hmods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|&v| v == hmod_u64);
+        if is_syn {
+            return;
+        }
+        {
+            let mut seen = env
+                .patched_sidecar_hmods
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !seen.insert(hmod_u64) {
+                return;
+            }
+        }
+
+        let mut path_buf = [0u16; 512];
+        let path_len = GetModuleFileNameW(hmod, path_buf.as_mut_ptr(), path_buf.len() as u32);
+        if path_len == 0 {
+            return;
+        }
+        let full_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+        if is_system_module_path(&full_path) {
+            return;
+        }
+
+        let base = hmod as usize;
+        let mut mbi = MemoryBasicInformation::default();
+        if VirtualQuery(
+            base as *const c_void,
+            &mut mbi,
+            std::mem::size_of::<MemoryBasicInformation>(),
+        ) == 0
+            || mbi.region_size < 0x100
+        {
+            return;
+        }
+        if ptr::read_unaligned(base as *const u16) != 0x5A4D {
+            return;
+        }
+        let e_lfanew = ptr::read_unaligned((base + 0x3C) as *const u32) as usize;
+        if !(0x40..0x10000).contains(&e_lfanew) {
+            return;
+        }
+        if ptr::read_unaligned((base + e_lfanew) as *const u32) != 0x0000_4550 {
+            return;
+        }
+        let file_hdr = base + e_lfanew + 4;
+        let machine = ptr::read_unaligned(file_hdr as *const u16);
+        let size_of_opt = ptr::read_unaligned((file_hdr + 16) as *const u16) as usize;
+        if machine != 0x8664 || size_of_opt < 128 {
+            return;
+        }
+        let opt_hdr = file_hdr + 20;
+        let magic = ptr::read_unaligned(opt_hdr as *const u16);
+        if magic != 0x020B {
+            return;
+        }
+        let size_of_image = ptr::read_unaligned((opt_hdr + 56) as *const u32) as usize;
+        let num_dirs = ptr::read_unaligned((opt_hdr + 108) as *const u32);
+        if num_dirs < 2 || size_of_image < opt_hdr - base + size_of_opt {
+            return;
+        }
+        let import_rva = ptr::read_unaligned((opt_hdr + 120) as *const u32) as usize;
+        let import_size = ptr::read_unaligned((opt_hdr + 124) as *const u32) as usize;
+        if import_rva == 0 || import_size < 20 || import_rva >= size_of_image {
+            return;
+        }
+
+        let mut desc_off = import_rva;
+        let desc_limit = import_rva.saturating_add(import_size).min(size_of_image);
+        while desc_off + 20 <= desc_limit {
+            let orig_first_thunk = ptr::read_unaligned((base + desc_off) as *const u32) as usize;
+            let name_rva = ptr::read_unaligned((base + desc_off + 12) as *const u32) as usize;
+            let first_thunk = ptr::read_unaligned((base + desc_off + 16) as *const u32) as usize;
+            desc_off += 20;
+            if name_rva == 0 || first_thunk == 0 {
+                break;
+            }
+            if name_rva >= size_of_image || first_thunk >= size_of_image {
+                continue;
+            }
+            let Some(dll_name) = read_cstr((base + name_rva) as *const u8) else {
+                continue;
+            };
+            let canon = canonical_module_name(&dll_name);
+            if orig_first_thunk != 0 && orig_first_thunk < size_of_image {
+                let mut slot_idx = 0usize;
+                loop {
+                    let ilt_rva = orig_first_thunk.saturating_add(slot_idx * 8);
+                    let iat_rva = first_thunk.saturating_add(slot_idx * 8);
+                    if ilt_rva + 8 > size_of_image || iat_rva + 8 > size_of_image {
+                        break;
+                    }
+                    let ilt_val = ptr::read_unaligned((base + ilt_rva) as *const u64);
+                    if ilt_val == 0 {
+                        break;
+                    }
+                    let sym_name = if (ilt_val & (1u64 << 63)) != 0 {
+                        let ord = (ilt_val & 0xFFFF) as u16;
+                        resolve_ordinal_symbol(&dll_name, ord)
+                            .map_or_else(|| format!("#{ord}"), str::to_owned)
+                    } else {
+                        let hint_rva = (ilt_val & 0xFFFF_FFFF) as usize;
+                        if hint_rva + 2 >= size_of_image {
+                            slot_idx += 1;
+                            continue;
+                        }
+                        match read_cstr((base + hint_rva + 2) as *const u8) {
+                            Some(s) => s,
+                            None => {
+                                slot_idx += 1;
+                                continue;
+                            }
+                        }
+                    };
+                    if let Some(hle_addr) = env.hle_thunk_for(&canon, &sym_name) {
+                        let slot_ptr = (base + iat_rva) as *mut c_void;
+                        let mut old_prot = 0u32;
+                        if VirtualProtect(slot_ptr, 8, al_hle::PAGE_READWRITE, &mut old_prot) != 0 {
+                            ptr::write_unaligned(slot_ptr as *mut u64, hle_addr);
+                            let mut dummy = 0u32;
+                            let _ = VirtualProtect(slot_ptr, 8, old_prot, &mut dummy);
+                        }
+                    }
+                    slot_idx += 1;
+                }
+            }
+            let child_w = to_wide_z(&dll_name);
+            let child_hmod = GetModuleHandleW(child_w.as_ptr());
+            if !child_hmod.is_null() {
+                patch_loaded_sidecar_iat(env, child_hmod);
+            }
+        }
+    }
+
     fn load_library_common(
         env: &ExternalExecEnv,
         raw_name: &str,
@@ -3059,6 +3242,11 @@ mod win64_exec {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(real_hmod as usize as u64, canonical)
                 .is_none();
+            if may_attach_new_dll {
+                unsafe {
+                    patch_loaded_sidecar_iat(env, real_hmod);
+                }
+            }
             env.recorder.record_hle_call(
                 "KERNEL32.dll",
                 if wide { "LoadLibraryW" } else { "LoadLibraryA" },
@@ -5269,6 +5457,15 @@ mod win64_exec {
         ("d3d12.dll", "D3D12EnableExperimentalFeatures"),
         ("d3d12.dll", "D3D12CreateRootSignatureDeserializer"),
         ("d3d12.dll", "D3D12CreateVersionedRootSignatureDeserializer"),
+        ("d3d12core.dll", "D3D12SerializeVersionedRootSignature"),
+        ("d3d12core.dll", "D3D12GetInterface"),
+        ("d3d12core.dll", "D3D12GetDebugInterface"),
+        ("d3d12core.dll", "D3D12EnableExperimentalFeatures"),
+        ("d3d12core.dll", "D3D12CreateRootSignatureDeserializer"),
+        (
+            "d3d12core.dll",
+            "D3D12CreateVersionedRootSignatureDeserializer",
+        ),
         ("d3dcompiler_47.dll", "D3DCompile"),
         ("d3dcompiler_47.dll", "D3DCompile2"),
         ("d3dcompiler_47.dll", "D3DCompileFromFile"),
@@ -5636,6 +5833,7 @@ mod win64_exec {
         };
         if !config.host_dx_passthrough {
             register_syn("d3d12.dll");
+            register_syn("d3d12core.dll");
             register_syn("d3d12_x.dll");
             register_syn("d3d12_xs.dll");
             register_syn("dxgi.dll");
@@ -5684,6 +5882,7 @@ mod win64_exec {
             hle_thunks: Mutex::new(BTreeMap::new()),
             synthetic_hmods: Mutex::new(synthetic_hmods),
             hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            patched_sidecar_hmods: Mutex::new(BTreeSet::new()),
             guest_veh_handles: Mutex::new(Vec::new()),
             orig_unhandled_filter: Mutex::new(None),
             guest_fls_indices: Mutex::new(Vec::new()),
@@ -5850,6 +6049,13 @@ mod win64_exec {
                         slot_dst.copy_from_slice(&addr.to_le_bytes());
                     }
                     resolved_total += 1;
+                }
+            }
+            for &host_hmod in host_dll_cache.values() {
+                if !host_hmod.is_null() {
+                    unsafe {
+                        patch_loaded_sidecar_iat(&env, host_hmod);
+                    }
                 }
             }
         }
@@ -8955,5 +9161,20 @@ mod tests {
             }
         }
         assert!(al_hle::d3d12_agility::lookup_d3d12_agility_export("D3D12SDKVersion").is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win64_is_system_module_path_distinguishes_os_and_sidecar_dlls() {
+        assert!(win64_exec::is_system_module_path(
+            r"C:\Windows\System32\d3d12.dll"
+        ));
+        assert!(win64_exec::is_system_module_path(
+            r"\\?\c:\windows\WinSxS\amd64_foo\ucrtbase.dll"
+        ));
+        assert!(!win64_exec::is_system_module_path(
+            r"D:\Temp\sidecar_engine\wgpu_native.dll"
+        ));
+        assert!(!win64_exec::is_system_module_path(r"D:\Apps\Demo\SDL3.dll"));
     }
 }

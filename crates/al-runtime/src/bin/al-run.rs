@@ -2987,7 +2987,7 @@ fn run_exec(
                     i.unresolved_imports
                 );
                 println!(
-                    "  Telemetry: hle_calls={} hle_errors={} host_calls={} dyn_load={} dyn_proc={} | GPU={} ({}) | rows_lost={} wall={:.2}ms",
+                    "  Telemetry: hle_calls={} hle_errors={} host_calls={} dyn_load={} dyn_proc={} | GPU={} ({}) | rows_lost={} live_com_leaked={} wall={:.2}ms",
                     report.hle_calls_recorded,
                     report.snapshot.hle.error_count,
                     report.host_forwarded_calls_recorded,
@@ -2996,6 +2996,7 @@ fn run_exec(
                     report.gpu_device_name,
                     report.vk_api_version,
                     report.rows_lost,
+                    report.live_com_objects_leaked,
                     report.wall_time_us as f64 / 1000.0
                 );
                 if let Some(ref cache) = report.exec_cache_stats {

@@ -39,6 +39,7 @@ pub(crate) enum Ty {
     },
     StructuredBuffer(Box<Ty>),
     RwStructuredBuffer(Box<Ty>),
+    ConstantBuffer(Box<Ty>),
     ByteAddressBuffer {
         rw: bool,
     },

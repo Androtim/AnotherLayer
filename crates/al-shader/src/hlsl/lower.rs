@@ -118,6 +118,7 @@ pub(crate) struct Lowerer<'a> {
     pub struct_layouts: BTreeMap<String, StructLayout>,
     pub cbuffers: Vec<CBufferInfo>,
     pub cb_field_map: BTreeMap<String, (usize, CBufferField)>,
+    pub cb_var_map: BTreeMap<String, (usize, Ty)>,
     pub resources: BTreeMap<String, ResourceInfo>,
     pub tgsms: BTreeMap<String, TgsmInfo>,
     pub static_globals: Vec<GlobalVarDecl>,
@@ -337,6 +338,17 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        // Partition ConstantBuffer<T> declarations from other resources
+        let mut cb_var_decls = Vec::new();
+        let mut non_cb_res_decls = Vec::new();
+        for r in res_decls {
+            if matches!(r.ty, Ty::ConstantBuffer(_)) {
+                cb_var_decls.push(r);
+            } else {
+                non_cb_res_decls.push(r);
+            }
+        }
+
         // Assign cbuffer registers & field layouts (HLSL 16-byte register packing)
         let mut used_b = BTreeSet::new();
         for c in &cb_decls {
@@ -353,9 +365,24 @@ impl<'a> Lowerer<'a> {
                 used_b.insert(r.slot);
             }
         }
+        for r in &cb_var_decls {
+            if let Some(reg) = &r.register {
+                if reg.kind != 'b' {
+                    return Err(HlslCompileError::new(
+                        source_name,
+                        r.span.line,
+                        r.span.col,
+                        "X3000",
+                        "ConstantBuffer requires register(bN)",
+                    ));
+                }
+                used_b.insert(reg.slot);
+            }
+        }
         let mut next_b = 0u32;
         let mut cbuffers = Vec::new();
         let mut cb_field_map = BTreeMap::new();
+        let mut cb_var_map = BTreeMap::new();
         for c in cb_decls {
             let slot = if let Some(r) = &c.register {
                 r.slot
@@ -366,28 +393,10 @@ impl<'a> Lowerer<'a> {
                 used_b.insert(next_b);
                 next_b
             };
-            let mut vec4_idx = 0u32;
-            let mut comp = 0u8;
-            let mut fields = BTreeMap::new();
-            for f in &c.fields {
-                let f_ty = if let Some(len) = f.array_len {
-                    Ty::Array(Box::new(f.ty.clone()), len)
-                } else {
-                    f.ty.clone()
-                };
-                let (fv, fc, next_v, next_c) =
-                    pack_cbuffer_ty(&f_ty, &struct_layouts, vec4_idx, comp);
-                vec4_idx = next_v;
-                comp = next_c;
-                let info = CBufferField {
-                    ty: f_ty,
-                    vec4_idx: fv,
-                    comp: fc,
-                };
-                fields.insert(f.name.clone(), info.clone());
-                cb_field_map.insert(f.name.clone(), (cbuffers.len(), info));
+            let (fields, vec4_count) = pack_cbuffer_field_decls(&c.fields, &struct_layouts);
+            for (fname, info) in &fields {
+                cb_field_map.insert(fname.clone(), (cbuffers.len(), info.clone()));
             }
-            let vec4_count = if comp > 0 { vec4_idx + 1 } else { vec4_idx }.max(1);
             cbuffers.push(CBufferInfo {
                 name: c.name,
                 slot,
@@ -395,12 +404,53 @@ impl<'a> Lowerer<'a> {
                 fields,
             });
         }
+        for r in cb_var_decls {
+            let Ty::ConstantBuffer(elem_ty) = r.ty else {
+                unreachable!();
+            };
+            let slot = if let Some(reg) = &r.register {
+                reg.slot
+            } else {
+                while used_b.contains(&next_b) {
+                    next_b += 1;
+                }
+                used_b.insert(next_b);
+                next_b
+            };
+            let (fields, vec4_count) = match elem_ty.as_ref() {
+                Ty::Struct(sname) => {
+                    let sd = structs.get(sname).ok_or_else(|| {
+                        HlslCompileError::new(
+                            source_name,
+                            r.span.line,
+                            r.span.col,
+                            "X3000",
+                            format!("unknown struct `{sname}` in ConstantBuffer"),
+                        )
+                    })?;
+                    pack_cbuffer_field_decls(&sd.fields, &struct_layouts)
+                }
+                other => {
+                    let (_, _, nv, nc) = pack_cbuffer_ty(other, &struct_layouts, 0, 0);
+                    let vc = if nc > 0 { nv + 1 } else { nv }.max(1);
+                    (BTreeMap::new(), vc)
+                }
+            };
+            let cb_idx = cbuffers.len();
+            cbuffers.push(CBufferInfo {
+                name: r.name.clone(),
+                slot,
+                vec4_count,
+                fields,
+            });
+            cb_var_map.insert(r.name, (cb_idx, *elem_ty));
+        }
 
         // Assign t#/s#/u# slots
         let mut used_t = BTreeSet::new();
         let mut used_s = BTreeSet::new();
         let mut used_u = BTreeSet::new();
-        for r in &res_decls {
+        for r in &non_cb_res_decls {
             if let Some(reg) = &r.register {
                 match reg.kind {
                     't' => {
@@ -431,7 +481,7 @@ impl<'a> Lowerer<'a> {
         let mut next_s = 0u32;
         let mut next_u = 0u32;
         let mut resources = BTreeMap::new();
-        for r in res_decls {
+        for r in non_cb_res_decls {
             let slot = match (&r.ty, &r.register) {
                 (_, Some(reg)) => reg.slot,
                 (
@@ -503,6 +553,7 @@ impl<'a> Lowerer<'a> {
             struct_layouts,
             cbuffers,
             cb_field_map,
+            cb_var_map,
             resources,
             tgsms,
             static_globals,
@@ -560,6 +611,9 @@ impl<'a> Lowerer<'a> {
         }
         for id in &referenced_idents {
             if let Some(&(cb_idx, _)) = self.cb_field_map.get(id) {
+                self.used_cbs.insert(cb_idx);
+            }
+            if let Some(&(cb_idx, _)) = self.cb_var_map.get(id) {
                 self.used_cbs.insert(cb_idx);
             }
             if self.resources.contains_key(id) {
@@ -1564,6 +1618,10 @@ impl<'a> Lowerer<'a> {
                         expr.span,
                     );
                 }
+                if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(name).cloned() {
+                    let slot = self.cbuffers[cb_idx].slot;
+                    return self.load_from_cb(slot, 0, 0, &elem_ty, expr.span);
+                }
                 Err(self.err(
                     expr.span,
                     "X3004",
@@ -1571,6 +1629,14 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             ExprKind::Cast(ty, inner) => {
+                let is_zero_lit = match &inner.kind {
+                    ExprKind::IntLit(0) | ExprKind::UintLit(0) | ExprKind::BoolLit(false) => true,
+                    ExprKind::FloatLit(f) => *f == 0.0,
+                    _ => false,
+                };
+                if is_zero_lit {
+                    return Ok(self.make_zero_val(ty));
+                }
                 let v = self.eval_expr(inner)?;
                 let c = self.cast_val(&v, ty, expr.span)?;
                 self.free_val(&v);
@@ -1687,6 +1753,50 @@ impl<'a> Lowerer<'a> {
                         cols: *cols,
                         row_major: true,
                     },
+                    regs,
+                })
+            }
+            Ty::Struct(sname) => {
+                let st = self.structs.get(sname).cloned().ok_or_else(|| {
+                    self.err(
+                        span,
+                        "X3000",
+                        format!("unknown struct `{sname}` in cbuffer"),
+                    )
+                })?;
+                let base_v = if comp > 0 { vec4_idx + 1 } else { vec4_idx };
+                let mut cur_v = base_v;
+                let mut cur_c = 0u8;
+                let mut regs = Vec::new();
+                for f in &st.fields {
+                    let f_ty = if let Some(len) = f.array_len {
+                        Ty::Array(Box::new(f.ty.clone()), len)
+                    } else {
+                        f.ty.clone()
+                    };
+                    let (fv, fc, nv, nc) =
+                        pack_cbuffer_ty(&f_ty, &self.struct_layouts, cur_v, cur_c);
+                    cur_v = nv;
+                    cur_c = nc;
+                    let sub = self.load_from_cb(slot, fv, fc, &f_ty, span)?;
+                    regs.extend(sub.regs);
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            Ty::Array(elem_ty, len) => {
+                let mut cur_v = if comp > 0 { vec4_idx + 1 } else { vec4_idx };
+                let mut regs = Vec::new();
+                for _ in 0..*len {
+                    let (_, _, nv, nc) = pack_cbuffer_ty(elem_ty, &self.struct_layouts, cur_v, 0);
+                    let sub = self.load_from_cb(slot, cur_v, 0, elem_ty, span)?;
+                    regs.extend(sub.regs);
+                    cur_v = if nc > 0 { nv + 1 } else { nv };
+                }
+                Ok(Val {
+                    ty: ty.clone(),
                     regs,
                 })
             }
@@ -2090,6 +2200,24 @@ impl<'a> Lowerer<'a> {
         field: &str,
         span: Span,
     ) -> Result<Val, HlslCompileError> {
+        if let ExprKind::Ident(cb_var) = &base.kind {
+            if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(cb_var).cloned() {
+                let slot = self.cbuffers[cb_idx].slot;
+                if let Some(info) = self.cbuffers[cb_idx].fields.get(field).cloned() {
+                    return self.load_from_cb(slot, info.vec4_idx, info.comp, &info.ty, span);
+                }
+                if !matches!(elem_ty, Ty::Struct(_)) {
+                    // Fall through to scalar/vec swizzle on `elem_ty`
+                } else {
+                    return Err(self.err(
+                        span,
+                        "X3018",
+                        format!("ConstantBuffer `{cb_var}` has no field `{field}`"),
+                    ));
+                }
+            }
+        }
+
         // Fast path: `buf[idx].field` avoids loading unused fields of `Struct`
         if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
             if let ExprKind::Ident(rname) = &arr_expr.kind {
@@ -3736,6 +3864,35 @@ fn compute_byte_size(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> u32 {
         Ty::Array(elem, len) => compute_byte_size(elem, layouts) * (*len as u32),
         _ => 4,
     }
+}
+
+fn pack_cbuffer_field_decls(
+    field_decls: &[FieldDecl],
+    struct_layouts: &BTreeMap<String, StructLayout>,
+) -> (BTreeMap<String, CBufferField>, u32) {
+    let mut vec4_idx = 0u32;
+    let mut comp = 0u8;
+    let mut fields = BTreeMap::new();
+    for f in field_decls {
+        let f_ty = if let Some(len) = f.array_len {
+            Ty::Array(Box::new(f.ty.clone()), len)
+        } else {
+            f.ty.clone()
+        };
+        let (fv, fc, next_v, next_c) = pack_cbuffer_ty(&f_ty, struct_layouts, vec4_idx, comp);
+        vec4_idx = next_v;
+        comp = next_c;
+        fields.insert(
+            f.name.clone(),
+            CBufferField {
+                ty: f_ty,
+                vec4_idx: fv,
+                comp: fc,
+            },
+        );
+    }
+    let vec4_count = if comp > 0 { vec4_idx + 1 } else { vec4_idx }.max(1);
+    (fields, vec4_count)
 }
 
 fn pack_cbuffer_ty(
