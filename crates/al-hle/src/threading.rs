@@ -2246,6 +2246,7 @@ impl ThreadingRuntime {
                 }
                 let exit_code = entry();
                 cleanup_thread_tls_fls(thread::current().id(), &runtime_ref.tls, &runtime_ref.fls);
+                runtime_ref.abandon_owned_mutexes(win_tid);
                 {
                     let mut g = state_ref
                         .inner
@@ -2294,7 +2295,151 @@ impl ThreadingRuntime {
         Ok((handle, win_tid))
     }
 
-    fn try_consume_signal(obj: &SyncObject, caller_tid: u32) -> bool {
+    /// Spec: Win32 `CreateMutex` / `WaitForSingleObject` — when a thread terminates while
+    /// owning a mutex, the mutex becomes abandoned and wakes waiters with `WAIT_ABANDONED`.
+    fn abandon_owned_mutexes(&self, exiting_tid: u32) {
+        let mutexes: Vec<Arc<WinMutexState>> = {
+            let map = self
+                .sync_objects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.values()
+                .filter_map(|obj| match obj {
+                    SyncObject::Mutex(m) => Some(Arc::clone(m)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut any_abandoned = false;
+        for mtx in mutexes {
+            let mut g = mtx
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.owner_tid == Some(exiting_tid) {
+                g.owner_tid = None;
+                g.recursion = 0;
+                g.abandoned = true;
+                any_abandoned = true;
+                drop(g);
+                mtx.cv.notify_one();
+            }
+        }
+        if any_abandoned {
+            self.notify_any_signal();
+        }
+    }
+
+    fn sync_obj_addr(obj: &SyncObject) -> usize {
+        match obj {
+            SyncObject::Event(a) => Arc::as_ptr(a) as usize,
+            SyncObject::Semaphore(a) => Arc::as_ptr(a) as usize,
+            SyncObject::Mutex(a) => Arc::as_ptr(a) as usize,
+            SyncObject::Thread(a) => Arc::as_ptr(a) as usize,
+            SyncObject::Timer(a) => Arc::as_ptr(a) as usize,
+        }
+    }
+
+    /// Atomically checks whether all objects in `objs` are simultaneously signaled and, only
+    /// when all are signaled, acquires/consumes them in canonical lock order to prevent AB-BA
+    /// deadlocks and partial acquisition leaks on timeout.
+    // Spec: Win32 `WaitForMultipleObjects` (`bWaitAll = TRUE`).
+    fn try_consume_all_signals(objs: &[SyncObject], caller_tid: u32) -> Option<u32> {
+        let mut ordered: Vec<(usize, &SyncObject)> =
+            objs.iter().map(|o| (Self::sync_obj_addr(o), o)).collect();
+        ordered.sort_by_key(|&(addr, _)| addr);
+        ordered.dedup_by_key(|(addr, _)| *addr);
+
+        enum LockedGuard<'a> {
+            Event(std::sync::MutexGuard<'a, EventInner>),
+            Semaphore(std::sync::MutexGuard<'a, SemaphoreInner>),
+            Mutex(std::sync::MutexGuard<'a, WinMutexInner>),
+            Thread(std::sync::MutexGuard<'a, ThreadInner>),
+            Timer(std::sync::MutexGuard<'a, TimerInner>),
+        }
+
+        let mut guards: Vec<LockedGuard<'_>> = Vec::with_capacity(ordered.len());
+        for (_, obj) in &ordered {
+            let g = match obj {
+                SyncObject::Event(ev) => LockedGuard::Event(
+                    ev.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                SyncObject::Semaphore(sem) => LockedGuard::Semaphore(
+                    sem.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                SyncObject::Mutex(mtx) => LockedGuard::Mutex(
+                    mtx.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                SyncObject::Thread(th) => LockedGuard::Thread(
+                    th.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                SyncObject::Timer(timer) => LockedGuard::Timer(
+                    timer
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+            };
+            let ready = match &g {
+                LockedGuard::Event(e) => e.signaled,
+                LockedGuard::Semaphore(s) => s.count > 0,
+                LockedGuard::Mutex(m) => m.owner_tid.is_none() || m.owner_tid == Some(caller_tid),
+                LockedGuard::Thread(t) => t.completed,
+                LockedGuard::Timer(t) => t.signaled,
+            };
+            if !ready {
+                return None;
+            }
+            guards.push(g);
+        }
+
+        let mut any_abandoned = false;
+        for g in &mut guards {
+            match g {
+                LockedGuard::Event(e) => {
+                    if !e.manual_reset {
+                        e.signaled = false;
+                    }
+                }
+                LockedGuard::Semaphore(s) => {
+                    s.count -= 1;
+                }
+                LockedGuard::Mutex(m) => {
+                    if m.abandoned {
+                        any_abandoned = true;
+                        m.abandoned = false;
+                    }
+                    if m.owner_tid == Some(caller_tid) {
+                        m.recursion = m.recursion.saturating_add(1);
+                    } else {
+                        m.owner_tid = Some(caller_tid);
+                        m.recursion = 1;
+                    }
+                }
+                LockedGuard::Thread(_) => {}
+                LockedGuard::Timer(t) => {
+                    if !t.manual_reset {
+                        t.signaled = false;
+                    }
+                }
+            }
+        }
+        Some(if any_abandoned {
+            WAIT_ABANDONED
+        } else {
+            WAIT_OBJECT_0
+        })
+    }
+
+    fn try_consume_signal(obj: &SyncObject, caller_tid: u32) -> Option<u32> {
         match obj {
             SyncObject::Event(ev) => {
                 let mut g = ev
@@ -2305,9 +2450,9 @@ impl ThreadingRuntime {
                     if !g.manual_reset {
                         g.signaled = false;
                     }
-                    true
+                    Some(WAIT_OBJECT_0)
                 } else {
-                    false
+                    None
                 }
             }
             SyncObject::Semaphore(sem) => {
@@ -2317,9 +2462,9 @@ impl ThreadingRuntime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if g.count > 0 {
                     g.count -= 1;
-                    true
+                    Some(WAIT_OBJECT_0)
                 } else {
-                    false
+                    None
                 }
             }
             SyncObject::Mutex(mtx) => {
@@ -2328,6 +2473,7 @@ impl ThreadingRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if g.owner_tid.is_none() || g.owner_tid == Some(caller_tid) {
+                    let was_abandoned = g.abandoned;
                     if g.owner_tid == Some(caller_tid) {
                         g.recursion = g.recursion.saturating_add(1);
                     } else {
@@ -2335,16 +2481,26 @@ impl ThreadingRuntime {
                         g.recursion = 1;
                     }
                     g.abandoned = false;
-                    true
+                    Some(if was_abandoned {
+                        WAIT_ABANDONED
+                    } else {
+                        WAIT_OBJECT_0
+                    })
                 } else {
-                    false
+                    None
                 }
             }
             SyncObject::Thread(th) => {
-                th.inner
+                if th
+                    .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .completed
+                {
+                    Some(WAIT_OBJECT_0)
+                } else {
+                    None
+                }
             }
             SyncObject::Timer(timer) => {
                 let mut g = timer
@@ -2355,9 +2511,9 @@ impl ThreadingRuntime {
                     if !g.manual_reset {
                         g.signaled = false;
                     }
-                    true
+                    Some(WAIT_OBJECT_0)
                 } else {
-                    false
+                    None
                 }
             }
         }
@@ -2439,29 +2595,45 @@ impl ThreadingRuntime {
         };
 
         let res = if wait_all {
-            let mut all_ok = true;
-            for obj in &objs {
-                let rem_ms = match deadline {
-                    None => INFINITE,
+            loop {
+                let (lock, cv) = &*self.any_signal;
+                let gen_val = *lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(status) = Self::try_consume_all_signals(&objs, caller_tid) {
+                    break status;
+                }
+                if timeout_ms == 0 {
+                    break WAIT_TIMEOUT;
+                }
+                let g = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *g != gen_val {
+                    continue;
+                }
+                match deadline {
+                    None => {
+                        drop(
+                            cv.wait(g)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        );
+                    }
                     Some(dl) => {
                         let rem = dl.saturating_duration_since(Instant::now());
                         if rem.is_zero() {
-                            0
-                        } else {
-                            rem.as_millis().min(u128::from(INFINITE - 1)) as u32
+                            break WAIT_TIMEOUT;
+                        }
+                        let (ng, timeout_res) = cv
+                            .wait_timeout(g, rem)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(ng);
+                        if timeout_res.timed_out() {
+                            break Self::try_consume_all_signals(&objs, caller_tid)
+                                .unwrap_or(WAIT_TIMEOUT);
                         }
                     }
-                };
-                let wait_res = wait_single_obj(obj, rem_ms, caller_tid);
-                if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_ABANDONED {
-                    all_ok = false;
-                    break;
                 }
-            }
-            if all_ok {
-                WAIT_OBJECT_0
-            } else {
-                WAIT_TIMEOUT
             }
         } else {
             loop {
@@ -2470,13 +2642,13 @@ impl ThreadingRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (idx, obj) in objs.iter().enumerate() {
-                    if Self::try_consume_signal(obj, caller_tid) {
+                    if let Some(base) = Self::try_consume_signal(obj, caller_tid) {
                         recorder.record_hle_call(
                             "KERNEL32.dll",
                             "WaitForMultipleObjects",
                             HleCallDisposition::Handled,
                         );
-                        return WAIT_OBJECT_0 + idx as u32;
+                        return base + idx as u32;
                     }
                 }
                 if timeout_ms == 0 {
@@ -2507,13 +2679,13 @@ impl ThreadingRuntime {
                         if timeout_res.timed_out() {
                             // One final check before reporting timeout.
                             for (idx, obj) in objs.iter().enumerate() {
-                                if Self::try_consume_signal(obj, caller_tid) {
+                                if let Some(base) = Self::try_consume_signal(obj, caller_tid) {
                                     recorder.record_hle_call(
                                         "KERNEL32.dll",
                                         "WaitForMultipleObjects",
                                         HleCallDisposition::Handled,
                                     );
-                                    return WAIT_OBJECT_0 + idx as u32;
+                                    return base + idx as u32;
                                 }
                             }
                             break WAIT_TIMEOUT;
@@ -2610,12 +2782,15 @@ impl ThreadingRuntime {
                     .take();
                 drop(join);
             } else if let SyncObject::Timer(timer) = obj {
-                let mut g = timer
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                g.generation = g.generation.wrapping_add(1);
-                g.period = None;
+                // Only cancel the timer when the last handle (no DuplicateHandle siblings) closes.
+                if Arc::strong_count(&timer) == 1 {
+                    let mut g = timer
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.generation = g.generation.wrapping_add(1);
+                    g.period = None;
+                }
             }
             recorder.record_hle_call("KERNEL32.dll", "CloseHandle", HleCallDisposition::Handled);
             true
@@ -2886,10 +3061,16 @@ where
     true
 }
 
+struct WorkerQueueState {
+    jobs: VecDeque<Box<dyn FnOnce() + Send>>,
+    shutdown: bool,
+}
+
 struct WorkerPoolInner {
-    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    // Spec: Condvar predicate (`shutdown`) must live under the same Mutex as `wait(q)`
+    // to prevent lost-wakeup deadlocks on `AsyncWorkerPool::drop`.
+    state: Mutex<WorkerQueueState>,
     cv: Condvar,
-    shutdown: Mutex<bool>,
 }
 
 /// Real pure-stdlib multi-threaded worker pool backing concurrent `XTaskQueue` and `XAsync` I/O.
@@ -2904,9 +3085,11 @@ impl AsyncWorkerPool {
     pub fn new(worker_count: usize) -> Self {
         let count = worker_count.clamp(1, 16);
         let inner = Arc::new(WorkerPoolInner {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(WorkerQueueState {
+                jobs: VecDeque::new(),
+                shutdown: false,
+            }),
             cv: Condvar::new(),
-            shutdown: Mutex::new(false),
         });
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
@@ -2915,24 +3098,20 @@ impl AsyncWorkerPool {
                 .name(format!("al-xasync-{idx}"))
                 .spawn(move || loop {
                     let job = {
-                        let mut q = inner_ref
-                            .queue
+                        let mut st = inner_ref
+                            .state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        while q.is_empty() {
-                            if *inner_ref
-                                .shutdown
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            {
+                        while st.jobs.is_empty() {
+                            if st.shutdown {
                                 return;
                             }
-                            q = inner_ref
+                            st = inner_ref
                                 .cv
-                                .wait(q)
+                                .wait(st)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                        q.pop_front()
+                        st.jobs.pop_front()
                     };
                     if let Some(work) = job {
                         work();
@@ -2953,12 +3132,12 @@ impl AsyncWorkerPool {
     /// Submits a work item for immediate concurrent execution without blocking the caller.
     pub fn submit(&self, job: Box<dyn FnOnce() + Send>) {
         {
-            let mut q = self
+            let mut st = self
                 .inner
-                .queue
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.push_back(job);
+            st.jobs.push_back(job);
         }
         self.inner.cv.notify_one();
     }
@@ -2967,12 +3146,12 @@ impl AsyncWorkerPool {
 impl Drop for AsyncWorkerPool {
     fn drop(&mut self) {
         {
-            let mut shut = self
+            let mut st = self
                 .inner
-                .shutdown
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *shut = true;
+            st.shutdown = true;
         }
         self.inner.cv.notify_all();
         for w in self.workers.drain(..) {
@@ -3916,5 +4095,55 @@ mod tests {
         assert!(rt.close_handle(h_open, &rec));
         // Once all handles close, OpenMutex returns None cleanly
         assert!(rt.open_mutex("Global\\AnotherLayerTestMtx", &rec).is_none());
+    }
+
+    #[test]
+    fn wait_all_is_atomic_on_timeout_and_mutex_abandonment_and_dup_timer_close_work() {
+        let rt = Arc::new(ThreadingRuntime::new(Arc::new(AtomicU64::new(0x2000))));
+        let rec = test_recorder();
+
+        // 1. wait_all = true must NOT consume an auto-reset event when a second handle times out.
+        let ev_sig = rt.create_event(false, true, &rec);
+        let ev_unsig = rt.create_event(false, false, &rec);
+        assert_eq!(
+            rt.wait_for_multiple_objects(&[ev_sig, ev_unsig], true, 10, &rec),
+            WAIT_TIMEOUT
+        );
+        // ev_sig must STILL be signaled!
+        assert_eq!(rt.wait_for_single_object(ev_sig, 0, &rec), WAIT_OBJECT_0);
+        assert!(rt.close_handle(ev_sig, &rec));
+        assert!(rt.close_handle(ev_unsig, &rec));
+
+        // 2. Thread exiting while owning a mutex must abandon it -> WAIT_ABANDONED.
+        let (mtx, _) = rt.create_mutex(false, None, &rec);
+        let rt_t = Arc::clone(&rt);
+        let rec_t = rec.clone();
+        let (th, _tid) = rt
+            .spawn_thread(
+                "abandon-mtx",
+                Box::new(move || {
+                    assert_eq!(
+                        rt_t.wait_for_single_object(mtx, 1_000, &rec_t),
+                        WAIT_OBJECT_0
+                    );
+                    // Exit without calling release_mutex!
+                    0
+                }),
+                &rec,
+            )
+            .unwrap();
+        assert_eq!(rt.wait_for_single_object(th, 5_000, &rec), WAIT_OBJECT_0);
+        assert_eq!(rt.wait_for_single_object(mtx, 1_000, &rec), WAIT_ABANDONED);
+        assert_eq!(rt.release_mutex(mtx, &rec), Ok(()));
+        assert!(rt.close_handle(th, &rec));
+        assert!(rt.close_handle(mtx, &rec));
+
+        // 3. Closing one handle of a duplicated timer must not cancel the surviving duplicate.
+        let t1 = rt.create_waitable_timer_ex(CREATE_WAITABLE_TIMER_MANUAL_RESET, &rec);
+        let t2 = rt.duplicate_handle(t1, &rec).expect("dup timer");
+        assert!(rt.set_waitable_timer(t1, -200_000, 0, &rec).unwrap()); // 20 ms
+        assert!(rt.close_handle(t1, &rec));
+        assert_eq!(rt.wait_for_single_object(t2, 2_000, &rec), WAIT_OBJECT_0);
+        assert!(rt.close_handle(t2, &rec));
     }
 }
