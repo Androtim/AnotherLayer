@@ -123,6 +123,12 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
         ("uxtheme", 133) => Some("AllowDarkModeForWindow"),
         ("uxtheme", 135) => Some("SetPreferredAppMode"),
         ("uxtheme", 136) => Some("FlushMenuThemes"),
+        ("oleaut32", 2) => Some("SysAllocString"),
+        ("oleaut32", 4) => Some("SysAllocStringLen"),
+        ("oleaut32", 6) => Some("SysFreeString"),
+        ("oleaut32", 7) => Some("SysStringLen"),
+        ("oleaut32", 8) => Some("VariantInit"),
+        ("oleaut32", 9) => Some("VariantClear"),
         _ => None,
     }
 }

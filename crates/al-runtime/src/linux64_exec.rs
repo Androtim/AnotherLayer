@@ -15502,6 +15502,94 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("dnsapi.dll", "DnsRecordListFree"),
     ("dnsapi.dll", "DnsFree"),
     ("dnsapi.dll", "DnsFlushResolverCache"),
+    // Entry #127: sdl3 / raylib / wgpu-native 100% standalone HLE coverage
+    ("version.dll", "GetFileVersionInfoSizeA"),
+    ("version.dll", "GetFileVersionInfoA"),
+    ("version.dll", "VerQueryValueA"),
+    ("setupapi.dll", "SetupDiGetClassDevsA"),
+    ("setupapi.dll", "SetupDiGetDeviceInstanceIdA"),
+    ("setupapi.dll", "CM_Locate_DevNodeA"),
+    ("setupapi.dll", "CM_Get_Parent"),
+    ("setupapi.dll", "CM_Get_Device_IDA"),
+    ("imm32.dll", "ImmSetCompositionStringW"),
+    ("imm32.dll", "ImmGetCandidateListW"),
+    ("imm32.dll", "ImmGetCompositionFontW"),
+    ("imm32.dll", "ImmGetIMEFileNameA"),
+    ("ole32.dll", "CLSIDFromString"),
+    ("shell32.dll", "DragFinish"),
+    ("shell32.dll", "DragQueryPoint"),
+    ("shell32.dll", "SHBrowseForFolderW"),
+    ("shell32.dll", "SHGetPathFromIDListW"),
+    ("gdi32.dll", "GetPixelFormat"),
+    ("gdi32.dll", "DescribePixelFormat"),
+    ("gdi32.dll", "CreateDCW"),
+    ("gdi32.dll", "GetDeviceGammaRamp"),
+    ("gdi32.dll", "SetDeviceGammaRamp"),
+    ("gdi32.dll", "GetICMProfileW"),
+    ("gdi32.dll", "GetTextMetricsW"),
+    ("gdi32.dll", "GetTextExtentPoint32A"),
+    ("gdi32.dll", "SetPixel"),
+    ("kernel32.dll", "SetThreadExecutionState"),
+    ("kernel32.dll", "SetEndOfFile"),
+    ("kernel32.dll", "GetStringTypeW"),
+    ("kernel32.dll", "ReadConsoleW"),
+    ("kernel32.dll", "LCMapStringW"),
+    ("kernel32.dll", "CompareStringW"),
+    ("kernel32.dll", "CompareStringA"),
+    ("kernel32.dll", "UnhandledExceptionFilter"),
+    ("kernel32.dll", "SystemTimeToTzSpecificLocalTime"),
+    ("kernel32.dll", "RtlPcToFileHeader"),
+    ("kernel32.dll", "GetLocaleInfoA"),
+    ("kernel32.dll", "GetSystemPowerStatus"),
+    ("kernel32.dll", "GenerateConsoleCtrlEvent"),
+    ("kernel32.dll", "IsWow64Process"),
+    ("kernel32.dll", "MulDiv"),
+    ("kernel32.dll", "FreeLibraryAndExitThread"),
+    ("user32.dll", "BringWindowToTop"),
+    ("user32.dll", "ChangeDisplaySettingsExW"),
+    ("user32.dll", "ChangeWindowMessageFilterEx"),
+    ("user32.dll", "CheckMenuItem"),
+    ("user32.dll", "CreateIconFromResource"),
+    ("user32.dll", "DeleteMenu"),
+    ("user32.dll", "DestroyCursor"),
+    ("user32.dll", "EnableMenuItem"),
+    ("user32.dll", "EnableWindow"),
+    ("user32.dll", "EnumClipboardFormats"),
+    ("user32.dll", "EnumDisplayDevicesW"),
+    ("user32.dll", "EnumDisplaySettingsExW"),
+    ("user32.dll", "FlashWindow"),
+    ("user32.dll", "GetActiveWindow"),
+    ("user32.dll", "GetClassInfoExW"),
+    ("user32.dll", "GetClassLongPtrW"),
+    ("user32.dll", "GetClipCursor"),
+    ("user32.dll", "GetClipboardFormatNameA"),
+    ("user32.dll", "GetClipboardSequenceNumber"),
+    ("user32.dll", "GetDesktopWindow"),
+    ("user32.dll", "GetFocus"),
+    ("user32.dll", "GetLayeredWindowAttributes"),
+    ("user32.dll", "GetMenu"),
+    ("user32.dll", "GetMessagePos"),
+    ("user32.dll", "GetQueueStatus"),
+    ("user32.dll", "GetWindowPlacement"),
+    ("user32.dll", "InsertMenuW"),
+    ("user32.dll", "IntersectRect"),
+    ("user32.dll", "LoadImageW"),
+    ("user32.dll", "MonitorFromPoint"),
+    ("user32.dll", "OffsetRect"),
+    ("user32.dll", "PtInRect"),
+    ("user32.dll", "RegisterClipboardFormatW"),
+    ("user32.dll", "RegisterWindowMessageA"),
+    ("user32.dll", "RegisterWindowMessageW"),
+    ("user32.dll", "SetActiveWindow"),
+    ("user32.dll", "SetLayeredWindowAttributes"),
+    ("user32.dll", "SetParent"),
+    ("user32.dll", "SetRect"),
+    ("user32.dll", "SetRectEmpty"),
+    ("user32.dll", "SetWindowPlacement"),
+    ("user32.dll", "SetWindowsHookExW"),
+    ("user32.dll", "TrackPopupMenu"),
+    ("user32.dll", "ValidateRect"),
+    ("user32.dll", "WaitMessage"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16611,6 +16699,154 @@ impl Drop for LinuxGodotUser32FinalNZHooksGuard {
     }
 }
 
+fn srw_hook_set_end_of_file(h_file: *mut c_void) -> Result<(), u32> {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_file as usize as u64))
+        .cloned();
+    let Some(entry) = entry else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    let guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .file
+        .set_len(guard.cursor)
+        .map_err(|err| io_err_to_win32(&err))
+}
+
+fn srw_hook_is_console_input_handle(h: *mut c_void) -> bool {
+    (h as usize as u64) == STD_INPUT_SENTINEL
+}
+
+fn srw_hook_pc_to_image_base(pc: usize) -> Option<usize> {
+    let env = LinuxExecEnv::get_env()?;
+    let a = pc as u64;
+    if a >= env.guest_base && a < env.guest_base.saturating_add(env.guest_size) {
+        return Some(env.guest_base as usize);
+    }
+    {
+        let mods = env
+            .loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for m in mods.values() {
+            if a >= m.base_addr && a < m.base_addr.saturating_add(m.image_size) {
+                return Some(m.base_addr as usize);
+            }
+        }
+    }
+    let hmods = env
+        .hmod_to_canonical
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for &base in hmods.keys() {
+        if a >= base && a < base.saturating_add(0x10000) {
+            return Some(base as usize);
+        }
+    }
+    None
+}
+
+fn srw_hook_free_library_and_exit_thread(h_module: *mut c_void, exit_code: u32) -> ! {
+    // SAFETY: `hle_free_library` validates `h_module` against `loaded_guest_modules`.
+    unsafe {
+        let _ = hle_free_library(h_module);
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let base = env.guest_base;
+        let cbs = env.tls_callback_vas.clone();
+        drop(env);
+        if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
+            // SAFETY: Running guest TLS thread detach callbacks before exiting current thread.
+            unsafe {
+                run_tls_callbacks(&cbs, base, 3);
+            }
+        }
+    }
+    // SAFETY: Unwinds current guest thread cleanly via its exit guard.
+    unsafe { exit_current_guest_thread(exit_code) }
+}
+
+fn srw_hook_unhandled_exception_filter(_exc_info: *const c_void) -> Option<i32> {
+    Some(1)
+}
+
+fn srw_hook_lookup_window_class(key: Result<&str, u16>) -> Option<(u16, usize)> {
+    bw_hook_lookup_window_class(key).map(|m| (m.atom, m.wndproc))
+}
+
+fn srw_hook_is_known_window(hwnd: u64) -> bool {
+    LinuxExecEnv::get_env().is_some_and(|env| {
+        env.windows.window_state(hwnd).is_some()
+            || env
+                .tracked_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&hwnd)
+    })
+}
+
+fn srw_hook_clear_dirty_paint(hwnd: u64) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&hwnd);
+    }
+}
+
+fn srw_hook_has_pending_messages() -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    if !env
+        .dirty_paint_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
+    {
+        return true;
+    }
+    let hwnds = env
+        .tracked_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    hwnds.into_iter().any(|h| {
+        env.windows
+            .window_state(h)
+            .is_some_and(|ws| ws.pending_messages > 0)
+    })
+}
+
+static LINUX_SDL3_RAYLIB_WGPU_HOOKS:
+    al_hle::win64_os_ext::sdl3_raylib_wgpu::Sdl3RaylibWgpuRuntimeHooks =
+    al_hle::win64_os_ext::sdl3_raylib_wgpu::Sdl3RaylibWgpuRuntimeHooks {
+        set_end_of_file: srw_hook_set_end_of_file,
+        is_console_input_handle: srw_hook_is_console_input_handle,
+        pc_to_image_base: srw_hook_pc_to_image_base,
+        free_library_and_exit_thread: srw_hook_free_library_and_exit_thread,
+        unhandled_exception_filter: srw_hook_unhandled_exception_filter,
+        lookup_window_class: srw_hook_lookup_window_class,
+        is_known_window: srw_hook_is_known_window,
+        clear_dirty_paint: srw_hook_clear_dirty_paint,
+        has_pending_messages: srw_hook_has_pending_messages,
+    };
+
+struct LinuxSdl3RaylibWgpuHooksGuard;
+impl Drop for LinuxSdl3RaylibWgpuHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::sdl3_raylib_wgpu::set_runtime_hooks(None);
+    }
+}
+
 fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
     let mut synthetic_hmods = BTreeMap::new();
     let mut hmod_to_canonical = BTreeMap::new();
@@ -16649,6 +16885,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "uxtheme.dll",
         "opengl32.dll",
         "setupapi.dll",
+        "cfgmgr32.dll",
         "d3d12.dll",
         "d3d12core.dll",
         "d3d12_x.dll",
@@ -17270,6 +17507,8 @@ pub(super) fn run_native_linux64(
         &LINUX_GODOT_USER32_FINAL_N_Z_HOOKS,
     ));
     let _gu_nz_hooks_guard = LinuxGodotUser32FinalNZHooksGuard;
+    al_hle::win64_os_ext::sdl3_raylib_wgpu::set_runtime_hooks(Some(&LINUX_SDL3_RAYLIB_WGPU_HOOKS));
+    let _srw_hooks_guard = LinuxSdl3RaylibWgpuHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
@@ -23070,6 +23309,123 @@ mod tests {
         assert_eq!(
             read_slot(mapped_slice, (DATA_RVA + 0x28) as usize),
             COMPLEMENT_SENTINEL
+        );
+    }
+
+    #[test]
+    fn sdl3_raylib_wgpu_100_catalog_has_zero_duplicates_and_resolves_all_exports() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let required: &[(&str, &str)] = &[
+            ("version.dll", "GetFileVersionInfoSizeA"),
+            ("version.dll", "GetFileVersionInfoA"),
+            ("version.dll", "VerQueryValueA"),
+            ("setupapi.dll", "SetupDiGetClassDevsA"),
+            ("setupapi.dll", "SetupDiGetDeviceInstanceIdA"),
+            ("setupapi.dll", "CM_Locate_DevNodeA"),
+            ("setupapi.dll", "CM_Get_Parent"),
+            ("setupapi.dll", "CM_Get_Device_IDA"),
+            ("imm32.dll", "ImmSetCompositionStringW"),
+            ("imm32.dll", "ImmGetCandidateListW"),
+            ("imm32.dll", "ImmGetCompositionFontW"),
+            ("imm32.dll", "ImmGetIMEFileNameA"),
+            ("ole32.dll", "CLSIDFromString"),
+            ("oleaut32.dll", "SysFreeString"),
+            ("shell32.dll", "DragFinish"),
+            ("shell32.dll", "DragQueryPoint"),
+            ("shell32.dll", "SHBrowseForFolderW"),
+            ("shell32.dll", "SHGetPathFromIDListW"),
+            ("gdi32.dll", "GetPixelFormat"),
+            ("gdi32.dll", "DescribePixelFormat"),
+            ("gdi32.dll", "CreateDCW"),
+            ("gdi32.dll", "GetDeviceGammaRamp"),
+            ("gdi32.dll", "SetDeviceGammaRamp"),
+            ("gdi32.dll", "GetICMProfileW"),
+            ("gdi32.dll", "GetTextMetricsW"),
+            ("gdi32.dll", "GetTextExtentPoint32A"),
+            ("gdi32.dll", "SetPixel"),
+            ("kernel32.dll", "SetThreadExecutionState"),
+            ("kernel32.dll", "SetEndOfFile"),
+            ("kernel32.dll", "GetStringTypeW"),
+            ("kernel32.dll", "ReadConsoleW"),
+            ("kernel32.dll", "LCMapStringW"),
+            ("kernel32.dll", "CompareStringW"),
+            ("kernel32.dll", "CompareStringA"),
+            ("kernel32.dll", "UnhandledExceptionFilter"),
+            ("kernel32.dll", "SystemTimeToTzSpecificLocalTime"),
+            ("kernel32.dll", "RtlPcToFileHeader"),
+            ("kernel32.dll", "GetLocaleInfoA"),
+            ("kernel32.dll", "GetSystemPowerStatus"),
+            ("kernel32.dll", "GenerateConsoleCtrlEvent"),
+            ("kernel32.dll", "IsWow64Process"),
+            ("kernel32.dll", "MulDiv"),
+            ("kernel32.dll", "FreeLibraryAndExitThread"),
+            ("user32.dll", "BringWindowToTop"),
+            ("user32.dll", "ChangeDisplaySettingsExW"),
+            ("user32.dll", "ChangeWindowMessageFilterEx"),
+            ("user32.dll", "CheckMenuItem"),
+            ("user32.dll", "CreateIconFromResource"),
+            ("user32.dll", "DeleteMenu"),
+            ("user32.dll", "DestroyCursor"),
+            ("user32.dll", "EnableMenuItem"),
+            ("user32.dll", "EnableWindow"),
+            ("user32.dll", "EnumClipboardFormats"),
+            ("user32.dll", "EnumDisplayDevicesW"),
+            ("user32.dll", "EnumDisplaySettingsExW"),
+            ("user32.dll", "FlashWindow"),
+            ("user32.dll", "GetActiveWindow"),
+            ("user32.dll", "GetClassInfoExW"),
+            ("user32.dll", "GetClassLongPtrW"),
+            ("user32.dll", "GetClipCursor"),
+            ("user32.dll", "GetClipboardFormatNameA"),
+            ("user32.dll", "GetClipboardSequenceNumber"),
+            ("user32.dll", "GetDesktopWindow"),
+            ("user32.dll", "GetFocus"),
+            ("user32.dll", "GetLayeredWindowAttributes"),
+            ("user32.dll", "GetMenu"),
+            ("user32.dll", "GetMessagePos"),
+            ("user32.dll", "GetQueueStatus"),
+            ("user32.dll", "GetWindowPlacement"),
+            ("user32.dll", "InsertMenuW"),
+            ("user32.dll", "IntersectRect"),
+            ("user32.dll", "LoadImageW"),
+            ("user32.dll", "MonitorFromPoint"),
+            ("user32.dll", "OffsetRect"),
+            ("user32.dll", "PtInRect"),
+            ("user32.dll", "RegisterClipboardFormatW"),
+            ("user32.dll", "RegisterWindowMessageA"),
+            ("user32.dll", "RegisterWindowMessageW"),
+            ("user32.dll", "SetActiveWindow"),
+            ("user32.dll", "SetLayeredWindowAttributes"),
+            ("user32.dll", "SetParent"),
+            ("user32.dll", "SetRect"),
+            ("user32.dll", "SetRectEmpty"),
+            ("user32.dll", "SetWindowPlacement"),
+            ("user32.dll", "SetWindowsHookExW"),
+            ("user32.dll", "TrackPopupMenu"),
+            ("user32.dll", "ValidateRect"),
+            ("user32.dll", "WaitMessage"),
+        ];
+        assert_eq!(required.len(), 88);
+        for &(dll, sym) in required {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert!(
+                hle_target_addr_for_symbol(dll, sym).is_some(),
+                "missing hle_target_addr_for_symbol({dll}, {sym})"
+            );
+        }
+        assert_eq!(
+            resolve_ordinal_symbol("OLEAUT32.dll", 6),
+            Some("SysFreeString")
         );
     }
 }
