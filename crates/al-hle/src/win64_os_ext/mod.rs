@@ -45,6 +45,7 @@ pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
 pub mod version_rsrc;
+pub mod winhttp_ext;
 pub mod xinput_ext;
 
 use crate::d3d12_com::Guid;
@@ -122,6 +123,7 @@ pub struct Win64OsExtContext {
     pub d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState,
     pub kernel32_rsrc: kernel32_rsrc::Kernel32RsrcState,
     pub version_rsrc: version_rsrc::VersionRsrcState,
+    pub winhttp_ext: winhttp_ext::WinHttpState,
     pub xinput_ext: xinput_ext::XInputExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
@@ -159,6 +161,7 @@ impl Win64OsExtContext {
             d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState::new(),
             kernel32_rsrc: kernel32_rsrc::Kernel32RsrcState::new(),
             version_rsrc: version_rsrc::VersionRsrcState::new(),
+            winhttp_ext: winhttp_ext::WinHttpState::new(),
             xinput_ext: xinput_ext::XInputExtState::new(),
             recorder: RwLock::new(None),
         }
@@ -170,6 +173,7 @@ impl Win64OsExtContext {
         self.d3dcompiler_ext.attach_recorder(Arc::clone(&recorder));
         self.kernel32_rsrc.attach_recorder(Arc::clone(&recorder));
         self.version_rsrc.attach_recorder(Arc::clone(&recorder));
+        self.winhttp_ext.attach_recorder(Arc::clone(&recorder));
         self.xinput_ext.attach_recorder(Arc::clone(&recorder));
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
@@ -250,6 +254,7 @@ impl Win64OsExtContext {
         self.godot_msvcrt_gdi_final.attach_last_error_setter(setter);
         self.kernel32_rsrc.attach_last_error_setter(setter);
         self.version_rsrc.attach_last_error_setter(setter);
+        self.winhttp_ext.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -258,6 +263,7 @@ impl Win64OsExtContext {
         self.d3dcompiler_ext.detach_runtime_hooks();
         self.kernel32_rsrc.detach_runtime_hooks();
         self.version_rsrc.detach_runtime_hooks();
+        self.winhttp_ext.detach_runtime_hooks();
         self.xinput_ext.detach_runtime_hooks();
         self.engine_ui.detach_runtime_hooks();
         self.godot_batch2.detach_runtime_hooks();
@@ -920,6 +926,26 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "XInputGetKeystroke"
             | "XInputGetAudioDeviceIds",
         ) => Some(ImportResolution::HleImplemented),
+        (
+            "winhttp.dll",
+            "WinHttpCheckPlatform"
+            | "WinHttpOpen"
+            | "WinHttpConnect"
+            | "WinHttpOpenRequest"
+            | "WinHttpCloseHandle"
+            | "WinHttpSetTimeouts"
+            | "WinHttpSetOption"
+            | "WinHttpQueryOption"
+            | "WinHttpAddRequestHeaders"
+            | "WinHttpSendRequest"
+            | "WinHttpReceiveResponse"
+            | "WinHttpQueryHeaders"
+            | "WinHttpQueryDataAvailable"
+            | "WinHttpReadData"
+            | "WinHttpCrackUrl"
+            | "WinHttpGetIEProxyConfigForCurrentUser"
+            | "WinHttpGetDefaultProxyConfiguration",
+        ) => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }
@@ -982,6 +1008,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" => {
             xinput_ext::lookup_export(sym_name)
         }
+        "winhttp.dll" => winhttp_ext::lookup_export(sym_name),
         _ => None,
     }
 }
