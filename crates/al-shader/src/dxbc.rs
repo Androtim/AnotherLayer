@@ -68,6 +68,7 @@ const SM5_OP_INEG: u16 = 0x28;
 const SM5_OP_ISHL: u16 = 0x29;
 const SM5_OP_ISHR: u16 = 0x2A;
 const SM5_OP_ITOF: u16 = 0x2B;
+const SM5_OP_LD: u16 = 0x2D;
 const SM5_OP_LOG: u16 = 0x2F;
 const SM5_OP_LOOP: u16 = 0x30;
 const SM5_OP_LT: u16 = 0x31;
@@ -90,6 +91,7 @@ const SM5_OP_SAMPLE: u16 = 0x45;
 const SM5_OP_SAMPLE_C: u16 = 0x46;
 const SM5_OP_SAMPLE_C_LZ: u16 = 0x47;
 const SM5_OP_SAMPLE_L: u16 = 0x48;
+const SM5_OP_SAMPLE_D: u16 = 0x49;
 const SM5_OP_SAMPLE_B: u16 = 0x4A;
 const SM5_OP_SQRT: u16 = 0x4B;
 const SM5_OP_SINCOS: u16 = 0x4D;
@@ -128,6 +130,10 @@ const SM5_OP_HS_JOIN_PHASE: u16 = 0x74;
 const SM5_OP_EMIT_STREAM: u16 = 0x75;
 const SM5_OP_CUT_STREAM: u16 = 0x76;
 const SM5_OP_EMIT_THEN_CUT_STREAM: u16 = 0x77;
+const SM5_OP_DERIV_RTX_COARSE: u16 = 0x7A;
+const SM5_OP_DERIV_RTX_FINE: u16 = 0x7B;
+const SM5_OP_DERIV_RTY_COARSE: u16 = 0x7C;
+const SM5_OP_DERIV_RTY_FINE: u16 = 0x7D;
 const SM5_OP_RCP: u16 = 0x81;
 const SM5_OP_COUNTBITS: u16 = 0x86;
 const SM5_OP_FIRSTBIT_HI: u16 = 0x87;
@@ -146,9 +152,12 @@ const SM5_OP_DCL_HS_MAX_TESSFACTOR: u16 = 0x98;
 const SM5_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT: u16 = 0x99;
 const SM5_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT: u16 = 0x9A;
 const SM5_OP_DCL_THREAD_GROUP: u16 = 0x9B;
+const SM5_OP_DCL_UAV_TYPED: u16 = 0x9C;
 const SM5_OP_DCL_UAV_STRUCTURED: u16 = 0x9E;
 const SM5_OP_DCL_TGSM_STRUCTURED: u16 = 0xA0;
 const SM5_OP_DCL_RESOURCE_STRUCTURED: u16 = 0xA2;
+const SM5_OP_LD_UAV_TYPED: u16 = 0xA3;
+const SM5_OP_STORE_UAV_TYPED: u16 = 0xA4;
 const SM5_OP_LD_STRUCTURED: u16 = 0xA7;
 const SM5_OP_STORE_STRUCTURED: u16 = 0xA8;
 const SM5_OP_SYNC: u16 = 0xBE;
@@ -426,6 +435,7 @@ pub enum Sm5Opcode {
     DclConstantBuffer,
     DclResource,
     DclResourceStructured,
+    DclUavTyped,
     DclUavStructured,
     DclTgsmStructured,
     DclSampler,
@@ -540,7 +550,15 @@ pub enum Sm5Opcode {
     SampleC,
     SampleCLz,
     SampleL,
+    SampleD,
     SampleB,
+    Ld,
+    LdUavTyped,
+    StoreUavTyped,
+    DerivRtxCoarse,
+    DerivRtxFine,
+    DerivRtyCoarse,
+    DerivRtyFine,
     LdStructured,
     StoreStructured,
     Ret,
@@ -565,10 +583,14 @@ pub enum DxbcBindingKind {
     TextureSrvArray,
     /// Hidden 32-bit atomic counter buffer associated with an `AppendStructuredBuffer`/`ConsumeStructuredBuffer` UAV (`u#`).
     UavCounter,
-    /// Unordered-access 2D storage image (`RWTexture2D<T>` at `u#`).
+    /// Unordered-access storage image (`RWTexture1D/2D/3D/Array<T>` at `u#`).
     StorageImage,
     /// Top-level ray tracing acceleration structure (`RaytracingAccelerationStructure` at `t#`).
     AccelerationStructure,
+    /// Typed read-only buffer SRV (`Buffer<T>` at `t#`, Vulkan `UNIFORM_TEXEL_BUFFER`).
+    TexelBufferSrv,
+    /// Typed read-write buffer UAV (`RWBuffer<T>` at `u#`, Vulkan `STORAGE_TEXEL_BUFFER`).
+    TexelBufferUav,
 }
 
 /// Single Set 0 SPIR-V binding entry extracted from a DXBC shader.
@@ -1254,6 +1276,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_ISHL => Sm5Opcode::Ishl,
         SM5_OP_ISHR => Sm5Opcode::Ishr,
         SM5_OP_ITOF => Sm5Opcode::Itof,
+        SM5_OP_LD => Sm5Opcode::Ld,
         SM5_OP_LOG => Sm5Opcode::Log,
         SM5_OP_LOOP => Sm5Opcode::Loop,
         SM5_OP_LT => Sm5Opcode::Lt,
@@ -1276,6 +1299,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_SAMPLE_C => Sm5Opcode::SampleC,
         SM5_OP_SAMPLE_C_LZ => Sm5Opcode::SampleCLz,
         SM5_OP_SAMPLE_L => Sm5Opcode::SampleL,
+        SM5_OP_SAMPLE_D => Sm5Opcode::SampleD,
         SM5_OP_SAMPLE_B => Sm5Opcode::SampleB,
         SM5_OP_SQRT => Sm5Opcode::Sqrt,
         SM5_OP_SINCOS => Sm5Opcode::Sincos,
@@ -1303,6 +1327,10 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_EMIT_STREAM => Sm5Opcode::EmitStream,
         SM5_OP_CUT_STREAM => Sm5Opcode::CutStream,
         SM5_OP_EMIT_THEN_CUT_STREAM => Sm5Opcode::EmitThenCutStream,
+        SM5_OP_DERIV_RTX_COARSE => Sm5Opcode::DerivRtxCoarse,
+        SM5_OP_DERIV_RTX_FINE => Sm5Opcode::DerivRtxFine,
+        SM5_OP_DERIV_RTY_COARSE => Sm5Opcode::DerivRtyCoarse,
+        SM5_OP_DERIV_RTY_FINE => Sm5Opcode::DerivRtyFine,
         SM5_OP_DCL_INPUT => Sm5Opcode::DclInput,
         SM5_OP_DCL_INPUT_SGV => Sm5Opcode::DclInputSgv,
         SM5_OP_DCL_INPUT_SIV => Sm5Opcode::DclInputSiv,
@@ -1336,9 +1364,12 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_BFI => Sm5Opcode::Bfi,
         SM5_OP_BFREV => Sm5Opcode::Bfrev,
         SM5_OP_DCL_THREAD_GROUP => Sm5Opcode::DclThreadGroup,
+        SM5_OP_DCL_UAV_TYPED => Sm5Opcode::DclUavTyped,
         SM5_OP_DCL_UAV_STRUCTURED => Sm5Opcode::DclUavStructured,
         SM5_OP_DCL_TGSM_STRUCTURED => Sm5Opcode::DclTgsmStructured,
         SM5_OP_DCL_RESOURCE_STRUCTURED => Sm5Opcode::DclResourceStructured,
+        SM5_OP_LD_UAV_TYPED => Sm5Opcode::LdUavTyped,
+        SM5_OP_STORE_UAV_TYPED => Sm5Opcode::StoreUavTyped,
         SM5_OP_LD_STRUCTURED => Sm5Opcode::LdStructured,
         SM5_OP_STORE_STRUCTURED => Sm5Opcode::StoreStructured,
         SM5_OP_SYNC => Sm5Opcode::Sync,
@@ -1632,7 +1663,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
                     operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
             }
-            Sm5Opcode::DclResource => {
+            Sm5Opcode::DclResource | Sm5Opcode::DclUavTyped => {
                 if cursor < inst_end {
                     operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
@@ -1812,11 +1843,11 @@ pub(crate) fn compile_dxbc_container_with_cache(
                     format!("unsupported DXBC stage `{msg}`"),
                 )
             })?;
-        (st, "DXBC-SM5-V3")
+        (st, "DXBC-SM5-V6")
     } else if has_dxil {
         let (dxil_stage, _wg, _bindings) =
             crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;
-        (dxil_stage, "DXBC-DXIL-V9")
+        (dxil_stage, "DXBC-DXIL-V11")
     } else {
         return Err(AlError::parse(
             "shader::dxbc",

@@ -3179,10 +3179,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_I_MUL
             | OP_F_MUL
             | 134 // OpUDiv
+            | 135 // OpSDiv
             | OP_F_DIV
             | 137 // OpUMod
+            | 138 // OpSRem
+            | 140 // OpFRem
             | 151 // OpUMulExtended
             | 152 // OpSMulExtended
+            | 156 // OpIsNan
+            | 157 // OpIsInf
+            | 164 // OpLogicalEqual
+            | 165 // OpLogicalNotEqual
+            | 166 // OpLogicalOr
+            | 167 // OpLogicalAnd
+            | 168 // OpLogicalNot
             | OP_SELECT
             | OP_I_EQUAL
             | OP_I_NOT_EQUAL
@@ -3195,11 +3205,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_U_LESS_THAN_EQUAL
             | OP_S_LESS_THAN_EQUAL
             | OP_F_ORD_EQUAL
+            | 181 // OpFUnordEqual
+            | 182 // OpFOrdNotEqual
             | 183 // OpFUnordNotEqual
             | OP_F_ORD_LESS_THAN
+            | 185 // OpFUnordLessThan
             | OP_F_ORD_GREATER_THAN
+            | 187 // OpFUnordGreaterThan
             | OP_F_ORD_LESS_THAN_EQUAL
+            | 189 // OpFUnordLessThanEqual
             | OP_F_ORD_GREATER_THAN_EQUAL
+            | 191 // OpFUnordGreaterThanEqual
             | OP_SHIFT_LEFT_LOGICAL
             | OP_SHIFT_RIGHT_LOGICAL
             | 195 // OpShiftRightArithmetic
@@ -3212,6 +3228,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_BIT_FIELD_U_EXTRACT
             | 204 // OpBitReverse
             | 205 // OpBitCount
+            | 207 // OpDPdx
+            | 208 // OpDPdy
+            | 210 // OpDPdxFine
+            | 211 // OpDPdyFine
+            | 213 // OpDPdxCoarse
+            | 214 // OpDPdyCoarse
             | 229 // OpAtomicExchange
             | OP_ATOMIC_I_ADD
             | 235 // OpAtomicISub

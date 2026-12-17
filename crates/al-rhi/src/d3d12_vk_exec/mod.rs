@@ -57,7 +57,8 @@ use ffi::{
     VkPipelineCache, VkSampler, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 };
 use memory::{ExecMemSlab, GpuBufferRes, GpuHeapRes, GpuImageRes, SparseImageState};
@@ -110,6 +111,7 @@ pub struct D3d12VkExecutor {
     evicted_resources: BTreeSet<u64>,
     sparse_images: BTreeMap<u64, SparseImageState>,
     samplers: BTreeMap<SamplerKey, VkSampler>,
+    buffer_views: BTreeMap<(u64, u32, u64, u64), ffi::VkBufferView>,
     gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
     gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
     cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
@@ -235,6 +237,7 @@ impl D3d12VkExecutor {
             evicted_resources: BTreeSet::new(),
             sparse_images: BTreeMap::new(),
             samplers: BTreeMap::new(),
+            buffer_views: BTreeMap::new(),
             gfx_pso_data: BTreeMap::new(),
             gfx_pipelines: BTreeMap::new(),
             cmp_pipelines: BTreeMap::new(),
@@ -583,6 +586,14 @@ impl D3d12VkExecutor {
                 ty: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                 descriptor_count: budget.storage_img_cnt.max(16),
             },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                descriptor_count: budget.utb_cnt.max(8),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                descriptor_count: budget.stb_cnt.max(8),
+            },
         ];
         if self.vk_dev.adapter_info().ray_tracing_supported {
             pool_sizes.push(VkDescriptorPoolSize {
@@ -792,6 +803,9 @@ impl Drop for D3d12VkExecutor {
             }
             for &s in self.samplers.values() {
                 (self.fns.destroy_sampler)(dev, s, ptr::null());
+            }
+            for &bv in self.buffer_views.values() {
+                (self.fns.destroy_buffer_view)(dev, bv, ptr::null());
             }
             for dt in [self.dummy_tex.take(), self.dummy_storage_tex.take()]
                 .into_iter()
@@ -1658,7 +1672,10 @@ mod tests {
     {
         let mut cmp_budget = BatchDescriptorPoolBudget::default();
         for _ in 0..64 {
-            cmp_budget.add_layout([1, 2, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, 0, 0, 0], true);
+            cmp_budget.add_layout(
+                [1, 2, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, 0, 0, 0, 0, 0],
+                true,
+            );
         }
         assert_eq!(cmp_budget.set_count, 64);
         assert_eq!(cmp_budget.ubo_cnt, 64);
@@ -1669,7 +1686,7 @@ mod tests {
 
         let mut gfx_budget = BatchDescriptorPoolBudget::default();
         for _ in 0..64 {
-            gfx_budget.add_layout([8, 0, 12, 4, 0, 0], false);
+            gfx_budget.add_layout([8, 0, 12, 4, 0, 0, 0, 0], false);
         }
         assert_eq!(gfx_budget.set_count, 64);
         assert_eq!(gfx_budget.ubo_cnt, 512);

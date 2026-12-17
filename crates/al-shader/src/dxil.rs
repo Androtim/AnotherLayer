@@ -336,6 +336,12 @@ const OP_F_REM: u16 = 140;
 const OP_DOT: u16 = 148;
 const OP_IS_NAN: u16 = 156;
 const OP_IS_INF: u16 = 157;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+#[allow(dead_code)]
+const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -435,18 +441,24 @@ const GLSL_EXP2: u32 = 29;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
+#[allow(dead_code)]
 const GLSL_F_MIN: u32 = 37;
 const GLSL_U_MIN: u32 = 38;
 const GLSL_S_MIN: u32 = 39;
+#[allow(dead_code)]
 const GLSL_F_MAX: u32 = 40;
 const GLSL_U_MAX: u32 = 41;
 const GLSL_S_MAX: u32 = 42;
+#[allow(dead_code)]
 const GLSL_F_CLAMP: u32 = 43;
 const GLSL_PACK_HALF_2X16: u32 = 58;
 const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_I_LSB: u32 = 73;
 const GLSL_FIND_S_MSB: u32 = 74;
 const GLSL_FIND_U_MSB: u32 = 75;
+const GLSL_N_MIN: u32 = 79;
+const GLSL_N_MAX: u32 = 80;
+const GLSL_N_CLAMP: u32 = 81;
 
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
@@ -7474,6 +7486,7 @@ impl<'a> DxilSpirvCtx<'a> {
             } => {
                 let want_spv = self.llvm_ty_to_spv(*ty);
                 let is_float = want_spv == self.t_f32;
+                let is_bool = want_spv == self.t_bool;
                 let (l, _) = self.resolve_val_scalar(*lhs, func_values, Some(want_spv));
                 let (r, _) = self.resolve_val_scalar(*rhs, func_values, Some(want_spv));
                 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/llvm/Bitcode/LLVMBitCodes.h
@@ -7519,9 +7532,13 @@ impl<'a> DxilSpirvCtx<'a> {
                     7 => OP_SHIFT_LEFT_LOGICAL,
                     8 => OP_SHIFT_RIGHT_LOGICAL,
                     9 => OP_SHIFT_RIGHT_ARITHMETIC,
+                    10 if is_bool => OP_LOGICAL_AND,
                     10 => OP_BITWISE_AND,
+                    11 if is_bool => OP_LOGICAL_OR,
                     11 => OP_BITWISE_OR,
+                    12 if is_bool => OP_LOGICAL_NOT_EQUAL,
                     12 => OP_BITWISE_XOR,
+                    _ if is_bool => OP_LOGICAL_EQUAL,
                     _ if is_float => OP_F_ADD,
                     _ => OP_I_ADD,
                 };
@@ -8788,7 +8805,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
                             let z = self.const_f32(0.0);
                             let o = self.const_f32(1.0);
-                            self.glsl_ext(self.t_f32, GLSL_F_CLAMP, &[x, z, o])
+                            self.glsl_ext(self.t_f32, GLSL_N_CLAMP, &[x, z, o])
                         }
                         DXOP_ISNAN => {
                             let (x, _) =
@@ -8858,6 +8875,27 @@ impl<'a> DxilSpirvCtx<'a> {
                             SpvEmitter::inst(&mut self.spv.body, OP_DPDY, &[self.t_f32, id, x]);
                             id
                         }
+                        DXOP_LOG => {
+                            // D3D11/12 log2(+/-0.0) returns -Inf (GLSL.std.450 Log2 is undefined for x <= 0).
+                            let (x, _) =
+                                self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
+                            let raw = self.glsl_ext(self.t_f32, GLSL_LOG2, &[x]);
+                            let f0 = self.const_f32(0.0);
+                            let neg_inf = self.const_f32(f32::NEG_INFINITY);
+                            let is_zero = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_F_ORD_EQUAL,
+                                &[self.t_bool, is_zero, x, f0],
+                            );
+                            let sel = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_SELECT,
+                                &[self.t_f32, sel, is_zero, neg_inf, raw],
+                            );
+                            sel
+                        }
                         _ => {
                             let (x, _) =
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
@@ -8870,7 +8908,6 @@ impl<'a> DxilSpirvCtx<'a> {
                                 DXOP_ATAN => GLSL_ATAN,
                                 DXOP_EXP => GLSL_EXP2,
                                 DXOP_FRC => GLSL_FRACT,
-                                DXOP_LOG => GLSL_LOG2,
                                 DXOP_SQRT => GLSL_SQRT,
                                 DXOP_RSQRT => GLSL_INVERSE_SQRT,
                                 DXOP_ROUND_NE => GLSL_ROUND_EVEN,
@@ -8902,9 +8939,9 @@ impl<'a> DxilSpirvCtx<'a> {
                             let (x, _) = self.resolve_val_scalar(a, func_values, Some(self.t_f32));
                             let (y, _) = self.resolve_val_scalar(b, func_values, Some(self.t_f32));
                             let g = if opcode == DXOP_FMAX {
-                                GLSL_F_MAX
+                                GLSL_N_MAX
                             } else {
-                                GLSL_F_MIN
+                                GLSL_N_MIN
                             };
                             self.glsl_ext(self.t_f32, g, &[x, y])
                         }
@@ -17756,5 +17793,366 @@ mod tests {
                 "missing opcode {req_op}"
             );
         }
+    }
+
+    fn build_dxil_fragment_test_base() -> (Vec<LlvmType>, Vec<LlvmValue>) {
+        let types = vec![
+            LlvmType::Void,        // 0
+            LlvmType::Integer(1),  // 1
+            LlvmType::Integer(32), // 2
+            LlvmType::Float,       // 3
+            LlvmType::Function {
+                is_vararg: false,
+                ret: 0,
+                params: Vec::new(),
+            }, // 4
+        ];
+        let values = Vec::new();
+        (types, values)
+    }
+
+    fn push_dxil_i32(values: &mut Vec<LlvmValue>, v: u64) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty: 2,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 2,
+                val: LlvmConstant::Int(v),
+            },
+        });
+        id
+    }
+
+    fn push_dxil_f32(values: &mut Vec<LlvmValue>, v: f32) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty: 3,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 3,
+                val: LlvmConstant::FloatBits(v.to_bits()),
+            },
+        });
+        id
+    }
+
+    fn push_dxil_inst(values: &mut Vec<LlvmValue>, ty: usize) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty,
+            name: None,
+            kind: LlvmValueKind::Inst { ty },
+        });
+        id
+    }
+
+    #[test]
+    fn dxil_bool_bitwise_emits_logical_ops() {
+        let (types, mut values) = build_dxil_fragment_test_base();
+        let c0 = push_dxil_i32(&mut values, 0);
+        let c1 = push_dxil_i32(&mut values, 1);
+        let op_load = push_dxil_i32(&mut values, DXOP_LOAD_INPUT as u64);
+        let op_store = push_dxil_i32(&mut values, DXOP_STORE_OUTPUT as u64);
+        let f_half = push_dxil_f32(&mut values, 0.5);
+        let f_one = push_dxil_f32(&mut values, 1.0);
+        let f_zero = push_dxil_f32(&mut values, 0.0);
+
+        let in0 = push_dxil_inst(&mut values, 3);
+        let in1 = push_dxil_inst(&mut values, 3);
+        let cmp0 = push_dxil_inst(&mut values, 1);
+        let cmp1 = push_dxil_inst(&mut values, 1);
+        let b_and = push_dxil_inst(&mut values, 1);
+        let b_or = push_dxil_inst(&mut values, 1);
+        let b_xor = push_dxil_inst(&mut values, 1);
+        let b_final = push_dxil_inst(&mut values, 1);
+        let sel_val = push_dxil_inst(&mut values, 3);
+
+        let block = vec![
+            IrInstruction::Call {
+                res_id: Some(in0),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.loadInput.f32".to_owned(),
+                args: vec![op_load, c0, c0, c0, c0],
+            },
+            IrInstruction::Call {
+                res_id: Some(in1),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.loadInput.f32".to_owned(),
+                args: vec![op_load, c0, c0, c1, c0],
+            },
+            IrInstruction::Cmp {
+                res_id: cmp0,
+                ty: 1,
+                lhs: in0,
+                rhs: f_half,
+                pred: 1,
+            },
+            IrInstruction::Cmp {
+                res_id: cmp1,
+                ty: 1,
+                lhs: in1,
+                rhs: f_half,
+                pred: 1,
+            },
+            IrInstruction::BinOp {
+                res_id: b_and,
+                ty: 1,
+                op: 10,
+                lhs: cmp0,
+                rhs: cmp1,
+            },
+            IrInstruction::BinOp {
+                res_id: b_or,
+                ty: 1,
+                op: 11,
+                lhs: cmp0,
+                rhs: cmp1,
+            },
+            IrInstruction::BinOp {
+                res_id: b_xor,
+                ty: 1,
+                op: 12,
+                lhs: b_and,
+                rhs: b_or,
+            },
+            IrInstruction::BinOp {
+                res_id: b_final,
+                ty: 1,
+                op: 11,
+                lhs: b_xor,
+                rhs: b_or,
+            },
+            IrInstruction::Select {
+                res_id: sel_val,
+                ty: 3,
+                cond: b_final,
+                t_val: f_one,
+                f_val: f_zero,
+            },
+            IrInstruction::Call {
+                res_id: None,
+                ret_ty: 0,
+                callee_id: 0,
+                callee_name: "dx.op.storeOutput.f32".to_owned(),
+                args: vec![op_store, c0, c0, c0, sel_val],
+            },
+            IrInstruction::Ret { val: None },
+        ];
+
+        let mut module = ParsedDxilModule {
+            stage: ShaderStage::Fragment,
+            sm_major: 6,
+            sm_minor: 0,
+            workgroup_size: [1, 1, 1],
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            gs_state: None,
+            ms_state: None,
+            as_state: None,
+            inputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 2,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_TARGET".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            prim_outputs: Vec::new(),
+            resources: Vec::new(),
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 4,
+                values,
+                blocks: vec![block],
+            }),
+        };
+
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func).expect("lower bool binops");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for bool logical ops");
+
+        let insts = decode_spv_insts(&words);
+        for req_op in [OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOGICAL_NOT_EQUAL] {
+            assert!(
+                insts.iter().any(|(op, _)| *op == req_op),
+                "expected boolean logical opcode {req_op}"
+            );
+        }
+        for bad_op in [OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR] {
+            assert!(
+                !insts.iter().any(|(op, _)| *op == bad_op),
+                "unexpected integer bitwise opcode {bad_op} on bools"
+            );
+        }
+    }
+
+    #[test]
+    fn dxil_fmin_fmax_saturate_use_nmin_nmax_nclamp_and_log_zero_neg_inf() {
+        let (types, mut values) = build_dxil_fragment_test_base();
+        let c0 = push_dxil_i32(&mut values, 0);
+        let c1 = push_dxil_i32(&mut values, 1);
+        let op_load = push_dxil_i32(&mut values, DXOP_LOAD_INPUT as u64);
+        let op_store = push_dxil_i32(&mut values, DXOP_STORE_OUTPUT as u64);
+        let op_fmin = push_dxil_i32(&mut values, DXOP_FMIN as u64);
+        let op_fmax = push_dxil_i32(&mut values, DXOP_FMAX as u64);
+        let op_sat = push_dxil_i32(&mut values, DXOP_SATURATE as u64);
+        let op_log = push_dxil_i32(&mut values, DXOP_LOG as u64);
+
+        let in0 = push_dxil_inst(&mut values, 3);
+        let in1 = push_dxil_inst(&mut values, 3);
+        let mn = push_dxil_inst(&mut values, 3);
+        let mx = push_dxil_inst(&mut values, 3);
+        let sat = push_dxil_inst(&mut values, 3);
+        let lg = push_dxil_inst(&mut values, 3);
+
+        let block = vec![
+            IrInstruction::Call {
+                res_id: Some(in0),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.loadInput.f32".to_owned(),
+                args: vec![op_load, c0, c0, c0, c0],
+            },
+            IrInstruction::Call {
+                res_id: Some(in1),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.loadInput.f32".to_owned(),
+                args: vec![op_load, c0, c0, c1, c0],
+            },
+            IrInstruction::Call {
+                res_id: Some(mn),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.binary.f32".to_owned(),
+                args: vec![op_fmin, in0, in1],
+            },
+            IrInstruction::Call {
+                res_id: Some(mx),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.binary.f32".to_owned(),
+                args: vec![op_fmax, mn, in1],
+            },
+            IrInstruction::Call {
+                res_id: Some(sat),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.unary.f32".to_owned(),
+                args: vec![op_sat, mx],
+            },
+            IrInstruction::Call {
+                res_id: Some(lg),
+                ret_ty: 3,
+                callee_id: 0,
+                callee_name: "dx.op.unary.f32".to_owned(),
+                args: vec![op_log, sat],
+            },
+            IrInstruction::Call {
+                res_id: None,
+                ret_ty: 0,
+                callee_id: 0,
+                callee_name: "dx.op.storeOutput.f32".to_owned(),
+                args: vec![op_store, c0, c0, c0, lg],
+            },
+            IrInstruction::Ret { val: None },
+        ];
+
+        let mut module = ParsedDxilModule {
+            stage: ShaderStage::Fragment,
+            sm_major: 6,
+            sm_minor: 0,
+            workgroup_size: [1, 1, 1],
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            gs_state: None,
+            ms_state: None,
+            as_state: None,
+            inputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 2,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_TARGET".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            prim_outputs: Vec::new(),
+            resources: Vec::new(),
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 4,
+                values,
+                blocks: vec![block],
+            }),
+        };
+
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func).expect("lower fmin/fmax/sat/log");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for fmin/fmax/saturate/log");
+
+        let insts = decode_spv_insts(&words);
+        for glsl_op in [GLSL_N_MIN, GLSL_N_MAX, GLSL_N_CLAMP] {
+            assert!(
+                insts
+                    .iter()
+                    .any(|(op, ops)| *op == OP_EXT_INST && ops.get(3) == Some(&glsl_op)),
+                "missing GLSL.std.450 op {glsl_op}"
+            );
+        }
+        assert!(
+            insts.iter().any(|(op, _)| *op == OP_F_ORD_EQUAL),
+            "expected log(0) zero check via OP_F_ORD_EQUAL"
+        );
+        assert!(
+            insts.iter().any(|(op, _)| *op == OP_SELECT),
+            "expected log(0) OP_SELECT"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CONSTANT && ops.get(2) == Some(&0xFF80_0000)),
+            "expected -Infinity float constant 0xFF800000 for log(0)"
+        );
     }
 }

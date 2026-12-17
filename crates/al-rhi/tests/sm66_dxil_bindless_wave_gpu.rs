@@ -79,6 +79,8 @@ fn binding_kind_code(kind: DxbcBindingKind) -> u32 {
         DxbcBindingKind::UavCounter => 9,
         DxbcBindingKind::StorageImage => 10,
         DxbcBindingKind::AccelerationStructure => 11,
+        DxbcBindingKind::TexelBufferSrv => 12,
+        DxbcBindingKind::TexelBufferUav => 13,
     }
 }
 

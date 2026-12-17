@@ -15,10 +15,12 @@ pub(super) type VkDescriptorSetLayout = u64;
 pub(super) type VkDescriptorPool = u64;
 pub(super) type VkDescriptorSet = u64;
 pub(super) type VkSampler = u64;
+pub(super) type VkBufferView = u64;
 pub(super) type VkPipelineCache = u64;
 pub(super) type VkQueryPool = u64;
 
 pub(super) const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
+pub(super) const VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO: u32 = 13;
 pub(super) const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17;
 pub(super) const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
 pub(super) const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
@@ -49,6 +51,8 @@ pub(super) const BINDLESS_DESCRIPTOR_ARRAY_CAPACITY: u32 = 128;
 pub(super) const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
 pub(super) const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
 pub(super) const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
+pub(super) const VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: u32 = 4;
+pub(super) const VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: u32 = 5;
 pub(super) const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
 pub(super) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub(super) const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
@@ -73,6 +77,8 @@ pub(super) const VK_ACCESS_UNIFORM_READ_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 pub(super) const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 pub(super) const VK_ACCESS_COLOR_ATTACHMENT_READ_BIT: VkFlags = 0x0000_0080;
+pub(super) const VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT: VkFlags = 0x0000_0004;
+pub(super) const VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 0x0000_0010;
 pub(super) const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
 pub(super) const VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT: VkFlags = 0x0000_0200;
@@ -242,6 +248,17 @@ pub(super) struct VkSamplerCreateInfo {
     pub max_lod: f32,
     pub border_color: u32,
     pub unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+pub(super) struct VkBufferViewCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub buffer: VkBuffer,
+    pub format: u32,
+    pub offset: VkDeviceSize,
+    pub range: VkDeviceSize,
 }
 
 #[repr(C)]
@@ -460,6 +477,14 @@ pub(super) type FnCmdBindDescriptorSets = unsafe extern "system" fn(
     u32,
     *const u32,
 );
+pub(super) type FnCreateBufferView = unsafe extern "system" fn(
+    VkDevice,
+    *const VkBufferViewCreateInfo,
+    *const c_void,
+    *mut VkBufferView,
+) -> VkResult;
+pub(super) type FnDestroyBufferView =
+    unsafe extern "system" fn(VkDevice, VkBufferView, *const c_void);
 pub(super) type FnCreateComputePipelines = unsafe extern "system" fn(
     VkDevice,
     VkPipelineCache,
@@ -572,6 +597,8 @@ pub(super) type FnCmdResolveImage = unsafe extern "system" fn(
 pub(super) struct D3d12VkFns {
     pub create_sampler: FnCreateSampler,
     pub destroy_sampler: FnDestroySampler,
+    pub create_buffer_view: FnCreateBufferView,
+    pub destroy_buffer_view: FnDestroyBufferView,
     pub create_descriptor_set_layout: FnCreateDescriptorSetLayout,
     pub destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
     pub create_descriptor_pool: FnCreateDescriptorPool,
@@ -624,6 +651,8 @@ impl D3d12VkFns {
         Ok(Self {
             create_sampler: device_proc(gdpa, dev, b"vkCreateSampler\0")?,
             destroy_sampler: device_proc(gdpa, dev, b"vkDestroySampler\0")?,
+            create_buffer_view: device_proc(gdpa, dev, b"vkCreateBufferView\0")?,
+            destroy_buffer_view: device_proc(gdpa, dev, b"vkDestroyBufferView\0")?,
             create_descriptor_set_layout: device_proc(gdpa, dev, b"vkCreateDescriptorSetLayout\0")?,
             destroy_descriptor_set_layout: device_proc(
                 gdpa,
@@ -716,6 +745,16 @@ pub(super) fn bc_block_bytes(dxgi_format: u32) -> Option<u32> {
         70..=72 | 79..=81 => Some(8),
         73..=78 | 82..=84 | 94..=99 => Some(16),
         _ => None,
+    }
+}
+
+pub(super) const fn vk_format_texel_bytes(vk_format: u32) -> u64 {
+    match vk_format {
+        107..=109 => 16,
+        91 | 92 | 95 | 96 | 97 | 101..=103 => 8,
+        9 | 10 | 13 | 14 => 1,
+        16 | 17 | 20 | 21 | 70..=76 => 2,
+        _ => 4,
     }
 }
 

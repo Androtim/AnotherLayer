@@ -2,17 +2,21 @@
 //! sampler deduplication, fallback dummy resources, and descriptor writes.
 
 use super::ffi::{
-    d3d12_address_to_vk, d3d12_cmp_to_vk, VkDescriptorBufferInfo, VkDescriptorImageInfo,
+    d3d12_address_to_vk, d3d12_cmp_to_vk, dxgi_to_vk_image_format, vk_format_texel_bytes,
+    VkBufferView, VkBufferViewCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
     VkDescriptorPool, VkDescriptorSet, VkDescriptorSetAllocateInfo, VkDescriptorSetLayout,
     VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutBindingFlagsCreateInfo,
     VkDescriptorSetLayoutCreateInfo, VkSampler, VkSamplerCreateInfo, VkWriteDescriptorSet,
-    BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+    BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
     VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_IMAGE_LAYOUT_GENERAL,
-    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_FORMAT_R32_UINT,
+    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
     VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -84,7 +88,7 @@ pub(super) struct CompiledPsoSetLayout {
     pub pipe_layout: VkPipelineLayout,
     /// `(logical_spirv_binding, vk_desc_type, vulkan_binding)` entries.
     pub binding_defs: Vec<(u32, u32, u32)>,
-    pub descriptor_counts: [u32; 6], // [ubo, ssbo, sampled_image, sampler, storage_image, accel_struct]
+    pub descriptor_counts: [u32; 8], // [ubo, ssbo, sampled_image, sampler, storage_image, accel_struct, utb, stb]
     pub uses_update_after_bind: bool,
     /// Present only when sparse/high virtual SPIR-V bindings (`>= 1024`) were compacted to `0..N`.
     pub binding_remap: BTreeMap<u32, u32>,
@@ -113,11 +117,13 @@ pub(super) struct BatchDescriptorPoolBudget {
     pub samp_cnt: u32,
     pub storage_img_cnt: u32,
     pub as_cnt: u32,
+    pub utb_cnt: u32,
+    pub stb_cnt: u32,
     pub needs_update_after_bind: bool,
 }
 
 impl BatchDescriptorPoolBudget {
-    pub(super) fn add_layout(&mut self, descriptor_counts: [u32; 6], uses_update_after_bind: bool) {
+    pub(super) fn add_layout(&mut self, descriptor_counts: [u32; 8], uses_update_after_bind: bool) {
         if descriptor_counts.iter().any(|&c| c > 0) {
             self.set_count = self.set_count.saturating_add(1);
             self.ubo_cnt = self.ubo_cnt.saturating_add(descriptor_counts[0]);
@@ -126,6 +132,8 @@ impl BatchDescriptorPoolBudget {
             self.samp_cnt = self.samp_cnt.saturating_add(descriptor_counts[3]);
             self.storage_img_cnt = self.storage_img_cnt.saturating_add(descriptor_counts[4]);
             self.as_cnt = self.as_cnt.saturating_add(descriptor_counts[5]);
+            self.utb_cnt = self.utb_cnt.saturating_add(descriptor_counts[6]);
+            self.stb_cnt = self.stb_cnt.saturating_add(descriptor_counts[7]);
             self.needs_update_after_bind |= uses_update_after_bind;
         }
     }
@@ -139,6 +147,8 @@ impl BatchDescriptorPoolBudget {
                 2 | 4 | 9 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
                 10 => self.storage_img_cnt = self.storage_img_cnt.saturating_add(1),
                 11 => self.as_cnt = self.as_cnt.saturating_add(1),
+                12 => self.utb_cnt = self.utb_cnt.saturating_add(1),
+                13 => self.stb_cnt = self.stb_cnt.saturating_add(1),
                 5 | 8 => {
                     self.needs_update_after_bind = true;
                     self.img_cnt = self
@@ -206,7 +216,9 @@ impl D3d12VkExecutor {
             | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
             | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-            | super::ffi::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+            | super::ffi::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+            | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+            | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
         let props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let (buf, mem) = self
             .vk_dev
@@ -370,6 +382,8 @@ impl D3d12VkExecutor {
                 3 => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
                 10 => (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1),
                 11 => (VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1),
+                12 => (VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1),
+                13 => (VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1),
                 5 | 8 => {
                     any_bindless = true;
                     (
@@ -529,7 +543,7 @@ impl D3d12VkExecutor {
         }
         let uses_update_after_bind =
             has_binding_flags && self.vk_dev.adapter_info().capabilities.update_after_bind;
-        let mut descriptor_counts = [0u32; 6];
+        let mut descriptor_counts = [0u32; 8];
         for &(_, ty, _, count) in &seen
             .iter()
             .map(|(&b, &(ty, st, c))| (b, ty, st, c))
@@ -550,6 +564,12 @@ impl D3d12VkExecutor {
                 }
                 VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                     descriptor_counts[5] = descriptor_counts[5].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER => {
+                    descriptor_counts[6] = descriptor_counts[6].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    descriptor_counts[7] = descriptor_counts[7].saturating_add(count);
                 }
                 _ => {
                     descriptor_counts[3] = descriptor_counts[3].saturating_add(count);
@@ -597,6 +617,86 @@ impl D3d12VkExecutor {
             let dt = self.dummy_storage_tex.as_ref().unwrap();
             Ok(*dt.views.values().next().unwrap())
         }
+    }
+
+    pub(super) fn destroy_buffer_views_for_vk_buffer(&mut self, vk_buf: crate::vulkan::VkBuffer) {
+        let dev = self.vk_dev.vk_device();
+        let destroy_fn = self.fns.destroy_buffer_view;
+        let matching: Vec<(u64, u32, u64, u64)> = self
+            .buffer_views
+            .keys()
+            .copied()
+            .filter(|&(buf, _, _, _)| buf == vk_buf)
+            .collect();
+        for key in matching {
+            if let Some(bv) = self.buffer_views.remove(&key) {
+                unsafe { destroy_fn(dev, bv, ptr::null()) };
+            }
+        }
+    }
+
+    fn resolve_texel_buffer_view(
+        &mut self,
+        resource_id: u64,
+        dxgi_format: u32,
+        offset: u64,
+        size: u64,
+    ) -> Result<VkBufferView, AlError> {
+        let (buf, buf_size) = if let Some(b) = self.buffers.get(&resource_id) {
+            (b.buffer, b.size_bytes)
+        } else {
+            let db = self.dummy_buf.as_ref().unwrap();
+            (db.buffer, db.size_bytes)
+        };
+        let vk_fmt = if dxgi_format == 0 {
+            VK_FORMAT_R32_UINT
+        } else {
+            dxgi_to_vk_image_format(dxgi_format, false)
+        };
+        let texel_bytes = vk_format_texel_bytes(vk_fmt).max(1);
+        let align = self
+            .vk_dev
+            .adapter_info()
+            .min_texel_buffer_offset_alignment
+            .max(16);
+        let safe_off = (offset.min(buf_size.saturating_sub(texel_bytes)) / align) * align;
+        let safe_rng = if size == 0 {
+            VK_WHOLE_SIZE
+        } else {
+            let avail = buf_size.saturating_sub(safe_off);
+            let clamped = (size.min(avail) / texel_bytes) * texel_bytes;
+            if clamped < texel_bytes {
+                VK_WHOLE_SIZE
+            } else {
+                clamped
+            }
+        };
+        let key = (buf, vk_fmt, safe_off, safe_rng);
+        if let Some(&bv) = self.buffer_views.get(&key) {
+            return Ok(bv);
+        }
+        let ci = VkBufferViewCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            buffer: buf,
+            format: vk_fmt,
+            offset: safe_off,
+            range: safe_rng,
+        };
+        let mut bv: VkBufferView = 0;
+        let res = unsafe {
+            (self.fns.create_buffer_view)(self.vk_dev.vk_device(), &ci, ptr::null(), &mut bv)
+        };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkCreateBufferView failed: {res}"),
+            ));
+        }
+        self.buffer_views.insert(key, bv);
+        Ok(bv)
     }
 
     fn resolve_accel_handle_for_res(&self, resource_id: u64, byte_offset: u64) -> u64 {
@@ -659,6 +759,7 @@ impl D3d12VkExecutor {
         enum InfoKind {
             Buf(VkDescriptorBufferInfo),
             Img(VkDescriptorImageInfo),
+            TexelBuf(VkBufferView),
             Accel(u64),
         }
         let mut infos: Vec<(u32, u32, u32, InfoKind)> = Vec::with_capacity(binding_defs.len());
@@ -1036,6 +1137,29 @@ impl D3d12VkExecutor {
                         }),
                     ));
                 }
+                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    let bv = match matched.map(|m| &m.payload) {
+                        Some(D3d12ExecResolvedBinding::TexelBuffer {
+                            resource_id,
+                            dxgi_format,
+                            offset,
+                            size,
+                        }) => self.resolve_texel_buffer_view(
+                            *resource_id,
+                            *dxgi_format,
+                            *offset,
+                            *size,
+                        )?,
+                        Some(D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id,
+                            offset,
+                            size,
+                        }) => self.resolve_texel_buffer_view(*resource_id, 0, *offset, *size)?,
+                        _ => self.resolve_texel_buffer_view(0, 0, 0, 0)?,
+                    };
+                    infos.push((binding, 0, vk_ty, InfoKind::TexelBuf(bv)));
+                }
                 VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                     let h = match matched.map(|m| &m.payload) {
                         Some(D3d12ExecResolvedBinding::AccelerationStructure {
@@ -1110,6 +1234,18 @@ impl D3d12VkExecutor {
                     p_image_info: ii,
                     p_buffer_info: ptr::null(),
                     p_texel_buffer_view: ptr::null(),
+                }),
+                InfoKind::TexelBuf(bv) => writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: *binding,
+                    dst_array_element: *arr_idx,
+                    descriptor_count: 1,
+                    descriptor_type: *vk_ty,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: ptr::null(),
+                    p_texel_buffer_view: bv,
                 }),
                 InfoKind::Accel(_) => {
                     let p_as = (&raw const accel_writes[accel_cursor]).cast();

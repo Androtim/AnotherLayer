@@ -1795,6 +1795,7 @@ enum D3d12DescriptorEntry {
     Uav {
         resource_id: u64,
         dimension: u32, // D3D12_UAV_DIMENSION (1=Buffer, 2=Tex1D, 3=Tex1DArray, 4=Tex2D, 5=Tex2DArray, 8=Tex3D)
+        format: u32,
         mip_slice: u32,
         first_array_slice: u32,
         array_size: u32,
@@ -5550,6 +5551,7 @@ fn build_bound_slots_for_bindings(
                                 6,
                                 D3d12DescriptorEntry::Srv {
                                     resource_id,
+                                    format,
                                     first_element,
                                     num_elements,
                                     struct_stride,
@@ -5557,7 +5559,11 @@ fn build_bound_slots_for_bindings(
                                 },
                             ) => {
                                 referenced_ids.push(*resource_id);
-                                let stride = (*struct_stride).max(4);
+                                let stride = if *struct_stride > 0 {
+                                    *struct_stride
+                                } else {
+                                    dxgi_format_element_bytes(*format)
+                                };
                                 items.push((
                                     idx,
                                     D3d12ExecResolvedBinding::StorageBuffer {
@@ -5572,6 +5578,7 @@ fn build_bound_slots_for_bindings(
                                 6,
                                 D3d12DescriptorEntry::Uav {
                                     resource_id,
+                                    format,
                                     first_element,
                                     num_elements,
                                     struct_stride,
@@ -5579,7 +5586,11 @@ fn build_bound_slots_for_bindings(
                                 },
                             ) => {
                                 referenced_ids.push(*resource_id);
-                                let stride = (*struct_stride).max(4);
+                                let stride = if *struct_stride > 0 {
+                                    *struct_stride
+                                } else {
+                                    dxgi_format_element_bytes(*format)
+                                };
                                 items.push((
                                     idx,
                                     D3d12ExecResolvedBinding::StorageBuffer {
@@ -5742,10 +5753,10 @@ fn build_bound_slots_for_bindings(
                         }
                         ParsedRootParam::DescriptorTable { ranges, .. } => {
                             let target_range_type = match sb.kind {
-                                0 => 2,              // CBV
-                                1 | 2 | 8 | 11 => 0, // SRV
-                                3 => 3,              // SAMPLER
-                                _ => 1,              // UAV (4, 9, 10)
+                                0 => 2,                   // CBV
+                                1 | 2 | 8 | 11 | 12 => 0, // SRV
+                                3 => 3,                   // SAMPLER
+                                _ => 1,                   // UAV (4, 9, 10, 13)
                             };
                             for range in ranges {
                                 if range.range_type == target_range_type
@@ -5878,9 +5889,10 @@ fn build_bound_slots_for_bindings(
                                                     break 'param_search;
                                                 }
                                                 (
-                                                    2,
+                                                    12,
                                                     D3d12DescriptorEntry::Srv {
                                                         resource_id,
+                                                        format,
                                                         first_element,
                                                         num_elements,
                                                         struct_stride,
@@ -5888,7 +5900,42 @@ fn build_bound_slots_for_bindings(
                                                     },
                                                 ) => {
                                                     referenced_ids.push(*resource_id);
-                                                    let stride = (*struct_stride).max(4);
+                                                    let stride = if *struct_stride > 0 {
+                                                        *struct_stride
+                                                    } else {
+                                                        dxgi_format_element_bytes(*format)
+                                                    };
+                                                    let off = first_element
+                                                        .saturating_mul(u64::from(stride));
+                                                    let sz = u64::from(*num_elements)
+                                                        .saturating_mul(u64::from(stride));
+                                                    resolved = Some(
+                                                        D3d12ExecResolvedBinding::TexelBuffer {
+                                                            resource_id: *resource_id,
+                                                            dxgi_format: *format,
+                                                            offset: off,
+                                                            size: sz,
+                                                        },
+                                                    );
+                                                    break 'param_search;
+                                                }
+                                                (
+                                                    2,
+                                                    D3d12DescriptorEntry::Srv {
+                                                        resource_id,
+                                                        format,
+                                                        first_element,
+                                                        num_elements,
+                                                        struct_stride,
+                                                        ..
+                                                    },
+                                                ) => {
+                                                    referenced_ids.push(*resource_id);
+                                                    let stride = if *struct_stride > 0 {
+                                                        *struct_stride
+                                                    } else {
+                                                        dxgi_format_element_bytes(*format)
+                                                    };
                                                     let off = first_element
                                                         .saturating_mul(u64::from(stride));
                                                     let sz = u64::from(*num_elements)
@@ -5903,9 +5950,10 @@ fn build_bound_slots_for_bindings(
                                                     break 'param_search;
                                                 }
                                                 (
-                                                    4,
+                                                    13,
                                                     D3d12DescriptorEntry::Uav {
                                                         resource_id,
+                                                        format,
                                                         first_element,
                                                         num_elements,
                                                         struct_stride,
@@ -5913,7 +5961,42 @@ fn build_bound_slots_for_bindings(
                                                     },
                                                 ) => {
                                                     referenced_ids.push(*resource_id);
-                                                    let stride = (*struct_stride).max(4);
+                                                    let stride = if *struct_stride > 0 {
+                                                        *struct_stride
+                                                    } else {
+                                                        dxgi_format_element_bytes(*format)
+                                                    };
+                                                    let off = first_element
+                                                        .saturating_mul(u64::from(stride));
+                                                    let sz = u64::from(*num_elements)
+                                                        .saturating_mul(u64::from(stride));
+                                                    resolved = Some(
+                                                        D3d12ExecResolvedBinding::TexelBuffer {
+                                                            resource_id: *resource_id,
+                                                            dxgi_format: *format,
+                                                            offset: off,
+                                                            size: sz,
+                                                        },
+                                                    );
+                                                    break 'param_search;
+                                                }
+                                                (
+                                                    4,
+                                                    D3d12DescriptorEntry::Uav {
+                                                        resource_id,
+                                                        format,
+                                                        first_element,
+                                                        num_elements,
+                                                        struct_stride,
+                                                        ..
+                                                    },
+                                                ) => {
+                                                    referenced_ids.push(*resource_id);
+                                                    let stride = if *struct_stride > 0 {
+                                                        *struct_stride
+                                                    } else {
+                                                        dxgi_format_element_bytes(*format)
+                                                    };
                                                     let off = first_element
                                                         .saturating_mul(u64::from(stride));
                                                     let sz = u64::from(*num_elements)
@@ -6908,6 +6991,8 @@ fn binding_kind_to_exec(kind: DxbcBindingKind) -> u32 {
         DxbcBindingKind::UavCounter => 9,
         DxbcBindingKind::StorageImage => 10,
         DxbcBindingKind::AccelerationStructure => 11,
+        DxbcBindingKind::TexelBufferSrv => 12,
+        DxbcBindingKind::TexelBufferUav => 13,
     }
 }
 
@@ -6917,11 +7002,12 @@ fn fallback_binding_for_dxbc(b: &DxbcSpirvBinding) -> u32 {
         DxbcBindingKind::TextureSrv
         | DxbcBindingKind::TextureSrvArray
         | DxbcBindingKind::StructuredSrv
+        | DxbcBindingKind::TexelBufferSrv
         | DxbcBindingKind::AccelerationStructure => spirv_binding_for_srv(b.register),
         DxbcBindingKind::Sampler => spirv_binding_for_sampler(b.register),
-        DxbcBindingKind::StructuredUav | DxbcBindingKind::StorageImage => {
-            spirv_binding_for_uav(b.register)
-        }
+        DxbcBindingKind::StructuredUav
+        | DxbcBindingKind::StorageImage
+        | DxbcBindingKind::TexelBufferUav => spirv_binding_for_uav(b.register),
         DxbcBindingKind::UavCounter => al_shader::spirv_binding_for_uav_counter(b.register),
         DxbcBindingKind::BindlessTextureArray => SPIRV_BINDING_BINDLESS_TEX_ARRAY,
         DxbcBindingKind::BindlessStorageBufferArray => SPIRV_BINDING_BINDLESS_BUF_ARRAY,
@@ -9974,12 +10060,12 @@ unsafe fn read_cstring_guest(ptr_addr: u64) -> String {
 
 fn dxgi_format_element_bytes(fmt: u32) -> u32 {
     match fmt {
-        2 => 16,
+        1..=4 => 16,
         6 => 12,
-        10 | 16 => 8,
-        28 | 29 | 39 | 40 | 41 | 42 | 87 => 4,
-        54 | 57 => 2,
-        61 => 1,
+        10..=18 => 8,
+        24..=38 | 39..=43 | 87..=93 => 4,
+        48..=59 => 2,
+        60..=65 => 1,
         _ => 16,
     }
 }
@@ -12142,6 +12228,7 @@ unsafe fn d3d12_dev_create_uav_impl(
         D3d12DescriptorEntry::Uav {
             resource_id: res.id,
             dimension: dim,
+            format: res_desc.format,
             mip_slice: 0,
             first_array_slice: first_slice,
             array_size: array_sz,
@@ -12157,6 +12244,12 @@ unsafe fn d3d12_dev_create_uav_impl(
         }
     } else {
         let base = p_desc.cast::<u8>();
+        let raw_fmt = ptr::read_unaligned(base.cast::<u32>());
+        let format = if raw_fmt == 0 {
+            res_desc.format
+        } else {
+            raw_fmt
+        };
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
         let max_slices = u32::from(res_desc.depth_or_array_size.max(1));
         match view_dim {
@@ -12169,6 +12262,7 @@ unsafe fn d3d12_dev_create_uav_impl(
                 D3d12DescriptorEntry::Uav {
                     resource_id: res.id,
                     dimension: 1,
+                    format,
                     mip_slice: 0,
                     first_array_slice: 0,
                     array_size: 1,
@@ -12185,6 +12279,7 @@ unsafe fn d3d12_dev_create_uav_impl(
                 D3d12DescriptorEntry::Uav {
                     resource_id: res.id,
                     dimension: view_dim,
+                    format,
                     mip_slice,
                     first_array_slice: 0,
                     array_size: 1,
@@ -12213,6 +12308,7 @@ unsafe fn d3d12_dev_create_uav_impl(
                 D3d12DescriptorEntry::Uav {
                     resource_id: res.id,
                     dimension: view_dim,
+                    format,
                     mip_slice,
                     first_array_slice: first,
                     array_size: cnt,
@@ -12228,6 +12324,7 @@ unsafe fn d3d12_dev_create_uav_impl(
                 D3d12DescriptorEntry::Uav {
                     resource_id: res.id,
                     dimension: dim,
+                    format,
                     mip_slice: 0,
                     first_array_slice: first_slice,
                     array_size: array_sz,

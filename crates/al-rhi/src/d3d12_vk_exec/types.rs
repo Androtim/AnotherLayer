@@ -475,13 +475,15 @@ pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32
         al_shader::DxbcBindingKind::UavCounter => 9,
         al_shader::DxbcBindingKind::StorageImage => 10,
         al_shader::DxbcBindingKind::AccelerationStructure => 11,
+        al_shader::DxbcBindingKind::TexelBufferSrv => 12,
+        al_shader::DxbcBindingKind::TexelBufferUav => 13,
     }
 }
 
 /// Set 0 SPIR-V binding declaration extracted from compiled DXBC/DXIL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct D3d12ExecShaderBindingSpec {
-    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr, 8=TexSRVArray, 9=UavCounter, 10=StorageImage, 11=AccelerationStructure
+    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr, 8=TexSRVArray, 9=UavCounter, 10=StorageImage, 11=AccelerationStructure, 12=TexelBufferSrv, 13=TexelBufferUav
     pub register: u32,
     pub space: u32,
     pub spirv_binding: u32,
@@ -770,6 +772,12 @@ pub enum D3d12ExecResolvedBinding {
     },
     StorageBuffer {
         resource_id: u64,
+        offset: u64,
+        size: u64,
+    },
+    TexelBuffer {
+        resource_id: u64,
+        dxgi_format: u32,
         offset: u64,
         size: u64,
     },

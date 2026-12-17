@@ -251,7 +251,9 @@ impl D3d12VkExecutor {
             | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
             | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-            | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+            | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+            | super::ffi::VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+            | super::ffi::VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
         if info.capabilities.buffer_device_address {
             usage |= super::ffi::VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         }
@@ -698,17 +700,19 @@ impl D3d12VkExecutor {
             // Spec: VUID-vkFreeMemory-memory-00677 — destroy any placed buffers/images still
             // bound to `h.memory` before freeing it so they cannot be mapped or used after free.
             let dev = self.vk_dev.vk_device();
-            let dfns = self.vk_dev.device_fns();
             let bound_bufs: Vec<u64> = self
                 .buffers
                 .iter()
                 .filter_map(|(&id, b)| (!b.owns_memory && b.memory == h.memory).then_some(id))
                 .collect();
+            let destroy_buf_fn = self.vk_dev.device_fns().destroy_buffer;
             for id in bound_bufs {
                 if let Some(b) = self.buffers.remove(&id) {
-                    unsafe { (dfns.destroy_buffer)(dev, b.buffer, ptr::null()) };
+                    self.destroy_buffer_views_for_vk_buffer(b.buffer);
+                    unsafe { destroy_buf_fn(dev, b.buffer, ptr::null()) };
                 }
             }
+            let dfns = self.vk_dev.device_fns();
             let bound_imgs: Vec<u64> = self
                 .images
                 .iter()
@@ -889,10 +893,11 @@ impl D3d12VkExecutor {
     }
 
     fn release_exec_resource_inner(&mut self, res_id: u64, drop_sparse_meta: bool) -> u64 {
-        let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mut freed = 0u64;
         if let Some(b) = self.buffers.remove(&res_id) {
+            self.destroy_buffer_views_for_vk_buffer(b.buffer);
+            let dfns = self.vk_dev.device_fns();
             unsafe {
                 (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                 if b.owns_memory {
@@ -900,6 +905,7 @@ impl D3d12VkExecutor {
                 }
             }
         }
+        let dfns = self.vk_dev.device_fns();
         if let Some(img) = self.images.remove(&res_id) {
             unsafe {
                 for &v in img.views.values() {

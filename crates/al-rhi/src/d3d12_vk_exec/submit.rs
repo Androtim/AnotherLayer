@@ -1618,15 +1618,19 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DispatchMesh {
                     pso_id, bindings, ..
                 } => {
-                    // Check if any top-level or bindless DescriptorArray TextureSrv needs layout transition -> must end active render pass before barriers.
+                    // Check if any top-level or bindless DescriptorArray TextureSrv / StorageImage
+                    // needs layout transition or RW barrier -> must end active render pass before barriers.
                     let mut srv_ids = Vec::new();
                     for_each_srv_texture_id(bindings, |id| srv_ids.push(id));
+                    let mut uav_img_ids = Vec::new();
+                    for_each_storage_image_id(bindings, |id| uav_img_ids.push(id));
                     let need_srv_transition = srv_ids.iter().any(|id| {
                         self.images.get(id).is_some_and(|i| {
                             i.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                         })
                     });
-                    if need_srv_transition && in_render_pass {
+                    let need_uav_transition = !uav_img_ids.is_empty();
+                    if (need_srv_transition || need_uav_transition) && in_render_pass {
                         self.end_render_pass_with_queries(
                             vk_cmd,
                             &mut in_render_pass,
@@ -1640,6 +1644,25 @@ impl D3d12VkExecutor {
                             &srv_ids,
                             &mut vk_barriers,
                         );
+                        if !uav_img_ids.is_empty() {
+                            for rid in &uav_img_ids {
+                                if let Some(img) = self.images.get_mut(rid) {
+                                    transition_image_layout_for_queue(
+                                        &self.vk_dev,
+                                        vk_cmd,
+                                        img,
+                                        super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+                                        queue_kind,
+                                        &mut vk_barriers,
+                                    );
+                                }
+                            }
+                            self.emit_global_rw_barrier_for_queue(
+                                vk_cmd,
+                                queue_kind,
+                                &mut vk_barriers,
+                            );
+                        }
                     }
 
                     let mut rt_formats = Vec::new();

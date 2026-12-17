@@ -1547,6 +1547,7 @@ pub struct VulkanAdapterInfo {
     pub max_compute_work_group_size: [u32; 3],
     pub min_uniform_buffer_offset_alignment: u64,
     pub min_storage_buffer_offset_alignment: u64,
+    pub min_texel_buffer_offset_alignment: u64,
     pub timestamp_compute_and_graphics: bool,
     pub timestamp_period_ns_bits: u32,
     pub pipeline_cache_uuid: [u8; 16],
@@ -2096,6 +2097,7 @@ pub(crate) fn inspect_physical_device(
         max_compute_work_group_size: props2.properties.max_compute_work_group_size,
         min_uniform_buffer_offset_alignment: props2.properties.min_uniform_buffer_offset_alignment,
         min_storage_buffer_offset_alignment: props2.properties.min_storage_buffer_offset_alignment,
+        min_texel_buffer_offset_alignment: props2.properties.min_texel_buffer_offset_alignment,
         timestamp_compute_and_graphics: props2.properties.timestamp_compute_and_graphics == VK_TRUE,
         timestamp_period_ns_bits: props2.properties.timestamp_period.to_bits(),
         pipeline_cache_uuid: props2.properties.pipeline_cache_uuid,
@@ -2884,6 +2886,7 @@ impl VulkanDevice {
         const CORE_D3D12_FEATURE_INDICES: &[usize] = &[
             0,  // robustBufferAccess
             1,  // fullDrawIndexUint32
+            2,  // imageCubeArray
             3,  // independentBlend
             4,  // geometryShader
             9,  // multiDrawIndirect
