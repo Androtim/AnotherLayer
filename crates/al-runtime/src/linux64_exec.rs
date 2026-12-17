@@ -15590,6 +15590,45 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "TrackPopupMenu"),
     ("user32.dll", "ValidateRect"),
     ("user32.dll", "WaitMessage"),
+    // Entry #128: Alacritty 100% standalone HLE coverage + Entry #126 wintrust/imagehlp
+    ("kernel32.dll", "GetProcessId"),
+    ("kernel32.dll", "RegisterWaitForSingleObject"),
+    ("kernel32.dll", "UnregisterWait"),
+    ("kernel32.dll", "ReadDirectoryChangesW"),
+    ("kernel32.dll", "WriteFileEx"),
+    ("kernel32.dll", "GetWindowsDirectoryW"),
+    ("kernel32.dll", "CreatePseudoConsole"),
+    ("kernel32.dll", "ResizePseudoConsole"),
+    ("kernel32.dll", "ClosePseudoConsole"),
+    ("advapi32.dll", "RevertToSelf"),
+    ("advapi32.dll", "ImpersonateAnonymousToken"),
+    ("ntdll.dll", "NtOpenFile"),
+    ("ntdll.dll", "NtCreateNamedPipeFile"),
+    ("opengl32.dll", "wglShareLists"),
+    ("opengl32.dll", "wglGetCurrentDC"),
+    ("user32.dll", "GetClassNameW"),
+    ("user32.dll", "RedrawWindow"),
+    ("user32.dll", "MonitorFromRect"),
+    ("user32.dll", "MapVirtualKeyExW"),
+    ("user32.dll", "MsgWaitForMultipleObjectsEx"),
+    ("user32.dll", "GetSystemMenu"),
+    ("user32.dll", "InvalidateRgn"),
+    ("imm32.dll", "ImmAssociateContextEx"),
+    ("ucrtbase.dll", "_hypotf"),
+    ("wintrust.dll", "WinVerifyTrust"),
+    ("wintrust.dll", "WinVerifyTrustEx"),
+    ("wintrust.dll", "WTHelperProvDataFromStateData"),
+    ("wintrust.dll", "WTHelperGetProvSignerFromChain"),
+    ("wintrust.dll", "WTHelperGetProvCertFromChain"),
+    ("wintrust.dll", "CryptCATAdminAcquireContext"),
+    ("wintrust.dll", "CryptCATAdminAcquireContext2"),
+    ("wintrust.dll", "CryptCATAdminReleaseContext"),
+    ("wintrust.dll", "CryptCATAdminEnumCatalogFromHash"),
+    ("wintrust.dll", "CryptCATAdminReleaseCatalogContext"),
+    ("wintrust.dll", "CryptCATCatalogInfoFromContext"),
+    ("imagehlp.dll", "CheckSumMappedFile"),
+    ("imagehlp.dll", "ImageNtHeader"),
+    ("imagehlp.dll", "MakeSureDirectoryPathExists"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16847,6 +16886,92 @@ impl Drop for LinuxSdl3RaylibWgpuHooksGuard {
     }
 }
 
+fn al_hook_window_class_name(hwnd: u64) -> Option<String> {
+    LinuxExecEnv::get_env()
+        .and_then(|env| env.windows.window_state(hwnd))
+        .map(|ws| ws.class_name)
+}
+
+fn al_hook_set_dirty_paint(hwnd: u64) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hwnd);
+    }
+}
+
+fn al_hook_write_file(
+    h_file: *mut c_void,
+    buf: *const u8,
+    bytes_to_write: u32,
+    bytes_written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    // SAFETY: Caller supplies Win64 `WriteFile` guest buffers validated by `alacritty_ext`.
+    unsafe { hle_write_file(h_file, buf, bytes_to_write, bytes_written, overlapped) }
+}
+
+fn al_hook_open_existing_file(win32_path: &str, desired_access: u32) -> Result<u64, u32> {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    let h = create_file_common(
+        &env,
+        win32_path,
+        desired_access,
+        3, // OPEN_EXISTING
+        "NtOpenFile",
+    );
+    if h == INVALID_HANDLE_VAL {
+        Err(get_last_error())
+    } else {
+        Ok(h as usize as u64)
+    }
+}
+
+fn al_hook_create_named_pipe(pipe_name: &str) -> Option<u64> {
+    let env = LinuxExecEnv::get_env()?;
+    let key = canonicalize_pipe_name(pipe_name)
+        .unwrap_or_else(|| pipe_name.replace('/', "\\").to_ascii_lowercase());
+    let pipe = {
+        let mut by_name = env
+            .named_pipe_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(by_name.entry(key).or_insert_with(|| {
+            Arc::new(LinuxPipeState {
+                buffer: Mutex::new(VecDeque::new()),
+            })
+        }))
+    };
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, pipe);
+    Some(h)
+}
+
+static LINUX_ALACRITTY_EXT_HOOKS: al_hle::win64_os_ext::alacritty_ext::AlacrittyExtRuntimeHooks =
+    al_hle::win64_os_ext::alacritty_ext::AlacrittyExtRuntimeHooks {
+        is_known_window: srw_hook_is_known_window,
+        window_class_name: al_hook_window_class_name,
+        set_dirty_paint: al_hook_set_dirty_paint,
+        clear_dirty_paint: srw_hook_clear_dirty_paint,
+        write_file: al_hook_write_file,
+        get_last_error,
+        open_existing_file: al_hook_open_existing_file,
+        create_named_pipe: al_hook_create_named_pipe,
+    };
+
+struct LinuxAlacrittyExtHooksGuard;
+impl Drop for LinuxAlacrittyExtHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::alacritty_ext::set_runtime_hooks(None);
+    }
+}
+
 fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
     let mut synthetic_hmods = BTreeMap::new();
     let mut hmod_to_canonical = BTreeMap::new();
@@ -16915,6 +17040,8 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "userenv.dll",
         "netapi32.dll",
         "dnsapi.dll",
+        "wintrust.dll",
+        "imagehlp.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
@@ -17447,6 +17574,8 @@ pub(super) fn run_native_linux64(
         fn drop(&mut self) {
             let os_ext = al_hle::win64_os_ext::default_os_ext();
             os_ext.kernel32_rsrc.clear();
+            os_ext.wintrust_ext.reset();
+            os_ext.alacritty_ext.reset();
             os_ext.detach_runtime_hooks();
         }
     }
@@ -17456,6 +17585,8 @@ pub(super) fn run_native_linux64(
     os_ext.wininet_ext.reset();
     os_ext.secur32_ext.reset();
     os_ext.userenv_net_ext.reset();
+    os_ext.wintrust_ext.reset();
+    os_ext.alacritty_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
@@ -17509,6 +17640,8 @@ pub(super) fn run_native_linux64(
     let _gu_nz_hooks_guard = LinuxGodotUser32FinalNZHooksGuard;
     al_hle::win64_os_ext::sdl3_raylib_wgpu::set_runtime_hooks(Some(&LINUX_SDL3_RAYLIB_WGPU_HOOKS));
     let _srw_hooks_guard = LinuxSdl3RaylibWgpuHooksGuard;
+    al_hle::win64_os_ext::alacritty_ext::set_runtime_hooks(Some(&LINUX_ALACRITTY_EXT_HOOKS));
+    let _al_hooks_guard = LinuxAlacrittyExtHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
@@ -23427,5 +23560,101 @@ mod tests {
             resolve_ordinal_symbol("OLEAUT32.dll", 6),
             Some("SysFreeString")
         );
+    }
+
+    #[test]
+    fn alacritty_100_and_wintrust_imagehlp_catalog_has_zero_duplicates_and_resolves_all_exports() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let required: &[(&str, &str)] = &[
+            ("kernel32.dll", "GetProcessId"),
+            ("kernel32.dll", "RegisterWaitForSingleObject"),
+            ("kernel32.dll", "UnregisterWait"),
+            ("kernel32.dll", "ReadDirectoryChangesW"),
+            ("kernel32.dll", "WriteFileEx"),
+            ("kernel32.dll", "GetWindowsDirectoryW"),
+            ("kernel32.dll", "CreatePseudoConsole"),
+            ("kernel32.dll", "ResizePseudoConsole"),
+            ("kernel32.dll", "ClosePseudoConsole"),
+            ("advapi32.dll", "RevertToSelf"),
+            ("advapi32.dll", "ImpersonateAnonymousToken"),
+            ("ntdll.dll", "NtOpenFile"),
+            ("ntdll.dll", "NtCreateNamedPipeFile"),
+            ("opengl32.dll", "wglShareLists"),
+            ("opengl32.dll", "wglGetCurrentDC"),
+            ("user32.dll", "GetClassNameW"),
+            ("user32.dll", "RedrawWindow"),
+            ("user32.dll", "MonitorFromRect"),
+            ("user32.dll", "MapVirtualKeyExW"),
+            ("user32.dll", "MsgWaitForMultipleObjectsEx"),
+            ("user32.dll", "GetSystemMenu"),
+            ("user32.dll", "InvalidateRgn"),
+            ("imm32.dll", "ImmAssociateContextEx"),
+            ("ucrtbase.dll", "_hypotf"),
+            ("wintrust.dll", "WinVerifyTrust"),
+            ("wintrust.dll", "WinVerifyTrustEx"),
+            ("wintrust.dll", "WTHelperProvDataFromStateData"),
+            ("wintrust.dll", "WTHelperGetProvSignerFromChain"),
+            ("wintrust.dll", "WTHelperGetProvCertFromChain"),
+            ("wintrust.dll", "CryptCATAdminAcquireContext"),
+            ("wintrust.dll", "CryptCATAdminAcquireContext2"),
+            ("wintrust.dll", "CryptCATAdminReleaseContext"),
+            ("wintrust.dll", "CryptCATAdminEnumCatalogFromHash"),
+            ("wintrust.dll", "CryptCATAdminReleaseCatalogContext"),
+            ("wintrust.dll", "CryptCATCatalogInfoFromContext"),
+            ("imagehlp.dll", "CheckSumMappedFile"),
+            ("imagehlp.dll", "ImageNtHeader"),
+            ("imagehlp.dll", "MakeSureDirectoryPathExists"),
+        ];
+        assert_eq!(required.len(), 38);
+        for &(dll, sym) in required {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert!(
+                hle_target_addr_for_symbol(dll, sym).is_some(),
+                "missing hle_target_addr_for_symbol({dll}, {sym})"
+            );
+        }
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        for dll in ["wintrust.dll", "imagehlp.dll"] {
+            let hmod = synthetic_hmods
+                .get(dll)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {dll} in build_default_synthetic_hmods()"));
+            assert_eq!(hmod_to_canonical.get(&hmod).map(String::as_str), Some(dll));
+        }
+
+        // Invoke WinVerifyTrust -> 0x800B0100 (TRUST_E_NOSIGNATURE)
+        let wvt_addr = hle_target_addr_for_symbol("wintrust.dll", "WinVerifyTrust")
+            .expect("WinVerifyTrust target");
+        let f_wvt: unsafe extern "win64" fn(*mut c_void, *mut [u8; 16], *mut c_void) -> i32 =
+            unsafe { std::mem::transmute(wvt_addr as usize) };
+        let mut action = [0u8; 16];
+        let mut wvt_data = [0u8; 88];
+        let wvt_status = unsafe {
+            f_wvt(
+                ptr::null_mut(),
+                &raw mut action,
+                wvt_data.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(wvt_status, 0x800B_0100u32 as i32);
+
+        // Invoke GetProcessId((HANDLE)-1) -> non-zero PID
+        let pid_addr = hle_target_addr_for_symbol("kernel32.dll", "GetProcessId")
+            .expect("GetProcessId target");
+        let f_get_pid: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(pid_addr as usize) };
+        let pid = unsafe { f_get_pid((-1isize) as *mut c_void) };
+        assert!(pid > 0, "expected non-zero GetProcessId(-1), got {pid}");
     }
 }
