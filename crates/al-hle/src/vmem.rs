@@ -1655,10 +1655,14 @@ fn allocate_va_span_aligned(
 ) -> Result<u64, AlError> {
     let align = req.alignment.max(GUEST_ALLOC_GRANULARITY);
     let min_addr = req.lowest_starting_address.max(DEFAULT_VA_BASE);
+    // Spec: Win32 `MEM_ADDRESS_REQUIREMENTS::HighestEndingAddress` is an inclusive byte address
+    // (typically a 64 KiB multiple minus 1), so add 1 for the exclusive upper bound.
     let max_end = if req.highest_ending_address == 0 {
         state.va_limit
     } else {
-        req.highest_ending_address.min(state.va_limit)
+        req.highest_ending_address
+            .saturating_add(1)
+            .min(state.va_limit)
     };
     if min_addr >= max_end {
         return Err(AlError::new(
@@ -1816,6 +1820,12 @@ fn virtual_alloc2_locked(
             let page_start = align_down(addr, GUEST_PAGE_SIZE);
             let page_end = align_up_checked(addr.saturating_add(size), GUEST_PAGE_SIZE)?;
             let (_, region) = find_region_mut(&mut state.regions, page_start, page_end)?;
+            if region.is_placeholder {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    "VirtualAlloc(MEM_COMMIT) cannot commit an unreplaced placeholder",
+                ));
+            }
             let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
             let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
             for entry in &mut region.pages[start_idx..end_idx] {
@@ -1827,14 +1837,26 @@ fn virtual_alloc2_locked(
         }
     }
 
-    let aligned_size = align_up_checked(size, GUEST_PAGE_SIZE)?;
-    let va_span = align_up_checked(aligned_size, GUEST_ALLOC_GRANULARITY)?;
-    let base = match req_addr {
+    let (base, aligned_size, va_span) = match req_addr {
         Some(a) => {
+            // Spec: Win32 `VirtualAlloc` rounds `lpAddress` down to 64 KiB allocation granularity
+            // and covers the entire requested `[a, a + size)` span.
             let req_base = align_down(a, GUEST_ALLOC_GRANULARITY);
-            reserve_specific_va_span(state, req_base, va_span)?
+            let req_end = a.checked_add(size).ok_or_else(|| {
+                AlError::invalid_input("hle::vmem", "VirtualAlloc address + size overflow")
+            })?;
+            let aligned_end = align_up_checked(req_end, GUEST_PAGE_SIZE)?;
+            let aligned_size = aligned_end - req_base;
+            let va_span = align_up_checked(aligned_size, GUEST_ALLOC_GRANULARITY)?;
+            let reserved = reserve_specific_va_span(state, req_base, va_span)?;
+            (reserved, aligned_size, va_span)
         }
-        None => allocate_va_span_aligned(state, va_span, addr_reqs)?,
+        None => {
+            let aligned_size = align_up_checked(size, GUEST_PAGE_SIZE)?;
+            let va_span = align_up_checked(aligned_size, GUEST_ALLOC_GRANULARITY)?;
+            let allocated = allocate_va_span_aligned(state, va_span, addr_reqs)?;
+            (allocated, aligned_size, va_span)
+        }
     };
 
     let page_count = (aligned_size / GUEST_PAGE_SIZE) as usize;
@@ -1970,7 +1992,7 @@ fn replace_placeholder_locked(
                     } else {
                         PageProtection::NoAccess
                     },
-                    guard: guard_flag,
+                    guard: committed && guard_flag,
                 };
                 page_count
             ],
@@ -2113,6 +2135,7 @@ fn virtual_free_locked(
         for (idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
             entry.committed = false;
             entry.protect = PageProtection::NoAccess;
+            entry.guard = false;
             let p_va = page_start + (idx as u64) * GUEST_PAGE_SIZE;
             region.page_data.remove(&p_va);
         }
@@ -2448,5 +2471,81 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(split_err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn misaligned_req_addr_placeholder_commit_decommit_guard_and_inclusive_highest_end() {
+        let vm = GuestVmemManager::new();
+
+        // 1. Misaligned req_addr must cover the full [req, req + size) range (2 * 64 KiB).
+        let req_base_expected = DEFAULT_VA_BASE + 0x1000_0000;
+        let req_addr = req_base_expected + 0xF000;
+        let base = vm
+            .virtual_alloc(
+                Some(req_addr),
+                0x4000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .unwrap();
+        assert_eq!(base, req_base_expected);
+        // Tail at req_addr + 0x3000 = base + 0x12000 must be committed and writable.
+        vm.write_guest_bytes(req_addr + 0x3000, &[0x5A, 0xA5])
+            .unwrap();
+        assert_eq!(
+            vm.read_guest_bytes(req_addr + 0x3000, 2).unwrap(),
+            vec![0x5A, 0xA5]
+        );
+
+        // 2. MEM_COMMIT on an unreplaced placeholder must be rejected.
+        let ph = vm
+            .virtual_alloc2(
+                None,
+                GUEST_ALLOC_GRANULARITY,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            vm.virtual_alloc(Some(ph), GUEST_PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // 3. MEM_DECOMMIT must clear PAGE_GUARD so VirtualQuery merges contiguous reserved pages.
+        let guarded = vm
+            .virtual_alloc(
+                None,
+                GUEST_PAGE_SIZE * 2,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE | PAGE_GUARD,
+            )
+            .unwrap();
+        vm.virtual_free(guarded, GUEST_PAGE_SIZE * 2, MEM_DECOMMIT)
+            .unwrap();
+        let mbi = vm.virtual_query(guarded).unwrap();
+        assert_eq!(mbi.region_size, GUEST_PAGE_SIZE * 2);
+
+        // 4. Inclusive HighestEndingAddress (exact-fit 64 KiB window) must succeed.
+        let win_lo = DEFAULT_VA_BASE + 0x2000_0000;
+        let win_hi_inclusive = win_lo + GUEST_ALLOC_GRANULARITY - 1;
+        let fit = vm
+            .virtual_alloc2(
+                None,
+                GUEST_ALLOC_GRANULARITY,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+                &[MemExtendedParameter::AddressRequirements(
+                    MemAddressRequirements {
+                        lowest_starting_address: win_lo,
+                        highest_ending_address: win_hi_inclusive,
+                        alignment: GUEST_ALLOC_GRANULARITY,
+                    },
+                )],
+            )
+            .unwrap();
+        assert_eq!(fit, win_lo);
     }
 }

@@ -12,7 +12,7 @@
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -230,6 +230,7 @@ struct SandboxSocketState {
     sock_type: i32,
     _protocol: i32,
     bound_addr: Option<SandboxSockAddr>,
+    owns_port_binding: bool,
     connected_peer: Option<SandboxSockAddr>,
     non_blocking: bool,
     listening: bool,
@@ -255,11 +256,15 @@ struct WinsockInner {
     getaddrinfo_loopback_hits: u64,
 }
 
+thread_local! {
+    // Spec: Win32 Winsock2 `WSAGetLastError` / `WSASetLastError` are per-thread.
+    static WSA_THREAD_LAST_ERROR: std::cell::Cell<i32> = const { std::cell::Cell::new(WSA_SUCCESS) };
+}
+
 /// Thread-safe, strictly offline-jailed Winsock2 HLE subsystem.
 #[derive(Debug)]
 pub struct WinsockSandbox {
     next_socket: AtomicU64,
-    last_error: AtomicI32,
     inner: Mutex<WinsockInner>,
     cv: Condvar,
 }
@@ -276,7 +281,6 @@ impl WinsockSandbox {
     pub fn new() -> Self {
         Self {
             next_socket: AtomicU64::new(0x1000),
-            last_error: AtomicI32::new(WSA_SUCCESS),
             inner: Mutex::new(WinsockInner {
                 next_ephemeral_port: 49152,
                 ..WinsockInner::default()
@@ -285,15 +289,15 @@ impl WinsockSandbox {
         }
     }
 
-    /// Returns the last thread/sandbox Winsock error (`WSAGetLastError`).
+    /// Returns the calling thread's last Winsock error (`WSAGetLastError`).
     #[must_use]
     pub fn get_last_error(&self) -> i32 {
-        self.last_error.load(Ordering::Acquire)
+        WSA_THREAD_LAST_ERROR.with(std::cell::Cell::get)
     }
 
-    /// Sets the Winsock error code (`WSASetLastError`).
+    /// Sets the calling thread's Winsock error code (`WSASetLastError`).
     pub fn set_last_error(&self, err: i32) {
-        self.last_error.store(err, Ordering::Release);
+        WSA_THREAD_LAST_ERROR.with(|c| c.set(err));
     }
 
     /// `WSAStartup(wVersionRequested, lpWSAData)` shim.
@@ -380,6 +384,7 @@ impl WinsockSandbox {
                 sock_type,
                 _protocol: resolved_proto,
                 bound_addr: None,
+                owns_port_binding: false,
                 connected_peer: None,
                 non_blocking: false,
                 listening: false,
@@ -417,9 +422,11 @@ impl WinsockSandbox {
         if let Some(rx) = state.rx_stream {
             rx.closed.store(true, Ordering::Release);
         }
-        if let Some(bound) = state.bound_addr {
-            g.bound_ports
-                .remove(&(state.family, state.sock_type, bound.port()));
+        if state.owns_port_binding {
+            if let Some(bound) = state.bound_addr {
+                g.bound_ports
+                    .remove(&(state.family, state.sock_type, bound.port()));
+            }
         }
         g.sockets_closed += 1;
         self.cv.notify_all();
@@ -443,6 +450,10 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return SOCKET_ERROR;
         };
+        if existing.bound_addr.is_some() {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
         if existing.family != addr.family() {
             self.set_last_error(WSAEAFNOSUPPORT);
             return SOCKET_ERROR;
@@ -458,15 +469,23 @@ impl WinsockSandbox {
 
         let mut port = addr.port();
         if port == 0 {
-            loop {
+            let mut found = None;
+            for _ in 0..16_384 {
                 let cand = g.next_ephemeral_port;
                 g.next_ephemeral_port = if cand == u16::MAX { 49152 } else { cand + 1 };
                 if !g
                     .bound_ports
                     .contains(&(existing.family, existing.sock_type, cand))
                 {
-                    port = cand;
+                    found = Some(cand);
                     break;
+                }
+            }
+            match found {
+                Some(p) => port = p,
+                None => {
+                    self.set_last_error(WSAEADDRINUSE);
+                    return SOCKET_ERROR;
                 }
             }
         } else if g
@@ -500,6 +519,7 @@ impl WinsockSandbox {
             .insert((existing.family, existing.sock_type, port));
         if let Some(st) = g.sockets.get_mut(&sock) {
             st.bound_addr = Some(clamped_addr);
+            st.owns_port_binding = true;
         }
         g.loopback_binds += 1;
         self.set_last_error(WSA_SUCCESS);
@@ -664,6 +684,7 @@ impl WinsockSandbox {
                         sock_type: SOCK_STREAM,
                         _protocol: IPPROTO_TCP,
                         bound_addr,
+                        owns_port_binding: false,
                         connected_peer: Some(p.peer_addr),
                         non_blocking: false,
                         listening: false,
@@ -749,48 +770,48 @@ impl WinsockSandbox {
 
     /// `send(s, buf, len, flags)` shim writing bytes into the paired loopback TCP stream.
     pub fn send(&self, sock: u64, data: &[u8], recorder: &FlightRecorder) -> i32 {
-        let tx = {
-            let g = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            recorder.record_hle_call(WS2_32_DLL, "send", HleCallDisposition::Handled);
-            if g.wsa_refcount == 0 {
-                self.set_last_error(WSANOTINITIALISED);
-                return SOCKET_ERROR;
-            }
-            let Some(st) = g.sockets.get(&sock) else {
-                self.set_last_error(WSAENOTSOCK);
-                return SOCKET_ERROR;
-            };
-            if st.sock_type == SOCK_DGRAM {
-                let Some(peer) = st.connected_peer else {
-                    self.set_last_error(WSAENOTCONN);
-                    return SOCKET_ERROR;
-                };
-                drop(g);
-                return self.sendto(sock, data, peer, recorder);
-            }
-            let Some(tx) = st.tx_stream.clone() else {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "send", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return SOCKET_ERROR;
+        }
+        let Some(st) = g.sockets.get(&sock) else {
+            self.set_last_error(WSAENOTSOCK);
+            return SOCKET_ERROR;
+        };
+        if st.sock_type == SOCK_DGRAM {
+            let Some(peer) = st.connected_peer else {
                 self.set_last_error(WSAENOTCONN);
                 return SOCKET_ERROR;
             };
-            tx
+            drop(g);
+            return self.sendto(sock, data, peer, recorder);
+        }
+        let Some(tx) = st.tx_stream.clone() else {
+            self.set_last_error(WSAENOTCONN);
+            return SOCKET_ERROR;
         };
         if tx.closed.load(Ordering::Acquire) {
             self.set_last_error(WSAENOTCONN);
             return SOCKET_ERROR;
         }
+        // Hold `self.inner` across buffer write + notify_all so `recv`/`select` cannot miss wakeups.
         tx.buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(data);
         self.cv.notify_all();
+        drop(g);
         self.set_last_error(WSA_SUCCESS);
         data.len() as i32
     }
 
-    /// `recv(s, buf, len, flags)` shim reading bytes from the paired loopback TCP stream.
+    /// `recv(s, buf, len, flags)` shim reading bytes from the paired loopback TCP stream
+    /// or a bound/connected loopback UDP socket (`SOCK_DGRAM`).
     pub fn recv(
         &self,
         sock: u64,
@@ -808,31 +829,48 @@ impl WinsockSandbox {
                 self.set_last_error(WSANOTINITIALISED);
                 return Err(WSANOTINITIALISED);
             }
-            let (non_blocking, rx_opt) = {
-                let Some(st) = g.sockets.get(&sock) else {
+            let (sock_type, non_blocking, rx_opt, udp_pkt) = {
+                let Some(st) = g.sockets.get_mut(&sock) else {
                     self.set_last_error(WSAENOTSOCK);
                     return Err(WSAENOTSOCK);
                 };
-                (st.non_blocking, st.rx_stream.clone())
-            };
-            let Some(rx) = rx_opt else {
-                self.set_last_error(WSAENOTCONN);
-                return Err(WSAENOTCONN);
-            };
-            {
-                let mut q = rx
-                    .buf
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !q.is_empty() {
-                    let take = max_len.min(q.len());
-                    let out: Vec<u8> = q.drain(..take).collect();
-                    self.set_last_error(WSA_SUCCESS);
-                    return Ok(out);
+                if st.sock_type == SOCK_DGRAM {
+                    (
+                        st.sock_type,
+                        st.non_blocking,
+                        None,
+                        st.udp_inbox.pop_front().map(|(_, pkt)| pkt),
+                    )
+                } else {
+                    (st.sock_type, st.non_blocking, st.rx_stream.clone(), None)
                 }
-                if rx.closed.load(Ordering::Acquire) {
+            };
+            if sock_type == SOCK_DGRAM {
+                if let Some(mut pkt) = udp_pkt {
+                    pkt.truncate(max_len);
                     self.set_last_error(WSA_SUCCESS);
-                    return Ok(Vec::new());
+                    return Ok(pkt);
+                }
+            } else {
+                let Some(rx) = rx_opt else {
+                    self.set_last_error(WSAENOTCONN);
+                    return Err(WSAENOTCONN);
+                };
+                {
+                    let mut q = rx
+                        .buf
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !q.is_empty() {
+                        let take = max_len.min(q.len());
+                        let out: Vec<u8> = q.drain(..take).collect();
+                        self.set_last_error(WSA_SUCCESS);
+                        return Ok(out);
+                    }
+                    if rx.closed.load(Ordering::Acquire) {
+                        self.set_last_error(WSA_SUCCESS);
+                        return Ok(Vec::new());
+                    }
                 }
             }
             if non_blocking {
@@ -1555,5 +1593,57 @@ mod tests {
         );
         assert_eq!(ws.shutdown(client, 1, &rec), WSA_SUCCESS);
         assert_eq!(ws.send(client, b"after-shutdown", &rec), SOCKET_ERROR);
+    }
+
+    #[test]
+    fn accepted_close_keeps_listener_port_rebind_rejected_udp_recv_and_thread_local_error() {
+        let ws = std::sync::Arc::new(WinsockSandbox::new());
+        let rec = test_recorder();
+        ws.wsa_startup(0x0202, &rec).unwrap();
+
+        // 1. Closing accepted socket must NOT free listener's bound port; re-binding fails with WSAEINVAL.
+        let listener = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        let addr = SandboxSockAddr::V4 {
+            ip: [127, 0, 0, 1],
+            port: 54321,
+        };
+        assert_eq!(ws.bind(listener, addr, &rec), WSA_SUCCESS);
+        assert_eq!(ws.bind(listener, addr, &rec), SOCKET_ERROR);
+        assert_eq!(ws.get_last_error(), WSAEINVAL);
+        assert_eq!(ws.listen(listener, 4, &rec), WSA_SUCCESS);
+
+        let cli = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(ws.connect(cli, addr, &rec), WSA_SUCCESS);
+        let (acc, _) = ws.accept(listener, &rec).unwrap();
+        assert_eq!(ws.closesocket(acc, &rec), WSA_SUCCESS);
+
+        // Listener still owns port 54321 -> another bind must fail with WSAEADDRINUSE.
+        let other = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(ws.bind(other, addr, &rec), SOCKET_ERROR);
+        assert_eq!(ws.get_last_error(), WSAEADDRINUSE);
+
+        // 2. recv() works on SOCK_DGRAM.
+        let u_srv = ws.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, &rec);
+        let u_addr = SandboxSockAddr::V4 {
+            ip: [127, 0, 0, 1],
+            port: 54322,
+        };
+        assert_eq!(ws.bind(u_srv, u_addr, &rec), WSA_SUCCESS);
+        let u_cli = ws.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, &rec);
+        assert_eq!(ws.connect(u_cli, u_addr, &rec), WSA_SUCCESS);
+        assert_eq!(ws.send(u_cli, b"dgram!", &rec), 6);
+        assert_eq!(ws.recv(u_srv, 64, &rec), Ok(b"dgram!".to_vec()));
+
+        // 3. WSAGetLastError is isolated per thread.
+        ws.set_last_error(WSAEWOULDBLOCK);
+        let ws_bg = std::sync::Arc::clone(&ws);
+        let bg_err = std::thread::spawn(move || {
+            ws_bg.set_last_error(WSAENOTCONN);
+            ws_bg.get_last_error()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(bg_err, WSAENOTCONN);
+        assert_eq!(ws.get_last_error(), WSAEWOULDBLOCK);
     }
 }
