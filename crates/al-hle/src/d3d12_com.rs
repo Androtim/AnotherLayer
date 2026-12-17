@@ -1198,26 +1198,75 @@ impl Drop for GuestComObject {
                                 .tracked_vram_used_bytes
                                 .saturating_sub(removed.vram_charged_bytes);
                             dropped_vk_res_ids.push(self.id);
+                            // Spec: D3D12 placed resources keep their backing heap alive until
+                            // the last placed resource is destroyed.
+                            if let Some((heap_id, _)) = removed.placed_heap {
+                                let destroy_heap = st.heaps.get_mut(&heap_id).is_some_and(|h| {
+                                    h.placed_ref_count = h.placed_ref_count.saturating_sub(1);
+                                    h.placed_ref_count == 0 && h.com_released
+                                });
+                                if destroy_heap {
+                                    if let Some(heap_removed) = st.heaps.remove(&heap_id) {
+                                        st.tracked_vram_used_bytes = st
+                                            .tracked_vram_used_bytes
+                                            .saturating_sub(heap_removed.vram_charged_bytes);
+                                        dropped_vk_heap_id = Some(heap_id);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 ComObjectKind::D3d12Heap => {
-                    if let Some(removed) = st.heaps.remove(&self.id) {
-                        st.tracked_vram_used_bytes = st
-                            .tracked_vram_used_bytes
-                            .saturating_sub(removed.vram_charged_bytes);
-                        dropped_vk_heap_id = Some(self.id);
+                    let destroy_now = st.heaps.get_mut(&self.id).is_some_and(|h| {
+                        h.com_released = true;
+                        h.placed_ref_count == 0
+                    });
+                    if destroy_now {
+                        if let Some(removed) = st.heaps.remove(&self.id) {
+                            st.tracked_vram_used_bytes = st
+                                .tracked_vram_used_bytes
+                                .saturating_sub(removed.vram_charged_bytes);
+                            dropped_vk_heap_id = Some(self.id);
+                        }
                     }
                 }
                 ComObjectKind::D3d12Fence => {
                     if st.fences.remove(&self.id).is_some() {
                         dropped_vk_fence_id = Some(self.id);
+                        self.bridge.fence_cv.notify_all();
                     }
                 }
                 ComObjectKind::D3d12QueryHeap => {
                     if st.query_heaps.remove(&self.id).is_some() {
                         dropped_vk_query_heap_id = Some(self.id);
                     }
+                }
+                ComObjectKind::D3d12CommandQueue => {
+                    st.queues.remove(&self.id);
+                    st.pending_queue_waits.remove(&self.id);
+                }
+                ComObjectKind::D3d12CommandAllocator => {
+                    st.allocators.remove(&self.id);
+                }
+                ComObjectKind::D3d12GraphicsCommandList => {
+                    st.cmd_lists.remove(&self.id);
+                }
+                ComObjectKind::D3d12DescriptorHeap => {
+                    st.descriptor_heaps.remove(&self.id);
+                }
+                ComObjectKind::D3d12RootSignature => {
+                    st.root_sigs.remove(&self.id);
+                    st.parsed_root_sigs.remove(&self.id);
+                }
+                ComObjectKind::D3d12PipelineState => {
+                    st.psos.remove(&self.id);
+                }
+                ComObjectKind::D3d12CommandSignature => {
+                    st.cmd_signatures.remove(&self.id);
+                }
+                ComObjectKind::D3d12StateObject => {
+                    st.state_objects.remove(&self.id);
                 }
                 ComObjectKind::DxgiSwapChain3 => {
                     if let Some(sc) = st.swapchains.remove(&self.id) {
@@ -1588,6 +1637,8 @@ struct HeapEntry {
     heap_kind: u32,
     data: Pin<Box<[u8]>>,
     vram_charged_bytes: u64,
+    placed_ref_count: usize,
+    com_released: bool,
 }
 
 #[derive(Debug)]
@@ -1777,6 +1828,7 @@ pub struct D3D12ComBridge {
     live_com_objects: AtomicU64,
     total_com_created: AtomicU64,
     total_com_released: AtomicU64,
+    fence_cv: std::sync::Condvar,
     state: Mutex<BridgeState>,
 }
 
@@ -1829,6 +1881,7 @@ impl D3D12ComBridge {
             live_com_objects: AtomicU64::new(0),
             total_com_created: AtomicU64::new(0),
             total_com_released: AtomicU64::new(0),
+            fence_cv: std::sync::Condvar::new(),
             state: Mutex::new(BridgeState {
                 next_id: 1,
                 next_gpu_va: 0x0000_0010_0000_0000,
@@ -2069,6 +2122,7 @@ impl D3D12ComBridge {
             };
             f.queued_value = f.queued_value.max(value);
             f.completed_value = f.completed_value.max(value);
+            self.fence_cv.notify_all();
             let mut evs = Vec::new();
             f.pending_events.retain(|&(thr, ev)| {
                 if value >= thr {
@@ -7593,6 +7647,47 @@ unsafe fn dxgi_swapchain_get_hwnd_impl(this: *mut GuestComObject, p_hwnd: *mut u
     S_OK
 }
 
+#[cfg(windows)]
+fn duplicate_current_process_handle(raw: u64) -> *mut c_void {
+    if raw == 0 {
+        return ptr::null_mut();
+    }
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn DuplicateHandle(
+            h_source_process_handle: *mut c_void,
+            h_source_handle: *mut c_void,
+            h_target_process_handle: *mut c_void,
+            lp_target_handle: *mut *mut c_void,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
+    }
+    let mut dup = ptr::null_mut();
+    // Spec: `IDXGISwapChain2::GetFrameLatencyWaitableObject` returns an owned handle that
+    // the caller must `CloseHandle`; duplicating prevents double-close when the swapchain drops.
+    let ok = unsafe {
+        let cur = GetCurrentProcess();
+        DuplicateHandle(
+            cur,
+            raw as usize as *mut c_void,
+            cur,
+            &mut dup,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok != 0 {
+        dup
+    } else {
+        raw as usize as *mut c_void
+    }
+}
+
 unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
     this: *mut GuestComObject,
 ) -> *mut c_void {
@@ -7606,6 +7701,9 @@ unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(Some(ev)) = st.swapchains.get(&obj.id).map(|s| s.waitable_event) {
+            #[cfg(windows)]
+            return duplicate_current_process_handle(ev);
+            #[cfg(not(windows))]
             return ev as usize as *mut c_void;
         }
     }
@@ -7652,16 +7750,22 @@ unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
         new_ev
     };
     #[cfg(windows)]
-    if stored != new_ev && new_ev != 0 {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CloseHandle(h_object: *mut c_void) -> i32;
+    {
+        if stored != new_ev && new_ev != 0 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(h_object: *mut c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(new_ev as usize as *mut c_void);
+            }
         }
-        unsafe {
-            let _ = CloseHandle(new_ev as usize as *mut c_void);
-        }
+        duplicate_current_process_handle(stored)
     }
-    stored as usize as *mut c_void
+    #[cfg(not(windows))]
+    {
+        stored as usize as *mut c_void
+    }
 }
 
 fn post_wm_close_to_hwnd(hwnd_u64: u64) {
@@ -9535,7 +9639,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
     if !p_resource_descs.is_null() && num_resource_descs > 0 {
         let mut total = 0u64;
         let mut align = 0u64;
-        for i in 0..(num_resource_descs as usize).min(32) {
+        for i in 0..(num_resource_descs as usize).min(4096) {
             let desc = ptr::read_unaligned(p_resource_descs.add(i));
             let live_vk = obj_opt.as_ref().and_then(|obj| {
                 let guard = obj.bridge.vk_exec.lock().ok()?;
@@ -9647,7 +9751,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info1_impl(
     let mut max_align = 65536u64;
     if !p_resource_descs.is_null() && num_resource_descs > 0 {
         max_align = 0;
-        for i in 0..(num_resource_descs as usize).min(32) {
+        for i in 0..(num_resource_descs as usize).min(4096) {
             let mut single = D3d12ResourceAllocationInfo::default();
             d3d12_dev_get_resource_allocation_info_impl(
                 this,
@@ -9720,9 +9824,10 @@ unsafe fn d3d12_dev8_get_resource_alloc_info2_impl(
     p_descs1: *const D3d12ResourceDesc1,
     p_info1: *mut D3d12ResourceAllocationInfo1,
 ) -> *mut D3d12ResourceAllocationInfo {
-    let mut descs0 = Vec::with_capacity((num_resource_descs as usize).min(32));
+    let capped = (num_resource_descs as usize).min(4096);
+    let mut descs0 = Vec::with_capacity(capped);
     if !p_descs1.is_null() {
-        for i in 0..(num_resource_descs as usize).min(32) {
+        for i in 0..capped {
             descs0.push(D3d12ResourceDesc::from(ptr::read_unaligned(
                 p_descs1.add(i),
             )));
@@ -9784,6 +9889,8 @@ unsafe fn d3d12_dev_create_heap_impl(
             heap_kind: desc.properties.kind,
             data: Pin::new(vec![0u8; len].into_boxed_slice()),
             vram_charged_bytes,
+            placed_ref_count: 0,
+            com_released: false,
         },
     );
     drop(st);
@@ -9843,13 +9950,14 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(heap) = st.heaps.get(&heap_obj.id) else {
+    let Some(heap) = st.heaps.get_mut(&heap_obj.id) else {
         return E_INVALIDARG;
     };
     let heap_kind = heap.heap_kind;
     if (heap_offset as usize).saturating_add(needed) > heap.data.len() {
         return E_INVALIDARG;
     }
+    heap.placed_ref_count += 1;
     let id = st.next_id;
     st.next_id += 1;
     let va_span = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -10887,6 +10995,7 @@ unsafe fn d3d12_queue_signal_impl(
     let Some(fence_obj) = valid_obj(p_fence) else {
         return E_INVALIDARG;
     };
+    let has_vk = obj.bridge.vk_exec.lock().is_ok_and(|g| g.is_some());
     let (queue_kind, wait_fences, ready_events) = {
         let mut st = obj
             .bridge
@@ -10906,7 +11015,10 @@ unsafe fn d3d12_queue_signal_impl(
             return E_INVALIDARG;
         };
         entry.queued_value = entry.queued_value.max(value);
-        entry.completed_value = entry.completed_value.max(value);
+        if !has_vk {
+            entry.completed_value = entry.completed_value.max(value);
+        }
+        obj.bridge.fence_cv.notify_all();
         let mut evs = Vec::new();
         entry.pending_events.retain(|&(thr, ev)| {
             if value >= thr {
@@ -10946,7 +11058,17 @@ unsafe fn d3d12_queue_signal_impl(
         }
     };
     if let Some(w) = waiter {
-        let _ = w.wait();
+        if w.wait().is_ok() {
+            let mut st = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = st.fences.get_mut(&fence_obj.id) {
+                entry.completed_value = entry.completed_value.max(value);
+            }
+            obj.bridge.fence_cv.notify_all();
+        }
     }
     obj.bridge.signal_event_handles(&ready_events);
     obj.bridge.recorder.record_hle_call(
@@ -12133,10 +12255,14 @@ unsafe fn d3d12_res_map_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
-        if let Some(exec) = vk_guard.as_mut() {
-            let _ = exec.0.wait_all_pending_submissions();
-        }
+    // Wait lock-free outside `vk_exec.lock()` so concurrent Compute/Copy queue signals
+    // cannot AB-BA deadlock against a Direct queue waiting on a cross-queue fence.
+    for qkind in [
+        D3d12ExecQueueKind::Direct,
+        D3d12ExecQueueKind::Compute,
+        D3d12ExecQueueKind::Copy,
+    ] {
+        wait_exec_queue_lockfree(&obj.bridge, qkind);
     }
     let mut st = obj
         .bridge
@@ -12257,13 +12383,31 @@ unsafe fn d3d12_fence_set_event_on_completion_impl(
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(f) = st.fences.get_mut(&obj.id) else {
-            return E_INVALIDARG;
-        };
-        if f.queued_value < value && !h_event.is_null() {
-            f.pending_events.push((value, h_event as usize as u64));
+        if h_event.is_null() {
+            // Spec: `ID3D12Fence::SetEventOnCompletion(Value, NULL)` blocks until the fence
+            // reaches `Value`.
+            loop {
+                let Some(f) = st.fences.get(&obj.id) else {
+                    return E_INVALIDARG;
+                };
+                if f.completed_value >= value || f.queued_value >= value {
+                    break (f.queued_value, f.completed_value);
+                }
+                st = obj
+                    .bridge
+                    .fence_cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        } else {
+            let Some(f) = st.fences.get_mut(&obj.id) else {
+                return E_INVALIDARG;
+            };
+            if f.queued_value < value {
+                f.pending_events.push((value, h_event as usize as u64));
+            }
+            (f.queued_value, f.completed_value)
         }
-        (f.queued_value, f.completed_value)
     };
     let mut reached = cpu_completed >= value;
     if queued >= value {
@@ -12274,6 +12418,15 @@ unsafe fn d3d12_fence_set_event_on_completion_impl(
         if let Some(w) = waiter {
             if w.wait().is_ok() {
                 reached = true;
+                let mut st = obj
+                    .bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(f) = st.fences.get_mut(&obj.id) {
+                    f.completed_value = f.completed_value.max(value);
+                }
+                obj.bridge.fence_cv.notify_all();
             }
         }
     }
@@ -12303,6 +12456,7 @@ unsafe fn d3d12_fence_signal_impl(this: *mut GuestComObject, value: u64) -> i32 
         };
         f.queued_value = f.queued_value.max(value);
         f.completed_value = f.completed_value.max(value);
+        obj.bridge.fence_cv.notify_all();
         let mut evs = Vec::new();
         f.pending_events.retain(|&(thr, ev)| {
             if value >= thr {
@@ -16012,6 +16166,18 @@ mod tests {
             let ev0 = f_waitable(sc);
             let ev1 = f_waitable(sc);
             assert!(!ev0.is_null());
+            assert!(!ev1.is_null());
+            #[cfg(windows)]
+            {
+                assert_ne!(ev0, ev1);
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn CloseHandle(h_object: *mut c_void) -> i32;
+                }
+                assert_ne!(CloseHandle(ev0), 0);
+                assert_ne!(CloseHandle(ev1), 0);
+            }
+            #[cfg(not(windows))]
             assert_eq!(ev0, ev1);
 
             let f_ca: AbiCa = vslot(dev, 9);
@@ -16735,6 +16901,138 @@ mod tests {
             ] {
                 f_rel(o);
             }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn placed_heap_survives_early_release_alloc_info_above_32_and_null_fence_blocks() {
+        let sim =
+            SimulatedRhiDevice::vulkan_baseline("AnotherLayer CPU Sim", 8 * 1024 * 1024 * 1024);
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-pr-g-unit",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            recorder,
+        )
+        .unwrap();
+        let dev = bridge.xbox_create_device();
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+            let f_rel: AbiRel = vslot(dev, 2);
+
+            // 1. GetResourceAllocationInfo with 40 buffer descriptors must not clamp at 32.
+            let descs = vec![
+                D3d12ResourceDesc {
+                    dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    alignment: 0,
+                    width: 65_536,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 0,
+                    sample_desc: DxgiSampleDesc {
+                        count: 1,
+                        quality: 0,
+                    },
+                    layout: 1,
+                    flags: 0,
+                };
+                40
+            ];
+            let mut alloc_info = D3d12ResourceAllocationInfo::default();
+            d3d12_dev_get_resource_allocation_info_impl(
+                dev,
+                &mut alloc_info,
+                0,
+                descs.len() as u32,
+                descs.as_ptr(),
+            );
+            assert!(
+                alloc_info.size_in_bytes >= 40 * 65_536,
+                "40 descriptors must not be clamped to 32 (got {})",
+                alloc_info.size_in_bytes
+            );
+
+            // 2. Releasing ID3D12Heap before its placed resource must keep backing alive.
+            let heap_desc = D3d12HeapDesc {
+                size_in_bytes: 131_072,
+                properties: D3d12HeapProperties {
+                    kind: 2, // UPLOAD
+                    ..Default::default()
+                },
+                alignment: 65_536,
+                flags: 0,
+            };
+            let mut heap: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                d3d12_dev_create_heap_impl(dev, &heap_desc, &IID_ID3D12_HEAP, &mut heap),
+                S_OK
+            );
+            let mut placed: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                d3d12_dev_create_placed_resource_impl(
+                    dev,
+                    heap,
+                    0,
+                    &descs[0],
+                    D3D12_RESOURCE_STATE_COMMON,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut placed,
+                ),
+                S_OK
+            );
+            // Release heap COM object first!
+            assert_eq!(f_rel(heap), 0);
+            // Placed resource Map must still succeed without UAF.
+            let mut mapped: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                d3d12_res_map_impl(placed, 0, ptr::null(), &mut mapped),
+                S_OK
+            );
+            assert!(!mapped.is_null());
+            *(mapped.cast::<u32>()) = 0xCAFE_BABE;
+            assert_eq!(*(mapped.cast::<u32>()), 0xCAFE_BABE);
+            assert_eq!(f_rel(placed), 0);
+            assert!(
+                bridge.state.lock().unwrap().heaps.is_empty(),
+                "backing heap must be freed once last placed resource drops"
+            );
+
+            // 3. SetEventOnCompletion(value, NULL) must block until another thread signals.
+            let mut fence: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                d3d12_dev_create_fence_impl(dev, 0, 0, &IID_ID3D12_FENCE, &mut fence),
+                S_OK
+            );
+            let fence_id = (*fence).id;
+            let b_sig = Arc::clone(&bridge);
+            let sig_thread = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                b_sig.signal_fence_by_id(fence_id, 7).unwrap();
+            });
+            assert_eq!(
+                d3d12_fence_set_event_on_completion_impl(fence, 7, ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!(d3d12_fence_get_completed_value_impl(fence), 7);
+            sig_thread.join().unwrap();
+
+            assert_eq!(f_rel(fence), 0);
+            assert_eq!(f_rel(dev), 0);
         }
         assert_eq!(bridge.leaked_com_object_count(), 0);
     }
