@@ -3016,35 +3016,57 @@ mod win64_exec {
             return syn as usize as *mut c_void;
         }
 
-        let real_hmod = unsafe {
+        // Check whether this module is already mapped before loading so a newly
+        // attached host DLL has a brief settle window for DllMain threadpool
+        // work (e.g. async InputHost init) before guest code inspects/hooks its IAT.
+        const NO_INIT_LOAD_FLAGS: u32 = 0x0000_0063;
+        let may_attach_new_dll = (flags & NO_INIT_LOAD_FLAGS) == 0;
+        let (real_hmod, was_already_loaded) = unsafe {
             if wide {
                 let w = to_wide_z(raw_name);
-                if flags != 0 {
+                let prev = if may_attach_new_dll {
+                    !GetModuleHandleW(w.as_ptr()).is_null()
+                } else {
+                    true
+                };
+                let h = if flags != 0 {
                     LoadLibraryExW(w.as_ptr(), ptr::null_mut(), flags)
                 } else {
                     LoadLibraryW(w.as_ptr())
-                }
+                };
+                (h, prev)
             } else {
                 let mut c = raw_name.as_bytes().to_vec();
                 c.push(0);
-                if flags != 0 {
+                let prev = if may_attach_new_dll {
+                    !GetModuleHandleA(c.as_ptr()).is_null()
+                } else {
+                    true
+                };
+                let h = if flags != 0 {
                     LoadLibraryExA(c.as_ptr(), ptr::null_mut(), flags)
                 } else {
                     LoadLibraryA(c.as_ptr())
-                }
+                };
+                (h, prev)
             }
         };
 
         if !real_hmod.is_null() {
-            env.hmod_to_canonical
+            let first_insert = env
+                .hmod_to_canonical
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(real_hmod as usize as u64, canonical);
+                .insert(real_hmod as usize as u64, canonical)
+                .is_none();
             env.recorder.record_hle_call(
                 "KERNEL32.dll",
                 if wide { "LoadLibraryW" } else { "LoadLibraryA" },
                 HleCallDisposition::Handled,
             );
+            if may_attach_new_dll && !was_already_loaded && first_insert {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
             unsafe { SetLastError(0) };
         } else {
             let err = unsafe { GetLastError() };

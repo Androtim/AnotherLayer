@@ -7266,12 +7266,12 @@ fn make_exec_resource_spec(
 
 fn bytes_per_pixel_for_format(format: u32) -> u32 {
     match format {
-        2 => 16,                // R32G32B32A32_FLOAT
-        6 => 12,                // R32G32B32_FLOAT
-        10 => 8,                // R16G16B16A16_FLOAT
-        49..=52 | 54 | 57 => 2, // R8G8_* / R16_FLOAT / R16_UINT
-        61..=65 => 1,           // R8_* / A8_UNORM
-        _ => 4,                 // R8G8B8A8_UNORM / R10G10B10A2_UNORM / D32_FLOAT / R32_FLOAT / etc.
+        1..=4 => 16,  // R32G32B32A32_*
+        5..=8 => 12,  // R32G32B32_*
+        9..=22 => 8,  // R16G16B16A16_* / R32G32_* / R32G8X24_*
+        48..=59 => 2, // R8G8_* / R16_* / D16_UNORM
+        60..=65 => 1, // R8_* / A8_UNORM
+        _ => 4, // R8G8B8A8_* / B8G8R8A8_* / R10G10B10A2_* / R16G16_* / D32_FLOAT / R32_* / D24S8 / etc.
     }
 }
 
@@ -25491,5 +25491,18 @@ mod tests {
             }
         }
         assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn bytes_per_pixel_for_format_covers_typeless_and_packed_formats() {
+        assert_eq!(bytes_per_pixel_for_format(1), 16); // R32G32B32A32_TYPELESS
+        assert_eq!(bytes_per_pixel_for_format(2), 16); // R32G32B32A32_FLOAT
+        assert_eq!(bytes_per_pixel_for_format(5), 12); // R32G32B32_TYPELESS
+        assert_eq!(bytes_per_pixel_for_format(9), 8); // R16G16B16A16_TYPELESS
+        assert_eq!(bytes_per_pixel_for_format(48), 2); // R8G8_TYPELESS
+        assert_eq!(bytes_per_pixel_for_format(55), 2); // D16_UNORM
+        assert_eq!(bytes_per_pixel_for_format(60), 1); // R8_TYPELESS
+        assert_eq!(bytes_per_pixel_for_format(61), 1); // R8_UNORM
+        assert_eq!(bytes_per_pixel_for_format(28), 4); // R8G8B8A8_UNORM
     }
 }

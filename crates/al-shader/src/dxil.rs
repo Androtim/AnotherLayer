@@ -4766,6 +4766,7 @@ struct DxilSpirvCtx<'a> {
     cur_block_reloads: BTreeMap<usize, DxilLoweredVal>,
     loop_exit_vars: BTreeMap<usize, u32>,
     loop_exit_indices: BTreeMap<(usize, usize), usize>,
+    non_uniform_cf_depth: u32,
 }
 
 impl<'a> DxilSpirvCtx<'a> {
@@ -4928,6 +4929,7 @@ impl<'a> DxilSpirvCtx<'a> {
             cur_block_reloads: BTreeMap::new(),
             loop_exit_vars: BTreeMap::new(),
             loop_exit_indices: BTreeMap::new(),
+            non_uniform_cf_depth: 0,
         }
     }
 
@@ -7120,8 +7122,15 @@ impl<'a> DxilSpirvCtx<'a> {
             phi_stores,
             Some(self.bb_labels[merge_bb]),
         )?;
-        self.emit_block_instructions(t_bb, &blocks[t_bb], func_values, phi_stores, None)?;
-        self.emit_block_instructions(f_bb, &blocks[f_bb], func_values, phi_stores, None)?;
+        let saved_cf = self.non_uniform_cf_depth;
+        self.non_uniform_cf_depth += 1;
+        let arm_res = (|| -> Result<(), AlError> {
+            self.emit_block_instructions(t_bb, &blocks[t_bb], func_values, phi_stores, None)?;
+            self.emit_block_instructions(f_bb, &blocks[f_bb], func_values, phi_stores, None)?;
+            Ok(())
+        })();
+        self.non_uniform_cf_depth = saved_cf;
+        arm_res?;
         self.emit_block_instructions(merge_bb, &blocks[merge_bb], func_values, phi_stores, None)?;
         Ok(())
     }
@@ -7181,6 +7190,8 @@ impl<'a> DxilSpirvCtx<'a> {
         }
         SpvEmitter::inst(&mut self.spv.body, OP_SWITCH, &sw_ops);
 
+        let saved_cf = self.non_uniform_cf_depth;
+        self.non_uniform_cf_depth += 1;
         let mut spilled_slots: BTreeMap<usize, DxilSpillSlot> = BTreeMap::new();
         for &bb_idx in &rpo_order {
             let blk = &blocks[bb_idx];
@@ -7367,6 +7378,7 @@ impl<'a> DxilSpirvCtx<'a> {
         SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[loop_hdr]);
         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[loop_merge]);
         SpvEmitter::inst(&mut self.spv.body, OP_RETURN, &[]);
+        self.non_uniform_cf_depth = saved_cf;
         Ok(())
     }
 
@@ -8953,14 +8965,60 @@ impl<'a> DxilSpirvCtx<'a> {
                         DXOP_FIRSTBIT_HI => {
                             let (x, _) =
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_u32));
-                            let r = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[x]);
-                            self.bitcast_to(spv_ty, r, self.t_u32)
+                            // DXIL `firstbitHi(x)` counts leading zero bits from the MSB (31 - findUMsb(x)),
+                            // and returns -1 (0xFFFFFFFF) when x == 0.
+                            let msb = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[x]);
+                            let c0 = self.const_u32(0);
+                            let c31 = self.const_u32(31);
+                            let c_neg1 = self.const_u32(u32::MAX);
+                            let inv = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_I_SUB,
+                                &[self.t_u32, inv, c31, msb],
+                            );
+                            let is_zero = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_I_EQUAL,
+                                &[self.t_bool, is_zero, x, c0],
+                            );
+                            let sel = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_SELECT,
+                                &[self.t_u32, sel, is_zero, c_neg1, inv],
+                            );
+                            self.bitcast_to(spv_ty, sel, self.t_u32)
                         }
                         DXOP_FIRSTBIT_SHI => {
                             let (x, _) =
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_i32));
-                            let r = self.glsl_ext(self.t_i32, GLSL_FIND_S_MSB, &[x]);
-                            self.bitcast_to(spv_ty, r, self.t_i32)
+                            // DXIL `firstbitSHi(x)` returns (31 - findSMsb(x)) for x not in {0, -1},
+                            // and -1 when x == 0 or x == -1 (where GLSL `FindSMsb` returns -1).
+                            let msb = self.glsl_ext(self.t_i32, GLSL_FIND_S_MSB, &[x]);
+                            let c0 = self.const_i32_global(0);
+                            let c31 = self.const_i32_global(31);
+                            let c_neg1 = self.const_i32_global(u32::MAX);
+                            let inv = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_I_SUB,
+                                &[self.t_i32, inv, c31, msb],
+                            );
+                            let is_none = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_S_LESS_THAN,
+                                &[self.t_bool, is_none, msb, c0],
+                            );
+                            let sel = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_SELECT,
+                                &[self.t_i32, sel, is_none, c_neg1, inv],
+                            );
+                            self.bitcast_to(spv_ty, sel, self.t_i32)
                         }
                         DXOP_DERIV_COARSE_X | DXOP_DERIV_FINE_X => {
                             let (x, _) =
@@ -9275,6 +9333,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         }
                         let (_, img_comp_ty) = self.elem_comp_ty(elem_type);
                         let res_vec4_ty = self.vector_type(img_comp_ty, 4);
+                        let is_non_fragment = self.module.stage != ShaderStage::Fragment;
                         let (res_vec, out_comp_ty) = match opcode {
                             DXOP_SAMPLE_LEVEL => {
                                 let (lod, _) = self.resolve_val_scalar(
@@ -9328,17 +9387,17 @@ impl<'a> DxilSpirvCtx<'a> {
                                     Some(self.t_f32),
                                 );
                                 let out = self.spv.alloc();
-                                let mut ops =
-                                    vec![res_vec4_ty, out, si, uv, IMAGE_OPERAND_BIAS, bias];
+                                let (op_code, operand_bit) = if is_non_fragment {
+                                    (OP_IMAGE_SAMPLE_EXPLICIT_LOD, IMAGE_OPERAND_LOD)
+                                } else {
+                                    (OP_IMAGE_SAMPLE_IMPLICIT_LOD, IMAGE_OPERAND_BIAS)
+                                };
+                                let mut ops = vec![res_vec4_ty, out, si, uv, operand_bit, bias];
                                 if let Some(co) = const_off {
                                     ops[4] |= IMAGE_OPERAND_CONST_OFFSET;
                                     ops.push(co);
                                 }
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                                    &ops,
-                                );
+                                SpvEmitter::inst(&mut self.spv.body, op_code, &ops);
                                 (out, img_comp_ty)
                             }
                             DXOP_SAMPLE_CMP | DXOP_SAMPLE_CMP_LZ => {
@@ -9348,7 +9407,14 @@ impl<'a> DxilSpirvCtx<'a> {
                                     Some(self.t_f32),
                                 );
                                 let sc = self.spv.alloc();
-                                if opcode == DXOP_SAMPLE_CMP_LZ {
+                                // Implicit-LOD comparison sampling (`OpImageSampleDrefImplicitLod`) has
+                                // undefined quad derivatives inside non-uniform control flow / loops and is
+                                // invalid in non-fragment stages; use explicit LOD 0.0 there so depth/shadow
+                                // PCF loops lower cleanly to `OpImageSampleDrefExplicitLod`.
+                                let force_explicit_lz = opcode == DXOP_SAMPLE_CMP_LZ
+                                    || is_non_fragment
+                                    || self.non_uniform_cf_depth > 0;
+                                if force_explicit_lz {
                                     let lz = self.const_f32(0.0);
                                     let mut ops =
                                         vec![self.t_f32, sc, si, uv, dref, IMAGE_OPERAND_LOD, lz];
@@ -9414,16 +9480,31 @@ impl<'a> DxilSpirvCtx<'a> {
                             }
                             _ => {
                                 let out = self.spv.alloc();
-                                let mut ops = vec![res_vec4_ty, out, si, uv];
-                                if let Some(co) = const_off {
-                                    ops.push(IMAGE_OPERAND_CONST_OFFSET);
-                                    ops.push(co);
+                                if is_non_fragment {
+                                    let lz = self.const_f32(0.0);
+                                    let mut ops =
+                                        vec![res_vec4_ty, out, si, uv, IMAGE_OPERAND_LOD, lz];
+                                    if let Some(co) = const_off {
+                                        ops[4] |= IMAGE_OPERAND_CONST_OFFSET;
+                                        ops.push(co);
+                                    }
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                        &ops,
+                                    );
+                                } else {
+                                    let mut ops = vec![res_vec4_ty, out, si, uv];
+                                    if let Some(co) = const_off {
+                                        ops.push(IMAGE_OPERAND_CONST_OFFSET);
+                                        ops.push(co);
+                                    }
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                        &ops,
+                                    );
                                 }
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                                    &ops,
-                                );
                                 (out, img_comp_ty)
                             }
                         };
@@ -19276,5 +19357,377 @@ mod tests {
                 "missing DXIL shadow SPIR-V opcode {req_op}"
             );
         }
+    }
+
+    #[test]
+    fn dxil_sample_cmp_inside_non_uniform_selection_uses_explicit_lod() {
+        let mut values = Vec::<LlvmValue>::new();
+        let mut push_int = |v: u64, ty: usize| -> usize {
+            let id = values.len();
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty,
+                    val: LlvmConstant::Int(v),
+                },
+            });
+            id
+        };
+        let push_f32 = |vals: &mut Vec<LlvmValue>, f: f32| -> usize {
+            let id = vals.len();
+            vals.push(LlvmValue {
+                ty: 4,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 4,
+                    val: LlvmConstant::FloatBits(f.to_bits()),
+                },
+            });
+            id
+        };
+        let c_false = push_int(0, 1);
+        let op_create = push_int(u64::from(DXOP_CREATE_HANDLE), 3);
+        let op_load_in = push_int(u64::from(DXOP_LOAD_INPUT), 3);
+        let op_cmp = push_int(u64::from(DXOP_SAMPLE_CMP), 3);
+        let op_store = push_int(u64::from(DXOP_STORE_OUTPUT), 3);
+        let c0 = push_int(0, 3);
+        let c3 = push_int(3, 3);
+        let f_half = push_f32(&mut values, 0.5);
+        let undef_i = values.len();
+        values.push(LlvmValue {
+            ty: 3,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 3,
+                val: LlvmConstant::Undef,
+            },
+        });
+        let types = vec![
+            LlvmType::Void,        // 0
+            LlvmType::Integer(1),  // 1
+            LlvmType::Integer(8),  // 2
+            LlvmType::Integer(32), // 3
+            LlvmType::Float,       // 4
+            LlvmType::Struct {
+                name: None,
+                is_packed: false,
+                fields: vec![4, 4, 4, 4, 3],
+            }, // 5: ResRet.f32
+        ];
+        let mut next_vid = values.len();
+        let mut alloc_inst = |ty: usize| -> usize {
+            let id = next_vid;
+            next_vid += 1;
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Inst { ty },
+            });
+            id
+        };
+        let v_in = alloc_inst(4);
+        let v_cond = alloc_inst(1);
+        let h_tex = alloc_inst(0);
+        let h_smp_cmp = alloc_inst(0);
+        let r_cmp = alloc_inst(5);
+        let v_sample = alloc_inst(4);
+        let v_phi = alloc_inst(4);
+        let call = |res_id: Option<usize>, ret_ty: usize, callee: &str, args: Vec<usize>| {
+            IrInstruction::Call {
+                res_id,
+                ret_ty,
+                callee_id: 0,
+                callee_name: callee.to_owned(),
+                args,
+            }
+        };
+        let bb0 = vec![
+            call(
+                Some(v_in),
+                4,
+                "dx.op.loadInput.f32",
+                vec![op_load_in, c0, c0, c0, c0],
+            ),
+            IrInstruction::Cmp {
+                res_id: v_cond,
+                ty: 1,
+                lhs: v_in,
+                rhs: f_half,
+                pred: 1,
+            },
+            call(
+                Some(h_tex),
+                0,
+                "dx.op.createHandle",
+                vec![op_create, c0, c0, c0, c_false],
+            ),
+            call(
+                Some(h_smp_cmp),
+                0,
+                "dx.op.createHandle",
+                vec![op_create, c3, c0, c0, c_false],
+            ),
+            IrInstruction::CondBr {
+                true_bb: 1,
+                false_bb: 2,
+                cond: v_cond,
+            },
+        ];
+        let bb1 = vec![
+            call(
+                Some(r_cmp),
+                5,
+                "dx.op.sampleCmp.f32",
+                vec![
+                    op_cmp, h_tex, h_smp_cmp, f_half, f_half, undef_i, undef_i, undef_i, undef_i,
+                    undef_i, f_half, undef_i,
+                ],
+            ),
+            IrInstruction::ExtractVal {
+                res_id: v_sample,
+                ty: 4,
+                agg: r_cmp,
+                indices: vec![0],
+            },
+            IrInstruction::Br { target_bb: 2 },
+        ];
+        let bb2 = vec![
+            IrInstruction::Phi {
+                res_id: v_phi,
+                ty: 4,
+                incoming: vec![(v_sample, 1), (f_half, 0)],
+            },
+            call(
+                None,
+                0,
+                "dx.op.storeOutput.f32",
+                vec![op_store, c0, c0, c0, v_phi],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = ParsedDxilModule {
+            stage: ShaderStage::Fragment,
+            sm_major: 6,
+            sm_minor: 0,
+            workgroup_size: [1, 1, 1],
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            gs_state: None,
+            ms_state: None,
+            as_state: None,
+            inputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 1,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_TARGET".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            prim_outputs: Vec::new(),
+            resources: vec![
+                DxilResDesc {
+                    class: DxilResClass::Srv,
+                    range_id: 0,
+                    global_val_id: None,
+                    reg: 0,
+                    space: 0,
+                    range_size: 1,
+                    shape: 2,
+                    elem_type: 9,
+                    stride_bytes: 4,
+                },
+                DxilResDesc {
+                    class: DxilResClass::Sampler,
+                    range_id: 0,
+                    global_val_id: None,
+                    reg: 0,
+                    space: 0,
+                    range_size: 1,
+                    shape: 14,
+                    elem_type: 0,
+                    stride_bytes: 0,
+                },
+            ],
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 0,
+                values,
+                blocks: vec![bb0, bb1, bb2],
+            }),
+        };
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower sampleCmp inside non-uniform selection");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for non-uniform sampleCmp");
+
+        let insts = decode_spv_insts(&words);
+        assert!(
+            insts
+                .iter()
+                .any(|(op, _)| *op == OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD),
+            "expected explicit-LOD comparison sample inside non-uniform selection"
+        );
+        assert!(
+            !insts
+                .iter()
+                .any(|(op, _)| *op == OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD),
+            "must not emit implicit-LOD comparison sample inside non-uniform selection"
+        );
+    }
+
+    #[test]
+    fn dxil_firstbit_hi_and_shi_invert_msb_to_leading_zero_count() {
+        let mut values = Vec::<LlvmValue>::new();
+        let mut push_int = |v: u64, ty: usize| -> usize {
+            let id = values.len();
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty,
+                    val: LlvmConstant::Int(v),
+                },
+            });
+            id
+        };
+        let op_load_in = push_int(u64::from(DXOP_LOAD_INPUT), 3);
+        let op_hi = push_int(u64::from(DXOP_FIRSTBIT_HI), 3);
+        let op_shi = push_int(u64::from(DXOP_FIRSTBIT_SHI), 3);
+        let op_store = push_int(u64::from(DXOP_STORE_OUTPUT), 3);
+        let c0 = push_int(0, 3);
+        let types = vec![
+            LlvmType::Void,        // 0
+            LlvmType::Integer(1),  // 1
+            LlvmType::Integer(8),  // 2
+            LlvmType::Integer(32), // 3
+        ];
+        let mut next_vid = values.len();
+        let mut alloc_inst = |ty: usize| -> usize {
+            let id = next_vid;
+            next_vid += 1;
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Inst { ty },
+            });
+            id
+        };
+        let v_in = alloc_inst(3);
+        let v_hi = alloc_inst(3);
+        let v_shi = alloc_inst(3);
+        let v_sum = alloc_inst(3);
+        let call = |res_id: Option<usize>, ret_ty: usize, callee: &str, args: Vec<usize>| {
+            IrInstruction::Call {
+                res_id,
+                ret_ty,
+                callee_id: 0,
+                callee_name: callee.to_owned(),
+                args,
+            }
+        };
+        let blk = vec![
+            call(
+                Some(v_in),
+                3,
+                "dx.op.loadInput.i32",
+                vec![op_load_in, c0, c0, c0, c0],
+            ),
+            call(Some(v_hi), 3, "dx.op.firstbitHi.i32", vec![op_hi, v_in]),
+            call(Some(v_shi), 3, "dx.op.firstbitSHi.i32", vec![op_shi, v_in]),
+            IrInstruction::BinOp {
+                res_id: v_sum,
+                ty: 3,
+                op: 0,
+                lhs: v_hi,
+                rhs: v_shi,
+            },
+            call(
+                None,
+                0,
+                "dx.op.storeOutput.i32",
+                vec![op_store, c0, c0, c0, v_sum],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = ParsedDxilModule {
+            stage: ShaderStage::Fragment,
+            sm_major: 6,
+            sm_minor: 0,
+            workgroup_size: [1, 1, 1],
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            gs_state: None,
+            ms_state: None,
+            as_state: None,
+            inputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_TARGET".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 0,
+                start_col: 0,
+            }],
+            prim_outputs: Vec::new(),
+            resources: Vec::new(),
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 0,
+                values,
+                blocks: vec![blk],
+            }),
+        };
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower firstbitHi + firstbitSHi");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for firstbitHi/firstbitSHi");
+
+        let insts = decode_spv_insts(&words);
+        let ext_insts: Vec<u32> = insts
+            .iter()
+            .filter_map(|(op, ops)| (*op == OP_EXT_INST).then(|| ops.get(3).copied()).flatten())
+            .collect();
+        assert!(ext_insts.contains(&GLSL_FIND_U_MSB));
+        assert!(ext_insts.contains(&GLSL_FIND_S_MSB));
+        assert!(insts.iter().filter(|(op, _)| *op == OP_I_SUB).count() >= 2);
+        assert!(insts.iter().filter(|(op, _)| *op == OP_SELECT).count() >= 2);
     }
 }

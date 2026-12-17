@@ -1901,50 +1901,57 @@ impl<'a> DxilSpirvCtx<'a> {
                                 );
                             }
 
-                            for (arm, (lbl, need_edge_wrap)) in
-                                arms.iter().zip(arm_entry_lbls.iter().copied())
-                            {
-                                if let Some(ref body) = arm.body {
-                                    if need_edge_wrap {
-                                        SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
-                                        self.cur_bb = arm.from_bb;
-                                        self.cur_block_reloads.clear();
-                                        self.emit_phi_stores_for_edge(
-                                            arm.from_bb,
-                                            arm.entry_bb,
+                            let saved_cf = self.non_uniform_cf_depth;
+                            self.non_uniform_cf_depth += 1;
+                            let arms_res = (|| -> Result<(), AlError> {
+                                for (arm, (lbl, need_edge_wrap)) in
+                                    arms.iter().zip(arm_entry_lbls.iter().copied())
+                                {
+                                    if let Some(ref body) = arm.body {
+                                        if need_edge_wrap {
+                                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
+                                            self.cur_bb = arm.from_bb;
+                                            self.cur_block_reloads.clear();
+                                            self.emit_phi_stores_for_edge(
+                                                arm.from_bb,
+                                                arm.entry_bb,
+                                                func_values,
+                                                phi_stores,
+                                            );
+                                            SpvEmitter::inst(
+                                                &mut self.spv.body,
+                                                OP_BRANCH,
+                                                &[self.bb_labels[arm.entry_bb]],
+                                            );
+                                        }
+                                        self.emit_cfg_region(
+                                            analysis,
+                                            blocks,
                                             func_values,
                                             phi_stores,
-                                        );
-                                        SpvEmitter::inst(
-                                            &mut self.spv.body,
-                                            OP_BRANCH,
-                                            &[self.bb_labels[arm.entry_bb]],
-                                        );
-                                    }
-                                    self.emit_cfg_region(
-                                        analysis,
-                                        blocks,
-                                        func_values,
-                                        phi_stores,
-                                        body,
-                                        Some(merge_lbl),
-                                        loop_stack,
-                                    )?;
-                                } else if let Some(ref edge) = arm.direct_exit {
-                                    if lbl != merge_lbl {
-                                        SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
-                                        self.cur_bb = arm.from_bb;
-                                        self.cur_block_reloads.clear();
-                                        self.emit_region_edge_jump(
-                                            edge,
-                                            func_values,
-                                            phi_stores,
+                                            body,
                                             Some(merge_lbl),
                                             loop_stack,
-                                        );
+                                        )?;
+                                    } else if let Some(ref edge) = arm.direct_exit {
+                                        if lbl != merge_lbl {
+                                            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
+                                            self.cur_bb = arm.from_bb;
+                                            self.cur_block_reloads.clear();
+                                            self.emit_region_edge_jump(
+                                                edge,
+                                                func_values,
+                                                phi_stores,
+                                                Some(merge_lbl),
+                                                loop_stack,
+                                            );
+                                        }
                                     }
                                 }
-                            }
+                                Ok(())
+                            })();
+                            self.non_uniform_cf_depth = saved_cf;
+                            arms_res?;
 
                             if merge_bb.is_none() {
                                 SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[merge_lbl]);
@@ -2040,7 +2047,9 @@ impl<'a> DxilSpirvCtx<'a> {
                                     _ => {}
                                 }
                             }
-                            self.emit_cfg_region(
+                            let saved_cf = self.non_uniform_cf_depth;
+                            self.non_uniform_cf_depth += 1;
+                            let exit_res = self.emit_cfg_region(
                                 analysis,
                                 blocks,
                                 func_values,
@@ -2048,7 +2057,9 @@ impl<'a> DxilSpirvCtx<'a> {
                                 exit_arm,
                                 None,
                                 loop_stack,
-                            )?;
+                            );
+                            self.non_uniform_cf_depth = saved_cf;
+                            exit_res?;
 
                             SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[cont_lbl]);
                             self.cur_bb = *cont_from_bb;
@@ -2345,107 +2356,126 @@ impl<'a> DxilSpirvCtx<'a> {
             exits_len: exits.len(),
         };
         loop_stack.push((header, ctx));
+        let saved_cf = self.non_uniform_cf_depth;
+        self.non_uniform_cf_depth += 1;
 
-        SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[self.bb_labels[header]]);
-        self.emit_block_non_terminators(header, &blocks[header], func_values)?;
-        let hcond_id = header_exit_cond.as_ref().map(|hcond| {
-            self.resolve_val_scalar(hcond.cond_val, func_values, Some(self.t_bool))
-                .0
-        });
-        SpvEmitter::inst(
-            &mut self.spv.body,
-            OP_LOOP_MERGE,
-            &[loop_merge_lbl, loop_cont_lbl, 0],
-        );
-
-        if let Some(hcond) = header_exit_cond {
-            let cond_id = hcond_id.expect("resolved loop header cond");
-            let body_needs_phi = phi_stores
-                .get(&(header, hcond.body_target))
-                .is_some_and(|v| !v.is_empty());
-            let body_lbl = if hcond.body_target == header && !body_needs_phi {
-                loop_cont_lbl
-            } else if body_needs_phi {
-                self.spv.alloc()
-            } else {
-                self.bb_labels[hcond.body_target]
-            };
-            let exit_needs_wrap = exit_var.is_some()
-                || phi_stores
-                    .get(&(header, hcond.exit_target))
-                    .is_some_and(|v| !v.is_empty());
-            let exit_lbl = if exit_needs_wrap {
-                self.spv.alloc()
-            } else {
-                loop_merge_lbl
-            };
-            let (t_lbl, f_lbl) = if hcond.true_is_body {
-                (body_lbl, exit_lbl)
-            } else {
-                (exit_lbl, body_lbl)
-            };
+        let loop_res = (|| -> Result<(), AlError> {
+            SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[self.bb_labels[header]]);
+            self.emit_block_non_terminators(header, &blocks[header], func_values)?;
+            let hcond_id = header_exit_cond.as_ref().map(|hcond| {
+                self.resolve_val_scalar(hcond.cond_val, func_values, Some(self.t_bool))
+                    .0
+            });
             SpvEmitter::inst(
                 &mut self.spv.body,
-                OP_BRANCH_CONDITIONAL,
-                &[cond_id, t_lbl, f_lbl],
+                OP_LOOP_MERGE,
+                &[loop_merge_lbl, loop_cont_lbl, 0],
             );
-            if exit_needs_wrap {
-                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[exit_lbl]);
-                self.cur_bb = header;
-                self.cur_block_reloads.clear();
-                self.emit_phi_stores_for_edge(header, hcond.exit_target, func_values, phi_stores);
-                if let Some(ev) = exit_var {
-                    if let Some(&idx) = self.loop_exit_indices.get(&(header, hcond.exit_target)) {
-                        let c_idx = self.const_u32(idx as u32);
-                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ev, c_idx]);
-                    }
-                }
-                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[loop_merge_lbl]);
-            }
-            if body_needs_phi {
-                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[body_lbl]);
-                self.cur_bb = header;
-                self.cur_block_reloads.clear();
-                self.emit_phi_stores_for_edge(header, hcond.body_target, func_values, phi_stores);
-                let target = if hcond.body_target == header {
+
+            if let Some(hcond) = header_exit_cond {
+                let cond_id = hcond_id.expect("resolved loop header cond");
+                let body_needs_phi = phi_stores
+                    .get(&(header, hcond.body_target))
+                    .is_some_and(|v| !v.is_empty());
+                let body_lbl = if hcond.body_target == header && !body_needs_phi {
                     loop_cont_lbl
+                } else if body_needs_phi {
+                    self.spv.alloc()
                 } else {
                     self.bb_labels[hcond.body_target]
                 };
-                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[target]);
-            }
-            if hcond.body_target != header {
-                self.emit_cfg_region(
+                let exit_needs_wrap = exit_var.is_some()
+                    || phi_stores
+                        .get(&(header, hcond.exit_target))
+                        .is_some_and(|v| !v.is_empty());
+                let exit_lbl = if exit_needs_wrap {
+                    self.spv.alloc()
+                } else {
+                    loop_merge_lbl
+                };
+                let (t_lbl, f_lbl) = if hcond.true_is_body {
+                    (body_lbl, exit_lbl)
+                } else {
+                    (exit_lbl, body_lbl)
+                };
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[cond_id, t_lbl, f_lbl],
+                );
+                if exit_needs_wrap {
+                    SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[exit_lbl]);
+                    self.cur_bb = header;
+                    self.cur_block_reloads.clear();
+                    self.emit_phi_stores_for_edge(
+                        header,
+                        hcond.exit_target,
+                        func_values,
+                        phi_stores,
+                    );
+                    if let Some(ev) = exit_var {
+                        if let Some(&idx) = self.loop_exit_indices.get(&(header, hcond.exit_target))
+                        {
+                            let c_idx = self.const_u32(idx as u32);
+                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ev, c_idx]);
+                        }
+                    }
+                    SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[loop_merge_lbl]);
+                }
+                if body_needs_phi {
+                    SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[body_lbl]);
+                    self.cur_bb = header;
+                    self.cur_block_reloads.clear();
+                    self.emit_phi_stores_for_edge(
+                        header,
+                        hcond.body_target,
+                        func_values,
+                        phi_stores,
+                    );
+                    let target = if hcond.body_target == header {
+                        loop_cont_lbl
+                    } else {
+                        self.bb_labels[hcond.body_target]
+                    };
+                    SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[target]);
+                }
+                if hcond.body_target != header {
+                    self.emit_cfg_region(
+                        analysis,
+                        blocks,
+                        func_values,
+                        phi_stores,
+                        body,
+                        None,
+                        loop_stack,
+                    )?;
+                }
+            } else {
+                let inner_hdr_lbl = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[inner_hdr_lbl]);
+                // Emit the header terminator inside `inner_hdr_lbl` by substituting `inner_hdr_lbl`
+                // for `bb_labels[header]` on the first node of `body`.
+                let saved_lbl = self.bb_labels[header];
+                self.bb_labels[header] = inner_hdr_lbl;
+                // Temporarily emit header terminator only (non-terminators already emitted above!).
+                let term_res = self.emit_header_terminator_only_region(
                     analysis,
                     blocks,
                     func_values,
                     phi_stores,
+                    header,
                     body,
-                    None,
                     loop_stack,
-                )?;
+                );
+                self.bb_labels[header] = saved_lbl;
+                term_res?;
             }
-        } else {
-            let inner_hdr_lbl = self.spv.alloc();
-            SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[inner_hdr_lbl]);
-            // Emit the header terminator inside `inner_hdr_lbl` by substituting `inner_hdr_lbl`
-            // for `bb_labels[header]` on the first node of `body`.
-            let saved_lbl = self.bb_labels[header];
-            self.bb_labels[header] = inner_hdr_lbl;
-            // Temporarily emit header terminator only (non-terminators already emitted above!).
-            self.emit_header_terminator_only_region(
-                analysis,
-                blocks,
-                func_values,
-                phi_stores,
-                header,
-                body,
-                loop_stack,
-            )?;
-            self.bb_labels[header] = saved_lbl;
-        }
+            Ok(())
+        })();
 
+        self.non_uniform_cf_depth = saved_cf;
         loop_stack.pop();
+        loop_res?;
         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[loop_cont_lbl]);
         SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[self.bb_labels[header]]);
         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[loop_merge_lbl]);

@@ -762,9 +762,10 @@ pub(super) fn bc_block_bytes(dxgi_format: u32) -> Option<u32> {
 pub(super) const fn vk_format_texel_bytes(vk_format: u32) -> u64 {
     match vk_format {
         107..=109 => 16,
-        91 | 92 | 95 | 96 | 97 | 101..=103 => 8,
+        104..=106 => 12,
+        91 | 92 | 95 | 96 | 97 | 101..=103 | 130 => 8,
         9 | 10 | 13 | 14 => 1,
-        16 | 17 | 20 | 21 | 70..=76 => 2,
+        16 | 17 | 20 | 21 | 70..=76 | 124 => 2,
         _ => 4,
     }
 }
@@ -962,9 +963,9 @@ pub(super) fn dxgi_to_vk_vertex_format(dxgi_format: u32) -> u32 {
 pub(super) fn dxgi_format_byte_size(dxgi_format: u32) -> u32 {
     match dxgi_format {
         1..=4 => 16,
-        6..=8 => 12,
+        5..=8 => 12,
         9..=22 => 8,
-        23..=45 | 87..=91 => 4,
+        23..=47 | 87..=93 => 4,
         48..=59 => 2,
         60..=65 => 1,
         _ => 4,
@@ -1155,5 +1156,17 @@ mod tests {
                 VK_COMPONENT_SWIZZLE_R,
             ]
         );
+    }
+
+    #[test]
+    fn dxgi_byte_size_and_vk_texel_bytes_cover_typeless_and_packed_formats() {
+        assert_eq!(dxgi_format_byte_size(5), 12); // R32G32B32_TYPELESS
+        assert_eq!(dxgi_format_byte_size(46), 4); // R24_UNORM_X8_TYPELESS
+        assert_eq!(dxgi_format_byte_size(48), 2); // R8G8_TYPELESS
+        assert_eq!(dxgi_format_byte_size(60), 1); // R8_TYPELESS
+        assert_eq!(dxgi_format_byte_size(93), 4); // B8G8R8X8_UNORM_SRGB
+        assert_eq!(vk_format_texel_bytes(104), 12); // R32G32B32_UINT
+        assert_eq!(vk_format_texel_bytes(124), 2); // D16_UNORM
+        assert_eq!(vk_format_texel_bytes(130), 8); // D32_SFLOAT_S8_UINT
     }
 }

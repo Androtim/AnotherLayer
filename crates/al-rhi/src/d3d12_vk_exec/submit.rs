@@ -660,9 +660,23 @@ impl D3d12VkExecutor {
                     cur_dsv = *dsv;
                 }
                 D3d12ExecCommand::SetViewports(vps) => {
+                    if in_render_pass && cur_rtvs.is_empty() && cur_dsv.is_none() {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
                     cur_viewports = vps.clone();
                 }
                 D3d12ExecCommand::SetScissors(scs) => {
+                    if in_render_pass && cur_rtvs.is_empty() && cur_dsv.is_none() {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
                     cur_scissors = scs.clone();
                 }
                 D3d12ExecCommand::SetShadingRate {
@@ -1336,7 +1350,7 @@ impl D3d12VkExecutor {
                                 };
                                 (row_blocks * 4, blocks_y * 4)
                             } else {
-                                let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(4);
+                                let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(1);
                                 let row_len = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
                                     *row_pitch / bpp
                                 } else {
@@ -1903,8 +1917,9 @@ impl D3d12VkExecutor {
                         (None, None)
                     };
                     if area_w == u32::MAX {
-                        area_w = 1;
-                        area_h = 1;
+                        let (w, h) = attachmentless_render_area(&cur_viewports, &cur_scissors);
+                        area_w = w;
+                        area_h = h;
                     }
                     let pass_layers = if min_att_layers == u32::MAX {
                         1
@@ -2884,5 +2899,54 @@ impl D3d12VkExecutor {
         }
         self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
         *wrote_gpu_work = true;
+    }
+}
+
+/// Computes `render_area` for attachmentless dynamic rendering (UAV-only raster passes such as
+/// cluster light assignment), falling back to scissor rects when no viewport is bound.
+pub(super) fn attachmentless_render_area(
+    viewports: &[[f32; 6]],
+    scissors: &[[i32; 4]],
+) -> (u32, u32) {
+    let mut w = 0u32;
+    let mut h = 0u32;
+    for vp in viewports {
+        let right = (vp[0].max(0.0) + vp[2].max(0.0)).ceil();
+        let bottom = (vp[1].max(0.0) + vp[3].max(0.0)).ceil();
+        if right.is_finite() && right > 0.0 {
+            w = w.max((right as u32).min(16384));
+        }
+        if bottom.is_finite() && bottom > 0.0 {
+            h = h.max((bottom as u32).min(16384));
+        }
+    }
+    if w == 0 || h == 0 {
+        for sc in scissors {
+            if sc[2] > 0 {
+                w = w.max((sc[2] as u32).min(16384));
+            }
+            if sc[3] > 0 {
+                h = h.max((sc[3] as u32).min(16384));
+            }
+        }
+    }
+    (w.max(1), h.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachmentless_render_area_uses_viewport_and_scissor_bounds() {
+        assert_eq!(
+            attachmentless_render_area(&[[0.0, 0.0, 320.0, 180.0, 0.0, 1.0]], &[]),
+            (320, 180)
+        );
+        assert_eq!(
+            attachmentless_render_area(&[], &[[0, 0, 640, 360]]),
+            (640, 360)
+        );
+        assert_eq!(attachmentless_render_area(&[], &[]), (1, 1));
     }
 }
