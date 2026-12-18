@@ -14,6 +14,7 @@ AnotherLayer is a **100% from-scratch codebase built solely from public specific
    - Clean black-box interface observations documented in neutral `specs/` notes.
 3. **Specification Reference Comments (`// Spec:`):** Every ISA opcode table, ABI structure, PE constant, or graphics extension constant must include an adjacent `// Spec: <Official Vendor URL or specs/<id>>` comment.
 4. **Automated Policy Gate:** Every PR must pass `cargo run -p xtask -- policy`, `cargo deny check licenses`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+5. **Human and AI-Assisted Contributions:** Both hand-written and AI-assisted pull requests are welcome, as long as you understand every line you submit, follow the original-work rules in `CHARTER.md` (zero copied third-party compatibility code and zero GPL/LGPL/EUPL code), and run the required build and test checks on your machine before opening the PR.
 
 ---
 

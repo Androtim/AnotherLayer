@@ -6,6 +6,8 @@
 
 > **Naming & Alpha Releases:** The project name is **AnotherLayer**, with public alpha releases named **`AnotherLayer Build 1`**, **[`Build 2`](https://github.com/Androtim/AnotherLayer/releases/tag/build-2)**, **`Build 3`**, and so on via [`progress/config.json`](./progress/config.json). Workspace crates and CLI binaries use the `al-*` prefix (`al-core`, `al-run`, etc.).
 
+> **How this project is built:** AnotherLayer is human-directed and developed with AI coding agents, backed by human code review, community PRs, and strict automated verification. Every change must pass zero-dependency checks (`0` external crates in `AnotherLayer` and `LayerBench`), Rust compiler/clippy gates, bit-exact reference tests (such as comparing DirectX 12 output against native Windows and video/audio codecs against `ffmpeg`), and real hardware testing across NVIDIA, AMD, and Intel Arc GPUs.
+
 ## Workspace Layout
 
 | Crate | Purpose |

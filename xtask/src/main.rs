@@ -207,18 +207,18 @@ html, body { overflow-x: hidden; background: #EFEBE1; }
 .al-reader-btn-primary:hover { background: #1D4ED8; border-color: #1D4ED8; color: #FFFFFF; }
 .deck {
   width: 100% !important; max-width: 1320px;
-  margin: 0 auto; padding: 18px 16px 40px;
+  margin: 0 max(0px, calc((100% - 1320px) / 2)); padding: 18px 16px 40px;
   display: flex; flex-direction: column; align-items: center; gap: 18px;
 }
 .al-slide-frame {
   width: 1280px; height: 720px; position: relative;
   border-radius: 12px; overflow: hidden;
   box-shadow: 0 10px 28px rgba(17, 24, 39, 0.12);
-  background: #FAF9F6; flex: 0 0 auto;
+  background: #FAF9F6; flex: none;
 }
 .al-slide-frame > .slide {
   margin: 0 !important; transform-origin: top left;
-  page-break-after: auto; break-after: auto;
+  page-break-after: initial; break-after: initial;
 }
 @media print {
   .al-reader-bar { display: none !important; }
