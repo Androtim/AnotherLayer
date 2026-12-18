@@ -31,7 +31,7 @@ pub const ALSC_CODEC_RAW: u32 = 0;
 pub const ALSC_CODEC_LZ: u32 = 1;
 /// Default compiler version tag included in the cache key hash.
 pub const DEFAULT_COMPILER_VERSION: &str =
-    concat!("al-shader-", env!("CARGO_PKG_VERSION"), "-m14.162");
+    concat!("al-shader-", env!("CARGO_PKG_VERSION"), "-m14.182");
 
 const HEADER_BYTES: usize = 4 + 4 + 32 + 4 + 8 + 4 + 4 + 4 + 4 + 4; // 72 bytes
 const TRAILER_BYTES: usize = 32; // trailing SHA-256 over [0..len-32]
@@ -1432,6 +1432,51 @@ mod tests {
         assert_eq!(art.on_disk_bytes, 0);
         assert!(!art.spirv_words.is_empty());
         assert_eq!(cache.stats().corrupt_evictions, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_compiler_version_entry_is_not_reused_after_version_bump() {
+        let dir = test_temp_dir("stale_compiler_tag");
+        let cache = LocalShaderCache::new(&dir).expect("cache dir created");
+        let words = build_rdna2_ubo_compute_program();
+        let bindings = m4_ubo_compute_bindings();
+
+        let old_key = ShaderCacheKeyInput {
+            rdna2_words: &words,
+            stage: ShaderStage::Compute,
+            wave_target: WaveTarget::Wave32,
+            workgroup_size: [64, 1, 1],
+            bindings: &bindings,
+            stage_inputs: &[],
+            compiler_version: "al-shader-0.1.0-m14.162",
+            device_vendor_id: 0x10DE,
+            device_id: 0x2803,
+            driver_version: 566_000,
+        };
+        let old_art = cache
+            .load_or_compile("stale_ver_test", &old_key, None)
+            .expect("old compiler compile");
+        assert!(!old_art.cache_hit);
+
+        let cur_key = ShaderCacheKeyInput {
+            compiler_version: DEFAULT_COMPILER_VERSION,
+            ..old_key
+        };
+        let cur_art = cache
+            .load_or_compile("stale_ver_test", &cur_key, None)
+            .expect("current compiler compile");
+        assert!(
+            !cur_art.cache_hit,
+            "current compiler version must not reuse stale m14.162 cache entry"
+        );
+        assert_ne!(old_art.key_hex, cur_art.key_hex);
+
+        let warm_cur = cache
+            .load_or_compile("stale_ver_test", &cur_key, None)
+            .expect("warm current compiler load");
+        assert!(warm_cur.cache_hit);
 
         let _ = fs::remove_dir_all(&dir);
     }

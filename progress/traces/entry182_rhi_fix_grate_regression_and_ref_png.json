@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "entry": 182,
+  "date": "2026-12-18",
+  "milestone": "M14",
+  "branch": "entry182-rhi-fix-grate-regression-and-ref-png",
+  "base_commit": "c685a45",
+  "title": "Fix Godot 4.8 Grate Stale-Cache Regression (ALSC Version Bump) and AL_SAVE_REF_PNG Collision",
+  "summary": "Investigated and fixed both regressions caught in Entry #181. First, proved that the Alpha-to-Coverage circular grate darkening (MAE 2.6621/255 vs 0.1745/255) was not a slab suballocator bug from Entry #178, but a stale ALSC shader cache hit caused by Entry #169 (008b6a0) adding DXIL SV_IsFrontFace -> SPIR-V BuiltIn FrontFacing lowering in crates/al-shader/src/dxil.rs without bumping DEFAULT_COMPILER_VERSION (still -m14.162). Pre-169 .alsc entries in LocalAppData\\AnotherLayer\\cache produced bit-exact parity with entry181_godot4_wrapup_al.png (MAE 0.0, max diff 0.0). Bumping DEFAULT_COMPILER_VERSION to -m14.182 invalidates stale pre-169 ALSC/ALSP shader entries and restores godot4_m14_wrapup parity to MAE 0.1745/255 (PSNR 48.91 dB, SSIM 0.998404) on both fresh and existing dirty caches. Second, fixed the AL_SAVE_REF_PNG collision in crates/al-hle/src/d3d12_com.rs by adding explicit AL_SAVE_SWAPCHAIN_PNG support, honoring AL_CAPTURE_FRAME, suppressing AL_SAVE_REF_PNG capture when --capture is active, removing eager frame-1 writes, and checking a pre-run file fingerprint so guest-written ref PNGs are never overwritten on exit.",
+  "root_causes": {
+    "bug_a_grate_darkening": {
+      "symptom": "Double-sided Alpha-to-Coverage circular grate turned bright yellow/cyan -> darker orange/teal (MAE 2.6621/255 vs native).",
+      "cause": "Entry #169 (008b6a0) added SV_IsFrontFace -> BuiltIn FrontFacing lowering in crates/al-shader/src/dxil.rs without bumping DEFAULT_COMPILER_VERSION in crates/al-shader/src/cache.rs (still -m14.162). Existing caches containing pre-169 .alsc files returned old SPIR-V without FrontFacing, while a fresh cache on Entry #178/181 already matched Entry #169/172 at MAE 0.1745/255.",
+      "verification": "Reproduced MAE 2.6621/255 (0.0 max diff vs entry181_godot4_wrapup_al.png) against dirty LocalAppData cache, and confirmed MAE 0.1745/255 on both fresh AL_CACHE_DIR and dirty LocalAppData cache after bumping DEFAULT_COMPILER_VERSION to -m14.182."
+    },
+    "bug_b_al_save_ref_png_collision": {
+      "symptom": "d3d12_com.rs flush_ref_png_capture overwrote guest frame-60 viewport PNGs (main.gd / hud.gd reading AL_SAVE_REF_PNG) on exit with the frame-63 swapchain backbuffer.",
+      "cause": "Entry #174 (4d7c981) wrote AL_SAVE_REF_PNG eagerly on Present #1 and again on DxgiSwapChain3/D3D12ComBridge drop without checking whether the guest created or updated the file or whether AL_CAPTURE_FRAME / --capture was active.",
+      "fix": "Added AL_SAVE_SWAPCHAIN_PNG for explicit host swapchain PNG capture, honored AL_CAPTURE_FRAME when capturing swapchain frames, disabled AL_SAVE_REF_PNG host fallback when --capture (capture_from_present) is active, removed eager frame-1 writes, and compared against a pre-run RefPngFileFingerprint in flush_ref_png_capture so guest-written ref PNGs are never overwritten."
+    }
+  },
+  "changes": [
+    {
+      "area": "crates/al-shader/src/cache.rs",
+      "description": "Bumped DEFAULT_COMPILER_VERSION from -m14.162 to -m14.182 and added stale_compiler_version_entry_is_not_reused_after_version_bump unit test."
+    },
+    {
+      "area": "crates/al-hle/src/d3d12_com.rs",
+      "description": "Added AL_SAVE_SWAPCHAIN_PNG, AL_CAPTURE_FRAME frame-freeze support, capture_from_present isolation, and pre-run RefPngFileFingerprint guard on AL_SAVE_REF_PNG in flush_ref_png_capture, plus unit tests swapchain_png_env_selection_and_capture_frame_parsing and flush_ref_png_capture_does_not_overwrite_guest_written_file."
+    }
+  ],
+  "workloads": {
+    "godot4_m14_wrapup_forward_plus": {
+      "gpu": "NVIDIA GeForce RTX 4060 Ti",
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "rows_lost": 0,
+      "live_com_leaked": 1,
+      "fresh_cache_guest_ref_png": {
+        "artifact": "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry182_godot4_wrapup_al.png",
+        "mae_per_255_vs_entry169_native": 0.1745,
+        "psnr_db": 48.91,
+        "ssim_8x8": 0.998404
+      },
+      "dirty_default_cache_after_version_bump": {
+        "alsc_hits": 95,
+        "alsc_misses": 284,
+        "mae_per_255_vs_entry169_native": 0.1745
+      },
+      "al_save_swapchain_png_capture_frame_60": {
+        "frames_presented": 64,
+        "mae_per_255_vs_entry169_native": 0.1745
+      }
+    },
+    "godot4_gi_163_forward_plus": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "mae_per_255_vs_native": 1.7335,
+      "psnr_db_vs_native": 39.17,
+      "ssim_8x8_vs_native": 0.995731
+    },
+    "godot4_gi_163_mobile": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "mae_per_255_vs_native": 0.0430,
+      "psnr_db_vs_native": 59.75,
+      "ssim_8x8_vs_native": 0.999452
+    },
+    "layerbench_041_standard_1080p": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "total_duration_ms": 8326.43,
+      "1080p_avg_fps": 1768.89,
+      "4k_avg_fps": 716.64,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "layerbench_041_4k_heavy": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "vram_off_warm1": {
+        "total_duration_ms": 9198.70,
+        "avg_fps": 70.91,
+        "one_percent_low_fps": 66.87,
+        "point_one_percent_low_fps": 66.87,
+        "gpu_ms": 13.17,
+        "vram_used_mb": 457.34
+      },
+      "vram_off_warm2": {
+        "total_duration_ms": 9266.20,
+        "avg_fps": 74.15,
+        "one_percent_low_fps": 66.35,
+        "point_one_percent_low_fps": 66.35,
+        "gpu_ms": 12.55,
+        "vram_used_mb": 457.34
+      },
+      "vram_80_warm1": {
+        "total_duration_ms": 13700.79,
+        "avg_fps": 69.14,
+        "one_percent_low_fps": 64.50,
+        "point_one_percent_low_fps": 64.50,
+        "gpu_ms": 13.28,
+        "vram_used_mb": 5646.36
+      },
+      "vram_80_warm2": {
+        "total_duration_ms": 14146.06,
+        "avg_fps": 65.72,
+        "one_percent_low_fps": 52.61,
+        "point_one_percent_low_fps": 52.61,
+        "gpu_ms": 13.94,
+        "vram_used_mb": 5646.36
+      },
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "sdl3_3d_smoke": {
+      "exit_code": 0,
+      "compute_mismatches": 0,
+      "render_sha256_matches_native": true,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "rows_lost": 0
+    },
+    "wgpu_3d_smoke": {
+      "exit_code": 0,
+      "compute_mismatches": 0,
+      "render_fnv1a_matches_native": true,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    }
+  },
+  "checks": {
+    "windows_1_98_1_gnu": {
+      "fmt_check": "PASS",
+      "clippy_al_shader_al_rhi_al_hle": "PASS (0 warnings)",
+      "test_al_shader_lib": "183 passed, 0 failed",
+      "test_al_rhi": "263 passed, 0 failed (234 lib + 18 al-gpu-probe + 3 d3d12_vk_bindless_sync_stress + 1 frame_arena_zero_alloc + 4 rhi_cpu_fuzz_hardening + 3 sm66_dxil_bindless_wave_gpu)",
+      "test_al_hle_lib_single_thread": "418 passed, 0 failed",
+      "xtask_policy": "PASS (460 files scanned)",
+      "xtask_devlog_check": "PASS (47 trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "PASS",
+      "clippy_al_shader_al_rhi_al_hle": "PASS (0 warnings)",
+      "test_al_shader_lib": "183 passed, 0 failed",
+      "test_al_rhi": "271 passed, 0 failed (242 lib + 18 al-gpu-probe + 3 d3d12_vk_bindless_sync_stress + 1 frame_arena_zero_alloc + 4 rhi_cpu_fuzz_hardening + 3 sm66_dxil_bindless_wave_gpu)",
+      "test_al_hle_lib_single_thread": "455 passed, 0 failed"
+    }
+  }
+}

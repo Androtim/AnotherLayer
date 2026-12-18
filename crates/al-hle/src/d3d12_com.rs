@@ -2372,7 +2372,8 @@ pub struct D3D12ComBridge {
     capture_from_present: Mutex<Option<u64>>,
     auto_close_after_presents: Mutex<Option<u64>>,
     last_present_capture: Mutex<Option<CapturedSwapchainRgba8>>,
-    ref_png_capture: Mutex<Option<(PathBuf, CapturedSwapchainRgba8)>>,
+    ref_png_capture: Mutex<Option<PendingRefPngCapture>>,
+    ref_png_pre_run_snapshot: Mutex<Option<(PathBuf, Option<RefPngFileFingerprint>)>>,
     last_swapchain_metrics: Mutex<Option<LiveSwapchainMetrics>>,
     pub(crate) recorder: FlightRecorder,
     live_com_objects: AtomicU64,
@@ -2425,6 +2426,10 @@ impl D3D12ComBridge {
             Some(dev) => Some(SendD3d12VkExecutor(D3d12VkExecutor::new(dev)?)),
             None => None,
         };
+        let ref_png_pre_run_snapshot = save_ref_png_path_from_env().map(|path| {
+            let fp = capture_ref_png_file_fingerprint(&path);
+            (path, fp)
+        });
         Ok(Arc::new(Self {
             caps,
             vk_exec: Mutex::new(vk_exec),
@@ -2436,6 +2441,7 @@ impl D3D12ComBridge {
             auto_close_after_presents: Mutex::new(None),
             last_present_capture: Mutex::new(None),
             ref_png_capture: Mutex::new(None),
+            ref_png_pre_run_snapshot: Mutex::new(ref_png_pre_run_snapshot),
             last_swapchain_metrics: Mutex::new(None),
             recorder,
             live_com_objects: AtomicU64::new(0),
@@ -2958,12 +2964,30 @@ impl D3D12ComBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some((path, (rgba, w, h))) = pending {
-            if let Err(err) = write_rgba8_png_file(&path, &rgba, w, h) {
+        if let Some(cap) = pending {
+            let pre_run = self
+                .ref_png_pre_run_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if !should_write_ref_png_on_flush(
+                &cap.path,
+                cap.is_explicit_swapchain_env,
+                pre_run.as_ref(),
+            ) {
+                return;
+            }
+            let (rgba, w, h) = cap.pixels;
+            if let Err(err) = write_rgba8_png_file(&cap.path, &rgba, w, h) {
+                let env_name = if cap.is_explicit_swapchain_env {
+                    "AL_SAVE_SWAPCHAIN_PNG"
+                } else {
+                    "AL_SAVE_REF_PNG"
+                };
                 self.recorder.record_runtime_error(
                     false,
                     "hle::d3d12_com",
-                    &format!("AL_SAVE_REF_PNG write failed: {err}"),
+                    &format!("{env_name} write failed: {err}"),
                 );
             }
         }
@@ -9323,15 +9347,21 @@ unsafe fn dxgi_swapchain_present_impl(
         *cap_flag = false;
         v
     };
-    let want_from = obj
+    let want_from_opt = *obj
         .bridge
         .capture_from_present
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some_and(|min_p| global_present_idx == 1 || global_present_idx >= min_p);
-    let env_save_png = save_ref_png_path_from_env();
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let want_from =
+        want_from_opt.is_some_and(|min_p| global_present_idx == 1 || global_present_idx >= min_p);
+    let env_save_req = swapchain_png_capture_request_from_env();
+    let capture_frame_target = capture_frame_from_env();
     let want_explicit_capture = want_next || want_from;
-    let want_capture = want_explicit_capture || env_save_png.is_some();
+    let capture_from_active = want_from_opt.is_some();
+    let want_env_capture = env_save_req
+        .as_ref()
+        .is_some_and(|req| req.is_explicit_swapchain_env || !capture_from_active);
+    let want_capture = want_explicit_capture || want_env_capture;
 
     // Wait for prior Direct queue submissions outside `vk_exec.lock()` so a concurrent
     // async-compute thread calling `CommandQueue::Signal` cannot deadlock on `vk_exec.lock()`.
@@ -9354,40 +9384,38 @@ unsafe fn dxgi_swapchain_present_impl(
     match live_res {
         Some(Ok((outcome, cap, metrics))) => {
             if let Some(pixels) = cap {
-                if let Some(ref_path) = env_save_png {
-                    if want_explicit_capture {
-                        *obj.bridge
-                            .last_present_capture
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(pixels.clone());
-                    }
-                    if global_present_idx == 1 {
-                        if let Err(err) =
-                            write_rgba8_png_file(&ref_path, &pixels.0, pixels.1, pixels.2)
-                        {
-                            obj.bridge.recorder.record_runtime_error(
-                                false,
-                                "hle::d3d12_com",
-                                &format!("AL_SAVE_REF_PNG write failed: {err}"),
-                            );
-                        }
-                        *obj.bridge
-                            .ref_png_capture
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    } else {
-                        *obj.bridge
-                            .ref_png_capture
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some((ref_path, pixels));
-                    }
-                } else if want_explicit_capture {
+                if want_explicit_capture {
                     *obj.bridge
                         .last_present_capture
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pixels);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pixels.clone());
+                }
+                if want_env_capture {
+                    if let Some(req) = env_save_req {
+                        let mut guard = obj
+                            .bridge
+                            .ref_png_capture
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let is_target =
+                            capture_frame_target.is_some_and(|target| global_present_idx == target);
+                        let should_update = match capture_frame_target {
+                            None => true,
+                            Some(target) => {
+                                is_target
+                                    || (global_present_idx < target
+                                        && !guard.as_ref().is_some_and(|p| p.captured_target_frame))
+                            }
+                        };
+                        if should_update {
+                            *guard = Some(PendingRefPngCapture {
+                                path: req.path,
+                                is_explicit_swapchain_env: req.is_explicit_swapchain_env,
+                                captured_target_frame: is_target,
+                                pixels,
+                            });
+                        }
+                    }
                 }
             }
             if metrics.is_minimized || outcome == SwapchainPresentOutcome::Minimized {
@@ -10043,6 +10071,27 @@ unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefPngFileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct PendingRefPngCapture {
+    path: PathBuf,
+    is_explicit_swapchain_env: bool,
+    captured_target_frame: bool,
+    pixels: CapturedSwapchainRgba8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwapchainPngCaptureEnv {
+    path: PathBuf,
+    is_explicit_swapchain_env: bool,
+}
+
 fn parse_save_ref_png_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -10063,6 +10112,72 @@ fn save_ref_png_path_from_env() -> Option<PathBuf> {
         .ok()
         .as_deref()
         .and_then(parse_save_ref_png_path)
+}
+
+fn swapchain_png_capture_request_from_env() -> Option<SwapchainPngCaptureEnv> {
+    swapchain_png_capture_request_from_values(
+        std::env::var("AL_SAVE_SWAPCHAIN_PNG").ok().as_deref(),
+        std::env::var("AL_SAVE_REF_PNG").ok().as_deref(),
+    )
+}
+
+fn swapchain_png_capture_request_from_values(
+    swapchain_env: Option<&str>,
+    ref_env: Option<&str>,
+) -> Option<SwapchainPngCaptureEnv> {
+    if let Some(path) = swapchain_env.and_then(parse_save_ref_png_path) {
+        return Some(SwapchainPngCaptureEnv {
+            path,
+            is_explicit_swapchain_env: true,
+        });
+    }
+    ref_env
+        .and_then(parse_save_ref_png_path)
+        .map(|path| SwapchainPngCaptureEnv {
+            path,
+            is_explicit_swapchain_env: false,
+        })
+}
+
+fn parse_capture_frame(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|&v| v >= 1)
+}
+
+fn capture_frame_from_env() -> Option<u64> {
+    std::env::var("AL_CAPTURE_FRAME")
+        .ok()
+        .as_deref()
+        .and_then(parse_capture_frame)
+}
+
+fn capture_ref_png_file_fingerprint(path: &Path) -> Option<RefPngFileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(RefPngFileFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        sha256: al_core::sha256(&bytes),
+    })
+}
+
+fn should_write_ref_png_on_flush(
+    path: &Path,
+    is_explicit_swapchain_env: bool,
+    pre_run: Option<&(PathBuf, Option<RefPngFileFingerprint>)>,
+) -> bool {
+    if is_explicit_swapchain_env {
+        return true;
+    }
+    match pre_run {
+        Some((snap_path, Some(prev_fp))) if snap_path == path => {
+            capture_ref_png_file_fingerprint(path).as_ref() == Some(prev_fp)
+        }
+        Some((snap_path, None)) if snap_path == path => !path.exists(),
+        _ => !path.exists(),
+    }
 }
 
 fn write_rgba8_png_file(path: &Path, rgba: &[u8], w: u32, h: u32) -> std::io::Result<()> {
@@ -26044,5 +26159,128 @@ mod tests {
         let bytes = std::fs::read(&out).expect("read png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         let _ = std::fs::remove_file(out);
+    }
+
+    #[test]
+    fn swapchain_png_env_selection_and_capture_frame_parsing() {
+        assert_eq!(parse_capture_frame(""), None);
+        assert_eq!(parse_capture_frame("0"), None);
+        assert_eq!(parse_capture_frame("60"), Some(60));
+        assert_eq!(
+            swapchain_png_capture_request_from_values(
+                Some("/tmp/swap.png"),
+                Some("/tmp/guest_ref.png")
+            ),
+            Some(SwapchainPngCaptureEnv {
+                path: PathBuf::from("/tmp/swap.png"),
+                is_explicit_swapchain_env: true,
+            })
+        );
+        assert_eq!(
+            swapchain_png_capture_request_from_values(Some("0"), Some("/tmp/guest_ref.png")),
+            Some(SwapchainPngCaptureEnv {
+                path: PathBuf::from("/tmp/guest_ref.png"),
+                is_explicit_swapchain_env: false,
+            })
+        );
+    }
+
+    #[test]
+    fn flush_ref_png_capture_does_not_overwrite_guest_written_file() {
+        let pid = std::process::id();
+        let guest_new = std::env::temp_dir().join(format!("al_entry182_guest_new_{pid}.png"));
+        let guest_updated = std::env::temp_dir().join(format!("al_entry182_guest_upd_{pid}.png"));
+        let swapchain_explicit =
+            std::env::temp_dir().join(format!("al_entry182_swap_explicit_{pid}.png"));
+        let fallback_unwritten =
+            std::env::temp_dir().join(format!("al_entry182_fallback_unwritten_{pid}.png"));
+        let _ = std::fs::remove_file(&guest_new);
+        let _ = std::fs::remove_file(&guest_updated);
+        let _ = std::fs::remove_file(&swapchain_explicit);
+        let _ = std::fs::remove_file(&fallback_unwritten);
+
+        // Case 1: Guest creates AL_SAVE_REF_PNG during the run -> flush must NOT overwrite it.
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 4 * 1024 * 1024 * 1024);
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-com-ref-png-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge1 = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec,
+        )
+        .expect("bridge1");
+        let guest_sentinel = b"GUEST_FRAME_60_PNG_SENTINEL";
+        std::fs::write(&guest_new, guest_sentinel).expect("write guest sentinel");
+        *bridge1.ref_png_pre_run_snapshot.lock().unwrap() = Some((guest_new.clone(), None));
+        *bridge1.ref_png_capture.lock().unwrap() = Some(PendingRefPngCapture {
+            path: guest_new.clone(),
+            is_explicit_swapchain_env: false,
+            captured_target_frame: false,
+            pixels: (vec![10, 20, 30, 255], 1, 1),
+        });
+        bridge1.flush_ref_png_capture();
+        assert_eq!(
+            std::fs::read(&guest_new).expect("read guest_new"),
+            guest_sentinel
+        );
+
+        // Case 2: Pre-existing AL_SAVE_REF_PNG file overwritten by guest -> flush must NOT overwrite it.
+        std::fs::write(&guest_updated, b"OLD_PREV_RUN").expect("write old file");
+        let pre_fp = capture_ref_png_file_fingerprint(&guest_updated);
+        assert!(pre_fp.is_some());
+        let guest_new_bytes = b"NEW_GUEST_FRAME_60_BYTES";
+        std::fs::write(&guest_updated, guest_new_bytes).expect("guest overwrites file");
+        *bridge1.ref_png_pre_run_snapshot.lock().unwrap() = Some((guest_updated.clone(), pre_fp));
+        *bridge1.ref_png_capture.lock().unwrap() = Some(PendingRefPngCapture {
+            path: guest_updated.clone(),
+            is_explicit_swapchain_env: false,
+            captured_target_frame: false,
+            pixels: (vec![40, 50, 60, 255], 1, 1),
+        });
+        bridge1.flush_ref_png_capture();
+        assert_eq!(
+            std::fs::read(&guest_updated).expect("read guest_updated"),
+            guest_new_bytes
+        );
+
+        // Case 3: Guest did NOT write AL_SAVE_REF_PNG -> flush writes fallback PNG cleanly.
+        *bridge1.ref_png_pre_run_snapshot.lock().unwrap() =
+            Some((fallback_unwritten.clone(), None));
+        *bridge1.ref_png_capture.lock().unwrap() = Some(PendingRefPngCapture {
+            path: fallback_unwritten.clone(),
+            is_explicit_swapchain_env: false,
+            captured_target_frame: false,
+            pixels: (vec![200, 100, 50, 0], 1, 1),
+        });
+        bridge1.flush_ref_png_capture();
+        assert!(std::fs::read(&fallback_unwritten)
+            .expect("read fallback")
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Case 4: Explicit AL_SAVE_SWAPCHAIN_PNG always writes even if target already exists.
+        std::fs::write(&swapchain_explicit, b"PREV_SWAP").expect("write prev swap");
+        *bridge1.ref_png_capture.lock().unwrap() = Some(PendingRefPngCapture {
+            path: swapchain_explicit.clone(),
+            is_explicit_swapchain_env: true,
+            captured_target_frame: true,
+            pixels: (vec![1, 2, 3, 255], 1, 1),
+        });
+        bridge1.flush_ref_png_capture();
+        assert!(std::fs::read(&swapchain_explicit)
+            .expect("read swap explicit")
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let _ = std::fs::remove_file(&guest_new);
+        let _ = std::fs::remove_file(&guest_updated);
+        let _ = std::fs::remove_file(&swapchain_explicit);
+        let _ = std::fs::remove_file(&fallback_unwritten);
     }
 }
