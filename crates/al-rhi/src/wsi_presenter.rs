@@ -753,13 +753,7 @@ struct WindowEventSnapshot {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum InputUpdate {
-    Event {
-        vkey: u16,
-        scan_code: u16,
-        down: bool,
-    },
-    // Restore polling state without generating a guest key press.
-    Held(u16),
+    Keyboard(HostKey),
     // Keep focus and raw motion in the same ordered run as key updates.
     Pointer(VirtualWindowEvent),
     PointerRemoved,
@@ -776,6 +770,12 @@ trait NativeOsWindow {
     #[cfg(target_os = "linux")]
     fn pointer_lock_inhibited(&self) -> bool {
         false
+    }
+    #[cfg(target_os = "linux")]
+    fn discard_keyboard(&mut self) {}
+    #[cfg(target_os = "linux")]
+    fn keyboard_snapshot(&self) -> Option<HostKey> {
+        None
     }
     #[cfg(target_os = "linux")]
     fn take_input_updates(&mut self) -> Vec<InputUpdate> {
@@ -1358,12 +1358,18 @@ mod os_window {
     }
 }
 
+mod keyboard;
+pub use keyboard::virtual_key_for_scan;
+
 #[cfg(target_os = "linux")]
 mod os_window {
+    mod xkb;
+    mod xkeyboard;
     use super::*;
     use std::collections::VecDeque;
     use std::ffi::CString;
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     const RTLD_LAZY: i32 = 1;
     const VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_005_000;
@@ -1373,6 +1379,8 @@ mod os_window {
     const XCB_CW_EVENT_MASK: u32 = 2048;
     const XCB_EVENT_MASK_KEY_PRESS: u32 = 1;
     const XCB_EVENT_MASK_KEY_RELEASE: u32 = 2;
+    // Spec: https://www.x.org/releases/current/doc/xproto/x11protocol.html (FocusChange, KeymapState)
+    const XCB_EVENT_MASK_FOCUS: u32 = (1 << 21) | (1 << 14);
     const XCB_EVENT_MASK_STRUCTURE_NOTIFY: u32 = 131_072;
     const XCB_CONFIG_WINDOW_WIDTH: u16 = 4;
     const XCB_CONFIG_WINDOW_HEIGHT: u16 = 8;
@@ -1511,74 +1519,691 @@ mod os_window {
 
     extern "C" {
         fn free(ptr: *mut c_void);
-        fn close(fd: i32) -> i32;
+
         fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
         // Spec: https://man7.org/linux/man-pages/man2/shutdown.2.html
         fn shutdown(fd: i32, how: i32) -> i32;
     }
 
-    /// Translates Linux evdev hardware keycodes (`KEY_*`) to Win32 `VK_*` virtual-key codes.
-    fn evdev_scancode_to_win32_vk(scancode: u32) -> Option<u16> {
-        Some(match scancode {
-            1 => 0x1B,                                  // VK_ESCAPE
-            2 => 0x31,                                  // '1'
-            3 => 0x32,                                  // '2'
-            4 => 0x33,                                  // '3'
-            5 => 0x34,                                  // '4'
-            6 => 0x35,                                  // '5'
-            7 => 0x36,                                  // '6'
-            8 => 0x37,                                  // '7'
-            9 => 0x38,                                  // '8'
-            10 => 0x39,                                 // '9'
-            11 => 0x30,                                 // '0'
-            14 => 0x08,                                 // VK_BACK
-            15 => 0x09,                                 // VK_TAB
-            16 => 0x51,                                 // 'Q'
-            17 => 0x57,                                 // 'W'
-            18 => 0x45,                                 // 'E'
-            19 => 0x52,                                 // 'R'
-            20 => 0x54,                                 // 'T'
-            21 => 0x59,                                 // 'Y'
-            22 => 0x55,                                 // 'U'
-            23 => 0x49,                                 // 'I'
-            24 => 0x4F,                                 // 'O'
-            25 => 0x50,                                 // 'P'
-            28 => 0x0D,                                 // VK_RETURN
-            29 | 97 => 0x11,                            // VK_CONTROL
-            30 => 0x41,                                 // 'A'
-            31 => 0x53,                                 // 'S'
-            32 => 0x44,                                 // 'D'
-            33 => 0x46,                                 // 'F'
-            34 => 0x47,                                 // 'G'
-            35 => 0x48,                                 // 'H'
-            36 => 0x4A,                                 // 'J'
-            37 => 0x4B,                                 // 'K'
-            38 => 0x4C,                                 // 'L'
-            42 | 54 => 0x10,                            // VK_SHIFT
-            44 => 0x5A,                                 // 'Z'
-            45 => 0x58,                                 // 'X'
-            46 => 0x43,                                 // 'C'
-            47 => 0x56,                                 // 'V'
-            48 => 0x42,                                 // 'B'
-            49 => 0x4E,                                 // 'N'
-            50 => 0x4D,                                 // 'M'
-            56 | 100 => 0x12,                           // VK_MENU
-            57 => 0x20,                                 // VK_SPACE
-            59..=68 => (0x70 + (scancode - 59)) as u16, // F1..F10
-            87 => 0x7A,                                 // F11
-            88 => 0x7B,                                 // F12
-            102 => 0x24,                                // VK_HOME
-            103 => 0x26,                                // VK_UP
-            104 => 0x21,                                // VK_PRIOR
-            105 => 0x25,                                // VK_LEFT
-            106 => 0x27,                                // VK_RIGHT
-            107 => 0x23,                                // VK_END
-            108 => 0x28,                                // VK_DOWN
-            109 => 0x22,                                // VK_NEXT
-            110 => 0x2D,                                // VK_INSERT
-            111 => 0x2E,                                // VK_DELETE
-            _ => return None,
-        })
+    #[test]
+    fn linux_keyboard_snapshot_and_focus_boundary_reach_consumer() {
+        let hwnd = 0xff00_574c_0181;
+        register_virtual_hwnd(hwnd, "held", 100, 100, false);
+        let mut keys = WaylandKeyboard::default();
+        keys.enter([42]);
+        keys.leave();
+        push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+        let events = drain_virtual_hwnd_events(hwnd);
+        unregister_virtual_hwnd(hwnd);
+        assert_eq!(events.len(), 3, "held, release and composition reset");
+    }
+
+    #[test]
+    fn linux_keyboard_minimize_and_replacement_release() {
+        let hwnd = 0xff00_574c_0182;
+        register_virtual_hwnd(hwnd, "boundary", 100, 100, false);
+        let mut keys = WaylandKeyboard::default();
+        keys.key(30, true);
+        push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+        let _ = drain_virtual_hwnd_events(hwnd);
+        update_virtual_hwnd_extent(hwnd, 0, 0);
+        let down = virtual_hwnd_key_down(Some(hwnd), 65);
+        let events = drain_virtual_hwnd_events(hwnd);
+        unregister_virtual_hwnd(hwnd);
+        assert!(!down);
+        assert_eq!(events, [test_key(65, 30, false), reset_event()]);
+    }
+
+    #[test]
+    fn linux_keyboard_order_across_windows() {
+        let [a, b, c] = [0xff00_574c_0184, 0xff00_574c_0185, 0xff00_574c_0186];
+        for h in [a, b, c] {
+            register_virtual_hwnd(h, "order", 1, 1, false);
+        }
+        for h in [b, c, a, b] {
+            post_close_to_virtual_hwnd(h);
+        }
+        let got = drain_linux_virtual_input_events(&[a, b]);
+        assert_eq!(
+            got.into_iter().map(|(h, _)| h).collect::<Vec<_>>(),
+            [b, a, b]
+        );
+        assert_eq!(drain_virtual_hwnd_events(c).len(), 1);
+        for h in [a, b, c] {
+            unregister_virtual_hwnd(h);
+        }
+    }
+
+    #[test]
+    fn linux_keyboard_replaced_bridge_discards_prior_repeats() {
+        let hwnd = 0xff00_574c_0189;
+        register_virtual_hwnd(hwnd, "replace", 10, 10, false);
+        for leave in [false, true] {
+            let mut keys = WaylandKeyboard::default();
+            keys.key(30, true);
+            keys.key(30, true);
+            if leave {
+                keys.leave();
+            }
+            push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+            attach_headless_hwnd_bridge(hwnd).unwrap();
+            let events = drain_virtual_hwnd_events(hwnd);
+            assert!(!events.iter().any(
+                |e| matches!(e,VirtualWindowEvent::Keyboard(k) if k.action==KeyAction::Repeat)
+            ));
+            assert_eq!(virtual_hwnd_async_key_state(Some(hwnd), 65), 0);
+            assert!(events.contains(&reset_event()));
+        }
+        unregister_virtual_hwnd(hwnd);
+    }
+
+    #[test]
+    fn linux_keyboard_overflow_ctrl_held_before_release() {
+        use KeyAction::*;
+        use VirtualWindowEvent::Keyboard;
+        let hwnd = 0xff00_574c_0198;
+        let alt = HostKey {
+            layout: 0x409,
+            ..HostKey::new(165, 0xe038, Down)
+        };
+        let e = HostKey {
+            scan: 18,
+            vkey: 69,
+            ..alt
+        };
+        let up = HostKey { action: Up, ..e };
+        let ctrl = HostKey {
+            scan: 0xe01d,
+            vkey: 163,
+            ..alt
+        };
+        let held = HostKey {
+            action: Held,
+            ..ctrl
+        };
+        let layout = HostKey {
+            layout: 0x407,
+            ..HostKey::new(0, 0, Layout)
+        };
+        let locks = HostKey {
+            action: Locks,
+            locks: 3,
+            altgr: true,
+            ..layout
+        };
+        for count in [8193, 16381] {
+            register_virtual_hwnd(hwnd, "ctrl", 1, 1, false);
+            push_virtual_hwnd_events(hwnd, &[alt, e].map(InputUpdate::Keyboard), None, false);
+            drain_virtual_hwnd_events(hwnd);
+            let mut queue = [ctrl, up, layout].map(InputUpdate::Keyboard).to_vec();
+            queue.resize(count, InputUpdate::Keyboard(locks));
+            push_virtual_hwnd_events(hwnd, &queue, None, false);
+            let events = drain_virtual_hwnd_events(hwnd);
+            unregister_virtual_hwnd(hwnd);
+            assert_eq!(events, [held, up, layout, locks, locks].map(Keyboard));
+        }
+        // A trailing pair recovers in make order, including when a real
+        // Ctrl was pressed after AltGr. Both get the latest mask snapshot.
+        for pair in [[alt, ctrl], [ctrl, alt]] {
+            register_virtual_hwnd(hwnd, "pair", 1, 1, false);
+            let mut queue = pair.map(InputUpdate::Keyboard).to_vec();
+            queue.push(InputUpdate::Keyboard(layout));
+            queue.resize(16381, InputUpdate::Keyboard(locks));
+            push_virtual_hwnd_events(hwnd, &queue, None, false);
+            let events = drain_virtual_hwnd_events(hwnd);
+            unregister_virtual_hwnd(hwnd);
+            let [first, second] = pair.map(|k| HostKey {
+                action: Held,
+                scan: k.scan,
+                vkey: k.vkey,
+                ..locks
+            });
+            assert_eq!(events, [layout, locks, first, second, locks].map(Keyboard));
+        }
+    }
+
+    #[test]
+    fn linux_keyboard_overflow_release_context() {
+        use KeyAction::*;
+        use VirtualWindowEvent::Keyboard;
+        let hwnd = 0xff00_574c_0197;
+        for signal in [Layout, Locks] {
+            for altgr in [true, false] {
+                let change = HostKey {
+                    layout: if signal == Layout && altgr {
+                        0x407
+                    } else {
+                        0x409
+                    },
+                    locks: if altgr { 1 } else { 2 },
+                    altgr,
+                    ..HostKey::new(0, 0, signal)
+                };
+                let initial = HostKey {
+                    layout: if signal == Layout && !altgr {
+                        0x407
+                    } else {
+                        0x409
+                    },
+                    locks: 0,
+                    altgr: !altgr,
+                    ..HostKey::new(69, 18, Down)
+                };
+                let up = HostKey {
+                    action: Up,
+                    ..initial
+                };
+                for order in [[up, change], [change, up]] {
+                    for count in [8192, 8193, 16383] {
+                        register_virtual_hwnd(hwnd, "release", 1, 1, false);
+                        let alt = HostKey {
+                            scan: 0xe038,
+                            vkey: 165,
+                            ..initial
+                        };
+                        push_virtual_hwnd_events(
+                            hwnd,
+                            &[alt, initial].map(InputUpdate::Keyboard),
+                            None,
+                            false,
+                        );
+                        drain_virtual_hwnd_events(hwnd);
+                        let mut queue = order.map(InputUpdate::Keyboard).to_vec();
+                        for _ in 0..4095 {
+                            for action in [Down, Up] {
+                                queue.push(InputUpdate::Keyboard(HostKey::new(65, 30, action)));
+                            }
+                        }
+                        queue.resize(
+                            count,
+                            InputUpdate::Keyboard(HostKey::new(165, 0xe038, Repeat)),
+                        );
+                        push_virtual_hwnd_events(hwnd, &queue, None, false);
+                        let events = drain_virtual_hwnd_events(hwnd);
+                        unregister_virtual_hwnd(hwnd);
+                        assert_eq!(&events[..2], &order.map(Keyboard), "{count}");
+                        assert_eq!(events.len(), if count == 8192 { 8192 } else { 3 });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linux_keyboard_overflow_keeps_uninterrupted_guest_positions() {
+        use KeyAction::*;
+        use VirtualWindowEvent::Keyboard;
+        let hwnd = 0xff00_574c_0192;
+        let down = HostKey {
+            layout: 0x407,
+            ..HostKey::new(90, 21, Down)
+        };
+        let up = HostKey { action: Up, ..down };
+        let reset = HostKey::new(0, 0, Reset);
+        let layout = HostKey {
+            layout: 0x409,
+            ..HostKey::new(0, 0, Layout)
+        };
+        let locks = HostKey {
+            action: Locks,
+            locks: 3,
+            altgr: true,
+            ..layout
+        };
+        let held = HostKey {
+            action: Held,
+            layout: 0x409,
+            locks: 3,
+            altgr: true,
+            ..down
+        };
+        let run = |initial: &[HostKey], count| {
+            register_virtual_hwnd(hwnd, "overflow", 1, 1, false);
+            push_virtual_hwnd_events(hwnd, &[InputUpdate::Keyboard(down)], None, false);
+            assert_eq!(drain_virtual_hwnd_events(hwnd), [Keyboard(down)]);
+            let mut queue = initial
+                .iter()
+                .copied()
+                .map(InputUpdate::Keyboard)
+                .collect::<Vec<_>>();
+            // Release scan 21 on the update that crosses the queue limit.
+            while queue.len() < count {
+                for action in [Down, Up] {
+                    queue.push(InputUpdate::Keyboard(HostKey::new(65, 30, action)));
+                }
+            }
+            assert_eq!(queue.len(), count);
+            queue.push(InputUpdate::Keyboard(up));
+            push_virtual_hwnd_events(hwnd, &queue, None, false);
+            let result = drain_virtual_hwnd_events(hwnd);
+            unregister_virtual_hwnd(hwnd);
+            result
+        };
+        assert_eq!(run(&[], 8192), [Keyboard(up)]);
+        assert_eq!(
+            run(&[layout, locks], 8192),
+            [Keyboard(layout), Keyboard(locks), Keyboard(up)]
+        );
+        // Repeat after a second overflow, including the four recovered packets.
+        for count in [8192, 16380] {
+            assert_eq!(
+                run(&[up, down, layout, locks], count),
+                [
+                    Keyboard(up),
+                    Keyboard(layout),
+                    Keyboard(locks),
+                    Keyboard(held),
+                    Keyboard(up)
+                ]
+            );
+        }
+        assert_eq!(
+            run(&[up, reset, layout, held], 8192),
+            [
+                Keyboard(up),
+                Keyboard(reset),
+                Keyboard(layout),
+                Keyboard(held),
+                Keyboard(up)
+            ]
+        );
+    }
+
+    #[test]
+    fn linux_keyboard_pressure_releases() {
+        let hwnd = 0xff00_574c_0183;
+        register_virtual_hwnd(hwnd, "pressure", 100, 100, false);
+        let mut keys = WaylandKeyboard::default();
+        for _ in 0..5000 {
+            keys.key(30, true);
+            keys.key(30, false);
+        }
+        keys.leave();
+        push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+        let events = drain_virtual_hwnd_events(hwnd);
+        unregister_virtual_hwnd(hwnd);
+        assert_eq!(events.last(), Some(&reset_event()));
+        assert!(events.len() <= 8192);
+    }
+
+    #[test]
+    fn linux_keyboard_enter_aliases() {
+        let hwnd = 0xff00_574c_0187;
+        register_virtual_hwnd(hwnd, "Enter", 10, 10, false);
+        let mut keys = WaylandKeyboard::default();
+        for code in [28, 96] {
+            keys.key(code, true);
+        }
+        keys.key(28, false);
+        push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+        let first = virtual_hwnd_async_key_state(Some(hwnd), 13);
+        keys.pending.clear();
+        keys.key(96, false);
+        push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+        let second = virtual_hwnd_async_key_state(Some(hwnd), 13);
+        unregister_virtual_hwnd(hwnd);
+        assert_eq!((first, second), (i16::MIN | 1, 0));
+    }
+    #[test]
+    fn linux_keyboard_pressure_preserves_mouse_and_resize() {
+        let hwnd = 0xff00_574c_0188;
+        register_virtual_hwnd(hwnd, "pressure", 1, 1, false);
+        push_virtual_hwnd_mouse(hwnd, &[(0x202, 0, 1, 1)]);
+        let mut keys = WaylandKeyboard::default();
+        for _ in 0..5000 {
+            keys.key(30, true);
+            keys.key(30, false);
+        }
+        push_virtual_hwnd_events(hwnd, &[], Some((2, 2)), true);
+        push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+        let events = drain_virtual_hwnd_events(hwnd);
+        unregister_virtual_hwnd(hwnd);
+        assert!(matches!(
+            events[..3],
+            [
+                VirtualWindowEvent::Mouse { message: 0x202, .. },
+                VirtualWindowEvent::Resized { .. },
+                VirtualWindowEvent::CloseRequested
+            ]
+        ));
+    }
+    #[test]
+    fn linux_keyboard_xkb_layout_and_group() {
+        use std::os::fd::IntoRawFd;
+        let Some(fns) = WaylandFns::open() else {
+            return;
+        };
+        if xkb::Library::open(c"libxkbcommon.so.0").is_none()
+            || !std::path::Path::new("/usr/share/X11/xkb/symbols/de").exists()
+        {
+            return;
+        }
+        let ifaces = XdgIfaces::build(fns.wl_surface_interface);
+        let mut state = Box::new(WaylandState {
+            relative: PointerProtocol::relative(&fns),
+            constraints: PointerProtocol::constraints(&fns),
+            lock: PointerLock::Free,
+            release_pending: false,
+            fns,
+            ifaces,
+            registry: ptr::null_mut(),
+            compositor: ptr::null_mut(),
+            xdg_wm_base: ptr::null_mut(),
+            xdg_wm_base_ver: 1,
+            seat: ptr::null_mut(),
+            seat_ver: 1,
+            seat_name: 0,
+            surface: ptr::null_mut(),
+            focus: PointerFocus::default(),
+            keyboard: ptr::null_mut(),
+            pointer: ptr::null_mut(),
+            input_order: InputOrder::default(),
+            mouse: super::MouseState::default(),
+            width: 100,
+            height: 100,
+            resized: false,
+            should_close: false,
+            configured: false,
+            keys: WaylandKeyboard {
+                close_on_escape: false,
+                ..Default::default()
+            },
+        });
+
+        let keyboard = ptr::dangling_mut::<u8>().cast();
+        state.keyboard = keyboard;
+        state.focus.keyboard = KeyboardFocus::Inside;
+        let data = ptr::from_mut(&mut *state).cast();
+        let bytes=b"xkb_keymap { xkb_keycodes { include \"evdev\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" override indicator \"Scroll Lock\" { modifiers=Mod3; whichModState=Locked; }; }; xkb_symbols { include \"pc+de+us:2+fr:3\" }; };\0";
+        let path = std::env::temp_dir().join(format!("al-keymap-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        // SAFETY: this test owns the state and transfers a fresh descriptor.
+        unsafe {
+            wl_on_keymap(data, keyboard, 1, file.into_raw_fd(), bytes.len() as u32);
+            wl_on_kb_key(data, keyboard, 0, 0, 21, 1);
+            wl_on_kb_mods(data, keyboard, 0, 0, 0, 0, 1);
+            wl_on_kb_key(data, keyboard, 0, 1, 21, 0);
+            wl_on_kb_key(data, keyboard, 0, 2, 21, 1);
+        }
+        let letters: Vec<_> = state
+            .keys
+            .pending
+            .iter()
+            .filter_map(|u| match u {
+                InputUpdate::Keyboard(k) if k.scan == 21 => Some((k.vkey, k.text, k.layout)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            letters,
+            [
+                (90, Some('z'), 0x407),
+                (90, Some('z'), 0x407),
+                (89, Some('y'), 0x409)
+            ]
+        );
+        for (masks, code, ch, layout, dead) in [
+            ([0, 0, 0, 2], 16, 'a', 0x40c, false),
+            ([0, 1, 0, 0], 30, 'A', 0x407, false),
+            ([128, 0, 0, 0], 16, '@', 0x407, false),
+            ([128, 0, 0, 0], 18, '€', 0x407, false),
+            ([0, 0, 0, 0], 13, '´', 0x407, true),
+        ] {
+            state.keys.modifiers(masks);
+            state.keys.key(code, true);
+            let k = state.keys.held[&code];
+            assert_eq!(
+                (k.text, k.layout, k.dead, k.altgr),
+                (Some(ch), layout, dead, masks[0] == 128)
+            );
+            state.keys.key(code, false);
+        }
+        // Layout and LED notifications have no keycode, but still carry
+        // the current LevelThree state while an older key remains held.
+        state.keys.modifiers([128, 0, 0, 0]);
+        for (masks, action, altgr) in [
+            ([128, 0, 0, 1], KeyAction::Layout, true),
+            ([128, 0, 2, 1], KeyAction::Locks, true),
+            ([0, 0, 0, 1], KeyAction::Locks, false),
+            ([0, 0, 0, 0], KeyAction::Layout, false),
+        ] {
+            state.keys.modifiers(masks);
+            let Some(InputUpdate::Keyboard(k)) = state.keys.pending.last() else {
+                panic!("missing keyboard notification");
+            };
+            assert_eq!((k.action, k.altgr), (action, altgr), "{masks:?}");
+        }
+        // Spec: https://xkbcommon.org/doc/current/group__state.html
+        for (masks, locks, flags) in [
+            ([0, 0, 2, 0], 1, 0),
+            ([0, 0, 16, 0], 2, 0),
+            ([0, 0, 32, 0], 4, 0),
+            ([1, 4, 50, 0], 7, MK_CONTROL | MK_SHIFT),
+            ([0, 0, 0, 0], 0, 0),
+        ] {
+            // SAFETY: synthetic complete modifier notifications on the live fixture.
+            unsafe {
+                wl_on_kb_mods(data, keyboard, 0, masks[0], masks[1], masks[2], masks[3]);
+            }
+            assert_eq!(state.mouse.hwheel_modifiers, flags);
+            assert!(
+                matches!(state.keys.pending.last(),Some(InputUpdate::Keyboard(k)) if k.action==KeyAction::Locks&&k.locks==locks),
+                "{masks:?}"
+            );
+        }
+        state.seat_ver = 3;
+        // SAFETY: the synthetic v3 listener must ignore this v4 event.
+        unsafe {
+            wl_on_kb_repeat(data, keyboard, 25, 400);
+        }
+        assert_eq!(state.keys.rate, 0);
+        state.seat_ver = 5;
+        // SAFETY: test listener data and proxy identity remain live.
+        unsafe {
+            wl_on_kb_repeat(data, keyboard, 25, 400);
+        }
+        let start = std::time::Instant::now();
+        state.keys.pending.clear();
+        state.keys.key_at(14, true, start);
+        for (ms, count) in [(399, 1), (400, 2), (400, 2), (440, 3), (480, 4)] {
+            state
+                .keys
+                .tick(start + std::time::Duration::from_millis(ms));
+            assert_eq!(state.keys.pending.len(), count);
+        }
+        state
+            .keys
+            .key_at(14, false, start + std::time::Duration::from_millis(481));
+        state
+            .keys
+            .tick(start + std::time::Duration::from_millis(520));
+        assert_eq!(state.keys.pending.len(), 5);
+        let keys = &mut state.keys;
+        keys.pending.clear();
+        keys.key_at(30, true, start);
+        keys.key_at(42, true, start);
+        keys.modifiers([1, 0, 0, 0]);
+        keys.tick(start + Duration::from_millis(400));
+        assert!(
+            matches!(keys.pending.last(),Some(InputUpdate::Keyboard(k)) if k.action==KeyAction::Repeat&&k.text==Some('A'))
+        );
+        keys.key_at(48, true, start);
+        keys.configure_repeat(0, 10, start);
+        keys.tick(start + Duration::from_secs(60));
+        let n = keys.pending.len();
+        keys.configure_repeat(20, 50, start);
+        keys.tick(start + Duration::from_secs(60));
+        keys.tick(start + Duration::from_secs(60));
+        assert_eq!(keys.pending.len(), n + 8);
+        assert!(matches!(keys.pending.last(),Some(InputUpdate::Keyboard(k)) if k.text==Some('B')));
+        keys.leave();
+        keys.tick(start + Duration::from_secs(120));
+        assert!(
+            matches!(keys.pending.last(),Some(InputUpdate::Keyboard(k)) if k.action==KeyAction::Reset)
+        );
+        let mut code = 21_u32;
+        let snapshot = WlArray {
+            size: 4,
+            alloc: 4,
+            data: ptr::from_mut(&mut code).cast(),
+        };
+        for (group, vkey) in [(1, 89), (0, 90)] {
+            // SAFETY: snapshot owns one live u32 and the listener data lives across these calls.
+            unsafe {
+                wl_on_kb_enter(data, keyboard, 0, ptr::null_mut(), &snapshot);
+                wl_on_kb_mods(data, keyboard, 0, 0, 0, 0, group);
+            }
+            assert_eq!(state.keys.held[&21].vkey, vkey);
+            state.leave_keyboard(KeyboardFocus::Outside);
+        }
+        // A close request may still be queued when the socket dies.
+        state.focus.keyboard = KeyboardFocus::Inside;
+        state.keys.key(30, true);
+        state.should_close = true;
+        state.keyboard = ptr::null_mut();
+        state.disconnect_input();
+        assert!(state.keys.held.is_empty() && state.keys.repeating.is_none());
+        assert!(state.keys.map.is_none() && state.keys.rate == 0);
+        state.keyboard = keyboard;
+        let path = std::env::temp_dir().join(format!("al-keymap-reinit-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        // SAFETY: fresh descriptor and the original boxed callback state.
+        unsafe {
+            wl_on_keymap(data, keyboard, 1, file.into_raw_fd(), bytes.len() as u32);
+        }
+        assert!(state.keys.map.is_some() && state.keys.held.is_empty());
+        let lib = xkb::Library::open(c"libxkbcommon.so.0").unwrap();
+        // SAFETY: a deliberately absent symbol returns None without invoking it.
+        assert!(
+            unsafe { dl_sym::<unsafe extern "C" fn()>(lib.0, c"al_missing_xkb_symbol") }.is_none()
+        );
+        for (i, (format, size, bytes)) in [
+            (0, 0, &b""[..]),
+            (1, 1, b"x"),
+            (1, 4, b"x\0"),
+            (1, 4, b"x\0x\0"),
+            (1, 4, b"xxxx"),
+            (1, 4, b"bad\0"),
+            (1, u32::MAX, b"x"),
+            (9, 4, b"bad\0"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("al-invalid-keymap-{}-{i}", std::process::id());
+            let path = std::env::temp_dir().join(&name);
+            for attempt in 0..4 {
+                let mut file = std::fs::File::create_new(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                std::io::Write::write_all(&mut file, bytes).unwrap();
+                // SAFETY: one transferred descriptor per call, first on an obsolete proxy.
+                unsafe {
+                    wl_on_keymap(
+                        data,
+                        ptr::null_mut(),
+                        format,
+                        file.try_clone().unwrap().into_raw_fd(),
+                        size,
+                    );
+
+                    if i == 0 && attempt == 0 {
+                        assert!(state.keys.map.is_some());
+                    }
+                    wl_on_keymap(data, keyboard, format, file.into_raw_fd(), size);
+                }
+                assert!(state.keys.map.is_none());
+            }
+            assert!(!std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .any(|p| p.to_string_lossy().contains(&name)));
+        }
+        // SAFETY: invalid fd exercises fallback without transferring any resource.
+        unsafe {
+            wl_on_keymap(data, keyboard, 0, -1, 0);
+        }
+        assert!(state.keys.map.is_none());
+    }
+
+    #[test]
+    fn linux_keyboard_num_lock_and_pause_keep_distinct_scan_identities() {
+        let mut keys = WaylandKeyboard::default();
+        for code in [69, 119] {
+            keys.key(code, true);
+            keys.key(code, false);
+        }
+        let transitions: Vec<_> = keys
+            .pending
+            .iter()
+            .filter_map(|event| match event {
+                InputUpdate::Keyboard(k) => Some((k.action, k.scan, k.vkey)),
+                _ => None,
+            })
+            .collect();
+        use KeyAction::{Down, Up};
+        assert_eq!(
+            transitions,
+            [
+                (Down, 0xe045, 0x90),
+                (Up, 0xe045, 0x90),
+                (Down, 0xe11d, 0x13),
+                (Up, 0xe11d, 0x13),
+            ]
+        );
+        for layout in [0x407, 0x409] {
+            assert_eq!(virtual_key_for_scan(0x45, layout), Some(0x90));
+            assert_eq!(virtual_key_for_scan(0xe045, layout), Some(0x90));
+            assert_eq!(virtual_key_for_scan(0xe11d, layout), Some(0x13));
+        }
+    }
+
+    #[test]
+    fn linux_keyboard_physical_positions_and_aliases() {
+        let hwnd = 0xff00_574c_0180;
+        register_virtual_hwnd(hwnd, "positions", 100, 100, false);
+        let mut keys = WaylandKeyboard::default();
+        for code in [97, 100, 96, 103, 86, 39, 42, 54] {
+            keys.key(code, true);
+        }
+        keys.key(42, false);
+        push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+        let events = drain_virtual_hwnd_events(hwnd);
+        let held = [0x10, 0xa0, 0xa1, 0x11, 0xa3, 0x12, 0xa5]
+            .map(|vk| virtual_hwnd_key_down(Some(hwnd), vk));
+        unregister_virtual_hwnd(hwnd);
+        let actual: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                VirtualWindowEvent::Keyboard(k) if k.action == KeyAction::Down => {
+                    Some((k.vkey, k.scan))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (0xa3, 0xe01d),
+                (0xa5, 0xe038),
+                (13, 0xe01c),
+                (38, 0xe048),
+                (0xe2, 86),
+                (0xba, 39),
+                (0xa0, 42),
+                (0xa1, 54)
+            ]
+        );
+        assert_eq!(held, [true, false, true, true, true, true, true]);
+    }
+
+    fn position(code: u32) -> Option<(u16, u16)> {
+        let scan = keyboard::windows_scan(code)?;
+        Some((scan, virtual_key_for_scan(scan, 0)?))
     }
 
     #[derive(Clone, Copy, Default)]
@@ -1603,17 +2228,159 @@ mod os_window {
         height: u32,
         extent_dirty: bool,
         allow_live_window: bool,
-        events: VecDeque<VirtualWindowEvent>,
+        events: VecDeque<(u64, VirtualWindowEvent)>,
+        queued_keys: usize,
+        held: BTreeMap<u16, HostKey>,
+        keyboard_active: bool,
+        visible: bool,
+        epoch: u64,
         keys: [VirtualKeyState; 256],
         cursor: (i32, i32),
     }
 
     impl LinuxVirtualHwndEntry {
+        fn queue(&mut self, event: VirtualWindowEvent) {
+            // Assign order while publishing the entire dispatch under the registry lock.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let append = |events: &mut VecDeque<_>, event| {
+                events.push_back((
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    event,
+                ))
+            };
+            let keyboard = matches!(event, VirtualWindowEvent::Keyboard(_));
+            if keyboard && self.queued_keys >= 8192 {
+                self.compact_keyboard();
+            }
+            self.queued_keys += usize::from(keyboard);
+            append(&mut self.events, event);
+        }
+
+        fn compact_keyboard(&mut self) {
+            use KeyAction::*;
+            use VirtualWindowEvent::Keyboard;
+            // Keep releases of previously delivered presses. An entire tap
+            // inside discarded history is lossy, even for modifiers.
+            let mut started = BTreeMap::new();
+            let mut lost_focus = false;
+            self.events.retain(|&(seq, event)| {
+                let Keyboard(key) = event else { return true };
+                match key.action {
+                    Down | Held => {
+                        started.insert(key.scan, seq);
+                        self.held.contains_key(&key.scan)
+                    }
+                    Up => !lost_focus && !started.contains_key(&key.scan),
+                    Reset => {
+                        started.clear();
+                        !std::mem::replace(&mut lost_focus, true)
+                    }
+                    Layout | Locks => true,
+                    Repeat => false,
+                }
+            });
+
+            // Walk backwards to select at most one Layout and one Locks
+            // between survivors. Keep their original sequence numbers, even
+            // across input from other windows. A Layout includes all masks.
+            let mut keep = Vec::new();
+            let mut trailing = Vec::new();
+            let mut current = None;
+            let mut before_release = false;
+            let (mut need_layout, mut need_locks) = (true, true);
+            for &(seq, event) in self.events.iter().rev() {
+                let Keyboard(mut key) = event else { continue };
+                match key.action {
+                    Layout | Locks => {
+                        current.get_or_insert(key);
+                        if key.action == Layout {
+                            if !need_layout {
+                                continue;
+                            }
+                            need_layout = false;
+                        } else if !need_locks {
+                            continue;
+                        }
+                        need_locks = false;
+                    }
+                    Reset => {
+                        need_layout = false;
+                        need_locks = false;
+                    }
+                    Down | Held if started.get(&key.scan) != Some(&seq) => continue,
+                    Down | Held if !before_release => {
+                        // Only trailing associations can be replayed after
+                        // the final state changes. Preserve their make order.
+                        key.action = Held;
+                        if let Some(state) = current {
+                            key.layout = state.layout;
+                            key.locks = state.locks;
+                            key.altgr = state.altgr;
+                        }
+                        trailing.push(key);
+                        continue;
+                    }
+                    Down | Held | Up => {
+                        before_release = true;
+                        need_layout = true;
+                        need_locks = true;
+                    }
+                    Repeat => unreachable!(),
+                }
+                keep.push(seq);
+            }
+            self.queued_keys = keep.len();
+            self.events.retain_mut(|(seq, event)| {
+                let Keyboard(key) = event else { return true };
+                if keep.last() != Some(seq) {
+                    return false;
+                }
+                keep.pop();
+                if key.action == Down {
+                    key.action = Held;
+                }
+                true
+            });
+            for key in trailing.into_iter().rev() {
+                self.queue(Keyboard(key));
+            }
+        }
+
+        fn reset_keyboard(&mut self) {
+            self.epoch = self.epoch.wrapping_add(1);
+            // A pending leave can already have cleared keyboard_active.
+            // Retire old repeats and polling edges even in that case.
+            self.keys[8..].fill(VirtualKeyState::default());
+            if self.queued_keys != 0 {
+                let before = self.events.len();
+                self.events.retain(|(_,event)|{
+                    !matches!(event,VirtualWindowEvent::Keyboard(key) if key.action==KeyAction::Repeat)
+                });
+                self.queued_keys -= before - self.events.len();
+            }
+            if !std::mem::take(&mut self.keyboard_active) {
+                return;
+            }
+            for (_, key) in std::mem::take(&mut self.held) {
+                self.queue(VirtualWindowEvent::Keyboard(HostKey {
+                    action: KeyAction::Up,
+                    ..key
+                }));
+            }
+            self.queue(VirtualWindowEvent::Keyboard(HostKey::new(
+                0,
+                0,
+                KeyAction::Reset,
+            )));
+        }
+
         fn replace_bridge(&mut self, bridge: Arc<()>) {
+            self.reset_keyboard();
+            self.epoch = 0;
             self.bridge = bridge;
             // The previous bridge can outlive its replacement. Once its token
             // expires, Drop cannot clear its focus. XCB sends no new raw focus.
-            self.events.push_back(VirtualWindowEvent::PointerFocus {
+            self.queue(VirtualWindowEvent::PointerFocus {
                 focused: false,
                 relative: false,
             });
@@ -1658,6 +2425,11 @@ mod os_window {
                 extent_dirty: false,
                 allow_live_window,
                 events: VecDeque::new(),
+                queued_keys: 0,
+                held: BTreeMap::new(),
+                keyboard_active: false,
+                visible: true,
+                epoch: 0,
                 keys: [VirtualKeyState::default(); 256],
                 cursor: (0, 0),
             },
@@ -1704,6 +2476,9 @@ mod os_window {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&hwnd) {
             if entry.width != width || entry.height != height {
+                if width == 0 || height == 0 {
+                    entry.reset_keyboard();
+                }
                 entry.width = width;
                 entry.height = height;
                 entry.extent_dirty = width > 0 && height > 0;
@@ -1757,7 +2532,7 @@ mod os_window {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&hwnd) {
-            entry.events.push_back(VirtualWindowEvent::CloseRequested);
+            entry.queue(VirtualWindowEvent::CloseRequested);
         }
     }
 
@@ -1768,7 +2543,52 @@ mod os_window {
         let Some(entry) = map.get_mut(&hwnd) else {
             return Vec::new();
         };
-        entry.events.drain(..).collect()
+        entry.queued_keys = 0;
+        entry.events.drain(..).map(|(_, e)| e).collect()
+    }
+
+    pub(super) fn input_events(hwnds: &[u64]) -> Vec<(u64, VirtualWindowEvent)> {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let [hwnd] = hwnds {
+            let Some(entry) = map.get_mut(hwnd) else {
+                return Vec::new();
+            };
+            entry.queued_keys = 0;
+            return entry.events.drain(..).map(|(_, e)| (*hwnd, e)).collect();
+        }
+        let mut out = Vec::new();
+        while let Some(hwnd) = hwnds
+            .iter()
+            .copied()
+            .filter_map(|h| Some((h, map.get(&h)?.events.front()?.0)))
+            .min_by_key(|&(_, seq)| seq)
+            .map(|p| p.0)
+        {
+            if let Some((_, event)) = map.get_mut(&hwnd).and_then(|e| e.events.pop_front()) {
+                if matches!(event, VirtualWindowEvent::Keyboard(_)) {
+                    if let Some(entry) = map.get_mut(&hwnd) {
+                        entry.queued_keys -= 1;
+                    }
+                }
+                out.push((hwnd, event));
+            }
+        }
+        out
+    }
+
+    pub(super) fn set_visible(hwnd: u64, visible: bool) {
+        if let Some(entry) = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&hwnd)
+        {
+            if entry.visible != visible {
+                entry.reset_keyboard();
+                entry.visible = visible;
+            }
+        }
     }
 
     pub(super) fn virtual_hwnd_key_down(hwnd: Option<u64>, vkey: u16) -> bool {
@@ -1838,7 +2658,7 @@ mod os_window {
             entry.keys[1].update(wparam & MK_LBUTTON != 0, message == 0x0201);
             entry.keys[2].update(wparam & MK_RBUTTON != 0, message == 0x0204);
             entry.keys[4].update(wparam & MK_MBUTTON != 0, message == 0x0207);
-            entry.events.push_back(VirtualWindowEvent::Mouse {
+            entry.queue(VirtualWindowEvent::Mouse {
                 message,
                 wparam,
                 x,
@@ -1870,20 +2690,41 @@ mod os_window {
         close_requested: bool,
     ) {
         for &update in keys {
-            let (vkey, down) = match update {
-                InputUpdate::Event {
-                    vkey,
-                    scan_code,
-                    down,
-                } => {
-                    entry.events.push_back(VirtualWindowEvent::Key {
-                        vkey,
-                        scan_code,
-                        down,
-                    });
-                    (vkey, down)
+            let (vkey, down, press) = match update {
+                InputUpdate::Keyboard(key) => {
+                    if !entry.visible || entry.width == 0 || entry.height == 0 {
+                        continue;
+                    }
+                    entry.queue(VirtualWindowEvent::Keyboard(key));
+                    entry.keyboard_active = key.action != KeyAction::Reset;
+                    match key.action {
+                        KeyAction::Down | KeyAction::Held => {
+                            entry.held.insert(key.scan, key);
+                        }
+                        KeyAction::Up => {
+                            entry.held.remove(&key.scan);
+                        }
+                        KeyAction::Reset => entry.held.clear(),
+                        _ => {}
+                    }
+                    match key.action {
+                        KeyAction::Down | KeyAction::Held => {
+                            (key.vkey, true, key.action == KeyAction::Down)
+                        }
+                        KeyAction::Up => (
+                            key.vkey,
+                            entry.held.values().any(|k| k.vkey == key.vkey),
+                            false,
+                        ),
+                        KeyAction::Reset => {
+                            // A held snapshot in the next focus must not inherit
+                            // unconsumed keyboard presses. Preserve mouse buttons.
+                            entry.keys[8..].fill(VirtualKeyState::default());
+                            continue;
+                        }
+                        _ => continue,
+                    }
                 }
-                InputUpdate::Held(vkey) => (vkey, true),
                 InputUpdate::PointerRemoved => {
                     for button in [1, 2, 4] {
                         entry.keys[button].update(false, false);
@@ -1896,27 +2737,32 @@ mod os_window {
                     if entry.events.len() < 4096
                         || !matches!(event, VirtualWindowEvent::RelativeMotion { .. })
                     {
-                        entry.events.push_back(event);
+                        entry.queue(event);
                     }
                     continue;
                 }
             };
             if let Some(state) = entry.keys.get_mut(usize::from(vkey)) {
-                state.update(down, matches!(update, InputUpdate::Event { .. }));
+                state.update(down, press);
+                if (0xa0..=0xa5).contains(&vkey) {
+                    let side = usize::from(vkey);
+                    let active = down || entry.keys[side ^ 1].down;
+                    entry.keys[0x10 + (side - 0xa0) / 2].update(active, press);
+                }
             }
         }
         if let Some((w, h)) = resized_to {
             if entry.width != w || entry.height != h {
                 entry.width = w;
                 entry.height = h;
-                entry.events.push_back(VirtualWindowEvent::Resized {
+                entry.queue(VirtualWindowEvent::Resized {
                     width: w,
                     height: h,
                 });
             }
         }
         if close_requested {
-            entry.events.push_back(VirtualWindowEvent::CloseRequested);
+            entry.queue(VirtualWindowEvent::CloseRequested);
         }
     }
 
@@ -2035,9 +2881,7 @@ mod os_window {
         height: u32,
         resized: bool,
         should_close: bool,
-        close_on_escape: bool,
-        pending_keys: Vec<InputUpdate>,
-        mouse: super::MouseState,
+        input: xkeyboard::Input,
     }
 
     impl XcbWindow {
@@ -2085,6 +2929,7 @@ mod os_window {
             let mask = XCB_CW_EVENT_MASK;
             let values = [XCB_EVENT_MASK_KEY_PRESS
                 | XCB_EVENT_MASK_KEY_RELEASE
+                | XCB_EVENT_MASK_FOCUS
                 | crate::x11_pointer::XCB_POINTER_EVENT_MASK
                 | XCB_EVENT_MASK_STRUCTURE_NOTIFY];
             let w = width.max(64);
@@ -2127,10 +2972,9 @@ mod os_window {
                 height: h,
                 resized: false,
                 should_close: false,
-                close_on_escape,
-                pending_keys: Vec::new(),
-                mouse: super::MouseState::default(),
+                input: xkeyboard::Input::new(close_on_escape),
             };
+            win.input.setup(conn, win.fns.lib);
             unsafe {
                 let wm_protocols = win.intern_atom("WM_PROTOCOLS");
                 let wm_delete = win.intern_atom("WM_DELETE_WINDOW");
@@ -2165,12 +3009,16 @@ mod os_window {
 
         fn poll_events(&mut self) -> WindowEventSnapshot {
             unsafe {
-                loop {
+                for _ in 0..8192 {
                     let ev = (self.fns.poll_for_event)(self.conn);
                     if ev.is_null() {
                         break;
                     }
                     let kind = (*ev).response_type & 0x7F;
+                    // SAFETY: every live XCB event includes the 32-byte core wire prefix.
+                    let wire = &*ev.cast::<[u8; 32]>();
+                    self.input.event(wire);
+                    self.input.notify(wire, self.conn, self.fns.lib);
                     match kind {
                         XCB_CONFIGURE_NOTIFY => {
                             let cfg = &*(ev.cast::<XcbConfigureNotifyEvent>());
@@ -2182,33 +3030,7 @@ mod os_window {
                                 self.resized = true;
                             }
                         }
-                        XCB_KEY_PRESS | XCB_KEY_RELEASE => {
-                            let down = kind == XCB_KEY_PRESS;
-                            let x_keycode = u32::from((*ev).pad0);
-                            if self.close_on_escape && down && x_keycode == 9 {
-                                self.should_close = true;
-                            }
-                            if let Some(evdev_code) = x_keycode.checked_sub(8) {
-                                if let Some(vk) = evdev_scancode_to_win32_vk(evdev_code) {
-                                    self.pending_keys.push(InputUpdate::Event {
-                                        vkey: vk,
-                                        scan_code: evdev_code as u16,
-                                        down,
-                                    });
-                                }
-                            }
-                        }
-                        crate::x11_pointer::XCB_BUTTON_PRESS
-                        | crate::x11_pointer::XCB_BUTTON_RELEASE
-                        | crate::x11_pointer::XCB_MOTION_NOTIFY
-                        | crate::x11_pointer::XCB_ENTER_NOTIFY
-                        | crate::x11_pointer::XCB_LEAVE_NOTIFY => {
-                            let bytes = &*(ev.cast::<[u8; 32]>());
-                            let _ = crate::x11_pointer::translate_xcb_pointer_event(
-                                bytes,
-                                &mut self.mouse,
-                            );
-                        }
+
                         XCB_CLIENT_MESSAGE => {
                             let cm = &*(ev.cast::<XcbClientMessageEvent>());
                             if self.wm_delete_atom != 0 && cm.data[0] == self.wm_delete_atom {
@@ -2220,6 +3042,13 @@ mod os_window {
                     free(ev.cast());
                 }
             }
+            self.input.finish_poll();
+            // SAFETY: the window owns its connection until Drop. This only inspects local status.
+            if unsafe { (self.fns.connection_has_error)(self.conn) } != 0 {
+                self.input.leave();
+                self.should_close = true;
+            }
+            self.should_close |= self.input.should_close;
             let resized_to = if self.resized {
                 self.resized = false;
                 Some((self.width, self.height))
@@ -2253,12 +3082,21 @@ mod os_window {
             }
         }
 
+        fn discard_keyboard(&mut self) {
+            self.input.discard();
+        }
+        fn keyboard_snapshot(&self) -> Option<HostKey> {
+            self.input.keyboard_snapshot()
+        }
+        fn take_input_order(&mut self) -> InputOrder {
+            std::mem::take(&mut self.input.order)
+        }
         fn take_input_updates(&mut self) -> Vec<InputUpdate> {
-            std::mem::take(&mut self.pending_keys)
+            std::mem::take(&mut self.input.pending_keys)
         }
 
         fn take_mouse_events(&mut self) -> Vec<(u32, u32, i32, i32)> {
-            self.mouse.take_pending()
+            self.input.mouse.take_pending()
         }
 
         fn request_resize(&mut self, width: u32, height: u32) {
@@ -2273,7 +3111,8 @@ mod os_window {
                     );
                     let _ = (self.fns.flush)(self.conn);
                 }
-                let _ = self.poll_events();
+                // Dispatch input only from the normal poll. The bridge must
+                // retire pre-restore holds before receiving fresh presses.
             }
             let changed = self.width != vals[0] || self.height != vals[1];
             self.width = vals[0];
@@ -2680,7 +3519,13 @@ mod os_window {
 
     #[derive(Default)]
     struct WaylandKeyboard {
-        held: BTreeMap<u16, u16>, // evdev scan code -> virtual key
+        map: Option<xkb::Map>,
+        fallback: xkb::Fallback,
+        snapshot: Vec<u32>,
+        rate: u32,
+        delay: Duration,
+        repeating: Option<(u32, Instant, u128)>,
+        held: BTreeMap<u32, HostKey>, // Linux code to original press
         pending: Vec<InputUpdate>,
         close_on_escape: bool,
         should_close: bool,
@@ -2902,7 +3747,7 @@ mod os_window {
 
     #[test]
     fn wayland_relative_motion_preserves_focus_key_and_click_order() {
-        use VirtualWindowEvent::{Key, Mouse, PointerFocus as Focus, RelativeMotion};
+        use VirtualWindowEvent::{Mouse, PointerFocus as Focus, RelativeMotion};
         let hwnd = 0xff00_574c_0701;
         register_virtual_hwnd(hwnd, "relative", 300, 300, false);
         let mut keys = WaylandKeyboard::default();
@@ -2935,11 +3780,7 @@ mod os_window {
         let events = drain_virtual_hwnd_events(hwnd);
         assert!(virtual_hwnd_key_down(Some(hwnd), 1));
         unregister_virtual_hwnd(hwnd);
-        let key = |down| Key {
-            vkey: 0x11,
-            scan_code: 29,
-            down,
-        };
+        let key = |down| test_key(0xa2, 29, down);
         let focus = |focused| Focus {
             focused,
             relative: true,
@@ -2964,6 +3805,7 @@ mod os_window {
                 },
                 focus(false),
                 key(false),
+                reset_event(),
                 focus(true),
                 RelativeMotion {
                     dx: i32::MIN,
@@ -3119,7 +3961,7 @@ mod os_window {
             let current = Arc::new(());
             e.replace_bridge(current.clone());
             assert_eq!(
-                e.events.pop_front(),
+                e.events.pop_front().map(|(_, e)| e),
                 Some(VirtualWindowEvent::PointerFocus {
                     focused: false,
                     relative: false
@@ -3266,9 +4108,19 @@ mod os_window {
             self.mouse.set_wayland_modifiers(0, 0, 0);
         }
 
+        fn disconnect_input(&mut self) {
+            if !self.seat.is_null() || self.focus.keyboard != KeyboardFocus::Absent {
+                self.drop_seat();
+            }
+            self.should_close = true;
+        }
+
         fn drop_seat(&mut self) {
             self.drop_pointer();
             self.leave_keyboard(KeyboardFocus::Absent);
+            self.keys.map = None;
+            self.keys.fallback = Default::default();
+            self.keys.rate = 0;
             self.fns.release(&mut self.keyboard, 0, self.seat_ver, 3);
             self.fns.release(&mut self.seat, 3, self.seat_ver, 5);
             self.seat_name = 0;
@@ -3486,6 +4338,9 @@ mod os_window {
             )
         {
             st.leave_keyboard(KeyboardFocus::Removed);
+            st.keys.map = None;
+            st.keys.fallback = Default::default();
+            st.keys.rate = 0;
             st.fns.release(&mut st.keyboard, 0, st.seat_ver, 3);
         }
         if (caps & WL_SEAT_CAPABILITY_POINTER) != 0 && st.pointer.is_null() {
@@ -3642,59 +4497,179 @@ mod os_window {
         }
     }
 
-    unsafe extern "C" fn wl_on_keymap(_: *mut c_void, _: *mut c_void, _: u32, fd: i32, _: u32) {
-        if fd >= 0 {
-            let _ = close(fd);
+    // Spec: https://wayland.freedesktop.org/docs/html/apa.html (wl_keyboard.keymap)
+    unsafe extern "C" fn wl_on_keymap(
+        data: *mut c_void,
+        keyboard: *mut c_void,
+        format: u32,
+        fd: i32,
+        size: u32,
+    ) {
+        use std::os::fd::FromRawFd;
+        // SAFETY: libwayland transfers a fresh descriptor even for an obsolete proxy.
+        let file = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
+        // SAFETY: listener data, when present, borrows the boxed window for this dispatch.
+        let Some(st) = (unsafe { data.cast::<WaylandState>().as_mut() }) else {
+            return;
+        };
+        if st.keyboard != keyboard {
+            return;
+        }
+        st.keys.repeating = None;
+        let result = if format == 0 {
+            Err(xkb::Failure::Missing)
+        } else {
+            file.ok_or(xkb::Failure::Invalid)
+                .and_then(|f| xkb::Map::read(f, format, size))
+        };
+        st.keys.map = st.keys.fallback.install("Wayland", result);
+        st.mouse.set_wayland_modifiers(0, 0, 0);
+        if st.focus.keyboard == KeyboardFocus::Inside {
+            st.keys.signal(KeyAction::Layout);
         }
     }
 
     // Spec: https://wayland.freedesktop.org/docs/html/apa.html (wl_keyboard.enter, leave)
     impl WaylandKeyboard {
-        fn enter(&mut self, keys: impl IntoIterator<Item = u32>) {
-            // The snapshot sets logical state, never WM_KEYDOWN or Escape-to-close.
-            for key in keys {
-                if let Some(vkey) = evdev_scancode_to_win32_vk(key) {
-                    self.held.insert(key as u16, vkey);
-                    self.pending.push(InputUpdate::Held(vkey));
-                }
+        // Spec: https://wayland.freedesktop.org/docs/html/apa.html (repeat_info, since v4)
+        fn configure_repeat(&mut self, rate: i32, delay: i32, now: Instant) {
+            self.rate = if delay < 0 {
+                0
+            } else {
+                rate.clamp(0, 1000) as u32
+            };
+            self.delay = Duration::from_millis(delay.max(0) as u64);
+            if let Some((code, _, _)) = self.repeating {
+                self.repeating = Some((code, now + self.delay, 0));
             }
+        }
+        fn tick(&mut self, now: Instant) {
+            let Some((code, first, done)) = self.repeating else {
+                return;
+            };
+            if self.rate == 0 || first > now {
+                return;
+            }
+            // Derive every deadline from the initial press. Discard excess
+            // backlog after eight repeats per poll, including long suspends.
+            let due =
+                1 + now.duration_since(first).as_nanos() * u128::from(self.rate) / 1_000_000_000;
+            for _ in 0..due.saturating_sub(done).min(8) {
+                self.press(code, KeyAction::Repeat);
+            }
+            self.repeating = Some((code, first, due));
+        }
+        fn discard(&mut self) {
+            self.held.clear();
+            self.snapshot.clear();
+            self.repeating = None;
+        }
+        fn signal(&mut self, action: KeyAction) {
+            self.pending.push(InputUpdate::Keyboard(xkb::signal(
+                self.map.as_ref(),
+                action,
+            )));
+        }
+        fn modifiers(&mut self, masks: [u32; 4]) {
+            let Some(map) = &mut self.map else { return };
+            if let Some(action) = map.masks(masks) {
+                self.signal(action);
+            }
+        }
+        fn restore_snapshot(&mut self) {
+            let snapshot = std::mem::take(&mut self.snapshot);
+            self.enter(snapshot);
+        }
+        fn enter(&mut self, keys: impl IntoIterator<Item = u32>) {
+            let start = self.pending.len();
+            for key in keys {
+                self.press(key, KeyAction::Held);
+            }
+            // wl_keyboard.enter gives an unordered set. Resolve positions
+            // first so physical Ctrl is known before AltGr can imply Ctrl.
+            self.pending[start..].sort_unstable_by_key(
+                |update| !matches!(update, InputUpdate::Keyboard(k) if matches!(k.vkey, 162 | 163)),
+            );
         }
 
         fn leave(&mut self) {
-            // Releases in another window won't reach us. Keep the original scan
-            // codes and append after any presses still pending in this dispatch.
-            for (scan_code, vkey) in std::mem::take(&mut self.held) {
-                self.pending.push(InputUpdate::Event {
-                    vkey,
-                    scan_code,
-                    down: false,
-                });
+            self.repeating = None;
+            self.snapshot.clear();
+            for (_, key) in std::mem::take(&mut self.held) {
+                self.pending.push(InputUpdate::Keyboard(HostKey {
+                    action: KeyAction::Up,
+                    ..key
+                }));
             }
+            self.pending
+                .push(InputUpdate::Keyboard(HostKey::new(0, 0, KeyAction::Reset)));
         }
 
-        fn key(&mut self, key: u32, down: bool) {
-            let Some(vkey) = evdev_scancode_to_win32_vk(key) else {
+        fn press(&mut self, code: u32, action: KeyAction) {
+            let Some((scan, vkey)) = position(code) else {
                 return;
             };
-            let scan_code = key as u16;
+            let mut key = HostKey::new(vkey, scan, action);
+            if let Some(map) = &self.map {
+                map.resolve(&mut key, code.checked_add(8));
+                key.vkey = virtual_key_for_scan(scan, key.layout).unwrap_or(vkey);
+            }
+            if let Some(old) = self.held.get(&code) {
+                if action == KeyAction::Held {
+                    return;
+                }
+                key.vkey = old.vkey;
+                key.action = KeyAction::Repeat;
+            } else {
+                self.held.insert(code, key);
+            }
+            self.pending.push(InputUpdate::Keyboard(key));
+        }
+
+        fn key(&mut self, code: u32, down: bool) {
+            self.key_at(code, down, Instant::now());
+        }
+        fn key_at(&mut self, code: u32, down: bool, now: Instant) {
             if down {
-                if self.close_on_escape && key == 1 {
+                if self.close_on_escape && code == 1 {
                     self.should_close = true;
                 }
-                self.held.insert(scan_code, vkey);
-            } else if self.held.remove(&scan_code).is_none() {
-                return;
-            }
-            self.pending.push(InputUpdate::Event {
-                vkey,
-                scan_code,
-                down,
-            });
-            // Both sides of a modifier share one virtual key.
-            if !down && self.held.values().any(|&vk| vk == vkey) {
-                self.pending.push(InputUpdate::Held(vkey));
+                self.press(code, KeyAction::Down);
+                if self.held.contains_key(&code)
+                    && self.map.as_ref().map_or(
+                        !matches!(
+                            code,
+                            29 | 42 | 54 | 56 | 58 | 69 | 70 | 97 | 100 | 125 | 126
+                        ),
+                        |map| map.repeats(code + 8),
+                    )
+                {
+                    self.repeating = Some((code, now + self.delay, 0));
+                }
+            } else if let Some(key) = self.held.remove(&code) {
+                if self.repeating.is_some_and(|r| r.0 == code) {
+                    self.repeating = None;
+                }
+                self.pending.push(InputUpdate::Keyboard(HostKey {
+                    action: KeyAction::Up,
+                    ..key
+                }));
             }
         }
+    }
+
+    #[cfg(test)]
+    fn test_key(vkey: u16, scan: u16, down: bool) -> VirtualWindowEvent {
+        VirtualWindowEvent::Keyboard(HostKey::new(
+            vkey,
+            scan,
+            if down { KeyAction::Down } else { KeyAction::Up },
+        ))
+    }
+
+    #[cfg(test)]
+    fn reset_event() -> VirtualWindowEvent {
+        VirtualWindowEvent::Keyboard(HostKey::new(0, 0, KeyAction::Reset))
     }
 
     unsafe extern "C" fn wl_on_kb_enter(
@@ -3712,13 +4687,17 @@ mod os_window {
         }
         st.focus.keyboard = KeyboardFocus::Inside;
         st.update_focus();
+        st.keys.signal(KeyAction::Layout);
         if keys.data.is_null() || keys.size % size_of::<u32>() != 0 {
             return;
         }
-        // The array is borrowed from libwayland for this callback only.
+        // The effective group follows enter. Retain only the codes until
+        // modifiers (or a key from a nonconforming server) completes the snapshot.
+        // SAFETY: libwayland supplies size readable bytes for this callback.
         let count = keys.size / size_of::<u32>();
-        st.keys
-            .enter((0..count).map(|i| keys.data.cast::<u32>().add(i).read_unaligned()));
+        st.keys.snapshot = (0..count.min(256))
+            .map(|i| unsafe { keys.data.cast::<u32>().add(i).read_unaligned() })
+            .collect();
     }
 
     unsafe extern "C" fn wl_on_kb_leave(
@@ -3746,6 +4725,10 @@ mod os_window {
             if st.keyboard != keyboard || st.focus.keyboard != KeyboardFocus::Inside {
                 return;
             }
+            if state > 1 {
+                return;
+            }
+            st.keys.restore_snapshot();
             // The normal key transition still reaches the guest.
             if key == 1 && state != 0 {
                 st.cancel_lock();
@@ -3788,14 +4771,7 @@ mod os_window {
         unregister_virtual_hwnd(hwnd);
         assert!(!stuck, "W still down after focus loss");
         assert_eq!(mouse, i16::MIN);
-        assert_eq!(
-            events,
-            vec![VirtualWindowEvent::Key {
-                vkey: 0x57,
-                scan_code: 17,
-                down: false
-            }]
-        );
+        assert_eq!(events, vec![test_key(0x57, 17, false), reset_event()]);
     }
 
     #[test]
@@ -3816,7 +4792,11 @@ mod os_window {
             );
         }
         assert!(virtual_hwnd_key_down(Some(hwnd), 0x10));
-        assert!(drain_virtual_hwnd_events(hwnd).is_empty());
+        let held = drain_virtual_hwnd_events(hwnd);
+        assert_eq!(held.len(), 3);
+        assert!(held
+            .iter()
+            .all(|e| matches!(e,VirtualWindowEvent::Keyboard(k) if k.action==KeyAction::Held)));
         assert!(!kb.should_close);
         kb.key(42, false);
         push_virtual_hwnd_events(hwnd, &kb.pending, None, false);
@@ -3831,21 +4811,68 @@ mod os_window {
         }
         let events = drain_virtual_hwnd_events(hwnd);
         unregister_virtual_hwnd(hwnd);
-        let key = |vkey, scan_code, down| VirtualWindowEvent::Key {
-            vkey,
-            scan_code,
-            down,
-        };
+        let key = test_key;
         assert_eq!(
             events,
             vec![
-                key(0x10, 42, false),
+                key(0xa0, 42, false),
                 key(0x57, 17, true),
                 key(0x1b, 1, false),
                 key(0x57, 17, false),
-                key(0x10, 54, false),
+                key(0xa1, 54, false),
+                reset_event(),
+                reset_event(),
             ]
         );
+    }
+
+    #[test]
+    fn wayland_keyboard_reentry_drops_only_previous_focus_press_edges() {
+        let [hwnd, other] = [0xff00_574c_0190, 0xff00_574c_0191];
+        let codes = [30, 42, 97, 56];
+        let vkeys = [65, 0xa0, 0xa3, 0xa4, 16, 17, 18];
+        for boundary in ["leave", "hide", "replace"] {
+            let mut keys = WaylandKeyboard::default();
+            for code in codes {
+                keys.key(code, true);
+                keys.key(code, false);
+            }
+            for h in [hwnd, other] {
+                register_virtual_hwnd(h, "focus", 100, 100, false);
+                push_virtual_hwnd_events(h, &keys.pending, None, false);
+            }
+            push_virtual_hwnd_mouse(hwnd, &[(0x201, MK_LBUTTON, 0, 0)]);
+            keys.pending.clear();
+            match boundary {
+                "leave" => keys.leave(),
+                "hide" => {
+                    set_visible(hwnd, false);
+                    set_visible(hwnd, true);
+                }
+                _ => {
+                    attach_headless_hwnd_bridge(hwnd).unwrap();
+                }
+            }
+            keys.enter(codes);
+            push_virtual_hwnd_events(hwnd, &keys.pending, None, false);
+            let events = drain_virtual_hwnd_events(hwnd);
+            let current = vkeys.map(|vk| virtual_hwnd_async_key_state(Some(hwnd), vk));
+            let taps = vkeys.map(|vk| virtual_hwnd_async_key_state(Some(other), vk));
+            let mouse = virtual_hwnd_async_key_state(Some(hwnd), 1);
+            unregister_virtual_hwnd(hwnd);
+            unregister_virtual_hwnd(other);
+            assert_eq!(current, [i16::MIN; 7], "{boundary}");
+            assert_eq!(taps, [1; 7], "{boundary}");
+            assert_eq!(mouse, i16::MIN | 1);
+            let after = events.iter().skip_while(|e| **e != reset_event()).skip(1);
+            let actions: Vec<_> = after
+                .filter_map(|e| match e {
+                    VirtualWindowEvent::Keyboard(k) => Some(k.action),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actions, [KeyAction::Held; 4]);
+        }
     }
 
     #[test]
@@ -3874,16 +4901,35 @@ mod os_window {
         depressed: u32,
         latched: u32,
         locked: u32,
-        _: u32,
+        group: u32,
     ) {
         // SAFETY: the keyboard listener borrows the live state during dispatch.
         let st = unsafe { &mut *data.cast::<WaylandState>() };
         if st.keyboard == keyboard && st.focus.keyboard == KeyboardFocus::Inside {
-            st.mouse.set_wayland_modifiers(depressed, latched, locked);
+            st.keys.modifiers([depressed, latched, locked, group]);
+            st.keys.restore_snapshot();
+            if let Some(map) = &st.keys.map {
+                st.mouse.hwheel_modifiers = (u32::from(map.active(c"Shift")) * MK_SHIFT)
+                    | (u32::from(map.active(c"Control")) * MK_CONTROL);
+            } else {
+                st.mouse.set_wayland_modifiers(depressed, latched, locked);
+            }
         }
     }
 
-    unsafe extern "C" fn wl_on_kb_repeat(_: *mut c_void, _: *mut c_void, _: i32, _: i32) {}
+    unsafe extern "C" fn wl_on_kb_repeat(
+        data: *mut c_void,
+        keyboard: *mut c_void,
+        rate: i32,
+        delay: i32,
+    ) {
+        // SAFETY: the live listener owns the boxed state for this dispatch.
+        if let Some(st) = unsafe { data.cast::<WaylandState>().as_mut() } {
+            if st.keyboard == keyboard && st.seat_ver >= 4 {
+                st.keys.configure_repeat(rate, delay, Instant::now());
+            }
+        }
+    }
 
     unsafe extern "C" fn xdg_on_ping(data: *mut c_void, wm_base: *mut c_void, serial: u32) {
         if data.is_null() {
@@ -4303,11 +5349,11 @@ mod os_window {
                     }
                     failed |= (self.state.fns.display_dispatch_pending)(self.display) < 0;
                 }
-                if failed && !self.state.should_close {
-                    self.state.drop_seat();
-                    self.state.should_close = true;
+                if failed {
+                    self.state.disconnect_input();
                 }
             }
+            self.state.keys.tick(Instant::now());
             self.flush_output();
             let resized_to = if self.state.resized {
                 self.state.resized = false;
@@ -4343,6 +5389,13 @@ mod os_window {
             }
         }
 
+        fn discard_keyboard(&mut self) {
+            self.state.keys.discard();
+        }
+        fn keyboard_snapshot(&self) -> Option<HostKey> {
+            (self.state.focus.keyboard == KeyboardFocus::Inside)
+                .then(|| xkb::signal(self.state.keys.map.as_ref(), KeyAction::Layout))
+        }
         fn take_input_updates(&mut self) -> Vec<InputUpdate> {
             std::mem::take(&mut self.state.keys.pending)
         }
@@ -4421,6 +5474,7 @@ mod os_window {
         hwnd: u64,
         inner: Box<dyn NativeOsWindow>,
         close_forwarded: bool,
+        epoch: u64,
     }
 
     impl NativeOsWindow for VirtualHwndBridgeWindow {
@@ -4453,7 +5507,30 @@ mod os_window {
             {
                 self.inner.set_title(&new_title);
             }
+            let (epoch, active) = virtual_hwnds()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&self.hwnd)
+                .filter(|e| Arc::ptr_eq(&e.bridge, &self.bridge))
+                .map_or((0, false), |e| {
+                    (e.epoch, e.visible && e.width != 0 && e.height != 0)
+                });
+            // Consume a visibility change only on reactivation. Restoring a
+            // zero extent does not itself advance the epoch. Sample before
+            // dispatch so the first new key sees the correct group and LEDs.
+            let resume = if active && self.epoch != epoch {
+                self.inner.discard_keyboard();
+                self.epoch = epoch;
+                self.inner.keyboard_snapshot()
+            } else {
+                None
+            };
             let ev = self.inner.poll_events();
+            if !active {
+                // Capture presses first observed while hidden, even if a
+                // nonzero extent restores the window without a new epoch.
+                self.inner.discard_keyboard();
+            }
             let keys = self.inner.take_input_updates();
             let mouse = self.inner.take_mouse_events();
             let order = self.inner.take_input_order();
@@ -4468,9 +5545,29 @@ mod os_window {
                 .filter(|e| Arc::ptr_eq(&e.bridge, &self.bridge))
             {
                 entry.lock_inhibited |= inhibited;
+                let accept_keys = active && epoch == entry.epoch;
+                if let Some(snapshot) = resume.filter(|_| accept_keys) {
+                    // A native leave or replacement map before any make
+                    // supersedes the pre-dispatch snapshot.
+                    let first = keys.iter().find_map(|update| match update {
+                        InputUpdate::Keyboard(k) if k.action != KeyAction::Locks => Some(k.action),
+                        _ => None,
+                    });
+                    if !matches!(first, Some(KeyAction::Reset | KeyAction::Layout)) {
+                        push_events(entry, &[InputUpdate::Keyboard(snapshot)], None, false);
+                    }
+                }
                 order.dispatch(&keys, &mouse, |mouse, keys| {
                     push_mouse(entry, mouse);
-                    push_events(entry, keys, None, false);
+                    if accept_keys {
+                        push_events(entry, keys, None, false);
+                    } else {
+                        for item in keys {
+                            if !matches!(item, InputUpdate::Keyboard(_)) {
+                                push_events(entry, std::slice::from_ref(item), None, false);
+                            }
+                        }
+                    }
                 });
                 let new_close = ev.should_close && !self.close_forwarded;
                 self.close_forwarded |= ev.should_close;
@@ -4538,6 +5635,7 @@ mod os_window {
                 hwnd,
                 inner: Box::new(inner),
                 close_forwarded: false,
+                epoch: 0,
             }
         };
         let mut old = attach(TestWindow::default());
@@ -4618,6 +5716,7 @@ mod os_window {
                 hwnd,
                 inner: Box::new(inner),
                 close_forwarded: false,
+                epoch: 0,
             }
         };
         let old_inner = ResizeTestWindow::new();
@@ -4655,7 +5754,7 @@ mod os_window {
 
     impl Drop for VirtualHwndBridgeWindow {
         fn drop(&mut self) {
-            if self.inner.platform() == WsiPlatform::LinuxWayland {
+            {
                 let mut map = virtual_hwnds()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4663,7 +5762,11 @@ mod os_window {
                     .get_mut(&self.hwnd)
                     .filter(|e| Arc::ptr_eq(&e.bridge, &self.bridge))
                 {
-                    entry.events.push_back(VirtualWindowEvent::PointerFocus {
+                    entry.reset_keyboard();
+                    if self.inner.platform() != WsiPlatform::LinuxWayland {
+                        return;
+                    }
+                    entry.queue(VirtualWindowEvent::PointerFocus {
                         focused: false,
                         relative: false,
                     });
@@ -4789,6 +5892,7 @@ mod os_window {
             hwnd: hwnd_u64,
             inner,
             close_forwarded: false,
+            epoch: 0,
         }))
     }
 
@@ -7137,9 +8241,55 @@ fn finalize_capture(
     })
 }
 
+/// Ordered host keyboard transitions. Held restores polling state silently.
+/// Reset ends a focus epoch. Layout invalidates a pending composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Down,
+    Up,
+    Repeat,
+    Held,
+    Reset,
+    Layout,
+    Locks,
+}
+
+/// Copy the translation inputs at dispatch time, before later modifier changes.
+/// Scan includes its E0/E1 prefix. Layout is a LANGID, zero for fallback,
+/// or u16::MAX for a usable host map without a matching Windows layout.
+/// Low lock bits are Caps, Num, Scroll. Dead text is the spacing accent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostKey {
+    pub vkey: u16,
+    pub scan: u16,
+    pub action: KeyAction,
+    pub layout: u16,
+    pub text: Option<char>,
+    pub dead: bool,
+    pub altgr: bool,
+    pub locks: u8,
+}
+
+#[cfg(target_os = "linux")]
+impl HostKey {
+    fn new(vkey: u16, scan: u16, action: KeyAction) -> Self {
+        Self {
+            vkey,
+            scan,
+            action,
+            layout: 0,
+            text: None,
+            dead: false,
+            altgr: false,
+            locks: 0,
+        }
+    }
+}
+
 /// Events forwarded from a Linux Wayland/XCB surface or swapchain auto-close into guest `PeekMessageW`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtualWindowEvent {
+    Keyboard(HostKey),
     CloseRequested,
     Resized {
         width: u32,
@@ -7428,6 +8578,28 @@ pub fn linux_virtual_hwnd_cursor_pos() -> (i32, i32) {
     {
         (0, 0)
     }
+}
+
+/// Drain selected HWNDs in host publication order, leaving other sessions untouched.
+#[must_use]
+pub fn drain_linux_virtual_input_events(hwnds: &[u64]) -> Vec<(u64, VirtualWindowEvent)> {
+    #[cfg(target_os = "linux")]
+    {
+        os_window::input_events(hwnds)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = hwnds;
+        Vec::new()
+    }
+}
+
+/// End the keyboard focus epoch on guest hide or minimize.
+pub fn set_linux_virtual_hwnd_keyboard_visible(hwnd: u64, visible: bool) {
+    #[cfg(target_os = "linux")]
+    os_window::set_visible(hwnd, visible);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (hwnd, visible);
 }
 
 /// Drains pending OS surface events (close, resize, key transitions) for a Linux virtual `HWND`.
