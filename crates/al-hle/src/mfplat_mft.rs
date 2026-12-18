@@ -10,6 +10,10 @@ use crate::d3d12_com::{
     Guid, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN,
     S_OK,
 };
+use crate::mfplat_aac::{
+    encode_aac_pcm_f64, parse_aac_user_data, AacDecoder, AacOutputFormat, AdtsFrameHeader,
+    AudioSpecificConfig, MF_AUDIO_FORMAT_RAW_AAC1,
+};
 use crate::mfplat_com::{
     alloc_mf_com, co_task_alloc, com_query_interface_raw, com_vtable_slot, default_mf_platform,
     init_attrs_vtable, init_out_ptr, is_valid_guest_mut_ptr, is_valid_guest_ptr,
@@ -191,6 +195,14 @@ pub const CLSID_AL_VORBIS_DECODER_MFT: Guid = Guid::new(
     0x564f,
     0x5242,
     [0x80, 0x00, 0x41, 0x4c, 0x56, 0x4f, 0x52, 0x01],
+);
+
+/// Built-in CLSID for AnotherLayer AAC-LC Audio Decoder MFT.
+pub const CLSID_AL_AAC_DECODER_MFT: Guid = Guid::new(
+    0x414c_4d46,
+    0x4141,
+    0x434c,
+    [0x80, 0x00, 0x41, 0x4c, 0x41, 0x41, 0x43, 0x01],
 );
 
 // MFT Enum Flags (`mfapi.h`).
@@ -686,6 +698,7 @@ enum BuiltinMftKind {
     FlacDecoder,
     Mp3Decoder,
     VorbisDecoder,
+    AacDecoder,
 }
 
 #[derive(Debug, Clone)]
@@ -725,6 +738,17 @@ const VORBIS_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[MftRegisterTypeInfo {
     guid_subtype: MF_AUDIO_FORMAT_VORBIS,
 }];
 
+const AAC_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[
+    MftRegisterTypeInfo {
+        guid_major_type: MF_MEDIA_TYPE_AUDIO,
+        guid_subtype: MF_AUDIO_FORMAT_AAC,
+    },
+    MftRegisterTypeInfo {
+        guid_major_type: MF_MEDIA_TYPE_AUDIO,
+        guid_subtype: MF_AUDIO_FORMAT_RAW_AAC1,
+    },
+];
+
 const BUILTIN_MFTS: &[RegisteredMftEntry] = &[
     RegisteredMftEntry {
         kind: BuiltinMftKind::PcmConverter,
@@ -760,6 +784,15 @@ const BUILTIN_MFTS: &[RegisteredMftEntry] = &[
         flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
         friendly_name: "AnotherLayer Vorbis Audio Decoder MFT",
         input_types: VORBIS_DEC_INPUT_TYPES,
+        output_types: PCM_MFT_TYPES,
+    },
+    RegisteredMftEntry {
+        kind: BuiltinMftKind::AacDecoder,
+        clsid: CLSID_AL_AAC_DECODER_MFT,
+        category: MFT_CATEGORY_AUDIO_DECODER,
+        flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
+        friendly_name: "AnotherLayer AAC-LC Audio Decoder MFT",
+        input_types: AAC_DEC_INPUT_TYPES,
         output_types: PCM_MFT_TYPES,
     },
 ];
@@ -889,6 +922,15 @@ struct QueuedMftSample {
     duration_100ns: i64,
 }
 
+#[derive(Debug, Clone)]
+struct AacMftInputFormat {
+    subtype: Guid,
+    channels: u16,
+    sample_rate: u32,
+    config: Option<AudioSpecificConfig>,
+    user_data: Option<Vec<u8>>,
+}
+
 #[derive(Debug)]
 struct TransformInner {
     pcm_in: Option<PcmAudioFormat>,
@@ -901,6 +943,9 @@ struct TransformInner {
     vorbis_in: Option<VorbisMftInputFormat>,
     vorbis_out: Option<PcmAudioFormat>,
     vorbis_state: VorbisMftState,
+    aac_in: Option<AacMftInputFormat>,
+    aac_out: Option<PcmAudioFormat>,
+    aac_decoder: Option<AacDecoder>,
     queued: Option<QueuedMftSample>,
 }
 
@@ -934,6 +979,9 @@ impl MfTransformState {
                 vorbis_in: None,
                 vorbis_out: None,
                 vorbis_state: VorbisMftState::default(),
+                aac_in: None,
+                aac_out: None,
+                aac_decoder: None,
                 queued: None,
             }),
             tracker,
@@ -954,7 +1002,133 @@ impl MfTransformState {
         if let Some(dec) = &mut guard.vorbis_state.decoder {
             dec.reset();
         }
+        if let Some(dec) = &mut guard.aac_decoder {
+            dec.reset();
+        }
     }
+}
+
+fn parse_aac_input_media_type(
+    store: &MfAttributesStore,
+) -> Result<(AacMftInputFormat, Option<AacDecoder>), i32> {
+    let major = store
+        .get_guid(MF_MT_MAJOR_TYPE)
+        .map_err(|_| MF_E_INVALIDMEDIATYPE)?;
+    if major != MF_MEDIA_TYPE_AUDIO {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let subtype = store
+        .get_guid(MF_MT_SUBTYPE)
+        .map_err(|_| MF_E_INVALIDMEDIATYPE)?;
+    if subtype != MF_AUDIO_FORMAT_AAC && subtype != MF_AUDIO_FORMAT_RAW_AAC1 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let mut parsed_cfg = None;
+    let mut user_data = None;
+    if let Ok(blob) = store.get_blob(MF_MT_USER_DATA) {
+        if !blob.is_empty() {
+            let (_payload_type, asc) = parse_aac_user_data(&blob)?;
+            parsed_cfg = Some(asc);
+            user_data = Some(blob);
+        }
+    }
+    let channels = match store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
+        Ok(c) => u16::try_from(c).map_err(|_| MF_E_INVALIDMEDIATYPE)?,
+        Err(_) => parsed_cfg.as_ref().map_or(2, |c| c.channels),
+    };
+    let sample_rate = store
+        .get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND)
+        .ok()
+        .or_else(|| parsed_cfg.as_ref().map(|c| c.sample_rate))
+        .unwrap_or(48_000);
+    if channels == 0 || channels > 6 || sample_rate == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let config = match parsed_cfg {
+        Some(c) => Some(c),
+        None => AudioSpecificConfig::from_params(sample_rate, channels).ok(),
+    };
+    let dec = config.clone().map(AacDecoder::new);
+    Ok((
+        AacMftInputFormat {
+            subtype,
+            channels,
+            sample_rate,
+            config,
+            user_data,
+        },
+        dec,
+    ))
+}
+
+fn decode_aac_mft_packet(
+    bytes: &[u8],
+    dec_opt: &mut Option<AacDecoder>,
+    in_fmt: &AacMftInputFormat,
+    out_fmt: PcmAudioFormat,
+) -> Result<(Vec<u8>, i64), i32> {
+    if bytes.is_empty() {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
+    let mut all_f64 = Vec::new();
+    let mut active_rate = in_fmt.sample_rate;
+    let mut active_ch = in_fmt.channels;
+
+    // Handle ADTS-framed samples (one or more ADTS frames) or raw AAC raw_data_block.
+    if bytes.len() >= 7 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0 {
+        if let Ok(first_hdr) = AdtsFrameHeader::parse(bytes) {
+            if first_hdr.frame_length <= bytes.len() {
+                let mut pos = 0usize;
+                while pos + 7 <= bytes.len() {
+                    let hdr = AdtsFrameHeader::parse(&bytes[pos..])?;
+                    let frame_end = pos.saturating_add(hdr.frame_length);
+                    if frame_end > bytes.len() {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    let cfg = hdr.to_audio_specific_config()?;
+                    active_rate = cfg.sample_rate;
+                    active_ch = cfg.channels;
+                    let need_reinit = dec_opt.as_ref().map_or(true, |d| {
+                        d.config().sample_rate != cfg.sample_rate
+                            || d.config().channels != cfg.channels
+                    });
+                    if need_reinit {
+                        *dec_opt = Some(AacDecoder::new(cfg));
+                    }
+                    let dec = dec_opt.as_mut().expect("initialized");
+                    let raw = &bytes[pos + hdr.header_bytes..frame_end];
+                    let samples = dec.decode_raw_data_block_f64(raw)?;
+                    all_f64.extend_from_slice(&samples);
+                    pos = frame_end;
+                }
+            }
+        }
+    }
+
+    if all_f64.is_empty() {
+        if dec_opt.is_none() {
+            let cfg = match &in_fmt.config {
+                Some(c) => c.clone(),
+                None => AudioSpecificConfig::from_params(in_fmt.sample_rate, in_fmt.channels)?,
+            };
+            *dec_opt = Some(AacDecoder::new(cfg));
+        }
+        let dec = dec_opt.as_mut().expect("initialized");
+        active_rate = dec.config().sample_rate;
+        active_ch = dec.config().channels;
+        all_f64 = dec.decode_raw_data_block_f64(bytes)?;
+    }
+
+    let f32_bytes = encode_aac_pcm_f64(&all_f64, AacOutputFormat::Float32);
+    let src_fmt = PcmAudioFormat {
+        encoding: PcmSampleEncoding::F32,
+        channels: active_ch,
+        sample_rate: active_rate,
+    };
+    let converted = convert_pcm_bytes(&f32_bytes, src_fmt, out_fmt)?;
+    let frames = all_f64.len() / usize::from(active_ch).max(1);
+    let dur = ((frames as u128 * 10_000_000u128) / u128::from(out_fmt.sample_rate)) as i64;
+    Ok((converted, dur))
 }
 
 fn parse_vorbis_input_media_type(
@@ -1931,6 +2105,22 @@ unsafe fn mf_mft_get_input_available_type_impl(
                 }
             }
         }
+        BuiltinMftKind::AacDecoder => {
+            let subtype = match dw_type_index {
+                0 => MF_AUDIO_FORMAT_AAC,
+                1 => MF_AUDIO_FORMAT_RAW_AAC1,
+                _ => return MF_E_NO_MORE_TYPES,
+            };
+            for hr in [
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO),
+                store.set_guid(MF_MT_SUBTYPE, subtype),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ] {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -2071,6 +2261,42 @@ unsafe fn mf_mft_get_output_available_type_impl(
                 return hr;
             }
         }
+        BuiltinMftKind::AacDecoder => {
+            let aac_in = {
+                let guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.aac_in.clone()
+            };
+            let Some(in_fmt) = aac_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            let candidates = [
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::I16,
+                    channels: in_fmt.channels,
+                    sample_rate: in_fmt.sample_rate,
+                },
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::F32,
+                    channels: in_fmt.channels,
+                    sample_rate: in_fmt.sample_rate,
+                },
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::I32,
+                    channels: in_fmt.channels,
+                    sample_rate: in_fmt.sample_rate,
+                },
+            ];
+            let Some(&fmt) = candidates.get(dw_type_index as usize) else {
+                return MF_E_NO_MORE_TYPES;
+            };
+            let hr = fmt.populate_media_type(&store);
+            if hr != S_OK {
+                return hr;
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -2102,6 +2328,8 @@ unsafe fn mf_mft_set_input_type_impl(
             guard.mp3_decoder.reset();
             guard.vorbis_in = None;
             guard.vorbis_state = VorbisMftState::default();
+            guard.aac_in = None;
+            guard.aac_decoder = None;
             guard.queued = None;
         }
         return S_OK;
@@ -2168,6 +2396,20 @@ unsafe fn mf_mft_set_input_type_impl(
                 };
             }
         }
+        BuiltinMftKind::AacDecoder => {
+            let (fmt, dec) = match parse_aac_input_media_type(store) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
+            if !test_only {
+                let mut guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.aac_in = Some(fmt);
+                guard.aac_decoder = dec;
+            }
+        }
     }
     S_OK
 }
@@ -2195,6 +2437,7 @@ unsafe fn mf_mft_set_output_type_impl(
             guard.flac_out = None;
             guard.mp3_out = None;
             guard.vorbis_out = None;
+            guard.aac_out = None;
         }
         return S_OK;
     }
@@ -2249,6 +2492,17 @@ unsafe fn mf_mft_set_output_type_impl(
             }
             if !test_only {
                 guard.vorbis_out = Some(fmt);
+            }
+        }
+        BuiltinMftKind::AacDecoder => {
+            let Some(in_fmt) = &guard.aac_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            if fmt.channels != in_fmt.channels || fmt.sample_rate != in_fmt.sample_rate {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+            if !test_only {
+                guard.aac_out = Some(fmt);
             }
         }
     }
@@ -2339,6 +2593,28 @@ unsafe fn mf_mft_get_input_current_type_impl(
                 }
             }
         }
+        BuiltinMftKind::AacDecoder => {
+            let Some(fmt) = &guard.aac_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            for hr in [
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO),
+                store.set_guid(MF_MT_SUBTYPE, fmt.subtype),
+                store.set_u32(MF_MT_AUDIO_NUM_CHANNELS, u32::from(fmt.channels)),
+                store.set_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND, fmt.sample_rate),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ] {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+            if let Some(blob) = &fmt.user_data {
+                let hr = store.set_blob(MF_MT_USER_DATA, blob);
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -2369,6 +2645,7 @@ unsafe fn mf_mft_get_output_current_type_impl(
             BuiltinMftKind::FlacDecoder => guard.flac_out,
             BuiltinMftKind::Mp3Decoder => guard.mp3_out,
             BuiltinMftKind::VorbisDecoder => guard.vorbis_out,
+            BuiltinMftKind::AacDecoder => guard.aac_out,
         }
     };
     let Some(fmt) = fmt_opt else {
@@ -2472,6 +2749,9 @@ unsafe fn mf_mft_process_message_impl(
             if let Some(dec) = &mut guard.vorbis_state.decoder {
                 dec.reset();
             }
+            if let Some(dec) = &mut guard.aac_decoder {
+                dec.reset();
+            }
             S_OK
         }
         MFT_MESSAGE_COMMAND_DRAIN
@@ -2508,6 +2788,7 @@ unsafe fn mf_mft_process_input_impl(
         BuiltinMftKind::FlacDecoder => guard.flac_in.is_some() && guard.flac_out.is_some(),
         BuiltinMftKind::Mp3Decoder => guard.mp3_in.is_some() && guard.mp3_out.is_some(),
         BuiltinMftKind::VorbisDecoder => guard.vorbis_in.is_some() && guard.vorbis_out.is_some(),
+        BuiltinMftKind::AacDecoder => guard.aac_in.is_some() && guard.aac_out.is_some(),
     };
     if !types_set {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -2562,6 +2843,7 @@ unsafe fn mf_mft_process_output_impl(
             BuiltinMftKind::VorbisDecoder => {
                 guard.vorbis_in.is_some() && guard.vorbis_out.is_some()
             }
+            BuiltinMftKind::AacDecoder => guard.aac_in.is_some() && guard.aac_out.is_some(),
         };
         if !types_set {
             return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -2632,6 +2914,22 @@ unsafe fn mf_mft_process_output_impl(
                     &in_fmt,
                     out_fmt,
                 ) {
+                    Ok((out, dec_dur)) => {
+                        let dur = if queued.duration_100ns > 0 {
+                            queued.duration_100ns
+                        } else {
+                            dec_dur
+                        };
+                        (out, queued.timestamp_100ns, dur)
+                    }
+                    Err(hr) => return hr,
+                }
+            }
+            BuiltinMftKind::AacDecoder => {
+                let in_fmt = guard.aac_in.clone().expect("checked above");
+                let out_fmt = guard.aac_out.expect("checked above");
+                match decode_aac_mft_packet(&queued.bytes, &mut guard.aac_decoder, &in_fmt, out_fmt)
+                {
                     Ok((out, dec_dur)) => {
                         let dur = if queued.duration_100ns > 0 {
                             queued.duration_100ns
@@ -4156,12 +4454,13 @@ mod tests {
                 ),
                 S_OK
             );
-            assert_eq!(n_clsids, 4);
+            assert_eq!(n_clsids, 5);
             let clsid_slice = std::slice::from_raw_parts(clsids, n_clsids as usize);
             assert!(clsid_slice.contains(&CLSID_AL_PCM_CONVERTER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_FLAC_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_MP3_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_VORBIS_DECODER_MFT));
+            assert!(clsid_slice.contains(&CLSID_AL_AAC_DECODER_MFT));
             mf_task_mem_free(clsids.cast());
         }
         assert_eq!(plat.active_object_count(), 0);
@@ -4566,6 +4865,122 @@ mod tests {
             mft_rel(vmft);
             act_rel(act_v);
             mf_task_mem_free(vorb_acts.cast());
+
+            // 5. AAC-LC Decoder MFT enumeration, HEAACWAVEINFO + raw ASC + ADTS decode, and flush.
+            let aac_blk = crate::mfplat_aac::tests::build_synthetic_aac_raw_block(
+                true, false, 175, 10, 20, false,
+            );
+            let aac_adts = crate::mfplat_aac::tests::encode_adts_frame(3, 2, true, &aac_blk);
+            let mut heaac_ud = [0u8; 14];
+            heaac_ud[12] = 0x11;
+            heaac_ud[13] = 0x90; // 48kHz stereo AAC-LC ASC
+
+            let aac_filter = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_AUDIO,
+                guid_subtype: MF_AUDIO_FORMAT_AAC,
+            };
+            let mut aac_acts = ptr::null_mut();
+            let mut aac_cnt = 0;
+            assert_eq!(
+                mft_enum_ex_with_platform(
+                    &plat,
+                    MFT_CATEGORY_AUDIO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    &aac_filter,
+                    ptr::null(),
+                    &mut aac_acts,
+                    &mut aac_cnt,
+                ),
+                S_OK
+            );
+            assert_eq!(aac_cnt, 1);
+            let act_a = *aac_acts;
+            let get_a_clsid: FnGetGuid = vslot(act_a, 10);
+            let mut a_clsid = ZERO_GUID;
+            assert_eq!(
+                get_a_clsid(act_a, &MFT_TRANSFORM_CLSID_ATTRIBUTE, &mut a_clsid),
+                S_OK
+            );
+            assert_eq!(a_clsid, CLSID_AL_AAC_DECODER_MFT);
+
+            let act_a_act: FnActActivate = vslot(act_a, 33);
+            let mut amft_raw = ptr::null_mut();
+            assert_eq!(act_a_act(act_a, &IID_IMF_TRANSFORM, &mut amft_raw), S_OK);
+            let amft: *mut MfComObject = amft_raw.cast();
+
+            let mut ain_mt = ptr::null_mut();
+            assert_eq!(plat.create_media_type(&mut ain_mt), S_OK);
+            assert_eq!(
+                set_guid(ain_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO),
+                S_OK
+            );
+            assert_eq!(set_guid(ain_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_AAC), S_OK);
+            assert_eq!(
+                set_blob(
+                    ain_mt,
+                    &MF_MT_USER_DATA,
+                    heaac_ud.as_ptr(),
+                    heaac_ud.len() as u32
+                ),
+                S_OK
+            );
+
+            let aset_in: FnMftSetType = vslot(amft, 15);
+            let aavail_out: FnMftAvailType = vslot(amft, 14);
+            let aset_out: FnMftSetType = vslot(amft, 16);
+            let aproc_msg: FnMftProcMsg = vslot(amft, 23);
+            let aproc_in: FnMftProcIn = vslot(amft, 24);
+            let aproc_out: FnMftProcOut = vslot(amft, 25);
+
+            assert_eq!(aset_in(amft, 0, ain_mt, 0), S_OK);
+            // Output type index 1 = Float32
+            let mut aout_mt = ptr::null_mut();
+            assert_eq!(aavail_out(amft, 0, 1, &mut aout_mt), S_OK);
+            assert_eq!(aset_out(amft, 0, aout_mt, 0), S_OK);
+
+            // Raw AAC block input
+            let asmp_raw = make_sample_with_bytes(&plat, &aac_blk, 0);
+            assert_eq!(aproc_in(amft, 0, asmp_raw, 0), S_OK);
+            let mut aout_buf = MftOutputDataBuffer {
+                dw_stream_id: 0,
+                p_sample: ptr::null_mut(),
+                dw_status: 0,
+                p_events: ptr::null_mut(),
+            };
+            assert_eq!(aproc_out(amft, 0, 1, &mut aout_buf, &mut status), S_OK);
+            let aac_f32 = read_sample_bytes(aout_buf.p_sample);
+            assert_eq!(aac_f32.len(), 1024 * 2 * 4);
+            assert!(aac_f32.iter().any(|&b| b != 0));
+            smp_rel(aout_buf.p_sample);
+
+            // Flush & ADTS-framed input via MEDIASUBTYPE_RAW_AAC1
+            assert_eq!(aproc_msg(amft, MFT_MESSAGE_COMMAND_FLUSH, 0), S_OK);
+            assert_eq!(
+                set_guid(ain_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_RAW_AAC1),
+                S_OK
+            );
+            assert_eq!(aset_in(amft, 0, ain_mt, 0), S_OK);
+            let mut aout_i16_mt = ptr::null_mut();
+            assert_eq!(aavail_out(amft, 0, 0, &mut aout_i16_mt), S_OK);
+            assert_eq!(aset_out(amft, 0, aout_i16_mt, 0), S_OK);
+            rel_mt(aout_i16_mt);
+
+            let asmp_adts = make_sample_with_bytes(&plat, &aac_adts, 0);
+            assert_eq!(aproc_in(amft, 0, asmp_adts, 0), S_OK);
+            aout_buf.p_sample = ptr::null_mut();
+            assert_eq!(aproc_out(amft, 0, 1, &mut aout_buf, &mut status), S_OK);
+            let aac_i16 = read_sample_bytes(aout_buf.p_sample);
+            assert_eq!(aac_i16.len(), 1024 * 2 * 2);
+            assert!(aac_i16.iter().any(|&b| b != 0));
+
+            smp_rel(asmp_raw);
+            smp_rel(asmp_adts);
+            smp_rel(aout_buf.p_sample);
+            rel_mt(ain_mt);
+            rel_mt(aout_mt);
+            mft_rel(amft);
+            act_rel(act_a);
+            mf_task_mem_free(aac_acts.cast());
         }
         assert_eq!(plat.active_object_count(), 0);
     }

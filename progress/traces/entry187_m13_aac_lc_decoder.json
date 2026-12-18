@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "entry": 187,
+  "milestone": "M13",
+  "run_id": "entry187-m13-aac-lc-decoder",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry187-m13-aac-lc-decoder",
+  "base_commit": "192b83b",
+  "summary": "Built-from-scratch Rust ISO/IEC 14496-3 AAC-LC audio decoder (std-only) wired into raw ADTS .aac probing, MP4 mp4a decoding in IMFSourceReader (passthrough/PCM16/Float32 + seek pre-roll), and MFTEnumEx/IMFTransform (CLSID_AL_AAC_DECODER_MFT).",
+  "components": {
+    "mfplat_aac": {
+      "file": "crates/al-hle/src/mfplat_aac.rs",
+      "features": [
+        "Strict MSB-first AacBitReader with bounds checks and anti-OOM caps (zero panics on malformed/truncated input)",
+        "AudioSpecificConfig parser (AAC-LC objectType=2, explicit 24-bit sample rate, channelConfiguration 1..=6, GASpecificConfig 1024-sample frame length, HEAACWAVEINFO 12-byte prefix, and MP4 stsd/mp4a/esds extraction)",
+        "ADTS 7/9-byte frame header parser and raw .aac stream probe (frame index, sample rate, channels, duration estimate)",
+        "Full raw_data_block decoder (SCE, CPE, LFE, DSE/FIL skip, END) with ics_info, section_data, scale_factor_data (HCB_SF), pulse_data, TNS all-pole AR filter, spectral_data (HCB 1..=11 + escapes), inverse quantization, M/S & Intensity Stereo, PNS, O(N log N) IMDCT (N=256/2048), Sine & KBD windows, and overlap-add"
+      ]
+    },
+    "aac_source_reader": {
+      "files": [
+        "crates/al-hle/src/lib.rs",
+        "crates/al-hle/src/mfplat_com.rs"
+      ],
+      "features": [
+        "Wired raw ADTS .aac detection and MP4 mp4a AAC-LC streams through AacDecoder in IMFSourceReader",
+        "Supports SetCurrentMediaType switching between MFAudioFormat_AAC passthrough, MFAudioFormat_PCM, and MFAudioFormat_Float plus SetCurrentPosition seek reset/pre-roll"
+      ]
+    },
+    "aac_decoder_mft": {
+      "file": "crates/al-hle/src/mfplat_mft.rs",
+      "clsid": "CLSID_AL_AAC_DECODER_MFT (414C4D46-4141-434C-8000-414C41414301)",
+      "features": [
+        "Registered CLSID_AL_AAC_DECODER_MFT in BUILTIN_MFTS for MFAudioFormat_AAC and MEDIASUBTYPE_RAW_AAC1",
+        "Supports HEAACWAVEINFO, raw ASC, and ADTS-framed input decoding to I16, F32, or I32 PCM with MFT_MESSAGE_COMMAND_FLUSH"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_lib_tests": { "passed": 448, "failed": 0, "ignored": 0 },
+      "xtask_policy": "pass (478 files scanned)",
+      "xtask_devlog_check": "pass (47 progress/trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_lib_tests": { "passed": 485, "failed": 0, "ignored": 0 }
+    }
+  }
+}

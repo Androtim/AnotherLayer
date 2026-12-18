@@ -24,6 +24,7 @@ pub mod fidelityfx;
 pub mod input;
 pub mod input_win32;
 pub mod loader_hle;
+pub mod mfplat_aac;
 pub mod mfplat_adpcm;
 pub mod mfplat_avi;
 pub mod mfplat_com;

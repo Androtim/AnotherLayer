@@ -2365,6 +2365,7 @@ enum ParsedMediaSource {
     Ogg(crate::mfplat_ogg_flac::ParsedOgg),
     Avi(crate::mfplat_avi::ParsedAvi),
     Mp3(crate::mfplat_mp3::ParsedMp3),
+    AdtsAac(crate::mfplat_aac::ParsedAdtsAac),
 }
 
 fn parse_guid_le(slice: &[u8]) -> Guid {
@@ -2576,6 +2577,10 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
         return crate::mfplat_mp3::parse_mp3(bytes).map(ParsedMediaSource::Mp3);
     }
 
+    if crate::mfplat_aac::is_adts_aac_bytes(bytes) {
+        return crate::mfplat_aac::parse_adts_aac(bytes).map(ParsedMediaSource::AdtsAac);
+    }
+
     if is_compressed_media_signature(bytes) {
         return Err(MF_E_TOPO_CODEC_NOT_FOUND);
     }
@@ -2593,6 +2598,9 @@ struct StreamCursor {
     mp3_decoder: Option<(usize, crate::mfplat_mp3::Mp3Decoder)>,
     vorbis_fmt: Option<crate::mfplat_vorbis::VorbisOutputFormat>,
     vorbis_decoder: Option<(usize, crate::mfplat_vorbis::VorbisDecoder)>,
+    aac_fmt: Option<crate::mfplat_aac::AacOutputFormat>,
+    aac_config: Option<Result<crate::mfplat_aac::AudioSpecificConfig, i32>>,
+    aac_decoder: Option<(usize, crate::mfplat_aac::AacDecoder)>,
 }
 
 #[derive(Debug)]
@@ -2622,6 +2630,9 @@ impl MfSourceReaderState {
                 mp3_decoder: None,
                 vorbis_fmt: None,
                 vorbis_decoder: None,
+                aac_fmt: None,
+                aac_config: None,
+                aac_decoder: None,
             }],
             ParsedMediaSource::CompressedWav(cw) => vec![StreamCursor {
                 selected: true,
@@ -2633,6 +2644,9 @@ impl MfSourceReaderState {
                 mp3_decoder: None,
                 vorbis_fmt: None,
                 vorbis_decoder: None,
+                aac_fmt: None,
+                aac_config: None,
+                aac_decoder: None,
             }],
             ParsedMediaSource::Y4m(_) => vec![StreamCursor {
                 selected: true,
@@ -2644,22 +2658,54 @@ impl MfSourceReaderState {
                 mp3_decoder: None,
                 vorbis_fmt: None,
                 vorbis_decoder: None,
+                aac_fmt: None,
+                aac_config: None,
+                aac_decoder: None,
             }],
-            ParsedMediaSource::Mp4(mp4) => mp4
-                .streams
-                .iter()
-                .map(|_| StreamCursor {
-                    selected: true,
-                    cursor: 0,
-                    chunk_frames: 1,
-                    flac_fmt: None,
-                    compressed_wav_fmt: None,
-                    mp3_fmt: None,
-                    mp3_decoder: None,
-                    vorbis_fmt: None,
-                    vorbis_decoder: None,
-                })
-                .collect(),
+            ParsedMediaSource::Mp4(mp4) => {
+                let mp4_aac_configs = crate::mfplat_aac::extract_mp4_aac_configs(&mp4.data);
+                mp4.streams
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, st)| {
+                        let (aac_fmt, aac_config) = match *st {
+                            crate::mfplat_demux::DemuxStreamInfo::Audio {
+                                subtype,
+                                channels,
+                                sample_rate,
+                                ..
+                            } if subtype == MF_AUDIO_FORMAT_AAC => {
+                                let cfg = match mp4_aac_configs.get(idx).and_then(|c| c.as_ref()) {
+                                    Some(raw) => crate::mfplat_aac::AudioSpecificConfig::parse(raw),
+                                    None => crate::mfplat_aac::AudioSpecificConfig::from_params(
+                                        sample_rate,
+                                        channels,
+                                    ),
+                                };
+                                (
+                                    Some(crate::mfplat_aac::AacOutputFormat::NativeAac),
+                                    Some(cfg),
+                                )
+                            }
+                            _ => (None, None),
+                        };
+                        StreamCursor {
+                            selected: true,
+                            cursor: 0,
+                            chunk_frames: 1,
+                            flac_fmt: None,
+                            compressed_wav_fmt: None,
+                            mp3_fmt: None,
+                            mp3_decoder: None,
+                            vorbis_fmt: None,
+                            vorbis_decoder: None,
+                            aac_fmt,
+                            aac_config,
+                            aac_decoder: None,
+                        }
+                    })
+                    .collect()
+            }
             ParsedMediaSource::Ebml(ebml) => ebml
                 .streams
                 .iter()
@@ -2673,6 +2719,9 @@ impl MfSourceReaderState {
                     mp3_decoder: None,
                     vorbis_fmt: None,
                     vorbis_decoder: None,
+                    aac_fmt: None,
+                    aac_config: None,
+                    aac_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Flac(flac) => vec![StreamCursor {
@@ -2687,6 +2736,9 @@ impl MfSourceReaderState {
                 mp3_decoder: None,
                 vorbis_fmt: None,
                 vorbis_decoder: None,
+                aac_fmt: None,
+                aac_config: None,
+                aac_decoder: None,
             }],
             ParsedMediaSource::Ogg(ogg) => ogg
                 .streams
@@ -2713,6 +2765,9 @@ impl MfSourceReaderState {
                         _ => None,
                     },
                     vorbis_decoder: None,
+                    aac_fmt: None,
+                    aac_config: None,
+                    aac_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Avi(avi) => avi
@@ -2735,6 +2790,9 @@ impl MfSourceReaderState {
                     mp3_decoder: None,
                     vorbis_fmt: None,
                     vorbis_decoder: None,
+                    aac_fmt: None,
+                    aac_config: None,
+                    aac_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Mp3(_) => vec![StreamCursor {
@@ -2747,6 +2805,23 @@ impl MfSourceReaderState {
                 mp3_decoder: None,
                 vorbis_fmt: None,
                 vorbis_decoder: None,
+                aac_fmt: None,
+                aac_config: None,
+                aac_decoder: None,
+            }],
+            ParsedMediaSource::AdtsAac(aac) => vec![StreamCursor {
+                selected: true,
+                cursor: 0,
+                chunk_frames: 1,
+                flac_fmt: None,
+                compressed_wav_fmt: None,
+                mp3_fmt: None,
+                mp3_decoder: None,
+                vorbis_fmt: None,
+                vorbis_decoder: None,
+                aac_fmt: Some(crate::mfplat_aac::AacOutputFormat::Pcm16),
+                aac_config: Some(Ok(aac.config.clone())),
+                aac_decoder: None,
             }],
         };
         Self {
@@ -2849,7 +2924,7 @@ impl MfSourceReaderState {
                     Err(MF_E_INVALIDSTREAMNUMBER)
                 }
             }
-            ParsedMediaSource::Mp3(_) => {
+            ParsedMediaSource::Mp3(_) | ParsedMediaSource::AdtsAac(_) => {
                 if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
                     Ok(0)
                 } else {
@@ -2870,6 +2945,7 @@ impl MfSourceReaderState {
             ParsedMediaSource::Ogg(ogg) => ogg.duration_100ns,
             ParsedMediaSource::Avi(avi) => avi.duration_100ns,
             ParsedMediaSource::Mp3(mp3) => mp3.duration_100ns,
+            ParsedMediaSource::AdtsAac(aac) => aac.duration_100ns,
         }
     }
 
@@ -2912,6 +2988,7 @@ impl MfSourceReaderState {
                 }
             }
             ParsedMediaSource::Mp3(mp3) => mp3.duration_100ns,
+            ParsedMediaSource::AdtsAac(aac) => aac.duration_100ns,
         }
     }
 
@@ -2921,21 +2998,36 @@ impl MfSourceReaderState {
         use_current: bool,
     ) -> Result<*mut MfComObject, i32> {
         let store = Arc::new(MfAttributesStore::new());
-        let (current_flac_fmt, current_cwav_fmt, current_mp3_fmt, current_vorbis_fmt) =
+        let (
+            current_flac_fmt,
+            current_cwav_fmt,
+            current_mp3_fmt,
+            current_vorbis_fmt,
+            current_aac_fmt,
+            aac_user_data,
+        ) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let asc_bytes = guard.streams[stream_idx]
+                .aac_config
+                .as_ref()
+                .and_then(|res| res.as_ref().ok())
+                .map(|c| c.raw_asc.clone());
             if use_current {
-                let guard = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     guard.streams[stream_idx].flac_fmt,
                     guard.streams[stream_idx].compressed_wav_fmt,
                     guard.streams[stream_idx].mp3_fmt,
                     guard.streams[stream_idx].vorbis_fmt,
+                    guard.streams[stream_idx].aac_fmt,
+                    asc_bytes,
                 )
             } else {
-                (None, None, None, None)
-            };
+                (None, None, None, None, None, asc_bytes)
+            }
+        };
         let hr = match &self.source {
             ParsedMediaSource::Wav(wav) => wav.populate_media_type(&store),
             ParsedMediaSource::CompressedWav(cw) => {
@@ -2946,7 +3038,44 @@ impl MfSourceReaderState {
                 }
             }
             ParsedMediaSource::Y4m(y4m) => y4m.populate_media_type(&store),
-            ParsedMediaSource::Mp4(mp4) => mp4.streams[stream_idx].populate_media_type(&store),
+            ParsedMediaSource::Mp4(mp4) => {
+                let st = &mp4.streams[stream_idx];
+                match *st {
+                    crate::mfplat_demux::DemuxStreamInfo::Audio {
+                        subtype,
+                        channels,
+                        sample_rate,
+                        ..
+                    } if subtype == MF_AUDIO_FORMAT_AAC => {
+                        let fmt = if use_current {
+                            current_aac_fmt.unwrap_or(crate::mfplat_aac::AacOutputFormat::NativeAac)
+                        } else {
+                            crate::mfplat_aac::AacOutputFormat::NativeAac
+                        };
+                        if fmt == crate::mfplat_aac::AacOutputFormat::NativeAac {
+                            let base_hr = st.populate_media_type(&store);
+                            if base_hr == S_OK {
+                                if let Some(blob) = &aac_user_data {
+                                    store.set_blob(MF_MT_USER_DATA, blob)
+                                } else {
+                                    S_OK
+                                }
+                            } else {
+                                base_hr
+                            }
+                        } else {
+                            crate::mfplat_aac::populate_aac_output_media_type(
+                                &store,
+                                channels,
+                                sample_rate,
+                                fmt,
+                                None,
+                            )
+                        }
+                    }
+                    _ => st.populate_media_type(&store),
+                }
+            }
             ParsedMediaSource::Ebml(ebml) => ebml.streams[stream_idx].populate_media_type(&store),
             ParsedMediaSource::Flac(flac) => {
                 let fmt = current_flac_fmt.unwrap_or_else(|| {
@@ -2973,6 +3102,14 @@ impl MfSourceReaderState {
             ),
             ParsedMediaSource::Mp3(mp3) => {
                 mp3.populate_media_type(&store, current_mp3_fmt.unwrap_or_default())
+            }
+            ParsedMediaSource::AdtsAac(aac) => {
+                let fmt = if use_current {
+                    current_aac_fmt.unwrap_or(crate::mfplat_aac::AacOutputFormat::Pcm16)
+                } else {
+                    crate::mfplat_aac::AacOutputFormat::NativeAac
+                };
+                aac.populate_media_type(&store, fmt)
             }
         };
         if hr != S_OK {
@@ -3052,6 +3189,41 @@ impl MfSourceReaderState {
             }
             ParsedMediaSource::Mp4(mp4) => {
                 let stream = &mp4.streams[stream_idx];
+                if let crate::mfplat_demux::DemuxStreamInfo::Audio {
+                    subtype,
+                    channels,
+                    sample_rate,
+                    ..
+                } = *stream
+                {
+                    if subtype == MF_AUDIO_FORMAT_AAC {
+                        let fmt = crate::mfplat_aac::AacOutputFormat::validate_media_type(
+                            store,
+                            channels,
+                            sample_rate,
+                        );
+                        return match fmt {
+                            Ok(f) => {
+                                let mut g = self
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if f != crate::mfplat_aac::AacOutputFormat::NativeAac {
+                                    if let Some(Err(hr)) = g.streams[stream_idx].aac_config {
+                                        return hr;
+                                    }
+                                    if g.streams[stream_idx].aac_config.is_none() {
+                                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                                    }
+                                }
+                                g.streams[stream_idx].aac_fmt = Some(f);
+                                g.streams[stream_idx].aac_decoder = None;
+                                S_OK
+                            }
+                            Err(hr) => hr,
+                        };
+                    }
+                }
                 if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
                     if major != stream.major_type() {
                         return MF_E_INVALIDMEDIATYPE;
@@ -3210,6 +3382,24 @@ impl MfSourceReaderState {
                     Err(hr) => hr,
                 }
             }
+            ParsedMediaSource::AdtsAac(aac) => {
+                match crate::mfplat_aac::AacOutputFormat::validate_media_type(
+                    store,
+                    aac.config.channels,
+                    aac.config.sample_rate,
+                ) {
+                    Ok(fmt) => {
+                        let mut g = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.streams[stream_idx].aac_fmt = Some(fmt);
+                        g.streams[stream_idx].aac_decoder = None;
+                        S_OK
+                    }
+                    Err(hr) => hr,
+                }
+            }
         }
     }
 
@@ -3262,6 +3452,7 @@ impl MfSourceReaderState {
                             .map_or(0, |(i, _)| i)
                     };
                     guard.streams[idx].cursor = target;
+                    guard.streams[idx].aac_decoder = None;
                 }
             }
             ParsedMediaSource::Ebml(ebml) => {
@@ -3281,6 +3472,7 @@ impl MfSourceReaderState {
                             .map_or(0, |(i, _)| i)
                     };
                     guard.streams[idx].cursor = target;
+                    guard.streams[idx].aac_decoder = None;
                 }
             }
             ParsedMediaSource::Flac(flac) => {
@@ -3300,6 +3492,10 @@ impl MfSourceReaderState {
             ParsedMediaSource::Mp3(mp3) => {
                 guard.streams[0].cursor = mp3.seek_frame(pos_100ns);
                 guard.streams[0].mp3_decoder = None;
+            }
+            ParsedMediaSource::AdtsAac(aac) => {
+                guard.streams[0].cursor = aac.seek_frame(pos_100ns);
+                guard.streams[0].aac_decoder = None;
             }
         }
     }
@@ -3333,6 +3529,7 @@ impl MfSourceReaderState {
             ParsedMediaSource::Ogg(ogg) => ogg.streams[stream_idx].sample_timestamp_100ns(cursor),
             ParsedMediaSource::Avi(avi) => avi.streams[stream_idx].sample_timestamp_100ns(cursor),
             ParsedMediaSource::Mp3(mp3) => mp3.frames.get(cursor).map(|f| f.timestamp_100ns),
+            ParsedMediaSource::AdtsAac(aac) => aac.frames.get(cursor).map(|f| f.timestamp_100ns),
         }
     }
 }
@@ -5491,14 +5688,56 @@ unsafe fn mf_sr_read_sample_impl(
             )
         }
         ParsedMediaSource::Mp4(mp4) => {
-            let smp = mp4.streams[stream_idx].samples()[cursor];
-            (
-                std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
-                smp.timestamp_100ns,
-                smp.duration_100ns,
-                Some(smp.is_keyframe),
-                cursor + 1,
-            )
+            let stream = &mp4.streams[stream_idx];
+            let smp = stream.samples()[cursor];
+            let out_fmt = guard.streams[stream_idx].aac_fmt;
+            if let (crate::mfplat_demux::DemuxStreamInfo::Audio { subtype, .. }, Some(fmt)) =
+                (stream, out_fmt)
+            {
+                if *subtype == MF_AUDIO_FORMAT_AAC
+                    && fmt != crate::mfplat_aac::AacOutputFormat::NativeAac
+                {
+                    let asc = match &guard.streams[stream_idx].aac_config {
+                        Some(Ok(cfg)) => cfg.clone(),
+                        Some(Err(hr)) => return *hr,
+                        None => return MF_E_TOPO_CODEC_NOT_FOUND,
+                    };
+                    let pcm_bytes = match crate::mfplat_aac::decode_mp4_aac_sample(
+                        &mp4.data,
+                        stream.samples(),
+                        cursor,
+                        &asc,
+                        fmt,
+                        &mut guard.streams[stream_idx].aac_decoder,
+                    ) {
+                        Ok(b) => b,
+                        Err(hr) => return hr,
+                    };
+                    (
+                        std::borrow::Cow::Owned(pcm_bytes),
+                        smp.timestamp_100ns,
+                        smp.duration_100ns,
+                        Some(true),
+                        cursor + 1,
+                    )
+                } else {
+                    (
+                        std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
+                        smp.timestamp_100ns,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
+                }
+            } else {
+                (
+                    std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
+                    smp.timestamp_100ns,
+                    smp.duration_100ns,
+                    Some(smp.is_keyframe),
+                    cursor + 1,
+                )
+            }
         }
         ParsedMediaSource::Ebml(ebml) => {
             let smp = ebml.streams[stream_idx].samples()[cursor];
@@ -5639,6 +5878,26 @@ unsafe fn mf_sr_read_sample_impl(
                 cursor,
                 out_fmt,
                 &mut guard.streams[stream_idx].mp3_decoder,
+            ) {
+                Ok(b) => b,
+                Err(hr) => return hr,
+            };
+            (
+                std::borrow::Cow::Owned(pcm_bytes),
+                frame_meta.timestamp_100ns,
+                frame_meta.duration_100ns,
+                Some(true),
+                cursor + 1,
+            )
+        }
+        ParsedMediaSource::AdtsAac(aac) => {
+            let out_fmt = guard.streams[stream_idx].aac_fmt.unwrap_or_default();
+            let frame_meta = aac.frames[cursor];
+            let pcm_bytes = match crate::mfplat_aac::decode_adts_aac_frame(
+                aac,
+                cursor,
+                out_fmt,
+                &mut guard.streams[stream_idx].aac_decoder,
             ) {
                 Ok(b) => b,
                 Err(hr) => return hr,
@@ -8069,7 +8328,8 @@ mod tests {
                 assert_eq!(rel_mt(dec_mt), 0);
             }
 
-            // Native audio media type: AAC, 2ch, 48kHz; PCM decode returns MF_E_TOPO_CODEC_NOT_FOUND.
+            // Native audio media type: AAC, 2ch, 48kHz; PCM decode is supported (S_OK),
+            // unsupported subtype returns MF_E_TOPO_CODEC_NOT_FOUND, then restore native AAC passthrough.
             let mut a_mt: *mut MfComObject = ptr::null_mut();
             assert_eq!(
                 get_nat(sr, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &mut a_mt),
@@ -8087,16 +8347,6 @@ mod tests {
                 S_OK
             );
             assert_eq!(rate, 48_000);
-            assert_eq!(
-                set_cur(
-                    sr,
-                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-                    ptr::null_mut(),
-                    a_mt
-                ),
-                S_OK
-            );
-            assert_eq!(rel_mt(a_mt), 0);
 
             let mut pcm_mt: *mut MfComObject = ptr::null_mut();
             assert_eq!(platform.create_media_type(&mut pcm_mt), S_OK);
@@ -8110,9 +8360,46 @@ mod tests {
                     ptr::null_mut(),
                     pcm_mt
                 ),
-                MF_E_TOPO_CODEC_NOT_FOUND
+                S_OK
             );
             assert_eq!(rel_mt(pcm_mt), 0);
+
+            let mut bad_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut bad_mt), S_OK);
+            let set_g_bad: FnSetGuid = vslot(bad_mt, 24);
+            assert_eq!(
+                set_g_bad(bad_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO),
+                S_OK
+            );
+            assert_eq!(
+                set_g_bad(
+                    bad_mt,
+                    &MF_MT_SUBTYPE,
+                    &crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS
+                ),
+                S_OK
+            );
+            assert_eq!(
+                set_cur(
+                    sr,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    ptr::null_mut(),
+                    bad_mt
+                ),
+                MF_E_TOPO_CODEC_NOT_FOUND
+            );
+            assert_eq!(rel_mt(bad_mt), 0);
+
+            assert_eq!(
+                set_cur(
+                    sr,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    ptr::null_mut(),
+                    a_mt
+                ),
+                S_OK
+            );
+            assert_eq!(rel_mt(a_mt), 0);
 
             // Read all 3 video samples and verify bytes, timestamps, durations, CleanPoint flags.
             let expected_v: &[(&[u8], i64, u32)] =
@@ -8842,6 +9129,207 @@ mod tests {
             assert_eq!(smp_to_contig(smp, &mut buf_raw), S_OK);
             assert_eq!((*buf_raw).as_media_buffer().unwrap().read_bytes(), p0);
             assert_eq!(rel_buf(buf_raw), 1);
+            assert_eq!(rel_smp(smp), 0);
+            assert_eq!(rel_sr(sr), 0);
+        }
+
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn source_reader_adts_and_mp4_aac_lc_decode_passthrough_and_seek() {
+        let platform = MfPlatformState::new();
+        let blk0 = crate::mfplat_aac::tests::build_synthetic_aac_raw_block(
+            true, false, 175, 10, 20, false,
+        );
+        let blk1 = crate::mfplat_aac::tests::build_synthetic_aac_raw_block(
+            true, false, 175, 10, 22, false,
+        );
+        let blk2 = crate::mfplat_aac::tests::build_synthetic_aac_raw_block(
+            true, false, 175, 10, 24, false,
+        );
+
+        // 1. Raw ADTS .aac (48kHz stereo, 3 frames)
+        let f0 = crate::mfplat_aac::tests::encode_adts_frame(3, 2, true, &blk0);
+        let f1 = crate::mfplat_aac::tests::encode_adts_frame(3, 2, true, &blk1);
+        let f2 = crate::mfplat_aac::tests::encode_adts_frame(3, 2, true, &blk2);
+        let mut adts_bytes = Vec::new();
+        adts_bytes.extend_from_slice(&f0);
+        adts_bytes.extend_from_slice(&f1);
+        adts_bytes.extend_from_slice(&f2);
+
+        unsafe {
+            let mut sr: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                platform.create_source_reader_from_bytes(adts_bytes, &mut sr),
+                S_OK
+            );
+            let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+            let get_cur: FnSrGetCurMt = vslot(sr, 6);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let set_pos: FnSrSetCurPos = vslot(sr, 8);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            let mut nat_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_nat(sr, 0, 0, &mut nat_mt), S_OK);
+            let mt_get_g: FnGetGuid = vslot(nat_mt, 10);
+            let rel_mt: FnRelease = vslot(nat_mt, 2);
+            let mut sub = ZERO_GUID;
+            assert_eq!(mt_get_g(nat_mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_AUDIO_FORMAT_AAC);
+
+            let mut cur_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_cur(sr, 0, &mut cur_mt), S_OK);
+            assert_eq!(mt_get_g(cur_mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_AUDIO_FORMAT_PCM);
+            assert_eq!(rel_mt(cur_mt), 0);
+
+            // Read frame 0 and frame 1 in PCM16 (1024 stereo frames = 4096 bytes each)
+            let mut flags = 0u32;
+            let mut ts = -1i64;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            assert_eq!(ts, 0);
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            let mut buf0: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf0), S_OK);
+            let pcm_f0 = (*buf0).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(pcm_f0.len(), 1024 * 2 * 2);
+            assert!(pcm_f0.iter().any(|&b| b != 0));
+            let rel_buf: FnRelease = vslot(buf0, 2);
+            assert_eq!(rel_buf(buf0), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            let ts_f1 = ts;
+            let mut buf1: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf1), S_OK);
+            let pcm_f1_seq = (*buf1).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(pcm_f1_seq.len(), 1024 * 2 * 2);
+            assert_eq!(rel_buf(buf1), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // Seek back to frame 1 -> pre-roll must produce identical PCM16 bytes!
+            let pv_seek = MfPropVariant::from_i64(ts_f1);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &pv_seek), S_OK);
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            assert_eq!(ts, ts_f1);
+            let mut buf1_seek: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf1_seek), S_OK);
+            assert_eq!(
+                (*buf1_seek).as_media_buffer().unwrap().read_bytes(),
+                pcm_f1_seq
+            );
+            assert_eq!(rel_buf(buf1_seek), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // Switch to Float32 for frame 2 (1024 * 2 * 4 = 8192 bytes)
+            let mut f_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut f_mt), S_OK);
+            let set_g: FnSetGuid = vslot(f_mt, 24);
+            let set_u32: FnSetU32 = vslot(f_mt, 21);
+            assert_eq!(set_g(f_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+            assert_eq!(set_g(f_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_FLOAT), S_OK);
+            assert_eq!(set_u32(f_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, 32), S_OK);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), f_mt), S_OK);
+            assert_eq!(rel_mt(f_mt), 0);
+
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            let mut buf2_f32: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf2_f32), S_OK);
+            assert_eq!(
+                (*buf2_f32).as_media_buffer().unwrap().read_bytes().len(),
+                1024 * 2 * 4
+            );
+            assert_eq!(rel_buf(buf2_f32), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // Switch to NativeAac passthrough, seek to 0, verify raw ADTS frame 0
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), nat_mt), S_OK);
+            assert_eq!(rel_mt(nat_mt), 0);
+            let pv_zero = MfPropVariant::from_i64(0);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &pv_zero), S_OK);
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            let mut buf_raw: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf_raw), S_OK);
+            assert_eq!((*buf_raw).as_media_buffer().unwrap().read_bytes(), f0);
+            assert_eq!(rel_buf(buf_raw), 1);
+            assert_eq!(rel_smp(smp), 0);
+            assert_eq!(rel_sr(sr), 0);
+        }
+
+        // 2. MP4 mp4a (AAC-LC) track decoded to PCM16 via SetCurrentMediaType
+        let mp4 = build_synthetic_mp4(
+            48_000,
+            2048,
+            &[Mp4TestTrack::audio(
+                *b"mp4a",
+                2,
+                16,
+                48_000,
+                1024,
+                &[(&blk0, true), (&blk1, true)],
+            )],
+            false,
+        );
+        unsafe {
+            let mut sr: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_source_reader_from_bytes(mp4, &mut sr), S_OK);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let get_cur: FnSrGetCurMt = vslot(sr, 6);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            let mut pcm_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut pcm_mt), S_OK);
+            let set_g: FnSetGuid = vslot(pcm_mt, 24);
+            assert_eq!(set_g(pcm_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+            assert_eq!(set_g(pcm_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_PCM), S_OK);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), pcm_mt), S_OK);
+            let rel_mt: FnRelease = vslot(pcm_mt, 2);
+            assert_eq!(rel_mt(pcm_mt), 0);
+
+            let mut cur_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_cur(sr, 0, &mut cur_mt), S_OK);
+            let mt_get_g: FnGetGuid = vslot(cur_mt, 10);
+            let mut sub = ZERO_GUID;
+            assert_eq!(mt_get_g(cur_mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_AUDIO_FORMAT_PCM);
+            assert_eq!(rel_mt(cur_mt), 0);
+
+            let mut flags = 0u32;
+            let mut ts = -1i64;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            let mut buf: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+            let mp4_pcm = (*buf).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(mp4_pcm.len(), 1024 * 2 * 2);
+            assert!(mp4_pcm.iter().any(|&b| b != 0));
+            let rel_buf: FnRelease = vslot(buf, 2);
+            assert_eq!(rel_buf(buf), 1);
             assert_eq!(rel_smp(smp), 0);
             assert_eq!(rel_sr(sr), 0);
         }
