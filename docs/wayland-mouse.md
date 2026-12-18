@@ -1,0 +1,65 @@
+# Relative mouse input on Linux
+
+A Win64 application can register the mouse on a Wayland window and read movement even
+when the cursor stays at the same position. A live DXGI swapchain must own the
+window. The compositor must offer [relative pointer v1](https://wayland.app/protocols/relative-pointer-unstable-v1).
+The guest receives the compositor's unaccelerated deltas. Hardware counts can
+differ. The bridge keeps fractional units until they add up to a whole unit.
+
+## Optional camera mode
+
+Pointer lock defaults to off. To allow it for one application session, run
+
+```sh
+AL_WAYLAND_POINTER_LOCK=1 al-run --exec /path/to/application.exe
+```
+
+Press Escape to release the pointer. The application also receives the key. After Escape
+or a compositor unlock, leave camera mode and enter it again to request a new
+lock. A compositor can leave a request pending indefinitely.
+
+The compositor must also support [pointer constraints v1](https://wayland.app/protocols/pointer-constraints-unstable-v1).
+AnotherLayer requests a one-shot lock only for a window with both pointer and
+keyboard focus. It uses these application signals together.
+
+- The mouse registration follows focus or targets this window.
+- The [ShowCursor](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showcursor) counter is negative.
+- The [ClipCursor](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clipcursor) rectangle in screen coordinates matches exactly one visible, non-minimized window.
+
+This is a heuristic. A smaller clip region or ambiguous geometry leaves the
+pointer free. SetCapture does not request a lock. The bridge never warps the
+pointer or changes its host cursor image. It cancels pending and confirmed locks
+when the application clears the clip, shows the cursor or unregisters the mouse. Loss of
+focus, device or protocol, window destruction and guest exit also release it.
+
+## Win64 behavior
+
+[RegisterRawInputDevices](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerrawinputdevices)
+accepts up to 256 records per call. The last valid mouse registration (usage
+page 1, usage 2) selects the receiving window. A null target follows focus.
+An explicit target can be another window in the same guest. RIDEV_REMOVE
+requires a null target. A failed batch leaves prior registrations intact.
+
+RIDEV_NOLEGACY suppresses classic mouse messages when the focused source can
+deliver relative motion, the three mouse buttons and both wheel axes. Without
+the relative extension, the classic path stays active and there are no raw
+packets. X11 keeps its existing mouse path. RIDEV_CAPTUREMOUSE requires
+RIDEV_NOLEGACY. RIDEV_INPUTSINK and RIDEV_EXINPUTSINK require an explicit
+target and cannot be combined. These flags and RIDEV_DEVNOTIFY do not enable
+background input, host capture or device notifications. Only foreground input
+is available.
+
+Use [GetRawInputData](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata)
+for the current WM_INPUT. Call DefWindowProc after processing it.
+[GetRawInputBuffer](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer)
+drains whole 48-byte records from the calling thread's remaining queue.
+A size query reports the size of the first record. A message removed by
+GetMessage or PeekMessage remains readable by handle and leaves the buffer.
+
+The bridge limits relative motion when 4,096 window events await delivery.
+The guest queue holds up to 1,024 raw packets per session. The last 64 slots
+are reserved for button transitions. At capacity, new motion and wheel packets
+can be lost. If all slots fill, a button transition falls back to a classic
+message. The bridge also keeps the last 128 removed packets that still await
+cleanup. These limits prevent an idle reader from accumulating raw input
+without bound. The limits and the foreground restriction are project choices.

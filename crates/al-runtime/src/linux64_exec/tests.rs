@@ -320,6 +320,26 @@ fn ucrt_math_and_vcruntime_abi_thunks_preserve_win64_float_registers_and_tls_sta
 }
 
 #[test]
+fn wayland_camera_requires_one_exact_visible_window_rectangle() {
+    let full = [-400, 20, 240, 380];
+    let rect = |h| (h == 2).then_some(full);
+    let candidate = |count, clip| camera_window(&[1, 2], (count, clip), rect);
+    assert_eq!(candidate(-1, Some(full)), Some(2));
+    assert_eq!(candidate(0, Some(full)), None);
+    assert_eq!(candidate(-1, None), None);
+    assert_eq!(candidate(-1, Some([0, 0, 640, 360])), None);
+    assert_eq!(candidate(-1, Some([-400, 20, 239, 380])), None);
+    assert_eq!(
+        camera_window(&[1, 2], (-1, Some(full)), |_| Some(full)),
+        None
+    );
+    assert_eq!(
+        camera_window(&[1], (-1, Some([1; 4])), |_| Some([1; 4])),
+        None
+    );
+}
+
+#[test]
 fn wayland_wheel_messages_use_screen_coordinates_and_motion_stays_local() {
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
         "wheel-coordinates",
@@ -1832,6 +1852,7 @@ fn forwarder_load_library_get_proc_address_and_debug_id() {
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -2284,6 +2305,7 @@ pub(super) fn xinput_catalog_fixture(
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -2830,6 +2852,7 @@ fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -3459,6 +3482,7 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -3863,6 +3887,7 @@ fn linux64_wininet_resolves_thunks_and_invokes_offline_lifecycle() {
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -4282,6 +4307,7 @@ fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -4720,6 +4746,7 @@ fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecyc
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -5168,6 +5195,7 @@ fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -6437,6 +6465,7 @@ fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),

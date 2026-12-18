@@ -184,7 +184,10 @@ impl Drop for ActiveGuestGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        drop(old);
+        if let Some(env) = old {
+            env.guest_exited.store(true, Ordering::Release);
+            env.sync_pointer_lock();
+        }
     }
 }
 
@@ -769,6 +772,7 @@ struct LinuxExecEnv {
     wgetenv_cache: Mutex<BTreeMap<String, Pin<Box<[u16]>>>>,
     named_events: Mutex<BTreeMap<String, u64>>,
     tracked_hwnds: Mutex<Vec<u64>>,
+    pointer_lock: Option<Mutex<()>>,
     next_class_atom: AtomicU32,
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
     thread_os_tids: Mutex<BTreeMap<u64, u32>>,
@@ -926,6 +930,7 @@ impl LinuxExecEnv {
         }
         // Every caller must see a closed output gate before invoking callbacks.
         self.input_runtime.shutdown_output();
+        self.sync_pointer_lock();
         is_first
     }
 
@@ -11108,6 +11113,66 @@ fn post_virtual_mouse_message(
     let _ = windows.post_message(hwnd, message, u64::from(wparam), lparam);
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clipcursor
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showcursor
+// Project heuristic: an exact, unique screen rectangle, a hidden cursor and
+// an eligible registration signal camera mode. SetCapture is independent.
+fn camera_window(
+    hwnds: &[u64],
+    (count, clip): (i32, Option<[i32; 4]>),
+    rect: impl Fn(u64) -> Option<[i32; 4]>,
+) -> Option<u64> {
+    let [left, top, right, bottom] = clip?;
+    if count >= 0 || right <= left || bottom <= top {
+        return None;
+    }
+    let mut matching = hwnds.iter().copied().filter(|&hwnd| rect(hwnd) == clip);
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+impl LinuxExecEnv {
+    fn sync_pointer_lock(&self) {
+        let Some(gate) = &self.pointer_lock else {
+            return;
+        };
+        // Serialize decisions across guest threads. Drop the HWND, geometry
+        // and packet locks before touching the Vulkan executor.
+        let _guard = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hwnds = self
+            .tracked_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let geometry = &al_hle::win64_os_ext::default_os_ext().godot_batch3;
+        let target = if self.guest_exited.load(Ordering::Acquire) {
+            None
+        } else {
+            camera_window(&hwnds, geometry.cursor_state(), |h| {
+                let w = self.windows.window_state(h)?;
+                if !w.visible || matches!(w.show_cmd, SW_MINIMIZE | SW_SHOWMINIMIZED) {
+                    return None;
+                }
+                geometry.window_rect_for(h)
+            })
+            .filter(|&h| self.windows.raw_mouse_targets(h))
+        };
+        for hwnd in hwnds {
+            self.d3d12_com.set_pointer_lock(hwnd, Some(hwnd) == target);
+        }
+    }
+}
+
+fn gb3_sync_pointer_lock() {
+    if let Some(env) =
+        LinuxExecEnv::get_env().filter(|env| GuestThreadGuard::owns(&env.input_runtime))
+    {
+        env.sync_pointer_lock();
+    }
+}
+
 fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
     if !GuestThreadGuard::owns(&env.input_runtime) || env.guest_exited.load(Ordering::Acquire) {
         return;
@@ -11167,6 +11232,8 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
             }
         }
     }
+    drop(hwnds);
+    env.sync_pointer_lock();
 }
 
 unsafe fn register_class_common(env: &LinuxExecEnv, class_name: String, wndproc: usize) -> u16 {
@@ -11305,6 +11372,7 @@ unsafe fn create_window_common(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(hwnd);
     register_linux_virtual_hwnd(hwnd, &title, eff_w, eff_h, env.live_gpu);
+    env.sync_pointer_lock();
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
         .note_window_created(hwnd);
@@ -11462,6 +11530,19 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         return 0;
     };
     let h = hwnd as usize as u64;
+    if !GuestThreadGuard::owns(&env.input_runtime) {
+        return 0;
+    }
+    env.tracked_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&x| x != h);
+    if let Some(gate) = &env.pointer_lock {
+        let _guard = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        env.d3d12_com.set_pointer_lock(h, false);
+    }
     let wndproc = env
         .hwnd_procs
         .lock()
@@ -11481,10 +11562,6 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
-    env.tracked_hwnds
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|&x| x != h);
     unregister_linux_virtual_hwnd(h);
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
@@ -11568,6 +11645,7 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
             }
         }
     }
+    env.sync_pointer_lock();
     i32::from(prev_visible)
 }
 
@@ -12042,6 +12120,7 @@ unsafe extern "win64" fn hle_set_window_pos(
                 .resize_window(h, cx as u32, cy as u32, &env.recorder);
         }
     }
+    gb3_sync_pointer_lock();
     1
 }
 
@@ -16362,6 +16441,7 @@ static LINUX_GODOT_BATCH3_HOOKS: al_hle::win64_os_ext::godot_batch3::GodotBatch3
         create_pipe_handles: gb3_hook_create_pipe_handles,
         heap_alloc_size: gb3_hook_heap_alloc_size,
         poll_window_input: gb3_hook_poll_window_input,
+        sync_pointer_lock: gb3_sync_pointer_lock,
     };
 
 struct LinuxGodotBatch3HooksGuard;
@@ -18853,6 +18933,9 @@ pub(super) fn run_native_linux64(
         wgetenv_cache: Mutex::new(BTreeMap::new()),
         named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: std::env::var_os("AL_WAYLAND_POINTER_LOCK")
+            .is_some_and(|value| value == "1")
+            .then(Mutex::default),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
@@ -19235,6 +19318,7 @@ pub(super) fn run_native_linux64(
     // Also covers spawn failure, failed TEB setup and a panicking main thread.
     env.input_runtime.shutdown_output();
     env.guest_exited.store(true, Ordering::Release);
+    env.sync_pointer_lock();
     env.wake_all_for_process_exit();
     {
         let deadline = Instant::now() + Duration::from_millis(2000);

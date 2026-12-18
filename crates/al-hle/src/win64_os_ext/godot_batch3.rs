@@ -218,6 +218,7 @@ pub struct GodotBatch3RuntimeHooks {
     pub create_pipe_handles: fn() -> Option<(u64, u64)>,
     pub heap_alloc_size: fn(ptr: *const c_void) -> Option<usize>,
     pub poll_window_input: fn(),
+    pub sync_pointer_lock: fn(),
 }
 
 static ACTIVE_RUNTIME_HOOKS: RwLock<Option<&'static GodotBatch3RuntimeHooks>> = RwLock::new(None);
@@ -239,6 +240,12 @@ pub(super) fn poll_window_input() {
     // active_hooks copies the static reference. Its read guard must not span dispatch.
     if let Some(hooks) = active_hooks() {
         (hooks.poll_window_input)();
+    }
+}
+
+pub(super) fn sync_pointer_lock() {
+    if let Some(hooks) = active_hooks() {
+        (hooks.sync_pointer_lock)();
     }
 }
 
@@ -573,7 +580,7 @@ impl GodotBatch3State {
     }
 
     // Lock the session before its cursor so a detached worker cannot change
-    // the next guest's clip or counter.
+    // the next guest's clip or counter. The runtime hook runs with neither lock.
     fn cursor_session(&self) -> Option<RwLockReadGuard<'_, Option<Arc<WindowRuntime>>>> {
         let attached = self
             .attached_windows
@@ -588,27 +595,32 @@ impl GodotBatch3State {
         Some(attached)
     }
 
-    fn cursor_for_caller(&self) -> Option<MutexGuard<'_, CursorState>> {
-        let _attached = self.cursor_session()?;
+    fn cursor_for_caller(&self) -> Option<(bool, MutexGuard<'_, CursorState>)> {
+        let attached = self.cursor_session()?;
         let cursor = self
             .cursor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(cursor)
+        Some((attached.is_some(), cursor))
     }
 
     fn change_cursor(&self, change: impl FnOnce(&mut CursorState) -> i32) -> i32 {
-        let Some(mut cursor) = self.cursor_for_caller() else {
+        let Some((live, mut cursor)) = self.cursor_for_caller() else {
             return 0;
         };
-        change(&mut cursor)
+        let result = change(&mut cursor);
+        drop(cursor);
+        if live {
+            sync_pointer_lock();
+        }
+        result
     }
 
     /// Returns the cursor counter and clip rectangle from the same instant.
     #[must_use]
-    fn cursor_state(&self) -> (i32, Option<[i32; 4]>) {
+    pub fn cursor_state(&self) -> (i32, Option<[i32; 4]>) {
         self.cursor_for_caller()
-            .map_or((0, None), |cursor| (cursor.display_count, cursor.clip))
+            .map_or((0, None), |(_, cursor)| (cursor.display_count, cursor.clip))
     }
 
     /// Returns the current cursor clip rectangle, if active.

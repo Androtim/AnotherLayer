@@ -423,6 +423,14 @@ impl D3d12VkExecutor {
         sc.request_os_window_resize(&self.vk_dev, width, height)
     }
 
+    /// Updates the guest's camera intent even if its swapchain outlives the HWND.
+    #[cfg(target_os = "linux")]
+    pub fn set_pointer_lock(&mut self, hwnd: u64, enabled: bool) {
+        for swapchain in self.swapchains.values_mut() {
+            swapchain.set_pointer_lock(hwnd, enabled);
+        }
+    }
+
     pub fn poll_swapchain_events(&mut self, swapchain_id: u64) -> Option<SwapchainEventTuple> {
         self.swapchains
             .get_mut(&swapchain_id)

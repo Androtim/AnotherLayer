@@ -180,6 +180,15 @@ impl WindowRuntime {
         q.raw = RawMouse::default();
     }
 
+    /// Only a focus-following or matching explicit registration can request a lock.
+    /// The Wayland window checks actual focus and protocol availability.
+    pub fn raw_mouse_targets(&self, hwnd: u64) -> bool {
+        self.queues()
+            .raw
+            .registration
+            .is_some_and(|(target, _)| target == 0 || target == hwnd)
+    }
+
     /// The presenter reports pointer focus and protocol availability in input order.
     pub fn raw_pointer_focus(&self, hwnd: u64, active: bool) {
         let mut q = self.queues();
