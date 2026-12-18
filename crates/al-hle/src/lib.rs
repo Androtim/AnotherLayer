@@ -32,6 +32,7 @@ pub mod mfplat_avi;
 pub mod mfplat_com;
 pub mod mfplat_demux;
 pub mod mfplat_ebml;
+pub mod mfplat_h264;
 pub mod mfplat_mft;
 pub mod mfplat_mp3;
 pub mod mfplat_ogg_flac;

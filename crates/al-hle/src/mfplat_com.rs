@@ -2366,6 +2366,7 @@ enum ParsedMediaSource {
     Avi(crate::mfplat_avi::ParsedAvi),
     Mp3(crate::mfplat_mp3::ParsedMp3),
     AdtsAac(crate::mfplat_aac::ParsedAdtsAac),
+    AnnexBH264(crate::mfplat_h264::ParsedAnnexBH264),
 }
 
 fn parse_guid_le(slice: &[u8]) -> Guid {
@@ -2581,6 +2582,10 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
         return crate::mfplat_aac::parse_adts_aac(bytes).map(ParsedMediaSource::AdtsAac);
     }
 
+    if crate::mfplat_h264::is_annex_b_h264_bytes(bytes) {
+        return crate::mfplat_h264::parse_annex_b_h264(bytes).map(ParsedMediaSource::AnnexBH264);
+    }
+
     if is_compressed_media_signature(bytes) {
         return Err(MF_E_TOPO_CODEC_NOT_FOUND);
     }
@@ -2601,6 +2606,9 @@ struct StreamCursor {
     aac_fmt: Option<crate::mfplat_aac::AacOutputFormat>,
     aac_config: Option<Result<crate::mfplat_aac::AudioSpecificConfig, i32>>,
     aac_decoder: Option<(usize, crate::mfplat_aac::AacDecoder)>,
+    h264_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
+    h264_config: Option<Result<crate::mfplat_h264::AvccConfig, i32>>,
+    h264_decoder: Option<crate::mfplat_h264::H264Decoder>,
 }
 
 #[derive(Debug)]
@@ -2633,6 +2641,9 @@ impl MfSourceReaderState {
                 aac_fmt: None,
                 aac_config: None,
                 aac_decoder: None,
+                h264_fmt: None,
+                h264_config: None,
+                h264_decoder: None,
             }],
             ParsedMediaSource::CompressedWav(cw) => vec![StreamCursor {
                 selected: true,
@@ -2647,6 +2658,9 @@ impl MfSourceReaderState {
                 aac_fmt: None,
                 aac_config: None,
                 aac_decoder: None,
+                h264_fmt: None,
+                h264_config: None,
+                h264_decoder: None,
             }],
             ParsedMediaSource::Y4m(_) => vec![StreamCursor {
                 selected: true,
@@ -2661,9 +2675,13 @@ impl MfSourceReaderState {
                 aac_fmt: None,
                 aac_config: None,
                 aac_decoder: None,
+                h264_fmt: None,
+                h264_config: None,
+                h264_decoder: None,
             }],
             ParsedMediaSource::Mp4(mp4) => {
                 let mp4_aac_configs = crate::mfplat_aac::extract_mp4_aac_configs(&mp4.data);
+                let mp4_avcc_configs = crate::mfplat_h264::extract_mp4_avcc_configs(&mp4.data);
                 mp4.streams
                     .iter()
                     .enumerate()
@@ -2689,6 +2707,18 @@ impl MfSourceReaderState {
                             }
                             _ => (None, None),
                         };
+                        let (h264_fmt, h264_config) = match *st {
+                            crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. }
+                                if subtype == MF_VIDEO_FORMAT_H264 =>
+                            {
+                                let cfg = mp4_avcc_configs
+                                    .get(idx)
+                                    .and_then(|c| c.as_ref())
+                                    .map(|raw| crate::mfplat_h264::AvccConfig::parse(raw));
+                                (Some(crate::mfplat_h264::H264OutputFormat::NativeH264), cfg)
+                            }
+                            _ => (None, None),
+                        };
                         StreamCursor {
                             selected: true,
                             cursor: 0,
@@ -2702,6 +2732,9 @@ impl MfSourceReaderState {
                             aac_fmt,
                             aac_config,
                             aac_decoder: None,
+                            h264_fmt,
+                            h264_config,
+                            h264_decoder: None,
                         }
                     })
                     .collect()
@@ -2722,6 +2755,9 @@ impl MfSourceReaderState {
                     aac_fmt: None,
                     aac_config: None,
                     aac_decoder: None,
+                    h264_fmt: None,
+                    h264_config: None,
+                    h264_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Flac(flac) => vec![StreamCursor {
@@ -2739,6 +2775,9 @@ impl MfSourceReaderState {
                 aac_fmt: None,
                 aac_config: None,
                 aac_decoder: None,
+                h264_fmt: None,
+                h264_config: None,
+                h264_decoder: None,
             }],
             ParsedMediaSource::Ogg(ogg) => ogg
                 .streams
@@ -2768,6 +2807,9 @@ impl MfSourceReaderState {
                     aac_fmt: None,
                     aac_config: None,
                     aac_decoder: None,
+                    h264_fmt: None,
+                    h264_config: None,
+                    h264_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Avi(avi) => avi
@@ -2793,6 +2835,9 @@ impl MfSourceReaderState {
                     aac_fmt: None,
                     aac_config: None,
                     aac_decoder: None,
+                    h264_fmt: None,
+                    h264_config: None,
+                    h264_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Mp3(_) => vec![StreamCursor {
@@ -2808,6 +2853,9 @@ impl MfSourceReaderState {
                 aac_fmt: None,
                 aac_config: None,
                 aac_decoder: None,
+                h264_fmt: None,
+                h264_config: None,
+                h264_decoder: None,
             }],
             ParsedMediaSource::AdtsAac(aac) => vec![StreamCursor {
                 selected: true,
@@ -2822,6 +2870,26 @@ impl MfSourceReaderState {
                 aac_fmt: Some(crate::mfplat_aac::AacOutputFormat::Pcm16),
                 aac_config: Some(Ok(aac.config.clone())),
                 aac_decoder: None,
+                h264_fmt: None,
+                h264_config: None,
+                h264_decoder: None,
+            }],
+            ParsedMediaSource::AnnexBH264(_) => vec![StreamCursor {
+                selected: true,
+                cursor: 0,
+                chunk_frames: 1,
+                flac_fmt: None,
+                compressed_wav_fmt: None,
+                mp3_fmt: None,
+                mp3_decoder: None,
+                vorbis_fmt: None,
+                vorbis_decoder: None,
+                aac_fmt: None,
+                aac_config: None,
+                aac_decoder: None,
+                h264_fmt: Some(crate::mfplat_h264::H264OutputFormat::NativeH264),
+                h264_config: None,
+                h264_decoder: None,
             }],
         };
         Self {
@@ -2931,6 +2999,13 @@ impl MfSourceReaderState {
                     Err(MF_E_INVALIDSTREAMNUMBER)
                 }
             }
+            ParsedMediaSource::AnnexBH264(_) => {
+                if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_VIDEO_STREAM {
+                    Ok(0)
+                } else {
+                    Err(MF_E_INVALIDSTREAMNUMBER)
+                }
+            }
         }
     }
 
@@ -2946,6 +3021,7 @@ impl MfSourceReaderState {
             ParsedMediaSource::Avi(avi) => avi.duration_100ns,
             ParsedMediaSource::Mp3(mp3) => mp3.duration_100ns,
             ParsedMediaSource::AdtsAac(aac) => aac.duration_100ns,
+            ParsedMediaSource::AnnexBH264(h264) => h264.duration_100ns,
         }
     }
 
@@ -2989,6 +3065,7 @@ impl MfSourceReaderState {
             }
             ParsedMediaSource::Mp3(mp3) => mp3.duration_100ns,
             ParsedMediaSource::AdtsAac(aac) => aac.duration_100ns,
+            ParsedMediaSource::AnnexBH264(h264) => h264.duration_100ns,
         }
     }
 
@@ -3005,6 +3082,8 @@ impl MfSourceReaderState {
             current_vorbis_fmt,
             current_aac_fmt,
             aac_user_data,
+            current_h264_fmt,
+            h264_user_data,
         ) = {
             let guard = self
                 .inner
@@ -3015,6 +3094,11 @@ impl MfSourceReaderState {
                 .as_ref()
                 .and_then(|res| res.as_ref().ok())
                 .map(|c| c.raw_asc.clone());
+            let avcc_bytes = guard.streams[stream_idx]
+                .h264_config
+                .as_ref()
+                .and_then(|res| res.as_ref().ok())
+                .map(|c| c.raw.clone());
             if use_current {
                 (
                     guard.streams[stream_idx].flac_fmt,
@@ -3023,9 +3107,11 @@ impl MfSourceReaderState {
                     guard.streams[stream_idx].vorbis_fmt,
                     guard.streams[stream_idx].aac_fmt,
                     asc_bytes,
+                    guard.streams[stream_idx].h264_fmt,
+                    avcc_bytes,
                 )
             } else {
-                (None, None, None, None, None, asc_bytes)
+                (None, None, None, None, None, asc_bytes, None, avcc_bytes)
             }
         };
         let hr = match &self.source {
@@ -3073,6 +3159,34 @@ impl MfSourceReaderState {
                             )
                         }
                     }
+                    crate::mfplat_demux::DemuxStreamInfo::Video {
+                        subtype,
+                        width,
+                        height,
+                        fps_num,
+                        fps_den,
+                        ..
+                    } if subtype == MF_VIDEO_FORMAT_H264 => {
+                        let fmt = if use_current {
+                            current_h264_fmt
+                                .unwrap_or(crate::mfplat_h264::H264OutputFormat::NativeH264)
+                        } else {
+                            crate::mfplat_h264::H264OutputFormat::NativeH264
+                        };
+                        crate::mfplat_h264::populate_h264_output_media_type(
+                            &store,
+                            width,
+                            height,
+                            fps_num,
+                            fps_den,
+                            fmt,
+                            if fmt == crate::mfplat_h264::H264OutputFormat::NativeH264 {
+                                h264_user_data.as_deref()
+                            } else {
+                                None
+                            },
+                        )
+                    }
                     _ => st.populate_media_type(&store),
                 }
             }
@@ -3110,6 +3224,14 @@ impl MfSourceReaderState {
                     crate::mfplat_aac::AacOutputFormat::NativeAac
                 };
                 aac.populate_media_type(&store, fmt)
+            }
+            ParsedMediaSource::AnnexBH264(h264) => {
+                let fmt = if use_current {
+                    current_h264_fmt.unwrap_or(crate::mfplat_h264::H264OutputFormat::NativeH264)
+                } else {
+                    crate::mfplat_h264::H264OutputFormat::NativeH264
+                };
+                h264.populate_media_type(&store, fmt)
             }
         };
         if hr != S_OK {
@@ -3218,6 +3340,39 @@ impl MfSourceReaderState {
                                 }
                                 g.streams[stream_idx].aac_fmt = Some(f);
                                 g.streams[stream_idx].aac_decoder = None;
+                                S_OK
+                            }
+                            Err(hr) => hr,
+                        };
+                    }
+                }
+                if let crate::mfplat_demux::DemuxStreamInfo::Video {
+                    subtype,
+                    width,
+                    height,
+                    ..
+                } = *stream
+                {
+                    if subtype == MF_VIDEO_FORMAT_H264 {
+                        let fmt = crate::mfplat_h264::H264OutputFormat::validate_media_type(
+                            store, width, height,
+                        );
+                        return match fmt {
+                            Ok(f) => {
+                                let mut g = self
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if f != crate::mfplat_h264::H264OutputFormat::NativeH264 {
+                                    if let Some(Err(hr)) = g.streams[stream_idx].h264_config {
+                                        return hr;
+                                    }
+                                    if g.streams[stream_idx].h264_config.is_none() {
+                                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                                    }
+                                }
+                                g.streams[stream_idx].h264_fmt = Some(f);
+                                g.streams[stream_idx].h264_decoder = None;
                                 S_OK
                             }
                             Err(hr) => hr,
@@ -3400,6 +3555,24 @@ impl MfSourceReaderState {
                     Err(hr) => hr,
                 }
             }
+            ParsedMediaSource::AnnexBH264(h264) => {
+                match crate::mfplat_h264::H264OutputFormat::validate_media_type(
+                    store,
+                    h264.width,
+                    h264.height,
+                ) {
+                    Ok(fmt) => {
+                        let mut g = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.streams[stream_idx].h264_fmt = Some(fmt);
+                        g.streams[stream_idx].h264_decoder = None;
+                        S_OK
+                    }
+                    Err(hr) => hr,
+                }
+            }
         }
     }
 
@@ -3453,6 +3626,7 @@ impl MfSourceReaderState {
                     };
                     guard.streams[idx].cursor = target;
                     guard.streams[idx].aac_decoder = None;
+                    guard.streams[idx].h264_decoder = None;
                 }
             }
             ParsedMediaSource::Ebml(ebml) => {
@@ -3497,6 +3671,10 @@ impl MfSourceReaderState {
                 guard.streams[0].cursor = aac.seek_frame(pos_100ns);
                 guard.streams[0].aac_decoder = None;
             }
+            ParsedMediaSource::AnnexBH264(h264) => {
+                guard.streams[0].cursor = h264.seek_frame(pos_100ns);
+                guard.streams[0].h264_decoder = None;
+            }
         }
     }
 
@@ -3530,6 +3708,9 @@ impl MfSourceReaderState {
             ParsedMediaSource::Avi(avi) => avi.streams[stream_idx].sample_timestamp_100ns(cursor),
             ParsedMediaSource::Mp3(mp3) => mp3.frames.get(cursor).map(|f| f.timestamp_100ns),
             ParsedMediaSource::AdtsAac(aac) => aac.frames.get(cursor).map(|f| f.timestamp_100ns),
+            ParsedMediaSource::AnnexBH264(h264) => {
+                h264.access_units.get(cursor).map(|a| a.timestamp_100ns)
+            }
         }
     }
 }
@@ -5729,6 +5910,44 @@ unsafe fn mf_sr_read_sample_impl(
                         cursor + 1,
                     )
                 }
+            } else if let (
+                crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. },
+                Some(h264_fmt),
+            ) = (stream, guard.streams[stream_idx].h264_fmt)
+            {
+                if *subtype == MF_VIDEO_FORMAT_H264
+                    && h264_fmt != crate::mfplat_h264::H264OutputFormat::NativeH264
+                {
+                    let avcc = match &guard.streams[stream_idx].h264_config {
+                        Some(Ok(cfg)) => cfg.clone(),
+                        Some(Err(hr)) => return *hr,
+                        None => return MF_E_TOPO_CODEC_NOT_FOUND,
+                    };
+                    let decoded_bytes = match crate::mfplat_h264::decode_mp4_h264_sample(
+                        &mp4.data[smp.offset..smp.offset + smp.size],
+                        &avcc,
+                        h264_fmt,
+                        &mut guard.streams[stream_idx].h264_decoder,
+                    ) {
+                        Ok(b) => b,
+                        Err(hr) => return hr,
+                    };
+                    (
+                        std::borrow::Cow::Owned(decoded_bytes),
+                        smp.timestamp_100ns,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
+                } else {
+                    (
+                        std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
+                        smp.timestamp_100ns,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
+                }
             } else {
                 (
                     std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
@@ -5907,6 +6126,28 @@ unsafe fn mf_sr_read_sample_impl(
                 frame_meta.timestamp_100ns,
                 frame_meta.duration_100ns,
                 Some(true),
+                cursor + 1,
+            )
+        }
+        ParsedMediaSource::AnnexBH264(h264) => {
+            let out_fmt = guard.streams[stream_idx]
+                .h264_fmt
+                .unwrap_or(crate::mfplat_h264::H264OutputFormat::NativeH264);
+            let au_meta = h264.access_units[cursor];
+            let frame_bytes = match crate::mfplat_h264::decode_annex_b_h264_frame(
+                h264,
+                cursor,
+                out_fmt,
+                &mut guard.streams[stream_idx].h264_decoder,
+            ) {
+                Ok(b) => b,
+                Err(hr) => return hr,
+            };
+            (
+                std::borrow::Cow::Owned(frame_bytes),
+                au_meta.timestamp_100ns,
+                au_meta.duration_100ns,
+                Some(au_meta.is_keyframe),
                 cursor + 1,
             )
         }

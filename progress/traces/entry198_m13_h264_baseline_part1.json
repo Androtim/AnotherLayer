@@ -1,0 +1,130 @@
+{
+  "entry": 198,
+  "milestone": "M13",
+  "title": "Built-from-scratch H.264 Constrained Baseline Video Decoder - Part 1 (Annex B / avcC, SPS/PPS, CAVLC I-Slices, Intra Prediction, 4x4 IDCT, Deblocking, NV12/I420/RGB32)",
+  "branch": "entry198-m13-h264-baseline-part1",
+  "external_crates_added": 0,
+  "files_changed": [
+    "crates/al-hle/src/mfplat_h264.rs",
+    "crates/al-hle/src/mfplat_h264_tables.rs",
+    "crates/al-hle/src/lib.rs",
+    "crates/al-hle/src/mfplat_com.rs",
+    "crates/al-hle/src/mfplat_mft.rs",
+    "progress/traces/entry198_m13_h264_baseline_part1.json"
+  ],
+  "mft_clsid": "414C4D46-4832-3634-8000-414C48323634",
+  "supported_scope": {
+    "containers": ["Annex B (.h264/.264)", "ISO BMFF MP4 avc1/avc3 with avcC"],
+    "entropy": "CAVLC (entropy_coding_mode_flag == 0)",
+    "slices": "I-slices (slice_type % 5 == 2), IDR and non-IDR, multi-slice assembly",
+    "macroblocks": ["I_4x4 (all 9 intra modes)", "I_16x16 (all 24 variants, 4 intra modes)", "I_PCM"],
+    "chroma": "4:2:0 Intra_Chroma 8x8 (DC, Horizontal, Vertical, Plane)",
+    "transforms": "4x4 Hadamard DC (I_16x16 luma), 2x2 Hadamard DC (chroma), 4x4 inverse integer DCT",
+    "deblocking": "ITU-T H.264 8.7 in-loop deblocking (bS == 4 and bS < 4, luma and chroma)",
+    "output_formats": ["MFVideoFormat_NV12", "MFVideoFormat_I420", "MFVideoFormat_RGB32", "MFVideoFormat_ARGB32", "MFVideoFormat_H264 (passthrough)"],
+    "honest_unsupported": "Returns MF_E_TOPO_CODEC_NOT_FOUND for High/10-bit profiles, CABAC, FMO, interlaced streams, and P/B/SP/SI slices (P-slices queued for Part 2)."
+  },
+  "oracle_tool": "ffmpeg 8.0.1 (black-box test-stream generator and raw YUV420p reference oracle in D:\\Temp\\h264_198, deleted after verification)",
+  "normative_table_verification": {
+    "COEFF_TOKEN_0_2_diffs": 0,
+    "COEFF_TOKEN_2_4_diffs": 0,
+    "COEFF_TOKEN_4_8_diffs": 0,
+    "COEFF_TOKEN_CHROMA_DC_diffs": 0,
+    "TOTAL_ZEROS_4X4_diffs": 0,
+    "TOTAL_ZEROS_CHROMA_DC_diffs": 0,
+    "RUN_BEFORE_diffs": 0
+  },
+  "oracle_results": [
+    {
+      "stream": "color_nodeblock.h264",
+      "container": "Annex B",
+      "resolution": "64x64",
+      "frames": 1,
+      "deblocking": false,
+      "cropping": false,
+      "yuv_bytes": 6144,
+      "diff_bytes": 0,
+      "max_error": 0,
+      "mae": 0.0,
+      "psnr_db": "inf"
+    },
+    {
+      "stream": "testsrc2_nodeblock.h264",
+      "container": "Annex B",
+      "resolution": "128x96",
+      "frames": 1,
+      "deblocking": false,
+      "cropping": false,
+      "yuv_bytes": 18432,
+      "diff_bytes": 0,
+      "max_error": 0,
+      "mae": 0.0,
+      "psnr_db": "inf"
+    },
+    {
+      "stream": "testsrc2_deblock.h264",
+      "container": "Annex B",
+      "resolution": "128x96",
+      "frames": 1,
+      "deblocking": true,
+      "cropping": false,
+      "yuv_bytes": 18432,
+      "diff_bytes": 0,
+      "max_error": 0,
+      "mae": 0.0,
+      "psnr_db": "inf"
+    },
+    {
+      "stream": "smptebars_odd_deblock.h264",
+      "container": "Annex B",
+      "resolution": "170x114",
+      "frames": 1,
+      "deblocking": true,
+      "cropping": true,
+      "yuv_bytes": 29070,
+      "diff_bytes": 0,
+      "max_error": 0,
+      "mae": 0.0,
+      "psnr_db": "inf"
+    },
+    {
+      "stream": "smptebars_odd_deblock.mp4",
+      "container": "MP4 avc1/avcC",
+      "resolution": "170x114",
+      "frames": 1,
+      "deblocking": true,
+      "cropping": true,
+      "yuv_bytes": 29070,
+      "diff_bytes": 0,
+      "max_error": 0,
+      "mae": 0.0,
+      "psnr_db": "inf"
+    },
+    {
+      "stream": "testsrc2_320x240_3f.h264",
+      "container": "Annex B",
+      "resolution": "320x240",
+      "frames": 3,
+      "deblocking": true,
+      "cropping": false,
+      "yuv_bytes": 345600,
+      "diff_bytes": 0,
+      "max_error": 0,
+      "mae": 0.0,
+      "psnr_db": "inf"
+    },
+    {
+      "stream": "qp_sweep_35_to_51 (17 streams)",
+      "container": "Annex B",
+      "resolution": "16x16",
+      "frames": 17,
+      "deblocking": false,
+      "cropping": false,
+      "yuv_bytes": 6528,
+      "diff_bytes": 0,
+      "max_error": 0,
+      "mae": 0.0,
+      "psnr_db": "inf"
+    }
+  ]
+}
