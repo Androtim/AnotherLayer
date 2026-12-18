@@ -1,0 +1,169 @@
+{
+  "entry": 169,
+  "date": "2026-12-18",
+  "milestone": "M14",
+  "branch": "entry169-m14-godot4-voxelgi-msaa-wrapup",
+  "base_commit": "3660dec",
+  "title": "Godot 4.8 VoxelGI/MSAA/FSR2/SubViewport/ReflectionProbe Wrap-up & M14 Sign-off",
+  "summary": "Built and verified a demanding Godot 4.8 Forward+ wrap-up scene exercising MSAA 4x with Alpha-to-Coverage, FSR2 0.75x 3D scaling (verified active compute + motion vectors), VoxelGI, ReflectionProbe, SubViewport render-to-texture on a 3D quad, and a RenderingDevice compute shader via Texture2DRD on RTX 4060 Ti. Identified and fixed three spec-level RHI/shader/D3D12-COM gaps: DXIL SV_IsFrontFace lowering to SPIR-V BuiltIn FrontFacing, D3D12_BLEND_DESC::AlphaToCoverageEnable forwarding to Vulkan alpha_to_coverage_enable, and D3D12_RASTERIZER_DESC::DepthClipEnable=FALSE mapping to Vulkan depth_clamp_enable=true (fixing clustered SpotLight3D/OmniLight3D volume culling inside ReflectionProbe). Improved wrap-up scene parity from MAE/255=10.0425 (22.78 dB, SSIM 0.9244) to MAE/255=0.1745 (48.91 dB, SSIM 0.998404). Confirmed zero regressions across godot4_gi_163 (Forward+ and Mobile), LayerBench v0.4.1 4K Heavy and Standard 1080p, SDL3 3D, and wgpu-native 3D. M14 is ready to mark Done.",
+  "m14_signoff": true,
+  "changes": [
+    {
+      "area": "crates/al-shader/src/dxil.rs",
+      "description": "Mapped DXIL SemanticKind::IsFrontFace (13) to D3D_NAME_IS_FRONT_FACE (9) and lowered fragment SV_IsFrontFace stage inputs to SPIR-V BuiltIn FrontFacing (17) on an OpTypePointer Input bool variable, resolving inverted normals on two-sided meshes."
+    },
+    {
+      "area": "crates/al-hle/src/d3d12_com.rs, crates/al-rhi/src/d3d12_vk_exec/{types.rs,pipelines.rs,mod.rs}, crates/al-rhi/tests/d3d12_vk_bindless_sync_stress.rs",
+      "description": "Parsed D3D12_BLEND_DESC::AlphaToCoverageEnable and D3D12_RASTERIZER_DESC::DepthClipEnable (preserving D3D12 default when a struct is all-zero, otherwise mapping DepthClipEnable == FALSE to depth_clamp_enable = true) in CreateGraphicsPipelineState and CreatePipelineState, and wired both into VkPipelineMultisampleStateCreateInfo.alpha_to_coverage_enable and VkPipelineRasterizationStateCreateInfo.depth_clamp_enable."
+    },
+    {
+      "area": "crates/al-shader/src/dxil.rs, crates/al-hle/src/d3d12_com.rs, crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "description": "Added targeted unit tests: dxil_fragment_is_front_face_lowers_to_builtin_front_facing (al-shader), depth_clip_and_alpha_to_coverage_pso_parsing (al-hle), and depth_clamp_enable_preserves_out_of_range_z_fragments (al-rhi live Vulkan)."
+    }
+  ],
+  "workloads": {
+    "godot4_m14_wrapup_forward_plus": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "features": [
+        "MSAA 4x + Alpha-to-Coverage",
+        "FSR2 0.75x (960x540 internal + motion vectors, 3642 dispatches vs 3208 bilinear)",
+        "VoxelGI (128^3 baked)",
+        "ReflectionProbe (box projection + shadows)",
+        "SubViewport (512x512 MSAA 2x render-to-texture on 3D quad)",
+        "RenderingDevice GLSL compute shader -> Texture2DRD"
+      ],
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "rows_lost": 0,
+      "live_com_leaked_with_runtime_glsl_compile": 1,
+      "live_com_leaked_without_runtime_glsl_compile": 0,
+      "parity_vs_native": {
+        "mae_per_255_before_fix": 10.0425,
+        "psnr_db_before_fix": 22.78,
+        "ssim_8x8_before_fix": 0.9244,
+        "mae_per_255_after_fix": 0.1745,
+        "psnr_db_after_fix": 48.91,
+        "ssim_8x8_after_fix": 0.998404
+      },
+      "rhi_profile_fsr2_vs_bilinear_no_compute": {
+        "fsr2_dispatches": 3642,
+        "fsr2_compute_gpu_ms": 105.86,
+        "bilinear_dispatches": 3208,
+        "bilinear_compute_gpu_ms": 73.24
+      }
+    },
+    "godot4_gi_163_forward_plus": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "mae_per_255_vs_native": 1.7295,
+      "psnr_db_vs_native": 39.20,
+      "ssim_8x8_vs_native": 0.995737
+    },
+    "godot4_gi_163_mobile": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "mae_per_255_vs_native": 0.0430,
+      "psnr_db_vs_native": 59.75,
+      "ssim_8x8_vs_native": 0.999452
+    },
+    "layerbench_041_4k_heavy": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "suite_06_checks": "15/15",
+      "vram_off_warm1": {
+        "avg_fps": 71.45,
+        "one_percent_low_fps": 67.46,
+        "point_one_percent_low_fps": 67.46,
+        "gpu_ms": 12.98
+      },
+      "vram_off_warm2": {
+        "avg_fps": 74.28,
+        "one_percent_low_fps": 63.62,
+        "point_one_percent_low_fps": 63.62,
+        "gpu_ms": 12.37
+      },
+      "vram_80_warm1": {
+        "avg_fps": 68.44,
+        "one_percent_low_fps": 65.06,
+        "point_one_percent_low_fps": 65.06,
+        "gpu_ms": 13.51
+      },
+      "vram_80_warm2": {
+        "avg_fps": 68.10,
+        "one_percent_low_fps": 64.44,
+        "point_one_percent_low_fps": 64.44,
+        "gpu_ms": 13.52
+      },
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "layerbench_041_standard_1080p": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "suite_06_checks": "15/15",
+      "1080p_avg_fps": 969.63,
+      "4k_avg_fps": 703.16,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "sdl3_3d_smoke": {
+      "exit_code": 0,
+      "mae_per_255_vs_native": 0.0,
+      "max_channel_diff": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "rows_lost": 0
+    },
+    "wgpu_3d_smoke": {
+      "exit_code": 0,
+      "mae_per_255_vs_native": 0.0,
+      "max_channel_diff": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    }
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_rhi_al_hle_al_shader": "pass",
+      "test_al_shader": "187 passed, 0 failed",
+      "test_al_rhi": "256 passed, 0 failed",
+      "test_al_hle_lib": "368 passed, 0 failed",
+      "xtask_policy": "PASS (426 files scanned)",
+      "xtask_devlog_check": "PASS (47 trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_rhi_al_hle_al_shader": "pass",
+      "test_al_shader": "187 passed, 0 failed",
+      "test_al_rhi": "255 passed, 0 failed",
+      "test_al_hle_lib": "403 passed, 0 failed"
+    }
+  },
+  "screenshots": [
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry169_godot4_wrapup_native.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry169_godot4_wrapup_al.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry169_lb041_4k.png"
+  ]
+}

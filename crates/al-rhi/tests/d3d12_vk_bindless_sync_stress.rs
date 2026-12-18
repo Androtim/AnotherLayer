@@ -96,6 +96,8 @@ fn make_gfx_pso_spec(
         front_stencil: D3d12ExecStencilOpDesc::default(),
         back_stencil: D3d12ExecStencilOpDesc::default(),
         sample_count: 1,
+        depth_clamp_enable: false,
+        alpha_to_coverage_enable: false,
         blend_enable: [false; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],

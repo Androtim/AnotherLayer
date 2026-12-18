@@ -285,7 +285,7 @@ fn compile_graphics_pipeline_raw(
         s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
         p_next: ptr::null(),
         flags: 0,
-        depth_clamp_enable: 0,
+        depth_clamp_enable: u32::from(spec.depth_clamp_enable),
         rasterizer_discard_enable: 0,
         polygon_mode: if spec.fill_mode == 2 {
             VK_POLYGON_MODE_LINE
@@ -324,7 +324,7 @@ fn compile_graphics_pipeline_raw(
         sample_shading_enable: 0,
         min_sample_shading: 1.0,
         p_sample_mask: ptr::null(),
-        alpha_to_coverage_enable: 0,
+        alpha_to_coverage_enable: u32::from(spec.alpha_to_coverage_enable),
         alpha_to_one_enable: 0,
     };
     let has_stencil = vk_format_has_stencil(depth_format);

@@ -542,6 +542,7 @@ const DEC_NON_UNIFORM: u32 = 5300;
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_FRAG_COORD: u32 = 15;
+const BUILTIN_FRONT_FACING: u32 = 17;
 const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
@@ -2180,6 +2181,7 @@ fn normalize_dxil_semantic_kind_to_d3d_name(semantic_kind: u32) -> u32 {
         1 => 6,   // VertexID -> D3D_NAME_VERTEX_ID
         2 => 8,   // InstanceID -> D3D_NAME_INSTANCE_ID
         3 => 1,   // Position -> D3D_NAME_POSITION
+        13 => 9,  // IsFrontFace -> D3D_NAME_IS_FRONT_FACE
         16 => 64, // Target -> D3D_NAME_TARGET
         17 => 65, // Depth -> D3D_NAME_DEPTH
         _ => 0,
@@ -4744,6 +4746,7 @@ struct DxilSpirvCtx<'a> {
     out_loc_vars: BTreeMap<u32, u32>,
     out_prim_loc_vars: BTreeMap<u32, u32>,
     in_pos_var: Option<u32>,
+    in_front_facing: Option<u32>,
     out_pos_var: Option<u32>,
     out_prim_indices_var: Option<u32>,
     out_cull_prim_var: Option<u32>,
@@ -4908,6 +4911,7 @@ impl<'a> DxilSpirvCtx<'a> {
             out_loc_vars: BTreeMap::new(),
             out_prim_loc_vars: BTreeMap::new(),
             in_pos_var: None,
+            in_front_facing: None,
             out_pos_var: None,
             out_prim_indices_var: None,
             out_cull_prim_var: None,
@@ -6456,6 +6460,7 @@ impl<'a> DxilSpirvCtx<'a> {
             None
         };
         let gs_ptr_in_arr = gs_in_arr_ty.map(|at| self.ptr_type(SC_INPUT, at));
+        let ptr_in_bool = self.ptr_type(SC_INPUT, self.t_bool);
         for inp in &self.module.inputs {
             let is_pos =
                 inp.sys_val_kind == 1 || inp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
@@ -6463,6 +6468,8 @@ impl<'a> DxilSpirvCtx<'a> {
                 inp.sys_val_kind == 6 || inp.semantic_name.eq_ignore_ascii_case("SV_VERTEXID");
             let is_iid =
                 inp.sys_val_kind == 8 || inp.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID");
+            let is_front_face =
+                inp.sys_val_kind == 9 || inp.semantic_name.eq_ignore_ascii_case("SV_ISFRONTFACE");
             if self.module.stage == ShaderStage::Vertex && is_vid {
                 if self.in_vertex_id.is_none() {
                     let v = self.spv.alloc();
@@ -6497,6 +6504,18 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                     self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_COORD]);
                     self.in_pos_var = Some(v);
+                    iface_vars.push(v);
+                }
+            } else if self.module.stage == ShaderStage::Fragment && is_front_face {
+                if self.in_front_facing.is_none() {
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_bool, v, SC_INPUT],
+                    );
+                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_FRONT_FACING]);
+                    self.in_front_facing = Some(v);
                     iface_vars.push(v);
                 }
             } else if is_gs && is_pos {
@@ -8539,6 +8558,10 @@ impl<'a> DxilSpirvCtx<'a> {
                     let is_iid = sig.is_some_and(|s| {
                         s.sys_val_kind == 8 || s.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID")
                     });
+                    let is_front_face = sig.is_some_and(|s| {
+                        s.sys_val_kind == 9
+                            || s.semantic_name.eq_ignore_ascii_case("SV_ISFRONTFACE")
+                    });
                     let loc = sig.map_or(sig_id, |s| s.start_row);
                     let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
 
@@ -8620,6 +8643,19 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.bitcast_to(spv_ty, sc, self.t_f32)
                         } else {
                             self.const_f32(0.0)
+                        }
+                    } else if self.module.stage == ShaderStage::Fragment && is_front_face {
+                        if let Some(var_id) = self.in_front_facing {
+                            let b = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOAD,
+                                &[self.t_bool, b, var_id],
+                            );
+                            self.bitcast_to(spv_ty, b, self.t_bool)
+                        } else {
+                            let cu = self.const_u32(1);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
                         }
                     } else if let Some(&var_id) = self.in_loc_vars.get(&loc) {
                         let v4 = self.spv.alloc();
@@ -19870,5 +19906,133 @@ mod tests {
         assert!(ext_insts.contains(&GLSL_FIND_S_MSB));
         assert!(insts.iter().filter(|(op, _)| *op == OP_I_SUB).count() >= 2);
         assert!(insts.iter().filter(|(op, _)| *op == OP_SELECT).count() >= 2);
+    }
+
+    #[test]
+    fn dxil_fragment_is_front_face_lowers_to_builtin_front_facing() {
+        assert_eq!(normalize_dxil_semantic_kind_to_d3d_name(13), 9);
+
+        let mut values = Vec::<LlvmValue>::new();
+        let mut push_int = |v: u64, ty: usize| -> usize {
+            let id = values.len();
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty,
+                    val: LlvmConstant::Int(v),
+                },
+            });
+            id
+        };
+        let op_load_in = push_int(u64::from(DXOP_LOAD_INPUT), 3);
+        let op_store = push_int(u64::from(DXOP_STORE_OUTPUT), 3);
+        let c0 = push_int(0, 3);
+        let types = vec![
+            LlvmType::Void,        // 0
+            LlvmType::Integer(1),  // 1
+            LlvmType::Integer(8),  // 2
+            LlvmType::Integer(32), // 3
+        ];
+        let mut next_vid = values.len();
+        let mut alloc_inst = |ty: usize| -> usize {
+            let id = next_vid;
+            next_vid += 1;
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Inst { ty },
+            });
+            id
+        };
+        let v_front_b = alloc_inst(1);
+        let v_front_u = alloc_inst(3);
+        let call = |res_id: Option<usize>, ret_ty: usize, callee: &str, args: Vec<usize>| {
+            IrInstruction::Call {
+                res_id,
+                ret_ty,
+                callee_id: 0,
+                callee_name: callee.to_owned(),
+                args,
+            }
+        };
+        let blk = vec![
+            call(
+                Some(v_front_b),
+                1,
+                "dx.op.loadInput.i1",
+                vec![op_load_in, c0, c0, c0, c0],
+            ),
+            call(
+                Some(v_front_u),
+                3,
+                "dx.op.loadInput.i32",
+                vec![op_load_in, c0, c0, c0, c0],
+            ),
+            call(
+                None,
+                0,
+                "dx.op.storeOutput.i32",
+                vec![op_store, c0, c0, c0, v_front_u],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = ParsedDxilModule {
+            stage: ShaderStage::Fragment,
+            sm_major: 6,
+            sm_minor: 0,
+            workgroup_size: [1, 1, 1],
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            gs_state: None,
+            ms_state: None,
+            as_state: None,
+            inputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_IsFrontFace".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: normalize_dxil_semantic_kind_to_d3d_name(13),
+                comp_type: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_TARGET".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 64,
+                comp_type: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 0,
+                start_col: 0,
+            }],
+            prim_outputs: Vec::new(),
+            resources: Vec::new(),
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 0,
+                values,
+                blocks: vec![blk],
+            }),
+        };
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower SV_IsFrontFace input");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for SV_IsFrontFace");
+
+        let insts = decode_spv_insts(&words);
+        assert!(
+            insts.iter().any(|(op, ops)| *op == OP_DECORATE
+                && ops.get(1..) == Some(&[DEC_BUILTIN, BUILTIN_FRONT_FACING])),
+            "expected OpDecorate BuiltIn FrontFacing (17)"
+        );
     }
 }

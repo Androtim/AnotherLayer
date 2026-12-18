@@ -1402,6 +1402,8 @@ mod tests {
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -2209,6 +2211,8 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -2931,6 +2935,8 @@ float4 PSMain() : SV_TARGET { return tint; }
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -3725,6 +3731,8 @@ float4 PSMain() : SV_TARGET { return tint; }
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -3762,6 +3770,8 @@ float4 PSMain() : SV_TARGET { return tint; }
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -3799,6 +3809,8 @@ float4 PSMain() : SV_TARGET { return tint; }
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -4257,6 +4269,8 @@ float4 PSMain() : SV_TARGET { return tint; }
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -4623,6 +4637,8 @@ float4 PSMain() : SV_TARGET { return tint; }
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -5262,6 +5278,8 @@ float4 PSMain() : SV_TARGET { return tint; }
             front_stencil: D3d12ExecStencilOpDesc::default(),
             back_stencil: D3d12ExecStencilOpDesc::default(),
             sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -5488,5 +5506,247 @@ float4 PSMain() : SV_TARGET { return tint; }
         assert!((dsv_px(3, 3) - 0.75).abs() < 1e-6); // cleared [2, 2, 6, 6] -> 0.75
         assert!((dsv_px(5, 5) - 0.75).abs() < 1e-6); // cleared [2, 2, 6, 6] -> 0.75
         assert!((dsv_px(0, 7) - 0.25).abs() < 1e-6); // preserved 0.25 outside rect
+    }
+
+    #[test]
+    fn depth_clamp_enable_preserves_out_of_range_z_fragments() {
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let vs_hlsl = r"
+struct VSOut { float4 pos : SV_POSITION; };
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    o.pos = float4(p, 2.0, 1.0);
+    return o;
+}
+";
+        let ps_hlsl = r"
+float4 main(float4 pos : SV_POSITION) : SV_TARGET {
+    return float4(0.0, 1.0, 0.0, 1.0);
+}
+";
+        let vs_dxbc = al_shader::compile_hlsl_to_dxbc(
+            vs_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "depth_clamp_vs.hlsl",
+                entry_point: "main",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("vs dxbc");
+        let ps_dxbc = al_shader::compile_hlsl_to_dxbc(
+            ps_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "depth_clamp_ps.hlsl",
+                entry_point: "main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("ps dxbc");
+        let (vs, _) = compile_dxbc_to_spirv(
+            &vs_dxbc,
+            "e169_depth_clamp_vs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("vs spv");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &ps_dxbc,
+            "e169_depth_clamp_ps",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("ps spv");
+
+        let base_pso = D3d12ExecGraphicsPsoSpec {
+            id: 7900,
+            vs_spirv: vs.spirv.words,
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: Vec::new(),
+            vs_inputs: Vec::new(),
+            input_elements: Vec::new(),
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 2,
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+        };
+        let mut clamped_pso = base_pso.clone().with_depth_clamp(true);
+        clamped_pso.id = 7901;
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 7910,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7911,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7912,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7913,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let cmds = vec![
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7910,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![D3d12ExecRenderTarget::mip(7910, 0)],
+                dsv: None,
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 4, 4]]),
+            D3d12ExecCommand::SetTopology(4),
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 7900,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7911,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![D3d12ExecRenderTarget::mip(7911, 0)],
+                dsv: None,
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 7901,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 7912,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 4,
+                height: 4,
+                src_tex_id: 7910,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 7913,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 4,
+                height: 4,
+                src_tex_id: 7911,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+        ];
+
+        let res = exec
+            .execute_batch(
+                &resources,
+                &[],
+                &[(7912, 256 * 4), (7913, 256 * 4)],
+                &[base_pso, clamped_pso],
+                &[],
+                &cmds,
+                None,
+            )
+            .expect("depth clamp batch");
+        let clipped_px = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7912)
+            .unwrap()
+            .1[0..4];
+        let clamped_px = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7913)
+            .unwrap()
+            .1[0..4];
+        assert_eq!(clipped_px, [0, 0, 0, 255]); // DepthClipEnable=TRUE clips z=2.0
+        assert_eq!(clamped_px, [0, 255, 0, 255]); // DepthClipEnable=FALSE clamps z=2.0
     }
 }

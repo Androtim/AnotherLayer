@@ -2224,6 +2224,8 @@ struct PipelineStateEntry {
     front_stencil: D3d12ExecStencilOpDesc,
     back_stencil: D3d12ExecStencilOpDesc,
     sample_count: u32,
+    depth_clamp_enable: bool,
+    alpha_to_coverage_enable: bool,
     blend_enable: [bool; 8],
     src_blend: [u32; 8],
     dst_blend: [u32; 8],
@@ -5514,6 +5516,8 @@ fn record_pso_spec(
             front_stencil: p.front_stencil,
             back_stencil: p.back_stencil,
             sample_count: p.sample_count,
+            depth_clamp_enable: p.depth_clamp_enable,
+            alpha_to_coverage_enable: p.alpha_to_coverage_enable,
             blend_enable: p.blend_enable,
             src_blend: p.src_blend,
             dst_blend: p.dst_blend,
@@ -10502,6 +10506,8 @@ fn payload_to_pso_entry(rs_id: u64, p: CachedPsoPayload) -> PipelineStateEntry {
         front_stencil: D3d12ExecStencilOpDesc::default(),
         back_stencil: D3d12ExecStencilOpDesc::default(),
         sample_count: 1,
+        depth_clamp_enable: false,
+        alpha_to_coverage_enable: false,
         blend_enable: p.blend_enable,
         src_blend: p.src_blend,
         dst_blend: p.dst_blend,
@@ -10625,6 +10631,7 @@ fn parse_d3d12_depth_stencil2_bytes(
 }
 
 struct ParsedD3d12BlendDesc {
+    alpha_to_coverage_enable: bool,
     blend_enable: [bool; 8],
     src_blend: [u32; 8],
     dst_blend: [u32; 8],
@@ -10638,6 +10645,7 @@ struct ParsedD3d12BlendDesc {
 /// Parses a `D3D12_BLEND_DESC` (`328` bytes), preserving intentional zero `RenderTargetWriteMask`.
 fn parse_d3d12_blend_desc_bytes(bb: &[u8]) -> ParsedD3d12BlendDesc {
     let mut out = ParsedD3d12BlendDesc {
+        alpha_to_coverage_enable: false,
         blend_enable: [false; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],
@@ -10650,6 +10658,7 @@ fn parse_d3d12_blend_desc_bytes(bb: &[u8]) -> ParsedD3d12BlendDesc {
     if bb.len() < 328 {
         return out;
     }
+    out.alpha_to_coverage_enable = i32::from_le_bytes(bb[0..4].try_into().unwrap()) != 0;
     let independent = i32::from_le_bytes(bb[4..8].try_into().unwrap()) != 0;
     for i in 0..8 {
         let slot = if independent { i } else { 0 };
@@ -10757,6 +10766,8 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
             let front_ccw = i32::from_le_bytes(rb[8..12].try_into().unwrap()) != 0;
             let depth_bias = i32::from_le_bytes(rb[12..16].try_into().unwrap());
             let slope_scaled_depth_bias = f32::from_le_bytes(rb[20..24].try_into().unwrap());
+            let depth_clamp_enable = (fill_mode_raw != 0 || cull_mode_raw != 0)
+                && i32::from_le_bytes(rb[24..28].try_into().unwrap()) == 0;
 
             let (
                 depth_enable,
@@ -10800,6 +10811,8 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 front_stencil,
                 back_stencil,
                 sample_count: pso_sample_count,
+                depth_clamp_enable,
+                alpha_to_coverage_enable: parsed_blend.alpha_to_coverage_enable,
                 blend_enable: parsed_blend.blend_enable,
                 src_blend: parsed_blend.src_blend,
                 dst_blend: parsed_blend.dst_blend,
@@ -10907,6 +10920,8 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
                 front_stencil: D3d12ExecStencilOpDesc::default(),
                 back_stencil: D3d12ExecStencilOpDesc::default(),
                 sample_count: 1,
+                depth_clamp_enable: false,
+                alpha_to_coverage_enable: false,
                 blend_enable: [false; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -10993,6 +11008,8 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
     let mut front_stencil = D3d12ExecStencilOpDesc::default();
     let mut back_stencil = D3d12ExecStencilOpDesc::default();
     let mut pso_sample_count = 1u32;
+    let mut depth_clamp_enable = false;
+    let mut alpha_to_coverage_enable = false;
     let mut blend_enable = [false; 8];
     let mut src_blend = [2u32; 8];
     let mut dst_blend = [1u32; 8];
@@ -11061,6 +11078,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 if off + 332 <= limit {
                     let bb = std::slice::from_raw_parts(base.add(off + 4), 328);
                     let pb = parse_d3d12_blend_desc_bytes(bb);
+                    alpha_to_coverage_enable = pb.alpha_to_coverage_enable;
                     blend_enable = pb.blend_enable;
                     src_blend = pb.src_blend;
                     dst_blend = pb.dst_blend;
@@ -11086,6 +11104,8 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         f32::from_le_bytes(rb[12..16].try_into().unwrap()) as i32
                     };
                     slope_scaled_depth_bias = f32::from_le_bytes(rb[20..24].try_into().unwrap());
+                    depth_clamp_enable = (f != 0 || c != 0)
+                        && i32::from_le_bytes(rb[24..28].try_into().unwrap()) == 0;
                 }
                 48
             }
@@ -11348,6 +11368,8 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 front_stencil,
                 back_stencil,
                 sample_count: pso_sample_count,
+                depth_clamp_enable,
+                alpha_to_coverage_enable,
                 blend_enable,
                 src_blend,
                 dst_blend,
@@ -25788,6 +25810,99 @@ mod tests {
 
             assert_eq!(f_rel(cl), 0);
             assert_eq!(f_rel(alloc), 0);
+            assert_eq!(f_rel(dev), 0);
+        }
+        assert_eq!(bridge.stats().live_com_objects, 0);
+    }
+
+    #[test]
+    fn depth_clip_and_alpha_to_coverage_pso_parsing() {
+        let mut blend_bytes = [0u8; 328];
+        blend_bytes[0..4].copy_from_slice(&1i32.to_le_bytes()); // AlphaToCoverageEnable = TRUE
+        let pb = parse_d3d12_blend_desc_bytes(&blend_bytes);
+        assert!(pb.alpha_to_coverage_enable);
+        assert_eq!(pb.write_mask[0], 0xF);
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 4 * 1024 * 1024 * 1024);
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-com-pso-flags-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec,
+        )
+        .unwrap();
+        let dev = bridge.create_d3d12_device();
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateGfx = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *const D3d12GraphicsPipelineStateDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateGfx = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *const D3d12GraphicsPipelineStateDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+
+            let f_gfx: AbiCreateGfx = vslot(dev, 10);
+            let f_rel: AbiRel = vslot(dev, 2);
+
+            let mut desc: D3d12GraphicsPipelineStateDesc = std::mem::zeroed();
+            desc.blend_state_bytes[0..4].copy_from_slice(&1i32.to_le_bytes()); // AlphaToCoverageEnable = TRUE
+            desc.rasterizer_state_bytes[0..4].copy_from_slice(&3u32.to_le_bytes()); // FillMode = SOLID
+            desc.rasterizer_state_bytes[4..8].copy_from_slice(&3u32.to_le_bytes()); // CullMode = BACK
+            desc.rasterizer_state_bytes[24..28].copy_from_slice(&0i32.to_le_bytes()); // DepthClipEnable = FALSE -> depth_clamp_enable = true
+
+            let mut pso_clamped: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                f_gfx(dev, &desc, &IID_ID3D12_PIPELINE_STATE, &mut pso_clamped),
+                S_OK
+            );
+
+            let mut desc_default: D3d12GraphicsPipelineStateDesc = std::mem::zeroed();
+            desc_default.rasterizer_state_bytes[0..4].copy_from_slice(&3u32.to_le_bytes());
+            desc_default.rasterizer_state_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+            desc_default.rasterizer_state_bytes[24..28].copy_from_slice(&1i32.to_le_bytes()); // DepthClipEnable = TRUE -> depth_clamp_enable = false
+            let mut pso_clipped: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                f_gfx(
+                    dev,
+                    &desc_default,
+                    &IID_ID3D12_PIPELINE_STATE,
+                    &mut pso_clipped
+                ),
+                S_OK
+            );
+
+            {
+                let st = bridge.state.lock().unwrap();
+                let e1 = &st.psos[&(*pso_clamped).object_id()];
+                assert!(e1.alpha_to_coverage_enable);
+                assert!(e1.depth_clamp_enable);
+                let e2 = &st.psos[&(*pso_clipped).object_id()];
+                assert!(!e2.alpha_to_coverage_enable);
+                assert!(!e2.depth_clamp_enable);
+            }
+
+            assert_eq!(f_rel(pso_clamped), 0);
+            assert_eq!(f_rel(pso_clipped), 0);
             assert_eq!(f_rel(dev), 0);
         }
         assert_eq!(bridge.stats().live_com_objects, 0);

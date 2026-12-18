@@ -558,6 +558,8 @@ pub struct D3d12ExecGraphicsPsoSpec {
     pub front_stencil: D3d12ExecStencilOpDesc,
     pub back_stencil: D3d12ExecStencilOpDesc,
     pub sample_count: u32,
+    pub depth_clamp_enable: bool,
+    pub alpha_to_coverage_enable: bool,
     pub blend_enable: [bool; 8],
     pub src_blend: [u32; 8],
     pub dst_blend: [u32; 8],
@@ -576,6 +578,20 @@ impl D3d12ExecGraphicsPsoSpec {
     #[must_use]
     pub const fn with_depth_bounds_test(mut self, enable: bool) -> Self {
         self.depth_bounds_test_enable = enable;
+        self
+    }
+
+    /// Sets `alpha_to_coverage_enable` on a constructed graphics PSO specification.
+    #[must_use]
+    pub const fn with_alpha_to_coverage(mut self, enable: bool) -> Self {
+        self.alpha_to_coverage_enable = enable;
+        self
+    }
+
+    /// Sets `depth_clamp_enable` on a constructed graphics PSO specification.
+    #[must_use]
+    pub const fn with_depth_clamp(mut self, enable: bool) -> Self {
+        self.depth_clamp_enable = enable;
         self
     }
 }
@@ -700,6 +716,8 @@ impl D3d12ExecGraphicsPsoSpec {
                 front_stencil: D3d12ExecStencilOpDesc::default(),
                 back_stencil: D3d12ExecStencilOpDesc::default(),
                 sample_count: 1,
+                depth_clamp_enable: false,
+                alpha_to_coverage_enable: false,
                 blend_enable,
                 src_blend,
                 dst_blend,
