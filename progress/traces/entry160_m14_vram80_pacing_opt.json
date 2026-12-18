@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "entry": 160,
+  "milestone": "M14",
+  "phase": "M14 Phase 4: 80% VRAM Streaming Frame Pacing & Memory Priority Optimization",
+  "date_utc": "2026-12-18",
+  "branch": "entry160-m14-vram80-pacing-opt",
+  "base_commit": "26b74bd",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti (8188 MiB, WDDM, Driver 621.24, Vulkan 1.4.357)",
+  "host_dx_passthrough": false,
+  "root_cause_findings": {
+    "un_cached_readback_memory_and_per_call_vkMapMemory": {
+      "finding": "Committed D3D12_HEAP_TYPE_READBACK buffers (is_readback && !is_upload) and readback_buffer_slice_wait staging buffers required only HOST_VISIBLE | HOST_COHERENT without preferring VK_MEMORY_PROPERTY_HOST_CACHED_BIT, resulting in uncached CPU reads (~160 MB/s) taking 783.31-784.47 ms CPU time across LayerBench 4K Heavy, including 22-188 ms GPU-idle stalls between matrix passes. readback_buffer_bytes also called vkMapMemory/vkUnmapMemory instead of reusing persistent mapped_addr. After the ~4.5s 80% VRAM ramp dropped GPU clocks, these long CPU readback gaps kept clocks depressed entering 720p/1080p/1440p/4K bursts.",
+      "after_effect": "CPU readback time dropped 36.1x-37.4x: 783.31 ms -> 21.69 ms (vram-target off) and 784.47 ms -> 20.98 ms (80% VRAM), reducing execute_batch_total by 58.9% (off) and 45.6% (80%)."
+    },
+    "slab_packing_fragmentation_under_5_8gib_load": {
+      "finding": "LayerBench 80% VRAM streams chunks pairing a 16 MiB geometry buffer with a 5.6 MiB roughness texture. With COMMITTED_SLAB_MAX_ALLOC_BYTES=16 MiB and 32 MiB slabs, 16 + 5.6 = 21.6 MiB left 10.4 MiB unusable for the next 16 MiB geometry buffer, spawning 33 slabs (1056 MiB) with ~171 MiB wasted DEVICE_LOCAL memory.",
+      "after_effect": "Lowering COMMITTED_SLAB_MAX_ALLOC_BYTES to 8 MiB reduced 80% VRAM slabs from 33 (1056 MiB) to 11 (352 MiB) so large >=16 MiB streaming buffers go to clean dedicated allocations without pinning extra 32 MiB slab overhead."
+    },
+    "missing_vk_ext_memory_priority_feature_enablement": {
+      "finding": "VK_EXT_memory_priority was requested in device extension names without enabling VkPhysicalDeviceMemoryPriorityFeaturesEXT via pNext or chaining VkMemoryPriorityAllocateInfoEXT on vkAllocateMemory, leaving active render targets, depth-stencil buffers, and UAVs at default 0.5 priority alongside ~5.8 GiB of streamed textures.",
+      "after_effect": "Enabled VkPhysicalDeviceMemoryPriorityFeaturesEXT and prioritized memory allocations dynamically via spec-accurate resource usage flags (1.0 RTV/DSV/UAV/promoted UAV, 0.75 slabs and active device-local heaps/small buffers, 0.5 large streamed textures and host-visible buffers). Combined GPU render_passes time dropped 551.98 ms -> 497.17 ms (-54.81 ms) under 80% VRAM and 448.13 ms -> 425.51 ms under vram-target off."
+    }
+  },
+  "changes": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/memory.rs"
+  ],
+  "profiler_comparison_al_rhi_profile": {
+    "vram_off": {
+      "before": {
+        "file": "base_prof_off.json",
+        "cpu_ms_execute_batch_total": 1332.16,
+        "cpu_ms_readback": 783.31,
+        "cpu_ms_sync_wait": 489.32,
+        "cpu_ms_ensure_resources": 38.55,
+        "gpu_ms_batch_total": 462.84,
+        "gpu_ms_render_passes": 448.13,
+        "gpu_ms_copy": 14.47
+      },
+      "after": {
+        "file": "after_prof_off.json",
+        "cpu_ms_execute_batch_total": 546.89,
+        "cpu_ms_readback": 21.69,
+        "cpu_ms_sync_wait": 466.62,
+        "cpu_ms_ensure_resources": 38.1,
+        "gpu_ms_batch_total": 440.21,
+        "gpu_ms_render_passes": 425.51,
+        "gpu_ms_copy": 14.45
+      }
+    },
+    "vram_80pct": {
+      "before": {
+        "file": "base_prof_80.json",
+        "cpu_ms_execute_batch_total": 1850.0,
+        "cpu_ms_readback": 784.47,
+        "cpu_ms_sync_wait": 622.87,
+        "cpu_ms_upload_copy": 373.47,
+        "cpu_ms_ensure_resources": 45.18,
+        "gpu_ms_batch_total": 1123.5,
+        "gpu_ms_render_passes": 551.98,
+        "gpu_ms_copy": 571.11
+      },
+      "after": {
+        "file": "after_prof_80.json",
+        "cpu_ms_execute_batch_total": 1005.95,
+        "cpu_ms_readback": 20.98,
+        "cpu_ms_sync_wait": 555.75,
+        "cpu_ms_upload_copy": 349.25,
+        "cpu_ms_ensure_resources": 56.06,
+        "gpu_ms_batch_total": 1094.33,
+        "gpu_ms_render_passes": 497.17,
+        "gpu_ms_copy": 596.75
+      }
+    }
+  },
+  "benchmarks": {
+    "layerbench_4k_heavy_vram_off": {
+      "native_d3d12": {
+        "checks": "15/15",
+        "total_duration_ms": 4426.64,
+        "720p": { "avg_fps": 324.07, "one_pct_low_fps": 244.09, "gpu_ms": 2.2 },
+        "1080p": { "avg_fps": 200.17, "one_pct_low_fps": 161.74, "gpu_ms": 4.38 },
+        "1440p": { "avg_fps": 126.87, "one_pct_low_fps": 113.78, "gpu_ms": 7.25 },
+        "4k": { "avg_fps": 67.45, "one_pct_low_fps": 64.69, "gpu_ms": 13.91, "vram_used_mib": 452.29 }
+      },
+      "before_26b74bd": {
+        "runs": [
+          { "run": "prof", "total_duration_ms": 3148.12, "4k_avg_fps": 71.89, "4k_1pct_low_fps": 68.48, "4k_gpu_ms": 12.96, "1440p_fps": 131.49, "1080p_fps": 201.24, "720p_fps": 352.29 },
+          { "run": "warm_1", "total_duration_ms": 3274.38, "4k_avg_fps": 72.93, "4k_1pct_low_fps": 67.23, "4k_gpu_ms": 12.87, "1440p_fps": 137.68, "1080p_fps": 190.37, "720p_fps": 312.8 }
+        ]
+      },
+      "after_entry160": {
+        "checks": "15/15",
+        "runs": [
+          { "run": "prof", "total_duration_ms": 2418.63, "4k_avg_fps": 74.67, "4k_1pct_low_fps": 67.68, "4k_gpu_ms": 12.38, "1440p_fps": 140.92, "1080p_fps": 203.89, "720p_fps": 362.96 },
+          { "run": "warm_1", "total_duration_ms": 2349.16, "4k_avg_fps": 75.89, "4k_1pct_low_fps": 69.22, "4k_gpu_ms": 12.13, "1440p_fps": 130.84, "1080p_fps": 226.14, "720p_fps": 368.43 },
+          { "run": "warm_2", "total_duration_ms": 2473.65, "4k_avg_fps": 74.41, "4k_1pct_low_fps": 66.97, "4k_gpu_ms": 12.48, "1440p_fps": 139.78, "1080p_fps": 225.39, "720p_fps": 318.35 }
+        ]
+      }
+    },
+    "layerbench_4k_heavy_vram_80pct": {
+      "native_d3d12": {
+        "checks": "15/15",
+        "total_duration_ms": 7797.73,
+        "720p": { "avg_fps": 202.04, "one_pct_low_fps": 159.7, "gpu_ms": 3.93 },
+        "1080p": { "avg_fps": 112.42, "one_pct_low_fps": 101.48, "gpu_ms": 8.28 },
+        "1440p": { "avg_fps": 106.98, "one_pct_low_fps": 93.73, "gpu_ms": 8.26 },
+        "4k": { "avg_fps": 65.7, "one_pct_low_fps": 49.6, "gpu_ms": 14.35, "vram_used_mib": 5769.66, "vram_budget_mib": 6803.25 }
+      },
+      "before_26b74bd": {
+        "runs": [
+          { "run": "prof", "total_duration_ms": 7576.36, "4k_avg_fps": 63.31, "4k_1pct_low_fps": 58.58, "4k_gpu_ms": 14.66, "1440p_fps": 96.16, "1080p_fps": 112.28, "720p_fps": 183.97 },
+          { "run": "warm_1", "total_duration_ms": 7877.31, "4k_avg_fps": 62.75, "4k_1pct_low_fps": 52.0, "4k_gpu_ms": 14.93, "1440p_fps": 82.02, "1080p_fps": 102.63, "720p_fps": 163.63 },
+          { "run": "warm_2", "total_duration_ms": 7718.27, "4k_avg_fps": 64.58, "4k_1pct_low_fps": 53.1, "4k_gpu_ms": 14.46, "1440p_fps": 81.24, "1080p_fps": 105.06, "720p_fps": 173.2 }
+        ]
+      },
+      "after_entry160": {
+        "checks": "15/15",
+        "runs": [
+          { "run": "prof", "total_duration_ms": 7022.81, "4k_avg_fps": 66.38, "4k_1pct_low_fps": 56.96, "4k_gpu_ms": 13.77, "1440p_fps": 115.39, "1080p_fps": 143.17, "720p_fps": 236.76 },
+          { "run": "warm_1", "total_duration_ms": 7267.9, "4k_avg_fps": 65.68, "4k_1pct_low_fps": 46.52, "4k_gpu_ms": 14.09, "1440p_fps": 80.77, "1080p_fps": 89.99, "720p_fps": 152.16 },
+          { "run": "warm_2", "total_duration_ms": 11935.85, "4k_avg_fps": 65.83, "4k_1pct_low_fps": 43.34, "4k_gpu_ms": 14.04, "1440p_fps": 95.67, "1080p_fps": 112.17, "720p_fps": 181.59, "note": "Includes 4683.63 ms 4K PNG + HUD screenshot capture" },
+          { "run": "warm_3", "total_duration_ms": 6601.82, "4k_avg_fps": 69.57, "4k_1pct_low_fps": 49.63, "4k_gpu_ms": 13.25, "1440p_fps": 95.99, "1080p_fps": 138.65, "720p_fps": 233.8 }
+        ],
+        "trace_hle_errors": 0,
+        "trace_wx_violations": 0,
+        "trace_live_com_leaked": 0
+      }
+    },
+    "layerbench_full_standard_1080p": {
+      "suites_passed": "9/9",
+      "checks_passed": "102/102",
+      "total_duration_ms": 8106.08,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0
+    },
+    "godot_4_8_forward_plus": {
+      "exit_code": 0,
+      "resolution": "1280x720",
+      "mae_255_vs_native_d3d12": 0.635088,
+      "psnr_db_vs_native_d3d12": 41.2542,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "sdl3_3d": {
+      "exit_code": 0,
+      "resolution": "512x512",
+      "bit_exact": true,
+      "max_abs_diff": 0,
+      "mae_255": 0.0,
+      "psnr_db": "inf",
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 1,
+      "note": "Single leaked COM object is the known upstream SDL3 root-signature blob."
+    },
+    "wgpu_native_3d": {
+      "exit_code": 0,
+      "resolution": "512x512",
+      "max_abs_diff": 1,
+      "mae_255": 0.000016,
+      "psnr_db": 96.0323,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0
+    }
+  },
+  "screenshots": [
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry160_godot4_al.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry160_lb041_after_4k_80pct.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry160_lb041_after_hud_80pct.png"
+  ],
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_rhi": "pass",
+      "test_al_rhi": "252 passed, 0 failed",
+      "xtask_policy": "pass",
+      "xtask_devlog_check": "pass"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_rhi": "pass",
+      "test_al_rhi": "251 passed, 0 failed"
+    }
+  }
+}

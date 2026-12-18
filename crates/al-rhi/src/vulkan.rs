@@ -139,6 +139,9 @@ pub(crate) const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_2
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: u32 = 1_000_207_004;
 const VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO: u32 = 1_000_207_005;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: u32 = 1_000_237_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceMemoryPriorityFeaturesEXT.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT: u32 = 1_000_238_000;
+pub(crate) const VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT: u32 = 1_000_238_001;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceAccelerationStructureFeaturesKHR.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 = 1_000_150_013;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayQueryFeaturesKHR.html
@@ -522,6 +525,20 @@ pub(crate) struct VkPhysicalDeviceVulkan13Features {
     dynamic_rendering: VkBool32,
     shader_integer_dot_product: VkBool32,
     maintenance4: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceMemoryPriorityFeaturesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) memory_priority: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkMemoryPriorityAllocateInfoEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) priority: f32,
 }
 
 #[repr(C)]
@@ -2387,6 +2404,7 @@ pub struct VulkanDevice {
     dynamic_rendering_enabled: bool,
     occlusion_query_precise_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
+    memory_priority_enabled: bool,
     enabled_instance_extensions: Vec<String>,
     swapchain_extension_enabled: bool,
     queues: BTreeMap<u64, CommandQueueDesc>,
@@ -2474,6 +2492,7 @@ struct InitializedDevice {
     swapchain_extension_enabled: bool,
     occlusion_query_precise_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
+    memory_priority_enabled: bool,
 }
 
 impl VulkanDevice {
@@ -2627,6 +2646,7 @@ impl VulkanDevice {
             swapchain_extension_enabled,
             occlusion_query_precise_enabled,
             storage_buffer_update_after_bind_enabled,
+            memory_priority_enabled,
         } = initialized;
 
         let caps = RhiCapabilities {
@@ -2701,6 +2721,7 @@ impl VulkanDevice {
             dynamic_rendering_enabled: dynamic_rendering,
             occlusion_query_precise_enabled,
             storage_buffer_update_after_bind_enabled,
+            memory_priority_enabled,
             enabled_instance_extensions,
             swapchain_extension_enabled,
             queues: BTreeMap::new(),
@@ -2908,12 +2929,28 @@ impl VulkanDevice {
         vk13_enable.dynamic_rendering = if dynamic_rendering { VK_TRUE } else { VK_FALSE };
         vk13_enable.synchronization2 = VK_TRUE;
 
+        let mut mem_prio_avail: VkPhysicalDeviceMemoryPriorityFeaturesEXT = unsafe { zeroed() };
+        mem_prio_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+
         let mut vk12_avail: VkPhysicalDeviceVulkan12Features = unsafe { zeroed() };
         vk12_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        if adapter_info.capabilities.memory_priority {
+            vk12_avail.p_next = (&raw mut mem_prio_avail).cast();
+        }
         let mut feats2_avail: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
         feats2_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         feats2_avail.p_next = (&raw mut vk12_avail).cast();
         unsafe { (instance_fns.get_physical_device_features2)(physical_device, &mut feats2_avail) };
+
+        let memory_priority_enabled =
+            adapter_info.capabilities.memory_priority && mem_prio_avail.memory_priority != 0;
+        let mut mem_prio_enable: VkPhysicalDeviceMemoryPriorityFeaturesEXT = unsafe { zeroed() };
+        mem_prio_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        if memory_priority_enabled {
+            mem_prio_enable.memory_priority = VK_TRUE;
+            mem_prio_enable.p_next = vk13_enable.p_next;
+            vk13_enable.p_next = (&raw mut mem_prio_enable).cast();
+        }
 
         let mut vk12_enable: VkPhysicalDeviceVulkan12Features = unsafe { zeroed() };
         vk12_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -3111,6 +3148,7 @@ impl VulkanDevice {
             swapchain_extension_enabled,
             occlusion_query_precise_enabled,
             storage_buffer_update_after_bind_enabled,
+            memory_priority_enabled,
         })
     }
 
@@ -3315,6 +3353,10 @@ impl VulkanDevice {
 
     pub(crate) const fn supports_storage_buffer_update_after_bind(&self) -> bool {
         self.storage_buffer_update_after_bind_enabled
+    }
+
+    pub(crate) const fn memory_priority_enabled(&self) -> bool {
+        self.memory_priority_enabled
     }
 
     pub(crate) fn find_memory_type_with_flags(

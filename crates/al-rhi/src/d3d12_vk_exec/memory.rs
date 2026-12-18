@@ -302,7 +302,7 @@ pub(super) struct SparseImageState {
 }
 
 const COMMITTED_SLAB_BYTES: u64 = 32 * 1024 * 1024;
-const COMMITTED_SLAB_MAX_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+const COMMITTED_SLAB_MAX_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Enumerates linear overall tile indices covered by a D3D12 tile coordinate + region size.
 #[must_use]
@@ -814,14 +814,14 @@ impl D3d12VkExecutor {
         } else {
             ptr::null()
         };
-        let ai = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next,
-            allocation_size: alloc_size,
-            memory_type_index,
-        };
         let mut memory: VkDeviceMemory = 0;
-        let res = unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut memory) };
+        let res = self.allocate_vk_memory(
+            alloc_size,
+            memory_type_index,
+            p_next,
+            if spec.host_visible { 0.5 } else { 0.75 },
+            &mut memory,
+        );
         if res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -938,6 +938,36 @@ impl D3d12VkExecutor {
         freed
     }
 
+    /// Allocates device memory, chaining `VkMemoryPriorityAllocateInfoEXT` when enabled.
+    fn allocate_vk_memory(
+        &self,
+        size: u64,
+        mem_idx: u32,
+        p_next: *const c_void,
+        priority: f32,
+        out_memory: &mut VkDeviceMemory,
+    ) -> i32 {
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let prio_info = crate::vulkan::VkMemoryPriorityAllocateInfoEXT {
+            s_type: crate::vulkan::VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+            p_next,
+            priority: priority.clamp(0.0, 1.0),
+        };
+        let eff_p_next = if self.vk_dev.memory_priority_enabled() {
+            (&raw const prio_info).cast()
+        } else {
+            p_next
+        };
+        let ai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: eff_p_next,
+            allocation_size: size,
+            memory_type_index: mem_idx,
+        };
+        unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), out_memory) }
+    }
+
     fn alloc_committed_memory_or_slab(
         &mut self,
         res_id: u64,
@@ -945,11 +975,10 @@ impl D3d12VkExecutor {
         mem_idx: u32,
         bda: bool,
         p_next: *const c_void,
+        priority: f32,
     ) -> Result<(VkDeviceMemory, u64, bool), AlError> {
         let align = reqs.alignment.max(1);
         let size = reqs.size.max(align);
-        let dfns = self.vk_dev.device_fns();
-        let dev = self.vk_dev.vk_device();
         if size <= COMMITTED_SLAB_MAX_ALLOC_BYTES {
             let mut chosen: Option<(u64, usize, u64)> = None;
             for (&slab_id, slab) in &self.mem_slabs {
@@ -976,15 +1005,9 @@ impl D3d12VkExecutor {
                 hit
             } else {
                 let slab_size = COMMITTED_SLAB_BYTES.max(size);
-                let ai = VkMemoryAllocateInfo {
-                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                    p_next,
-                    allocation_size: slab_size,
-                    memory_type_index: mem_idx,
-                };
                 let mut slab_mem: VkDeviceMemory = 0;
                 let alloc_res =
-                    unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut slab_mem) };
+                    self.allocate_vk_memory(slab_size, mem_idx, p_next, 0.75, &mut slab_mem);
                 if alloc_res == VK_SUCCESS {
                     let sid = self.next_slab_id;
                     self.next_slab_id = self.next_slab_id.saturating_add(1);
@@ -1000,7 +1023,7 @@ impl D3d12VkExecutor {
                     );
                     (sid, 0, 0)
                 } else {
-                    return self.alloc_dedicated_memory(res_id, size, mem_idx, p_next);
+                    return self.alloc_dedicated_memory(res_id, size, mem_idx, p_next, priority);
                 }
             };
             if let Some(slab) = self.mem_slabs.get_mut(&slab_id) {
@@ -1021,7 +1044,7 @@ impl D3d12VkExecutor {
                 return Ok((mem, aligned, false));
             }
         }
-        self.alloc_dedicated_memory(res_id, size, mem_idx, p_next)
+        self.alloc_dedicated_memory(res_id, size, mem_idx, p_next, priority)
     }
 
     fn alloc_dedicated_memory(
@@ -1030,17 +1053,10 @@ impl D3d12VkExecutor {
         size: u64,
         mem_idx: u32,
         p_next: *const c_void,
+        priority: f32,
     ) -> Result<(VkDeviceMemory, u64, bool), AlError> {
-        let dfns = self.vk_dev.device_fns();
-        let dev = self.vk_dev.vk_device();
-        let ai = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next,
-            allocation_size: size,
-            memory_type_index: mem_idx,
-        };
         let mut memory: VkDeviceMemory = 0;
-        let res = unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut memory) };
+        let res = self.allocate_vk_memory(size, mem_idx, p_next, priority, &mut memory);
         if res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -1775,14 +1791,11 @@ impl D3d12VkExecutor {
                 ));
             }
         };
-        let ai = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            allocation_size: alloc.reqs.size.max(alloc.reqs.alignment.max(1)),
-            memory_type_index: mem_idx,
-        };
         let mut new_mem: VkDeviceMemory = 0;
-        if unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut new_mem) } != VK_SUCCESS {
+        let alloc_size = alloc.reqs.size.max(alloc.reqs.alignment.max(1));
+        if self.allocate_vk_memory(alloc_size, mem_idx, ptr::null(), 1.0, &mut new_mem)
+            != VK_SUCCESS
+        {
             unsafe { (dfns.destroy_image)(dev, alloc.image, ptr::null()) };
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -1912,7 +1925,7 @@ impl D3d12VkExecutor {
             return Err(e);
         }
         self.release_exec_resource_inner(res_id, false);
-        self.res_allocated_bytes.insert(res_id, ai.allocation_size);
+        self.res_allocated_bytes.insert(res_id, alloc_size);
         self.images.insert(
             res_id,
             GpuImageRes {
@@ -2030,12 +2043,18 @@ impl D3d12VkExecutor {
         };
         let destroy_image_fn = self.vk_dev.device_fns().destroy_image;
         let bind_image_fn = self.vk_dev.device_fns().bind_image_memory;
+        let img_prio = if params.is_rtv || alloc.is_depth || params.is_uav {
+            1.0
+        } else {
+            0.5
+        };
         let (memory, memory_offset, owns_memory) = match self.alloc_committed_memory_or_slab(
             res_id,
             alloc.reqs,
             mem_idx,
             false,
             ptr::null(),
+            img_prio,
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -2153,15 +2172,20 @@ impl D3d12VkExecutor {
                     }
                 }
                 let (buf, reqs) = self.alloc_raw_buffer(alloc_bytes)?;
-                let props = if host_visible {
+                let req_props = if host_visible {
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                 } else {
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
                 };
+                let pref_props = if *is_readback && !*is_upload {
+                    req_props | crate::vulkan::VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+                } else {
+                    req_props
+                };
                 let mem_idx =
                     match self
                         .vk_dev
-                        .find_memory_type(reqs.memory_type_bits, props, props)
+                        .find_memory_type(reqs.memory_type_bits, pref_props, req_props)
                     {
                         Some(idx) => idx,
                         None => {
@@ -2197,6 +2221,7 @@ impl D3d12VkExecutor {
                         reqs.size.max(alloc_bytes),
                         mem_idx,
                         p_next,
+                        0.5,
                     )
                 } else {
                     self.alloc_committed_memory_or_slab(
@@ -2209,6 +2234,11 @@ impl D3d12VkExecutor {
                         mem_idx,
                         bda,
                         p_next,
+                        if alloc_bytes <= 8 * 1024 * 1024 {
+                            0.75
+                        } else {
+                            0.5
+                        },
                     )
                 } {
                     Ok(v) => v,
@@ -2637,12 +2667,13 @@ impl D3d12VkExecutor {
             return self.map_and_read_memory(buf.memory, buf.memory_offset + off, read_len);
         }
         let src_buf = buf.buffer;
-        let props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let req_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let pref_props = req_props | crate::vulkan::VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         let (stg_buf, stg_mem) = self.vk_dev.create_buffer_with_memory(
             read_len as u64,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            props,
-            props,
+            pref_props,
+            req_props,
         )?;
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
@@ -2712,6 +2743,13 @@ impl D3d12VkExecutor {
             return Ok(Vec::new());
         }
         let read_len = len.min(buf.size_bytes as usize);
+        if buf.mapped_addr != 0 {
+            let mut out = vec![0u8; read_len];
+            unsafe {
+                ptr::copy_nonoverlapping(buf.mapped_addr as *const u8, out.as_mut_ptr(), read_len);
+            }
+            return Ok(out);
+        }
         self.map_and_read_memory(buf.memory, buf.memory_offset, read_len)
     }
 
