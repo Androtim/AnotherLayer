@@ -115,6 +115,50 @@ the first connected slot. For synthetic tests, use
 `AudioInputComBridge::with_hardware_polling(recorder, input, false)` to
 read only the injected state. The probe runs independently of the bridge.
 
+## Win64 XInput keystrokes on Linux
+
+`XInputGetKeystroke` polls the gamepads even if the guest never calls
+`XInputGetState`. Pass a slot from 0 to 3 or `XUSER_INDEX_ANY` for the
+oldest available event across all slots. A successful call returns one
+event and its slot. A connected slot with no event returns `ERROR_EMPTY`.
+A disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`. As with
+`XInputGetState`, the runtime starts with a virtual controller in slot 0.
+
+Each complete evdev report can produce presses and releases. This also
+applies when GameInput reads several reports in one poll. The runtime
+maps all 32 [controller keys](https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_keystroke).
+Triggers activate above 30 on the calibrated 0 to 255 scale. Outside its
+circular dead zone, each stick selects the nearest of eight directions.
+A direction change releases the old key before it presses the new one.
+
+AnotherLayer starts repeats after 500 ms and reports them at most once
+per key every 100 ms. A repeat sets both `KEYDOWN` and `REPEAT`. Missed
+repeats do not accumulate. Each slot stores up to 64 changes. On overflow,
+the runtime compares the current keys with the last keys it reported to
+the guest. This preserves the final state but can skip intermediate taps.
+
+Disconnecting a controller or disabling XInput clears its pending events.
+When the guest enables XInput again, held keys count as fresh presses.
+
+### Test a physical controller
+
+On Linux x86_64, connect one gamepad and run this interactive Win64 test.
+The test uses the local checkout and needs no GPU.
+
+```sh
+cargo test -p al-runtime --lib keystroke_smoke::linux_xinput_keystroke_live -- --ignored --nocapture --test-threads=1
+```
+
+After `READY`, complete these steps within 120 seconds.
+
+1. Hold A for two seconds and release it.
+2. Press and release each trigger separately.
+3. Press and release a direction on the D-pad.
+4. Tilt each stick and let it return to center.
+
+The guest reports `PASS` after it sees all six inputs, a repeat for A,
+matching releases and an empty queue on the same controller.
+
 ## Win64 XInput rumble on Linux
 
 The runtime tries read/write access when it binds each of the four gamepad

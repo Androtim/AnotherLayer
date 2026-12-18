@@ -6377,6 +6377,9 @@ mod win64_exec {
 #[cfg(test)]
 mod rumble_smoke;
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod keystroke_smoke;
+
 #[cfg(test)]
 mod tests {
     use super::*;
