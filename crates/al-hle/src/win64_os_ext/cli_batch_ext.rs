@@ -367,7 +367,7 @@ impl CliBatchState {
         }
     }
 
-    fn alloc_local_zeroed(&self, size: usize) -> *mut u8 {
+    pub(super) fn alloc_local_zeroed(&self, size: usize) -> *mut u8 {
         let bytes = size.max(1);
         if let Some(hooks) = *self
             .runtime_hooks
@@ -582,7 +582,7 @@ fn resolve_sandbox_file_access(st: &CliBatchState, guest_path: &str) -> Result<u
     Ok(FILE_ALL_ACCESS_MASK)
 }
 
-fn well_known_sid_bytes(well_known_type: u32) -> Option<Vec<u8>> {
+pub(super) fn well_known_sid_bytes(well_known_type: u32) -> Option<Vec<u8>> {
     match well_known_type {
         0 => Some(build_sid_bytes([0, 0, 0, 0, 0, 0], &[0])), // WinNullSid
         1 => Some(synthetic_everyone_sid()),                  // WinWorldSid

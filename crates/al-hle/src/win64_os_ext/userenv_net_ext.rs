@@ -66,7 +66,7 @@ pub const SANDBOX_WORKGROUP_NAME: &str = "WORKGROUP";
 /// Deterministic privacy-safe sandbox user account name.
 pub const SANDBOX_USERNAME: &str = "AnotherLayerUser";
 
-const SANDBOX_ENV_VARS: &[(&str, &str)] = &[
+pub(super) const SANDBOX_ENV_VARS: &[(&str, &str)] = &[
     ("ALLUSERSPROFILE", SANDBOX_ALL_USERS_PROFILE_DIR),
     ("APPDATA", "C:\\Users\\AnotherLayerUser\\AppData\\Roaming"),
     ("COMPUTERNAME", SANDBOX_COMPUTER_NAME),
@@ -939,6 +939,88 @@ impl UserEnvNetState {
         NERR_USER_NOT_FOUND
     }
 
+    /// `NetUserEnum` -> offline sandbox returns 0 entries (`NERR_Success`).
+    ///
+    /// # Safety
+    /// Non-null output pointers must reference writable guest memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn net_user_enum(
+        &self,
+        servername: *const u16,
+        level: u32,
+        _filter: u32,
+        bufptr: *mut *mut u8,
+        _prefmaxlen: u32,
+        entriesread: *mut u32,
+        totalentries: *mut u32,
+        resume_handle: *mut u32,
+    ) -> u32 {
+        if !servername.is_null() && !is_valid_guest_ptr(servername) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        if !is_valid_guest_ptr(bufptr)
+            || !is_valid_guest_ptr(entriesread)
+            || !is_valid_guest_ptr(totalentries)
+        {
+            return ERROR_INVALID_PARAMETER;
+        }
+        // SAFETY: Output pointers passed `is_valid_guest_ptr`.
+        unsafe {
+            ptr::write_unaligned(bufptr, ptr::null_mut());
+            ptr::write_unaligned(entriesread, 0);
+            ptr::write_unaligned(totalentries, 0);
+            if is_valid_guest_ptr(resume_handle) {
+                ptr::write_unaligned(resume_handle, 0);
+            }
+        }
+        self.record_call(
+            NETAPI32_DLL,
+            "NetUserEnum",
+            format!("NetUserEnum(level={level}) -> 0 entries (offline)"),
+            i64::from(NERR_SUCCESS),
+        );
+        NERR_SUCCESS
+    }
+
+    /// `NetUserGetLocalGroups` -> offline sandbox returns 0 entries (`NERR_Success`).
+    ///
+    /// # Safety
+    /// Non-null input/output pointers must reference valid guest memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn net_user_get_local_groups(
+        &self,
+        servername: *const u16,
+        username: *const u16,
+        level: u32,
+        _flags: u32,
+        bufptr: *mut *mut u8,
+        _prefmaxlen: u32,
+        entriesread: *mut u32,
+        totalentries: *mut u32,
+    ) -> u32 {
+        if (!servername.is_null() && !is_valid_guest_ptr(servername))
+            || (!username.is_null() && !is_valid_guest_ptr(username))
+            || !is_valid_guest_ptr(bufptr)
+            || !is_valid_guest_ptr(entriesread)
+            || !is_valid_guest_ptr(totalentries)
+        {
+            return ERROR_INVALID_PARAMETER;
+        }
+        // SAFETY: Output pointers passed `is_valid_guest_ptr`.
+        unsafe {
+            ptr::write_unaligned(bufptr, ptr::null_mut());
+            ptr::write_unaligned(entriesread, 0);
+            ptr::write_unaligned(totalentries, 0);
+        }
+        self.record_call(
+            NETAPI32_DLL,
+            "NetUserGetLocalGroups",
+            format!("NetUserGetLocalGroups(level={level}) -> 0 entries (offline)"),
+            i64::from(NERR_SUCCESS),
+        );
+        NERR_SUCCESS
+    }
+
     // ---- dnsapi.dll ----
 
     unsafe fn dns_query_common<T: CharUnit>(
@@ -1311,6 +1393,56 @@ win64_abi_fn!(hle_net_user_get_info(
     }
 });
 
+win64_abi_fn!(hle_net_user_enum(
+    servername: *const u16,
+    level: u32,
+    filter: u32,
+    bufptr: *mut *mut u8,
+    prefmaxlen: u32,
+    entriesread: *mut u32,
+    totalentries: *mut u32,
+    resume_handle: *mut u32,
+) -> u32 {
+    // SAFETY: Caller passes Win64 `NetUserEnum` parameters.
+    unsafe {
+        default_os_ext().userenv_net_ext.net_user_enum(
+            servername,
+            level,
+            filter,
+            bufptr,
+            prefmaxlen,
+            entriesread,
+            totalentries,
+            resume_handle,
+        )
+    }
+});
+
+win64_abi_fn!(hle_net_user_get_local_groups(
+    servername: *const u16,
+    username: *const u16,
+    level: u32,
+    flags: u32,
+    bufptr: *mut *mut u8,
+    prefmaxlen: u32,
+    entriesread: *mut u32,
+    totalentries: *mut u32,
+) -> u32 {
+    // SAFETY: Caller passes Win64 `NetUserGetLocalGroups` parameters.
+    unsafe {
+        default_os_ext().userenv_net_ext.net_user_get_local_groups(
+            servername,
+            username,
+            level,
+            flags,
+            bufptr,
+            prefmaxlen,
+            entriesread,
+            totalentries,
+        )
+    }
+});
+
 win64_abi_fn!(hle_dns_query_a(
     psz_name: *const u8,
     w_type: u16,
@@ -1436,6 +1568,10 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         }
         ("netapi32.dll", "NetWkstaGetInfo") => hle_net_wksta_get_info as *const () as usize,
         ("netapi32.dll", "NetUserGetInfo") => hle_net_user_get_info as *const () as usize,
+        ("netapi32.dll", "NetUserEnum") => hle_net_user_enum as *const () as usize,
+        ("netapi32.dll", "NetUserGetLocalGroups") => {
+            hle_net_user_get_local_groups as *const () as usize
+        }
         ("dnsapi.dll", "DnsQuery_A") => hle_dns_query_a as *const () as usize,
         ("dnsapi.dll", "DnsQuery_W") => hle_dns_query_w as *const () as usize,
         ("dnsapi.dll", "DnsQuery_UTF8") => hle_dns_query_utf8 as *const () as usize,

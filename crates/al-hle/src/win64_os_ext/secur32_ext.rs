@@ -110,6 +110,7 @@ struct Secur32Table {
     credentials: BTreeMap<usize, CredEntry>,
     contexts: BTreeMap<usize, CtxtEntry>,
     context_buffers: BTreeMap<usize, Box<[u8]>>,
+    lsa_buffers: BTreeMap<usize, Box<[u64]>>,
 }
 
 impl Default for Secur32Table {
@@ -119,6 +120,7 @@ impl Default for Secur32Table {
             credentials: BTreeMap::new(),
             contexts: BTreeMap::new(),
             context_buffers: BTreeMap::new(),
+            lsa_buffers: BTreeMap::new(),
         }
     }
 }
@@ -135,6 +137,7 @@ impl Secur32Table {
         self.credentials.clear();
         self.contexts.clear();
         self.context_buffers.clear();
+        self.lsa_buffers.clear();
     }
 }
 
@@ -1131,6 +1134,286 @@ impl Secur32State {
         );
         SEC_E_OK
     }
+
+    fn is_tracked_context(&self, ph_context: *const SecHandle) -> bool {
+        if !is_valid_guest_ptr(ph_context) {
+            return false;
+        }
+        // SAFETY: `ph_context` passed `is_valid_guest_ptr`.
+        let handle = unsafe { ptr::read_unaligned(ph_context) };
+        if handle.dwUpper != (CTXT_UPPER_TAG ^ handle.dwLower) {
+            return false;
+        }
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contexts
+            .contains_key(&handle.dwLower)
+    }
+
+    /// `AcceptSecurityContext` (offline SSPI -> `SEC_E_UNSUPPORTED_FUNCTION` or `SEC_E_INVALID_HANDLE`).
+    ///
+    /// # Safety
+    /// Non-null output pointers must point to writable guest memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn accept_security_context(
+        &self,
+        ph_credential: *const SecHandle,
+        _ph_context: *const SecHandle,
+        _p_input: *const c_void,
+        _f_context_req: u32,
+        _target_data_rep: u32,
+        _ph_new_context: *mut SecHandle,
+        _p_output: *mut c_void,
+        pf_context_attr: *mut u32,
+        pts_expiry: *mut i64,
+    ) -> i32 {
+        if is_valid_guest_ptr(pf_context_attr) {
+            // SAFETY: `pf_context_attr` passed `is_valid_guest_ptr`.
+            unsafe { ptr::write_unaligned(pf_context_attr, 0) };
+        }
+        if is_valid_guest_ptr(pts_expiry) {
+            // SAFETY: `pts_expiry` passed `is_valid_guest_ptr`.
+            unsafe { ptr::write_unaligned(pts_expiry, 0) };
+        }
+        let code = if !is_valid_guest_ptr(ph_credential) {
+            SEC_E_INVALID_HANDLE
+        } else {
+            SEC_E_UNSUPPORTED_FUNCTION
+        };
+        self.record_call(
+            "AcceptSecurityContext",
+            format!("AcceptSecurityContext (offline) -> 0x{code:08x}"),
+            i64::from(code),
+        );
+        code
+    }
+
+    /// `EncryptMessage` (offline SSPI).
+    pub fn encrypt_message(
+        &self,
+        ph_context: *const SecHandle,
+        _f_qop: u32,
+        p_message: *mut c_void,
+        _message_seq_no: u32,
+    ) -> i32 {
+        let code = if !self.is_tracked_context(ph_context) || !is_valid_guest_ptr(p_message) {
+            SEC_E_INVALID_HANDLE
+        } else {
+            SEC_E_UNSUPPORTED_FUNCTION
+        };
+        self.record_call(
+            "EncryptMessage",
+            format!("EncryptMessage (offline) -> 0x{code:08x}"),
+            i64::from(code),
+        );
+        code
+    }
+
+    /// `DecryptMessage` (offline SSPI).
+    ///
+    /// # Safety
+    /// Non-null `pf_qop` must point to writable guest memory.
+    pub unsafe fn decrypt_message(
+        &self,
+        ph_context: *const SecHandle,
+        p_message: *mut c_void,
+        _message_seq_no: u32,
+        pf_qop: *mut u32,
+    ) -> i32 {
+        if is_valid_guest_ptr(pf_qop) {
+            // SAFETY: `pf_qop` passed `is_valid_guest_ptr`.
+            unsafe { ptr::write_unaligned(pf_qop, 0) };
+        }
+        let code = if !self.is_tracked_context(ph_context) || !is_valid_guest_ptr(p_message) {
+            SEC_E_INVALID_HANDLE
+        } else {
+            SEC_E_UNSUPPORTED_FUNCTION
+        };
+        self.record_call(
+            "DecryptMessage",
+            format!("DecryptMessage (offline) -> 0x{code:08x}"),
+            i64::from(code),
+        );
+        code
+    }
+
+    /// `CompleteAuthToken` -> validates `SecHandle` and returns `SEC_E_OK` or `SEC_E_INVALID_HANDLE`.
+    pub fn complete_auth_token(&self, ph_context: *const SecHandle, p_token: *const c_void) -> i32 {
+        let code = if !self.is_tracked_context(ph_context) || !is_valid_guest_ptr(p_token) {
+            SEC_E_INVALID_HANDLE
+        } else {
+            SEC_E_OK
+        };
+        self.record_call(
+            "CompleteAuthToken",
+            format!("CompleteAuthToken -> 0x{code:08x}"),
+            i64::from(code),
+        );
+        code
+    }
+
+    /// `LsaEnumerateLogonSessions` -> returns one deterministic synthetic sandbox session LUID.
+    ///
+    /// # Safety
+    /// `count_out` and `sessions_out` must point to writable guest memory.
+    pub unsafe fn lsa_enumerate_logon_sessions(
+        &self,
+        count_out: *mut u32,
+        sessions_out: *mut *mut c_void,
+    ) -> i32 {
+        if !is_valid_guest_ptr(count_out) || !is_valid_guest_ptr(sessions_out) {
+            self.record_call(
+                "LsaEnumerateLogonSessions",
+                "LsaEnumerateLogonSessions invalid ptr -> STATUS_INVALID_PARAMETER".to_owned(),
+                i64::from(0xC000_000Du32 as i32),
+            );
+            return 0xC000_000Du32 as i32;
+        }
+        // One LUID = { LowPart: 0x3E7, HighPart: 0 } packed into one u64.
+        let mut buf = vec![0x0000_0000_0000_03E7u64].into_boxed_slice();
+        let ptr_val = buf.as_mut_ptr().cast::<c_void>();
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lsa_buffers
+            .insert(ptr_val as usize, buf);
+        // SAFETY: Output pointers validated above.
+        unsafe {
+            ptr::write_unaligned(count_out, 1);
+            ptr::write_unaligned(sessions_out, ptr_val);
+        }
+        self.record_call(
+            "LsaEnumerateLogonSessions",
+            "LsaEnumerateLogonSessions -> 1 synthetic session".to_owned(),
+            0,
+        );
+        0
+    }
+
+    /// `LsaGetLogonSessionData` -> returns deterministic synthetic `SECURITY_LOGON_SESSION_DATA`.
+    ///
+    /// # Safety
+    /// `logon_id` and `pp_data` must point to valid guest memory.
+    pub unsafe fn lsa_get_logon_session_data(
+        &self,
+        logon_id: *const u64,
+        pp_data: *mut *mut c_void,
+    ) -> i32 {
+        if !is_valid_guest_ptr(pp_data) {
+            return 0xC000_000Du32 as i32;
+        }
+        // SAFETY: `pp_data` passed `is_valid_guest_ptr`.
+        unsafe { ptr::write_unaligned(pp_data, ptr::null_mut()) };
+        if !is_valid_guest_ptr(logon_id) {
+            return 0xC000_000Du32 as i32;
+        }
+        // SAFETY: `logon_id` passed `is_valid_guest_ptr`.
+        let luid_raw = unsafe { ptr::read_unaligned(logon_id) };
+
+        // SECURITY_LOGON_SESSION_DATA is 160 bytes (20 u64s). Append strings + 12-byte SID after it.
+        const HEADER_BYTES: usize = 160;
+        let user_u16: Vec<u16> = SANDBOX_USER
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dom_u16: Vec<u16> = "ANOTHERLAYER"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let pkg_u16: Vec<u16> = "Negotiate"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dns_u16: Vec<u16> = SANDBOX_DOMAIN
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let upn_u16: Vec<u16> = SANDBOX_UPN
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let sid_bytes: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]; // S-1-5-18
+
+        let total_bytes = HEADER_BYTES
+            + (user_u16.len() + dom_u16.len() + pkg_u16.len() + dns_u16.len() + upn_u16.len()) * 2
+            + sid_bytes.len();
+        let u64_len = total_bytes.div_ceil(8);
+        let mut buf = vec![0u64; u64_len].into_boxed_slice();
+        let base = buf.as_mut_ptr().cast::<u8>();
+        let mut cursor = HEADER_BYTES;
+
+        let mut push_wstr = |units: &[u16]| -> (u16, u16, usize) {
+            let byte_len = (units.len() - 1) * 2;
+            let max_len = units.len() * 2;
+            let dst = unsafe { base.add(cursor) };
+            // SAFETY: `buf` has enough capacity for all strings and trailing SID.
+            unsafe { ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), dst, max_len) };
+            cursor += max_len;
+            (byte_len as u16, max_len as u16, dst as usize)
+        };
+
+        let (u_len, u_max, u_ptr) = push_wstr(&user_u16);
+        let (d_len, d_max, d_ptr) = push_wstr(&dom_u16);
+        let (p_len, p_max, p_ptr) = push_wstr(&pkg_u16);
+        let (dns_len, dns_max, dns_ptr) = push_wstr(&dns_u16);
+        let (upn_len, upn_max, upn_ptr) = push_wstr(&upn_u16);
+        let sid_ptr = unsafe { base.add(cursor) };
+        unsafe { ptr::copy_nonoverlapping(sid_bytes.as_ptr(), sid_ptr, sid_bytes.len()) };
+
+        // SAFETY: Writing fields within 160-byte SECURITY_LOGON_SESSION_DATA header.
+        unsafe {
+            ptr::write_unaligned(base.cast::<u32>(), HEADER_BYTES as u32);
+            ptr::write_unaligned(base.add(8).cast::<u64>(), luid_raw);
+            let write_us = |off: usize, len: u16, max_len: u16, p: usize| {
+                ptr::write_unaligned(base.add(off).cast::<u16>(), len);
+                ptr::write_unaligned(base.add(off + 2).cast::<u16>(), max_len);
+                ptr::write_unaligned(base.add(off + 8).cast::<usize>(), p);
+            };
+            write_us(0x10, u_len, u_max, u_ptr);
+            write_us(0x20, d_len, d_max, d_ptr);
+            write_us(0x30, p_len, p_max, p_ptr);
+            ptr::write_unaligned(base.add(0x40).cast::<u32>(), 2); // Interactive
+            ptr::write_unaligned(base.add(0x44).cast::<u32>(), 1); // Session
+            ptr::write_unaligned(base.add(0x48).cast::<usize>(), sid_ptr as usize);
+            ptr::write_unaligned(base.add(0x50).cast::<i64>(), 133_500_000_000_000_000);
+            write_us(0x58, d_len, d_max, d_ptr);
+            write_us(0x68, dns_len, dns_max, dns_ptr);
+            write_us(0x78, upn_len, upn_max, upn_ptr);
+        }
+
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lsa_buffers
+            .insert(base as usize, buf);
+        // SAFETY: `pp_data` passed `is_valid_guest_ptr`.
+        unsafe { ptr::write_unaligned(pp_data, base.cast::<c_void>()) };
+        self.record_call(
+            "LsaGetLogonSessionData",
+            "LsaGetLogonSessionData -> synthetic sandbox session".to_owned(),
+            0,
+        );
+        0
+    }
+
+    /// `LsaFreeReturnBuffer` -> frees tracked LSA buffer and returns `STATUS_SUCCESS`.
+    pub fn lsa_free_return_buffer(&self, buffer: *mut c_void) -> i32 {
+        let addr = buffer as usize;
+        if addr != 0 {
+            self.table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lsa_buffers
+                .remove(&addr);
+        }
+        self.record_call(
+            "LsaFreeReturnBuffer",
+            format!("LsaFreeReturnBuffer(0x{addr:x}) -> STATUS_SUCCESS"),
+            0,
+        );
+        0
+    }
 }
 
 fn sandbox_user_identity(name_format: u32) -> Option<&'static str> {
@@ -1507,6 +1790,97 @@ win64_abi_fn!(hle_free_context_buffer(pv_context_buffer: *mut c_void) -> i32 {
         .free_context_buffer(pv_context_buffer)
 });
 
+win64_abi_fn!(hle_accept_security_context(
+    ph_credential: *const SecHandle,
+    ph_context: *const SecHandle,
+    p_input: *const c_void,
+    f_context_req: u32,
+    target_data_rep: u32,
+    ph_new_context: *mut SecHandle,
+    p_output: *mut c_void,
+    pf_context_attr: *mut u32,
+    pts_expiry: *mut i64,
+) -> i32 {
+    unsafe {
+        default_os_ext().secur32_ext.accept_security_context(
+            ph_credential,
+            ph_context,
+            p_input,
+            f_context_req,
+            target_data_rep,
+            ph_new_context,
+            p_output,
+            pf_context_attr,
+            pts_expiry,
+        )
+    }
+});
+
+win64_abi_fn!(hle_encrypt_message(
+    ph_context: *const SecHandle,
+    f_qop: u32,
+    p_message: *mut c_void,
+    message_seq_no: u32,
+) -> i32 {
+    default_os_ext().secur32_ext.encrypt_message(
+        ph_context,
+        f_qop,
+        p_message,
+        message_seq_no,
+    )
+});
+
+win64_abi_fn!(hle_decrypt_message(
+    ph_context: *const SecHandle,
+    p_message: *mut c_void,
+    message_seq_no: u32,
+    pf_qop: *mut u32,
+) -> i32 {
+    unsafe {
+        default_os_ext().secur32_ext.decrypt_message(
+            ph_context,
+            p_message,
+            message_seq_no,
+            pf_qop,
+        )
+    }
+});
+
+win64_abi_fn!(hle_complete_auth_token(
+    ph_context: *const SecHandle,
+    p_token: *const c_void,
+) -> i32 {
+    default_os_ext()
+        .secur32_ext
+        .complete_auth_token(ph_context, p_token)
+});
+
+win64_abi_fn!(hle_lsa_enumerate_logon_sessions(
+    logon_session_count: *mut u32,
+    logon_session_list: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        default_os_ext()
+            .secur32_ext
+            .lsa_enumerate_logon_sessions(logon_session_count, logon_session_list)
+    }
+});
+
+win64_abi_fn!(hle_lsa_get_logon_session_data(
+    logon_id: *const u64,
+    pp_logon_session_data: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        default_os_ext()
+            .secur32_ext
+            .lsa_get_logon_session_data(logon_id, pp_logon_session_data)
+    }
+});
+
+win64_abi_fn!(hle_lsa_free_return_buffer(buffer: *mut c_void) -> i32 {
+    default_os_ext().secur32_ext.lsa_free_return_buffer(buffer)
+});
+
 pub(super) fn lookup_export(sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "GetUserNameExA" => hle_get_user_name_ex_a as *const () as usize,
@@ -1526,6 +1900,13 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "QuerySecurityPackageInfoA" => hle_query_security_package_info_a as *const () as usize,
         "QuerySecurityPackageInfoW" => hle_query_security_package_info_w as *const () as usize,
         "FreeContextBuffer" => hle_free_context_buffer as *const () as usize,
+        "AcceptSecurityContext" => hle_accept_security_context as *const () as usize,
+        "EncryptMessage" => hle_encrypt_message as *const () as usize,
+        "DecryptMessage" => hle_decrypt_message as *const () as usize,
+        "CompleteAuthToken" => hle_complete_auth_token as *const () as usize,
+        "LsaEnumerateLogonSessions" => hle_lsa_enumerate_logon_sessions as *const () as usize,
+        "LsaGetLogonSessionData" => hle_lsa_get_logon_session_data as *const () as usize,
+        "LsaFreeReturnBuffer" => hle_lsa_free_return_buffer as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)

@@ -382,7 +382,7 @@ impl CliBatch2State {
         }
     }
 
-    fn set_errno(&self, err: i32) {
+    pub(super) fn set_errno(&self, err: i32) {
         self.last_errno.store(err, Ordering::Release);
         if let Some(hooks) = active_hooks() {
             (hooks.set_errno)(err);
@@ -400,7 +400,7 @@ impl CliBatch2State {
         }
     }
 
-    fn resolve_host_path(&self, raw_path: &str) -> Result<PathBuf, i32> {
+    pub(super) fn resolve_host_path(&self, raw_path: &str) -> Result<PathBuf, i32> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
             return Err(ENOENT);
@@ -463,7 +463,7 @@ fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
     !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
 }
 
-fn map_io_err_to_errno(err: &std::io::Error) -> i32 {
+pub(super) fn map_io_err_to_errno(err: &std::io::Error) -> i32 {
     match err.kind() {
         ErrorKind::NotFound => ENOENT,
         ErrorKind::AlreadyExists => EEXIST,
@@ -698,6 +698,47 @@ cli2_abi_fn!(pub hle_query_information_job_object(
     if is_valid_guest_mut_ptr(lp_return_length) {
         // SAFETY: Validated non-null guest output pointer.
         unsafe { ptr::write_unaligned(lp_return_length, required as u32) };
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+cli2_abi_fn!(pub hle_set_information_job_object(
+    h_job: *mut c_void,
+    job_object_information_class: i32,
+    lp_job_object_information: *const u8,
+    cb_job_object_information_length: u32,
+) -> i32 {
+    let st = &default_os_ext().cli_batch2_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "SetInformationJobObject",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_ptr(lp_job_object_information) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let min_len = match job_object_information_class {
+        JOB_OBJECT_BASIC_LIMIT_INFORMATION => 64usize,
+        JOB_OBJECT_BASIC_UI_RESTRICTIONS => 4usize,
+        5 => 8usize, // JobObjectSecurityLimitInformation / EndOfJobTimeInformation
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => 144usize,
+        11 => 16usize, // JobObjectGroupInformation / NotificationLimitInformation
+        JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => 8usize,
+        _ => 4usize,
+    };
+    if (cb_job_object_information_length as usize) < min_len {
+        st.set_last_error(ERROR_BAD_LENGTH);
+        return 0;
+    }
+    let jobs = st
+        .job_objects
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if h_job.is_null() || !jobs.contains_key(&(h_job as usize)) {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
     }
     st.set_last_error(ERROR_SUCCESS);
     1
@@ -1266,6 +1307,7 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             | "CreateJobObjectW"
             | "AssignProcessToJobObject"
             | "QueryInformationJobObject"
+            | "SetInformationJobObject"
             | "CreateWaitableTimerA"
             | "GetErrorMode"
             | "SetProcessPriorityBoost"
@@ -1309,6 +1351,9 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "QueryInformationJobObject") => {
             hle_query_information_job_object as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "SetInformationJobObject") => {
+            hle_set_information_job_object as *const () as usize
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "CreateWaitableTimerA") => {
             hle_create_waitable_timer_a as *const () as usize

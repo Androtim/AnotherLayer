@@ -65,7 +65,7 @@ const SIG_ABRT: i32 = 22;
 const SIG_DFL_VAL: usize = 0;
 const SIG_IGN_VAL: usize = 1;
 
-const CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR: u64 = 0x0002;
+pub(super) const CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR: u64 = 0x0002;
 const MAX_TIME64_SECS: i64 = 32_535_215_999; // 3000-12-31 23:59:59 UTC
 
 const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
@@ -2264,7 +2264,7 @@ pub fn format_ucrt_printf_safe(fmt: &str, args: &[SafePrintfArg]) -> String {
     format_ucrt_printf_impl(fmt, &mut src)
 }
 
-unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
+pub(super) unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
     let mut src = GuestVaListSource { ap, idx: 0 };
     format_ucrt_printf_impl(fmt, &mut src)
 }

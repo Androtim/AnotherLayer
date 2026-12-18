@@ -171,6 +171,7 @@ pub struct GodotBatch2State {
     imm_comp_windows: Mutex<BTreeMap<usize, [u8; 32]>>,
     imm_cand_windows: Mutex<BTreeMap<usize, [u8; 32]>>,
     cert_stores: Mutex<BTreeMap<usize, String>>,
+    cert_store_refs: Mutex<BTreeMap<usize, usize>>,
     next_cert_store: AtomicUsize,
     avrt_tasks: Mutex<BTreeMap<usize, AvrtTaskEntry>>,
     next_avrt_handle: AtomicUsize,
@@ -201,6 +202,7 @@ impl GodotBatch2State {
             imm_comp_windows: Mutex::new(BTreeMap::new()),
             imm_cand_windows: Mutex::new(BTreeMap::new()),
             cert_stores: Mutex::new(BTreeMap::new()),
+            cert_store_refs: Mutex::new(BTreeMap::new()),
             next_cert_store: AtomicUsize::new(CERT_STORE_HANDLE_BASE),
             avrt_tasks: Mutex::new(BTreeMap::new()),
             next_avrt_handle: AtomicUsize::new(AVRT_HANDLE_BASE),
@@ -1289,6 +1291,30 @@ impl GodotBatch2State {
     pub(super) fn open_sandbox_cert_store_named(&self, store_name: String) -> *mut c_void {
         open_sandbox_cert_store(self, Some(store_name))
     }
+
+    pub(super) fn duplicate_cert_store(&self, h_cert_store: *mut c_void) -> *mut c_void {
+        if h_cert_store.is_null() {
+            return std::ptr::null_mut();
+        }
+        let key = h_cert_store as usize;
+        let known = self
+            .cert_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key);
+        if !known {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return std::ptr::null_mut();
+        }
+        let mut refs = self
+            .cert_store_refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = refs.entry(key).or_insert(1);
+        *count = count.saturating_add(1);
+        self.set_last_error(ERROR_SUCCESS);
+        h_cert_store
+    }
 }
 
 fn open_sandbox_cert_store(st: &GodotBatch2State, store_name: Option<String>) -> *mut c_void {
@@ -1301,6 +1327,10 @@ fn open_sandbox_cert_store(st: &GodotBatch2State, store_name: Option<String>) ->
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(handle, name);
+    st.cert_store_refs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, 1);
     st.set_last_error(ERROR_SUCCESS);
     handle as *mut c_void
 }
@@ -1383,12 +1413,37 @@ win64_abi_fn!(hle_cert_close_store(h_cert_store: *mut c_void, _dw_flags: u32) ->
         st.set_last_error(ERROR_SUCCESS);
         return 1;
     }
-    let removed = st
-        .cert_stores
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&(h_cert_store as usize));
-    if removed.is_some() {
+    let key = h_cert_store as usize;
+    let should_remove = {
+        let mut refs = st
+            .cert_store_refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match refs.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                refs.remove(&key);
+                true
+            }
+            None => true,
+        }
+    };
+    let known = if should_remove {
+        st.cert_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+            .is_some()
+    } else {
+        st.cert_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key)
+    };
+    if known {
         st.set_last_error(ERROR_SUCCESS);
         1
     } else {

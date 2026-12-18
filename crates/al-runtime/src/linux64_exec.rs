@@ -725,6 +725,7 @@ impl LinuxExecEnv {
     }
 
     fn finish_main(&self, outcome: GuestCallOutcome) -> u32 {
+        let _teardown_guard = PostExitTeardownGuard::enter();
         // Normal host context, including after a fault jump.
         let code = match outcome {
             GuestCallOutcome::Returned(code) => {
@@ -856,8 +857,32 @@ fn get_last_error() -> u32 {
     GuestTeb::current_last_error()
 }
 
+thread_local! {
+    static IN_POST_EXIT_TEARDOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PostExitTeardownGuard {
+    prev: bool,
+}
+
+impl PostExitTeardownGuard {
+    fn enter() -> Self {
+        let prev = IN_POST_EXIT_TEARDOWN.with(|c| c.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for PostExitTeardownGuard {
+    fn drop(&mut self) {
+        IN_POST_EXIT_TEARDOWN.with(|c| c.set(self.prev));
+    }
+}
+
 #[inline]
 fn process_exit_code_if_exited(env: &LinuxExecEnv) -> Option<u32> {
+    if IN_POST_EXIT_TEARDOWN.with(std::cell::Cell::get) {
+        return None;
+    }
     if env.guest_exited.load(Ordering::Acquire) {
         Some(env.guest_exit_code.load(Ordering::Acquire))
     } else {
@@ -3734,6 +3759,7 @@ unsafe extern "win64" fn hle_create_thread(
             }
             let outcome =
                 unsafe { call_win64_with_exit_guard(worker_args.start_addr, worker_args.param) };
+            let _teardown_guard = PostExitTeardownGuard::enter();
             if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
                 unsafe {
                     run_tls_callbacks(&tls_cbs, base, 3);
@@ -5079,12 +5105,28 @@ unsafe extern "win64" fn hle_get_std_handle(std_id: i32) -> *mut c_void {
 }
 
 unsafe extern "win64" fn hle_get_file_type(h_file: *mut c_void) -> u32 {
+    use std::io::IsTerminal as _;
     let h = h_file as usize as u64;
-    if matches!(
-        h,
-        STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
-    ) {
-        return 2; // FILE_TYPE_CHAR
+    if h == STD_INPUT_SENTINEL {
+        return if std::io::stdin().is_terminal() {
+            2 // FILE_TYPE_CHAR
+        } else {
+            FILE_TYPE_PIPE
+        };
+    }
+    if h == STD_OUTPUT_SENTINEL {
+        return if std::io::stdout().is_terminal() {
+            2 // FILE_TYPE_CHAR
+        } else {
+            FILE_TYPE_PIPE
+        };
+    }
+    if h == STD_ERROR_SENTINEL {
+        return if std::io::stderr().is_terminal() {
+            2 // FILE_TYPE_CHAR
+        } else {
+            FILE_TYPE_PIPE
+        };
     }
     if let Some(env) = LinuxExecEnv::get_env() {
         if env
@@ -5127,7 +5169,16 @@ unsafe extern "win64" fn hle_free_console() -> i32 {
     1
 }
 
-unsafe extern "win64" fn hle_get_console_mode(_h: *mut c_void, mode: *mut u32) -> i32 {
+unsafe extern "win64" fn hle_get_console_mode(h: *mut c_void, mode: *mut u32) -> i32 {
+    use std::io::IsTerminal as _;
+    let handle = h as usize as u64;
+    let is_pipe = (handle == STD_INPUT_SENTINEL && !std::io::stdin().is_terminal())
+        || (handle == STD_OUTPUT_SENTINEL && !std::io::stdout().is_terminal())
+        || (handle == STD_ERROR_SENTINEL && !std::io::stderr().is_terminal());
+    if is_pipe {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     if !mode.is_null() {
         *mode = 0x0007;
     }
@@ -11651,6 +11702,56 @@ unsafe extern "win64" fn hle_crt_signal(sig: i32, func: *const c_void) -> *const
     ptr::null()
 }
 
+unsafe extern "win64" fn hle_crt_msize(ptr_val: *mut c_void) -> usize {
+    if ptr_val.is_null() {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            set_crt_errno(&env, 22);
+        }
+        return usize::MAX;
+    }
+    hle_heap_size(ptr::null_mut(), 0, ptr_val)
+}
+
+unsafe extern "win64" fn hle_virtual_query_ex(
+    h_process: *mut c_void,
+    lp_address: *const c_void,
+    lp_buffer: *mut MemoryBasicInformation,
+    dw_length: usize,
+) -> usize {
+    let h = h_process as usize;
+    if h != usize::MAX && h != 0xFFFF_FFFF && h != (std::process::id() as usize) {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    hle_virtual_query(lp_address, lp_buffer, dw_length)
+}
+
+unsafe extern "win64" fn hle_expand_environment_strings_w(
+    lp_src: *const u16,
+    lp_dst: *mut u16,
+    n_size: u32,
+) -> u32 {
+    let Some(src) = read_wstr(lp_src) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let expanded = al_hle::win64_os_ext::cli_batch3_ext::expand_env_vars_with(&src, |key| {
+        LinuxExecEnv::get_env().and_then(|env| {
+            env.sys_services
+                .get_environment_variable(key, true, &env.recorder)
+        })
+    });
+    let units: Vec<u16> = expanded.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed = units.len() as u32;
+    if lp_dst.is_null() || n_size < needed {
+        set_last_error(0);
+        return needed;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr(), lp_dst, units.len());
+    set_last_error(0);
+    needed
+}
+
 unsafe extern "win64" fn hle_crt_malloc(size: usize) -> *mut c_void {
     hle_heap_alloc(ptr::null_mut(), 0, size)
 }
@@ -15455,6 +15556,13 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         ("shell32.dll", "CommandLineToArgvW") => {
             hle_shell_command_line_to_argv_w as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualQueryEx") => {
+            hle_virtual_query_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ExpandEnvironmentStringsW") => {
+            hle_expand_environment_strings_w as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_msize") => hle_crt_msize as *const () as usize,
         _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
     };
     Some(addr as u64)
@@ -16572,6 +16680,83 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     // Entry #145: Go Windows directory listing & NT directory query
     ("ntdll.dll", "NtQueryDirectoryFile"),
     ("ntdll.dll", "NtQueryDirectoryFileEx"),
+    // Entry #147: typst, starship, delta, lazygit Win64 ABI HLE batch
+    ("kernel32.dll", "GetTimeZoneInformationForYear"),
+    ("kernel32.dll", "SetInformationJobObject"),
+    ("kernel32.dll", "ExpandEnvironmentStringsW"),
+    ("kernel32.dll", "VerifyVersionInfoA"),
+    ("kernel32.dll", "UnlockFileEx"),
+    ("kernel32.dll", "VirtualQueryEx"),
+    ("kernel32.dll", "HeapCompact"),
+    ("kernel32.dll", "GetSystemTimes"),
+    ("kernel32.dll", "GetProcessIoCounters"),
+    ("kernel32.dll", "ReadProcessMemory"),
+    ("crypt32.dll", "CertAddCertificateContextToStore"),
+    ("crypt32.dll", "CertDuplicateStore"),
+    ("crypt32.dll", "CertDuplicateCertificateChain"),
+    ("secur32.dll", "AcceptSecurityContext"),
+    ("secur32.dll", "EncryptMessage"),
+    ("secur32.dll", "DecryptMessage"),
+    ("secur32.dll", "CompleteAuthToken"),
+    ("secur32.dll", "LsaEnumerateLogonSessions"),
+    ("secur32.dll", "LsaGetLogonSessionData"),
+    ("secur32.dll", "LsaFreeReturnBuffer"),
+    ("ws2_32.dll", "WSARecv"),
+    ("ws2_32.dll", "WSADuplicateSocketW"),
+    ("advapi32.dll", "GetUserNameW"),
+    ("advapi32.dll", "CreateWellKnownSid"),
+    ("advapi32.dll", "GetLengthSid"),
+    ("advapi32.dll", "CopySid"),
+    ("advapi32.dll", "LookupAccountSidW"),
+    ("advapi32.dll", "DuplicateToken"),
+    ("advapi32.dll", "DuplicateTokenEx"),
+    ("advapi32.dll", "GetFileSecurityW"),
+    ("advapi32.dll", "GetSecurityInfo"),
+    ("advapi32.dll", "CryptAcquireContextA"),
+    ("shlwapi.dll", "PathIsNetworkPathW"),
+    ("setupapi.dll", "SetupDiEnumDeviceInterfaces"),
+    ("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW"),
+    ("pdh.dll", "PdhOpenQueryA"),
+    ("pdh.dll", "PdhOpenQueryW"),
+    ("pdh.dll", "PdhCloseQuery"),
+    ("pdh.dll", "PdhAddEnglishCounterW"),
+    ("pdh.dll", "PdhRemoveCounter"),
+    ("pdh.dll", "PdhCollectQueryData"),
+    ("pdh.dll", "PdhGetFormattedCounterValue"),
+    ("pdh.dll", "PdhEnumObjectsW"),
+    ("psapi.dll", "GetModuleFileNameExW"),
+    ("psapi.dll", "GetProcessMemoryInfo"),
+    ("psapi.dll", "GetPerformanceInfo"),
+    ("powrprof.dll", "CallNtPowerInformation"),
+    ("iphlpapi.dll", "GetIfTable2"),
+    ("iphlpapi.dll", "GetIfEntry2"),
+    ("iphlpapi.dll", "FreeMibTable"),
+    ("netapi32.dll", "NetUserEnum"),
+    ("netapi32.dll", "NetUserGetLocalGroups"),
+    ("ole32.dll", "CoInitializeSecurity"),
+    ("ole32.dll", "CoSetProxyBlanket"),
+    ("ntdll.dll", "RtlGetNtVersionNumbers"),
+    ("ntdll.dll", "NtQuerySystemInformation"),
+    ("ntdll.dll", "NtQueryInformationProcess"),
+    ("vcruntime140.dll", "wcschr"),
+    ("vcruntime140.dll", "memchr"),
+    ("vcruntime140.dll", "strchr"),
+    ("vcruntime140.dll", "strrchr"),
+    ("ucrtbase.dll", "_wtoi64"),
+    ("ucrtbase.dll", "_dsign"),
+    ("ucrtbase.dll", "isupper"),
+    ("ucrtbase.dll", "islower"),
+    ("ucrtbase.dll", "ispunct"),
+    ("ucrtbase.dll", "iscntrl"),
+    ("ucrtbase.dll", "wcsncmp"),
+    ("ucrtbase.dll", "_msize"),
+    ("ucrtbase.dll", "_difftime64"),
+    ("ucrtbase.dll", "_getdrive"),
+    ("ucrtbase.dll", "_wchmod"),
+    ("ucrtbase.dll", "_waccess"),
+    ("ucrtbase.dll", "_chsize_s"),
+    ("ucrtbase.dll", "__stdio_common_vsprintf_s"),
+    ("ucrtbase.dll", "__stdio_common_vsnprintf_s"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -18295,6 +18480,9 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "wintrust.dll",
         "imagehlp.dll",
         "rstrtmgr.dll",
+        "pdh.dll",
+        "powrprof.dll",
+        "psapi.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
@@ -25886,5 +26074,128 @@ mod tests {
         assert_eq!(unsafe { hle_virtual_free(r1, 0, MEM_RELEASE) }, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry147_typst_starship_delta_lazygit_hle_catalog_resolves_all_exports_and_thunks() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let required: &[(&str, &str)] = &[
+            ("kernel32.dll", "GetTimeZoneInformationForYear"),
+            ("kernel32.dll", "SetInformationJobObject"),
+            ("kernel32.dll", "ExpandEnvironmentStringsW"),
+            ("kernel32.dll", "VerifyVersionInfoA"),
+            ("kernel32.dll", "UnlockFileEx"),
+            ("kernel32.dll", "VirtualQueryEx"),
+            ("kernel32.dll", "HeapCompact"),
+            ("kernel32.dll", "GetSystemTimes"),
+            ("kernel32.dll", "GetProcessIoCounters"),
+            ("kernel32.dll", "ReadProcessMemory"),
+            ("crypt32.dll", "CertAddCertificateContextToStore"),
+            ("crypt32.dll", "CertDuplicateStore"),
+            ("crypt32.dll", "CertDuplicateCertificateChain"),
+            ("secur32.dll", "AcceptSecurityContext"),
+            ("secur32.dll", "EncryptMessage"),
+            ("secur32.dll", "DecryptMessage"),
+            ("secur32.dll", "CompleteAuthToken"),
+            ("secur32.dll", "LsaEnumerateLogonSessions"),
+            ("secur32.dll", "LsaGetLogonSessionData"),
+            ("secur32.dll", "LsaFreeReturnBuffer"),
+            ("ws2_32.dll", "WSARecv"),
+            ("ws2_32.dll", "WSADuplicateSocketW"),
+            ("advapi32.dll", "GetUserNameW"),
+            ("advapi32.dll", "CreateWellKnownSid"),
+            ("advapi32.dll", "GetLengthSid"),
+            ("advapi32.dll", "CopySid"),
+            ("advapi32.dll", "LookupAccountSidW"),
+            ("advapi32.dll", "DuplicateToken"),
+            ("advapi32.dll", "DuplicateTokenEx"),
+            ("advapi32.dll", "GetFileSecurityW"),
+            ("advapi32.dll", "GetSecurityInfo"),
+            ("advapi32.dll", "CryptAcquireContextA"),
+            ("shlwapi.dll", "PathIsNetworkPathW"),
+            ("setupapi.dll", "SetupDiEnumDeviceInterfaces"),
+            ("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW"),
+            ("pdh.dll", "PdhOpenQueryA"),
+            ("pdh.dll", "PdhOpenQueryW"),
+            ("pdh.dll", "PdhCloseQuery"),
+            ("pdh.dll", "PdhAddEnglishCounterW"),
+            ("pdh.dll", "PdhRemoveCounter"),
+            ("pdh.dll", "PdhCollectQueryData"),
+            ("pdh.dll", "PdhGetFormattedCounterValue"),
+            ("pdh.dll", "PdhEnumObjectsW"),
+            ("psapi.dll", "GetModuleFileNameExW"),
+            ("psapi.dll", "GetProcessMemoryInfo"),
+            ("psapi.dll", "GetPerformanceInfo"),
+            ("powrprof.dll", "CallNtPowerInformation"),
+            ("iphlpapi.dll", "GetIfTable2"),
+            ("iphlpapi.dll", "GetIfEntry2"),
+            ("iphlpapi.dll", "FreeMibTable"),
+            ("netapi32.dll", "NetUserEnum"),
+            ("netapi32.dll", "NetUserGetLocalGroups"),
+            ("ole32.dll", "CoInitializeSecurity"),
+            ("ole32.dll", "CoSetProxyBlanket"),
+            ("ntdll.dll", "RtlGetNtVersionNumbers"),
+            ("ntdll.dll", "NtQuerySystemInformation"),
+            ("ntdll.dll", "NtQueryInformationProcess"),
+            ("vcruntime140.dll", "wcschr"),
+            ("vcruntime140.dll", "memchr"),
+            ("vcruntime140.dll", "strchr"),
+            ("vcruntime140.dll", "strrchr"),
+            ("ucrtbase.dll", "_wtoi64"),
+            ("ucrtbase.dll", "_dsign"),
+            ("ucrtbase.dll", "isupper"),
+            ("ucrtbase.dll", "islower"),
+            ("ucrtbase.dll", "ispunct"),
+            ("ucrtbase.dll", "iscntrl"),
+            ("ucrtbase.dll", "wcsncmp"),
+            ("ucrtbase.dll", "_msize"),
+            ("ucrtbase.dll", "_difftime64"),
+            ("ucrtbase.dll", "_getdrive"),
+            ("ucrtbase.dll", "_wchmod"),
+            ("ucrtbase.dll", "_waccess"),
+            ("ucrtbase.dll", "_chsize_s"),
+            ("ucrtbase.dll", "__stdio_common_vsprintf_s"),
+            ("ucrtbase.dll", "__stdio_common_vsnprintf_s"),
+        ];
+
+        let mut arena = ExecutableThunkArena::new(8192).expect("thunk arena");
+        let counter = AtomicU64::new(0);
+        for &(dll, sym) in required {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let target = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert!(
+                emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+                "failed to emit counter tail jump for {dll}!{sym}"
+            );
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        for dll in ["pdh.dll", "powrprof.dll", "psapi.dll"] {
+            let h = synthetic_hmods
+                .get(dll)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {dll} in build_default_synthetic_hmods()"));
+            assert_eq!(hmod_to_canonical.get(&h).map(String::as_str), Some(dll));
+        }
+
+        // Verify PostExitTeardownGuard suppresses exit-jump unwinding during teardown
+        assert!(!IN_POST_EXIT_TEARDOWN.with(std::cell::Cell::get));
+        {
+            let _g = PostExitTeardownGuard::enter();
+            assert!(IN_POST_EXIT_TEARDOWN.with(std::cell::Cell::get));
+        }
+        assert!(!IN_POST_EXIT_TEARDOWN.with(std::cell::Cell::get));
     }
 }

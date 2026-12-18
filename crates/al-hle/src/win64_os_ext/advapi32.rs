@@ -1475,6 +1475,22 @@ win64_abi_fn!(hle_crypt_acquire_context_w(
     1
 });
 
+win64_abi_fn!(hle_crypt_acquire_context_a(
+    ph_prov: *mut usize,
+    _sz_container: *const u8,
+    _sz_provider: *const u8,
+    _dw_prov_type: u32,
+    _dw_flags: u32,
+) -> i32 {
+    if ph_prov.is_null() || (ph_prov as usize) < 0x10000 {
+        return 0;
+    }
+    let ctx = default_os_ext();
+    let h = ctx.advapi32.crypt_acquire_context(ctx.recorder());
+    unsafe { *ph_prov = h };
+    1
+});
+
 win64_abi_fn!(hle_crypt_gen_random(
     h_prov: usize,
     dw_len: u32,
@@ -1534,6 +1550,7 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "EventUnregister" => hle_event_unregister as *const () as usize,
         "EventWrite" => hle_event_write as *const () as usize,
         "CryptAcquireContextW" => hle_crypt_acquire_context_w as *const () as usize,
+        "CryptAcquireContextA" => hle_crypt_acquire_context_a as *const () as usize,
         "CryptGenRandom" => hle_crypt_gen_random as *const () as usize,
         "CryptReleaseContext" => hle_crypt_release_context as *const () as usize,
         "SystemFunction036" => hle_system_function_036 as *const () as usize,

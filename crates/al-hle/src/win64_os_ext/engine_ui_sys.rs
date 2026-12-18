@@ -1723,25 +1723,25 @@ win64_abi_fn!(hle_ver_set_condition_mask(
     out
 });
 
-win64_abi_fn!(hle_verify_version_info_w(
+fn verify_version_info_common(
+    ui: &EngineUiSysState,
     lp_version_information: *mut c_void,
     dw_type_mask: u32,
     dwl_condition_mask: u64,
+    wide: bool,
 ) -> i32 {
-    let ctx = default_os_ext();
-    let ui = &ctx.engine_ui;
-    ui.record_call(
-        KERNEL32_DLL,
-        "VerifyVersionInfoW",
-        HleCallDisposition::Handled,
-    );
     if !is_valid_guest_ptr(lp_version_information) || dw_type_mask == 0 {
         ui.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     let base = lp_version_information.cast::<u8>();
     let size = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) };
-    if size < 284 {
+    let (min_size, sp_major_off, sp_minor_off, suite_off, product_off) = if wide {
+        (284u32, 276usize, 278usize, 280usize, 282usize)
+    } else {
+        (156u32, 148usize, 150usize, 152usize, 154usize)
+    };
+    if size < min_size {
         ui.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -1749,10 +1749,10 @@ win64_abi_fn!(hle_verify_version_info_w(
     let req_minor = unsafe { std::ptr::read_unaligned(base.add(8).cast::<u32>()) };
     let req_build = unsafe { std::ptr::read_unaligned(base.add(12).cast::<u32>()) };
     let req_platform = unsafe { std::ptr::read_unaligned(base.add(16).cast::<u32>()) };
-    let req_sp_major = unsafe { std::ptr::read_unaligned(base.add(276).cast::<u16>()) };
-    let req_sp_minor = unsafe { std::ptr::read_unaligned(base.add(278).cast::<u16>()) };
-    let req_suite = unsafe { std::ptr::read_unaligned(base.add(280).cast::<u16>()) };
-    let req_product = unsafe { *base.add(282) };
+    let req_sp_major = unsafe { std::ptr::read_unaligned(base.add(sp_major_off).cast::<u16>()) };
+    let req_sp_minor = unsafe { std::ptr::read_unaligned(base.add(sp_minor_off).cast::<u16>()) };
+    let req_suite = unsafe { std::ptr::read_unaligned(base.add(suite_off).cast::<u16>()) };
+    let req_product = unsafe { *base.add(product_off) };
 
     let Some(tuple_ok) = compare_version_tuple(
         dw_type_mask,
@@ -1822,6 +1822,42 @@ win64_abi_fn!(hle_verify_version_info_w(
 
     ui.set_last_error(0);
     1
+}
+
+win64_abi_fn!(hle_verify_version_info_w(
+    lp_version_information: *mut c_void,
+    dw_type_mask: u32,
+    dwl_condition_mask: u64,
+) -> i32 {
+    let ctx = default_os_ext();
+    let ui = &ctx.engine_ui;
+    ui.record_call(
+        KERNEL32_DLL,
+        "VerifyVersionInfoW",
+        HleCallDisposition::Handled,
+    );
+    verify_version_info_common(ui, lp_version_information, dw_type_mask, dwl_condition_mask, true)
+});
+
+win64_abi_fn!(hle_verify_version_info_a(
+    lp_version_information: *mut c_void,
+    dw_type_mask: u32,
+    dwl_condition_mask: u64,
+) -> i32 {
+    let ctx = default_os_ext();
+    let ui = &ctx.engine_ui;
+    ui.record_call(
+        KERNEL32_DLL,
+        "VerifyVersionInfoA",
+        HleCallDisposition::Handled,
+    );
+    verify_version_info_common(
+        ui,
+        lp_version_information,
+        dw_type_mask,
+        dwl_condition_mask,
+        false,
+    )
 });
 
 win64_abi_fn!(hle_get_environment_strings_w() -> *mut u16 {
@@ -1850,6 +1886,35 @@ win64_abi_fn!(hle_get_dynamic_time_zone_information(p_time_zone_information: *mu
         HleCallDisposition::Handled,
     );
     fill_time_zone_info_common(&ctx.engine_ui, p_time_zone_information, true)
+});
+
+win64_abi_fn!(hle_get_time_zone_information_for_year(
+    _w_year: u16,
+    pdtzi: *const c_void,
+    ptzi: *mut c_void,
+) -> i32 {
+    let ctx = default_os_ext();
+    let ui = &ctx.engine_ui;
+    ui.record_call(
+        KERNEL32_DLL,
+        "GetTimeZoneInformationForYear",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_ptr(ptzi) {
+        ui.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !pdtzi.is_null() {
+        if !is_valid_guest_ptr(pdtzi) {
+            ui.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        // SAFETY: `DYNAMIC_TIME_ZONE_INFORMATION` begins with 172-byte `TIME_ZONE_INFORMATION`.
+        unsafe { std::ptr::copy_nonoverlapping(pdtzi.cast::<u8>(), ptzi.cast::<u8>(), 172) };
+        ui.set_last_error(0);
+        return 1;
+    }
+    i32::from(fill_time_zone_info_common(ui, ptzi, false) != TIME_ZONE_ID_INVALID)
 });
 
 win64_abi_fn!(hle_global_memory_status_ex(lp_buffer: *mut c_void) -> i32 {
@@ -2033,6 +2098,9 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (KERNEL32_DLL | KERNELBASE_DLL, "VerifyVersionInfoW") => {
             hle_verify_version_info_w as *const () as usize
         }
+        (KERNEL32_DLL | KERNELBASE_DLL, "VerifyVersionInfoA") => {
+            hle_verify_version_info_a as *const () as usize
+        }
         (KERNEL32_DLL | KERNELBASE_DLL, "VerSetConditionMask") => {
             hle_ver_set_condition_mask as *const () as usize
         }
@@ -2047,6 +2115,9 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "GetDynamicTimeZoneInformation") => {
             hle_get_dynamic_time_zone_information as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetTimeZoneInformationForYear") => {
+            hle_get_time_zone_information_for_year as *const () as usize
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "GlobalMemoryStatusEx") => {
             hle_global_memory_status_ex as *const () as usize

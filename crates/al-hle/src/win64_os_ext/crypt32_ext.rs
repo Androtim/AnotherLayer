@@ -802,6 +802,106 @@ impl Crypt32ExtState {
         p_cert_context
     }
 
+    /// `crypt32.dll!CertDuplicateStore`.
+    pub fn cert_duplicate_store(&self, h_cert_store: *mut c_void) -> *mut c_void {
+        if h_cert_store.is_null() {
+            self.set_last_error(ERROR_SUCCESS);
+            self.record_call(
+                "CertDuplicateStore",
+                HleCallDisposition::Handled,
+                "CertDuplicateStore(NULL) -> NULL".to_owned(),
+                i64::from(ERROR_SUCCESS),
+            );
+            return ptr::null_mut();
+        }
+        let dup = default_os_ext()
+            .godot_batch2
+            .duplicate_cert_store(h_cert_store);
+        let err = if dup.is_null() {
+            ERROR_INVALID_HANDLE
+        } else {
+            ERROR_SUCCESS
+        };
+        self.set_last_error(err);
+        self.record_call(
+            "CertDuplicateStore",
+            HleCallDisposition::Handled,
+            format!("CertDuplicateStore -> 0x{:x}", dup as usize),
+            i64::from(err),
+        );
+        dup
+    }
+
+    /// `crypt32.dll!CertDuplicateCertificateChain`.
+    pub fn cert_duplicate_certificate_chain(
+        &self,
+        p_chain_context: *const c_void,
+    ) -> *const c_void {
+        if p_chain_context.is_null() {
+            self.set_last_error(ERROR_SUCCESS);
+            self.record_call(
+                "CertDuplicateCertificateChain",
+                HleCallDisposition::Stubbed,
+                "CertDuplicateCertificateChain(NULL) -> NULL".to_owned(),
+                i64::from(ERROR_SUCCESS),
+            );
+            return ptr::null();
+        }
+        if !is_valid_guest_ptr(p_chain_context) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null();
+        }
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CertDuplicateCertificateChain",
+            HleCallDisposition::Stubbed,
+            "CertDuplicateCertificateChain -> passthrough".to_owned(),
+            i64::from(ERROR_SUCCESS),
+        );
+        p_chain_context
+    }
+
+    /// `crypt32.dll!CertAddCertificateContextToStore` (strictly offline in-memory store).
+    ///
+    /// # Safety
+    /// Non-null `p_cert_context` and `pp_store_context` must point to valid guest memory.
+    pub unsafe fn cert_add_certificate_context_to_store(
+        &self,
+        h_cert_store: *mut c_void,
+        p_cert_context: *const c_void,
+        _dw_add_disposition: u32,
+        pp_store_context: *mut *const c_void,
+    ) -> i32 {
+        let valid_store = !h_cert_store.is_null()
+            && default_os_ext()
+                .godot_batch2
+                .has_cert_store(h_cert_store as usize);
+        if !valid_store {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if !is_valid_guest_ptr(p_cert_context) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if !pp_store_context.is_null() {
+            if !is_valid_guest_ptr(pp_store_context) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: `pp_store_context` passed `is_valid_guest_ptr`.
+            unsafe { ptr::write_unaligned(pp_store_context, p_cert_context) };
+        }
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CertAddCertificateContextToStore",
+            HleCallDisposition::Handled,
+            "CertAddCertificateContextToStore -> 1".to_owned(),
+            i64::from(ERROR_SUCCESS),
+        );
+        1
+    }
+
     /// `crypt32.dll!CertCreateCertificateContext` (strictly offline sandboxed).
     pub fn cert_create_certificate_context(
         &self,
@@ -1780,6 +1880,38 @@ win64_abi_fn!(hle_cert_add_encoded_certificate_to_store(
     }
 });
 
+win64_abi_fn!(hle_cert_add_certificate_context_to_store(
+    h_cert_store: *mut c_void,
+    p_cert_context: *const c_void,
+    dw_add_disposition: u32,
+    pp_store_context: *mut *const c_void,
+) -> i32 {
+    unsafe {
+        default_os_ext()
+            .crypt32_ext
+            .cert_add_certificate_context_to_store(
+                h_cert_store,
+                p_cert_context,
+                dw_add_disposition,
+                pp_store_context,
+            )
+    }
+});
+
+win64_abi_fn!(hle_cert_duplicate_store(h_cert_store: *mut c_void) -> *mut c_void {
+    default_os_ext()
+        .crypt32_ext
+        .cert_duplicate_store(h_cert_store)
+});
+
+win64_abi_fn!(hle_cert_duplicate_certificate_chain(
+    p_chain_context: *const c_void,
+) -> *const c_void {
+    default_os_ext()
+        .crypt32_ext
+        .cert_duplicate_certificate_chain(p_chain_context)
+});
+
 pub(super) fn lookup_export(sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "CryptStringToBinaryA" => hle_crypt_string_to_binary_a as *const () as usize,
@@ -1809,6 +1941,13 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         }
         "CertAddEncodedCertificateToStore" => {
             hle_cert_add_encoded_certificate_to_store as *const () as usize
+        }
+        "CertAddCertificateContextToStore" => {
+            hle_cert_add_certificate_context_to_store as *const () as usize
+        }
+        "CertDuplicateStore" => hle_cert_duplicate_store as *const () as usize,
+        "CertDuplicateCertificateChain" => {
+            hle_cert_duplicate_certificate_chain as *const () as usize
         }
         _ => return None,
     };

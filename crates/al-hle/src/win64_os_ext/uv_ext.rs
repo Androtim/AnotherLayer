@@ -1247,6 +1247,46 @@ uv_abi_fn!(pub hle_unlock_file(
     }
 });
 
+uv_abi_fn!(pub hle_unlock_file_ex(
+    h_file: *mut c_void,
+    dw_reserved: u32,
+    n_bytes_low: u32,
+    n_bytes_high: u32,
+    lp_overlapped: *mut Overlapped,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(KERNEL32_DLL, "UnlockFileEx", HleCallDisposition::Handled);
+    if dw_reserved != 0 || !is_valid_guest_mut_ptr(lp_overlapped) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let h = h_file as usize;
+    if !st.is_known_handle(h) {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    // SAFETY: `lp_overlapped` passed `is_valid_guest_mut_ptr`.
+    let ov = unsafe { ptr::read_unaligned(lp_overlapped) };
+    let start = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
+    let len = (u64::from(n_bytes_high) << 32) | u64::from(n_bytes_low);
+    let end = start.saturating_add(len);
+    let mut locks = st
+        .file_locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = locks
+        .iter()
+        .position(|l| l.handle == h && l.start == start && l.end == end)
+    {
+        locks.remove(pos);
+        st.set_last_error(ERROR_SUCCESS);
+        1
+    } else {
+        st.set_last_error(ERROR_NOT_LOCKED);
+        0
+    }
+});
+
 uv_abi_fn!(pub hle_set_file_completion_notification_modes(
     file_handle: *mut c_void,
     flags: u8,
@@ -1582,6 +1622,123 @@ uv_abi_fn!(pub hle_ws2_wsa_send(
     0
 });
 
+uv_abi_fn!(pub hle_ws2_wsa_recv(
+    s: usize,
+    lp_buffers: *const WsaBuf,
+    dw_buffer_count: u32,
+    lp_number_of_bytes_recvd: *mut u32,
+    lp_flags: *mut u32,
+    lp_overlapped: *mut c_void,
+    _lp_completion_routine: *const c_void,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    let rec = st.recorder_clone();
+    rec.record_hle_call(WS2_32_DLL, "WSARecv", HleCallDisposition::Handled);
+    let ws_guard = st
+        .attached_winsock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+
+    if lp_overlapped.is_null() && !is_valid_guest_mut_ptr(lp_number_of_bytes_recvd) {
+        ws.set_last_error(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    if !lp_flags.is_null() && !is_valid_guest_mut_ptr(lp_flags) {
+        ws.set_last_error(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    if dw_buffer_count > 1024 || (dw_buffer_count > 0 && !is_valid_guest_ptr(lp_buffers)) {
+        ws.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+
+    let mut total_cap: usize = 0;
+    for i in 0..(dw_buffer_count as usize) {
+        // SAFETY: `lp_buffers` validated for `dw_buffer_count` elements.
+        let wb = unsafe { ptr::read_unaligned(lp_buffers.add(i)) };
+        if wb.len > 0 {
+            if !is_valid_guest_mut_ptr(wb.buf) {
+                ws.set_last_error(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            total_cap = total_cap.saturating_add(wb.len as usize);
+        }
+    }
+
+    let data = match ws.recv(s as u64, total_cap, &rec) {
+        Ok(bytes) => bytes,
+        Err(_) => return SOCKET_ERROR,
+    };
+    let mut offset = 0usize;
+    for i in 0..(dw_buffer_count as usize) {
+        if offset >= data.len() {
+            break;
+        }
+        // SAFETY: `lp_buffers` and `wb.buf` validated above.
+        let wb = unsafe { ptr::read_unaligned(lp_buffers.add(i)) };
+        let take = (wb.len as usize).min(data.len() - offset);
+        if take > 0 {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr().add(offset), wb.buf, take) };
+            offset += take;
+        }
+    }
+    if is_valid_guest_mut_ptr(lp_number_of_bytes_recvd) {
+        // SAFETY: Validated non-null writable pointer.
+        unsafe { ptr::write_unaligned(lp_number_of_bytes_recvd, offset as u32) };
+    }
+    if is_valid_guest_mut_ptr(lp_flags) {
+        // SAFETY: Validated non-null writable pointer.
+        unsafe { ptr::write_unaligned(lp_flags, 0) };
+    }
+    0
+});
+
+uv_abi_fn!(pub hle_ws2_wsa_duplicate_socket_w(
+    s: usize,
+    _dw_process_id: u32,
+    lp_protocol_info: *mut u8,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    let rec = st.recorder_clone();
+    rec.record_hle_call(
+        WS2_32_DLL,
+        "WSADuplicateSocketW",
+        HleCallDisposition::Handled,
+    );
+    let ws_guard = st
+        .attached_winsock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+    if !is_valid_guest_mut_ptr(lp_protocol_info) {
+        ws.set_last_error(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    let sock_type = match ws.get_sock_opt(s as u64, SOL_SOCKET, SO_TYPE, &rec) {
+        Ok(bytes) if bytes.len() >= 4 => {
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        }
+        Ok(_) => 1,
+        Err(_) => return SOCKET_ERROR,
+    };
+    // WSAPROTOCOL_INFOW is 628 bytes on Win64.
+    const WSAPROTOCOL_INFOW_SIZE: usize = 628;
+    // SAFETY: Caller supplies a `WSAPROTOCOL_INFOW`-sized writable buffer.
+    unsafe { ptr::write_bytes(lp_protocol_info, 0, WSAPROTOCOL_INFOW_SIZE) };
+    let proto = if sock_type == 2 { 17i32 } else { 6i32 };
+    unsafe {
+        // iVersion = 2 (offset 72), iAddressFamily = AF_INET(2) (offset 76),
+        // iSocketType (offset 84), iProtocol (offset 88).
+        ptr::write_unaligned(lp_protocol_info.add(72).cast::<i32>(), 2);
+        ptr::write_unaligned(lp_protocol_info.add(76).cast::<i32>(), 2);
+        ptr::write_unaligned(lp_protocol_info.add(84).cast::<i32>(), sock_type);
+        ptr::write_unaligned(lp_protocol_info.add(88).cast::<i32>(), proto);
+    }
+    ws.set_last_error(0);
+    0
+});
+
 // ---- Classification & Export Lookup ----
 
 /// Classifies Win64 OS imports implemented by `uv_ext`.
@@ -1598,12 +1755,13 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             KERNEL32_DLL | KERNELBASE_DLL,
             "LockFileEx"
             | "UnlockFile"
+            | "UnlockFileEx"
             | "SetFileCompletionNotificationModes"
             | "CreateHardLinkW"
             | "GetBinaryTypeW",
         ) => Some(ImportResolution::HleImplemented),
         (USER32_DLL, "SendMessageTimeoutW") => Some(ImportResolution::HleImplemented),
-        (WS2_32_DLL | WSOCK32_DLL, "WSAIoctl" | "WSASend") => {
+        (WS2_32_DLL | WSOCK32_DLL, "WSAIoctl" | "WSASend" | "WSARecv" | "WSADuplicateSocketW") => {
             Some(ImportResolution::HleImplemented)
         }
         _ => None,
@@ -1625,6 +1783,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
 
         (KERNEL32_DLL | KERNELBASE_DLL, "LockFileEx") => hle_lock_file_ex as *const () as usize,
         (KERNEL32_DLL | KERNELBASE_DLL, "UnlockFile") => hle_unlock_file as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "UnlockFileEx") => hle_unlock_file_ex as *const () as usize,
         (KERNEL32_DLL | KERNELBASE_DLL, "SetFileCompletionNotificationModes") => {
             hle_set_file_completion_notification_modes as *const () as usize
         }
@@ -1639,6 +1798,10 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
 
         (WS2_32_DLL | WSOCK32_DLL, "WSAIoctl") => hle_ws2_wsa_ioctl as *const () as usize,
         (WS2_32_DLL | WSOCK32_DLL, "WSASend") => hle_ws2_wsa_send as *const () as usize,
+        (WS2_32_DLL | WSOCK32_DLL, "WSARecv") => hle_ws2_wsa_recv as *const () as usize,
+        (WS2_32_DLL | WSOCK32_DLL, "WSADuplicateSocketW") => {
+            hle_ws2_wsa_duplicate_socket_w as *const () as usize
+        }
 
         _ => return None,
     };
