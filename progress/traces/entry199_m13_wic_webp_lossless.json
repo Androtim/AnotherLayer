@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "entry": 199,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "windowscodecs.dll",
+  "summary": "Built-from-scratch WebP lossless (VP8L, RFC 9649) decoder with VP8X and ANIM/ANMF multi-frame support wired into WIC COM",
+  "external_crates_added": 0,
+  "format": {
+    "webp_lossless": {
+      "container_guid": "e094b0e2-67f2-45b3-b0ea-115337ca7cf3",
+      "decoder_clsid": "7693e886-51c9-4070-8419-9f70738ec8fa",
+      "chunks": ["VP8L", "VP8X", "ANIM", "ANMF"],
+      "metadata_chunks_skipped": ["ICCP", "EXIF", "XMP "],
+      "lossy_vp8_result": "WINCODEC_ERR_UNSUPPORTEDOPERATION",
+      "max_frames": 64,
+      "transforms": [
+        "predictor_modes_0_to_13",
+        "cross_color",
+        "subtract_green",
+        "color_indexing_1_2_4_8bpp"
+      ],
+      "color_cache_bits": "1..=11",
+      "meta_prefix_groups": true,
+      "lz77_2d_distance_map_entries": 120,
+      "select_predictor_tie_break_verified": true
+    }
+  },
+  "black_box_corpus_verified": {
+    "images_checked": 12,
+    "animated_streams_checked": 2,
+    "differing_bytes_total": 0,
+    "lossy_rejected_honestly": true,
+    "samples": [
+      "small_alpha.webp (17x13, 884 B, 0 diffs)",
+      "grad_64x48.webp (64x48, 12288 B, 0 diffs)",
+      "complex_160x120.webp (160x120, 76800 B, 0 diffs)",
+      "pal2_33x17.webp (33x17, 2244 B, 0 diffs)",
+      "pal4_31x19.webp (31x19, 2356 B, 0 diffs)",
+      "pal16_47x29.webp (47x29, 5452 B, 0 diffs)",
+      "pal256_64x48.webp (64x48, 12288 B, 0 diffs)",
+      "testsrc2_128x96.webp (128x96, 49152 B, 0 diffs)",
+      "noise_256x192.webp (256x192, 196608 B, 0 diffs)",
+      "mixed_192x128.webp (192x128, 98304 B, 0 diffs)",
+      "anim_32x24.webp (32x24 x 4 frames, 0 diffs)",
+      "anim_partial.webp (40x30 x 3 frames, 0 diffs)"
+    ]
+  },
+  "tests_passed_windows": 25,
+  "tests_failed_windows": 0,
+  "tests_passed_wsl": 25,
+  "tests_failed_wsl": 0
+}

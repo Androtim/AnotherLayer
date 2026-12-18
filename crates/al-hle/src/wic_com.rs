@@ -3,11 +3,14 @@
 //! `IWICBitmapFrameDecode`, `IWICBitmapSource`, `IWICBitmap`, `IWICFormatConverter`,
 //! `IWICBitmapEncoder`, `IWICBitmapFrameEncode`)
 //! with zero-dependency pure-Rust BMP, TGA, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a,
-//! ICO/CUR, and baseline TIFF decoders plus BMP and PNG encoders.
+//! ICO/CUR, baseline TIFF, and lossless WebP (`VP8L`, RFC 9649) decoders plus BMP and PNG encoders.
 //!
 //! Written strictly from public specifications (Microsoft `wincodec.h`, ITU-T T.81 JPEG,
-//! GIF87a/GIF89a, PNG 1.2, TIFF 6.0, Windows ICO/CUR, RFC 1950 zlib, RFC 1951 DEFLATE,
-//! Truevision TGA, Windows BMP) using Rust `std` only.
+//! GIF87a/GIF89a, PNG 1.2, TIFF 6.0, Windows ICO/CUR, RFC 9649 WebP Lossless,
+//! RFC 1950 zlib, RFC 1951 DEFLATE, Truevision TGA, Windows BMP) using Rust `std` only.
+
+#[path = "wic_webp.rs"]
+mod wic_webp;
 
 use crate::d3d12_com::{
     Guid, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
@@ -79,6 +82,13 @@ pub const CLSID_WIC_TIFF_DECODER: Guid = Guid::new(
     0xFE23,
     0x499F,
     [0x8B, 0x88, 0x6A, 0xCE, 0xA7, 0x13, 0x75, 0x2C],
+);
+/// `CLSID_WICWebpDecoder` (`7693E886-51C9-4070-8419-9F70738EC8FA`).
+pub const CLSID_WIC_WEBP_DECODER: Guid = Guid::new(
+    0x7693_E886,
+    0x51C9,
+    0x4070,
+    [0x84, 0x19, 0x9F, 0x70, 0x73, 0x8E, 0xC8, 0xFA],
 );
 
 /// `IID_IWICImagingFactory` (`EC5EC8A9-C395-4314-9C77-54D7A935FF70`).
@@ -186,6 +196,13 @@ pub const GUID_CONTAINER_FORMAT_TIFF: Guid = Guid::new(
     0xE2E9,
     0x4F0B,
     [0x96, 0x1D, 0xA3, 0xE9, 0xFD, 0xB7, 0x88, 0xA3],
+);
+/// `GUID_ContainerFormatWebp` (`E094B0E2-67F2-45B3-B0EA-115337CA7CF3`).
+pub const GUID_CONTAINER_FORMAT_WEBP: Guid = Guid::new(
+    0xE094_B0E2,
+    0x67F2,
+    0x45B3,
+    [0xB0, 0xEA, 0x11, 0x53, 0x37, 0xCA, 0x7C, 0xF3],
 );
 /// Container format GUID for TGA streams decoded by AnotherLayer WIC.
 pub const GUID_CONTAINER_FORMAT_TGA: Guid = Guid::new(
@@ -1251,6 +1268,12 @@ pub fn decode_image_frames_with_dpi(data: &[u8]) -> Result<(Guid, Vec<DecodedFra
             .map(|img| (img, 96.0, 96.0))
             .collect();
         Ok((GUID_CONTAINER_FORMAT_ICO, frames))
+    } else if wic_webp::is_webp(data) {
+        let frames = wic_webp::decode_webp(data)?
+            .into_iter()
+            .map(|img| (img, 96.0, 96.0))
+            .collect();
+        Ok((GUID_CONTAINER_FORMAT_WEBP, frames))
     } else if data.len() >= 18 && data[1] == 0 && data[2] == 2 && matches!(data[16], 24 | 32) {
         Ok((
             GUID_CONTAINER_FORMAT_TGA,
@@ -1284,6 +1307,7 @@ fn is_supported_decoder_container(guid: &Guid) -> bool {
         || *guid == GUID_CONTAINER_FORMAT_GIF
         || *guid == GUID_CONTAINER_FORMAT_ICO
         || *guid == GUID_CONTAINER_FORMAT_TIFF
+        || *guid == GUID_CONTAINER_FORMAT_WEBP
         || *guid == GUID_CONTAINER_FORMAT_TGA
 }
 
@@ -3118,7 +3142,7 @@ fn frame_encode_vtable() -> *const *const c_void {
 // ---- `CoCreateInstance` & `windowscodecs.dll` Win64 Exports ----
 
 /// Routes `CoCreateInstance` for `CLSID_WICImagingFactory`, `CLSID_WICImagingFactory2`,
-/// `CLSID_WICIcoDecoder`, and `CLSID_WICTiffDecoder`.
+/// `CLSID_WICIcoDecoder`, `CLSID_WICTiffDecoder`, and `CLSID_WICWebpDecoder`.
 ///
 /// Returns `Some(hr)` when `clsid` matches a registered WIC CLSID, or `None` otherwise.
 ///
@@ -3130,7 +3154,10 @@ pub unsafe fn try_co_create_wic_factory(
     riid: &Guid,
     ppv: *mut *mut c_void,
 ) -> Option<i32> {
-    if *clsid == CLSID_WIC_ICO_DECODER || *clsid == CLSID_WIC_TIFF_DECODER {
+    if *clsid == CLSID_WIC_ICO_DECODER
+        || *clsid == CLSID_WIC_TIFF_DECODER
+        || *clsid == CLSID_WIC_WEBP_DECODER
+    {
         if !is_valid_guest_mut_ptr(ppv) {
             return Some(E_POINTER);
         }
@@ -3141,17 +3168,24 @@ pub unsafe fn try_co_create_wic_factory(
         if *riid != IID_IUNKNOWN && *riid != IID_IWIC_BITMAP_DECODER {
             return Some(E_NOINTERFACE);
         }
-        let container = if *clsid == CLSID_WIC_ICO_DECODER {
-            GUID_CONTAINER_FORMAT_ICO
+        let (container, label) = if *clsid == CLSID_WIC_ICO_DECODER {
+            (
+                GUID_CONTAINER_FORMAT_ICO,
+                "CoCreateInstance(CLSID_WICIcoDecoder)",
+            )
+        } else if *clsid == CLSID_WIC_TIFF_DECODER {
+            (
+                GUID_CONTAINER_FORMAT_TIFF,
+                "CoCreateInstance(CLSID_WICTiffDecoder)",
+            )
         } else {
-            GUID_CONTAINER_FORMAT_TIFF
+            (
+                GUID_CONTAINER_FORMAT_WEBP,
+                "CoCreateInstance(CLSID_WICWebpDecoder)",
+            )
         };
         let state = &default_os_ext().wic;
-        state.record_call(if *clsid == CLSID_WIC_ICO_DECODER {
-            "CoCreateInstance(CLSID_WICIcoDecoder)"
-        } else {
-            "CoCreateInstance(CLSID_WICTiffDecoder)"
-        });
+        state.record_call(label);
         let dec = Arc::new(WicDecoderState {
             container,
             expected_container: Some(container),
