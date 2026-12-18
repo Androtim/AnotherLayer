@@ -4,8 +4,8 @@
     {
       "date": "2026-12-18",
       "file": "2026-12-18.json",
-      "title": "Day 4: M14 Done, 128 Live Linux Tools, Pure-Rust Media/WIC Codecs, 4 MiB Slabs, Wayland Mouse (PR #74) & Opt-In Plugins (Entries #147-#185)",
-      "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 128 Live Linux Tools, 61 PRs, 13 GPUs (Entries #147-#185)",
+      "title": "Day 4: M14 Done, 303 Live Linux Tools, H.264 Video, AAC-LC, XAudio2, WebP, DirectWrite/Direct2D, oleaut32 & Arc B390 (Entries #147-#204)",
+      "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 303 Live Linux Tools, 14 GPUs (Entries #147-#204)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

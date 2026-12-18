@@ -1346,9 +1346,9 @@
       ],
     },
     "rig4-intel-arc": {
-      shortTitle: "Intel Arc B580 12 GB (@rafal52 & @OneRadRedDad)",
-      osBadge: "Windows 11 (25H2 LTSC & 26H2 Home) · Battlemage",
-      summaryLine: "Dual Intel Arc B580 Pass · 102/102 First Try (SSIM 0.9999, 296.6-443.4 FPS 4K) · 60.63 FPS Window · Issue #73",
+      shortTitle: "Intel Arc B580 & B390 Handheld (@rafal52, @OneRadRedDad & @krogoth2k)",
+      osBadge: "Windows 11 · Desktop Battlemage & Handheld Arc",
+      summaryLine: "3 Verified Intel Arc Runs · B580 Dual 102/102 + First Arc B390 Handheld 102/102 (144.95 FPS Window) · Issues #73 & #29",
       runs: [
         {
           id: "arc_b580_rafal52",
@@ -1456,6 +1456,60 @@
             ["--demo-window (300f)", "60.63 FPS PASS", "recreates=0 · clean_shutdown=true · rows_lost=0"],
             ["LayerBench v0.4.1", "9 / 9 suites · 102 / 102 in 13.83s", "4K 443.4 FPS · SSIM 0.9819"],
             ["Tester & Issue", "@OneRadRedDad", "GitHub Issue #73 & #29"],
+          ],
+        },
+        {
+          id: "arc_b390_krogoth2k",
+          label: "First Intel Arc B390 Handheld Pass: OneXPlayer 3 102/102 (@krogoth2k)",
+          quickLabel: "@krogoth2k B390 (102/102)",
+          desc: "First verified Intel Arc B390 handheld GPU (OneXPlayer 3, Intel G3 Extreme, 0x8086:0xb080) contributed by @krogoth2k on Windows 11 (Vulkan 1.4.359, driver 9175, 17,649.7 MiB budget): --quick-test READY (Wave32, hardware_ray_query, WASAPI, xinput1_4.dll connected_slots=1) + 300-frame --demo-window PASS (144.95 FPS, recreates=0, rows_lost=0) and LayerBench v0.4.1 9/9 suites 102/102 checks PASS in 20.11s (SSIM 0.9999, 4K 192.4 FPS, 1080p Heavy 68.7 FPS / 8.02 ms, Issue #29).",
+          stats: [
+            ["LayerBench Checks", "102 / 102 (20.11s)", "is-emerald"],
+            ["4K & 1080p Heavy", "192.4 / 68.7 FPS", "is-blue"],
+            ["300f Live Window", "144.95 FPS · 0 Recreates", "is-violet"],
+            ["Visual Parity", "SSIM 0.9999", "is-amber"],
+          ],
+          chartTitle: "Intel Arc B390 Handheld: OneXPlayer 3 Run (@krogoth2k)",
+          chartSubtitle: "Windows 11 · Intel G3 Extreme · Vulkan 1.4.359 · Driver 9175 · Issue #29",
+          bars: [
+            { label: "LayerBench v0.4.1 Checks (20.11s)", pct: 100, valueText: "9 / 9 suites · 102 / 102 PASS", tone: "var(--chart-workload)" },
+            { label: "Visual Parity vs Native DX12", pct: 99.99, valueText: "SSIM 0.9999", tone: "var(--chart-used)" },
+            { label: "300-Frame Live Window Pacing", pct: 100, valueText: "144.95 FPS · 0 recreates", tone: "var(--chart-clamp)" },
+            { label: "4K & 1080p Heavy Speed", pct: 80, valueText: "192.4 FPS 4K · 68.7 FPS Heavy", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "0x8086:0xb080 · 17,649.7 MiB budget · Wave32 · xinput1_4.dll (1 slot) · rows_lost = 0 · Issue #29",
+          readout: [
+            ["GPU / Device", "Intel Arc B390 (OneXPlayer 3, G3 Extreme)", null],
+            ["OS / Driver", "Windows 11 · Driver 9175", null],
+            ["Vulkan / Budget", "1.4.359 · 17,649.7 MiB", null],
+            ["Live Window (300f)", "144.95 FPS · 0 recreates", "pill-pass"],
+            ["LayerBench v0.4.1", "9 / 9 suites · 102 / 102 (20.11s)", "pill-pass"],
+            ["4K / 1080p Heavy", "192.4 FPS / 68.7 FPS (8.02 ms)", null],
+            ["Visual Parity", "SSIM 0.9999", "pill-pass"],
+            ["Tester / Issue", "@krogoth2k · Issue #29", null],
+          ],
+          health: [
+            {
+              title: "First Handheld Intel Arc Pass",
+              badge: "102 / 102 PASS",
+              badgeClass: "pill-pass",
+              summary: "Passed all 9/9 LayerBench v0.4.1 suites and 102/102 checks in 20.11s on OneXPlayer 3 (Intel Arc B390, G3 Extreme) with SSIM 0.9999.",
+              metrics: [["SSIM", "0.9999"], ["4K Speed", "192.4 FPS"]],
+            },
+            {
+              title: "Smooth High-Refresh Window & Controller",
+              badge: "144.95 FPS",
+              badgeClass: "pill-pass",
+              summary: "300-frame live window hit 144.95 FPS with 0 swapchain recreates, WASAPI audio, and active built-in controller (xinput1_4.dll slot 1).",
+              metrics: [["1080p Heavy", "68.7 FPS"], ["Budget", "17,649.7 MiB"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & Device ID", "Intel Arc B390 (OneXPlayer 3)", "0x8086:0xb080 (Intel G3 Extreme)"],
+            ["OS & Driver", "Windows 11", "Vulkan 1.4.359 · driver 9175"],
+            ["--demo-window (300f)", "144.95 FPS PASS", "recreates=0 · xinput1_4.dll slot 1 · rows_lost=0"],
+            ["LayerBench v0.4.1", "9 / 9 suites · 102 / 102 in 20.11s", "4K 192.4 FPS · 1080p Heavy 68.7 FPS · SSIM 0.9999"],
+            ["Tester & Issue", "@krogoth2k", "GitHub Issue #29"],
           ],
         },
       ],
@@ -2826,7 +2880,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete, 128 unmodified Windows tools run live on Linux, built-in audio/image codecs and 4 MiB memory slabs are landed, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
+      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 303 unmodified Windows tools now run live on Linux, built-from-scratch H.264 video, AAC-LC, XAudio2, WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -2962,28 +3016,28 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "128 unique unmodified Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, Zola, Jujutsu, and cargo-nextest) now run live on Linux without Wine or Proton, alongside hardened Wayland/X11 window resizing, relative mouse input (PR #74), controller keystrokes, and rumble. Next up: full 3D app windows and in-app audio.",
+      desc: "303 unique unmodified Windows command-line tools (Batches 1-20, including Microsoft edit.exe, hurl, gleam, nats-server, pocketbase, buf, kustomize, and wizer) now run live on Linux without Wine or Proton, alongside Wayland/X11 resizing, relative mouse input (PR #74), controller keystrokes, and rumble. Next up: full 3D app windows and in-app audio.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Built-in media and image loading (from scratch in Rust) now handles WAV, G.711, ADPCM, FLAC, MP3, and Ogg Vorbis audio; MP4, Y4M, WebM, Ogg, and AVI containers; plus PNG, JPEG, GIF, BMP, and TGA images, alongside buffered console input. Next up: compressed video codecs like H.264 and HEVC.",
+      desc: "Built-from-scratch media, 2D, and COM stack (zero external crates): bit-exact H.264 Constrained Baseline video, real AAC-LC, Vorbis, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio mixer, WIC ICO/CUR, TIFF, lossless WebP, PNG, JPEG, GIF, DirectWrite + TrueType glyph rasterizer, Direct2D DrawText, and oleaut32.dll. Next up: HEVC/AV1 and H.264 Main/High profiles.",
     },
     {
       id: "M14",
       title: "Heavy Apps & Smoothness",
       status: "pass",
       badgeText: "Done",
-      desc: "Complete: 4K Heavy beats native DirectX 12 at full speed and under 80% memory load, Godot 4.8 matches Windows across shadows, MSAA 4x, FSR2, VoxelGI, SubViewports, and compute shaders, 4 MiB fence-gated slabs cut leftover memory by 29%, and hardware GPU timestamps keep frame timing accurate.",
+      desc: "Complete: LayerBench v0.4.1 Heavy beats native DirectX 12 at every resolution from 720p to 4K (74.7 vs 67.5 FPS at 4K) and at 80% VRAM load (66.1 vs 65.7 FPS median), Godot 4.8 matches Windows across shadows, MSAA 4x, FSR2, VoxelGI, SubViewports, and compute shaders, 4 MiB fence-gated slabs cut leftover memory by 29%, and hardware GPU timestamps keep timing accurate.",
     },
     {
       id: "M15",
       title: "First Public Beta",
       status: "pending",
       badgeText: "Upcoming",
-      desc: "Our first broadly usable beta release, now backed by a disabled-by-default opt-in plugin system, beginner hardware testing guide, and structured issue forms ahead of wider NVIDIA, AMD, and Intel Arc sweeps.",
+      desc: "Our first broadly usable beta release, now backed by an opt-in plugin system, live companion launcher catalog (/launcher/catalog.json), inline Engineering Handbook (/handbook/), beginner hardware testing guide, and 14 verified GPUs (including Intel Arc B580 and B390 handheld).",
     },
   ];
 

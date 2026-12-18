@@ -48,7 +48,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=186" />
+  <link rel="stylesheet" href="./styles.css?v=204" />
 </head>
 <body>
   <a class="skip-link" href="#overview">Skip to content</a>
@@ -123,8 +123,8 @@
           <ul class="hero-facts">
             <li>0 external crates &middot; 61+ green CI runs</li>
             <li>M14 Done &middot; 4K Heavy beats native DirectX 12</li>
-            <li>128 Windows tools live on Linux &middot; 13 GPUs</li>
-            <li>61 merged PRs &middot; NVIDIA, AMD &amp; Intel Arc</li>
+            <li>303 Windows tools live on Linux &middot; 14 GPUs</li>
+            <li>Built-from-scratch H.264, AAC-LC, WebP &amp; XAudio2</li>
           </ul>
         </div>
 
@@ -170,10 +170,10 @@
               <span class="status-pill status-pill-works">Verified</span>
             </div>
             <ul class="status-list">
-              <li>Heavy Apps &amp; Smoothness (M14) is complete: 4K Heavy beats native Windows DirectX 12, Godot 4.8 matches Windows across shadows, anti-aliasing, scaling, and global lighting, and hardware GPU timestamps keep frame timing accurate across NVIDIA, AMD, and Intel Arc.</li>
-              <li>Two independent testers verified Intel Arc B580 (102/102 checks on the first try), alongside 26 Microsoft DirectX 12 samples, 26 bgfx demos, SDL3, wgpu-native, and smoother 4 MiB video memory slabs.</li>
-              <li><strong>128 unique unmodified Windows tools</strong> run live on Linux without Wine or Proton (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, Zola, Jujutsu, and cargo-nextest), alongside an opt-in C-ABI plugin system.</li>
-              <li>Built-in audio, container, and image loading (written from scratch in Rust) handles WAV, G.711, ADPCM, FLAC, MP3, and Ogg Vorbis audio; MP4, Y4M, WebM, Ogg, and AVI containers; plus PNG, JPEG, GIF, BMP, and TGA images, alongside Wayland relative mouse input (PR #74).</li>
+              <li>Heavy Apps &amp; Smoothness (M14) is complete: 4K Heavy beats native Windows DirectX 12 at every tested resolution, Godot 4.8 matches Windows across shadows, anti-aliasing, scaling, and global lighting, and hardware GPU timestamps keep frame timing accurate.</li>
+              <li><strong>14 verified GPUs</strong> across NVIDIA, AMD, and Intel Arc (now including desktop Arc B580 and the <strong>Intel Arc B390</strong> OneXPlayer 3 handheld at 102/102 checks), alongside 26 Microsoft DirectX 12 samples, 26 bgfx demos, SDL3, and wgpu-native.</li>
+              <li><strong>303 unique unmodified Windows tools</strong> run live on Linux without Wine or Proton (including Microsoft <code>edit.exe</code>, <code>hurl</code>, <code>gleam</code>, <code>nats-server</code>, <code>pocketbase</code>, <code>buf</code>, <code>kustomize</code>, and <code>wizer</code>), plus an opt-in C-ABI plugin system.</li>
+              <li>Built-from-scratch media, 2D, and COM stack (zero external crates): <strong>H.264</strong> Constrained Baseline video, <strong>AAC-LC</strong> / Vorbis / MP3 / FLAC / WAV audio, <strong>XAudio2</strong> 3D sound mixer, <strong>WebP</strong> / TIFF / ICO / PNG / JPEG / GIF images, <strong>DirectWrite</strong> + <strong>Direct2D</strong> text drawing, and <strong>oleaut32</strong>.</li>
             </ul>
           </article>
 
@@ -183,10 +183,10 @@
               <span class="status-pill status-pill-gaps">Phase 2 Gaps</span>
             </div>
             <ul class="status-list">
-              <li>Full graphical 3D windows on Linux for engines like Godot are still ahead, though Wayland/X11 window resizing and relative mouse input (PR #74) are now hardened and 128 Windows command-line tools already run live on Linux.</li>
+              <li>Full graphical 3D windows on Linux for engines like Godot are still ahead, though Wayland/X11 window resizing and relative mouse input (PR #74) are hardened and 303 Windows command-line tools already run live on Linux.</li>
               <li>Most everyday Windows desktop apps do not work yet. Many still crash on missing desktop or media features while Phase 2 is in progress.</li>
-              <li>Compressed video decoding such as H.264 and HEVC is not wired up yet. Uncompressed and compressed audio (WAV, G.711, ADPCM, FLAC, MP3, Vorbis), images (PNG, JPEG, GIF), and MP4/WebM/AVI/Ogg containers already load cleanly.</li>
-              <li>In-app Linux audio bridging and broader multi-vendor 4K scaling sweeps are still ahead. Linux sound output works on its own, and 13 GPUs across all three vendors are verified.</li>
+              <li>Advanced video profiles (HEVC, AV1, and H.264 Main/High) are not wired up yet. H.264 Constrained Baseline (I+P slices), AAC-LC, MP3, FLAC, Vorbis, WAV, XAudio2, and MP4/WebM/AVI/Ogg containers already work cleanly.</li>
+              <li>In-app Linux audio bridging and broader multi-vendor 4K scaling sweeps are still ahead. Linux sound output works on its own, and 14 GPUs across all three vendors are verified.</li>
             </ul>
           </article>
         </div>
@@ -195,10 +195,11 @@
           <summary>See full list &amp; numbers</summary>
           <div class="tech-details-body">
             <ul>
-              <li><strong>M14 Complete &amp; LayerBench v0.4.1 4K Heavy Beats Native DX12 (Entries #154-#162, #169, #172, #178, #182):</strong> Passes <code>9/9</code> suites and <code>102/102</code> checks across RTX 4060 Ti (<code>8,106.08-9,046.53 ms</code>), Linux AMD RX 6600, RTX 3080 Ti (<code>12,269.54 ms</code>), and dual Intel Arc B580 passes (<code>@rafal52</code> <code>102/102</code> first try, <code>SSIM 0.9999</code>, 4K <code>296.6 FPS</code>; <code>@OneRadRedDad</code> <code>102/102</code>, 4K <code>443.4 FPS</code>, <code>60.63 FPS</code> window). Smaller 4 MiB fence-gated memory slabs cut post-drain straggler memory <code>29%</code> (<code>96.00 -> 68.00 MiB</code>, 100% reclaimed), <code>VkQueryPool</code> hardware GPU timestamps eliminate vsync timing inflation (<code>52.9 us</code> Fifo vs <code>200.1 us</code> CPU wall), and ALSC <code>-m14.182</code> refreshes older shader caches cleanly.</li>
+              <li><strong>M14 Complete &amp; LayerBench v0.4.1 4K Heavy Beats Native DX12 (Entries #154-#162, #169, #172, #178, #182):</strong> Passes <code>9/9</code> suites and <code>102/102</code> checks across RTX 4060 Ti (<code>8,106.08-9,046.53 ms</code>), Linux AMD RX 6600, RTX 3080 Ti (<code>12,269.54 ms</code>), dual Intel Arc B580 passes (<code>@rafal52</code> <code>102/102</code> first try, <code>SSIM 0.9999</code>, 4K <code>296.6 FPS</code>; <code>@OneRadRedDad</code> <code>102/102</code>, 4K <code>443.4 FPS</code>), and <code>@krogoth2k</code>'s Intel Arc B390 handheld (OneXPlayer 3, <code>102/102</code> in <code>20.11s</code>, <code>SSIM 0.9999</code>, 4K <code>192.4 FPS</code>, 1080p Heavy <code>68.7 FPS</code>, Issue #29).</li>
               <li><strong>Godot 4.8 Shadows, VoxelGI, MSAA 4x, FSR2 &amp; SubViewport Wrap-Up (Entries #163, #166, #169, #182):</strong> Sub-rect <code>ClearDepthStencilView</code> execution restored shared-atlas <code>OmniLight3D</code> shadows in heavy <code>Godot 4.8</code> <code>forward_plus</code> GI/particles (<code>38.99-39.20 dB</code>, <code>SSIM 0.9956-0.9957</code>; Mobile <code>59.75 dB</code>), and fixing DXIL <code>SV_IsFrontFace</code>, <code>AlphaToCoverageEnable</code>, and <code>DepthClipEnable=FALSE</code> brought the wrap-up scene (<code>MSAA 4x</code>, <code>FSR2 0.75x</code>, <code>VoxelGI</code>, <code>ReflectionProbe</code>, <code>SubViewport</code>, compute <code>Texture2DRD</code>) to <code>MAE 0.1745/255</code> (<code>48.91 dB</code>, <code>SSIM 0.998404</code>), alongside 26 MIT MS DX12 samples, 26 <code>bgfx</code> captures, <code>SDL3 v3.4.22</code> (<code>MAE = 0.0</code>), and <code>wgpu-native v29.0.1.1</code> (<code>MAE = 0.0</code>).</li>
-              <li><strong>128 Live Linux Tools, Pure-Rust Codecs, Wayland Mouse (PR #74) &amp; Opt-In Plugins (Entries #170-#185):</strong> Verified <code>128</code> deduplicated unmodified Win64 CLI tools running live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations). Pure-Rust Media Foundation &amp; WIC (<code>windowscodecs.dll</code>) decode WAV, G.711, MS/IMA-ADPCM, FLAC, MP3, and Ogg Vorbis I audio; MP4, Y4M, Matroska/WebM, Ogg, and RIFF/AVI containers (<code>IMFSinkWriter</code> WAV/Y4M + <code>IMFTransform</code>); plus BMP, TGA, PNG, baseline JPEG, and multi-frame GIF images (with BMP/PNG encode). Added hardened Wayland/X11/Headless swapchain fallback + <code>SetWindowPos</code> resize sync, <code>@Duty188</code> PR #74 (relative Wayland mouse + opt-in pointer lock, <code>61</code> merged PRs, <code>61+</code> green CI runs), disabled-by-default opt-in <code>plugins/</code> ABI v1 loader with SHA-256 checks + C11 sample, 3 GitHub issue templates, and <code>docs/HARDWARE_TESTING.md</code>.</li>
-              <li><strong>Remaining Phase 2 Gaps:</strong> GUI Linux Vulkan rendering for complex 3D engines (M12), compressed video codecs like H.264/HEVC (M13), WASAPI-to-ALSA in-app Linux audio bridging (M12), and multi-vendor scaling sweeps ahead of M15.</li>
+              <li><strong>303 Live Linux Tools (Batches 1-20, Entry #201):</strong> Verified <code>303</code> deduplicated unmodified Win64 CLI tools running live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations, 0 unresolved imports), including Microsoft <code>edit.exe</code>, <code>hurl.exe</code> (side-by-side DLL fix), <code>gleam</code>, <code>nats-server</code>, <code>pocketbase</code>, <code>buf</code>, <code>kustomize</code>, and <code>wizer</code>.</li>
+              <li><strong>Built-From-Scratch Media, 2D Text &amp; COM Stack (Entries #188-#203):</strong> Zero external crates! Bit-exact <strong>H.264 Constrained Baseline</strong> I+P decoder (<code>26</code> real <code>libx264</code> streams, <code>184</code> frames, <code>3,724,104</code> YUV bytes, <code>0</code> differing bytes, Annex B + MP4 <code>avc1</code>, <code>IMFSourceReader</code> + <code>IMFTransform</code>); real-world <strong>AAC-LC</strong> (ISO/IEC 14496-3 Tables A.1-A.12), Ogg Vorbis I, MP3, FLAC, WAV, G.711, ADPCM; <strong>XAudio2 + X3DAudio</strong> software mixer; WIC <strong>BMP, TGA, PNG, JPEG, GIF, ICO/CUR, TIFF (LZW/Deflate/PackBits), and lossless WebP (VP8L/VP8X/ANIM)</strong>; <strong><code>dwrite.dll</code></strong> + TrueType <code>loca</code>/<code>glyf</code> 4x4 anti-aliased glyph rasterizer; <strong><code>d2d1.dll</code></strong> software 2D rasterizer + <code>DrawText</code>/<code>DrawTextLayout</code>; and <strong><code>oleaut32.dll</code></strong> (<code>BSTR</code>, <code>SAFEARRAY</code>, <code>VARIANT</code>, <code>IErrorInfo</code>).</li>
+              <li><strong>Remaining Phase 2 Gaps:</strong> GUI Linux Vulkan rendering for complex 3D engines (M12), HEVC/AV1 and H.264 Main/High profiles (M13), WASAPI-to-ALSA in-app Linux audio bridging (M12), and multi-vendor scaling sweeps ahead of M15.</li>
             </ul>
           </div>
         </details>
@@ -230,7 +231,7 @@
 
           <article class="feature-block accent-amber">
             <h3>Tested on Real Engines &amp; Suites</h3>
-            <p>Verified with <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, 26 Microsoft samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native. Also runs 128 unique unmodified Windows tools live on Linux.</p>
+            <p>Verified with <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, 26 Microsoft samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native. Also runs 303 unique unmodified Windows tools live on Linux.</p>
           </article>
         </div>
       </div>
@@ -242,13 +243,13 @@
           <div>
             <p class="section-kicker">Benchmarks</p>
             <h2 id="layerbench-heading">LayerBench v0.4.1 &amp; v0.3.0</h2>
-            <p>Our 4K Heavy Citadel stress lab now matches and beats native Windows DirectX 12 on RTX 4060 Ti, both at full speed and under 80% memory load. The lighter baseline table below compares resolution scaling.</p>
+            <p>Click any tab below to switch both the screenshot and the verified RTX 4060 Ti benchmark bars. Our latest v0.4.1 Heavy Citadel run beats native Windows DirectX 12 from 720p all the way to 4K.</p>
           </div>
           <div class="view-tabs view-tabs-lg" role="tablist" aria-label="LayerBench render mode">
-            <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="v04-hud">v0.4 HUD</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="v04-heavy">v0.4 Heavy</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="hud">v0.3 HUD</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="4k">v0.3 4K</button>
+            <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="v04-heavy">v0.4.1 Heavy</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="v04-vram80">v0.4.1 80% VRAM</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="hud">v0.3.0 HUD</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="4k">v0.3.0 4K</button>
           </div>
         </div>
 
@@ -256,25 +257,30 @@
           <div class="bench-viewer">
             <img
               id="bench-showcase-img"
-              src="./assets/layerbench-v04-hud.jpg"
-              alt="LayerBench v0.4.0 Adaptive Stress Lab HUD running inside AnotherLayer with Heavy Citadel preset and telemetry"
+              src="./assets/layerbench-v04-heavy.jpg"
+              alt="LayerBench v0.4.1 Heavy Citadel scene with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA"
               width="1920"
               height="1080"
               loading="lazy"
             />
             <p id="bench-showcase-caption" class="bench-viewer-note">
-              Adaptive Stress Lab inside AnotherLayer during a memory-surge test. Live controls adjust ray tracing, fog, reflections, and memory load.
+              Heavy Citadel 3D stress scene inside AnotherLayer on RTX 4060 Ti. Median speed beats native Windows DirectX 12 at every resolution from 720p to 4K.
             </p>
           </div>
 
           <div class="bench-panel">
             <div class="bench-panel-header">
-              <h3>RTX 4060 Ti Scaling (v0.3.0)</h3>
-              <span class="bench-badge">v0.3.0 Baseline, Entry #41</span>
+              <h3 id="bench-chart-title">RTX 4060 Ti Scaling (v0.4.1 Heavy)</h3>
+              <span id="bench-chart-badge" class="bench-badge bench-badge-emerald">Beats Native DX12 &middot; Entry #160/#169</span>
             </div>
-            <p class="bench-panel-sub">Matches and beats native Windows DirectX 12 on our latest 4K Heavy stress lab. The bars below show our earlier multi-resolution baseline run.</p>
+            <p id="bench-chart-sub" class="bench-panel-sub">Median of 3 warm runs with VRAM target off. AnotherLayer beats native Windows DirectX 12 at every tested resolution.</p>
 
-            <div class="fps-bars" role="table" aria-label="RTX 4060 Ti Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
+            <div id="bench-chart-legend" class="bench-legend" aria-label="Chart legend">
+              <span class="bench-legend-item"><span class="legend-swatch swatch-cobalt"></span>AnotherLayer (Vulkan 1.4)</span>
+              <span class="bench-legend-item"><span class="legend-swatch swatch-slate"></span>Native Windows DX12</span>
+            </div>
+
+            <div id="bench-chart-bars" class="fps-bars" role="table" aria-label="RTX 4060 Ti Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
               <div class="fps-row" role="row">
                 <div class="fps-res" role="rowheader">
                   <strong>720p</strong>
@@ -282,16 +288,16 @@
                 </div>
                 <div class="fps-tracks">
                   <div class="fps-track">
-                    <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 77.7%;"></div></div>
-                    <strong class="fps-val">2,215.3 FPS</strong>
+                    <span class="fps-tag">AL</span>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 100%;"></div></div>
+                    <strong class="fps-val">363.0 FPS</strong>
                   </div>
                   <div class="fps-track">
-                    <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 64.4%;"></div></div>
-                    <strong class="fps-val">1,835.5 FPS</strong>
+                    <span class="fps-tag">DX12</span>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 89.3%;"></div></div>
+                    <strong class="fps-val">324.1 FPS</strong>
                   </div>
-                  <div class="fps-meta">Native DX12: 2,849.7 RT OFF (77.7%), 2,371.5 RT ON (77.4%)</div>
+                  <div class="fps-meta">vs Native DX12<span class="fps-pct">112% of native</span></div>
                 </div>
               </div>
 
@@ -302,16 +308,16 @@
                 </div>
                 <div class="fps-tracks">
                   <div class="fps-track">
-                    <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 43.1%;"></div></div>
-                    <strong class="fps-val">1,228.9 FPS</strong>
+                    <span class="fps-tag">AL</span>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 62.1%;"></div></div>
+                    <strong class="fps-val">225.4 FPS</strong>
                   </div>
                   <div class="fps-track">
-                    <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 35.5%;"></div></div>
-                    <strong class="fps-val">1,011.8 FPS</strong>
+                    <span class="fps-tag">DX12</span>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 55.1%;"></div></div>
+                    <strong class="fps-val">200.2 FPS</strong>
                   </div>
-                  <div class="fps-meta">Native DX12: 1,449.1 RT OFF (84.8%), 1,170.4 RT ON (86.5%)</div>
+                  <div class="fps-meta">vs Native DX12<span class="fps-pct">113% of native</span></div>
                 </div>
               </div>
 
@@ -322,16 +328,16 @@
                 </div>
                 <div class="fps-tracks">
                   <div class="fps-track">
-                    <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 25.9%;"></div></div>
-                    <strong class="fps-val">739.4 FPS</strong>
+                    <span class="fps-tag">AL</span>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 38.5%;"></div></div>
+                    <strong class="fps-val">139.8 FPS</strong>
                   </div>
                   <div class="fps-track">
-                    <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 22.3%;"></div></div>
-                    <strong class="fps-val">634.2 FPS</strong>
+                    <span class="fps-tag">DX12</span>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 35.0%;"></div></div>
+                    <strong class="fps-val">126.9 FPS</strong>
                   </div>
-                  <div class="fps-meta">Native DX12: 863.4 RT OFF (85.6%), 685.2 RT ON (92.6%)</div>
+                  <div class="fps-meta">vs Native DX12<span class="fps-pct">110% of native</span></div>
                 </div>
               </div>
 
@@ -342,28 +348,30 @@
                 </div>
                 <div class="fps-tracks">
                   <div class="fps-track">
-                    <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 12.3%;"></div></div>
-                    <strong class="fps-val">351.6 FPS</strong>
+                    <span class="fps-tag">AL</span>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 20.6%;"></div></div>
+                    <strong class="fps-val">74.7 FPS</strong>
                   </div>
                   <div class="fps-track">
-                    <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 10.4%;"></div></div>
-                    <strong class="fps-val">297.0 FPS</strong>
+                    <span class="fps-tag">DX12</span>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 18.6%;"></div></div>
+                    <strong class="fps-val">67.5 FPS</strong>
                   </div>
-                  <div class="fps-meta">Native DX12: 394.5 RT OFF (89.1%), 314.5 RT ON (94.4%)</div>
+                  <div class="fps-meta">1% low 67.7 FPS &middot; 12.38 ms GPU<span class="fps-pct">111% of native</span></div>
                 </div>
               </div>
             </div>
+
+            <p id="bench-chart-note" class="bench-panel-note">4K 1% low: 67.7 FPS (vs 64.7 native) | 4K GPU time: 12.38 ms (vs 13.91 ms native). Source: Entry #160 trace (re-verified in Entry #169).</p>
 
             <details class="tech-details">
               <summary>What v0.4.1 (102 checks), v0.3.0 (86 checks) &amp; Build 2 cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>M14 Complete &amp; 4K Heavy Beats Native DX12 (Entries #157, #160, #162, #169, #172, #178, #182):</strong> Our pure-Rust SPIR-V 1.5 SSA optimizer (<code>spv_opt.rs</code>), <code>36x-37x</code> faster <code>HOST_CACHED</code> CPU readbacks, 4 MiB fence-gated memory slabs (<code>-29%</code> post-drain straggler memory), <code>VkQueryPool</code> hardware GPU timestamps, ALSC <code>-m14.182</code> shader cache refresh, and <code>VK_EXT_memory_priority</code> keep 4K Heavy beating native DX12 at <code>71.45-75.9 FPS</code> (VRAM target off) and <code>65.9-71.8 FPS</code> (<code>80%</code> VRAM streaming), passing <code>9/9</code> suites (<code>102/102</code> checks).</li>
-                  <li><strong>Godot 4.8 Shadows, VoxelGI, MSAA 4x, FSR2 &amp; SubViewport (Entries #163, #166, #169):</strong> Sub-rect <code>ClearDepthStencilView</code> execution restored shared-atlas <code>OmniLight3D</code> shadows in heavy <code>Godot 4.8</code> <code>forward_plus</code> GI/particles (<code>38.99-39.20 dB</code>, <code>SSIM 0.9956-0.9957</code>; Mobile <code>59.75 dB</code>), and fixing <code>FrontFacing</code>, <code>AlphaToCoverageEnable</code>, and <code>DepthClipEnable=FALSE</code> brought the M14 wrap-up scene (<code>MSAA 4x</code>, <code>FSR2 0.75x</code>, <code>VoxelGI</code>, <code>ReflectionProbe</code>, <code>SubViewport</code>, compute <code>Texture2DRD</code>) to <code>48.91 dB</code> (<code>SSIM 0.998404</code>), alongside <code>SDL3 v3.4.22</code> (<code>MAE = 0.0</code>), <code>wgpu-native v29.0.1.1</code> (<code>MAE = 0.0</code>), and all 26 <code>bgfx</code> captures.</li>
-                  <li><strong>128 Live Windows Tools on Linux, Media/WIC Codecs &amp; Opt-In Plugins (Entries #170-#185):</strong> Verified <code>128</code> unique unmodified Win64 CLI tools running live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations). Pure-Rust Media Foundation &amp; WIC (<code>windowscodecs.dll</code>) handle WAV, G.711, ADPCM, FLAC, MP3, and Ogg Vorbis I audio; MP4, Y4M, Matroska/WebM, Ogg, and AVI containers; and BMP, TGA, PNG, baseline JPEG, and multi-frame GIF images, alongside the disabled-by-default opt-in <code>plugins/</code> ABI v1 loader.</li>
-                  <li><strong>Test Suite, CI &amp; All 3 GPU Vendors:</strong> <code>61</code> merged community PRs (incl. <code>@Duty188</code> PR #74 relative Wayland mouse input + opt-in pointer lock), <code>61+</code> green CI runs on <code>main</code>, and <code>13</code> verified GPUs across NVIDIA, AMD, and Intel Arc B580 (<code>@rafal52</code> <code>102/102</code> first try, <code>SSIM 0.9999</code>, 4K <code>296.6 FPS</code>; <code>@OneRadRedDad</code> <code>102/102</code>, 4K <code>443.4 FPS</code>, <code>60.63 FPS</code> window).</li>
+                  <li><strong>M14 Complete &amp; 4K Heavy Beats Native DX12 (Entries #157, #160, #162, #169, #172, #178, #182):</strong> Our zero-dependency SPIR-V 1.5 SSA optimizer (<code>spv_opt.rs</code>), <code>36x-37x</code> faster <code>HOST_CACHED</code> CPU readbacks, 4 MiB fence-gated memory slabs (<code>-29%</code> post-drain straggler memory), <code>VkQueryPool</code> hardware GPU timestamps, ALSC <code>-m14.182</code> shader cache refresh, and <code>VK_EXT_memory_priority</code> drive <code>v0.4.1 Heavy</code> past native DX12 across all 4 resolutions (<code>74.7</code> vs <code>67.5 FPS</code> at 4K, <code>12.38</code> vs <code>13.91 ms</code> GPU) and under 80% VRAM load (<code>66.1</code> vs <code>65.7 FPS</code> median at 4K; Entry #169 measured <code>68.1-68.4 FPS</code>).</li>
+                  <li><strong>Godot 4.8 Shadows, VoxelGI, MSAA 4x, FSR2 &amp; SubViewport (Entries #163, #166, #169):</strong> Sub-rect <code>ClearDepthStencilView</code> execution restored shared-atlas <code>OmniLight3D</code> shadows in heavy <code>Godot 4.8</code> <code>forward_plus</code> GI/particles (<code>38.99-39.20 dB</code>, <code>SSIM 0.9956-0.9957</code>; Mobile <code>59.75 dB</code>), and fixing <code>FrontFacing</code>, <code>AlphaToCoverageEnable</code>, and <code>DepthClipEnable=FALSE</code> brought the M14 wrap-up scene to <code>48.91 dB</code> (<code>SSIM 0.998404</code>), alongside <code>SDL3 v3.4.22</code> (<code>MAE = 0.0</code>), <code>wgpu-native v29.0.1.1</code> (<code>MAE = 0.0</code>), and all 26 <code>bgfx</code> captures.</li>
+                  <li><strong>303 Live Windows Tools, Built-From-Scratch Video/Audio/2D &amp; COM (Entries #188-#203):</strong> Verified <code>303</code> unique unmodified Win64 CLI tools live on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations). Added bit-exact H.264 Constrained Baseline (26 real streams, 184 frames, 0 diff bytes), real AAC-LC tables, XAudio2/X3DAudio mixer, WIC ICO/CUR/TIFF/WebP lossless, DirectWrite + TrueType glyph rasterizer, Direct2D <code>DrawText</code>, and <code>oleaut32.dll</code>.</li>
+                  <li><strong>All 3 GPU Vendors (14 Verified GPUs):</strong> Includes dual Intel Arc B580 passes (<code>@rafal52</code> <code>102/102</code>, 4K <code>296.6 FPS</code>; <code>@OneRadRedDad</code> <code>102/102</code>, 4K <code>443.4 FPS</code>) and the first Intel Arc B390 handheld pass (<code>@krogoth2k</code> OneXPlayer 3, <code>102/102</code> in <code>20.11s</code>, <code>SSIM 0.9999</code>, 4K <code>192.4 FPS</code>, 1080p Heavy <code>68.7 FPS</code>, Issue #29).</li>
                 </ul>
               </div>
             </details>
@@ -376,8 +384,8 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Verified Rigs</p>
-          <h2 id="hardware-heading">Community Hardware (13 Verified GPUs &middot; All 3 Vendors)</h2>
-          <p>Test runs across 13 GPUs on Windows and Linux covering NVIDIA, AMD (including RDNA4 RX 9070 XT), and Intel Arc B580. Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
+          <h2 id="hardware-heading">Community Hardware (14 Verified GPUs &middot; All 3 Vendors)</h2>
+          <p>Test runs across 14 GPUs on Windows and Linux covering NVIDIA, AMD (including RDNA4 RX 9070 XT), and Intel Arc (B580 desktop and B390 handheld). Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
         </div>
 
         <div class="table-container">
@@ -475,6 +483,12 @@
                 <td class="hw-tester">@rafal52 &amp; @OneRadRedDad</td>
                 <td class="hw-result"><span class="status-tag status-pass">PASS</span>102/102 first try (SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS) &amp; 60.63 FPS live window + 102/102 (4K 443.4 FPS, Issue #73)</td>
               </tr>
+              <tr>
+                <td class="hw-os">Windows 11 (Handheld)</td>
+                <td class="hw-gpu"><strong>Intel Arc B390</strong><span class="hw-sub">OneXPlayer 3 &middot; Intel G3 Extreme &middot; Driver 9175</span></td>
+                <td class="hw-tester">@krogoth2k</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>First handheld Arc pass: 102/102 in 20.11s (SSIM 0.9999, 4K 192.4 FPS, 1080p Heavy 68.7 FPS), 300f window 144.95 FPS (Issue #29)</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -558,6 +572,15 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
             </div>
           </article>
         </div>
+
+        <div class="download-companion">
+          <div>
+            <span class="release-tag tag-emerald">Companion App &middot; MIT OR Apache-2.0</span>
+            <h3>AnotherLayer Launcher (Tauri v2)</h3>
+            <p>Optional open-source desktop app for managing installs, running quick hardware checks, seeing live announcements from <code>anotherlayer.dev</code>, and browsing official opt-in plugins.</p>
+          </div>
+          <a href="https://github.com/Androtim/AnotherLayer-Launcher" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Launcher on GitHub</a>
+        </div>
       </div>
     </section>
   </main>
@@ -578,12 +601,14 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
             <h4>Project</h4>
             <ul>
               <li><a href="https://github.com/Androtim/AnotherLayer" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
+              <li><a href="https://github.com/Androtim/AnotherLayer-Launcher" target="_blank" rel="noopener noreferrer">AnotherLayer Launcher</a></li>
               <li><a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench Suite</a></li>
               <li><a href="./progress/">Progress Tracker</a></li>
+              <li><a href="./handbook/">Read Engineering Handbook</a></li>
+              <li><a href="./docs/ENGINEERING_NOTEBOOK.pdf" target="_blank" rel="noopener noreferrer">Engineering Handbook PDF</a></li>
+              <li><a href="./docs/MILESTONE_SUMMARY.pdf" target="_blank" rel="noopener noreferrer">Milestone Summary PDF</a></li>
               <li><a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/HARDWARE_TESTING.md" target="_blank" rel="noopener noreferrer">Hardware Testing Guide</a></li>
               <li><a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/PLUGIN_SDK.md" target="_blank" rel="noopener noreferrer">Opt-In Plugin SDK</a></li>
-              <li><a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/ENGINEERING_NOTEBOOK.pdf" target="_blank" rel="noopener noreferrer">Engineering Handbook PDF</a></li>
-              <li><a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/MILESTONE_SUMMARY.pdf" target="_blank" rel="noopener noreferrer">Milestone Summary PDF</a></li>
             </ul>
           </div>
           <div>
@@ -620,6 +645,6 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
     </div>
   </footer>
 
-  <script src="./app.js?v=186"></script>
+  <script src="./app.js?v=204"></script>
 </body>
 </html>

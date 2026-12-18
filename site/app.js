@@ -52,33 +52,306 @@
     });
   }
 
-  // Showcase View Switchers (v0.4.0 Heavy / HUD & v0.3.0 Baseline)
+  // Showcase View Switchers (v0.4.1 Heavy, v0.4.1 80% VRAM, v0.3.0 HUD, v0.3.0 4K)
   var views = {
     'v04-heavy': {
       src: './assets/layerbench-v04-heavy.jpg',
-      alt: 'LayerBench v0.4.0 Heavy Citadel scene at 1080p with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA',
-      heroCaption: 'Heavy Citadel 3D stress scene inside AnotherLayer with 2.28M triangles, 32 point lights, ray-traced shadows, reflections, fog, and adaptive video memory.',
-      benchCaption: 'Heavy Citadel 3D stress scene inside AnotherLayer. Our latest 4K run now matches and beats native Windows DirectX 12.'
+      alt: 'LayerBench v0.4.1 Heavy Citadel scene with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA',
+      heroCaption: 'Heavy Citadel 3D stress scene inside AnotherLayer (2.28M triangles, 32 point lights, ray-traced shadows, reflections, and fog).',
+      benchCaption: 'Heavy Citadel 3D stress scene inside AnotherLayer on RTX 4060 Ti. Median speed beats native Windows DirectX 12 at every resolution from 720p to 4K.'
+    },
+    'v04-vram80': {
+      src: './assets/layerbench-v04-hud.jpg',
+      alt: 'LayerBench v0.4.1 Adaptive Stress Lab HUD running inside AnotherLayer during an 80 percent VRAM streaming test',
+      heroCaption: 'Adaptive Stress Lab inside AnotherLayer during an 80% VRAM memory-load test with live timing and headroom readouts.',
+      benchCaption: 'Adaptive Stress Lab HUD inside AnotherLayer while streaming to 80% video memory (5,769.7 / 6,803.3 MiB). Still beats native DirectX 12 at 720p, 1080p, and 4K.'
     },
     'v04-hud': {
       src: './assets/layerbench-v04-hud.jpg',
-      alt: 'LayerBench v0.4.0 Adaptive Stress Lab HUD running inside AnotherLayer with Heavy Citadel preset and telemetry',
+      alt: 'LayerBench v0.4.1 Adaptive Stress Lab HUD running inside AnotherLayer with Heavy Citadel preset and telemetry',
       heroCaption: 'Adaptive Stress Lab inside AnotherLayer during a heavy memory-surge test. Live telemetry tracks frame timing and memory headroom.',
-      benchCaption: 'Adaptive Stress Lab HUD inside AnotherLayer during a memory-surge test. Live controls adjust ray tracing, fog, reflections, and memory load.'
+      benchCaption: 'Adaptive Stress Lab HUD inside AnotherLayer during a memory-surge test.'
     },
     hud: {
       src: './assets/layerbench-hud.png',
       alt: 'LayerBench v0.3.0 Stress Lab running at 1080p with ray-traced shadows and reflections',
       heroCaption: 'Earlier Stress Lab baseline at 1080p with ray tracing, memory surge testing, and live frame telemetry.',
-      benchCaption: 'Earlier Stress Lab baseline behind the multi-resolution comparison bars, with live toggles for ray tracing and memory surges.'
+      benchCaption: 'Earlier v0.3.0 Stress Lab baseline (Entry #41) showing how far performance has climbed since our first public alpha.'
     },
     '4k': {
       src: './assets/layerbench-4k.png',
       alt: 'LayerBench v0.3.0 4K 3840x2160 scene render with soft shadows and ray-traced lighting',
       heroCaption: 'Earlier 4K baseline scene running inside AnotherLayer with soft shadows and ray-traced lighting.',
-      benchCaption: 'Earlier 4K baseline scene running inside AnotherLayer with soft shadows and ray-traced lighting.'
+      benchCaption: 'Earlier v0.3.0 4K baseline render (Entry #41). The 4K row on the right is highlighted for quick comparison.'
     }
   };
+
+  var v03Rows = [
+    {
+      res: '720p',
+      dims: '1280 x 720',
+      highlight: false,
+      tracks: [
+        { tag: 'RT OFF', cls: 'bar-cobalt', pct: 77.7, val: '2,215.3 FPS' },
+        { tag: 'RT ON', cls: 'bar-emerald', pct: 64.4, val: '1,835.5 FPS' }
+      ],
+      meta: 'Native DX12: 2,849.7 RT OFF (77.7%), 2,371.5 RT ON (77.4%)'
+    },
+    {
+      res: '1080p',
+      dims: '1920 x 1080',
+      highlight: false,
+      tracks: [
+        { tag: 'RT OFF', cls: 'bar-cobalt', pct: 43.1, val: '1,228.9 FPS' },
+        { tag: 'RT ON', cls: 'bar-emerald', pct: 35.5, val: '1,011.8 FPS' }
+      ],
+      meta: 'Native DX12: 1,449.1 RT OFF (84.8%), 1,170.4 RT ON (86.5%)'
+    },
+    {
+      res: '1440p',
+      dims: '2560 x 1440',
+      highlight: false,
+      tracks: [
+        { tag: 'RT OFF', cls: 'bar-cobalt', pct: 25.9, val: '739.4 FPS' },
+        { tag: 'RT ON', cls: 'bar-emerald', pct: 22.3, val: '634.2 FPS' }
+      ],
+      meta: 'Native DX12: 863.4 RT OFF (85.6%), 685.2 RT ON (92.6%)'
+    },
+    {
+      res: '4K',
+      dims: '3840 x 2160',
+      highlight: false,
+      tracks: [
+        { tag: 'RT OFF', cls: 'bar-cobalt', pct: 12.3, val: '351.6 FPS' },
+        { tag: 'RT ON', cls: 'bar-emerald', pct: 10.4, val: '297.0 FPS' }
+      ],
+      meta: 'Native DX12: 394.5 RT OFF (89.1%), 314.5 RT ON (94.4%)'
+    }
+  ];
+
+  var v034kRows = v03Rows.map(function (row) {
+    return {
+      res: row.res,
+      dims: row.dims,
+      highlight: row.res === '4K',
+      tracks: row.tracks,
+      meta: row.meta
+    };
+  });
+
+  var benchCharts = {
+    'v04-heavy': {
+      title: 'RTX 4060 Ti Scaling (v0.4.1 Heavy)',
+      badge: 'Beats Native DX12 \u00B7 Entry #160/#169',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Median of 3 warm runs with VRAM target off. AnotherLayer beats native Windows DirectX 12 at every tested resolution.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K 1% low: 67.7 FPS (vs 64.7 native) | 4K GPU time: 12.38 ms (vs 13.91 ms native). Source: Entry #160 trace (re-verified in Entry #169).',
+      rows: [
+        {
+          res: '720p',
+          dims: '1280 x 720',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '363.0 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 89.3, val: '324.1 FPS' }
+          ],
+          delta: '112%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1080p',
+          dims: '1920 x 1080',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 62.1, val: '225.4 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 55.1, val: '200.2 FPS' }
+          ],
+          delta: '113%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1440p',
+          dims: '2560 x 1440',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 38.5, val: '139.8 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 35.0, val: '126.9 FPS' }
+          ],
+          delta: '110%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '4K',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 20.6, val: '74.7 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 18.6, val: '67.5 FPS' }
+          ],
+          delta: '111%',
+          deltaNeutral: false,
+          meta: '1% low 67.7 FPS \u00B7 12.38 ms GPU'
+        }
+      ]
+    },
+    'v04-vram80': {
+      title: 'RTX 4060 Ti at 80% VRAM Load (v0.4.1)',
+      badge: 'Beats Native DX12 Under Load',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Heavy Citadel streaming to 80% video memory (5,769.7 / 6,803.3 MiB). Median of 4 runs from Entry #160.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K 1% low: 48.1 FPS (vs 49.6 native) | 4K GPU time: 13.90 ms (vs 14.35 ms native). Note: 1 of 4 runs included a 4.7s screenshot capture; Entry #169 measured 68.1-68.4 FPS (64.4-65.1 FPS 1% low) at 4K.',
+      rows: [
+        {
+          res: '720p',
+          dims: '1280 x 720',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '207.7 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 97.3, val: '202.0 FPS' }
+          ],
+          delta: '103%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1080p',
+          dims: '1920 x 1080',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 60.4, val: '125.4 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 54.1, val: '112.4 FPS' }
+          ],
+          delta: '112%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1440p',
+          dims: '2560 x 1440',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 46.1, val: '95.8 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 51.5, val: '107.0 FPS' }
+          ],
+          delta: '90%',
+          deltaNeutral: true,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '4K',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 31.8, val: '66.1 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 31.6, val: '65.7 FPS' }
+          ],
+          delta: '101%',
+          deltaNeutral: false,
+          meta: '1% low 48.1 FPS \u00B7 13.90 ms GPU'
+        }
+      ]
+    },
+    hud: {
+      title: 'RTX 4060 Ti Scaling (v0.3.0 Baseline)',
+      badge: 'Earlier Baseline \u00B7 Entry #41',
+      badgeClass: 'bench-badge bench-badge-neutral',
+      sub: 'Lighter v0.3.0 multi-resolution baseline run comparing RT OFF and RT ON throughput (77%-94% of Native DX12).',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer RT OFF' },
+        { cls: 'swatch-emerald', label: 'AnotherLayer RT ON' }
+      ],
+      note: 'Historical Build 1 / v0.3.0 comparison kept for transparency alongside the newer v0.4.1 Heavy Citadel runs.',
+      rows: v03Rows
+    },
+    '4k': {
+      title: 'RTX 4060 Ti 4K Scaling (v0.3.0 Baseline)',
+      badge: 'Earlier Baseline \u00B7 Entry #41',
+      badgeClass: 'bench-badge bench-badge-neutral',
+      sub: 'Same v0.3.0 baseline run with the 4K (3840 x 2160) row highlighted (89.1% RT OFF / 94.4% RT ON of Native DX12).',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer RT OFF' },
+        { cls: 'swatch-emerald', label: 'AnotherLayer RT ON' }
+      ],
+      note: 'Historical Build 1 / v0.3.0 4K comparison kept for transparency alongside the newer v0.4.1 Heavy Citadel runs.',
+      rows: v034kRows
+    }
+  };
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function renderBenchChart(viewKey) {
+    var chart = benchCharts[viewKey];
+    if (!chart) return;
+
+    var titleEl = document.getElementById('bench-chart-title');
+    var badgeEl = document.getElementById('bench-chart-badge');
+    var subEl = document.getElementById('bench-chart-sub');
+    var legendEl = document.getElementById('bench-chart-legend');
+    var barsEl = document.getElementById('bench-chart-bars');
+    var noteEl = document.getElementById('bench-chart-note');
+
+    if (titleEl) titleEl.textContent = chart.title;
+    if (badgeEl) {
+      badgeEl.className = chart.badgeClass;
+      badgeEl.textContent = chart.badge;
+    }
+    if (subEl) subEl.textContent = chart.sub;
+    if (noteEl) noteEl.textContent = chart.note;
+
+    if (legendEl) {
+      legendEl.textContent = '';
+      chart.legend.forEach(function (item) {
+        var wrap = el('span', 'bench-legend-item');
+        wrap.appendChild(el('span', 'legend-swatch ' + item.cls));
+        wrap.appendChild(document.createTextNode(item.label));
+        legendEl.appendChild(wrap);
+      });
+    }
+
+    if (barsEl) {
+      barsEl.textContent = '';
+      chart.rows.forEach(function (row) {
+        var rowEl = el('div', 'fps-row' + (row.highlight ? ' is-highlighted' : ''));
+        rowEl.setAttribute('role', 'row');
+
+        var resEl = el('div', 'fps-res');
+        resEl.setAttribute('role', 'rowheader');
+        resEl.appendChild(el('strong', '', row.res));
+        resEl.appendChild(el('span', '', row.dims));
+        rowEl.appendChild(resEl);
+
+        var tracksEl = el('div', 'fps-tracks');
+        row.tracks.forEach(function (t) {
+          var trackEl = el('div', 'fps-track');
+          trackEl.appendChild(el('span', 'fps-tag', t.tag));
+          var bgEl = el('div', 'bar-bg');
+          var fillEl = el('div', 'bar-fill ' + t.cls);
+          fillEl.style.setProperty('--w', t.pct + '%');
+          bgEl.appendChild(fillEl);
+          trackEl.appendChild(bgEl);
+          trackEl.appendChild(el('strong', 'fps-val', t.val));
+          tracksEl.appendChild(trackEl);
+        });
+
+        var metaEl = el('div', 'fps-meta', row.meta);
+        if (row.delta) {
+          metaEl.appendChild(el('span', 'fps-pct' + (row.deltaNeutral ? ' fps-pct-neutral' : ''), row.delta + ' of native'));
+        }
+        tracksEl.appendChild(metaEl);
+
+        rowEl.appendChild(tracksEl);
+        barsEl.appendChild(rowEl);
+      });
+    }
+  }
 
   function setShowcaseView(target, viewKey) {
     var data = views[viewKey];
@@ -99,6 +372,10 @@
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-selected', String(active));
     });
+
+    if (target === 'bench') {
+      renderBenchChart(viewKey);
+    }
   }
 
   document.querySelectorAll('[data-showcase-target]').forEach(function (btn) {
@@ -108,6 +385,19 @@
       setShowcaseView(target, viewKey);
     });
   });
+
+  // Honor optional ?bench=<view> query parameter for shareable tabs and previews.
+  try {
+    var params = new URLSearchParams(window.location.search);
+    var requestedBench = params.get('bench');
+    if (requestedBench && benchCharts[requestedBench]) {
+      setShowcaseView('bench', requestedBench);
+    } else {
+      renderBenchChart('v04-heavy');
+    }
+  } catch (e) {
+    renderBenchChart('v04-heavy');
+  }
 
   // Copy CLI Commands
   document.querySelectorAll('.copy-btn').forEach(function (btn) {

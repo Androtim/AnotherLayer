@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
   "date": "2026-12-18",
-  "title": "Day 4: M14 Done, 128 Live Linux Tools, Pure-Rust Media/WIC Codecs, 4 MiB Slabs, Wayland Mouse (PR #74) & Opt-In Plugins (Entries #147-#185)",
-  "plain_title": "Day 4: M14 Done, 128 Windows Tools Live on Linux, Audio/Image Support, Smoother Video Memory & Wayland Mouse (Entries #147-#185)",
-  "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 128 Live Linux Tools, 61 PRs, 13 GPUs (Entries #147-#185)",
+  "title": "Day 4: M14 Done, 303 Live Linux Tools, H.264 Video, AAC-LC, XAudio2, WebP, DirectWrite/Direct2D, oleaut32 & Arc B390 (Entries #147-#204)",
+  "plain_title": "Day 4: M14 Done, 303 Windows Tools Live on Linux, H.264 Video, XAudio2, WebP, Text Drawing & Arc B390 (Entries #147-#204)",
+  "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 303 Live Linux Tools, 14 GPUs (Entries #147-#204)",
   "brand": "AnotherLayer",
-  "summary": "Entries #147-#185 complete Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness), and push M12, M13, and M15 readiness forward dramatically! Across Entries #170-#185 and PR #74 (@Duty188), pure-Rust Media Foundation (IMFSourceReader, MFTEnumEx/IMFTransform, IMFSinkWriter) and Windows Imaging Component (windowscodecs.dll) grew from WAV/MP4/Y4M/MKV to full zero-dependency decoding of WAV (PCM), G.711 (A-law/mu-law), MS-ADPCM, IMA/DVI-ADPCM, FLAC, MP3 (MPEG-1/2 Layer III), and Ogg Vorbis I audio; MP4, Y4M, Matroska/WebM, Ogg, and RIFF/AVI containers; and BMP, TGA, PNG, baseline JPEG, and multi-frame GIF images (plus BMP/PNG encoding). On Linux, Batches 12-15 (Entries #170, #173, #176, #185) lifted verified unmodified Win64 CLI binaries running live natively without Wine or Proton from 67+ to 128 unique deduplicated tools (0 HLE errors, 0 W^X violations), while Entries #174 & #181 hardened Wayland/X11/Headless Vulkan swapchains and SetWindowPos/MoveWindow resize propagation and @Duty188 PR #74 (61st merged PR) delivered relative Wayland mouse input (WM_INPUT, GetRawInputData/GetRawInputBuffer) and opt-in pointer locking with 9 bare-metal RTX 4070 & Lavapipe passes. On graphics and memory, Entry #172 replaced vsync-skewed CPU present timing with VkQueryPool hardware GPU timestamps (and audited Godot's single 80-byte un-released ID3DBlob), Entry #178 moved small-buffer slabs to 4 MiB fence-gated retirement (-29% post-drain straggler memory, 100% reclaimed), and Entry #182 bumped ALSC compiler version (-m14.182) for SV_IsFrontFace cache safety. Entries #175 & #177 added a strictly disabled-by-default opt-in plugins/ ABI v1 loader (SHA-256 verified, C11 sample plugin), and Entry #185 added 3 GitHub issue templates plus beginner docs/HARDWARE_TESTING.md alongside 13 verified GPUs (including Intel Arc B580 on Issue #73) and 61+ green CI runs.",
-  "plain_summary": "Entries #147-#185 finish Heavy Apps & Smoothness (M14) and deliver major Linux, media, memory, and community onboarding upgrades! Alongside 4K Heavy beating native DirectX 12, Godot 4.8 matching Windows across shadows, anti-aliasing, scaling, and global lighting, and Intel Arc B580 passing all 102 checks on the first try (13 GPUs across all 3 vendors), 128 unique unmodified Windows command-line tools now run live on Linux without Wine or Proton. Built-in media and image loading (written from scratch in Rust) now handles WAV, G.711, ADPCM, FLAC, MP3, and Ogg Vorbis audio; MP4, Y4M, WebM, Ogg, and AVI containers; and BMP, TGA, PNG, JPEG, and GIF images. Behind the scenes, 4 MiB fence-gated memory slabs cut leftover memory by 29%, hardware GPU timestamps keep frame timings accurate under vsync, shader caches auto-refresh cleanly, Wayland windows and relative mouse input (PR #74) work smoothly, an opt-in C-ABI plugin loader is ready (disabled by default), and a beginner-friendly hardware testing guide makes contributing easy.",
+  "summary": "Entries #147-#204 complete Phase 2 milestones M10, M11, and M14 and deliver a major M12/M13/website leap. Built-from-scratch media, 2D, and COM additions (zero external crates) include a bit-exact H.264 Constrained Baseline I+P decoder (26 real libx264 streams, 184 frames, 3,724,104 YUV bytes, 0 diff bytes, Entries #198 & #200), real AAC-LC ISO/IEC 14496-3 Tables A.1-A.12 (Entry #189), XAudio2 + X3DAudio software mixer (Entries #196 & #197), WIC ICO/CUR, TIFF (LZW/Deflate/PackBits), and lossless WebP (VP8L/VP8X/ANIM, Entries #192 & #199), DirectWrite + TrueType loca/glyf 4x4 rasterizer, Direct2D DrawText/DrawTextLayout, and oleaut32.dll (Entries #188, #191, #194, #203). Batches 16-20 raised deduplicated unmodified Win64 CLI tools running live natively on Linux from 128 to 303 (zero Wine/Proton, Entry #201). On hardware, @krogoth2k verified the first Intel Arc B390 handheld (OneXPlayer 3, 102/102 in 20.11s, SSIM 0.9999, 4K 192.4 FPS, 144.95 FPS window, Issue #29), bringing verified GPUs to 14 across all 3 vendors. Entry #204 upgrades anotherlayer.dev with interactive v0.4.1 benchmark tabs, inline /handbook/ web reader, inline PDFs, /launcher/catalog.json for AnotherLayer-Launcher, and Rev 3.4 PDFs.",
+  "plain_summary": "Entries #147-#204 wrap up Heavy Apps & Smoothness (M14), push native Linux Windows-tool support to 303 tools, and add built-from-scratch H.264 video, AAC-LC audio, XAudio2 3D sound mixing, WebP/TIFF/ICO images, DirectWrite/Direct2D text drawing, and oleaut32 with zero external crates. @krogoth2k also verified the first Intel Arc B390 handheld (14 GPUs across NVIDIA, AMD, and Intel Arc). On the website, every LayerBench tab now updates both the screenshot and the chart, the Engineering Handbook reads inline at /handbook/, and /launcher/catalog.json serves live banners and plugin info to the companion desktop launcher.",
   "highlights": [
-    "128 Unique Windows Tools Live on Linux & Beginner Onboarding (Entries #170, #173, #176, #185): Batches 12-15 lifted verified deduplicated Win64 tools running natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations) from 67+ to 128 unique tools, paired with 3 GitHub issue templates, clearer --quick-test output, and docs/HARDWARE_TESTING.md.",
-    "Pure-Rust Audio, Video Container & Image Support (Entries #170, #173, #179, #180, #183, #184): Zero external crates! Added G.711, MS-ADPCM, IMA-ADPCM, FLAC, MP3, and Ogg Vorbis I audio decoders; Ogg and AVI demuxers alongside MP4/Y4M/MKV/WebM; IMFSinkWriter (WAV/Y4M) and IMFTransform converters; plus WIC (windowscodecs.dll) BMP, TGA, PNG, JPEG, and GIF decoding and BMP/PNG encoding.",
-    "4 MiB Memory Slabs, Hardware GPU Timestamps & Cache Safety (Entries #172, #178, #182): Smaller 4 MiB fence-gated memory slabs cut leftover drain memory by 29% with 100% reclamation, VkQueryPool hardware GPU timestamps keep vsync from inflating frame times on cards like Intel Arc B580, and an automatic shader cache version bump refreshes old shaders cleanly.",
-    "Wayland Windows, Relative Mouse (PR #74) & Opt-In Plugins (Entries #174, #175, #177, #181): Hardened Wayland/X11/Headless swapchain fallback and window resizing, merged @Duty188 PR #74 (61st community PR) for relative Wayland mouse input + opt-in pointer lock, and added a disabled-by-default opt-in plugins/ ABI v1 loader with SHA-256 checks and a C11 sample.",
-    "M14 Complete & All 3 GPU Vendors Verified (13 GPUs, Issue #73): Godot 4.8 shadows (SSIM 0.9956) and VoxelGI/MSAA/FSR2/SubViewport wrap-up (SSIM 0.9984) match Windows, 4K Heavy beats native DirectX 12, and dual Intel Arc B580 passes bring verified hardware to 13 GPUs across NVIDIA, AMD, and Intel Arc."
+    "303 Unique Windows Tools Live on Linux (Batches 1-20, Entry #201): Raised verified unmodified Win64 CLI tools running live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations) from 128 to 303, including Microsoft edit.exe, hurl.exe (side-by-side DLL fix), gleam, nats-server, pocketbase, buf, kustomize, and wizer.",
+    "Bit-Exact H.264 Video & Real AAC-LC Audio (Entries #187, #189, #198, #200): Zero external crates! H.264 Constrained Baseline I+P decoder matches 26 real libx264 streams (184 frames, 3.72 MB YUV bytes, 0 differing bytes, Annex B + MP4 avc1), alongside real ISO/IEC 14496-3 Tables A.1-A.12 AAC-LC decoding.",
+    "XAudio2, WIC ICO/TIFF/WebP, DirectWrite/Direct2D & oleaut32 (Entries #188, #191, #192, #194, #196, #197, #199, #203): Pull-based XAudio2 + X3DAudio software mixer, ICO/CUR, TIFF, and lossless WebP decoders, TrueType loca/glyf 4x4 glyph rasterizer + Direct2D DrawText, and oleaut32.dll (BSTR, SAFEARRAY, VARIANT, IErrorInfo).",
+    "14 Verified GPUs Including Intel Arc B390 Handheld (Issue #29): @krogoth2k verified OneXPlayer 3 (Intel Arc B390, G3 Extreme, driver 9175): 102/102 in 20.11s, SSIM 0.9999, 4K 192.4 FPS, 1080p Heavy 68.7 FPS, and 300-frame window 144.95 FPS.",
+    "Interactive Benchmarks, Inline Handbook & Launcher Catalog (Entry #204): Every LayerBench tab now swaps both the screenshot and the bar chart (v0.4.1 Heavy beats native DX12 from 720p to 4K), /handbook/ renders inline with PDF links, /launcher/catalog.json powers AnotherLayer-Launcher, and Rev 3.4 PDFs are rebuilt."
   ],
   "subsystems": [
     "Core",
@@ -23,6 +23,78 @@
     "Research"
   ],
   "commits": [
+    {
+      "sha": "5935944",
+      "message": "docs(credits): credit @krogoth2k for first Intel Arc B390 handheld 102/102 pass (#29)"
+    },
+    {
+      "sha": "af20491",
+      "message": "Entry #203 (M13): add built-from-scratch oleaut32.dll (BSTR, SAFEARRAY, VARIANT, Date/Time, ErrorInfo)"
+    },
+    {
+      "sha": "6cfe72d",
+      "message": "entry201(m12/m13): add cli_batch20_ext and CLI Batch 20 (247 -> 303 live Linux tools)"
+    },
+    {
+      "sha": "65306dd",
+      "message": "Entry #200 (M13): H.264 Constrained Baseline P-slices, DPB, motion compensation, and inter deblocking"
+    },
+    {
+      "sha": "dde4253",
+      "message": "Entry #198 (M13): add built-from-scratch H.264 Constrained Baseline I-slice decoder (Part 1)"
+    },
+    {
+      "sha": "82e0fce",
+      "message": "al-hle: add built-from-scratch WIC WebP lossless (VP8L/VP8X/ANIM) decoder (Entry #199)"
+    },
+    {
+      "sha": "ce8d7cd",
+      "message": "entry197(m12/m13): wire XAudio2/X3DAudio and add CLI Batch 19 (213 -> 247 live Linux tools)"
+    },
+    {
+      "sha": "32241c7",
+      "message": "Entry #196 (M13): built-from-scratch XAudio2 COM engine and software mixer"
+    },
+    {
+      "sha": "3553f37",
+      "message": "entry195(m12/m13): add cli_batch18_ext and CLI Batch 18 (179 -> 213 live Linux tools)"
+    },
+    {
+      "sha": "dc5b7a0",
+      "message": "Entry #194: TrueType loca/glyf rasterizer and Direct2D DrawText/DrawTextLayout"
+    },
+    {
+      "sha": "bc69d63",
+      "message": "entry193(m12/m13): harden side-by-side DLL loading (hurl.exe) and add CLI Batch 17 (155 -> 179 live Linux tools)"
+    },
+    {
+      "sha": "cc37999",
+      "message": "al-hle: add built-from-scratch WIC ICO/CUR and TIFF decoders (Entry #192, M13)"
+    },
+    {
+      "sha": "d7fceac",
+      "message": "Entry #191 (M13): built-from-scratch d2d1.dll COM rasterizer and test lock fix"
+    },
+    {
+      "sha": "5270f63",
+      "message": "Entry #190 (M12/M13): CLI Batch 16 (27 new live tools -> 155 unique) & sandboxed SCM/PDH/NCrypt exports"
+    },
+    {
+      "sha": "d7bd4c8",
+      "message": "entry189(m13): replace placeholder AAC-LC Huffman tables with ISO/IEC 14496-3 Tables A.1-A.12"
+    },
+    {
+      "sha": "b95aaed",
+      "message": "entry188(m13): add pure-Rust DirectWrite COM, SFNT parser, and text layout"
+    },
+    {
+      "sha": "88e8b40",
+      "message": "Entry #186: sync site, README, devlog, and Rev 3.3 PDFs through Entry #185 and PR #74"
+    },
+    {
+      "sha": "1a61238",
+      "message": "entry187(m13): add std-only Rust AAC-LC decoder in IMFSourceReader and IMFTransform"
+    },
     {
       "sha": "192b83b",
       "message": "entry185(m13/m15): add CLI Batch 15 (19 tools -> 128 live), issue templates, and hardware testing guide"

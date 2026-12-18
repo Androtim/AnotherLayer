@@ -31,6 +31,19 @@
 /progress/*
   Cache-Control: public, max-age=60, must-revalidate
 
+/docs/*.pdf
+  Content-Type: application/pdf
+  Content-Disposition: inline
+  Cache-Control: public, max-age=300
+
+/handbook/*
+  Cache-Control: public, max-age=60, must-revalidate
+
+/launcher/catalog.json
+  Content-Type: application/json; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=300
+
 /assets/*
   Cache-Control: public, max-age=3600
 

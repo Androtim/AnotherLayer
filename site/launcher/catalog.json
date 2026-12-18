@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-18T21:00:00Z",
+  "latest": {
+    "core": {
+      "version": "Build 2",
+      "tag": "build-2",
+      "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-2",
+      "notes": "Public Alpha Build 2 with LayerBench v0.4.1 support."
+    },
+    "launcher": {
+      "version": "0.1.1-alpha.1",
+      "tag": "v0.1.1-alpha.1",
+      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases",
+      "notes": "Adds live remote banners and plugin catalog sync."
+    },
+    "layerbench": {
+      "version": "0.4.1",
+      "tag": "v0.4.1",
+      "release_url": "https://github.com/Androtim/LayerBench/releases/tag/v0.4.1"
+    }
+  },
+  "banners": [
+    {
+      "id": "alpha-welcome-2026-12",
+      "enabled": true,
+      "severity": "info",
+      "title": "Public Alpha Testing Open",
+      "message": "14 GPUs across NVIDIA, AMD, and Intel Arc are now verified (including Intel Arc B580 and B390 handheld). Run Quick Check to add your rig!",
+      "cta_label": "Hardware Testing Guide",
+      "cta_url": "https://github.com/Androtim/AnotherLayer/blob/main/docs/HARDWARE_TESTING.md",
+      "dismissible": true,
+      "min_launcher_version": null,
+      "max_launcher_version": null,
+      "expires_at": null
+    }
+  ],
+  "official_plugins": [
+    {
+      "id": "anotherlayer-overlay",
+      "name": "In-App Overlay",
+      "description": "Adjust basic display settings while an app is running.",
+      "capability": "Overlay",
+      "status": "coming_soon",
+      "version": null,
+      "repo_url": "https://github.com/Androtim/AnotherLayer-Plugin-Overlay",
+      "download_url": null,
+      "sha256": null
+    },
+    {
+      "id": "anotherlayer-telemetry-hud",
+      "name": "Telemetry HUD",
+      "description": "Lightweight frame-time graph and memory readout.",
+      "capability": "Telemetry",
+      "status": "coming_soon",
+      "version": null,
+      "repo_url": "https://github.com/Androtim/AnotherLayer-Plugin-Telemetry",
+      "download_url": null,
+      "sha256": null
+    },
+    {
+      "id": "anotherlayer-input-mapper",
+      "name": "Input Mapper",
+      "description": "Custom controller profiles and dead-zone tuning.",
+      "capability": "Input",
+      "status": "coming_soon",
+      "version": null,
+      "repo_url": "https://github.com/Androtim/AnotherLayer-Plugin-Input",
+      "download_url": null,
+      "sha256": null
+    },
+    {
+      "id": "anotherlayer-upscaler-hook",
+      "name": "Upscaler Hook",
+      "description": "Connect optional open-source image scaling backends.",
+      "capability": "Upscaler",
+      "status": "coming_soon",
+      "version": null,
+      "repo_url": "https://github.com/Androtim/AnotherLayer-Plugin-Upscaler",
+      "download_url": null,
+      "sha256": null
+    }
+  ]
+}

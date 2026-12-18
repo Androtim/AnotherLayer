@@ -147,7 +147,137 @@ fn build_site(root: &Path) -> Result<(PathBuf, usize), String> {
     let out_progress = out_dir.join("progress");
     copy_json_tree(&progress_dir, &out_progress, &mut written)?;
 
+    let out_docs = out_dir.join("docs");
+    fs::create_dir_all(&out_docs)
+        .map_err(|e| format!("failed to create {}: {e}", out_docs.display()))?;
+    for pdf_name in ["ENGINEERING_NOTEBOOK.pdf", "MILESTONE_SUMMARY.pdf"] {
+        let src_pdf = root.join("docs").join(pdf_name);
+        if src_pdf.is_file() {
+            let dst_pdf = out_docs.join(pdf_name);
+            fs::copy(&src_pdf, &dst_pdf)
+                .map_err(|e| format!("failed to copy {}: {e}", src_pdf.display()))?;
+            written += 1;
+        }
+    }
+
+    let handbook_src = root.join("docs").join("notebook").join("handbook.html");
+    if handbook_src.is_file() {
+        let out_handbook = out_dir.join("handbook");
+        fs::create_dir_all(&out_handbook)
+            .map_err(|e| format!("failed to create {}: {e}", out_handbook.display()))?;
+        let raw_html = fs::read_to_string(&handbook_src)
+            .map_err(|e| format!("failed to read {}: {e}", handbook_src.display()))?;
+        let wrapped = wrap_handbook_for_web(&raw_html);
+        fs::write(out_handbook.join("index.html"), wrapped)
+            .map_err(|e| format!("failed to write handbook/index.html: {e}"))?;
+        written += 1;
+    }
+
     Ok((out_dir, written))
+}
+
+fn wrap_handbook_for_web(raw_html: &str) -> String {
+    const READER_STYLE: &str = r#"<style id="al-reader-style">
+html, body { overflow-x: hidden; background: #EFEBE1; }
+.al-reader-bar {
+  position: sticky; top: 0; z-index: 100;
+  background: rgba(250, 249, 246, 0.96);
+  backdrop-filter: blur(8px);
+  border-bottom: 1.5px solid #E2DDD2;
+  padding: 10px 18px;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+  font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+}
+.al-reader-left, .al-reader-actions {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.al-reader-title { font-weight: 800; font-size: 14px; color: #111827; }
+.al-reader-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  text-decoration: none; font-size: 13px; font-weight: 700;
+  padding: 7px 12px; border-radius: 8px;
+  border: 1px solid #D1D5DB; background: #FFFFFF; color: #111827;
+  white-space: nowrap;
+}
+.al-reader-btn:hover { border-color: #2563EB; color: #1D4ED8; }
+.al-reader-btn-primary {
+  background: #2563EB; border-color: #2563EB; color: #FFFFFF;
+}
+.al-reader-btn-primary:hover { background: #1D4ED8; border-color: #1D4ED8; color: #FFFFFF; }
+.deck {
+  width: 100% !important; max-width: 1320px;
+  margin: 0 auto; padding: 18px 16px 40px;
+  display: flex; flex-direction: column; align-items: center; gap: 18px;
+}
+.al-slide-frame {
+  width: 1280px; height: 720px; position: relative;
+  border-radius: 12px; overflow: hidden;
+  box-shadow: 0 10px 28px rgba(17, 24, 39, 0.12);
+  background: #FAF9F6; flex: 0 0 auto;
+}
+.al-slide-frame > .slide {
+  margin: 0 !important; transform-origin: top left;
+  page-break-after: auto; break-after: auto;
+}
+@media print {
+  .al-reader-bar { display: none !important; }
+  .deck { padding: 0 !important; max-width: none !important; gap: 0 !important; }
+  .al-slide-frame { width: 1280px !important; height: 720px !important; border-radius: 0 !important; box-shadow: none !important; page-break-after: always; break-after: page; }
+  .al-slide-frame > .slide { transform: none !important; }
+}
+@media (max-width: 640px) {
+  .al-reader-bar { padding: 10px 12px; }
+  .al-reader-title { display: none; }
+  .al-reader-btn { font-size: 12px; padding: 6px 10px; }
+  .deck { padding: 12px 10px 28px; gap: 12px; }
+}
+</style>
+</head>"#;
+
+    const READER_BAR: &str = r#"<body>
+<nav class="al-reader-bar" aria-label="Engineering Handbook navigation">
+  <div class="al-reader-left">
+    <a class="al-reader-btn" href="../">&larr; Back to anotherlayer.dev</a>
+    <span class="al-reader-title">Engineering Handbook &middot; Rev 3.4</span>
+  </div>
+  <div class="al-reader-actions">
+    <a class="al-reader-btn" href="../progress/">Progress</a>
+    <a class="al-reader-btn al-reader-btn-primary" href="../docs/ENGINEERING_NOTEBOOK.pdf" target="_blank" rel="noopener noreferrer">Open / Download PDF</a>
+    <a class="al-reader-btn" href="../docs/MILESTONE_SUMMARY.pdf" target="_blank" rel="noopener noreferrer">Milestone Summary PDF</a>
+  </div>
+</nav>"#;
+
+    const READER_SCRIPT: &str = r#"<script id="al-reader-script">
+(function () {
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.deck > .slide'));
+  var frames = slides.map(function (slide) {
+    var frame = document.createElement('div');
+    frame.className = 'al-slide-frame';
+    slide.parentNode.insertBefore(frame, slide);
+    frame.appendChild(slide);
+    return { frame: frame, slide: slide };
+  });
+  function fit() {
+    var deck = document.querySelector('.deck');
+    var pad = window.innerWidth <= 640 ? 20 : 32;
+    var avail = Math.min(1280, (deck ? deck.clientWidth : window.innerWidth) - pad);
+    var scale = Math.max(0.2, Math.min(1, avail / 1280));
+    frames.forEach(function (item) {
+      item.frame.style.width = Math.round(1280 * scale) + 'px';
+      item.frame.style.height = Math.round(720 * scale) + 'px';
+      item.slide.style.transform = scale < 1 ? 'scale(' + scale + ')' : 'none';
+    });
+  }
+  fit();
+  window.addEventListener('resize', fit);
+})();
+</script>
+</body>"#;
+
+    let out = raw_html.replacen("</head>", READER_STYLE, 1);
+    let out = out.replacen("<body>", READER_BAR, 1);
+    out.replacen("</body>", READER_SCRIPT, 1)
 }
 
 fn copy_site_tree(src_dir: &Path, dst_dir: &Path, written: &mut usize) -> Result<(), String> {
