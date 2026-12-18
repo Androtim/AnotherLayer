@@ -11241,6 +11241,28 @@ fn gb3_sync_pointer_lock() {
     }
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown
+// Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keyup
+fn key_message(vkey: u16, scan_code: u16, down: bool) -> (u32, u64, u64) {
+    let msg_id = if down { WM_KEYDOWN } else { WM_KEYUP };
+    let generic = match vkey {
+        0xa0..=0xa5 => 16 + (vkey - 0xa0) / 2,
+        _ => vkey,
+    };
+    let lparam = 1u64
+        | (u64::from(scan_code & 255) << 16)
+        | (u64::from(scan_code >> 8 == 0xe0) << 24)
+        | if down { 0 } else { (1u64 << 30) | (1u64 << 31) };
+    (msg_id, u64::from(generic), lparam)
+}
+
+#[test]
+fn keyboard_message_sides_and_make() {
+    assert_eq!(key_message(0xa3, 0xe01d, true), (0x100, 17, 0x011d0001));
+    assert_eq!(key_message(0xa1, 0x36, false), (0x101, 16, 0xc0360001));
+    assert_eq!(key_message(13, 0xe01c, true), (0x100, 13, 0x011c0001));
+}
+
 fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
     if !GuestThreadGuard::owns(&env.input_runtime) || env.guest_exited.load(Ordering::Acquire) {
         return;
@@ -11284,18 +11306,27 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
                         (x, y),
                     );
                 }
+                VirtualWindowEvent::Keyboard(key) => {
+                    use al_rhi::wsi_presenter::KeyAction::*;
+                    let down = match key.action {
+                        Down | Repeat => true,
+                        Up => false,
+                        Held | Layout | Locks | Reset => continue,
+                    };
+                    // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#scan-codes
+                    // Pause exposes its terminal 45 without the E0 flag.
+                    let scan = if key.scan == 0xe11d { 0x45 } else { key.scan };
+                    let (msg, vk, bits) = key_message(key.vkey, scan, down);
+                    let bits = bits | (u64::from(key.action == Repeat) << 30);
+                    let _ = env.windows.post_message(hwnd, msg, vk, bits);
+                }
                 VirtualWindowEvent::Key {
                     vkey,
                     scan_code,
                     down,
                 } => {
-                    let msg_id = if down { WM_KEYDOWN } else { WM_KEYUP };
-                    let lparam = 1u64
-                        | (u64::from(scan_code) << 16)
-                        | if down { 0 } else { (1u64 << 30) | (1u64 << 31) };
-                    let _ = env
-                        .windows
-                        .post_message(hwnd, msg_id, u64::from(vkey), lparam);
+                    let (msg, key, bits) = key_message(vkey, scan_code, down);
+                    let _ = env.windows.post_message(hwnd, msg, key, bits);
                 }
             }
         }
