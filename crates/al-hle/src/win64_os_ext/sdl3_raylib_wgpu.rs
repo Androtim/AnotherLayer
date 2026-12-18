@@ -2588,6 +2588,25 @@ win64_abi_fn!(hle_get_window_placement(
     1
 });
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowplacement
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement
+fn apply_window_placement(
+    windows: &WindowRuntime,
+    geometry: &super::godot_batch3::GodotBatch3State,
+    recorder: &FlightRecorder,
+    hwnd: u64,
+    placement: WindowPlacement,
+) {
+    // The virtual workspace uses the screen origin. Apply both position and
+    // show state before the next camera decision, even if the size is unchanged.
+    let rect = placement.rc_normal_position;
+    let width = rect.right.saturating_sub(rect.left).max(1);
+    let height = rect.bottom.saturating_sub(rect.top).max(1);
+    geometry.note_window_pos(hwnd, rect.left, rect.top, width, height, 0);
+    let _ = windows.resize_window(hwnd, width as u32, height as u32, recorder);
+    windows.show_window(hwnd, placement.show_cmd as i32, recorder);
+}
+
 win64_abi_fn!(hle_set_window_placement(
     hwnd: *mut c_void,
     lpwndpl: *const WindowPlacement,
@@ -2608,26 +2627,30 @@ win64_abi_fn!(hle_set_window_placement(
         return 0;
     }
     // SAFETY: Validated readable `WindowPlacement`.
-    let mut wp = unsafe { ptr::read_unaligned(lpwndpl) };
+    let wp = unsafe { ptr::read_unaligned(lpwndpl) };
     if wp.length as usize != std::mem::size_of::<WindowPlacement>() {
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    wp.length = std::mem::size_of::<WindowPlacement>() as u32;
+    let windows = st.windows();
+    if let Some(windows) = &windows {
+        if !windows.accepts_raw_input() {
+            st.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        }
+        super::godot_batch3::poll_window_input();
+    }
     st.window_placements
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(h, wp);
-    if let (Some(wins), Some(rec)) = (
-        st.windows(),
-        st.attached_recorder
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone(),
-    ) {
-        let w = (wp.rc_normal_position.right - wp.rc_normal_position.left).max(1) as u32;
-        let ht = (wp.rc_normal_position.bottom - wp.rc_normal_position.top).max(1) as u32;
-        let _ = wins.resize_window(h, w, ht, &rec);
+    let recorder = st.attached_recorder
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let (Some(windows), Some(recorder)) = (windows, recorder) {
+        apply_window_placement(&windows, &default_os_ext().godot_batch3, &recorder, h, wp);
+        super::godot_batch3::sync_pointer_lock();
     }
     st.set_last_error(ERROR_SUCCESS);
     1
@@ -3781,6 +3804,41 @@ mod tests {
     use super::*;
     use crate::resolver::{classify_import, resolve_ordinal_symbol};
     use al_loader::ImportSymbol;
+
+    #[test]
+    fn raw_mouse_placement_updates_camera_geometry_and_visibility() {
+        use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "raw-placement",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let windows = Arc::new(WindowRuntime::new());
+        let geometry = crate::win64_os_ext::godot_batch3::GodotBatch3State::new();
+        geometry.attach_windows(Arc::clone(&windows));
+        let h = windows
+            .create_window_ex(true, Default::default(), &recorder)
+            .unwrap();
+        for (show_cmd, active) in [(1, true), (7, false), (0, false), (9, true)] {
+            let placement = WindowPlacement {
+                length: std::mem::size_of::<WindowPlacement>() as u32,
+                show_cmd,
+                rc_normal_position: Rect {
+                    left: -240,
+                    top: 0,
+                    right: 400,
+                    bottom: 360,
+                },
+                ..Default::default()
+            };
+            apply_window_placement(&windows, &geometry, &recorder, h, placement);
+            assert_eq!(geometry.window_rect_for(h), Some([-240, 0, 400, 360]));
+            assert_eq!(windows.mouse_source_visible(h), active);
+        }
+    }
 
     #[test]
     fn raw_queue_status_ignores_paint_and_reports_new_input_once() {
