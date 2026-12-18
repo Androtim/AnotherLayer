@@ -22,8 +22,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 thread_local! {
     static THREAD_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
@@ -271,6 +271,12 @@ struct AnonPipeState {
     buffer: Arc<Mutex<VecDeque<u8>>>,
 }
 
+#[derive(Debug, Default)]
+struct CursorState {
+    display_count: i32,
+    clip: Option<[i32; 4]>,
+}
+
 /// Thread-safe state for `godot_batch3` `kernel32` and `user32` Win64 HLE handlers.
 #[derive(Debug)]
 pub struct GodotBatch3State {
@@ -285,8 +291,7 @@ pub struct GodotBatch3State {
     named_cursors: Mutex<BTreeMap<String, usize>>,
     next_named_cursor: AtomicUsize,
     current_cursor: AtomicUsize,
-    cursor_display_count: AtomicI32,
-    clip_rect: Mutex<Option<[i32; 4]>>,
+    cursor: Mutex<CursorState>,
     key_overrides: Mutex<[u8; 256]>,
     window_long_ptrs: Mutex<BTreeMap<(u64, i32), isize>>,
     window_positions: Mutex<BTreeMap<u64, (i32, i32)>>,
@@ -332,8 +337,7 @@ impl GodotBatch3State {
             named_cursors: Mutex::new(BTreeMap::new()),
             next_named_cursor: AtomicUsize::new(NAMED_CURSOR_HANDLE_BASE),
             current_cursor: AtomicUsize::new(CURSOR_HANDLE_BASE + 32512),
-            cursor_display_count: AtomicI32::new(0),
-            clip_rect: Mutex::new(None),
+            cursor: Mutex::default(),
             key_overrides: Mutex::new(keys),
             window_long_ptrs: Mutex::new(BTreeMap::new()),
             window_positions: Mutex::new(BTreeMap::new()),
@@ -358,10 +362,27 @@ impl GodotBatch3State {
 
     /// Attaches a [`WindowRuntime`] for window geometry, long-pointer, and origin lookups.
     pub fn attach_windows(&self, windows: Arc<WindowRuntime>) {
-        *self
+        self.set_windows(Some(windows));
+    }
+
+    fn set_windows(&self, next: Option<Arc<WindowRuntime>>) {
+        let mut attached = self
             .attached_windows
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(windows);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!((&*attached, &next), (Some(old), Some(new)) if Arc::ptr_eq(old, new)) {
+            return;
+        }
+        *attached = next;
+        // A new guest can reuse an HWND without a preceding DestroyWindow.
+        self.window_positions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CursorState::default();
     }
 
     /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
@@ -386,10 +407,7 @@ impl GodotBatch3State {
             .attached_vfs
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .attached_windows
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.set_windows(None);
         *self
             .attached_recorder
             .write()
@@ -487,6 +505,9 @@ impl GodotBatch3State {
             )
         };
         if (flags & SWP_NOMOVE) == 0 {
+            let Some(_session) = self.cursor_session() else {
+                return;
+            };
             self.window_positions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -551,19 +572,55 @@ impl GodotBatch3State {
             .copied()
     }
 
+    // Lock the session before its cursor so a detached worker cannot change
+    // the next guest's clip or counter.
+    fn cursor_session(&self) -> Option<RwLockReadGuard<'_, Option<Arc<WindowRuntime>>>> {
+        let attached = self
+            .attached_windows
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if attached
+            .as_ref()
+            .is_some_and(|windows| !windows.accepts_raw_input())
+        {
+            return None;
+        }
+        Some(attached)
+    }
+
+    fn cursor_for_caller(&self) -> Option<MutexGuard<'_, CursorState>> {
+        let _attached = self.cursor_session()?;
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(cursor)
+    }
+
+    fn change_cursor(&self, change: impl FnOnce(&mut CursorState) -> i32) -> i32 {
+        let Some(mut cursor) = self.cursor_for_caller() else {
+            return 0;
+        };
+        change(&mut cursor)
+    }
+
+    /// Returns the cursor counter and clip rectangle from the same instant.
+    #[must_use]
+    fn cursor_state(&self) -> (i32, Option<[i32; 4]>) {
+        self.cursor_for_caller()
+            .map_or((0, None), |cursor| (cursor.display_count, cursor.clip))
+    }
+
     /// Returns the current cursor clip rectangle, if active.
     #[must_use]
     pub fn clip_rect(&self) -> Option<[i32; 4]> {
-        *self
-            .clip_rect
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.cursor_state().1
     }
 
     /// Returns the current Win32 `ShowCursor` display counter (`0` initially).
     #[must_use]
     pub fn cursor_display_count(&self) -> i32 {
-        self.cursor_display_count.load(Ordering::Acquire)
+        self.cursor_state().0
     }
 
     /// Sets synthetic key state byte (`0x80` = pressed, `0x01` = toggled) for CPU unit testing.
@@ -1448,19 +1505,11 @@ impl GodotBatch3State {
     pub fn show_cursor(&self, b_show: i32) -> i32 {
         self.record_call(USER32_DLL, "ShowCursor", HleCallDisposition::Handled);
         let delta = if b_show != 0 { 1 } else { -1 };
-        let mut cur = self.cursor_display_count.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_add(delta);
-            match self.cursor_display_count.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => cur = actual,
-            }
-        }
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showcursor
+        self.change_cursor(|cursor| {
+            cursor.display_count = cursor.display_count.saturating_add(delta);
+            cursor.display_count
+        })
     }
 
     /// `ClipCursor` storing or clearing the virtual cursor confinement rectangle.
@@ -1469,29 +1518,28 @@ impl GodotBatch3State {
     /// Caller must provide a valid `[i32; 4]` pointer when non-null.
     pub unsafe fn clip_cursor(&self, lp_rect: *const [i32; 4]) -> i32 {
         self.record_call(USER32_DLL, "ClipCursor", HleCallDisposition::Handled);
-        if lp_rect.is_null() {
-            *self
-                .clip_rect
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            self.set_last_error(0);
-            return 1;
-        }
-        if !is_valid_guest_ptr(lp_rect) {
-            self.set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let rect = unsafe { std::ptr::read_unaligned(lp_rect) };
-        if rect[0] > rect[2] || rect[1] > rect[3] {
-            self.set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        *self
-            .clip_rect
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rect);
-        self.set_last_error(0);
-        1
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clipcursor
+        let clip = if lp_rect.is_null() {
+            None
+        } else {
+            if !is_valid_guest_ptr(lp_rect) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: The caller supplies one readable RECT for a non-null request.
+            let rect = unsafe { std::ptr::read_unaligned(lp_rect) };
+            if rect[0] > rect[2] || rect[1] > rect[3] {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            Some(rect)
+        };
+        let result = self.change_cursor(|cursor| {
+            cursor.clip = clip;
+            1
+        });
+        self.set_last_error(if result == 0 { ERROR_ACCESS_DENIED } else { 0 });
+        result
     }
 
     /// `GetKeyNameTextW` translating a `WM_KEYDOWN` `lParam` scan code into a key name.
@@ -3657,6 +3705,68 @@ mod tests {
             assert_eq!(abi_empty(), 1);
             assert_eq!(abi_close(), 1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cursor_session_rejects_a_foreign_guest_and_resets_on_detach() {
+        use crate::win64_os_ext::xinput_ext::GuestThreadGuard;
+        let input = Arc::new(crate::InputRuntime::new());
+        let st = GodotBatch3State::new();
+        let _owner = GuestThreadGuard::enter(&input, true);
+        let windows = Arc::new(WindowRuntime::for_linux_guest(&input));
+        let hwnd = windows
+            .create_window_ex(true, Default::default(), &test_recorder())
+            .unwrap();
+        st.attach_windows(windows);
+        let original = st.window_rect_for(hwnd);
+        let clip = [0, 0, 800, 600];
+        // SAFETY: clip is a readable RECT. NULL releases the constraint.
+        unsafe {
+            assert_eq!(st.show_cursor(0), -1);
+            assert_eq!(st.clip_cursor(&clip), 1);
+            {
+                let other = Arc::new(crate::InputRuntime::new());
+                let _foreign = GuestThreadGuard::enter(&other, false);
+                assert_eq!((st.cursor_display_count(), st.clip_rect()), (0, None));
+                assert_eq!(st.show_cursor(1), 0);
+                assert_eq!(st.clip_cursor(std::ptr::null()), 0);
+                st.note_window_pos(hwnd, 40, 60, 800, 600, 0);
+            }
+            assert_eq!(st.window_rect_for(hwnd), original);
+            assert_eq!(
+                (st.cursor_display_count(), st.clip_rect()),
+                (-1, Some(clip))
+            );
+        }
+        st.detach_runtime_hooks();
+        st.attach_windows(Arc::new(WindowRuntime::new()));
+        assert_eq!((st.cursor_display_count(), st.clip_rect()), (0, None));
+    }
+
+    #[test]
+    fn cursor_session_starts_with_new_window_coordinates() {
+        let st = GodotBatch3State::new();
+        let recorder = test_recorder();
+        let open = || {
+            let windows = Arc::new(WindowRuntime::new());
+            let desc = crate::window::CreateWindowDesc {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+                ..Default::default()
+            };
+            let hwnd = windows.create_window_ex(true, desc, &recorder).unwrap();
+            st.attach_windows(windows);
+            hwnd
+        };
+        let hwnd = open();
+        st.note_window_pos(hwnd, 40, 60, 800, 600, 0);
+        assert_eq!(st.window_rect_for(hwnd), Some([40, 60, 840, 660]));
+        st.detach_runtime_hooks();
+        assert_eq!(open(), hwnd);
+        assert_eq!(st.window_rect_for(hwnd), Some([10, 20, 810, 620]));
     }
 
     #[test]
