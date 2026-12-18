@@ -574,6 +574,9 @@ struct LinuxExecEnv {
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
     thread_os_tids: Mutex<BTreeMap<u64, u32>>,
     fiber_contexts: Mutex<BTreeMap<u64, Arc<LinuxFiberRuntime>>>,
+    named_semaphores: Mutex<BTreeMap<String, u64>>,
+    next_tp_work: AtomicU64,
+    tp_works: Mutex<BTreeMap<usize, (u64, u64)>>,
     terminated_thread_exit_codes: Mutex<BTreeMap<u64, u32>>,
     active_workers: (Mutex<usize>, Condvar),
     seh_dispatch: Arc<SehDispatcher>,
@@ -4231,7 +4234,7 @@ unsafe extern "win64" fn hle_create_semaphore_w(
     _attrs: *mut c_void,
     initial_count: i32,
     maximum_count: i32,
-    _name: *const u16,
+    name: *const u16,
 ) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
@@ -4241,6 +4244,16 @@ unsafe extern "win64" fn hle_create_semaphore_w(
         .create_semaphore(initial_count, maximum_count, &env.recorder)
     {
         Ok(h) => {
+            if let Some(sem_name) = read_wstr(name) {
+                let key = sem_name.trim().to_owned();
+                if !key.is_empty() {
+                    env.named_semaphores
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(key)
+                        .or_insert(h);
+                }
+            }
             set_last_error(0);
             h as usize as *mut c_void
         }
@@ -4255,9 +4268,204 @@ unsafe extern "win64" fn hle_create_semaphore_a(
     attrs: *mut c_void,
     initial_count: i32,
     maximum_count: i32,
-    _name: *const u8,
+    name: *const u8,
 ) -> *mut c_void {
+    if let Some(s) = read_cstr(name) {
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        wide.push(0);
+        return hle_create_semaphore_w(attrs, initial_count, maximum_count, wide.as_ptr());
+    }
     hle_create_semaphore_w(attrs, initial_count, maximum_count, ptr::null())
+}
+
+unsafe extern "win64" fn hle_open_semaphore_a(
+    _desired_access: u32,
+    _inherit_handle: i32,
+    name: *const u8,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "OpenSemaphoreA",
+        HleCallDisposition::Handled,
+    );
+    let Some(sem_name) = read_cstr(name) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let key = sem_name.trim();
+    if key.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let found = env
+        .named_semaphores
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .copied();
+    if let Some(h) = found {
+        set_last_error(0);
+        h as usize as *mut c_void
+    } else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        ptr::null_mut()
+    }
+}
+
+unsafe extern "win64" fn hle_cancel_synchronous_io(h_thread: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "CancelSynchronousIo",
+        HleCallDisposition::Handled,
+    );
+    if h_thread.is_null() {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    set_last_error(1168); // ERROR_NOT_FOUND (no pending synchronous I/O)
+    0
+}
+
+unsafe extern "win64" fn hle_queue_user_work_item(
+    function: *const c_void,
+    context: *mut c_void,
+    _flags: u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "QueueUserWorkItem",
+        HleCallDisposition::Handled,
+    );
+    if function.is_null()
+        || !GuestThreadGuard::owns(&env.input_runtime)
+        || env.guest_exited.load(Ordering::Acquire)
+        || env.input_runtime.output_closed()
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let h = hle_create_thread(ptr::null_mut(), 0, function, context, 0, ptr::null_mut());
+    if h.is_null() {
+        return 0;
+    }
+    let _ = env.threading.close_handle(h as usize as u64, &env.recorder);
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn tp_work_trampoline(pack: *mut c_void) -> u32 {
+    if pack.is_null() {
+        return 0;
+    }
+    let boxed = unsafe { Box::from_raw(pack.cast::<(u64, u64, u64)>()) };
+    let (cb, ctx, work_ptr) = *boxed;
+    let func: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(cb as usize) };
+    unsafe {
+        func(
+            ptr::null_mut(),
+            ctx as usize as *mut c_void,
+            work_ptr as usize as *mut c_void,
+        )
+    };
+    0
+}
+
+unsafe extern "win64" fn hle_create_threadpool_work(
+    pfnwk: *const c_void,
+    pv: *mut c_void,
+    _pcbe: *const c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "CreateThreadpoolWork",
+        HleCallDisposition::Handled,
+    );
+    if pfnwk.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let handle = env.next_tp_work.fetch_add(1, Ordering::Relaxed) as usize;
+    env.tp_works
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, (pfnwk as usize as u64, pv as usize as u64));
+    set_last_error(0);
+    handle as *mut c_void
+}
+
+unsafe extern "win64" fn hle_submit_threadpool_work(pwk: *mut c_void) {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "SubmitThreadpoolWork",
+        HleCallDisposition::Handled,
+    );
+    let entry = env
+        .tp_works
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(pwk as usize))
+        .copied();
+    let Some((cb, ctx)) = entry else {
+        return;
+    };
+    let pack = Box::into_raw(Box::new((cb, ctx, pwk as usize as u64))).cast::<c_void>();
+    let h = hle_create_thread(
+        ptr::null_mut(),
+        0,
+        tp_work_trampoline as *const () as *const c_void,
+        pack,
+        0,
+        ptr::null_mut(),
+    );
+    if h.is_null() {
+        unsafe { drop(Box::from_raw(pack.cast::<(u64, u64, u64)>())) };
+    } else {
+        let _ = env.threading.close_handle(h as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_close_threadpool_work(pwk: *mut c_void) {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "CloseThreadpoolWork",
+        HleCallDisposition::Handled,
+    );
+    env.tp_works
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(pwk as usize));
+}
+
+unsafe extern "win64" fn hle_free_library_when_callback_returns(
+    _pci: *mut c_void,
+    _mod_handle: *mut c_void,
+) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "KERNEL32.dll",
+            "FreeLibraryWhenCallbackReturns",
+            HleCallDisposition::Handled,
+        );
+    }
 }
 
 unsafe extern "win64" fn hle_create_semaphore_ex_w(
@@ -6648,6 +6856,171 @@ unsafe extern "win64" fn hle_disconnect_named_pipe(named_pipe: *mut c_void) -> i
     }
 }
 
+unsafe extern "win64" fn hle_create_named_pipe_a(
+    name: *const u8,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf: u32,
+    in_buf: u32,
+    default_timeout: u32,
+    sec_attrs: *mut c_void,
+) -> *mut c_void {
+    if let Some(s) = read_cstr(name) {
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        wide.push(0);
+        return hle_create_named_pipe_w(
+            wide.as_ptr(),
+            open_mode,
+            pipe_mode,
+            max_instances,
+            out_buf,
+            in_buf,
+            default_timeout,
+            sec_attrs,
+        );
+    }
+    hle_create_named_pipe_w(
+        ptr::null(),
+        open_mode,
+        pipe_mode,
+        max_instances,
+        out_buf,
+        in_buf,
+        default_timeout,
+        sec_attrs,
+    )
+}
+
+unsafe extern "win64" fn hle_get_named_pipe_server_process_id(
+    pipe: *mut c_void,
+    server_pid: *mut u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "GetNamedPipeServerProcessId",
+        HleCallDisposition::Handled,
+    );
+    let h = pipe as usize as u64;
+    let valid = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h)
+        || env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h);
+    if !valid {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if server_pid.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *server_pid = std::process::id();
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_named_pipe_client_process_id(
+    pipe: *mut c_void,
+    client_pid: *mut u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "GetNamedPipeClientProcessId",
+        HleCallDisposition::Handled,
+    );
+    let h = pipe as usize as u64;
+    let valid = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h)
+        || env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h);
+    if !valid {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if client_pid.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *client_pid = std::process::id();
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_named_pipe_handle_state_a(
+    pipe: *mut c_void,
+    state: *mut u32,
+    cur_instances: *mut u32,
+    max_collection_count: *mut u32,
+    collect_data_timeout: *mut u32,
+    user_name: *mut u8,
+    max_user_name_size: u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "GetNamedPipeHandleStateA",
+        HleCallDisposition::Handled,
+    );
+    let h = pipe as usize as u64;
+    let valid = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h)
+        || env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h);
+    if !valid {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if !state.is_null() {
+        *state = 0;
+    }
+    if !cur_instances.is_null() {
+        *cur_instances = 1;
+    }
+    if !max_collection_count.is_null() {
+        *max_collection_count = 0;
+    }
+    if !collect_data_timeout.is_null() {
+        *collect_data_timeout = 0;
+    }
+    if !user_name.is_null() && max_user_name_size > 0 {
+        let label = b"sandbox";
+        let cap = max_user_name_size as usize;
+        let take = label.len().min(cap - 1);
+        ptr::write_bytes(user_name, 0, cap);
+        if take > 0 {
+            ptr::copy_nonoverlapping(label.as_ptr(), user_name, take);
+        }
+    }
+    set_last_error(0);
+    1
+}
+
 unsafe extern "win64" fn hle_duplicate_handle(
     _src_proc: *mut c_void,
     src_handle: *mut c_void,
@@ -7456,6 +7829,54 @@ unsafe extern "win64" fn hle_find_first_file_ex_w(
         return INVALID_HANDLE_VAL;
     };
     write_find_data_w(find_data_w, first);
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, LinuxFindState { entries, cursor: 1 });
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_find_first_file_ex_a(
+    pattern_a: *const u8,
+    _info_level: u32,
+    find_data_a: *mut u8,
+    search_op: u32,
+    _filter: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    if find_data_a.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let Some(pat) = read_cstr(pattern_a) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "FindFirstFileExA",
+        HleCallDisposition::Handled,
+    );
+    let mut entries = match enumerate_pattern_entries(&env, &pat) {
+        Ok(list) => list,
+        Err(err) => {
+            set_last_error(err);
+            return INVALID_HANDLE_VAL;
+        }
+    };
+    if search_op == 1 {
+        entries.retain(|e| (e.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    }
+    let Some(first) = entries.first() else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VAL;
+    };
+    write_find_data_a(find_data_a, first);
     let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
     env.find_handles
         .lock()
@@ -15923,6 +16344,42 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         ("kernel32.dll" | "kernelbase.dll", "GetCompressedFileSizeW") => {
             hle_get_compressed_file_size_w as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileExA") => {
+            hle_find_first_file_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateNamedPipeA") => {
+            hle_create_named_pipe_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OpenSemaphoreA") => {
+            hle_open_semaphore_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetNamedPipeServerProcessId") => {
+            hle_get_named_pipe_server_process_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetNamedPipeClientProcessId") => {
+            hle_get_named_pipe_client_process_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetNamedPipeHandleStateA") => {
+            hle_get_named_pipe_handle_state_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CancelSynchronousIo") => {
+            hle_cancel_synchronous_io as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueueUserWorkItem") => {
+            hle_queue_user_work_item as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateThreadpoolWork") => {
+            hle_create_threadpool_work as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SubmitThreadpoolWork") => {
+            hle_submit_threadpool_work as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CloseThreadpoolWork") => {
+            hle_close_threadpool_work as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeLibraryWhenCallbackReturns") => {
+            hle_free_library_when_callback_returns as *const () as usize
+        }
         ("msvcrt.dll" | "ucrtbase.dll", "_msize") => hle_crt_msize as *const () as usize,
         _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
     };
@@ -17152,6 +17609,61 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("advapi32.dll", "GetAce"),
     ("advapi32.dll", "GetSidLengthRequired"),
     ("advapi32.dll", "ConvertSidToStringSidW"),
+    ("kernel32.dll", "TerminateJobObject"),
+    ("ntdll.dll", "NtResumeProcess"),
+    ("ntdll.dll", "NtSetInformationFile"),
+    ("kernel32.dll", "DebugBreak"),
+    ("kernel32.dll", "GetDateFormatW"),
+    ("kernel32.dll", "GetTimeFormatW"),
+    ("kernel32.dll", "FindFirstFileExA"),
+    ("kernel32.dll", "SetFileAttributesA"),
+    ("kernel32.dll", "WriteConsoleOutputA"),
+    ("kernel32.dll", "GetActiveProcessorCount"),
+    ("kernel32.dll", "CreateNamedPipeA"),
+    ("kernel32.dll", "OpenSemaphoreA"),
+    ("kernel32.dll", "CompareStringEx"),
+    ("kernel32.dll", "CreateThreadpoolWork"),
+    ("kernel32.dll", "SubmitThreadpoolWork"),
+    ("kernel32.dll", "CloseThreadpoolWork"),
+    ("kernel32.dll", "FreeLibraryWhenCallbackReturns"),
+    ("kernel32.dll", "QueueUserWorkItem"),
+    ("kernel32.dll", "WriteConsoleInputW"),
+    ("kernel32.dll", "GetNamedPipeServerProcessId"),
+    ("kernel32.dll", "GetNamedPipeClientProcessId"),
+    ("kernel32.dll", "GetNamedPipeHandleStateA"),
+    ("kernel32.dll", "GetCPInfoExW"),
+    ("kernel32.dll", "GetVolumeInformationA"),
+    ("kernel32.dll", "GetWindowsDirectoryA"),
+    ("kernel32.dll", "RtlCaptureStackBackTrace"),
+    ("kernel32.dll", "SearchPathA"),
+    ("kernel32.dll", "CopyFileW"),
+    ("kernel32.dll", "NeedCurrentDirectoryForExePathW"),
+    ("kernel32.dll", "CancelSynchronousIo"),
+    ("advapi32.dll", "CryptCreateHash"),
+    ("advapi32.dll", "CryptHashData"),
+    ("advapi32.dll", "CryptGetHashParam"),
+    ("advapi32.dll", "CryptDestroyHash"),
+    ("advapi32.dll", "RegEnumKeyW"),
+    ("ws2_32.dll", "WSACreateEvent"),
+    ("ws2_32.dll", "WSACloseEvent"),
+    ("ws2_32.dll", "WSASetEvent"),
+    ("ws2_32.dll", "WSAResetEvent"),
+    ("ws2_32.dll", "WSAWaitForMultipleEvents"),
+    ("ws2_32.dll", "WSAEventSelect"),
+    ("ws2_32.dll", "WSAEnumNetworkEvents"),
+    ("ws2_32.dll", "WSARecvFrom"),
+    ("crypt32.dll", "PFXIsPFXBlob"),
+    ("crypt32.dll", "PFXImportCertStore"),
+    ("crypt32.dll", "CryptDecodeObjectEx"),
+    ("crypt32.dll", "CertFindExtension"),
+    ("crypt32.dll", "CryptQueryObject"),
+    ("secur32.dll", "InitSecurityInterfaceW"),
+    ("dbghelp.dll", "SymGetModuleBase64"),
+    ("iphlpapi.dll", "if_nametoindex"),
+    ("ole32.dll", "CreateBindCtx"),
+    ("ole32.dll", "GetRunningObjectTable"),
+    ("user32.dll", "CharPrevExA"),
+    ("oleaut32.dll", "SafeArrayDestroy"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -19257,6 +19769,9 @@ pub(super) fn run_native_linux64(
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
         fiber_contexts: Mutex::new(BTreeMap::new()),
+        named_semaphores: Mutex::new(BTreeMap::new()),
+        next_tp_work: AtomicU64::new(0xC900_0001),
+        tp_works: Mutex::new(BTreeMap::new()),
         terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
         active_workers: (Mutex::new(0), Condvar::new()),
         seh_dispatch: Arc::clone(&seh_dispatch),
@@ -21571,6 +22086,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -22018,6 +22536,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -22562,6 +23083,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -23184,6 +23708,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -23583,6 +24110,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -23995,6 +24525,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -24427,6 +24960,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -24869,6 +25405,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -26162,6 +26701,9 @@ mod tests {
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
             fiber_contexts: Mutex::new(BTreeMap::new()),
+            named_semaphores: Mutex::new(BTreeMap::new()),
+            next_tp_work: AtomicU64::new(0xC900_0001),
+            tp_works: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -26720,5 +27262,90 @@ mod tests {
             al_fiber_swap_context(&raw mut main_ctx, &raw const child_ctx);
         }
         assert_eq!(arg.result, 42);
+    }
+
+    #[test]
+    fn entry153_cli_batch5_hle_catalog_resolves_all_exports_and_thunks() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let symbols: &[(&str, &str)] = &[
+            ("kernel32.dll", "TerminateJobObject"),
+            ("ntdll.dll", "NtResumeProcess"),
+            ("ntdll.dll", "NtSetInformationFile"),
+            ("kernel32.dll", "DebugBreak"),
+            ("kernel32.dll", "GetDateFormatW"),
+            ("kernel32.dll", "GetTimeFormatW"),
+            ("kernel32.dll", "FindFirstFileExA"),
+            ("kernel32.dll", "SetFileAttributesA"),
+            ("kernel32.dll", "WriteConsoleOutputA"),
+            ("kernel32.dll", "GetActiveProcessorCount"),
+            ("kernel32.dll", "CreateNamedPipeA"),
+            ("kernel32.dll", "OpenSemaphoreA"),
+            ("kernel32.dll", "CompareStringEx"),
+            ("kernel32.dll", "CreateThreadpoolWork"),
+            ("kernel32.dll", "SubmitThreadpoolWork"),
+            ("kernel32.dll", "CloseThreadpoolWork"),
+            ("kernel32.dll", "FreeLibraryWhenCallbackReturns"),
+            ("kernel32.dll", "QueueUserWorkItem"),
+            ("kernel32.dll", "WriteConsoleInputW"),
+            ("kernel32.dll", "GetNamedPipeServerProcessId"),
+            ("kernel32.dll", "GetNamedPipeClientProcessId"),
+            ("kernel32.dll", "GetNamedPipeHandleStateA"),
+            ("kernel32.dll", "GetCPInfoExW"),
+            ("kernel32.dll", "GetVolumeInformationA"),
+            ("kernel32.dll", "GetWindowsDirectoryA"),
+            ("kernel32.dll", "RtlCaptureStackBackTrace"),
+            ("kernel32.dll", "SearchPathA"),
+            ("kernel32.dll", "CopyFileW"),
+            ("kernel32.dll", "NeedCurrentDirectoryForExePathW"),
+            ("kernel32.dll", "CancelSynchronousIo"),
+            ("advapi32.dll", "CryptCreateHash"),
+            ("advapi32.dll", "CryptHashData"),
+            ("advapi32.dll", "CryptGetHashParam"),
+            ("advapi32.dll", "CryptDestroyHash"),
+            ("advapi32.dll", "RegEnumKeyW"),
+            ("ws2_32.dll", "WSACreateEvent"),
+            ("ws2_32.dll", "WSACloseEvent"),
+            ("ws2_32.dll", "WSASetEvent"),
+            ("ws2_32.dll", "WSAResetEvent"),
+            ("ws2_32.dll", "WSAWaitForMultipleEvents"),
+            ("ws2_32.dll", "WSAEventSelect"),
+            ("ws2_32.dll", "WSAEnumNetworkEvents"),
+            ("ws2_32.dll", "WSARecvFrom"),
+            ("crypt32.dll", "PFXIsPFXBlob"),
+            ("crypt32.dll", "PFXImportCertStore"),
+            ("crypt32.dll", "CryptDecodeObjectEx"),
+            ("crypt32.dll", "CertFindExtension"),
+            ("crypt32.dll", "CryptQueryObject"),
+            ("secur32.dll", "InitSecurityInterfaceW"),
+            ("dbghelp.dll", "SymGetModuleBase64"),
+            ("iphlpapi.dll", "if_nametoindex"),
+            ("ole32.dll", "CreateBindCtx"),
+            ("ole32.dll", "GetRunningObjectTable"),
+            ("user32.dll", "CharPrevExA"),
+            ("oleaut32.dll", "SafeArrayDestroy"),
+        ];
+        assert_eq!(symbols.len(), 55);
+        let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+        let counter = AtomicU64::new(0);
+        for &(dll, sym) in symbols {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let target = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert!(
+                emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+                "failed to emit counter tail jump for {dll}!{sym}"
+            );
+        }
+        arena.finalize_rx().expect("finalize RX");
     }
 }

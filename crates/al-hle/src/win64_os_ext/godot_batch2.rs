@@ -417,6 +417,37 @@ impl GodotBatch2State {
         sym_options
     }
 
+    /// `dbghelp.dll!SymGetModuleBase64`.
+    pub(super) fn sym_get_module_base_64(&self, h_process: *mut c_void, qw_addr: u64) -> u64 {
+        self.record_call(
+            DBGHELP_DLL,
+            "SymGetModuleBase64",
+            HleCallDisposition::Handled,
+        );
+        if h_process.is_null() {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let procs = self
+            .sym_processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mods) = procs.get(&(h_process as usize)) else {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if let Some(m) = mods
+            .iter()
+            .find(|m| qw_addr >= m.base && qw_addr < m.base.saturating_add(u64::from(m.size)))
+        {
+            self.set_last_error(ERROR_SUCCESS);
+            m.base
+        } else {
+            self.set_last_error(ERROR_MOD_NOT_FOUND);
+            0
+        }
+    }
+
     // ---- 3. imm32.dll ----
 
     /// `imm32.dll!ImmGetContext`.

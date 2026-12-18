@@ -129,6 +129,7 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
         ("oleaut32", 7) => Some("SysStringLen"),
         ("oleaut32", 8) => Some("VariantInit"),
         ("oleaut32", 9) => Some("VariantClear"),
+        ("oleaut32", 16) => Some("SafeArrayDestroy"),
         _ => None,
     }
 }

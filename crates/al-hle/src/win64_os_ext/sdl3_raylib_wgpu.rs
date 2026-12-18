@@ -1433,7 +1433,7 @@ fn classify_ctype3(u: u16) -> u16 {
     mask
 }
 
-unsafe fn read_counted_wstr(ptr_w: *const u16, count: i32) -> Option<Vec<u16>> {
+pub(super) unsafe fn read_counted_wstr(ptr_w: *const u16, count: i32) -> Option<Vec<u16>> {
     if !is_valid_guest_ptr(ptr_w) {
         return None;
     }
@@ -1686,7 +1686,7 @@ win64_abi_fn!(hle_lc_map_string_w(
     unsafe { lc_map_string_w_impl(dw_map_flags, lp_src_str, cch_src, lp_dest_str, cch_dest) }
 });
 
-fn compare_str_order(a: &str, b: &str, ignore_case: bool) -> i32 {
+pub(super) fn compare_str_order(a: &str, b: &str, ignore_case: bool) -> i32 {
     let ord = if ignore_case {
         a.chars()
             .flat_map(char::to_lowercase)

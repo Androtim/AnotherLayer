@@ -319,6 +319,31 @@ impl CliBatch2State {
         removed
     }
 
+    /// Terminates a tracked `CreateJobObjectW` job object (`TerminateJobObject`).
+    pub(super) fn terminate_job_object(&self, h_job: *mut c_void, _exit_code: u32) -> i32 {
+        self.record_call(
+            KERNEL32_DLL,
+            "TerminateJobObject",
+            HleCallDisposition::Handled,
+        );
+        if h_job.is_null() {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let key = h_job as usize;
+        let mut jobs = self
+            .job_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = jobs.get_mut(&key) else {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        entry.assigned_pids.clear();
+        self.set_last_error(ERROR_SUCCESS);
+        1
+    }
+
     /// Sets the sandbox CWD used by standalone `_mkdir`/`_chmod`/`_utime64` tests.
     pub fn set_sandbox_cwd(&self, cwd: &str) {
         *self

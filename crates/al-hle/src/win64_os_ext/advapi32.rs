@@ -907,6 +907,14 @@ impl Advapi32State {
         removed
     }
 
+    /// Returns whether `hprov` is an active CryptoAPI provider handle.
+    pub(super) fn is_valid_crypt_provider(&self, hprov: usize) -> bool {
+        self.crypt_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(hprov as u64))
+    }
+
     /// `SystemFunction036` (`RtlGenRandom`) backed by host OS CSPRNG.
     pub fn system_function_036(&self, buf: &mut [u8], recorder: Option<&FlightRecorder>) -> bool {
         if fill_os_csprng(buf).is_err() {
