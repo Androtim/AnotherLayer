@@ -2162,25 +2162,42 @@ cli7_abi_fn!(pub hle_wsa_send_to(
     0
 });
 
+#[repr(transparent)]
+struct SyncStaticCell<T>(std::cell::UnsafeCell<T>);
+
+// SAFETY: Used strictly for fixed-layout static Win64 CRT/Winsock stub descriptors
+// whose addresses are handed to guest code via ABI pointers (`getservbyname` / `_create_locale`).
+unsafe impl<T> Sync for SyncStaticCell<T> {}
+
+impl<T> SyncStaticCell<T> {
+    const fn new(val: T) -> Self {
+        Self(std::cell::UnsafeCell::new(val))
+    }
+
+    fn as_mut_ptr(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
 static SERVENT_ALIASES_EMPTY: [usize; 1] = [0];
-static mut SERVENT_HTTP: ServentStorage = ServentStorage {
+static SERVENT_HTTP: SyncStaticCell<ServentStorage> = SyncStaticCell::new(ServentStorage {
     s_name: c"http".as_ptr().cast(),
     s_aliases: (&raw const SERVENT_ALIASES_EMPTY).cast(),
     s_port: 80i16.to_be(),
     s_proto: c"tcp".as_ptr().cast(),
-};
-static mut SERVENT_HTTPS: ServentStorage = ServentStorage {
+});
+static SERVENT_HTTPS: SyncStaticCell<ServentStorage> = SyncStaticCell::new(ServentStorage {
     s_name: c"https".as_ptr().cast(),
     s_aliases: (&raw const SERVENT_ALIASES_EMPTY).cast(),
     s_port: 443i16.to_be(),
     s_proto: c"tcp".as_ptr().cast(),
-};
-static mut SERVENT_DOMAIN: ServentStorage = ServentStorage {
+});
+static SERVENT_DOMAIN: SyncStaticCell<ServentStorage> = SyncStaticCell::new(ServentStorage {
     s_name: c"domain".as_ptr().cast(),
     s_aliases: (&raw const SERVENT_ALIASES_EMPTY).cast(),
     s_port: 53i16.to_be(),
     s_proto: c"udp".as_ptr().cast(),
-};
+});
 
 cli7_abi_fn!(pub hle_getservbyname(name: *const u8, _proto: *const u8) -> *mut c_void {
     let st = &default_os_ext().cli_batch7_ext;
@@ -2191,9 +2208,9 @@ cli7_abi_fn!(pub hle_getservbyname(name: *const u8, _proto: *const u8) -> *mut c
         return ptr::null_mut();
     };
     match s.to_ascii_lowercase().as_str() {
-        "http" | "www" => (&raw mut SERVENT_HTTP).cast::<c_void>(),
-        "https" => (&raw mut SERVENT_HTTPS).cast::<c_void>(),
-        "domain" => (&raw mut SERVENT_DOMAIN).cast::<c_void>(),
+        "http" | "www" => SERVENT_HTTP.as_mut_ptr().cast::<c_void>(),
+        "https" => SERVENT_HTTPS.as_mut_ptr().cast::<c_void>(),
+        "domain" => SERVENT_DOMAIN.as_mut_ptr().cast::<c_void>(),
         _ => {
             st.wsa_last_error.store(WSANO_DATA, Ordering::Release);
             st.set_last_error(WSANO_DATA as u32);
@@ -2207,9 +2224,9 @@ cli7_abi_fn!(pub hle_getservbyport(port: i32, _proto: *const u8) -> *mut c_void 
     st.record_call(WS2_32_DLL, "getservbyport", HleCallDisposition::Handled);
     let host_port = u16::from_be(port as u16);
     match host_port {
-        80 => (&raw mut SERVENT_HTTP).cast::<c_void>(),
-        443 => (&raw mut SERVENT_HTTPS).cast::<c_void>(),
-        53 => (&raw mut SERVENT_DOMAIN).cast::<c_void>(),
+        80 => SERVENT_HTTP.as_mut_ptr().cast::<c_void>(),
+        443 => SERVENT_HTTPS.as_mut_ptr().cast::<c_void>(),
+        53 => SERVENT_DOMAIN.as_mut_ptr().cast::<c_void>(),
         _ => {
             st.wsa_last_error.store(WSANO_DATA, Ordering::Release);
             st.set_last_error(WSANO_DATA as u32);
@@ -2415,12 +2432,12 @@ const fn build_pctype_table() -> [u16; 257] {
 
 static PCTYPE_TABLE: [u16; 257] = build_pctype_table();
 static SYS_NERR_VAL: i32 = 132;
-static mut LOCINFO_STUB: [u8; 512] = [0u8; 512];
-static mut MBCINFO_STUB: [u8; 512] = [0u8; 512];
-static mut DEFAULT_LOCALE_DATA: CrtLocaleData = CrtLocaleData {
-    locinfo: (&raw mut LOCINFO_STUB).cast(),
-    mbcinfo: (&raw mut MBCINFO_STUB).cast(),
-};
+static LOCINFO_STUB: SyncStaticCell<[u8; 512]> = SyncStaticCell::new([0u8; 512]);
+static MBCINFO_STUB: SyncStaticCell<[u8; 512]> = SyncStaticCell::new([0u8; 512]);
+static DEFAULT_LOCALE_DATA: SyncStaticCell<CrtLocaleData> = SyncStaticCell::new(CrtLocaleData {
+    locinfo: LOCINFO_STUB.0.get().cast(),
+    mbcinfo: MBCINFO_STUB.0.get().cast(),
+});
 
 cli7_abi_fn!(pub hle_crt_getch() -> i32 {
     unsafe { hle_crt_getchar() }
@@ -2533,7 +2550,7 @@ cli7_abi_fn!(pub hle_crt_pctype_func() -> *const u16 {
 cli7_abi_fn!(pub hle_crt_create_locale(_category: i32, _locale: *const u8) -> *mut c_void {
     let st = &default_os_ext().cli_batch7_ext;
     st.record_call(UCRTBASE_DLL, "_create_locale", HleCallDisposition::Handled);
-    (&raw mut DEFAULT_LOCALE_DATA).cast::<c_void>()
+    DEFAULT_LOCALE_DATA.as_mut_ptr().cast::<c_void>()
 });
 
 cli7_abi_fn!(pub hle_crt_free_locale(_locale: *mut c_void) -> () {
@@ -5504,6 +5521,7 @@ mod tests {
 
     #[test]
     fn cli_batch7_functional_win32_crt_and_ntdll_contracts() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         unsafe {
             // 1. K32EnumProcesses + GetProcessGroupAffinity + FoldStringW + TzSpecificLocalTimeToSystemTime
             let mut pids = [0u32; 4];

@@ -4601,6 +4601,16 @@ mod tests {
 
     #[test]
     fn cyclic_menu_cyclic_parents_hook_chain_and_runtime_dirty_hook_are_safe() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _abi_guard = ABI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct HooksResetGuard;
+        impl Drop for HooksResetGuard {
+            fn drop(&mut self) {
+                set_runtime_hooks(None);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         unsafe extern "win64" fn test_hook_proc(
             n_code: i32,
@@ -4709,10 +4719,11 @@ mod tests {
             is_dirty_paint: hook_dirty,
         };
         set_runtime_hooks(Some(&HOOKS));
+        let _hooks_guard = HooksResetGuard;
         state.note_window_created(0x5600_0099, 0, 0, 0);
         let mut rect = [0i32; 4];
         let res = unsafe { state.get_update_rect(0x5600_0099usize as *mut c_void, &mut rect, 0) };
-        set_runtime_hooks(None);
+        drop(_hooks_guard);
         assert_eq!(res, 1);
         assert_eq!(rect, [0, 0, 1280, 720]);
     }

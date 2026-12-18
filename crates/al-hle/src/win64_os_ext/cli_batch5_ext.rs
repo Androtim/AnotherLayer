@@ -3362,6 +3362,7 @@ mod tests {
 
     #[test]
     fn crypto_hash_md5_and_sha256_and_pfx_and_sspi_table() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let prov = default_os_ext().advapi32.crypt_acquire_context(None);
         assert_ne!(prov, 0);
 
@@ -3431,6 +3432,7 @@ mod tests {
 
     #[test]
     fn wsa_events_job_threadpool_com_and_safearray() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let ev = unsafe { hle_wsa_create_event() };
         assert!(!ev.is_null());
         assert_eq!(unsafe { hle_wsa_set_event(ev) }, 1);

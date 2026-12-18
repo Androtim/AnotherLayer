@@ -74,7 +74,7 @@ use al_rhi::{
 };
 use al_shader::LocalShaderCache;
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::{self, File, FileTimes, OpenOptions};
@@ -639,6 +639,70 @@ type SuspendedResumeSignal = Arc<(Mutex<bool>, Condvar)>;
 unsafe impl Send for CrtDataExports {}
 unsafe impl Sync for CrtDataExports {}
 
+struct DllTlsBlock {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+unsafe impl Send for DllTlsBlock {}
+
+impl DllTlsBlock {
+    fn allocate(tmpl: &GuestStaticTlsTemplate) -> Option<Self> {
+        let total_size = tmpl
+            .template_data
+            .len()
+            .saturating_add(tmpl.zero_fill_bytes as usize)
+            .max(1);
+        let align = tmpl.alignment.max(16).next_power_of_two();
+        let layout = Layout::from_size_align(total_size, align).ok()?;
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw)?;
+        if !tmpl.template_data.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    tmpl.template_data.as_ptr(),
+                    ptr.as_ptr(),
+                    tmpl.template_data.len(),
+                );
+            }
+        }
+        Some(Self { ptr, layout })
+    }
+
+    fn addr(&self) -> u64 {
+        self.ptr.as_ptr() as usize as u64
+    }
+}
+
+impl Drop for DllTlsBlock {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+thread_local! {
+    static DLL_TLS_BLOCKS: RefCell<Vec<DllTlsBlock>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe fn install_dll_tls_slot_for_current_thread(tmpl: &GuestStaticTlsTemplate) {
+    let idx = tmpl.tls_index as usize;
+    if idx >= 64 {
+        return;
+    }
+    let Some(teb) = (unsafe { active_guest_teb_words() }) else {
+        return;
+    };
+    let tls_array_ptr = unsafe { *teb.add(0x58 / 8) } as usize as *mut u64;
+    if tls_array_ptr.is_null() {
+        return;
+    }
+    if let Some(block) = DllTlsBlock::allocate(tmpl) {
+        let addr = block.addr();
+        unsafe { *tls_array_ptr.add(idx) = addr };
+        DLL_TLS_BLOCKS.with(|b| b.borrow_mut().push(block));
+    }
+}
+
 struct LinuxExecEnv {
     recorder: FlightRecorder,
     live_gpu: bool,
@@ -700,6 +764,8 @@ struct LinuxExecEnv {
     window_long_ptrs: Mutex<BTreeMap<(u64, i32), isize>>,
     dirty_paint_hwnds: Mutex<BTreeSet<u64>>,
     getenv_cache: Mutex<BTreeMap<String, Pin<Box<[u8]>>>>,
+    wgetenv_cache: Mutex<BTreeMap<String, Pin<Box<[u16]>>>>,
+    named_events: Mutex<BTreeMap<String, u64>>,
     tracked_hwnds: Mutex<Vec<u64>>,
     next_class_atom: AtomicU32,
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
@@ -716,6 +782,8 @@ struct LinuxExecEnv {
     hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
     loaded_guest_modules: Mutex<BTreeMap<u64, LoadedGuestModule>>,
     loading_guest_dlls: Mutex<BTreeSet<String>>,
+    next_dll_tls_index: AtomicU32,
+    dll_tls_templates: Mutex<Vec<(GuestStaticTlsTemplate, Vec<u64>, u64)>>,
     guest_veh_handles: Mutex<Vec<usize>>,
     guest_onexit_callbacks: Mutex<Vec<usize>>,
     thread_local_atexit_cb: Mutex<usize>,
@@ -1426,12 +1494,30 @@ fn split_module_query_name(raw_name: &str) -> (&str, bool, bool) {
     (basename, has_dir, is_sys_dir)
 }
 
+fn detect_bin_layout_root(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
+        if let Some(parent) = exe_dir.parent() {
+            if parent.join("go.env").is_file()
+                || (parent.join("src").is_dir() && parent.join("pkg").is_dir())
+            {
+                return Some(parent.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn format_primary_guest_exe_path(env: &LinuxExecEnv) -> String {
     if env.guest_exe_path.starts_with('/') {
-        let fname = Path::new(&env.guest_exe_path)
+        let p = Path::new(&env.guest_exe_path);
+        let fname = p
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("guest.exe");
+        if let Some(parent) = p.parent().filter(|d| detect_bin_layout_root(d).is_some()) {
+            let _ = parent;
+            return format!("T:\\bin\\{fname}");
+        }
         format!("T:\\{fname}")
     } else if !env.guest_exe_path.contains('\\') && !env.guest_exe_path.contains(':') {
         format!("T:\\{}", env.guest_exe_path)
@@ -1857,6 +1943,40 @@ fn load_guest_pe64_module(
         let _ = init_pe64_security_cookie(&pe, pe_bytes, &mut mapped);
     }
 
+    let mut dll_tls_cb_vas: Vec<u64> = Vec::new();
+    if !is_datafile && !dont_resolve {
+        if let Ok(Some(plan)) = parse_static_tls(pe_bytes, &pe, Some(&env.recorder)) {
+            let tls_idx = env.next_dll_tls_index.fetch_add(1, Ordering::Relaxed);
+            if tls_idx < 64 {
+                let cb_vas: Vec<u64> = plan
+                    .callback_rvas
+                    .iter()
+                    .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
+                    .collect();
+                let mut tmpl = GuestStaticTlsTemplate::from_plan(&plan, tls_idx);
+                let raw_start_rva =
+                    plan.directory
+                        .start_address_of_raw_data
+                        .saturating_sub(pe.optional.image_base) as usize;
+                let raw_end = raw_start_rva.saturating_add(tmpl.template_data.len());
+                let mapped_slice = mapped.as_slice();
+                if raw_end <= mapped_slice.len() {
+                    tmpl.template_data
+                        .copy_from_slice(&mapped_slice[raw_start_rva..raw_end]);
+                }
+                if let Ok(slice) = mapped.as_mut_slice() {
+                    let _ = TlsSlotManager::new(plan, tls_idx).install_index_in_image(slice);
+                }
+                unsafe { install_dll_tls_slot_for_current_thread(&tmpl) };
+                env.dll_tls_templates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((tmpl, cb_vas.clone(), actual_base));
+                dll_tls_cb_vas = cb_vas;
+            }
+        }
+    }
+
     let thunk_arena = if !is_datafile && !dont_resolve {
         bind_guest_dll_imports(env, &pe, &mut mapped)?
     } else {
@@ -1960,6 +2080,10 @@ fn load_guest_pe64_module(
                 _pdata_guard: pdata_guard,
             },
         );
+
+    if !dll_tls_cb_vas.is_empty() {
+        unsafe { run_tls_callbacks(&dll_tls_cb_vas, actual_base, 1) };
+    }
 
     if let Some(ep) = entry_point_addr {
         // SAFETY: `ep` is the relocated, RX-finalized PE64 DLL entry point (`DllMain`).
@@ -4371,18 +4495,34 @@ unsafe extern "win64" fn hle_create_thread(
             let _guest_thread = GuestThreadGuard::enter(&worker_args.env.input_runtime, false);
             let tls_cbs = worker_args.env.tls_callback_vas.clone();
             let base = worker_args.env.guest_base;
+            let dll_tls: Vec<(GuestStaticTlsTemplate, Vec<u64>, u64)> = worker_args
+                .env
+                .dll_tls_templates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for (tmpl, _, _) in &dll_tls {
+                unsafe { install_dll_tls_slot_for_current_thread(tmpl) };
+            }
             THREAD_DETACH_RAN.with(|c| c.set(false));
             unsafe {
                 run_tls_callbacks(&tls_cbs, base, 2);
+                for (_, cbs, dll_base) in &dll_tls {
+                    run_tls_callbacks(cbs, *dll_base, 2);
+                }
             }
             let outcome =
                 unsafe { call_win64_with_exit_guard(worker_args.start_addr, worker_args.param) };
             let _teardown_guard = PostExitTeardownGuard::enter();
             if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
                 unsafe {
+                    for (_, cbs, dll_base) in &dll_tls {
+                        run_tls_callbacks(cbs, *dll_base, 3);
+                    }
                     run_tls_callbacks(&tls_cbs, base, 3);
                 }
             }
+            DLL_TLS_BLOCKS.with(|b| b.borrow_mut().clear());
             worker_args.env.threading.cleanup_current_thread_tls_fls();
             match outcome {
                 GuestCallOutcome::Returned(c) | GuestCallOutcome::ExitedViaJump(c) => c,
@@ -4556,14 +4696,32 @@ unsafe extern "win64" fn hle_create_event_w(
     _attrs: *mut c_void,
     manual_reset: i32,
     initial_state: i32,
-    _name: *const u16,
+    name: *const u16,
 ) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
     };
+    let name_opt = read_wstr(name).filter(|s| !s.is_empty());
+    if let Some(ref ev_name) = name_opt {
+        if let Some(&existing) = env
+            .named_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(ev_name)
+        {
+            set_last_error(ERROR_ALREADY_EXISTS);
+            return existing as usize as *mut c_void;
+        }
+    }
     let h = env
         .threading
         .create_event(manual_reset != 0, initial_state != 0, &env.recorder);
+    if let Some(ev_name) = name_opt {
+        env.named_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(ev_name, h);
+    }
     set_last_error(0);
     h as usize as *mut c_void
 }
@@ -17868,6 +18026,286 @@ impl Drop for LinuxCliBatch7HooksGuard {
     }
 }
 
+fn cli8_hook_current_thread_stack_limits() -> (usize, usize) {
+    if let Some(teb) = unsafe { active_guest_teb_words() } {
+        // SAFETY: `teb` points to the current thread's `GuestTeb` NT_TIB words.
+        let high = unsafe { *teb.add(1) } as usize;
+        let low = unsafe { *teb.add(2) } as usize;
+        if high > low {
+            return (low, high);
+        }
+    }
+    let anchor = 0usize;
+    let sp = (&raw const anchor as usize) & !0xFFF;
+    (sp.saturating_sub(1024 * 1024), sp.saturating_add(64 * 1024))
+}
+
+fn cli8_hook_open_event_w(_access: u32, _inherit: i32, name: &str) -> Option<*mut c_void> {
+    let env = LinuxExecEnv::get_env()?;
+    let res = env
+        .named_events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(name)
+        .copied()
+        .map(|h| h as usize as *mut c_void);
+    res
+}
+
+fn cli8_hook_is_named_pipe_handle(handle: usize) -> bool {
+    cli6_hook_is_named_pipe_handle(handle as u64)
+}
+
+fn cli8_hook_create_directory_w(dir: &str) -> Result<(), u32> {
+    let env = LinuxExecEnv::get_env().ok_or(ERROR_ACCESS_DENIED)?;
+    let host = resolve_linux_path(&env, dir);
+    fs::create_dir(&host).map_err(|_| ERROR_ACCESS_DENIED)
+}
+
+fn cli8_hook_wait_on_address(
+    addr: *const c_void,
+    cmp_addr: *const c_void,
+    size: usize,
+    timeout_ms: u32,
+) -> bool {
+    unsafe { hle_wait_on_address(addr, cmp_addr, size, timeout_ms) != 0 }
+}
+
+fn cli8_hook_wake_address_single(addr: *const c_void) {
+    unsafe { hle_wake_by_address_single(addr) }
+}
+
+fn cli8_hook_wake_address_all(addr: *const c_void) {
+    unsafe { hle_wake_by_address_all(addr) }
+}
+
+fn cli8_hook_local_alloc(flags: u32, bytes: usize) -> *mut c_void {
+    unsafe { hle_local_alloc(flags, bytes) }
+}
+
+fn cli8_hook_local_free(ptr_val: *mut c_void) -> *mut c_void {
+    unsafe { hle_local_free(ptr_val) }
+}
+
+fn cli8_hook_global_lock(ptr_val: *mut c_void) -> *mut c_void {
+    unsafe { hle_global_lock(ptr_val) }
+}
+
+fn cli8_hook_global_size(ptr_val: *mut c_void) -> usize {
+    let sz = unsafe { hle_heap_size(ptr::null_mut(), 0, ptr_val) };
+    if sz == usize::MAX {
+        0
+    } else {
+        sz
+    }
+}
+
+fn cli8_hook_crt_open_wide(raw_path: &str, oflag: i32, _pmode: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    let acc = oflag & 0x0003;
+    let create = (oflag & 0x0100) != 0;
+    let trunc = (oflag & 0x0200) != 0;
+    let append = (oflag & 0x0008) != 0;
+    let excl = (oflag & 0x0400) != 0;
+    let mode = match (acc, create, trunc, append, excl) {
+        (0, false, false, false, _) => "r",
+        (2, false, false, false, _) => "r+",
+        (_, _, true, false, true) => "wx+",
+        (_, _, true, false, false) => "w+",
+        (_, _, _, true, true) => "ax+",
+        (_, _, _, true, false) => "a+",
+        (1, true, false, false, true) => "wx",
+        (1, true, false, false, false) => "w",
+        (2, true, false, false, true) => "wx+",
+        (2, true, false, false, false) => "w+",
+        _ => "r",
+    };
+    match open_crt_fd_by_path(&env, raw_path, mode) {
+        Ok(fd) => {
+            set_crt_errno(&env, 0);
+            fd
+        }
+        Err(err) => {
+            set_crt_errno(&env, err);
+            -1
+        }
+    }
+}
+
+fn cli8_hook_crt_lseek(fd: i32, offset: i32, origin: i32) -> i32 {
+    unsafe { hle_crt_lseeki64(fd, i64::from(offset), origin) as i32 }
+}
+
+fn cli8_hook_crt_commit(fd: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    if matches!(fd, 0..=2) {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        return 0;
+    }
+    let file_opt = env
+        .crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&fd)
+        .map(|e| Arc::clone(&e.file));
+    let Some(file_arc) = file_opt else {
+        set_crt_errno(&env, 9);
+        return -1;
+    };
+    let mut g = file_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = g.file.flush();
+    0
+}
+
+fn cli8_hook_crt_dup(fd: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    let entry_opt = env
+        .crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&fd)
+        .map(|e| (Arc::clone(&e.file), e.win_handle));
+    let Some((file_arc, win_handle)) = entry_opt else {
+        set_crt_errno(&env, 9);
+        return -1;
+    };
+    let new_fd = env.next_crt_fd.fetch_add(1, Ordering::Relaxed);
+    env.crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            new_fd,
+            CrtFdEntry {
+                file: file_arc,
+                win_handle,
+            },
+        );
+    new_fd
+}
+
+fn cli8_hook_crt_dup2(fd1: i32, fd2: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    if fd2 < 0 {
+        set_crt_errno(&env, 9);
+        return -1;
+    }
+    let entry_opt = env
+        .crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&fd1)
+        .map(|e| (Arc::clone(&e.file), e.win_handle));
+    let Some((file_arc, win_handle)) = entry_opt else {
+        set_crt_errno(&env, 9);
+        return -1;
+    };
+    if fd1 != fd2 {
+        env.crt_fds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                fd2,
+                CrtFdEntry {
+                    file: file_arc,
+                    win_handle,
+                },
+            );
+    }
+    0
+}
+
+fn cli8_hook_crt_fd_exists(fd: i32) -> bool {
+    LinuxExecEnv::get_env().is_some_and(|env| {
+        env.crt_fds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&fd)
+    })
+}
+
+fn cli8_hook_crt_wgetenv(name: &str) -> Option<*const u16> {
+    let env = LinuxExecEnv::get_env()?;
+    let val = env
+        .sys_services
+        .get_environment_variable(name, true, &env.recorder)
+        .or_else(|| std::env::var(name).ok())?;
+    let mut cache = env
+        .wgetenv_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = cache.entry(name.to_ascii_uppercase()).or_insert_with(|| {
+        let mut units: Vec<u16> = val.encode_utf16().collect();
+        units.push(0);
+        Pin::new(units.into_boxed_slice())
+    });
+    Some(entry.as_ptr())
+}
+
+fn cli8_hook_crt_wputenv(name: &str, value: Option<&str>) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    env.sys_services
+        .set_sandbox_env_var(name, value.unwrap_or_default().to_owned());
+    env.getenv_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(name);
+    env.wgetenv_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&name.to_ascii_uppercase());
+    0
+}
+
+fn cli8_hook_crt_set_errno(err: i32) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        set_crt_errno(&env, err);
+    }
+}
+
+static LINUX_CLI_BATCH8_HOOKS: al_hle::win64_os_ext::cli_batch8_ext::CliBatch8RuntimeHooks =
+    al_hle::win64_os_ext::cli_batch8_ext::CliBatch8RuntimeHooks {
+        current_thread_stack_limits: cli8_hook_current_thread_stack_limits,
+        open_event_w: cli8_hook_open_event_w,
+        create_directory_w: cli8_hook_create_directory_w,
+        is_named_pipe_handle: cli8_hook_is_named_pipe_handle,
+        wait_on_address: cli8_hook_wait_on_address,
+        wake_address_single: cli8_hook_wake_address_single,
+        wake_address_all: cli8_hook_wake_address_all,
+        local_alloc: cli8_hook_local_alloc,
+        local_free: cli8_hook_local_free,
+        global_lock: cli8_hook_global_lock,
+        global_size: cli8_hook_global_size,
+        crt_open_wide: cli8_hook_crt_open_wide,
+        crt_lseek: cli8_hook_crt_lseek,
+        crt_commit: cli8_hook_crt_commit,
+        crt_dup: cli8_hook_crt_dup,
+        crt_dup2: cli8_hook_crt_dup2,
+        crt_fd_exists: cli8_hook_crt_fd_exists,
+        crt_wgetenv: cli8_hook_crt_wgetenv,
+        crt_wputenv: cli8_hook_crt_wputenv,
+        crt_set_errno: cli8_hook_crt_set_errno,
+    };
+
+struct LinuxCliBatch8HooksGuard;
+impl Drop for LinuxCliBatch8HooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::cli_batch8_ext::set_runtime_hooks(None);
+    }
+}
+
 /// Maps a read-only `KUSER_SHARED_DATA` page at Windows fixed VA `0x7FFE0000`
 /// for runtimes (such as Go) that read `InterruptTime` / `SystemTime` directly.
 fn map_kuser_shared_data() -> Option<LinuxVmMapping> {
@@ -18077,7 +18515,8 @@ pub(super) fn run_native_linux64(
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
     if let Some(ref dir) = exe_dir {
-        let _ = vfs.mount_root("T:\\", dir);
+        let mount_root = detect_bin_layout_root(dir).unwrap_or_else(|| dir.clone());
+        let _ = vfs.mount_root("T:\\", &mount_root);
     }
     let sandbox_c_root = create_sandbox_c_root().ok();
     if let Some(ref c_root) = sandbox_c_root {
@@ -18366,6 +18805,8 @@ pub(super) fn run_native_linux64(
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -18382,6 +18823,8 @@ pub(super) fn run_native_linux64(
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(if tls_template.is_some() { 1 } else { 0 }),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -18429,7 +18872,8 @@ pub(super) fn run_native_linux64(
             );
     }
 
-    // 3. Emit RX counter thunks and bind EVERY PE64 IAT slot directly to `extern "win64"` HLE
+    // 3. Emit RX counter thunks and pre-prepare entry point; primary IAT binding with
+    // sidecar guest DLL loading runs inside the guest main thread once TEB/PEB/SIGSEGV bridge are live.
     let total_iat: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
     let mut thunk_arena =
         ExecutableThunkArena::new(((total_iat + PRE_EMIT_HLE_CATALOG.len() + 16) * 48).max(8192))?;
@@ -18447,84 +18891,6 @@ pub(super) fn run_native_linux64(
         }
     }
 
-    let mut resolved_total = 0usize;
-    let mut unresolved_list = Vec::new();
-    {
-        let mapped_slice = mapped.as_mut_slice()?;
-        for (desc_idx, desc) in pe.imports.iter().enumerate() {
-            if desc.first_thunk_rva == 0 && !desc.symbols.is_empty() {
-                return Err(AlError::parse(
-                    "runtime::external_exec",
-                    format!("import `{}` missing FirstThunk (IAT) RVA", desc.dll_name),
-                ));
-            }
-            for (sym_idx, sym) in desc.symbols.iter().enumerate() {
-                let sym_name = match sym {
-                    ImportSymbol::ByName { name, .. } => name.clone(),
-                    ImportSymbol::ByOrdinal(ord) => resolve_ordinal_symbol(&desc.dll_name, *ord)
-                        .map_or_else(|| format!("#{ord}"), str::to_owned),
-                };
-                let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
-                let slot_off = slot_rva as usize;
-                let slot_dst = mapped_slice
-                    .get_mut(slot_off..slot_off + 8)
-                    .ok_or_else(|| {
-                        AlError::parse(
-                            "runtime::external_exec",
-                            format!("IAT slot 0x{slot_rva:08x} out of bounds"),
-                        )
-                    })?;
-
-                match resolve_import_address_for_linux(
-                    &env,
-                    &desc.dll_name,
-                    &sym_name,
-                    &mut thunk_arena,
-                    false,
-                ) {
-                    Ok((addr, is_data)) => {
-                        if is_data {
-                            if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
-                                if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
-                                    sb.kind = ExternalSymbolBindingKind::HostForwardedData;
-                                }
-                            }
-                        }
-                        slot_dst.copy_from_slice(&addr.to_le_bytes());
-                        resolved_total += 1;
-                    }
-                    Err(missing) => {
-                        unresolved_list.push(missing);
-                    }
-                }
-            }
-        }
-    }
-
-    if !unresolved_list.is_empty() {
-        return Err(AlError::new(
-            ErrorKind::Unsupported,
-            "runtime::external_exec",
-            format!(
-                "{} unresolved Linux PE64 imports: {}",
-                unresolved_list.len(),
-                unresolved_list.join(", ")
-            ),
-        ));
-    }
-
-    // 4. Enforce strict W^X across both thunk arena and PE64 image (`PROT_READ | PROT_EXEC` / `RO` / `RW`)
-    thunk_arena.finalize_rx()?;
-    mapped.finalize_wx_protections(Some(&recorder))?;
-    let wx_violations = count_linux_wx_violations(&mapped, &thunk_arena);
-    if wx_violations > 0 {
-        return Err(AlError::new(
-            ErrorKind::PolicyViolation,
-            "runtime::external_exec",
-            format!("Linux W^X verification failed with {wx_violations} violations"),
-        ));
-    }
-
     let entry_addr = mapped.entry_point_addr().ok_or_else(|| {
         AlError::invalid_input(
             "runtime::external_exec",
@@ -18532,7 +18898,7 @@ pub(super) fn run_native_linux64(
         )
     })?;
 
-    // 5. Install ACTIVE_ENV + OS extension / CRT hooks + SIGSEGV/SIGBUS bridge + execute guest main thread with GuestTeb
+    // 4. Install ACTIVE_ENV + OS extension / CRT hooks + SIGSEGV/SIGBUS bridge + execute guest main thread with GuestTeb
     struct OsExtRuntimeGuard;
     impl Drop for OsExtRuntimeGuard {
         fn drop(&mut self) {
@@ -18543,6 +18909,7 @@ pub(super) fn run_native_linux64(
             os_ext.cli_batch_ext.reset();
             os_ext.cli_batch2_ext.reset();
             os_ext.cli_batch7_ext.reset();
+            os_ext.cli_batch8_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -18557,6 +18924,8 @@ pub(super) fn run_native_linux64(
     os_ext.alacritty_ext.reset();
     os_ext.cli_batch_ext.reset();
     os_ext.cli_batch2_ext.reset();
+    os_ext.cli_batch7_ext.reset();
+    os_ext.cli_batch8_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));
@@ -18630,6 +18999,8 @@ pub(super) fn run_native_linux64(
     let _cli_batch6_hooks_guard = LinuxCliBatch6HooksGuard;
     al_hle::win64_os_ext::cli_batch7_ext::set_runtime_hooks(Some(&LINUX_CLI_BATCH7_HOOKS));
     let _cli_batch7_hooks_guard = LinuxCliBatch7HooksGuard;
+    al_hle::win64_os_ext::cli_batch8_ext::set_runtime_hooks(Some(&LINUX_CLI_BATCH8_HOOKS));
+    let _cli_batch8_hooks_guard = LinuxCliBatch8HooksGuard;
     let _kuser_shared_guard = map_kuser_shared_data();
     let _extended_peb_guard = unsafe { install_extended_peb_params(&peb, &env) };
     let _signal_bridge = GuestSignalBridge::install()?;
@@ -18641,16 +19012,154 @@ pub(super) fn run_native_linux64(
     let run_env = Arc::clone(&env);
     let run_peb = Arc::clone(&peb);
     let run_tls = tls_template;
+    let pe_imports = pe.imports.clone();
+    struct GuestMainSpawnOutput {
+        thread_exit_code: u32,
+        resolved_total: usize,
+        wx_violations: u64,
+        data_slots: Vec<(usize, usize)>,
+        _mapped: MappedPe64Image,
+        _thunk_arena: ExecutableThunkArena,
+        _sidecar_arena: Option<ExecutableThunkArena>,
+    }
+
     let join_res = std::thread::Builder::new()
         .name("al-linux-pe64-main".to_owned())
-        .spawn(move || -> Result<u32, AlError> {
+        .spawn(move || -> Result<GuestMainSpawnOutput, AlError> {
             let _guest_thread = GuestThreadGuard::enter(&run_env.input_runtime, true);
             let _teb = GuestTeb::install_with_context(Some(run_peb), run_tls.as_ref())?;
+
+            let mut resolved_total = 0usize;
+            let mut unresolved_list = Vec::new();
+            let mut pending_guest_slots: Vec<(usize, usize, String, String, usize)> = Vec::new();
+            let mut data_slots = Vec::new();
+            {
+                let mapped_slice = mapped.as_mut_slice()?;
+                for (desc_idx, desc) in pe_imports.iter().enumerate() {
+                    if desc.first_thunk_rva == 0 && !desc.symbols.is_empty() {
+                        return Err(AlError::parse(
+                            "runtime::external_exec",
+                            format!("import `{}` missing FirstThunk (IAT) RVA", desc.dll_name),
+                        ));
+                    }
+                    for (sym_idx, sym) in desc.symbols.iter().enumerate() {
+                        let sym_name = match sym {
+                            ImportSymbol::ByName { name, .. } => name.clone(),
+                            ImportSymbol::ByOrdinal(ord) => {
+                                resolve_ordinal_symbol(&desc.dll_name, *ord)
+                                    .map_or_else(|| format!("#{ord}"), str::to_owned)
+                            }
+                        };
+                        let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
+                        let slot_off = slot_rva as usize;
+                        let slot_dst =
+                            mapped_slice
+                                .get_mut(slot_off..slot_off + 8)
+                                .ok_or_else(|| {
+                                    AlError::parse(
+                                        "runtime::external_exec",
+                                        format!("IAT slot 0x{slot_rva:08x} out of bounds"),
+                                    )
+                                })?;
+
+                        match resolve_import_address_for_linux(
+                            &run_env,
+                            &desc.dll_name,
+                            &sym_name,
+                            &mut thunk_arena,
+                            false,
+                        ) {
+                            Ok((addr, is_data)) => {
+                                if is_data {
+                                    data_slots.push((desc_idx, sym_idx));
+                                }
+                                slot_dst.copy_from_slice(&addr.to_le_bytes());
+                                resolved_total += 1;
+                            }
+                            Err(_) => {
+                                pending_guest_slots.push((
+                                    desc_idx,
+                                    sym_idx,
+                                    desc.dll_name.clone(),
+                                    sym_name,
+                                    slot_off,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // Finalize all primary HLE thunks to RX BEFORE loading sidecar guest DLLs whose
+            // DllMain may invoke shared thunks from `env.hle_thunks`.
+            thunk_arena.finalize_rx()?;
+
+            let sidecar_arena = if !pending_guest_slots.is_empty() {
+                let mut sa = ExecutableThunkArena::new(4096)?;
+                let mapped_slice = mapped.as_mut_slice()?;
+                for (desc_idx, sym_idx, dll_name, sym_name, slot_off) in pending_guest_slots {
+                    match resolve_import_address_for_linux(
+                        &run_env, &dll_name, &sym_name, &mut sa, true,
+                    ) {
+                        Ok((addr, is_data)) => {
+                            if is_data {
+                                data_slots.push((desc_idx, sym_idx));
+                            }
+                            let slot_dst = mapped_slice
+                                .get_mut(slot_off..slot_off + 8)
+                                .ok_or_else(|| {
+                                    AlError::parse(
+                                        "runtime::external_exec",
+                                        "IAT slot out of bounds during sidecar binding".to_owned(),
+                                    )
+                                })?;
+                            slot_dst.copy_from_slice(&addr.to_le_bytes());
+                            resolved_total += 1;
+                        }
+                        Err(missing) => {
+                            unresolved_list.push(missing);
+                        }
+                    }
+                }
+                sa.finalize_rx()?;
+                Some(sa)
+            } else {
+                None
+            };
+            if !unresolved_list.is_empty() {
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "runtime::external_exec",
+                    format!(
+                        "{} unresolved Linux PE64 imports: {}",
+                        unresolved_list.len(),
+                        unresolved_list.join(", ")
+                    ),
+                ));
+            }
+            mapped.finalize_wx_protections(Some(&run_env.recorder))?;
+            let wx_violations = count_linux_wx_violations(&mapped, &thunk_arena);
+            if wx_violations > 0 {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "runtime::external_exec",
+                    format!("Linux W^X verification failed with {wx_violations} violations"),
+                ));
+            }
+
             unsafe {
                 run_tls_callbacks(&run_env.tls_callback_vas, run_env.guest_base, 1);
             }
             let outcome = unsafe { call_win64_with_exit_guard(entry_addr, 0) };
-            Ok(run_env.finish_main(outcome))
+            DLL_TLS_BLOCKS.with(|b| b.borrow_mut().clear());
+            Ok(GuestMainSpawnOutput {
+                thread_exit_code: run_env.finish_main(outcome),
+                resolved_total,
+                wx_violations,
+                data_slots,
+                _mapped: mapped,
+                _thunk_arena: thunk_arena,
+                _sidecar_arena: sidecar_arena,
+            })
         });
 
     let thread_ret = match join_res {
@@ -18700,7 +19209,22 @@ pub(super) fn run_native_linux64(
     drop(active_guest);
     drop(_os_ext_guard);
 
-    let thread_exit_code = thread_ret?;
+    let GuestMainSpawnOutput {
+        thread_exit_code,
+        resolved_total,
+        wx_violations,
+        data_slots,
+        _mapped: mapped,
+        _thunk_arena: thunk_arena,
+        _sidecar_arena: sidecar_arena,
+    } = thread_ret?;
+    for (desc_idx, sym_idx) in data_slots {
+        if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
+            if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
+                sb.kind = ExternalSymbolBindingKind::HostForwardedData;
+            }
+        }
+    }
     let guest_exit_code = if env.guest_exited.load(Ordering::Acquire) {
         env.guest_exit_code.load(Ordering::Acquire)
     } else {
@@ -18795,6 +19319,7 @@ pub(super) fn run_native_linux64(
     drop(env);
     drop(seh_dispatch_guard);
     drop(seh_table);
+    drop(sidecar_arena);
     drop(mapped);
     drop(thunk_arena);
 

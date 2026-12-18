@@ -705,6 +705,44 @@ impl Advapi32State {
         }
     }
 
+    /// `RegDeleteKeyW` / `RegDeleteKeyExW` removing an empty leaf subkey.
+    pub fn reg_delete_key(
+        &self,
+        hkey: usize,
+        subkey: Option<&str>,
+        recorder: Option<&FlightRecorder>,
+    ) -> u32 {
+        let Some(sub) = subkey.filter(|s| !s.is_empty()) else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        let mut guard = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((hive, mut path)) = guard.resolve_handle(hkey) else {
+            return ERROR_INVALID_HANDLE;
+        };
+        path.extend(split_subkey_path(Some(sub)));
+        let Some((leaf, parent_path)) = path.split_last() else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        let Some(parent) = guard.get_node_mut(hive, parent_path) else {
+            return ERROR_FILE_NOT_FOUND;
+        };
+        let leaf_key = leaf.to_ascii_lowercase();
+        let Some(target) = parent.subkeys.get(&leaf_key) else {
+            return ERROR_FILE_NOT_FOUND;
+        };
+        if parent.read_only || target.read_only || !target.subkeys.is_empty() {
+            return ERROR_ACCESS_DENIED;
+        }
+        parent.subkeys.remove(&leaf_key);
+        if let Some(rec) = recorder {
+            rec.record_hle_call(ADVAPI32_DLL, "RegDeleteKeyW", HleCallDisposition::Handled);
+        }
+        ERROR_SUCCESS
+    }
+
     /// `RegDeleteTreeW` removing all subkeys and values of `hkey` (or `subkey` under `hkey`).
     pub fn reg_delete_tree(
         &self,

@@ -2261,15 +2261,24 @@ pub fn format_ucrt_printf_safe(fmt: &str, args: &[SafePrintfArg]) -> String {
         idx: 0,
         written_counts: Vec::new(),
     };
-    format_ucrt_printf_impl(fmt, &mut src)
+    format_ucrt_printf_impl(fmt, &mut src, false)
 }
 
 pub(super) unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
     let mut src = GuestVaListSource { ap, idx: 0 };
-    format_ucrt_printf_impl(fmt, &mut src)
+    format_ucrt_printf_impl(fmt, &mut src, false)
 }
 
-fn format_ucrt_printf_impl<S: PrintfArgSource>(fmt: &str, src: &mut S) -> String {
+pub(super) unsafe fn format_ucrt_wprintf(fmt: &str, ap: *const u64) -> String {
+    let mut src = GuestVaListSource { ap, idx: 0 };
+    format_ucrt_printf_impl(fmt, &mut src, true)
+}
+
+fn format_ucrt_printf_impl<S: PrintfArgSource>(
+    fmt: &str,
+    src: &mut S,
+    wide_default: bool,
+) -> String {
     use std::fmt::Write as _;
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len().saturating_add(32));
@@ -2357,6 +2366,7 @@ fn format_ucrt_printf_impl<S: PrintfArgSource>(fmt: &str, src: &mut S) -> String
 
         let mut is_64 = false;
         let mut is_long = false;
+        let mut is_short = false;
         if bytes.get(i..i + 3) == Some(b"I64") {
             is_64 = true;
             i += 3;
@@ -2370,6 +2380,7 @@ fn format_ucrt_printf_impl<S: PrintfArgSource>(fmt: &str, src: &mut S) -> String
                         l_count += 1;
                         is_long = true;
                     }
+                    b'h' => is_short = true,
                     b'z' | b't' | b'j' | b'I' => is_64 = true,
                     _ => {}
                 }
@@ -2392,7 +2403,11 @@ fn format_ucrt_printf_impl<S: PrintfArgSource>(fmt: &str, src: &mut S) -> String
         }
 
         if matches!(spec, b's' | b'S') {
-            let is_wide = (spec == b'S') || (spec == b's' && is_long);
+            let is_wide = if wide_default {
+                (spec == b's' && !is_short) || (spec == b'S' && is_long)
+            } else {
+                (spec == b'S' && !is_short) || (spec == b's' && is_long)
+            };
             let max_chars = precision
                 .unwrap_or(MAX_PRINTF_PRECISION)
                 .min(MAX_PRINTF_PRECISION);
@@ -3452,7 +3467,20 @@ mod tests {
 
     #[test]
     fn stdio_common_printf_fullpath_stat_time_and_signal() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _g = TEST_LOCK.lock().unwrap();
+        struct SignalHandlerGuard;
+        impl Drop for SignalHandlerGuard {
+            fn drop(&mut self) {
+                default_os_ext()
+                    .ucrt_cli_ext
+                    .signal_handlers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&SIG_INT);
+            }
+        }
+        let _sig_guard = SignalHandlerGuard;
         let mut out = [0u8; 64];
         let args = [3u64, c"abcdef".as_ptr() as u64, 42u64];
         let n = unsafe {

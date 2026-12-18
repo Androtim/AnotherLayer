@@ -1829,6 +1829,8 @@ fn forwarder_load_library_get_proc_address_and_debug_id() {
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -1845,6 +1847,8 @@ fn forwarder_load_library_get_proc_address_and_debug_id() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -2277,6 +2281,8 @@ pub(super) fn xinput_catalog_fixture(
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -2293,6 +2299,8 @@ pub(super) fn xinput_catalog_fixture(
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -2819,6 +2827,8 @@ fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -2835,6 +2845,8 @@ fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -3444,6 +3456,8 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -3460,6 +3474,8 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -3844,6 +3860,8 @@ fn linux64_wininet_resolves_thunks_and_invokes_offline_lifecycle() {
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -3860,6 +3878,8 @@ fn linux64_wininet_resolves_thunks_and_invokes_offline_lifecycle() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -4259,6 +4279,8 @@ fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -4275,6 +4297,8 @@ fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -4693,6 +4717,8 @@ fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecyc
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -4709,6 +4735,8 @@ fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecyc
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -5137,6 +5165,8 @@ fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -5153,6 +5183,8 @@ fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -6402,6 +6434,8 @@ fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         window_long_ptrs: Mutex::new(BTreeMap::new()),
         dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
         getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -6418,6 +6452,8 @@ fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -7365,4 +7401,106 @@ fn linux64_cli_batch7_hooks_rwx_jit_flip_and_stdio_sentinels() {
     unregister_rwx_range(map.base_addr(), map.base_addr() + PAGE_SIZE as u64);
     clear_all_rwx_ranges();
     assert_eq!(unregister_guest_veh(vh), 1);
+}
+
+#[test]
+fn linux64_detect_bin_layout_root_distinguishes_toolchain_roots() {
+    let base = std::env::temp_dir().join(format!("al_detect_bin_root_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+
+    let go_root = base.join("go");
+    let go_bin = go_root.join("bin");
+    fs::create_dir_all(&go_bin).expect("mkdir go/bin");
+    fs::write(go_root.join("go.env"), "GOTOOLCHAIN=auto\n").expect("write go.env");
+    assert_eq!(
+        detect_bin_layout_root(&go_bin).as_deref(),
+        Some(go_root.as_path())
+    );
+
+    let src_pkg_root = base.join("sdk");
+    let src_pkg_bin = src_pkg_root.join("bin");
+    fs::create_dir_all(&src_pkg_bin).expect("mkdir sdk/bin");
+    fs::create_dir_all(src_pkg_root.join("src")).expect("mkdir sdk/src");
+    fs::create_dir_all(src_pkg_root.join("pkg")).expect("mkdir sdk/pkg");
+    assert_eq!(
+        detect_bin_layout_root(&src_pkg_bin).as_deref(),
+        Some(src_pkg_root.as_path())
+    );
+
+    let plain_bin = base.join("plain").join("bin");
+    fs::create_dir_all(&plain_bin).expect("mkdir plain/bin");
+    assert_eq!(detect_bin_layout_root(&plain_bin), None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn linux64_dll_tls_block_copies_template_and_zero_fills_tail() {
+    let tmpl = crate::linux_abi::GuestStaticTlsTemplate {
+        tls_index: 1,
+        template_data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        zero_fill_bytes: 12,
+        alignment: 32,
+    };
+    let block = DllTlsBlock::allocate(&tmpl).expect("allocate DllTlsBlock");
+    let addr = block.addr();
+    assert_eq!(addr % 32, 0);
+    let slice = unsafe { std::slice::from_raw_parts(addr as usize as *const u8, 16) };
+    assert_eq!(&slice[0..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert!(slice[4..16].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn linux64_cli_batch8_hooks_stack_alloc_and_pipes() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _sig_lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("al_cli8_hooks_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let (low, high) = cli8_hook_current_thread_stack_limits();
+    assert!(high > low);
+
+    assert!(cli8_hook_is_named_pipe_handle(STD_OUTPUT_SENTINEL as usize));
+    assert!(!cli8_hook_is_named_pipe_handle(0));
+
+    let mem = cli8_hook_local_alloc(0x40, 24);
+    assert!(!mem.is_null());
+    assert_eq!(cli8_hook_global_lock(mem), mem);
+    assert!(cli8_hook_global_size(mem) >= 24);
+    assert!(cli8_hook_local_free(mem).is_null());
+
+    assert_eq!(cli8_hook_crt_wputenv("AL_TEST_CLI8", Some("hello_cli8")), 0);
+    let wptr = cli8_hook_crt_wgetenv("AL_TEST_CLI8").expect("wgetenv hit");
+    let mut len = 0usize;
+    unsafe {
+        while *wptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(wptr, len));
+        assert_eq!(s, "hello_cli8");
+    }
+
+    drop(_active_guard);
+    drop(env);
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -1885,6 +1885,7 @@ mod tests {
 
     #[test]
     fn uv_ext_credentials_roundtrip_and_free() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = UV_EXT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1951,6 +1952,7 @@ mod tests {
 
     #[test]
     fn uv_ext_nt_file_afd_locks_hardlink_and_binary_type() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = UV_EXT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2148,6 +2150,7 @@ mod tests {
 
     #[test]
     fn uv_ext_wsa_ioctl_and_wsa_send_on_sandbox() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = UV_EXT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2231,9 +2234,17 @@ mod tests {
 
     #[test]
     fn uv_ext_file_lock_key_isolation_and_close_cleanup() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = UV_EXT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct HooksResetGuard;
+        impl Drop for HooksResetGuard {
+            fn drop(&mut self) {
+                default_os_ext().uv_ext.reset();
+                set_runtime_hooks(None);
+            }
+        }
         static HOOKS: UvExtRuntimeHooks = UvExtRuntimeHooks {
             resolve_host_path: |_| None,
             open_file_handle: |_, _, _| Err(5),
@@ -2251,6 +2262,7 @@ mod tests {
         let os_ext = default_os_ext();
         os_ext.uv_ext.reset();
         set_runtime_hooks(Some(&HOOKS));
+        let _hooks_guard = HooksResetGuard;
         assert!(os_ext
             .uv_ext
             .lock_file_range(0x5101usize as *mut c_void, 0x4000_0010, 510, true));
@@ -2269,7 +2281,5 @@ mod tests {
         assert!(os_ext
             .uv_ext
             .lock_file_range(0x5102usize as *mut c_void, 0x4000_0010, 510, true));
-        os_ext.uv_ext.reset();
-        set_runtime_hooks(None);
     }
 }

@@ -2010,6 +2010,14 @@ mod tests {
 
     #[test]
     fn crt_stdio_fopen_s_fseek_ftell_fgets_feof_ferror_wstat64_and_cwd() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        struct DetachGuard;
+        impl Drop for DetachGuard {
+            fn drop(&mut self) {
+                default_os_ext().detach_runtime_hooks();
+            }
+        }
+        let _detach_guard = DetachGuard;
         let temp_dir =
             std::env::temp_dir().join(format!("al_crt_gdi_ext_test_{}", std::process::id()));
         let sub_dir = temp_dir.join("sub");
@@ -2088,6 +2096,7 @@ mod tests {
 
     #[test]
     fn gdi32_dc_dib_section_bitblt_delete_object_and_text_extent() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let base_dcs = default_os_ext().crt_gdi.live_gdi_dc_count();
         let base_bmps = default_os_ext().crt_gdi.live_gdi_bitmap_count();
 

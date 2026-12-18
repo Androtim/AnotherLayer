@@ -200,6 +200,13 @@ impl CliBatch3State {
             .clear();
     }
 
+    pub(super) fn register_mib_table(&self, addr: usize, buf: Box<[u64]>) {
+        self.mib_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(addr, buf);
+    }
+
     fn set_last_error(&self, err: u32) {
         self.last_error_fallback.store(err, Ordering::Release);
         if let Some(hook) = *self
@@ -2028,6 +2035,7 @@ mod tests {
 
     #[test]
     fn cli_batch3_pdh_sid_env_and_crt_behavior() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         default_os_ext().cli_batch3_ext.reset();
 
         unsafe {
@@ -2100,6 +2108,7 @@ mod tests {
 
     #[test]
     fn entry147_extended_module_exports_classify_resolve_and_behave() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let extra_pairs = [
             ("kernel32.dll", "GetTimeZoneInformationForYear"),
             ("kernel32.dll", "SetInformationJobObject"),

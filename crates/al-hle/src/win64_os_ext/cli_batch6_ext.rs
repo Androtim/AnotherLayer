@@ -271,6 +271,14 @@ impl CliBatch6State {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = String::from(".");
     }
 
+    /// Returns the current sandboxed console title set via `SetConsoleTitleW`.
+    pub(super) fn get_console_title(&self) -> String {
+        self.console_title
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Pushes raw 20-byte `INPUT_RECORD` slices into the virtual console input buffer.
     pub fn push_console_input_records(&self, bytes: &[u8]) {
         let mut q = self
@@ -1872,6 +1880,7 @@ mod tests {
 
     #[test]
     fn cli_batch6_functional_helpers_and_sandbox_contracts() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = empty_console();
         unsafe {
             let st = &default_os_ext().cli_batch6_ext;
