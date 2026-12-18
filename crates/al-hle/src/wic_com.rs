@@ -3,10 +3,12 @@
 //! `IWICBitmapFrameDecode`, `IWICBitmapSource`, `IWICBitmap`, `IWICFormatConverter`,
 //! `IWICBitmapEncoder`, `IWICBitmapFrameEncode`)
 //! with zero-dependency pure-Rust BMP, TGA, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a,
-//! ICO/CUR, baseline TIFF, and lossless WebP (`VP8L`, RFC 9649) decoders plus BMP and PNG encoders.
+//! ICO/CUR, baseline TIFF, and WebP (`VP8L` lossless RFC 9649, `VP8 ` lossy RFC 6386,
+//! and `ALPH` alpha) decoders plus BMP and PNG encoders.
 //!
 //! Written strictly from public specifications (Microsoft `wincodec.h`, ITU-T T.81 JPEG,
 //! GIF87a/GIF89a, PNG 1.2, TIFF 6.0, Windows ICO/CUR, RFC 9649 WebP Lossless,
+//! RFC 6386 VP8 Data Format, WebP Container Specification,
 //! RFC 1950 zlib, RFC 1951 DEFLATE, Truevision TGA, Windows BMP) using Rust `std` only.
 
 #[path = "wic_webp.rs"]

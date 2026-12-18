@@ -1,16 +1,21 @@
-//! Pure-Rust WebP Lossless (`VP8L`, RFC 9649) decoder for WIC (`windowscodecs.dll`).
+//! Pure-Rust WebP decoder (`VP8L` lossless RFC 9649, `VP8 ` lossy RFC 6386,
+//! and `ALPH` alpha plane) for WIC (`windowscodecs.dll`).
 //!
 //! Zero external crates: uses Rust `std` plus shared helpers from `wic_com`.
 //!
-//! Written strictly from the public WebP Container Specification and RFC 9649
-//! (WebP Lossless Bitstream Specification).
+//! Written strictly from the public WebP Container Specification, RFC 9649
+//! (WebP Lossless Bitstream Specification), and RFC 6386 (VP8 Data Format and
+//! Decoding Guide).
 //!
 //! Supports:
 //! - Simple `VP8L` lossless WebP files.
-//! - Extended `VP8X` containers (safely skipping `ICCP`, `EXIF`, and `XMP ` metadata chunks).
-//! - Animated `ANIM` + `ANMF` multi-frame lossless WebP files (compositing frame
-//!   rectangles honoring `frame_x * 2`, `frame_y * 2`, alpha blending vs. overwrite,
-//!   and dispose-to-background flags, capped at 64 frames).
+//! - Simple `VP8 ` lossy keyframe WebP files (RFC 6386 via `wic_webp_vp8`).
+//! - Extended `VP8X` containers (with `ALPH` alpha channel, safely skipping
+//!   `ICCP`, `EXIF`, and `XMP ` metadata chunks).
+//! - Animated `ANIM` + `ANMF` multi-frame lossless and lossy WebP files
+//!   (including per-frame `ALPH`, compositing frame rectangles honoring
+//!   `frame_x * 2`, `frame_y * 2`, alpha blending vs. overwrite, and
+//!   dispose-to-background flags, capped at 64 frames).
 //! - Full RFC 9649 `VP8L` bitstream:
 //!   - Predictor transform (all 14 modes `0..=13`)
 //!   - Cross-color transform (`green_to_red`, `green_to_blue`, `red_to_blue`)
@@ -20,14 +25,16 @@
 //!   - Canonical prefix (Huffman) trees (simple 1/2-symbol and normal with RLE 16/17/18)
 //!   - Meta-prefix (entropy image) multi-group coding
 //!   - Spatially coded LZ77 back-references with RFC 9649 2D distance map
-//! - Lossy `VP8 ` streams honestly return `WINCODEC_ERR_UNSUPPORTEDOPERATION`
-//!   (Entry #199 implements lossless `VP8L` decoding only).
+//! - `ALPH` chunk decompression (raw method 0 and VP8L-compressed method 1)
+//!   and inverse filtering (none, horizontal, vertical, gradient).
+
+#[path = "wic_webp_vp8.rs"]
+mod wic_webp_vp8;
 
 use crate::d3d12_com::E_OUTOFMEMORY;
 use crate::wic_com::{
     validate_image_dims, DecodedImage, WicPixelFormat, GUID_CONTAINER_FORMAT_WEBP,
     WIC_MAX_DECODED_BYTES, WIC_MAX_INPUT_BYTES, WINCODEC_ERR_BADHEADER, WINCODEC_ERR_BADIMAGE,
-    WINCODEC_ERR_UNSUPPORTEDOPERATION,
 };
 
 /// Maximum number of frames accepted from an animated WebP stream.
@@ -1040,24 +1047,9 @@ fn decode_vp8l_image_data(
     Ok(pixels)
 }
 
-/// Decodes a raw `VP8L` chunk payload into `(width, height, bgra_pixels)`.
-fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
-    if payload.len() < 5 {
-        return Err(WINCODEC_ERR_BADHEADER);
-    }
-    let mut br = Vp8lBitReader::new(payload);
-    let sig = br.read_bits(8)? as u8;
-    if sig != VP8L_SIGNATURE {
-        return Err(WINCODEC_ERR_BADHEADER);
-    }
-    let width = br.read_bits(14)? + 1;
-    let height = br.read_bits(14)? + 1;
-    let _alpha_is_used = br.read_bit()?;
-    let version = br.read_bits(3)?;
-    if version != 0 {
-        return Err(WINCODEC_ERR_BADHEADER);
-    }
-    let out_bytes = validate_image_dims(width, height, 4)?;
+/// Decodes a VP8L image body (starting right after the 5-byte header) into ARGB `u32` pixels.
+fn decode_vp8l_body(br: &mut Vp8lBitReader<'_>, width: u32, height: u32) -> Result<Vec<u32>, i32> {
+    let _out_bytes = validate_image_dims(width, height, 4)?;
 
     let mut cur_width = width as usize;
     let h = height as usize;
@@ -1080,7 +1072,7 @@ fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
                 let bits = br.read_bits(3)? + 2;
                 let tx_width = div_round_up(cur_width, bits);
                 let tx_height = div_round_up(h, bits);
-                let data = decode_vp8l_image_data(&mut br, tx_width, tx_height, false)?;
+                let data = decode_vp8l_image_data(br, tx_width, tx_height, false)?;
                 transforms.push(Vp8lTransform::Predictor {
                     bits,
                     tx_width,
@@ -1091,7 +1083,7 @@ fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
                 let bits = br.read_bits(3)? + 2;
                 let tx_width = div_round_up(cur_width, bits);
                 let tx_height = div_round_up(h, bits);
-                let data = decode_vp8l_image_data(&mut br, tx_width, tx_height, false)?;
+                let data = decode_vp8l_image_data(br, tx_width, tx_height, false)?;
                 transforms.push(Vp8lTransform::CrossColor {
                     bits,
                     tx_width,
@@ -1103,7 +1095,7 @@ fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
             }
             3 => {
                 let color_table_size = br.read_bits(8)? as usize + 1;
-                let mut palette = decode_vp8l_image_data(&mut br, color_table_size, 1, false)?;
+                let mut palette = decode_vp8l_image_data(br, color_table_size, 1, false)?;
                 for i in 1..palette.len() {
                     palette[i] = add_pixels_mod256(palette[i], palette[i - 1]);
                 }
@@ -1128,7 +1120,7 @@ fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
         }
     }
 
-    let mut pixels = decode_vp8l_image_data(&mut br, cur_width, h, true)?;
+    let mut pixels = decode_vp8l_image_data(br, cur_width, h, true)?;
 
     // Apply transforms in reverse order.
     for transform in transforms.into_iter().rev() {
@@ -1166,6 +1158,28 @@ fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
     if cur_width != width as usize || pixels.len() != (width as usize) * h {
         return Err(WINCODEC_ERR_BADIMAGE);
     }
+    Ok(pixels)
+}
+
+/// Decodes a raw `VP8L` chunk payload into `(width, height, bgra_pixels)`.
+fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
+    if payload.len() < 5 {
+        return Err(WINCODEC_ERR_BADHEADER);
+    }
+    let mut br = Vp8lBitReader::new(payload);
+    let sig = br.read_bits(8)? as u8;
+    if sig != VP8L_SIGNATURE {
+        return Err(WINCODEC_ERR_BADHEADER);
+    }
+    let width = br.read_bits(14)? + 1;
+    let height = br.read_bits(14)? + 1;
+    let _alpha_is_used = br.read_bit()?;
+    let version = br.read_bits(3)?;
+    if version != 0 {
+        return Err(WINCODEC_ERR_BADHEADER);
+    }
+    let out_bytes = validate_image_dims(width, height, 4)?;
+    let pixels = decode_vp8l_body(&mut br, width, height)?;
 
     // Convert ARGB u32 pixels to tightly packed WIC BGRA32 bytes.
     let mut bgra = Vec::with_capacity(out_bytes);
@@ -1181,6 +1195,117 @@ fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
     }
 
     Ok((width, height, bgra))
+}
+
+// ---- ALPH Chunk Decoder (WebP Container Specification) ----
+
+fn unfilter_alpha(alpha: &mut [u8], width: usize, height: usize, filter: u8) -> Result<(), i32> {
+    match filter {
+        0 => Ok(()),
+        1 => {
+            // Horizontal filter: left neighbor, or top neighbor at column 0.
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    if x == 0 && y == 0 {
+                        continue;
+                    }
+                    let pred = if x == 0 {
+                        alpha[row - width]
+                    } else {
+                        alpha[row + x - 1]
+                    };
+                    alpha[row + x] = alpha[row + x].wrapping_add(pred);
+                }
+            }
+            Ok(())
+        }
+        2 => {
+            // Vertical filter: top neighbor, or left neighbor at row 0.
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    if x == 0 && y == 0 {
+                        continue;
+                    }
+                    let pred = if y == 0 {
+                        alpha[row + x - 1]
+                    } else {
+                        alpha[row - width + x]
+                    };
+                    alpha[row + x] = alpha[row + x].wrapping_add(pred);
+                }
+            }
+            Ok(())
+        }
+        3 => {
+            // Gradient filter: clamp(left + top - top_left, 0, 255).
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    if x == 0 && y == 0 {
+                        continue;
+                    }
+                    let pred = if y == 0 {
+                        alpha[row + x - 1]
+                    } else if x == 0 {
+                        alpha[row - width]
+                    } else {
+                        let l = i32::from(alpha[row + x - 1]);
+                        let t = i32::from(alpha[row - width + x]);
+                        let tl = i32::from(alpha[row - width + x - 1]);
+                        (l + t - tl).clamp(0, 255) as u8
+                    };
+                    alpha[row + x] = alpha[row + x].wrapping_add(pred);
+                }
+            }
+            Ok(())
+        }
+        _ => Err(WINCODEC_ERR_BADHEADER),
+    }
+}
+
+fn decode_alph_chunk(payload: &[u8], width: u32, height: u32) -> Result<Vec<u8>, i32> {
+    if payload.is_empty() {
+        return Err(WINCODEC_ERR_BADHEADER);
+    }
+    let header = payload[0];
+    let compression = header & 0x03;
+    let filter = (header >> 2) & 0x03;
+    let _preprocessing = (header >> 4) & 0x03;
+    let data = &payload[1..];
+    let count = pixel_count_checked(width as usize, height as usize)?;
+
+    let mut alpha = match compression {
+        0 => {
+            if data.len() < count {
+                return Err(WINCODEC_ERR_BADIMAGE);
+            }
+            data[..count].to_vec()
+        }
+        1 => {
+            // Per WebP Container Spec (RFC 9649 Section 2.7.2), VP8L-compressed ALPH
+            // omits the 5-byte VP8L header (implicit frame dimensions) and stores alpha
+            // values in the green channel.
+            let mut br = Vp8lBitReader::new(data);
+            let pixels = decode_vp8l_body(&mut br, width, height)?;
+            let mut plane = Vec::with_capacity(count);
+            for argb in pixels {
+                plane.push(((argb >> 8) & 0xFF) as u8);
+            }
+            plane
+        }
+        _ => return Err(WINCODEC_ERR_BADHEADER),
+    };
+
+    unfilter_alpha(&mut alpha, width as usize, height as usize, filter)?;
+    Ok(alpha)
+}
+
+fn apply_alpha_to_bgra(bgra: &mut [u8], alpha: &[u8]) {
+    for (px, &a) in bgra.chunks_exact_mut(4).zip(alpha.iter()) {
+        px[3] = a;
+    }
 }
 
 // ---- Animation Compositing Helpers ----
@@ -1278,6 +1403,7 @@ fn decode_anmf_payload(payload: &[u8], canvas_w: u32, canvas_h: u32) -> Result<A
 
     let mut pos = 16usize;
     let mut decoded_frame: Option<Vec<u8>> = None;
+    let mut pending_alpha: Option<&[u8]> = None;
     while pos < payload.len() {
         if pos + 8 > payload.len() {
             return Err(WINCODEC_ERR_BADHEADER);
@@ -1296,7 +1422,20 @@ fn decode_anmf_payload(payload: &[u8], canvas_w: u32, canvas_h: u32) -> Result<A
         pos = data_end.saturating_add(pad).min(payload.len());
 
         match fourcc {
-            b"VP8 " => return Err(WINCODEC_ERR_UNSUPPORTEDOPERATION),
+            b"ALPH" => {
+                pending_alpha = Some(chunk_data);
+            }
+            b"VP8 " => {
+                let (fw, fh, mut bgra) = wic_webp_vp8::decode_vp8_chunk(chunk_data)?;
+                if fw != frame_w || fh != frame_h {
+                    return Err(WINCODEC_ERR_BADIMAGE);
+                }
+                if let Some(alph_data) = pending_alpha.take() {
+                    let alpha = decode_alph_chunk(alph_data, fw, fh)?;
+                    apply_alpha_to_bgra(&mut bgra, &alpha);
+                }
+                decoded_frame = Some(bgra);
+            }
             b"VP8L" => {
                 let (fw, fh, bgra) = decode_vp8l_chunk(chunk_data)?;
                 if fw != frame_w || fh != frame_h {
@@ -1340,10 +1479,8 @@ fn make_decoded_image(width: u32, height: u32, pixels: Vec<u8>) -> DecodedImage 
     }
 }
 
-/// Decodes a WebP lossless (`VP8L`, `VP8X`, or `ANIM`/`ANMF`) byte stream into
-/// one or more `Bgra32` [`DecodedImage`] frames.
-///
-/// Lossy `VP8 ` streams return `WINCODEC_ERR_UNSUPPORTEDOPERATION`.
+/// Decodes a WebP (`VP8 `, `VP8L`, `VP8X` + `ALPH`, or `ANIM`/`ANMF`) byte stream
+/// into one or more `Bgra32` [`DecodedImage`] frames.
 pub fn decode_webp(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     if data.len() > WIC_MAX_INPUT_BYTES {
         return Err(E_OUTOFMEMORY);
@@ -1369,6 +1506,7 @@ pub fn decode_webp(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     let mut total_decoded_bytes = 0usize;
     let mut frames: Vec<DecodedImage> = Vec::new();
     let mut saw_anmf = false;
+    let mut pending_alpha: Option<&[u8]> = None;
 
     while pos < riff_end {
         if pos + 8 > riff_end {
@@ -1451,9 +1589,25 @@ pub fn decode_webp(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                     );
                 }
             }
+            b"ALPH" => {
+                pending_alpha = Some(chunk_data);
+            }
             b"VP8 " => {
-                // Entry #199 implements lossless VP8L only.
-                return Err(WINCODEC_ERR_UNSUPPORTEDOPERATION);
+                if saw_anmf {
+                    continue;
+                }
+                let (w, h, mut bgra) = wic_webp_vp8::decode_vp8_chunk(chunk_data)?;
+                if let Some((cw, ch, _)) = vp8x_canvas {
+                    if w != cw || h != ch {
+                        return Err(WINCODEC_ERR_BADIMAGE);
+                    }
+                }
+                if let Some(alph_data) = pending_alpha.take() {
+                    let alpha = decode_alph_chunk(alph_data, w, h)?;
+                    apply_alpha_to_bgra(&mut bgra, &alpha);
+                }
+                frames.push(make_decoded_image(w, h, bgra));
+                break;
             }
             b"VP8L" => {
                 if saw_anmf {
@@ -1768,8 +1922,17 @@ mod tests {
 
     #[test]
     fn lossy_vp8_returns_unsupported_and_malformed_inputs_do_not_panic() {
-        let lossy = wrap_riff_webp(&[(b"VP8 ", &[0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0])]);
-        assert_eq!(decode_webp(&lossy), Err(WINCODEC_ERR_UNSUPPORTEDOPERATION));
+        let trunc_lossy =
+            wrap_riff_webp(&[(b"VP8 ", &[0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0])]);
+        assert!(decode_webp(&trunc_lossy).is_err());
+
+        // Inter-frame VP8 tag (frame_type = 1) is not valid in WebP.
+        let inter_lossy =
+            wrap_riff_webp(&[(b"VP8 ", &[0x31, 0x01, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0])]);
+        assert_eq!(
+            decode_webp(&inter_lossy),
+            Err(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        );
 
         assert_eq!(decode_webp(b""), Err(WINCODEC_ERR_BADHEADER));
         assert_eq!(
@@ -1999,6 +2162,401 @@ mod tests {
             assert_eq!(rel_stm(stm2), 0);
             assert_eq!(rel(clsid_dec), 0);
 
+            assert_eq!(rel(factory), 0);
+        }
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn embedded_real_vp8_lossy_and_alph_wic_roundtrip() {
+        const EMBED_LOSSY_32X24_WEBP: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x0E, 0x01, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0x02, 0x01, 0x00, 0x00, 0xF0, 0x08, 0x00, 0x9D, 0x01, 0x2A, 0x20, 0x00,
+            0x18, 0x00, 0x3E, 0x91, 0x3A, 0x9A, 0x48, 0xA5, 0xA3, 0x22, 0xA1, 0x30, 0x18, 0x08,
+            0x00, 0xB0, 0x12, 0x09, 0x6C, 0x00, 0x9D, 0x32, 0x84, 0x74, 0x5F, 0x8A, 0x7E, 0x40,
+            0x72, 0x87, 0x38, 0x6B, 0x3B, 0xFC, 0x99, 0xFE, 0x01, 0xDA, 0x03, 0xCB, 0xB3, 0x39,
+            0x57, 0xFA, 0x06, 0xF2, 0xAF, 0xB0, 0x07, 0xA0, 0x07, 0xEA, 0x07, 0x5A, 0x78, 0x4A,
+            0x3D, 0x57, 0x65, 0x7B, 0xBA, 0x0D, 0xF8, 0x4F, 0x32, 0x63, 0x63, 0x0A, 0xDB, 0xF1,
+            0x12, 0x40, 0x00, 0xFE, 0xF9, 0x74, 0xF1, 0xEB, 0xFF, 0x8F, 0x66, 0x8F, 0x1F, 0xFB,
+            0x71, 0xE8, 0xA1, 0xFC, 0xCA, 0xB6, 0x1C, 0x97, 0x96, 0xD4, 0x4D, 0xF1, 0x36, 0x6D,
+            0x9A, 0xAF, 0xDD, 0xB9, 0xF2, 0xD7, 0x34, 0x2B, 0x0B, 0x4A, 0xFE, 0xF0, 0xE4, 0xC1,
+            0x30, 0x1F, 0x38, 0x9C, 0xBF, 0xA6, 0x67, 0x39, 0xC3, 0xC5, 0xF0, 0xC7, 0x6A, 0xF3,
+            0xDA, 0x9E, 0x9C, 0x14, 0xEB, 0x03, 0xF8, 0x10, 0x21, 0x69, 0x67, 0x70, 0xDA, 0xF3,
+            0x66, 0x3C, 0x1D, 0x4F, 0x76, 0x72, 0x51, 0x0E, 0x1A, 0x57, 0x7B, 0xFF, 0x76, 0x72,
+            0x51, 0x0E, 0x8F, 0xFB, 0xEF, 0x7A, 0x06, 0x0B, 0x51, 0x44, 0xFF, 0xFF, 0x62, 0x1E,
+            0x5F, 0xFD, 0xDB, 0x5F, 0xA0, 0xF6, 0xF4, 0xF5, 0x81, 0x14, 0xF8, 0x27, 0xB1, 0xF0,
+            0x5F, 0x2F, 0x07, 0x55, 0x5D, 0x39, 0x15, 0xA1, 0xB7, 0x5A, 0x81, 0x00, 0x48, 0x07,
+            0x45, 0xDA, 0xBB, 0x32, 0x8E, 0x46, 0x7B, 0x0B, 0xD1, 0xCF, 0xF9, 0x2F, 0x1C, 0x32,
+            0x4D, 0x3C, 0xFE, 0xFF, 0x81, 0xA5, 0xF4, 0xB8, 0xF0, 0x10, 0xEE, 0xAF, 0x6F, 0xBC,
+            0x76, 0xD4, 0xFF, 0x80, 0x36, 0xD3, 0x76, 0x76, 0xC2, 0x8B, 0xAF, 0x3E, 0xCD, 0xF3,
+            0xFD, 0x0A, 0xDC, 0xD7, 0xBF, 0xF9, 0xF5, 0x29, 0x3C, 0xC0, 0x00, 0x00,
+        ];
+        const EMBED_ALPH_LOSSY_32X24_WEBP: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0xBC, 0x01, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x58, 0x0A, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x17,
+            0x00, 0x00, 0x41, 0x4C, 0x50, 0x48, 0x85, 0x00, 0x00, 0x00, 0x05, 0x47, 0x40, 0x20,
+            0x08, 0xC1, 0x07, 0xFF, 0xA7, 0xEA, 0x46, 0x44, 0x44, 0x7A, 0x58, 0xE1, 0xB8, 0x91,
+            0x24, 0x45, 0xAA, 0x3D, 0xF0, 0x83, 0xFF, 0xFC, 0x67, 0x07, 0xA0, 0x7A, 0xC7, 0x01,
+            0x58, 0xFF, 0x4D, 0x38, 0xD5, 0xD4, 0xB8, 0x10, 0xD1, 0x7F, 0x85, 0x6D, 0xDB, 0x36,
+            0x76, 0x3A, 0xF9, 0xC9, 0x1A, 0xBD, 0xA6, 0x58, 0x76, 0xC3, 0x58, 0xD8, 0x4C, 0x64,
+            0x30, 0xE6, 0x36, 0x99, 0x99, 0x8C, 0x59, 0x93, 0x91, 0xC1, 0x2C, 0x7B, 0xF3, 0xCD,
+            0x60, 0x28, 0xBD, 0x25, 0x99, 0x34, 0x97, 0xEB, 0x3F, 0xA2, 0x86, 0xF6, 0x49, 0xC4,
+            0x51, 0x52, 0x31, 0x34, 0xB5, 0xDA, 0xD0, 0x64, 0x54, 0x61, 0x54, 0x35, 0x97, 0x64,
+            0x54, 0x29, 0x19, 0x51, 0x48, 0x1D, 0x09, 0x02, 0x9F, 0x0E, 0x00, 0xC0, 0xD7, 0x02,
+            0xA4, 0x3F, 0x73, 0x41, 0x53, 0x05, 0x17, 0xAC, 0x14, 0xE0, 0x7A, 0xC8, 0xCC, 0x84,
+            0xEF, 0x2D, 0x13, 0x00, 0x56, 0x50, 0x38, 0x20, 0x10, 0x01, 0x00, 0x00, 0xF0, 0x08,
+            0x00, 0x9D, 0x01, 0x2A, 0x20, 0x00, 0x18, 0x00, 0x3E, 0x91, 0x3A, 0x99, 0x49, 0x25,
+            0xA3, 0x22, 0x21, 0x30, 0x18, 0x08, 0x00, 0xB0, 0x12, 0x09, 0x6C, 0x00, 0x9D, 0x32,
+            0x84, 0x70, 0x37, 0x92, 0xFE, 0x40, 0x72, 0x86, 0xBD, 0xDE, 0xEE, 0xFF, 0x26, 0x7F,
+            0x80, 0x76, 0x80, 0xF2, 0xEC, 0xCE, 0x55, 0xFE, 0x81, 0xBC, 0xAB, 0xD6, 0x01, 0xFA,
+            0x81, 0xD6, 0x7A, 0x13, 0x27, 0x23, 0x42, 0x17, 0xF8, 0x98, 0xE4, 0xE6, 0x60, 0x2B,
+            0x4F, 0x3A, 0x66, 0x36, 0x95, 0x34, 0x44, 0x90, 0x00, 0xFE, 0xF7, 0xF0, 0x75, 0x23,
+            0xDF, 0xFD, 0x6E, 0xD1, 0xA3, 0x78, 0xE5, 0xAB, 0x30, 0xB2, 0x99, 0x7F, 0xC4, 0x05,
+            0x6B, 0x83, 0x97, 0xB0, 0xA8, 0x83, 0x66, 0x9D, 0xE8, 0x4C, 0xE8, 0xA3, 0x59, 0xFE,
+            0x1C, 0x68, 0x71, 0xA5, 0x35, 0xED, 0x71, 0xD6, 0x54, 0xFF, 0x67, 0xC8, 0x56, 0xE8,
+            0x89, 0xE1, 0x0A, 0xFF, 0xDE, 0x54, 0x11, 0xD4, 0x05, 0xA8, 0x6B, 0x5E, 0x5C, 0x8C,
+            0x1C, 0x95, 0xC0, 0x76, 0x50, 0x10, 0xB4, 0x9B, 0x63, 0x81, 0x17, 0xFD, 0x2E, 0x0A,
+            0x07, 0x47, 0x64, 0x76, 0x2C, 0x9C, 0x80, 0x17, 0x23, 0xE3, 0xEC, 0x74, 0x84, 0x60,
+            0xFE, 0xE8, 0xBD, 0x95, 0x8F, 0x3F, 0xEE, 0x75, 0x78, 0x78, 0x94, 0x84, 0xCF, 0x7F,
+            0xFD, 0x88, 0x79, 0x7F, 0xF7, 0x6D, 0x7E, 0x83, 0xDB, 0xD3, 0xD6, 0x04, 0x46, 0x21,
+            0x3D, 0x8F, 0xF3, 0x75, 0xD3, 0xBA, 0x01, 0xC8, 0xB9, 0x01, 0xB5, 0xDC, 0xB3, 0x2F,
+            0x97, 0x34, 0x15, 0x99, 0x62, 0x7B, 0x32, 0x8E, 0x41, 0xBA, 0xEC, 0xDB, 0x9B, 0x7D,
+            0x71, 0x54, 0x2F, 0xF7, 0x47, 0xC7, 0x5F, 0xC8, 0xB8, 0x7A, 0xC7, 0xFF, 0x8E, 0x37,
+            0xF2, 0xE0, 0x6D, 0xB7, 0x98, 0x50, 0x35, 0x35, 0x25, 0x76, 0xBA, 0x11, 0x9B, 0xD5,
+            0x19, 0xE2, 0x33, 0xE5, 0x99, 0xED, 0x31, 0x04, 0x7B, 0xFF, 0x9F, 0x7C, 0x79, 0x69,
+            0x28, 0x00, 0x00, 0x00,
+        ];
+
+        // 1. Simple lossy VP8 keyframe (32x24 SMPTE bars).
+        let (cont, frames) = decode_image_frames(EMBED_LOSSY_32X24_WEBP).expect("decode lossy VP8");
+        assert_eq!(cont, GUID_CONTAINER_FORMAT_WEBP);
+        assert_eq!(frames.len(), 1);
+        let img = &frames[0];
+        assert_eq!((img.width, img.height), (32, 24));
+        assert_eq!(img.format, WicPixelFormat::Bgra32);
+        let bar_samples: &[(usize, [u8; 4])] = &[
+            (2, [194, 189, 193, 255]),
+            (7, [191, 192, 5, 255]),
+            (11, [154, 200, 57, 255]),
+            (16, [3, 190, 186, 255]),
+            (20, [1, 191, 2, 255]),
+            (25, [189, 2, 190, 255]),
+            (29, [157, 16, 209, 255]),
+        ];
+        for &(x, exp_rgba) in bar_samples {
+            let off = (4 * 32 + x) * 4;
+            let got = &img.pixels[off..off + 4];
+            assert!(got[2].abs_diff(exp_rgba[0]) <= 1);
+            assert!(got[1].abs_diff(exp_rgba[1]) <= 1);
+            assert!(got[0].abs_diff(exp_rgba[2]) <= 1);
+            assert_eq!(got[3], exp_rgba[3]);
+        }
+
+        // Verify WIC pixel format conversions from decoded lossy VP8 image.
+        let rgba = img.convert(WicPixelFormat::Rgba32).expect("to Rgba32");
+        let rgb24 = img.convert(WicPixelFormat::Rgb24).expect("to Rgb24");
+        let bgr24 = img.convert(WicPixelFormat::Bgr24).expect("to Bgr24");
+        let off4 = (4 * 32 + 2) * 4;
+        let off3 = (4 * 32 + 2) * 3;
+        assert_eq!(
+            &rgba.pixels[off4..off4 + 3],
+            &[img.pixels[off4 + 2], img.pixels[off4 + 1], img.pixels[off4]]
+        );
+        assert_eq!(rgba.pixels[off4 + 3], 255);
+        assert_eq!(&rgb24.pixels[off3..off3 + 3], &rgba.pixels[off4..off4 + 3]);
+        assert_eq!(&bgr24.pixels[off3..off3 + 3], &img.pixels[off4..off4 + 3]);
+
+        // 2. VP8X + ALPH (VP8L-compressed, horizontal filter) + lossy VP8 (32x24).
+        let (cont_a, frames_a) =
+            decode_image_frames(EMBED_ALPH_LOSSY_32X24_WEBP).expect("decode VP8X+ALPH+VP8");
+        assert_eq!(cont_a, GUID_CONTAINER_FORMAT_WEBP);
+        assert_eq!(frames_a.len(), 1);
+        let imga = &frames_a[0];
+        assert_eq!((imga.width, imga.height), (32, 24));
+        let alpha_row0: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0];
+        let alpha_row12: &[u8] = &[192, 187, 183, 179, 175, 170, 166, 162];
+        let alpha_row23_end: &[u8] = &[255, 255, 255, 252, 248, 243, 239, 235];
+        for (x, &ea) in alpha_row0.iter().enumerate() {
+            assert_eq!(imga.pixels[x * 4 + 3], ea);
+        }
+        for (x, &ea) in alpha_row12.iter().enumerate() {
+            assert_eq!(imga.pixels[(12 * 32 + x) * 4 + 3], ea);
+        }
+        for (i, &ea) in alpha_row23_end.iter().enumerate() {
+            assert_eq!(imga.pixels[(23 * 32 + 24 + i) * 4 + 3], ea);
+        }
+
+        // 3. Raw uncompressed ALPH (method 0) across all 4 filter modes (0..=3).
+        let vp8_payload = &EMBED_LOSSY_32X24_WEBP[20..20 + 258];
+        let mut raw_alpha = vec![0u8; 32 * 24];
+        for y in 0..24usize {
+            for x in 0..32usize {
+                raw_alpha[y * 32 + x] = ((x * 7 + y * 9) & 0xFF) as u8;
+            }
+        }
+        for filter in 0u8..=3 {
+            let mut alph_chunk = Vec::with_capacity(1 + raw_alpha.len());
+            alph_chunk.push(filter << 2);
+            for y in 0..24usize {
+                for x in 0..32usize {
+                    let cur = raw_alpha[y * 32 + x];
+                    let pred = match filter {
+                        0 => 0,
+                        1 => {
+                            if x == 0 && y == 0 {
+                                0
+                            } else if x == 0 {
+                                raw_alpha[(y - 1) * 32]
+                            } else {
+                                raw_alpha[y * 32 + x - 1]
+                            }
+                        }
+                        2 => {
+                            if x == 0 && y == 0 {
+                                0
+                            } else if y == 0 {
+                                raw_alpha[x - 1]
+                            } else {
+                                raw_alpha[(y - 1) * 32 + x]
+                            }
+                        }
+                        _ => {
+                            if x == 0 && y == 0 {
+                                0
+                            } else if y == 0 {
+                                raw_alpha[x - 1]
+                            } else if x == 0 {
+                                raw_alpha[(y - 1) * 32]
+                            } else {
+                                let l = i32::from(raw_alpha[y * 32 + x - 1]);
+                                let t = i32::from(raw_alpha[(y - 1) * 32 + x]);
+                                let tl = i32::from(raw_alpha[(y - 1) * 32 + x - 1]);
+                                (l + t - tl).clamp(0, 255) as u8
+                            }
+                        }
+                    };
+                    alph_chunk.push(cur.wrapping_sub(pred));
+                }
+            }
+            let vp8x = make_vp8x(32, 24, 0x10);
+            let test_webp = wrap_riff_webp(&[
+                (b"VP8X", &vp8x),
+                (b"ALPH", &alph_chunk),
+                (b"VP8 ", vp8_payload),
+            ]);
+            let decoded = decode_webp(&test_webp).expect("decode uncompressed ALPH");
+            for (i, &ea) in raw_alpha.iter().enumerate() {
+                assert_eq!(decoded[0].pixels[i * 4 + 3], ea, "filter {filter} px {i}");
+            }
+        }
+
+        // 4. Animated ANIM/ANMF wrapping lossy VP8 and ALPH+VP8 frames.
+        let alph_payload = &EMBED_ALPH_LOSSY_32X24_WEBP[38..38 + 133];
+        let vp8a_payload = &EMBED_ALPH_LOSSY_32X24_WEBP[180..180 + 272];
+        let make_lossy_anmf = |alph: Option<&[u8]>, vp8: &[u8], no_blend: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0u32.to_le_bytes()[..3]);
+            out.extend_from_slice(&0u32.to_le_bytes()[..3]);
+            out.extend_from_slice(&31u32.to_le_bytes()[..3]);
+            out.extend_from_slice(&23u32.to_le_bytes()[..3]);
+            out.extend_from_slice(&100u32.to_le_bytes()[..3]);
+            out.push(if no_blend { 0x02 } else { 0x00 });
+            if let Some(a) = alph {
+                out.extend_from_slice(b"ALPH");
+                out.extend_from_slice(&(a.len() as u32).to_le_bytes());
+                out.extend_from_slice(a);
+                if (a.len() & 1) == 1 {
+                    out.push(0);
+                }
+            }
+            out.extend_from_slice(b"VP8 ");
+            out.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+            out.extend_from_slice(vp8);
+            if (vp8.len() & 1) == 1 {
+                out.push(0);
+            }
+            out
+        };
+        let anim_webp = wrap_riff_webp(&[
+            (b"VP8X", &make_vp8x(32, 24, 0x12)),
+            (b"ANIM", &[0, 0, 0, 255, 0, 0]),
+            (b"ANMF", &make_lossy_anmf(None, vp8_payload, true)),
+            (
+                b"ANMF",
+                &make_lossy_anmf(Some(alph_payload), vp8a_payload, true),
+            ),
+        ]);
+        let anim_frames = decode_webp(&anim_webp).expect("decode animated lossy WebP");
+        assert_eq!(anim_frames.len(), 2);
+        assert_eq!(anim_frames[0].pixels, img.pixels);
+        assert_eq!(anim_frames[1].pixels, imga.pixels);
+
+        // 5. End-to-end IWICImagingFactory decoding of lossy VP8 and VP8X+ALPH+VP8.
+        let _global_lock = lock_global_os_ext_for_test();
+        #[repr(C)]
+        struct MemStream {
+            vtbl: *const usize,
+            refs: u32,
+            data: Vec<u8>,
+            pos: usize,
+        }
+        unsafe extern "win64" fn stm_qi(
+            _this: *mut MemStream,
+            _riid: *const crate::d3d12_com::Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32 {
+            unsafe { *ppv = ptr::null_mut() };
+            crate::d3d12_com::E_NOINTERFACE
+        }
+        unsafe extern "win64" fn stm_addref(this: *mut MemStream) -> u32 {
+            unsafe {
+                (*this).refs += 1;
+                (*this).refs
+            }
+        }
+        unsafe extern "win64" fn stm_release(this: *mut MemStream) -> u32 {
+            unsafe {
+                (*this).refs -= 1;
+                let r = (*this).refs;
+                if r == 0 {
+                    drop(Box::from_raw(this));
+                }
+                r
+            }
+        }
+        unsafe extern "win64" fn stm_read(
+            this: *mut MemStream,
+            pv: *mut c_void,
+            cb: u32,
+            pcb_read: *mut u32,
+        ) -> i32 {
+            unsafe {
+                let s = &mut *this;
+                let rem = s.data.len().saturating_sub(s.pos);
+                let n = rem.min(cb as usize);
+                if n > 0 {
+                    ptr::copy_nonoverlapping(s.data.as_ptr().add(s.pos), pv.cast::<u8>(), n);
+                    s.pos += n;
+                }
+                if !pcb_read.is_null() {
+                    *pcb_read = n as u32;
+                }
+                S_OK
+            }
+        }
+        unsafe extern "win64" fn stm_write(
+            _this: *mut MemStream,
+            _pv: *const c_void,
+            _cb: u32,
+            _pcb: *mut u32,
+        ) -> i32 {
+            crate::d3d12_com::E_NOTIMPL
+        }
+        unsafe extern "win64" fn stm_seek(
+            this: *mut MemStream,
+            dlib_move: i64,
+            dw_origin: u32,
+            plib_new_pos: *mut u64,
+        ) -> i32 {
+            unsafe {
+                let s = &mut *this;
+                let base = match dw_origin {
+                    0 => 0i64,
+                    1 => s.pos as i64,
+                    2 => s.data.len() as i64,
+                    _ => return crate::d3d12_com::E_INVALIDARG,
+                };
+                let next = base.saturating_add(dlib_move).max(0) as usize;
+                s.pos = next.min(s.data.len());
+                if !plib_new_pos.is_null() {
+                    *plib_new_pos = s.pos as u64;
+                }
+                S_OK
+            }
+        }
+        let vtbl = Box::leak(Box::new([
+            stm_qi as *const () as usize,
+            stm_addref as *const () as usize,
+            stm_release as *const () as usize,
+            stm_read as *const () as usize,
+            stm_write as *const () as usize,
+            stm_seek as *const () as usize,
+        ]));
+        unsafe fn vslot<T: Copy>(obj: *mut c_void, idx: usize) -> T {
+            let vtbl = unsafe { *(obj as *const *const usize) };
+            let ptr = unsafe { *vtbl.add(idx) };
+            unsafe { std::mem::transmute_copy(&ptr) }
+        }
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+        type FnDecFromStream = unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const crate::d3d12_com::Guid,
+            u32,
+            *mut *mut c_void,
+        ) -> i32;
+        type FnGetFrame = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type FnGetSize = unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> i32;
+        type FnCopyPixels = unsafe extern "win64" fn(
+            *mut c_void,
+            *const crate::wic_com::WicRect,
+            u32,
+            u32,
+            *mut u8,
+        ) -> i32;
+
+        unsafe {
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                try_co_create_wic_factory(
+                    &CLSID_WIC_IMAGING_FACTORY,
+                    ptr::null_mut(),
+                    &IID_IWIC_IMAGING_FACTORY,
+                    &mut factory,
+                ),
+                Some(S_OK)
+            );
+            let rel: FnRelease = vslot(factory, 2);
+            let dec_from_stm: FnDecFromStream = vslot(factory, 4);
+
+            for (bytes, expected) in [
+                (EMBED_LOSSY_32X24_WEBP, &img.pixels),
+                (EMBED_ALPH_LOSSY_32X24_WEBP, &imga.pixels),
+            ] {
+                let stm: *mut c_void = Box::into_raw(Box::new(MemStream {
+                    vtbl: vtbl.as_ptr(),
+                    refs: 1,
+                    data: bytes.to_vec(),
+                    pos: 0,
+                }))
+                .cast();
+                let mut dec: *mut c_void = ptr::null_mut();
+                assert_eq!(dec_from_stm(factory, stm, ptr::null(), 0, &mut dec), S_OK);
+                let rel_stm: FnRelease = vslot(stm, 2);
+                assert_eq!(rel_stm(stm), 0);
+                let get_frame: FnGetFrame = vslot(dec, 13);
+                let mut frame: *mut c_void = ptr::null_mut();
+                assert_eq!(get_frame(dec, 0, &mut frame), S_OK);
+                let get_size: FnGetSize = vslot(frame, 3);
+                let (mut w, mut h) = (0u32, 0u32);
+                assert_eq!(get_size(frame, &mut w, &mut h), S_OK);
+                assert_eq!((w, h), (32, 24));
+                let copy_px: FnCopyPixels = vslot(frame, 7);
+                let mut buf = vec![0u8; 32 * 24 * 4];
+                assert_eq!(
+                    copy_px(
+                        frame,
+                        ptr::null(),
+                        32 * 4,
+                        buf.len() as u32,
+                        buf.as_mut_ptr()
+                    ),
+                    S_OK
+                );
+                assert_eq!(&buf, expected);
+                assert_eq!(rel(frame), 0);
+                assert_eq!(rel(dec), 0);
+            }
             assert_eq!(rel(factory), 0);
         }
         assert_eq!(default_os_ext().wic.active_object_count(), 0);

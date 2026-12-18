@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "entry": 206,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "windowscodecs.dll",
+  "summary": "Built-from-scratch WebP lossy (VP8, RFC 6386) keyframe and ALPH alpha decoder wired into WIC COM alongside lossless VP8L",
+  "external_crates_added": 0,
+  "format": {
+    "webp_lossy": {
+      "container_guid": "e094b0e2-67f2-45b3-b0ea-115337ca7cf3",
+      "decoder_clsid": "7693e886-51c9-4070-8419-9f70738ec8fa",
+      "chunks": ["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"],
+      "vp8_features": [
+        "rfc6386_boolean_arithmetic_decoder",
+        "keyframe_header_and_start_code",
+        "segmentation_map_abs_and_delta",
+        "loop_filter_normal_and_simple_with_deltas",
+        "multi_partition_token_streams_1_2_4_8",
+        "base_and_delta_quantizers_y1_y2_uv",
+        "default_and_updated_token_probability_tables",
+        "intra_16x16_dc_v_h_tm_and_b_pred_10_modes",
+        "intra_chroma_dc_v_h_tm",
+        "inverse_wht_y2_and_inverse_dct_4x4",
+        "bt601_yuv420p_fancy_chroma_to_bgra32"
+      ],
+      "alph_features": [
+        "compression_0_raw_uncompressed",
+        "compression_1_headerless_vp8l_green_channel",
+        "filters_0_none_1_horizontal_2_vertical_3_gradient",
+        "vp8x_still_and_anmf_animated_compositing"
+      ]
+    }
+  },
+  "black_box_corpus_verified": {
+    "oracle_tools": ["ffmpeg 8.0.1 libwebp", "Pillow libwebp"],
+    "yuv420p_differing_bytes_total": 0,
+    "alpha_differing_bytes_total": 0,
+    "min_rgba_psnr_db": 67.82,
+    "max_rgba_psnr_db": 78.23,
+    "max_rgba_channel_diff": 1,
+    "samples": [
+      "test_160x120_q75.webp (160x120, Y_diffs=0, UV_diffs=0, PSNR_libwebp=75.48dB, max=1)",
+      "test_160x120_q35.webp (160x120, Y_diffs=0, UV_diffs=0, PSNR_libwebp=75.78dB, max=1)",
+      "test_137x91_q60.webp (136x90, Y_diffs=0, UV_diffs=0, PSNR_libwebp=72.85dB, max=1)",
+      "test_mandel_q35.webp (160x120, Y_diffs=0, UV_diffs=0, PSNR_libwebp=71.88dB, max=1)",
+      "test_true_137x91.webp (137x91 odd dims, PSNR_libwebp=71.19dB, max=1)",
+      "test_alph_grad.webp (128x96, VP8X+ALPH filt=0, alpha_diffs=0, PSNR_libwebp=77.12dB, max=1)",
+      "embed_alph_32x24.webp (32x24, VP8X+ALPH comp=1 filt=1, alpha_diffs=0, PSNR_libwebp=67.82dB, max=1)",
+      "embed_32x24.webp (32x24, VP8, PSNR_libwebp=78.23dB, max=1)",
+      "test_anim_lossy.webp (96x64 x 3 frames, f0=74.11dB, f1=74.04dB, f2=75.13dB, max=1)"
+    ]
+  },
+  "notes": "ffmpeg rawvideo rgba conversion uses nearest-neighbor chroma upsampling on yuv420p (25.37dB vs libwebp fancy upsampling itself). Our decoder matches ffmpeg yuv420p bit-exact (0 diffs across Y, U, V) and libwebp fancy-upsampled RGBA at 67.82-78.23 dB (max channel diff 1 from rounding).",
+  "tests_passed_windows": 27,
+  "tests_failed_windows": 0,
+  "tests_passed_wsl": 27,
+  "tests_failed_wsl": 0
+}
