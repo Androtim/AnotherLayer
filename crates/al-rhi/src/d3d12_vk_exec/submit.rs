@@ -3280,6 +3280,17 @@ impl D3d12VkExecutor {
                             );
                         }
                         if need_buf_bar || !hoisted.bufs_empty() {
+                            let is_mesh_draw =
+                                matches!(command, D3d12ExecCommand::DispatchMesh { .. });
+                            let mut shader_dst_stage = VkPipelineStageFlags2::VERTEX_SHADER_BIT
+                                | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT;
+                            if is_mesh_draw && self.vk_dev.supports_mesh_shader() {
+                                shader_dst_stage = VkPipelineStageFlags2::MESH_SHADER_BIT_EXT
+                                    | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT;
+                                if self.vk_dev.supports_task_shader() {
+                                    shader_dst_stage |= VkPipelineStageFlags2::TASK_SHADER_BIT_EXT;
+                                }
+                            }
                             for &(id, is_uav) in &buf_hazards_scratch {
                                 let dst_access = if is_uav {
                                     VkAccessFlags2::SHADER_READ_BIT
@@ -3291,8 +3302,7 @@ impl D3d12VkExecutor {
                                 self.queue_buffer_hazard_into_batch(
                                     &mut pass_batch,
                                     id,
-                                    VkPipelineStageFlags2::VERTEX_SHADER_BIT
-                                        | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT,
+                                    shader_dst_stage,
                                     dst_access,
                                 );
                             }
@@ -3300,8 +3310,7 @@ impl D3d12VkExecutor {
                                 self.queue_buffer_hazard_into_batch(
                                     &mut pass_batch,
                                     id,
-                                    VkPipelineStageFlags2::VERTEX_SHADER_BIT
-                                        | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT,
+                                    shader_dst_stage,
                                     VkAccessFlags2::SHADER_READ_BIT
                                         | VkAccessFlags2::UNIFORM_READ_BIT,
                                 );

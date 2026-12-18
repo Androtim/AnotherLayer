@@ -1513,6 +1513,36 @@ fn detect_bin_layout_root(exe_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn detect_sample_parent_layout_root(exe_dir: &Path) -> Option<PathBuf> {
+    let parent = exe_dir.parent()?;
+    // Guard against mounting broad filesystem/temp/home roots.
+    if parent.components().count() < 4 {
+        return None;
+    }
+    if parent.join("Assets").is_dir() || parent.join("assets").is_dir() {
+        return Some(parent.to_owned());
+    }
+    None
+}
+
+unsafe extern "win64" fn hle_dcomposition_create_device(
+    _dxgi_device: *mut c_void,
+    _riid: *const c_void,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if !ppv.is_null() {
+        *ppv = ptr::null_mut();
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "dcomp.dll",
+            "DCompositionCreateDevice",
+            HleCallDisposition::Stubbed,
+        );
+    }
+    0x8000_4001u32 as i32 // E_NOTIMPL
+}
+
 fn format_primary_guest_exe_path(env: &LinuxExecEnv) -> String {
     if env.guest_exe_path.starts_with('/') {
         let p = Path::new(&env.guest_exe_path);
@@ -1523,6 +1553,14 @@ fn format_primary_guest_exe_path(env: &LinuxExecEnv) -> String {
         if let Some(parent) = p.parent().filter(|d| detect_bin_layout_root(d).is_some()) {
             let _ = parent;
             return format!("T:\\bin\\{fname}");
+        }
+        if let Some(exe_dir) = p
+            .parent()
+            .filter(|d| detect_sample_parent_layout_root(d).is_some())
+        {
+            if let Some(leaf) = exe_dir.file_name().and_then(|n| n.to_str()) {
+                return format!("T:\\{leaf}\\{fname}");
+            }
         }
         format!("T:\\{fname}")
     } else if !env.guest_exe_path.contains('\\') && !env.guest_exe_path.contains(':') {
@@ -18988,6 +19026,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "d3d12_x.dll",
         "d3d12_xs.dll",
         "dxgi.dll",
+        "dcomp.dll",
         "d3dcompiler_47.dll",
         "d3dcompiler_46.dll",
         "d3dcompiler_43.dll",
@@ -19106,8 +19145,13 @@ pub(super) fn run_native_linux64(
         .filter(|p| p.is_dir())
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
+    let sample_parent_root = exe_dir
+        .as_deref()
+        .and_then(detect_sample_parent_layout_root);
     if let Some(ref dir) = exe_dir {
-        let mount_root = detect_bin_layout_root(dir).unwrap_or_else(|| dir.clone());
+        let mount_root = detect_bin_layout_root(dir)
+            .or_else(|| sample_parent_root.clone())
+            .unwrap_or_else(|| dir.clone());
         let _ = vfs.mount_root("T:\\", &mount_root);
     }
     let sandbox_c_root = create_sandbox_c_root().ok();
@@ -19118,10 +19162,23 @@ pub(super) fn run_native_linux64(
         .ok()
         .filter(|p| p.is_dir())
         .or_else(|| exe_dir.clone());
-    if let Some(ref d_root) = host_cwd {
+    let initial_guest_cwd = if let (Some(ref dir), Some(ref parent), Some(ref cwd)) =
+        (&exe_dir, &sample_parent_root, &host_cwd)
+    {
+        if cwd == dir {
+            let _ = vfs.mount_root("D:\\", parent);
+            let leaf = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if leaf.is_empty() {
+                "D:\\".to_owned()
+            } else {
+                format!("D:\\{leaf}")
+            }
+        } else {
+            let _ = vfs.mount_root("D:\\", cwd);
+            "D:\\".to_owned()
+        }
+    } else if let Some(ref d_root) = host_cwd {
         let _ = vfs.mount_root("D:\\", d_root);
-    }
-    let initial_guest_cwd = if host_cwd.is_some() {
         "D:\\".to_owned()
     } else if exe_dir.is_some() {
         "T:\\".to_owned()

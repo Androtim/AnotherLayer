@@ -7167,8 +7167,170 @@ impl<'a> DxilSpirvCtx<'a> {
         } else {
             self.spv.body.extend_from_slice(&body_insts);
         }
+        if self.module.stage == ShaderStage::Mesh {
+            self.coalesce_mesh_vec4_stores();
+        }
         SpvEmitter::inst(&mut self.spv.body, OP_FUNCTION_END, &[]);
         Ok(())
+    }
+
+    /// Coalesces per-component scalar `OpAccessChain` + `OpStore` writes to `MeshEXT` `vec4`
+    /// output arrays (`gl_MeshPerVertex[i].gl_Position` and per-vertex/per-primitive `Location`
+    /// arrays) into whole-`vec4` `OpStore`s within each basic block.
+    ///
+    /// Hardware Vulkan drivers accept scalar component writes, while software rasterizers such as
+    /// Mesa llvmpipe (26.0.8) fail to rasterize or corrupt memory on partial scalar `Output`
+    /// stores in `MeshEXT` shaders.
+    fn coalesce_mesh_vec4_stores(&mut self) {
+        let mut target_vars: BTreeMap<u32, bool> = BTreeMap::new();
+        if let Some(pos_var) = self.out_pos_var {
+            target_vars.insert(pos_var, true);
+        }
+        for &v in self.out_loc_vars.values() {
+            target_vars.insert(v, false);
+        }
+        for &v in self.out_prim_loc_vars.values() {
+            target_vars.insert(v, false);
+        }
+        if target_vars.is_empty() {
+            return;
+        }
+        let mut const_to_col: BTreeMap<u32, usize> = BTreeMap::new();
+        for c in 0u32..4 {
+            if let Some(&cid) = self.u32_consts.get(&c) {
+                const_to_col.insert(cid, c as usize);
+            }
+        }
+        if const_to_col.is_empty() {
+            return;
+        }
+        let zero_f = self.const_f32_global(0);
+        let c0_u32 = self.const_u32(0);
+        let ptr_out_v4 = self.ptr_type(SC_OUTPUT, self.t_v4f32);
+        let t_v4f32 = self.t_v4f32;
+        let body = std::mem::take(&mut self.spv.body);
+        let mut out: Vec<u32> = Vec::with_capacity(body.len());
+        let mut pending: BTreeMap<(u32, bool, u32), [Option<u32>; 4]> = BTreeMap::new();
+        let mut order: Vec<(u32, bool, u32)> = Vec::new();
+        let mut elem_aliases: BTreeMap<u32, u32> = BTreeMap::new();
+
+        let flush = |out: &mut Vec<u32>,
+                     pending: &mut BTreeMap<(u32, bool, u32), [Option<u32>; 4]>,
+                     order: &mut Vec<(u32, bool, u32)>,
+                     spv: &mut SpvEmitter| {
+            for key in order.drain(..) {
+                if let Some(comps) = pending.remove(&key) {
+                    let (out_var, is_pos, elem_idx) = key;
+                    let vec_id = spv.alloc();
+                    SpvEmitter::inst(
+                        out,
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[
+                            t_v4f32,
+                            vec_id,
+                            comps[0].unwrap_or(zero_f),
+                            comps[1].unwrap_or(zero_f),
+                            comps[2].unwrap_or(zero_f),
+                            comps[3].unwrap_or(zero_f),
+                        ],
+                    );
+                    let ptr_id = spv.alloc();
+                    if is_pos {
+                        SpvEmitter::inst(
+                            out,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_out_v4, ptr_id, out_var, elem_idx, c0_u32],
+                        );
+                    } else {
+                        SpvEmitter::inst(
+                            out,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_out_v4, ptr_id, out_var, elem_idx],
+                        );
+                    }
+                    SpvEmitter::inst(out, OP_STORE, &[ptr_id, vec_id]);
+                }
+            }
+        };
+
+        let mut i = 0usize;
+        while i < body.len() {
+            let wc = ((body[i] >> 16) as usize).max(1);
+            let op = (body[i] & 0xFFFF) as u16;
+            let end = (i + wc).min(body.len());
+            // Track trivial bitcast/copy aliases so repeated `resolve_val_scalar(gtid)` calls
+            // map to the same canonical index key for coalescing.
+            if (op == OP_BITCAST || op == 83) && wc == 4 {
+                let res_id = body[i + 2];
+                let src_id = body[i + 3];
+                let root = elem_aliases.get(&src_id).copied().unwrap_or(src_id);
+                elem_aliases.insert(res_id, root);
+            }
+            if matches!(
+                op,
+                OP_LABEL
+                    | OP_BRANCH
+                    | OP_BRANCH_CONDITIONAL
+                    | OP_SWITCH
+                    | OP_RETURN
+                    | 254 // OpReturnValue
+                    | 255 // OpUnreachable
+                    | OP_SELECTION_MERGE
+                    | OP_LOOP_MERGE
+                    | OP_CONTROL_BARRIER
+                    | 225 // OpMemoryBarrier
+                    | OP_KILL
+            ) {
+                flush(&mut out, &mut pending, &mut order, &mut self.spv);
+                out.extend_from_slice(&body[i..end]);
+                i = end;
+                continue;
+            }
+            // Match adjacent (OpAccessChain ptr_out_f32 -> scalar comp, OpStore ptr val)
+            if op == OP_ACCESS_CHAIN && i + wc < body.len() {
+                let next_wc = ((body[end] >> 16) as usize).max(1);
+                let next_op = (body[end] & 0xFFFF) as u16;
+                if next_op == OP_STORE && next_wc == 3 && end + next_wc <= body.len() {
+                    let ac_ptr_id = body[i + 2];
+                    let store_ptr_id = body[end + 1];
+                    let store_val_id = body[end + 2];
+                    if ac_ptr_id == store_ptr_id {
+                        let var_id = body[i + 3];
+                        if let Some(&is_pos) = target_vars.get(&var_id) {
+                            let matched = if is_pos && wc == 7 {
+                                const_to_col
+                                    .get(&body[i + 6])
+                                    .copied()
+                                    .map(|col| (body[i + 4], col))
+                            } else if !is_pos && wc == 6 {
+                                const_to_col
+                                    .get(&body[i + 5])
+                                    .copied()
+                                    .map(|col| (body[i + 4], col))
+                            } else {
+                                None
+                            };
+                            if let Some((elem_idx, col)) = matched {
+                                let canon_idx =
+                                    elem_aliases.get(&elem_idx).copied().unwrap_or(elem_idx);
+                                let key = (var_id, is_pos, canon_idx);
+                                let slot = pending.entry(key).or_insert_with(|| {
+                                    order.push(key);
+                                    [None; 4]
+                                });
+                                slot[col] = Some(store_val_id);
+                                i = end + next_wc;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.extend_from_slice(&body[i..end]);
+            i = end;
+        }
+        flush(&mut out, &mut pending, &mut order, &mut self.spv);
+        self.spv.body = out;
     }
 
     fn detect_single_diamond(blocks: &[Vec<IrInstruction>]) -> Option<(usize, usize, usize)> {

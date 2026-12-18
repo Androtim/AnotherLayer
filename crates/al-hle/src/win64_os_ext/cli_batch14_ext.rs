@@ -878,7 +878,15 @@ mod tests {
     #[test]
     fn cli_batch14_functional_contracts_and_zero_leaks() {
         let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        struct DetachGuard;
+        impl Drop for DetachGuard {
+            fn drop(&mut self) {
+                default_os_ext().detach_runtime_hooks();
+            }
+        }
+        let _detach_guard = DetachGuard;
         let os = default_os_ext();
+        os.cli_batch14_ext.detach_runtime_hooks();
         os.cli_batch14_ext.reset();
         os.cli_batch12_ext.reset();
         let before_bstr = os.engine_ui.active_bstr_count();

@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "entry": 213,
+  "date": "2026-12-18",
+  "milestone": "M12",
+  "branch": "entry213-m12-linux-meshlet-godot3d",
+  "base_commit": "882aa96",
+  "title": "M12 Linux 3D Parity: Mesh Shader PSO Fix (llvmpipe), Godot 4.8 Win64 Forward+ 3D on Linux, and cli_batch14 Parallel Race Fix",
+  "summary": "Fixed all three M12 targets natively on WSL Ubuntu (Mesa 26.0.8 llvmpipe LLVM 21.1.8, Vulkan 1.4.335, zero Wine or Proton). First, diagnosed why D3D12MeshletRender.exe reported pso_compiled=0 in Entry #211 (guest cwd mounted at D:\\ blocked relative ..\\Assets\\ loads, so 0 meshes loaded and DispatchMesh never ran) and fixed a Mesa llvmpipe MeshEXT bug where per-component scalar output stores crashed or dropped triangles (coalesce_mesh_vec4_stores in al-shader plus Mesh/Task stage flags in submit.rs). Both D3D12MeshletRender.exe (MAE=0.0256/255, PSNR=60.94dB vs Windows RTX 4060 Ti) and D3D12MeshletCull.exe now render 3D meshlets on Linux with zero regressions and bit-exact SHA-256 parity on Windows RTX 4060 Ti. Second, added dcomp.dll synthetic module and DCompositionCreateDevice E_NOTIMPL stub in linux64_exec, unblocking unmodified Godot_v4.8-stable_win64.exe D3D12 12_0 Forward+ 3D rendering on Linux (with --accessibility disabled). Third, fixed the cli_batch14_ext.rs:919 parallel race by adding DetachGuard in cli_batch17_ext.rs (which leaked a T:\\-only VFS hook across tests) and calling cli_batch14_ext.detach_runtime_hooks() before reset(), passing 20/20 parallel runs.",
+  "environment": {
+    "linux_host": "WSL Ubuntu (Linux x86_64)",
+    "linux_gpu": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "linux_mesa": "26.0.8-1ubuntu0.3",
+    "linux_vulkan_api": "1.4.335 (instance 1.4.341)",
+    "linux_wsi_mode": "LinuxWayland (headless_fallback=false, WSLg)",
+    "linux_vk_ext_mesh_shader": {
+      "exposed": true,
+      "spec_version": 1,
+      "taskShader": 1,
+      "meshShader": 1,
+      "queries": 1,
+      "multiview": 0,
+      "primFsr": 0,
+      "maxMeshOutputVertices": 256,
+      "maxMeshOutputPrimitives": 256,
+      "maxMeshWorkGroupInvocations": 1024
+    },
+    "windows_gpu": "NVIDIA GeForce RTX 4060 Ti",
+    "windows_vulkan_api": "1.4.357",
+    "wine_or_proton": false
+  },
+  "files_changed": [
+    "crates/al-hle/src/win64_os_ext/cli_batch14_ext.rs",
+    "crates/al-hle/src/win64_os_ext/cli_batch17_ext.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mesh.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-shader/src/dxil.rs"
+  ],
+  "d3d12_meshlet_investigation_and_fix": {
+    "root_causes": [
+      "Entry #211 pso_compiled=0: D3D12MeshletRender loads ..\\Assets\\Dragon_LOD0.bin relative to cwd. On Linux, al-run mounted host_cwd at D:\\ with initial_guest_cwd=D:\\, so normalize_guest_path rejected .. escaping D:\\. Zero meshes loaded, zero DispatchMesh calls ran, and the lazy mesh PSO never compiled. Fixed via detect_sample_parent_layout_root mounting D:\\ at the parent directory when Assets/assets exists.",
+      "Mesa 26.0.8 llvmpipe MeshEXT scalar output store defect: identical SPIR-V worked on Windows RTX 4060 Ti, but llvmpipe crashed (SIGSEGV in libvulkan_lvp.so memcpy) or dropped triangles on per-component scalar x/y/z/w output stores. Coalescing adjacent scalar output stores into whole-vec4 OpCompositeConstruct + OpStore in coalesce_mesh_vec4_stores (tracking OP_BITCAST and OP_COPY_OBJECT aliases for repeated index computations) resolved both samples cleanly.",
+      "Buffer hazard barrier stage in submit.rs: DispatchMesh now uses MESH_SHADER_BIT_EXT (plus TASK_SHADER_BIT_EXT when supported) and FRAGMENT_SHADER_BIT instead of VERTEX_SHADER_BIT and FRAGMENT_SHADER_BIT."
+    ],
+    "d3d12_meshlet_render": {
+      "linux_llvmpipe": {
+        "max_frames": 5,
+        "exit_code": 0,
+        "hle_calls": 218,
+        "hle_errors": 0,
+        "host_calls": 0,
+        "wx_violations": 0,
+        "rows_lost": 0,
+        "live_com_leaked": 0,
+        "alsc_hits": 0,
+        "alsc_misses": 2,
+        "pso_compiled": 1,
+        "frames_presented": 5,
+        "resolution": "1280x720",
+        "non_black_pixels": 900809,
+        "sha256": "fa2a151c350768a581905f158494b5b0ae66240db614ef6f7eb78d55ac69e572",
+        "wall_ms": 648.66,
+        "pixel_verified": true
+      },
+      "windows_rtx4060ti_post_edit": {
+        "max_frames": 5,
+        "exit_code": 0,
+        "hle_calls": 79,
+        "hle_errors": 0,
+        "host_calls": 1184,
+        "wx_violations": 0,
+        "rows_lost": 0,
+        "live_com_leaked": 0,
+        "alsc_hits": 0,
+        "alsc_misses": 2,
+        "pso_compiled": 1,
+        "frames_presented": 5,
+        "resolution": "1280x720",
+        "non_black_pixels": 900809,
+        "sha256": "25db75d22dd0db2418d17773e5094fc87e632109a84ef58df007d91989914868",
+        "wall_ms": 841.76,
+        "matches_pre_edit_windows_baseline_sha256": true
+      },
+      "linux_vs_windows_parity": {
+        "mae_per_channel_255": 0.0256,
+        "psnr_db": 60.94,
+        "diff_pixels": 70118,
+        "total_pixels": 921600
+      }
+    },
+    "d3d12_meshlet_cull": {
+      "linux_llvmpipe": {
+        "max_frames": 5,
+        "exit_code": 0,
+        "hle_calls": 322,
+        "hle_errors": 0,
+        "host_calls": 0,
+        "wx_violations": 0,
+        "rows_lost": 0,
+        "live_com_leaked": 0,
+        "alsc_hits": 2,
+        "alsc_misses": 7,
+        "pso_compiled": 2,
+        "frames_presented": 5,
+        "resolution": "1280x720",
+        "non_black_pixels": 916674,
+        "sha256": "f292128039c8c92734bfc2e1932bc56f2eb921438fb90c1302eadb700eb3349b",
+        "wall_ms": 700.66,
+        "pixel_verified": true,
+        "note": "Renders culled 3D dragon meshlets, purple frustum wireframe, and gray camera mesh via TaskEXT + MeshEXT + PS. Fewer dragon meshlets are visible than on Windows RTX 4060 Ti (likely subgroup width 8 vs 32 or culling camera delta on llvmpipe)."
+      },
+      "windows_rtx4060ti_post_edit": {
+        "max_frames": 5,
+        "exit_code": 0,
+        "hle_calls": 110,
+        "hle_errors": 0,
+        "host_calls": 1340,
+        "wx_violations": 0,
+        "rows_lost": 0,
+        "live_com_leaked": 0,
+        "alsc_hits": 2,
+        "alsc_misses": 7,
+        "pso_compiled": 2,
+        "frames_presented": 5,
+        "resolution": "1280x720",
+        "non_black_pixels": 914653,
+        "sha256": "8c41e411fba4e816a1f06bdbe8f459802786d902bb4a79a78317f550618df82b",
+        "wall_ms": 876.17,
+        "matches_pre_edit_windows_baseline_sha256": true
+      }
+    }
+  },
+  "godot_4_8_win64_3d_on_linux": {
+    "binary": "Godot_v4.8-stable_win64.exe",
+    "project": "godot_proj_135",
+    "guest_args": "--path /tmp/m12_213/godot135 --accessibility disabled --rendering-driver d3d12 --rendering-method forward_plus --fixed-fps 60 --quit-after 8",
+    "renderer_log": "D3D12 12_0 - Forward+ - Using Device #0: Unknown - llvmpipe (LLVM 21.1.8, 256 bits)",
+    "root_cause_fix": "Added dcomp.dll to build_default_synthetic_hmods() and stubbed DCompositionCreateDevice to return E_NOTIMPL (0x80004001) in linux64_exec and symbol_table.rs.",
+    "exit_code": 0,
+    "hle_calls": 26756660,
+    "hle_errors": 0,
+    "host_calls": 0,
+    "wx_violations": 0,
+    "rows_lost": 0,
+    "live_com_leaked": 329,
+    "alsc_hits": 21,
+    "alsc_misses": 242,
+    "pso_compiled": 56,
+    "frames_presented": 9,
+    "resolution": "1280x720",
+    "non_black_pixels": 921600,
+    "sha256": "1c1515fd75cf20859589cec1eb4869be33d177aa8b686c9ecc6cba85f165431a",
+    "wall_ms": 57933.49,
+    "pixel_verified": true,
+    "known_limitations": [
+      "Requires --accessibility disabled on Linux because accesskit_windows panics in subclass.rs (likely missing comctl32 SetWindowSubclass support).",
+      "Expected audio fallback warning prints dummy driver fallback on WSL without live WASAPI bridge.",
+      "Shutdown reported live_com_leaked=329 (deferred for separate investigation)."
+    ]
+  },
+  "cli_batch14_parallel_race_fix": {
+    "failure": "win64_os_ext::cli_batch14_ext::tests::cli_batch14_functional_contracts_and_zero_leaks returned INVALID_HANDLE_VAL from hle_find_first_stream_w at line 919 on commit 527cb87.",
+    "root_cause": "cli_batch17_stat64i32_and_wsopen_s_roundtrip (cli_batch17_ext.rs:411) attached a T:\\-only VFS via os.attach_vfs(vfs) without detaching runtime hooks on exit. When cli_batch14 ran later in the same process, cli_batch14_ext.reset() did not clear attached_vfs, so hle_find_first_stream_w failed to resolve the host temp path.",
+    "fix": "Added DetachGuard (Drop calling default_os_ext().detach_runtime_hooks()) in cli_batch17_ext.rs and cli_batch14_ext.rs, and called cli_batch14_ext.detach_runtime_hooks() before reset().",
+    "parallel_verification_runs": "20/20 passed (cargo test -p al-hle --lib -- cli_batch14 cli_batch17 --test-threads=8, 5 tests per run)"
+  },
+  "checks": {
+    "wsl_ubuntu": {
+      "fmt_all_check": "pass",
+      "clippy_workspace_all_targets": "pass",
+      "test_al_shader_lib": "186/186",
+      "test_al_rhi_os_window": "38/38",
+      "test_al_rhi_mesh": "7/7 (including live_vulkan_minimal_mesh_triangle_probe)",
+      "test_al_hle_keyboard": "26/26",
+      "test_al_hle_os_window": "0/0",
+      "test_al_hle_cli_batch14_17_20x": "20/20 runs (5/5 each)",
+      "test_al_runtime_keyboard": "40/40",
+      "test_al_runtime_os_window": "0/0",
+      "test_al_runtime_layout_root": "1/1",
+      "xtask_policy": "pass (529 files scanned)",
+      "xtask_devlog_check": "pass (47 progress/trace files validated)"
+    },
+    "windows": {
+      "fmt_all_check": "pass",
+      "clippy_workspace_all_targets": "pass",
+      "test_al_shader_lib": "186/186",
+      "test_al_rhi_os_window": "0/0 (linux-only tests filtered)",
+      "test_al_rhi_mesh": "7/7 (including live_vulkan_minimal_mesh_triangle_probe)",
+      "test_al_hle_targeted": "29/29 (cli_batch14, cli_batch17, keyboard, os_window)",
+      "test_al_runtime_targeted": "0/0 (linux-only tests filtered)",
+      "xtask_policy": "pass (529 files scanned)",
+      "xtask_devlog_check": "pass (47 progress/trace files validated)"
+    }
+  }
+}

@@ -398,6 +398,13 @@ mod tests {
     #[test]
     fn cli_batch17_stat64i32_and_wsopen_s_roundtrip() {
         let _guard = lock_global_os_ext_for_test();
+        struct DetachGuard;
+        impl Drop for DetachGuard {
+            fn drop(&mut self) {
+                default_os_ext().detach_runtime_hooks();
+            }
+        }
+        let _detach_guard = DetachGuard;
         let os = default_os_ext();
         os.cli_batch17_ext.reset();
         os.cli_batch8_ext.reset();
