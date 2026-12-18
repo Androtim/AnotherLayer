@@ -98,10 +98,14 @@ pub const CF_UNICODETEXT: u32 = 13;
 const CURSOR_HANDLE_BASE: usize = 0x4355_0000;
 const NAMED_CURSOR_HANDLE_BASE: usize = 0x4356_0001;
 
+#[cfg(test)]
 const MAPVK_VK_TO_VSC: u32 = 0;
+#[cfg(test)]
 const MAPVK_VSC_TO_VK: u32 = 1;
+#[cfg(test)]
 const MAPVK_VK_TO_CHAR: u32 = 2;
-const MAPVK_VSC_TO_VK_EX: u32 = 3;
+
+#[cfg(test)]
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
 
 const VK_BACK: u16 = 0x08;
@@ -166,8 +170,6 @@ const VK_OEM_102: u16 = 0xE2;
 
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
-const SW_MINIMIZE_CMD: i32 = 6;
-const SW_SHOWMINIMIZED_CMD: i32 = 2;
 
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
@@ -236,7 +238,7 @@ fn active_hooks() -> Option<&'static GodotBatch3RuntimeHooks> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn poll_window_input() {
+pub(crate) fn poll_window_input() {
     // active_hooks copies the static reference. Its read guard must not span dispatch.
     if let Some(hooks) = active_hooks() {
         (hooks.poll_window_input)();
@@ -287,6 +289,7 @@ struct CursorState {
 /// Thread-safe state for `godot_batch3` `kernel32` and `user32` Win64 HLE handlers.
 #[derive(Debug)]
 pub struct GodotBatch3State {
+    keyboard: Arc<super::godot_user32_final_a_m::GodotUser32FinalAMState>,
     dll_directories: Mutex<BTreeMap<usize, String>>,
     next_dll_cookie: AtomicUsize,
     anon_pipes: Mutex<BTreeMap<u64, AnonPipeState>>,
@@ -322,6 +325,11 @@ impl GodotBatch3State {
     /// Creates an isolated, sandboxed state container for `godot_batch3` handlers.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_keyboard(Arc::default())
+    }
+    pub(super) fn with_keyboard(
+        keyboard: Arc<super::godot_user32_final_a_m::GodotUser32FinalAMState>,
+    ) -> Self {
         let mut keys = [0u8; 256];
         keys[VK_NUMLOCK as usize] = 0x01;
         let fallback_recorder = FlightRecorder::new(ProvenanceMetadata::new(
@@ -333,6 +341,7 @@ impl GodotBatch3State {
             RunKind::SyntheticUnitHarness,
         ));
         Self {
+            keyboard,
             dll_directories: Mutex::new(BTreeMap::new()),
             next_dll_cookie: AtomicUsize::new(DLL_DIR_COOKIE_BASE),
             anon_pipes: Mutex::new(BTreeMap::new()),
@@ -553,7 +562,7 @@ impl GodotBatch3State {
     #[must_use]
     pub fn window_rect_for(&self, hwnd: u64) -> Option<[i32; 4]> {
         if let Some(wins) = self.windows() {
-            if let Some(st) = wins.window_state(hwnd) {
+            if let Some(st) = wins.window_geometry(hwnd) {
                 if !st.destroyed {
                     let (x, y) = self
                         .window_positions
@@ -1572,17 +1581,43 @@ impl GodotBatch3State {
         let vsc = ((l_param >> 16) & 0xFF) as u8;
         let extended = (l_param & (1 << 24)) != 0;
         let dont_care = (l_param & (1 << 25)) != 0;
-        let Some(name) = key_name_from_scancode(vsc, extended, dont_care) else {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeynametextw
+        // Letter names follow the current VK even on layouts where the
+        // same position used to carry punctuation (French M).
+        let layout = self.keyboard.resolve(0);
+        let scan = u16::from(vsc) | if extended { 0xe000 } else { 0 };
+        let vk = al_rhi::wsi_presenter::virtual_key_for_scan(scan, layout);
+        let printable = vk.and_then(|vk| match vk {
+            65..=90 => Some(char::from(vk as u8)),
+            0xba..=0xc0 | 0xdb..=0xdf | 0xe2 if matches!(layout, 0x407 | 0x40c) => {
+                super::keyboard::symbol(u32::from(vk), &[0; 256], layout)
+                    .and_then(|(c, dead)| (!dead).then_some(c))
+            }
+            _ => None,
+        });
+        let mut buf = [0; 4];
+        let name: &str = if let Some(c) = printable {
+            c.encode_utf8(&mut buf)
+        } else if extended && vk == Some(13) {
+            "Num Enter"
+        } else if let Some(f @ 0x7c..=0x87) = vk {
+            [
+                "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+            ][usize::from(f - 0x7c)]
+        } else if let Some(name) = key_name_from_scancode(vsc, extended, dont_care) {
+            name
+        } else {
             self.set_last_error(0);
             return 0;
         };
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let max_chars = (cch_size as usize).saturating_sub(1);
-        let copy_len = units.len().min(max_chars);
-        unsafe {
-            ptr::copy_nonoverlapping(units.as_ptr(), lp_string, copy_len);
-            *lp_string.add(copy_len) = 0;
+        let mut copy_len = 0;
+        for unit in name.encode_utf16().take(cch_size as usize - 1) {
+            // SAFETY: Each write stays inside the caller's declared buffer.
+            unsafe { *lp_string.add(copy_len) = unit };
+            copy_len += 1;
         }
+        // SAFETY: The loop reserves the last unit for the terminator.
+        unsafe { *lp_string.add(copy_len) = 0 };
         self.set_last_error(0);
         copy_len as i32
     }
@@ -1590,7 +1625,7 @@ impl GodotBatch3State {
     /// `MapVirtualKeyW` converting between virtual keys, scan codes, and unshifted characters.
     pub fn map_virtual_key_w(&self, u_code: u32, u_map_type: u32) -> u32 {
         self.record_call(USER32_DLL, "MapVirtualKeyW", HleCallDisposition::Handled);
-        map_virtual_key_impl(u_code, u_map_type)
+        super::keyboard::map(u_code, u_map_type, self.keyboard.resolve(0))
     }
 
     /// `ToUnicode` translating a virtual key and 256-byte keyboard state to UTF-16LE output.
@@ -1600,37 +1635,30 @@ impl GodotBatch3State {
     pub unsafe fn to_unicode(
         &self,
         w_virt_key: u32,
-        _w_scan_code: u32,
+        w_scan_code: u32,
         lp_key_state: *const u8,
         pwsz_buff: *mut u16,
         cch_buff: i32,
-        _w_flags: u32,
+        w_flags: u32,
     ) -> i32 {
         self.record_call(USER32_DLL, "ToUnicode", HleCallDisposition::Handled);
         if cch_buff <= 0 || !is_valid_guest_ptr(pwsz_buff) || !is_valid_guest_ptr(lp_key_state) {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        let mut state = [0u8; 256];
+        self.set_last_error(0);
+        // SAFETY: Both pointers and the positive output capacity were checked above.
         unsafe {
-            ptr::copy_nonoverlapping(lp_key_state, state.as_mut_ptr(), 256);
+            self.keyboard.unicode(
+                w_virt_key,
+                w_scan_code,
+                lp_key_state,
+                pwsz_buff,
+                cch_buff,
+                w_flags,
+                0,
+            )
         }
-        let Some(ch) = translate_vk_to_char(w_virt_key, &state) else {
-            return 0;
-        };
-        let mut utf16 = [0u16; 2];
-        let encoded = ch.encode_utf16(&mut utf16);
-        let max_out = cch_buff as usize;
-        if encoded.len() > max_out {
-            return 0;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(encoded.as_ptr(), pwsz_buff, encoded.len());
-            if encoded.len() < max_out {
-                *pwsz_buff.add(encoded.len()) = 0;
-            }
-        }
-        encoded.len() as i32
     }
 
     /// `GetKeyboardState` filling a 256-byte virtual key state snapshot.
@@ -1648,10 +1676,8 @@ impl GodotBatch3State {
             .key_overrides
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (vk, slot) in out.iter_mut().enumerate() {
-            if al_rhi::linux_virtual_hwnd_key_down(None, vk as u16) {
-                *slot |= 0x80;
-            }
+        if let Some(windows) = self.windows() {
+            out = windows.keyboard_state();
         }
         if ((out[VK_LSHIFT as usize] | out[VK_RSHIFT as usize]) & 0x80) != 0 {
             out[VK_SHIFT as usize] |= 0x80;
@@ -1748,18 +1774,24 @@ impl GodotBatch3State {
         }
         self.note_window_pos(h, x, y, cx, cy, u_flags);
         if (u_flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
-            al_rhi::update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
             if let Some(wins) = self.windows() {
-                if let Some(rec) = self
+                let rec = self
                     .attached_recorder
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                {
-                    let _ = wins.resize_window(h, cx as u32, cy as u32, rec);
-                } else {
-                    let _ = wins.resize_window(h, cx as u32, cy as u32, &self.fallback_recorder);
+                    .clone();
+                let applied = wins.request_client_resize(
+                    h,
+                    cx as u32,
+                    cy as u32,
+                    rec.as_deref().unwrap_or(&self.fallback_recorder),
+                );
+                #[cfg(target_os = "linux")]
+                if applied && wins.owns_virtual_windows() {
+                    al_rhi::update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = applied;
             }
         }
         self.set_last_error(0);
@@ -1783,7 +1815,7 @@ impl GodotBatch3State {
         }
         if let Some(wins) = self.windows() {
             if let Some(st) = wins.window_state(h) {
-                if st.show_cmd == SW_MINIMIZE_CMD || st.show_cmd == SW_SHOWMINIMIZED_CMD {
+                if st.minimized {
                     unsafe { ptr::write_unaligned(lp_rect, [0, 0, 0, 0]) };
                     self.set_last_error(0);
                     return 1;
@@ -2980,7 +3012,7 @@ const KEY_SPECS: &[KeySpec] = &[
     },
 ];
 
-fn normalize_generic_vk(vk: u16) -> u16 {
+pub(crate) fn normalize_generic_vk(vk: u16) -> u16 {
     match vk {
         VK_LSHIFT | VK_RSHIFT => VK_SHIFT,
         VK_LCONTROL | VK_RCONTROL => VK_CONTROL,
@@ -3015,53 +3047,7 @@ fn key_name_from_scancode(vsc: u8, extended: bool, dont_care: bool) -> Option<&'
         .map(|k| k.name)
 }
 
-fn map_virtual_key_impl(u_code: u32, u_map_type: u32) -> u32 {
-    match u_map_type {
-        MAPVK_VK_TO_VSC => {
-            let Ok(vk) = u16::try_from(u_code) else {
-                return 0;
-            };
-            find_key_by_vk(vk).map_or(0, |k| u32::from(k.vsc))
-        }
-        MAPVK_VK_TO_VSC_EX => {
-            let Ok(vk) = u16::try_from(u_code) else {
-                return 0;
-            };
-            find_key_by_vk(vk).map_or(0, |k| {
-                let prefix = if k.extended { 0xE000u32 } else { 0 };
-                prefix | u32::from(k.vsc)
-            })
-        }
-        MAPVK_VSC_TO_VK => {
-            let vsc = (u_code & 0xFF) as u8;
-            let ext = (u_code & 0xFF00) == 0xE000;
-            KEY_SPECS
-                .iter()
-                .find(|k| k.vsc == vsc && k.extended == ext)
-                .or_else(|| KEY_SPECS.iter().find(|k| k.vsc == vsc && !k.extended))
-                .map_or(0, |k| u32::from(normalize_generic_vk(k.vk)))
-        }
-        MAPVK_VSC_TO_VK_EX => {
-            let vsc = (u_code & 0xFF) as u8;
-            let ext = (u_code & 0xFF00) == 0xE000;
-            KEY_SPECS
-                .iter()
-                .find(|k| k.vsc == vsc && k.extended == ext)
-                .map_or(0, |k| u32::from(k.vk))
-        }
-        MAPVK_VK_TO_CHAR => {
-            let Ok(vk) = u16::try_from(u_code) else {
-                return 0;
-            };
-            find_key_by_vk(vk)
-                .and_then(|k| k.unshifted)
-                .map_or(0, |c| c.to_ascii_uppercase() as u32)
-        }
-        _ => 0,
-    }
-}
-
-fn translate_vk_to_char(w_virt_key: u32, key_state: &[u8; 256]) -> Option<char> {
+pub(super) fn translate_vk_to_char(w_virt_key: u32, key_state: &[u8; 256]) -> Option<char> {
     let vk = u16::try_from(w_virt_key).ok()?;
     let shift = ((key_state[VK_SHIFT as usize]
         | key_state[VK_LSHIFT as usize]
@@ -3081,9 +3067,6 @@ fn translate_vk_to_char(w_virt_key: u32, key_state: &[u8; 256]) -> Option<char> 
     let caps = (key_state[VK_CAPITAL as usize] & 0x01) != 0;
     let numlock = (key_state[VK_NUMLOCK as usize] & 0x01) != 0;
 
-    if alt && !ctrl {
-        return None;
-    }
     if ctrl && !alt {
         if (b'A' as u16..=b'Z' as u16).contains(&vk) {
             let code = (vk as u8) - b'A' + 1;
@@ -3777,6 +3760,8 @@ mod tests {
         let hwnd = open();
         st.note_window_pos(hwnd, 40, 60, 800, 600, 0);
         assert_eq!(st.window_rect_for(hwnd), Some([40, 60, 840, 660]));
+        assert!(st.windows().unwrap().destroy_window(hwnd, &recorder));
+        assert_eq!(st.window_rect_for(hwnd), None);
         st.detach_runtime_hooks();
         assert_eq!(open(), hwnd);
         assert_eq!(st.window_rect_for(hwnd), Some([10, 20, 810, 620]));

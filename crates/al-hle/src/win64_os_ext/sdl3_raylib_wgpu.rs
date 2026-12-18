@@ -468,6 +468,10 @@ impl Sdl3RaylibWgpuState {
             .last_error_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.window_placements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.ansi_version_strings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2603,8 +2607,12 @@ fn apply_window_placement(
     let width = rect.right.saturating_sub(rect.left).max(1);
     let height = rect.bottom.saturating_sub(rect.top).max(1);
     geometry.note_window_pos(hwnd, rect.left, rect.top, width, height, 0);
-    let _ = windows.resize_window(hwnd, width as u32, height as u32, recorder);
-    windows.show_window(hwnd, placement.show_cmd as i32, recorder);
+    windows.show_with_placement(
+        hwnd,
+        placement.show_cmd as i32,
+        Some((width as u32, height as u32)),
+        recorder,
+    );
 }
 
 win64_abi_fn!(hle_set_window_placement(
@@ -3804,6 +3812,20 @@ mod tests {
     use super::*;
     use crate::resolver::{classify_import, resolve_ordinal_symbol};
     use al_loader::ImportSymbol;
+
+    #[test]
+    fn keyboard_restore_placement_does_not_survive_runtime_detach() {
+        let st = Sdl3RaylibWgpuState::new();
+        st.window_placements.lock().unwrap().insert(
+            1,
+            WindowPlacement {
+                show_cmd: 2,
+                ..Default::default()
+            },
+        );
+        st.detach_runtime_hooks();
+        assert!(st.window_placements.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn raw_mouse_placement_updates_camera_geometry_and_visibility() {

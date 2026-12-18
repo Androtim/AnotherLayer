@@ -1172,19 +1172,14 @@ win64_abi_fn!(hle_monitor_from_rect(lprc: *const Rect, dw_flags: u32) -> *mut c_
 win64_abi_fn!(hle_map_virtual_key_ex_w(
     u_code: u32,
     u_map_type: u32,
-    _dwhkl: *mut c_void,
+    dwhkl: *mut c_void,
 ) -> u32 {
     default_os_ext().alacritty_ext.record_call(
         USER32_DLL,
         "MapVirtualKeyExW",
         HleCallDisposition::Handled,
     );
-    if let Some(addr) = lookup_win64_os_export(USER32_DLL, "MapVirtualKeyW") {
-        // SAFETY: `MapVirtualKeyW` has Win64 ABI signature `fn(u32, u32) -> u32`.
-        let f: win64_fn_ptr!(fn(u32, u32) -> u32) = unsafe { std::mem::transmute(addr as usize) };
-        return unsafe { f(u_code, u_map_type) };
-    }
-    0
+    default_os_ext().godot_user32_final_a_m.map_virtual_key_ex(u_code, u_map_type, dwhkl)
 });
 
 win64_abi_fn!(hle_msg_wait_for_multiple_objects_ex(

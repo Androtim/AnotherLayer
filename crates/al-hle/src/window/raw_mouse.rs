@@ -106,7 +106,7 @@ impl WindowQueues {
     fn destination(&self, source: u64) -> Option<(u64, u32)> {
         let (target, flags) = self.raw.registration?;
         let win = self.entries.get(&source)?;
-        (self.raw.source == Some(source) && win.visible && !super::minimized(win.show_cmd))
+        (self.raw.source == Some(source) && win.visible && !win.minimized)
             .then_some((if target == 0 { source } else { target }, flags))
     }
 
@@ -271,7 +271,7 @@ impl WindowRuntime {
         self.queues()
             .entries
             .get(&hwnd)
-            .is_some_and(|w| w.visible && !super::minimized(w.show_cmd))
+            .is_some_and(|w| w.visible && !w.minimized)
     }
 
     /// Only a focus-following or matching explicit registration can request a lock.
