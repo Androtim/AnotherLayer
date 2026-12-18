@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 Public Alpha At a Glance</h1>
-        <p class="takeaway">From Build 1 Public Alpha to M10, M11 &amp; M14 complete (Build 2): LayerBench 4K Heavy beats native DX12, Godot 4.8 matches native across shadows, MSAA 4x, FSR2, VoxelGI &amp; SubViewports (SSIM 0.9984), Intel Arc B580 passed 102/102 (13 GPUs across all 3 vendors), Matroska/WebM EBML demuxing, 67+ live Linux tools, 60 PRs &amp; 61+ green CI runs.</p>
+        <p class="takeaway">From Build 1 Public Alpha to M10, M11 &amp; M14 complete (Build 2): LayerBench 4K Heavy beats native DX12, Godot 4.8 matches native (SSIM 0.9984), Intel Arc B580 passed 102/102 (13 GPUs across all 3 vendors), pure-Rust audio/container/WIC image codecs, 4 MiB slabs, Wayland relative mouse (#74), 128 live Linux tools, opt-in plugins, 61 PRs &amp; 61+ green CI runs.</p>
       </div>
     </div>
 
@@ -600,35 +600,35 @@
           </div>
           <ul class="ms-list">
             <li>
-              <strong>M14 Complete: 4K Heavy Beats DX12 &amp; Godot 4.8 Wrap-Up (SSIM 0.9984)</strong>
-              <code>spv_opt.rs</code>, <code>36x-37x</code> CPU readbacks, <code>3x</code> less slab waste, and <code>VK_EXT_memory_priority</code> beat native DX12 at 4K Heavy; sub-rect <code>ClearDepthStencilView</code> restored Godot 4.8 shadows (<code>38.99-39.20 dB</code>, <code>0.9956</code>) and <code>FrontFacing</code>/<code>AlphaToCoverage</code>/<code>DepthClipEnable</code> lifted our VoxelGI/MSAA/FSR2/SubViewport wrap-up scene to <code>48.91 dB</code> (<code>0.9984</code>).
+              <strong>M14 Complete: 4K Heavy Beats DX12, 4 MiB Slabs &amp; GPU Timestamps</strong>
+              <code>spv_opt.rs</code>, <code>36x-37x</code> CPU readbacks, 4 MiB fence-gated slabs (<code>-29%</code> straggler), <code>VkQueryPool</code> timestamps, and ALSC <code>-m14.182</code> beat DX12 at 4K Heavy; Godot 4.8 shadows (<code>0.9956</code>) &amp; wrap-up (<code>0.9984</code>) match Windows.
             </li>
             <li>
-              <strong>67+ Live Linux Tools (70+ HLE) &amp; Media Foundation EBML/WAV/MP4/Y4M</strong>
-              Added Matroska (<code>.mkv</code>) &amp; WebM (<code>.webm</code>) EBML demuxing alongside WAV/MP4/Y4M, plus <code>zola</code>, <code>dprint</code>, <code>zoxide</code>, <code>jj</code>, <code>mlr</code>, <code>tree-sitter</code>, <code>atuin</code>, <code>node</code>, <code>deno</code>, <code>bun</code>, <code>python</code>, <code>go</code>, and <code>zig</code> live natively on Linux (0 Wine/Proton).
+              <strong>128 Live Linux Tools, Pure-Rust Codecs, Wayland Mouse &amp; Plugins</strong>
+              <code>128</code> unique Win64 CLI tools live on Linux (0 Wine), pure-Rust WAV/G.711/ADPCM/FLAC/MP3/Vorbis, MP4/Y4M/MKV/Ogg/AVI, WIC BMP/TGA/PNG/JPEG/GIF, Wayland relative mouse (<code>#74</code>), and opt-in <code>plugins/</code> ABI v1.
             </li>
             <li>
               <strong>M10 &amp; M11 Done: 26 MS DX12, 26 bgfx, SDL3 &amp; wgpu-native 3D</strong>
               Unmodified <code>SDL3 v3.4.22</code> (<code>MAE=0.0</code>) and <code>wgpu-native v29.0.1.1</code> (<code>MAE=0.0</code>) textured 3D cubes, 26 MS DX12 samples, 26 <code>bgfx</code> captures, and <code>Godot 4.8</code> Editor match native Windows.
             </li>
             <li>
-              <strong>All 3 GPU Vendors (13 GPUs), 60 PRs &amp; 61+ Green CI Runs on Main</strong>
-              Added dual Intel Arc B580 passes (<code>@rafal52</code> <code>102/102</code> first try &amp; <code>@OneRadRedDad</code> <code>102/102</code>) alongside <code>@groknt</code> RX 9070 XT &amp; <code>@ftgwgames</code> RTX 3080 Ti, 60 merged PRs, and 61+ green CI runs.
+              <strong>All 3 GPU Vendors (13 GPUs), 61 PRs &amp; 61+ Green CI Runs</strong>
+              Dual Intel Arc B580 passes (<code>@rafal52</code> &amp; <code>@OneRadRedDad</code> <code>102/102</code>) alongside <code>@groknt</code> RX 9070 XT &amp; <code>@ftgwgames</code> RTX 3080 Ti, 61 PRs (incl. <code>#74</code>), issue forms &amp; <code>HARDWARE_TESTING.md</code>.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">70+ HLE / 67+ Live</div>
+            <div class="kpi-val">128 Live Tools</div>
             <div class="kpi-lbl">Linux Win64 (0 Wine)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">M14 Done · 48.9 dB</div>
-            <div class="kpi-lbl">4K Heavy Beats DX12</div>
+            <div class="kpi-val">M14 Done · -29%</div>
+            <div class="kpi-lbl">4K Beats DX12 · 4 MiB Slabs</div>
           </div>
           <div class="kpi-box blue">
             <div class="kpi-val">13 GPUs / 61+ CI</div>
-            <div class="kpi-lbl">All 3 Vendors · 60 PRs</div>
+            <div class="kpi-lbl">All 3 Vendors · 61 PRs</div>
           </div>
         </div>
       </div>
@@ -640,7 +640,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.2 (Entries #147-#169) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.3 (Entries #147-#185 &amp; PR #74) · Updated Dec 18, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -698,7 +698,7 @@
               <td><strong>NVIDIA RTX 4070 12 GB</strong></td>
               <td>Nobara Linux 44</td>
               <td>@Duty188</td>
-              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), PRs #60-#72 (scroll, rumble, keystrokes &amp; console input)</td>
+              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), PRs #60-#74 (Wayland relative mouse, pointer lock, scroll &amp; rumble)</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 3080 Ti</strong></td>
@@ -831,7 +831,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.2 (Entries #147-#169) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.3 (Entries #147-#185 &amp; PR #74) · Updated Dec 18, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -883,7 +883,7 @@
             <span class="comm-name">@Duty188</span>
             <span class="comm-role">Parity &amp; Linux GPU</span>
           </div>
-          <p class="comm-desc">Delivered D3D12 parity, SM5 GS (#60), DXIL ResBind (#61), UAV/SRV (#62-#63), RDNA2 loops (#64), XInput (#65), Wayland (#66-#67), rumble (#68-#70), XInputGetKeystroke (#71), console input (#72) &amp; RTX 4070 soaks.</p>
+          <p class="comm-desc">Delivered D3D12 parity, SM5 GS (#60), DXIL/RDNA2 (#61-#64), XInput (#65), Wayland scroll/mouse (#66-#67, #74), rumble (#68-#70), keystrokes (#71), console (#72) &amp; RTX 4070 soaks.</p>
         </div>
       </div>
 
@@ -968,7 +968,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.2 (Entries #147-#169) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.3 (Entries #147-#185 &amp; PR #74) · Updated Dec 18, 2026</span>
       <span>anotherlayer.dev &middot; github.com/Androtim/AnotherLayer · Dec 2026</span>
     </div>
   </section>

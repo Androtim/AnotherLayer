@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
   "date": "2026-12-18",
-  "title": "Day 4: M14 Done (Godot 4.8 VoxelGI/MSAA/FSR2/Shadows & 4K Heavy Beats DX12), Intel Arc B580 Verified (13 GPUs), Matroska/WebM & 67+ Live Linux Tools (Entries #147-#169)",
-  "plain_title": "Day 4: M14 Done, Godot 4.8 Shadows & Wrap-Up Scene Match Native, Intel Arc B580 Verified (13 GPUs) & 67+ Live Linux Tools (Entries #147-#169)",
-  "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, All 3 GPU Vendors Verified (13 GPUs), 61+ Green CI Runs (Entries #147-#169)",
+  "title": "Day 4: M14 Done, 128 Live Linux Tools, Pure-Rust Media/WIC Codecs, 4 MiB Slabs, Wayland Mouse (PR #74) & Opt-In Plugins (Entries #147-#185)",
+  "plain_title": "Day 4: M14 Done, 128 Windows Tools Live on Linux, Audio/Image Support, Smoother Video Memory & Wayland Mouse (Entries #147-#185)",
+  "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 128 Live Linux Tools, 61 PRs, 13 GPUs (Entries #147-#185)",
   "brand": "AnotherLayer",
-  "summary": "Entries #147-#169 complete Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness)! On the graphics and M14 wrap-up side, Entry #166 (3660dec) implemented sub-rect ClearDepthStencilView forwarding and execution (via Vulkan dynamic rendering LOAD_OP_LOAD + vkCmdClearAttachments) to restore OmniLight3D dual-paraboloid particle and object shadows inside Godot 4.8's shared 4096x4096 shadow atlas (improving godot4_gi_163 forward_plus parity from 27.24 dB to 38.99 dB / SSIM 0.9956 and mobile parity to 59.75 dB with 0 COM leaks on clean exit). Entry #169 (008b6a0) built and verified a demanding Godot 4.8 Forward+ wrap-up scene exercising MSAA 4x + Alpha-to-Coverage, FSR2 0.75x (active compute + motion vectors), VoxelGI, ReflectionProbe, SubViewport render-to-texture on a 3D quad, and a RenderingDevice compute shader (Texture2DRD), fixing DXIL SV_IsFrontFace lowering to SPIR-V BuiltIn FrontFacing, D3D12_BLEND_DESC::AlphaToCoverageEnable forwarding, and D3D12_RASTERIZER_DESC::DepthClipEnable=FALSE -> Vulkan depth_clamp_enable=true (improving wrap-up parity from 22.78 dB / SSIM 0.9244 to 48.91 dB / SSIM 0.998404, with zero regressions across LayerBench v0.4.1 4K Heavy 71.45-74.28 FPS off / 68.10-68.44 FPS at 80% VRAM, SDL3 MAE=0.0, and wgpu-native MAE=0.0). On the Windows-on-Linux and media side, Entry #168 (1c6ce68) added a pure-Rust Matroska (.mkv) and WebM (.webm) EBML container demuxer in crates/al-hle/src/mfplat_ebml.rs wired into IMFSourceReader alongside RIFF/WAVE, MP4, and Y4M, plus cli_batch11_ext enabling 10 genuinely new unmodified Win64 CLI tools live natively on Linux (67+ total live, 70+ at 100% HLE resolution, incl. zola, dprint, zoxide, hexyl, grex, typos, jj, mlr, tree-sitter, and atuin). On the community hardware side (Issue #73), TWO independent testers verified Intel Arc B580 (12 GB, Battlemage): @rafal52 (Windows 11 IoT Enterprise LTSC 25H2, host_dx_passthrough=false, 102/102 LayerBench v0.4.1 PASS on the first try, SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS) and @OneRadRedDad (Windows 11 Home 26H2, --quick-test READY + 300-frame --demo-window PASS at 60.63 FPS, 102/102 LayerBench v0.4.1 PASS, 4K 443.4 FPS), bringing verified hardware to 13 GPUs across ALL 3 GPU vendors (NVIDIA, AMD & Intel Arc), alongside 60 merged community PRs and 61+ green CI runs on main.",
-  "plain_summary": "Entries #147-#169 wrap up our Heavy Apps & Smoothness milestone (M14) and verify Intel Arc graphics for the first time! LayerBench 4K Heavy beats native Windows DirectX 12, Godot 4.8 scenes now match native across restored point-light shadows, anti-aliasing, FSR2 scaling, VoxelGI, reflections, SubViewports, and compute shaders, and our media reader adds Matroska and WebM support alongside WAV, MP4, and Y4M. On Linux, over 67 Windows command-line tools run live without Wine or Proton, while two independent community testers verified Intel Arc B580 (102/102 checks passing on the first try), bringing total tested hardware to 13 GPUs across all three vendors (NVIDIA, AMD, and Intel).",
+  "summary": "Entries #147-#185 complete Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness), and push M12, M13, and M15 readiness forward dramatically! Across Entries #170-#185 and PR #74 (@Duty188), pure-Rust Media Foundation (IMFSourceReader, MFTEnumEx/IMFTransform, IMFSinkWriter) and Windows Imaging Component (windowscodecs.dll) grew from WAV/MP4/Y4M/MKV to full zero-dependency decoding of WAV (PCM), G.711 (A-law/mu-law), MS-ADPCM, IMA/DVI-ADPCM, FLAC, MP3 (MPEG-1/2 Layer III), and Ogg Vorbis I audio; MP4, Y4M, Matroska/WebM, Ogg, and RIFF/AVI containers; and BMP, TGA, PNG, baseline JPEG, and multi-frame GIF images (plus BMP/PNG encoding). On Linux, Batches 12-15 (Entries #170, #173, #176, #185) lifted verified unmodified Win64 CLI binaries running live natively without Wine or Proton from 67+ to 128 unique deduplicated tools (0 HLE errors, 0 W^X violations), while Entries #174 & #181 hardened Wayland/X11/Headless Vulkan swapchains and SetWindowPos/MoveWindow resize propagation and @Duty188 PR #74 (61st merged PR) delivered relative Wayland mouse input (WM_INPUT, GetRawInputData/GetRawInputBuffer) and opt-in pointer locking with 9 bare-metal RTX 4070 & Lavapipe passes. On graphics and memory, Entry #172 replaced vsync-skewed CPU present timing with VkQueryPool hardware GPU timestamps (and audited Godot's single 80-byte un-released ID3DBlob), Entry #178 moved small-buffer slabs to 4 MiB fence-gated retirement (-29% post-drain straggler memory, 100% reclaimed), and Entry #182 bumped ALSC compiler version (-m14.182) for SV_IsFrontFace cache safety. Entries #175 & #177 added a strictly disabled-by-default opt-in plugins/ ABI v1 loader (SHA-256 verified, C11 sample plugin), and Entry #185 added 3 GitHub issue templates plus beginner docs/HARDWARE_TESTING.md alongside 13 verified GPUs (including Intel Arc B580 on Issue #73) and 61+ green CI runs.",
+  "plain_summary": "Entries #147-#185 finish Heavy Apps & Smoothness (M14) and deliver major Linux, media, memory, and community onboarding upgrades! Alongside 4K Heavy beating native DirectX 12, Godot 4.8 matching Windows across shadows, anti-aliasing, scaling, and global lighting, and Intel Arc B580 passing all 102 checks on the first try (13 GPUs across all 3 vendors), 128 unique unmodified Windows command-line tools now run live on Linux without Wine or Proton. Built-in media and image loading (written from scratch in Rust) now handles WAV, G.711, ADPCM, FLAC, MP3, and Ogg Vorbis audio; MP4, Y4M, WebM, Ogg, and AVI containers; and BMP, TGA, PNG, JPEG, and GIF images. Behind the scenes, 4 MiB fence-gated memory slabs cut leftover memory by 29%, hardware GPU timestamps keep frame timings accurate under vsync, shader caches auto-refresh cleanly, Wayland windows and relative mouse input (PR #74) work smoothly, an opt-in C-ABI plugin loader is ready (disabled by default), and a beginner-friendly hardware testing guide makes contributing easy.",
   "highlights": [
-    "M14 Complete - Godot 4.8 Shadows & Wrap-Up Match Native (Entries #166 & #169): Fixed sub-rect depth/stencil clears to restore Godot 4.8 shared-atlas OmniLight3D shadows (SSIM 0.9956) and fixed FrontFacing, Alpha-to-Coverage, and DepthClipEnable for a full MSAA 4x + FSR2 + VoxelGI + ReflectionProbe + SubViewport + compute scene (SSIM 0.9984, 48.91 dB).",
-    "Intel Arc B580 Verified - All 3 GPU Vendors Green (13 GPUs, Issue #73): Two independent community testers verified Intel Arc B580 (12 GB Battlemage): @rafal52 passed 102/102 LayerBench checks on the first try (SSIM 0.9999, 4K 296.6 FPS) and @OneRadRedDad passed 102/102 checks (4K 443.4 FPS) plus a 60.63 FPS live window.",
-    "Matches & Beats Native DirectX 12 at 4K Heavy (Entries #157, #160, #162, #169): Zero-dependency SPIR-V optimization (spv_opt.rs), 36x-37x faster CPU readbacks, 3x less slab waste, and GPU memory priority keep 4K Heavy beating native DirectX 12 at full speed (71.45-75.9 FPS vs 67.5 native) and under 80% VRAM load (65.9-71.8 FPS vs 65.7 native).",
-    "Matroska/WebM Media Loading & 67+ Live Linux Tools (Entries #164-#165, #168): Added pure-Rust Matroska (.mkv) and WebM (.webm) demuxing to IMFSourceReader alongside WAV, MP4, and Y4M, and reached 67+ live unmodified Windows tools on Linux (70+ clearing startup checks, adding zola, dprint, zoxide, hexyl, grex, typos, jj, mlr, tree-sitter, and atuin).",
-    "60 Community PRs & 61+ Green CI Runs (PRs #71-#72): Merged @Duty188 PR #71 (controller keystroke events) and PR #72 (buffered Win64 console input queue), reaching 60 merged PRs and 61+ consecutive green CI runs across 13 verified GPUs."
+    "128 Unique Windows Tools Live on Linux & Beginner Onboarding (Entries #170, #173, #176, #185): Batches 12-15 lifted verified deduplicated Win64 tools running natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations) from 67+ to 128 unique tools, paired with 3 GitHub issue templates, clearer --quick-test output, and docs/HARDWARE_TESTING.md.",
+    "Pure-Rust Audio, Video Container & Image Support (Entries #170, #173, #179, #180, #183, #184): Zero external crates! Added G.711, MS-ADPCM, IMA-ADPCM, FLAC, MP3, and Ogg Vorbis I audio decoders; Ogg and AVI demuxers alongside MP4/Y4M/MKV/WebM; IMFSinkWriter (WAV/Y4M) and IMFTransform converters; plus WIC (windowscodecs.dll) BMP, TGA, PNG, JPEG, and GIF decoding and BMP/PNG encoding.",
+    "4 MiB Memory Slabs, Hardware GPU Timestamps & Cache Safety (Entries #172, #178, #182): Smaller 4 MiB fence-gated memory slabs cut leftover drain memory by 29% with 100% reclamation, VkQueryPool hardware GPU timestamps keep vsync from inflating frame times on cards like Intel Arc B580, and an automatic shader cache version bump refreshes old shaders cleanly.",
+    "Wayland Windows, Relative Mouse (PR #74) & Opt-In Plugins (Entries #174, #175, #177, #181): Hardened Wayland/X11/Headless swapchain fallback and window resizing, merged @Duty188 PR #74 (61st community PR) for relative Wayland mouse input + opt-in pointer lock, and added a disabled-by-default opt-in plugins/ ABI v1 loader with SHA-256 checks and a C11 sample.",
+    "M14 Complete & All 3 GPU Vendors Verified (13 GPUs, Issue #73): Godot 4.8 shadows (SSIM 0.9956) and VoxelGI/MSAA/FSR2/SubViewport wrap-up (SSIM 0.9984) match Windows, 4K Heavy beats native DirectX 12, and dual Intel Arc B580 passes bring verified hardware to 13 GPUs across NVIDIA, AMD, and Intel Arc."
   ],
   "subsystems": [
     "Core",
@@ -23,6 +23,74 @@
     "Research"
   ],
   "commits": [
+    {
+      "sha": "192b83b",
+      "message": "entry185(m13/m15): add CLI Batch 15 (19 tools -> 128 live), issue templates, and hardware testing guide"
+    },
+    {
+      "sha": "6b3f6cb",
+      "message": "entry184(m13): add pure-Rust Vorbis I decoder in IMFSourceReader and IMFTransform"
+    },
+    {
+      "sha": "1787236",
+      "message": "m13: add pure-Rust WIC baseline JPEG, multi-frame GIF, and BMP/PNG encoder"
+    },
+    {
+      "sha": "aa3c03d",
+      "message": "entry182(m14): bump ALSC compiler version for SV_IsFrontFace and guard AL_SAVE_REF_PNG"
+    },
+    {
+      "sha": "9da0d6c",
+      "message": "entry180(m13): add RIFF/AVI demuxer, pure-Rust MP3 decoder, and test lock audit"
+    },
+    {
+      "sha": "c685a45",
+      "message": "entry181(m12): propagate SetWindowPos/MoveWindow resizes to current swapchain bridge"
+    },
+    {
+      "sha": "cc113f9",
+      "message": "entry179(m13): add G.711/ADPCM WAV decoders and pure-Rust WIC windowscodecs.dll"
+    },
+    {
+      "sha": "7b214c1",
+      "message": "Entry 178: Harden small-buffer slab placement, fence-gated retirement, and 4 MiB granularity"
+    },
+    {
+      "sha": "e83bc09",
+      "message": "docs(credits): credit @Duty188 for PR #74 (Wayland relative mouse & RTX 4070 bare-metal pass)"
+    },
+    {
+      "sha": "cee64e5",
+      "message": "entry177(m15): wire live opt-in plugin lifecycle hooks and C11 sample plugin (#47)"
+    },
+    {
+      "sha": "f03a649",
+      "message": "entry176(m13): add cli_batch14_ext and cross 109+ unique live Linux tools"
+    },
+    {
+      "sha": "b7020a9",
+      "message": "Entry #171: sync site, devlog, M14 Done, Intel Arc B580 (13 GPUs), and Rev 3.2 PDFs through Entry #169 & Issue #73"
+    },
+    {
+      "sha": "f06f58d",
+      "message": "entry175(m15): add generic opt-in plugins/ loader, manifest validator, and C-ABI v1 (#47)"
+    },
+    {
+      "sha": "4d7c981",
+      "message": "entry174(m12): harden Linux Win64 GUI Vulkan swapchain and WSI fallback"
+    },
+    {
+      "sha": "fb7a75f",
+      "message": "entry173(m13): add MFTEnumEx/IMFTransform/IMFSinkWriter Phase 5 and cli_batch13_ext (97+ live Linux binaries)"
+    },
+    {
+      "sha": "ee8fbd2",
+      "message": "entry172: use VkQueryPool GPU timestamps in demo-window and add Build 3 GPU readiness trace"
+    },
+    {
+      "sha": "e455816",
+      "message": "entry170(m13): add Ogg/FLAC IMFSourceReader decoder, cli_batch12_ext (83+ live Linux binaries), and --quick-test UX polish"
+    },
     {
       "sha": "008b6a0",
       "message": "entry169(m14): fix DXIL FrontFacing, DepthClipEnable, and AlphaToCoverage for Godot 4.8 wrap-up"
@@ -106,6 +174,36 @@
   ],
   "shipped": [
     {
+      "subsystem": "Loader",
+      "title": "Entries #170, #173, #176 & #185: 128 Unique Unmodified Windows Tools Live on Linux, Issue Templates & Hardware Testing Guide",
+      "detail": "Implemented cli_batch12_ext through cli_batch15_ext (closing 64 Win64 OS, CRT, SCM, PathCch, RTTI, ICMP, and shell exports) and audited/deduplicated all batches across Entries #124-#185, lifting verified unmodified Win64 CLI tools running live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations) from 67+ to 128 unique tools (including actionlint, cargo-deny, cargo-nextest, chezmoi, cue, dbmate, fend, git-cliff, grpcurl, lefthook, lf, opa, oxlint, shfmt, stern, usql, vale, wasm-tools, and yj). Added 3 structured GitHub YAML issue forms (hardware_report.yml, engine_bug.yml, api_gap.yml), beginner-friendly docs/HARDWARE_TESTING.md, and clearer --quick-test step-2 completion output.",
+      "artifact": "progress/traces/entry185_m13_cli15_and_issue_templates.json"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "Entries #170, #173, #179, #180, #183 & #184: Pure-Rust Media Foundation Audio/Container Codecs & WIC Image Support",
+      "detail": "Built full pure-Rust Media Foundation and Windows Imaging Component (windowscodecs.dll) pipelines with zero external crates: WAV (PCM), G.711 (A-law/mu-law), MS-ADPCM, IMA/DVI-ADPCM, native FLAC, MPEG-1/2 Layer III (.mp3), and Xiph.org Vorbis I audio decoders; Ogg and RIFF/AVI container demuxers alongside MP4, Y4M, and Matroska/WebM; MFTEnumEx/IMFTransform software transforms (PCM/Float32 resampler, FLAC & Vorbis I decoder MFTs); IMFSinkWriter WAV/Y4M output; and WIC BMP, TGA, PNG, baseline JPEG (SOF0), and multi-frame GIF87a/GIF89a decoders plus BMP and PNG encoders.",
+      "artifact": "progress/traces/entry184_m13_ogg_vorbis_decoder.json"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entries #172, #178 & #182: 4 MiB Fence-Gated Memory Slabs (-29% Straggler), VkQueryPool GPU Timestamps & ALSC -m14.182",
+      "detail": "Entry #178 moved small-buffer allocation to 4 MiB committed slabs (max suballoc 2 MiB), fullest-slab-first placement, non-blocking GPU-fence retirement, and persistent upload/readback mappings, cutting post-drain straggler memory 29% (96.00 -> 68.00 MiB across 6,600 mixed-size stress allocations, 100% empty-slab reclamation). Entry #172 replaced CPU present wall-clock timing in wsi_presenter.rs with VkQueryPool hardware GPU timestamps + 25-frame warmup (52.9 us Fifo / 52.0 us Mailbox vs 200.1 us CPU wall time) and confirmed Godot wrap-up's single live_com_leaked=1 is Godot's own un-released 80-byte ID3DBlob while all 1,872 other COM objects release cleanly. Entry #182 bumped ALSC DEFAULT_COMPILER_VERSION to -m14.182 to invalidate stale pre-#169 shader caches after the SV_IsFrontFace fix and guarded AL_SAVE_REF_PNG.",
+      "artifact": "progress/traces/entry178_rhi_small_buffer_slab_audit.json"
+    },
+    {
+      "subsystem": "Core",
+      "title": "Entries #174, #181 & PR #74 (@Duty188): Hardened Wayland/X11 Swapchains, Resize Sync & Relative Wayland Mouse (61 PRs)",
+      "detail": "Entry #174 hardened Linux Win64 GUI Vulkan 1.4 swapchains (AL_HEADLESS=1, Wayland <-> XCB -> Headless fallback, VK_SUBOPTIMAL_KHR recreation, SetWindowTextW, SW_MINIMIZE, WM_CLOSE dedup, PostQuitMessage precedence) and Entry #181 propagated SetWindowPos/MoveWindow resizes to the current swapchain bridge. Merged @Duty188 PR #74 (61st community PR) adding relative Wayland mouse input (WM_INPUT, GetRawInputData, GetRawInputBuffer), opt-in pointer lock (AL_WAYLAND_POINTER_LOCK=1 with Escape/focus release), stale-swapchain title/close fixes, and 9 bare-metal RTX 4070 & Lavapipe Wayland/X11/headless passes.",
+      "artifact": "progress/traces/entry181_m12_setwindowpos_resize_verify.json"
+    },
+    {
+      "subsystem": "Core",
+      "title": "Entries #175 & #177: Generic Opt-In plugins/ Loader (ABI v1, SHA-256 Verified) & C11 Sample Plugin (#47)",
+      "detail": "Added a strictly disabled-by-default opt-in plugins/ loader and versioned C ABI (include/al_plugin_api.h, AL_PLUGIN_ABI_VERSION=1, docs/PLUGIN_SDK.md) with strict plugin.json validation, symlink/junction escape rejection, SHA-256 binary digest checks, panic-safe init/on_frame_end/poll_input lifecycle hooks (--enable-plugins, --list-plugins, --plugin-info, --plugins-strict), reverse-order unload, and a standalone C11 telemetry sample in examples/sample_telemetry_plugin/.",
+      "artifact": "progress/traces/entry177_m15_plugin_hooks_and_sample.json"
+    },
+    {
       "subsystem": "RHI",
       "title": "Entries #166 & #169: M14 Complete - Godot 4.8 Shadow Atlas & VoxelGI/MSAA/FSR2/SubViewport Wrap-Up",
       "detail": "Entry #166 implemented num_rects/p_rects sub-rect ClearDepthStencilView execution (Vulkan dynamic rendering LOAD_OP_LOAD + vkCmdClearAttachments) restoring OmniLight3D dual-paraboloid particle and object shadows in Godot 4.8's shared 4096x4096 shadow atlas (38.99 dB, SSIM 0.9956 Forward+; 59.75 dB Mobile with 0 leaks). Entry #169 fixed DXIL SV_IsFrontFace -> SPIR-V BuiltIn FrontFacing, D3D12_BLEND_DESC::AlphaToCoverageEnable -> Vulkan alpha_to_coverage_enable, and D3D12_RASTERIZER_DESC::DepthClipEnable=FALSE -> Vulkan depth_clamp_enable=true, bringing our Godot 4.8 Forward+ wrap-up scene (MSAA 4x + Alpha-to-Coverage, FSR2 0.75x, VoxelGI, ReflectionProbe, SubViewport, RenderingDevice compute Texture2DRD) to MAE 0.1745/255 (48.91 dB, SSIM 0.998404) with zero regressions across LayerBench v0.4.1, SDL3, and wgpu-native, marking M14 Done.",
@@ -156,6 +254,10 @@
   ],
   "verified": [
     {
+      "command": "al-run --no-gpu (Linux x86_64, Batches 12-15) & Media Foundation / WIC / Opt-In Plugin / Slab / Swapchain Suites (Entries #170-#185, PR #74)",
+      "result": "PASS: 128 unique unmodified Win64 CLI tools verified live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations); pure-Rust WAV/G.711/ADPCM/FLAC/MP3/Vorbis I, MP4/Y4M/MKV/WebM/Ogg/AVI, IMFSinkWriter/IMFTransform & WIC BMP/TGA/PNG/JPEG/GIF tests pass (al-hle 438 lib tests Windows / 475 WSL Ubuntu); 4 MiB fence-gated slab stress pass (-29% straggler, 100% reclaimed); VkQueryPool GPU timestamps & ALSC -m14.182 cache refresh restore Godot 4.8 wrap-up MAE 0.1745/255 (48.91 dB, SSIM 0.998404); opt-in plugins/ ABI v1 + C11 sample plugin pass; @Duty188 PR #74 9-case bare-metal RTX 4070 & Lavapipe Wayland/X11/headless pass (61 merged PRs, 61+ green CI runs) -> progress/traces/entry185_m13_cli15_and_issue_templates.json"
+    },
+    {
       "command": "al-run --exec Godot 4.8 Wrap-up (MSAA 4x, FSR2, VoxelGI, ReflectionProbe, SubViewport, Compute) & Shared Shadow Atlas (RTX 4060 Ti, Entries #166 & #169)",
       "result": "PASS: Shared-atlas OmniLight3D shadows restored in godot4_gi_163 (38.99-39.20 dB, SSIM 0.9956-0.9957 Forward+; 59.75 dB / SSIM 0.9995 Mobile, 0 leaks); M14 wrap-up scene improved 22.78 -> 48.91 dB (MAE 10.0425 -> 0.1745/255, SSIM 0.998404); LayerBench v0.4.1 4K Heavy beats native DX12 (71.45-75.9 FPS off / 68.10-71.8 FPS at 80% VRAM, 102/102); SDL3 & wgpu-native MAE=0.0 -> progress/traces/entry166_m14_clear_dsv_rects_godot4_gi.json, entry169_m14_godot4_voxelgi_msaa_wrapup.json"
     },
@@ -173,10 +275,10 @@
     }
   ],
   "open_blockers": [
-    "M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness) are complete, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging) and M13 (compressed video/audio codec decoding like H.264/HEVC/AAC atop IMFSourceReader) remain active ahead of M15 (First Public Beta)."
+    "M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness) are complete, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging) and M13 (compressed video codec decoding like H.264/HEVC and AAC atop IMFSourceReader) remain active ahead of M15 (First Public Beta)."
   ],
   "next_day_focus": [
-    "Bring up full GUI Linux Vulkan rendering for 3D engines and in-app WASAPI-to-ALSA audio bridging (M12), add compressed video/audio codec decoding atop IMFSourceReader (M13), and gather multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc ahead of Build 3 / M15."
+    "Bring up full GUI Linux Vulkan rendering for 3D engines and in-app WASAPI-to-ALSA audio bridging (M12), add compressed video/AAC codec decoding atop IMFSourceReader (M13), and gather multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc ahead of Build 3 / M15."
   ],
   "plain_next_focus": "Bring up full 3D app windows and in-app audio on Linux, add compressed video decoding for formats like H.264 and AAC, and gather multi-resolution speed comparisons on AMD RDNA4 and Intel Arc cards."
 }

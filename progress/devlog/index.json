@@ -4,8 +4,8 @@
     {
       "date": "2026-12-18",
       "file": "2026-12-18.json",
-      "title": "Day 4: M14 Done (Godot 4.8 VoxelGI/MSAA/FSR2/Shadows & 4K Heavy Beats DX12), Intel Arc B580 Verified (13 GPUs, All 3 Vendors), Matroska/WebM & 67+ Live Linux Tools (Entries #147-#169)",
-      "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, All 3 GPU Vendors (13 GPUs), 61+ Green CI Runs (Entries #147-#169)",
+      "title": "Day 4: M14 Done, 128 Live Linux Tools, Pure-Rust Media/WIC Codecs, 4 MiB Slabs, Wayland Mouse (PR #74) & Opt-In Plugins (Entries #147-#185)",
+      "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 128 Live Linux Tools, 61 PRs, 13 GPUs (Entries #147-#185)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

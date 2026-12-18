@@ -488,13 +488,13 @@
     "rig3-nvidia-rtx4070-linux": {
       shortTitle: "NVIDIA RTX 4070 12 GB (@Duty188)",
       osBadge: "Nobara Linux 44 · Vulkan",
-      summaryLine: "Adaptive Budget Soaks (2/2 & 6/6 Recoveries) · 2,816 MiB Surge · +0.0000 MiB/min · PR #19",
+      summaryLine: "Adaptive Budget Soaks (2/2 & 6/6 Recoveries) · 2,816 MiB Surge · +0.0000 MiB/min · PRs #19-#74 (Wayland Mouse)",
       runs: [
         {
           id: "rtx4070_30min",
           label: "30-Min Adaptive Budget Soak (6/6 Recoveries, PR #19)",
           quickLabel: "30-Min Soak (6/6)",
-          desc: "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB): adaptive live-budget external surge scaling (PR #19) verified across 6 cycles with +0.0000 MiB/min OLS drift.",
+          desc: "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB): adaptive live-budget external surge scaling (PR #19) verified across 6 cycles with +0.0000 MiB/min OLS drift, alongside PRs #26, #60-#74 including relative Wayland mouse input, opt-in pointer lock, and a 9-case bare-metal Wayland/X11/headless pass.",
           stats: [
             ["Adaptive Surge", "2,816 MiB", "is-blue"],
             ["Peak VRAM Used", "9,130 MiB", "is-emerald"],
@@ -2826,7 +2826,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
+      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete, 128 unmodified Windows tools run live on Linux, built-in audio/image codecs and 4 MiB memory slabs are landed, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -2962,28 +2962,28 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Over 67 unmodified Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, Zola, and Jujutsu) already run live on Linux without Wine or Proton, alongside controller keystrokes and rumble. Next up: full 3D app windows and in-app audio.",
+      desc: "128 unique unmodified Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, Zola, Jujutsu, and cargo-nextest) now run live on Linux without Wine or Proton, alongside hardened Wayland/X11 window resizing, relative mouse input (PR #74), controller keystrokes, and rumble. Next up: full 3D app windows and in-app audio.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Our media reader now loads WAV audio plus MP4, Y4M, and Matroska or WebM containers, alongside buffered console input and safer memory mapping. Next up: compressed video and audio codecs like H.264 and AAC.",
+      desc: "Built-in media and image loading (from scratch in Rust) now handles WAV, G.711, ADPCM, FLAC, MP3, and Ogg Vorbis audio; MP4, Y4M, WebM, Ogg, and AVI containers; plus PNG, JPEG, GIF, BMP, and TGA images, alongside buffered console input. Next up: compressed video codecs like H.264 and HEVC.",
     },
     {
       id: "M14",
       title: "Heavy Apps & Smoothness",
       status: "pass",
       badgeText: "Done",
-      desc: "Complete: 4K Heavy beats native DirectX 12 at full speed and under 80% memory load, and Godot 4.8 matches native Windows across restored point-light shadows, MSAA 4x, FSR2 scaling, VoxelGI, reflection probes, SubViewports, and compute shaders.",
+      desc: "Complete: 4K Heavy beats native DirectX 12 at full speed and under 80% memory load, Godot 4.8 matches Windows across shadows, MSAA 4x, FSR2, VoxelGI, SubViewports, and compute shaders, 4 MiB fence-gated slabs cut leftover memory by 29%, and hardware GPU timestamps keep frame timing accurate.",
     },
     {
       id: "M15",
       title: "First Public Beta",
       status: "pending",
       badgeText: "Upcoming",
-      desc: "Our first broadly usable beta release, adding an optional plugin system and wider benchmark comparisons across our verified NVIDIA, AMD, and Intel Arc cards.",
+      desc: "Our first broadly usable beta release, now backed by a disabled-by-default opt-in plugin system, beginner hardware testing guide, and structured issue forms ahead of wider NVIDIA, AMD, and Intel Arc sweeps.",
     },
   ];
 

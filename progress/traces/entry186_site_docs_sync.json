@@ -1,0 +1,40 @@
+{
+  "entry": 186,
+  "date": "2026-12-18",
+  "milestone": "Build2/Docs",
+  "branch": "entry186-site-docs-sync",
+  "base_commit": "192b83b",
+  "title": "Sync Website, Progress Tracker, README, Devlog & Rev 3.3 PDFs Through Entry #185 & PR #74",
+  "summary": "Synchronized anotherlayer.dev (site/index.html, site/progress/index.html, site/progress/tracker.js), README.md, progress/ (config.json, devlog/index.json, devlog/2026-12-18.json), docs/ENGINEERING_NOTEBOOK.md, and docs/notebook/ PDFs (Rev 3.3) with all verified milestones and telemetry from Entries #170-#185 and PR #74 while preserving plain-English copy, zero em dashes, zero external crates, and 3 Done / 2 In Progress / 1 Upcoming Phase 2 badges.",
+  "changes": [
+    {
+      "area": "README.md, docs/ENGINEERING_NOTEBOOK.md, docs/notebook/{handbook.html,milestone_summary.html}, docs/{ENGINEERING_NOTEBOOK.pdf,MILESTONE_SUMMARY.pdf}",
+      "description": "Updated headline metrics to 128 unique live unmodified Win64 CLI tools on Linux (Batches 1-15, 0 HLE errors, 0 W^X violations), 61 merged community PRs (through @Duty188 PR #74 relative Wayland mouse + opt-in pointer lock), 13 verified GPUs across all 3 vendors, pure-Rust Media Foundation audio/container codecs (WAV, G.711, ADPCM, FLAC, MP3, Vorbis I; MP4, Y4M, MKV/WebM, Ogg, AVI; IMFSinkWriter/IMFTransform) and WIC images (BMP, TGA, PNG, JPEG, GIF encode/decode), 4 MiB fence-gated memory slabs (-29% straggler memory), VkQueryPool hardware GPU timestamps, ALSC -m14.182 cache refresh, generic opt-in plugins/ ABI v1 loader, and docs/HARDWARE_TESTING.md + docs/PLUGIN_SDK.md links, and rebuilt PDFs to Revision 3.3."
+    },
+    {
+      "area": "site/{index.html,progress/index.html,progress/tracker.js}",
+      "description": "Updated hero facts, Works today / Does not work yet plain-English summaries, expandable technical details, Entries #170-#185 & PR #74 progress highlight card, Phase 2 card blurbs (keeping 3 Done, 2 In Progress, 1 Upcoming), @Duty188 RTX 4070 PR #74 credit notes, Hardware Testing Guide links, and cache-busters (?v=186)."
+    },
+    {
+      "area": "progress/{config.json,devlog/index.json,devlog/2026-12-18.json,traces/entry186_site_docs_sync.json}",
+      "description": "Updated live tracker configuration, Day 4 devlog entries through #185 & PR #74, and added Entry #186 trace record."
+    }
+  ],
+  "verification": {
+    "xtask_policy": "PASS (477 files scanned)",
+    "xtask_devlog_check": "PASS (47 progress/trace files validated)",
+    "xtask_build_site": "PASS (155 static files written to dist-site)",
+    "pdfs_rev_3_3": {
+      "engineering_notebook_pdf": "485,687 bytes (12 pages)",
+      "milestone_summary_pdf": "223,192 bytes (3 pages)"
+    },
+    "local_chrome_screenshots": [
+      "home_desktop_1440x900.png",
+      "home_full_1440x5600.png",
+      "home_mobile_500x900.png",
+      "progress_desktop_1440x900.png",
+      "progress_desktop_full_1440x3600.png",
+      "progress_mobile_500x900.png"
+    ]
+  }
+}
