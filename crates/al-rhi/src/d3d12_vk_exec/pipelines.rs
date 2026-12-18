@@ -741,9 +741,12 @@ impl D3d12VkExecutor {
                     depth_format,
                     eff_samples,
                 };
-                let _ = self
-                    .prewarmer
-                    .submit(pkey, desc, PrewarmPriority::Background);
+                let priority = if self.prewarm_manifest_keys.contains(&pkey) {
+                    PrewarmPriority::Normal
+                } else {
+                    PrewarmPriority::Background
+                };
+                let _ = self.prewarmer.submit(pkey, desc, priority);
                 if let Ok(mut st) = self.cache_stats.lock() {
                     st.pso_prewarm_submitted += 1;
                 }

@@ -40,15 +40,22 @@ const OP_FUNCTION_PARAMETER: u16 = 55;
 const OP_FUNCTION_END: u16 = 56;
 const OP_FUNCTION_CALL: u16 = 57;
 const OP_VARIABLE: u16 = 59;
+const OP_IMAGE_TEXEL_POINTER: u16 = 60;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
+const OP_PTR_ACCESS_CHAIN: u16 = 67;
+const OP_ARRAY_LENGTH: u16 = 68;
+const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u16 = 70;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_COMPOSITE_INSERT: u16 = 82;
+const OP_COPY_OBJECT: u16 = 83;
+const OP_TRANSPOSE: u16 = 84;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
@@ -59,9 +66,12 @@ const OP_IMAGE_GATHER: u16 = 96;
 const OP_IMAGE_DREF_GATHER: u16 = 97;
 const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
+const OP_IMAGE: u16 = 100;
 const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
 const OP_IMAGE_QUERY_SIZE: u16 = 104;
+const OP_IMAGE_QUERY_LOD: u16 = 105;
 const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_IMAGE_QUERY_SAMPLES: u16 = 107;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -69,6 +79,8 @@ const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
 const OP_S_CONVERT: u16 = 114;
 const OP_F_CONVERT: u16 = 115;
+const OP_CONVERT_PTR_TO_U: u16 = 117;
+const OP_CONVERT_U_TO_PTR: u16 = 120;
 const OP_BITCAST: u16 = 124;
 const OP_S_NEGATE: u16 = 126;
 const OP_F_NEGATE: u16 = 127;
@@ -83,8 +95,20 @@ const OP_S_DIV: u16 = 135;
 const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
 const OP_S_REM: u16 = 138;
+const OP_F_REM: u16 = 140;
+const OP_F_MOD: u16 = 141;
+const OP_VECTOR_TIMES_SCALAR: u16 = 142;
+const OP_MATRIX_TIMES_SCALAR: u16 = 143;
+const OP_VECTOR_TIMES_MATRIX: u16 = 144;
+const OP_MATRIX_TIMES_VECTOR: u16 = 145;
+const OP_MATRIX_TIMES_MATRIX: u16 = 146;
+const OP_DOT: u16 = 148;
 const OP_U_MUL_EXTENDED: u16 = 151;
 const OP_S_MUL_EXTENDED: u16 = 152;
+const OP_ANY: u16 = 154;
+const OP_ALL: u16 = 155;
+const OP_IS_NAN: u16 = 156;
+const OP_IS_INF: u16 = 157;
 const OP_LOGICAL_EQUAL: u16 = 164;
 const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const OP_LOGICAL_OR: u16 = 166;
@@ -102,12 +126,17 @@ const OP_S_LESS_THAN: u16 = 177;
 const OP_U_LESS_THAN_EQUAL: u16 = 178;
 const OP_S_LESS_THAN_EQUAL: u16 = 179;
 const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_UNORD_EQUAL: u16 = 181;
 const OP_F_ORD_NOT_EQUAL: u16 = 182;
 const OP_F_UNORD_NOT_EQUAL: u16 = 183;
 const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_UNORD_LESS_THAN: u16 = 185;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_UNORD_GREATER_THAN: u16 = 187;
 const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_UNORD_LESS_THAN_EQUAL: u16 = 189;
 const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -122,10 +151,33 @@ const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_DPDX: u16 = 207;
 const OP_DPDY: u16 = 208;
+const OP_FWIDTH: u16 = 209;
+const OP_DPDX_FINE: u16 = 210;
+const OP_DPDY_FINE: u16 = 211;
+const OP_DPDX_COARSE: u16 = 212;
+const OP_DPDY_COARSE: u16 = 213;
+const OP_FWIDTH_FINE: u16 = 214;
+const OP_FWIDTH_COARSE: u16 = 215;
 const OP_EMIT_VERTEX: u16 = 218;
 const OP_END_PRIMITIVE: u16 = 219;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_MEMORY_BARRIER: u16 = 225;
+const OP_ATOMIC_LOAD: u16 = 227;
+const OP_ATOMIC_STORE: u16 = 228;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+const OP_ATOMIC_COMPARE_EXCHANGE_WEAK: u16 = 231;
+const OP_ATOMIC_I_INCREMENT: u16 = 232;
+const OP_ATOMIC_I_DECREMENT: u16 = 233;
+const OP_ATOMIC_I_ADD: u16 = 234;
+const OP_ATOMIC_I_SUB: u16 = 235;
+const OP_ATOMIC_S_MIN: u16 = 236;
+const OP_ATOMIC_U_MIN: u16 = 237;
+const OP_ATOMIC_S_MAX: u16 = 238;
+const OP_ATOMIC_U_MAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
 const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
@@ -135,6 +187,61 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_UNREACHABLE: u16 = 255;
+const OP_ATOMIC_FLAG_TEST_AND_SET: u16 = 318;
+const OP_ATOMIC_FLAG_CLEAR: u16 = 319;
+const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
+const OP_GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_INVERSE_BALLOT: u16 = 340;
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT: u16 = 341;
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+const OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB: u16 = 343;
+const OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB: u16 = 344;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u16 = 348;
+const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
+const OP_GROUP_NON_UNIFORM_S_MIN: u16 = 353;
+const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+const OP_GROUP_NON_UNIFORM_F_MIN: u16 = 355;
+const OP_GROUP_NON_UNIFORM_S_MAX: u16 = 356;
+const OP_GROUP_NON_UNIFORM_U_MAX: u16 = 357;
+const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
+const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
+const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
+const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
+const OP_GROUP_NON_UNIFORM_LOGICAL_AND: u16 = 362;
+const OP_GROUP_NON_UNIFORM_LOGICAL_OR: u16 = 363;
+const OP_GROUP_NON_UNIFORM_LOGICAL_XOR: u16 = 364;
+const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
+const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
+const OP_TERMINATE_INVOCATION: u16 = 4416;
+const OP_TRACE_RAY_KHR: u16 = 4445;
+const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
+const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
+const OP_RAY_QUERY_GENERATE_INTERSECTION_KHR: u16 = 4475;
+const OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
+const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
+const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
+const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
+const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
+const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
+const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
+const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
+const OP_ATOMIC_F_ADD_EXT: u16 = 6035;
 
 // Synthetic internal opcodes used only during mem2reg lowering (never serialized).
 const OP_INTERNAL_SLOT_LOAD: u16 = 0xFF01;
@@ -145,15 +252,24 @@ const SC_INPUT: u32 = 1;
 const SC_UNIFORM: u32 = 2;
 const SC_FUNCTION: u32 = 7;
 const SC_STORAGE_BUFFER: u32 = 12;
+const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
+const DEC_COHERENT: u32 = 24;
+const DEC_VOLATILE: u32 = 25;
 const DEC_NON_UNIFORM: u32 = 5300;
 
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_TRUNC: u32 = 3;
 const GLSL_F_ABS: u32 = 4;
 const GLSL_FLOOR: u32 = 8;
 const GLSL_CEIL: u32 = 9;
 const GLSL_FRACT: u32 = 10;
 const GLSL_SIN: u32 = 13;
 const GLSL_COS: u32 = 14;
+const GLSL_TAN: u32 = 15;
+const GLSL_ASIN: u32 = 16;
+const GLSL_ACOS: u32 = 17;
+const GLSL_ATAN: u32 = 18;
 const GLSL_EXP2: u32 = 29;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
@@ -166,7 +282,10 @@ const GLSL_U_MAX: u32 = 41;
 const GLSL_S_MAX: u32 = 42;
 const GLSL_F_CLAMP: u32 = 43;
 const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF_2X16: u32 = 58;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_I_LSB: u32 = 73;
+const GLSL_FIND_S_MSB: u32 = 74;
 const GLSL_FIND_U_MSB: u32 = 75;
 const GLSL_N_MIN: u32 = 79;
 const GLSL_N_MAX: u32 = 80;
@@ -200,6 +319,8 @@ impl SpvInst {
             | OP_TYPE_STRUCT
             | OP_TYPE_POINTER
             | OP_TYPE_FUNCTION
+            | OP_TYPE_RAY_QUERY_KHR
+            | OP_TYPE_ACCELERATION_STRUCTURE_KHR
             | OP_LABEL => self.ops.first().copied(),
             OP_UNDEF
             | OP_CONSTANT_TRUE
@@ -211,12 +332,19 @@ impl SpvInst {
             | OP_FUNCTION_PARAMETER
             | OP_FUNCTION_CALL
             | OP_VARIABLE
+            | OP_IMAGE_TEXEL_POINTER
             | OP_LOAD
             | OP_ACCESS_CHAIN
+            | OP_IN_BOUNDS_ACCESS_CHAIN
+            | OP_PTR_ACCESS_CHAIN
+            | OP_ARRAY_LENGTH
+            | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
             | OP_VECTOR_SHUFFLE
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
             | OP_COMPOSITE_INSERT
+            | OP_COPY_OBJECT
+            | OP_TRANSPOSE
             | OP_SAMPLED_IMAGE
             | OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -226,9 +354,12 @@ impl SpvInst {
             | OP_IMAGE_GATHER
             | OP_IMAGE_DREF_GATHER
             | OP_IMAGE_READ
+            | OP_IMAGE
             | OP_IMAGE_QUERY_SIZE_LOD
             | OP_IMAGE_QUERY_SIZE
+            | OP_IMAGE_QUERY_LOD
             | OP_IMAGE_QUERY_LEVELS
+            | OP_IMAGE_QUERY_SAMPLES
             | OP_CONVERT_F_TO_U
             | OP_CONVERT_F_TO_S
             | OP_CONVERT_S_TO_F
@@ -236,6 +367,8 @@ impl SpvInst {
             | OP_U_CONVERT
             | OP_S_CONVERT
             | OP_F_CONVERT
+            | OP_CONVERT_PTR_TO_U
+            | OP_CONVERT_U_TO_PTR
             | OP_BITCAST
             | OP_S_NEGATE
             | OP_F_NEGATE
@@ -250,8 +383,20 @@ impl SpvInst {
             | OP_F_DIV
             | OP_U_MOD
             | OP_S_REM
+            | OP_F_REM
+            | OP_F_MOD
+            | OP_VECTOR_TIMES_SCALAR
+            | OP_MATRIX_TIMES_SCALAR
+            | OP_VECTOR_TIMES_MATRIX
+            | OP_MATRIX_TIMES_VECTOR
+            | OP_MATRIX_TIMES_MATRIX
+            | OP_DOT
             | OP_U_MUL_EXTENDED
             | OP_S_MUL_EXTENDED
+            | OP_ANY
+            | OP_ALL
+            | OP_IS_NAN
+            | OP_IS_INF
             | OP_LOGICAL_EQUAL
             | OP_LOGICAL_NOT_EQUAL
             | OP_LOGICAL_OR
@@ -269,12 +414,17 @@ impl SpvInst {
             | OP_U_LESS_THAN_EQUAL
             | OP_S_LESS_THAN_EQUAL
             | OP_F_ORD_EQUAL
+            | OP_F_UNORD_EQUAL
             | OP_F_ORD_NOT_EQUAL
             | OP_F_UNORD_NOT_EQUAL
             | OP_F_ORD_LESS_THAN
+            | OP_F_UNORD_LESS_THAN
             | OP_F_ORD_GREATER_THAN
+            | OP_F_UNORD_GREATER_THAN
             | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_UNORD_LESS_THAN_EQUAL
             | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_F_UNORD_GREATER_THAN_EQUAL
             | OP_SHIFT_RIGHT_LOGICAL
             | OP_SHIFT_RIGHT_ARITHMETIC
             | OP_SHIFT_LEFT_LOGICAL
@@ -289,6 +439,70 @@ impl SpvInst {
             | OP_BIT_COUNT
             | OP_DPDX
             | OP_DPDY
+            | OP_FWIDTH
+            | OP_DPDX_FINE
+            | OP_DPDY_FINE
+            | OP_DPDX_COARSE
+            | OP_DPDY_COARSE
+            | OP_FWIDTH_FINE
+            | OP_FWIDTH_COARSE
+            | OP_ATOMIC_LOAD
+            | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE_WEAK
+            | OP_ATOMIC_I_INCREMENT
+            | OP_ATOMIC_I_DECREMENT
+            | OP_ATOMIC_I_ADD
+            | OP_ATOMIC_I_SUB
+            | OP_ATOMIC_S_MIN
+            | OP_ATOMIC_U_MIN
+            | OP_ATOMIC_S_MAX
+            | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_FLAG_TEST_AND_SET
+            | OP_ATOMIC_F_ADD_EXT
+            | OP_GROUP_NON_UNIFORM_ELECT
+            | OP_GROUP_NON_UNIFORM_ALL
+            | OP_GROUP_NON_UNIFORM_ANY
+            | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+            | OP_GROUP_NON_UNIFORM_BROADCAST
+            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+            | OP_GROUP_NON_UNIFORM_BALLOT
+            | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
+            | OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+            | OP_GROUP_NON_UNIFORM_I_ADD
+            | OP_GROUP_NON_UNIFORM_F_ADD
+            | OP_GROUP_NON_UNIFORM_I_MUL
+            | OP_GROUP_NON_UNIFORM_F_MUL
+            | OP_GROUP_NON_UNIFORM_S_MIN
+            | OP_GROUP_NON_UNIFORM_U_MIN
+            | OP_GROUP_NON_UNIFORM_F_MIN
+            | OP_GROUP_NON_UNIFORM_S_MAX
+            | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_F_MAX
+            | OP_GROUP_NON_UNIFORM_BITWISE_AND
+            | OP_GROUP_NON_UNIFORM_BITWISE_OR
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_AND
+            | OP_GROUP_NON_UNIFORM_LOGICAL_OR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_XOR
+            | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+            | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+            | OP_RAY_QUERY_PROCEED_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+            | OP_REPORT_INTERSECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
             | OP_PHI
             | OP_EXT_INST
             | OP_INTERNAL_SLOT_LOAD => self.ops.get(1).copied(),
@@ -308,12 +522,19 @@ impl SpvInst {
             | OP_FUNCTION_PARAMETER
             | OP_FUNCTION_CALL
             | OP_VARIABLE
+            | OP_IMAGE_TEXEL_POINTER
             | OP_LOAD
             | OP_ACCESS_CHAIN
+            | OP_IN_BOUNDS_ACCESS_CHAIN
+            | OP_PTR_ACCESS_CHAIN
+            | OP_ARRAY_LENGTH
+            | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
             | OP_VECTOR_SHUFFLE
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
             | OP_COMPOSITE_INSERT
+            | OP_COPY_OBJECT
+            | OP_TRANSPOSE
             | OP_SAMPLED_IMAGE
             | OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -323,9 +544,12 @@ impl SpvInst {
             | OP_IMAGE_GATHER
             | OP_IMAGE_DREF_GATHER
             | OP_IMAGE_READ
+            | OP_IMAGE
             | OP_IMAGE_QUERY_SIZE_LOD
             | OP_IMAGE_QUERY_SIZE
+            | OP_IMAGE_QUERY_LOD
             | OP_IMAGE_QUERY_LEVELS
+            | OP_IMAGE_QUERY_SAMPLES
             | OP_CONVERT_F_TO_U
             | OP_CONVERT_F_TO_S
             | OP_CONVERT_S_TO_F
@@ -333,6 +557,8 @@ impl SpvInst {
             | OP_U_CONVERT
             | OP_S_CONVERT
             | OP_F_CONVERT
+            | OP_CONVERT_PTR_TO_U
+            | OP_CONVERT_U_TO_PTR
             | OP_BITCAST
             | OP_S_NEGATE
             | OP_F_NEGATE
@@ -347,8 +573,20 @@ impl SpvInst {
             | OP_F_DIV
             | OP_U_MOD
             | OP_S_REM
+            | OP_F_REM
+            | OP_F_MOD
+            | OP_VECTOR_TIMES_SCALAR
+            | OP_MATRIX_TIMES_SCALAR
+            | OP_VECTOR_TIMES_MATRIX
+            | OP_MATRIX_TIMES_VECTOR
+            | OP_MATRIX_TIMES_MATRIX
+            | OP_DOT
             | OP_U_MUL_EXTENDED
             | OP_S_MUL_EXTENDED
+            | OP_ANY
+            | OP_ALL
+            | OP_IS_NAN
+            | OP_IS_INF
             | OP_LOGICAL_EQUAL
             | OP_LOGICAL_NOT_EQUAL
             | OP_LOGICAL_OR
@@ -366,12 +604,17 @@ impl SpvInst {
             | OP_U_LESS_THAN_EQUAL
             | OP_S_LESS_THAN_EQUAL
             | OP_F_ORD_EQUAL
+            | OP_F_UNORD_EQUAL
             | OP_F_ORD_NOT_EQUAL
             | OP_F_UNORD_NOT_EQUAL
             | OP_F_ORD_LESS_THAN
+            | OP_F_UNORD_LESS_THAN
             | OP_F_ORD_GREATER_THAN
+            | OP_F_UNORD_GREATER_THAN
             | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_UNORD_LESS_THAN_EQUAL
             | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_F_UNORD_GREATER_THAN_EQUAL
             | OP_SHIFT_RIGHT_LOGICAL
             | OP_SHIFT_RIGHT_ARITHMETIC
             | OP_SHIFT_LEFT_LOGICAL
@@ -386,6 +629,70 @@ impl SpvInst {
             | OP_BIT_COUNT
             | OP_DPDX
             | OP_DPDY
+            | OP_FWIDTH
+            | OP_DPDX_FINE
+            | OP_DPDY_FINE
+            | OP_DPDX_COARSE
+            | OP_DPDY_COARSE
+            | OP_FWIDTH_FINE
+            | OP_FWIDTH_COARSE
+            | OP_ATOMIC_LOAD
+            | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE_WEAK
+            | OP_ATOMIC_I_INCREMENT
+            | OP_ATOMIC_I_DECREMENT
+            | OP_ATOMIC_I_ADD
+            | OP_ATOMIC_I_SUB
+            | OP_ATOMIC_S_MIN
+            | OP_ATOMIC_U_MIN
+            | OP_ATOMIC_S_MAX
+            | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_FLAG_TEST_AND_SET
+            | OP_ATOMIC_F_ADD_EXT
+            | OP_GROUP_NON_UNIFORM_ELECT
+            | OP_GROUP_NON_UNIFORM_ALL
+            | OP_GROUP_NON_UNIFORM_ANY
+            | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+            | OP_GROUP_NON_UNIFORM_BROADCAST
+            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+            | OP_GROUP_NON_UNIFORM_BALLOT
+            | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
+            | OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+            | OP_GROUP_NON_UNIFORM_I_ADD
+            | OP_GROUP_NON_UNIFORM_F_ADD
+            | OP_GROUP_NON_UNIFORM_I_MUL
+            | OP_GROUP_NON_UNIFORM_F_MUL
+            | OP_GROUP_NON_UNIFORM_S_MIN
+            | OP_GROUP_NON_UNIFORM_U_MIN
+            | OP_GROUP_NON_UNIFORM_F_MIN
+            | OP_GROUP_NON_UNIFORM_S_MAX
+            | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_F_MAX
+            | OP_GROUP_NON_UNIFORM_BITWISE_AND
+            | OP_GROUP_NON_UNIFORM_BITWISE_OR
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_AND
+            | OP_GROUP_NON_UNIFORM_LOGICAL_OR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_XOR
+            | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+            | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+            | OP_RAY_QUERY_PROCEED_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+            | OP_REPORT_INTERSECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
             | OP_PHI
             | OP_EXT_INST
             | OP_INTERNAL_SLOT_LOAD => self.ops.first().copied(),
@@ -397,10 +704,30 @@ impl SpvInst {
     /// Returns `false` if the instruction has an unrecognized layout so callers can bail safely.
     fn visit_used_ids_mut<F: FnMut(&mut u32)>(&mut self, mut f: F) -> bool {
         match self.op {
-            OP_CAPABILITY | OP_EXTENSION | OP_EXT_INST_IMPORT | OP_MEMORY_MODEL
-            | OP_EXECUTION_MODE | OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT
-            | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_NULL | OP_UNDEF
-            | OP_LABEL | OP_RETURN | OP_KILL | OP_EMIT_VERTEX | OP_END_PRIMITIVE
+            OP_CAPABILITY
+            | OP_EXTENSION
+            | OP_EXT_INST_IMPORT
+            | OP_MEMORY_MODEL
+            | OP_EXECUTION_MODE
+            | OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_RAY_QUERY_KHR
+            | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+            | OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT
+            | OP_CONSTANT_NULL
+            | OP_UNDEF
+            | OP_LABEL
+            | OP_RETURN
+            | OP_KILL
+            | OP_UNREACHABLE
+            | OP_TERMINATE_INVOCATION
+            | OP_DEMOTE_TO_HELPER_INVOCATION
+            | OP_EMIT_VERTEX
+            | OP_END_PRIMITIVE
             | OP_FUNCTION_END => {
                 if matches!(
                     self.op,
@@ -653,8 +980,39 @@ impl SpvInst {
                 }
                 true
             }
-            OP_CONTROL_BARRIER | OP_MEMORY_BARRIER => {
+            OP_CONTROL_BARRIER
+            | OP_MEMORY_BARRIER
+            | OP_ATOMIC_STORE
+            | OP_ATOMIC_FLAG_CLEAR
+            | OP_TRACE_RAY_KHR
+            | OP_RAY_QUERY_INITIALIZE_KHR
+            | OP_RAY_QUERY_TERMINATE_KHR
+            | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR
+            | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR
+            | OP_EMIT_MESH_TASKS_EXT
+            | OP_SET_MESH_OUTPUTS_EXT => {
                 for a in &mut self.ops {
+                    f(a);
+                }
+                true
+            }
+            OP_ARRAY_LENGTH => {
+                if self.ops.len() < 4 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                true
+            }
+            OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_I_ADD..=OP_GROUP_NON_UNIFORM_LOGICAL_XOR => {
+                // Layout: [ResultType, Result, ExecutionScope, GroupOperation(literal), Value, (ClusterSize)]
+                if self.ops.len() < 5 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                for a in self.ops.iter_mut().skip(4) {
                     f(a);
                 }
                 true
@@ -667,12 +1025,21 @@ impl SpvInst {
                 true
             }
             OP_FUNCTION_CALL
+            | OP_IMAGE_TEXEL_POINTER
             | OP_ACCESS_CHAIN
+            | OP_IN_BOUNDS_ACCESS_CHAIN
+            | OP_PTR_ACCESS_CHAIN
+            | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
             | OP_COMPOSITE_CONSTRUCT
+            | OP_COPY_OBJECT
+            | OP_TRANSPOSE
             | OP_SAMPLED_IMAGE
+            | OP_IMAGE
             | OP_IMAGE_QUERY_SIZE_LOD
             | OP_IMAGE_QUERY_SIZE
+            | OP_IMAGE_QUERY_LOD
             | OP_IMAGE_QUERY_LEVELS
+            | OP_IMAGE_QUERY_SAMPLES
             | OP_CONVERT_F_TO_U
             | OP_CONVERT_F_TO_S
             | OP_CONVERT_S_TO_F
@@ -680,6 +1047,8 @@ impl SpvInst {
             | OP_U_CONVERT
             | OP_S_CONVERT
             | OP_F_CONVERT
+            | OP_CONVERT_PTR_TO_U
+            | OP_CONVERT_U_TO_PTR
             | OP_BITCAST
             | OP_S_NEGATE
             | OP_F_NEGATE
@@ -694,8 +1063,20 @@ impl SpvInst {
             | OP_F_DIV
             | OP_U_MOD
             | OP_S_REM
+            | OP_F_REM
+            | OP_F_MOD
+            | OP_VECTOR_TIMES_SCALAR
+            | OP_MATRIX_TIMES_SCALAR
+            | OP_VECTOR_TIMES_MATRIX
+            | OP_MATRIX_TIMES_VECTOR
+            | OP_MATRIX_TIMES_MATRIX
+            | OP_DOT
             | OP_U_MUL_EXTENDED
             | OP_S_MUL_EXTENDED
+            | OP_ANY
+            | OP_ALL
+            | OP_IS_NAN
+            | OP_IS_INF
             | OP_LOGICAL_EQUAL
             | OP_LOGICAL_NOT_EQUAL
             | OP_LOGICAL_OR
@@ -713,12 +1094,17 @@ impl SpvInst {
             | OP_U_LESS_THAN_EQUAL
             | OP_S_LESS_THAN_EQUAL
             | OP_F_ORD_EQUAL
+            | OP_F_UNORD_EQUAL
             | OP_F_ORD_NOT_EQUAL
             | OP_F_UNORD_NOT_EQUAL
             | OP_F_ORD_LESS_THAN
+            | OP_F_UNORD_LESS_THAN
             | OP_F_ORD_GREATER_THAN
+            | OP_F_UNORD_GREATER_THAN
             | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_UNORD_LESS_THAN_EQUAL
             | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_F_UNORD_GREATER_THAN_EQUAL
             | OP_SHIFT_RIGHT_LOGICAL
             | OP_SHIFT_RIGHT_ARITHMETIC
             | OP_SHIFT_LEFT_LOGICAL
@@ -732,7 +1118,57 @@ impl SpvInst {
             | OP_BIT_REVERSE
             | OP_BIT_COUNT
             | OP_DPDX
-            | OP_DPDY => {
+            | OP_DPDY
+            | OP_FWIDTH
+            | OP_DPDX_FINE
+            | OP_DPDY_FINE
+            | OP_DPDX_COARSE
+            | OP_DPDY_COARSE
+            | OP_FWIDTH_FINE
+            | OP_FWIDTH_COARSE
+            | OP_ATOMIC_LOAD
+            | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE_WEAK
+            | OP_ATOMIC_I_INCREMENT
+            | OP_ATOMIC_I_DECREMENT
+            | OP_ATOMIC_I_ADD
+            | OP_ATOMIC_I_SUB
+            | OP_ATOMIC_S_MIN
+            | OP_ATOMIC_U_MIN
+            | OP_ATOMIC_S_MAX
+            | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_FLAG_TEST_AND_SET
+            | OP_ATOMIC_F_ADD_EXT
+            | OP_GROUP_NON_UNIFORM_ELECT
+            | OP_GROUP_NON_UNIFORM_ALL
+            | OP_GROUP_NON_UNIFORM_ANY
+            | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+            | OP_GROUP_NON_UNIFORM_BROADCAST
+            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+            | OP_GROUP_NON_UNIFORM_BALLOT
+            | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
+            | OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+            | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+            | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+            | OP_RAY_QUERY_PROCEED_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+            | OP_REPORT_INTERSECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR => {
+                if self.ops.len() < 2 {
+                    return false;
+                }
                 f(&mut self.ops[0]);
                 for a in self.ops.iter_mut().skip(2) {
                     f(a);
@@ -752,11 +1188,18 @@ impl SpvInst {
         matches!(
             self.op,
             OP_LOAD
+                | OP_IMAGE_TEXEL_POINTER
                 | OP_ACCESS_CHAIN
+                | OP_IN_BOUNDS_ACCESS_CHAIN
+                | OP_PTR_ACCESS_CHAIN
+                | OP_ARRAY_LENGTH
+                | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
                 | OP_VECTOR_SHUFFLE
                 | OP_COMPOSITE_CONSTRUCT
                 | OP_COMPOSITE_EXTRACT
                 | OP_COMPOSITE_INSERT
+                | OP_COPY_OBJECT
+                | OP_TRANSPOSE
                 | OP_SAMPLED_IMAGE
                 | OP_IMAGE_SAMPLE_IMPLICIT_LOD
                 | OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -765,9 +1208,12 @@ impl SpvInst {
                 | OP_IMAGE_FETCH
                 | OP_IMAGE_GATHER
                 | OP_IMAGE_DREF_GATHER
+                | OP_IMAGE
                 | OP_IMAGE_QUERY_SIZE_LOD
                 | OP_IMAGE_QUERY_SIZE
+                | OP_IMAGE_QUERY_LOD
                 | OP_IMAGE_QUERY_LEVELS
+                | OP_IMAGE_QUERY_SAMPLES
                 | OP_CONVERT_F_TO_U
                 | OP_CONVERT_F_TO_S
                 | OP_CONVERT_S_TO_F
@@ -775,6 +1221,8 @@ impl SpvInst {
                 | OP_U_CONVERT
                 | OP_S_CONVERT
                 | OP_F_CONVERT
+                | OP_CONVERT_PTR_TO_U
+                | OP_CONVERT_U_TO_PTR
                 | OP_BITCAST
                 | OP_S_NEGATE
                 | OP_F_NEGATE
@@ -789,8 +1237,20 @@ impl SpvInst {
                 | OP_F_DIV
                 | OP_U_MOD
                 | OP_S_REM
+                | OP_F_REM
+                | OP_F_MOD
+                | OP_VECTOR_TIMES_SCALAR
+                | OP_MATRIX_TIMES_SCALAR
+                | OP_VECTOR_TIMES_MATRIX
+                | OP_MATRIX_TIMES_VECTOR
+                | OP_MATRIX_TIMES_MATRIX
+                | OP_DOT
                 | OP_U_MUL_EXTENDED
                 | OP_S_MUL_EXTENDED
+                | OP_ANY
+                | OP_ALL
+                | OP_IS_NAN
+                | OP_IS_INF
                 | OP_LOGICAL_EQUAL
                 | OP_LOGICAL_NOT_EQUAL
                 | OP_LOGICAL_OR
@@ -808,12 +1268,17 @@ impl SpvInst {
                 | OP_U_LESS_THAN_EQUAL
                 | OP_S_LESS_THAN_EQUAL
                 | OP_F_ORD_EQUAL
+                | OP_F_UNORD_EQUAL
                 | OP_F_ORD_NOT_EQUAL
                 | OP_F_UNORD_NOT_EQUAL
                 | OP_F_ORD_LESS_THAN
+                | OP_F_UNORD_LESS_THAN
                 | OP_F_ORD_GREATER_THAN
+                | OP_F_UNORD_GREATER_THAN
                 | OP_F_ORD_LESS_THAN_EQUAL
+                | OP_F_UNORD_LESS_THAN_EQUAL
                 | OP_F_ORD_GREATER_THAN_EQUAL
+                | OP_F_UNORD_GREATER_THAN_EQUAL
                 | OP_SHIFT_RIGHT_LOGICAL
                 | OP_SHIFT_RIGHT_ARITHMETIC
                 | OP_SHIFT_LEFT_LOGICAL
@@ -828,6 +1293,13 @@ impl SpvInst {
                 | OP_BIT_COUNT
                 | OP_DPDX
                 | OP_DPDY
+                | OP_FWIDTH
+                | OP_DPDX_FINE
+                | OP_DPDY_FINE
+                | OP_DPDX_COARSE
+                | OP_DPDY_COARSE
+                | OP_FWIDTH_FINE
+                | OP_FWIDTH_COARSE
                 | OP_PHI
                 | OP_EXT_INST
         )
@@ -837,11 +1309,19 @@ impl SpvInst {
         matches!(
             self.op,
             OP_ACCESS_CHAIN
+                | OP_IN_BOUNDS_ACCESS_CHAIN
+                | OP_PTR_ACCESS_CHAIN
+                | OP_ARRAY_LENGTH
+                | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
                 | OP_VECTOR_SHUFFLE
                 | OP_COMPOSITE_CONSTRUCT
                 | OP_COMPOSITE_EXTRACT
                 | OP_COMPOSITE_INSERT
+                | OP_COPY_OBJECT
+                | OP_TRANSPOSE
                 | OP_SAMPLED_IMAGE
+                | OP_IMAGE
+                | OP_IMAGE_QUERY_SAMPLES
                 | OP_CONVERT_F_TO_U
                 | OP_CONVERT_F_TO_S
                 | OP_CONVERT_S_TO_F
@@ -849,6 +1329,8 @@ impl SpvInst {
                 | OP_U_CONVERT
                 | OP_S_CONVERT
                 | OP_F_CONVERT
+                | OP_CONVERT_PTR_TO_U
+                | OP_CONVERT_U_TO_PTR
                 | OP_BITCAST
                 | OP_S_NEGATE
                 | OP_F_NEGATE
@@ -863,8 +1345,20 @@ impl SpvInst {
                 | OP_F_DIV
                 | OP_U_MOD
                 | OP_S_REM
+                | OP_F_REM
+                | OP_F_MOD
+                | OP_VECTOR_TIMES_SCALAR
+                | OP_MATRIX_TIMES_SCALAR
+                | OP_VECTOR_TIMES_MATRIX
+                | OP_MATRIX_TIMES_VECTOR
+                | OP_MATRIX_TIMES_MATRIX
+                | OP_DOT
                 | OP_U_MUL_EXTENDED
                 | OP_S_MUL_EXTENDED
+                | OP_ANY
+                | OP_ALL
+                | OP_IS_NAN
+                | OP_IS_INF
                 | OP_LOGICAL_EQUAL
                 | OP_LOGICAL_NOT_EQUAL
                 | OP_LOGICAL_OR
@@ -882,12 +1376,17 @@ impl SpvInst {
                 | OP_U_LESS_THAN_EQUAL
                 | OP_S_LESS_THAN_EQUAL
                 | OP_F_ORD_EQUAL
+                | OP_F_UNORD_EQUAL
                 | OP_F_ORD_NOT_EQUAL
                 | OP_F_UNORD_NOT_EQUAL
                 | OP_F_ORD_LESS_THAN
+                | OP_F_UNORD_LESS_THAN
                 | OP_F_ORD_GREATER_THAN
+                | OP_F_UNORD_GREATER_THAN
                 | OP_F_ORD_LESS_THAN_EQUAL
+                | OP_F_UNORD_LESS_THAN_EQUAL
                 | OP_F_ORD_GREATER_THAN_EQUAL
+                | OP_F_UNORD_GREATER_THAN_EQUAL
                 | OP_SHIFT_RIGHT_LOGICAL
                 | OP_SHIFT_RIGHT_ARITHMETIC
                 | OP_SHIFT_LEFT_LOGICAL
@@ -907,7 +1406,14 @@ impl SpvInst {
     fn is_terminator(&self) -> bool {
         matches!(
             self.op,
-            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN
+            OP_BRANCH
+                | OP_BRANCH_CONDITIONAL
+                | OP_SWITCH
+                | OP_KILL
+                | OP_RETURN
+                | OP_UNREACHABLE
+                | OP_TERMINATE_INVOCATION
+                | OP_EMIT_MESH_TASKS_EXT
         )
     }
 }
@@ -1194,6 +1700,7 @@ struct ModuleTables {
     global_var_sc: HashMap<u32, u32>,
     decorated_ids: HashSetWrapper,
     has_ssbo_write: bool,
+    has_coherent_or_volatile: bool,
     glsl_ext_id: Option<u32>,
     t_bool: Option<u32>,
 }
@@ -1214,14 +1721,26 @@ impl ModuleTables {
         let mut undef_lookup = HashMap::new();
         let mut global_var_sc = HashMap::new();
         let mut decorated_ids = HashSetWrapper::default();
+        let mut has_coherent_or_volatile = false;
+        let mut has_bda = false;
         let mut t_bool = None;
 
         for d in &m.decorations {
             if d.op == OP_DECORATE && !d.ops.is_empty() {
                 decorated_ids.any_dec.insert(d.ops[0]);
-                if d.ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
-                    decorated_ids.non_uniform.insert(d.ops[0]);
+                match d.ops.get(1).copied() {
+                    Some(DEC_NON_UNIFORM) => {
+                        decorated_ids.non_uniform.insert(d.ops[0]);
+                    }
+                    Some(DEC_COHERENT | DEC_VOLATILE) => {
+                        has_coherent_or_volatile = true;
+                    }
+                    _ => {}
                 }
+            } else if d.op == OP_MEMBER_DECORATE
+                && matches!(d.ops.get(2).copied(), Some(DEC_COHERENT | DEC_VOLATILE))
+            {
+                has_coherent_or_volatile = true;
             }
         }
 
@@ -1291,6 +1810,9 @@ impl ModuleTables {
                 }
                 OP_TYPE_POINTER if inst.ops.len() >= 3 => {
                     let id = inst.ops[0];
+                    if inst.ops[1] == SC_PHYSICAL_STORAGE_BUFFER {
+                        has_bda = true;
+                    }
                     types.insert(
                         id,
                         TypeInfo {
@@ -1320,8 +1842,12 @@ impl ModuleTables {
                     let id = inst.ops[1];
                     let bits = inst.ops[2];
                     id_types.insert(id, ty);
-                    consts.insert(id, ConstVal::Scalar32 { ty, bits });
-                    const_lookup.entry((ty, bits)).or_insert(id);
+                    if types.get(&ty).is_some_and(|t| {
+                        matches!(t.op, OP_TYPE_INT | OP_TYPE_FLOAT) && t.width_or_count == 32
+                    }) {
+                        consts.insert(id, ConstVal::Scalar32 { ty, bits });
+                        const_lookup.entry((ty, bits)).or_insert(id);
+                    }
                 }
                 OP_UNDEF if inst.ops.len() >= 2 => {
                     let ty = inst.ops[0];
@@ -1344,7 +1870,7 @@ impl ModuleTables {
             }
         }
 
-        let mut has_ssbo_write = false;
+        let mut has_ssbo_write = has_bda;
         for f in &m.functions {
             for p in &f.params {
                 if let (Some(ty), Some(id)) = (p.type_id(), p.result_id()) {
@@ -1366,8 +1892,22 @@ impl ModuleTables {
                     if let (Some(ty), Some(id)) = (inst.type_id(), inst.result_id()) {
                         id_types.insert(id, ty);
                     }
-                    if matches!(inst.op, OP_STORE | OP_CONTROL_BARRIER | OP_MEMORY_BARRIER)
-                        || (229..=242).contains(&inst.op)
+                    if matches!(
+                        inst.op,
+                        OP_STORE
+                            | OP_CONTROL_BARRIER
+                            | OP_MEMORY_BARRIER
+                            | OP_FUNCTION_CALL
+                            | OP_ATOMIC_FLAG_TEST_AND_SET
+                            | OP_ATOMIC_FLAG_CLEAR
+                            | OP_ATOMIC_F_ADD_EXT
+                            | OP_TRACE_RAY_KHR
+                            | OP_REPORT_INTERSECTION_KHR
+                            | OP_RAY_QUERY_INITIALIZE_KHR
+                            | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR
+                            | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR
+                            | OP_RAY_QUERY_PROCEED_KHR
+                    ) || (OP_ATOMIC_LOAD..=OP_ATOMIC_XOR).contains(&inst.op)
                     {
                         if inst.op == OP_STORE {
                             let ptr = inst.ops[0];
@@ -1396,6 +1936,7 @@ impl ModuleTables {
             global_var_sc,
             decorated_ids,
             has_ssbo_write,
+            has_coherent_or_volatile,
             glsl_ext_id,
             t_bool,
         }
@@ -1776,9 +2317,10 @@ fn promote_function_vars_mem2reg(m: &mut SpvModule, tbl: &mut ModuleTables, f_id
         }
         for inst in &b.insts {
             if inst.op == OP_LOAD && inst.ops.len() == 3 {
+                let load_id = inst.ops[1];
                 let var_id = inst.ops[2];
                 if let Some(&(pointee_ty, _, _)) = candidate_vars.get(&var_id) {
-                    if inst.ops[0] != pointee_ty {
+                    if inst.ops[0] != pointee_ty || tbl.decorated_ids.any_dec.contains(&load_id) {
                         bad_vars.insert(var_id);
                     }
                     continue;
@@ -2584,9 +3126,9 @@ struct GvnKey {
 fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>) -> Option<GvnKey> {
     match op {
         OP_F_ADD | OP_F_MUL | OP_I_ADD | OP_I_MUL | OP_BITWISE_AND | OP_BITWISE_OR
-        | OP_BITWISE_XOR | OP_F_ORD_EQUAL | OP_F_ORD_NOT_EQUAL | OP_F_UNORD_NOT_EQUAL
-        | OP_I_EQUAL | OP_I_NOT_EQUAL | OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL
-        | OP_LOGICAL_AND | OP_LOGICAL_OR => {
+        | OP_BITWISE_XOR | OP_DOT | OP_F_ORD_EQUAL | OP_F_UNORD_EQUAL | OP_F_ORD_NOT_EQUAL
+        | OP_F_UNORD_NOT_EQUAL | OP_I_EQUAL | OP_I_NOT_EQUAL | OP_LOGICAL_EQUAL
+        | OP_LOGICAL_NOT_EQUAL | OP_LOGICAL_AND | OP_LOGICAL_OR => {
             if ops.len() == 4 {
                 let (a, b) = if ops[2] <= ops[3] {
                     (ops[2], ops[3])
@@ -2606,12 +3148,18 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
             let gop = ops[3];
             if matches!(
                 gop,
-                GLSL_F_ABS
+                GLSL_ROUND_EVEN
+                    | GLSL_TRUNC
+                    | GLSL_F_ABS
                     | GLSL_FLOOR
                     | GLSL_CEIL
                     | GLSL_FRACT
                     | GLSL_SIN
                     | GLSL_COS
+                    | GLSL_TAN
+                    | GLSL_ASIN
+                    | GLSL_ACOS
+                    | GLSL_ATAN
                     | GLSL_EXP2
                     | GLSL_LOG2
                     | GLSL_SQRT
@@ -2624,7 +3172,10 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
                     | GLSL_S_MAX
                     | GLSL_F_CLAMP
                     | GLSL_FMA
+                    | GLSL_PACK_HALF_2X16
+                    | GLSL_UNPACK_HALF_2X16
                     | GLSL_FIND_I_LSB
+                    | GLSL_FIND_S_MSB
                     | GLSL_FIND_U_MSB
                     | GLSL_N_MIN
                     | GLSL_N_MAX
@@ -2662,11 +3213,19 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
             }
         }
         OP_ACCESS_CHAIN
+        | OP_IN_BOUNDS_ACCESS_CHAIN
+        | OP_PTR_ACCESS_CHAIN
+        | OP_ARRAY_LENGTH
+        | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
         | OP_VECTOR_SHUFFLE
         | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
         | OP_COMPOSITE_INSERT
+        | OP_COPY_OBJECT
+        | OP_TRANSPOSE
         | OP_SAMPLED_IMAGE
+        | OP_IMAGE
+        | OP_IMAGE_QUERY_SAMPLES
         | OP_CONVERT_F_TO_U
         | OP_CONVERT_F_TO_S
         | OP_CONVERT_S_TO_F
@@ -2674,6 +3233,8 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
         | OP_U_CONVERT
         | OP_S_CONVERT
         | OP_F_CONVERT
+        | OP_CONVERT_PTR_TO_U
+        | OP_CONVERT_U_TO_PTR
         | OP_BITCAST
         | OP_S_NEGATE
         | OP_F_NEGATE
@@ -2684,8 +3245,19 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
         | OP_F_DIV
         | OP_U_MOD
         | OP_S_REM
+        | OP_F_REM
+        | OP_F_MOD
+        | OP_VECTOR_TIMES_SCALAR
+        | OP_MATRIX_TIMES_SCALAR
+        | OP_VECTOR_TIMES_MATRIX
+        | OP_MATRIX_TIMES_VECTOR
+        | OP_MATRIX_TIMES_MATRIX
         | OP_U_MUL_EXTENDED
         | OP_S_MUL_EXTENDED
+        | OP_ANY
+        | OP_ALL
+        | OP_IS_NAN
+        | OP_IS_INF
         | OP_LOGICAL_NOT
         | OP_SELECT
         | OP_U_GREATER_THAN
@@ -2697,9 +3269,13 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
         | OP_U_LESS_THAN_EQUAL
         | OP_S_LESS_THAN_EQUAL
         | OP_F_ORD_LESS_THAN
+        | OP_F_UNORD_LESS_THAN
         | OP_F_ORD_GREATER_THAN
+        | OP_F_UNORD_GREATER_THAN
         | OP_F_ORD_LESS_THAN_EQUAL
+        | OP_F_UNORD_LESS_THAN_EQUAL
         | OP_F_ORD_GREATER_THAN_EQUAL
+        | OP_F_UNORD_GREATER_THAN_EQUAL
         | OP_SHIFT_RIGHT_LOGICAL
         | OP_SHIFT_RIGHT_ARITHMETIC
         | OP_SHIFT_LEFT_LOGICAL
@@ -2735,9 +3311,17 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
 
     let mut defs: HashMap<u32, DefPattern> = HashMap::new();
     let mut ptr_sc: HashMap<u32, u32> = tbl.global_var_sc.clone();
-    for b in &m.functions[f_idx].blocks {
+    for &bi in &cfg.rpo_order {
+        let b = &m.functions[f_idx].blocks[bi];
         for inst in &b.insts {
-            if inst.op == OP_ACCESS_CHAIN && inst.ops.len() >= 3 {
+            if matches!(
+                inst.op,
+                OP_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_ACCESS_CHAIN
+                    | OP_PTR_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+            ) && inst.ops.len() >= 3
+            {
                 if let Some(&sc) = ptr_sc.get(&inst.ops[2]) {
                     ptr_sc.insert(inst.ops[1], sc);
                 }
@@ -2867,16 +3451,27 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                             && tbl.is_32bit_scalar(res_ty)
                             && uses.get(&src).copied().unwrap_or(0) == 1
                         {
-                            if let (
-                                Some(ConstVal::Scalar32 { bits: bt, .. }),
-                                Some(ConstVal::Scalar32 { bits: bf, .. }),
-                            ) = (
-                                tbl.consts.get(&resolve(*ct, remap)).copied(),
-                                tbl.consts.get(&resolve(*cf, remap)).copied(),
-                            ) {
+                            let map_arm = |arm_id: u32,
+                                           m: &mut SpvModule,
+                                           tbl: &mut ModuleTables|
+                             -> Option<u32> {
+                                let r_arm = resolve(arm_id, remap);
+                                if let Some(ConstVal::Scalar32 { bits, .. }) =
+                                    tbl.consts.get(&r_arm).copied()
+                                {
+                                    Some(tbl.get_or_create_const_32(m, res_ty, bits))
+                                } else if let Some(DefPattern::Bitcast(inner)) = defs.get(&r_arm) {
+                                    let r_inner = resolve(*inner, remap);
+                                    (tbl.id_types.get(&r_inner).copied() == Some(res_ty))
+                                        .then_some(r_inner)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let (Some(nt), Some(nf)) =
+                                (map_arm(*ct, m, tbl), map_arm(*cf, m, tbl))
+                            {
                                 let nc = resolve(*cond, remap);
-                                let nt = tbl.get_or_create_const_32(m, res_ty, bt);
-                                let nf = tbl.get_or_create_const_32(m, res_ty, bf);
                                 inst = SpvInst::new(OP_SELECT, vec![res_ty, res_id, nc, nt, nf]);
                                 defs.insert(res_id, DefPattern::Select(res_ty, nc, nt, nf));
                             }
@@ -3158,27 +3753,29 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
             }
 
             // Dominator-Tree GVN on pure ops & immutable loads.
-            let gvn_key = if inst.op == OP_LOAD && inst.ops.len() == 3 {
-                let ptr = inst.ops[2];
-                let is_immutable = match ptr_sc.get(&ptr).copied() {
-                    Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM) => true,
-                    Some(SC_STORAGE_BUFFER) if !tbl.has_ssbo_write => true,
-                    _ => false,
-                };
-                if is_immutable {
-                    Some(GvnKey {
-                        op: OP_LOAD,
-                        ty: res_ty,
-                        args: vec![ptr],
-                    })
+            let gvn_key =
+                if inst.op == OP_LOAD && inst.ops.len() == 3 && !tbl.has_coherent_or_volatile {
+                    let ptr = inst.ops[2];
+                    let is_immutable = !tbl.decorated_ids.non_uniform.contains(&ptr)
+                        && match ptr_sc.get(&ptr).copied() {
+                            Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM) => true,
+                            Some(SC_STORAGE_BUFFER) if !tbl.has_ssbo_write => true,
+                            _ => false,
+                        };
+                    if is_immutable {
+                        Some(GvnKey {
+                            op: OP_LOAD,
+                            ty: res_ty,
+                            args: vec![ptr],
+                        })
+                    } else {
+                        None
+                    }
+                } else if inst.is_pure_for_gvn() {
+                    canonicalize_gvn_key(inst.op, res_ty, &inst.ops, tbl.glsl_ext_id)
                 } else {
                     None
-                }
-            } else if inst.is_pure_for_gvn() {
-                canonicalize_gvn_key(inst.op, res_ty, &inst.ops, tbl.glsl_ext_id)
-            } else {
-                None
-            };
+                };
 
             if let Some(key) = gvn_key {
                 if let Some(&existing) = gvn_map.get(&key) {
@@ -3251,10 +3848,19 @@ fn dce_function(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
 
         // Track ptr storage classes to allow removing dead immutable OpLoads (and StorageBuffer
         // loads when shader has no writes).
+        let cfg = CfgInfo::compute(&f.blocks);
         let mut ptr_sc: HashMap<u32, u32> = tbl.global_var_sc.clone();
-        for b in &f.blocks {
+        for &bi in &cfg.rpo_order {
+            let b = &f.blocks[bi];
             for inst in &b.insts {
-                if inst.op == OP_ACCESS_CHAIN && inst.ops.len() >= 3 {
+                if matches!(
+                    inst.op,
+                    OP_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_ACCESS_CHAIN
+                        | OP_PTR_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                ) && inst.ops.len() >= 3
+                {
                     if let Some(&sc) = ptr_sc.get(&inst.ops[2]) {
                         ptr_sc.insert(inst.ops[1], sc);
                     }
@@ -3277,7 +3883,10 @@ fn dce_function(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
                 if uses.get(&rid).copied().unwrap_or(0) > 0 {
                     return true;
                 }
-                if inst.op == OP_LOAD && inst.ops.len() >= 3 {
+                if inst.op == OP_LOAD {
+                    if inst.ops.len() != 3 || tbl.has_coherent_or_volatile {
+                        return true;
+                    }
                     let sc = ptr_sc.get(&inst.ops[2]).copied();
                     return !matches!(
                         sc,
@@ -3824,5 +4433,197 @@ mod tests {
         assert_eq!(count_opcode(&opt, OP_F_ADD), 1);
         assert_eq!(count_opcode(&opt, OP_F_MUL), 1);
         assert_eq!(count_opcode(&opt, OP_F_NEGATE), 0);
+    }
+
+    #[test]
+    fn wave_subgroup_and_atomic_barrier_ops_are_never_csed_reordered_or_dced() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_CAPABILITY, &[61]); // GroupNonUniform
+        spv.push(OP_CAPABILITY, &[63]); // GroupNonUniformArithmetic
+        spv.push(OP_CAPABILITY, &[64]); // GroupNonUniformBallot
+        let ext = spv.alloc();
+        spv.push(
+            OP_EXT_INST_IMPORT,
+            &[
+                ext,
+                u32::from_le_bytes(*b"GLSL"),
+                u32::from_le_bytes(*b".std"),
+                u32::from_le_bytes(*b".450"),
+                0,
+            ],
+        );
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+
+        let f_main = spv.alloc();
+        let v_ssbo = spv.alloc();
+        spv.push(
+            OP_ENTRY_POINT,
+            &[5, f_main, u32::from_le_bytes(*b"main"), 0],
+        );
+        spv.push(OP_EXECUTION_MODE, &[f_main, 17, 32, 1, 1]); // LocalSize 32,1,1
+        spv.push(OP_DECORATE, &[v_ssbo, 34, 0]); // DescriptorSet 0
+        spv.push(OP_DECORATE, &[v_ssbo, 33, 0]); // Binding 0
+
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_v4u32 = spv.alloc();
+        let t_rta = spv.alloc();
+        let t_struct = spv.alloc();
+        let t_ssbo_ptr = spv.alloc();
+        let t_elem_ptr = spv.alloc();
+        let t_fn_ptr = spv.alloc();
+        let t_fn = spv.alloc();
+
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_VECTOR, &[t_v4u32, t_u32, 4]);
+        spv.push(OP_TYPE_RUNTIME_ARRAY, &[t_rta, t_u32]);
+        spv.push(OP_TYPE_STRUCT, &[t_struct, t_rta]);
+        spv.push(OP_TYPE_POINTER, &[t_ssbo_ptr, SC_STORAGE_BUFFER, t_struct]);
+        spv.push(OP_TYPE_POINTER, &[t_elem_ptr, SC_STORAGE_BUFFER, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_fn_ptr, SC_FUNCTION, t_u32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+
+        spv.push(OP_DECORATE, &[t_rta, 6, 4]); // ArrayStride 4
+        spv.push(OP_DECORATE, &[t_struct, 2]); // Block
+        spv.push(OP_MEMBER_DECORATE, &[t_struct, 0, 35, 0]); // Offset 0
+
+        let c_0 = spv.alloc();
+        let c_1 = spv.alloc();
+        let c_scope = spv.alloc();
+        let c_sem = spv.alloc();
+        let c_true = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_u32, c_0, 0]);
+        spv.push(OP_CONSTANT, &[t_u32, c_1, 1]);
+        spv.push(OP_CONSTANT, &[t_u32, c_scope, 3]); // Subgroup
+        spv.push(OP_CONSTANT, &[t_u32, c_sem, 0]); // None
+        spv.push(OP_CONSTANT_TRUE, &[t_bool, c_true]);
+
+        spv.push(OP_VARIABLE, &[t_ssbo_ptr, v_ssbo, SC_STORAGE_BUFFER]);
+
+        let l0 = spv.alloc();
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l0]);
+        let dead_fn_var = spv.alloc();
+        spv.push(OP_VARIABLE, &[t_fn_ptr, dead_fn_var, SC_FUNCTION]);
+
+        // Duplicate SSBO loads separated by an atomic add and barrier must NOT be CSE'd.
+        let p0 = spv.alloc();
+        spv.push(OP_ACCESS_CHAIN, &[t_elem_ptr, p0, v_ssbo, c_0, c_0]);
+        let ld_before = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, ld_before, p0]);
+        spv.push(OP_STORE, &[dead_fn_var, ld_before]);
+        let loaded_fn = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, loaded_fn, dead_fn_var]);
+
+        let atm_prev = spv.alloc();
+        spv.push(OP_ATOMIC_I_ADD, &[t_u32, atm_prev, p0, c_scope, c_sem, c_1]);
+        spv.push(OP_CONTROL_BARRIER, &[c_scope, c_scope, c_sem]);
+        let ld_after = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, ld_after, p0]);
+
+        // Two identical wave ops (GroupOperation=0 literal Reduce must NOT be treated as an ID!).
+        let w1 = spv.alloc();
+        let w2 = spv.alloc();
+        spv.push(
+            OP_GROUP_NON_UNIFORM_I_ADD,
+            &[t_u32, w1, c_scope, 0, loaded_fn],
+        );
+        spv.push(
+            OP_GROUP_NON_UNIFORM_I_ADD,
+            &[t_u32, w2, c_scope, 0, loaded_fn],
+        );
+        // Unused ballot must still be preserved (not DCE'd).
+        let bal = spv.alloc();
+        spv.push(
+            OP_GROUP_NON_UNIFORM_BALLOT,
+            &[t_v4u32, bal, c_scope, c_true],
+        );
+
+        let sum1 = spv.alloc();
+        let sum2 = spv.alloc();
+        spv.push(OP_I_ADD, &[t_u32, sum1, w1, w2]);
+        spv.push(OP_I_ADD, &[t_u32, sum2, sum1, ld_after]);
+        spv.push(OP_STORE, &[p0, sum2]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt wave/atomic spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt wave/atomic spirv must pass validator");
+
+        // Function-scope temp variable promoted away, while SSBO loads, atomic, barrier, and
+        // both wave ops (plus ballot) remain intact with GroupOperation literal == 0.
+        assert_eq!(count_opcode(&opt, OP_VARIABLE), 1);
+        assert_eq!(count_opcode(&opt, OP_LOAD), 2);
+        assert_eq!(count_opcode(&opt, OP_ATOMIC_I_ADD), 1);
+        assert_eq!(count_opcode(&opt, OP_CONTROL_BARRIER), 1);
+        assert_eq!(count_opcode(&opt, OP_GROUP_NON_UNIFORM_I_ADD), 2);
+        assert_eq!(count_opcode(&opt, OP_GROUP_NON_UNIFORM_BALLOT), 1);
+
+        // Verify GroupOperation literal in OpGroupNonUniformIAdd stayed 0 (not remapped as ID).
+        let mut idx = 5usize;
+        while idx < opt.len() {
+            let hdr = opt[idx];
+            let wc = ((hdr >> 16) & 0xFFFF) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            if op == OP_GROUP_NON_UNIFORM_I_ADD {
+                assert_eq!(opt[idx + 4], 0, "GroupOperation literal must remain 0");
+            }
+            idx += wc;
+        }
+    }
+
+    #[test]
+    fn f16_constants_are_not_misfolded_as_32bit() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_CAPABILITY, &[9]); // Float16
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+
+        let f_main = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(
+            OP_ENTRY_POINT,
+            &[4, f_main, u32::from_le_bytes(*b"main"), 0, v_out],
+        );
+        spv.push(OP_EXECUTION_MODE, &[f_main, 7]);
+        spv.push(OP_DECORATE, &[v_out, 30, 0]);
+
+        let t_void = spv.alloc();
+        let t_f16 = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_out_ptr = spv.alloc();
+        let t_fn = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_FLOAT, &[t_f16, 16]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_POINTER, &[t_out_ptr, 3, t_f32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+
+        let c_h1 = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_f16, c_h1, 0x3C00]); // 1.0f16
+        spv.push(OP_VARIABLE, &[t_out_ptr, v_out, 3]);
+
+        let l0 = spv.alloc();
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l0]);
+        let neg = spv.alloc();
+        spv.push(OP_F_NEGATE, &[t_f16, neg, c_h1]);
+        let cvt = spv.alloc();
+        spv.push(OP_F_CONVERT, &[t_f32, cvt, neg]);
+        spv.push(OP_STORE, &[v_out, cvt]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt f16 spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt f16 spirv must pass validator");
+        assert_eq!(count_opcode(&opt, OP_F_NEGATE), 1);
     }
 }

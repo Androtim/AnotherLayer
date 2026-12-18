@@ -1,0 +1,278 @@
+{
+  "schema_version": 1,
+  "entry": 162,
+  "milestone": "M14",
+  "title": "M14 Phase 5: General SM6 DXIL spv_opt Integration and Async PSO Prewarming",
+  "base_commit": "f54b41e",
+  "branch": "entry162-m14-dxil-spvopt-and-pso-warmup",
+  "compiler_version_bump": {
+    "from": "m14.157",
+    "to": "m14.162"
+  },
+  "gpu": "NVIDIA GeForce RTX 4060 Ti",
+  "vulkan_version": "1.4.357",
+  "host_dx_passthrough": false,
+  "optimizations": [
+    "crates/al-shader/src/dxil.rs: wired crate::spv_opt::optimize_spirv into lower_dxil_container_to_spirv and compile_dxil_library_entry_to_spirv so all SM6 DXIL graphics, compute, mesh, and raytracing shaders receive mem2reg, typed Phi bitcast elimination, constant folding, algebraic simplification, dominator-tree GVN, DCE, and ID compaction.",
+    "crates/al-shader/src/spv_opt.rs: added opcode, operand-layout, and safety coverage for SM6 DXIL SPIR-V constructs including GroupNonUniform subgroup ops (333..=366), atomics (227..=242, 318..=319, 6035), RayQuery/TraceRay/MeshEXT opcodes, BDA pointer casts, coherent/volatile/NonUniform guards, decorated-load mem2reg guards, 32-bit scalar constant width guards, and bitcast-select folds.",
+    "crates/al-shader/src/cache.rs: bumped DEFAULT_COMPILER_VERSION to m14.162 so stale unoptimized DXIL .alsc entries are automatically invalidated and regenerated.",
+    "crates/al-rhi/src/d3d12_vk_exec/{mod.rs,pipelines.rs}: loaded WarmupManifest ALPW keys into prewarm_manifest_keys on executor startup so ensure_graphics_pso_data schedules manifest-known pipelines at PrewarmPriority::Normal, while verifying VkPipelineCache (ALPC) and ALPW persistence and hitch-free ensure_psos (< 10 ms)."
+  ],
+  "spirv_codegen_godot4_forward_plus": {
+    "cached_alsc_modules": 209,
+    "before": {
+      "total_spirv_words": 1954312,
+      "total_spirv_bytes": 7817248,
+      "total_insts": 453843,
+      "total_compile_ms": 302.4,
+      "largest_shader_words": 112784,
+      "op_variable": 20057,
+      "op_store": 41433,
+      "op_load": 35736,
+      "op_bitcast": 87561,
+      "op_phi": 0,
+      "vk_pipe_cache_bytes": 2735891
+    },
+    "after": {
+      "total_spirv_words": 1234990,
+      "total_spirv_bytes": 4939960,
+      "word_reduction_pct": 36.81,
+      "total_insts": 264199,
+      "insn_reduction_pct": 41.79,
+      "largest_shader_words": 81812,
+      "op_variable": 2693,
+      "op_store": 4629,
+      "op_load": 11424,
+      "op_bitcast": 19167,
+      "op_phi": 18489,
+      "vk_pipe_cache_bytes": 2141128,
+      "vk_pipe_cache_reduction_pct": 21.74
+    }
+  },
+  "benchmarks": {
+    "godot4_forward_plus": {
+      "before_cold": {
+        "exit_code": 0,
+        "wall_ms": 3650.41,
+        "alsc_hits": 10,
+        "alsc_misses": 253,
+        "pso_compiled": 56,
+        "cpu_total_ms": 195.01,
+        "cpu_pso_ens_ms": 32.65,
+        "cpu_rec_ms": 113.59,
+        "cpu_rec_pso_ms": 84.93,
+        "gpu_batch_total_ms": 219.71,
+        "gpu_rp_ms": 65.79,
+        "gpu_cs_ms": 153.67,
+        "gpu_barrier_ms": 27.41,
+        "mae_255": 0.846785,
+        "psnr_db": 40.0048
+      },
+      "before_warm": {
+        "exit_code": 0,
+        "wall_ms": 1762.35,
+        "alsc_hits": 263,
+        "alsc_misses": 0,
+        "pso_compiled": 56,
+        "vk_pipe_cache_loaded_bytes": 2735891,
+        "cpu_total_ms": 87.86,
+        "cpu_pso_ens_ms": 10.02,
+        "cpu_rec_ms": 33.92,
+        "cpu_rec_pso_ms": 7.25,
+        "gpu_batch_total_ms": 44.89,
+        "gpu_rp_ms": 12.92,
+        "gpu_cs_ms": 36.81,
+        "gpu_barrier_ms": 8.68
+      },
+      "after_cold_driver_warm": {
+        "exit_code": 0,
+        "wall_ms": 3424.28,
+        "cpu_total_ms": 146.34,
+        "cpu_pso_ens_ms": 22.46,
+        "cpu_rec_ms": 80.02,
+        "cpu_rec_pso_ms": 53.77,
+        "gpu_batch_total_ms": 191.61,
+        "gpu_rp_ms": 53.67,
+        "gpu_cs_ms": 152.36,
+        "gpu_barrier_ms": 33.28
+      },
+      "after_warm": {
+        "exit_code": 0,
+        "wall_ms": 1960.41,
+        "cpu_total_ms": 91.90,
+        "cpu_pso_ens_ms": 9.34,
+        "cpu_rec_ms": 36.44,
+        "cpu_rec_pso_ms": 7.91,
+        "gpu_batch_total_ms": 48.88,
+        "gpu_rp_ms": 14.34,
+        "gpu_cs_ms": 36.69,
+        "gpu_barrier_ms": 11.38,
+        "mae_255": 0.846785,
+        "psnr_db": 40.0048
+      }
+    },
+    "layerbench_041_4k_heavy": {
+      "before_vram_off_cold": {
+        "fps_4k": 71.8006,
+        "one_pct_low_fps": 69.458,
+        "gpu_ms": 12.9256,
+        "cpu_pso_ens_ms": 6.36,
+        "cpu_rec_pso_ms": 12.62,
+        "alsc_hits": 84,
+        "alsc_misses": 20,
+        "pso_compiled": 51
+      },
+      "before_vram_off_warm": {
+        "fps_4k": 73.0044,
+        "one_pct_low_fps": 67.2907,
+        "gpu_ms": 12.6862,
+        "cpu_pso_ens_ms": 4.99,
+        "cpu_rec_pso_ms": 1.28,
+        "vk_pipe_cache_loaded_bytes": 301050
+      },
+      "before_vram_80_warm": {
+        "fps_4k": 70.3296,
+        "one_pct_low_fps": 65.3104,
+        "gpu_ms": 13.1646
+      },
+      "after_vram_off_cold": {
+        "fps_4k": 75.0061,
+        "one_pct_low_fps": 69.036,
+        "gpu_ms": 12.4574,
+        "cpu_pso_ens_ms": 8.07,
+        "cpu_rec_pso_ms": 89.46,
+        "alsc_hits": 84,
+        "alsc_misses": 20,
+        "pso_compiled": 51,
+        "vk_pipe_cache_flushed_bytes": 301280,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "live_com_leaked": 0
+      },
+      "after_vram_off_warm_runs": [
+        {
+          "run": 1,
+          "fps_4k": 73.464,
+          "one_pct_low_fps": 66.6747,
+          "gpu_ms": 12.5169,
+          "cpu_pso_ens_ms": 5.97,
+          "cpu_rec_pso_ms": 1.22,
+          "alsc_hits": 104,
+          "alsc_misses": 0,
+          "vk_pipe_cache_loaded_bytes": 301280,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0
+        },
+        {
+          "run": 2,
+          "fps_4k": 75.1,
+          "one_pct_low_fps": 67.8,
+          "gpu_ms": 12.4,
+          "alsc_hits": 104,
+          "alsc_misses": 0,
+          "vk_pipe_cache_loaded_bytes": 301280,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0
+        }
+      ],
+      "after_vram_80_warm_runs": [
+        {
+          "run": 1,
+          "fps_4k": 65.9466,
+          "one_pct_low_fps": 63.2171,
+          "gpu_ms": 13.9098,
+          "cpu_pso_ens_ms": 5.13,
+          "cpu_rec_pso_ms": 1.36,
+          "alsc_hits": 104,
+          "alsc_misses": 0,
+          "vk_pipe_cache_loaded_bytes": 301280,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0
+        },
+        {
+          "run": 2,
+          "fps_4k": 71.8199,
+          "one_pct_low_fps": 64.4646,
+          "gpu_ms": 12.9628,
+          "alsc_hits": 104,
+          "alsc_misses": 0,
+          "vk_pipe_cache_loaded_bytes": 301280,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0
+        },
+        {
+          "run": 3,
+          "note": "screenshot_and_hud_capture_run",
+          "fps_4k": 69.0,
+          "one_pct_low_fps": 61.8,
+          "gpu_ms": 13.51,
+          "ssim_1280x720": 0.9996,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0
+        }
+      ]
+    },
+    "layerbench_041_full_1080p": {
+      "passed_suites": 9,
+      "total_suites": 9,
+      "passed_checks": 102,
+      "total_checks": 102,
+      "total_duration_ms": 8551.9759,
+      "wall_ms": 9046.53,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "pso_compiled": 66
+    },
+    "sdl3_3d_smoke": {
+      "exit_code": 0,
+      "bit_exact": true,
+      "max_abs_diff": 0,
+      "mae_255": 0.0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 1
+    },
+    "wgpu_3d_smoke": {
+      "exit_code": 0,
+      "bit_exact": false,
+      "max_abs_diff": 1,
+      "mae_255": 0.000016,
+      "psnr_db": 96.0323,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0
+    }
+  },
+  "checks": {
+    "windows": {
+      "fmt_all_check": "pass",
+      "clippy_al_shader_al_rhi": "pass",
+      "test_al_shader_unit": "181/181",
+      "test_al_shader_fuzz": "5/5",
+      "test_al_rhi_lib": "223/223",
+      "test_al_rhi_probe": "18/18",
+      "test_d3d12_vk_bindless_sync_stress": "3/3",
+      "test_frame_arena_zero_alloc": "1/1",
+      "test_rhi_cpu_fuzz_hardening": "4/4",
+      "test_sm66_dxil_bindless_wave_gpu": "3/3"
+    },
+    "wsl_ubuntu": {
+      "fmt_all_check": "pass",
+      "clippy_al_shader_al_rhi": "pass",
+      "test_al_shader_unit": "181/181",
+      "test_al_shader_fuzz": "5/5",
+      "test_al_rhi_lib": "222/222",
+      "test_al_rhi_probe": "18/18",
+      "test_d3d12_vk_bindless_sync_stress": "3/3",
+      "test_frame_arena_zero_alloc": "1/1",
+      "test_rhi_cpu_fuzz_hardening": "4/4",
+      "test_sm66_dxil_bindless_wave_gpu": "3/3"
+    }
+  }
+}

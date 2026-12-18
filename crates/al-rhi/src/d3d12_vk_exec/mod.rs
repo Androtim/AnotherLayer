@@ -138,6 +138,7 @@ pub struct D3d12VkExecutor {
     disk_cache: ExecDiskCache,
     cache_stats: Mutex<ExecCacheStats>,
     prewarmer: Arc<PsoPrewarmer<ExecGfxPsoCompiler>>,
+    prewarm_manifest_keys: BTreeSet<PipelineKey>,
     prewarm_submitted: BTreeSet<PipelineKey>,
     prewarm_consumed: BTreeSet<PipelineKey>,
     pipelines_compiled_since_flush: usize,
@@ -241,9 +242,13 @@ impl D3d12VkExecutor {
             },
         )?);
         let manifest_path = disk_cache.prewarm_manifest_path(&pipeline_cache_key);
+        let mut prewarm_manifest_keys = BTreeSet::new();
         if let Ok(manifest) = WarmupManifest::load_from_file(&manifest_path) {
             stats.pso_prewarm_manifest_loaded = true;
             stats.pso_prewarm_manifest_entries = manifest.entries().len() as u64;
+            for entry in manifest.entries() {
+                prewarm_manifest_keys.insert(entry.key);
+            }
         }
 
         let profiler = profile::RhiProfiler::from_env(vk_dev.adapter_info().timestamp_period_ns());
@@ -292,6 +297,7 @@ impl D3d12VkExecutor {
             disk_cache,
             cache_stats: Mutex::new(stats),
             prewarmer,
+            prewarm_manifest_keys,
             prewarm_submitted: BTreeSet::new(),
             prewarm_consumed: BTreeSet::new(),
             pipelines_compiled_since_flush: 0,

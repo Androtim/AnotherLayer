@@ -11696,7 +11696,7 @@ pub fn lower_dxil_container_to_spirv(
     let mut ctx = DxilSpirvCtx::new(&module);
     ctx.lower_function(entry)?;
     let body_ops = ctx.body_ops;
-    let words = ctx.spv.finish();
+    let words = crate::spv_opt::optimize_spirv(ctx.spv.finish())?;
     let validation = validate_spirv(&words)?;
 
     if let Some(rec) = recorder {
@@ -11837,7 +11837,7 @@ pub fn compile_dxil_library_entry_to_spirv(
     let mut ctx = DxilSpirvCtx::new_with_options(&module, true, local_cbv_byte_offsets);
     ctx.lower_function(entry)?;
     let lowered_ir_ops = ctx.body_ops;
-    let words = ctx.spv.finish();
+    let words = crate::spv_opt::optimize_spirv(ctx.spv.finish())?;
     let validation = validate_spirv(&words)?;
 
     if let Some(rec) = recorder {
@@ -13710,18 +13710,27 @@ mod tests {
         w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
         let mut cur = 10usize;
         let rel = |c: usize, id: usize| (c - id) as u64;
-        // 10: fmul 2.0 * 4.0 (LLVM 3.7 BINOP_MUL = 2)
-        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, 8), rel(cur, 9), 2]);
+        // 10: load float from GlobalVar #0 (addrspace 3) so inputs are non-constant
+        w.write_unabbrev(4, FUNC_CODE_INST_LOAD, &[rel(cur, 0), 1, 0, 0]);
+        let gv_f = cur;
+        cur += 1;
+        // 11: fmul gv_f * 4.0 (LLVM 3.7 BINOP_MUL = 2)
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, gv_f), rel(cur, 9), 2]);
         let prod = cur;
         cur += 1;
-        // 11: fadd prod + 2.0 (LLVM 3.7 BINOP_ADD = 0)
+        // 12: fadd prod + 2.0 (LLVM 3.7 BINOP_ADD = 0)
         w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, prod), rel(cur, 8), 0]);
         let sum = cur;
         cur += 1;
-        // 12: udiv 10 / 3 (LLVM 3.7 BINOP_UDIV = 3)
-        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, 6), rel(cur, 7), 3]);
+        // 13: cast fptoui gv_f -> i32 (op=3)
+        w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(cur, gv_f), 2, 3]);
+        let gv_u = cur;
         cur += 1;
-        // 13: call dx.op.unary.f32(6=FAbs, sum) with CALL_FMF (cc_info = 1 << 17, fmf = 0x1F)
+        // 14: udiv gv_u / 3 (LLVM 3.7 BINOP_UDIV = 3)
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, gv_u), rel(cur, 7), 3]);
+        let udiv_v = cur;
+        cur += 1;
+        // 15: call dx.op.unary.f32(6=FAbs, sum) with CALL_FMF (cc_info = 1 << 17, fmf = 0x1F)
         w.write_unabbrev(
             4,
             FUNC_CODE_INST_CALL,
@@ -13729,7 +13738,7 @@ mod tests {
         );
         let abs_v = cur;
         cur += 1;
-        // 14: call dx.op.unary.f32(13=Sin, abs_v) with CALL_FMF
+        // 16: call dx.op.unary.f32(13=Sin, abs_v) with CALL_FMF
         w.write_unabbrev(
             4,
             FUNC_CODE_INST_CALL,
@@ -13744,11 +13753,31 @@ mod tests {
         );
         let sin_v = cur;
         cur += 1;
-        // 15: call dx.op.unary.f32(24=Sqrt, sin_v)
+        // 17: call dx.op.unary.f32(24=Sqrt, sin_v)
         w.write_unabbrev(
             4,
             FUNC_CODE_INST_CALL,
             &[0, 0, rel(cur, 2), rel(cur, 5), rel(cur, sin_v)],
+        );
+        let sqrt_v = cur;
+        cur += 1;
+        // 18: uitofp udiv_v -> f32 (op=5)
+        w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(cur, udiv_v), 1, 5]);
+        let udiv_f = cur;
+        cur += 1;
+        // 19: fadd sqrt_v + udiv_f
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_BINOP,
+            &[rel(cur, sqrt_v), rel(cur, udiv_f), 0],
+        );
+        let total = cur;
+        cur += 1;
+        // store total into GlobalVar #0 so all ops remain live
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_STORE,
+            &[rel(cur, 0), rel(cur, total), 0, 0],
         );
         w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
         w.end_subblock(4, fb);
@@ -16174,6 +16203,8 @@ mod tests {
         w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
         w.write_unabbrev(4, CST_CODE_UNDEF, &[]); // 26
         w.end_subblock(4, cb);
+        // 27: groupshared f32 sink so sampleLevel is live without adding resource bindings
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[4, 14, 0, 0, 0, 0]);
         let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
         for (id, (name, _)) in funcs.iter().enumerate() {
             let mut fields = vec![id as u64];
@@ -16189,13 +16220,15 @@ mod tests {
             w.write_unabbrev(4, FUNC_CODE_INST_CALL, &data);
         };
         // t[threadId.x] or t[groupId.x], sampled at LOD 0 with s0.
-        call(27, &[3, 13, 5]);
-        let index = if binding == [5, 5, 5, 16] { 5 } else { 27 }; // t0 or dynamic
-        call(28, &[1, 11, 20, index, flag]);
-        call(29, &[2, 12, 28, 22]);
-        call(30, &[1, 11, 21, 5, 18]);
-        call(31, &[2, 12, 30, 23]);
-        call(32, &[4, 14, 29, 31, 24, 24, 25, 25, 5, 5, 26, 24]);
+        call(28, &[3, 13, 5]);
+        let index = if binding == [5, 5, 5, 16] { 5 } else { 28 }; // t0 or dynamic
+        call(29, &[1, 11, 20, index, flag]);
+        call(30, &[2, 12, 29, 22]);
+        call(31, &[1, 11, 21, 5, 18]);
+        call(32, &[2, 12, 31, 23]);
+        call(33, &[4, 14, 30, 32, 24, 24, 25, 25, 5, 5, 26, 24]);
+        w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[34 - 33, 0]); // 34
+        w.write_unabbrev(4, FUNC_CODE_INST_STORE, &[35 - 27, 35 - 34, 0, 0]);
         w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
         w.end_subblock(4, fb);
         let md = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
@@ -16527,6 +16560,11 @@ mod tests {
         w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
         w.write_unabbrev(4, CST_CODE_UNDEF, &[]); // 22: no mip level
         w.end_subblock(4, cb);
+        // 23..=26: groupshared i32 sinks so both member loads and getDimensions stay live
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[1, 14, 0, 0, 0, 0]);
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[1, 14, 0, 0, 0, 0]);
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[1, 14, 0, 0, 0, 0]);
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[1, 14, 0, 0, 0, 0]);
         let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
         for (id, (name, _)) in funcs.iter().enumerate() {
             let mut fields = vec![id as u64];
@@ -16536,23 +16574,39 @@ mod tests {
         w.end_subblock(4, vst);
         let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
         w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
-        let mut next = 23;
-        let mut call = |fields: &[u64]| {
+        let mut next = 27;
+        let emit_call = |w: &mut BitcodeWriter, next: &mut u64, fields: &[u64]| -> u64 {
             let mut args = vec![0, 0];
-            args.extend(fields.iter().map(|operand| next - operand));
+            args.extend(fields.iter().map(|operand| *next - operand));
             w.write_unabbrev(4, FUNC_CODE_INST_CALL, &args);
-            next += 1;
-            next - 1
+            *next += 1;
+            *next - 1
         };
-        for index in [7, 8] {
-            let handle = call(&[1, 12, 20, index, 19]);
+        for (slot, index) in [7u64, 8].into_iter().enumerate() {
+            let handle = emit_call(&mut w, &mut next, &[1, 12, 20, index, 19]);
             let srv = if annotate {
-                call(&[2, 13, handle, 21])
+                emit_call(&mut w, &mut next, &[2, 13, handle, 21])
             } else {
                 handle
             };
-            call(&[3, 14, srv, 6, 9, 18, 9]);
-            call(&[4, 15, srv, 22]);
+            let ld = emit_call(&mut w, &mut next, &[3, 14, srv, 6, 9, 18, 9]);
+            w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[next - ld, 0]);
+            let elt = next;
+            next += 1;
+            w.write_unabbrev(
+                4,
+                FUNC_CODE_INST_STORE,
+                &[next - (23 + slot as u64), next - elt, 0, 0],
+            );
+            let dims = emit_call(&mut w, &mut next, &[4, 15, srv, 22]);
+            w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[next - dims, 0]);
+            let dim_x = next;
+            next += 1;
+            w.write_unabbrev(
+                4,
+                FUNC_CODE_INST_STORE,
+                &[next - (25 + slot as u64), next - dim_x, 0, 0],
+            );
         }
         w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
         w.end_subblock(4, fb);
@@ -16934,6 +16988,8 @@ mod tests {
         w.write_unabbrev(4, CST_CODE_SETTYPE, &[5]);
         w.write_unabbrev(4, CST_CODE_AGGREGATE, &[4, 4, 4, 12]); // 16: ResBind{0,0,0,SRV}
         w.end_subblock(4, cb);
+        // 17: groupshared i32 sink so rawBufferLoad and ballot extracts remain live
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[1, 14, 0, 0, 0, 0]);
 
         let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
         for (vid, sname) in [
@@ -16950,9 +17006,13 @@ mod tests {
 
         let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
         w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
-        let mut cur = 17usize;
+        let mut cur = 18usize;
         let rel = |c: usize, id: usize| (c - id) as u64;
-        // 17: h = createHandleFromBinding(217, ResBind{0,0,0,0}, 0, false)
+        // 18: load dynamic element index from groupshared val 17 so stride multiply isn't const-folded
+        w.write_unabbrev(4, FUNC_CODE_INST_LOAD, &[rel(cur, 17), 1, 0, 0]);
+        let dyn_idx = cur;
+        cur += 1;
+        // 19: h = createHandleFromBinding(217, ResBind{0,0,0,0}, 0, false)
         w.write_unabbrev(
             4,
             FUNC_CODE_INST_CALL,
@@ -16968,7 +17028,7 @@ mod tests {
         );
         let h_srv = cur;
         cur += 1;
-        // 18: ret = rawBufferLoad(139, h_srv, idx=1, off=4, mask=1, align=4)
+        // 20: ret = rawBufferLoad(139, h_srv, idx=dyn_idx, off=4, mask=1, align=4)
         w.write_unabbrev(
             4,
             FUNC_CODE_INST_CALL,
@@ -16978,15 +17038,18 @@ mod tests {
                 rel(cur, 2),
                 rel(cur, 10),
                 rel(cur, h_srv),
-                rel(cur, 5),
+                rel(cur, dyn_idx),
                 rel(cur, 6),
                 rel(cur, 13),
                 rel(cur, 6),
             ],
         );
-        let _load_ret = cur;
+        let load_ret = cur;
         cur += 1;
-        // 19: ballot = waveActiveBallot(116, true)
+        w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(cur, load_ret), 0]);
+        let mut acc = cur;
+        cur += 1;
+        // ballot = waveActiveBallot(116, true)
         w.write_unabbrev(
             4,
             FUNC_CODE_INST_CALL,
@@ -16997,8 +17060,17 @@ mod tests {
         // Exercise all four uint32 words of the WaveActiveBallot result.
         for word in 0..4 {
             w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(cur, ballot_v), word]);
+            let w_id = cur;
+            cur += 1;
+            w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, acc), rel(cur, w_id), 0]);
+            acc = cur;
             cur += 1;
         }
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_STORE,
+            &[rel(cur, 17), rel(cur, acc), 0, 0],
+        );
         w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
         w.end_subblock(4, fb);
 
@@ -17029,7 +17101,8 @@ mod tests {
         validate_spirv(&lowered.spirv.words).expect("valid SM6.6 SPIR-V");
 
         let mut saw_imul = false;
-        let mut load_count = 0usize;
+        let mut access_ptrs = BTreeSet::new();
+        let mut ssbo_load_count = 0usize;
         let mut ballot_id = 0u32;
         let mut extracted_words = Vec::new();
         let mut idx = 5usize;
@@ -17039,8 +17112,13 @@ mod tests {
             let op = (hdr & 0xFFFF) as u16;
             if op == OP_I_MUL {
                 saw_imul = true;
-            } else if op == OP_LOAD {
-                load_count += 1;
+            } else if op == OP_ACCESS_CHAIN && wc >= 3 {
+                access_ptrs.insert(lowered.spirv.words[idx + 2]);
+            } else if op == OP_LOAD
+                && wc >= 4
+                && access_ptrs.contains(&lowered.spirv.words[idx + 3])
+            {
+                ssbo_load_count += 1;
             } else if op == OP_GROUP_NON_UNIFORM_BALLOT && wc >= 3 {
                 ballot_id = lowered.spirv.words[idx + 2];
             } else if op == OP_COMPOSITE_EXTRACT
@@ -17057,8 +17135,8 @@ mod tests {
             "StructuredBuffer rawBufferLoad must emit OpIMul stride"
         );
         assert_eq!(
-            load_count, 1,
-            "rawBufferLoad mask=1 must only issue 1 OpLoad"
+            ssbo_load_count, 1,
+            "rawBufferLoad mask=1 must only issue 1 SSBO OpLoad"
         );
         assert_eq!(extracted_words, [0, 1, 2, 3]);
 
