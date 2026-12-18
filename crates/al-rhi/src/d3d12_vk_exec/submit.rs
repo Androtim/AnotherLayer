@@ -3618,6 +3618,10 @@ impl D3d12VkExecutor {
                         } else {
                             None
                         };
+                        let gfx_storage_kinds = self
+                            .gfx_pso_data
+                            .get(pso_id)
+                            .map(|d| std::sync::Arc::clone(&d.layout.storage_image_kinds));
                         self.bind_or_push_descriptors(
                             vk_cmd,
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -3625,6 +3629,7 @@ impl D3d12VkExecutor {
                             pipe_layout,
                             set_layout,
                             &binding_defs,
+                            gfx_storage_kinds.as_deref(),
                             uses_push_descriptor,
                             bindings,
                             &mut desc_scratch,
@@ -3945,7 +3950,14 @@ impl D3d12VkExecutor {
             self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
             *last_cmp_dset_key = None;
         }
-        let (pipe, pipe_layout, set_layout, binding_defs, uses_push_descriptor) = {
+        let (
+            pipe,
+            pipe_layout,
+            set_layout,
+            binding_defs,
+            storage_image_kinds,
+            uses_push_descriptor,
+        ) = {
             let cp = self.cmp_pipelines.get(&pso_id).ok_or_else(|| {
                 AlError::invalid_input(
                     "rhi::d3d12_vk_exec",
@@ -3957,6 +3969,7 @@ impl D3d12VkExecutor {
                 cp.layout.pipe_layout,
                 cp.layout.set_layout,
                 cp.layout.binding_defs.clone(),
+                cp.layout.storage_image_kinds.clone(),
                 cp.layout.uses_push_descriptor,
             )
         };
@@ -3977,6 +3990,7 @@ impl D3d12VkExecutor {
             pipe_layout,
             set_layout,
             &binding_defs,
+            Some(&storage_image_kinds),
             uses_push_descriptor,
             bindings,
             desc_scratch,

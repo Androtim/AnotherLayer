@@ -1,0 +1,147 @@
+{
+  "entry": 163,
+  "date": "2026-12-18",
+  "milestone": "M14",
+  "branch": "entry163-m14-godot4-gi-particles",
+  "base_commit": "df9b4d4",
+  "title": "Godot 4.8 Heavy Forward+ GI, GPUParticles3D, Decals, MultiMesh & TAA Verification",
+  "summary": "Built and verified a heavy Godot 4.8 Forward+ 3D stress scene (SDFGI, GPUParticles3D fountain + ribbon trails, Decals, TAA, MultiMeshInstance3D, SSS, Clearcoat, SSAO, SSIL, SSR, VolumetricFog, Glow, ACES, Directional/Spot/Omni shadows) on RTX 4060 Ti. Fixed two real RHI bugs: typeless RWTexture3D<uint> storage image views for SDFGI voxel volumes and Enhanced Barrier source stage/access preservation across layout updates. Documented an out-of-scope ClearDepthStencilView sub-rect gap in al-hle affecting shared atlas OmniLight3D shadows.",
+  "changes": [
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs,memory.rs,pipelines.rs,submit.rs",
+      "description": "Added StorageImageScalarKind inspection from SPIR-V OpTypeImage (Sampled == 2) declarations per Set 0 binding and typeless-to-typed Vulkan format override in storage image view creation (e.g., DXGI_FORMAT_R32_TYPELESS -> VK_FORMAT_R32_UINT for RWTexture3D<uint> SDFGI voxel volume stores/atomics)."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/barriers.rs",
+      "description": "Extracted fixup_enhanced_image_barrier helper to preserve prior queue layout stage/access masks and pending write hazards when updating Enhanced Barrier old_layout from tracked layout state."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/{descriptors,barriers}.rs",
+      "description": "Added targeted unit tests: storage_image_kinds_and_typeless_override_match_spirv_scalar_types and fixup_enhanced_image_barrier_preserves_prior_layout_and_pending_writes."
+    }
+  ],
+  "discovered_external_gap": {
+    "crate": "crates/al-hle/src/d3d12_com.rs",
+    "symbol": "d3d12_cl_clear_dsv_impl",
+    "note": "ClearDepthStencilView ignores num_rects/p_rects. When Godot clears a SpotLight3D tile inside the shared 4096x4096 Spot+Omni shadow atlas immediately after rendering OmniLight3D dual-paraboloid hemispheres, the full-atlas DSV clear erases the OmniLight3D shadows. Left untouched per Entry #163 edit scope."
+  },
+  "workloads": {
+    "godot4_gi_163_forward_plus": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "cold": {
+        "wall_ms": 2398.96,
+        "alsc_hits": 360,
+        "alsc_misses": 55,
+        "pso_compiled": 116
+      },
+      "warm": {
+        "wall_ms": 2334.54,
+        "alsc_hits": 415,
+        "alsc_misses": 0,
+        "pso_compiled": 118
+      },
+      "rhi_profile_warm": {
+        "batches_direct_compute_copy": [125, 0, 8],
+        "draws": 8876,
+        "dispatches": 6511,
+        "render_passes": 1318,
+        "explicit_enhanced_barriers": 28416,
+        "vk_barriers_emitted": 8698,
+        "vk_barrier_cmds": 4983,
+        "cpu_ms_total": 216.1741,
+        "gpu_ms_batch_total": 225.6682
+      },
+      "parity_vs_native": {
+        "mae_per_255_before_fix": 84.94,
+        "psnr_db_before_fix": 8.17,
+        "mae_per_255_after_fix": 4.3867,
+        "psnr_db_after_fix": 27.24,
+        "ssim_8x8_after_fix": 0.9522
+      }
+    },
+    "godot4_gi_163_mobile": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 150,
+      "mae_per_255_vs_native": 4.9590,
+      "psnr_db_vs_native": 23.25
+    },
+    "godot_proj_135_forward_plus": {
+      "resolution": "1280x720",
+      "frame": 30,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "mae_per_255_vs_native": 0.8854,
+      "psnr_db_vs_native": 39.93
+    },
+    "layerbench_040_4k_heavy": {
+      "suite": "06_3d_scene_rendering_shaders",
+      "checks": "15/15",
+      "vram_off_cold_fps": 75.7,
+      "vram_off_warm1_fps": 75.6,
+      "vram_off_warm2_fps": 73.9,
+      "vram_80_warm1_fps": 68.5,
+      "vram_80_warm2_fps": 69.7,
+      "hle_errors": 0,
+      "live_com_leaked": 0
+    },
+    "layerbench_040_standard_1080p": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "1080p_avg_fps": 1588.9,
+      "4k_avg_fps": 672.7,
+      "hle_errors": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "sdl3_3d_smoke": {
+      "exit_code": 0,
+      "mae_per_255_vs_native": 0.0,
+      "max_channel_diff": 0,
+      "hle_errors": 0,
+      "wx_violations": 0
+    },
+    "wgpu_3d_smoke": {
+      "exit_code": 0,
+      "mae_per_255_vs_native": 0.000016,
+      "psnr_db_vs_native": 96.03,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0
+    }
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_shader_al_rhi": "pass",
+      "test_al_shader": "186 passed, 0 failed",
+      "test_al_rhi": "254 passed, 0 failed",
+      "xtask_policy": "PASS (420 files scanned)",
+      "xtask_devlog_check": "PASS (47 trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_shader_al_rhi": "pass",
+      "test_al_shader": "186 passed, 0 failed",
+      "test_al_rhi": "253 passed, 0 failed"
+    }
+  },
+  "screenshots": [
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry163_godot4_gi_native.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry163_godot4_gi_al.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry163_lb041_after_4k.png"
+  ]
+}

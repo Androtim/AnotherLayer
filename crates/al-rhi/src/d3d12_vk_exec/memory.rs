@@ -2360,6 +2360,7 @@ impl D3d12VkExecutor {
             is_array_view,
             is_3d_view,
             aspect_override,
+            None,
         )
     }
 
@@ -2430,6 +2431,38 @@ impl D3d12VkExecutor {
             is_array_view,
             is_3d_view,
             aspect_override,
+            None,
+        )
+    }
+
+    /// Resolves or creates a 1-mip storage-image `VkImageView` for `res_id`, optionally applying
+    /// a typed `vk_format_override` for mutable/typeless images (such as `R32_TYPELESS` -> `R32_UINT`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_create_storage_image_view_for_id(
+        &mut self,
+        res_id: u64,
+        base_mip: u32,
+        first_array_slice: u32,
+        array_size: u32,
+        is_array_view: bool,
+        is_3d_view: bool,
+        vk_format_override: Option<u32>,
+    ) -> Result<VkImageView, AlError> {
+        let vk_dev = &self.vk_dev;
+        let img = self.images.get_mut(&res_id).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", format!("missing image {res_id}"))
+        })?;
+        get_or_create_aspect_layered_view_with_dev(
+            vk_dev,
+            img,
+            base_mip,
+            1,
+            first_array_slice,
+            array_size,
+            is_array_view,
+            is_3d_view,
+            None,
+            vk_format_override,
         )
     }
 
@@ -3021,6 +3054,7 @@ fn get_or_create_aspect_layered_view_with_dev(
     is_array_view: bool,
     is_3d_view: bool,
     aspect_override: Option<VkFlags>,
+    vk_format_override: Option<u32>,
 ) -> Result<VkImageView, AlError> {
     let base = base_mip.min(img.mip_levels.saturating_sub(1));
     let max_avail = img.mip_levels.saturating_sub(base).max(1);
@@ -3061,7 +3095,7 @@ fn get_or_create_aspect_layered_view_with_dev(
     };
     let key = ImageViewKey {
         view_type,
-        vk_format: img.vk_format,
+        vk_format: vk_format_override.unwrap_or(img.vk_format),
         components: [0, 0, 0, 0],
         aspect_mask: aspect,
         base_mip: base,

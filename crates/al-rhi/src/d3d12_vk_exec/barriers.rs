@@ -453,6 +453,34 @@ pub(super) fn transition_image_layout_for_queue(
     *vk_barriers += 1;
 }
 
+/// Reconciles a translated enhanced image barrier against the executor's tracked
+/// layout and pending-write masks, preserving prior stage/access visibility when
+/// advancing from an earlier auto-transitioned layout.
+fn fixup_enhanced_image_barrier(
+    ib: &mut crate::enhanced_barriers::VkImageMemoryBarrier2,
+    current_layout: u32,
+    pending_write_stage2: u64,
+    pending_write_access2: u64,
+    queue_kind: D3d12ExecQueueKind,
+    caps: crate::enhanced_barriers::Sync2DeviceCaps,
+) {
+    if ib.old_layout != VkImageLayout::UNDEFINED && ib.old_layout.0 != current_layout {
+        ib.old_layout = VkImageLayout(current_layout);
+        if ib.old_layout == VkImageLayout::UNDEFINED {
+            ib.src_access_mask = VkAccessFlags2::NONE;
+        } else {
+            let (cur_stage, cur_access) =
+                layout_stage_access2_for_queue(current_layout, queue_kind, caps);
+            ib.src_stage_mask |= cur_stage;
+            ib.src_access_mask |= cur_access;
+        }
+    }
+    if ib.old_layout != VkImageLayout::UNDEFINED && pending_write_stage2 != 0 {
+        ib.src_stage_mask |= VkPipelineStageFlags2(pending_write_stage2);
+        ib.src_access_mask |= VkAccessFlags2(pending_write_access2);
+    }
+}
+
 impl D3d12VkExecutor {
     pub(super) fn resolve_queue_family(&self, kind: D3d12ExecQueueKind) -> u32 {
         match kind {
@@ -1006,17 +1034,18 @@ impl D3d12VkExecutor {
         vk_barriers: &mut usize,
     ) {
         let cur_qf = self.resolve_queue_family(queue_kind);
+        let (_, caps) = self.enhanced_barrier_queue_and_caps(queue_kind);
         for ib in &mut batch.image_barriers {
             if let Some(&res_id) = vk_to_id.get(&ib.image) {
                 if let Some(img) = self.images.get_mut(&res_id) {
-                    if ib.old_layout != VkImageLayout::UNDEFINED
-                        && ib.old_layout.0 != img.current_layout
-                    {
-                        ib.old_layout = VkImageLayout(img.current_layout);
-                        if ib.old_layout == VkImageLayout::UNDEFINED {
-                            ib.src_access_mask = VkAccessFlags2::NONE;
-                        }
-                    }
+                    fixup_enhanced_image_barrier(
+                        ib,
+                        img.current_layout,
+                        img.pending_write_stage2,
+                        img.pending_write_access2,
+                        queue_kind,
+                        caps,
+                    );
                     if img.is_exclusive
                         && ib.old_layout != VkImageLayout::UNDEFINED
                         && img.owner_queue_family.is_some_and(|pq| pq != cur_qf)
@@ -1146,17 +1175,18 @@ impl D3d12VkExecutor {
         }
         let mut batch = translator.translate_descs(&descs);
         let cur_qf = self.resolve_queue_family(queue_kind);
+        let (_, caps) = self.enhanced_barrier_queue_and_caps(queue_kind);
         for ib in &mut batch.image_barriers {
             if let Some(&res_id) = vk_to_id.get(&ib.image) {
                 if let Some(img) = self.images.get_mut(&res_id) {
-                    if ib.old_layout != VkImageLayout::UNDEFINED
-                        && ib.old_layout.0 != img.current_layout
-                    {
-                        ib.old_layout = VkImageLayout(img.current_layout);
-                        if ib.old_layout == VkImageLayout::UNDEFINED {
-                            ib.src_access_mask = VkAccessFlags2::NONE;
-                        }
-                    }
+                    fixup_enhanced_image_barrier(
+                        ib,
+                        img.current_layout,
+                        img.pending_write_stage2,
+                        img.pending_write_access2,
+                        queue_kind,
+                        caps,
+                    );
                     if img.is_exclusive
                         && ib.old_layout != VkImageLayout::UNDEFINED
                         && img.owner_queue_family.is_some_and(|pq| pq != cur_qf)
@@ -1356,5 +1386,73 @@ mod tests {
         assert_ne!(ac_ro & VK_ACCESS_SHADER_READ_BIT, 0);
         let ac_rw = sync2_access_to_vk1(VkAccessFlags2::SHADER_STORAGE_WRITE_BIT);
         assert_ne!(ac_rw & super::super::ffi::VK_ACCESS_SHADER_WRITE_BIT, 0);
+    }
+
+    #[test]
+    fn fixup_enhanced_image_barrier_preserves_prior_layout_and_pending_writes() {
+        use super::super::ffi::{
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        use super::fixup_enhanced_image_barrier;
+        use crate::enhanced_barriers::{
+            Sync2DeviceCaps, VkImageMemoryBarrier2, VkImageSubresourceRange,
+        };
+        use crate::vulkan::VK_IMAGE_LAYOUT_UNDEFINED;
+
+        let caps = Sync2DeviceCaps {
+            ray_tracing: true,
+            transform_feedback: false,
+            fragment_shading_rate: true,
+            conditional_rendering: true,
+            video_decode: false,
+            video_encode: false,
+        };
+        let mut ib = VkImageMemoryBarrier2 {
+            s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            p_next: ptr::null(),
+            src_stage_mask: VkPipelineStageFlags2::NONE,
+            src_access_mask: VkAccessFlags2::NONE,
+            dst_stage_mask: VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            dst_access_mask: VkAccessFlags2::SHADER_STORAGE_READ_BIT,
+            old_layout: VkImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            new_layout: VkImageLayout(VK_IMAGE_LAYOUT_GENERAL),
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: 0,
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        };
+        fixup_enhanced_image_barrier(
+            &mut ib,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VkPipelineStageFlags2::COPY_BIT.0,
+            VkAccessFlags2::TRANSFER_WRITE_BIT.0,
+            D3d12ExecQueueKind::Direct,
+            caps,
+        );
+        assert_eq!(ib.old_layout.0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        assert!(ib.src_stage_mask.contains(VkPipelineStageFlags2::COPY_BIT));
+        assert!(ib
+            .src_access_mask
+            .contains(VkAccessFlags2::TRANSFER_WRITE_BIT));
+
+        // Transitioning from tracked UNDEFINED resets src_access_mask even if caller provided one.
+        ib.old_layout = VkImageLayout(VK_IMAGE_LAYOUT_GENERAL);
+        ib.src_access_mask = VkAccessFlags2::SHADER_STORAGE_WRITE_BIT;
+        fixup_enhanced_image_barrier(
+            &mut ib,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0,
+            VkAccessFlags2::SHADER_STORAGE_WRITE_BIT.0,
+            D3d12ExecQueueKind::Direct,
+            caps,
+        );
+        assert_eq!(ib.old_layout.0, VK_IMAGE_LAYOUT_UNDEFINED);
+        assert_eq!(ib.src_access_mask, VkAccessFlags2::NONE);
     }
 }

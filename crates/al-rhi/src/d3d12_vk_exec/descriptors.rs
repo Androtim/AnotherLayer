@@ -120,6 +120,161 @@ fn resolve_sampler_border(
     }
 }
 
+/// Sampled scalar element kind declared on a SPIR-V `OpTypeImage` storage image (`Sampled == 2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StorageImageScalarKind {
+    Float,
+    Uint,
+    Sint,
+}
+
+/// Scans a SPIR-V module for Set 0 storage image variables (`Sampled == 2`) and records each
+/// binding's expected scalar element kind so typeless Vulkan storage image views match the shader.
+pub(super) fn extract_storage_image_kinds_into(
+    spirv: &[u32],
+    out: &mut BTreeMap<u32, StorageImageScalarKind>,
+) {
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return;
+    }
+    let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dsets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut int_signed: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut float_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut img_sampled_ty: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut arr_elem: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ptr_pointee: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vars: Vec<(u32, u32)> = Vec::new();
+    let mut idx = 5usize;
+    while idx < spirv.len() {
+        let word0 = spirv[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || idx + wc > spirv.len() {
+            break;
+        }
+        match op {
+            71 if wc >= 4 => {
+                // OpDecorate
+                let target = spirv[idx + 1];
+                let dec = spirv[idx + 2];
+                if dec == 33 {
+                    bindings.insert(target, spirv[idx + 3]);
+                } else if dec == 34 {
+                    dsets.insert(target, spirv[idx + 3]);
+                }
+            }
+            21 if wc >= 4 => {
+                // OpTypeInt
+                int_signed.insert(spirv[idx + 1], spirv[idx + 3] != 0);
+            }
+            22 if wc >= 3 => {
+                // OpTypeFloat
+                float_types.insert(spirv[idx + 1]);
+            }
+            25 if wc >= 9 => {
+                // OpTypeImage: result, sampled_ty, dim, depth, arrayed, ms, sampled, fmt
+                if spirv[idx + 7] == 2 {
+                    img_sampled_ty.insert(spirv[idx + 1], spirv[idx + 2]);
+                }
+            }
+            28 | 29 if wc >= 3 => {
+                // OpTypeArray / OpTypeRuntimeArray
+                arr_elem.insert(spirv[idx + 1], spirv[idx + 2]);
+            }
+            32 if wc >= 4 => {
+                // OpTypePointer
+                ptr_pointee.insert(spirv[idx + 1], spirv[idx + 3]);
+            }
+            59 if wc >= 4 => {
+                // OpVariable
+                vars.push((spirv[idx + 2], spirv[idx + 1]));
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+    for (var_id, ty_id) in vars {
+        if dsets.get(&var_id).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let Some(&binding) = bindings.get(&var_id) else {
+            continue;
+        };
+        let mut cur_ty = ty_id;
+        for _ in 0..4 {
+            if let Some(&next) = ptr_pointee.get(&cur_ty).or_else(|| arr_elem.get(&cur_ty)) {
+                cur_ty = next;
+            } else {
+                break;
+            }
+        }
+        let Some(&sampled_ty) = img_sampled_ty.get(&cur_ty) else {
+            continue;
+        };
+        let kind = if float_types.contains(&sampled_ty) {
+            Some(StorageImageScalarKind::Float)
+        } else if let Some(&signed) = int_signed.get(&sampled_ty) {
+            Some(if signed {
+                StorageImageScalarKind::Sint
+            } else {
+                StorageImageScalarKind::Uint
+            })
+        } else {
+            None
+        };
+        if let Some(k) = kind {
+            out.insert(binding, k);
+        }
+    }
+}
+
+/// Returns the typed Vulkan `VkFormat` compatible with `expected_kind` when binding a typeless
+/// mutable image as a storage UAV view, or `None` when the base image format already matches.
+pub(super) fn storage_image_vk_format_override(
+    dxgi_format: u32,
+    is_mutable: bool,
+    expected_kind: Option<StorageImageScalarKind>,
+) -> Option<u32> {
+    let kind = expected_kind?;
+    if !is_mutable {
+        return None;
+    }
+    match (dxgi_format, kind) {
+        (1, StorageImageScalarKind::Float) => Some(109),
+        (1, StorageImageScalarKind::Uint) => Some(107),
+        (1, StorageImageScalarKind::Sint) => Some(108),
+        (9, StorageImageScalarKind::Float) => Some(97),
+        (9, StorageImageScalarKind::Uint) => Some(95),
+        (9, StorageImageScalarKind::Sint) => Some(96),
+        (15, StorageImageScalarKind::Float) => Some(103),
+        (15, StorageImageScalarKind::Uint) => Some(101),
+        (15, StorageImageScalarKind::Sint) => Some(102),
+        (23, StorageImageScalarKind::Float) => Some(64),
+        (23, StorageImageScalarKind::Uint) => Some(68),
+        (27, StorageImageScalarKind::Float) => Some(37),
+        (27, StorageImageScalarKind::Uint) => Some(41),
+        (27, StorageImageScalarKind::Sint) => Some(42),
+        (33, StorageImageScalarKind::Float) => Some(83),
+        (33, StorageImageScalarKind::Uint) => Some(81),
+        (33, StorageImageScalarKind::Sint) => Some(82),
+        (39, StorageImageScalarKind::Float) => Some(100),
+        (39, StorageImageScalarKind::Uint) => Some(98),
+        (39, StorageImageScalarKind::Sint) => Some(99),
+        (48, StorageImageScalarKind::Float) => Some(16),
+        (48, StorageImageScalarKind::Uint) => Some(20),
+        (48, StorageImageScalarKind::Sint) => Some(21),
+        (53, StorageImageScalarKind::Float) => Some(76),
+        (53, StorageImageScalarKind::Uint) => Some(74),
+        (53, StorageImageScalarKind::Sint) => Some(75),
+        (60, StorageImageScalarKind::Float) => Some(9),
+        (60, StorageImageScalarKind::Uint) => Some(13),
+        (60, StorageImageScalarKind::Sint) => Some(14),
+        (90, StorageImageScalarKind::Float) => Some(44),
+        _ => None,
+    }
+}
+
 pub(super) struct CompiledPsoSetLayout {
     pub set_layout: VkDescriptorSetLayout,
     pub pipe_layout: VkPipelineLayout,
@@ -130,6 +285,8 @@ pub(super) struct CompiledPsoSetLayout {
     pub uses_push_descriptor: bool,
     /// Present only when sparse/high virtual SPIR-V bindings (`>= 1024`) were compacted to `0..N`.
     pub binding_remap: BTreeMap<u32, u32>,
+    /// Expected scalar element kind for each `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` logical binding.
+    pub storage_image_kinds: Arc<BTreeMap<u32, StorageImageScalarKind>>,
 }
 
 #[repr(C)]
@@ -1009,6 +1166,7 @@ impl D3d12VkExecutor {
             uses_update_after_bind,
             uses_push_descriptor,
             binding_remap,
+            storage_image_kinds: Arc::new(BTreeMap::new()),
         })
     }
 
@@ -1019,27 +1177,30 @@ impl D3d12VkExecutor {
         first_array_slice: u32,
         array_size: u32,
         view_dimension: u32,
+        expected_kind: Option<StorageImageScalarKind>,
     ) -> Result<u64, AlError> {
-        if self
-            .images
-            .get(&resource_id)
-            .is_some_and(|i| i.has_storage_usage)
-        {
-            let is_array_view = matches!(view_dimension, 3 | 5);
-            let is_3d_view = view_dimension == 8;
-            self.get_or_create_layered_view_for_id(
-                resource_id,
-                mip_slice,
-                1,
-                first_array_slice,
-                array_size,
-                is_array_view,
-                is_3d_view,
-            )
-        } else {
-            let dt = self.dummy_storage_tex.as_ref().unwrap();
-            Ok(*dt.views.values().next().unwrap())
+        if let Some(img) = self.images.get(&resource_id) {
+            if img.has_storage_usage {
+                let is_array_view = matches!(view_dimension, 3 | 5);
+                let is_3d_view = view_dimension == 8;
+                let fmt_override = storage_image_vk_format_override(
+                    img.dxgi_format,
+                    img.is_mutable,
+                    expected_kind,
+                );
+                return self.get_or_create_storage_image_view_for_id(
+                    resource_id,
+                    mip_slice,
+                    first_array_slice,
+                    array_size,
+                    is_array_view,
+                    is_3d_view,
+                    fmt_override,
+                );
+            }
         }
+        let dt = self.dummy_storage_tex.as_ref().unwrap();
+        Ok(*dt.views.values().next().unwrap())
     }
 
     pub(super) fn destroy_buffer_views_for_vk_buffer(&mut self, vk_buf: crate::vulkan::VkBuffer) {
@@ -1155,6 +1316,7 @@ impl D3d12VkExecutor {
             set_layout,
             binding_defs,
             provided,
+            None,
             &mut scratch,
             None,
         )
@@ -1169,6 +1331,7 @@ impl D3d12VkExecutor {
         pipe_layout: VkPipelineLayout,
         set_layout: VkDescriptorSetLayout,
         binding_defs: &[(u32, u32, u32)],
+        storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
         uses_push_descriptor: bool,
         provided: &'cmd [D3d12ExecBoundSlot],
         scratch: &mut DescriptorWriteScratch,
@@ -1189,7 +1352,12 @@ impl D3d12VkExecutor {
         }
         if uses_push_descriptor {
             if let Some(push_fn) = self.fns.cmd_push_descriptor_set_khr {
-                self.resolve_descriptor_infos_into_scratch(scratch, binding_defs, provided)?;
+                self.resolve_descriptor_infos_into_scratch(
+                    scratch,
+                    binding_defs,
+                    provided,
+                    storage_image_kinds,
+                )?;
                 build_writes_from_scratch(scratch, VK_NULL_HANDLE);
                 if !scratch.writes.is_empty() {
                     if let Some(prof) = self.profiler.as_mut() {
@@ -1217,6 +1385,7 @@ impl D3d12VkExecutor {
             set_layout,
             binding_defs,
             provided,
+            storage_image_kinds,
             scratch,
             Some(dset_cache),
         )?;
@@ -1242,19 +1411,26 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn allocate_and_write_descriptor_set_cached(
         &mut self,
         pool: VkDescriptorPool,
         set_layout: VkDescriptorSetLayout,
         binding_defs: &[(u32, u32, u32)],
         provided: &[D3d12ExecBoundSlot],
+        storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
         scratch: &mut DescriptorWriteScratch,
         dset_cache: Option<&mut BatchDsetCache>,
     ) -> Result<VkDescriptorSet, AlError> {
         if binding_defs.is_empty() {
             return Ok(VK_NULL_HANDLE);
         }
-        self.resolve_descriptor_infos_into_scratch(scratch, binding_defs, provided)?;
+        self.resolve_descriptor_infos_into_scratch(
+            scratch,
+            binding_defs,
+            provided,
+            storage_image_kinds,
+        )?;
         if let Some(cache) = &dset_cache {
             if let Some(cached) = cache.lookup(set_layout, &scratch.infos) {
                 if let Some(prof) = self.profiler.as_mut() {
@@ -1307,6 +1483,7 @@ impl D3d12VkExecutor {
         scratch: &mut DescriptorWriteScratch,
         binding_defs: &[(u32, u32, u32)],
         provided: &[D3d12ExecBoundSlot],
+        storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
     ) -> Result<(), AlError> {
         type InfoKind = ResolvedDescInfo;
         let infos = &mut scratch.infos;
@@ -1493,12 +1670,15 @@ impl D3d12VkExecutor {
                                     view_dimension,
                                 },
                             ) => {
+                                let expected_kind = storage_image_kinds
+                                    .and_then(|m| m.get(&logical_binding).copied());
                                 let view = self.resolve_storage_image_view(
                                     *resource_id,
                                     *mip_slice,
                                     *first_array_slice,
                                     *array_size,
                                     *view_dimension,
+                                    expected_kind,
                                 )?;
                                 infos.push((
                                     binding,
@@ -1679,13 +1859,18 @@ impl D3d12VkExecutor {
                             first_array_slice,
                             array_size,
                             view_dimension,
-                        }) => self.resolve_storage_image_view(
-                            *resource_id,
-                            *mip_slice,
-                            *first_array_slice,
-                            *array_size,
-                            *view_dimension,
-                        )?,
+                        }) => {
+                            let expected_kind =
+                                storage_image_kinds.and_then(|m| m.get(&logical_binding).copied());
+                            self.resolve_storage_image_view(
+                                *resource_id,
+                                *mip_slice,
+                                *first_array_slice,
+                                *array_size,
+                                *view_dimension,
+                                expected_kind,
+                            )?
+                        }
                         _ => {
                             let dt = self.dummy_storage_tex.as_ref().unwrap();
                             *dt.views.values().next().unwrap()
@@ -1993,5 +2178,170 @@ mod tests {
         assert!(!bound_slots_eq(&a, &diff_off));
         assert!(!bound_slots_eq(&a, &diff_tex));
         assert!(!bound_slots_eq(&a, &a[..1]));
+    }
+
+    #[test]
+    fn storage_image_kinds_and_typeless_override_match_spirv_scalar_types() {
+        use super::{
+            extract_storage_image_kinds_into, storage_image_vk_format_override,
+            StorageImageScalarKind,
+        };
+        use std::collections::BTreeMap;
+
+        fn word(op: u16, wc: u16) -> u32 {
+            ((wc as u32) << 16) | (op as u32)
+        }
+
+        // Minimal valid SPIR-V header + Set 0 Uint (b=3), Sint (b=4), Float (b=5) storage images
+        // plus a Set 1 Uint image (ignored) and a Sampled=1 texture (ignored).
+        let spirv = vec![
+            0x0723_0203,
+            0x0001_0300,
+            0,
+            32,
+            0,
+            // Decorate bindings & descriptor sets
+            word(71, 4),
+            10,
+            33,
+            3, // v10 binding 3
+            word(71, 4),
+            10,
+            34,
+            0, // v10 set 0
+            word(71, 4),
+            11,
+            33,
+            4, // v11 binding 4
+            word(71, 4),
+            12,
+            33,
+            5, // v12 binding 5
+            word(71, 4),
+            13,
+            33,
+            6, // v13 binding 6 (set 1)
+            word(71, 4),
+            13,
+            34,
+            1, // v13 set 1
+            word(71, 4),
+            14,
+            33,
+            7, // v14 binding 7 (sampled=1)
+            // Types: %1=uint, %2=sint, %3=float
+            word(21, 4),
+            1,
+            32,
+            0,
+            word(21, 4),
+            2,
+            32,
+            1,
+            word(22, 3),
+            3,
+            32,
+            // OpTypeImage: %4=u32/Sampled=2, %5=i32/Sampled=2, %6=f32/Sampled=2, %7=u32/Sampled=1
+            word(25, 9),
+            4,
+            1,
+            2,
+            0,
+            0,
+            0,
+            2,
+            0,
+            word(25, 9),
+            5,
+            2,
+            2,
+            0,
+            0,
+            0,
+            2,
+            0,
+            word(25, 9),
+            6,
+            3,
+            2,
+            0,
+            0,
+            0,
+            2,
+            0,
+            word(25, 9),
+            7,
+            1,
+            2,
+            0,
+            0,
+            0,
+            1,
+            0,
+            // Pointers
+            word(32, 4),
+            20,
+            0,
+            4,
+            word(32, 4),
+            21,
+            0,
+            5,
+            word(32, 4),
+            22,
+            0,
+            6,
+            word(32, 4),
+            23,
+            0,
+            7,
+            // Variables
+            word(59, 4),
+            20,
+            10,
+            0,
+            word(59, 4),
+            21,
+            11,
+            0,
+            word(59, 4),
+            22,
+            12,
+            0,
+            word(59, 4),
+            20,
+            13,
+            0,
+            word(59, 4),
+            23,
+            14,
+            0,
+        ];
+
+        let mut kinds = BTreeMap::new();
+        extract_storage_image_kinds_into(&spirv, &mut kinds);
+        assert_eq!(kinds.get(&3), Some(&StorageImageScalarKind::Uint));
+        assert_eq!(kinds.get(&4), Some(&StorageImageScalarKind::Sint));
+        assert_eq!(kinds.get(&5), Some(&StorageImageScalarKind::Float));
+        assert_eq!(kinds.get(&6), None);
+        assert_eq!(kinds.get(&7), None);
+
+        // DXGI_FORMAT_R32_TYPELESS (39)
+        assert_eq!(
+            storage_image_vk_format_override(39, true, Some(StorageImageScalarKind::Uint)),
+            Some(98) // VK_FORMAT_R32_UINT
+        );
+        assert_eq!(
+            storage_image_vk_format_override(39, true, Some(StorageImageScalarKind::Sint)),
+            Some(99) // VK_FORMAT_R32_SINT
+        );
+        assert_eq!(
+            storage_image_vk_format_override(39, true, Some(StorageImageScalarKind::Float)),
+            Some(100) // VK_FORMAT_R32_SFLOAT
+        );
+        assert_eq!(
+            storage_image_vk_format_override(39, false, Some(StorageImageScalarKind::Uint)),
+            None
+        );
     }
 }

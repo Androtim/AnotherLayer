@@ -1,7 +1,9 @@
 //! Graphics and compute PSO compilation, vertex input translation, shader module creation,
 //! and Vulkan `VkPipelineCache` integration.
 
-use super::descriptors::CompiledPsoSetLayout;
+use super::descriptors::{
+    extract_storage_image_kinds_into, CompiledPsoSetLayout, StorageImageScalarKind,
+};
 use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk, d3d12_cmp_to_vk, d3d12_stencil_op_to_vk,
     d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_image_format, dxgi_to_vk_vertex_format,
@@ -558,7 +560,11 @@ impl D3d12VkExecutor {
         if self.cmp_pipelines.contains_key(&spec.id) {
             return Ok(());
         }
-        let layout = self.build_layout_for_bindings(&spec.bindings, VK_SHADER_STAGE_COMPUTE_BIT)?;
+        let mut layout =
+            self.build_layout_for_bindings(&spec.bindings, VK_SHADER_STAGE_COMPUTE_BIT)?;
+        let mut storage_kinds = BTreeMap::new();
+        extract_storage_image_kinds_into(&spec.cs_spirv, &mut storage_kinds);
+        layout.storage_image_kinds = Arc::new(storage_kinds);
         let cs_words = layout.remap_spirv(&spec.cs_spirv);
         let shader = match self.create_shader_module(&cs_words) {
             Ok(s) => s,
@@ -662,7 +668,23 @@ impl D3d12VkExecutor {
         } else {
             VK_SHADER_STAGE_ALL_GRAPHICS
         };
-        let layout = self.build_layout_for_bindings(&spec.bindings, stage_flags)?;
+        let mut layout = self.build_layout_for_bindings(&spec.bindings, stage_flags)?;
+        let mut storage_kinds: BTreeMap<u32, StorageImageScalarKind> = BTreeMap::new();
+        if let Some(ms_words) = &spec.ms_spirv {
+            extract_storage_image_kinds_into(ms_words, &mut storage_kinds);
+        } else {
+            extract_storage_image_kinds_into(&spec.vs_spirv, &mut storage_kinds);
+        }
+        if let Some(as_words) = &spec.as_spirv {
+            extract_storage_image_kinds_into(as_words, &mut storage_kinds);
+        }
+        if let Some(gs_words) = &spec.gs_spirv {
+            extract_storage_image_kinds_into(gs_words, &mut storage_kinds);
+        }
+        if let Some(ps_words) = &spec.ps_spirv {
+            extract_storage_image_kinds_into(ps_words, &mut storage_kinds);
+        }
+        layout.storage_image_kinds = Arc::new(storage_kinds);
         let (vs_mod, gs_mod, as_mod, ms_mod) = if let Some(ms_words) = &spec.ms_spirv {
             let (as_m, ms_m) = mesh::create_mesh_modules(self, spec, ms_words, &layout)?;
             (None, None, as_m, Some(ms_m))
