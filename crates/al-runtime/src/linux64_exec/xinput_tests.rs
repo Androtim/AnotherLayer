@@ -2,7 +2,7 @@
 use super::*;
 use al_hle::win64_os_ext::{
     default_os_ext, lookup_win64_os_export,
-    xinput_ext::{XINPUT_STATE, XINPUT_VIBRATION},
+    xinput_ext::{ERROR_EMPTY, XINPUT_STATE, XINPUT_VIBRATION, XUSER_INDEX_ANY},
 };
 use al_hle::{XInputGamepad, XInputVibration, ERROR_DEVICE_NOT_CONNECTED};
 use std::sync::{mpsc, Barrier};
@@ -82,6 +82,7 @@ impl Session {
                 get: std::mem::transmute::<*const c_void, Getter>(lookup("XInputGetState")),
                 caps: std::mem::transmute::<*const c_void, Caps>(lookup("XInputGetCapabilities")),
                 enable: std::mem::transmute::<*const c_void, Enable>(lookup("XInputEnable")),
+                key: std::mem::transmute::<*const c_void, Keystroke>(lookup("XInputGetKeystroke")),
             }
         }
     }
@@ -99,15 +100,30 @@ type Setter = unsafe extern "win64" fn(u32, *const u8) -> u32;
 type Getter = unsafe extern "win64" fn(u32, *mut XINPUT_STATE) -> u32;
 type Caps = unsafe extern "win64" fn(u32, u32, *mut u8) -> u32;
 type Enable = unsafe extern "win64" fn(i32);
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/nf-xinput-xinputgetkeystroke
+type Keystroke = unsafe extern "win64" fn(u32, u32, *mut u8) -> u32;
 
 struct Api {
     set: Setter,
     get: Getter,
     caps: Caps,
     enable: Enable,
+    key: Keystroke,
 }
 
 impl Api {
+    fn key(&self, user: u32) -> Result<[u8; 8], u32> {
+        let mut bytes = [0xaa; 10];
+        // SAFETY: Eight writable bytes, with a sentinel on each side.
+        let code = unsafe { (self.key)(user, 0, bytes.as_mut_ptr().add(1)) };
+        assert_eq!((bytes[0], bytes[9]), (0xaa, 0xaa));
+        if code != 0 {
+            assert_eq!(bytes, [0xaa; 10]);
+            return Err(code);
+        }
+        Ok(bytes[1..9].try_into().unwrap())
+    }
+
     fn set(&self, value: XInputVibration) {
         let mut bytes = [0xaa; 6];
         bytes[1..3].copy_from_slice(&value.left_motor_speed.to_le_bytes());
@@ -137,6 +153,32 @@ impl Api {
         // SAFETY: This catalog thunk takes a single BOOL.
         unsafe { (self.enable)(i32::from(on)) };
     }
+}
+
+#[test]
+fn xinput_keystroke_polls_first_and_shares_one_queue_across_dlls() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let session = Session::new(false);
+    let a = session.api(DLLS[0]);
+    let b = session.api(DLLS[1]);
+    // SAFETY: Null output is rejected before polling.
+    assert_eq!(unsafe { (a.key)(0, 0, ptr::null_mut()) }, 87);
+    assert_eq!(a.key(4), Err(ERROR_DEVICE_NOT_CONNECTED));
+    assert!(!session.env.input_runtime.is_connected(0));
+    // The initial snapshot holds A and the left stick to the right.
+    assert_eq!(a.key(XUSER_INDEX_ANY), Ok([0, 0x58, 0, 0, 1, 0, 0, 0]));
+    let state = a.read();
+    assert_eq!(b.key(0), Ok([0x22, 0x58, 0, 0, 1, 0, 0, 0]));
+    assert_eq!(b.key(3), Err(ERROR_DEVICE_NOT_CONNECTED));
+    assert_eq!(a.read(), state);
+    a.enabled(false);
+    assert_eq!(b.key(XUSER_INDEX_ANY), Err(ERROR_EMPTY));
+    a.enabled(true);
+    assert_eq!(b.key(0), Ok([0, 0x58, 0, 0, 1, 0, 0, 0]));
+    session.env.input_runtime.shutdown_output();
+    assert_eq!(a.key(0), Err(ERROR_DEVICE_NOT_CONNECTED));
 }
 
 #[test]
@@ -471,8 +513,12 @@ fn xinput_detached_worker_cannot_fall_through_to_standalone_input() {
         drop(old); // The stale token stays present even after the allocation expires.
         let mut state = XINPUT_STATE::default();
         let mut caps = Default::default();
-        // SAFETY: All three structures are valid for the duration of their calls.
+        // SAFETY: All structures are valid for the duration of their calls.
         unsafe {
+            assert_eq!(
+                standalone.get_keystroke(0, 0, &mut Default::default()),
+                ERROR_DEVICE_NOT_CONNECTED
+            );
             assert_eq!(
                 standalone.set_state(0, &XINPUT_VIBRATION::from_input(LEFT)),
                 ERROR_DEVICE_NOT_CONNECTED

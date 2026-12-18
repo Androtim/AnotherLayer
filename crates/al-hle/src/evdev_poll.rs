@@ -676,6 +676,67 @@ mod live {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn xinput_keystrokes_keep_short_taps_and_reconcile_dropped_reports() {
+    use crate::evdev::{BTN_EAST, BTN_SOUTH, EV_KEY};
+    use crate::win64_os_ext::xinput_ext::ERROR_EMPTY;
+    let input = crate::InputRuntime::new();
+    let mut reports = Reports {
+        tracker: EvdevGamepadTracker::new(),
+        calibration: EvdevCalibration::default(),
+        dropped: false,
+        has_input: false,
+    };
+    let event = |event_type, code, value| LinuxInputEvent {
+        time_sec: 0,
+        time_usec: 0,
+        event_type,
+        code,
+        value,
+    };
+    let sync = event(EV_SYN, SYN_REPORT, 0);
+    let a = event(EV_KEY, BTN_SOUTH, 1);
+    let b = event(EV_KEY, BTN_EAST, 1);
+    let mut owner = None;
+    let mut publish = |pad| {
+        input.publish_evdev(0, pad, &mut owner, || None);
+    };
+    let next = || {
+        input
+            .xinput_get_keystroke(0)
+            .map(|k| (k.virtual_key, k.flags))
+    };
+    reports
+        .consume(&[a], || unreachable!(), &mut publish)
+        .unwrap();
+    assert_eq!(next(), Err(ERROR_EMPTY));
+    reports
+        .consume(
+            &[
+                sync,
+                event(EV_KEY, BTN_SOUTH, 2),
+                sync,
+                event(EV_KEY, BTN_SOUTH, 0),
+                sync,
+                b,
+                sync,
+                event(EV_SYN, SYN_DROPPED, 0),
+                sync,
+                a,
+                sync,
+            ],
+            || Ok((EvdevGamepadTracker::new(), EvdevCalibration::default())),
+            publish,
+        )
+        .unwrap();
+    assert_eq!(next(), Ok((0x5800, 1)));
+    assert_eq!(next(), Ok((0x5800, 2)));
+    assert_eq!(next(), Ok((0x5801, 1)));
+    assert_eq!(next(), Ok((0x5801, 2)));
+    assert_eq!(next(), Err(ERROR_EMPTY));
+}
+
 #[test]
 fn split_and_dropped_reports_wait_for_sync_then_replace_pending_state() {
     use crate::evdev::{BTN_EAST, BTN_SOUTH, EV_KEY};
