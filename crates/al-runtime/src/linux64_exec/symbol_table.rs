@@ -935,7 +935,10 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ) => hle_d3d_reflect_abi as *const () as usize,
         ("d3d11.dll", "D3D11On12CreateDevice") => hle_d3d11on12_create_device as *const () as usize,
         ("d2d1.dll", "D2D1CreateFactory") => hle_d2d1_create_factory as *const () as usize,
-        ("dwrite.dll", "DWriteCreateFactory") => hle_dwrite_create_factory as *const () as usize,
+        ("dwrite.dll", "DWriteCreateFactory") => {
+            let _ = hle_dwrite_create_factory;
+            al_hle::dwrite_com::hle_dwrite_create_factory as *const () as usize
+        }
         ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
             hle_xaudio2_create as *const () as usize
         }

@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "entry": 188,
+  "milestone": "M13",
+  "run_id": "entry188-m13-dwrite-font-metrics",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry188-m13-dwrite-font-metrics",
+  "base_commit": "192b83b",
+  "summary": "Pure-Rust DirectWrite (dwrite.dll) COM implementation and TrueType/OpenType/TTC SFNT parser with UTF-16 word-wrapping text layout and live system font discovery.",
+  "components": {
+    "dwrite_com": {
+      "file": "crates/al-hle/src/dwrite_com.rs",
+      "dll": "dwrite.dll",
+      "exports": [
+        "DWriteCreateFactory"
+      ],
+      "factory_iids": [
+        "IID_IDWriteFactory (b859ee5a-d838-4b5b-a2e8-1adc7d93db48)",
+        "IID_IDWriteFactory1 (30572f99-dac6-41db-a16e-0486307e606a)",
+        "IID_IDWriteFactory2 (0439fc60-ca44-4994-8dee-3a9af7b732ec)",
+        "IID_IDWriteFactory3 (9a1b41c3-d3bb-466a-87fc-fe67556a3b65)"
+      ],
+      "com_interfaces": [
+        "IDWriteFactory / IDWriteFactory1 / IDWriteFactory2 / IDWriteFactory3",
+        "IDWriteFontCollection",
+        "IDWriteFontList",
+        "IDWriteFontFamily",
+        "IDWriteFont",
+        "IDWriteLocalizedStrings",
+        "IDWriteFontFile",
+        "IDWriteFontFileLoader",
+        "IDWriteFontFace",
+        "IDWriteRenderingParams",
+        "IDWriteTypography",
+        "IDWriteInlineObject",
+        "IDWriteTextFormat",
+        "IDWriteTextLayout"
+      ],
+      "sfnt_parser": [
+        "Bounds-checked big-endian reader supporting standalone TTF (0x00010000 / true), OTF (OTTO), and TrueType Collections (ttcf face_index)",
+        "Core tables: head, hhea, maxp, OS/2 (versions 0..=5), post, name (UTF-16BE and MacRoman/ASCII fallback), cmap (Format 4 BMP and Format 12 supplementary Unicode), and hmtx (with repeated last-metric tail)",
+        "Built-in fallback SFNT font (AnotherLayer Sans) when system font directories are empty",
+        "System font discovery across Windows Fonts and Linux /usr/share/fonts, /usr/local/share/fonts, and ~/.local/share/fonts with bounded recursion"
+      ],
+      "text_layout": [
+        "UTF-16 clusterizer with surrogate-pair handling and scaled cmap + hmtx advance widths",
+        "Word-wrapping, character-wrapping, whole-word, no-wrap, and explicit CR/LF line breaking",
+        "GetMetrics, GetLineMetrics (E_NOT_SUFFICIENT_BUFFER pattern), GetOverhangMetrics, GetClusterMetrics, DetermineMinWidth, HitTestPoint, HitTestTextPosition, HitTestTextRange, and Draw via IDWriteTextRenderer::DrawGlyphRun"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "al_hle_dwrite_tests": { "passed": 4, "failed": 0, "ignored": 0 },
+      "al_hle_lib_tests": { "passed": 443, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 63, "failed": 0, "ignored": 1 },
+      "xtask_policy": "pass",
+      "xtask_devlog_check": "pass"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "al_hle_dwrite_tests": { "passed": 4, "failed": 0, "ignored": 0 },
+      "al_hle_lib_tests": { "passed": 480, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 139, "failed": 0, "ignored": 2 }
+    }
+  }
+}

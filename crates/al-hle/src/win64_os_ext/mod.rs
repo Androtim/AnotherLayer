@@ -600,6 +600,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("windowscodecs.dll", "WICCreateImagingFactory_Proxy" | "WICConvertBitmapSource") => {
             Some(ImportResolution::HleImplemented)
         }
+        ("dwrite.dll", "DWriteCreateFactory") => Some(ImportResolution::HleImplemented),
         ("comdlg32.dll", "GetOpenFileNameA" | "GetSaveFileNameA") => {
             Some(ImportResolution::HleStubbed)
         }
@@ -1373,6 +1374,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
         "windowscodecs.dll" => crate::wic_com::lookup_export(sym_name),
+        "dwrite.dll" => crate::dwrite_com::lookup_export(sym_name),
         "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
         }

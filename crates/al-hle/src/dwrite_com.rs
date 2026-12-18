@@ -1,0 +1,6694 @@
+//! Pure-Rust, sandboxed DirectWrite (`dwrite.dll`) COM implementation
+//! (`IDWriteFactory`, `IDWriteFontCollection`, `IDWriteFontList`, `IDWriteFontFamily`,
+//! `IDWriteFont`, `IDWriteLocalizedStrings`, `IDWriteFontFile`, `IDWriteFontFace`,
+//! `IDWriteRenderingParams`, `IDWriteTypography`, `IDWriteInlineObject`,
+//! `IDWriteTextFormat`, `IDWriteTextLayout`) with a built-from-scratch SFNT
+//! (`TTF` / `OTF` / `TTC`) binary parser and UTF-16 text layout engine.
+//!
+//! Written strictly from public specifications (Microsoft `dwrite.h` / `dwrite_1.h` /
+//! `dwrite_2.h` / `dwrite_3.h` and the OpenType / TrueType SFNT specification)
+//! using Rust `std` only.
+
+use crate::d3d12_com::{
+    Guid, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
+};
+use crate::win64_os_ext::{default_os_ext, read_guid_unaligned, read_wstr_bounded};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const DWRITE_COM_MAGIC: u64 = 0x414C_4457_5249_5445;
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+
+/// Maximum font file size accepted by the SFNT parser (64 MiB).
+pub const DWRITE_MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of faces allowed in a TrueType Collection (`ttcf`).
+pub const DWRITE_MAX_TTC_FACES: u32 = 256;
+/// Maximum number of SFNT tables allowed in a single font face.
+pub const DWRITE_MAX_SFNT_TABLES: u16 = 256;
+/// Maximum number of `name` records parsed from a single `name` table.
+pub const DWRITE_MAX_NAME_RECORDS: u16 = 4096;
+/// Maximum number of `cmap` segments/groups parsed from a single subtable.
+pub const DWRITE_MAX_CMAP_SEGMENTS: usize = 65_536;
+/// Maximum UTF-16 code units accepted by `CreateTextLayout`.
+pub const DWRITE_MAX_TEXT_UNITS: usize = 1_048_576;
+/// Maximum font files scanned during system font discovery.
+const MAX_SYSTEM_FONT_FILES: usize = 512;
+/// Maximum directory recursion depth during system font discovery.
+const MAX_SYSTEM_FONT_DEPTH: usize = 6;
+
+// ---- HRESULT Constants (`winerror.h` / `dwrite.h`) ----
+
+pub const S_FALSE: i32 = 1;
+pub const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
+pub const DWRITE_E_FILEFORMAT: i32 = 0x8898_5000u32 as i32;
+pub const DWRITE_E_UNEXPECTED: i32 = 0x8898_5001u32 as i32;
+pub const DWRITE_E_NOFONT: i32 = 0x8898_5002u32 as i32;
+pub const DWRITE_E_FILENOTFOUND: i32 = 0x8898_5003u32 as i32;
+pub const DWRITE_E_FILEACCESS: i32 = 0x8898_5004u32 as i32;
+pub const DWRITE_E_UNSUPPORTEDOPERATION: i32 = 0x8898_5008u32 as i32;
+
+// ---- DirectWrite Interface GUIDs (`dwrite.h` / `dwrite_1.h` / `dwrite_2.h` / `dwrite_3.h`) ----
+
+/// `IID_IDWriteFactory` (`b859ee5a-d838-4b5b-a2e8-1adc7d93db48`).
+pub const IID_IDWRITE_FACTORY: Guid = Guid::new(
+    0xb859_ee5a,
+    0xd838,
+    0x4b5b,
+    [0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48],
+);
+/// `IID_IDWriteFactory1` (`30572f99-dac6-41db-a16e-0486307e606a`).
+pub const IID_IDWRITE_FACTORY1: Guid = Guid::new(
+    0x3057_2f99,
+    0xdac6,
+    0x41db,
+    [0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a],
+);
+/// `IID_IDWriteFactory2` (`0439fc60-ca44-4994-8dee-3a9af7b732ec`).
+pub const IID_IDWRITE_FACTORY2: Guid = Guid::new(
+    0x0439_fc60,
+    0xca44,
+    0x4994,
+    [0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec],
+);
+/// `IID_IDWriteFactory3` (`9a1b41c3-d3bb-466a-87fc-fe67556a3b65`).
+pub const IID_IDWRITE_FACTORY3: Guid = Guid::new(
+    0x9a1b_41c3,
+    0xd3bb,
+    0x466a,
+    [0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65],
+);
+/// `IID_IDWriteFontCollection` (`a84cee02-3eea-4eee-a827-87c1a02a0fcc`).
+pub const IID_IDWRITE_FONT_COLLECTION: Guid = Guid::new(
+    0xa84c_ee02,
+    0x3eea,
+    0x4eee,
+    [0xa8, 0x27, 0x87, 0xc1, 0xa0, 0x2a, 0x0f, 0xcc],
+);
+/// `IID_IDWriteFontList` (`1a0d8438-1d97-4ec1-aef9-a2fb86ed6acb`).
+pub const IID_IDWRITE_FONT_LIST: Guid = Guid::new(
+    0x1a0d_8438,
+    0x1d97,
+    0x4ec1,
+    [0xae, 0xf9, 0xa2, 0xfb, 0x86, 0xed, 0x6a, 0xcb],
+);
+/// `IID_IDWriteFontFamily` (`da20d8ef-812a-4c43-9802-62ec4abd7adf`).
+pub const IID_IDWRITE_FONT_FAMILY: Guid = Guid::new(
+    0xda20_d8ef,
+    0x812a,
+    0x4c43,
+    [0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdf],
+);
+/// `IID_IDWriteFont` (`acd16696-8c14-4f5d-877e-fe3fc1d32737`).
+pub const IID_IDWRITE_FONT: Guid = Guid::new(
+    0xacd1_6696,
+    0x8c14,
+    0x4f5d,
+    [0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x37],
+);
+/// `IID_IDWriteLocalizedStrings` (`08256209-099a-4b34-b86d-c22b110e7771`).
+pub const IID_IDWRITE_LOCALIZED_STRINGS: Guid = Guid::new(
+    0x0825_6209,
+    0x099a,
+    0x4b34,
+    [0xb8, 0x6d, 0xc2, 0x2b, 0x11, 0x0e, 0x77, 0x71],
+);
+/// `IID_IDWriteFontFile` (`739d886a-cef5-47dc-8769-1a8b41bebbb0`).
+pub const IID_IDWRITE_FONT_FILE: Guid = Guid::new(
+    0x739d_886a,
+    0xcef5,
+    0x47dc,
+    [0x87, 0x69, 0x1a, 0x8b, 0x41, 0xbe, 0xbb, 0xb0],
+);
+/// `IID_IDWriteFontFileLoader` (`727cad4e-d6af-4c9e-8a08-d695b11caa49`).
+pub const IID_IDWRITE_FONT_FILE_LOADER: Guid = Guid::new(
+    0x727c_ad4e,
+    0xd6af,
+    0x4c9e,
+    [0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49],
+);
+/// `IID_IDWriteFontFace` (`5f49804d-7024-4d43-bfa9-d25984f53849`).
+pub const IID_IDWRITE_FONT_FACE: Guid = Guid::new(
+    0x5f49_804d,
+    0x7024,
+    0x4d43,
+    [0xbf, 0xa9, 0xd2, 0x59, 0x84, 0xf5, 0x38, 0x49],
+);
+/// `IID_IDWriteRenderingParams` (`2f0da53a-2add-47cd-82ee-d9ec34688e75`).
+pub const IID_IDWRITE_RENDERING_PARAMS: Guid = Guid::new(
+    0x2f0d_a53a,
+    0x2add,
+    0x47cd,
+    [0x82, 0xee, 0xd9, 0xec, 0x34, 0x68, 0x8e, 0x75],
+);
+/// `IID_IDWriteTypography` (`55f1112b-1dc2-4b3c-9541-f46894ed85b6`).
+pub const IID_IDWRITE_TYPOGRAPHY: Guid = Guid::new(
+    0x55f1_112b,
+    0x1dc2,
+    0x4b3c,
+    [0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6],
+);
+/// `IID_IDWriteInlineObject` (`8339fde3-106f-47ab-8373-1c6295eb10b3`).
+pub const IID_IDWRITE_INLINE_OBJECT: Guid = Guid::new(
+    0x8339_fde3,
+    0x106f,
+    0x47ab,
+    [0x83, 0x73, 0x1c, 0x62, 0x95, 0xeb, 0x10, 0xb3],
+);
+/// `IID_IDWriteTextFormat` (`9c906818-31d7-4fd3-a151-7c5e225db55a`).
+pub const IID_IDWRITE_TEXT_FORMAT: Guid = Guid::new(
+    0x9c90_6818,
+    0x31d7,
+    0x4fd3,
+    [0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a],
+);
+/// `IID_IDWriteTextLayout` (`53737037-6d14-410b-9bfe-0b182bb70961`).
+pub const IID_IDWRITE_TEXT_LAYOUT: Guid = Guid::new(
+    0x5373_7037,
+    0x6d14,
+    0x410b,
+    [0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61],
+);
+
+// ---- DirectWrite Enums & ABI Structs (`dwrite.h`) ----
+
+pub const DWRITE_FACTORY_TYPE_SHARED: u32 = 0;
+pub const DWRITE_FACTORY_TYPE_ISOLATED: u32 = 1;
+
+pub const DWRITE_FONT_FILE_TYPE_UNKNOWN: u32 = 0;
+pub const DWRITE_FONT_FILE_TYPE_CFF: u32 = 1;
+pub const DWRITE_FONT_FILE_TYPE_TRUETYPE: u32 = 2;
+pub const DWRITE_FONT_FILE_TYPE_OPENTYPE_COLLECTION: u32 = 3;
+
+pub const DWRITE_FONT_FACE_TYPE_CFF: u32 = 0;
+pub const DWRITE_FONT_FACE_TYPE_TRUETYPE: u32 = 1;
+pub const DWRITE_FONT_FACE_TYPE_OPENTYPE_COLLECTION: u32 = 2;
+pub const DWRITE_FONT_FACE_TYPE_UNKNOWN: u32 = 6;
+
+pub const DWRITE_FONT_WEIGHT_NORMAL: u32 = 400;
+pub const DWRITE_FONT_WEIGHT_BOLD: u32 = 700;
+
+pub const DWRITE_FONT_STYLE_NORMAL: u32 = 0;
+pub const DWRITE_FONT_STYLE_OBLIQUE: u32 = 1;
+pub const DWRITE_FONT_STYLE_ITALIC: u32 = 2;
+
+pub const DWRITE_FONT_STRETCH_NORMAL: u32 = 5;
+
+pub const DWRITE_TEXT_ALIGNMENT_LEADING: u32 = 0;
+pub const DWRITE_TEXT_ALIGNMENT_TRAILING: u32 = 1;
+pub const DWRITE_TEXT_ALIGNMENT_CENTER: u32 = 2;
+pub const DWRITE_TEXT_ALIGNMENT_JUSTIFIED: u32 = 3;
+
+pub const DWRITE_PARAGRAPH_ALIGNMENT_NEAR: u32 = 0;
+pub const DWRITE_PARAGRAPH_ALIGNMENT_FAR: u32 = 1;
+pub const DWRITE_PARAGRAPH_ALIGNMENT_CENTER: u32 = 2;
+
+pub const DWRITE_WORD_WRAPPING_WRAP: u32 = 0;
+pub const DWRITE_WORD_WRAPPING_NO_WRAP: u32 = 1;
+pub const DWRITE_WORD_WRAPPING_EMERGENCY_BREAK: u32 = 2;
+pub const DWRITE_WORD_WRAPPING_WHOLE_WORD: u32 = 3;
+pub const DWRITE_WORD_WRAPPING_CHARACTER: u32 = 4;
+
+pub const DWRITE_LINE_SPACING_METHOD_DEFAULT: u32 = 0;
+pub const DWRITE_LINE_SPACING_METHOD_UNIFORM: u32 = 1;
+
+pub const DWRITE_PIXEL_GEOMETRY_RGB: u32 = 1;
+pub const DWRITE_RENDERING_MODE_DEFAULT: u32 = 0;
+pub const DWRITE_RENDERING_MODE_NATURAL: u32 = 4;
+
+/// Builds a 4-byte OpenType table tag (`DWRITE_MAKE_OPENTYPE_TAG`).
+#[must_use]
+pub const fn dwrite_make_opentype_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    u32::from_le_bytes([a, b, c, d])
+}
+
+/// `DWRITE_FONT_METRICS` (`dwrite.h`, 20 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwriteFontMetrics {
+    pub design_units_per_em: u16,
+    pub ascent: u16,
+    pub descent: u16,
+    pub line_gap: i16,
+    pub cap_height: u16,
+    pub x_height: u16,
+    pub underline_position: i16,
+    pub underline_thickness: u16,
+    pub strikethrough_position: i16,
+    pub strikethrough_thickness: u16,
+}
+
+/// `DWRITE_GLYPH_METRICS` (`dwrite.h`, 28 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwriteGlyphMetrics {
+    pub left_side_bearing: i32,
+    pub advance_width: u32,
+    pub right_side_bearing: i32,
+    pub top_side_bearing: i32,
+    pub advance_height: u32,
+    pub bottom_side_bearing: i32,
+    pub vertical_origin_y: i32,
+}
+
+/// `DWRITE_TEXT_RANGE` (`dwrite.h`, 8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwriteTextRange {
+    pub start_position: u32,
+    pub length: u32,
+}
+
+/// `DWRITE_TRIMMING` (`dwrite.h`, 12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwriteTrimming {
+    pub granularity: u32,
+    pub delimiter: u32,
+    pub delimiter_count: u32,
+}
+
+/// `DWRITE_TEXT_METRICS` (`dwrite.h`, 36 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DwriteTextMetrics {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub width_including_trailing_whitespace: f32,
+    pub height: f32,
+    pub layout_width: f32,
+    pub layout_height: f32,
+    pub max_bidi_reordering_depth: u32,
+    pub line_count: u32,
+}
+
+/// `DWRITE_LINE_METRICS` (`dwrite.h`, 24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DwriteLineMetrics {
+    pub length: u32,
+    pub trailing_whitespace_length: u32,
+    pub newline_length: u32,
+    pub height: f32,
+    pub baseline: f32,
+    pub is_trimmed: i32,
+}
+
+/// `DWRITE_OVERHANG_METRICS` (`dwrite.h`, 16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DwriteOverhangMetrics {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// `DWRITE_CLUSTER_METRICS` (`dwrite.h`, 8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DwriteClusterMetrics {
+    pub width: f32,
+    pub length: u16,
+    /// Bit 0: canWrapLineAfter, Bit 1: isWhitespace, Bit 2: isNewline, Bit 3: isSoftHyphen, Bit 4: isRightToLeft.
+    pub flags: u16,
+}
+
+/// `DWRITE_HIT_TEST_METRICS` (`dwrite.h`, 36 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DwriteHitTestMetrics {
+    pub text_position: u32,
+    pub length: u32,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub bidi_level: u32,
+    pub is_text: i32,
+    pub is_trimmed: i32,
+}
+
+/// `DWRITE_MATRIX` (`dwrite.h`, 24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DwriteMatrix {
+    pub m11: f32,
+    pub m12: f32,
+    pub m21: f32,
+    pub m22: f32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+impl Default for DwriteMatrix {
+    fn default() -> Self {
+        Self {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+        }
+    }
+}
+
+/// `DWRITE_FONT_FEATURE` (`dwrite.h`, 8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwriteFontFeature {
+    pub name_tag: u32,
+    pub parameter: u32,
+}
+
+/// `DWRITE_INLINE_OBJECT_METRICS` (`dwrite.h`, 16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DwriteInlineObjectMetrics {
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+    pub supports_sideways: i32,
+}
+
+/// `DWRITE_GLYPH_OFFSET` (`dwrite.h`, 8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DwriteGlyphOffset {
+    pub advance_offset: f32,
+    pub ascender_offset: f32,
+}
+
+/// `DWRITE_GLYPH_RUN` (`dwrite.h`, 48 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DwriteGlyphRun {
+    pub font_face: *mut c_void,
+    pub font_em_size: f32,
+    pub glyph_count: u32,
+    pub glyph_indices: *const u16,
+    pub glyph_advances: *const f32,
+    pub glyph_offsets: *const DwriteGlyphOffset,
+    pub is_sideways: i32,
+    pub bidi_level: u32,
+}
+
+/// `DWRITE_GLYPH_RUN_DESCRIPTION` (`dwrite.h`, 40 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DwriteGlyphRunDescription {
+    pub locale_name: *const u16,
+    pub string: *const u16,
+    pub string_length: u32,
+    pub cluster_map: *const u16,
+    pub text_position: u32,
+}
+
+// ---- Pointer & String Helpers ----
+
+#[inline]
+fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+unsafe fn write_wide_str_buf(s: &str, buf: *mut u16, size: u32) -> i32 {
+    if !is_valid_guest_mut_ptr(buf) {
+        return E_POINTER;
+    }
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if size == 0 || (size as usize) < units.len() + 1 {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    for (idx, u) in units.iter().copied().enumerate() {
+        unsafe { ptr::write_unaligned(buf.add(idx), u) };
+    }
+    unsafe { ptr::write_unaligned(buf.add(units.len()), 0) };
+    S_OK
+}
+
+// ---- Pure-Rust SFNT (`TTF` / `OTF` / `TTC`) Binary Parser ----
+
+#[derive(Clone, Copy)]
+struct BeReader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> BeReader<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
+    #[inline]
+    fn slice(&self, off: usize, len: usize) -> Result<&'a [u8], i32> {
+        let end = off.checked_add(len).ok_or(DWRITE_E_FILEFORMAT)?;
+        self.data.get(off..end).ok_or(DWRITE_E_FILEFORMAT)
+    }
+
+    #[inline]
+    fn u16(&self, off: usize) -> Result<u16, i32> {
+        let s = self.slice(off, 2)?;
+        Ok(u16::from_be_bytes([s[0], s[1]]))
+    }
+
+    #[inline]
+    fn i16(&self, off: usize) -> Result<i16, i32> {
+        let s = self.slice(off, 2)?;
+        Ok(i16::from_be_bytes([s[0], s[1]]))
+    }
+
+    #[inline]
+    fn u32(&self, off: usize) -> Result<u32, i32> {
+        let s = self.slice(off, 4)?;
+        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CmapMapping {
+    Format4 {
+        subtable: Vec<u8>,
+        seg_count: usize,
+        end_codes_off: usize,
+        start_codes_off: usize,
+        id_deltas_off: usize,
+        id_range_offsets_off: usize,
+    },
+    Format12 {
+        groups: Vec<(u32, u32, u32)>,
+    },
+}
+
+impl CmapMapping {
+    fn map_codepoint(&self, cp: u32, num_glyphs: u16) -> u16 {
+        let gid = match self {
+            Self::Format4 {
+                subtable,
+                seg_count,
+                end_codes_off,
+                start_codes_off,
+                id_deltas_off,
+                id_range_offsets_off,
+            } => {
+                if cp > 0xFFFF || *seg_count == 0 {
+                    return 0;
+                }
+                let ch = cp as u16;
+                let mut lo = 0usize;
+                let mut hi = *seg_count;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let off = end_codes_off + mid * 2;
+                    let end_c = u16::from_be_bytes([subtable[off], subtable[off + 1]]);
+                    if end_c < ch {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo >= *seg_count {
+                    return 0;
+                }
+                let start_off = start_codes_off + lo * 2;
+                let start_c = u16::from_be_bytes([subtable[start_off], subtable[start_off + 1]]);
+                if ch < start_c {
+                    return 0;
+                }
+                let delta_off = id_deltas_off + lo * 2;
+                let id_delta = i16::from_be_bytes([subtable[delta_off], subtable[delta_off + 1]]);
+                let range_off_pos = id_range_offsets_off + lo * 2;
+                let id_range_offset =
+                    u16::from_be_bytes([subtable[range_off_pos], subtable[range_off_pos + 1]]);
+                if id_range_offset == 0 {
+                    ((i32::from(ch) + i32::from(id_delta)) & 0xFFFF) as u16
+                } else {
+                    let glyph_pos = range_off_pos
+                        .checked_add(usize::from(id_range_offset))
+                        .and_then(|p| p.checked_add(2 * usize::from(ch - start_c)));
+                    let Some(pos) = glyph_pos else {
+                        return 0;
+                    };
+                    if pos + 2 > subtable.len() {
+                        return 0;
+                    }
+                    let raw = u16::from_be_bytes([subtable[pos], subtable[pos + 1]]);
+                    if raw == 0 {
+                        0
+                    } else {
+                        ((i32::from(raw) + i32::from(id_delta)) & 0xFFFF) as u16
+                    }
+                }
+            }
+            Self::Format12 { groups } => {
+                let mut lo = 0usize;
+                let mut hi = groups.len();
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if groups[mid].1 < cp {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo >= groups.len() {
+                    return 0;
+                }
+                let (start_cp, end_cp, start_gid) = groups[lo];
+                if cp < start_cp || cp > end_cp {
+                    return 0;
+                }
+                let raw = start_gid.saturating_add(cp - start_cp);
+                if raw > u32::from(u16::MAX) {
+                    return 0;
+                }
+                raw as u16
+            }
+        };
+        if gid >= num_glyphs {
+            0
+        } else {
+            gid
+        }
+    }
+}
+
+/// Parsed SFNT font face metadata, metrics, character mapping, and raw tables.
+#[derive(Debug, Clone)]
+pub struct SfntFont {
+    pub bytes: Arc<Vec<u8>>,
+    pub file_type: u32,
+    pub face_type: u32,
+    pub face_index: u32,
+    pub num_faces: u32,
+    pub tables: BTreeMap<[u8; 4], (usize, usize)>,
+    pub units_per_em: u16,
+    pub bbox: [i16; 4],
+    pub index_to_loc_format: i16,
+    pub num_glyphs: u16,
+    pub number_of_h_metrics: u16,
+    pub weight: u32,
+    pub stretch: u32,
+    pub style: u32,
+    pub is_symbol: bool,
+    pub metrics: DwriteFontMetrics,
+    pub family_names: Vec<(String, String)>,
+    pub face_names: Vec<(String, String)>,
+    pub full_names: Vec<(String, String)>,
+    pub h_metrics: Vec<(u16, i16)>,
+    cmap: Option<CmapMapping>,
+}
+
+impl SfntFont {
+    /// Maps a Unicode scalar codepoint to a glyph index (`0` = `.notdef`).
+    #[must_use]
+    pub fn glyph_index(&self, codepoint: u32) -> u16 {
+        self.cmap
+            .as_ref()
+            .map_or(0, |m| m.map_codepoint(codepoint, self.num_glyphs))
+    }
+
+    /// Returns `(advance_width, left_side_bearing)` in design units for `glyph_id`.
+    #[must_use]
+    pub fn h_metric(&self, glyph_id: u16) -> (u16, i16) {
+        let idx = usize::from(glyph_id);
+        if let Some(&m) = self.h_metrics.get(idx) {
+            return m;
+        }
+        self.h_metrics
+            .last()
+            .copied()
+            .unwrap_or((self.units_per_em / 2, 0))
+    }
+
+    /// Returns the preferred family name string (defaults to `"AnotherLayer Sans"` if unnamed).
+    #[must_use]
+    pub fn primary_family_name(&self) -> &str {
+        self.family_names
+            .first()
+            .map_or("AnotherLayer Sans", |(_, s)| s.as_str())
+    }
+}
+
+/// Inspects font container headers without fully parsing tables (`IDWriteFontFile::Analyze`).
+pub fn analyze_sfnt_header(data: &[u8]) -> Result<(u32, u32, u32), i32> {
+    if data.len() < 12 || data.len() > DWRITE_MAX_FONT_BYTES {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let r = BeReader::new(data);
+    let tag = &data[0..4];
+    if tag == b"ttcf" {
+        let major = r.u16(4)?;
+        if major != 1 && major != 2 {
+            return Err(DWRITE_E_FILEFORMAT);
+        }
+        let num_faces = r.u32(8)?;
+        if num_faces == 0 || num_faces > DWRITE_MAX_TTC_FACES {
+            return Err(DWRITE_E_FILEFORMAT);
+        }
+        let _ = r.slice(12, (num_faces as usize) * 4)?;
+        return Ok((
+            DWRITE_FONT_FILE_TYPE_OPENTYPE_COLLECTION,
+            DWRITE_FONT_FACE_TYPE_OPENTYPE_COLLECTION,
+            num_faces,
+        ));
+    }
+    if tag == b"OTTO" {
+        Ok((DWRITE_FONT_FILE_TYPE_CFF, DWRITE_FONT_FACE_TYPE_CFF, 1))
+    } else if tag == [0x00, 0x01, 0x00, 0x00] || tag == b"true" {
+        Ok((
+            DWRITE_FONT_FILE_TYPE_TRUETYPE,
+            DWRITE_FONT_FACE_TYPE_TRUETYPE,
+            1,
+        ))
+    } else {
+        Err(DWRITE_E_FILEFORMAT)
+    }
+}
+
+/// Parses an SFNT (`TTF` / `OTF` / `TTC`) font face at `face_index`.
+pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont, i32> {
+    let data = bytes.as_slice();
+    let (file_type, _, num_faces) = analyze_sfnt_header(data)?;
+    if face_index >= num_faces {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let r = BeReader::new(data);
+    let sfnt_offset = if &data[0..4] == b"ttcf" {
+        r.u32(12 + (face_index as usize) * 4)? as usize
+    } else {
+        0usize
+    };
+
+    let sfnt_header = r.slice(sfnt_offset, 12)?;
+    let sfnt_tag = &sfnt_header[0..4];
+    let face_type = if sfnt_tag == b"OTTO" {
+        DWRITE_FONT_FACE_TYPE_CFF
+    } else if sfnt_tag == [0x00, 0x01, 0x00, 0x00] || sfnt_tag == b"true" {
+        DWRITE_FONT_FACE_TYPE_TRUETYPE
+    } else {
+        return Err(DWRITE_E_FILEFORMAT);
+    };
+
+    let num_tables = r.u16(sfnt_offset + 4)?;
+    if num_tables == 0 || num_tables > DWRITE_MAX_SFNT_TABLES {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let dir_off = sfnt_offset + 12;
+    let _ = r.slice(dir_off, usize::from(num_tables) * 16)?;
+
+    let mut tables = BTreeMap::new();
+    for i in 0..usize::from(num_tables) {
+        let rec_off = dir_off + i * 16;
+        let rec = r.slice(rec_off, 16)?;
+        let tag = [rec[0], rec[1], rec[2], rec[3]];
+        let tbl_off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+        let tbl_len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+        let _ = r.slice(tbl_off, tbl_len)?;
+        tables.insert(tag, (tbl_off, tbl_len));
+    }
+
+    let table_slice = |tag: &[u8; 4]| -> Option<&[u8]> {
+        tables
+            .get(tag)
+            .and_then(|&(off, len)| data.get(off..off + len))
+    };
+
+    // 1. `head`
+    let head = table_slice(b"head").ok_or(DWRITE_E_FILEFORMAT)?;
+    if head.len() < 54 {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let hr = BeReader::new(head);
+    let units_per_em = hr.u16(18)?;
+    if !(16..=16384).contains(&units_per_em) {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let bbox = [hr.i16(36)?, hr.i16(38)?, hr.i16(40)?, hr.i16(42)?];
+    let mac_style = hr.u16(44)?;
+    let index_to_loc_format = hr.i16(50)?;
+
+    // 2. `maxp`
+    let maxp = table_slice(b"maxp").ok_or(DWRITE_E_FILEFORMAT)?;
+    if maxp.len() < 6 {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let num_glyphs = BeReader::new(maxp).u16(4)?;
+    if num_glyphs == 0 {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+
+    // 3. `hhea`
+    let hhea = table_slice(b"hhea").ok_or(DWRITE_E_FILEFORMAT)?;
+    if hhea.len() < 36 {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let hh = BeReader::new(hhea);
+    let hhea_ascender = hh.i16(4)?;
+    let hhea_descender = hh.i16(6)?;
+    let hhea_line_gap = hh.i16(8)?;
+    let number_of_h_metrics = hh.u16(34)?;
+    if number_of_h_metrics == 0 || number_of_h_metrics > num_glyphs {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+
+    // 4. `OS/2` (versions 0..=5, optional)
+    let mut weight = if (mac_style & 1) != 0 {
+        DWRITE_FONT_WEIGHT_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    let mut stretch = DWRITE_FONT_STRETCH_NORMAL;
+    let mut style = if (mac_style & 2) != 0 {
+        DWRITE_FONT_STYLE_ITALIC
+    } else {
+        DWRITE_FONT_STYLE_NORMAL
+    };
+    let mut os2_typo_metrics = false;
+    let mut os2_typo_ascender: i16 = 0;
+    let mut os2_typo_descender: i16 = 0;
+    let mut os2_typo_line_gap: i16 = 0;
+    let mut os2_win_ascent: u16 = 0;
+    let mut os2_win_descent: u16 = 0;
+    let mut os2_x_height: Option<u16> = None;
+    let mut os2_cap_height: Option<u16> = None;
+    let mut os2_strike_size: Option<u16> = None;
+    let mut os2_strike_pos: Option<i16> = None;
+
+    if let Some(os2) = table_slice(b"OS/2") {
+        if os2.len() >= 78 {
+            let or = BeReader::new(os2);
+            let version = or.u16(0)?;
+            let us_weight = or.u16(4)?;
+            if (1..=1000).contains(&us_weight) {
+                weight = u32::from(us_weight);
+            }
+            let us_width = or.u16(6)?;
+            if (1..=9).contains(&us_width) {
+                stretch = u32::from(us_width);
+            }
+            let strike_sz = or.i16(26)?;
+            let strike_pos = or.i16(28)?;
+            if strike_sz > 0 {
+                os2_strike_size = Some(strike_sz as u16);
+                os2_strike_pos = Some(strike_pos);
+            }
+            let fs_selection = or.u16(62)?;
+            if (fs_selection & 0x0001) != 0 {
+                style = DWRITE_FONT_STYLE_ITALIC;
+            } else if (fs_selection & 0x0200) != 0 {
+                style = DWRITE_FONT_STYLE_OBLIQUE;
+            }
+            if (fs_selection & 0x0020) != 0 && weight < DWRITE_FONT_WEIGHT_BOLD {
+                weight = DWRITE_FONT_WEIGHT_BOLD;
+            }
+            os2_typo_metrics = (fs_selection & 0x0080) != 0;
+            os2_typo_ascender = or.i16(68)?;
+            os2_typo_descender = or.i16(70)?;
+            os2_typo_line_gap = or.i16(72)?;
+            os2_win_ascent = or.u16(74)?;
+            os2_win_descent = or.u16(76)?;
+            if version >= 2 && os2.len() >= 96 {
+                let xh = or.i16(86)?;
+                let ch = or.i16(88)?;
+                if xh > 0 {
+                    os2_x_height = Some(xh as u16);
+                }
+                if ch > 0 {
+                    os2_cap_height = Some(ch as u16);
+                }
+            }
+        }
+    }
+
+    // 5. `post` (optional)
+    let mut underline_position = -((i32::from(units_per_em) / 10).max(1)) as i16;
+    let mut underline_thickness = (units_per_em / 20).max(1);
+    if let Some(post) = table_slice(b"post") {
+        if post.len() >= 12 {
+            let pr = BeReader::new(post);
+            underline_position = pr.i16(8)?;
+            let ut = pr.i16(10)?;
+            if ut > 0 {
+                underline_thickness = ut as u16;
+            }
+        }
+    }
+
+    let ascent = if os2_typo_metrics && os2_typo_ascender > 0 {
+        os2_typo_ascender as u16
+    } else if os2_win_ascent > 0 {
+        os2_win_ascent
+    } else if hhea_ascender > 0 {
+        hhea_ascender as u16
+    } else {
+        (units_per_em * 4) / 5
+    };
+
+    let descent = if os2_typo_metrics && os2_typo_descender != 0 {
+        os2_typo_descender.unsigned_abs()
+    } else if os2_win_descent > 0 {
+        os2_win_descent
+    } else if hhea_descender != 0 {
+        hhea_descender.unsigned_abs()
+    } else {
+        units_per_em / 5
+    };
+
+    let line_gap = if os2_typo_metrics {
+        os2_typo_line_gap
+    } else {
+        hhea_line_gap
+    };
+
+    let cap_height = os2_cap_height.unwrap_or_else(|| ((u32::from(ascent) * 7) / 10) as u16);
+    let x_height = os2_x_height.unwrap_or_else(|| (ascent / 2).max(1));
+    let strikethrough_thickness = os2_strike_size.unwrap_or(underline_thickness);
+    let strikethrough_position = os2_strike_pos.unwrap_or((x_height as i16) / 2);
+
+    let metrics = DwriteFontMetrics {
+        design_units_per_em: units_per_em,
+        ascent,
+        descent,
+        line_gap,
+        cap_height,
+        x_height,
+        underline_position,
+        underline_thickness,
+        strikethrough_position,
+        strikethrough_thickness,
+    };
+
+    // 6. `hmtx`
+    let hmtx = table_slice(b"hmtx").ok_or(DWRITE_E_FILEFORMAT)?;
+    let hm = BeReader::new(hmtx);
+    let mut h_metrics = Vec::with_capacity(usize::from(num_glyphs));
+    let long_count = usize::from(number_of_h_metrics);
+    if hmtx.len() < long_count * 4 {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    for i in 0..long_count {
+        let adv = hm.u16(i * 4)?;
+        let lsb = hm.i16(i * 4 + 2)?;
+        h_metrics.push((adv, lsb));
+    }
+    let last_adv = h_metrics.last().map_or(units_per_em / 2, |&(adv, _)| adv);
+    let tail_off = long_count * 4;
+    let remaining = usize::from(num_glyphs).saturating_sub(long_count);
+    for j in 0..remaining {
+        let pos = tail_off + j * 2;
+        let lsb = if pos + 2 <= hmtx.len() {
+            hm.i16(pos)?
+        } else {
+            0
+        };
+        h_metrics.push((last_adv, lsb));
+    }
+
+    // 7. `name`
+    let (family_names, face_names, full_names) = table_slice(b"name")
+        .map(parse_name_table)
+        .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new()));
+
+    // 8. `cmap`
+    let (cmap, is_symbol) = table_slice(b"cmap")
+        .map(parse_cmap_table)
+        .transpose()?
+        .unwrap_or((None, false));
+
+    Ok(SfntFont {
+        bytes,
+        file_type,
+        face_type,
+        face_index,
+        num_faces,
+        tables,
+        units_per_em,
+        bbox,
+        index_to_loc_format,
+        num_glyphs,
+        number_of_h_metrics,
+        weight,
+        stretch,
+        style,
+        is_symbol,
+        metrics,
+        family_names,
+        face_names,
+        full_names,
+        h_metrics,
+        cmap,
+    })
+}
+
+fn decode_name_bytes(platform_id: u16, encoding_id: u16, raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let s = if platform_id == 0 || (platform_id == 3 && matches!(encoding_id, 0 | 1 | 10)) {
+        if raw.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if platform_id == 1 {
+        raw.iter()
+            .map(|&b| if b < 0x80 { b as char } else { '?' })
+            .collect()
+    } else {
+        return None;
+    };
+    let trimmed = s.trim_matches('\0').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn locale_tag_for(platform_id: u16, language_id: u16) -> String {
+    if platform_id == 3 {
+        match language_id {
+            0x0409 => "en-us".to_owned(),
+            0x0809 => "en-gb".to_owned(),
+            0x040C => "fr-fr".to_owned(),
+            0x0407 => "de-de".to_owned(),
+            0x0411 => "ja-jp".to_owned(),
+            0x0804 => "zh-cn".to_owned(),
+            _ => "en-us".to_owned(),
+        }
+    } else {
+        "en-us".to_owned()
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_name_table(
+    name: &[u8],
+) -> (
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+) {
+    if name.len() < 6 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let r = BeReader::new(name);
+    let Ok(count) = r.u16(2) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let Ok(storage_off) = r.u16(4) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let count = count.min(DWRITE_MAX_NAME_RECORDS);
+    let storage_off = usize::from(storage_off);
+
+    let mut fam16: Vec<(u8, String, String)> = Vec::new();
+    let mut fam1: Vec<(u8, String, String)> = Vec::new();
+    let mut sub17: Vec<(u8, String, String)> = Vec::new();
+    let mut sub2: Vec<(u8, String, String)> = Vec::new();
+    let mut full4: Vec<(u8, String, String)> = Vec::new();
+
+    for i in 0..usize::from(count) {
+        let off = 6 + i * 12;
+        let Ok(rec) = r.slice(off, 12) else {
+            break;
+        };
+        let platform_id = u16::from_be_bytes([rec[0], rec[1]]);
+        let encoding_id = u16::from_be_bytes([rec[2], rec[3]]);
+        let language_id = u16::from_be_bytes([rec[4], rec[5]]);
+        let name_id = u16::from_be_bytes([rec[6], rec[7]]);
+        let length = usize::from(u16::from_be_bytes([rec[8], rec[9]]));
+        let str_off = usize::from(u16::from_be_bytes([rec[10], rec[11]]));
+        let Some(raw) = storage_off
+            .checked_add(str_off)
+            .and_then(|s| s.checked_add(length).map(|e| (s, e)))
+            .and_then(|(s, e)| name.get(s..e))
+        else {
+            continue;
+        };
+        let Some(text) = decode_name_bytes(platform_id, encoding_id, raw) else {
+            continue;
+        };
+        let locale = locale_tag_for(platform_id, language_id);
+        let priority = match (platform_id, language_id) {
+            (3, 0x0409) => 0,
+            (3, _) => 1,
+            (0, _) => 2,
+            _ => 3,
+        };
+        match name_id {
+            16 => fam16.push((priority, locale, text)),
+            1 => fam1.push((priority, locale, text)),
+            17 => sub17.push((priority, locale, text)),
+            2 => sub2.push((priority, locale, text)),
+            4 => full4.push((priority, locale, text)),
+            _ => {}
+        }
+    }
+
+    let finalize = |mut v: Vec<(u8, String, String)>| -> Vec<(String, String)> {
+        v.sort_by_key(|item| item.0);
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (_, loc, val) in v {
+            if seen.insert(loc.clone()) {
+                out.push((loc, val));
+            }
+        }
+        out
+    };
+
+    let families = if !fam16.is_empty() {
+        finalize(fam16)
+    } else {
+        finalize(fam1)
+    };
+    let faces = if !sub17.is_empty() {
+        finalize(sub17)
+    } else {
+        finalize(sub2)
+    };
+    let fulls = finalize(full4);
+    (families, faces, fulls)
+}
+
+fn parse_cmap_table(cmap: &[u8]) -> Result<(Option<CmapMapping>, bool), i32> {
+    if cmap.len() < 4 {
+        return Err(DWRITE_E_FILEFORMAT);
+    }
+    let r = BeReader::new(cmap);
+    let num_tables = r.u16(2)?;
+    let mut best: Option<(u8, CmapMapping)> = None;
+    let mut is_symbol = false;
+
+    for i in 0..usize::from(num_tables.min(64)) {
+        let rec_off = 4 + i * 8;
+        let Ok(rec) = r.slice(rec_off, 8) else {
+            break;
+        };
+        let platform_id = u16::from_be_bytes([rec[0], rec[1]]);
+        let encoding_id = u16::from_be_bytes([rec[2], rec[3]]);
+        let sub_off = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+        if platform_id == 3 && encoding_id == 0 {
+            is_symbol = true;
+        }
+        let prio = match (platform_id, encoding_id) {
+            (3, 10) => 0,
+            (0, 4) => 1,
+            (3, 1) => 2,
+            (0, 3) => 3,
+            (0, _) | (3, _) => 4,
+            _ => continue,
+        };
+        let Some(sub) = cmap.get(sub_off..) else {
+            continue;
+        };
+        if let Some(parsed) = parse_cmap_subtable(sub) {
+            if best.as_ref().map_or(true, |&(cur, _)| prio < cur) {
+                best = Some((prio, parsed));
+            }
+        }
+    }
+
+    Ok((best.map(|(_, m)| m), is_symbol))
+}
+
+fn parse_cmap_subtable(sub: &[u8]) -> Option<CmapMapping> {
+    if sub.len() < 4 {
+        return None;
+    }
+    let format = u16::from_be_bytes([sub[0], sub[1]]);
+    match format {
+        4 => {
+            if sub.len() < 16 {
+                return None;
+            }
+            let length = usize::from(u16::from_be_bytes([sub[2], sub[3]]));
+            let seg_count_x2 = usize::from(u16::from_be_bytes([sub[6], sub[7]]));
+            if seg_count_x2 < 2 || seg_count_x2 % 2 != 0 {
+                return None;
+            }
+            let seg_count = seg_count_x2 / 2;
+            if seg_count > DWRITE_MAX_CMAP_SEGMENTS {
+                return None;
+            }
+            let end_codes_off = 14usize;
+            let start_codes_off = end_codes_off + seg_count_x2 + 2;
+            let id_deltas_off = start_codes_off + seg_count_x2;
+            let id_range_offsets_off = id_deltas_off + seg_count_x2;
+            let min_len = id_range_offsets_off + seg_count_x2;
+            let copy_len = length.max(min_len).min(sub.len());
+            if copy_len < min_len {
+                return None;
+            }
+            Some(CmapMapping::Format4 {
+                subtable: sub[..copy_len].to_vec(),
+                seg_count,
+                end_codes_off,
+                start_codes_off,
+                id_deltas_off,
+                id_range_offsets_off,
+            })
+        }
+        12 => {
+            if sub.len() < 16 {
+                return None;
+            }
+            let num_groups = u32::from_be_bytes([sub[12], sub[13], sub[14], sub[15]]) as usize;
+            if num_groups > DWRITE_MAX_CMAP_SEGMENTS {
+                return None;
+            }
+            let needed = 16usize.checked_add(num_groups.checked_mul(12)?)?;
+            if sub.len() < needed {
+                return None;
+            }
+            let mut groups = Vec::with_capacity(num_groups);
+            for i in 0..num_groups {
+                let off = 16 + i * 12;
+                let s_cp = u32::from_be_bytes([sub[off], sub[off + 1], sub[off + 2], sub[off + 3]]);
+                let e_cp =
+                    u32::from_be_bytes([sub[off + 4], sub[off + 5], sub[off + 6], sub[off + 7]]);
+                let s_gid =
+                    u32::from_be_bytes([sub[off + 8], sub[off + 9], sub[off + 10], sub[off + 11]]);
+                groups.push((s_cp, e_cp, s_gid));
+            }
+            Some(CmapMapping::Format12 { groups })
+        }
+        _ => None,
+    }
+}
+
+// ---- Minimal Built-in Fallback SFNT Builder ----
+
+fn build_fallback_sfnt_bytes() -> Arc<Vec<u8>> {
+    // 1. `head` (54 bytes): unitsPerEm = 1000
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[36..38].copy_from_slice(&0i16.to_be_bytes());
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+    head[40..42].copy_from_slice(&600i16.to_be_bytes());
+    head[42..44].copy_from_slice(&800i16.to_be_bytes());
+
+    // 2. `maxp` (6 bytes): numGlyphs = 97 (.notdef + printable ASCII 0x20..=0x7E + U+2026 ellipsis)
+    let num_glyphs: u16 = 97;
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+    // 3. `hhea` (36 bytes)
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[8..10].copy_from_slice(&200i16.to_be_bytes());
+    hhea[10..12].copy_from_slice(&600u16.to_be_bytes());
+    hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+    // 4. `OS/2` (96 bytes, version 4)
+    let mut os2 = vec![0u8; 96];
+    os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+    os2[2..4].copy_from_slice(&600i16.to_be_bytes());
+    os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+    os2[26..28].copy_from_slice(&50i16.to_be_bytes());
+    os2[28..30].copy_from_slice(&250i16.to_be_bytes());
+    os2[62..64].copy_from_slice(&0x00C0u16.to_be_bytes()); // REGULAR + USE_TYPO_METRICS
+    os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+    os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+    os2[72..74].copy_from_slice(&200i16.to_be_bytes());
+    os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+    os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+    os2[86..88].copy_from_slice(&500i16.to_be_bytes());
+    os2[88..90].copy_from_slice(&700i16.to_be_bytes());
+
+    // 5. `post` (32 bytes)
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    post[8..10].copy_from_slice(&(-100i16).to_be_bytes());
+    post[10..12].copy_from_slice(&50i16.to_be_bytes());
+
+    // 6. `hmtx` (97 * 4 bytes, 600 advance width, 50 lsb)
+    let mut hmtx = Vec::with_capacity(usize::from(num_glyphs) * 4);
+    for _ in 0..num_glyphs {
+        hmtx.extend_from_slice(&600u16.to_be_bytes());
+        hmtx.extend_from_slice(&50i16.to_be_bytes());
+    }
+
+    // 7. `name` (Family "AnotherLayer Sans", Face "Regular")
+    let fam_utf16: Vec<u8> = "AnotherLayer Sans"
+        .encode_utf16()
+        .flat_map(|u| u.to_be_bytes())
+        .collect();
+    let sub_utf16: Vec<u8> = "Regular"
+        .encode_utf16()
+        .flat_map(|u| u.to_be_bytes())
+        .collect();
+    let mut name = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes()); // format
+    name.extend_from_slice(&2u16.to_be_bytes()); // count
+    name.extend_from_slice(&(6u16 + 24).to_be_bytes()); // storageOffset
+                                                        // Record 0: family (nameID 1)
+    for val in [
+        3u16,
+        1,
+        0x0409,
+        1,
+        fam_utf16.len() as u16,
+        0,
+        3,
+        1,
+        0x0409,
+        2,
+        sub_utf16.len() as u16,
+        fam_utf16.len() as u16,
+    ] {
+        name.extend_from_slice(&val.to_be_bytes());
+    }
+    name.extend_from_slice(&fam_utf16);
+    name.extend_from_slice(&sub_utf16);
+
+    // 8. `cmap` (Format 4 covering ASCII 0x20..=0x7E -> glyph 1..=95 and 0x2026 -> glyph 96)
+    let mut sub4 = Vec::new();
+    let seg_count = 3u16; // [0x20..=0x7E], [0x2026..=0x2026], [0xFFFF..=0xFFFF]
+    let seg_count_x2 = seg_count * 2;
+    let sub_len = 14 + usize::from(seg_count_x2) * 4 + 2;
+    sub4.extend_from_slice(&4u16.to_be_bytes());
+    sub4.extend_from_slice(&(sub_len as u16).to_be_bytes());
+    sub4.extend_from_slice(&0u16.to_be_bytes());
+    sub4.extend_from_slice(&seg_count_x2.to_be_bytes());
+    sub4.extend_from_slice(&4u16.to_be_bytes());
+    sub4.extend_from_slice(&1u16.to_be_bytes());
+    sub4.extend_from_slice(&2u16.to_be_bytes());
+    for end_c in [0x007Eu16, 0x2026, 0xFFFF] {
+        sub4.extend_from_slice(&end_c.to_be_bytes());
+    }
+    sub4.extend_from_slice(&0u16.to_be_bytes());
+    for start_c in [0x0020u16, 0x2026, 0xFFFF] {
+        sub4.extend_from_slice(&start_c.to_be_bytes());
+    }
+    for delta in [-31i16, 96i16.wrapping_sub(0x2026u16 as i16), 1i16] {
+        sub4.extend_from_slice(&delta.to_be_bytes());
+    }
+    for _ in 0..seg_count {
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+    }
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&sub4);
+
+    assemble_sfnt_tables(&[
+        (*b"OS/2", &os2),
+        (*b"cmap", &cmap),
+        (*b"head", &head),
+        (*b"hhea", &hhea),
+        (*b"hmtx", &hmtx),
+        (*b"maxp", &maxp),
+        (*b"name", &name),
+        (*b"post", &post),
+    ])
+}
+
+fn assemble_sfnt_tables(tables: &[([u8; 4], &[u8])]) -> Arc<Vec<u8>> {
+    let num_tables = tables.len() as u16;
+    let dir_size = 12 + tables.len() * 16;
+    let mut data_off = (dir_size + 3) & !3;
+    let mut out = vec![0u8; data_off];
+    out[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    out[4..6].copy_from_slice(&num_tables.to_be_bytes());
+    let mut entry_shift = 0u16;
+    while (1u16 << (entry_shift + 1)) <= num_tables {
+        entry_shift += 1;
+    }
+    let search_range = (1u16 << entry_shift) * 16;
+    let range_shift = num_tables * 16 - search_range;
+    out[6..8].copy_from_slice(&search_range.to_be_bytes());
+    out[8..10].copy_from_slice(&entry_shift.to_be_bytes());
+    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
+
+    for (idx, (tag, payload)) in tables.iter().enumerate() {
+        let rec_off = 12 + idx * 16;
+        out[rec_off..rec_off + 4].copy_from_slice(tag);
+        out[rec_off + 8..rec_off + 12].copy_from_slice(&(data_off as u32).to_be_bytes());
+        out[rec_off + 12..rec_off + 16].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        let pad = (4 - (payload.len() & 3)) & 3;
+        out.resize(out.len() + pad, 0);
+        data_off = out.len();
+    }
+    Arc::new(out)
+}
+
+fn fallback_font() -> Arc<SfntFont> {
+    static FALLBACK: OnceLock<Arc<SfntFont>> = OnceLock::new();
+    Arc::clone(FALLBACK.get_or_init(|| {
+        let bytes = build_fallback_sfnt_bytes();
+        Arc::new(parse_sfnt_font(bytes, 0).expect("built-in fallback sfnt must parse"))
+    }))
+}
+
+// ---- Font Collection & System Font Discovery ----
+
+#[derive(Debug)]
+struct FontFamilyData {
+    names: Vec<(String, String)>,
+    fonts: Vec<Arc<SfntFont>>,
+}
+
+#[derive(Debug)]
+struct FontCollectionData {
+    families: Vec<Arc<FontFamilyData>>,
+    /// Map from lowercase family name to index in `families`.
+    by_name: BTreeMap<String, usize>,
+}
+
+type FamilyGroupMap = BTreeMap<String, (Vec<(String, String)>, Vec<Arc<SfntFont>>)>;
+
+impl FontCollectionData {
+    fn from_fonts(fonts: Vec<Arc<SfntFont>>) -> Arc<Self> {
+        let mut grouped: FamilyGroupMap = BTreeMap::new();
+        for font in fonts {
+            let fam = font.primary_family_name().to_owned();
+            let key = fam.to_ascii_lowercase();
+            let entry = grouped.entry(key).or_insert_with(|| {
+                let names = if font.family_names.is_empty() {
+                    vec![("en-us".to_owned(), fam)]
+                } else {
+                    font.family_names.clone()
+                };
+                (names, Vec::new())
+            });
+            entry.1.push(font);
+        }
+
+        if grouped.is_empty() {
+            let fb = fallback_font();
+            grouped.insert(
+                fb.primary_family_name().to_ascii_lowercase(),
+                (fb.family_names.clone(), vec![fb]),
+            );
+        }
+
+        let mut families = Vec::with_capacity(grouped.len());
+        let mut by_name = BTreeMap::new();
+        for (idx, (key, (names, fonts))) in grouped.into_iter().enumerate() {
+            by_name.insert(key, idx);
+            families.push(Arc::new(FontFamilyData { names, fonts }));
+        }
+        Arc::new(Self { families, by_name })
+    }
+
+    fn find_family(&self, name: &str) -> Option<usize> {
+        self.by_name.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    fn resolve_font_or_fallback(
+        &self,
+        family_name: &str,
+        weight: u32,
+        stretch: u32,
+        style: u32,
+    ) -> Arc<SfntFont> {
+        if let Some(idx) = self.find_family(family_name) {
+            return match_font_in_family(&self.families[idx], weight, stretch, style);
+        }
+        if let Some(first) = self.families.first() {
+            return match_font_in_family(first, weight, stretch, style);
+        }
+        fallback_font()
+    }
+}
+
+fn match_font_in_family(
+    family: &FontFamilyData,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+) -> Arc<SfntFont> {
+    let target_stretch = if stretch == 0 {
+        DWRITE_FONT_STRETCH_NORMAL
+    } else {
+        stretch
+    };
+    let target_weight = if weight == 0 {
+        DWRITE_FONT_WEIGHT_NORMAL
+    } else {
+        weight
+    };
+    let best = family
+        .fonts
+        .iter()
+        .min_by_key(|f| {
+            let stretch_d = (f.stretch as i32 - target_stretch as i32).abs();
+            let style_d = if f.style == style {
+                0
+            } else if f.style != DWRITE_FONT_STYLE_NORMAL && style != DWRITE_FONT_STYLE_NORMAL {
+                1
+            } else {
+                2
+            };
+            let weight_d = (f.weight as i32 - target_weight as i32).abs();
+            (stretch_d, style_d, weight_d)
+        })
+        .expect("family always contains at least one font");
+    Arc::clone(best)
+}
+
+fn collect_font_files_recursive(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    max_files: usize,
+) {
+    if depth > MAX_SYSTEM_FONT_DEPTH || out.len() >= max_files {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= max_files {
+            break;
+        }
+        if path.is_dir() {
+            collect_font_files_recursive(&path, depth + 1, out, max_files);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("ttf")
+                || ext.eq_ignore_ascii_case("otf")
+                || ext.eq_ignore_ascii_case("ttc")
+            {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn default_system_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        } else {
+            dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/share/fonts"));
+        }
+    }
+    dirs
+}
+
+/// Scans `dirs` for `.ttf` / `.otf` / `.ttc` files and builds a [`FontCollectionData`],
+/// falling back to the built-in font when no valid font files are found.
+fn build_collection_from_dirs(dirs: &[PathBuf]) -> Arc<FontCollectionData> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        collect_font_files_recursive(dir, 0, &mut files, MAX_SYSTEM_FONT_FILES);
+    }
+
+    let mut parsed_fonts = Vec::new();
+    for path in files {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > DWRITE_MAX_FONT_BYTES as u64 {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        let bytes = Arc::new(raw);
+        let Ok((_, _, num_faces)) = analyze_sfnt_header(&bytes) else {
+            continue;
+        };
+        let max_faces = num_faces.min(8);
+        for face_idx in 0..max_faces {
+            if let Ok(font) = parse_sfnt_font(Arc::clone(&bytes), face_idx) {
+                if !font.family_names.is_empty() {
+                    parsed_fonts.push(Arc::new(font));
+                }
+            }
+        }
+    }
+
+    FontCollectionData::from_fonts(parsed_fonts)
+}
+
+fn system_font_collection(force_refresh: bool) -> Arc<FontCollectionData> {
+    static SYS_COLLECTION: OnceLock<Mutex<Option<Arc<FontCollectionData>>>> = OnceLock::new();
+    let lock = SYS_COLLECTION.get_or_init(|| Mutex::new(None));
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if force_refresh || guard.is_none() {
+        *guard = Some(build_collection_from_dirs(&default_system_font_dirs()));
+    }
+    Arc::clone(guard.as_ref().expect("system font collection initialized"))
+}
+
+// ---- UTF-16 Text Layout Engine ----
+
+#[derive(Debug, Clone)]
+struct TextFormatState {
+    font_family: String,
+    font_collection: Arc<FontCollectionData>,
+    font_weight: u32,
+    font_style: u32,
+    font_stretch: u32,
+    font_size: f32,
+    locale_name: String,
+    text_alignment: u32,
+    paragraph_alignment: u32,
+    word_wrapping: u32,
+    reading_direction: u32,
+    flow_direction: u32,
+    incremental_tab_stop: f32,
+    trimming: DwriteTrimming,
+    line_spacing_method: u32,
+    line_spacing: f32,
+    baseline: f32,
+}
+
+impl TextFormatState {
+    fn resolve_font(&self) -> Arc<SfntFont> {
+        self.font_collection.resolve_font_or_fallback(
+            &self.font_family,
+            self.font_weight,
+            self.font_stretch,
+            self.font_style,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TextRangeOverride {
+    start: u32,
+    end: u32,
+    font_family: Option<String>,
+    font_collection: Option<Arc<FontCollectionData>>,
+    font_weight: Option<u32>,
+    font_style: Option<u32>,
+    font_stretch: Option<u32>,
+    font_size: Option<f32>,
+    underline: Option<bool>,
+    strikethrough: Option<bool>,
+    locale_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LayoutCluster {
+    utf16_start: u32,
+    utf16_len: u16,
+    glyph_id: u16,
+    width: f32,
+    is_whitespace: bool,
+    is_newline: bool,
+    can_wrap_after: bool,
+    left: f32,
+}
+
+#[derive(Debug, Clone)]
+struct LaidOutLine {
+    cluster_start: usize,
+    cluster_end: usize,
+    utf16_start: u32,
+    utf16_len: u32,
+    trailing_ws_utf16: u32,
+    newline_utf16: u32,
+    full_width: f32,
+    left: f32,
+    top: f32,
+    height: f32,
+    baseline: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ComputedLayout {
+    clusters: Vec<LayoutCluster>,
+    lines: Vec<LaidOutLine>,
+    text_metrics: DwriteTextMetrics,
+    overhang_metrics: DwriteOverhangMetrics,
+    min_width: f32,
+    font: Arc<SfntFont>,
+}
+
+#[derive(Debug)]
+struct TextLayoutState {
+    text_utf16: Vec<u16>,
+    format: TextFormatState,
+    max_width: f32,
+    max_height: f32,
+    overrides: Vec<TextRangeOverride>,
+    cached: Option<ComputedLayout>,
+}
+
+impl TextLayoutState {
+    fn invalidate(&mut self) {
+        self.cached = None;
+    }
+
+    fn effective_style_at(&self, pos: u32) -> (Arc<SfntFont>, f32) {
+        let mut family = self.format.font_family.as_str();
+        let mut coll = &self.format.font_collection;
+        let mut weight = self.format.font_weight;
+        let mut style = self.format.font_style;
+        let mut stretch = self.format.font_stretch;
+        let mut size = self.format.font_size;
+
+        for ov in &self.overrides {
+            if pos >= ov.start && pos < ov.end {
+                if let Some(ref f) = ov.font_family {
+                    family = f.as_str();
+                }
+                if let Some(ref c) = ov.font_collection {
+                    coll = c;
+                }
+                if let Some(w) = ov.font_weight {
+                    weight = w;
+                }
+                if let Some(st) = ov.font_style {
+                    style = st;
+                }
+                if let Some(sr) = ov.font_stretch {
+                    stretch = sr;
+                }
+                if let Some(sz) = ov.font_size {
+                    size = sz;
+                }
+            }
+        }
+        (
+            coll.resolve_font_or_fallback(family, weight, stretch, style),
+            size,
+        )
+    }
+
+    fn ensure_computed(&mut self) -> &ComputedLayout {
+        if self.cached.is_none() {
+            self.recompute_layout();
+        }
+        self.cached.as_ref().expect("just computed")
+    }
+
+    fn recompute_layout(&mut self) {
+        let base_font = self.format.resolve_font();
+        let base_scale = self.format.font_size / f32::from(base_font.units_per_em);
+        let default_asc = f32::from(base_font.metrics.ascent) * base_scale;
+        let default_desc = f32::from(base_font.metrics.descent) * base_scale;
+        let default_gap = f32::from(base_font.metrics.line_gap.max(0)) * base_scale;
+        let (line_height, line_baseline) =
+            if self.format.line_spacing_method == DWRITE_LINE_SPACING_METHOD_UNIFORM {
+                (self.format.line_spacing.max(1.0), self.format.baseline)
+            } else {
+                (
+                    (default_asc + default_desc + default_gap).max(1.0),
+                    default_asc,
+                )
+            };
+
+        // 1. Clusterize UTF-16 input into scalar codepoints & scaled advance widths.
+        let mut clusters = Vec::new();
+        let mut i = 0usize;
+        let units = &self.text_utf16;
+        while i < units.len() {
+            let start = i as u32;
+            let u0 = units[i];
+            let (cp, u_len) = if u0 == 0x000D && i + 1 < units.len() && units[i + 1] == 0x000A {
+                i += 2;
+                (0x000A_u32, 2u16)
+            } else if (0xD800..=0xDBFF).contains(&u0)
+                && i + 1 < units.len()
+                && (0xDC00..=0xDFFF).contains(&units[i + 1])
+            {
+                let hi = u32::from(u0 - 0xD800);
+                let lo = u32::from(units[i + 1] - 0xDC00);
+                let scalar = 0x1_0000 + ((hi << 10) | lo);
+                i += 2;
+                (scalar, 2u16)
+            } else {
+                i += 1;
+                (u32::from(u0), 1u16)
+            };
+
+            let is_newline = cp == 0x000A || cp == 0x000D;
+            let ch = char::from_u32(cp);
+            let is_whitespace =
+                is_newline || ch.is_some_and(|c| c == ' ' || c == '\t' || c.is_whitespace());
+
+            let (glyph_id, width) = if is_newline {
+                (0, 0.0)
+            } else if self.overrides.is_empty() {
+                let gid = base_font.glyph_index(cp);
+                let (adv, _) = base_font.h_metric(gid);
+                (gid, f32::from(adv) * base_scale)
+            } else {
+                let (f, sz) = self.effective_style_at(start);
+                let gid = f.glyph_index(cp);
+                let (adv, _) = f.h_metric(gid);
+                (gid, f32::from(adv) * (sz / f32::from(f.units_per_em)))
+            };
+
+            clusters.push(LayoutCluster {
+                utf16_start: start,
+                utf16_len: u_len,
+                glyph_id,
+                width,
+                is_whitespace,
+                is_newline,
+                can_wrap_after: is_whitespace || is_newline,
+                left: 0.0,
+            });
+        }
+
+        // 2. Break clusters into lines according to word_wrapping & max_width.
+        let mut raw_lines: Vec<(usize, usize, u32)> = Vec::new(); // (start_idx, end_idx, newline_utf16)
+        let wrap_mode = self.format.word_wrapping;
+        let max_w = if self.max_width.is_finite() {
+            self.max_width.max(0.0)
+        } else {
+            f32::INFINITY
+        };
+
+        let mut pos = 0usize;
+        if clusters.is_empty() {
+            raw_lines.push((0, 0, 0));
+        } else {
+            while pos < clusters.len() {
+                let line_start = pos;
+                let mut cur_w = 0.0f32;
+                let mut last_break: Option<usize> = None;
+                let mut hit_newline = 0u32;
+
+                while pos < clusters.len() {
+                    let c = &clusters[pos];
+                    if c.is_newline {
+                        hit_newline = u32::from(c.utf16_len);
+                        pos += 1;
+                        break;
+                    }
+                    let next_w = cur_w + c.width;
+                    let exceeds = !c.is_whitespace
+                        && wrap_mode != DWRITE_WORD_WRAPPING_NO_WRAP
+                        && next_w > max_w + 1e-4;
+
+                    if exceeds && pos > line_start {
+                        if wrap_mode == DWRITE_WORD_WRAPPING_CHARACTER {
+                            break;
+                        }
+                        if let Some(brk) = last_break {
+                            pos = brk;
+                            break;
+                        }
+                        if wrap_mode != DWRITE_WORD_WRAPPING_WHOLE_WORD {
+                            break;
+                        }
+                    }
+
+                    cur_w = next_w;
+                    pos += 1;
+                    if clusters[pos - 1].is_whitespace {
+                        last_break = Some(pos);
+                    }
+                }
+
+                raw_lines.push((line_start, pos, hit_newline));
+                if hit_newline > 0 && pos == clusters.len() {
+                    // Trailing newline creates a final empty line in DirectWrite.
+                    raw_lines.push((pos, pos, 0));
+                }
+            }
+        }
+
+        // 3. Compute line widths, alignment offsets, and `min_width`.
+        let total_height = (raw_lines.len() as f32) * line_height;
+        let top_offset = if self.max_height.is_finite() {
+            match self.format.paragraph_alignment {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER => (self.max_height - total_height) * 0.5,
+                DWRITE_PARAGRAPH_ALIGNMENT_FAR => self.max_height - total_height,
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+
+        let mut laid_lines = Vec::with_capacity(raw_lines.len());
+        let mut max_trimmed_w = 0.0f32;
+        let mut max_full_w = 0.0f32;
+        let mut min_left = f32::INFINITY;
+        let mut max_right = f32::NEG_INFINITY;
+
+        for (line_idx, (c_start, c_end, nl_len)) in raw_lines.into_iter().enumerate() {
+            let content_end = if nl_len > 0 && c_end > c_start {
+                c_end - 1
+            } else {
+                c_end
+            };
+            let mut trimmed_end = content_end;
+            while trimmed_end > c_start && clusters[trimmed_end - 1].is_whitespace {
+                trimmed_end -= 1;
+            }
+            let full_width: f32 = clusters[c_start..content_end].iter().map(|c| c.width).sum();
+            let trimmed_width: f32 = clusters[c_start..trimmed_end].iter().map(|c| c.width).sum();
+
+            let line_left = if self.max_width.is_finite() {
+                match self.format.text_alignment {
+                    DWRITE_TEXT_ALIGNMENT_CENTER => (self.max_width - trimmed_width) * 0.5,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING => self.max_width - trimmed_width,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let line_top = top_offset + (line_idx as f32) * line_height;
+
+            let mut pen_x = line_left;
+            for c in &mut clusters[c_start..c_end] {
+                c.left = pen_x;
+                pen_x += c.width;
+            }
+
+            let utf16_start = if c_start < clusters.len() {
+                clusters[c_start].utf16_start
+            } else {
+                self.text_utf16.len() as u32
+            };
+            let utf16_len: u32 = clusters[c_start..c_end]
+                .iter()
+                .map(|c| u32::from(c.utf16_len))
+                .sum();
+            let trailing_ws_utf16: u32 = clusters[trimmed_end..c_end]
+                .iter()
+                .map(|c| u32::from(c.utf16_len))
+                .sum();
+
+            max_trimmed_w = max_trimmed_w.max(trimmed_width);
+            max_full_w = max_full_w.max(full_width);
+            min_left = min_left.min(line_left);
+            max_right = max_right.max(line_left + trimmed_width);
+
+            laid_lines.push(LaidOutLine {
+                cluster_start: c_start,
+                cluster_end: c_end,
+                utf16_start,
+                utf16_len,
+                trailing_ws_utf16,
+                newline_utf16: nl_len,
+                full_width,
+                left: line_left,
+                top: line_top,
+                height: line_height,
+                baseline: line_baseline,
+            });
+        }
+
+        // Minimum unbreakable word width across all non-whitespace runs.
+        let mut min_width = 0.0f32;
+        let mut word_w = 0.0f32;
+        for c in &clusters {
+            if c.is_whitespace || c.is_newline {
+                min_width = min_width.max(word_w);
+                word_w = 0.0;
+            } else {
+                word_w += c.width;
+            }
+        }
+        min_width = min_width.max(word_w);
+
+        let left_bound = if min_left.is_finite() { min_left } else { 0.0 };
+        let right_bound = if max_right.is_finite() {
+            max_right
+        } else {
+            0.0
+        };
+
+        let text_metrics = DwriteTextMetrics {
+            left: left_bound,
+            top: top_offset,
+            width: max_trimmed_w,
+            width_including_trailing_whitespace: max_full_w,
+            height: total_height,
+            layout_width: self.max_width,
+            layout_height: self.max_height,
+            max_bidi_reordering_depth: 1,
+            line_count: laid_lines.len() as u32,
+        };
+
+        let overhang_metrics = DwriteOverhangMetrics {
+            left: -left_bound,
+            top: -top_offset,
+            right: if self.max_width.is_finite() {
+                right_bound - self.max_width
+            } else {
+                0.0
+            },
+            bottom: if self.max_height.is_finite() {
+                (top_offset + total_height) - self.max_height
+            } else {
+                0.0
+            },
+        };
+
+        self.cached = Some(ComputedLayout {
+            clusters,
+            lines: laid_lines,
+            text_metrics,
+            overhang_metrics,
+            min_width,
+            font: base_font,
+        });
+    }
+}
+
+// ---- COM Object Wrapper & Refcount Tracker ----
+
+#[derive(Debug, Default)]
+struct DWriteTracker {
+    live: Mutex<BTreeSet<usize>>,
+}
+
+impl DWriteTracker {
+    fn register(&self, ptr: *mut DWriteComObject) {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(ptr as usize);
+    }
+
+    fn unregister(&self, ptr: *mut DWriteComObject) {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(ptr as usize));
+    }
+
+    fn count(&self) -> usize {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+fn global_tracker() -> &'static Arc<DWriteTracker> {
+    static TRACKER: OnceLock<Arc<DWriteTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Arc::new(DWriteTracker::default()))
+}
+
+/// Returns the number of currently live DirectWrite COM objects allocated via this module.
+#[must_use]
+pub fn active_dwrite_object_count() -> usize {
+    global_tracker().count()
+}
+
+#[derive(Debug)]
+struct FontFileState {
+    bytes: Arc<Vec<u8>>,
+    ref_key: Vec<u8>,
+    file_type: u32,
+    face_type: u32,
+    num_faces: u32,
+}
+
+#[derive(Debug)]
+struct RenderingParamsState {
+    gamma: f32,
+    enhanced_contrast: f32,
+    cleartype_level: f32,
+    pixel_geometry: u32,
+    rendering_mode: u32,
+}
+
+#[derive(Clone)]
+enum DWritePayload {
+    Factory,
+    FontCollection(Arc<FontCollectionData>),
+    FontList(Arc<FontCollectionData>, Vec<Arc<SfntFont>>),
+    FontFamily(Arc<FontCollectionData>, Arc<FontFamilyData>),
+    Font(Arc<FontCollectionData>, Arc<FontFamilyData>, Arc<SfntFont>),
+    LocalizedStrings(Vec<(String, String)>),
+    FontFile(Arc<FontFileState>),
+    LocalFontFileLoader,
+    FontFace(Arc<SfntFont>),
+    RenderingParams(Arc<RenderingParamsState>),
+    Typography(Arc<Mutex<Vec<DwriteFontFeature>>>),
+    InlineObject(DwriteInlineObjectMetrics),
+    TextFormat(Arc<Mutex<TextFormatState>>),
+    TextLayout(Arc<Mutex<TextLayoutState>>),
+}
+
+/// Binary Win64 COM object wrapper for DirectWrite interfaces (`lpVtbl` at offset 0).
+#[repr(C)]
+pub struct DWriteComObject {
+    pub lp_vtbl: *const *const c_void,
+    magic: u64,
+    ref_count: AtomicU32,
+    payload: DWritePayload,
+    tracker: Arc<DWriteTracker>,
+}
+
+fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
+    match payload {
+        DWritePayload::Factory => factory_vtable(),
+        DWritePayload::FontCollection(_) => font_collection_vtable(),
+        DWritePayload::FontList(_, _) => font_list_vtable(),
+        DWritePayload::FontFamily(_, _) => font_family_vtable(),
+        DWritePayload::Font(_, _, _) => font_vtable(),
+        DWritePayload::LocalizedStrings(_) => localized_strings_vtable(),
+        DWritePayload::FontFile(_) => font_file_vtable(),
+        DWritePayload::LocalFontFileLoader => font_file_loader_vtable(),
+        DWritePayload::FontFace(_) => font_face_vtable(),
+        DWritePayload::RenderingParams(_) => rendering_params_vtable(),
+        DWritePayload::Typography(_) => typography_vtable(),
+        DWritePayload::InlineObject(_) => inline_object_vtable(),
+        DWritePayload::TextFormat(_) => text_format_vtable(),
+        DWritePayload::TextLayout(_) => text_layout_vtable(),
+    }
+}
+
+fn alloc_dwrite_com(payload: DWritePayload) -> *mut DWriteComObject {
+    let vtbl = vtable_for(&payload);
+    let tracker = Arc::clone(global_tracker());
+    let obj = Box::into_raw(Box::new(DWriteComObject {
+        lp_vtbl: vtbl,
+        magic: DWRITE_COM_MAGIC,
+        ref_count: AtomicU32::new(1),
+        payload,
+        tracker: Arc::clone(&tracker),
+    }));
+    tracker.register(obj);
+    obj
+}
+
+unsafe fn valid_dwrite_obj<'a>(ptr: *mut c_void) -> Option<&'a DWriteComObject> {
+    if !is_valid_guest_mut_ptr(ptr) {
+        return None;
+    }
+    let obj = unsafe { &*ptr.cast::<DWriteComObject>() };
+    (obj.magic == DWRITE_COM_MAGIC).then_some(obj)
+}
+
+fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
+    if *iid == IID_IUNKNOWN {
+        return true;
+    }
+    match payload {
+        DWritePayload::Factory => {
+            *iid == IID_IDWRITE_FACTORY
+                || *iid == IID_IDWRITE_FACTORY1
+                || *iid == IID_IDWRITE_FACTORY2
+                || *iid == IID_IDWRITE_FACTORY3
+        }
+        DWritePayload::FontCollection(_) => *iid == IID_IDWRITE_FONT_COLLECTION,
+        DWritePayload::FontList(_, _) => *iid == IID_IDWRITE_FONT_LIST,
+        DWritePayload::FontFamily(_, _) => {
+            *iid == IID_IDWRITE_FONT_LIST || *iid == IID_IDWRITE_FONT_FAMILY
+        }
+        DWritePayload::Font(_, _, _) => *iid == IID_IDWRITE_FONT,
+        DWritePayload::LocalizedStrings(_) => *iid == IID_IDWRITE_LOCALIZED_STRINGS,
+        DWritePayload::FontFile(_) => *iid == IID_IDWRITE_FONT_FILE,
+        DWritePayload::LocalFontFileLoader => *iid == IID_IDWRITE_FONT_FILE_LOADER,
+        DWritePayload::FontFace(_) => *iid == IID_IDWRITE_FONT_FACE,
+        DWritePayload::RenderingParams(_) => *iid == IID_IDWRITE_RENDERING_PARAMS,
+        DWritePayload::Typography(_) => *iid == IID_IDWRITE_TYPOGRAPHY,
+        DWritePayload::InlineObject(_) => *iid == IID_IDWRITE_INLINE_OBJECT,
+        DWritePayload::TextFormat(_) => *iid == IID_IDWRITE_TEXT_FORMAT,
+        DWritePayload::TextLayout(_) => {
+            *iid == IID_IDWRITE_TEXT_FORMAT || *iid == IID_IDWRITE_TEXT_LAYOUT
+        }
+    }
+}
+
+macro_rules! dwrite_com_fn {
+    ($name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty => $body:ident) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret {
+            unsafe { $body($($arg),*) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn $name($($arg: $ty),*) -> $ret {
+            unsafe { $body($($arg),*) }
+        }
+    };
+    ($name:ident($($arg:ident : $ty:ty),* $(,)?) => $body:ident) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn $name($($arg: $ty),*) {
+            unsafe { $body($($arg),*) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn $name($($arg: $ty),*) {
+            unsafe { $body($($arg),*) }
+        }
+    };
+}
+
+// ---- `IUnknown` ----
+
+unsafe fn dw_query_interface_impl(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(ppv) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let Some(iid) = (unsafe { read_guid_unaligned(riid) }) else {
+        return E_INVALIDARG;
+    };
+    if supports_iid(&obj.payload, &iid) {
+        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        unsafe { ptr::write_unaligned(ppv, this) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe fn dw_add_ref_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe fn dw_release_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
+    if prev <= 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let ptr = this.cast::<DWriteComObject>();
+        obj.tracker.unregister(ptr);
+        unsafe { drop(Box::from_raw(ptr)) };
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe fn dw_not_impl_impl(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+
+dwrite_com_fn!(dw_query_interface(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> i32 => dw_query_interface_impl);
+dwrite_com_fn!(dw_add_ref(this: *mut c_void) -> u32 => dw_add_ref_impl);
+dwrite_com_fn!(dw_release(this: *mut c_void) -> u32 => dw_release_impl);
+dwrite_com_fn!(dw_not_impl(this: *mut c_void) -> i32 => dw_not_impl_impl);
+
+// ---- `IDWriteFactory` ----
+
+unsafe fn dw_factory_get_sys_collection_impl(
+    this: *mut c_void,
+    pp_coll: *mut *mut c_void,
+    check_for_updates: i32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_coll) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_coll, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    let coll = system_font_collection(check_for_updates != 0);
+    let obj = alloc_dwrite_com(DWritePayload::FontCollection(coll));
+    unsafe { ptr::write_unaligned(pp_coll, obj.cast()) };
+    S_OK
+}
+
+fn load_font_bytes_from_path(path: &str) -> Result<Vec<u8>, i32> {
+    let host_path = if let Some(vfs) = default_os_ext().wic.vfs() {
+        match vfs.resolve_guest_path(path) {
+            Ok((_, p)) => p,
+            Err(err) if err.kind() == al_core::ErrorKind::PolicyViolation => {
+                return Err(DWRITE_E_FILEACCESS);
+            }
+            Err(_) => {
+                if path.contains("..") {
+                    return Err(DWRITE_E_FILEACCESS);
+                }
+                PathBuf::from(path)
+            }
+        }
+    } else {
+        if path.contains("..") {
+            return Err(DWRITE_E_FILEACCESS);
+        }
+        PathBuf::from(path)
+    };
+    let meta = std::fs::metadata(&host_path).map_err(|_| DWRITE_E_FILENOTFOUND)?;
+    if meta.len() > DWRITE_MAX_FONT_BYTES as u64 {
+        return Err(E_OUTOFMEMORY);
+    }
+    std::fs::read(&host_path).map_err(|_| DWRITE_E_FILENOTFOUND)
+}
+
+unsafe fn dw_factory_create_font_file_ref_impl(
+    this: *mut c_void,
+    file_path: *const u16,
+    _last_write_time: *const c_void,
+    pp_font_file: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_font_file) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_font_file, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    let Some(path) = (unsafe { read_wstr_bounded(file_path, 4096) }) else {
+        return E_INVALIDARG;
+    };
+    if path.is_empty() {
+        return E_INVALIDARG;
+    }
+    let raw = match load_font_bytes_from_path(&path) {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
+    let (file_type, face_type, num_faces) = analyze_sfnt_header(&raw).unwrap_or((
+        DWRITE_FONT_FILE_TYPE_UNKNOWN,
+        DWRITE_FONT_FACE_TYPE_UNKNOWN,
+        0,
+    ));
+    let key: Vec<u8> = path.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let state = Arc::new(FontFileState {
+        bytes: Arc::new(raw),
+        ref_key: key,
+        file_type,
+        face_type,
+        num_faces,
+    });
+    let obj = alloc_dwrite_com(DWritePayload::FontFile(state));
+    unsafe { ptr::write_unaligned(pp_font_file, obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_factory_create_custom_font_file_ref_impl(
+    this: *mut c_void,
+    ref_key: *const c_void,
+    ref_key_size: u32,
+    loader: *mut c_void,
+    pp_font_file: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_font_file) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_font_file, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none()
+        || !is_valid_guest_ptr(ref_key)
+        || ref_key_size == 0
+        || ref_key_size > 65_536
+        || !is_valid_guest_mut_ptr(loader)
+    {
+        return E_INVALIDARG;
+    }
+
+    // Read stream via caller-supplied IDWriteFontFileLoader COM vtable.
+    #[cfg(target_arch = "x86_64")]
+    type FnCreateStream =
+        unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut *mut c_void) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnCreateStream =
+        unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut *mut c_void) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnGetSize = unsafe extern "win64" fn(*mut c_void, *mut u64) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnGetSize = unsafe extern "system" fn(*mut c_void, *mut u64) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnReadFrag =
+        unsafe extern "win64" fn(*mut c_void, *mut *const u8, u64, u64, *mut *mut c_void) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnReadFrag =
+        unsafe extern "system" fn(*mut c_void, *mut *const u8, u64, u64, *mut *mut c_void) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnRelFrag = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnRelFrag = unsafe extern "system" fn(*mut c_void, *mut c_void);
+    #[cfg(target_arch = "x86_64")]
+    type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    let l_vtbl = unsafe { *loader.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(l_vtbl) {
+        return E_INVALIDARG;
+    }
+    let create_stream: FnCreateStream = unsafe { std::mem::transmute_copy(&*l_vtbl.add(3)) };
+    let mut stream: *mut c_void = ptr::null_mut();
+    let hr = unsafe { create_stream(loader, ref_key, ref_key_size, &mut stream) };
+    if hr < 0 || !is_valid_guest_mut_ptr(stream) {
+        return if hr < 0 { hr } else { DWRITE_E_FILEFORMAT };
+    }
+    let s_vtbl = unsafe { *stream.cast::<*const *const c_void>() };
+    let get_size: FnGetSize = unsafe { std::mem::transmute_copy(&*s_vtbl.add(5)) };
+    let read_frag: FnReadFrag = unsafe { std::mem::transmute_copy(&*s_vtbl.add(3)) };
+    let rel_frag: FnRelFrag = unsafe { std::mem::transmute_copy(&*s_vtbl.add(4)) };
+    let rel_stream: FnRelease = unsafe { std::mem::transmute_copy(&*s_vtbl.add(2)) };
+
+    let mut file_size = 0u64;
+    let hr_sz = unsafe { get_size(stream, &mut file_size) };
+    if hr_sz < 0 || file_size == 0 || file_size > DWRITE_MAX_FONT_BYTES as u64 {
+        let _ = unsafe { rel_stream(stream) };
+        return if hr_sz < 0 {
+            hr_sz
+        } else {
+            DWRITE_E_FILEFORMAT
+        };
+    }
+    let mut frag_ptr: *const u8 = ptr::null();
+    let mut frag_ctx: *mut c_void = ptr::null_mut();
+    let hr_rd = unsafe { read_frag(stream, &mut frag_ptr, 0, file_size, &mut frag_ctx) };
+    if hr_rd < 0 || !is_valid_guest_ptr(frag_ptr) {
+        let _ = unsafe { rel_stream(stream) };
+        return if hr_rd < 0 {
+            hr_rd
+        } else {
+            DWRITE_E_FILEACCESS
+        };
+    }
+    let raw = unsafe { std::slice::from_raw_parts(frag_ptr, file_size as usize) }.to_vec();
+    unsafe { rel_frag(stream, frag_ctx) };
+    let _ = unsafe { rel_stream(stream) };
+
+    let key_bytes =
+        unsafe { std::slice::from_raw_parts(ref_key.cast::<u8>(), ref_key_size as usize) }.to_vec();
+    let (file_type, face_type, num_faces) = analyze_sfnt_header(&raw).unwrap_or((
+        DWRITE_FONT_FILE_TYPE_UNKNOWN,
+        DWRITE_FONT_FACE_TYPE_UNKNOWN,
+        0,
+    ));
+    let state = Arc::new(FontFileState {
+        bytes: Arc::new(raw),
+        ref_key: key_bytes,
+        file_type,
+        face_type,
+        num_faces,
+    });
+    let obj = alloc_dwrite_com(DWritePayload::FontFile(state));
+    unsafe { ptr::write_unaligned(pp_font_file, obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_factory_create_font_face_impl(
+    this: *mut c_void,
+    font_face_type: u32,
+    number_of_files: u32,
+    font_files: *const *mut c_void,
+    face_index: u32,
+    _simulations: u32,
+    pp_font_face: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_font_face) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_font_face, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none()
+        || number_of_files == 0
+        || !is_valid_guest_ptr(font_files)
+    {
+        return E_INVALIDARG;
+    }
+    let first_ptr = unsafe { ptr::read_unaligned(font_files) };
+    let Some(file_obj) = (unsafe { valid_dwrite_obj(first_ptr) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFile(ref file_state) = file_obj.payload else {
+        return E_INVALIDARG;
+    };
+    if !matches!(
+        font_face_type,
+        DWRITE_FONT_FACE_TYPE_CFF
+            | DWRITE_FONT_FACE_TYPE_TRUETYPE
+            | DWRITE_FONT_FACE_TYPE_OPENTYPE_COLLECTION
+            | DWRITE_FONT_FACE_TYPE_UNKNOWN
+    ) {
+        return DWRITE_E_FILEFORMAT;
+    }
+    let parsed = match parse_sfnt_font(Arc::clone(&file_state.bytes), face_index) {
+        Ok(f) => f,
+        Err(hr) => return hr,
+    };
+    let obj = alloc_dwrite_com(DWritePayload::FontFace(Arc::new(parsed)));
+    unsafe { ptr::write_unaligned(pp_font_face, obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_factory_create_rendering_params_impl(
+    this: *mut c_void,
+    pp_params: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        dw_factory_create_custom_rendering_params_impl(
+            this,
+            1.8,
+            0.5,
+            1.0,
+            DWRITE_PIXEL_GEOMETRY_RGB,
+            DWRITE_RENDERING_MODE_DEFAULT,
+            pp_params,
+        )
+    }
+}
+
+unsafe fn dw_factory_create_monitor_rendering_params_impl(
+    this: *mut c_void,
+    _monitor: *mut c_void,
+    pp_params: *mut *mut c_void,
+) -> i32 {
+    unsafe { dw_factory_create_rendering_params_impl(this, pp_params) }
+}
+
+unsafe fn dw_factory_create_custom_rendering_params_impl(
+    this: *mut c_void,
+    gamma: f32,
+    enhanced_contrast: f32,
+    cleartype_level: f32,
+    pixel_geometry: u32,
+    rendering_mode: u32,
+    pp_params: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_params) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_params, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() || !gamma.is_finite() || gamma <= 0.0 {
+        return E_INVALIDARG;
+    }
+    let obj = alloc_dwrite_com(DWritePayload::RenderingParams(Arc::new(
+        RenderingParamsState {
+            gamma,
+            enhanced_contrast,
+            cleartype_level,
+            pixel_geometry,
+            rendering_mode,
+        },
+    )));
+    unsafe { ptr::write_unaligned(pp_params, obj.cast()) };
+    S_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_factory_create_text_format_impl(
+    this: *mut c_void,
+    font_family_name: *const u16,
+    font_collection: *mut c_void,
+    font_weight: u32,
+    font_style: u32,
+    font_stretch: u32,
+    font_size: f32,
+    locale_name: *const u16,
+    pp_text_format: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_text_format) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_text_format, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() || !font_size.is_finite() || font_size <= 0.0 {
+        return E_INVALIDARG;
+    }
+    let Some(family) = (unsafe { read_wstr_bounded(font_family_name, 1024) }) else {
+        return E_INVALIDARG;
+    };
+    let locale =
+        unsafe { read_wstr_bounded(locale_name, 256) }.unwrap_or_else(|| "en-us".to_owned());
+    let coll = if is_valid_guest_mut_ptr(font_collection) {
+        let Some(fc_obj) = (unsafe { valid_dwrite_obj(font_collection) }) else {
+            return E_INVALIDARG;
+        };
+        let DWritePayload::FontCollection(ref c) = fc_obj.payload else {
+            return E_INVALIDARG;
+        };
+        Arc::clone(c)
+    } else {
+        system_font_collection(false)
+    };
+
+    let state = TextFormatState {
+        font_family: family,
+        font_collection: coll,
+        font_weight: if font_weight == 0 {
+            DWRITE_FONT_WEIGHT_NORMAL
+        } else {
+            font_weight
+        },
+        font_style,
+        font_stretch: if font_stretch == 0 {
+            DWRITE_FONT_STRETCH_NORMAL
+        } else {
+            font_stretch
+        },
+        font_size,
+        locale_name: locale,
+        text_alignment: DWRITE_TEXT_ALIGNMENT_LEADING,
+        paragraph_alignment: DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        word_wrapping: DWRITE_WORD_WRAPPING_WRAP,
+        reading_direction: 0,
+        flow_direction: 0,
+        incremental_tab_stop: font_size * 4.0,
+        trimming: DwriteTrimming::default(),
+        line_spacing_method: DWRITE_LINE_SPACING_METHOD_DEFAULT,
+        line_spacing: 0.0,
+        baseline: 0.0,
+    };
+    let obj = alloc_dwrite_com(DWritePayload::TextFormat(Arc::new(Mutex::new(state))));
+    unsafe { ptr::write_unaligned(pp_text_format, obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_factory_create_typography_impl(
+    this: *mut c_void,
+    pp_typography: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_typography) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_typography, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    let obj = alloc_dwrite_com(DWritePayload::Typography(Arc::new(Mutex::new(Vec::new()))));
+    unsafe { ptr::write_unaligned(pp_typography, obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_factory_create_text_layout_impl(
+    this: *mut c_void,
+    string: *const u16,
+    string_length: u32,
+    text_format: *mut c_void,
+    max_width: f32,
+    max_height: f32,
+    pp_text_layout: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_text_layout) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_text_layout, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() || max_width.is_nan() || max_height.is_nan() {
+        return E_INVALIDARG;
+    }
+    let len = string_length as usize;
+    if len > DWRITE_MAX_TEXT_UNITS {
+        return E_OUTOFMEMORY;
+    }
+    if len > 0 && !is_valid_guest_ptr(string) {
+        return E_INVALIDARG;
+    }
+    let Some(tf_obj) = (unsafe { valid_dwrite_obj(text_format) }) else {
+        return E_INVALIDARG;
+    };
+    let fmt = match &tf_obj.payload {
+        DWritePayload::TextFormat(tf) => tf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        DWritePayload::TextLayout(tl) => tl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .format
+            .clone(),
+        _ => return E_INVALIDARG,
+    };
+    let mut text_utf16 = Vec::with_capacity(len);
+    for idx in 0..len {
+        text_utf16.push(unsafe { ptr::read_unaligned(string.add(idx)) });
+    }
+    let mut state = TextLayoutState {
+        text_utf16,
+        format: fmt,
+        max_width: max_width.max(0.0),
+        max_height: max_height.max(0.0),
+        overrides: Vec::new(),
+        cached: None,
+    };
+    state.ensure_computed();
+    let obj = alloc_dwrite_com(DWritePayload::TextLayout(Arc::new(Mutex::new(state))));
+    unsafe { ptr::write_unaligned(pp_text_layout, obj.cast()) };
+    S_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_factory_create_gdi_text_layout_impl(
+    this: *mut c_void,
+    string: *const u16,
+    string_length: u32,
+    text_format: *mut c_void,
+    layout_width: f32,
+    layout_height: f32,
+    _pixels_per_dip: f32,
+    _transform: *const DwriteMatrix,
+    _use_gdi_natural: i32,
+    pp_text_layout: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        dw_factory_create_text_layout_impl(
+            this,
+            string,
+            string_length,
+            text_format,
+            layout_width,
+            layout_height,
+            pp_text_layout,
+        )
+    }
+}
+
+unsafe fn dw_factory_create_ellipsis_impl(
+    this: *mut c_void,
+    text_format: *mut c_void,
+    pp_trimming_sign: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_trimming_sign) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_trimming_sign, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    let Some(tf_obj) = (unsafe { valid_dwrite_obj(text_format) }) else {
+        return E_INVALIDARG;
+    };
+    let (font, size) = match &tf_obj.payload {
+        DWritePayload::TextFormat(tf) => {
+            let g = tf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (g.resolve_font(), g.font_size)
+        }
+        DWritePayload::TextLayout(tl) => {
+            let g = tl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (g.format.resolve_font(), g.format.font_size)
+        }
+        _ => return E_INVALIDARG,
+    };
+    let scale = size / f32::from(font.units_per_em);
+    let gid = font.glyph_index(0x2026);
+    let width = if gid != 0 {
+        f32::from(font.h_metric(gid).0) * scale
+    } else {
+        let dot = font.glyph_index(u32::from(b'.'));
+        f32::from(font.h_metric(dot).0) * scale * 3.0
+    };
+    let metrics = DwriteInlineObjectMetrics {
+        width,
+        height: f32::from(font.metrics.ascent + font.metrics.descent) * scale,
+        baseline: f32::from(font.metrics.ascent) * scale,
+        supports_sideways: 0,
+    };
+    let obj = alloc_dwrite_com(DWritePayload::InlineObject(metrics));
+    unsafe { ptr::write_unaligned(pp_trimming_sign, obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_factory3_get_sys_collection_impl(
+    this: *mut c_void,
+    _include_downloadable: i32,
+    pp_coll: *mut *mut c_void,
+    check_for_updates: i32,
+) -> i32 {
+    unsafe { dw_factory_get_sys_collection_impl(this, pp_coll, check_for_updates) }
+}
+
+dwrite_com_fn!(dw_factory_get_sys_collection(this: *mut c_void, pp: *mut *mut c_void, upd: i32) -> i32 => dw_factory_get_sys_collection_impl);
+dwrite_com_fn!(dw_factory_create_font_file_ref(this: *mut c_void, p: *const u16, ft: *const c_void, pp: *mut *mut c_void) -> i32 => dw_factory_create_font_file_ref_impl);
+dwrite_com_fn!(dw_factory_create_custom_font_file_ref(this: *mut c_void, k: *const c_void, ks: u32, l: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_factory_create_custom_font_file_ref_impl);
+dwrite_com_fn!(dw_factory_create_font_face(this: *mut c_void, ft: u32, nf: u32, ff: *const *mut c_void, fi: u32, sim: u32, pp: *mut *mut c_void) -> i32 => dw_factory_create_font_face_impl);
+dwrite_com_fn!(dw_factory_create_rendering_params(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_factory_create_rendering_params_impl);
+dwrite_com_fn!(dw_factory_create_monitor_rendering_params(this: *mut c_void, m: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_factory_create_monitor_rendering_params_impl);
+dwrite_com_fn!(dw_factory_create_custom_rendering_params(this: *mut c_void, g: f32, ec: f32, ct: f32, pg: u32, rm: u32, pp: *mut *mut c_void) -> i32 => dw_factory_create_custom_rendering_params_impl);
+dwrite_com_fn!(dw_factory_create_text_format(this: *mut c_void, fam: *const u16, fc: *mut c_void, w: u32, st: u32, sr: u32, sz: f32, loc: *const u16, pp: *mut *mut c_void) -> i32 => dw_factory_create_text_format_impl);
+dwrite_com_fn!(dw_factory_create_typography(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_factory_create_typography_impl);
+dwrite_com_fn!(dw_factory_create_text_layout(this: *mut c_void, s: *const u16, l: u32, tf: *mut c_void, mw: f32, mh: f32, pp: *mut *mut c_void) -> i32 => dw_factory_create_text_layout_impl);
+dwrite_com_fn!(dw_factory_create_gdi_text_layout(this: *mut c_void, s: *const u16, l: u32, tf: *mut c_void, lw: f32, lh: f32, ppd: f32, tr: *const DwriteMatrix, gdi: i32, pp: *mut *mut c_void) -> i32 => dw_factory_create_gdi_text_layout_impl);
+dwrite_com_fn!(dw_factory_create_ellipsis(this: *mut c_void, tf: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_factory_create_ellipsis_impl);
+dwrite_com_fn!(dw_factory3_get_sys_collection(this: *mut c_void, dl: i32, pp: *mut *mut c_void, upd: i32) -> i32 => dw_factory3_get_sys_collection_impl);
+
+// ---- `IDWriteFontCollection` ----
+
+unsafe fn dw_fc_get_family_count_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let DWritePayload::FontCollection(ref coll) = obj.payload else {
+        return 0;
+    };
+    coll.families.len() as u32
+}
+
+unsafe fn dw_fc_get_family_impl(this: *mut c_void, index: u32, pp_family: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_family) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_family, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontCollection(ref coll) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some(fam) = coll.families.get(index as usize) else {
+        return E_INVALIDARG;
+    };
+    let fam_obj = alloc_dwrite_com(DWritePayload::FontFamily(Arc::clone(coll), Arc::clone(fam)));
+    unsafe { ptr::write_unaligned(pp_family, fam_obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_fc_find_family_name_impl(
+    this: *mut c_void,
+    family_name: *const u16,
+    index: *mut u32,
+    exists: *mut i32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(index) || !is_valid_guest_mut_ptr(exists) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontCollection(ref coll) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some(query) = (unsafe { read_wstr_bounded(family_name, 1024) }) else {
+        return E_INVALIDARG;
+    };
+    if let Some(idx) = coll.find_family(&query) {
+        unsafe {
+            ptr::write_unaligned(index, idx as u32);
+            ptr::write_unaligned(exists, 1);
+        }
+    } else {
+        unsafe {
+            ptr::write_unaligned(index, u32::MAX);
+            ptr::write_unaligned(exists, 0);
+        }
+    }
+    S_OK
+}
+
+unsafe fn dw_fc_get_font_from_face_impl(
+    this: *mut c_void,
+    font_face: *mut c_void,
+    pp_font: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_font) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_font, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontCollection(ref coll) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some(face_obj) = (unsafe { valid_dwrite_obj(font_face) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFace(ref sfnt) = face_obj.payload else {
+        return E_INVALIDARG;
+    };
+    if let Some(idx) = coll.find_family(sfnt.primary_family_name()) {
+        let fam = &coll.families[idx];
+        let matched = match_font_in_family(fam, sfnt.weight, sfnt.stretch, sfnt.style);
+        let f_obj = alloc_dwrite_com(DWritePayload::Font(
+            Arc::clone(coll),
+            Arc::clone(fam),
+            matched,
+        ));
+        unsafe { ptr::write_unaligned(pp_font, f_obj.cast()) };
+        S_OK
+    } else {
+        DWRITE_E_NOFONT
+    }
+}
+
+dwrite_com_fn!(dw_fc_get_family_count(this: *mut c_void) -> u32 => dw_fc_get_family_count_impl);
+dwrite_com_fn!(dw_fc_get_family(this: *mut c_void, idx: u32, pp: *mut *mut c_void) -> i32 => dw_fc_get_family_impl);
+dwrite_com_fn!(dw_fc_find_family_name(this: *mut c_void, name: *const u16, idx: *mut u32, exists: *mut i32) -> i32 => dw_fc_find_family_name_impl);
+dwrite_com_fn!(dw_fc_get_font_from_face(this: *mut c_void, face: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_fc_get_font_from_face_impl);
+
+// ---- `IDWriteFontList` & `IDWriteFontFamily` ----
+
+unsafe fn dw_fl_get_collection_impl(this: *mut c_void, pp_coll: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_coll) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_coll, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let coll = match &obj.payload {
+        DWritePayload::FontList(c, _) | DWritePayload::FontFamily(c, _) => Arc::clone(c),
+        _ => return E_INVALIDARG,
+    };
+    let c_obj = alloc_dwrite_com(DWritePayload::FontCollection(coll));
+    unsafe { ptr::write_unaligned(pp_coll, c_obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_fl_get_font_count_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    match &obj.payload {
+        DWritePayload::FontList(_, fonts) => fonts.len() as u32,
+        DWritePayload::FontFamily(_, fam) => fam.fonts.len() as u32,
+        _ => 0,
+    }
+}
+
+unsafe fn dw_fl_get_font_impl(this: *mut c_void, index: u32, pp_font: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_font) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_font, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    match &obj.payload {
+        DWritePayload::FontFamily(coll, fam) => {
+            let Some(sfnt) = fam.fonts.get(index as usize) else {
+                return E_INVALIDARG;
+            };
+            let f_obj = alloc_dwrite_com(DWritePayload::Font(
+                Arc::clone(coll),
+                Arc::clone(fam),
+                Arc::clone(sfnt),
+            ));
+            unsafe { ptr::write_unaligned(pp_font, f_obj.cast()) };
+            S_OK
+        }
+        DWritePayload::FontList(coll, fonts) => {
+            let Some(sfnt) = fonts.get(index as usize) else {
+                return E_INVALIDARG;
+            };
+            let fam = coll
+                .find_family(sfnt.primary_family_name())
+                .map(|i| Arc::clone(&coll.families[i]))
+                .unwrap_or_else(|| {
+                    Arc::new(FontFamilyData {
+                        names: sfnt.family_names.clone(),
+                        fonts: vec![Arc::clone(sfnt)],
+                    })
+                });
+            let f_obj =
+                alloc_dwrite_com(DWritePayload::Font(Arc::clone(coll), fam, Arc::clone(sfnt)));
+            unsafe { ptr::write_unaligned(pp_font, f_obj.cast()) };
+            S_OK
+        }
+        _ => E_INVALIDARG,
+    }
+}
+
+unsafe fn dw_fam_get_family_names_impl(this: *mut c_void, pp_names: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_names) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_names, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFamily(_, ref fam) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let n_obj = alloc_dwrite_com(DWritePayload::LocalizedStrings(fam.names.clone()));
+    unsafe { ptr::write_unaligned(pp_names, n_obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_fam_get_first_matching_font_impl(
+    this: *mut c_void,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+    pp_font: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_font) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_font, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFamily(ref coll, ref fam) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let matched = match_font_in_family(fam, weight, stretch, style);
+    let f_obj = alloc_dwrite_com(DWritePayload::Font(
+        Arc::clone(coll),
+        Arc::clone(fam),
+        matched,
+    ));
+    unsafe { ptr::write_unaligned(pp_font, f_obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_fam_get_matching_fonts_impl(
+    this: *mut c_void,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+    pp_list: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_list) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_list, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFamily(ref coll, ref fam) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let mut sorted = fam.fonts.clone();
+    sorted.sort_by_key(|f| {
+        (
+            (f.stretch as i32 - stretch as i32).abs(),
+            i32::from(f.style != style),
+            (f.weight as i32 - weight as i32).abs(),
+        )
+    });
+    let l_obj = alloc_dwrite_com(DWritePayload::FontList(Arc::clone(coll), sorted));
+    unsafe { ptr::write_unaligned(pp_list, l_obj.cast()) };
+    S_OK
+}
+
+dwrite_com_fn!(dw_fl_get_collection(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_fl_get_collection_impl);
+dwrite_com_fn!(dw_fl_get_font_count(this: *mut c_void) -> u32 => dw_fl_get_font_count_impl);
+dwrite_com_fn!(dw_fl_get_font(this: *mut c_void, idx: u32, pp: *mut *mut c_void) -> i32 => dw_fl_get_font_impl);
+dwrite_com_fn!(dw_fam_get_family_names(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_fam_get_family_names_impl);
+dwrite_com_fn!(dw_fam_get_first_matching_font(this: *mut c_void, w: u32, sr: u32, st: u32, pp: *mut *mut c_void) -> i32 => dw_fam_get_first_matching_font_impl);
+dwrite_com_fn!(dw_fam_get_matching_fonts(this: *mut c_void, w: u32, sr: u32, st: u32, pp: *mut *mut c_void) -> i32 => dw_fam_get_matching_fonts_impl);
+
+// ---- `IDWriteFont` ----
+
+unsafe fn dw_font_get_family_impl(this: *mut c_void, pp_family: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_family) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_family, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::Font(ref coll, ref fam, _) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let fam_obj = alloc_dwrite_com(DWritePayload::FontFamily(Arc::clone(coll), Arc::clone(fam)));
+    unsafe { ptr::write_unaligned(pp_family, fam_obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_font_get_weight_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return DWRITE_FONT_WEIGHT_NORMAL;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return DWRITE_FONT_WEIGHT_NORMAL;
+    };
+    f.weight
+}
+
+unsafe fn dw_font_get_stretch_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return DWRITE_FONT_STRETCH_NORMAL;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return DWRITE_FONT_STRETCH_NORMAL;
+    };
+    f.stretch
+}
+
+unsafe fn dw_font_get_style_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return DWRITE_FONT_STYLE_NORMAL;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return DWRITE_FONT_STYLE_NORMAL;
+    };
+    f.style
+}
+
+unsafe fn dw_font_is_symbol_impl(this: *mut c_void) -> i32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return 0;
+    };
+    i32::from(f.is_symbol)
+}
+
+unsafe fn dw_font_get_face_names_impl(this: *mut c_void, pp_names: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_names) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_names, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let names = if f.face_names.is_empty() {
+        vec![("en-us".to_owned(), "Regular".to_owned())]
+    } else {
+        f.face_names.clone()
+    };
+    let n_obj = alloc_dwrite_com(DWritePayload::LocalizedStrings(names));
+    unsafe { ptr::write_unaligned(pp_names, n_obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_font_get_info_strings_impl(
+    this: *mut c_void,
+    info_id: u32,
+    pp_strings: *mut *mut c_void,
+    exists: *mut i32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_strings) || !is_valid_guest_mut_ptr(exists) {
+        return E_POINTER;
+    }
+    unsafe {
+        ptr::write_unaligned(pp_strings, ptr::null_mut());
+        ptr::write_unaligned(exists, 0);
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    // ID 13 = FULL_NAME
+    if info_id == 13 && !f.full_names.is_empty() {
+        let s_obj = alloc_dwrite_com(DWritePayload::LocalizedStrings(f.full_names.clone()));
+        unsafe {
+            ptr::write_unaligned(pp_strings, s_obj.cast());
+            ptr::write_unaligned(exists, 1);
+        }
+    }
+    S_OK
+}
+
+unsafe fn dw_font_get_simulations_impl(_this: *mut c_void) -> u32 {
+    0
+}
+
+unsafe fn dw_font_get_metrics_impl(this: *mut c_void, out_metrics: *mut DwriteFontMetrics) {
+    if !is_valid_guest_mut_ptr(out_metrics) {
+        return;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return;
+    };
+    unsafe { ptr::write_unaligned(out_metrics, f.metrics) };
+}
+
+unsafe fn dw_font_has_character_impl(
+    this: *mut c_void,
+    unicode_value: u32,
+    exists: *mut i32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(exists) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let has = f.glyph_index(unicode_value) != 0;
+    unsafe { ptr::write_unaligned(exists, i32::from(has)) };
+    S_OK
+}
+
+unsafe fn dw_font_create_font_face_impl(this: *mut c_void, pp_face: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_face) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_face, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::Font(_, _, ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let face_obj = alloc_dwrite_com(DWritePayload::FontFace(Arc::clone(f)));
+    unsafe { ptr::write_unaligned(pp_face, face_obj.cast()) };
+    S_OK
+}
+
+dwrite_com_fn!(dw_font_get_family(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_font_get_family_impl);
+dwrite_com_fn!(dw_font_get_weight(this: *mut c_void) -> u32 => dw_font_get_weight_impl);
+dwrite_com_fn!(dw_font_get_stretch(this: *mut c_void) -> u32 => dw_font_get_stretch_impl);
+dwrite_com_fn!(dw_font_get_style(this: *mut c_void) -> u32 => dw_font_get_style_impl);
+dwrite_com_fn!(dw_font_is_symbol(this: *mut c_void) -> i32 => dw_font_is_symbol_impl);
+dwrite_com_fn!(dw_font_get_face_names(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_font_get_face_names_impl);
+dwrite_com_fn!(dw_font_get_info_strings(this: *mut c_void, id: u32, pp: *mut *mut c_void, ex: *mut i32) -> i32 => dw_font_get_info_strings_impl);
+dwrite_com_fn!(dw_font_get_simulations(this: *mut c_void) -> u32 => dw_font_get_simulations_impl);
+dwrite_com_fn!(dw_font_get_metrics(this: *mut c_void, m: *mut DwriteFontMetrics) => dw_font_get_metrics_impl);
+dwrite_com_fn!(dw_font_has_character(this: *mut c_void, cp: u32, ex: *mut i32) -> i32 => dw_font_has_character_impl);
+dwrite_com_fn!(dw_font_create_font_face(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_font_create_font_face_impl);
+
+// ---- `IDWriteLocalizedStrings` ----
+
+unsafe fn dw_ls_get_count_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let DWritePayload::LocalizedStrings(ref pairs) = obj.payload else {
+        return 0;
+    };
+    pairs.len() as u32
+}
+
+unsafe fn dw_ls_find_locale_impl(
+    this: *mut c_void,
+    locale_name: *const u16,
+    index: *mut u32,
+    exists: *mut i32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(index) || !is_valid_guest_mut_ptr(exists) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalizedStrings(ref pairs) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some(query) = (unsafe { read_wstr_bounded(locale_name, 128) }) else {
+        return E_INVALIDARG;
+    };
+    if let Some(pos) = pairs
+        .iter()
+        .position(|(loc, _)| loc.eq_ignore_ascii_case(&query))
+    {
+        unsafe {
+            ptr::write_unaligned(index, pos as u32);
+            ptr::write_unaligned(exists, 1);
+        }
+    } else {
+        unsafe {
+            ptr::write_unaligned(index, u32::MAX);
+            ptr::write_unaligned(exists, 0);
+        }
+    }
+    S_OK
+}
+
+unsafe fn dw_ls_get_locale_len_impl(this: *mut c_void, index: u32, length: *mut u32) -> i32 {
+    if !is_valid_guest_mut_ptr(length) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalizedStrings(ref pairs) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some((loc, _)) = pairs.get(index as usize) else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(length, loc.encode_utf16().count() as u32) };
+    S_OK
+}
+
+unsafe fn dw_ls_get_locale_impl(this: *mut c_void, index: u32, buf: *mut u16, size: u32) -> i32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalizedStrings(ref pairs) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some((loc, _)) = pairs.get(index as usize) else {
+        return E_INVALIDARG;
+    };
+    unsafe { write_wide_str_buf(loc, buf, size) }
+}
+
+unsafe fn dw_ls_get_string_len_impl(this: *mut c_void, index: u32, length: *mut u32) -> i32 {
+    if !is_valid_guest_mut_ptr(length) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalizedStrings(ref pairs) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some((_, s)) = pairs.get(index as usize) else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(length, s.encode_utf16().count() as u32) };
+    S_OK
+}
+
+unsafe fn dw_ls_get_string_impl(this: *mut c_void, index: u32, buf: *mut u16, size: u32) -> i32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalizedStrings(ref pairs) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some((_, s)) = pairs.get(index as usize) else {
+        return E_INVALIDARG;
+    };
+    unsafe { write_wide_str_buf(s, buf, size) }
+}
+
+dwrite_com_fn!(dw_ls_get_count(this: *mut c_void) -> u32 => dw_ls_get_count_impl);
+dwrite_com_fn!(dw_ls_find_locale(this: *mut c_void, loc: *const u16, idx: *mut u32, ex: *mut i32) -> i32 => dw_ls_find_locale_impl);
+dwrite_com_fn!(dw_ls_get_locale_len(this: *mut c_void, idx: u32, len: *mut u32) -> i32 => dw_ls_get_locale_len_impl);
+dwrite_com_fn!(dw_ls_get_locale(this: *mut c_void, idx: u32, buf: *mut u16, sz: u32) -> i32 => dw_ls_get_locale_impl);
+dwrite_com_fn!(dw_ls_get_string_len(this: *mut c_void, idx: u32, len: *mut u32) -> i32 => dw_ls_get_string_len_impl);
+dwrite_com_fn!(dw_ls_get_string(this: *mut c_void, idx: u32, buf: *mut u16, sz: u32) -> i32 => dw_ls_get_string_impl);
+
+// ---- `IDWriteFontFile` & `IDWriteFontFileLoader` ----
+
+unsafe fn dw_ff_get_ref_key_impl(
+    this: *mut c_void,
+    key_out: *mut *const c_void,
+    size_out: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(key_out) || !is_valid_guest_mut_ptr(size_out) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFile(ref state) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    unsafe {
+        ptr::write_unaligned(key_out, state.ref_key.as_ptr().cast());
+        ptr::write_unaligned(size_out, state.ref_key.len() as u32);
+    }
+    S_OK
+}
+
+unsafe fn dw_ff_get_loader_impl(this: *mut c_void, pp_loader: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_loader) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_loader, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    let loader = alloc_dwrite_com(DWritePayload::LocalFontFileLoader);
+    unsafe { ptr::write_unaligned(pp_loader, loader.cast()) };
+    S_OK
+}
+
+unsafe fn dw_ff_analyze_impl(
+    this: *mut c_void,
+    is_supported: *mut i32,
+    font_file_type: *mut u32,
+    font_face_type: *mut u32,
+    number_of_faces: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(is_supported) || !is_valid_guest_mut_ptr(font_file_type) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFile(ref state) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let supported = state.file_type != DWRITE_FONT_FILE_TYPE_UNKNOWN && state.num_faces > 0;
+    unsafe {
+        ptr::write_unaligned(is_supported, i32::from(supported));
+        ptr::write_unaligned(font_file_type, state.file_type);
+        if is_valid_guest_mut_ptr(font_face_type) {
+            ptr::write_unaligned(font_face_type, state.face_type);
+        }
+        if is_valid_guest_mut_ptr(number_of_faces) {
+            ptr::write_unaligned(number_of_faces, state.num_faces);
+        }
+    }
+    S_OK
+}
+
+unsafe fn dw_ffl_create_stream_impl(
+    _this: *mut c_void,
+    _key: *const c_void,
+    _key_size: u32,
+    _pp_stream: *mut *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+dwrite_com_fn!(dw_ff_get_ref_key(this: *mut c_void, k: *mut *const c_void, s: *mut u32) -> i32 => dw_ff_get_ref_key_impl);
+dwrite_com_fn!(dw_ff_get_loader(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_ff_get_loader_impl);
+dwrite_com_fn!(dw_ff_analyze(this: *mut c_void, sup: *mut i32, fft: *mut u32, fct: *mut u32, nf: *mut u32) -> i32 => dw_ff_analyze_impl);
+dwrite_com_fn!(dw_ffl_create_stream(this: *mut c_void, k: *const c_void, ks: u32, pp: *mut *mut c_void) -> i32 => dw_ffl_create_stream_impl);
+
+// ---- `IDWriteFontFace` ----
+
+struct FontTableContext {
+    _bytes: Arc<Vec<u8>>,
+}
+
+unsafe fn dw_face_get_type_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return DWRITE_FONT_FACE_TYPE_UNKNOWN;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return DWRITE_FONT_FACE_TYPE_UNKNOWN;
+    };
+    f.face_type
+}
+
+unsafe fn dw_face_get_files_impl(
+    this: *mut c_void,
+    number_of_files: *mut u32,
+    font_files: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(number_of_files) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let count = unsafe { ptr::read_unaligned(number_of_files) };
+    unsafe { ptr::write_unaligned(number_of_files, 1) };
+    if !is_valid_guest_mut_ptr(font_files) {
+        return S_OK;
+    }
+    if count < 1 {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    let state = Arc::new(FontFileState {
+        bytes: Arc::clone(&f.bytes),
+        ref_key: f.primary_family_name().as_bytes().to_vec(),
+        file_type: f.file_type,
+        face_type: f.face_type,
+        num_faces: f.num_faces,
+    });
+    let file_obj = alloc_dwrite_com(DWritePayload::FontFile(state));
+    unsafe { ptr::write_unaligned(font_files, file_obj.cast()) };
+    S_OK
+}
+
+unsafe fn dw_face_get_index_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return 0;
+    };
+    f.face_index
+}
+
+unsafe fn dw_face_get_simulations_impl(_this: *mut c_void) -> u32 {
+    0
+}
+
+unsafe fn dw_face_is_symbol_impl(this: *mut c_void) -> i32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return 0;
+    };
+    i32::from(f.is_symbol)
+}
+
+unsafe fn dw_face_get_metrics_impl(this: *mut c_void, out_metrics: *mut DwriteFontMetrics) {
+    if !is_valid_guest_mut_ptr(out_metrics) {
+        return;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return;
+    };
+    unsafe { ptr::write_unaligned(out_metrics, f.metrics) };
+}
+
+unsafe fn dw_face_get_glyph_count_impl(this: *mut c_void) -> u16 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return 0;
+    };
+    f.num_glyphs
+}
+
+unsafe fn dw_face_get_design_glyph_metrics_impl(
+    this: *mut c_void,
+    glyph_indices: *const u16,
+    glyph_count: u32,
+    glyph_metrics: *mut DwriteGlyphMetrics,
+    _is_sideways: i32,
+) -> i32 {
+    if glyph_count == 0 {
+        return S_OK;
+    }
+    if !is_valid_guest_ptr(glyph_indices) || !is_valid_guest_mut_ptr(glyph_metrics) {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let v_adv = u32::from(f.metrics.ascent) + u32::from(f.metrics.descent);
+    for idx in 0..(glyph_count as usize) {
+        let gid = unsafe { ptr::read_unaligned(glyph_indices.add(idx)) };
+        let (adv, lsb) = f.h_metric(gid);
+        let box_w = i32::from(f.bbox[2].saturating_sub(f.bbox[0])).max(0);
+        let rsb = i32::from(adv) - i32::from(lsb) - box_w;
+        let gm = DwriteGlyphMetrics {
+            left_side_bearing: i32::from(lsb),
+            advance_width: u32::from(adv),
+            right_side_bearing: rsb,
+            top_side_bearing: 0,
+            advance_height: v_adv,
+            bottom_side_bearing: 0,
+            vertical_origin_y: i32::from(f.metrics.ascent),
+        };
+        unsafe { ptr::write_unaligned(glyph_metrics.add(idx), gm) };
+    }
+    S_OK
+}
+
+unsafe fn dw_face_get_glyph_indices_impl(
+    this: *mut c_void,
+    code_points: *const u32,
+    code_point_count: u32,
+    glyph_indices: *mut u16,
+) -> i32 {
+    if code_point_count == 0 {
+        return S_OK;
+    }
+    if !is_valid_guest_ptr(code_points) || !is_valid_guest_mut_ptr(glyph_indices) {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    for idx in 0..(code_point_count as usize) {
+        let cp = unsafe { ptr::read_unaligned(code_points.add(idx)) };
+        let gid = f.glyph_index(cp);
+        unsafe { ptr::write_unaligned(glyph_indices.add(idx), gid) };
+    }
+    S_OK
+}
+
+unsafe fn dw_face_try_get_font_table_impl(
+    this: *mut c_void,
+    opentype_table_tag: u32,
+    table_data: *mut *const c_void,
+    table_size: *mut u32,
+    table_context: *mut *mut c_void,
+    exists: *mut i32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(table_data)
+        || !is_valid_guest_mut_ptr(table_size)
+        || !is_valid_guest_mut_ptr(table_context)
+        || !is_valid_guest_mut_ptr(exists)
+    {
+        return E_POINTER;
+    }
+    unsafe {
+        ptr::write_unaligned(table_data, ptr::null());
+        ptr::write_unaligned(table_size, 0);
+        ptr::write_unaligned(table_context, ptr::null_mut());
+        ptr::write_unaligned(exists, 0);
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let tag = opentype_table_tag.to_le_bytes();
+    if let Some(&(off, len)) = f.tables.get(&tag) {
+        if let Some(slice) = f.bytes.get(off..off + len) {
+            let ctx = Box::into_raw(Box::new(FontTableContext {
+                _bytes: Arc::clone(&f.bytes),
+            }));
+            unsafe {
+                ptr::write_unaligned(table_data, slice.as_ptr().cast());
+                ptr::write_unaligned(table_size, len as u32);
+                ptr::write_unaligned(table_context, ctx.cast());
+                ptr::write_unaligned(exists, 1);
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe fn dw_face_release_font_table_impl(_this: *mut c_void, table_context: *mut c_void) {
+    if is_valid_guest_mut_ptr(table_context) {
+        unsafe { drop(Box::from_raw(table_context.cast::<FontTableContext>())) };
+    }
+}
+
+unsafe fn dw_face_get_rec_rendering_mode_impl(
+    this: *mut c_void,
+    _em_size: f32,
+    _pixels_per_dip: f32,
+    _measuring_mode: u32,
+    _params: *mut c_void,
+    rendering_mode: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(rendering_mode) {
+        return E_POINTER;
+    }
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    unsafe { ptr::write_unaligned(rendering_mode, DWRITE_RENDERING_MODE_NATURAL) };
+    S_OK
+}
+
+unsafe fn dw_face_get_gdi_metrics_impl(
+    this: *mut c_void,
+    _em_size: f32,
+    _pixels_per_dip: f32,
+    _transform: *const DwriteMatrix,
+    out_metrics: *mut DwriteFontMetrics,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out_metrics) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFace(ref f) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(out_metrics, f.metrics) };
+    S_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_face_get_gdi_glyph_metrics_impl(
+    this: *mut c_void,
+    _em_size: f32,
+    _pixels_per_dip: f32,
+    _transform: *const DwriteMatrix,
+    _use_gdi_natural: i32,
+    glyph_indices: *const u16,
+    glyph_count: u32,
+    glyph_metrics: *mut DwriteGlyphMetrics,
+    is_sideways: i32,
+) -> i32 {
+    unsafe {
+        dw_face_get_design_glyph_metrics_impl(
+            this,
+            glyph_indices,
+            glyph_count,
+            glyph_metrics,
+            is_sideways,
+        )
+    }
+}
+
+dwrite_com_fn!(dw_face_get_type(this: *mut c_void) -> u32 => dw_face_get_type_impl);
+dwrite_com_fn!(dw_face_get_files(this: *mut c_void, nf: *mut u32, ff: *mut *mut c_void) -> i32 => dw_face_get_files_impl);
+dwrite_com_fn!(dw_face_get_index(this: *mut c_void) -> u32 => dw_face_get_index_impl);
+dwrite_com_fn!(dw_face_get_simulations(this: *mut c_void) -> u32 => dw_face_get_simulations_impl);
+dwrite_com_fn!(dw_face_is_symbol(this: *mut c_void) -> i32 => dw_face_is_symbol_impl);
+dwrite_com_fn!(dw_face_get_metrics(this: *mut c_void, m: *mut DwriteFontMetrics) => dw_face_get_metrics_impl);
+dwrite_com_fn!(dw_face_get_glyph_count(this: *mut c_void) -> u16 => dw_face_get_glyph_count_impl);
+dwrite_com_fn!(dw_face_get_design_glyph_metrics(this: *mut c_void, gi: *const u16, gc: u32, gm: *mut DwriteGlyphMetrics, sw: i32) -> i32 => dw_face_get_design_glyph_metrics_impl);
+dwrite_com_fn!(dw_face_get_glyph_indices(this: *mut c_void, cp: *const u32, cpc: u32, gi: *mut u16) -> i32 => dw_face_get_glyph_indices_impl);
+dwrite_com_fn!(dw_face_try_get_font_table(this: *mut c_void, tag: u32, td: *mut *const c_void, ts: *mut u32, tc: *mut *mut c_void, ex: *mut i32) -> i32 => dw_face_try_get_font_table_impl);
+dwrite_com_fn!(dw_face_release_font_table(this: *mut c_void, tc: *mut c_void) => dw_face_release_font_table_impl);
+dwrite_com_fn!(dw_face_get_rec_rendering_mode(this: *mut c_void, es: f32, ppd: f32, mm: u32, rp: *mut c_void, rm: *mut u32) -> i32 => dw_face_get_rec_rendering_mode_impl);
+dwrite_com_fn!(dw_face_get_gdi_metrics(this: *mut c_void, es: f32, ppd: f32, tr: *const DwriteMatrix, m: *mut DwriteFontMetrics) -> i32 => dw_face_get_gdi_metrics_impl);
+dwrite_com_fn!(dw_face_get_gdi_glyph_metrics(this: *mut c_void, es: f32, ppd: f32, tr: *const DwriteMatrix, gn: i32, gi: *const u16, gc: u32, gm: *mut DwriteGlyphMetrics, sw: i32) -> i32 => dw_face_get_gdi_glyph_metrics_impl);
+
+// ---- `IDWriteRenderingParams`, `IDWriteTypography`, `IDWriteInlineObject` ----
+
+unsafe fn dw_rp_get_gamma_impl(this: *mut c_void) -> f32 {
+    unsafe { valid_dwrite_obj(this) }
+        .and_then(|o| match &o.payload {
+            DWritePayload::RenderingParams(p) => Some(p.gamma),
+            _ => None,
+        })
+        .unwrap_or(1.8)
+}
+unsafe fn dw_rp_get_contrast_impl(this: *mut c_void) -> f32 {
+    unsafe { valid_dwrite_obj(this) }
+        .and_then(|o| match &o.payload {
+            DWritePayload::RenderingParams(p) => Some(p.enhanced_contrast),
+            _ => None,
+        })
+        .unwrap_or(0.5)
+}
+unsafe fn dw_rp_get_cleartype_impl(this: *mut c_void) -> f32 {
+    unsafe { valid_dwrite_obj(this) }
+        .and_then(|o| match &o.payload {
+            DWritePayload::RenderingParams(p) => Some(p.cleartype_level),
+            _ => None,
+        })
+        .unwrap_or(1.0)
+}
+unsafe fn dw_rp_get_geom_impl(this: *mut c_void) -> u32 {
+    unsafe { valid_dwrite_obj(this) }
+        .and_then(|o| match &o.payload {
+            DWritePayload::RenderingParams(p) => Some(p.pixel_geometry),
+            _ => None,
+        })
+        .unwrap_or(DWRITE_PIXEL_GEOMETRY_RGB)
+}
+unsafe fn dw_rp_get_mode_impl(this: *mut c_void) -> u32 {
+    unsafe { valid_dwrite_obj(this) }
+        .and_then(|o| match &o.payload {
+            DWritePayload::RenderingParams(p) => Some(p.rendering_mode),
+            _ => None,
+        })
+        .unwrap_or(DWRITE_RENDERING_MODE_DEFAULT)
+}
+
+dwrite_com_fn!(dw_rp_get_gamma(this: *mut c_void) -> f32 => dw_rp_get_gamma_impl);
+dwrite_com_fn!(dw_rp_get_contrast(this: *mut c_void) -> f32 => dw_rp_get_contrast_impl);
+dwrite_com_fn!(dw_rp_get_cleartype(this: *mut c_void) -> f32 => dw_rp_get_cleartype_impl);
+dwrite_com_fn!(dw_rp_get_geom(this: *mut c_void) -> u32 => dw_rp_get_geom_impl);
+dwrite_com_fn!(dw_rp_get_mode(this: *mut c_void) -> u32 => dw_rp_get_mode_impl);
+
+unsafe fn dw_typo_add_feature_impl(this: *mut c_void, feature: DwriteFontFeature) -> i32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::Typography(ref feats) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    feats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(feature);
+    S_OK
+}
+unsafe fn dw_typo_get_count_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return 0;
+    };
+    let DWritePayload::Typography(ref feats) = obj.payload else {
+        return 0;
+    };
+    feats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len() as u32
+}
+unsafe fn dw_typo_get_feature_impl(
+    this: *mut c_void,
+    index: u32,
+    out: *mut DwriteFontFeature,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::Typography(ref feats) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let g = feats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(&f) = g.get(index as usize) else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(out, f) };
+    S_OK
+}
+
+dwrite_com_fn!(dw_typo_add_feature(this: *mut c_void, f: DwriteFontFeature) -> i32 => dw_typo_add_feature_impl);
+dwrite_com_fn!(dw_typo_get_count(this: *mut c_void) -> u32 => dw_typo_get_count_impl);
+dwrite_com_fn!(dw_typo_get_feature(this: *mut c_void, idx: u32, out: *mut DwriteFontFeature) -> i32 => dw_typo_get_feature_impl);
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_io_draw_impl(
+    _this: *mut c_void,
+    _ctx: *mut c_void,
+    _renderer: *mut c_void,
+    _x: f32,
+    _y: f32,
+    _sideways: i32,
+    _rtl: i32,
+    _effect: *mut c_void,
+) -> i32 {
+    S_OK
+}
+unsafe fn dw_io_get_metrics_impl(this: *mut c_void, out: *mut DwriteInlineObjectMetrics) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::InlineObject(m) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(out, m) };
+    S_OK
+}
+unsafe fn dw_io_get_overhang_impl(this: *mut c_void, out: *mut DwriteOverhangMetrics) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    unsafe { ptr::write_unaligned(out, DwriteOverhangMetrics::default()) };
+    S_OK
+}
+unsafe fn dw_io_get_break_cond_impl(this: *mut c_void, before: *mut u32, after: *mut u32) -> i32 {
+    if !is_valid_guest_mut_ptr(before) || !is_valid_guest_mut_ptr(after) {
+        return E_POINTER;
+    }
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        ptr::write_unaligned(before, 0);
+        ptr::write_unaligned(after, 0);
+    }
+    S_OK
+}
+
+dwrite_com_fn!(dw_io_draw(this: *mut c_void, c: *mut c_void, r: *mut c_void, x: f32, y: f32, sw: i32, rtl: i32, ef: *mut c_void) -> i32 => dw_io_draw_impl);
+dwrite_com_fn!(dw_io_get_metrics(this: *mut c_void, out: *mut DwriteInlineObjectMetrics) -> i32 => dw_io_get_metrics_impl);
+dwrite_com_fn!(dw_io_get_overhang(this: *mut c_void, out: *mut DwriteOverhangMetrics) -> i32 => dw_io_get_overhang_impl);
+dwrite_com_fn!(dw_io_get_break_cond(this: *mut c_void, b: *mut u32, a: *mut u32) -> i32 => dw_io_get_break_cond_impl);
+
+// ---- `IDWriteTextFormat` (shared with `IDWriteTextLayout` slots 3..=27) ----
+
+fn with_format_mut<R>(this: *mut c_void, f: impl FnOnce(&mut TextFormatState) -> R) -> Option<R> {
+    let obj = unsafe { valid_dwrite_obj(this) }?;
+    match &obj.payload {
+        DWritePayload::TextFormat(tf) => {
+            let mut g = tf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(f(&mut g))
+        }
+        DWritePayload::TextLayout(tl) => {
+            let mut g = tl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let res = f(&mut g.format);
+            g.invalidate();
+            Some(res)
+        }
+        _ => None,
+    }
+}
+
+fn with_format_ref<R>(this: *mut c_void, f: impl FnOnce(&TextFormatState) -> R) -> Option<R> {
+    let obj = unsafe { valid_dwrite_obj(this) }?;
+    match &obj.payload {
+        DWritePayload::TextFormat(tf) => {
+            let g = tf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(f(&g))
+        }
+        DWritePayload::TextLayout(tl) => {
+            let g = tl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(f(&g.format))
+        }
+        _ => None,
+    }
+}
+
+unsafe fn dw_tf_set_text_align_impl(this: *mut c_void, val: u32) -> i32 {
+    if val > DWRITE_TEXT_ALIGNMENT_JUSTIFIED {
+        return E_INVALIDARG;
+    }
+    with_format_mut(this, |tf| tf.text_alignment = val).map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tf_set_para_align_impl(this: *mut c_void, val: u32) -> i32 {
+    if val > DWRITE_PARAGRAPH_ALIGNMENT_CENTER {
+        return E_INVALIDARG;
+    }
+    with_format_mut(this, |tf| tf.paragraph_alignment = val).map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tf_set_word_wrap_impl(this: *mut c_void, val: u32) -> i32 {
+    if val > DWRITE_WORD_WRAPPING_CHARACTER {
+        return E_INVALIDARG;
+    }
+    with_format_mut(this, |tf| tf.word_wrapping = val).map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tf_set_reading_dir_impl(this: *mut c_void, val: u32) -> i32 {
+    if val > 3 {
+        return E_INVALIDARG;
+    }
+    with_format_mut(this, |tf| tf.reading_direction = val).map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tf_set_flow_dir_impl(this: *mut c_void, val: u32) -> i32 {
+    if val > 3 {
+        return E_INVALIDARG;
+    }
+    with_format_mut(this, |tf| tf.flow_direction = val).map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tf_set_tab_stop_impl(this: *mut c_void, val: f32) -> i32 {
+    if !val.is_finite() || val < 0.0 {
+        return E_INVALIDARG;
+    }
+    with_format_mut(this, |tf| tf.incremental_tab_stop = val).map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tf_set_trimming_impl(
+    this: *mut c_void,
+    opts: *const DwriteTrimming,
+    _sign: *mut c_void,
+) -> i32 {
+    if !is_valid_guest_ptr(opts) {
+        return E_INVALIDARG;
+    }
+    let trim = unsafe { ptr::read_unaligned(opts) };
+    with_format_mut(this, |tf| tf.trimming = trim).map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tf_set_line_spacing_impl(
+    this: *mut c_void,
+    method: u32,
+    line_spacing: f32,
+    baseline: f32,
+) -> i32 {
+    if method > 2 || !line_spacing.is_finite() || !baseline.is_finite() {
+        return E_INVALIDARG;
+    }
+    with_format_mut(this, |tf| {
+        tf.line_spacing_method = method;
+        tf.line_spacing = line_spacing;
+        tf.baseline = baseline;
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+
+unsafe fn dw_tf_get_text_align_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.text_alignment).unwrap_or(0)
+}
+unsafe fn dw_tf_get_para_align_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.paragraph_alignment).unwrap_or(0)
+}
+unsafe fn dw_tf_get_word_wrap_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.word_wrapping).unwrap_or(0)
+}
+unsafe fn dw_tf_get_reading_dir_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.reading_direction).unwrap_or(0)
+}
+unsafe fn dw_tf_get_flow_dir_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.flow_direction).unwrap_or(0)
+}
+unsafe fn dw_tf_get_tab_stop_impl(this: *mut c_void) -> f32 {
+    with_format_ref(this, |tf| tf.incremental_tab_stop).unwrap_or(0.0)
+}
+unsafe fn dw_tf_get_trimming_impl(
+    this: *mut c_void,
+    opts: *mut DwriteTrimming,
+    sign: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(opts) {
+        return E_POINTER;
+    }
+    let Some(trim) = with_format_ref(this, |tf| tf.trimming) else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(opts, trim) };
+    if is_valid_guest_mut_ptr(sign) {
+        unsafe { ptr::write_unaligned(sign, ptr::null_mut()) };
+    }
+    S_OK
+}
+unsafe fn dw_tf_get_line_spacing_impl(
+    this: *mut c_void,
+    method: *mut u32,
+    line_spacing: *mut f32,
+    baseline: *mut f32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(method)
+        || !is_valid_guest_mut_ptr(line_spacing)
+        || !is_valid_guest_mut_ptr(baseline)
+    {
+        return E_POINTER;
+    }
+    let Some((m, ls, bl)) = with_format_ref(this, |tf| {
+        (tf.line_spacing_method, tf.line_spacing, tf.baseline)
+    }) else {
+        return E_INVALIDARG;
+    };
+    unsafe {
+        ptr::write_unaligned(method, m);
+        ptr::write_unaligned(line_spacing, ls);
+        ptr::write_unaligned(baseline, bl);
+    }
+    S_OK
+}
+unsafe fn dw_tf_get_font_collection_impl(this: *mut c_void, pp_coll: *mut *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_coll) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_coll, ptr::null_mut()) };
+    let Some(coll) = with_format_ref(this, |tf| Arc::clone(&tf.font_collection)) else {
+        return E_INVALIDARG;
+    };
+    let obj = alloc_dwrite_com(DWritePayload::FontCollection(coll));
+    unsafe { ptr::write_unaligned(pp_coll, obj.cast()) };
+    S_OK
+}
+unsafe fn dw_tf_get_family_len_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.font_family.encode_utf16().count() as u32).unwrap_or(0)
+}
+unsafe fn dw_tf_get_family_name_impl(this: *mut c_void, buf: *mut u16, size: u32) -> i32 {
+    let Some(fam) = with_format_ref(this, |tf| tf.font_family.clone()) else {
+        return E_INVALIDARG;
+    };
+    unsafe { write_wide_str_buf(&fam, buf, size) }
+}
+unsafe fn dw_tf_get_weight_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.font_weight).unwrap_or(DWRITE_FONT_WEIGHT_NORMAL)
+}
+unsafe fn dw_tf_get_style_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.font_style).unwrap_or(DWRITE_FONT_STYLE_NORMAL)
+}
+unsafe fn dw_tf_get_stretch_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.font_stretch).unwrap_or(DWRITE_FONT_STRETCH_NORMAL)
+}
+unsafe fn dw_tf_get_size_impl(this: *mut c_void) -> f32 {
+    with_format_ref(this, |tf| tf.font_size).unwrap_or(0.0)
+}
+unsafe fn dw_tf_get_locale_len_impl(this: *mut c_void) -> u32 {
+    with_format_ref(this, |tf| tf.locale_name.encode_utf16().count() as u32).unwrap_or(0)
+}
+unsafe fn dw_tf_get_locale_name_impl(this: *mut c_void, buf: *mut u16, size: u32) -> i32 {
+    let Some(loc) = with_format_ref(this, |tf| tf.locale_name.clone()) else {
+        return E_INVALIDARG;
+    };
+    unsafe { write_wide_str_buf(&loc, buf, size) }
+}
+
+dwrite_com_fn!(dw_tf_set_text_align(this: *mut c_void, v: u32) -> i32 => dw_tf_set_text_align_impl);
+dwrite_com_fn!(dw_tf_set_para_align(this: *mut c_void, v: u32) -> i32 => dw_tf_set_para_align_impl);
+dwrite_com_fn!(dw_tf_set_word_wrap(this: *mut c_void, v: u32) -> i32 => dw_tf_set_word_wrap_impl);
+dwrite_com_fn!(dw_tf_set_reading_dir(this: *mut c_void, v: u32) -> i32 => dw_tf_set_reading_dir_impl);
+dwrite_com_fn!(dw_tf_set_flow_dir(this: *mut c_void, v: u32) -> i32 => dw_tf_set_flow_dir_impl);
+dwrite_com_fn!(dw_tf_set_tab_stop(this: *mut c_void, v: f32) -> i32 => dw_tf_set_tab_stop_impl);
+dwrite_com_fn!(dw_tf_set_trimming(this: *mut c_void, o: *const DwriteTrimming, s: *mut c_void) -> i32 => dw_tf_set_trimming_impl);
+dwrite_com_fn!(dw_tf_set_line_spacing(this: *mut c_void, m: u32, ls: f32, bl: f32) -> i32 => dw_tf_set_line_spacing_impl);
+dwrite_com_fn!(dw_tf_get_text_align(this: *mut c_void) -> u32 => dw_tf_get_text_align_impl);
+dwrite_com_fn!(dw_tf_get_para_align(this: *mut c_void) -> u32 => dw_tf_get_para_align_impl);
+dwrite_com_fn!(dw_tf_get_word_wrap(this: *mut c_void) -> u32 => dw_tf_get_word_wrap_impl);
+dwrite_com_fn!(dw_tf_get_reading_dir(this: *mut c_void) -> u32 => dw_tf_get_reading_dir_impl);
+dwrite_com_fn!(dw_tf_get_flow_dir(this: *mut c_void) -> u32 => dw_tf_get_flow_dir_impl);
+dwrite_com_fn!(dw_tf_get_tab_stop(this: *mut c_void) -> f32 => dw_tf_get_tab_stop_impl);
+dwrite_com_fn!(dw_tf_get_trimming(this: *mut c_void, o: *mut DwriteTrimming, s: *mut *mut c_void) -> i32 => dw_tf_get_trimming_impl);
+dwrite_com_fn!(dw_tf_get_line_spacing(this: *mut c_void, m: *mut u32, ls: *mut f32, bl: *mut f32) -> i32 => dw_tf_get_line_spacing_impl);
+dwrite_com_fn!(dw_tf_get_font_collection(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_tf_get_font_collection_impl);
+dwrite_com_fn!(dw_tf_get_family_len(this: *mut c_void) -> u32 => dw_tf_get_family_len_impl);
+dwrite_com_fn!(dw_tf_get_family_name(this: *mut c_void, buf: *mut u16, sz: u32) -> i32 => dw_tf_get_family_name_impl);
+dwrite_com_fn!(dw_tf_get_weight(this: *mut c_void) -> u32 => dw_tf_get_weight_impl);
+dwrite_com_fn!(dw_tf_get_style(this: *mut c_void) -> u32 => dw_tf_get_style_impl);
+dwrite_com_fn!(dw_tf_get_stretch(this: *mut c_void) -> u32 => dw_tf_get_stretch_impl);
+dwrite_com_fn!(dw_tf_get_size(this: *mut c_void) -> f32 => dw_tf_get_size_impl);
+dwrite_com_fn!(dw_tf_get_locale_len(this: *mut c_void) -> u32 => dw_tf_get_locale_len_impl);
+dwrite_com_fn!(dw_tf_get_locale_name(this: *mut c_void, buf: *mut u16, sz: u32) -> i32 => dw_tf_get_locale_name_impl);
+
+// ---- `IDWriteTextLayout` (slots 28..=66) ----
+
+fn with_layout<R>(this: *mut c_void, f: impl FnOnce(&mut TextLayoutState) -> R) -> Option<R> {
+    let obj = unsafe { valid_dwrite_obj(this) }?;
+    let DWritePayload::TextLayout(ref tl) = obj.payload else {
+        return None;
+    };
+    let mut g = tl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(f(&mut g))
+}
+
+fn push_range_override(
+    tl: &mut TextLayoutState,
+    range: DwriteTextRange,
+    mut ov: TextRangeOverride,
+) {
+    if range.length == 0 {
+        return;
+    }
+    ov.start = range.start_position;
+    ov.end = range.start_position.saturating_add(range.length);
+    tl.overrides.push(ov);
+    tl.invalidate();
+}
+
+unsafe fn dw_tl_set_max_width_impl(this: *mut c_void, max_width: f32) -> i32 {
+    if max_width.is_nan() {
+        return E_INVALIDARG;
+    }
+    with_layout(this, |tl| {
+        tl.max_width = max_width.max(0.0);
+        tl.invalidate();
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_max_height_impl(this: *mut c_void, max_height: f32) -> i32 {
+    if max_height.is_nan() {
+        return E_INVALIDARG;
+    }
+    with_layout(this, |tl| {
+        tl.max_height = max_height.max(0.0);
+        tl.invalidate();
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+
+unsafe fn dw_tl_set_font_collection_impl(
+    this: *mut c_void,
+    fc: *mut c_void,
+    range: DwriteTextRange,
+) -> i32 {
+    let coll = if is_valid_guest_mut_ptr(fc) {
+        let Some(obj) = (unsafe { valid_dwrite_obj(fc) }) else {
+            return E_INVALIDARG;
+        };
+        let DWritePayload::FontCollection(ref c) = obj.payload else {
+            return E_INVALIDARG;
+        };
+        Some(Arc::clone(c))
+    } else {
+        None
+    };
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: coll,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+
+unsafe fn dw_tl_set_family_name_impl(
+    this: *mut c_void,
+    name: *const u16,
+    range: DwriteTextRange,
+) -> i32 {
+    let Some(fam) = (unsafe { read_wstr_bounded(name, 1024) }) else {
+        return E_INVALIDARG;
+    };
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: Some(fam),
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+
+unsafe fn dw_tl_set_weight_impl(this: *mut c_void, w: u32, range: DwriteTextRange) -> i32 {
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: Some(w),
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_style_impl(this: *mut c_void, st: u32, range: DwriteTextRange) -> i32 {
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: Some(st),
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_stretch_impl(this: *mut c_void, sr: u32, range: DwriteTextRange) -> i32 {
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: Some(sr),
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_size_impl(this: *mut c_void, sz: f32, range: DwriteTextRange) -> i32 {
+    if !sz.is_finite() || sz <= 0.0 {
+        return E_INVALIDARG;
+    }
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: Some(sz),
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_underline_impl(this: *mut c_void, u: i32, range: DwriteTextRange) -> i32 {
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: Some(u != 0),
+                strikethrough: None,
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_strikethrough_impl(this: *mut c_void, s: i32, range: DwriteTextRange) -> i32 {
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: Some(s != 0),
+                locale_name: None,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_noop_obj_impl(
+    this: *mut c_void,
+    _obj: *mut c_void,
+    _range: DwriteTextRange,
+) -> i32 {
+    with_layout(this, |_| S_OK).unwrap_or(E_INVALIDARG)
+}
+unsafe fn dw_tl_set_locale_impl(
+    this: *mut c_void,
+    name: *const u16,
+    range: DwriteTextRange,
+) -> i32 {
+    let Some(loc) = (unsafe { read_wstr_bounded(name, 256) }) else {
+        return E_INVALIDARG;
+    };
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: Some(loc),
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+
+unsafe fn dw_tl_get_max_width_impl(this: *mut c_void) -> f32 {
+    with_layout(this, |tl| tl.max_width).unwrap_or(0.0)
+}
+unsafe fn dw_tl_get_max_height_impl(this: *mut c_void) -> f32 {
+    with_layout(this, |tl| tl.max_height).unwrap_or(0.0)
+}
+
+fn write_optional_range(tl: &TextLayoutState, pos: u32, out: *mut DwriteTextRange) {
+    if is_valid_guest_mut_ptr(out) {
+        let len = (tl.text_utf16.len() as u32).saturating_sub(pos);
+        unsafe {
+            ptr::write_unaligned(
+                out,
+                DwriteTextRange {
+                    start_position: pos,
+                    length: len,
+                },
+            );
+        }
+    }
+}
+
+unsafe fn dw_tl_get_font_collection_impl(
+    this: *mut c_void,
+    pos: u32,
+    pp_coll: *mut *mut c_void,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_coll) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_coll, ptr::null_mut()) };
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let coll = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.font_collection.as_ref())
+                    .flatten()
+            })
+            .map_or_else(|| Arc::clone(&tl.format.font_collection), Arc::clone);
+        let obj = alloc_dwrite_com(DWritePayload::FontCollection(coll));
+        unsafe { ptr::write_unaligned(pp_coll, obj.cast()) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_family_len_impl(
+    this: *mut c_void,
+    pos: u32,
+    len_out: *mut u32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(len_out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let fam = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.font_family.as_deref())
+                    .flatten()
+            })
+            .unwrap_or(tl.format.font_family.as_str());
+        unsafe { ptr::write_unaligned(len_out, fam.encode_utf16().count() as u32) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_family_name_impl(
+    this: *mut c_void,
+    pos: u32,
+    buf: *mut u16,
+    size: u32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let fam = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.font_family.as_deref())
+                    .flatten()
+            })
+            .unwrap_or(tl.format.font_family.as_str())
+            .to_owned();
+        unsafe { write_wide_str_buf(&fam, buf, size) }
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_weight_impl(
+    this: *mut c_void,
+    pos: u32,
+    out: *mut u32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let w = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.font_weight)
+                    .flatten()
+            })
+            .unwrap_or(tl.format.font_weight);
+        unsafe { ptr::write_unaligned(out, w) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_style_impl(
+    this: *mut c_void,
+    pos: u32,
+    out: *mut u32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let st = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.font_style)
+                    .flatten()
+            })
+            .unwrap_or(tl.format.font_style);
+        unsafe { ptr::write_unaligned(out, st) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_stretch_impl(
+    this: *mut c_void,
+    pos: u32,
+    out: *mut u32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let sr = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.font_stretch)
+                    .flatten()
+            })
+            .unwrap_or(tl.format.font_stretch);
+        unsafe { ptr::write_unaligned(out, sr) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_size_impl(
+    this: *mut c_void,
+    pos: u32,
+    out: *mut f32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let sz = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.font_size)
+                    .flatten()
+            })
+            .unwrap_or(tl.format.font_size);
+        unsafe { ptr::write_unaligned(out, sz) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_underline_impl(
+    this: *mut c_void,
+    pos: u32,
+    out: *mut i32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let u = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.underline)
+                    .flatten()
+            })
+            .unwrap_or(false);
+        unsafe { ptr::write_unaligned(out, i32::from(u)) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_strikethrough_impl(
+    this: *mut c_void,
+    pos: u32,
+    out: *mut i32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let s = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.strikethrough)
+                    .flatten()
+            })
+            .unwrap_or(false);
+        unsafe { ptr::write_unaligned(out, i32::from(s)) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_null_obj_impl(
+    this: *mut c_void,
+    pos: u32,
+    pp_out: *mut *mut c_void,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_out) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_out, ptr::null_mut()) };
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_locale_len_impl(
+    this: *mut c_void,
+    pos: u32,
+    len_out: *mut u32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(len_out) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let loc = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.locale_name.as_deref())
+                    .flatten()
+            })
+            .unwrap_or(tl.format.locale_name.as_str());
+        unsafe { ptr::write_unaligned(len_out, loc.encode_utf16().count() as u32) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_locale_name_impl(
+    this: *mut c_void,
+    pos: u32,
+    buf: *mut u16,
+    size: u32,
+    range_out: *mut DwriteTextRange,
+) -> i32 {
+    with_layout(this, |tl| {
+        write_optional_range(tl, pos, range_out);
+        let loc = tl
+            .overrides
+            .iter()
+            .rev()
+            .find_map(|o| {
+                (pos >= o.start && pos < o.end)
+                    .then_some(o.locale_name.as_deref())
+                    .flatten()
+            })
+            .unwrap_or(tl.format.locale_name.as_str())
+            .to_owned();
+        unsafe { write_wide_str_buf(&loc, buf, size) }
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_draw_impl(
+    this: *mut c_void,
+    client_drawing_context: *mut c_void,
+    renderer: *mut c_void,
+    origin_x: f32,
+    origin_y: f32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(renderer) {
+        return E_INVALIDARG;
+    }
+    let r_vtbl = unsafe { *renderer.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(r_vtbl) {
+        return E_INVALIDARG;
+    }
+    #[cfg(target_arch = "x86_64")]
+    type FnDrawGlyphRun = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        u32,
+        *const DwriteGlyphRun,
+        *const DwriteGlyphRunDescription,
+        *mut c_void,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnDrawGlyphRun = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        u32,
+        *const DwriteGlyphRun,
+        *const DwriteGlyphRunDescription,
+        *mut c_void,
+    ) -> i32;
+
+    let draw_glyph_run: FnDrawGlyphRun = unsafe { std::mem::transmute_copy(&*r_vtbl.add(6)) };
+
+    let Some((font, font_size, locale, text_utf16, runs)) = with_layout(this, |tl| {
+        let font_size = tl.format.font_size;
+        let locale: Vec<u16> = tl
+            .format
+            .locale_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let text_utf16 = tl.text_utf16.clone();
+        let computed = tl.ensure_computed().clone();
+        let mut runs = Vec::with_capacity(computed.lines.len());
+        for line in &computed.lines {
+            let mut indices = Vec::new();
+            let mut advances = Vec::new();
+            let mut offsets = Vec::new();
+            let mut cluster_map = Vec::new();
+            let mut str_len = 0u32;
+            for c in &computed.clusters[line.cluster_start..line.cluster_end] {
+                if c.is_newline {
+                    continue;
+                }
+                let g_idx = indices.len() as u16;
+                indices.push(c.glyph_id);
+                advances.push(c.width);
+                offsets.push(DwriteGlyphOffset::default());
+                for _ in 0..c.utf16_len {
+                    cluster_map.push(g_idx);
+                }
+                str_len += u32::from(c.utf16_len);
+            }
+            if !indices.is_empty() {
+                runs.push((
+                    origin_x + line.left,
+                    origin_y + line.top + line.baseline,
+                    line.utf16_start,
+                    str_len,
+                    indices,
+                    advances,
+                    offsets,
+                    cluster_map,
+                ));
+            }
+        }
+        (computed.font, font_size, locale, text_utf16, runs)
+    }) else {
+        return E_INVALIDARG;
+    };
+
+    if runs.is_empty() {
+        return S_OK;
+    }
+
+    let face_obj = alloc_dwrite_com(DWritePayload::FontFace(font));
+    let mut final_hr = S_OK;
+    for (bx, by, text_pos, str_len, indices, advances, offsets, cluster_map) in &runs {
+        let run = DwriteGlyphRun {
+            font_face: face_obj.cast(),
+            font_em_size: font_size,
+            glyph_count: indices.len() as u32,
+            glyph_indices: indices.as_ptr(),
+            glyph_advances: advances.as_ptr(),
+            glyph_offsets: offsets.as_ptr(),
+            is_sideways: 0,
+            bidi_level: 0,
+        };
+        let str_ptr = if (*text_pos as usize) < text_utf16.len() {
+            unsafe { text_utf16.as_ptr().add(*text_pos as usize) }
+        } else {
+            text_utf16.as_ptr()
+        };
+        let desc = DwriteGlyphRunDescription {
+            locale_name: locale.as_ptr(),
+            string: str_ptr,
+            string_length: *str_len,
+            cluster_map: cluster_map.as_ptr(),
+            text_position: *text_pos,
+        };
+        let hr = unsafe {
+            draw_glyph_run(
+                renderer,
+                client_drawing_context,
+                *bx,
+                *by,
+                0,
+                &run,
+                &desc,
+                ptr::null_mut(),
+            )
+        };
+        if hr < 0 {
+            final_hr = hr;
+            break;
+        }
+    }
+    unsafe { dw_release_impl(face_obj.cast()) };
+    final_hr
+}
+
+unsafe fn dw_tl_get_line_metrics_impl(
+    this: *mut c_void,
+    line_metrics: *mut DwriteLineMetrics,
+    max_line_count: u32,
+    actual_line_count: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(actual_line_count) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        let computed = tl.ensure_computed();
+        let count = computed.lines.len() as u32;
+        unsafe { ptr::write_unaligned(actual_line_count, count) };
+        if count == 0 {
+            return S_OK;
+        }
+        if !is_valid_guest_mut_ptr(line_metrics) || max_line_count < count {
+            return E_NOT_SUFFICIENT_BUFFER;
+        }
+        for (idx, line) in computed.lines.iter().enumerate() {
+            let lm = DwriteLineMetrics {
+                length: line.utf16_len,
+                trailing_whitespace_length: line.trailing_ws_utf16,
+                newline_length: line.newline_utf16,
+                height: line.height,
+                baseline: line.baseline,
+                is_trimmed: 0,
+            };
+            unsafe { ptr::write_unaligned(line_metrics.add(idx), lm) };
+        }
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_metrics_impl(this: *mut c_void, text_metrics: *mut DwriteTextMetrics) -> i32 {
+    if !is_valid_guest_mut_ptr(text_metrics) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        let computed = tl.ensure_computed();
+        unsafe { ptr::write_unaligned(text_metrics, computed.text_metrics) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_overhang_metrics_impl(
+    this: *mut c_void,
+    overhangs: *mut DwriteOverhangMetrics,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(overhangs) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        let computed = tl.ensure_computed();
+        unsafe { ptr::write_unaligned(overhangs, computed.overhang_metrics) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_get_cluster_metrics_impl(
+    this: *mut c_void,
+    cluster_metrics: *mut DwriteClusterMetrics,
+    max_cluster_count: u32,
+    actual_cluster_count: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(actual_cluster_count) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        let computed = tl.ensure_computed();
+        let count = computed.clusters.len() as u32;
+        unsafe { ptr::write_unaligned(actual_cluster_count, count) };
+        if count == 0 {
+            return S_OK;
+        }
+        if !is_valid_guest_mut_ptr(cluster_metrics) || max_cluster_count < count {
+            return E_NOT_SUFFICIENT_BUFFER;
+        }
+        for (idx, c) in computed.clusters.iter().enumerate() {
+            let flags = u16::from(c.can_wrap_after)
+                | (u16::from(c.is_whitespace) << 1)
+                | (u16::from(c.is_newline) << 2);
+            let cm = DwriteClusterMetrics {
+                width: c.width,
+                length: c.utf16_len,
+                flags,
+            };
+            unsafe { ptr::write_unaligned(cluster_metrics.add(idx), cm) };
+        }
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_determine_min_width_impl(this: *mut c_void, min_width: *mut f32) -> i32 {
+    if !is_valid_guest_mut_ptr(min_width) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        let computed = tl.ensure_computed();
+        unsafe { ptr::write_unaligned(min_width, computed.min_width) };
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_hit_test_point_impl(
+    this: *mut c_void,
+    point_x: f32,
+    point_y: f32,
+    is_trailing_hit: *mut i32,
+    is_inside: *mut i32,
+    hit_metrics: *mut DwriteHitTestMetrics,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(is_trailing_hit)
+        || !is_valid_guest_mut_ptr(is_inside)
+        || !is_valid_guest_mut_ptr(hit_metrics)
+    {
+        return E_POINTER;
+    }
+    if !point_x.is_finite() || !point_y.is_finite() {
+        return E_INVALIDARG;
+    }
+    with_layout(this, |tl| {
+        let text_len = tl.text_utf16.len() as u32;
+        let computed = tl.ensure_computed();
+        let line_idx = computed
+            .lines
+            .iter()
+            .position(|l| point_y < l.top + l.height)
+            .unwrap_or_else(|| computed.lines.len().saturating_sub(1));
+        let line = &computed.lines[line_idx];
+        let inside_y = point_y >= line.top && point_y <= line.top + line.height;
+        let inside_x = point_x >= line.left && point_x <= line.left + line.full_width;
+        unsafe { ptr::write_unaligned(is_inside, i32::from(inside_x && inside_y)) };
+
+        // Collect non-newline clusters on this line.
+        let non_nl_end = if line.newline_utf16 > 0 && line.cluster_end > line.cluster_start {
+            line.cluster_end - 1
+        } else {
+            line.cluster_end
+        };
+        if non_nl_end == line.cluster_start {
+            unsafe {
+                ptr::write_unaligned(is_trailing_hit, 0);
+                ptr::write_unaligned(
+                    hit_metrics,
+                    DwriteHitTestMetrics {
+                        text_position: line.utf16_start.min(text_len),
+                        length: 0,
+                        left: line.left,
+                        top: line.top,
+                        width: 0.0,
+                        height: line.height,
+                        bidi_level: 0,
+                        is_text: 1,
+                        is_trimmed: 0,
+                    },
+                );
+            }
+            return S_OK;
+        }
+
+        let slice = &computed.clusters[line.cluster_start..non_nl_end];
+        let mut chosen = slice.len() - 1;
+        for (i, c) in slice.iter().enumerate() {
+            if point_x < c.left + c.width {
+                chosen = i;
+                break;
+            }
+        }
+        let c = &slice[chosen];
+        let trailing = point_x >= c.left + c.width * 0.5;
+        unsafe {
+            ptr::write_unaligned(is_trailing_hit, i32::from(trailing));
+            ptr::write_unaligned(
+                hit_metrics,
+                DwriteHitTestMetrics {
+                    text_position: c.utf16_start,
+                    length: u32::from(c.utf16_len),
+                    left: c.left,
+                    top: line.top,
+                    width: c.width,
+                    height: line.height,
+                    bidi_level: 0,
+                    is_text: 1,
+                    is_trimmed: 0,
+                },
+            );
+        }
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+unsafe fn dw_tl_hit_test_text_pos_impl(
+    this: *mut c_void,
+    text_position: u32,
+    is_trailing_hit: i32,
+    point_x: *mut f32,
+    point_y: *mut f32,
+    hit_metrics: *mut DwriteHitTestMetrics,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(point_x)
+        || !is_valid_guest_mut_ptr(point_y)
+        || !is_valid_guest_mut_ptr(hit_metrics)
+    {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        let text_len = tl.text_utf16.len() as u32;
+        let computed = tl.ensure_computed();
+        if computed.clusters.is_empty() || text_position >= text_len {
+            let last_line = computed.lines.last().expect("at least one line");
+            let x = last_line.left + last_line.full_width;
+            unsafe {
+                ptr::write_unaligned(point_x, x);
+                ptr::write_unaligned(point_y, last_line.top);
+                ptr::write_unaligned(
+                    hit_metrics,
+                    DwriteHitTestMetrics {
+                        text_position: text_len,
+                        length: 0,
+                        left: x,
+                        top: last_line.top,
+                        width: 0.0,
+                        height: last_line.height,
+                        bidi_level: 0,
+                        is_text: 1,
+                        is_trimmed: 0,
+                    },
+                );
+            }
+            return S_OK;
+        }
+
+        for line in &computed.lines {
+            for c in &computed.clusters[line.cluster_start..line.cluster_end] {
+                let c_end = c.utf16_start + u32::from(c.utf16_len);
+                if text_position >= c.utf16_start && text_position < c_end {
+                    let x = if is_trailing_hit != 0 {
+                        c.left + c.width
+                    } else {
+                        c.left
+                    };
+                    unsafe {
+                        ptr::write_unaligned(point_x, x);
+                        ptr::write_unaligned(point_y, line.top);
+                        ptr::write_unaligned(
+                            hit_metrics,
+                            DwriteHitTestMetrics {
+                                text_position: c.utf16_start,
+                                length: u32::from(c.utf16_len),
+                                left: c.left,
+                                top: line.top,
+                                width: c.width,
+                                height: line.height,
+                                bidi_level: 0,
+                                is_text: 1,
+                                is_trimmed: 0,
+                            },
+                        );
+                    }
+                    return S_OK;
+                }
+            }
+        }
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_tl_hit_test_text_range_impl(
+    this: *mut c_void,
+    text_position: u32,
+    text_length: u32,
+    origin_x: f32,
+    origin_y: f32,
+    hit_metrics: *mut DwriteHitTestMetrics,
+    max_count: u32,
+    actual_count: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(actual_count) {
+        return E_POINTER;
+    }
+    with_layout(this, |tl| {
+        let computed = tl.ensure_computed();
+        let range_start = text_position;
+        let range_end = text_position.saturating_add(text_length);
+        let mut boxes = Vec::new();
+        for line in &computed.lines {
+            let line_end = line.utf16_start + line.utf16_len;
+            let ov_start = range_start.max(line.utf16_start);
+            let ov_end = range_end.min(line_end);
+            if ov_start >= ov_end && !(text_length == 0 && range_start == line.utf16_start) {
+                continue;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for c in &computed.clusters[line.cluster_start..line.cluster_end] {
+                let c_end = c.utf16_start + u32::from(c.utf16_len);
+                if c_end > ov_start && c.utf16_start < ov_end {
+                    min_x = min_x.min(c.left);
+                    max_x = max_x.max(c.left + c.width);
+                }
+            }
+            let (left, width) = if min_x.is_finite() {
+                (min_x, (max_x - min_x).max(0.0))
+            } else {
+                (line.left, 0.0)
+            };
+            boxes.push(DwriteHitTestMetrics {
+                text_position: ov_start,
+                length: ov_end.saturating_sub(ov_start),
+                left: origin_x + left,
+                top: origin_y + line.top,
+                width,
+                height: line.height,
+                bidi_level: 0,
+                is_text: 1,
+                is_trimmed: 0,
+            });
+        }
+
+        let count = boxes.len() as u32;
+        unsafe { ptr::write_unaligned(actual_count, count) };
+        if count == 0 {
+            return S_OK;
+        }
+        if !is_valid_guest_mut_ptr(hit_metrics) || max_count < count {
+            return E_NOT_SUFFICIENT_BUFFER;
+        }
+        for (idx, b) in boxes.into_iter().enumerate() {
+            unsafe { ptr::write_unaligned(hit_metrics.add(idx), b) };
+        }
+        S_OK
+    })
+    .unwrap_or(E_INVALIDARG)
+}
+
+dwrite_com_fn!(dw_tl_set_max_width(this: *mut c_void, w: f32) -> i32 => dw_tl_set_max_width_impl);
+dwrite_com_fn!(dw_tl_set_max_height(this: *mut c_void, h: f32) -> i32 => dw_tl_set_max_height_impl);
+dwrite_com_fn!(dw_tl_set_font_collection(this: *mut c_void, fc: *mut c_void, r: DwriteTextRange) -> i32 => dw_tl_set_font_collection_impl);
+dwrite_com_fn!(dw_tl_set_family_name(this: *mut c_void, n: *const u16, r: DwriteTextRange) -> i32 => dw_tl_set_family_name_impl);
+dwrite_com_fn!(dw_tl_set_weight(this: *mut c_void, w: u32, r: DwriteTextRange) -> i32 => dw_tl_set_weight_impl);
+dwrite_com_fn!(dw_tl_set_style(this: *mut c_void, st: u32, r: DwriteTextRange) -> i32 => dw_tl_set_style_impl);
+dwrite_com_fn!(dw_tl_set_stretch(this: *mut c_void, sr: u32, r: DwriteTextRange) -> i32 => dw_tl_set_stretch_impl);
+dwrite_com_fn!(dw_tl_set_size(this: *mut c_void, sz: f32, r: DwriteTextRange) -> i32 => dw_tl_set_size_impl);
+dwrite_com_fn!(dw_tl_set_underline(this: *mut c_void, u: i32, r: DwriteTextRange) -> i32 => dw_tl_set_underline_impl);
+dwrite_com_fn!(dw_tl_set_strikethrough(this: *mut c_void, s: i32, r: DwriteTextRange) -> i32 => dw_tl_set_strikethrough_impl);
+dwrite_com_fn!(dw_tl_set_noop_obj(this: *mut c_void, o: *mut c_void, r: DwriteTextRange) -> i32 => dw_tl_set_noop_obj_impl);
+dwrite_com_fn!(dw_tl_set_locale(this: *mut c_void, n: *const u16, r: DwriteTextRange) -> i32 => dw_tl_set_locale_impl);
+dwrite_com_fn!(dw_tl_get_max_width(this: *mut c_void) -> f32 => dw_tl_get_max_width_impl);
+dwrite_com_fn!(dw_tl_get_max_height(this: *mut c_void) -> f32 => dw_tl_get_max_height_impl);
+dwrite_com_fn!(dw_tl_get_font_collection(this: *mut c_void, p: u32, pp: *mut *mut c_void, r: *mut DwriteTextRange) -> i32 => dw_tl_get_font_collection_impl);
+dwrite_com_fn!(dw_tl_get_family_len(this: *mut c_void, p: u32, l: *mut u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_family_len_impl);
+dwrite_com_fn!(dw_tl_get_family_name(this: *mut c_void, p: u32, b: *mut u16, s: u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_family_name_impl);
+dwrite_com_fn!(dw_tl_get_weight(this: *mut c_void, p: u32, o: *mut u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_weight_impl);
+dwrite_com_fn!(dw_tl_get_style(this: *mut c_void, p: u32, o: *mut u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_style_impl);
+dwrite_com_fn!(dw_tl_get_stretch(this: *mut c_void, p: u32, o: *mut u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_stretch_impl);
+dwrite_com_fn!(dw_tl_get_size(this: *mut c_void, p: u32, o: *mut f32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_size_impl);
+dwrite_com_fn!(dw_tl_get_underline(this: *mut c_void, p: u32, o: *mut i32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_underline_impl);
+dwrite_com_fn!(dw_tl_get_strikethrough(this: *mut c_void, p: u32, o: *mut i32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_strikethrough_impl);
+dwrite_com_fn!(dw_tl_get_null_obj(this: *mut c_void, p: u32, pp: *mut *mut c_void, r: *mut DwriteTextRange) -> i32 => dw_tl_get_null_obj_impl);
+dwrite_com_fn!(dw_tl_get_locale_len(this: *mut c_void, p: u32, l: *mut u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_locale_len_impl);
+dwrite_com_fn!(dw_tl_get_locale_name(this: *mut c_void, p: u32, b: *mut u16, s: u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_locale_name_impl);
+dwrite_com_fn!(dw_tl_draw(this: *mut c_void, c: *mut c_void, r: *mut c_void, x: f32, y: f32) -> i32 => dw_tl_draw_impl);
+dwrite_com_fn!(dw_tl_get_line_metrics(this: *mut c_void, lm: *mut DwriteLineMetrics, mc: u32, ac: *mut u32) -> i32 => dw_tl_get_line_metrics_impl);
+dwrite_com_fn!(dw_tl_get_metrics(this: *mut c_void, tm: *mut DwriteTextMetrics) -> i32 => dw_tl_get_metrics_impl);
+dwrite_com_fn!(dw_tl_get_overhang_metrics(this: *mut c_void, om: *mut DwriteOverhangMetrics) -> i32 => dw_tl_get_overhang_metrics_impl);
+dwrite_com_fn!(dw_tl_get_cluster_metrics(this: *mut c_void, cm: *mut DwriteClusterMetrics, mc: u32, ac: *mut u32) -> i32 => dw_tl_get_cluster_metrics_impl);
+dwrite_com_fn!(dw_tl_determine_min_width(this: *mut c_void, mw: *mut f32) -> i32 => dw_tl_determine_min_width_impl);
+dwrite_com_fn!(dw_tl_hit_test_point(this: *mut c_void, x: f32, y: f32, tr: *mut i32, ins: *mut i32, hm: *mut DwriteHitTestMetrics) -> i32 => dw_tl_hit_test_point_impl);
+dwrite_com_fn!(dw_tl_hit_test_text_pos(this: *mut c_void, tp: u32, tr: i32, x: *mut f32, y: *mut f32, hm: *mut DwriteHitTestMetrics) -> i32 => dw_tl_hit_test_text_pos_impl);
+dwrite_com_fn!(dw_tl_hit_test_text_range(this: *mut c_void, tp: u32, tl: u32, ox: f32, oy: f32, hm: *mut DwriteHitTestMetrics, mc: u32, ac: *mut u32) -> i32 => dw_tl_hit_test_text_range_impl);
+
+// ---- COM Vtables ----
+
+fn factory_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 40]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        let ni = dw_not_impl as *const () as usize;
+        [
+            dw_query_interface as *const () as usize, // 0 QueryInterface
+            dw_add_ref as *const () as usize,         // 1 AddRef
+            dw_release as *const () as usize,         // 2 Release
+            dw_factory_get_sys_collection as *const () as usize, // 3 GetSystemFontCollection
+            ni,                                       // 4 CreateCustomFontCollection
+            ni,                                       // 5 RegisterFontCollectionLoader
+            ni,                                       // 6 UnregisterFontCollectionLoader
+            dw_factory_create_font_file_ref as *const () as usize, // 7 CreateFontFileReference
+            dw_factory_create_custom_font_file_ref as *const () as usize, // 8 CreateCustomFontFileReference
+            dw_factory_create_font_face as *const () as usize,            // 9 CreateFontFace
+            dw_factory_create_rendering_params as *const () as usize, // 10 CreateRenderingParams
+            dw_factory_create_monitor_rendering_params as *const () as usize, // 11 CreateMonitorRenderingParams
+            dw_factory_create_custom_rendering_params as *const () as usize, // 12 CreateCustomRenderingParams
+            ni,                                                      // 13 RegisterFontFileLoader
+            ni,                                                      // 14 UnregisterFontFileLoader
+            dw_factory_create_text_format as *const () as usize,     // 15 CreateTextFormat
+            dw_factory_create_typography as *const () as usize,      // 16 CreateTypography
+            ni,                                                      // 17 GetGdiInterop
+            dw_factory_create_text_layout as *const () as usize,     // 18 CreateTextLayout
+            dw_factory_create_gdi_text_layout as *const () as usize, // 19 CreateGdiCompatibleTextLayout
+            dw_factory_create_ellipsis as *const () as usize, // 20 CreateEllipsisTrimmingSign
+            ni,                                               // 21 CreateTextAnalyzer
+            ni,                                               // 22 CreateNumberSubstitution
+            ni,                                               // 23 CreateGlyphRunAnalysis
+            ni,                                               // 24 Factory1::GetEudcFontCollection
+            ni, // 25 Factory1::CreateCustomRenderingParams
+            ni, // 26 Factory2::GetSystemFontFallback
+            ni, // 27 Factory2::CreateFontFallbackBuilder
+            ni, // 28 Factory2::TranslateColorGlyphRun
+            ni, // 29 Factory2::CreateCustomRenderingParams
+            ni, // 30 Factory2::CreateGlyphRunAnalysis
+            ni, // 31 Factory3::CreateGlyphRunAnalysis
+            ni, // 32 Factory3::CreateCustomRenderingParams
+            ni, // 33 Factory3::CreateFontFaceReference
+            ni, // 34 Factory3::CreateFontFaceReference
+            ni, // 35 Factory3::GetSystemFontSet
+            ni, // 36 Factory3::CreateFontSetBuilder
+            ni, // 37 Factory3::CreateFontCollectionFromFontSet
+            dw_factory3_get_sys_collection as *const () as usize, // 38 Factory3::GetSystemFontCollection
+            ni, // 39 Factory3::GetFontDownloadQueue
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_collection_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 7]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,       // 0
+            dw_add_ref as *const () as usize,               // 1
+            dw_release as *const () as usize,               // 2
+            dw_fc_get_family_count as *const () as usize,   // 3 GetFontFamilyCount
+            dw_fc_get_family as *const () as usize,         // 4 GetFontFamily
+            dw_fc_find_family_name as *const () as usize,   // 5 FindFamilyName
+            dw_fc_get_font_from_face as *const () as usize, // 6 GetFontFromFontFace
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_list_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 6]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,   // 0
+            dw_add_ref as *const () as usize,           // 1
+            dw_release as *const () as usize,           // 2
+            dw_fl_get_collection as *const () as usize, // 3 GetFontCollection
+            dw_fl_get_font_count as *const () as usize, // 4 GetFontCount
+            dw_fl_get_font as *const () as usize,       // 5 GetFont
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_family_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 9]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,             // 0
+            dw_add_ref as *const () as usize,                     // 1
+            dw_release as *const () as usize,                     // 2
+            dw_fl_get_collection as *const () as usize,           // 3 GetFontCollection
+            dw_fl_get_font_count as *const () as usize,           // 4 GetFontCount
+            dw_fl_get_font as *const () as usize,                 // 5 GetFont
+            dw_fam_get_family_names as *const () as usize,        // 6 GetFamilyNames
+            dw_fam_get_first_matching_font as *const () as usize, // 7 GetFirstMatchingFont
+            dw_fam_get_matching_fonts as *const () as usize,      // 8 GetMatchingFonts
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 14]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,       // 0
+            dw_add_ref as *const () as usize,               // 1
+            dw_release as *const () as usize,               // 2
+            dw_font_get_family as *const () as usize,       // 3 GetFontFamily
+            dw_font_get_weight as *const () as usize,       // 4 GetWeight
+            dw_font_get_stretch as *const () as usize,      // 5 GetStretch
+            dw_font_get_style as *const () as usize,        // 6 GetStyle
+            dw_font_is_symbol as *const () as usize,        // 7 IsSymbolFont
+            dw_font_get_face_names as *const () as usize,   // 8 GetFaceNames
+            dw_font_get_info_strings as *const () as usize, // 9 GetInformationalStrings
+            dw_font_get_simulations as *const () as usize,  // 10 GetSimulations
+            dw_font_get_metrics as *const () as usize,      // 11 GetMetrics
+            dw_font_has_character as *const () as usize,    // 12 HasCharacter
+            dw_font_create_font_face as *const () as usize, // 13 CreateFontFace
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn localized_strings_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 9]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,   // 0
+            dw_add_ref as *const () as usize,           // 1
+            dw_release as *const () as usize,           // 2
+            dw_ls_get_count as *const () as usize,      // 3 GetCount
+            dw_ls_find_locale as *const () as usize,    // 4 FindLocaleName
+            dw_ls_get_locale_len as *const () as usize, // 5 GetLocaleNameLength
+            dw_ls_get_locale as *const () as usize,     // 6 GetLocaleName
+            dw_ls_get_string_len as *const () as usize, // 7 GetStringLength
+            dw_ls_get_string as *const () as usize,     // 8 GetString
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_file_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 6]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize, // 0
+            dw_add_ref as *const () as usize,         // 1
+            dw_release as *const () as usize,         // 2
+            dw_ff_get_ref_key as *const () as usize,  // 3 GetReferenceKey
+            dw_ff_get_loader as *const () as usize,   // 4 GetLoader
+            dw_ff_analyze as *const () as usize,      // 5 Analyze
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_file_loader_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 4]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,   // 0
+            dw_add_ref as *const () as usize,           // 1
+            dw_release as *const () as usize,           // 2
+            dw_ffl_create_stream as *const () as usize, // 3 CreateStreamFromKey
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_face_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 18]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,               // 0
+            dw_add_ref as *const () as usize,                       // 1
+            dw_release as *const () as usize,                       // 2
+            dw_face_get_type as *const () as usize,                 // 3 GetType
+            dw_face_get_files as *const () as usize,                // 4 GetFiles
+            dw_face_get_index as *const () as usize,                // 5 GetIndex
+            dw_face_get_simulations as *const () as usize,          // 6 GetSimulations
+            dw_face_is_symbol as *const () as usize,                // 7 IsSymbolFont
+            dw_face_get_metrics as *const () as usize,              // 8 GetMetrics
+            dw_face_get_glyph_count as *const () as usize,          // 9 GetGlyphCount
+            dw_face_get_design_glyph_metrics as *const () as usize, // 10 GetDesignGlyphMetrics
+            dw_face_get_glyph_indices as *const () as usize,        // 11 GetGlyphIndices
+            dw_face_try_get_font_table as *const () as usize,       // 12 TryGetFontTable
+            dw_face_release_font_table as *const () as usize,       // 13 ReleaseFontTable
+            dw_not_impl as *const () as usize,                      // 14 GetGlyphRunOutline
+            dw_face_get_rec_rendering_mode as *const () as usize, // 15 GetRecommendedRenderingMode
+            dw_face_get_gdi_metrics as *const () as usize,        // 16 GetGdiCompatibleMetrics
+            dw_face_get_gdi_glyph_metrics as *const () as usize,  // 17 GetGdiCompatibleGlyphMetrics
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn rendering_params_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 8]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,
+            dw_add_ref as *const () as usize,
+            dw_release as *const () as usize,
+            dw_rp_get_gamma as *const () as usize,
+            dw_rp_get_contrast as *const () as usize,
+            dw_rp_get_cleartype as *const () as usize,
+            dw_rp_get_geom as *const () as usize,
+            dw_rp_get_mode as *const () as usize,
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn typography_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 6]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,
+            dw_add_ref as *const () as usize,
+            dw_release as *const () as usize,
+            dw_typo_add_feature as *const () as usize,
+            dw_typo_get_count as *const () as usize,
+            dw_typo_get_feature as *const () as usize,
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn inline_object_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 7]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,
+            dw_add_ref as *const () as usize,
+            dw_release as *const () as usize,
+            dw_io_draw as *const () as usize,
+            dw_io_get_metrics as *const () as usize,
+            dw_io_get_overhang as *const () as usize,
+            dw_io_get_break_cond as *const () as usize,
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn text_format_slots() -> [usize; 28] {
+    [
+        dw_query_interface as *const () as usize,        // 0
+        dw_add_ref as *const () as usize,                // 1
+        dw_release as *const () as usize,                // 2
+        dw_tf_set_text_align as *const () as usize,      // 3 SetTextAlignment
+        dw_tf_set_para_align as *const () as usize,      // 4 SetParagraphAlignment
+        dw_tf_set_word_wrap as *const () as usize,       // 5 SetWordWrapping
+        dw_tf_set_reading_dir as *const () as usize,     // 6 SetReadingDirection
+        dw_tf_set_flow_dir as *const () as usize,        // 7 SetFlowDirection
+        dw_tf_set_tab_stop as *const () as usize,        // 8 SetIncrementalTabStop
+        dw_tf_set_trimming as *const () as usize,        // 9 SetTrimming
+        dw_tf_set_line_spacing as *const () as usize,    // 10 SetLineSpacing
+        dw_tf_get_text_align as *const () as usize,      // 11 GetTextAlignment
+        dw_tf_get_para_align as *const () as usize,      // 12 GetParagraphAlignment
+        dw_tf_get_word_wrap as *const () as usize,       // 13 GetWordWrapping
+        dw_tf_get_reading_dir as *const () as usize,     // 14 GetReadingDirection
+        dw_tf_get_flow_dir as *const () as usize,        // 15 GetFlowDirection
+        dw_tf_get_tab_stop as *const () as usize,        // 16 GetIncrementalTabStop
+        dw_tf_get_trimming as *const () as usize,        // 17 GetTrimming
+        dw_tf_get_line_spacing as *const () as usize,    // 18 GetLineSpacing
+        dw_tf_get_font_collection as *const () as usize, // 19 GetFontCollection
+        dw_tf_get_family_len as *const () as usize,      // 20 GetFontFamilyNameLength
+        dw_tf_get_family_name as *const () as usize,     // 21 GetFontFamilyName
+        dw_tf_get_weight as *const () as usize,          // 22 GetFontWeight
+        dw_tf_get_style as *const () as usize,           // 23 GetFontStyle
+        dw_tf_get_stretch as *const () as usize,         // 24 GetFontStretch
+        dw_tf_get_size as *const () as usize,            // 25 GetFontSize
+        dw_tf_get_locale_len as *const () as usize,      // 26 GetLocaleNameLength
+        dw_tf_get_locale_name as *const () as usize,     // 27 GetLocaleName
+    ]
+}
+
+fn text_format_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 28]> = OnceLock::new();
+    let table = VTABLE.get_or_init(text_format_slots);
+    table.as_ptr().cast()
+}
+
+fn text_layout_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 67]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        let base = text_format_slots();
+        let mut t = [0usize; 67];
+        t[..28].copy_from_slice(&base);
+        t[28] = dw_tl_set_max_width as *const () as usize; // 28 SetMaxWidth
+        t[29] = dw_tl_set_max_height as *const () as usize; // 29 SetMaxHeight
+        t[30] = dw_tl_set_font_collection as *const () as usize; // 30 SetFontCollection
+        t[31] = dw_tl_set_family_name as *const () as usize; // 31 SetFontFamilyName
+        t[32] = dw_tl_set_weight as *const () as usize; // 32 SetFontWeight
+        t[33] = dw_tl_set_style as *const () as usize; // 33 SetFontStyle
+        t[34] = dw_tl_set_stretch as *const () as usize; // 34 SetFontStretch
+        t[35] = dw_tl_set_size as *const () as usize; // 35 SetFontSize
+        t[36] = dw_tl_set_underline as *const () as usize; // 36 SetUnderline
+        t[37] = dw_tl_set_strikethrough as *const () as usize; // 37 SetStrikethrough
+        t[38] = dw_tl_set_noop_obj as *const () as usize; // 38 SetDrawingEffect
+        t[39] = dw_tl_set_noop_obj as *const () as usize; // 39 SetInlineObject
+        t[40] = dw_tl_set_noop_obj as *const () as usize; // 40 SetTypography
+        t[41] = dw_tl_set_locale as *const () as usize; // 41 SetLocaleName
+        t[42] = dw_tl_get_max_width as *const () as usize; // 42 GetMaxWidth
+        t[43] = dw_tl_get_max_height as *const () as usize; // 43 GetMaxHeight
+        t[44] = dw_tl_get_font_collection as *const () as usize; // 44 GetFontCollection
+        t[45] = dw_tl_get_family_len as *const () as usize; // 45 GetFontFamilyNameLength
+        t[46] = dw_tl_get_family_name as *const () as usize; // 46 GetFontFamilyName
+        t[47] = dw_tl_get_weight as *const () as usize; // 47 GetFontWeight
+        t[48] = dw_tl_get_style as *const () as usize; // 48 GetFontStyle
+        t[49] = dw_tl_get_stretch as *const () as usize; // 49 GetFontStretch
+        t[50] = dw_tl_get_size as *const () as usize; // 50 GetFontSize
+        t[51] = dw_tl_get_underline as *const () as usize; // 51 GetUnderline
+        t[52] = dw_tl_get_strikethrough as *const () as usize; // 52 GetStrikethrough
+        t[53] = dw_tl_get_null_obj as *const () as usize; // 53 GetDrawingEffect
+        t[54] = dw_tl_get_null_obj as *const () as usize; // 54 GetInlineObject
+        t[55] = dw_tl_get_null_obj as *const () as usize; // 55 GetTypography
+        t[56] = dw_tl_get_locale_len as *const () as usize; // 56 GetLocaleNameLength
+        t[57] = dw_tl_get_locale_name as *const () as usize; // 57 GetLocaleName
+        t[58] = dw_tl_draw as *const () as usize; // 58 Draw
+        t[59] = dw_tl_get_line_metrics as *const () as usize; // 59 GetLineMetrics
+        t[60] = dw_tl_get_metrics as *const () as usize; // 60 GetMetrics
+        t[61] = dw_tl_get_overhang_metrics as *const () as usize; // 61 GetOverhangMetrics
+        t[62] = dw_tl_get_cluster_metrics as *const () as usize; // 62 GetClusterMetrics
+        t[63] = dw_tl_determine_min_width as *const () as usize; // 63 DetermineMinWidth
+        t[64] = dw_tl_hit_test_point as *const () as usize; // 64 HitTestPoint
+        t[65] = dw_tl_hit_test_text_pos as *const () as usize; // 65 HitTestTextPosition
+        t[66] = dw_tl_hit_test_text_range as *const () as usize; // 66 HitTestTextRange
+        t
+    });
+    table.as_ptr().cast()
+}
+
+// ---- `dwrite.dll` Export Entrypoint ----
+
+unsafe fn dwrite_create_factory_core(
+    factory_type: u32,
+    iid: *const Guid,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_factory) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_factory, ptr::null_mut()) };
+    if factory_type > DWRITE_FACTORY_TYPE_ISOLATED {
+        return E_INVALIDARG;
+    }
+    let Some(req_iid) = (unsafe { read_guid_unaligned(iid) }) else {
+        return E_INVALIDARG;
+    };
+    if req_iid != IID_IUNKNOWN
+        && req_iid != IID_IDWRITE_FACTORY
+        && req_iid != IID_IDWRITE_FACTORY1
+        && req_iid != IID_IDWRITE_FACTORY2
+        && req_iid != IID_IDWRITE_FACTORY3
+    {
+        return E_NOINTERFACE;
+    }
+    let factory = alloc_dwrite_com(DWritePayload::Factory);
+    unsafe { ptr::write_unaligned(pp_factory, factory.cast()) };
+    S_OK
+}
+
+/// HLE implementation of `dwrite.dll!DWriteCreateFactory`.
+///
+/// # Safety
+/// `iid` and `pp_factory` must point to valid guest memory when non-null.
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn hle_dwrite_create_factory(
+    factory_type: u32,
+    iid: *const Guid,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    unsafe { dwrite_create_factory_core(factory_type, iid, pp_factory) }
+}
+
+/// HLE implementation of `dwrite.dll!DWriteCreateFactory`.
+///
+/// # Safety
+/// `iid` and `pp_factory` must point to valid guest memory when non-null.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "system" fn hle_dwrite_create_factory(
+    factory_type: u32,
+    iid: *const Guid,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    unsafe { dwrite_create_factory_core(factory_type, iid, pp_factory) }
+}
+
+/// Resolves an exported `dwrite.dll` function pointer (`u64`) by symbol name.
+#[must_use]
+pub fn lookup_export(sym: &str) -> Option<u64> {
+    match sym {
+        "DWriteCreateFactory" => Some(hle_dwrite_create_factory as *const () as usize as u64),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::VfsRouter;
+    use crate::win64_os_ext::{lock_global_os_ext_for_test, lookup_win64_os_export};
+
+    unsafe fn vslot<T: Copy>(obj: *mut c_void, idx: usize) -> T {
+        let vtbl = unsafe { *obj.cast::<*const *const c_void>() };
+        unsafe { std::mem::transmute_copy(&*vtbl.add(idx)) }
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_wide_z(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    /// Builds a deterministic valid TrueType `.ttf` byte blob with `head`, `hhea`, `maxp`,
+    /// `OS/2` (v4), `post`, `name` (UTF-16BE family/subfamily/full), `cmap` (format 4 + format 12
+    /// including supplementary emoji U+1F600), and `hmtx` (including repeated last-metric tail).
+    fn build_synthetic_ttf(family: &str, subfamily: &str, weight: u16, italic: bool) -> Vec<u8> {
+        // 6 glyphs:
+        // 0: .notdef (adv 500)
+        // 1: ' ' (adv 300)
+        // 2: 'A' (adv 700)
+        // 3: 'B' (adv 600)
+        // 4: U+1F600 (adv 900)
+        // 5: 'W' (adv 900, uses repeated last-entry tail in hmtx!)
+        let num_glyphs: u16 = 6;
+        let num_h_metrics: u16 = 5;
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm = 1000
+        head[36..38].copy_from_slice(&0i16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-250i16).to_be_bytes());
+        head[40..42].copy_from_slice(&900i16.to_be_bytes());
+        head[42..44].copy_from_slice(&850i16.to_be_bytes());
+        let mac_style = u16::from(weight >= 700) | (u16::from(italic) << 1);
+        head[44..46].copy_from_slice(&mac_style.to_be_bytes());
+        head[50..52].copy_from_slice(&0i16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&850i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-250i16).to_be_bytes());
+        hhea[8..10].copy_from_slice(&100i16.to_be_bytes());
+        hhea[10..12].copy_from_slice(&900u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_h_metrics.to_be_bytes());
+
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[26..28].copy_from_slice(&60i16.to_be_bytes());
+        os2[28..30].copy_from_slice(&260i16.to_be_bytes());
+        let fs_sel = 0x0080u16 | u16::from(italic) | if weight >= 700 { 0x0020 } else { 0 };
+        os2[62..64].copy_from_slice(&fs_sel.to_be_bytes());
+        os2[68..70].copy_from_slice(&850i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-250i16).to_be_bytes());
+        os2[72..74].copy_from_slice(&100i16.to_be_bytes());
+        os2[74..76].copy_from_slice(&850u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&250u16.to_be_bytes());
+        os2[86..88].copy_from_slice(&520i16.to_be_bytes());
+        os2[88..90].copy_from_slice(&740i16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        post[8..10].copy_from_slice(&(-120i16).to_be_bytes());
+        post[10..12].copy_from_slice(&55i16.to_be_bytes());
+
+        // hmtx: 5 full entries + 1 lsb-only entry repeating adv=900
+        let mut hmtx = Vec::new();
+        for (adv, lsb) in [(500u16, 0i16), (300, 0), (700, 40), (600, 35), (900, 20)] {
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&lsb.to_be_bytes());
+        }
+        hmtx.extend_from_slice(&15i16.to_be_bytes()); // glyph 5 lsb, advance = 900
+
+        // name: UTF-16BE records for 1 (family), 2 (subfamily), 4 (full)
+        let full_str = format!("{family} {subfamily}");
+        let b1: Vec<u8> = family
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let b2: Vec<u8> = subfamily
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let b4: Vec<u8> = full_str
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&(6u16 + 36).to_be_bytes());
+        for (nid, len, off) in [
+            (1u16, b1.len() as u16, 0u16),
+            (2u16, b2.len() as u16, b1.len() as u16),
+            (4u16, b4.len() as u16, (b1.len() + b2.len()) as u16),
+        ] {
+            for v in [3u16, 1, 0x0409, nid, len, off] {
+                name.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        name.extend_from_slice(&b1);
+        name.extend_from_slice(&b2);
+        name.extend_from_slice(&b4);
+
+        // cmap subtable 0: Format 4 (BMP: ' '->1, 'A'..'B'->2..3, 'W'->5)
+        let mut sub4 = Vec::new();
+        let seg_count = 4u16; // [0x20], [0x41..0x42], [0x57], [0xFFFF]
+        let scx2 = seg_count * 2;
+        let sub4_len = 14 + usize::from(scx2) * 4 + 2;
+        sub4.extend_from_slice(&4u16.to_be_bytes());
+        sub4.extend_from_slice(&(sub4_len as u16).to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        sub4.extend_from_slice(&scx2.to_be_bytes());
+        sub4.extend_from_slice(&8u16.to_be_bytes());
+        sub4.extend_from_slice(&2u16.to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        for e in [0x0020u16, 0x0042, 0x0057, 0xFFFF] {
+            sub4.extend_from_slice(&e.to_be_bytes());
+        }
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        for s in [0x0020u16, 0x0041, 0x0057, 0xFFFF] {
+            sub4.extend_from_slice(&s.to_be_bytes());
+        }
+        for d in [1i16 - 0x20, 2 - 0x41, 5 - 0x57, 1] {
+            sub4.extend_from_slice(&d.to_be_bytes());
+        }
+        for _ in 0..seg_count {
+            sub4.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        // cmap subtable 1: Format 12 (includes BMP + U+1F600 -> glyph 4)
+        let groups: &[(u32, u32, u32)] = &[
+            (0x0020, 0x0020, 1),
+            (0x0041, 0x0042, 2),
+            (0x0057, 0x0057, 5),
+            (0x1F600, 0x1F600, 4),
+        ];
+        let sub12_len = 16 + groups.len() * 12;
+        let mut sub12 = Vec::with_capacity(sub12_len);
+        sub12.extend_from_slice(&12u16.to_be_bytes());
+        sub12.extend_from_slice(&0u16.to_be_bytes());
+        sub12.extend_from_slice(&(sub12_len as u32).to_be_bytes());
+        sub12.extend_from_slice(&0u32.to_be_bytes());
+        sub12.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+        for &(s, e, g) in groups {
+            sub12.extend_from_slice(&s.to_be_bytes());
+            sub12.extend_from_slice(&e.to_be_bytes());
+            sub12.extend_from_slice(&g.to_be_bytes());
+        }
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&2u16.to_be_bytes());
+        let off4 = 4u32 + 16;
+        let off12 = off4 + sub4.len() as u32;
+        for v in [3u16, 1] {
+            cmap.extend_from_slice(&v.to_be_bytes());
+        }
+        cmap.extend_from_slice(&off4.to_be_bytes());
+        for v in [3u16, 10] {
+            cmap.extend_from_slice(&v.to_be_bytes());
+        }
+        cmap.extend_from_slice(&off12.to_be_bytes());
+        cmap.extend_from_slice(&sub4);
+        cmap.extend_from_slice(&sub12);
+
+        (*assemble_sfnt_tables(&[
+            (*b"OS/2", &os2),
+            (*b"cmap", &cmap),
+            (*b"head", &head),
+            (*b"hhea", &hhea),
+            (*b"hmtx", &hmtx),
+            (*b"maxp", &maxp),
+            (*b"name", &name),
+            (*b"post", &post),
+        ]))
+        .clone()
+    }
+
+    #[test]
+    fn dwrite_sfnt_parser_and_malformed_bounds() {
+        let ttf = build_synthetic_ttf("TestFont", "Bold Italic", 700, true);
+        let parsed = parse_sfnt_font(Arc::new(ttf), 0).expect("valid synthetic ttf");
+        assert_eq!(parsed.units_per_em, 1000);
+        assert_eq!(parsed.metrics.ascent, 850);
+        assert_eq!(parsed.metrics.descent, 250);
+        assert_eq!(parsed.metrics.line_gap, 100);
+        assert_eq!(parsed.metrics.cap_height, 740);
+        assert_eq!(parsed.metrics.x_height, 520);
+        assert_eq!(parsed.metrics.underline_position, -120);
+        assert_eq!(parsed.metrics.underline_thickness, 55);
+        assert_eq!(parsed.metrics.strikethrough_position, 260);
+        assert_eq!(parsed.metrics.strikethrough_thickness, 60);
+        assert_eq!(parsed.weight, 700);
+        assert_eq!(parsed.style, DWRITE_FONT_STYLE_ITALIC);
+        assert_eq!(parsed.primary_family_name(), "TestFont");
+        assert_eq!(parsed.face_names[0].1, "Bold Italic");
+
+        // BMP + plane-1 emoji + repeated hmtx tail
+        assert_eq!(parsed.glyph_index(u32::from(b' ')), 1);
+        assert_eq!(parsed.glyph_index(u32::from(b'A')), 2);
+        assert_eq!(parsed.glyph_index(u32::from(b'B')), 3);
+        assert_eq!(parsed.glyph_index(0x1F600), 4);
+        assert_eq!(parsed.glyph_index(u32::from(b'W')), 5);
+        assert_eq!(parsed.h_metric(2), (700, 40));
+        assert_eq!(parsed.h_metric(5), (900, 15));
+
+        // Malformed / truncated / oversized SFNT inputs rejected without panic.
+        assert_eq!(
+            parse_sfnt_font(Arc::new(vec![]), 0).unwrap_err(),
+            DWRITE_E_FILEFORMAT
+        );
+        assert_eq!(
+            parse_sfnt_font(Arc::new(b"BAD!1234567890".to_vec()), 0).unwrap_err(),
+            DWRITE_E_FILEFORMAT
+        );
+        // Oversized numTables
+        let mut bad_tables = vec![0u8; 32];
+        bad_tables[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        bad_tables[4..6].copy_from_slice(&999u16.to_be_bytes());
+        assert_eq!(
+            parse_sfnt_font(Arc::new(bad_tables), 0).unwrap_err(),
+            DWRITE_E_FILEFORMAT
+        );
+        // Invalid ttcf face_index
+        let mut bad_ttc = vec![0u8; 20];
+        bad_ttc[0..4].copy_from_slice(b"ttcf");
+        bad_ttc[4..6].copy_from_slice(&1u16.to_be_bytes());
+        bad_ttc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            parse_sfnt_font(Arc::new(bad_ttc), 5).unwrap_err(),
+            DWRITE_E_FILEFORMAT
+        );
+    }
+
+    #[test]
+    fn dwrite_com_font_file_face_collection_and_text_layout() {
+        let _os_ext_guard = lock_global_os_ext_for_test();
+
+        assert!(lookup_win64_os_export("dwrite.dll", "DWriteCreateFactory").is_some());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "al_dwrite_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let ttf_bytes = build_synthetic_ttf("AnotherSynth", "Regular", 400, false);
+        std::fs::write(tmp_dir.join("synth.ttf"), &ttf_bytes).expect("write ttf");
+        let empty_dir = tmp_dir.join("empty_fonts");
+        std::fs::create_dir_all(&empty_dir).expect("create empty dir");
+
+        let vfs = Arc::new(VfsRouter::default());
+        vfs.mount_root("W:\\", &tmp_dir).expect("mount W:\\");
+        default_os_ext().wic.attach_vfs(vfs);
+
+        let initial_live = active_dwrite_object_count();
+
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateFactory =
+                unsafe extern "win64" fn(u32, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateFactory =
+                unsafe extern "system" fn(u32, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetSysColl = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetSysColl =
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void, i32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateFontFile = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateFontFile = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateFontFace = unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *const *mut c_void,
+                u32,
+                u32,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateFontFace = unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *const *mut c_void,
+                u32,
+                u32,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateTextFormat = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateTextFormat = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateTextLayout = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut c_void,
+                f32,
+                f32,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateTextLayout = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut c_void,
+                f32,
+                f32,
+                *mut *mut c_void,
+            ) -> i32;
+
+            let create_factory: FnCreateFactory = std::mem::transmute(
+                lookup_win64_os_export("dwrite.dll", "DWriteCreateFactory").unwrap() as usize,
+            );
+
+            // Unknown IID returns E_NOINTERFACE.
+            let mut bad_fac: *mut c_void = ptr::null_mut();
+            let bogus_iid = Guid::new(1, 2, 3, [4; 8]);
+            assert_eq!(create_factory(0, &bogus_iid, &mut bad_fac), E_NOINTERFACE);
+
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_factory(
+                    DWRITE_FACTORY_TYPE_SHARED,
+                    &IID_IDWRITE_FACTORY,
+                    &mut factory
+                ),
+                S_OK
+            );
+            assert!(!factory.is_null());
+
+            let rel_obj: FnRelease = vslot(factory, 2);
+            let get_sys_coll: FnGetSysColl = vslot(factory, 3);
+            let create_ff_ref: FnCreateFontFile = vslot(factory, 7);
+            let create_face: FnCreateFontFace = vslot(factory, 9);
+            let create_tf: FnCreateTextFormat = vslot(factory, 15);
+            let create_tl: FnCreateTextLayout = vslot(factory, 18);
+
+            // 1. FontFileReference + Analyze + FontFace + GetGlyphIndices + GetDesignGlyphMetrics + TryGetFontTable
+            let font_path = wide_z("W:\\synth.ttf");
+            let mut font_file: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_ff_ref(factory, font_path.as_ptr(), ptr::null(), &mut font_file),
+                S_OK
+            );
+            #[cfg(target_arch = "x86_64")]
+            type FnAnalyze = unsafe extern "win64" fn(
+                *mut c_void,
+                *mut i32,
+                *mut u32,
+                *mut u32,
+                *mut u32,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnAnalyze = unsafe extern "system" fn(
+                *mut c_void,
+                *mut i32,
+                *mut u32,
+                *mut u32,
+                *mut u32,
+            ) -> i32;
+            let analyze: FnAnalyze = vslot(font_file, 5);
+            let (mut sup, mut fft, mut fct, mut nf) = (0i32, 0u32, 0u32, 0u32);
+            assert_eq!(
+                analyze(font_file, &mut sup, &mut fft, &mut fct, &mut nf),
+                S_OK
+            );
+            assert_eq!(sup, 1);
+            assert_eq!(fft, DWRITE_FONT_FILE_TYPE_TRUETYPE);
+            assert_eq!(fct, DWRITE_FONT_FACE_TYPE_TRUETYPE);
+            assert_eq!(nf, 1);
+
+            let mut font_face: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_face(
+                    factory,
+                    DWRITE_FONT_FACE_TYPE_TRUETYPE,
+                    1,
+                    &font_file,
+                    0,
+                    0,
+                    &mut font_face
+                ),
+                S_OK
+            );
+            let _ = rel_obj(font_file);
+
+            #[cfg(target_arch = "x86_64")]
+            type FnGetGlyphIndices =
+                unsafe extern "win64" fn(*mut c_void, *const u32, u32, *mut u16) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetGlyphIndices =
+                unsafe extern "system" fn(*mut c_void, *const u32, u32, *mut u16) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetDesignMetrics = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut DwriteGlyphMetrics,
+                i32,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetDesignMetrics = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut DwriteGlyphMetrics,
+                i32,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnTryTable = unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                *mut *const c_void,
+                *mut u32,
+                *mut *mut c_void,
+                *mut i32,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnTryTable = unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *mut *const c_void,
+                *mut u32,
+                *mut *mut c_void,
+                *mut i32,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnRelTable = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnRelTable = unsafe extern "system" fn(*mut c_void, *mut c_void);
+
+            let get_gids: FnGetGlyphIndices = vslot(font_face, 11);
+            let get_dgm: FnGetDesignMetrics = vslot(font_face, 10);
+            let try_tbl: FnTryTable = vslot(font_face, 12);
+            let rel_tbl: FnRelTable = vslot(font_face, 13);
+
+            let cps = [u32::from(b'A'), u32::from(b'W'), 0x1F600];
+            let mut gids = [0u16; 3];
+            assert_eq!(
+                get_gids(font_face, cps.as_ptr(), 3, gids.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(gids, [2, 5, 4]);
+
+            let mut gms = [DwriteGlyphMetrics::default(); 3];
+            assert_eq!(
+                get_dgm(font_face, gids.as_ptr(), 3, gms.as_mut_ptr(), 0),
+                S_OK
+            );
+            assert_eq!(gms[0].advance_width, 700);
+            assert_eq!(gms[1].advance_width, 900);
+            assert_eq!(gms[2].advance_width, 900);
+
+            let mut tptr: *const c_void = ptr::null();
+            let mut tsz = 0u32;
+            let mut tctx: *mut c_void = ptr::null_mut();
+            let mut texists = 0i32;
+            assert_eq!(
+                try_tbl(
+                    font_face,
+                    dwrite_make_opentype_tag(b'h', b'e', b'a', b'd'),
+                    &mut tptr,
+                    &mut tsz,
+                    &mut tctx,
+                    &mut texists,
+                ),
+                S_OK
+            );
+            assert_eq!(texists, 1);
+            assert_eq!(tsz, 54);
+            assert!(!tptr.is_null());
+            rel_tbl(font_face, tctx);
+            let _ = rel_obj(font_face);
+
+            // 2. Live GetSystemFontCollection -> family -> FindFamilyName -> GetFirstMatchingFont -> IDWriteLocalizedStrings
+            let mut sys_coll: *mut c_void = ptr::null_mut();
+            assert_eq!(get_sys_coll(factory, &mut sys_coll, 0), S_OK);
+            #[cfg(target_arch = "x86_64")]
+            type FnGetFamCount = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetFamCount = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetFam = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetFam = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnFindFam =
+                unsafe extern "win64" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnFindFam =
+                unsafe extern "system" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32;
+
+            let get_fam_cnt: FnGetFamCount = vslot(sys_coll, 3);
+            let get_fam: FnGetFam = vslot(sys_coll, 4);
+            let find_fam: FnFindFam = vslot(sys_coll, 5);
+            assert!(get_fam_cnt(sys_coll) >= 1);
+
+            let mut fam0: *mut c_void = ptr::null_mut();
+            assert_eq!(get_fam(sys_coll, 0, &mut fam0), S_OK);
+            #[cfg(target_arch = "x86_64")]
+            type FnGetNames = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetNames = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetMatchFont =
+                unsafe extern "win64" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetMatchFont =
+                unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32;
+
+            let get_fam_names: FnGetNames = vslot(fam0, 6);
+            let get_first_match: FnGetMatchFont = vslot(fam0, 7);
+            let mut lstr: *mut c_void = ptr::null_mut();
+            assert_eq!(get_fam_names(fam0, &mut lstr), S_OK);
+
+            #[cfg(target_arch = "x86_64")]
+            type FnLsLen = unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnLsLen = unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnLsStr = unsafe extern "win64" fn(*mut c_void, u32, *mut u16, u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnLsStr = unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> i32;
+
+            let ls_get_len: FnLsLen = vslot(lstr, 7);
+            let ls_get_str: FnLsStr = vslot(lstr, 8);
+            let mut slen = 0u32;
+            assert_eq!(ls_get_len(lstr, 0, &mut slen), S_OK);
+            let mut sbuf = vec![0u16; slen as usize + 1];
+            assert_eq!(
+                ls_get_str(lstr, 0, sbuf.as_mut_ptr(), sbuf.len() as u32),
+                S_OK
+            );
+            let discovered_name = read_wide_z(&sbuf);
+            assert!(!discovered_name.is_empty());
+
+            let q_upper = wide_z(&discovered_name.to_ascii_uppercase());
+            let (mut found_idx, mut found_ex) = (u32::MAX, 0i32);
+            assert_eq!(
+                find_fam(sys_coll, q_upper.as_ptr(), &mut found_idx, &mut found_ex),
+                S_OK
+            );
+            assert_eq!((found_idx, found_ex), (0, 1));
+
+            let mut matched_font: *mut c_void = ptr::null_mut();
+            assert_eq!(get_first_match(fam0, 400, 5, 0, &mut matched_font), S_OK);
+            assert!(!matched_font.is_null());
+            let _ = rel_obj(matched_font);
+            let _ = rel_obj(lstr);
+            let _ = rel_obj(fam0);
+            let _ = rel_obj(sys_coll);
+
+            // Empty directory fallback collection test
+            let fb_coll_data = build_collection_from_dirs(std::slice::from_ref(&empty_dir));
+            let fb_coll =
+                alloc_dwrite_com(DWritePayload::FontCollection(fb_coll_data)).cast::<c_void>();
+            assert_eq!(get_fam_cnt(fb_coll), 1);
+            let fb_q = wide_z("anotherlayer sans");
+            let (mut fb_idx, mut fb_ex) = (u32::MAX, 0i32);
+            assert_eq!(
+                find_fam(fb_coll, fb_q.as_ptr(), &mut fb_idx, &mut fb_ex),
+                S_OK
+            );
+            assert_eq!((fb_idx, fb_ex), (0, 1));
+            let _ = rel_obj(fb_coll);
+
+            // 3. Synthetic collection -> TextFormat + TextLayout wrapping, newlines, DetermineMinWidth, HitTest
+            let synth_font = Arc::new(parse_sfnt_font(Arc::new(ttf_bytes), 0).unwrap());
+            let synth_coll_data = FontCollectionData::from_fonts(vec![synth_font]);
+            let synth_coll =
+                alloc_dwrite_com(DWritePayload::FontCollection(synth_coll_data)).cast::<c_void>();
+
+            let fam_w = wide_z("AnotherSynth");
+            let loc_w = wide_z("en-us");
+            let mut tf: *mut c_void = ptr::null_mut();
+            // fontSize = 100.0 -> scale = 100 / 1000 = 0.1
+            // 'A' = 70px, 'B' = 60px, ' ' = 30px, 'W' = 90px
+            assert_eq!(
+                create_tf(
+                    factory,
+                    fam_w.as_ptr(),
+                    synth_coll,
+                    400,
+                    0,
+                    5,
+                    100.0,
+                    loc_w.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+
+            // "AB WA\nB":
+            // With maxWidth = 150.0:
+            // Line 0: "AB " (70 + 60 = 130 trimmed, 160 incl trailing space)
+            // Line 1: "WA\n" (90 + 70 = 160 > 150? Wait: 'W' = 90, 'A' = 70 -> 160 > 150 so wraps to "W" then "A\n")
+            // Let's use maxWidth = 170.0:
+            // Line 0: "AB " (trimmed 130, full 160), Line 1: "WA\n" (160), Line 2: "B" (60) -> 3 lines!
+            let txt: Vec<u16> = "AB WA\nB".encode_utf16().collect();
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    factory,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    170.0,
+                    500.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            type FnGetMetrics =
+                unsafe extern "win64" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetMetrics =
+                unsafe extern "system" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetLineMetrics =
+                unsafe extern "win64" fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetLineMetrics = unsafe extern "system" fn(
+                *mut c_void,
+                *mut DwriteLineMetrics,
+                u32,
+                *mut u32,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnDetermineMinW = unsafe extern "win64" fn(*mut c_void, *mut f32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnDetermineMinW = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnHitTestPt = unsafe extern "win64" fn(
+                *mut c_void,
+                f32,
+                f32,
+                *mut i32,
+                *mut i32,
+                *mut DwriteHitTestMetrics,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnHitTestPt = unsafe extern "system" fn(
+                *mut c_void,
+                f32,
+                f32,
+                *mut i32,
+                *mut i32,
+                *mut DwriteHitTestMetrics,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnHitTestPos = unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                i32,
+                *mut f32,
+                *mut f32,
+                *mut DwriteHitTestMetrics,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnHitTestPos = unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                i32,
+                *mut f32,
+                *mut f32,
+                *mut DwriteHitTestMetrics,
+            ) -> i32;
+
+            let get_line_metrics: FnGetLineMetrics = vslot(tl, 59);
+            let get_metrics: FnGetMetrics = vslot(tl, 60);
+            let determine_min_w: FnDetermineMinW = vslot(tl, 63);
+            let hit_pt: FnHitTestPt = vslot(tl, 64);
+            let hit_pos: FnHitTestPos = vslot(tl, 65);
+
+            let mut tm = DwriteTextMetrics::default();
+            assert_eq!(get_metrics(tl, &mut tm), S_OK);
+            assert_eq!(tm.line_count, 3);
+            assert!((tm.width - 160.0).abs() < 1e-3);
+            assert!((tm.width_including_trailing_whitespace - 160.0).abs() < 1e-3);
+            // Line height = (850 + 250 + 100) * 0.1 = 120.0 -> 3 lines = 360.0
+            assert!((tm.height - 360.0).abs() < 1e-3);
+
+            // E_NOT_SUFFICIENT_BUFFER query pattern on GetLineMetrics
+            let mut actual_lines = 0u32;
+            assert_eq!(
+                get_line_metrics(tl, ptr::null_mut(), 0, &mut actual_lines),
+                E_NOT_SUFFICIENT_BUFFER
+            );
+            assert_eq!(actual_lines, 3);
+
+            let mut lines = [DwriteLineMetrics::default(); 3];
+            assert_eq!(
+                get_line_metrics(tl, lines.as_mut_ptr(), 3, &mut actual_lines),
+                S_OK
+            );
+            assert_eq!(lines[0].length, 3); // "AB "
+            assert_eq!(lines[0].trailing_whitespace_length, 1);
+            assert_eq!(lines[0].newline_length, 0);
+            assert_eq!(lines[1].length, 3); // "WA\n"
+            assert_eq!(lines[1].newline_length, 1);
+            assert_eq!(lines[2].length, 1); // "B"
+
+            let mut min_w = 0.0f32;
+            assert_eq!(determine_min_w(tl, &mut min_w), S_OK);
+            assert!((min_w - 160.0).abs() < 1e-3); // "WA" = 90 + 70 = 160
+
+            // HitTestPoint inside 'B' on line 0 (x=85 -> inside [70, 130))
+            let (mut trailing, mut inside) = (0i32, 0i32);
+            let mut htm = DwriteHitTestMetrics::default();
+            assert_eq!(
+                hit_pt(tl, 85.0, 20.0, &mut trailing, &mut inside, &mut htm),
+                S_OK
+            );
+            assert_eq!(inside, 1);
+            assert_eq!(htm.text_position, 1);
+            assert_eq!(trailing, 0); // 85 < 70 + 30
+
+            // HitTestTextPosition for pos 3 ('W' on line 1, y=120.0, x=0.0)
+            let (mut hx, mut hy) = (0.0f32, 0.0f32);
+            assert_eq!(hit_pos(tl, 3, 0, &mut hx, &mut hy, &mut htm), S_OK);
+            assert!((hx - 0.0).abs() < 1e-3);
+            assert!((hy - 120.0).abs() < 1e-3);
+
+            let _ = rel_obj(tl);
+            let _ = rel_obj(tf);
+            let _ = rel_obj(synth_coll);
+            let _ = rel_obj(factory);
+        }
+
+        default_os_ext().wic.detach_runtime_hooks();
+        assert_eq!(active_dwrite_object_count(), initial_live);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dwrite_ttc_collection_and_text_layout_draw_and_clusters() {
+        let _os_ext_guard = lock_global_os_ext_for_test();
+        let initial_live = active_dwrite_object_count();
+
+        // Build a 2-face TrueType Collection (`ttcf`) with file-relative table offsets.
+        let mut f0 = build_synthetic_ttf("TtcFamily", "Regular", 400, false);
+        let mut f1 = build_synthetic_ttf("TtcFamily", "Bold", 700, false);
+        let off0 = 20usize;
+        let off1 = off0 + f0.len();
+        let rebase_sfnt = |sfnt: &mut [u8], base: u32| {
+            let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+            for i in 0..num_tables {
+                let rec = 12 + i * 16;
+                let cur = u32::from_be_bytes([
+                    sfnt[rec + 8],
+                    sfnt[rec + 9],
+                    sfnt[rec + 10],
+                    sfnt[rec + 11],
+                ]);
+                sfnt[rec + 8..rec + 12].copy_from_slice(&(cur + base).to_be_bytes());
+            }
+        };
+        rebase_sfnt(&mut f0, off0 as u32);
+        rebase_sfnt(&mut f1, off1 as u32);
+        let mut ttc = Vec::with_capacity(off1 + f1.len());
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&1u16.to_be_bytes());
+        ttc.extend_from_slice(&0u16.to_be_bytes());
+        ttc.extend_from_slice(&2u32.to_be_bytes());
+        ttc.extend_from_slice(&(off0 as u32).to_be_bytes());
+        ttc.extend_from_slice(&(off1 as u32).to_be_bytes());
+        ttc.extend_from_slice(&f0);
+        ttc.extend_from_slice(&f1);
+
+        let ttc_arc = Arc::new(ttc);
+        let (fft, fct, nf) = analyze_sfnt_header(&ttc_arc).expect("valid ttc");
+        assert_eq!(fft, DWRITE_FONT_FILE_TYPE_OPENTYPE_COLLECTION);
+        assert_eq!(fct, DWRITE_FONT_FACE_TYPE_OPENTYPE_COLLECTION);
+        assert_eq!(nf, 2);
+        let p0 = parse_sfnt_font(Arc::clone(&ttc_arc), 0).expect("face 0");
+        let p1 = parse_sfnt_font(Arc::clone(&ttc_arc), 1).expect("face 1");
+        assert_eq!(p0.weight, 400);
+        assert_eq!(p1.weight, 700);
+
+        // Mock IDWriteTextRenderer capturing DrawGlyphRun calls.
+        #[repr(C)]
+        struct MockRenderer {
+            lp_vtbl: *const *const c_void,
+            glyph_runs: usize,
+            total_glyphs: u32,
+        }
+        unsafe fn mock_qi(this: *mut c_void, _riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+            if !ppv.is_null() {
+                unsafe { ptr::write_unaligned(ppv, this) };
+            }
+            S_OK
+        }
+        unsafe fn mock_ref(_this: *mut c_void) -> u32 {
+            1
+        }
+        unsafe fn mock_snap(_this: *mut c_void, _ctx: *mut c_void, out: *mut i32) -> i32 {
+            if !out.is_null() {
+                unsafe { ptr::write_unaligned(out, 0) };
+            }
+            S_OK
+        }
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn mock_draw_glyph_run(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            _bx: f32,
+            _by: f32,
+            _mm: u32,
+            run: *const DwriteGlyphRun,
+            _desc: *const DwriteGlyphRunDescription,
+            _eff: *mut c_void,
+        ) -> i32 {
+            let r = unsafe { &mut *this.cast::<MockRenderer>() };
+            r.glyph_runs += 1;
+            r.total_glyphs += unsafe { (*run).glyph_count };
+            S_OK
+        }
+        dwrite_com_fn!(m_qi(t: *mut c_void, g: *const Guid, p: *mut *mut c_void) -> i32 => mock_qi);
+        dwrite_com_fn!(m_ar(t: *mut c_void) -> u32 => mock_ref);
+        dwrite_com_fn!(m_sn(t: *mut c_void, c: *mut c_void, o: *mut i32) -> i32 => mock_snap);
+        dwrite_com_fn!(m_dg(t: *mut c_void, c: *mut c_void, x: f32, y: f32, m: u32, r: *const DwriteGlyphRun, d: *const DwriteGlyphRunDescription, e: *mut c_void) -> i32 => mock_draw_glyph_run);
+
+        let r_vtbl: [usize; 10] = [
+            m_qi as *const () as usize,
+            m_ar as *const () as usize,
+            m_ar as *const () as usize,
+            m_sn as *const () as usize,
+            dw_not_impl as *const () as usize,
+            dw_not_impl as *const () as usize,
+            m_dg as *const () as usize,
+            dw_not_impl as *const () as usize,
+            dw_not_impl as *const () as usize,
+            dw_not_impl as *const () as usize,
+        ];
+        let mut mock = MockRenderer {
+            lp_vtbl: r_vtbl.as_ptr().cast(),
+            glyph_runs: 0,
+            total_glyphs: 0,
+        };
+
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateFactory =
+                unsafe extern "win64" fn(u32, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateFactory =
+                unsafe extern "system" fn(u32, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateTextFormat = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateTextFormat = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateTextLayout = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut c_void,
+                f32,
+                f32,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateTextLayout = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut c_void,
+                f32,
+                f32,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnSetWrap = unsafe extern "win64" fn(*mut c_void, u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnSetWrap = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetMetrics =
+                unsafe extern "win64" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetMetrics =
+                unsafe extern "system" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetClusters = unsafe extern "win64" fn(
+                *mut c_void,
+                *mut DwriteClusterMetrics,
+                u32,
+                *mut u32,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetClusters = unsafe extern "system" fn(
+                *mut c_void,
+                *mut DwriteClusterMetrics,
+                u32,
+                *mut u32,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnHitRange = unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                u32,
+                f32,
+                f32,
+                *mut DwriteHitTestMetrics,
+                u32,
+                *mut u32,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnHitRange = unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                f32,
+                f32,
+                *mut DwriteHitTestMetrics,
+                u32,
+                *mut u32,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnDraw =
+                unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnDraw =
+                unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32;
+
+            let create_factory: FnCreateFactory = std::mem::transmute(
+                lookup_win64_os_export("dwrite.dll", "DWriteCreateFactory").unwrap() as usize,
+            );
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(create_factory(0, &IID_IDWRITE_FACTORY3, &mut factory), S_OK);
+            let rel: FnRelease = vslot(factory, 2);
+            let create_tf: FnCreateTextFormat = vslot(factory, 15);
+            let create_tl: FnCreateTextLayout = vslot(factory, 18);
+
+            let synth_coll = alloc_dwrite_com(DWritePayload::FontCollection(
+                FontCollectionData::from_fonts(vec![Arc::new(p0)]),
+            ))
+            .cast::<c_void>();
+
+            // Missing family name falls back cleanly to collection font
+            let missing_fam = wide_z("NonExistentFamilyName");
+            let loc = wide_z("en-us");
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tf(
+                    factory,
+                    missing_fam.as_ptr(),
+                    synth_coll,
+                    400,
+                    0,
+                    5,
+                    100.0,
+                    loc.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+
+            // UTF-16 with supplementary plane emoji U+1F600 (2 UTF-16 units) -> "AB\u{1F600}" = 4 UTF-16 units, 3 clusters
+            let txt: Vec<u16> = "AB\u{1F600}".encode_utf16().collect();
+            assert_eq!(txt.len(), 4);
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    factory,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    80.0,
+                    400.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+
+            let set_wrap: FnSetWrap = vslot(tl, 5);
+            let draw: FnDraw = vslot(tl, 58);
+            let get_metrics: FnGetMetrics = vslot(tl, 60);
+            let get_clusters: FnGetClusters = vslot(tl, 62);
+            let hit_range: FnHitRange = vslot(tl, 66);
+
+            let mut c_count = 0u32;
+            assert_eq!(
+                get_clusters(tl, ptr::null_mut(), 0, &mut c_count),
+                E_NOT_SUFFICIENT_BUFFER
+            );
+            assert_eq!(c_count, 3);
+            let mut clusters = [DwriteClusterMetrics::default(); 3];
+            assert_eq!(
+                get_clusters(tl, clusters.as_mut_ptr(), 3, &mut c_count),
+                S_OK
+            );
+            assert_eq!(clusters[2].length, 2); // surrogate pair
+
+            // Switch to NO_WRAP -> single line even with narrow maxWidth
+            assert_eq!(set_wrap(tl, DWRITE_WORD_WRAPPING_NO_WRAP), S_OK);
+            let mut tm = DwriteTextMetrics::default();
+            assert_eq!(get_metrics(tl, &mut tm), S_OK);
+            assert_eq!(tm.line_count, 1);
+
+            let mut r_cnt = 0u32;
+            let mut r_box = [DwriteHitTestMetrics::default(); 2];
+            assert_eq!(
+                hit_range(tl, 0, 4, 10.0, 20.0, r_box.as_mut_ptr(), 2, &mut r_cnt),
+                S_OK
+            );
+            assert_eq!(r_cnt, 1);
+            assert!((r_box[0].left - 10.0).abs() < 1e-3);
+
+            assert_eq!(
+                draw(tl, ptr::null_mut(), ptr::null_mut(), 0.0, 0.0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                draw(tl, ptr::null_mut(), (&raw mut mock).cast(), 0.0, 0.0),
+                S_OK
+            );
+            assert_eq!(mock.glyph_runs, 1);
+            assert_eq!(mock.total_glyphs, 3);
+
+            let _ = rel(tl);
+            let _ = rel(tf);
+            let _ = rel(synth_coll);
+            let _ = rel(factory);
+        }
+        assert_eq!(active_dwrite_object_count(), initial_live);
+    }
+}

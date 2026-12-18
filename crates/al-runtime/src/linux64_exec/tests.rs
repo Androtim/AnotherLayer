@@ -7790,3 +7790,12 @@ fn entry185_cli_batch15_hle_catalog_resolves_all_exports_and_thunks() {
         ("ucrtbase.dll", "_ldsign"),
     ]);
 }
+
+#[test]
+fn entry188_dwrite_hle_catalog_resolves_to_dwrite_com() {
+    assert_hle_catalog_resolves(&[("dwrite.dll", "DWriteCreateFactory")]);
+    assert_eq!(
+        hle_target_addr_for_symbol("dwrite.dll", "DWriteCreateFactory"),
+        Some(al_hle::dwrite_com::hle_dwrite_create_factory as *const () as usize as u64)
+    );
+}
