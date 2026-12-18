@@ -5,6 +5,10 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/xinput/getting-started-with-xinput
 // Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/input/overviews/input-overview
 
+#[cfg(target_os = "linux")]
+use crate::win64_os_ext::xinput_ext::{
+    keystrokes::Keystrokes, ERROR_EMPTY, XINPUT_KEYSTROKE, XUSER_INDEX_ANY,
+};
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,8 +201,10 @@ pub fn normalize_trigger(raw: u8, threshold: u8) -> f32 {
     (f32::from(raw - threshold) / span).clamp(0.0, 1.0)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 struct ControllerSlotState {
+    #[cfg(target_os = "linux")]
+    keys: Keystrokes,
     connected: bool,
     packet_number: u32,
     // XInputEnable changes visible state without publishing a GameInput report.
@@ -266,6 +272,7 @@ impl InputRuntime {
         let slot = &mut slots[index];
         if owner.is_none() || slot.generation != *owner {
             self.detach(index, slot);
+            slot.keys = Keystrokes::default();
             *owner = Some(self.output.bind(index, motor()));
             slot.generation = *owner;
             slot.vibration = XInputVibration::default();
@@ -274,7 +281,59 @@ impl InputRuntime {
         slot.gamepad = gamepad;
         slot.packet_number = slot.packet_number.wrapping_add(1);
         slot.timestamp_us = self.monotonic_timestamp_us();
+        self.report_keys(slot);
         slot.packet_number
+    }
+
+    fn report_keys(&self, slot: &mut ControllerSlotState) {
+        if slot.connected && self.output.enabled() {
+            slot.keys.report(&slot.gamepad, self.epoch.elapsed());
+        }
+    }
+
+    pub(crate) fn restart_keystrokes(&self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in slots.iter_mut() {
+            slot.keys = Keystrokes::default();
+            self.report_keys(slot);
+        }
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/nf-xinput-xinputgetkeystroke
+    pub(crate) fn xinput_get_keystroke(&self, user: u32) -> Result<XINPUT_KEYSTROKE, u32> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.output.closed() {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        }
+        // A GameInput timestamp can advance on every query. Repeat deadlines
+        // use elapsed time directly and never advance the packet clock.
+        let now = self.epoch.elapsed();
+        let index = if user == XUSER_INDEX_ANY {
+            if !slots.iter().any(|slot| slot.connected) {
+                return Err(ERROR_DEVICE_NOT_CONNECTED);
+            }
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.connected)
+                .filter_map(|(i, slot)| slot.keys.next_time(now).map(|time| (time, i)))
+                .min()
+                .map(|(_, i)| i)
+                .ok_or(ERROR_EMPTY)?
+        } else {
+            let i = user as usize;
+            if !slots.get(i).is_some_and(|slot| slot.connected) {
+                return Err(ERROR_DEVICE_NOT_CONNECTED);
+            }
+            i
+        };
+        slots[index].keys.pop(index as u8, now).ok_or(ERROR_EMPTY)
     }
 
     pub(crate) fn evdev_generation(&self, user_index: u32) -> Option<u64> {
@@ -308,7 +367,11 @@ impl InputRuntime {
         self.output.enable(enabled);
         if self.output.enabled() != before {
             for slot in slots.iter_mut() {
+                slot.keys = Keystrokes::default();
                 if slot.connected && slot.gamepad != XInputGamepad::default() {
+                    if enabled {
+                        slot.keys.report(&slot.gamepad, self.epoch.elapsed());
+                    }
                     slot.xinput_offset = slot.xinput_offset.wrapping_add(1);
                 }
             }
@@ -336,7 +399,7 @@ impl InputRuntime {
     /// Creates an `InputRuntime` with slot `0` connected by default and slots `1..4` disconnected.
     #[must_use]
     pub fn new() -> Self {
-        let mut slots = [ControllerSlotState::default(); XINPUT_MAX_SLOTS];
+        let mut slots = std::array::from_fn(|_| ControllerSlotState::default());
         slots[0].connected = true;
         slots[0].packet_number = 1;
         slots[0].timestamp_us = 1;
@@ -435,7 +498,11 @@ impl InputRuntime {
         }
         let ts = self.monotonic_timestamp_us().max(guard[idx].timestamp_us);
         #[cfg(target_os = "linux")]
-        self.detach(idx, &mut guard[idx]);
+        {
+            if self.detach(idx, &mut guard[idx]) || !connected {
+                guard[idx].keys = Keystrokes::default();
+            }
+        }
         guard[idx].connected = connected;
         guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
         guard[idx].timestamp_us = ts;
@@ -483,7 +550,13 @@ impl InputRuntime {
         let ts = self.monotonic_timestamp_us().max(guard[idx].timestamp_us);
         #[cfg(target_os = "linux")]
         let detached = self.detach(idx, &mut guard[idx]);
+        #[cfg(target_os = "linux")]
+        if detached {
+            guard[idx].keys = Keystrokes::default();
+        }
         guard[idx].gamepad = gamepad;
+        #[cfg(target_os = "linux")]
+        self.report_keys(&mut guard[idx]);
         guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
         guard[idx].timestamp_us = ts;
         let packet = guard[idx].packet_number;
@@ -526,7 +599,7 @@ impl InputRuntime {
                 .ok()
                 .filter(|&i| i < XINPUT_MAX_SLOTS)
                 .and_then(|i| {
-                    let s = guard[i];
+                    let s = &guard[i];
                     if s.connected {
                         Some(XInputState {
                             #[cfg(target_os = "linux")]
@@ -814,7 +887,8 @@ impl InputRuntime {
                         if guard[i].timestamp_us == 0 {
                             guard[i].timestamp_us = self.monotonic_timestamp_us();
                         }
-                        Some(guard[i])
+                        let slot = &guard[i];
+                        Some((slot.timestamp_us, slot.packet_number, slot.gamepad))
                     } else {
                         None
                     }
@@ -828,30 +902,26 @@ impl InputRuntime {
             HleCallDisposition::Handled,
         );
 
-        let slot_state = snapshot?;
-        let ts = slot_state.timestamp_us;
+        let (ts, packet_number, gamepad) = snapshot?;
 
         let reading = GameInputReading {
             timestamp_us: ts,
             slot: user_index,
-            packet_number: slot_state.packet_number,
-            buttons: slot_state.gamepad.buttons,
-            left_trigger: normalize_trigger(
-                slot_state.gamepad.left_trigger,
-                XINPUT_GAMEPAD_TRIGGER_THRESHOLD,
-            ),
+            packet_number,
+            buttons: gamepad.buttons,
+            left_trigger: normalize_trigger(gamepad.left_trigger, XINPUT_GAMEPAD_TRIGGER_THRESHOLD),
             right_trigger: normalize_trigger(
-                slot_state.gamepad.right_trigger,
+                gamepad.right_trigger,
                 XINPUT_GAMEPAD_TRIGGER_THRESHOLD,
             ),
             left_stick: normalize_thumbstick_circular(
-                slot_state.gamepad.thumb_lx,
-                slot_state.gamepad.thumb_ly,
+                gamepad.thumb_lx,
+                gamepad.thumb_ly,
                 XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE,
             ),
             right_stick: normalize_thumbstick_circular(
-                slot_state.gamepad.thumb_rx,
-                slot_state.gamepad.thumb_ry,
+                gamepad.thumb_rx,
+                gamepad.thumb_ry,
                 XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE,
             ),
         };
@@ -930,6 +1000,85 @@ mod tests {
         assert!((normalize_trigger(255, XINPUT_GAMEPAD_TRIGGER_THRESHOLD) - 1.0).abs() < 1e-6);
         let half = normalize_trigger(142, XINPUT_GAMEPAD_TRIGGER_THRESHOLD);
         assert!(half > 0.45 && half < 0.55);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xinput_keystrokes_follow_slot_ownership_and_publication_order() {
+        let input = InputRuntime::new();
+        let next = |user| {
+            input
+                .xinput_get_keystroke(user)
+                .map(|k| (k.user_index, k.virtual_key, k.flags))
+        };
+        let a = XInputGamepad {
+            buttons: XINPUT_GAMEPAD_A,
+            ..Default::default()
+        };
+        let b = XInputGamepad {
+            buttons: XINPUT_GAMEPAD_B,
+            ..Default::default()
+        };
+        let idle = XInputGamepad::default();
+        input.set_connected(0, false);
+        assert_eq!(next(XUSER_INDEX_ANY), Err(ERROR_DEVICE_NOT_CONNECTED));
+        let mut pad = None;
+        input.publish_evdev(3, a, &mut pad, || None);
+        input.publish_evdev(0, b, &mut None, || None);
+        input.publish_evdev(3, idle, &mut pad, || None);
+        assert_eq!(next(XUSER_INDEX_ANY), Ok((3, 0x5800, 1)));
+        assert_eq!(next(3), Ok((3, 0x5800, 2)));
+        assert_eq!(next(3), Err(ERROR_EMPTY));
+        assert_eq!(next(XUSER_INDEX_ANY), Ok((0, 0x5801, 1)));
+
+        input.publish_evdev(3, b, &mut pad, || None);
+        input.publish_evdev(3, a, &mut None, || None);
+        assert_eq!(next(3), Ok((3, 0x5800, 1)));
+        input.push_input(3, b).unwrap();
+        assert_eq!(next(3), Ok((3, 0x5801, 1)));
+        input.push_input(3, idle).unwrap();
+        input.set_connected(3, false);
+        assert_eq!(next(3), Err(ERROR_DEVICE_NOT_CONNECTED));
+        input.set_connected(3, true);
+        assert_eq!(next(3), Err(ERROR_EMPTY));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xinput_disable_discards_transient_keys_but_gameinput_stays_live() {
+        let input = InputRuntime::new();
+        let rec = test_recorder();
+        let mut pad = None;
+        let mut report = |buttons| {
+            input.publish_evdev(
+                0,
+                XInputGamepad {
+                    buttons,
+                    ..Default::default()
+                },
+                &mut pad,
+                || None,
+            )
+        };
+        report(XINPUT_GAMEPAD_A);
+        input.xinput_enable(false);
+        report(0);
+        report(XINPUT_GAMEPAD_X);
+        report(XINPUT_GAMEPAD_B);
+        assert_eq!(input.xinput_get_keystroke(0), Err(ERROR_EMPTY));
+        let reading = input.game_input_get_current_reading(0, &rec).unwrap();
+        assert_eq!(reading.buttons, XINPUT_GAMEPAD_B);
+        input.xinput_enable(true);
+        input.xinput_enable(true);
+        report(0);
+        let next = || {
+            input
+                .xinput_get_keystroke(0)
+                .map(|k| (k.virtual_key, k.flags))
+        };
+        assert_eq!(next(), Ok((0x5801, 1)));
+        assert_eq!(next(), Ok((0x5801, 2)));
+        assert_eq!(next(), Err(ERROR_EMPTY));
     }
 
     #[test]

@@ -19,6 +19,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+#[cfg(target_os = "linux")]
+mod keys;
+#[cfg(target_os = "linux")]
+pub(crate) mod keystrokes;
+
 const XINPUT_DLL: &str = "xinput1_4.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 const MAX_QUEUED_KEYSTROKES_PER_SLOT: usize = 64;
@@ -982,6 +987,12 @@ impl XInputExtState {
             // A late worker must not fall through to a standalone attachment.
             return;
         }
+        #[cfg(target_os = "linux")]
+        if on && !self.enabled.load(Ordering::Acquire) {
+            if let Some(input) = self.attached_input() {
+                input.restart_keystrokes();
+            }
+        }
         self.enabled.store(on, Ordering::Release);
         if !on {
             {
@@ -1108,8 +1119,35 @@ impl XInputExtState {
             return ERROR_INVALID_PARAMETER;
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = self.linux_guest() {
+            // A poll services all four pads. Validate a specific user before discovery.
+            if dw_user_index != XUSER_INDEX_ANY && slot_index(dw_user_index).is_none() {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            }
+            let Some(input) = guest.input() else {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            };
+            guest.bridge.sync_live_hardware_non_clobbering();
+            guest.recorder.record_hle_call(
+                XINPUT_DLL,
+                "XInputGetKeystroke",
+                HleCallDisposition::Handled,
+            );
+            return match input.xinput_get_keystroke(dw_user_index) {
+                Ok(event) => {
+                    // SAFETY: The caller provides eight writable bytes, possibly unaligned.
+                    unsafe { ptr::write_unaligned(p_keystroke, event) };
+                    ERROR_SUCCESS
+                }
+                Err(code) => code,
+            };
+        } else if GuestThreadGuard::present() {
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
+
         let enabled = self.is_enabled();
-        let attached_input = self.accessory_input();
+        let attached_input = self.attached_input();
 
         let outcome = {
             let mut guard = self
@@ -1156,6 +1194,13 @@ impl XInputExtState {
             }
         };
 
+        // Standalone harnesses can supply explicit events. When that queue
+        // is empty, the attached Linux runtime still has its report history.
+        #[cfg(target_os = "linux")]
+        let outcome = match (&attached_input, outcome) {
+            (Some(input), Err(ERROR_EMPTY)) if enabled => input.xinput_get_keystroke(dw_user_index),
+            (_, result) => result,
+        };
         match outcome {
             Ok(ev) => {
                 // SAFETY: `p_keystroke` passed `is_valid_guest_mut_ptr` validation above.
@@ -2094,5 +2139,39 @@ mod tests {
         }
 
         assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attached_linux_runtime_keeps_taps_and_drops_disabled_input() {
+        let ext = XInputExtState::new();
+        let input = Arc::new(InputRuntime::new());
+        ext.attach_input(Arc::clone(&input));
+        let tap = || {
+            input
+                .push_input(
+                    0,
+                    XInputGamepad {
+                        buttons: XINPUT_GAMEPAD_A,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            input.push_input(0, XInputGamepad::default()).unwrap();
+        };
+        let next = || {
+            let mut key = XINPUT_KEYSTROKE::default();
+            // SAFETY: The local output is writable for the entire call.
+            let code = unsafe { ext.get_keystroke(XUSER_INDEX_ANY, 0, &mut key) };
+            (code, key.virtual_key, key.flags)
+        };
+        tap();
+        assert_eq!(next(), (ERROR_SUCCESS, 0x5800, XINPUT_KEYSTROKE_KEYDOWN));
+        assert_eq!(next(), (ERROR_SUCCESS, 0x5800, XINPUT_KEYSTROKE_KEYUP));
+        ext.enable(0);
+        tap();
+        assert_eq!(next(), (ERROR_EMPTY, 0, 0));
+        ext.enable(1);
+        assert_eq!(next(), (ERROR_EMPTY, 0, 0));
     }
 }
