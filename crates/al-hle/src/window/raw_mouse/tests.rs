@@ -1,0 +1,173 @@
+use super::*;
+use crate::window::{tests::test_recorder, CreateWindowDesc, PM_NOREMOVE, PM_REMOVE};
+use std::sync::Arc;
+
+fn window(rt: &WindowRuntime) -> u64 {
+    rt.create_window_ex(true, CreateWindowDesc::default(), &test_recorder())
+        .unwrap()
+}
+
+fn next(rt: &WindowRuntime, remove: u32) -> Option<WindowMessage> {
+    rt.peek_message_a(0, WM_INPUT, WM_INPUT, remove, &test_recorder())
+}
+
+fn delta(bytes: &[u8]) -> (i32, i32) {
+    (
+        i32::from_le_bytes(bytes[36..40].try_into().unwrap()),
+        i32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+    )
+}
+
+#[test]
+fn raw_mouse_signed_fraction_and_packet_layout() {
+    let rt = WindowRuntime::new();
+    let h = window(&rt);
+    assert!(rt.register_raw_mouse(Some((0, 0))));
+    rt.post_relative_motion(h, 256, -256);
+    rt.raw_pointer_focus(h, true);
+    for (x, y) in [
+        (192, -192),
+        (-192, 192),
+        (-255, 255),
+        (255, -255),
+        (64, -64),
+        (64, -64),
+        (64, -64),
+    ] {
+        rt.post_relative_motion(h, x, y);
+        assert!(next(&rt, PM_NOREMOVE).is_none());
+    }
+    rt.post_relative_motion(h, 64, -64);
+    let msg = next(&rt, PM_NOREMOVE).unwrap();
+    assert_eq!((msg.hwnd, msg.wparam), (h, 0));
+    rt.finish_raw_input(h, msg.lparam);
+    assert_eq!(next(&rt, PM_REMOVE), Some(msg));
+    let bytes = rt.raw_input_data(msg.lparam).unwrap();
+    assert_eq!(&bytes[..8], &[0, 0, 0, 0, 48, 0, 0, 0]);
+    assert_eq!(
+        &bytes[8..16],
+        &(VIRTUAL_RAW_MOUSE_HANDLE as u64).to_le_bytes()
+    );
+    assert_eq!(&bytes[16..36], &[0; 20]);
+    assert_eq!(delta(&bytes), (1, -1));
+    assert_eq!(&bytes[44..], &[0; 4]);
+    rt.finish_raw_input(h, msg.lparam);
+    assert!(rt.raw_input_data(msg.lparam).is_none());
+
+    for (x, y) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX)] {
+        rt.raw_pointer_focus(h, true);
+        rt.post_relative_motion(h, x, y);
+        rt.post_relative_motion(h, x, y);
+        let mut sum = (0, 0);
+        for _ in 0..2 {
+            let pair = delta(
+                &rt.raw_input_data(next(&rt, PM_REMOVE).unwrap().lparam)
+                    .unwrap(),
+            );
+            sum.0 += pair.0;
+            sum.1 += pair.1;
+        }
+        assert_eq!(sum, (x / 128, y / 128));
+    }
+}
+
+#[test]
+fn raw_mouse_focus_and_registration_reset_fractions() {
+    let rt = WindowRuntime::new();
+    let (a, b) = (window(&rt), window(&rt));
+    rt.raw_pointer_focus(a, true);
+    rt.post_relative_motion(a, 256, 256);
+    assert!(rt.register_raw_mouse(Some((0, 0))));
+    for change in 0..3 {
+        rt.post_relative_motion(a, 192, -192);
+        match change {
+            0 => {
+                rt.raw_pointer_focus(a, false);
+                rt.raw_pointer_focus(a, true);
+            }
+            1 => {
+                assert!(rt.register_raw_mouse(None));
+                assert!(rt.register_raw_mouse(Some((0, 0))));
+            }
+            _ => {
+                assert!(rt.register_raw_mouse(Some((b, 0))));
+            }
+        }
+        rt.post_relative_motion(a, 64, -64);
+        assert!(next(&rt, PM_REMOVE).is_none());
+        rt.raw_pointer_focus(a, false);
+        rt.raw_pointer_focus(a, true);
+    }
+    assert!(!rt.register_raw_mouse(Some((999, 0))));
+    rt.post_relative_motion(a, 256, 0);
+    let msg = next(&rt, PM_REMOVE).unwrap();
+    assert_eq!(msg.hwnd, b);
+    rt.finish_raw_input(a, msg.lparam);
+    assert!(rt.raw_input_data(msg.lparam).is_some());
+    rt.post_relative_motion(a, 256, 0);
+    rt.destroy_window(b, &test_recorder());
+    assert!(rt.raw_input_data(msg.lparam).is_none());
+    rt.post_relative_motion(a, 256, 0);
+    assert!(next(&rt, PM_REMOVE).is_none());
+}
+
+#[test]
+fn raw_mouse_target_thread_owns_removed_handles() {
+    let rt = Arc::new(WindowRuntime::new());
+    let a = window(&rt);
+    rt.raw_pointer_focus(a, true);
+    let worker = Arc::clone(&rt);
+    let (send, recv) = std::sync::mpsc::channel();
+    let (ack, resume) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(5);
+    let thread = thread::spawn(move || {
+        let b = window(&worker);
+        assert!(worker.register_raw_mouse(Some((b, 0))));
+        worker.post_relative_motion(a, 256, 0);
+        let msg = next(&worker, PM_NOREMOVE).unwrap();
+        send.send(msg).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+        assert_eq!(next(&worker, PM_REMOVE), Some(msg));
+        send.send(msg).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+        assert!(worker.raw_input_data(msg.lparam).is_some());
+    });
+    for _ in 0..2 {
+        let msg = recv.recv_timeout(timeout).unwrap();
+        assert!(next(&rt, PM_REMOVE).is_none());
+        assert!(rt.raw_input_data(msg.lparam).is_none());
+        rt.finish_raw_input(msg.hwnd, msg.lparam);
+        ack.send(()).unwrap();
+    }
+    thread.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn raw_mouse_guest_switch_invalidates_handles_and_remainders() {
+    use crate::win64_os_ext::xinput_ext::GuestThreadGuard;
+    let input = Arc::new(crate::InputRuntime::new());
+    let rt = WindowRuntime::for_linux_guest(&input);
+    let _owner = GuestThreadGuard::enter(&input, true);
+    let h = window(&rt);
+    rt.raw_pointer_focus(h, true);
+    assert!(rt.register_raw_mouse(Some((h, 0))));
+    rt.post_relative_motion(h, 448, 0);
+    let msg = next(&rt, PM_NOREMOVE).unwrap();
+    {
+        let other = Arc::new(crate::InputRuntime::new());
+        let _foreign = GuestThreadGuard::enter(&other, true);
+        assert!(!rt.register_raw_mouse(None));
+        assert!(rt.raw_input_data(msg.lparam).is_none());
+        assert!(next(&rt, PM_REMOVE).is_none());
+    }
+    assert!(rt.raw_input_data(msg.lparam).is_some());
+    rt.clear_raw_input();
+    rt.raw_pointer_focus(h, true);
+    assert!(rt.register_raw_mouse(Some((0, 0))));
+    rt.post_relative_motion(h, 64, 0);
+    assert!(rt.raw_input_data(msg.lparam).is_none());
+    assert!(next(&rt, PM_REMOVE).is_none());
+    rt.post_relative_motion(h, 192, 0);
+    assert_ne!(next(&rt, PM_REMOVE).unwrap().lparam, msg.lparam);
+}

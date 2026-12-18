@@ -317,7 +317,9 @@ impl EngineUiSysState {
         if matches!((&*attached,&next), (Some(old), Some(new)) if Arc::ptr_eq(old,new)) {
             return;
         }
-        *attached = next;
+        if let Some(windows) = std::mem::replace(&mut *attached, next) {
+            windows.clear_raw_input();
+        }
         self.raw_input_devices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1363,6 +1365,7 @@ impl EngineUiSysState {
             .raw_input_devices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mouse = None;
         for &dev in updates {
             let remove = dev.flags & RIDEV_REMOVE != 0;
             if remove && (dev.flags != RIDEV_REMOVE || dev.hwnd_target != 0) {
@@ -1382,9 +1385,17 @@ impl EngineUiSysState {
                 {
                     return false;
                 }
+                mouse = Some(dev);
             }
         }
-        // Only commit the batch after every record passes validation.
+        // Validate the entire batch before changing any class. The last mouse
+        // entry wins and WindowRuntime rechecks its target while it owns the queue.
+        if let (Some(windows), Some(dev)) = (attached.as_ref(), mouse) {
+            let reg = (dev.flags != RIDEV_REMOVE).then_some((dev.hwnd_target, dev.flags));
+            if !windows.register_raw_mouse(reg) {
+                return false;
+            }
+        }
         for &dev in updates {
             let key = (dev.page, dev.usage);
             if dev.flags == RIDEV_REMOVE {
@@ -1412,9 +1423,10 @@ impl EngineUiSysState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return u32::MAX;
         }
-        let synthetic;
-        let bytes = if self.active_windows().is_some() {
-            None
+        let (live, synthetic);
+        let bytes = if let Some(windows) = self.active_windows() {
+            live = windows.raw_input_data(handle);
+            live.as_ref().map(|packet| packet.as_slice())
         } else {
             // Standalone test packets never enter a live session.
             synthetic = self
