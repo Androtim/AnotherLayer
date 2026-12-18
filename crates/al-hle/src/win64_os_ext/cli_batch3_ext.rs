@@ -1530,6 +1530,11 @@ cli3_abi_fn!(pub hle_crt_wtoi64(s: *const u16) -> i64 {
     }
 });
 
+cli3_abi_fn!(pub hle_crt_wtoi(s: *const u16) -> i32 {
+    let v = unsafe { hle_crt_wtoi64(s) };
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+});
+
 cli3_abi_fn!(pub hle_crt_dsign(x: f64) -> i32 {
     i32::from((x.to_bits() >> 63) != 0)
 });
@@ -1806,7 +1811,8 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
         | (VCRUNTIME140_DLL | VCRUNTIME140_1_DLL, "wcschr" | "memchr" | "strchr" | "strrchr")
         | (
             MSVCRT_DLL | UCRTBASE_DLL,
-            "_wtoi64"
+            "_wtoi"
+            | "_wtoi64"
             | "_dsign"
             | "isupper"
             | "islower"
@@ -1910,6 +1916,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
             hle_vcrt_strrchr as *const () as usize
         }
 
+        (MSVCRT_DLL | UCRTBASE_DLL, "_wtoi") => hle_crt_wtoi as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_wtoi64") => hle_crt_wtoi64 as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_dsign") => hle_crt_dsign as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "isupper") => hle_crt_isupper as *const () as usize,
@@ -2093,6 +2100,20 @@ mod tests {
 
             let num_w = wide_z("  -420019xyz");
             assert_eq!(hle_crt_wtoi64(num_w.as_ptr()), -420019);
+            assert_eq!(hle_crt_wtoi(num_w.as_ptr()), -420019);
+            let big_pos = wide_z("999999999999");
+            let big_neg = wide_z("-999999999999");
+            assert_eq!(hle_crt_wtoi(big_pos.as_ptr()), i32::MAX);
+            assert_eq!(hle_crt_wtoi(big_neg.as_ptr()), i32::MIN);
+            assert_eq!(hle_crt_wtoi(ptr::null()), 0);
+            assert_eq!(
+                lookup_win64_os_export("msvcrt.dll", "_wtoi"),
+                Some(hle_crt_wtoi as *const () as usize as u64)
+            );
+            assert_eq!(
+                lookup_win64_os_export("ucrtbase.dll", "_wtoi"),
+                Some(hle_crt_wtoi as *const () as usize as u64)
+            );
             assert_eq!(hle_crt_dsign(-3.5), 1);
             assert_eq!(hle_crt_dsign(3.5), 0);
             assert_eq!(hle_crt_getdrive(), 3);

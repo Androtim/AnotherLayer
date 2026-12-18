@@ -6214,6 +6214,20 @@ unsafe fn d2d1_create_factory_core(
     let Some(req_iid) = (unsafe { read_guid_unaligned(riid) }) else {
         return E_POINTER;
     };
+    if req_iid == crate::d3d11on12_d2d::IID_ID2D1_FACTORY2
+        || req_iid == crate::d3d11on12_d2d::IID_ID2D1_FACTORY3
+    {
+        // Route ID2D1Factory2/3 creation through the D3D11On12-aware factory so
+        // CreateDevice accepts IDXGIDevice instances from D3D11On12CreateDevice.
+        return unsafe {
+            crate::d3d11on12_d2d::hle_d2d1_create_factory(
+                factory_type,
+                riid,
+                _factory_options,
+                pp_factory.cast(),
+            )
+        };
+    }
     if req_iid != IID_IUNKNOWN && req_iid != IID_ID2D1_FACTORY && req_iid != IID_ID2D1_FACTORY1 {
         return E_NOINTERFACE;
     }
@@ -7273,6 +7287,45 @@ mod tests {
             release(brush);
             release(rt);
             release(fac);
+        }
+    }
+
+    #[test]
+    fn d2d1_create_factory_routes_factory2_and_factory3_to_d3d11on12_bridge() {
+        for iid in [
+            crate::d3d11on12_d2d::IID_ID2D1_FACTORY2,
+            crate::d3d11on12_d2d::IID_ID2D1_FACTORY3,
+        ] {
+            let mut fac: *mut c_void = ptr::null_mut();
+            let hr = unsafe { hle_d2d1_create_factory(0, &iid, ptr::null(), &mut fac) };
+            assert_eq!(hr, S_OK, "ID2D1Factory2/3 must succeed for D3D11On12 apps");
+            assert!(!fac.is_null());
+
+            // Verify the returned object implements IUnknown::QueryInterface for IID_ID2D1_FACTORY3
+            // and releases cleanly with zero leaks.
+            let vtbl = unsafe { *(fac as *const *const usize) };
+            #[cfg(target_arch = "x86_64")]
+            type QiFn = unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type QiFn =
+                unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type RelFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type RelFn = unsafe extern "system" fn(*mut c_void) -> u32;
+            let qi: QiFn = unsafe { std::mem::transmute(*vtbl) };
+            let rel: RelFn = unsafe { std::mem::transmute(*vtbl.add(2)) };
+
+            let mut fac3: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                unsafe { qi(fac, &crate::d3d11on12_d2d::IID_ID2D1_FACTORY3, &mut fac3) },
+                S_OK
+            );
+            assert!(!fac3.is_null());
+            unsafe {
+                rel(fac3);
+                rel(fac);
+            }
         }
     }
 }

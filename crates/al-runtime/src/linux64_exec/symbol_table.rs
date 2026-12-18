@@ -686,6 +686,12 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("kernel32.dll" | "kernelbase.dll", "GetSystemTimePreciseAsFileTime") => {
             hle_get_system_time_precise_as_file_time as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemTimeAdjustment") => {
+            hle_get_system_time_adjustment as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetSystemTime") => {
+            hle_set_system_time as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "QueryThreadCycleTime") => {
             hle_query_thread_cycle_time as *const () as usize
         }
@@ -1518,6 +1524,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "WakeByAddressAll"),
     ("kernel32.dll", "QueryThreadCycleTime"),
     ("kernel32.dll", "GetSystemTimePreciseAsFileTime"),
+    ("kernel32.dll", "GetSystemTimeAdjustment"),
+    ("kernel32.dll", "SetSystemTime"),
     ("kernel32.dll", "DuplicateHandle"),
     ("kernel32.dll", "OutputDebugStringA"),
     ("kernel32.dll", "OutputDebugStringW"),
@@ -2672,6 +2680,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("vcruntime140.dll", "memchr"),
     ("vcruntime140.dll", "strchr"),
     ("vcruntime140.dll", "strrchr"),
+    ("msvcrt.dll", "_wtoi"),
+    ("ucrtbase.dll", "_wtoi"),
     ("ucrtbase.dll", "_wtoi64"),
     ("ucrtbase.dll", "_dsign"),
     ("ucrtbase.dll", "isupper"),

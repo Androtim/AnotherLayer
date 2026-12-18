@@ -8054,3 +8054,49 @@ fn entry203_oleaut32_hle_catalog_resolves_to_oleaut32_com_and_preserves_existing
         Some(al_hle::oleaut32_com::hle_create_error_info as *const () as usize as u64)
     );
 }
+
+#[test]
+fn entry209_linux_3d_bringup_raise_exception_and_time_exports() {
+    // Continuable thread-naming and debug-print exceptions return cleanly.
+    assert!(is_continuable_debug_exception(MS_VC_EXCEPTION, 0));
+    assert!(is_continuable_debug_exception(DBG_PRINTEXCEPTION_C, 0));
+    assert!(is_continuable_debug_exception(DBG_RIPEXCEPTION, 0));
+    assert!(is_continuable_debug_exception(DBG_PRINTEXCEPTION_WIDE_C, 0));
+    assert!(!is_continuable_debug_exception(MS_VC_EXCEPTION, 0x1));
+    assert!(!is_continuable_debug_exception(0xC000_0005, 0));
+    assert!(!is_continuable_debug_exception(0x2047_4343, 0));
+    assert!(!is_continuable_debug_exception(0xE06D_7363, 0));
+
+    // Must return without terminating the thread (e.g. SDL3 WIN_SetThreadName).
+    unsafe {
+        hle_raise_exception(MS_VC_EXCEPTION, 0, 0, ptr::null());
+        hle_raise_exception(DBG_PRINTEXCEPTION_C, 0, 0, ptr::null());
+    }
+
+    // System time adjustment & sandboxed SetSystemTime symbols resolve cleanly.
+    assert_eq!(
+        hle_target_addr_for_symbol("kernel32.dll", "GetSystemTimeAdjustment"),
+        Some(hle_get_system_time_adjustment as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("kernel32.dll", "SetSystemTime"),
+        Some(hle_set_system_time as *const () as usize as u64)
+    );
+    assert!(hle_target_addr_for_symbol("msvcrt.dll", "_wtoi").is_some());
+
+    let mut adj = 0u32;
+    let mut inc = 0u32;
+    let mut disabled = 0i32;
+    unsafe {
+        assert_eq!(
+            hle_get_system_time_adjustment(ptr::null_mut(), &mut inc, &mut disabled),
+            0
+        );
+        assert_eq!(
+            hle_get_system_time_adjustment(&mut adj, &mut inc, &mut disabled),
+            1
+        );
+        assert!(adj > 0 && inc > 0 && disabled == 1);
+        assert_eq!(hle_set_system_time(ptr::null()), 0);
+    }
+}

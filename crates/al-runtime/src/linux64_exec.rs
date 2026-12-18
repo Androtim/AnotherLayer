@@ -9485,6 +9485,42 @@ unsafe extern "win64" fn hle_get_system_time_as_file_time(out: *mut [u32; 2]) {
     *out = [ft as u32, (ft >> 32) as u32];
 }
 
+unsafe extern "win64" fn hle_get_system_time_adjustment(
+    lp_time_adjustment: *mut u32,
+    lp_time_increment: *mut u32,
+    lp_time_adjustment_disabled: *mut i32,
+) -> i32 {
+    if lp_time_adjustment.is_null()
+        || lp_time_increment.is_null()
+        || lp_time_adjustment_disabled.is_null()
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Nominal 15.625 ms clock tick in 100 ns units.
+    *lp_time_adjustment = 156_250;
+    *lp_time_increment = 156_250;
+    *lp_time_adjustment_disabled = 1;
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "kernel32.dll",
+            "GetSystemTimeAdjustment",
+            HleCallDisposition::Handled,
+        );
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_set_system_time(_lp_system_time: *const c_void) -> i32 {
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("kernel32.dll", "SetSystemTime", HleCallDisposition::Handled);
+    }
+    set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+    0
+}
+
 unsafe extern "win64" fn hle_get_system_info(out: *mut [u8; 48]) {
     if out.is_null() {
         return;
@@ -11112,12 +11148,39 @@ unsafe extern "win64" fn hle_set_unhandled_exception_filter(
     register_guest_unhandled_filter(filter as usize) as *const c_void
 }
 
+const MS_VC_EXCEPTION: u32 = 0x406D_1388;
+const DBG_PRINTEXCEPTION_C: u32 = 0x4001_0006;
+const DBG_RIPEXCEPTION: u32 = 0x4001_0007;
+const DBG_PRINTEXCEPTION_WIDE_C: u32 = 0x4001_000A;
+
+fn is_continuable_debug_exception(code: u32, flags: u32) -> bool {
+    const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
+    (flags & EXCEPTION_NONCONTINUABLE) == 0
+        && matches!(
+            code,
+            MS_VC_EXCEPTION | DBG_PRINTEXCEPTION_C | DBG_RIPEXCEPTION | DBG_PRINTEXCEPTION_WIDE_C
+        )
+}
+
 unsafe extern "win64" fn hle_raise_exception(
     code: u32,
-    _flags: u32,
+    flags: u32,
     _num_args: u32,
     _args: *const usize,
-) -> ! {
+) {
+    // Continuable thread-naming / debug-print exceptions (for example SDL3
+    // SetThreadName raising MS_VC_EXCEPTION inside __try/__except) return
+    // normally when no debugger is attached instead of terminating the thread.
+    if is_continuable_debug_exception(code, flags) {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "RaiseException",
+                HleCallDisposition::Handled,
+            );
+        }
+        return;
+    }
     if let Some(env) = LinuxExecEnv::get_env() {
         LinuxExecEnv::record_exit_and_clean_env(env, code, "RaiseException");
     }

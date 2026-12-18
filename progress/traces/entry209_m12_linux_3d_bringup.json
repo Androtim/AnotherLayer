@@ -1,0 +1,148 @@
+{
+  "entry": 209,
+  "date": "2026-12-18",
+  "milestone": "M12",
+  "issue": 30,
+  "branch": "entry209-m12-linux-3d-bringup",
+  "base_commit": "de740bc",
+  "title": "M12 Linux Win64 3D Graphics Bring-Up and Verification (SDL3, wgpu-native, LayerBench, MS DX12)",
+  "summary": "Verified unmodified Win64 3D graphics executables running natively on Linux (WSL Ubuntu, Mesa llvmpipe Vulkan 1.4.335, zero Wine or Proton) through al-run --exec across Headless, WSLg Wayland, and WSLg XCB swapchains. Fixed three real Linux blockers: (1) continuable RaiseException handling for MS_VC_EXCEPTION (0x406D1388) and debug-print exceptions so SDL3 thread naming no longer kills the guest thread, unlocking sdl3_3d_smoke.exe; (2) routing ID2D1Factory2 and ID2D1Factory3 creation in d2d1_com to the D3D11On12-aware factory (regression from Entry #191), unlocking D3D12SM6WaveIntrinsics, D3D12VariableRateShading, and D3D12HDR; and (3) adding missing Linux Win64 exports GetSystemTimeAdjustment, SetSystemTime, and msvcrt/ucrtbase _wtoi, unlocking D3D12AsyncCommands and D3D12RaytracingHelloWorld.",
+  "changes": [
+    {
+      "area": "crates/al-runtime/src/linux64_exec.rs",
+      "description": "Updated hle_raise_exception to return cleanly on continuable informational/debugger exceptions (MS_VC_EXCEPTION 0x406D1388, DBG_PRINTEXCEPTION_C 0x40010006, DBG_RIPEXCEPTION 0x40010007, DBG_PRINTEXCEPTION_WIDE_C 0x4001000A) when EXCEPTION_NONCONTINUABLE is clear, and added hle_get_system_time_adjustment and sandboxed hle_set_system_time (returns FALSE with ERROR_PRIVILEGE_NOT_HELD)."
+    },
+    {
+      "area": "crates/al-hle/src/d2d1_com.rs",
+      "description": "Routed IID_ID2D1_FACTORY2 and IID_ID2D1_FACTORY3 in d2d1_create_factory_core to crate::d3d11on12_d2d::hle_d2d1_create_factory so D3D11On12 callers receive a compatible ID2D1Factory3 instead of E_NOINTERFACE (fixing Entry #191 regression on Linux)."
+    },
+    {
+      "area": "crates/al-hle/src/win64_os_ext/cli_batch3_ext.rs",
+      "description": "Added hle_crt_wtoi wrapping hle_crt_wtoi64 with i32 clamping and exposed it for msvcrt.dll and ucrtbase.dll."
+    },
+    {
+      "area": "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+      "description": "Registered GetSystemTimeAdjustment and SetSystemTime for kernel32.dll/kernelbase.dll and added GetSystemTimeAdjustment, SetSystemTime, msvcrt.dll!_wtoi, and ucrtbase.dll!_wtoi to PRE_EMIT_HLE_CATALOG."
+    },
+    {
+      "area": "crates/al-runtime/src/linux64_exec/tests.rs, crates/al-hle/src/d2d1_com.rs, crates/al-hle/src/win64_os_ext/cli_batch3_ext.rs",
+      "description": "Added targeted unit regression tests for continuable debug RaiseException handling, GetSystemTimeAdjustment/SetSystemTime exports, ID2D1Factory2/3 routing to d3d11on12_d2d, and msvcrt/ucrtbase _wtoi parsing and clamping."
+    }
+  ],
+  "wsl_ubuntu_verification": {
+    "environment": "WSLg (WAYLAND_DISPLAY=wayland-0, DISPLAY=:0), llvmpipe (LLVM 21.1.8, 256 bits), Vulkan 1.4.335 (instance 1.4.341), zero Wine/Proton",
+    "verified_3d_workloads": {
+      "sdl3_3d_smoke": {
+        "driver_stack": "SDL3.dll (3.4.22) -> D3D12 -> AnotherLayer -> Vulkan 1.4 (llvmpipe)",
+        "before_fix": "rc=1, exit_code=1080890248 (RaiseException MS_VC_EXCEPTION)",
+        "exit_code": 0,
+        "wx_violations": 0,
+        "hle_errors": 0,
+        "live_com_leaked": 1,
+        "pso_compiled": 1,
+        "resolution": "512x512",
+        "max_abs_diff_vs_windows_native": 2,
+        "mae_255_vs_windows_native": 0.144994,
+        "psnr_db_vs_windows_native": 56.5148,
+        "sha256": "942b36c10aadf5f988488ce281282feb1f363c86c481aeda74529d6ba38cdbf1",
+        "wall_ms": 372.51,
+        "pixel_verified": true
+      },
+      "wgpu_3d_smoke": {
+        "driver_stack": "wgpu_native.dll -> D3D12 -> AnotherLayer -> Vulkan 1.4 (llvmpipe)",
+        "exit_code": 0,
+        "wx_violations": 0,
+        "hle_errors": 0,
+        "live_com_leaked": 0,
+        "pso_compiled": 1,
+        "resolution": "512x512",
+        "max_abs_diff_vs_windows_native": 2,
+        "mae_255_vs_windows_native": 0.144994,
+        "psnr_db_vs_windows_native": 56.5148,
+        "sha256": "942b36c10aadf5f988488ce281282feb1f363c86c481aeda74529d6ba38cdbf1",
+        "wall_ms": 209.74,
+        "pixel_verified": true
+      },
+      "layerbench_auto": {
+        "suites_passed": "9/9",
+        "checks_passed": "102/102",
+        "total_ms": 26680.46,
+        "resolution": "1280x720",
+        "ssim": 0.9993,
+        "sha256": "568b9c9565b0dfda622cc393fa01e8dd06848370d01704788fe7ebacb3664dab",
+        "pixel_verified": true
+      },
+      "d3d12_dynamic_indexing": {
+        "wsi_modes_verified": ["Headless", "LinuxWayland (Mailbox, 4 images, headless_fallback=false)", "LinuxXcb (Mailbox, 4 images, headless_fallback=false)"],
+        "exit_code": 0,
+        "wx_violations": 0,
+        "hle_errors": 0,
+        "live_com_leaked": 0,
+        "non_black_pixels": 921583,
+        "sha256": "220c462e00888ef516022ce5ee9fde19113cc6883e3022a0cf4569a0641cdfd2",
+        "pixel_verified": true
+      },
+      "d3d12_variable_rate_shading": {
+        "before_fix": "rc=1, exit_code=541541187 (RaiseException after D2D1CreateFactory E_NOINTERFACE)",
+        "wsi_modes_verified": ["Headless", "LinuxWayland (Mailbox, 4 images, headless_fallback=false)"],
+        "exit_code": 0,
+        "wx_violations": 0,
+        "live_com_leaked": 0,
+        "pso_compiled": 5,
+        "non_black_pixels": 921600,
+        "sha256": "caf33c80162013f8c9ee4312a66804011db466b378c9b03f77f581d9d4ad3684",
+        "pixel_verified": true
+      },
+      "d3d12_hdr": {
+        "before_fix": "rc=1, exit_code=541541187 (RaiseException after D2D1CreateFactory E_NOINTERFACE)",
+        "wsi_modes_verified": ["Headless", "LinuxXcb (Mailbox, 4 images, headless_fallback=false)"],
+        "exit_code": 0,
+        "wx_violations": 0,
+        "live_com_leaked": 0,
+        "pso_compiled": 3,
+        "non_black_pixels": 100948,
+        "sha256": "96c46448afecc7e207ddf9584a5874c25c26168b7311abc5c3d3e73e936223da",
+        "pixel_verified": true
+      },
+      "d3d12_sm6_wave_intrinsics": {
+        "before_fix": "rc=1, exit_code=541541187 (RaiseException after D2D1CreateFactory E_NOINTERFACE)",
+        "exit_code": 0,
+        "wx_violations": 0,
+        "pso_compiled": 2,
+        "non_black_pixels": 79436,
+        "sha256": "288d879962a1cdbfadfed2a6fd1519c3ae4bfda93aabec1f021eca0b1861d269",
+        "pixel_verified": true
+      },
+      "d3d12_raytracing_hello_world": {
+        "before_fix": "rc=1, unresolved import msvcrt.dll!_wtoi",
+        "exit_code": 0,
+        "wx_violations": 0,
+        "non_black_pixels": 362297,
+        "sha256": "f68c0913d5992313a4255f6d5127685a8303c2959490359318078df557964459",
+        "pixel_verified": true
+      },
+      "d3d12_async_commands": {
+        "before_fix": "rc=1, unresolved imports KERNEL32.dll!GetSystemTimeAdjustment, KERNEL32.dll!SetSystemTime",
+        "exit_code": 0,
+        "wx_violations": 0,
+        "hle_errors": 0,
+        "live_com_leaked": 0,
+        "wall_ms": 5667.80
+      },
+      "d3d12_additional_pixel_verified": [
+        "D3D12nBodyGravity (rc=0, sha256=db10f8ecb74990fef21d6f9d7cbc6370662fcbfe492d8c5cd561593a39d078a6)",
+        "D3D12PipelineStateCache (rc=0, sha256=d513d8bc3913c7ee1b089e2e8804a5bd1d811b923445e97257bb3caaaa72ddc6)",
+        "D3D12SmallResources (rc=0, sha256=fecd23c9f155a57fd0276a3bcfc1f308f117769684fe0b529fdcd9cd08e7254b)",
+        "D3D12PredicationQueries (rc=0, sha256=00827997b84b96022961c7bdaeb800749448608b70450e018de86ccd0b63a6cb)",
+        "D3D12DepthBoundsTest (rc=0, sha256=80953d3c18766d5aed29ddc7ac178a9e934959eb2c202c47041220fd1722d774)",
+        "D3D12ReservedResources (rc=0, sha256=abfeb5e921ac2ef0741899eda4016fd5b884f360540e343851f87f24b3fd8ee6)"
+      ]
+    },
+    "open_followups": [
+      "D3D12Multithreading: al-shader dxil_to_spirv currently lowers shaders_PSMain.cso to 328 SPIR-V words (down from 3103 words in Entry #50 before Entry #162 spv_opt), causing vkCreateGraphicsPipelines res=-13 on llvmpipe (non_black_px=0).",
+      "D3D12ExecuteIndirect and D3D12MeshletRender exit 0 with solid clear color on llvmpipe (pso_compiled=1 and pso_compiled=0 respectively).",
+      "D3D12Residency hit one rc=-6 SIGABRT during the initial 21-sample sweep and then passed 8/8 retries cleanly; worth investigating if it reproduces under stress.",
+      "D3D12MeshletCull (exit 3221225477), D3D12RaytracingProceduralGeometry (exit 541541187), and D3D12RaytracingSimpleLighting/LibrarySubobjects (rc=0, non_black_px=5) need follow-up for full Linux llvmpipe DXR/mesh parity."
+    ]
+  }
+}
