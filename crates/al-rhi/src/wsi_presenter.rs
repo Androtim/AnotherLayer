@@ -1496,6 +1496,10 @@ mod os_window {
     }
 
     const POLLIN: i16 = 0x0001;
+    // Spec: https://man7.org/linux/man-pages/man2/poll.2.html
+    const POLLOUT: i16 = 0x0004;
+    // Spec: https://man7.org/linux/man-pages/man2/shutdown.2.html
+    const SHUT_RDWR: i32 = 2;
 
     #[link(name = "dl")]
     extern "C" {
@@ -1508,6 +1512,8 @@ mod os_window {
         fn free(ptr: *mut c_void);
         fn close(fd: i32) -> i32;
         fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        // Spec: https://man7.org/linux/man-pages/man2/shutdown.2.html
+        fn shutdown(fd: i32, how: i32) -> i32;
     }
 
     /// Translates Linux evdev hardware keycodes (`KEY_*`) to Win32 `VK_*` virtual-key codes.
@@ -1601,6 +1607,16 @@ mod os_window {
     }
 
     impl LinuxVirtualHwndEntry {
+        fn replace_bridge(&mut self, bridge: Arc<()>) {
+            self.bridge = bridge;
+            // The previous bridge can outlive its replacement. Once its token
+            // expires, Drop cannot clear its focus. XCB sends no new raw focus.
+            self.events.push_back(VirtualWindowEvent::PointerFocus {
+                focused: false,
+                relative: false,
+            });
+        }
+
         fn allow_pointer_lock(&mut self, bridge: &Arc<()>, enabled: bool) -> bool {
             if !Arc::ptr_eq(&self.bridge, bridge) {
                 return false;
@@ -2759,16 +2775,32 @@ mod os_window {
         }
     }
 
+    #[derive(Default, PartialEq, Eq)]
+    enum KeyboardFocus {
+        #[default]
+        Absent,
+        Removed,
+        Outside,
+        Inside,
+    }
+
     #[derive(Default)]
     struct PointerFocus {
         inside: bool,
-        // A pointer-only seat does not send keyboard events. Once the
-        // keyboard exists, a fresh enter is required after focus loss.
-        keyboard: Option<bool>,
+        keyboard: KeyboardFocus,
         reported: (bool, bool),
     }
 
     impl PointerFocus {
+        fn enter(&mut self) {
+            self.inside = true;
+            // Unplug invalidates raw focus but does not stop classic pointer
+            // events. A fresh pointer enter restores pointer-only input.
+            if self.keyboard == KeyboardFocus::Removed {
+                self.keyboard = KeyboardFocus::Absent;
+            }
+        }
+
         fn motion(&self, dx: i32, dy: i32, pending: &mut Vec<InputUpdate>) {
             if self.reported == (true, true) && (dx, dy) != (0, 0) {
                 pending.push(InputUpdate::Pointer(VirtualWindowEvent::RelativeMotion {
@@ -2779,7 +2811,8 @@ mod os_window {
         }
 
         fn update(&mut self, relative: bool, pending: &mut Vec<InputUpdate>) {
-            let focused = self.inside && self.keyboard != Some(false);
+            let focused = self.inside
+                && matches!(self.keyboard, KeyboardFocus::Absent | KeyboardFocus::Inside);
             if self.reported != (focused, relative) {
                 self.reported = (focused, relative);
                 pending.push(InputUpdate::Pointer(VirtualWindowEvent::PointerFocus {
@@ -2834,11 +2867,11 @@ mod os_window {
         focus.motion(768, -512, &mut keys.pending);
         order.before_pointer(keys.pending.len(), 1);
         mouse.button_with_modifiers(0x110, true, MK_CONTROL);
-        focus.keyboard = Some(false);
+        focus.keyboard = KeyboardFocus::Outside;
         focus.update(true, &mut keys.pending);
         focus.motion(-1, 1, &mut keys.pending);
         keys.leave();
-        focus.keyboard = Some(true);
+        focus.keyboard = KeyboardFocus::Inside;
         focus.update(true, &mut keys.pending);
         focus.motion(i32::MIN, i32::MAX, &mut keys.pending);
         order.dispatch(&keys.pending, mouse.pending(), |m, k| {
@@ -2884,6 +2917,42 @@ mod os_window {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn wayland_keyboard_removal_requires_a_fresh_pointer_enter_for_raw_motion() {
+        let mut focus = PointerFocus {
+            inside: true,
+            keyboard: KeyboardFocus::Inside,
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        focus.update(true, &mut events);
+        focus.keyboard = KeyboardFocus::Removed;
+        focus.update(true, &mut events);
+        focus.motion(1, 2, &mut events);
+        assert!(matches!(
+            events.last(),
+            Some(InputUpdate::Pointer(VirtualWindowEvent::PointerFocus {
+                focused: false,
+                ..
+            }))
+        ));
+        focus.enter();
+        focus.update(true, &mut events);
+        focus.motion(3, 4, &mut events);
+        assert!(matches!(
+            events.last(),
+            Some(InputUpdate::Pointer(VirtualWindowEvent::RelativeMotion {
+                dx: 3,
+                dy: 4
+            }))
+        ));
+        assert!(!PointerLock::default().request(&focus, true));
+        focus.keyboard = KeyboardFocus::Outside;
+        focus.enter();
+        focus.update(true, &mut events);
+        assert_eq!(focus.reported, (false, true));
     }
 
     #[test]
@@ -2937,7 +3006,7 @@ mod os_window {
             // Require a focused keyboard so Escape can always release the lock.
             if *self == Self::Free
                 && focus.reported == (true, true)
-                && focus.keyboard == Some(true)
+                && focus.keyboard == KeyboardFocus::Inside
                 && available
             {
                 *self = Self::Pending;
@@ -2964,7 +3033,7 @@ mod os_window {
         let mut events = Vec::new();
         focus.update(true, &mut events);
         assert!(!lock.request(&focus, true));
-        focus.keyboard = Some(true);
+        focus.keyboard = KeyboardFocus::Inside;
         focus.update(false, &mut events);
         assert!(!lock.request(&focus, true));
         focus.update(true, &mut events);
@@ -2994,7 +3063,14 @@ mod os_window {
             assert!(e.allow_pointer_lock(&old, true));
             e.lock_inhibited = true;
             let current = Arc::new(());
-            e.bridge = current.clone();
+            e.replace_bridge(current.clone());
+            assert_eq!(
+                e.events.pop_front(),
+                Some(VirtualWindowEvent::PointerFocus {
+                    focused: false,
+                    relative: false
+                })
+            );
             assert!(!e.allow_pointer_lock(&old, false));
             assert!(!e.allow_pointer_lock(&current, true));
             assert!(!e.allow_pointer_lock(&current, false));
@@ -3025,13 +3101,14 @@ mod os_window {
 
     impl WaylandState {
         fn cancel_lock(&mut self) {
+            self.release_pending |= !self.constraints.object.is_null();
             self.fns.release(&mut self.constraints.object, 0, 1, 1);
             self.lock = PointerLock::Inhibited;
         }
 
         fn update_lock(&mut self, enabled: bool) {
             if !enabled {
-                self.fns.release(&mut self.constraints.object, 0, 1, 1);
+                self.cancel_lock();
                 self.lock = PointerLock::Free;
                 return;
             }
@@ -3128,8 +3205,8 @@ mod os_window {
             self.keys.pending.push(InputUpdate::PointerRemoved);
         }
 
-        fn leave_keyboard(&mut self) {
-            self.focus.keyboard = Some(false);
+        fn leave_keyboard(&mut self, next: KeyboardFocus) {
+            self.focus.keyboard = next;
             self.update_focus();
             self.keys.leave();
             self.mouse.set_wayland_modifiers(0, 0, 0);
@@ -3137,8 +3214,7 @@ mod os_window {
 
         fn drop_seat(&mut self) {
             self.drop_pointer();
-            self.leave_keyboard();
-            self.focus.keyboard = None;
+            self.leave_keyboard(KeyboardFocus::Absent);
             self.fns.release(&mut self.keyboard, 0, self.seat_ver, 3);
             self.fns.release(&mut self.seat, 3, self.seat_ver, 5);
             self.seat_name = 0;
@@ -3160,6 +3236,7 @@ mod os_window {
         relative: Box<PointerProtocol<2, 1>>,
         constraints: Box<PointerProtocol<5, 2>>,
         lock: PointerLock,
+        release_pending: bool,
         keyboard: *mut c_void,
         pointer: *mut c_void,
         input_order: InputOrder,
@@ -3348,8 +3425,13 @@ mod os_window {
         if caps & WL_SEAT_CAPABILITY_POINTER == 0 && !st.pointer.is_null() {
             st.drop_pointer();
         }
-        if caps & WL_SEAT_CAPABILITY_KEYBOARD == 0 && !st.keyboard.is_null() {
-            st.leave_keyboard();
+        if caps & WL_SEAT_CAPABILITY_KEYBOARD == 0
+            && matches!(
+                st.focus.keyboard,
+                KeyboardFocus::Inside | KeyboardFocus::Outside
+            )
+        {
+            st.leave_keyboard(KeyboardFocus::Removed);
             st.fns.release(&mut st.keyboard, 0, st.seat_ver, 3);
         }
         if (caps & WL_SEAT_CAPABILITY_POINTER) != 0 && st.pointer.is_null() {
@@ -3379,7 +3461,7 @@ mod os_window {
         }
         if (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && st.keyboard.is_null() {
             let mut args = [WlArgument { n: 0 }];
-            st.focus.keyboard = Some(false);
+            st.focus.keyboard = KeyboardFocus::Outside;
             st.update_focus();
             let kb = (st.fns.proxy_marshal_array_flags)(
                 seat,
@@ -3431,7 +3513,7 @@ mod os_window {
         if st.pointer != pointer || st.surface != surface {
             return;
         }
-        st.focus.inside = true;
+        st.focus.enter();
         st.update_focus();
         if let Some(m) = mouse_state(data, pointer) {
             m.motion(x, y);
@@ -3574,7 +3656,7 @@ mod os_window {
         if st.keyboard != keyboard || st.surface != surface {
             return;
         }
-        st.focus.keyboard = Some(true);
+        st.focus.keyboard = KeyboardFocus::Inside;
         st.update_focus();
         if keys.data.is_null() || keys.size % size_of::<u32>() != 0 {
             return;
@@ -3593,7 +3675,7 @@ mod os_window {
     ) {
         if let Some(st) = data.cast::<WaylandState>().as_mut() {
             if st.keyboard == keyboard && st.surface == surface {
-                st.leave_keyboard();
+                st.leave_keyboard(KeyboardFocus::Outside);
             }
         }
     }
@@ -3607,7 +3689,7 @@ mod os_window {
         state: u32,
     ) {
         if let Some(st) = data.cast::<WaylandState>().as_mut() {
-            if st.keyboard != keyboard || st.focus.keyboard != Some(true) {
+            if st.keyboard != keyboard || st.focus.keyboard != KeyboardFocus::Inside {
                 return;
             }
             // The normal key transition still reaches the guest.
@@ -3742,7 +3824,7 @@ mod os_window {
     ) {
         // SAFETY: the keyboard listener borrows the live state during dispatch.
         let st = unsafe { &mut *data.cast::<WaylandState>() };
-        if st.keyboard == keyboard && st.focus.keyboard == Some(true) {
+        if st.keyboard == keyboard && st.focus.keyboard == KeyboardFocus::Inside {
             st.mouse.set_wayland_modifiers(depressed, latched, locked);
         }
     }
@@ -3835,6 +3917,58 @@ mod os_window {
         state: Box<WaylandState>,
     }
 
+    // Spec: https://wayland.freedesktop.org/docs/html/apb.html (wl_display_flush)
+    // Only a lock release needs this bounded wait. The guest may stop polling
+    // immediately. Never dispatch events or wait for compositor confirmation.
+    fn flush_release(fd: i32, mut flush: impl FnMut() -> std::io::Result<()>) -> bool {
+        use std::{io::ErrorKind, time::Duration};
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let mut pfd = PollFd {
+            fd,
+            events: POLLOUT,
+            revents: 0,
+        };
+        loop {
+            match flush() {
+                Ok(()) => return true,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => return false,
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            // SAFETY: pfd is a writable single entry for this display's socket.
+            let ready = unsafe { poll(&raw mut pfd, 1, remaining.as_millis().max(1) as i32) };
+            if ready < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if ready <= 0 || pfd.revents & POLLOUT == 0 {
+                return false;
+            }
+        }
+    }
+
+    #[test]
+    fn wayland_pointer_release_retries_writable_socket_and_bounds_stalls() {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut attempts = 0;
+        assert!(flush_release(client.as_raw_fd(), || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        }));
+        assert_eq!(attempts, 2);
+        // poll ignores negative descriptors. Force a timeout without depending
+        // on a reader thread, scheduler, or the host's socket buffer size.
+        assert!(!flush_release(-1, || Err(
+            std::io::ErrorKind::WouldBlock.into()
+        )));
+    }
+
     impl WaylandWindow {
         pub(super) fn try_open(
             title: &str,
@@ -3859,6 +3993,7 @@ mod os_window {
                 relative: PointerProtocol::relative(&fns),
                 constraints: PointerProtocol::constraints(&fns),
                 lock: PointerLock::Free,
+                release_pending: false,
                 fns,
                 ifaces,
                 registry: ptr::null_mut(),
@@ -4018,6 +4153,36 @@ mod os_window {
             Some(win)
         }
 
+        fn flush_output(&mut self) {
+            // SAFETY: this window owns the live display. Flush and poll never
+            // dispatch, and all prepared reads have already finished.
+            let flush = || {
+                if unsafe { (self.state.fns.display_flush)(self.display) } >= 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            };
+            if !self.state.release_pending {
+                // Ordinary buffered requests get another attempt next poll.
+                let _ = flush();
+                return;
+            }
+            // SAFETY: libwayland retains ownership until display_disconnect.
+            let fd = unsafe { (self.state.fns.display_get_fd)(self.display) };
+            if !flush_release(fd, flush) {
+                // SAFETY: shut down only this window's socket. The compositor
+                // drops its lock on disconnect. Keep the display allocation
+                // alive for the Vulkan surface until normal teardown.
+                unsafe {
+                    shutdown(fd, SHUT_RDWR);
+                }
+                self.state.drop_seat();
+                self.state.should_close = true;
+            }
+            self.state.release_pending = false;
+        }
+
         fn cleanup_proxies(&mut self) {
             let st = &mut self.state;
             st.drop_seat();
@@ -4060,12 +4225,8 @@ mod os_window {
         fn set_pointer_lock(&mut self, _hwnd: u64, enabled: bool) {
             let previous = self.state.constraints.object;
             self.state.update_lock(enabled);
-            if self.state.constraints.object != previous {
-                // SAFETY: this window owns the live display. Flush without a
-                // roundtrip even when the guest will never poll again.
-                unsafe {
-                    (self.state.fns.display_flush)(self.display);
-                }
+            if self.state.release_pending || self.state.constraints.object != previous {
+                self.flush_output();
             }
         }
 
@@ -4092,8 +4253,8 @@ mod os_window {
                     self.state.drop_seat();
                     self.state.should_close = true;
                 }
-                let _ = (self.state.fns.display_flush)(self.display);
             }
+            self.flush_output();
             let resized_to = if self.state.resized {
                 self.state.resized = false;
                 Some((self.state.width, self.state.height))
@@ -4375,13 +4536,7 @@ mod os_window {
             let entry = map
                 .get_mut(&hwnd_u64)
                 .filter(|e| Arc::ptr_eq(&e.bridge, &previous))?;
-            entry.bridge = bridge.clone();
-            if inner.platform() == WsiPlatform::LinuxWayland {
-                entry.events.push_back(VirtualWindowEvent::PointerFocus {
-                    focused: false,
-                    relative: false,
-                });
-            }
+            entry.replace_bridge(bridge.clone());
         }
         Some(Box::new(VirtualHwndBridgeWindow {
             bridge,

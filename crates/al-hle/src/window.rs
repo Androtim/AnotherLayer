@@ -309,6 +309,18 @@ impl WindowRuntime {
         Ok(hwnd)
     }
 
+    /// SetWindowPos changes visibility without changing the last ShowWindow command.
+    pub(crate) fn set_visibility(&self, hwnd: u64, visible: bool) {
+        if let Some(win) = self
+            .queues()
+            .entries
+            .get_mut(&hwnd)
+            .filter(|w| !w.destroyed)
+        {
+            win.visible = visible;
+        }
+    }
+
     /// Updates visibility for `hwnd` (`ShowWindow`), returning its prior visibility state.
     pub fn show_window(&self, hwnd: u64, n_cmd_show: i32, recorder: &FlightRecorder) -> bool {
         let now_ms = self.elapsed_ms();
@@ -505,6 +517,7 @@ impl WindowRuntime {
         let accepts_raw = self.accepts_raw_input();
         let found = {
             let mut windows = self.queues();
+            let first_raw = windows.raw.first_for_caller(hwnd_filter);
             let mut picked: Option<WindowMessage> = None;
             for (&win_hwnd, win) in windows.entries.iter_mut() {
                 if hwnd_filter != 0 && win_hwnd != hwnd_filter {
@@ -515,6 +528,12 @@ impl WindowRuntime {
                         && (!system_input(msg.message, msg.lparam)
                             || (accepts_raw && win.owner == std::thread::current().id()))
                 }) {
+                    // Do not skip ahead to later messages in this window while
+                    // an earlier raw packet waits in another window of this thread.
+                    let msg = win.messages[pos];
+                    if system_input(msg.message, msg.lparam) && first_raw != Some(msg.lparam) {
+                        continue;
+                    }
                     picked = if remove {
                         win.messages.remove(pos)
                     } else {

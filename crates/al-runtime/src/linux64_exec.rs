@@ -11155,7 +11155,15 @@ impl LinuxExecEnv {
         } else {
             camera_window(&hwnds, geometry.cursor_state(), |h| {
                 let w = self.windows.window_state(h)?;
-                if !w.visible || matches!(w.show_cmd, SW_MINIMIZE | SW_SHOWMINIMIZED) {
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow
+                const SW_SHOWMINNOACTIVE: i32 = 7;
+                const SW_FORCEMINIMIZE: i32 = 11;
+                if !w.visible
+                    || matches!(
+                        w.show_cmd,
+                        SW_MINIMIZE | SW_SHOWMINIMIZED | SW_SHOWMINNOACTIVE | SW_FORCEMINIMIZE
+                    )
+                {
                     return None;
                 }
                 geometry.window_rect_for(h)
