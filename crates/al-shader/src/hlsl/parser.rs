@@ -671,20 +671,26 @@ impl<'a> Parser<'a> {
                         decls.push(TopDecl::Function(
                             self.parse_function_tail(attrs, ty, name, span)?,
                         ));
-                    } else if matches!(
-                        ty,
-                        Ty::Texture2D(_)
-                            | Ty::SamplerState { .. }
-                            | Ty::StructuredBuffer(_)
-                            | Ty::RwStructuredBuffer(_)
-                            | Ty::ConstantBuffer(_)
-                            | Ty::ByteAddressBuffer { .. }
-                    ) {
+                    } else if !is_static
+                        && !is_const
+                        && !groupshared
+                        && matches!(
+                            ty,
+                            Ty::Texture2D(_)
+                                | Ty::SamplerState { .. }
+                                | Ty::StructuredBuffer(_)
+                                | Ty::RwStructuredBuffer(_)
+                                | Ty::ConstantBuffer(_)
+                                | Ty::ByteAddressBuffer { .. }
+                        )
+                    {
+                        let array_len = self.parse_optional_array_dim()?;
                         let register = self.parse_optional_register()?;
                         self.expect(&TokKind::Semi, "`;`")?;
                         decls.push(TopDecl::Resource(ResourceDecl {
                             ty,
                             name,
+                            array_len,
                             register,
                             span,
                         }));

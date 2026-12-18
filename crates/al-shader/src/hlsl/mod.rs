@@ -885,4 +885,66 @@ mod tests {
             compiled.bindings
         );
     }
+
+    #[test]
+    fn mat4_truncation_cast_to_mat3_compiles_to_spirv() {
+        let vs_hlsl = r#"
+            cbuffer VsUniforms : register(b0, space1) {
+                float4x4 mvp;
+                float4x4 model;
+            };
+            struct VSIn {
+                float3 pos : TEXCOORD0;
+                float3 nrm : TEXCOORD1;
+            };
+            struct VSOut {
+                float4 pos : SV_Position;
+                float3 nrm : TEXCOORD0;
+            };
+            VSOut vs_main(VSIn v) {
+                VSOut o;
+                o.pos = mul(mvp, float4(v.pos, 1.0));
+                o.nrm = mul((float3x3)model, v.nrm);
+                return o;
+            }
+        "#;
+        let compiled = compile_and_validate_spirv(vs_hlsl, "vs_main", "vs_5_1", &[]);
+        assert!(compiled.spirv.validation.uses_uniform_buffers);
+    }
+
+    #[test]
+    fn sm51_sampler_descriptor_array_and_static_const_sampler_compile_to_spirv() {
+        let ps_hlsl = r#"
+            Texture2D<float4> tex0_ : register(t0);
+            SamplerState nagaSamplerHeap[2048] : register(s0, space0);
+            SamplerComparisonState nagaComparisonSamplerHeap[2048] : register(s2048, space0);
+            StructuredBuffer<uint> nagaGroup0SamplerIndexArray : register(t1, space0);
+            static const SamplerState samp0_ = nagaSamplerHeap[nagaGroup0SamplerIndexArray[0]];
+            struct PSIn {
+                float4 pos : SV_Position;
+                float2 uv : LOC1;
+            };
+            float4 fs_main(PSIn p) : SV_Target0 {
+                return tex0_.Sample(samp0_, p.uv);
+            }
+        "#;
+        let compiled = compile_and_validate_spirv(ps_hlsl, "fs_main", "ps_5_1", &[]);
+        let has_bindless_smp = compiled.bindings.iter().any(|b| {
+            b.kind == crate::dxbc::DxbcBindingKind::BindlessSamplerArray
+                && b.spirv_binding == crate::sm5_spirv::SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY
+        });
+        assert!(
+            has_bindless_smp,
+            "missing BindlessSamplerArray binding: {:?}",
+            compiled.bindings
+        );
+        let has_idx_buf = compiled.bindings.iter().any(|b| {
+            b.kind == crate::dxbc::DxbcBindingKind::StructuredSrv && b.space == 0 && b.register == 1
+        });
+        assert!(
+            has_idx_buf,
+            "missing StructuredSrv index array t1: {:?}",
+            compiled.bindings
+        );
+    }
 }

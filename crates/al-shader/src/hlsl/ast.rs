@@ -128,6 +128,7 @@ pub(crate) struct CBufferDecl {
 pub(crate) struct ResourceDecl {
     pub ty: Ty,
     pub name: String,
+    pub array_len: Option<usize>,
     pub register: Option<RegisterBind>,
     pub span: Span,
 }

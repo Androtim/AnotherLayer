@@ -426,6 +426,7 @@ pub struct Sm5Operand {
     pub imm32: [u32; 4],
     pub negate: bool,
     pub abs: bool,
+    pub rel_index: Option<Box<Sm5Operand>>,
 }
 
 /// Decoded SM4/SM5 opcode kind.
@@ -1468,6 +1469,7 @@ fn parse_operand(
     }
 
     let mut indices = Vec::with_capacity(index_dim);
+    let mut rel_index = None;
     for dim in 0..index_dim {
         let rep = (token >> (22 + dim * 3)) & 0x7;
         // Spec: https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
@@ -1493,7 +1495,8 @@ fn parse_operand(
             }
             2 => {
                 // Relative indexing `[reg]`
-                let _rel = parse_operand(words, cursor, stage)?;
+                let rel = parse_operand(words, cursor, stage)?;
+                rel_index = Some(Box::new(rel));
                 indices.push(0);
             }
             3 => {
@@ -1503,7 +1506,8 @@ fn parse_operand(
                     AlError::parse("shader::dxbc", "truncated SM5 relative offset")
                 })?;
                 *cursor += 1;
-                let _rel = parse_operand(words, cursor, stage)?;
+                let rel = parse_operand(words, cursor, stage)?;
+                rel_index = Some(Box::new(rel));
                 indices.push(idx);
             }
             _ => {
@@ -1538,6 +1542,7 @@ fn parse_operand(
         imm32,
         negate,
         abs,
+        rel_index,
     })
 }
 

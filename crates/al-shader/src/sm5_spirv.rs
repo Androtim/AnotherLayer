@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 // SPIR-V 1.5 core opcodes verified against Khronos spirv.core.grammar.json
+const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
@@ -150,6 +151,7 @@ const GLSL_N_CLAMP: u32 = 81;
 
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
+const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
@@ -158,6 +160,9 @@ const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+const CAP_SHADER_NON_UNIFORM: u32 = 5301;
+const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_GEOMETRY: u32 = 3;
 const EXEC_MODEL_FRAGMENT: u32 = 4;
@@ -192,6 +197,7 @@ const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#InvocationId
@@ -358,6 +364,8 @@ struct ProgramDecls {
     tex_srvs: BTreeMap<(u32, u32), Sm5TexDecl>,
     struct_srvs: BTreeMap<(u32, u32), u32>,
     samplers: BTreeMap<(u32, u32), bool>,
+    sampler_arrays: BTreeMap<u32, (u32, u32, bool)>,
+    uses_sampler_array: bool,
     uav_strides: BTreeMap<(u32, u32), u32>,
     uav_typed: BTreeMap<(u32, u32), Sm5TexDecl>,
     cb_id_space: BTreeMap<u32, u32>,
@@ -426,6 +434,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut tex_srvs = BTreeMap::new();
     let mut struct_srvs = BTreeMap::new();
     let mut samplers = BTreeMap::new();
+    let mut sampler_arrays = BTreeMap::new();
+    let mut uses_sampler_array = false;
     let mut uav_strides = BTreeMap::new();
     let mut uav_typed = BTreeMap::new();
     let mut cb_id_space = BTreeMap::new();
@@ -647,16 +657,33 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     if is_sm51 && op.indices.len() >= 3 {
                         let sym_id = op.indices[0];
                         let lo = op.indices[1];
-                        let hi = op.indices[2].max(lo).min(lo.saturating_add(63));
+                        let hi = op.indices[2].max(lo);
                         let space = insn.scalar_args.last().copied().unwrap_or(0);
                         sampler_id_space.insert(sym_id, space);
-                        for reg in lo..=hi {
-                            samplers.insert((space, reg), is_cmp);
+                        if hi > lo {
+                            sampler_arrays.insert(sym_id, (space, lo, is_cmp));
+                            uses_sampler_array = true;
+                        } else {
+                            samplers.insert((space, lo), is_cmp);
                         }
                     } else {
                         let slot = op.indices.first().copied().unwrap_or(0);
                         samplers.insert((0, slot), is_cmp);
                     }
+                }
+            }
+            Sm5Opcode::Sample
+            | Sm5Opcode::SampleL
+            | Sm5Opcode::SampleD
+            | Sm5Opcode::SampleB
+            | Sm5Opcode::SampleC
+            | Sm5Opcode::SampleCLz => {
+                if insn
+                    .operands
+                    .get(3)
+                    .is_some_and(|op| op.rel_index.is_some())
+                {
+                    uses_sampler_array = true;
                 }
             }
             Sm5Opcode::DclInput | Sm5Opcode::DclInputPs => {
@@ -826,6 +853,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         tex_srvs,
         struct_srvs,
         samplers,
+        sampler_arrays,
+        uses_sampler_array,
         uav_strides,
         uav_typed,
         cb_id_space,
@@ -944,6 +973,15 @@ fn build_sm5_binding_plan(decls: &ProgramDecls) -> Sm5BindingPlan {
             vec4_count_or_stride: 0,
         });
     }
+    if decls.uses_sampler_array {
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::BindlessSamplerArray,
+            register: 0,
+            space: 0,
+            spirv_binding: SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+            vec4_count_or_stride: 0,
+        });
+    }
     for (&(space, reg), &stride) in &decls.uav_strides {
         let spv_b = assign(space, reg, 16, spirv_binding_for_uav);
         plan.uav.insert((space, reg), spv_b);
@@ -993,6 +1031,8 @@ struct SpvBuilder {
     next_id: u32,
     caps: Vec<u32>,
     emitted_caps: BTreeSet<u32>,
+    exts: Vec<u32>,
+    emitted_exts: BTreeSet<String>,
     ext_imports: Vec<u32>,
     memory_model: Vec<u32>,
     entry_points: Vec<u32>,
@@ -1008,6 +1048,8 @@ impl SpvBuilder {
             next_id: 1,
             caps: Vec::new(),
             emitted_caps: BTreeSet::new(),
+            exts: Vec::new(),
+            emitted_exts: BTreeSet::new(),
             ext_imports: Vec::new(),
             memory_model: Vec::new(),
             entry_points: Vec::new(),
@@ -1021,6 +1063,13 @@ impl SpvBuilder {
     fn cap(&mut self, cap: u32) {
         if self.emitted_caps.insert(cap) {
             Self::push_inst(&mut self.caps, OP_CAPABILITY, &[cap]);
+        }
+    }
+
+    fn ext(&mut self, name: &str) {
+        if self.emitted_exts.insert(name.to_owned()) {
+            let words = encode_str(name);
+            Self::push_inst(&mut self.exts, OP_EXTENSION, &words);
         }
     }
 
@@ -1056,6 +1105,7 @@ impl SpvBuilder {
     fn finish(self) -> Vec<u32> {
         let total = 5
             + self.caps.len()
+            + self.exts.len()
             + self.ext_imports.len()
             + self.memory_model.len()
             + self.entry_points.len()
@@ -1070,6 +1120,7 @@ impl SpvBuilder {
         out.push(self.next_id);
         out.push(0);
         out.extend_from_slice(&self.caps);
+        out.extend_from_slice(&self.exts);
         out.extend_from_slice(&self.ext_imports);
         out.extend_from_slice(&self.memory_model);
         out.extend_from_slice(&self.entry_points);
@@ -1295,6 +1346,7 @@ struct LowerCtx<'a> {
     cb_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, ptr_v4u32)
     tex_vars: TexVarMap,
     sampler_vars: BTreeMap<(u32, u32), u32>,
+    bindless_sampler_var: Option<u32>,
     struct_srv_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, stride_words)
     uav_vars: BTreeMap<(u32, u32), (u32, u32)>,        // (space, reg) -> (var_id, stride_words)
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, Sm5TexDecl)>,
@@ -1430,6 +1482,7 @@ impl<'a> LowerCtx<'a> {
             cb_vars: BTreeMap::new(),
             tex_vars: BTreeMap::new(),
             sampler_vars: BTreeMap::new(),
+            bindless_sampler_var: None,
             struct_srv_vars: BTreeMap::new(),
             uav_vars: BTreeMap::new(),
             uav_img_vars: BTreeMap::new(),
@@ -1734,6 +1787,31 @@ impl<'a> LowerCtx<'a> {
             self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
             self.b.dec(var_id, DEC_BINDING, &[plan.samp[&key]]);
             self.sampler_vars.insert(key, var_id);
+            iface_vars.push(var_id);
+        }
+        if self.decls.uses_sampler_array {
+            self.b.ext("SPV_EXT_descriptor_indexing");
+            self.b.cap(CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING);
+            self.b.cap(CAP_SHADER_NON_UNIFORM);
+            self.b.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+            self.b.cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+            let t_rt_smp = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_RUNTIME_ARRAY,
+                &[t_rt_smp, self.t_sampler],
+            );
+            let ptr_rt_smp = self.ptr_type(SC_UNIFORM_CONSTANT, t_rt_smp);
+            let var_id = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_rt_smp, var_id, SC_UNIFORM_CONSTANT],
+            );
+            self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            self.b
+                .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY]);
+            self.bindless_sampler_var = Some(var_id);
             iface_vars.push(var_id);
         }
 
@@ -4112,20 +4190,61 @@ impl<'a> LowerCtx<'a> {
                         ),
                     )
                 })?;
-                let samp_var = *self.sampler_vars.get(&s_key).ok_or_else(|| {
-                    AlError::parse(
-                        "shader::dxbc",
-                        format!("undeclared sampler s{} (space {})", s_key.1, s_key.0),
-                    )
-                })?;
+                let sym_id = s_samp.indices.first().copied().unwrap_or(0);
+                let arr_info = self
+                    .decls
+                    .is_sm51
+                    .then(|| self.decls.sampler_arrays.get(&sym_id).copied())
+                    .flatten();
+                let (samp_val, samp_non_uniform) = if s_samp.rel_index.is_some()
+                    || arr_info.is_some()
+                {
+                    let heap_var = self.bindless_sampler_var.ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "missing bindless sampler array variable")
+                    })?;
+                    let base_slot = if self.decls.is_sm51 {
+                        s_samp.indices.get(1).copied().unwrap_or(0)
+                    } else {
+                        s_samp.indices.first().copied().unwrap_or(0)
+                    };
+                    let arr_lo = arr_info.map_or(0, |(_, lo, _)| lo);
+                    let base_off = base_slot.saturating_sub(arr_lo);
+                    let idx_u32 = if let Some(ref rel_op) = s_samp.rel_index {
+                        let rel_u = self.eval_src_masked(rel_op, RegValKind::U32Raw, 0x1)?[0];
+                        if base_off != 0 {
+                            let c_off = self.const_u32(base_off);
+                            self.emit(OP_I_ADD, self.t_u32, &[rel_u, c_off])
+                        } else {
+                            rel_u
+                        }
+                    } else {
+                        self.const_u32(base_off)
+                    };
+                    let ptr_samp = self.ptr_type(SC_UNIFORM_CONSTANT, self.t_sampler);
+                    let ptr_id = self.emit(OP_ACCESS_CHAIN, ptr_samp, &[heap_var, idx_u32]);
+                    let sv = self.emit(OP_LOAD, self.t_sampler, &[ptr_id]);
+                    self.b.dec(ptr_id, DEC_NON_UNIFORM, &[]);
+                    self.b.dec(sv, DEC_NON_UNIFORM, &[]);
+                    (sv, true)
+                } else {
+                    let samp_var = *self.sampler_vars.get(&s_key).ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxbc",
+                            format!("undeclared sampler s{} (space {})", s_key.1, s_key.0),
+                        )
+                    })?;
+                    (self.load_cached_resource(self.t_sampler, samp_var), false)
+                };
                 let coord_comps = decl.dim.sample_coord_comps();
                 let coord_mask = (1u8 << coord_comps) - 1;
                 let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
                 let uv = self.build_float_coord(coord_comps, coord_c);
                 let const_off = self.decode_sample_const_offset(&insn.raw_words, decl.dim);
                 let img_val = self.load_cached_resource(t_img, tex_var);
-                let samp_val = self.load_cached_resource(self.t_sampler, samp_var);
                 let sampled_img = self.emit(OP_SAMPLED_IMAGE, t_sampled_img, &[img_val, samp_val]);
+                if samp_non_uniform {
+                    self.b.dec(sampled_img, DEC_NON_UNIFORM, &[]);
+                }
                 let (ret_comp_ty, ret_vec4_ty) = self.ret_vec4_ty(decl.ret);
                 let out_mask = dst_mask(dst);
 

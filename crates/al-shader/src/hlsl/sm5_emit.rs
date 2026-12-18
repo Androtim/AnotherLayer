@@ -33,6 +33,7 @@ pub(crate) struct Op {
     pub imm32: [u32; 4],
     pub neg: bool,
     pub abs: bool,
+    pub rel_index: Option<(u32, u8)>,
 }
 
 impl Op {
@@ -48,6 +49,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -63,6 +65,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -78,6 +81,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -93,6 +97,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -108,6 +113,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -123,6 +129,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -138,6 +145,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -153,6 +161,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -168,6 +177,7 @@ impl Op {
             imm32: [v, v, v, v],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -183,6 +193,7 @@ impl Op {
             imm32: vals,
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -202,6 +213,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -217,6 +229,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -232,6 +245,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -247,6 +261,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -262,6 +277,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -277,6 +293,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -292,6 +309,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -307,6 +325,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -322,6 +341,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -337,6 +357,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -352,6 +373,23 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn sampler_sm51_rel(sym_id: u32, slot: u32, rel_reg: u32, comp: u8) -> Self {
+        Self {
+            reg: Reg::Sampler,
+            num_components: 0,
+            sel_mode: 0,
+            mask: 0,
+            swizzle: [0; 4],
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: Some((rel_reg, comp)),
         }
     }
 
@@ -367,6 +405,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -383,6 +422,7 @@ impl Op {
             imm32: [0; 4],
             neg: false,
             abs: false,
+            rel_index: None,
         }
     }
 
@@ -426,10 +466,16 @@ impl Op {
             0
         };
         let ext = self.neg || self.abs;
+        let rel_bits = if self.rel_index.is_some() && self.index_dim > 0 {
+            3u32 << (22 + u32::from(self.index_dim - 1) * 3)
+        } else {
+            0
+        };
         let tok = nc
             | sel_part
             | (u32::from(self.reg as u8) << 12)
             | (u32::from(self.index_dim) << 20)
+            | rel_bits
             | (if ext { 1u32 << 31 } else { 0 });
         out.push(tok);
         if ext {
@@ -444,6 +490,10 @@ impl Op {
         }
         for &idx in self.indices.iter().take(usize::from(self.index_dim)) {
             out.push(idx);
+        }
+        if let Some((rel_reg, comp)) = self.rel_index {
+            let c = comp & 3;
+            Self::src_r(rel_reg, [c, c, c, c]).encode(out);
         }
         if self.reg == Reg::Immediate32 {
             let cnt = usize::from(self.num_components.max(1));

@@ -1,0 +1,141 @@
+{
+  "entry": 152,
+  "branch": "entry152-m11-sdl3-wgpu-textured-3d",
+  "base_commit": "ebcc0ba",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti (8 GB)",
+  "vulkan_api": "1.4.357",
+  "host_dx_passthrough": false,
+  "scene": {
+    "resolution": "512x512",
+    "color_format": "RGBA8Unorm",
+    "depth_format": "D32_FLOAT",
+    "depth_compare": "LESS",
+    "depth_write": true,
+    "cull_mode": "BACK",
+    "front_face": "CCW",
+    "geometry": "indexed 3D two-cube assembly (48 vertices, 72 u16 indices, position + normal + uv)",
+    "texture": "64x64 RGBA8 procedural checkerboard + UV gradient with linear sampler",
+    "shading": "Lambert diffuse + ambient"
+  },
+  "general_fixes": [
+    "Allowed narrowing matrix truncation casts (e.g. float4x4 -> float3x3 across row_major/column_major layouts) in crates/al-shader/src/hlsl/lower.rs (cast_val).",
+    "Added HLSL resource array declarations (e.g. SamplerState heap[2048] : register(s0, space0)), static const / local SamplerState variables initialized by indexing sampler arrays, SM5.1 relative sampler operand encoding/decoding (crates/al-shader/src/hlsl/ast.rs, parser.rs, sm5_emit.rs, lower.rs, intrinsics.rs, dxbc.rs), and SM5.1 dynamic sampler descriptor array lowering to SPIR-V OpTypeRuntimeArray(OpTypeSampler) at binding 82 with SPV_EXT_descriptor_indexing (crates/al-shader/src/sm5_spirv.rs)."
+  ],
+  "verification_unit_tests": [
+    "al_shader::hlsl::tests::mat4_truncation_cast_to_mat3_compiles_to_spirv",
+    "al_shader::hlsl::tests::sm51_sampler_descriptor_array_and_static_const_sampler_compile_to_spirv"
+  ],
+  "sdl3_3d": {
+    "sdl3_version": "3.4.22",
+    "sdl_get_version_hex": "0x002dd676",
+    "native_d3d12": {
+      "exit_code": 0,
+      "render_pass": true,
+      "fnv1a64": "0xaebc7b756af5e4a1",
+      "sha256": "d8b7574052abc403eeed561a5ba862289adec33644b4c9e42100c2dd39af775a"
+    },
+    "anotherlayer_cold": {
+      "exit_code": 0,
+      "wx_violations": 0,
+      "hle_calls": 83,
+      "hle_errors": 0,
+      "host_calls": 774,
+      "dyn_load": 14,
+      "dyn_proc": 55,
+      "rows_lost": 0,
+      "live_com_leaked": 1,
+      "wall_ms": 528.92,
+      "alsc_hits": 0,
+      "alsc_misses": 2,
+      "pso_compiled": 1,
+      "vk_pipe_cache_loaded": false,
+      "vk_pipe_cache_flushed_bytes": 17852,
+      "fnv1a64": "0xaebc7b756af5e4a1",
+      "sha256": "d8b7574052abc403eeed561a5ba862289adec33644b4c9e42100c2dd39af775a"
+    },
+    "anotherlayer_warm": {
+      "exit_code": 0,
+      "wx_violations": 0,
+      "hle_calls": 83,
+      "hle_errors": 0,
+      "host_calls": 774,
+      "dyn_load": 14,
+      "dyn_proc": 55,
+      "rows_lost": 0,
+      "live_com_leaked": 1,
+      "wall_ms": 481.24,
+      "alsc_hits": 2,
+      "alsc_misses": 0,
+      "pso_compiled": 1,
+      "vk_pipe_cache_loaded": true,
+      "vk_pipe_cache_loaded_bytes": 36557,
+      "vk_pipe_cache_flushed_bytes": 36557,
+      "fnv1a64": "0xaebc7b756af5e4a1",
+      "sha256": "d8b7574052abc403eeed561a5ba862289adec33644b4c9e42100c2dd39af775a"
+    },
+    "comparison_vs_native": {
+      "bit_exact": true,
+      "max_abs_diff": 0,
+      "mae_255": 0.0,
+      "psnr_db": "inf",
+      "visual_verified": true
+    }
+  },
+  "wgpu_native_3d": {
+    "wgpu_native_tag": "v29.0.1.1",
+    "wgpu_get_version_hex": "0x1d000101",
+    "native_d3d12": {
+      "exit_code": 0,
+      "render_pass": true,
+      "fnv1a64": "0xaebc7b756af5e4a1",
+      "sha256": "d8b7574052abc403eeed561a5ba862289adec33644b4c9e42100c2dd39af775a"
+    },
+    "anotherlayer_cold": {
+      "exit_code": 0,
+      "wx_violations": 0,
+      "hle_calls": 58,
+      "hle_errors": 0,
+      "host_calls": 680,
+      "dyn_load": 4,
+      "dyn_proc": 57,
+      "rows_lost": 0,
+      "live_com_leaked": 0,
+      "wall_ms": 556.83,
+      "alsc_hits": 0,
+      "alsc_misses": 2,
+      "pso_compiled": 1,
+      "vk_pipe_cache_loaded": true,
+      "vk_pipe_cache_loaded_bytes": 17852,
+      "vk_pipe_cache_flushed_bytes": 36557,
+      "fnv1a64": "0x5d6d014f352a6120",
+      "sha256": "fd6cc87efcfe5cc54ac6a8a30b45914134752afd5aef6ed3dab40897afaecde2"
+    },
+    "anotherlayer_warm": {
+      "exit_code": 0,
+      "wx_violations": 0,
+      "hle_calls": 58,
+      "hle_errors": 0,
+      "host_calls": 680,
+      "dyn_load": 4,
+      "dyn_proc": 57,
+      "rows_lost": 0,
+      "live_com_leaked": 0,
+      "wall_ms": 517.27,
+      "alsc_hits": 2,
+      "alsc_misses": 0,
+      "pso_compiled": 1,
+      "vk_pipe_cache_loaded": true,
+      "vk_pipe_cache_loaded_bytes": 36557,
+      "vk_pipe_cache_flushed_bytes": 36557,
+      "fnv1a64": "0x5d6d014f352a6120",
+      "sha256": "fd6cc87efcfe5cc54ac6a8a30b45914134752afd5aef6ed3dab40897afaecde2"
+    },
+    "comparison_vs_native": {
+      "bit_exact": false,
+      "max_abs_diff": 1,
+      "mae_255": 0.000016,
+      "psnr_db": 96.0323,
+      "visual_verified": true
+    }
+  }
+}

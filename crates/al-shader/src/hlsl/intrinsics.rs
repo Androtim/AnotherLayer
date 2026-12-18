@@ -3094,6 +3094,49 @@ fn resolve_resource_by_expr(
     ))
 }
 
+fn resolve_sampler_by_expr(
+    l: &mut Lowerer<'_>,
+    expr: &Expr,
+    span: Span,
+) -> Result<(u32, u32, Option<u32>, Option<Val>), HlslCompileError> {
+    if let ExprKind::Ident(name) = &expr.kind {
+        if let Some(res) = l.resources.get(name).cloned() {
+            if matches!(res.ty, Ty::SamplerState { .. }) {
+                l.used_resources.insert(name.clone());
+                return Ok((res.slot, res.sym_id, None, None));
+            }
+        }
+        if let Some(v) = l.lookup_var(name).cloned() {
+            if matches!(v.ty, Ty::SamplerState { .. }) {
+                if let Some(&r0) = v.regs.first() {
+                    if let Some((rname, sym_id, slot)) = l.sampler_dyn_sources.get(&r0).cloned() {
+                        l.used_resources.insert(rname);
+                        return Ok((slot, sym_id, Some(r0), None));
+                    }
+                }
+            }
+        }
+    } else if let ExprKind::Index(base, idx_expr) = &expr.kind {
+        if let ExprKind::Ident(name) = &base.kind {
+            if let Some(res) = l.resources.get(name).cloned() {
+                if matches!(res.ty, Ty::SamplerState { .. }) {
+                    l.used_resources.insert(name.clone());
+                    let iv = l.eval_expr(idx_expr)?;
+                    let iu = l.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                    l.free_val(&iv);
+                    let r0 = iu.regs[0];
+                    return Ok((res.slot, res.sym_id, Some(r0), Some(iu)));
+                }
+            }
+        }
+    }
+    Err(l.err(
+        span,
+        "X3000",
+        "sampler argument must be a declared SamplerState or indexed sampler array",
+    ))
+}
+
 pub(crate) fn eval_method_call(
     l: &mut Lowerer<'_>,
     obj: &Expr,
@@ -3113,7 +3156,8 @@ pub(crate) fn eval_method_call(
                         format!("`Texture2D.{method}` requires >= 2 args"),
                     ));
                 }
-                let (_, s_slot, s_sym_id) = resolve_resource_by_expr(l, &args[0], span)?;
+                let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) =
+                    resolve_sampler_by_expr(l, &args[0], span)?;
                 let uv_v = l.eval_expr(&args[1])?;
                 let f2 = l.cast_val(&uv_v, &Ty::Vec(ScalarTy::Float, 2), span)?;
                 l.free_val(&uv_v);
@@ -3129,12 +3173,15 @@ pub(crate) fn eval_method_call(
                                 Op::dst_r(dst, 0xF),
                                 Op::src_r(f2.regs[0], [0, 1, 0, 0]),
                                 l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
-                                l.op_s(s_sym_id, s_slot),
+                                l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
                             ],
                         );
                     }
                     "SampleGrad" => {
                         if args.len() < 4 {
+                            if let Some(sv) = &s_tmp_val {
+                                l.free_val(sv);
+                            }
                             l.free_val(&f2);
                             l.free_regs(&[dst]);
                             return Err(l.err(
@@ -3157,7 +3204,7 @@ pub(crate) fn eval_method_call(
                                 Op::dst_r(dst, 0xF),
                                 Op::src_r(f2.regs[0], [0, 1, 0, 0]),
                                 l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
-                                l.op_s(s_sym_id, s_slot),
+                                l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
                                 Op::src_r(ddx_f2.regs[0], [0, 1, 0, 0]),
                                 Op::src_r(ddy_f2.regs[0], [0, 1, 0, 0]),
                             ],
@@ -3167,6 +3214,11 @@ pub(crate) fn eval_method_call(
                     }
                     "SampleLevel" | "SampleBias" | "SampleCmp" | "SampleCmpLevelZero" => {
                         if args.len() < 3 {
+                            if let Some(sv) = &s_tmp_val {
+                                l.free_val(sv);
+                            }
+                            l.free_val(&f2);
+                            l.free_regs(&[dst]);
                             return Err(l.err(
                                 span,
                                 "X3013",
@@ -3190,12 +3242,15 @@ pub(crate) fn eval_method_call(
                                 Op::dst_r(dst, mask),
                                 Op::src_r(f2.regs[0], [0, 1, 0, 0]),
                                 l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
-                                l.op_s(s_sym_id, s_slot),
+                                l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
                                 Op::src_r(f1.regs[0], [0, 0, 0, 0]),
                             ],
                         );
                         l.free_val(&f1);
                         if matches!(method, "SampleCmp" | "SampleCmpLevelZero") {
+                            if let Some(sv) = &s_tmp_val {
+                                l.free_val(sv);
+                            }
                             l.free_val(&f2);
                             return Ok(Val {
                                 ty: Ty::Scalar(ScalarTy::Float),
@@ -3204,6 +3259,9 @@ pub(crate) fn eval_method_call(
                         }
                     }
                     _ => unreachable!(),
+                }
+                if let Some(sv) = &s_tmp_val {
+                    l.free_val(sv);
                 }
                 l.free_val(&f2);
                 Ok(Val {

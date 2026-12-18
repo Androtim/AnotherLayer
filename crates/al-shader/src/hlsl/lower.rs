@@ -45,6 +45,7 @@ pub(crate) struct StructLayout {
 pub(crate) struct ResourceInfo {
     pub ty: Ty,
     pub name: String,
+    pub array_len: Option<usize>,
     pub slot: u32,
     pub space: u32,
     pub sym_id: u32,
@@ -144,6 +145,7 @@ pub(crate) struct Lowerer<'a> {
     scopes: Vec<BTreeMap<String, Val>>,
     pub entry_outputs: Vec<SigField>,
     pub compute_sys_regs: BTreeMap<String, (Reg, Ty)>,
+    pub sampler_dyn_sources: BTreeMap<u32, (String, u32, u32)>,
     inline_stack: Vec<InlineFnCtx>,
     loop_continue_stack: Vec<LoopContinueAction>,
 }
@@ -239,6 +241,11 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn free_val(&mut self, v: &Val) {
+        if matches!(v.ty, Ty::SamplerState { .. }) {
+            for &r in &v.regs {
+                self.sampler_dyn_sources.remove(&r);
+            }
+        }
         for &r in &v.regs {
             self.free_temps.push(r);
         }
@@ -253,7 +260,7 @@ impl<'a> Lowerer<'a> {
     pub fn reg_count_for(&self, ty: &Ty) -> usize {
         match ty {
             Ty::Scalar(ScalarTy::Void) => 0,
-            Ty::Scalar(_) | Ty::Vec(_, _) => 1,
+            Ty::Scalar(_) | Ty::Vec(_, _) | Ty::SamplerState { .. } => 1,
             Ty::Mat { rows, .. } => usize::from(*rows),
             Ty::Struct(name) => self.structs.get(name).map_or(1, |st| {
                 st.fields
@@ -526,6 +533,7 @@ impl<'a> Lowerer<'a> {
                 ResourceInfo {
                     ty: r.ty,
                     name: r.name,
+                    array_len: r.array_len,
                     slot,
                     space,
                     sym_id: 0,
@@ -579,6 +587,7 @@ impl<'a> Lowerer<'a> {
             scopes: vec![BTreeMap::new()],
             entry_outputs: Vec::new(),
             compute_sys_regs: BTreeMap::new(),
+            sampler_dyn_sources: BTreeMap::new(),
             inline_stack: Vec::new(),
             loop_continue_stack: Vec::new(),
         })
@@ -724,8 +733,10 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    pub fn op_s(&self, sym_id: u32, slot: u32) -> Op {
-        if self.sm5.is_sm51 {
+    pub fn op_s_rel(&self, sym_id: u32, slot: u32, rel_reg: Option<u32>) -> Op {
+        if let Some(r) = rel_reg {
+            Op::sampler_sm51_rel(sym_id, slot, r, 0)
+        } else if self.sm5.is_sm51 {
             Op::sampler_sm51(sym_id, slot)
         } else {
             Op::sampler(slot)
@@ -763,7 +774,7 @@ impl<'a> Lowerer<'a> {
         let res_names: Vec<String> = self.used_resources.iter().cloned().collect();
         for rname in res_names {
             if let Some(res) = self.resources.get_mut(&rname) {
-                if res.space != 0 {
+                if res.space != 0 || res.array_len.is_some() {
                     any_nonzero_space = true;
                 }
                 match &res.ty {
@@ -837,15 +848,13 @@ impl<'a> Lowerer<'a> {
                 }
                 Ty::SamplerState { comparison } => {
                     let extra = if *comparison { 1 << 11 } else { 0 };
+                    let hi = res
+                        .slot
+                        .saturating_add(res.array_len.unwrap_or(1).max(1) as u32 - 1);
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_SAMPLER) | extra,
-                            &[Op::sm51_decl_range(
-                                Reg::Sampler,
-                                res.sym_id,
-                                res.slot,
-                                res.slot,
-                            )],
+                            &[Op::sm51_decl_range(Reg::Sampler, res.sym_id, res.slot, hi)],
                             &[res.space],
                         );
                     } else {
@@ -989,6 +998,13 @@ impl<'a> Lowerer<'a> {
                 &[Op::dst_r(d, 0xF), Op::src_r(s, [0, 1, 2, 3])],
             );
         }
+        if matches!(src.ty, Ty::SamplerState { .. }) {
+            if let (Some(&s0), Some(&d0)) = (src.regs.first(), regs.first()) {
+                if let Some(info) = self.sampler_dyn_sources.get(&s0).cloned() {
+                    self.sampler_dyn_sources.insert(d0, info);
+                }
+            }
+        }
         Val {
             ty: src.ty.clone(),
             regs,
@@ -1021,7 +1037,7 @@ impl<'a> Lowerer<'a> {
             return Ok(self.copy_val(val));
         }
         match (&val.ty, target_ty) {
-            // Matrix <-> Matrix (possibly differing row_major flag)
+            // Matrix <-> Matrix (possibly differing row_major flag or larger -> smaller truncation)
             (
                 Ty::Mat {
                     elem: es,
@@ -1035,7 +1051,7 @@ impl<'a> Lowerer<'a> {
                     cols: tc,
                     ..
                 },
-            ) if er == tr && ec == tc => {
+            ) if er >= tr && ec >= tc => {
                 let mut out_regs = Vec::with_capacity(usize::from(*tr));
                 for r in 0..usize::from(*tr) {
                     let dst = self.alloc_temp();
@@ -1043,7 +1059,12 @@ impl<'a> Lowerer<'a> {
                     out_regs.push(dst);
                 }
                 Ok(Val {
-                    ty: target_ty.clone(),
+                    ty: Ty::Mat {
+                        elem: *ts,
+                        rows: *tr,
+                        cols: *tc,
+                        row_major: true,
+                    },
                     regs: out_regs,
                 })
             }
@@ -2519,6 +2540,15 @@ impl<'a> Lowerer<'a> {
                     Ty::RwStructuredBuffer(elem) => self.load_from_structured(
                         true, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
                     )?,
+                    Ty::SamplerState { .. } => {
+                        let idx_reg = iu.regs[0];
+                        self.sampler_dyn_sources
+                            .insert(idx_reg, (res.name.clone(), res.sym_id, res.slot));
+                        return Ok(Val {
+                            ty: res.ty.clone(),
+                            regs: vec![idx_reg],
+                        });
+                    }
                     _ => {
                         return Err(self.err(span, "X3000", "resource is not indexable"));
                     }
@@ -4001,7 +4031,7 @@ impl<'a> Lowerer<'a> {
                     dimension: dim,
                     num_samples: 0,
                     bind_point: res.slot,
-                    bind_count: 1,
+                    bind_count: res.array_len.unwrap_or(1) as u32,
                     flags: 0,
                 },
                 res.space,
