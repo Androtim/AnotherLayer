@@ -320,6 +320,23 @@ fn ucrt_math_and_vcruntime_abi_thunks_preserve_win64_float_registers_and_tls_sta
 }
 
 #[test]
+fn wayland_pointer_lock_reuses_storage_and_replaces_window_ids() {
+    let (mut env, _arena) = xinput_catalog_fixture(AudioInputComBridge::new);
+    Arc::get_mut(&mut env).unwrap().pointer_lock = Some(Mutex::default());
+    let snapshot = || env.pointer_lock.as_ref().unwrap().lock().unwrap();
+    *env.tracked_hwnds.lock().unwrap() = vec![1, 2];
+    env.sync_pointer_lock();
+    let storage = snapshot().as_ptr();
+    for ids in [&[1, 2][..], &[3], &[]] {
+        *env.tracked_hwnds.lock().unwrap() = ids.to_vec();
+        env.sync_pointer_lock();
+        let current = snapshot();
+        assert_eq!(current.as_ptr(), storage);
+        assert_eq!(current.as_slice(), ids);
+    }
+}
+
+#[test]
 fn wayland_camera_requires_one_exact_visible_window_rectangle() {
     let full = [-400, 20, 240, 380];
     let rect = |h| (h == 2).then_some(full);

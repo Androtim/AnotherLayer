@@ -802,12 +802,10 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             hle_crt_ret_zero as *const () as usize
         }
         // USER32 & GDI32
-        ("user32.dll", "RegisterClassExW" | "RegisterClassW") => {
-            hle_register_class_ex_w as *const () as usize
-        }
-        ("user32.dll", "RegisterClassExA" | "RegisterClassA") => {
-            hle_register_class_ex_a as *const () as usize
-        }
+        ("user32.dll", "RegisterClassW") => hle_register_class_w as *const () as usize,
+        ("user32.dll", "RegisterClassExW") => hle_register_class_ex_w as *const () as usize,
+        ("user32.dll", "RegisterClassA") => hle_register_class_a as *const () as usize,
+        ("user32.dll", "RegisterClassExA") => hle_register_class_ex_a as *const () as usize,
         ("user32.dll", "UnregisterClassW") => hle_unregister_class_w as *const () as usize,
         ("user32.dll", "UnregisterClassA") => hle_unregister_class_a as *const () as usize,
         ("user32.dll", "CreateWindowExW") => hle_create_window_ex_w as *const () as usize,
@@ -828,7 +826,8 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("user32.dll", "DefWindowProcW") => hle_def_window_proc_w as *const () as usize,
         ("user32.dll", "DefWindowProcA") => hle_def_window_proc_a as *const () as usize,
         ("user32.dll", "PostQuitMessage") => hle_post_quit_message as *const () as usize,
-        ("user32.dll", "PostMessageW" | "PostMessageA") => hle_post_message_w as *const () as usize,
+        ("user32.dll", "PostMessageA") => hle_post_message_a as *const () as usize,
+        ("user32.dll", "PostMessageW") => hle_post_message_w as *const () as usize,
         ("user32.dll", "SendMessageW" | "SendMessageA") => hle_send_message_w as *const () as usize,
         ("user32.dll", "GetClientRect") => hle_get_client_rect as *const () as usize,
         ("user32.dll", "GetWindowRect") => hle_get_window_rect as *const () as usize,

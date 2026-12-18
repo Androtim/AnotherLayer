@@ -761,8 +761,8 @@ struct LinuxExecEnv {
     stack_guarantee: AtomicU32,
     find_handles: Mutex<BTreeMap<u64, LinuxFindState>>,
     crit_secs: Mutex<BTreeMap<u64, Arc<ReentrantCritSec>>>,
-    window_classes: Mutex<BTreeMap<String, (u16, usize)>>,
-    atom_to_wndproc: Mutex<BTreeMap<u16, usize>>,
+    window_classes: Mutex<BTreeMap<String, (u16, usize, bool)>>,
+    atom_to_wndproc: Mutex<BTreeMap<u16, (usize, bool)>>,
     hwnd_procs: Mutex<BTreeMap<u64, usize>>,
     window_long_ptrs: Mutex<BTreeMap<(u64, i32), isize>>,
     dirty_paint_hwnds: Mutex<BTreeSet<u64>>,
@@ -770,7 +770,7 @@ struct LinuxExecEnv {
     wgetenv_cache: Mutex<BTreeMap<String, Pin<Box<[u16]>>>>,
     named_events: Mutex<BTreeMap<String, u64>>,
     tracked_hwnds: Mutex<Vec<u64>>,
-    pointer_lock: Option<Mutex<()>>,
+    pointer_lock: Option<Mutex<Vec<u64>>>,
     next_class_atom: AtomicU32,
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
     thread_os_tids: Mutex<BTreeMap<u64, u32>>,
@@ -11205,14 +11205,15 @@ impl LinuxExecEnv {
         };
         // Serialize decisions across guest threads. Drop the HWND, geometry
         // and packet locks before touching the Vulkan executor.
-        let _guard = gate
+        let mut hwnds = gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hwnds = self
-            .tracked_hwnds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        hwnds.clone_from(
+            &self
+                .tracked_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let geometry = &al_hle::win64_os_ext::default_os_ext().godot_batch3;
         let target = if self.guest_exited.load(Ordering::Acquire) {
             None
@@ -11225,7 +11226,7 @@ impl LinuxExecEnv {
             })
             .filter(|&h| self.windows.raw_mouse_targets(h))
         };
-        for hwnd in hwnds {
+        for &hwnd in hwnds.iter() {
             self.d3d12_com.set_pointer_lock(hwnd, Some(hwnd) == target);
         }
     }
@@ -11327,57 +11328,90 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
 }
 
 unsafe fn register_class_common(env: &LinuxExecEnv, class_name: String, wndproc: usize) -> u16 {
+    register_class(env, class_name, wndproc, true)
+}
+fn register_class(env: &LinuxExecEnv, class_name: String, wndproc: usize, wide: bool) -> u16 {
     let key = class_name.to_ascii_lowercase();
     let atom = env.next_class_atom.fetch_add(1, Ordering::Relaxed) as u16;
     env.window_classes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, (atom, wndproc));
+        .insert(key, (atom, wndproc, wide));
     env.atom_to_wndproc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(atom, wndproc);
+        .insert(atom, (wndproc, wide));
     atom
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-wndclassw
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-wndclassexw
+// Both x64 structures place lpfnWndProc at 8 and lpszClassName at 64.
+// The non-Ex style field is followed by four bytes of alignment padding.
+unsafe extern "win64" fn hle_register_class_w(lpwcx: *const u8) -> u16 {
+    // SAFETY: Forward the caller's Win64 WNDCLASSW record unchanged.
+    unsafe { register_class_w(lpwcx, "RegisterClassW") }
+}
+
 unsafe extern "win64" fn hle_register_class_ex_w(lpwcx: *const u8) -> u16 {
+    // SAFETY: Forward the caller's Win64 WNDCLASSEXW record unchanged.
+    unsafe { register_class_w(lpwcx, "RegisterClassExW") }
+}
+
+unsafe fn register_class_w(lpwcx: *const u8, symbol: &str) -> u16 {
     if lpwcx.is_null() {
         return 0;
     }
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    let wndproc = ptr::read_unaligned(lpwcx.add(0x08).cast::<usize>());
-    let cls_ptr = ptr::read_unaligned(lpwcx.add(0x40).cast::<*const u16>());
-    let Some(name) = read_wstr(cls_ptr) else {
+    // SAFETY: The caller supplies a readable Win64 WNDCLASSW or
+    // WNDCLASSEXW with a procedure at 0x08 and a pointer to a
+    // terminated UTF-16 class name at 0x40. Neither read requires alignment.
+    let (wndproc, name) = unsafe {
+        let wndproc = ptr::read_unaligned(lpwcx.add(0x08).cast::<usize>());
+        let cls = ptr::read_unaligned(lpwcx.add(0x40).cast::<*const u16>());
+        (wndproc, read_wstr(cls))
+    };
+    let Some(name) = name else {
         return 0;
     };
-    env.recorder.record_hle_call(
-        "user32.dll",
-        "RegisterClassExW",
-        HleCallDisposition::Handled,
-    );
+    env.recorder
+        .record_hle_call("user32.dll", symbol, HleCallDisposition::Handled);
     register_class_common(&env, name, wndproc)
 }
 
+unsafe extern "win64" fn hle_register_class_a(lpwcx: *const u8) -> u16 {
+    // SAFETY: Forward the caller's Win64 WNDCLASSA record unchanged.
+    unsafe { register_class_a(lpwcx, "RegisterClassA") }
+}
+
 unsafe extern "win64" fn hle_register_class_ex_a(lpwcx: *const u8) -> u16 {
+    // SAFETY: Forward the caller's Win64 WNDCLASSEXA record unchanged.
+    unsafe { register_class_a(lpwcx, "RegisterClassExA") }
+}
+
+unsafe fn register_class_a(lpwcx: *const u8, symbol: &str) -> u16 {
     if lpwcx.is_null() {
         return 0;
     }
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    let wndproc = ptr::read_unaligned(lpwcx.add(0x08).cast::<usize>());
-    let cls_ptr = ptr::read_unaligned(lpwcx.add(0x40).cast::<*const u8>());
-    let Some(name) = read_cstr(cls_ptr) else {
+    // SAFETY: The caller supplies a readable Win64 WNDCLASSA or
+    // WNDCLASSEXA with a procedure at 0x08 and a pointer to a
+    // terminated ANSI class name at 0x40. Neither read requires alignment.
+    let (wndproc, name) = unsafe {
+        let wndproc = ptr::read_unaligned(lpwcx.add(0x08).cast::<usize>());
+        let cls = ptr::read_unaligned(lpwcx.add(0x40).cast::<*const u8>());
+        (wndproc, read_cstr(cls))
+    };
+    let Some(name) = name else {
         return 0;
     };
-    env.recorder.record_hle_call(
-        "user32.dll",
-        "RegisterClassExA",
-        HleCallDisposition::Handled,
-    );
-    register_class_common(&env, name, wndproc)
+    env.recorder
+        .record_hle_call("user32.dll", symbol, HleCallDisposition::Handled);
+    register_class(&env, name, wndproc, false)
 }
 
 unsafe extern "win64" fn hle_unregister_class_w(_name: *const u16, _h_inst: *mut c_void) -> i32 {
@@ -11410,14 +11444,14 @@ unsafe fn create_window_common(
     if !GuestThreadGuard::owns(&env.input_runtime) {
         return ptr::null_mut();
     }
-    let (class_name, wndproc) = match class_key_or_atom {
+    let (class_name, (wndproc, class_wide)) = match class_key_or_atom {
         Ok(name) => {
             let wp = env
                 .window_classes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&name.to_ascii_lowercase())
-                .map_or(0, |&(_, p)| p);
+                .map_or((0, is_wide), |&(_, p, wide)| (p, wide));
             (name, wp)
         }
         Err(atom) => {
@@ -11427,7 +11461,7 @@ unsafe fn create_window_common(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&atom)
                 .copied()
-                .unwrap_or(0);
+                .unwrap_or((0, is_wide));
             (format!("atom#{atom}"), wp)
         }
     };
@@ -11441,7 +11475,10 @@ unsafe fn create_window_common(
         width,
         height,
     };
-    let Ok(hwnd) = env.windows.create_window_ex(is_wide, desc, &env.recorder) else {
+    let Ok(hwnd) = env
+        .windows
+        .create_window_for_class(is_wide, class_wide, desc, &env.recorder)
+    else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return ptr::null_mut();
     };
@@ -11520,7 +11557,7 @@ unsafe fn create_window_common(
         // `WM_CREATE` with a null `CREATESTRUCT*` after synchronous delivery above.
         let _ = env
             .windows
-            .peek_message_a(hwnd, WM_CREATE, WM_CREATE, PM_REMOVE, &env.recorder);
+            .poll_message(false, hwnd, WM_CREATE, WM_CREATE, PM_REMOVE);
     }
     if (style & 0x1000_0000) != 0 {
         // WS_VISIBLE
@@ -11678,11 +11715,11 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         // PostQuitMessage(code) take precedence over synthetic WM_QUIT(0).
         let _ = env
             .windows
-            .peek_message_a(h, WM_DESTROY, WM_DESTROY, PM_REMOVE, &env.recorder);
+            .poll_message(false, h, WM_DESTROY, WM_DESTROY, PM_REMOVE);
         if POSTED_QUIT.with(Cell::get).is_some() {
             let _ = env
                 .windows
-                .peek_message_a(h, WM_QUIT, WM_QUIT, PM_REMOVE, &env.recorder);
+                .poll_message(false, h, WM_QUIT, WM_QUIT, PM_REMOVE);
         }
     }
     destroyed
@@ -11692,11 +11729,7 @@ unsafe extern "win64" fn hle_is_window(hwnd: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(
-        env.windows
-            .window_state(hwnd as usize as u64)
-            .is_some_and(|w| !w.destroyed),
-    )
+    i32::from(env.windows.is_live_window(hwnd as u64))
 }
 
 unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i32 {
@@ -11760,6 +11793,26 @@ unsafe extern "win64" fn hle_peek_message_w(
     msg_filter_max: u32,
     remove_msg: u32,
 ) -> i32 {
+    peek_message(
+        lp_msg,
+        hwnd,
+        msg_filter_min,
+        msg_filter_max,
+        remove_msg,
+        true,
+        true,
+    )
+}
+
+unsafe fn peek_message(
+    lp_msg: *mut Win64Msg,
+    hwnd: *mut c_void,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove_msg: u32,
+    wide: bool,
+    peek: bool,
+) -> i32 {
     if lp_msg.is_null() {
         return 0;
     }
@@ -11768,13 +11821,21 @@ unsafe extern "win64" fn hle_peek_message_w(
     };
     pump_virtual_hwnd_events(&env);
 
-    if let Some(msg) = env.windows.peek_message_a(
-        hwnd as usize as u64,
-        msg_filter_min,
-        msg_filter_max,
-        remove_msg,
-        &env.recorder,
-    ) {
+    let h = hwnd as usize as u64;
+    let next = if peek {
+        env.windows.peek_message(
+            wide,
+            h,
+            msg_filter_min,
+            msg_filter_max,
+            remove_msg,
+            &env.recorder,
+        )
+    } else {
+        env.windows
+            .poll_message(wide, h, msg_filter_min, msg_filter_max, remove_msg)
+    };
+    if let Some((msg, tag)) = next {
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_batch6
             .note_message_time(Some(msg.time_ms as i32));
@@ -11787,7 +11848,9 @@ unsafe extern "win64" fn hle_peek_message_w(
             time: msg.time_ms,
             pt_x: 0,
             pt_y: 0,
-            _pad1: 0,
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msg
+            // Use lPrivate as a bounded lookup tag, never a guest or host address.
+            _pad1: tag,
         };
         return 1;
     }
@@ -11888,7 +11951,15 @@ unsafe extern "win64" fn hle_peek_message_a(
     msg_filter_max: u32,
     remove_msg: u32,
 ) -> i32 {
-    hle_peek_message_w(lp_msg, hwnd, msg_filter_min, msg_filter_max, remove_msg)
+    peek_message(
+        lp_msg,
+        hwnd,
+        msg_filter_min,
+        msg_filter_max,
+        remove_msg,
+        false,
+        true,
+    )
 }
 
 unsafe extern "win64" fn hle_get_message_w(
@@ -11897,11 +11968,38 @@ unsafe extern "win64" fn hle_get_message_w(
     msg_filter_min: u32,
     msg_filter_max: u32,
 ) -> i32 {
+    get_message(lp_msg, hwnd, msg_filter_min, msg_filter_max, true)
+}
+
+unsafe fn get_message(
+    lp_msg: *mut Win64Msg,
+    hwnd: *mut c_void,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    wide: bool,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "user32.dll",
+        if wide { "GetMessageW" } else { "GetMessageA" },
+        HleCallDisposition::Handled,
+    );
     loop {
-        if hle_peek_message_w(lp_msg, hwnd, msg_filter_min, msg_filter_max, PM_REMOVE) != 0 {
+        if peek_message(
+            lp_msg,
+            hwnd,
+            msg_filter_min,
+            msg_filter_max,
+            PM_REMOVE,
+            wide,
+            false,
+        ) != 0
+        {
             return i32::from((*lp_msg).message != WM_QUIT);
         }
-        if LinuxExecEnv::get_env().is_some_and(|e| e.guest_exited.load(Ordering::Acquire)) {
+        if env.guest_exited.load(Ordering::Acquire) {
             return 0;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -11914,11 +12012,29 @@ unsafe extern "win64" fn hle_get_message_a(
     msg_filter_min: u32,
     msg_filter_max: u32,
 ) -> i32 {
-    hle_get_message_w(lp_msg, hwnd, msg_filter_min, msg_filter_max)
+    get_message(lp_msg, hwnd, msg_filter_min, msg_filter_max, false)
 }
 
-unsafe extern "win64" fn hle_translate_message(_lp_msg: *const Win64Msg) -> i32 {
-    0
+unsafe extern "win64" fn hle_translate_message(lp_msg: *const Win64Msg) -> i32 {
+    if lp_msg.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    // SAFETY: TranslateMessage takes one readable MSG and never writes through it.
+    let msg = unsafe { ptr::read_unaligned(lp_msg) };
+    i32::from(env.windows.translate_key(
+        &al_hle::win64_os_ext::default_os_ext().godot_user32_final_a_m,
+        al_hle::window::WindowMessage {
+            hwnd: msg.hwnd,
+            message: msg.message,
+            wparam: msg.w_param,
+            lparam: msg.l_param as u64,
+            time_ms: msg.time,
+        },
+        msg._pad1,
+    ))
 }
 
 unsafe extern "win64" fn hle_def_window_proc_w(
@@ -11959,6 +12075,10 @@ unsafe extern "win64" fn hle_def_window_proc_a(
 }
 
 unsafe extern "win64" fn hle_dispatch_message_w(lp_msg: *const Win64Msg) -> isize {
+    dispatch_message(lp_msg, true)
+}
+
+unsafe fn dispatch_message(lp_msg: *const Win64Msg, wide: bool) -> isize {
     if lp_msg.is_null() {
         return 0;
     }
@@ -11968,20 +12088,40 @@ unsafe extern "win64" fn hle_dispatch_message_w(lp_msg: *const Win64Msg) -> isiz
     };
     env.recorder.record_hle_call(
         "user32.dll",
-        "DispatchMessageW",
+        if wide {
+            "DispatchMessageW"
+        } else {
+            "DispatchMessageA"
+        },
         HleCallDisposition::Handled,
     );
-    let wndproc = env
-        .hwnd_procs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&msg.hwnd)
-        .copied()
-        .unwrap_or(0);
+    let registered = || {
+        env.hwnd_procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&msg.hwnd)
+            .copied()
+            .unwrap_or(0)
+    };
+    let wndproc = registered();
     if wndproc != 0 {
         let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
             std::mem::transmute(wndproc);
-        proc_fn(msg.hwnd, msg.message, msg.w_param, msg.l_param)
+        let mut out = [0; 6];
+        let count = env
+            .windows
+            .dispatch_char(msg.hwnd, msg.message, msg.w_param, wide, &mut out);
+        let mut result = 0;
+        for (index, &unit) in out[..count].iter().enumerate() {
+            // A callback may destroy the window or replace its procedure.
+            // Neither lookup retains a guard while guest code runs.
+            if index != 0 && (!env.windows.is_live_window(msg.hwnd) || registered() != wndproc) {
+                break;
+            }
+            // SAFETY: The registered guest procedure has the Win64 WNDPROC signature.
+            result = unsafe { proc_fn(msg.hwnd, msg.message, unit, msg.l_param) };
+        }
+        result
     } else {
         hle_def_window_proc_w(
             msg.hwnd as usize as *mut c_void,
@@ -11993,11 +12133,25 @@ unsafe extern "win64" fn hle_dispatch_message_w(lp_msg: *const Win64Msg) -> isiz
 }
 
 unsafe extern "win64" fn hle_dispatch_message_a(lp_msg: *const Win64Msg) -> isize {
-    hle_dispatch_message_w(lp_msg)
+    dispatch_message(lp_msg, false)
 }
 
 unsafe extern "win64" fn hle_post_quit_message(exit_code: i32) {
     POSTED_QUIT.with(|c| c.set(Some(exit_code as u64)));
+}
+
+unsafe extern "win64" fn hle_post_message_a(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> i32 {
+    LinuxExecEnv::get_env().map_or(0, |env| {
+        i32::from(
+            env.windows
+                .post_ansi(hwnd as u64, msg, wparam, lparam as u64),
+        )
+    })
 }
 
 unsafe extern "win64" fn hle_post_message_w(
@@ -16955,7 +17109,7 @@ fn bw_hook_lookup_window_class(
                 .window_classes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let &(atom, wndproc) = classes.get(&name.to_ascii_lowercase())?;
+            let &(atom, wndproc, _) = classes.get(&name.to_ascii_lowercase())?;
             Some(
                 al_hle::win64_os_ext::bgfx_wgpu_100::RuntimeWindowClassMeta {
                     atom,
@@ -16965,7 +17119,7 @@ fn bw_hook_lookup_window_class(
             )
         }
         Err(atom) => {
-            let wndproc = env
+            let (wndproc, _) = env
                 .atom_to_wndproc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -19785,3 +19939,7 @@ mod wsi_swapchain_tests;
 #[cfg(test)]
 #[path = "linux64_exec/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "linux64_exec/keyboard_tests.rs"]
+mod keyboard_tests;
