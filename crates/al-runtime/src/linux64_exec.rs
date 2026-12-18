@@ -16230,10 +16230,10 @@ unsafe extern "win64" fn hle_ole_co_task_mem_free(pv: *mut c_void) {
 }
 
 unsafe extern "win64" fn hle_ole_co_create_instance(
-    _rclsid: *const c_void,
+    rclsid: *const c_void,
     p_unk_outer: *mut c_void,
     _dw_cls_context: u32,
-    _riid: *const c_void,
+    riid: *const c_void,
     ppv: *mut *mut c_void,
 ) -> i32 {
     if ppv.is_null() {
@@ -16243,6 +16243,14 @@ unsafe extern "win64" fn hle_ole_co_create_instance(
     if let Some(env) = LinuxExecEnv::get_env() {
         env.recorder
             .record_hle_call("ole32.dll", "CoCreateInstance", HleCallDisposition::Handled);
+    }
+    if !rclsid.is_null() && !riid.is_null() {
+        let clsid = ptr::read_unaligned(rclsid.cast::<al_hle::Guid>());
+        let iid = ptr::read_unaligned(riid.cast::<al_hle::Guid>());
+        if let Some(hr) = al_hle::wic_com::try_co_create_wic_factory(&clsid, p_unk_outer, &iid, ppv)
+        {
+            return hr;
+        }
     }
     if !p_unk_outer.is_null() {
         return 0x8004_0110u32 as i32; // CLASS_E_NOAGGREGATION
@@ -18704,6 +18712,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "gameinput.dll",
         "mfplat.dll",
         "mfreadwrite.dll",
+        "windowscodecs.dll",
         "winhttp.dll",
         "wininet.dll",
         "secur32.dll",

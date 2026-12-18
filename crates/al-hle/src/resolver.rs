@@ -772,6 +772,7 @@ fn is_native_win32_dll(module_stem: &str) -> bool {
             | "d3dcompiler_43"
             | "mfplat"
             | "mfreadwrite"
+            | "windowscodecs"
             | "gameinput"
     )
 }

@@ -2068,6 +2068,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("mfreadwrite.dll", "MFCreateSourceReaderFromByteStream"),
     ("mfreadwrite.dll", "MFCreateSinkWriterFromURL"),
     ("mfreadwrite.dll", "MFCreateSinkWriterFromMediaSink"),
+    ("windowscodecs.dll", "WICCreateImagingFactory_Proxy"),
+    ("windowscodecs.dll", "WICConvertBitmapSource"),
     ("kernel32.dll", "FindResourceA"),
     ("kernel32.dll", "FindResourceW"),
     ("kernel32.dll", "FindResourceExA"),

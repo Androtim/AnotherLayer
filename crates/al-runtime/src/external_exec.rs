@@ -5559,6 +5559,8 @@ mod win64_exec {
         ("ws2_32.dll", "recvfrom"),
         ("ws2_32.dll", "gethostbyname"),
         ("ws2_32.dll", "gethostbyaddr"),
+        ("windowscodecs.dll", "WICCreateImagingFactory_Proxy"),
+        ("windowscodecs.dll", "WICConvertBitmapSource"),
     ];
 
     struct GuestMainThreadArgs {
@@ -5906,6 +5908,7 @@ mod win64_exec {
         register_syn("xaudio2_9.dll");
         register_syn("xaudio2_9redist.dll");
         register_syn("gameinput.dll");
+        register_syn("windowscodecs.dll");
 
         let env = Arc::new(ExternalExecEnv {
             recorder: recorder.clone(),

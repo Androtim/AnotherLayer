@@ -2357,6 +2357,7 @@ fn is_compressed_media_signature(bytes: &[u8]) -> bool {
 #[derive(Debug, Clone)]
 enum ParsedMediaSource {
     Wav(ParsedWavPcm),
+    CompressedWav(crate::mfplat_adpcm::ParsedCompressedWav),
     Mp4(crate::mfplat_demux::ParsedMp4),
     Y4m(crate::mfplat_demux::ParsedY4m),
     Ebml(crate::mfplat_ebml::ParsedEbml),
@@ -2379,6 +2380,8 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         let mut fmt_parsed: Option<(WavSampleFormat, u16, u32, u32, u16, u16)> = None;
+        let mut compressed_fmt: Option<(u16, Vec<u8>)> = None;
+        let mut fact_samples: Option<u32> = None;
         let mut data_range: Option<(usize, usize)> = None;
         let mut pos = 12usize;
 
@@ -2407,52 +2410,89 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
                 let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
                 let bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
 
-                let sample_format = match format_tag {
-                    1 => WavSampleFormat::Pcm,
-                    3 => WavSampleFormat::IeeeFloat,
-                    0xFFFE => {
-                        if chunk_size < 40 {
-                            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
-                        }
+                let compressed_tag = match format_tag {
+                    crate::mfplat_adpcm::WAVE_FORMAT_MS_ADPCM
+                    | crate::mfplat_adpcm::WAVE_FORMAT_ALAW
+                    | crate::mfplat_adpcm::WAVE_FORMAT_MULAW
+                    | crate::mfplat_adpcm::WAVE_FORMAT_IMA_ADPCM => Some(format_tag),
+                    0xFFFE if chunk_size >= 40 => {
                         let subformat = parse_guid_le(&fmt[24..40]);
-                        if subformat == MF_AUDIO_FORMAT_PCM {
-                            WavSampleFormat::Pcm
-                        } else if subformat == MF_AUDIO_FORMAT_FLOAT {
-                            WavSampleFormat::IeeeFloat
+                        if subformat == crate::mfplat_adpcm::MF_AUDIO_FORMAT_MS_ADPCM {
+                            Some(crate::mfplat_adpcm::WAVE_FORMAT_MS_ADPCM)
+                        } else if subformat == crate::mfplat_adpcm::MF_AUDIO_FORMAT_ALAW {
+                            Some(crate::mfplat_adpcm::WAVE_FORMAT_ALAW)
+                        } else if subformat == crate::mfplat_adpcm::MF_AUDIO_FORMAT_MULAW {
+                            Some(crate::mfplat_adpcm::WAVE_FORMAT_MULAW)
+                        } else if subformat == crate::mfplat_adpcm::MF_AUDIO_FORMAT_IMA_ADPCM {
+                            Some(crate::mfplat_adpcm::WAVE_FORMAT_IMA_ADPCM)
                         } else {
-                            return Err(MF_E_TOPO_CODEC_NOT_FOUND);
+                            None
                         }
                     }
-                    _ => return Err(MF_E_TOPO_CODEC_NOT_FOUND),
+                    _ => None,
                 };
 
-                let valid_bits = match sample_format {
-                    WavSampleFormat::Pcm => matches!(bits_per_sample, 8 | 16 | 24 | 32),
-                    WavSampleFormat::IeeeFloat => bits_per_sample == 32,
-                };
-                if !valid_bits {
-                    return Err(MF_E_TOPO_CODEC_NOT_FOUND);
-                }
-                if !(1..=8).contains(&channels) || sample_rate == 0 {
-                    return Err(MF_E_INVALIDMEDIATYPE);
-                }
-                let expected_align = channels.saturating_mul(bits_per_sample / 8);
-                if block_align == 0 || block_align != expected_align {
-                    return Err(MF_E_INVALIDMEDIATYPE);
-                }
-                let computed_avg = if avg_bytes_per_sec > 0 {
-                    avg_bytes_per_sec
+                if let Some(tag) = compressed_tag {
+                    compressed_fmt = Some((tag, fmt.to_vec()));
+                    fmt_parsed = None;
                 } else {
-                    sample_rate.saturating_mul(u32::from(block_align))
-                };
-                fmt_parsed = Some((
-                    sample_format,
-                    channels,
-                    sample_rate,
-                    computed_avg,
-                    block_align,
-                    bits_per_sample,
-                ));
+                    let sample_format = match format_tag {
+                        1 => WavSampleFormat::Pcm,
+                        3 => WavSampleFormat::IeeeFloat,
+                        0xFFFE => {
+                            if chunk_size < 40 {
+                                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                            }
+                            let subformat = parse_guid_le(&fmt[24..40]);
+                            if subformat == MF_AUDIO_FORMAT_PCM {
+                                WavSampleFormat::Pcm
+                            } else if subformat == MF_AUDIO_FORMAT_FLOAT {
+                                WavSampleFormat::IeeeFloat
+                            } else {
+                                return Err(MF_E_TOPO_CODEC_NOT_FOUND);
+                            }
+                        }
+                        _ => return Err(MF_E_TOPO_CODEC_NOT_FOUND),
+                    };
+
+                    let valid_bits = match sample_format {
+                        WavSampleFormat::Pcm => matches!(bits_per_sample, 8 | 16 | 24 | 32),
+                        WavSampleFormat::IeeeFloat => bits_per_sample == 32,
+                    };
+                    if !valid_bits {
+                        return Err(MF_E_TOPO_CODEC_NOT_FOUND);
+                    }
+                    if !(1..=8).contains(&channels) || sample_rate == 0 {
+                        return Err(MF_E_INVALIDMEDIATYPE);
+                    }
+                    let expected_align = channels.saturating_mul(bits_per_sample / 8);
+                    if block_align == 0 || block_align != expected_align {
+                        return Err(MF_E_INVALIDMEDIATYPE);
+                    }
+                    let computed_avg = if avg_bytes_per_sec > 0 {
+                        avg_bytes_per_sec
+                    } else {
+                        sample_rate.saturating_mul(u32::from(block_align))
+                    };
+                    fmt_parsed = Some((
+                        sample_format,
+                        channels,
+                        sample_rate,
+                        computed_avg,
+                        block_align,
+                        bits_per_sample,
+                    ));
+                    compressed_fmt = None;
+                }
+            } else if chunk_id == b"fact" {
+                if chunk_size >= 4 && data_end <= bytes.len() {
+                    fact_samples = Some(u32::from_le_bytes([
+                        bytes[data_start],
+                        bytes[data_start + 1],
+                        bytes[data_start + 2],
+                        bytes[data_start + 3],
+                    ]));
+                }
             } else if chunk_id == b"data" {
                 let clamped_end = data_end.min(bytes.len());
                 data_range = Some((data_start, clamped_end));
@@ -2464,6 +2504,19 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
             pos = data_start
                 .checked_add(padded)
                 .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        }
+
+        if let Some((tag, fmt_bytes)) = compressed_fmt {
+            let Some((data_start, data_end)) = data_range else {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            };
+            let parsed = crate::mfplat_adpcm::ParsedCompressedWav::parse_chunks(
+                tag,
+                &fmt_bytes,
+                &bytes[data_start..data_end],
+                fact_samples,
+            )?;
+            return Ok(ParsedMediaSource::CompressedWav(parsed));
         }
 
         let Some((format, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample)) =
@@ -2525,6 +2578,7 @@ struct StreamCursor {
     cursor: usize,
     chunk_frames: usize,
     flac_fmt: Option<crate::mfplat_ogg_flac::FlacOutputFormat>,
+    compressed_wav_fmt: Option<crate::mfplat_adpcm::CompressedWavOutputFormat>,
 }
 
 #[derive(Debug)]
@@ -2549,12 +2603,21 @@ impl MfSourceReaderState {
                 cursor: 0,
                 chunk_frames: ((wav.sample_rate as usize) / 50).clamp(1, 16_384),
                 flac_fmt: None,
+                compressed_wav_fmt: None,
+            }],
+            ParsedMediaSource::CompressedWav(cw) => vec![StreamCursor {
+                selected: true,
+                cursor: 0,
+                chunk_frames: ((cw.sample_rate as usize) / 50).clamp(1, 16_384),
+                flac_fmt: None,
+                compressed_wav_fmt: Some(crate::mfplat_adpcm::CompressedWavOutputFormat::Pcm16),
             }],
             ParsedMediaSource::Y4m(_) => vec![StreamCursor {
                 selected: true,
                 cursor: 0,
                 chunk_frames: 1,
                 flac_fmt: None,
+                compressed_wav_fmt: None,
             }],
             ParsedMediaSource::Mp4(mp4) => mp4
                 .streams
@@ -2564,6 +2627,7 @@ impl MfSourceReaderState {
                     cursor: 0,
                     chunk_frames: 1,
                     flac_fmt: None,
+                    compressed_wav_fmt: None,
                 })
                 .collect(),
             ParsedMediaSource::Ebml(ebml) => ebml
@@ -2574,6 +2638,7 @@ impl MfSourceReaderState {
                     cursor: 0,
                     chunk_frames: 1,
                     flac_fmt: None,
+                    compressed_wav_fmt: None,
                 })
                 .collect(),
             ParsedMediaSource::Flac(flac) => vec![StreamCursor {
@@ -2583,6 +2648,7 @@ impl MfSourceReaderState {
                 flac_fmt: Some(crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(
                     flac.info.bits_per_sample,
                 )),
+                compressed_wav_fmt: None,
             }],
             ParsedMediaSource::Ogg(ogg) => ogg
                 .streams
@@ -2599,6 +2665,7 @@ impl MfSourceReaderState {
                         }
                         _ => None,
                     },
+                    compressed_wav_fmt: None,
                 })
                 .collect(),
         };
@@ -2611,7 +2678,7 @@ impl MfSourceReaderState {
 
     fn resolve_stream_index(&self, dw_stream_index: u32) -> Result<usize, i32> {
         match &self.source {
-            ParsedMediaSource::Wav(_) => {
+            ParsedMediaSource::Wav(_) | ParsedMediaSource::CompressedWav(_) => {
                 if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
                     Ok(0)
                 } else {
@@ -2691,6 +2758,7 @@ impl MfSourceReaderState {
     fn container_duration_100ns(&self) -> u64 {
         match &self.source {
             ParsedMediaSource::Wav(wav) => wav.duration_100ns(),
+            ParsedMediaSource::CompressedWav(cw) => cw.duration_100ns(),
             ParsedMediaSource::Y4m(y4m) => y4m.duration_100ns(),
             ParsedMediaSource::Mp4(mp4) => mp4.movie_duration_100ns,
             ParsedMediaSource::Ebml(ebml) => ebml.duration_100ns,
@@ -2702,6 +2770,7 @@ impl MfSourceReaderState {
     fn stream_duration_100ns(&self, stream_idx: usize) -> u64 {
         match &self.source {
             ParsedMediaSource::Wav(wav) => wav.duration_100ns(),
+            ParsedMediaSource::CompressedWav(cw) => cw.duration_100ns(),
             ParsedMediaSource::Y4m(y4m) => y4m.duration_100ns(),
             ParsedMediaSource::Mp4(mp4) => {
                 let dur = mp4.streams[stream_idx].duration_100ns();
@@ -2737,17 +2806,27 @@ impl MfSourceReaderState {
         use_current: bool,
     ) -> Result<*mut MfComObject, i32> {
         let store = Arc::new(MfAttributesStore::new());
-        let current_flac_fmt = if use_current {
-            self.inner
+        let (current_flac_fmt, current_cwav_fmt) = if use_current {
+            let guard = self
+                .inner
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .streams[stream_idx]
-                .flac_fmt
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.streams[stream_idx].flac_fmt,
+                guard.streams[stream_idx].compressed_wav_fmt,
+            )
         } else {
-            None
+            (None, None)
         };
         let hr = match &self.source {
             ParsedMediaSource::Wav(wav) => wav.populate_media_type(&store),
+            ParsedMediaSource::CompressedWav(cw) => {
+                if use_current {
+                    cw.populate_output_media_type(&store, current_cwav_fmt.unwrap_or_default())
+                } else {
+                    cw.populate_native_media_type(&store)
+                }
+            }
             ParsedMediaSource::Y4m(y4m) => y4m.populate_media_type(&store),
             ParsedMediaSource::Mp4(mp4) => mp4.streams[stream_idx].populate_media_type(&store),
             ParsedMediaSource::Ebml(ebml) => ebml.streams[stream_idx].populate_media_type(&store),
@@ -2803,6 +2882,23 @@ impl MfSourceReaderState {
                     }
                 }
                 S_OK
+            }
+            ParsedMediaSource::CompressedWav(cw) => {
+                match crate::mfplat_adpcm::CompressedWavOutputFormat::validate_media_type(
+                    store,
+                    cw.channels,
+                    cw.sample_rate,
+                ) {
+                    Ok(fmt) => {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .streams[stream_idx]
+                            .compressed_wav_fmt = Some(fmt);
+                        S_OK
+                    }
+                    Err(hr) => hr,
+                }
             }
             ParsedMediaSource::Y4m(y4m) => {
                 if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
@@ -2957,6 +3053,9 @@ impl MfSourceReaderState {
                     ((pos_100ns as u128 * u128::from(wav.sample_rate)) / 10_000_000u128) as usize;
                 guard.streams[0].cursor = target_frame.min(wav.total_frames);
             }
+            ParsedMediaSource::CompressedWav(cw) => {
+                guard.streams[0].cursor = cw.seek_cursor(pos_100ns);
+            }
             ParsedMediaSource::Y4m(y4m) => {
                 if y4m.frame_offsets.is_empty() || (pos_100ns as u64) >= y4m.duration_100ns() {
                     guard.streams[0].cursor = y4m.frame_offsets.len();
@@ -3033,6 +3132,7 @@ impl MfSourceReaderState {
                     Some(((cursor as u128 * 10_000_000u128) / u128::from(wav.sample_rate)) as i64)
                 }
             }
+            ParsedMediaSource::CompressedWav(cw) => cw.sample_timestamp_100ns(cursor),
             ParsedMediaSource::Y4m(y4m) => {
                 if cursor >= y4m.frame_offsets.len() {
                     None
@@ -5178,6 +5278,22 @@ unsafe fn mf_sr_read_sample_impl(
                 None,
                 cursor + chunk_frames,
             )
+        }
+        ParsedMediaSource::CompressedWav(cw) => {
+            let out_fmt = guard.streams[stream_idx]
+                .compressed_wav_fmt
+                .unwrap_or_default();
+            match cw.read_decoded_chunk(cursor, guard.streams[stream_idx].chunk_frames, out_fmt) {
+                Ok(Some(chunk)) => (
+                    std::borrow::Cow::Owned(chunk.data),
+                    chunk.timestamp_100ns,
+                    chunk.duration_100ns,
+                    None,
+                    chunk.next_cursor,
+                ),
+                Ok(None) => return MF_E_END_OF_STREAM,
+                Err(hr) => return hr,
+            }
         }
         ParsedMediaSource::Y4m(y4m) => {
             let offset = y4m.frame_offsets[cursor];

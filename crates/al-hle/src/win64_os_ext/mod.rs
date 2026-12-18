@@ -129,6 +129,7 @@ pub struct Win64OsExtContext {
     pub com: ole32::ComRuntimeState,
     pub shell: shell32::ShellSandboxState,
     pub mfplat: mfplat::MfPlatState,
+    pub wic: crate::wic_com::WicState,
     pub engine_ui: engine_ui_sys::EngineUiSysState,
     pub crt_gdi: crt_gdi_ext::CrtGdiSandboxState,
     pub godot_batch2: godot_batch2::GodotBatch2State,
@@ -190,6 +191,7 @@ impl Win64OsExtContext {
             com: ole32::ComRuntimeState::new(),
             shell: shell32::ShellSandboxState::new(),
             mfplat: mfplat::MfPlatState::new(),
+            wic: crate::wic_com::WicState::new(),
             engine_ui: engine_ui_sys::EngineUiSysState::new(),
             crt_gdi: crt_gdi_ext::CrtGdiSandboxState::new(),
             godot_batch2: godot_batch2::GodotBatch2State::new(),
@@ -239,6 +241,7 @@ impl Win64OsExtContext {
     /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
     pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
         self.mfplat.attach_recorder(Arc::clone(&recorder));
+        self.wic.attach_recorder(Arc::clone(&recorder));
         self.d3dcompiler_ext.attach_recorder(Arc::clone(&recorder));
         self.kernel32_rsrc.attach_recorder(Arc::clone(&recorder));
         self.version_rsrc.attach_recorder(Arc::clone(&recorder));
@@ -296,6 +299,7 @@ impl Win64OsExtContext {
     pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
         self.shell.attach_vfs(Arc::clone(&vfs));
         self.mfplat.attach_vfs(Arc::clone(&vfs));
+        self.wic.attach_vfs(Arc::clone(&vfs));
         self.crt_gdi.attach_vfs(Arc::clone(&vfs));
         self.godot_batch3.attach_vfs(Arc::clone(&vfs));
         self.godot_batch5.attach_vfs(Arc::clone(&vfs));
@@ -404,6 +408,7 @@ impl Win64OsExtContext {
     /// Detaches runtime-scoped hooks when guest execution exits.
     pub fn detach_runtime_hooks(&self) {
         self.mfplat.detach_runtime_hooks();
+        self.wic.detach_runtime_hooks();
         self.d3dcompiler_ext.detach_runtime_hooks();
         self.kernel32_rsrc.detach_runtime_hooks();
         self.version_rsrc.detach_runtime_hooks();
@@ -586,6 +591,9 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "MFCreateSinkWriterFromURL"
             | "MFCreateSinkWriterFromMediaSink",
         ) => Some(ImportResolution::HleImplemented),
+        ("windowscodecs.dll", "WICCreateImagingFactory_Proxy" | "WICConvertBitmapSource") => {
+            Some(ImportResolution::HleImplemented)
+        }
         ("comdlg32.dll", "GetOpenFileNameA" | "GetSaveFileNameA") => {
             Some(ImportResolution::HleStubbed)
         }
@@ -1354,6 +1362,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch13_ext::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
+        "windowscodecs.dll" => crate::wic_com::lookup_export(sym_name),
         "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
         }

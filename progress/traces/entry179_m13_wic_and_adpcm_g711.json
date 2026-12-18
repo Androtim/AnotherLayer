@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "entry": 179,
+  "milestone": "M13",
+  "run_id": "entry179-m13-wic-and-adpcm-g711",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry179-m13-wic-and-adpcm-g711",
+  "base_commit": "cee64e5",
+  "summary": "Pure-Rust compressed WAV decoders (G.711 A-law/mu-law, MS-ADPCM, IMA/DVI ADPCM) inside IMFSourceReader plus pure-Rust Windows Imaging Component (windowscodecs.dll) BMP/TGA/PNG decoder and COM factory.",
+  "components": {
+    "mfplat_adpcm": {
+      "file": "crates/al-hle/src/mfplat_adpcm.rs",
+      "formats": [
+        "0x0006 ITU-T G.711 A-law (1-8 channels)",
+        "0x0007 ITU-T G.711 mu-law (1-8 channels)",
+        "0x0002 Microsoft ADPCM (mono & stereo, wSamplesPerBlock, wNumCoef, standard 7 + custom pairs)",
+        "0x0011 IMA / DVI ADPCM (mono & stereo, 4-byte interleaved chunks per channel)"
+      ],
+      "features": [
+        "100ns timestamp seeking via block alignment and wSamplesPerBlock",
+        "Optional RIFF fact chunk sample-count trimming",
+        "Interleaved PCM16 default output and IEEE Float32 output via SetCurrentMediaType"
+      ]
+    },
+    "wic_com": {
+      "file": "crates/al-hle/src/wic_com.rs",
+      "dll": "windowscodecs.dll",
+      "exports": [
+        "WICCreateImagingFactory_Proxy",
+        "WICConvertBitmapSource"
+      ],
+      "co_create_instance_clsids": [
+        "CLSID_WICImagingFactory (CACAF262-9370-4615-A13B-9F5539DA4C0A)",
+        "CLSID_WICImagingFactory2 (317D06E8-5F24-433D-BD73-7AF074F164E5)"
+      ],
+      "com_interfaces": [
+        "IWICImagingFactory",
+        "IWICImagingFactory2",
+        "IWICBitmapDecoder",
+        "IWICBitmapFrameDecode",
+        "IWICBitmapSource",
+        "IWICBitmap",
+        "IWICFormatConverter"
+      ],
+      "decoders": [
+        "BMP (24-bit and 32-bit, top-down and bottom-up, BITMAPINFOHEADER/V2/V3/V4/V5)",
+        "TGA (uncompressed 24-bit and 32-bit RGB/RGBA, top-left and bottom-left origin)",
+        "PNG (8-bit grayscale/RGB/indexed/gray+alpha/RGBA, PLTE+tRNS, pure-Rust RFC 1950 zlib + RFC 1951 stored/fixed/dynamic Huffman inflate, all 5 scanline filters, CRC-32 validation, decompression-bomb bounds)"
+      ],
+      "pixel_formats": [
+        "8bppGray",
+        "24bppRGB",
+        "24bppBGR",
+        "32bppRGBA",
+        "32bppBGRA",
+        "32bppPBGRA"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "al_hle_lib_tests": { "passed": 398, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 63, "failed": 0, "ignored": 1 }
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "al_hle_lib_tests": { "passed": 433, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 135, "failed": 0, "ignored": 2 }
+    }
+  }
+}
