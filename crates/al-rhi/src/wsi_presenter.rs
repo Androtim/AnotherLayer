@@ -14,6 +14,7 @@
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_win32_surface.html
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_xcb_surface.html
 
+use crate::d3d12_vk_exec::timestamps::timestamp_delta_ticks;
 use crate::deferred_mrt::{create_shader_mod, readback_host_vec};
 use crate::hdr_post::SpirvBuilder;
 use crate::oracle::{encode_png_rgba8, sha256_hex};
@@ -109,6 +110,11 @@ const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
 const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 const VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: u32 = 1;
 
+const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
+const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
+const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
+const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
+const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
 const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
 const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
@@ -450,6 +456,170 @@ struct SwapchainFns {
     get_swapchain_images: FnGetSwapchainImagesKHR,
     acquire_next_image: FnAcquireNextImageKHR,
     queue_present: FnQueuePresentKHR,
+}
+
+type VkQueryPool = u64;
+
+#[repr(C)]
+struct VkQueryPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    query_type: u32,
+    query_count: u32,
+    pipeline_statistics: u32,
+}
+
+type FnCreateQueryPool = unsafe extern "system" fn(
+    VkDevice,
+    *const VkQueryPoolCreateInfo,
+    *const c_void,
+    *mut VkQueryPool,
+) -> VkResult;
+type FnDestroyQueryPool = unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void);
+type FnCmdResetQueryPool = unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32);
+type FnCmdWriteTimestamp = unsafe extern "system" fn(VkCommandBuffer, VkFlags, VkQueryPool, u32);
+type FnGetQueryPoolResults = unsafe extern "system" fn(
+    VkDevice,
+    VkQueryPool,
+    u32,
+    u32,
+    usize,
+    *mut c_void,
+    u64,
+    u32,
+) -> VkResult;
+
+struct DemoTimestampPool {
+    device: VkDevice,
+    pool: VkQueryPool,
+    valid_bits: u32,
+    timestamp_period_ns: f32,
+    destroy_query_pool: FnDestroyQueryPool,
+    cmd_reset_query_pool: FnCmdResetQueryPool,
+    cmd_write_timestamp: FnCmdWriteTimestamp,
+    get_query_pool_results: FnGetQueryPoolResults,
+}
+
+/// Converts a pair of hardware GPU timestamp ticks into elapsed microseconds,
+/// respecting `valid_bits` wrap-around and `timestamp_period_ns`.
+fn timestamp_ticks_to_us(
+    t0: u64,
+    t1: u64,
+    valid_bits: u32,
+    timestamp_period_ns: f32,
+) -> Option<f64> {
+    if valid_bits == 0 || !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+        return None;
+    }
+    let delta_ticks = timestamp_delta_ticks(t0, t1, valid_bits);
+    Some((delta_ticks as f64) * f64::from(timestamp_period_ns) / 1_000.0)
+}
+
+impl DemoTimestampPool {
+    fn create(vk_dev: &VulkanDevice, slot_count: usize) -> Option<Self> {
+        let info = vk_dev.adapter_info();
+        let valid_bits = info.graphics_timestamp_valid_bits;
+        let timestamp_period_ns = info.timestamp_period_ns();
+        if !info.timestamp_compute_and_graphics
+            || valid_bits == 0
+            || !timestamp_period_ns.is_finite()
+            || timestamp_period_ns <= 0.0
+            || slot_count == 0
+        {
+            return None;
+        }
+        let gdpa = vk_dev.instance_fns().get_device_proc_addr;
+        let device = vk_dev.vk_device();
+        let create_query_pool: FnCreateQueryPool =
+            unsafe { device_proc(gdpa, device, b"vkCreateQueryPool\0") }.ok()?;
+        let destroy_query_pool: FnDestroyQueryPool =
+            unsafe { device_proc(gdpa, device, b"vkDestroyQueryPool\0") }.ok()?;
+        let cmd_reset_query_pool: FnCmdResetQueryPool =
+            unsafe { device_proc(gdpa, device, b"vkCmdResetQueryPool\0") }.ok()?;
+        let cmd_write_timestamp: FnCmdWriteTimestamp =
+            unsafe { device_proc(gdpa, device, b"vkCmdWriteTimestamp\0") }.ok()?;
+        let get_query_pool_results: FnGetQueryPoolResults =
+            unsafe { device_proc(gdpa, device, b"vkGetQueryPoolResults\0") }.ok()?;
+
+        let ci = VkQueryPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            query_type: VK_QUERY_TYPE_TIMESTAMP,
+            query_count: (slot_count as u32) * 2,
+            pipeline_statistics: 0,
+        };
+        let mut pool: VkQueryPool = VK_NULL_HANDLE;
+        let res = unsafe { create_query_pool(device, &ci, ptr::null(), &mut pool) };
+        if res != VK_SUCCESS || pool == VK_NULL_HANDLE {
+            return None;
+        }
+        Some(Self {
+            device,
+            pool,
+            valid_bits,
+            timestamp_period_ns,
+            destroy_query_pool,
+            cmd_reset_query_pool,
+            cmd_write_timestamp,
+            get_query_pool_results,
+        })
+    }
+
+    fn record_begin(&self, cmd: VkCommandBuffer, slot_idx: usize) {
+        let base = (slot_idx as u32) * 2;
+        unsafe {
+            (self.cmd_reset_query_pool)(cmd, self.pool, base, 2);
+            (self.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.pool, base);
+        }
+    }
+
+    fn record_end(&self, cmd: VkCommandBuffer, slot_idx: usize) {
+        let end_query = (slot_idx as u32) * 2 + 1;
+        unsafe {
+            (self.cmd_write_timestamp)(
+                cmd,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                self.pool,
+                end_query,
+            );
+        }
+    }
+
+    fn read_slot_us(&self, slot_idx: usize) -> Option<f64> {
+        let base = (slot_idx as u32) * 2;
+        let mut stamps = [0u64; 2];
+        let res = unsafe {
+            (self.get_query_pool_results)(
+                self.device,
+                self.pool,
+                base,
+                2,
+                size_of::<[u64; 2]>(),
+                stamps.as_mut_ptr().cast::<c_void>(),
+                size_of::<u64>() as u64,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+            )
+        };
+        if res != VK_SUCCESS {
+            return None;
+        }
+        timestamp_ticks_to_us(
+            stamps[0],
+            stamps[1],
+            self.valid_bits,
+            self.timestamp_period_ns,
+        )
+    }
+
+    fn destroy(self) {
+        if self.pool != VK_NULL_HANDLE {
+            unsafe {
+                (self.destroy_query_pool)(self.device, self.pool, ptr::null());
+            }
+        }
+    }
 }
 
 impl WsiSurfaceFns {
@@ -4464,6 +4634,7 @@ fn record_swapchain_render_commands(
     push: SwapchainPushConstants,
     copy_dst_buffer: Option<VkBuffer>,
     final_layout: u32,
+    ts_query: Option<(&DemoTimestampPool, usize)>,
 ) -> Result<(), AlError> {
     let dfns = vk_dev.device_fns();
     unsafe {
@@ -4489,6 +4660,10 @@ fn record_swapchain_render_commands(
             "rhi::wsi_presenter",
             format!("vkBeginCommandBuffer failed: {res}"),
         ));
+    }
+
+    if let Some((tp, slot_idx)) = ts_query {
+        tp.record_begin(cmd, slot_idx);
     }
 
     let range = VkImageSubresourceRange {
@@ -4586,6 +4761,10 @@ fn record_swapchain_render_commands(
         );
         (dfns.cmd_draw)(cmd, 3, 1, 0, 0);
         (dfns.cmd_end_rendering)(cmd);
+    }
+
+    if let Some((tp, slot_idx)) = ts_query {
+        tp.record_end(cmd, slot_idx);
     }
 
     if let Some(dst_buf) = copy_dst_buffer {
@@ -4731,7 +4910,8 @@ fn render_offscreen_capture(
     extent: (u32, u32),
     push: SwapchainPushConstants,
     pipeline: &DemoPipeline,
-) -> Result<(Vec<u8>, u32), AlError> {
+    ts_pool: Option<&DemoTimestampPool>,
+) -> Result<(Vec<u8>, u32, f64), AlError> {
     let format = pipeline.format;
     let byte_len = u64::from(extent.0) * u64::from(extent.1) * 4;
     let (img, img_mem) = vk_dev.create_image_2d_with_format(
@@ -4750,7 +4930,7 @@ fn render_offscreen_capture(
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     )?;
 
-    let res = (|| -> Result<Vec<u8>, AlError> {
+    let res = (|| -> Result<(Vec<u8>, f64), AlError> {
         let cmd = vk_dev.alloc_and_begin_cmd()?;
         let _ = unsafe { (vk_dev.device_fns().end_command_buffer)(cmd) };
         record_swapchain_render_commands(
@@ -4763,6 +4943,7 @@ fn render_offscreen_capture(
             push,
             Some(rb_buf),
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            ts_pool.map(|tp| (tp, 0)),
         )?;
         let fence = create_fence(vk_dev, false)?;
         let submit = VkSubmitInfo {
@@ -4776,9 +4957,11 @@ fn render_offscreen_capture(
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
+        let submit_t0 = Instant::now();
         let sub_res = unsafe {
             (vk_dev.device_fns().queue_submit)(vk_dev.graphics_queue(), 1, &submit, fence)
         };
+        let submit_elapsed_us = submit_t0.elapsed().as_secs_f64() * 1_000_000.0;
         let wait_res = if sub_res == VK_SUCCESS {
             unsafe {
                 (vk_dev.device_fns().wait_for_fences)(
@@ -4808,9 +4991,12 @@ fn render_offscreen_capture(
                 format!("offscreen capture submit/wait failed: {wait_res}"),
             ));
         }
+        let gpu_us = ts_pool
+            .and_then(|tp| tp.read_slot_us(0))
+            .unwrap_or(submit_elapsed_us);
         let mut raw = unsafe { readback_host_vec(vk_dev, rb_mem, byte_len as usize) }?;
         convert_captured_to_rgba8(&mut raw, format);
-        Ok(raw)
+        Ok((raw, gpu_us))
     })();
 
     unsafe {
@@ -4821,7 +5007,7 @@ fn render_offscreen_capture(
         (vk_dev.device_fns().free_memory)(vk_dev.vk_device(), rb_mem, ptr::null());
     }
 
-    res.map(|b| (b, format))
+    res.map(|(b, gpu_us)| (b, format, gpu_us))
 }
 
 fn summarize_gpu_us(samples_us: &[f64]) -> (f64, f64, f64) {
@@ -4991,6 +5177,8 @@ pub fn run_swapchain_demo(
         });
     }
 
+    let ts_pool = DemoTimestampPool::create(vk_dev, SWAPCHAIN_FRAMES_IN_FLIGHT);
+    let mut slot_pending_ts = [false; SWAPCHAIN_FRAMES_IN_FLIGHT];
     let mut frames_presented = 0u64;
     let mut resize_events_observed = 0u64;
     let mut swapchain_recreate_count = 0u64;
@@ -5001,6 +5189,20 @@ pub fn run_swapchain_demo(
     let mut captured_rgba8: Option<(Vec<u8>, u32, u32, u32)> = None;
     let mut last_capture_state: Option<(SwapchainPushConstants, (u32, u32))> = None;
     let mut pending_recreate = false;
+    let effective_warmup_frames = if cfg.pacer_warmup_frames > 0 {
+        cfg.pacer_warmup_frames
+    } else if cfg.demo_frames.map_or(true, |n| n >= 60) {
+        25
+    } else if cfg.demo_frames.is_some_and(|n| n >= 30) {
+        let sc_imgs = active_sc_slot
+            .as_ref()
+            .map_or(SWAPCHAIN_FRAMES_IN_FLIGHT as u64, |sc| {
+                sc.images.len() as u64
+            });
+        sc_imgs.max(SWAPCHAIN_FRAMES_IN_FLIGHT as u64) + 2
+    } else {
+        0
+    };
     let start_time = Instant::now();
     if let Some(ref mut p) = pacer {
         p.reset();
@@ -5095,6 +5297,14 @@ pub fn run_swapchain_demo(
                     ));
                 }
             }
+            if slot_pending_ts[slot_idx] {
+                if let Some(ref tp) = ts_pool {
+                    if let Some(gpu_us) = tp.read_slot_us(slot_idx) {
+                        gpu_samples_us.push(gpu_us);
+                    }
+                }
+                slot_pending_ts[slot_idx] = false;
+            }
 
             let mut image_index = 0u32;
             let acq_res = unsafe {
@@ -5178,7 +5388,6 @@ pub fn run_swapchain_demo(
                 last_capture_state = Some((push, active_sc.extent));
             }
 
-            let submit_t0 = Instant::now();
             record_swapchain_render_commands(
                 vk_dev,
                 slot.cmd,
@@ -5189,6 +5398,7 @@ pub fn run_swapchain_demo(
                 push,
                 cap_buf,
                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                ts_pool.as_ref().map(|tp| (tp, slot_idx)),
             )?;
 
             let wait_stage: VkFlags = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -5204,8 +5414,10 @@ pub fn run_swapchain_demo(
                 signal_semaphore_count: 1,
                 p_signal_semaphores: &render_finished_sem,
             };
+            let submit_t0 = Instant::now();
             let sub_res =
                 unsafe { (dfns.queue_submit)(vk_dev.graphics_queue(), 1, &submit, slot.in_flight) };
+            let submit_elapsed_us = submit_t0.elapsed().as_secs_f64() * 1_000_000.0;
             if sub_res != VK_SUCCESS {
                 if let (Some(b), Some(m)) = (cap_buf, cap_mem) {
                     unsafe {
@@ -5218,6 +5430,13 @@ pub fn run_swapchain_demo(
                     "rhi::wsi_presenter",
                     format!("vkQueueSubmit failed: {sub_res}"),
                 ));
+            }
+            if ts_pool.is_some() {
+                slot_pending_ts[slot_idx] = true;
+            } else {
+                // Fallback when GPU timestamp queries are unavailable: measure queue submission only,
+                // never wrapping vkQueuePresentKHR (which may block on FIFO vsync).
+                gpu_samples_us.push(submit_elapsed_us);
             }
 
             let present_info = VkPresentInfoKHR {
@@ -5232,13 +5451,12 @@ pub fn run_swapchain_demo(
             };
             let pres_res =
                 unsafe { (sc_api.queue_present)(vk_dev.graphics_queue(), &present_info) };
-            gpu_samples_us.push(submit_t0.elapsed().as_secs_f64() * 1_000_000.0);
 
             // Pace before any capture readback, which would otherwise count as frame time.
             if let Some(ref mut p) = pacer {
                 p.set_hardware_paced(active_sc.present_mode == PresentMode::Fifo);
                 let _ = p.pace_frame();
-                if cfg.pacer_warmup_frames > 0 && frames_presented + 1 == cfg.pacer_warmup_frames {
+                if effective_warmup_frames > 0 && frames_presented + 1 == effective_warmup_frames {
                     p.reset();
                 }
             }
@@ -5260,8 +5478,8 @@ pub fn run_swapchain_demo(
                     (dfns.free_memory)(dev, m, ptr::null());
                 }
             } else if is_last_demo_frame && cfg.capture_png_path.is_some() {
-                let (raw, fmt) =
-                    render_offscreen_capture(vk_dev, active_sc.extent, push, pipeline)?;
+                let (raw, fmt, _) =
+                    render_offscreen_capture(vk_dev, active_sc.extent, push, pipeline, None)?;
                 captured_rgba8 = Some((raw, active_sc.extent.0, active_sc.extent.1, fmt));
             }
 
@@ -5296,6 +5514,18 @@ pub fn run_swapchain_demo(
     unsafe {
         let _ = (dfns.device_wait_idle)(dev);
     }
+    if let Some(tp) = ts_pool {
+        for offset in 0..SWAPCHAIN_FRAMES_IN_FLIGHT {
+            let s = (slot_idx + offset) % SWAPCHAIN_FRAMES_IN_FLIGHT;
+            if slot_pending_ts[s] {
+                if let Some(gpu_us) = tp.read_slot_us(s) {
+                    gpu_samples_us.push(gpu_us);
+                }
+                slot_pending_ts[s] = false;
+            }
+        }
+        tp.destroy();
+    }
     let (final_fmt, final_cs, final_pm, final_img_count, final_extent) =
         if let Some(mut active_sc) = active_sc_slot.take() {
             let meta = (
@@ -5322,7 +5552,9 @@ pub fn run_swapchain_demo(
     if loop_res.is_ok() && cfg.capture_png_path.is_some() && captured_rgba8.is_none() {
         if let (Some(pipeline), Some((push, extent))) = (pipeline_slot.as_ref(), last_capture_state)
         {
-            if let Ok((raw, fmt)) = render_offscreen_capture(vk_dev, extent, push, pipeline) {
+            if let Ok((raw, fmt, _)) =
+                render_offscreen_capture(vk_dev, extent, push, pipeline, None)
+            {
                 captured_rgba8 = Some((raw, extent.0, extent.1, fmt));
             }
         }
@@ -5449,6 +5681,7 @@ fn run_headless_swapchain_fallback(
     )?;
 
     let pipeline = DemoPipeline::create(vk_dev, VK_FORMAT_R8G8B8A8_UNORM)?;
+    let ts_pool = DemoTimestampPool::create(vk_dev, 1);
     let total_frames = cfg.demo_frames.unwrap_or(60);
     let mut next_resize_idx = 0usize;
     let mut resize_events_observed = 0u64;
@@ -5486,9 +5719,9 @@ fn run_headless_swapchain_fallback(
             is_srgb_swapchain: 0.0,
             frame_norm: ((frame_idx % 60) as f32) / 60.0,
         };
-        let t0 = Instant::now();
-        let (raw, fmt) = render_offscreen_capture(vk_dev, extent, push, &pipeline)?;
-        gpu_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        let (raw, fmt, gpu_us) =
+            render_offscreen_capture(vk_dev, extent, push, &pipeline, ts_pool.as_ref())?;
+        gpu_samples_us.push(gpu_us);
         if frame_idx + 1 == total_frames && cfg.capture_png_path.is_some() {
             captured_rgba8 = Some((raw, extent.0, extent.1, fmt));
         }
@@ -5500,6 +5733,9 @@ fn run_headless_swapchain_fallback(
         }
     }
 
+    if let Some(tp) = ts_pool {
+        tp.destroy();
+    }
     pipeline.destroy(vk_dev);
     let capture = finalize_capture(cfg.capture_png_path.as_ref(), captured_rgba8)?;
     let captured_png_sha256 = capture.sha256;
@@ -8092,8 +8328,27 @@ mod tests {
         assert_eq!(rep.swapchain_recreate_count, 2);
         assert_eq!(rep.final_extent, (320, 180));
         assert!(rep.captured_non_black_pixels > 10_000);
+        assert!(rep.gpu_frame_mean_us > 0.0 && rep.gpu_frame_p50_us > 0.0);
         assert!(rep.clean_shutdown);
         let _ = fs::remove_file(out_png);
+    }
+
+    #[test]
+    fn timestamp_ticks_to_us_handles_wrap_and_non_unit_period() {
+        // 1 ns period (e.g. NVIDIA): 75_000 ticks == 75.0 us.
+        let nv = timestamp_ticks_to_us(100, 75_100, 64, 1.0).expect("valid 1ns period");
+        assert!((nv - 75.0).abs() < 1e-6);
+
+        // 83.333 ns period (e.g. Intel 12 MHz timestamp clock) with 36-bit wrap-around.
+        let t0 = (1u64 << 36) - 10;
+        let t1 = 110; // delta = 120 ticks
+        let intel = timestamp_ticks_to_us(t0, t1, 36, 83.333).expect("valid 36-bit wrap");
+        assert!((intel - 9.99996).abs() < 1e-3);
+
+        // Invalid timestamp metadata cleanly triggers CPU-submit-only fallback.
+        assert_eq!(timestamp_ticks_to_us(0, 100, 0, 1.0), None);
+        assert_eq!(timestamp_ticks_to_us(0, 100, 64, 0.0), None);
+        assert_eq!(timestamp_ticks_to_us(0, 100, 64, f32::NAN), None);
     }
 
     #[test]

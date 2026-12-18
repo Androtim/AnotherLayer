@@ -1,0 +1,162 @@
+{
+  "entry": 172,
+  "date": "2026-12-18",
+  "milestone": "Build3",
+  "branch": "entry172-build3-rhi-leak-and-pacing",
+  "base_commit": "008b6a0",
+  "title": "Build 3 Readiness, Demo-Window Hardware GPU Timestamps, and Godot 4.8 COM Leak Audit",
+  "summary": "Audited Entry #169 live_com_leaked=1 in godot4_m14_wrapup and Issue #73 --demo-window Fifo GPU frame-time reporting. Proved live_com_leaked=1 is a single un-released ID3DBlob (id=750, 80 bytes) returned by D3D12SerializeVersionedRootSignature inside Godot 4.8 shader_create_from_spirv with zero QueryInterface/AddRef/Release calls, while all 1872 other COM objects released cleanly. Replaced CPU wall-clock timing around vkQueuePresentKHR in wsi_presenter.rs with real VkQueryPool (VK_QUERY_TYPE_TIMESTAMP) GPU timestamps plus a 25-frame DWM/FIFO warmup window, cutting RTX 4060 Ti --demo-window GPU frame time from 200.1 us CPU wall time to 52.9 us (Fifo) / 52.0 us (Mailbox) hardware GPU time and eliminating Fifo vkQueuePresentKHR vsync blocking from GPU metrics. Verified Build 3 readiness across LayerBench v0.4.1 4K Heavy and Standard 1080p, godot4_m14_wrapup, godot4_gi_163 Forward+, and a 90-second 3-cycle adaptive VRAM soak.",
+  "changes": [
+    {
+      "area": "crates/al-rhi/src/wsi_presenter.rs",
+      "description": "Replaced Instant::now() CPU wall timing (which wrapped vkQueuePresentKHR and measured Fifo vsync wait as GPU frame time on Intel Arc B580) with DemoTimestampPool (VkQueryPool VK_QUERY_TYPE_TIMESTAMP, vkCmdResetQueryPool, TOP_OF_PIPE/BOTTOM_OF_PIPE vkCmdWriteTimestamp, timestamp_delta_ticks + timestamp_period_ns, fence-gated readback and CPU submit-only fallback when unavailable). Added 25-frame DWM/FIFO swapchain warmup when pacer_warmup_frames is 0 for runs >= 60 frames, and added unit test timestamp_ticks_to_us_handles_wrap_and_non_unit_period."
+    }
+  ],
+  "investigations": {
+    "godot4_m14_wrapup_live_com_leaked": {
+      "result": "guest_leak_confirmed",
+      "created_com_objects": 1873,
+      "released_com_objects": 1872,
+      "leaked_com_objects": 1,
+      "leaked_kind": "D3dBlob",
+      "leaked_object_id": 750,
+      "origin_api": "D3D12SerializeVersionedRootSignature",
+      "blob_version": 2,
+      "blob_bytes": 80,
+      "guest_qi_addref_release_calls_on_id_750": 0,
+      "live_psos": 0,
+      "live_root_signatures": 0,
+      "live_resources": 0,
+      "notes": "Godot 4.8 shader_create_from_spirv serialized the compute root signature once via D3D12SerializeVersionedRootSignature and never called Release() on the returned ID3DBlob. All HLE/RHI COM refcounting in d3d12_com.rs and al-rhi/ is clean; godot4_gi_163 and LayerBench report live_com_leaked=0."
+    },
+    "issue_73_demo_window_fifo_timing": {
+      "root_cause": "run_swapchain_demo measured Instant::now() from record_swapchain_render_commands through vkQueuePresentKHR instead of GPU timestamps. Under PresentMode::Fifo on Intel Arc B580 (Vulkan 1.4.359), vkQueuePresentKHR blocked on CPU until vsync (~16.1 ms), inflating GPU Frame Time to 16149.3 us, while NVIDIA vkQueuePresentKHR returned asynchronously (~200 us). Passing pacer_warmup_frames=0 also included initial DWM swapchain priming spikes in FramePacer statistics.",
+      "fix_verified_rtx4060ti": {
+        "fifo_300_frames": {
+          "gpu_mean_us": 52.9,
+          "gpu_p50_us": 22.9,
+          "gpu_p99_us": 130.9,
+          "pacer_avg_fps": 59.87,
+          "pacer_1pct_low_fps": 43.03,
+          "pacer_01pct_low_fps": 42.23,
+          "pacer_jitter_pct": 11.331,
+          "non_black_px": 921600,
+          "rows_lost": 0,
+          "clean_shutdown": true
+        },
+        "mailbox_300_frames": {
+          "gpu_mean_us": 52.0,
+          "gpu_p50_us": 50.8,
+          "gpu_p99_us": 102.1,
+          "pacer_avg_fps": 60.00,
+          "pacer_1pct_low_fps": 59.13,
+          "pacer_01pct_low_fps": 58.89,
+          "pacer_jitter_pct": 0.288,
+          "rows_lost": 0,
+          "clean_shutdown": true
+        }
+      }
+    }
+  },
+  "workloads": {
+    "layerbench_041_4k_heavy": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "suite_06_checks": "15/15",
+      "vram_off_warm1": {
+        "avg_fps": 70.23,
+        "one_percent_low_fps": 64.29,
+        "point_one_percent_low_fps": 64.29,
+        "gpu_ms": 13.12
+      },
+      "vram_off_warm2": {
+        "avg_fps": 74.67,
+        "one_percent_low_fps": 67.68,
+        "point_one_percent_low_fps": 67.68,
+        "gpu_ms": 12.47
+      },
+      "vram_80_warm1": {
+        "avg_fps": 69.77,
+        "one_percent_low_fps": 64.16,
+        "point_one_percent_low_fps": 64.16,
+        "gpu_ms": 13.27
+      },
+      "vram_80_warm2": {
+        "avg_fps": 66.31,
+        "one_percent_low_fps": 53.40,
+        "point_one_percent_low_fps": 53.40,
+        "gpu_ms": 13.72
+      },
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "layerbench_041_standard_1080p": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "suite_06_checks": "15/15",
+      "1080p_avg_fps": 1803.26,
+      "4k_avg_fps": 681.25,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "godot4_m14_wrapup_forward_plus": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "rows_lost": 0,
+      "live_com_leaked": 1,
+      "mae_per_255_vs_native": 0.1745,
+      "psnr_db_vs_native": 48.91,
+      "ssim_8x8_vs_native": 0.998404
+    },
+    "godot4_gi_163_forward_plus": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "rows_lost": 0,
+      "live_com_leaked": 0,
+      "mae_per_255_vs_native": 1.7486,
+      "psnr_db_vs_native": 38.98,
+      "ssim_8x8_vs_native": 0.995586
+    },
+    "adaptive_vram_soak_90s": {
+      "duration_secs": 90.0,
+      "samples": 19,
+      "cycles": 3,
+      "recoveries": "3/3",
+      "oom_errors": 0,
+      "device_lost_errors": 0,
+      "rows_lost": 0,
+      "steady_ols_mib_per_min": 0.0,
+      "watchdog_verdict": "Healthy"
+    }
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_rhi_al_hle_al_shader": "pass",
+      "test_al_rhi": "257 passed, 0 failed (228 lib + 18 al-gpu-probe + 11 integration)",
+      "xtask_policy": "PASS (430 files scanned)",
+      "xtask_devlog_check": "PASS (47 trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_rhi_al_hle_al_shader": "pass",
+      "test_al_rhi": "256 passed, 0 failed (227 lib + 18 al-gpu-probe + 11 integration)"
+    }
+  },
+  "screenshots": [
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry172_demo_capture.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry172_godot4_wrapup_al.png"
+  ]
+}
