@@ -3801,6 +3801,7 @@ mod tests {
         st.attach_windows(Arc::clone(&windows));
         assert_eq!(st.queue_status(QS_RAWINPUT, true), 0);
         assert!(windows.register_raw_mouse(Some((0, 0))));
+        windows.set_visibility(hwnd, true);
         windows.raw_pointer_focus(hwnd, true);
         windows.post_relative_motion(hwnd, 256, 0);
         let current = QS_RAWINPUT << 16;

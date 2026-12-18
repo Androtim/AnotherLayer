@@ -21,6 +21,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(RAW_TAG << 48);
 #[derive(Debug)]
 struct Packet {
     changed: bool,
+    observed: bool,
     owner: ThreadId,
     target: u64,
     id: u64,
@@ -32,6 +33,8 @@ pub(super) struct RawMouse {
     registration: Option<(u64, u32)>,
     source: Option<u64>,
     remainder: [i64; 2],
+    held: u16,
+    legacy: u16,
     pending: VecDeque<Packet>,
     delivered: VecDeque<Packet>,
 }
@@ -41,27 +44,39 @@ pub(super) fn system_input(message: u32, lparam: u64) -> bool {
 }
 
 impl RawMouse {
+    fn reset_delivery(&mut self) {
+        self.remainder = [0; 2];
+        self.held = 0;
+        self.legacy = 0;
+    }
+
     pub(super) fn destroy(&mut self, hwnd: u64) {
         if self.source == Some(hwnd) {
             self.source = None;
-            self.remainder = [0; 2];
+            self.reset_delivery();
         }
         if self.registration.is_some_and(|(target, _)| target == hwnd) {
             self.registration = None;
-            self.remainder = [0; 2];
+            self.reset_delivery();
         }
         self.pending.retain(|p| p.target != hwnd);
         self.delivered.retain(|p| p.target != hwnd);
     }
 
-    // A thread can own multiple HWNDs. Match the first eligible packet in
-    // arrival order, even after the registration moved to a lower HWND.
-    pub(super) fn first_for_caller(&self, hwnd: u64) -> Option<u64> {
-        let owner = thread::current().id();
-        self.pending
-            .iter()
-            .find(|p| p.owner == owner && (hwnd == 0 || hwnd == p.target))
-            .map(|p| p.id)
+    pub(super) fn reset_source_motion(&mut self, hwnd: u64) {
+        if self.source == Some(hwnd) {
+            self.reset_delivery();
+        }
+    }
+
+    pub(super) fn has_pending(&self, owner: ThreadId) -> bool {
+        self.pending.iter().any(|p| p.owner == owner)
+    }
+
+    pub(super) fn protect(&mut self, id: u64) {
+        if let Some(p) = self.pending.iter_mut().find(|p| p.id == id) {
+            p.observed = true;
+        }
     }
 
     pub(super) fn status(&mut self, clear_changed: bool) -> u32 {
@@ -85,14 +100,53 @@ impl RawMouse {
             self.delivered.push_back(self.pending.remove(i).unwrap());
         }
     }
-
-    fn destination(&self, source: u64) -> Option<(u64, u32)> {
-        let (target, flags) = self.registration?;
-        (self.source == Some(source)).then_some((if target == 0 { source } else { target }, flags))
-    }
 }
 
 impl WindowQueues {
+    fn destination(&self, source: u64) -> Option<(u64, u32)> {
+        let (target, flags) = self.raw.registration?;
+        let win = self.entries.get(&source)?;
+        (self.raw.source == Some(source) && win.visible && !super::minimized(win.show_cmd))
+            .then_some((if target == 0 { source } else { target }, flags))
+    }
+
+    // Reclaim only unobserved packets for this target. Remove their messages
+    // under the same queue lock. Never discard half of a button sequence.
+    fn make_button_room(&mut self, target: u64) -> bool {
+        let mut down = [None; 3];
+        let mut pair = None;
+        let mut discard = None;
+        for (i, p) in self.raw.pending.iter().enumerate() {
+            if p.target != target || p.observed {
+                continue;
+            }
+            let flag = p.bytes[28];
+            if flag == 0 {
+                discard = Some(i); // motion or wheel
+                break;
+            }
+            let bit = flag.trailing_zeros() as usize;
+            if bit % 2 == 0 {
+                down[bit / 2] = Some(i);
+            } else if let Some(press) = down[bit / 2].take() {
+                pair = Some((press, i));
+            }
+        }
+        let (one, two) = if let Some(i) = discard {
+            (i, None)
+        } else if let Some((press, release)) = pair {
+            (release, Some(press))
+        } else {
+            return false;
+        };
+        let queue = &mut self.entries.get_mut(&target).unwrap().messages;
+        for i in [Some(one), two].into_iter().flatten() {
+            let id = self.raw.pending.remove(i).unwrap().id;
+            queue.retain(|m| m.message != WM_INPUT || m.lparam != id);
+        }
+        true
+    }
+
     fn enqueue(
         &mut self,
         target: u64,
@@ -101,16 +155,35 @@ impl WindowQueues {
         buttons: u16,
         data: u16,
     ) -> bool {
-        // Reserve the last 64 entries for button transitions. At saturation
-        // discard new motion or wheel input, never a referenced handle. If even
-        // the reserve fills, keep the corresponding legacy button message.
-        let transition = matches!(buttons, 1..=0x20);
-        let limit = if transition {
-            MAX_PENDING
-        } else {
-            MAX_PENDING - 64
-        };
-        if self.raw.pending.len() >= limit {
+        // Reserve the last 64 entries for transitions. A button can also
+        // displace unobserved motion or a complete click at capacity.
+        if matches!(buttons, 1..=0x20) {
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse
+            // A release flag is the corresponding press flag shifted left once.
+            // Reserve room for every admitted press's eventual release, even
+            // when older packets for other targets occupy the whole queue.
+            let down = matches!(buttons, 1 | 4 | 16);
+            let held = if down {
+                self.raw.legacy &= !buttons;
+                self.raw.held | buttons
+            } else {
+                let press = buttons >> 1;
+                if self.raw.legacy & press != 0 {
+                    self.raw.legacy &= !press;
+                    return false;
+                }
+                self.raw.held & !press
+            };
+            while self.raw.pending.len() >= MAX_PENDING - held.count_ones() as usize {
+                if !self.make_button_room(target) {
+                    if down {
+                        self.raw.legacy |= buttons;
+                    }
+                    return false;
+                }
+            }
+            self.raw.held = held;
+        } else if self.raw.pending.len() >= MAX_PENDING - 64 {
             return false;
         }
         let Some(win) = self.entries.get_mut(&target).filter(|win| !win.destroyed) else {
@@ -130,6 +203,7 @@ impl WindowQueues {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.raw.pending.push_back(Packet {
             changed: true,
+            observed: false,
             owner: win.owner,
             target,
             id,
@@ -177,8 +251,10 @@ impl WindowRuntime {
                 return false;
             }
         }
-        q.raw.registration = registration;
-        q.raw.remainder = [0; 2];
+        if q.raw.registration != registration {
+            q.raw.registration = registration;
+            q.raw.reset_delivery();
+        }
         true
     }
 
@@ -188,6 +264,14 @@ impl WindowRuntime {
             win.messages.retain(|m| !system_input(m.message, m.lparam));
         }
         q.raw = RawMouse::default();
+    }
+
+    /// Raw input and camera mode share the same source visibility policy.
+    pub fn mouse_source_visible(&self, hwnd: u64) -> bool {
+        self.queues()
+            .entries
+            .get(&hwnd)
+            .is_some_and(|w| w.visible && !super::minimized(w.show_cmd))
     }
 
     /// Only a focus-following or matching explicit registration can request a lock.
@@ -209,13 +293,13 @@ impl WindowRuntime {
         } else {
             return;
         }
-        q.raw.remainder = [0; 2];
+        q.raw.reset_delivery();
     }
 
     /// Convert signed Wayland fixed-point deltas without rounding away from zero.
     pub fn post_relative_motion(&self, hwnd: u64, dx: i32, dy: i32) {
         let mut q = self.queues();
-        let Some((target, _)) = q.raw.destination(hwnd) else {
+        let Some((target, _)) = q.destination(hwnd) else {
             return;
         };
         // Spec: https://wayland.freedesktop.org/docs/html/ch04.html#sect-Protocol-wire
@@ -234,7 +318,7 @@ impl WindowRuntime {
     /// resolved discrete/continuous wheel pairs and the sign of each axis.
     pub fn route_mouse_message(&self, hwnd: u64, message: u32, wparam: u32) -> bool {
         let mut q = self.queues();
-        let Some((target, flags)) = q.raw.destination(hwnd) else {
+        let Some((target, flags)) = q.destination(hwnd) else {
             return false;
         };
         let no_legacy = flags & RIDEV_NOLEGACY == RIDEV_NOLEGACY;
@@ -293,15 +377,24 @@ impl WindowRuntime {
         if !self.accepts_raw_input() {
             return None;
         }
-        let q = self.queues();
+        let mut q = self.queues();
         let owner = thread::current().id();
-        q.raw
+        if let Some(p) = q
+            .raw
             .delivered
             .iter()
             .rev()
-            .chain(&q.raw.pending)
             .find(|p| p.id == id && p.owner == owner)
-            .map(|p| p.bytes)
+        {
+            return Some(p.bytes);
+        }
+        let p = q
+            .raw
+            .pending
+            .iter_mut()
+            .find(|p| p.id == id && p.owner == owner)?;
+        p.observed = true;
+        Some(p.bytes)
     }
 
     /// DefWindowProc can retire a removed message, never a queued one.

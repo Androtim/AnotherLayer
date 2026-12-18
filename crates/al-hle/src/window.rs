@@ -72,6 +72,33 @@ pub struct WindowState {
     pub pending_messages: usize,
 }
 
+// A millisecond timestamp cannot order a key and raw mouse packet that
+// arrived in the same dispatch but went to different windows.
+#[derive(Debug, Default, Clone)]
+struct Messages(VecDeque<(u64, WindowMessage)>);
+
+impl Messages {
+    fn push_back(&mut self, message: WindowMessage) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        self.0
+            .push_back((NEXT.fetch_add(1, Ordering::Relaxed), message));
+    }
+
+    fn retain(&mut self, keep: impl Fn(&WindowMessage) -> bool) {
+        self.0.retain(|(_, msg)| keep(msg));
+    }
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow
+fn minimized(cmd: i32) -> bool {
+    const SW_SHOWMINNOACTIVE: i32 = 7;
+    const SW_FORCEMINIMIZE: i32 = 11;
+    matches!(
+        cmd,
+        SW_MINIMIZE | SW_SHOWMINIMIZED | SW_SHOWMINNOACTIVE | SW_FORCEMINIMIZE
+    )
+}
+
 #[derive(Debug, Clone)]
 struct WindowEntry {
     owner: std::thread::ThreadId,
@@ -87,7 +114,7 @@ struct WindowEntry {
     visible: bool,
     show_cmd: i32,
     destroyed: bool,
-    messages: VecDeque<WindowMessage>,
+    messages: Messages,
     pending_resizes: VecDeque<(u32, u32)>,
 }
 
@@ -106,7 +133,7 @@ impl WindowEntry {
             visible: self.visible,
             show_cmd: self.show_cmd,
             destroyed: self.destroyed,
-            pending_messages: self.messages.len(),
+            pending_messages: self.messages.0.len(),
         }
     }
 }
@@ -228,7 +255,7 @@ impl WindowRuntime {
         let now_ms = self.elapsed_ms();
         let lparam_size = ((u64::from(height) & 0xFFFF) << 16) | (u64::from(width) & 0xFFFF);
 
-        let mut messages = VecDeque::new();
+        let mut messages = Messages::default();
         messages.push_back(WindowMessage {
             hwnd,
             message: WM_CREATE,
@@ -311,13 +338,12 @@ impl WindowRuntime {
 
     /// SetWindowPos changes visibility without changing the last ShowWindow command.
     pub(crate) fn set_visibility(&self, hwnd: u64, visible: bool) {
-        if let Some(win) = self
-            .queues()
-            .entries
-            .get_mut(&hwnd)
-            .filter(|w| !w.destroyed)
-        {
+        let mut windows = self.queues();
+        if let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) {
             win.visible = visible;
+            if !visible {
+                windows.raw.reset_source_motion(hwnd);
+            }
         }
     }
 
@@ -364,6 +390,9 @@ impl WindowRuntime {
             } else {
                 None
             };
+            if !next || minimized(n_cmd_show) {
+                windows.raw.reset_source_motion(hwnd);
+            }
             (true, prev, next, resize_dim)
         };
 
@@ -517,35 +546,49 @@ impl WindowRuntime {
         let accepts_raw = self.accepts_raw_input();
         let found = {
             let mut windows = self.queues();
-            let first_raw = windows.raw.first_for_caller(hwnd_filter);
-            let mut picked: Option<WindowMessage> = None;
-            for (&win_hwnd, win) in windows.entries.iter_mut() {
-                if hwnd_filter != 0 && win_hwnd != hwnd_filter {
+            let owner = std::thread::current().id();
+            // Only merge queues for a read which can include this thread's
+            // pending raw input. Preserve the existing selection otherwise.
+            let merge = hwnd_filter == 0
+                && accepts_raw
+                && (msg_filter_min..=range_max).contains(&WM_INPUT)
+                && windows.raw.has_pending(owner);
+            let mut first = None;
+            for (&hwnd, win) in &windows.entries {
+                if (hwnd_filter != 0 && hwnd != hwnd_filter) || (merge && win.owner != owner) {
                     continue;
                 }
-                if let Some(pos) = win.messages.iter().position(|msg| {
-                    (!has_range || (msg.message >= msg_filter_min && msg.message <= range_max))
-                        && (!system_input(msg.message, msg.lparam)
-                            || (accepts_raw && win.owner == std::thread::current().id()))
-                }) {
-                    // Do not skip ahead to later messages in this window while
-                    // an earlier raw packet waits in another window of this thread.
-                    let msg = win.messages[pos];
-                    if system_input(msg.message, msg.lparam) && first_raw != Some(msg.lparam) {
-                        continue;
+                if let Some((pos, &(order, _))) =
+                    win.messages.0.iter().enumerate().find(|(_, (_, msg))| {
+                        (!has_range || (msg_filter_min..=range_max).contains(&msg.message))
+                            && (!system_input(msg.message, msg.lparam)
+                                || (accepts_raw && win.owner == owner))
+                    })
+                {
+                    if !matches!(first, Some((prior, _, _)) if prior <= order) {
+                        first = Some((order, hwnd, pos));
                     }
-                    picked = if remove {
-                        win.messages.remove(pos)
-                    } else {
-                        win.messages.get(pos).copied()
-                    };
-                    break;
+                    if !merge {
+                        break;
+                    }
                 }
             }
+            let picked = first
+                .and_then(|(_, hwnd, pos)| {
+                    let queue = &mut windows.entries.get_mut(&hwnd)?.messages.0;
+                    if remove {
+                        queue.remove(pos)
+                    } else {
+                        queue.get(pos).copied()
+                    }
+                })
+                .map(|(_, msg)| msg);
             if let Some(msg) = picked.filter(|m| system_input(m.message, m.lparam)) {
                 windows.raw.status(true);
                 if remove {
                     windows.raw.remove(msg.lparam);
+                } else {
+                    windows.raw.protect(msg.lparam);
                 }
             }
             picked
