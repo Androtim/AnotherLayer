@@ -1,0 +1,3828 @@
+//! General SPIR-V 1.5 SSA promotion (`mem2reg`), typed-`OpPhi` bitcast elimination,
+//! constant/peephole folding, dominator-tree GVN, and dead-code elimination pass.
+
+use al_core::AlError;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+const OP_UNDEF: u16 = 1;
+const OP_NAME: u16 = 5;
+const OP_MEMBER_NAME: u16 = 6;
+const OP_EXTENSION: u16 = 10;
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_EXECUTION_MODE: u16 = 16;
+const OP_CAPABILITY: u16 = 17;
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_MATRIX: u16 = 24;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
+const OP_CONSTANT: u16 = 43;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_CONSTANT_NULL: u16 = 46;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_PARAMETER: u16 = 55;
+const OP_FUNCTION_END: u16 = 56;
+const OP_FUNCTION_CALL: u16 = 57;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
+const OP_VECTOR_SHUFFLE: u16 = 79;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_COMPOSITE_INSERT: u16 = 82;
+const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_GATHER: u16 = 96;
+const OP_IMAGE_DREF_GATHER: u16 = 97;
+const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+const OP_IMAGE_QUERY_SIZE: u16 = 104;
+const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_U_CONVERT: u16 = 113;
+const OP_S_CONVERT: u16 = 114;
+const OP_F_CONVERT: u16 = 115;
+const OP_BITCAST: u16 = 124;
+const OP_S_NEGATE: u16 = 126;
+const OP_F_NEGATE: u16 = 127;
+const OP_I_ADD: u16 = 128;
+const OP_F_ADD: u16 = 129;
+const OP_I_SUB: u16 = 130;
+const OP_F_SUB: u16 = 131;
+const OP_I_MUL: u16 = 132;
+const OP_F_MUL: u16 = 133;
+const OP_U_DIV: u16 = 134;
+const OP_S_DIV: u16 = 135;
+const OP_F_DIV: u16 = 136;
+const OP_U_MOD: u16 = 137;
+const OP_S_REM: u16 = 138;
+const OP_U_MUL_EXTENDED: u16 = 151;
+const OP_S_MUL_EXTENDED: u16 = 152;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+const OP_LOGICAL_NOT: u16 = 168;
+const OP_SELECT: u16 = 169;
+const OP_I_EQUAL: u16 = 170;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_GREATER_THAN: u16 = 172;
+const OP_S_GREATER_THAN: u16 = 173;
+const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
+const OP_U_LESS_THAN: u16 = 176;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_U_LESS_THAN_EQUAL: u16 = 178;
+const OP_S_LESS_THAN_EQUAL: u16 = 179;
+const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_INSERT: u16 = 201;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
+const OP_DPDX: u16 = 207;
+const OP_DPDY: u16 = 208;
+const OP_EMIT_VERTEX: u16 = 218;
+const OP_END_PRIMITIVE: u16 = 219;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_MEMORY_BARRIER: u16 = 225;
+const OP_PHI: u16 = 245;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
+const OP_KILL: u16 = 252;
+const OP_RETURN: u16 = 253;
+
+// Synthetic internal opcodes used only during mem2reg lowering (never serialized).
+const OP_INTERNAL_SLOT_LOAD: u16 = 0xFF01;
+const OP_INTERNAL_SLOT_STORE: u16 = 0xFF02;
+
+const SC_UNIFORM_CONSTANT: u32 = 0;
+const SC_INPUT: u32 = 1;
+const SC_UNIFORM: u32 = 2;
+const SC_FUNCTION: u32 = 7;
+const SC_STORAGE_BUFFER: u32 = 12;
+
+const DEC_NON_UNIFORM: u32 = 5300;
+
+const GLSL_F_ABS: u32 = 4;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
+const GLSL_FRACT: u32 = 10;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_EXP2: u32 = 29;
+const GLSL_LOG2: u32 = 30;
+const GLSL_SQRT: u32 = 31;
+const GLSL_INVERSE_SQRT: u32 = 32;
+const GLSL_F_MIN: u32 = 37;
+const GLSL_U_MIN: u32 = 38;
+const GLSL_S_MIN: u32 = 39;
+const GLSL_F_MAX: u32 = 40;
+const GLSL_U_MAX: u32 = 41;
+const GLSL_S_MAX: u32 = 42;
+const GLSL_F_CLAMP: u32 = 43;
+const GLSL_FMA: u32 = 50;
+const GLSL_FIND_I_LSB: u32 = 73;
+const GLSL_FIND_U_MSB: u32 = 75;
+const GLSL_N_MIN: u32 = 79;
+const GLSL_N_MAX: u32 = 80;
+const GLSL_N_CLAMP: u32 = 81;
+
+#[derive(Debug, Clone)]
+struct SpvInst {
+    op: u16,
+    ops: Vec<u32>,
+}
+
+impl SpvInst {
+    fn new(op: u16, ops: Vec<u32>) -> Self {
+        Self { op, ops }
+    }
+
+    fn result_id(&self) -> Option<u32> {
+        match self.op {
+            OP_EXT_INST_IMPORT
+            | OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_VECTOR
+            | OP_TYPE_MATRIX
+            | OP_TYPE_IMAGE
+            | OP_TYPE_SAMPLER
+            | OP_TYPE_SAMPLED_IMAGE
+            | OP_TYPE_ARRAY
+            | OP_TYPE_RUNTIME_ARRAY
+            | OP_TYPE_STRUCT
+            | OP_TYPE_POINTER
+            | OP_TYPE_FUNCTION
+            | OP_LABEL => self.ops.first().copied(),
+            OP_UNDEF
+            | OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT
+            | OP_CONSTANT_COMPOSITE
+            | OP_CONSTANT_NULL
+            | OP_FUNCTION
+            | OP_FUNCTION_PARAMETER
+            | OP_FUNCTION_CALL
+            | OP_VARIABLE
+            | OP_LOAD
+            | OP_ACCESS_CHAIN
+            | OP_VECTOR_SHUFFLE
+            | OP_COMPOSITE_CONSTRUCT
+            | OP_COMPOSITE_EXTRACT
+            | OP_COMPOSITE_INSERT
+            | OP_SAMPLED_IMAGE
+            | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_FETCH
+            | OP_IMAGE_GATHER
+            | OP_IMAGE_DREF_GATHER
+            | OP_IMAGE_READ
+            | OP_IMAGE_QUERY_SIZE_LOD
+            | OP_IMAGE_QUERY_SIZE
+            | OP_IMAGE_QUERY_LEVELS
+            | OP_CONVERT_F_TO_U
+            | OP_CONVERT_F_TO_S
+            | OP_CONVERT_S_TO_F
+            | OP_CONVERT_U_TO_F
+            | OP_U_CONVERT
+            | OP_S_CONVERT
+            | OP_F_CONVERT
+            | OP_BITCAST
+            | OP_S_NEGATE
+            | OP_F_NEGATE
+            | OP_I_ADD
+            | OP_F_ADD
+            | OP_I_SUB
+            | OP_F_SUB
+            | OP_I_MUL
+            | OP_F_MUL
+            | OP_U_DIV
+            | OP_S_DIV
+            | OP_F_DIV
+            | OP_U_MOD
+            | OP_S_REM
+            | OP_U_MUL_EXTENDED
+            | OP_S_MUL_EXTENDED
+            | OP_LOGICAL_EQUAL
+            | OP_LOGICAL_NOT_EQUAL
+            | OP_LOGICAL_OR
+            | OP_LOGICAL_AND
+            | OP_LOGICAL_NOT
+            | OP_SELECT
+            | OP_I_EQUAL
+            | OP_I_NOT_EQUAL
+            | OP_U_GREATER_THAN
+            | OP_S_GREATER_THAN
+            | OP_U_GREATER_THAN_EQUAL
+            | OP_S_GREATER_THAN_EQUAL
+            | OP_U_LESS_THAN
+            | OP_S_LESS_THAN
+            | OP_U_LESS_THAN_EQUAL
+            | OP_S_LESS_THAN_EQUAL
+            | OP_F_ORD_EQUAL
+            | OP_F_ORD_NOT_EQUAL
+            | OP_F_UNORD_NOT_EQUAL
+            | OP_F_ORD_LESS_THAN
+            | OP_F_ORD_GREATER_THAN
+            | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_SHIFT_RIGHT_LOGICAL
+            | OP_SHIFT_RIGHT_ARITHMETIC
+            | OP_SHIFT_LEFT_LOGICAL
+            | OP_BITWISE_OR
+            | OP_BITWISE_XOR
+            | OP_BITWISE_AND
+            | OP_NOT
+            | OP_BIT_FIELD_INSERT
+            | OP_BIT_FIELD_S_EXTRACT
+            | OP_BIT_FIELD_U_EXTRACT
+            | OP_BIT_REVERSE
+            | OP_BIT_COUNT
+            | OP_DPDX
+            | OP_DPDY
+            | OP_PHI
+            | OP_EXT_INST
+            | OP_INTERNAL_SLOT_LOAD => self.ops.get(1).copied(),
+            _ => None,
+        }
+    }
+
+    fn type_id(&self) -> Option<u32> {
+        match self.op {
+            OP_UNDEF
+            | OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT
+            | OP_CONSTANT_COMPOSITE
+            | OP_CONSTANT_NULL
+            | OP_FUNCTION
+            | OP_FUNCTION_PARAMETER
+            | OP_FUNCTION_CALL
+            | OP_VARIABLE
+            | OP_LOAD
+            | OP_ACCESS_CHAIN
+            | OP_VECTOR_SHUFFLE
+            | OP_COMPOSITE_CONSTRUCT
+            | OP_COMPOSITE_EXTRACT
+            | OP_COMPOSITE_INSERT
+            | OP_SAMPLED_IMAGE
+            | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_FETCH
+            | OP_IMAGE_GATHER
+            | OP_IMAGE_DREF_GATHER
+            | OP_IMAGE_READ
+            | OP_IMAGE_QUERY_SIZE_LOD
+            | OP_IMAGE_QUERY_SIZE
+            | OP_IMAGE_QUERY_LEVELS
+            | OP_CONVERT_F_TO_U
+            | OP_CONVERT_F_TO_S
+            | OP_CONVERT_S_TO_F
+            | OP_CONVERT_U_TO_F
+            | OP_U_CONVERT
+            | OP_S_CONVERT
+            | OP_F_CONVERT
+            | OP_BITCAST
+            | OP_S_NEGATE
+            | OP_F_NEGATE
+            | OP_I_ADD
+            | OP_F_ADD
+            | OP_I_SUB
+            | OP_F_SUB
+            | OP_I_MUL
+            | OP_F_MUL
+            | OP_U_DIV
+            | OP_S_DIV
+            | OP_F_DIV
+            | OP_U_MOD
+            | OP_S_REM
+            | OP_U_MUL_EXTENDED
+            | OP_S_MUL_EXTENDED
+            | OP_LOGICAL_EQUAL
+            | OP_LOGICAL_NOT_EQUAL
+            | OP_LOGICAL_OR
+            | OP_LOGICAL_AND
+            | OP_LOGICAL_NOT
+            | OP_SELECT
+            | OP_I_EQUAL
+            | OP_I_NOT_EQUAL
+            | OP_U_GREATER_THAN
+            | OP_S_GREATER_THAN
+            | OP_U_GREATER_THAN_EQUAL
+            | OP_S_GREATER_THAN_EQUAL
+            | OP_U_LESS_THAN
+            | OP_S_LESS_THAN
+            | OP_U_LESS_THAN_EQUAL
+            | OP_S_LESS_THAN_EQUAL
+            | OP_F_ORD_EQUAL
+            | OP_F_ORD_NOT_EQUAL
+            | OP_F_UNORD_NOT_EQUAL
+            | OP_F_ORD_LESS_THAN
+            | OP_F_ORD_GREATER_THAN
+            | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_SHIFT_RIGHT_LOGICAL
+            | OP_SHIFT_RIGHT_ARITHMETIC
+            | OP_SHIFT_LEFT_LOGICAL
+            | OP_BITWISE_OR
+            | OP_BITWISE_XOR
+            | OP_BITWISE_AND
+            | OP_NOT
+            | OP_BIT_FIELD_INSERT
+            | OP_BIT_FIELD_S_EXTRACT
+            | OP_BIT_FIELD_U_EXTRACT
+            | OP_BIT_REVERSE
+            | OP_BIT_COUNT
+            | OP_DPDX
+            | OP_DPDY
+            | OP_PHI
+            | OP_EXT_INST
+            | OP_INTERNAL_SLOT_LOAD => self.ops.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Visits every `<id>` operand *used* (not defined) by this instruction.
+    /// Returns `false` if the instruction has an unrecognized layout so callers can bail safely.
+    fn visit_used_ids_mut<F: FnMut(&mut u32)>(&mut self, mut f: F) -> bool {
+        match self.op {
+            OP_CAPABILITY | OP_EXTENSION | OP_EXT_INST_IMPORT | OP_MEMORY_MODEL
+            | OP_EXECUTION_MODE | OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT
+            | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_NULL | OP_UNDEF
+            | OP_LABEL | OP_RETURN | OP_KILL | OP_EMIT_VERTEX | OP_END_PRIMITIVE
+            | OP_FUNCTION_END => {
+                if matches!(
+                    self.op,
+                    OP_CONSTANT_TRUE
+                        | OP_CONSTANT_FALSE
+                        | OP_CONSTANT
+                        | OP_CONSTANT_NULL
+                        | OP_UNDEF
+                        | OP_EXECUTION_MODE
+                ) {
+                    if let Some(id0) = self.ops.get_mut(0) {
+                        f(id0);
+                    }
+                }
+                true
+            }
+            OP_NAME | OP_MEMBER_NAME | OP_DECORATE | OP_MEMBER_DECORATE => {
+                if let Some(target) = self.ops.get_mut(0) {
+                    f(target);
+                }
+                true
+            }
+            OP_ENTRY_POINT => {
+                if let Some(fn_id) = self.ops.get_mut(1) {
+                    f(fn_id);
+                }
+                let mut i = 2usize;
+                while i < self.ops.len() {
+                    let w = self.ops[i];
+                    i += 1;
+                    if (w & 0xFF) == 0
+                        || (w & 0xFF00) == 0
+                        || (w & 0xFF_0000) == 0
+                        || (w & 0xFF00_0000) == 0
+                    {
+                        break;
+                    }
+                }
+                while i < self.ops.len() {
+                    f(&mut self.ops[i]);
+                    i += 1;
+                }
+                true
+            }
+            OP_TYPE_VECTOR | OP_TYPE_MATRIX => {
+                if let Some(c) = self.ops.get_mut(1) {
+                    f(c);
+                }
+                true
+            }
+            OP_TYPE_IMAGE => {
+                if let Some(s) = self.ops.get_mut(1) {
+                    f(s);
+                }
+                true
+            }
+            OP_TYPE_SAMPLER => true,
+            OP_TYPE_SAMPLED_IMAGE | OP_TYPE_RUNTIME_ARRAY => {
+                if let Some(e) = self.ops.get_mut(1) {
+                    f(e);
+                }
+                true
+            }
+            OP_TYPE_ARRAY => {
+                if self.ops.len() >= 3 {
+                    f(&mut self.ops[1]);
+                    f(&mut self.ops[2]);
+                }
+                true
+            }
+            OP_TYPE_STRUCT | OP_TYPE_FUNCTION => {
+                for a in self.ops.iter_mut().skip(1) {
+                    f(a);
+                }
+                true
+            }
+            OP_TYPE_POINTER => {
+                if let Some(p) = self.ops.get_mut(2) {
+                    f(p);
+                }
+                true
+            }
+            OP_CONSTANT_COMPOSITE => {
+                f(&mut self.ops[0]);
+                for a in self.ops.iter_mut().skip(2) {
+                    f(a);
+                }
+                true
+            }
+            OP_FUNCTION => {
+                if self.ops.len() >= 4 {
+                    f(&mut self.ops[0]);
+                    f(&mut self.ops[3]);
+                }
+                true
+            }
+            OP_FUNCTION_PARAMETER => {
+                if let Some(ty) = self.ops.get_mut(0) {
+                    f(ty);
+                }
+                true
+            }
+            OP_VARIABLE => {
+                f(&mut self.ops[0]);
+                if let Some(init) = self.ops.get_mut(3) {
+                    f(init);
+                }
+                true
+            }
+            OP_LOAD => {
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                for a in self.ops.iter_mut().skip(4) {
+                    f(a);
+                }
+                true
+            }
+            OP_STORE => {
+                f(&mut self.ops[0]);
+                f(&mut self.ops[1]);
+                for a in self.ops.iter_mut().skip(3) {
+                    f(a);
+                }
+                true
+            }
+            OP_INTERNAL_SLOT_LOAD => {
+                f(&mut self.ops[0]);
+                true
+            }
+            OP_INTERNAL_SLOT_STORE => {
+                f(&mut self.ops[1]);
+                true
+            }
+            OP_EXT_INST => {
+                if self.ops.len() < 4 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                for a in self.ops.iter_mut().skip(4) {
+                    f(a);
+                }
+                true
+            }
+            OP_COMPOSITE_EXTRACT => {
+                if self.ops.len() < 3 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                true
+            }
+            OP_COMPOSITE_INSERT => {
+                if self.ops.len() < 4 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                f(&mut self.ops[3]);
+                true
+            }
+            OP_VECTOR_SHUFFLE => {
+                if self.ops.len() < 4 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                f(&mut self.ops[3]);
+                true
+            }
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_FETCH
+            | OP_IMAGE_READ => {
+                if self.ops.len() < 4 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                f(&mut self.ops[3]);
+                for a in self.ops.iter_mut().skip(5) {
+                    f(a);
+                }
+                true
+            }
+            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_GATHER
+            | OP_IMAGE_DREF_GATHER => {
+                if self.ops.len() < 5 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[2]);
+                f(&mut self.ops[3]);
+                f(&mut self.ops[4]);
+                for a in self.ops.iter_mut().skip(6) {
+                    f(a);
+                }
+                true
+            }
+            OP_IMAGE_WRITE => {
+                if self.ops.len() < 3 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[1]);
+                f(&mut self.ops[2]);
+                for a in self.ops.iter_mut().skip(4) {
+                    f(a);
+                }
+                true
+            }
+            OP_SELECTION_MERGE => {
+                if let Some(m) = self.ops.get_mut(0) {
+                    f(m);
+                }
+                true
+            }
+            OP_LOOP_MERGE => {
+                if self.ops.len() >= 2 {
+                    f(&mut self.ops[0]);
+                    f(&mut self.ops[1]);
+                }
+                true
+            }
+            OP_BRANCH => {
+                if let Some(t) = self.ops.get_mut(0) {
+                    f(t);
+                }
+                true
+            }
+            OP_BRANCH_CONDITIONAL => {
+                if self.ops.len() >= 3 {
+                    f(&mut self.ops[0]);
+                    f(&mut self.ops[1]);
+                    f(&mut self.ops[2]);
+                }
+                true
+            }
+            OP_SWITCH => {
+                if self.ops.len() >= 2 {
+                    f(&mut self.ops[0]);
+                    f(&mut self.ops[1]);
+                    let mut i = 3usize;
+                    while i < self.ops.len() {
+                        f(&mut self.ops[i]);
+                        i += 2;
+                    }
+                }
+                true
+            }
+            OP_CONTROL_BARRIER | OP_MEMORY_BARRIER => {
+                for a in &mut self.ops {
+                    f(a);
+                }
+                true
+            }
+            OP_PHI => {
+                f(&mut self.ops[0]);
+                for a in self.ops.iter_mut().skip(2) {
+                    f(a);
+                }
+                true
+            }
+            OP_FUNCTION_CALL
+            | OP_ACCESS_CHAIN
+            | OP_COMPOSITE_CONSTRUCT
+            | OP_SAMPLED_IMAGE
+            | OP_IMAGE_QUERY_SIZE_LOD
+            | OP_IMAGE_QUERY_SIZE
+            | OP_IMAGE_QUERY_LEVELS
+            | OP_CONVERT_F_TO_U
+            | OP_CONVERT_F_TO_S
+            | OP_CONVERT_S_TO_F
+            | OP_CONVERT_U_TO_F
+            | OP_U_CONVERT
+            | OP_S_CONVERT
+            | OP_F_CONVERT
+            | OP_BITCAST
+            | OP_S_NEGATE
+            | OP_F_NEGATE
+            | OP_I_ADD
+            | OP_F_ADD
+            | OP_I_SUB
+            | OP_F_SUB
+            | OP_I_MUL
+            | OP_F_MUL
+            | OP_U_DIV
+            | OP_S_DIV
+            | OP_F_DIV
+            | OP_U_MOD
+            | OP_S_REM
+            | OP_U_MUL_EXTENDED
+            | OP_S_MUL_EXTENDED
+            | OP_LOGICAL_EQUAL
+            | OP_LOGICAL_NOT_EQUAL
+            | OP_LOGICAL_OR
+            | OP_LOGICAL_AND
+            | OP_LOGICAL_NOT
+            | OP_SELECT
+            | OP_I_EQUAL
+            | OP_I_NOT_EQUAL
+            | OP_U_GREATER_THAN
+            | OP_S_GREATER_THAN
+            | OP_U_GREATER_THAN_EQUAL
+            | OP_S_GREATER_THAN_EQUAL
+            | OP_U_LESS_THAN
+            | OP_S_LESS_THAN
+            | OP_U_LESS_THAN_EQUAL
+            | OP_S_LESS_THAN_EQUAL
+            | OP_F_ORD_EQUAL
+            | OP_F_ORD_NOT_EQUAL
+            | OP_F_UNORD_NOT_EQUAL
+            | OP_F_ORD_LESS_THAN
+            | OP_F_ORD_GREATER_THAN
+            | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_SHIFT_RIGHT_LOGICAL
+            | OP_SHIFT_RIGHT_ARITHMETIC
+            | OP_SHIFT_LEFT_LOGICAL
+            | OP_BITWISE_OR
+            | OP_BITWISE_XOR
+            | OP_BITWISE_AND
+            | OP_NOT
+            | OP_BIT_FIELD_INSERT
+            | OP_BIT_FIELD_S_EXTRACT
+            | OP_BIT_FIELD_U_EXTRACT
+            | OP_BIT_REVERSE
+            | OP_BIT_COUNT
+            | OP_DPDX
+            | OP_DPDY => {
+                f(&mut self.ops[0]);
+                for a in self.ops.iter_mut().skip(2) {
+                    f(a);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn visit_used_ids<F: FnMut(u32)>(&self, mut f: F) -> bool {
+        let mut clone = self.clone();
+        clone.visit_used_ids_mut(|id| f(*id))
+    }
+
+    fn is_pure_for_dce(&self) -> bool {
+        matches!(
+            self.op,
+            OP_LOAD
+                | OP_ACCESS_CHAIN
+                | OP_VECTOR_SHUFFLE
+                | OP_COMPOSITE_CONSTRUCT
+                | OP_COMPOSITE_EXTRACT
+                | OP_COMPOSITE_INSERT
+                | OP_SAMPLED_IMAGE
+                | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                | OP_IMAGE_FETCH
+                | OP_IMAGE_GATHER
+                | OP_IMAGE_DREF_GATHER
+                | OP_IMAGE_QUERY_SIZE_LOD
+                | OP_IMAGE_QUERY_SIZE
+                | OP_IMAGE_QUERY_LEVELS
+                | OP_CONVERT_F_TO_U
+                | OP_CONVERT_F_TO_S
+                | OP_CONVERT_S_TO_F
+                | OP_CONVERT_U_TO_F
+                | OP_U_CONVERT
+                | OP_S_CONVERT
+                | OP_F_CONVERT
+                | OP_BITCAST
+                | OP_S_NEGATE
+                | OP_F_NEGATE
+                | OP_I_ADD
+                | OP_F_ADD
+                | OP_I_SUB
+                | OP_F_SUB
+                | OP_I_MUL
+                | OP_F_MUL
+                | OP_U_DIV
+                | OP_S_DIV
+                | OP_F_DIV
+                | OP_U_MOD
+                | OP_S_REM
+                | OP_U_MUL_EXTENDED
+                | OP_S_MUL_EXTENDED
+                | OP_LOGICAL_EQUAL
+                | OP_LOGICAL_NOT_EQUAL
+                | OP_LOGICAL_OR
+                | OP_LOGICAL_AND
+                | OP_LOGICAL_NOT
+                | OP_SELECT
+                | OP_I_EQUAL
+                | OP_I_NOT_EQUAL
+                | OP_U_GREATER_THAN
+                | OP_S_GREATER_THAN
+                | OP_U_GREATER_THAN_EQUAL
+                | OP_S_GREATER_THAN_EQUAL
+                | OP_U_LESS_THAN
+                | OP_S_LESS_THAN
+                | OP_U_LESS_THAN_EQUAL
+                | OP_S_LESS_THAN_EQUAL
+                | OP_F_ORD_EQUAL
+                | OP_F_ORD_NOT_EQUAL
+                | OP_F_UNORD_NOT_EQUAL
+                | OP_F_ORD_LESS_THAN
+                | OP_F_ORD_GREATER_THAN
+                | OP_F_ORD_LESS_THAN_EQUAL
+                | OP_F_ORD_GREATER_THAN_EQUAL
+                | OP_SHIFT_RIGHT_LOGICAL
+                | OP_SHIFT_RIGHT_ARITHMETIC
+                | OP_SHIFT_LEFT_LOGICAL
+                | OP_BITWISE_OR
+                | OP_BITWISE_XOR
+                | OP_BITWISE_AND
+                | OP_NOT
+                | OP_BIT_FIELD_INSERT
+                | OP_BIT_FIELD_S_EXTRACT
+                | OP_BIT_FIELD_U_EXTRACT
+                | OP_BIT_REVERSE
+                | OP_BIT_COUNT
+                | OP_DPDX
+                | OP_DPDY
+                | OP_PHI
+                | OP_EXT_INST
+        )
+    }
+
+    fn is_pure_for_gvn(&self) -> bool {
+        matches!(
+            self.op,
+            OP_ACCESS_CHAIN
+                | OP_VECTOR_SHUFFLE
+                | OP_COMPOSITE_CONSTRUCT
+                | OP_COMPOSITE_EXTRACT
+                | OP_COMPOSITE_INSERT
+                | OP_SAMPLED_IMAGE
+                | OP_CONVERT_F_TO_U
+                | OP_CONVERT_F_TO_S
+                | OP_CONVERT_S_TO_F
+                | OP_CONVERT_U_TO_F
+                | OP_U_CONVERT
+                | OP_S_CONVERT
+                | OP_F_CONVERT
+                | OP_BITCAST
+                | OP_S_NEGATE
+                | OP_F_NEGATE
+                | OP_I_ADD
+                | OP_F_ADD
+                | OP_I_SUB
+                | OP_F_SUB
+                | OP_I_MUL
+                | OP_F_MUL
+                | OP_U_DIV
+                | OP_S_DIV
+                | OP_F_DIV
+                | OP_U_MOD
+                | OP_S_REM
+                | OP_U_MUL_EXTENDED
+                | OP_S_MUL_EXTENDED
+                | OP_LOGICAL_EQUAL
+                | OP_LOGICAL_NOT_EQUAL
+                | OP_LOGICAL_OR
+                | OP_LOGICAL_AND
+                | OP_LOGICAL_NOT
+                | OP_SELECT
+                | OP_I_EQUAL
+                | OP_I_NOT_EQUAL
+                | OP_U_GREATER_THAN
+                | OP_S_GREATER_THAN
+                | OP_U_GREATER_THAN_EQUAL
+                | OP_S_GREATER_THAN_EQUAL
+                | OP_U_LESS_THAN
+                | OP_S_LESS_THAN
+                | OP_U_LESS_THAN_EQUAL
+                | OP_S_LESS_THAN_EQUAL
+                | OP_F_ORD_EQUAL
+                | OP_F_ORD_NOT_EQUAL
+                | OP_F_UNORD_NOT_EQUAL
+                | OP_F_ORD_LESS_THAN
+                | OP_F_ORD_GREATER_THAN
+                | OP_F_ORD_LESS_THAN_EQUAL
+                | OP_F_ORD_GREATER_THAN_EQUAL
+                | OP_SHIFT_RIGHT_LOGICAL
+                | OP_SHIFT_RIGHT_ARITHMETIC
+                | OP_SHIFT_LEFT_LOGICAL
+                | OP_BITWISE_OR
+                | OP_BITWISE_XOR
+                | OP_BITWISE_AND
+                | OP_NOT
+                | OP_BIT_FIELD_INSERT
+                | OP_BIT_FIELD_S_EXTRACT
+                | OP_BIT_FIELD_U_EXTRACT
+                | OP_BIT_REVERSE
+                | OP_BIT_COUNT
+                | OP_EXT_INST
+        )
+    }
+
+    fn is_terminator(&self) -> bool {
+        matches!(
+            self.op,
+            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SpvBlock {
+    label_id: u32,
+    phis: Vec<SpvInst>,
+    vars: Vec<SpvInst>,
+    insts: Vec<SpvInst>,
+    merge: Option<SpvInst>,
+    term: SpvInst,
+}
+
+impl SpvBlock {
+    fn successors(&self) -> Vec<u32> {
+        match self.term.op {
+            OP_BRANCH => vec![self.term.ops[0]],
+            OP_BRANCH_CONDITIONAL => vec![self.term.ops[1], self.term.ops[2]],
+            OP_SWITCH => {
+                let mut out = vec![self.term.ops[1]];
+                let mut i = 3usize;
+                while i < self.term.ops.len() {
+                    out.push(self.term.ops[i]);
+                    i += 2;
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+struct SpvFunction {
+    header: SpvInst,
+    params: Vec<SpvInst>,
+    blocks: Vec<SpvBlock>,
+}
+
+struct SpvModule {
+    version: u32,
+    generator: u32,
+    next_id: u32,
+    caps: Vec<SpvInst>,
+    exts: Vec<SpvInst>,
+    ext_imports: Vec<SpvInst>,
+    memory_model: Vec<SpvInst>,
+    entry_points: Vec<SpvInst>,
+    exec_modes: Vec<SpvInst>,
+    debug: Vec<SpvInst>,
+    decorations: Vec<SpvInst>,
+    types_globals: Vec<SpvInst>,
+    functions: Vec<SpvFunction>,
+}
+
+impl SpvModule {
+    fn parse(words: &[u32]) -> Option<Self> {
+        if words.len() < 5 || words[0] != SPIRV_MAGIC {
+            return None;
+        }
+        let version = words[1];
+        let generator = words[2];
+        let next_id = words[3];
+        if words[4] != 0 {
+            return None;
+        }
+
+        let mut insts = Vec::new();
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let head = words[idx];
+            let wc = (head >> 16) as usize;
+            let op = (head & 0xFFFF) as u16;
+            if wc == 0 || idx + wc > words.len() {
+                return None;
+            }
+            let ops = words[idx + 1..idx + wc].to_vec();
+            let inst = SpvInst::new(op, ops);
+            if !inst.visit_used_ids(|_| {}) {
+                return None;
+            }
+            insts.push(inst);
+            idx += wc;
+        }
+
+        let mut caps = Vec::new();
+        let mut exts = Vec::new();
+        let mut ext_imports = Vec::new();
+        let mut memory_model = Vec::new();
+        let mut entry_points = Vec::new();
+        let mut exec_modes = Vec::new();
+        let mut debug = Vec::new();
+        let mut decorations = Vec::new();
+        let mut types_globals = Vec::new();
+        let mut functions = Vec::new();
+
+        let mut cur = 0usize;
+        while cur < insts.len() && insts[cur].op != OP_FUNCTION {
+            let inst = insts[cur].clone();
+            match inst.op {
+                OP_CAPABILITY => caps.push(inst),
+                OP_EXTENSION => exts.push(inst),
+                OP_EXT_INST_IMPORT => ext_imports.push(inst),
+                OP_MEMORY_MODEL => memory_model.push(inst),
+                OP_ENTRY_POINT => entry_points.push(inst),
+                OP_EXECUTION_MODE => exec_modes.push(inst),
+                OP_NAME | OP_MEMBER_NAME => debug.push(inst),
+                OP_DECORATE | OP_MEMBER_DECORATE => decorations.push(inst),
+                _ => types_globals.push(inst),
+            }
+            cur += 1;
+        }
+
+        while cur < insts.len() {
+            if insts[cur].op != OP_FUNCTION {
+                return None;
+            }
+            let header = insts[cur].clone();
+            cur += 1;
+            let mut params = Vec::new();
+            while cur < insts.len() && insts[cur].op == OP_FUNCTION_PARAMETER {
+                params.push(insts[cur].clone());
+                cur += 1;
+            }
+            let mut blocks = Vec::new();
+            while cur < insts.len() && insts[cur].op != OP_FUNCTION_END {
+                if insts[cur].op != OP_LABEL || insts[cur].ops.is_empty() {
+                    return None;
+                }
+                let label_id = insts[cur].ops[0];
+                cur += 1;
+                let mut phis = Vec::new();
+                while cur < insts.len() && insts[cur].op == OP_PHI {
+                    phis.push(insts[cur].clone());
+                    cur += 1;
+                }
+                let mut vars = Vec::new();
+                while cur < insts.len() && insts[cur].op == OP_VARIABLE {
+                    vars.push(insts[cur].clone());
+                    cur += 1;
+                }
+                let mut body = Vec::new();
+                let mut merge = None;
+                while cur < insts.len() && !insts[cur].is_terminator() {
+                    if insts[cur].op == OP_SELECTION_MERGE || insts[cur].op == OP_LOOP_MERGE {
+                        merge = Some(insts[cur].clone());
+                    } else {
+                        body.push(insts[cur].clone());
+                    }
+                    cur += 1;
+                }
+                if cur >= insts.len() || !insts[cur].is_terminator() {
+                    return None;
+                }
+                let term = insts[cur].clone();
+                cur += 1;
+                blocks.push(SpvBlock {
+                    label_id,
+                    phis,
+                    vars,
+                    insts: body,
+                    merge,
+                    term,
+                });
+            }
+            if cur >= insts.len() || insts[cur].op != OP_FUNCTION_END {
+                return None;
+            }
+            cur += 1;
+            functions.push(SpvFunction {
+                header,
+                params,
+                blocks,
+            });
+        }
+
+        Some(Self {
+            version,
+            generator,
+            next_id,
+            caps,
+            exts,
+            ext_imports,
+            memory_model,
+            entry_points,
+            exec_modes,
+            debug,
+            decorations,
+            types_globals,
+            functions,
+        })
+    }
+
+    fn alloc(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn encode(self) -> Vec<u32> {
+        let mut out = vec![SPIRV_MAGIC, self.version, self.generator, self.next_id, 0];
+
+        let push = |out: &mut Vec<u32>, inst: &SpvInst| {
+            let wc = (inst.ops.len() + 1) as u32;
+            out.push((wc << 16) | u32::from(inst.op));
+            out.extend_from_slice(&inst.ops);
+        };
+
+        for inst in &self.caps {
+            push(&mut out, inst);
+        }
+        for inst in &self.exts {
+            push(&mut out, inst);
+        }
+        for inst in &self.ext_imports {
+            push(&mut out, inst);
+        }
+        for inst in &self.memory_model {
+            push(&mut out, inst);
+        }
+        for inst in &self.entry_points {
+            push(&mut out, inst);
+        }
+        for inst in &self.exec_modes {
+            push(&mut out, inst);
+        }
+        for inst in &self.debug {
+            push(&mut out, inst);
+        }
+        for inst in &self.decorations {
+            push(&mut out, inst);
+        }
+        for inst in &self.types_globals {
+            push(&mut out, inst);
+        }
+        for f in &self.functions {
+            push(&mut out, &f.header);
+            for p in &f.params {
+                push(&mut out, p);
+            }
+            for b in &f.blocks {
+                push(&mut out, &SpvInst::new(OP_LABEL, vec![b.label_id]));
+                for phi in &b.phis {
+                    push(&mut out, phi);
+                }
+                for v in &b.vars {
+                    push(&mut out, v);
+                }
+                for inst in &b.insts {
+                    push(&mut out, inst);
+                }
+                if let Some(m) = &b.merge {
+                    push(&mut out, m);
+                }
+                push(&mut out, &b.term);
+            }
+            push(&mut out, &SpvInst::new(OP_FUNCTION_END, Vec::new()));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TypeInfo {
+    op: u16,
+    scalar_or_elem: u32,
+    width_or_count: u32,
+    signed: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConstVal {
+    Bool(bool),
+    Scalar32 { ty: u32, bits: u32 },
+}
+
+struct ModuleTables {
+    types: HashMap<u32, TypeInfo>,
+    id_types: HashMap<u32, u32>,
+    consts: HashMap<u32, ConstVal>,
+    const_lookup: HashMap<(u32, u32), u32>, // (ty, bits) -> const_id
+    bool_consts: (Option<u32>, Option<u32>),
+    undef_lookup: HashMap<u32, u32>, // ty -> undef_id
+    global_var_sc: HashMap<u32, u32>,
+    decorated_ids: HashSetWrapper,
+    has_ssbo_write: bool,
+    glsl_ext_id: Option<u32>,
+    t_bool: Option<u32>,
+}
+
+#[derive(Default)]
+struct HashSetWrapper {
+    non_uniform: BTreeSet<u32>,
+    any_dec: BTreeSet<u32>,
+}
+
+impl ModuleTables {
+    fn build(m: &SpvModule) -> Self {
+        let mut types = HashMap::new();
+        let mut id_types = HashMap::new();
+        let mut consts = HashMap::new();
+        let mut const_lookup = HashMap::new();
+        let mut bool_consts = (None, None);
+        let mut undef_lookup = HashMap::new();
+        let mut global_var_sc = HashMap::new();
+        let mut decorated_ids = HashSetWrapper::default();
+        let mut t_bool = None;
+
+        for d in &m.decorations {
+            if d.op == OP_DECORATE && !d.ops.is_empty() {
+                decorated_ids.any_dec.insert(d.ops[0]);
+                if d.ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
+                    decorated_ids.non_uniform.insert(d.ops[0]);
+                }
+            }
+        }
+
+        let glsl_ext_id = m.ext_imports.iter().find_map(|inst| {
+            if inst.ops.len() >= 4 && inst.ops[1] == 0x4C53_4C47
+            // "GLSL"
+            {
+                Some(inst.ops[0])
+            } else {
+                None
+            }
+        });
+
+        for inst in &m.types_globals {
+            match inst.op {
+                OP_TYPE_BOOL => {
+                    let id = inst.ops[0];
+                    t_bool.get_or_insert(id);
+                    types.insert(
+                        id,
+                        TypeInfo {
+                            op: OP_TYPE_BOOL,
+                            scalar_or_elem: 0,
+                            width_or_count: 1,
+                            signed: 0,
+                        },
+                    );
+                }
+                OP_TYPE_INT if inst.ops.len() >= 3 => {
+                    let id = inst.ops[0];
+                    let width = inst.ops[1];
+                    let signed = inst.ops[2];
+                    types.insert(
+                        id,
+                        TypeInfo {
+                            op: OP_TYPE_INT,
+                            scalar_or_elem: 0,
+                            width_or_count: width,
+                            signed,
+                        },
+                    );
+                }
+                OP_TYPE_FLOAT if inst.ops.len() >= 2 => {
+                    let id = inst.ops[0];
+                    let width = inst.ops[1];
+                    types.insert(
+                        id,
+                        TypeInfo {
+                            op: OP_TYPE_FLOAT,
+                            scalar_or_elem: 0,
+                            width_or_count: width,
+                            signed: 0,
+                        },
+                    );
+                }
+                OP_TYPE_VECTOR if inst.ops.len() >= 3 => {
+                    let id = inst.ops[0];
+                    types.insert(
+                        id,
+                        TypeInfo {
+                            op: OP_TYPE_VECTOR,
+                            scalar_or_elem: inst.ops[1],
+                            width_or_count: inst.ops[2],
+                            signed: 0,
+                        },
+                    );
+                }
+                OP_TYPE_POINTER if inst.ops.len() >= 3 => {
+                    let id = inst.ops[0];
+                    types.insert(
+                        id,
+                        TypeInfo {
+                            op: OP_TYPE_POINTER,
+                            scalar_or_elem: inst.ops[2],
+                            width_or_count: 0,
+                            signed: 0,
+                        },
+                    );
+                }
+                OP_CONSTANT_TRUE if inst.ops.len() >= 2 => {
+                    let ty = inst.ops[0];
+                    let id = inst.ops[1];
+                    id_types.insert(id, ty);
+                    consts.insert(id, ConstVal::Bool(true));
+                    bool_consts.1.get_or_insert(id);
+                }
+                OP_CONSTANT_FALSE if inst.ops.len() >= 2 => {
+                    let ty = inst.ops[0];
+                    let id = inst.ops[1];
+                    id_types.insert(id, ty);
+                    consts.insert(id, ConstVal::Bool(false));
+                    bool_consts.0.get_or_insert(id);
+                }
+                OP_CONSTANT if inst.ops.len() == 3 => {
+                    let ty = inst.ops[0];
+                    let id = inst.ops[1];
+                    let bits = inst.ops[2];
+                    id_types.insert(id, ty);
+                    consts.insert(id, ConstVal::Scalar32 { ty, bits });
+                    const_lookup.entry((ty, bits)).or_insert(id);
+                }
+                OP_UNDEF if inst.ops.len() >= 2 => {
+                    let ty = inst.ops[0];
+                    let id = inst.ops[1];
+                    id_types.insert(id, ty);
+                    undef_lookup.entry(ty).or_insert(id);
+                }
+                OP_VARIABLE if inst.ops.len() >= 3 => {
+                    let ty = inst.ops[0];
+                    let id = inst.ops[1];
+                    let sc = inst.ops[2];
+                    id_types.insert(id, ty);
+                    global_var_sc.insert(id, sc);
+                }
+                _ => {
+                    if let (Some(ty), Some(id)) = (inst.type_id(), inst.result_id()) {
+                        id_types.insert(id, ty);
+                    }
+                }
+            }
+        }
+
+        let mut has_ssbo_write = false;
+        for f in &m.functions {
+            for p in &f.params {
+                if let (Some(ty), Some(id)) = (p.type_id(), p.result_id()) {
+                    id_types.insert(id, ty);
+                }
+            }
+            for b in &f.blocks {
+                for v in &b.vars {
+                    if let (Some(ty), Some(id)) = (v.type_id(), v.result_id()) {
+                        id_types.insert(id, ty);
+                    }
+                }
+                for phi in &b.phis {
+                    if let (Some(ty), Some(id)) = (phi.type_id(), phi.result_id()) {
+                        id_types.insert(id, ty);
+                    }
+                }
+                for inst in &b.insts {
+                    if let (Some(ty), Some(id)) = (inst.type_id(), inst.result_id()) {
+                        id_types.insert(id, ty);
+                    }
+                    if matches!(inst.op, OP_STORE | OP_CONTROL_BARRIER | OP_MEMORY_BARRIER)
+                        || (229..=242).contains(&inst.op)
+                    {
+                        if inst.op == OP_STORE {
+                            let ptr = inst.ops[0];
+                            // Only Function-scope stores can't alias SSBOs; anything else might.
+                            let is_fn_var = f.blocks.first().is_some_and(|eb| {
+                                eb.vars.iter().any(|v| v.result_id() == Some(ptr))
+                            });
+                            if !is_fn_var {
+                                has_ssbo_write = true;
+                            }
+                        } else {
+                            has_ssbo_write = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            types,
+            id_types,
+            consts,
+            const_lookup,
+            bool_consts,
+            undef_lookup,
+            global_var_sc,
+            decorated_ids,
+            has_ssbo_write,
+            glsl_ext_id,
+            t_bool,
+        }
+    }
+
+    fn is_32bit_scalar(&self, ty: u32) -> bool {
+        self.types
+            .get(&ty)
+            .is_some_and(|t| matches!(t.op, OP_TYPE_INT | OP_TYPE_FLOAT) && t.width_or_count == 32)
+    }
+
+    fn get_or_create_const_32(&mut self, m: &mut SpvModule, ty: u32, bits: u32) -> u32 {
+        if let Some(&id) = self.const_lookup.get(&(ty, bits)) {
+            return id;
+        }
+        let id = m.alloc();
+        m.types_globals
+            .push(SpvInst::new(OP_CONSTANT, vec![ty, id, bits]));
+        self.const_lookup.insert((ty, bits), id);
+        self.consts.insert(id, ConstVal::Scalar32 { ty, bits });
+        self.id_types.insert(id, ty);
+        id
+    }
+
+    fn get_or_create_bool_const(&mut self, m: &mut SpvModule, val: bool) -> Option<u32> {
+        let existing = if val {
+            self.bool_consts.1
+        } else {
+            self.bool_consts.0
+        };
+        if let Some(id) = existing {
+            return Some(id);
+        }
+        let t_bool = self.t_bool?;
+        let id = m.alloc();
+        let op = if val {
+            OP_CONSTANT_TRUE
+        } else {
+            OP_CONSTANT_FALSE
+        };
+        m.types_globals.push(SpvInst::new(op, vec![t_bool, id]));
+        self.consts.insert(id, ConstVal::Bool(val));
+        self.id_types.insert(id, t_bool);
+        if val {
+            self.bool_consts.1 = Some(id);
+        } else {
+            self.bool_consts.0 = Some(id);
+        }
+        Some(id)
+    }
+
+    fn get_or_create_undef(&mut self, m: &mut SpvModule, ty: u32) -> u32 {
+        if let Some(&id) = self.undef_lookup.get(&ty) {
+            return id;
+        }
+        let id = m.alloc();
+        m.types_globals.push(SpvInst::new(OP_UNDEF, vec![ty, id]));
+        self.undef_lookup.insert(ty, id);
+        self.id_types.insert(id, ty);
+        id
+    }
+}
+
+struct CfgInfo {
+    succs: Vec<Vec<usize>>,
+    rpo_order: Vec<usize>,
+    dom_children: Vec<Vec<usize>>,
+    dom_frontier: Vec<Vec<usize>>,
+}
+
+impl CfgInfo {
+    fn compute(blocks: &[SpvBlock]) -> Self {
+        let n = blocks.len();
+        let label_to_idx: HashMap<u32, usize> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.label_id, i))
+            .collect();
+
+        let mut succs = vec![Vec::new(); n];
+        let mut preds = vec![Vec::new(); n];
+        for (i, b) in blocks.iter().enumerate() {
+            for s_lbl in b.successors() {
+                if let Some(&si) = label_to_idx.get(&s_lbl) {
+                    if !succs[i].contains(&si) {
+                        succs[i].push(si);
+                        preds[si].push(i);
+                    }
+                }
+            }
+        }
+
+        // Compute RPO via iterative DFS from block 0.
+        let mut visited = vec![false; n];
+        let mut post = Vec::with_capacity(n);
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        visited[0] = true;
+        while let Some((u, next_s)) = stack.last_mut() {
+            let u_val = *u;
+            if *next_s < succs[u_val].len() {
+                let v = succs[u_val][*next_s];
+                *next_s += 1;
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                post.push(u_val);
+                stack.pop();
+            }
+        }
+        post.reverse();
+        let rpo_order = post;
+        let mut rpo_num = vec![usize::MAX; n];
+        for (pos, &b) in rpo_order.iter().enumerate() {
+            rpo_num[b] = pos;
+        }
+
+        // Cooper-Harvey-Kennedy iterative dominators.
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
+            while b1 != b2 {
+                while rpo_num[b1] > rpo_num[b2] {
+                    b1 = idom[b1];
+                }
+                while rpo_num[b2] > rpo_num[b1] {
+                    b2 = idom[b2];
+                }
+            }
+            b1
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo_order.iter().skip(1) {
+                let mut new_idom = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] != usize::MAX {
+                        new_idom = if new_idom == usize::MAX {
+                            p
+                        } else {
+                            intersect(p, new_idom, &idom)
+                        };
+                    }
+                }
+                if new_idom != usize::MAX && idom[b] != new_idom {
+                    idom[b] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+
+        let mut dom_children = vec![Vec::new(); n];
+        for &b in rpo_order.iter().skip(1) {
+            if idom[b] != usize::MAX && idom[b] != b {
+                dom_children[idom[b]].push(b);
+            }
+        }
+
+        let mut dom_frontier = vec![Vec::new(); n];
+        for &b in &rpo_order {
+            if preds[b].len() >= 2 {
+                for &p in &preds[b] {
+                    let mut runner = p;
+                    while runner != usize::MAX && runner != idom[b] {
+                        if !dom_frontier[runner].contains(&b) {
+                            dom_frontier[runner].push(b);
+                        }
+                        if runner == 0 {
+                            break;
+                        }
+                        runner = idom[runner];
+                    }
+                }
+            }
+        }
+
+        Self {
+            succs,
+            rpo_order,
+            dom_children,
+            dom_frontier,
+        }
+    }
+}
+
+fn prune_unreachable_blocks(f: &mut SpvFunction) {
+    if f.blocks.is_empty() {
+        return;
+    }
+    let label_to_idx: HashMap<u32, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label_id, i))
+        .collect();
+
+    let mut reachable = vec![false; f.blocks.len()];
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(u) = stack.pop() {
+        for s_lbl in f.blocks[u].successors() {
+            if let Some(&v) = label_to_idx.get(&s_lbl) {
+                if !reachable[v] {
+                    reachable[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+
+    // Any merge/continue target referenced by a reachable block's OpSelectionMerge/OpLoopMerge
+    // must remain in the function (with an empty OpReturn block if it had no reachable preds,
+    // or preserving OpBranch header for unreachable OpLoopMerge continue targets).
+    let mut merge_required = vec![false; f.blocks.len()];
+    let mut loop_continue_header: HashMap<usize, u32> = HashMap::new();
+    for (i, b) in f.blocks.iter().enumerate() {
+        if !reachable[i] {
+            continue;
+        }
+        if let Some(m) = &b.merge {
+            if let Some(&idx) = m.ops.first().and_then(|lbl| label_to_idx.get(lbl)) {
+                merge_required[idx] = true;
+            }
+            if m.op == OP_LOOP_MERGE {
+                if let Some(&c_idx) = m.ops.get(1).and_then(|lbl| label_to_idx.get(lbl)) {
+                    merge_required[c_idx] = true;
+                    loop_continue_header.insert(c_idx, b.label_id);
+                }
+            }
+        }
+    }
+
+    let reachable_labels: BTreeSet<u32> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| reachable[*i])
+        .map(|(_, b)| b.label_id)
+        .collect();
+
+    let mut kept = Vec::with_capacity(f.blocks.len());
+    for (i, mut b) in f.blocks.drain(..).enumerate() {
+        if reachable[i] {
+            // Filter OpPhi incoming edges to reachable predecessors only.
+            for phi in &mut b.phis {
+                let mut new_ops = vec![phi.ops[0], phi.ops[1]];
+                let mut k = 2usize;
+                while k + 1 < phi.ops.len() {
+                    if reachable_labels.contains(&phi.ops[k + 1]) {
+                        new_ops.push(phi.ops[k]);
+                        new_ops.push(phi.ops[k + 1]);
+                    }
+                    k += 2;
+                }
+                phi.ops = new_ops;
+            }
+            kept.push(b);
+        } else if merge_required[i] {
+            let term = if let Some(&hdr_lbl) = loop_continue_header.get(&i) {
+                SpvInst::new(OP_BRANCH, vec![hdr_lbl])
+            } else {
+                SpvInst::new(OP_RETURN, Vec::new())
+            };
+            kept.push(SpvBlock {
+                label_id: b.label_id,
+                phis: Vec::new(),
+                vars: Vec::new(),
+                insts: Vec::new(),
+                merge: None,
+                term,
+            });
+        }
+    }
+    f.blocks = kept;
+}
+
+fn replace_ids_in_function(f: &mut SpvFunction, map: &HashMap<u32, u32>) {
+    if map.is_empty() {
+        return;
+    }
+    let resolve = |id: &mut u32| {
+        let mut cur = *id;
+        while let Some(&next) = map.get(&cur) {
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        *id = cur;
+    };
+    for b in &mut f.blocks {
+        for phi in &mut b.phis {
+            phi.visit_used_ids_mut(resolve);
+        }
+        for inst in &mut b.insts {
+            inst.visit_used_ids_mut(resolve);
+        }
+        if let Some(m) = &mut b.merge {
+            m.visit_used_ids_mut(resolve);
+        }
+        b.term.visit_used_ids_mut(resolve);
+    }
+}
+
+fn promote_function_vars_mem2reg(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize) {
+    let f = &mut m.functions[f_idx];
+    if f.blocks.is_empty() || f.blocks[0].vars.is_empty() {
+        return;
+    }
+
+    // Identify promotable Function-scope OpVariables in block 0.
+    // Candidate: non-decorated, pointee is 32-bit scalar/bool OR 2..4-element vector of scalar/bool,
+    // and every use in the function is whole-variable OpLoad(pointee_ty) or OpStore(ptr, val).
+    let mut candidate_vars: BTreeMap<u32, (u32, u32, usize)> = BTreeMap::new(); // var_id -> (pointee_ty, elem_ty, lanes)
+    for v in &f.blocks[0].vars {
+        if v.op != OP_VARIABLE || v.ops.len() != 3 || v.ops[2] != SC_FUNCTION {
+            continue;
+        }
+        let ptr_ty = v.ops[0];
+        let var_id = v.ops[1];
+        if tbl.decorated_ids.any_dec.contains(&var_id) {
+            continue;
+        }
+        let Some(ptr_info) = tbl.types.get(&ptr_ty) else {
+            continue;
+        };
+        if ptr_info.op != OP_TYPE_POINTER {
+            continue;
+        }
+        let pointee_ty = ptr_info.scalar_or_elem;
+        let Some(pt_info) = tbl.types.get(&pointee_ty) else {
+            continue;
+        };
+        match pt_info.op {
+            OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_BOOL => {
+                candidate_vars.insert(var_id, (pointee_ty, pointee_ty, 1));
+            }
+            OP_TYPE_VECTOR if (2..=4).contains(&pt_info.width_or_count) => {
+                let elem_ty = pt_info.scalar_or_elem;
+                if tbl
+                    .types
+                    .get(&elem_ty)
+                    .is_some_and(|e| matches!(e.op, OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_BOOL))
+                {
+                    candidate_vars.insert(
+                        var_id,
+                        (pointee_ty, elem_ty, pt_info.width_or_count as usize),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if candidate_vars.is_empty() {
+        return;
+    }
+
+    // Disqualify any variable that has non-Load/Store uses or mismatched Load/Store.
+    let mut bad_vars = BTreeSet::new();
+    for b in &f.blocks {
+        for v in &b.vars {
+            if let Some(init) = v.ops.get(3) {
+                if candidate_vars.contains_key(init) {
+                    bad_vars.insert(*init);
+                }
+            }
+        }
+        for phi in &b.phis {
+            let _ = phi.visit_used_ids(|id| {
+                if candidate_vars.contains_key(&id) {
+                    bad_vars.insert(id);
+                }
+            });
+        }
+        for inst in &b.insts {
+            if inst.op == OP_LOAD && inst.ops.len() == 3 {
+                let var_id = inst.ops[2];
+                if let Some(&(pointee_ty, _, _)) = candidate_vars.get(&var_id) {
+                    if inst.ops[0] != pointee_ty {
+                        bad_vars.insert(var_id);
+                    }
+                    continue;
+                }
+            } else if inst.op == OP_STORE && inst.ops.len() == 2 {
+                let var_id = inst.ops[0];
+                let val_id = inst.ops[1];
+                if candidate_vars.contains_key(&val_id) {
+                    bad_vars.insert(val_id);
+                }
+                if candidate_vars.contains_key(&var_id) {
+                    continue;
+                }
+            }
+            let _ = inst.visit_used_ids(|id| {
+                if candidate_vars.contains_key(&id) {
+                    bad_vars.insert(id);
+                }
+            });
+        }
+        if let Some(m) = &b.merge {
+            let _ = m.visit_used_ids(|id| {
+                if candidate_vars.contains_key(&id) {
+                    bad_vars.insert(id);
+                }
+            });
+        }
+        let _ = b.term.visit_used_ids(|id| {
+            if candidate_vars.contains_key(&id) {
+                bad_vars.insert(id);
+            }
+        });
+    }
+
+    for bad in bad_vars {
+        candidate_vars.remove(&bad);
+    }
+    if candidate_vars.is_empty() {
+        return;
+    }
+
+    // Assign scalar slot indices: (var_id, lane) -> slot_idx.
+    let mut slot_types: Vec<u32> = Vec::new();
+    let mut var_slot_base: HashMap<u32, (usize, usize, u32)> = HashMap::new(); // var_id -> (base_slot, lanes, vec_ty)
+    for (&var_id, &(pointee_ty, elem_ty, lanes)) in &candidate_vars {
+        let base = slot_types.len();
+        for _ in 0..lanes {
+            slot_types.push(elem_ty);
+        }
+        var_slot_base.insert(var_id, (base, lanes, pointee_ty));
+    }
+
+    // Track OpCompositeConstruct components and OpLoad uses for scalarization.
+    let mut construct_args: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut load_extracts: HashMap<u32, Vec<(u32, usize)>> = HashMap::new(); // load_id -> [(ext_id, lane)]
+    let mut load_has_other_use: BTreeSet<u32> = BTreeSet::new();
+    let mut promoted_vec_loads: HashMap<u32, (u32, usize, usize, u32)> = HashMap::new(); // load_id -> (var_id, base_slot, lanes, vec_ty)
+
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if inst.op == OP_COMPOSITE_CONSTRUCT && inst.ops.len() >= 4 {
+                construct_args.insert(inst.ops[1], inst.ops[2..].to_vec());
+            } else if inst.op == OP_LOAD && inst.ops.len() == 3 {
+                if let Some(&(base, lanes, vec_ty)) = var_slot_base.get(&inst.ops[2]) {
+                    if lanes > 1 {
+                        promoted_vec_loads.insert(inst.ops[1], (inst.ops[2], base, lanes, vec_ty));
+                    }
+                }
+            }
+        }
+    }
+
+    for b in &f.blocks {
+        for phi in &b.phis {
+            let _ = phi.visit_used_ids(|id| {
+                if promoted_vec_loads.contains_key(&id) {
+                    load_has_other_use.insert(id);
+                }
+            });
+        }
+        for inst in &b.insts {
+            if inst.op == OP_COMPOSITE_EXTRACT && inst.ops.len() == 4 {
+                let comp = inst.ops[2];
+                if let Some(&(_, _, lanes, _)) = promoted_vec_loads.get(&comp) {
+                    let lane = inst.ops[3] as usize;
+                    if lane < lanes {
+                        load_extracts
+                            .entry(comp)
+                            .or_default()
+                            .push((inst.ops[1], lane));
+                        continue;
+                    }
+                }
+            }
+            let _ = inst.visit_used_ids(|id| {
+                if promoted_vec_loads.contains_key(&id) {
+                    load_has_other_use.insert(id);
+                }
+            });
+        }
+        let _ = b.term.visit_used_ids(|id| {
+            if promoted_vec_loads.contains_key(&id) {
+                load_has_other_use.insert(id);
+            }
+        });
+    }
+
+    // Rewrite vector Loads/Stores into scalar OP_INTERNAL_SLOT_LOAD / OP_INTERNAL_SLOT_STORE.
+    let mut id_remap: HashMap<u32, u32> = HashMap::new();
+    let mut alloc_id = || {
+        let id = m.next_id;
+        m.next_id += 1;
+        id
+    };
+
+    for b in &mut f.blocks {
+        let old_insts = std::mem::take(&mut b.insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for inst in old_insts {
+            if inst.op == OP_STORE && inst.ops.len() == 2 {
+                if let Some(&(base, lanes, _)) = var_slot_base.get(&inst.ops[0]) {
+                    let val_id = inst.ops[1];
+                    if lanes == 1 {
+                        new_insts.push(SpvInst::new(
+                            OP_INTERNAL_SLOT_STORE,
+                            vec![base as u32, val_id],
+                        ));
+                    } else if let Some(elems) = construct_args.get(&val_id) {
+                        if elems.len() == lanes {
+                            for (k, &el) in elems.iter().enumerate() {
+                                new_insts.push(SpvInst::new(
+                                    OP_INTERNAL_SLOT_STORE,
+                                    vec![(base + k) as u32, el],
+                                ));
+                            }
+                            continue;
+                        }
+                        for k in 0..lanes {
+                            let ext_id = alloc_id();
+                            let elem_ty = slot_types[base + k];
+                            tbl.id_types.insert(ext_id, elem_ty);
+                            new_insts.push(SpvInst::new(
+                                OP_COMPOSITE_EXTRACT,
+                                vec![elem_ty, ext_id, val_id, k as u32],
+                            ));
+                            new_insts.push(SpvInst::new(
+                                OP_INTERNAL_SLOT_STORE,
+                                vec![(base + k) as u32, ext_id],
+                            ));
+                        }
+                    } else {
+                        for k in 0..lanes {
+                            let ext_id = alloc_id();
+                            let elem_ty = slot_types[base + k];
+                            tbl.id_types.insert(ext_id, elem_ty);
+                            new_insts.push(SpvInst::new(
+                                OP_COMPOSITE_EXTRACT,
+                                vec![elem_ty, ext_id, val_id, k as u32],
+                            ));
+                            new_insts.push(SpvInst::new(
+                                OP_INTERNAL_SLOT_STORE,
+                                vec![(base + k) as u32, ext_id],
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            } else if inst.op == OP_LOAD && inst.ops.len() == 3 {
+                if let Some(&(base, lanes, vec_ty)) = var_slot_base.get(&inst.ops[2]) {
+                    let load_id = inst.ops[1];
+                    if lanes == 1 {
+                        new_insts.push(SpvInst::new(
+                            OP_INTERNAL_SLOT_LOAD,
+                            vec![slot_types[base], load_id, base as u32],
+                        ));
+                    } else {
+                        let mut lane_loads = vec![None; lanes];
+                        if let Some(exts) = load_extracts.get(&load_id) {
+                            for &(ext_id, lane) in exts {
+                                let lid = match lane_loads[lane] {
+                                    Some(id) => id,
+                                    None => {
+                                        let id = alloc_id();
+                                        let ety = slot_types[base + lane];
+                                        tbl.id_types.insert(id, ety);
+                                        new_insts.push(SpvInst::new(
+                                            OP_INTERNAL_SLOT_LOAD,
+                                            vec![ety, id, (base + lane) as u32],
+                                        ));
+                                        lane_loads[lane] = Some(id);
+                                        id
+                                    }
+                                };
+                                id_remap.insert(ext_id, lid);
+                            }
+                        }
+                        if load_has_other_use.contains(&load_id) {
+                            let mut c_args = Vec::with_capacity(2 + lanes);
+                            c_args.push(vec_ty);
+                            c_args.push(load_id);
+                            for k in 0..lanes {
+                                let lid = match lane_loads[k] {
+                                    Some(id) => id,
+                                    None => {
+                                        let id = alloc_id();
+                                        let ety = slot_types[base + k];
+                                        tbl.id_types.insert(id, ety);
+                                        new_insts.push(SpvInst::new(
+                                            OP_INTERNAL_SLOT_LOAD,
+                                            vec![ety, id, (base + k) as u32],
+                                        ));
+                                        lane_loads[k] = Some(id);
+                                        id
+                                    }
+                                };
+                                c_args.push(lid);
+                            }
+                            new_insts.push(SpvInst::new(OP_COMPOSITE_CONSTRUCT, c_args));
+                        }
+                    }
+                    continue;
+                }
+            } else if inst.op == OP_COMPOSITE_EXTRACT
+                && inst.ops.len() == 4
+                && id_remap.contains_key(&inst.ops[1])
+            {
+                continue;
+            }
+            new_insts.push(inst);
+        }
+        b.insts = new_insts;
+    }
+
+    // Remove promoted OpVariables from entry block.
+    f.blocks[0].vars.retain(|v| {
+        !v.result_id()
+            .is_some_and(|id| var_slot_base.contains_key(&id))
+    });
+    replace_ids_in_function(f, &id_remap);
+
+    // Compute CFG, Dominators, Dominance Frontiers, and Backward Liveness over scalar slots.
+    let num_slots = slot_types.len();
+    let cfg = CfgInfo::compute(&f.blocks);
+    let nb = f.blocks.len();
+    let words_per_set = num_slots.div_ceil(64);
+
+    let mut ue_use = vec![vec![0u64; words_per_set]; nb];
+    let mut var_kill = vec![vec![0u64; words_per_set]; nb];
+    let mut def_blocks = vec![Vec::<usize>::new(); num_slots];
+
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            if inst.op == OP_INTERNAL_SLOT_LOAD {
+                let slot = inst.ops[2] as usize;
+                let w = slot / 64;
+                let bit = 1u64 << (slot % 64);
+                if (var_kill[bi][w] & bit) == 0 {
+                    ue_use[bi][w] |= bit;
+                }
+            } else if inst.op == OP_INTERNAL_SLOT_STORE {
+                let slot = inst.ops[0] as usize;
+                let w = slot / 64;
+                let bit = 1u64 << (slot % 64);
+                if (var_kill[bi][w] & bit) == 0 {
+                    def_blocks[slot].push(bi);
+                    var_kill[bi][w] |= bit;
+                }
+            }
+        }
+    }
+
+    let mut live_in = vec![vec![0u64; words_per_set]; nb];
+    let mut live_out = vec![vec![0u64; words_per_set]; nb];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bi in cfg.rpo_order.iter().rev() {
+            for w in 0..words_per_set {
+                let mut out_w = 0u64;
+                for &si in &cfg.succs[bi] {
+                    out_w |= live_in[si][w];
+                }
+                live_out[bi][w] = out_w;
+                let in_w = ue_use[bi][w] | (out_w & !var_kill[bi][w]);
+                if in_w != live_in[bi][w] {
+                    live_in[bi][w] = in_w;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Pruned Phi Insertion: IDF(def_blocks[slot]) intersected with live_in.
+    let mut phi_slots: Vec<Vec<(usize, u32)>> = vec![Vec::new(); nb]; // block -> [(slot, phi_id)]
+    let mut has_phi = vec![vec![0u64; words_per_set]; nb];
+    let mut queued = vec![false; nb];
+    let mut worklist = Vec::new();
+    for slot in 0..num_slots {
+        let w = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        worklist.clear();
+        queued.fill(false);
+        for &db in &def_blocks[slot] {
+            if !queued[db] {
+                queued[db] = true;
+                worklist.push(db);
+            }
+        }
+        let mut wi = 0usize;
+        while wi < worklist.len() {
+            let x = worklist[wi];
+            wi += 1;
+            for &y in &cfg.dom_frontier[x] {
+                if (live_in[y][w] & bit) != 0 && (has_phi[y][w] & bit) == 0 {
+                    has_phi[y][w] |= bit;
+                    let phi_id = alloc_id();
+                    let ty = slot_types[slot];
+                    tbl.id_types.insert(phi_id, ty);
+                    phi_slots[y].push((slot, phi_id));
+                    if !queued[y] {
+                        queued[y] = true;
+                        worklist.push(y);
+                    }
+                }
+            }
+        }
+    }
+
+    // Dominator-Tree DFS renaming pass.
+    let stacks: Vec<Vec<u32>> = vec![Vec::new(); num_slots];
+    let rename_remap: HashMap<u32, u32> = HashMap::new();
+    let phi_incoming: Vec<Vec<Vec<(u32, u32)>>> = phi_slots
+        .iter()
+        .map(|ps| vec![Vec::new(); ps.len()])
+        .collect();
+
+    struct RenameCtx<'a> {
+        cfg: &'a CfgInfo,
+        slot_types: &'a [u32],
+        phi_slots: &'a [Vec<(usize, u32)>],
+        phi_incoming: Vec<Vec<Vec<(u32, u32)>>>,
+        stacks: Vec<Vec<u32>>,
+        rename_remap: HashMap<u32, u32>,
+    }
+
+    let mut rctx = RenameCtx {
+        cfg: &cfg,
+        slot_types: &slot_types,
+        phi_slots: &phi_slots,
+        phi_incoming,
+        stacks,
+        rename_remap,
+    };
+
+    fn rename_dfs(
+        bi: usize,
+        m: &mut SpvModule,
+        tbl: &mut ModuleTables,
+        f_idx: usize,
+        rctx: &mut RenameCtx<'_>,
+    ) {
+        let mut pushed_slots = Vec::new();
+        for &(slot, phi_id) in &rctx.phi_slots[bi] {
+            rctx.stacks[slot].push(phi_id);
+            pushed_slots.push(slot);
+        }
+
+        let b = &mut m.functions[f_idx].blocks[bi];
+        let old_insts = std::mem::take(&mut b.insts);
+        let mut kept_insts = Vec::with_capacity(old_insts.len());
+        for inst in old_insts {
+            if inst.op == OP_INTERNAL_SLOT_LOAD {
+                let load_id = inst.ops[1];
+                let slot = inst.ops[2] as usize;
+                let cur_val = match rctx.stacks[slot].last().copied() {
+                    Some(v) => v,
+                    None => tbl.get_or_create_undef(m, rctx.slot_types[slot]),
+                };
+                rctx.rename_remap.insert(load_id, cur_val);
+            } else if inst.op == OP_INTERNAL_SLOT_STORE {
+                let slot = inst.ops[0] as usize;
+                let val = inst.ops[1];
+                // Resolve chained load-store values immediately if val was a slot load.
+                let mut resolved = val;
+                while let Some(&next) = rctx.rename_remap.get(&resolved) {
+                    if next == resolved {
+                        break;
+                    }
+                    resolved = next;
+                }
+                rctx.stacks[slot].push(resolved);
+                pushed_slots.push(slot);
+            } else {
+                kept_insts.push(inst);
+            }
+        }
+        m.functions[f_idx].blocks[bi].insts = kept_insts;
+        let pred_label = m.functions[f_idx].blocks[bi].label_id;
+
+        for &si in &rctx.cfg.succs[bi] {
+            for (pi, &(slot, _)) in rctx.phi_slots[si].iter().enumerate() {
+                let val = match rctx.stacks[slot].last().copied() {
+                    Some(v) => v,
+                    None => tbl.get_or_create_undef(m, rctx.slot_types[slot]),
+                };
+                rctx.phi_incoming[si][pi].push((val, pred_label));
+            }
+        }
+
+        for &child in &rctx.cfg.dom_children[bi] {
+            rename_dfs(child, m, tbl, f_idx, rctx);
+        }
+
+        for slot in pushed_slots.into_iter().rev() {
+            rctx.stacks[slot].pop();
+        }
+    }
+
+    rename_dfs(0, m, tbl, f_idx, &mut rctx);
+    let phi_incoming = rctx.phi_incoming;
+    let rename_remap = rctx.rename_remap;
+
+    // Materialize OpPhi instructions into each block.
+    let f = &mut m.functions[f_idx];
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        for (pi, &(slot, phi_id)) in phi_slots[bi].iter().enumerate() {
+            let mut ops = Vec::with_capacity(2 + phi_incoming[bi][pi].len() * 2);
+            ops.push(slot_types[slot]);
+            ops.push(phi_id);
+            for &(val, pred_lbl) in &phi_incoming[bi][pi] {
+                ops.push(val);
+                ops.push(pred_lbl);
+            }
+            b.phis.push(SpvInst::new(OP_PHI, ops));
+        }
+    }
+    replace_ids_in_function(f, &rename_remap);
+}
+
+fn count_uses_in_function(f: &SpvFunction) -> HashMap<u32, usize> {
+    let mut uses = HashMap::new();
+    for b in &f.blocks {
+        for v in &b.vars {
+            if let Some(init) = v.ops.get(3) {
+                *uses.entry(*init).or_default() += 1;
+            }
+        }
+        for phi in &b.phis {
+            let phi_id = phi.ops[1];
+            let mut k = 2usize;
+            while k + 1 < phi.ops.len() {
+                if phi.ops[k] != phi_id {
+                    *uses.entry(phi.ops[k]).or_default() += 1;
+                }
+                k += 2;
+            }
+        }
+        for inst in &b.insts {
+            let _ = inst.visit_used_ids(|id| {
+                *uses.entry(id).or_default() += 1;
+            });
+        }
+        if let Some(m) = &b.merge {
+            let _ = m.visit_used_ids(|id| {
+                *uses.entry(id).or_default() += 1;
+            });
+        }
+        let _ = b.term.visit_used_ids(|id| {
+            *uses.entry(id).or_default() += 1;
+        });
+    }
+    uses
+}
+
+fn simplify_phis_and_typed_bitcasts(
+    m: &mut SpvModule,
+    tbl: &mut ModuleTables,
+    f_idx: usize,
+) -> bool {
+    let mut changed = false;
+
+    // 1. Trivial OpPhi elimination.
+    loop {
+        let f = &mut m.functions[f_idx];
+        let mut remap = HashMap::new();
+        for b in &mut f.blocks {
+            b.phis.retain(|phi| {
+                let phi_id = phi.ops[1];
+                let mut unique: Option<u32> = None;
+                let mut trivial = true;
+                let mut k = 2usize;
+                while k + 1 < phi.ops.len() {
+                    let v = phi.ops[k];
+                    if v != phi_id {
+                        match unique {
+                            None => unique = Some(v),
+                            Some(u) if u == v => {}
+                            Some(_) => {
+                                trivial = false;
+                                break;
+                            }
+                        }
+                    }
+                    k += 2;
+                }
+                if trivial {
+                    if let Some(u) = unique {
+                        remap.insert(phi_id, u);
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        if remap.is_empty() {
+            break;
+        }
+        changed = true;
+        replace_ids_in_function(&mut m.functions[f_idx], &remap);
+    }
+
+    // 2. Typed-Phi Bitcast Elimination (handles both standalone OpPhi and cyclic loop OpPhi groups):
+    // If an OpPhi of 32-bit scalar type T_from (typically u32) only has external incoming values
+    // that are OpBitcast(T_from, x: T_to) or OpConstant(T_from, bits), and all non-phi uses of
+    // those OpPhis are OpBitcast(T_to, phi), rewrite the OpPhis directly to type T_to.
+    let f = &m.functions[f_idx];
+    let mut phi_map: HashMap<u32, (usize, usize)> = HashMap::new(); // phi_id -> (bi, pi)
+    let mut bitcast_def: HashMap<u32, (u32, u32)> = HashMap::new(); // id -> (to_ty, src_id)
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (pi, phi) in b.phis.iter().enumerate() {
+            phi_map.insert(phi.ops[1], (bi, pi));
+        }
+        for inst in &b.insts {
+            if inst.op == OP_BITCAST && inst.ops.len() == 3 {
+                bitcast_def.insert(inst.ops[1], (inst.ops[0], inst.ops[2]));
+            }
+        }
+    }
+
+    if phi_map.is_empty() {
+        return changed;
+    }
+
+    // Collect uses of each phi_id.
+    let mut phi_non_phi_uses: HashMap<u32, Vec<u32>> = HashMap::new(); // phi_id -> list of target_types of OpBitcast uses (0 = non-bitcast use)
+    let mut phi_edges: HashMap<u32, Vec<u32>> = HashMap::new(); // undirected/dependency links between phis
+    for b in &f.blocks {
+        for phi in &b.phis {
+            let pid = phi.ops[1];
+            let mut k = 2usize;
+            while k + 1 < phi.ops.len() {
+                let v = phi.ops[k];
+                if phi_map.contains_key(&v) && v != pid {
+                    phi_edges.entry(pid).or_default().push(v);
+                    phi_edges.entry(v).or_default().push(pid);
+                }
+                k += 2;
+            }
+        }
+        for inst in &b.insts {
+            let bc_to = if inst.op == OP_BITCAST && inst.ops.len() == 3 {
+                Some(inst.ops[0])
+            } else {
+                None
+            };
+            let _ = inst.visit_used_ids(|id| {
+                if phi_map.contains_key(&id) {
+                    phi_non_phi_uses
+                        .entry(id)
+                        .or_default()
+                        .push(bc_to.unwrap_or(0));
+                }
+            });
+        }
+        if let Some(m_inst) = &b.merge {
+            let _ = m_inst.visit_used_ids(|id| {
+                if phi_map.contains_key(&id) {
+                    phi_non_phi_uses.entry(id).or_default().push(0);
+                }
+            });
+        }
+        let _ = b.term.visit_used_ids(|id| {
+            if phi_map.contains_key(&id) {
+                phi_non_phi_uses.entry(id).or_default().push(0);
+            }
+        });
+    }
+
+    // Group connected phis and check if each component cleanly promotes to a single target_ty.
+    let mut visited = BTreeSet::new();
+    let all_pids: Vec<u32> = phi_map.keys().copied().collect();
+    let mut rewrite_group: Vec<(u32, u32)> = Vec::new(); // (phi_id, target_ty)
+    for start_pid in all_pids {
+        if !visited.insert(start_pid) {
+            continue;
+        }
+        let mut comp = vec![start_pid];
+        let mut ci = 0usize;
+        while ci < comp.len() {
+            let u = comp[ci];
+            ci += 1;
+            if let Some(neighbors) = phi_edges.get(&u) {
+                for &v in neighbors {
+                    if visited.insert(v) {
+                        comp.push(v);
+                    }
+                }
+            }
+        }
+        let comp_set: BTreeSet<u32> = comp.iter().copied().collect();
+        let first_ty = f.blocks[phi_map[&start_pid].0].phis[phi_map[&start_pid].1].ops[0];
+        if !tbl.is_32bit_scalar(first_ty) {
+            continue;
+        }
+        let mut target_ty: Option<u32> = None;
+        let mut valid = true;
+        let mut saw_bitcast_in = false;
+        let mut saw_bitcast_out = false;
+
+        for &pid in &comp {
+            let (bi, pi) = phi_map[&pid];
+            let phi = &f.blocks[bi].phis[pi];
+            if phi.ops[0] != first_ty {
+                valid = false;
+                break;
+            }
+            if let Some(uses) = phi_non_phi_uses.get(&pid) {
+                for &ut in uses {
+                    if ut == 0 || !tbl.is_32bit_scalar(ut) || ut == first_ty {
+                        valid = false;
+                        break;
+                    }
+                    match target_ty {
+                        None => target_ty = Some(ut),
+                        Some(tt) if tt == ut => {}
+                        Some(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    saw_bitcast_out = true;
+                }
+            }
+            if !valid {
+                break;
+            }
+            let mut k = 2usize;
+            while k + 1 < phi.ops.len() {
+                let v = phi.ops[k];
+                if !comp_set.contains(&v) {
+                    if let Some(&(to_ty, src)) = bitcast_def.get(&v) {
+                        let src_ty = tbl.id_types.get(&src).copied().unwrap_or(0);
+                        if to_ty == first_ty && tbl.is_32bit_scalar(src_ty) && src_ty != first_ty {
+                            match target_ty {
+                                None => target_ty = Some(src_ty),
+                                Some(tt) if tt == src_ty => {}
+                                Some(_) => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            saw_bitcast_in = true;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    } else if let Some(ConstVal::Scalar32 { ty, .. }) = tbl.consts.get(&v) {
+                        if *ty != first_ty {
+                            valid = false;
+                            break;
+                        }
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                k += 2;
+            }
+            if !valid {
+                break;
+            }
+        }
+
+        if valid && saw_bitcast_in && saw_bitcast_out {
+            if let Some(tt) = target_ty {
+                for pid in comp {
+                    rewrite_group.push((pid, tt));
+                }
+            }
+        }
+    }
+
+    if !rewrite_group.is_empty() {
+        changed = true;
+        let promoted: HashMap<u32, u32> = rewrite_group.into_iter().collect();
+        // Rewrite incoming edges and type of promoted phis.
+        let mut const_conversions = Vec::new();
+        for b in &m.functions[f_idx].blocks {
+            for phi in &b.phis {
+                if let Some(&tt) = promoted.get(&phi.ops[1]) {
+                    let mut k = 2usize;
+                    while k + 1 < phi.ops.len() {
+                        let v = phi.ops[k];
+                        if !promoted.contains_key(&v) {
+                            if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&v) {
+                                const_conversions.push((v, tt, *bits));
+                            }
+                        }
+                        k += 2;
+                    }
+                }
+            }
+        }
+        let mut const_map = HashMap::new();
+        for (old_c, tt, bits) in const_conversions {
+            let new_c = tbl.get_or_create_const_32(m, tt, bits);
+            const_map.insert((old_c, tt), new_c);
+        }
+
+        let mut bc_out_remap = HashMap::new();
+        for b in &mut m.functions[f_idx].blocks {
+            for phi in &mut b.phis {
+                let pid = phi.ops[1];
+                if let Some(&tt) = promoted.get(&pid) {
+                    phi.ops[0] = tt;
+                    tbl.id_types.insert(pid, tt);
+                    let mut k = 2usize;
+                    while k + 1 < phi.ops.len() {
+                        let v = phi.ops[k];
+                        if !promoted.contains_key(&v) {
+                            if let Some(&(_, src)) = bitcast_def.get(&v) {
+                                phi.ops[k] = src;
+                            } else if let Some(&new_c) = const_map.get(&(v, tt)) {
+                                phi.ops[k] = new_c;
+                            }
+                        }
+                        k += 2;
+                    }
+                }
+            }
+            for inst in &b.insts {
+                if inst.op == OP_BITCAST && inst.ops.len() == 3 {
+                    let src = inst.ops[2];
+                    if promoted.get(&src).copied() == Some(inst.ops[0]) {
+                        bc_out_remap.insert(inst.ops[1], src);
+                    }
+                }
+            }
+        }
+        replace_ids_in_function(&mut m.functions[f_idx], &bc_out_remap);
+    }
+
+    changed
+}
+
+fn eval_const_int_binop(op: u16, a: u32, b: u32, signed: bool) -> Option<u32> {
+    match op {
+        OP_I_ADD => Some(a.wrapping_add(b)),
+        OP_I_SUB => Some(a.wrapping_sub(b)),
+        OP_I_MUL => Some(a.wrapping_mul(b)),
+        OP_SHIFT_RIGHT_LOGICAL => Some(a.wrapping_shr(b & 31)),
+        OP_SHIFT_RIGHT_ARITHMETIC => Some(((a as i32).wrapping_shr(b & 31)) as u32),
+        OP_SHIFT_LEFT_LOGICAL => Some(a.wrapping_shl(b & 31)),
+        OP_BITWISE_AND => Some(a & b),
+        OP_BITWISE_OR => Some(a | b),
+        OP_BITWISE_XOR => Some(a ^ b),
+        OP_U_DIV if !signed && b != 0 => Some(a / b),
+        OP_U_MOD if !signed && b != 0 => Some(a % b),
+        _ => None,
+    }
+}
+
+fn eval_const_cmp(op: u16, a: u32, b: u32) -> Option<bool> {
+    match op {
+        OP_I_EQUAL => Some(a == b),
+        OP_I_NOT_EQUAL => Some(a != b),
+        OP_U_GREATER_THAN => Some(a > b),
+        OP_U_GREATER_THAN_EQUAL => Some(a >= b),
+        OP_U_LESS_THAN => Some(a < b),
+        OP_U_LESS_THAN_EQUAL => Some(a <= b),
+        OP_S_GREATER_THAN => Some((a as i32) > (b as i32)),
+        OP_S_GREATER_THAN_EQUAL => Some((a as i32) >= (b as i32)),
+        OP_S_LESS_THAN => Some((a as i32) < (b as i32)),
+        OP_S_LESS_THAN_EQUAL => Some((a as i32) <= (b as i32)),
+        OP_F_ORD_EQUAL => Some(f32::from_bits(a) == f32::from_bits(b)),
+        OP_F_ORD_NOT_EQUAL => Some(f32::from_bits(a) != f32::from_bits(b)),
+        OP_F_UNORD_NOT_EQUAL => Some(!(f32::from_bits(a) == f32::from_bits(b))),
+        OP_F_ORD_LESS_THAN => Some(f32::from_bits(a) < f32::from_bits(b)),
+        OP_F_ORD_GREATER_THAN => Some(f32::from_bits(a) > f32::from_bits(b)),
+        OP_F_ORD_LESS_THAN_EQUAL => Some(f32::from_bits(a) <= f32::from_bits(b)),
+        OP_F_ORD_GREATER_THAN_EQUAL => Some(f32::from_bits(a) >= f32::from_bits(b)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GvnKey {
+    op: u16,
+    ty: u32,
+    args: Vec<u32>,
+}
+
+fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>) -> Option<GvnKey> {
+    match op {
+        OP_F_ADD | OP_F_MUL | OP_I_ADD | OP_I_MUL | OP_BITWISE_AND | OP_BITWISE_OR
+        | OP_BITWISE_XOR | OP_F_ORD_EQUAL | OP_F_ORD_NOT_EQUAL | OP_F_UNORD_NOT_EQUAL
+        | OP_I_EQUAL | OP_I_NOT_EQUAL | OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL
+        | OP_LOGICAL_AND | OP_LOGICAL_OR => {
+            if ops.len() == 4 {
+                let (a, b) = if ops[2] <= ops[3] {
+                    (ops[2], ops[3])
+                } else {
+                    (ops[3], ops[2])
+                };
+                Some(GvnKey {
+                    op,
+                    ty,
+                    args: vec![a, b],
+                })
+            } else {
+                None
+            }
+        }
+        OP_EXT_INST if ops.len() >= 5 && Some(ops[2]) == glsl_ext_id => {
+            let gop = ops[3];
+            if matches!(
+                gop,
+                GLSL_F_ABS
+                    | GLSL_FLOOR
+                    | GLSL_CEIL
+                    | GLSL_FRACT
+                    | GLSL_SIN
+                    | GLSL_COS
+                    | GLSL_EXP2
+                    | GLSL_LOG2
+                    | GLSL_SQRT
+                    | GLSL_INVERSE_SQRT
+                    | GLSL_F_MIN
+                    | GLSL_U_MIN
+                    | GLSL_S_MIN
+                    | GLSL_F_MAX
+                    | GLSL_U_MAX
+                    | GLSL_S_MAX
+                    | GLSL_F_CLAMP
+                    | GLSL_FMA
+                    | GLSL_FIND_I_LSB
+                    | GLSL_FIND_U_MSB
+                    | GLSL_N_MIN
+                    | GLSL_N_MAX
+                    | GLSL_N_CLAMP
+            ) {
+                let mut args = Vec::with_capacity(ops.len() - 2);
+                args.push(ops[2]);
+                args.push(gop);
+                if ops.len() == 6
+                    && matches!(
+                        gop,
+                        GLSL_F_MIN
+                            | GLSL_U_MIN
+                            | GLSL_S_MIN
+                            | GLSL_F_MAX
+                            | GLSL_U_MAX
+                            | GLSL_S_MAX
+                            | GLSL_N_MIN
+                            | GLSL_N_MAX
+                    )
+                {
+                    let (a, b) = if ops[4] <= ops[5] {
+                        (ops[4], ops[5])
+                    } else {
+                        (ops[5], ops[4])
+                    };
+                    args.push(a);
+                    args.push(b);
+                } else {
+                    args.extend_from_slice(&ops[4..]);
+                }
+                Some(GvnKey { op, ty, args })
+            } else {
+                None
+            }
+        }
+        OP_ACCESS_CHAIN
+        | OP_VECTOR_SHUFFLE
+        | OP_COMPOSITE_CONSTRUCT
+        | OP_COMPOSITE_EXTRACT
+        | OP_COMPOSITE_INSERT
+        | OP_SAMPLED_IMAGE
+        | OP_CONVERT_F_TO_U
+        | OP_CONVERT_F_TO_S
+        | OP_CONVERT_S_TO_F
+        | OP_CONVERT_U_TO_F
+        | OP_U_CONVERT
+        | OP_S_CONVERT
+        | OP_F_CONVERT
+        | OP_BITCAST
+        | OP_S_NEGATE
+        | OP_F_NEGATE
+        | OP_I_SUB
+        | OP_F_SUB
+        | OP_U_DIV
+        | OP_S_DIV
+        | OP_F_DIV
+        | OP_U_MOD
+        | OP_S_REM
+        | OP_U_MUL_EXTENDED
+        | OP_S_MUL_EXTENDED
+        | OP_LOGICAL_NOT
+        | OP_SELECT
+        | OP_U_GREATER_THAN
+        | OP_S_GREATER_THAN
+        | OP_U_GREATER_THAN_EQUAL
+        | OP_S_GREATER_THAN_EQUAL
+        | OP_U_LESS_THAN
+        | OP_S_LESS_THAN
+        | OP_U_LESS_THAN_EQUAL
+        | OP_S_LESS_THAN_EQUAL
+        | OP_F_ORD_LESS_THAN
+        | OP_F_ORD_GREATER_THAN
+        | OP_F_ORD_LESS_THAN_EQUAL
+        | OP_F_ORD_GREATER_THAN_EQUAL
+        | OP_SHIFT_RIGHT_LOGICAL
+        | OP_SHIFT_RIGHT_ARITHMETIC
+        | OP_SHIFT_LEFT_LOGICAL
+        | OP_NOT
+        | OP_BIT_FIELD_INSERT
+        | OP_BIT_FIELD_S_EXTRACT
+        | OP_BIT_FIELD_U_EXTRACT
+        | OP_BIT_REVERSE
+        | OP_BIT_COUNT => Some(GvnKey {
+            op,
+            ty,
+            args: ops[2..].to_vec(),
+        }),
+        _ => None,
+    }
+}
+
+fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize) -> bool {
+    let mut changed = false;
+    let cfg = CfgInfo::compute(&m.functions[f_idx].blocks);
+    let uses = count_uses_in_function(&m.functions[f_idx]);
+
+    // Pre-collect defining instructions for pattern matching.
+    #[derive(Clone)]
+    enum DefPattern {
+        Bitcast(u32),               // src
+        FNegate(u32),               // src
+        FAbs,                       // marker
+        LogicalNot(u32),            // src
+        Construct(Vec<u32>),        // elems
+        Select(u32, u32, u32, u32), // (ty, cond, t, f)
+    }
+
+    let mut defs: HashMap<u32, DefPattern> = HashMap::new();
+    let mut ptr_sc: HashMap<u32, u32> = tbl.global_var_sc.clone();
+    for b in &m.functions[f_idx].blocks {
+        for inst in &b.insts {
+            if inst.op == OP_ACCESS_CHAIN && inst.ops.len() >= 3 {
+                if let Some(&sc) = ptr_sc.get(&inst.ops[2]) {
+                    ptr_sc.insert(inst.ops[1], sc);
+                }
+            }
+            match inst.op {
+                OP_BITCAST if inst.ops.len() == 3 => {
+                    defs.insert(inst.ops[1], DefPattern::Bitcast(inst.ops[2]));
+                }
+                OP_F_NEGATE if inst.ops.len() == 3 => {
+                    defs.insert(inst.ops[1], DefPattern::FNegate(inst.ops[2]));
+                }
+                OP_EXT_INST
+                    if inst.ops.len() == 5
+                        && Some(inst.ops[2]) == tbl.glsl_ext_id
+                        && inst.ops[3] == GLSL_F_ABS =>
+                {
+                    defs.insert(inst.ops[1], DefPattern::FAbs);
+                }
+                OP_LOGICAL_NOT if inst.ops.len() == 3 => {
+                    defs.insert(inst.ops[1], DefPattern::LogicalNot(inst.ops[2]));
+                }
+                OP_COMPOSITE_CONSTRUCT if inst.ops.len() >= 3 => {
+                    defs.insert(inst.ops[1], DefPattern::Construct(inst.ops[2..].to_vec()));
+                }
+                OP_SELECT if inst.ops.len() == 5 => {
+                    defs.insert(
+                        inst.ops[1],
+                        DefPattern::Select(inst.ops[0], inst.ops[2], inst.ops[3], inst.ops[4]),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut gvn_map: HashMap<GvnKey, u32> = HashMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_dom(
+        bi: usize,
+        m: &mut SpvModule,
+        tbl: &mut ModuleTables,
+        f_idx: usize,
+        cfg: &CfgInfo,
+        uses: &HashMap<u32, usize>,
+        defs: &mut HashMap<u32, DefPattern>,
+        ptr_sc: &HashMap<u32, u32>,
+        remap: &mut HashMap<u32, u32>,
+        gvn_map: &mut HashMap<GvnKey, u32>,
+        changed: &mut bool,
+    ) {
+        let mut gvn_undo: Vec<GvnKey> = Vec::new();
+        let resolve = |id: u32, remap: &HashMap<u32, u32>| -> u32 {
+            let mut cur = id;
+            while let Some(&n) = remap.get(&cur) {
+                if n == cur {
+                    break;
+                }
+                cur = n;
+            }
+            cur
+        };
+
+        // Deduplicate identical OpPhis in the same block.
+        {
+            let phis = &mut m.functions[f_idx].blocks[bi].phis;
+            let mut seen_phis: HashMap<(u32, Vec<(u32, u32)>), u32> = HashMap::new();
+            let mut kept_phis = Vec::with_capacity(phis.len());
+            for mut phi in phis.drain(..) {
+                let ty = phi.ops[0];
+                let pid = phi.ops[1];
+                let mut pairs = Vec::new();
+                let mut k = 2usize;
+                while k + 1 < phi.ops.len() {
+                    let v = resolve(phi.ops[k], remap);
+                    phi.ops[k] = v;
+                    pairs.push((phi.ops[k + 1], v));
+                    k += 2;
+                }
+                pairs.sort_unstable();
+                if let Some(&prev) = seen_phis.get(&(ty, pairs.clone())) {
+                    remap.insert(pid, prev);
+                    *changed = true;
+                } else {
+                    seen_phis.insert((ty, pairs), pid);
+                    kept_phis.push(phi);
+                }
+            }
+            *phis = kept_phis;
+        }
+
+        let old_insts = std::mem::take(&mut m.functions[f_idx].blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+
+        for mut inst in old_insts {
+            inst.visit_used_ids_mut(|id| *id = resolve(*id, remap));
+
+            let Some(res_id) = inst.result_id() else {
+                new_insts.push(inst);
+                continue;
+            };
+            if tbl.decorated_ids.non_uniform.contains(&res_id) {
+                new_insts.push(inst);
+                continue;
+            }
+            let res_ty = inst.type_id().unwrap_or(0);
+
+            // Attempt algebraic / constant folding.
+            let mut replaced_with: Option<u32> = None;
+            match inst.op {
+                OP_BITCAST if inst.ops.len() == 3 => {
+                    let src = inst.ops[2];
+                    if tbl.id_types.get(&src).copied() == Some(res_ty) {
+                        replaced_with = Some(src);
+                    } else if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&src) {
+                        if tbl.is_32bit_scalar(res_ty) {
+                            replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, *bits));
+                        }
+                    } else if let Some(DefPattern::Bitcast(inner)) = defs.get(&src) {
+                        let inner = resolve(*inner, remap);
+                        if tbl.id_types.get(&inner).copied() == Some(res_ty) {
+                            replaced_with = Some(inner);
+                        }
+                    } else if let Some(DefPattern::Select(sel_ty, cond, ct, cf)) = defs.get(&src) {
+                        if *sel_ty != res_ty
+                            && tbl.is_32bit_scalar(res_ty)
+                            && uses.get(&src).copied().unwrap_or(0) == 1
+                        {
+                            if let (
+                                Some(ConstVal::Scalar32 { bits: bt, .. }),
+                                Some(ConstVal::Scalar32 { bits: bf, .. }),
+                            ) = (
+                                tbl.consts.get(&resolve(*ct, remap)).copied(),
+                                tbl.consts.get(&resolve(*cf, remap)).copied(),
+                            ) {
+                                let nc = resolve(*cond, remap);
+                                let nt = tbl.get_or_create_const_32(m, res_ty, bt);
+                                let nf = tbl.get_or_create_const_32(m, res_ty, bf);
+                                inst = SpvInst::new(OP_SELECT, vec![res_ty, res_id, nc, nt, nf]);
+                                defs.insert(res_id, DefPattern::Select(res_ty, nc, nt, nf));
+                            }
+                        }
+                    }
+                }
+                OP_F_NEGATE if inst.ops.len() == 3 => {
+                    let src = inst.ops[2];
+                    if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&src) {
+                        replaced_with =
+                            Some(tbl.get_or_create_const_32(m, res_ty, *bits ^ 0x8000_0000));
+                    } else if let Some(DefPattern::FNegate(inner)) = defs.get(&src) {
+                        replaced_with = Some(resolve(*inner, remap));
+                    }
+                }
+                OP_EXT_INST
+                    if inst.ops.len() == 5
+                        && Some(inst.ops[2]) == tbl.glsl_ext_id
+                        && inst.ops[3] == GLSL_F_ABS =>
+                {
+                    let src = inst.ops[4];
+                    if let Some(DefPattern::FNegate(inner)) = defs.get(&src) {
+                        inst.ops[4] = resolve(*inner, remap);
+                        defs.insert(res_id, DefPattern::FAbs);
+                        *changed = true;
+                    } else if let Some(DefPattern::FAbs) = defs.get(&src) {
+                        replaced_with = Some(src);
+                    }
+                }
+                OP_COMPOSITE_EXTRACT if inst.ops.len() == 4 => {
+                    let comp = inst.ops[2];
+                    let lane = inst.ops[3] as usize;
+                    if let Some(DefPattern::Construct(elems)) = defs.get(&comp) {
+                        if let Some(&el) = elems.get(lane) {
+                            replaced_with = Some(resolve(el, remap));
+                        }
+                    }
+                }
+                OP_LOGICAL_NOT if inst.ops.len() == 3 => {
+                    let src = inst.ops[2];
+                    if let Some(ConstVal::Bool(b)) = tbl.consts.get(&src) {
+                        if let Some(nc) = tbl.get_or_create_bool_const(m, !*b) {
+                            replaced_with = Some(nc);
+                        }
+                    } else if let Some(DefPattern::LogicalNot(inner)) = defs.get(&src) {
+                        replaced_with = Some(resolve(*inner, remap));
+                    }
+                }
+                OP_SELECT if inst.ops.len() == 5 => {
+                    let cond = inst.ops[2];
+                    let t_val = inst.ops[3];
+                    let f_val = inst.ops[4];
+                    if t_val == f_val {
+                        replaced_with = Some(t_val);
+                    } else if let Some(ConstVal::Bool(b)) = tbl.consts.get(&cond) {
+                        replaced_with = Some(if *b { t_val } else { f_val });
+                    } else if let Some(DefPattern::LogicalNot(inner)) = defs.get(&cond) {
+                        inst.ops[2] = resolve(*inner, remap);
+                        inst.ops[3] = f_val;
+                        inst.ops[4] = t_val;
+                        defs.insert(
+                            res_id,
+                            DefPattern::Select(res_ty, inst.ops[2], inst.ops[3], inst.ops[4]),
+                        );
+                        *changed = true;
+                    }
+                }
+                OP_I_NOT_EQUAL | OP_I_EQUAL if inst.ops.len() == 4 => {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    if let (
+                        Some(ConstVal::Scalar32 { bits: ba, .. }),
+                        Some(ConstVal::Scalar32 { bits: bb, .. }),
+                    ) = (tbl.consts.get(&a), tbl.consts.get(&b))
+                    {
+                        if let Some(res) = eval_const_cmp(inst.op, *ba, *bb) {
+                            if let Some(nc) = tbl.get_or_create_bool_const(m, res) {
+                                replaced_with = Some(nc);
+                            }
+                        }
+                    } else {
+                        let (sel_id, cmp_zero) = if matches!(
+                            tbl.consts.get(&b),
+                            Some(ConstVal::Scalar32 { bits: 0, .. })
+                        ) {
+                            (a, true)
+                        } else if matches!(
+                            tbl.consts.get(&a),
+                            Some(ConstVal::Scalar32 { bits: 0, .. })
+                        ) {
+                            (b, true)
+                        } else {
+                            (0, false)
+                        };
+                        if cmp_zero {
+                            if let Some(DefPattern::Select(_, cond, ct, cf)) = defs.get(&sel_id) {
+                                if let (
+                                    Some(ConstVal::Scalar32 { bits: bt, .. }),
+                                    Some(ConstVal::Scalar32 { bits: bf, .. }),
+                                ) = (
+                                    tbl.consts.get(&resolve(*ct, remap)),
+                                    tbl.consts.get(&resolve(*cf, remap)),
+                                ) {
+                                    let nc = resolve(*cond, remap);
+                                    if *bt != 0 && *bf == 0 {
+                                        if inst.op == OP_I_NOT_EQUAL {
+                                            replaced_with = Some(nc);
+                                        } else {
+                                            inst = SpvInst::new(
+                                                OP_LOGICAL_NOT,
+                                                vec![res_ty, res_id, nc],
+                                            );
+                                            defs.insert(res_id, DefPattern::LogicalNot(nc));
+                                            *changed = true;
+                                        }
+                                    } else if *bt == 0 && *bf != 0 {
+                                        if inst.op == OP_I_EQUAL {
+                                            replaced_with = Some(nc);
+                                        } else {
+                                            inst = SpvInst::new(
+                                                OP_LOGICAL_NOT,
+                                                vec![res_ty, res_id, nc],
+                                            );
+                                            defs.insert(res_id, DefPattern::LogicalNot(nc));
+                                            *changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                OP_F_MUL if inst.ops.len() == 4 => {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    let one_bits = 1.0f32.to_bits();
+                    if matches!(tbl.consts.get(&b), Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits)
+                    {
+                        replaced_with = Some(a);
+                    } else if matches!(tbl.consts.get(&a), Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits)
+                    {
+                        replaced_with = Some(b);
+                    }
+                }
+                OP_I_ADD
+                | OP_I_SUB
+                | OP_I_MUL
+                | OP_SHIFT_RIGHT_LOGICAL
+                | OP_SHIFT_RIGHT_ARITHMETIC
+                | OP_SHIFT_LEFT_LOGICAL
+                | OP_BITWISE_AND
+                | OP_BITWISE_OR
+                | OP_BITWISE_XOR
+                | OP_U_DIV
+                | OP_U_MOD
+                    if inst.ops.len() == 4 =>
+                {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    let signed = tbl.types.get(&res_ty).is_some_and(|t| t.signed == 1);
+                    if let (
+                        Some(ConstVal::Scalar32 { bits: ba, .. }),
+                        Some(ConstVal::Scalar32 { bits: bb, .. }),
+                    ) = (tbl.consts.get(&a), tbl.consts.get(&b))
+                    {
+                        if let Some(res) = eval_const_int_binop(inst.op, *ba, *bb, signed) {
+                            replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, res));
+                        }
+                    } else {
+                        match inst.op {
+                            OP_I_ADD | OP_BITWISE_OR | OP_BITWISE_XOR => {
+                                if matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 { bits: 0, .. })
+                                ) {
+                                    replaced_with = Some(a);
+                                } else if matches!(
+                                    tbl.consts.get(&a),
+                                    Some(ConstVal::Scalar32 { bits: 0, .. })
+                                ) {
+                                    replaced_with = Some(b);
+                                }
+                            }
+                            OP_I_SUB
+                            | OP_SHIFT_RIGHT_LOGICAL
+                            | OP_SHIFT_RIGHT_ARITHMETIC
+                            | OP_SHIFT_LEFT_LOGICAL => {
+                                if matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 { bits: 0, .. })
+                                ) {
+                                    replaced_with = Some(a);
+                                }
+                            }
+                            OP_I_MUL => {
+                                if matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 { bits: 1, .. })
+                                ) || matches!(
+                                    tbl.consts.get(&a),
+                                    Some(ConstVal::Scalar32 { bits: 0, .. })
+                                ) {
+                                    replaced_with = Some(a);
+                                } else if matches!(
+                                    tbl.consts.get(&a),
+                                    Some(ConstVal::Scalar32 { bits: 1, .. })
+                                ) || matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 { bits: 0, .. })
+                                ) {
+                                    replaced_with = Some(b);
+                                }
+                            }
+                            OP_BITWISE_AND => {
+                                if matches!(
+                                    tbl.consts.get(&a),
+                                    Some(ConstVal::Scalar32 { bits: 0, .. })
+                                ) || matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 {
+                                        bits: 0xFFFF_FFFF,
+                                        ..
+                                    })
+                                ) {
+                                    replaced_with = Some(a);
+                                } else if matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 { bits: 0, .. })
+                                ) || matches!(
+                                    tbl.consts.get(&a),
+                                    Some(ConstVal::Scalar32 {
+                                        bits: 0xFFFF_FFFF,
+                                        ..
+                                    })
+                                ) {
+                                    replaced_with = Some(b);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                OP_U_GREATER_THAN
+                | OP_U_GREATER_THAN_EQUAL
+                | OP_U_LESS_THAN
+                | OP_U_LESS_THAN_EQUAL
+                | OP_S_GREATER_THAN
+                | OP_S_GREATER_THAN_EQUAL
+                | OP_S_LESS_THAN
+                | OP_S_LESS_THAN_EQUAL
+                | OP_F_ORD_EQUAL
+                | OP_F_ORD_NOT_EQUAL
+                | OP_F_UNORD_NOT_EQUAL
+                | OP_F_ORD_LESS_THAN
+                | OP_F_ORD_GREATER_THAN
+                | OP_F_ORD_LESS_THAN_EQUAL
+                | OP_F_ORD_GREATER_THAN_EQUAL
+                    if inst.ops.len() == 4 =>
+                {
+                    if let (
+                        Some(ConstVal::Scalar32 { bits: ba, .. }),
+                        Some(ConstVal::Scalar32 { bits: bb, .. }),
+                    ) = (tbl.consts.get(&inst.ops[2]), tbl.consts.get(&inst.ops[3]))
+                    {
+                        if let Some(res) = eval_const_cmp(inst.op, *ba, *bb) {
+                            if let Some(nc) = tbl.get_or_create_bool_const(m, res) {
+                                replaced_with = Some(nc);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some(rep) = replaced_with {
+                remap.insert(res_id, rep);
+                *changed = true;
+                continue;
+            }
+
+            // Dominator-Tree GVN on pure ops & immutable loads.
+            let gvn_key = if inst.op == OP_LOAD && inst.ops.len() == 3 {
+                let ptr = inst.ops[2];
+                let is_immutable = match ptr_sc.get(&ptr).copied() {
+                    Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM) => true,
+                    Some(SC_STORAGE_BUFFER) if !tbl.has_ssbo_write => true,
+                    _ => false,
+                };
+                if is_immutable {
+                    Some(GvnKey {
+                        op: OP_LOAD,
+                        ty: res_ty,
+                        args: vec![ptr],
+                    })
+                } else {
+                    None
+                }
+            } else if inst.is_pure_for_gvn() {
+                canonicalize_gvn_key(inst.op, res_ty, &inst.ops, tbl.glsl_ext_id)
+            } else {
+                None
+            };
+
+            if let Some(key) = gvn_key {
+                if let Some(&existing) = gvn_map.get(&key) {
+                    remap.insert(res_id, existing);
+                    *changed = true;
+                    continue;
+                }
+                gvn_map.insert(key.clone(), res_id);
+                gvn_undo.push(key);
+            }
+
+            new_insts.push(inst);
+        }
+
+        let b = &mut m.functions[f_idx].blocks[bi];
+        b.insts = new_insts;
+        if let Some(m_inst) = &mut b.merge {
+            m_inst.visit_used_ids_mut(|id| *id = resolve(*id, remap));
+        }
+        b.term.visit_used_ids_mut(|id| *id = resolve(*id, remap));
+
+        // Fold constant OpBranchConditional.
+        if b.term.op == OP_BRANCH_CONDITIONAL && b.term.ops.len() >= 3 {
+            if let Some(ConstVal::Bool(cond_val)) = tbl.consts.get(&b.term.ops[0]) {
+                let target = if *cond_val {
+                    b.term.ops[1]
+                } else {
+                    b.term.ops[2]
+                };
+                b.merge = None;
+                b.term = SpvInst::new(OP_BRANCH, vec![target]);
+                *changed = true;
+            }
+        }
+
+        for &child in &cfg.dom_children[bi] {
+            visit_dom(
+                child, m, tbl, f_idx, cfg, uses, defs, ptr_sc, remap, gvn_map, changed,
+            );
+        }
+
+        for k in gvn_undo {
+            gvn_map.remove(&k);
+        }
+    }
+
+    visit_dom(
+        0,
+        m,
+        tbl,
+        f_idx,
+        &cfg,
+        &uses,
+        &mut defs,
+        &ptr_sc,
+        &mut remap,
+        &mut gvn_map,
+        &mut changed,
+    );
+    replace_ids_in_function(&mut m.functions[f_idx], &remap);
+    changed
+}
+
+fn dce_function(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
+    let mut changed = false;
+    loop {
+        let f = &mut m.functions[f_idx];
+        let uses = count_uses_in_function(f);
+        let mut any_removed = false;
+
+        // Track ptr storage classes to allow removing dead immutable OpLoads (and StorageBuffer
+        // loads when shader has no writes).
+        let mut ptr_sc: HashMap<u32, u32> = tbl.global_var_sc.clone();
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if inst.op == OP_ACCESS_CHAIN && inst.ops.len() >= 3 {
+                    if let Some(&sc) = ptr_sc.get(&inst.ops[2]) {
+                        ptr_sc.insert(inst.ops[1], sc);
+                    }
+                }
+            }
+        }
+
+        for b in &mut f.blocks {
+            let before_p = b.phis.len();
+            b.phis
+                .retain(|phi| uses.get(&phi.ops[1]).copied().unwrap_or(0) > 0);
+            if b.phis.len() != before_p {
+                any_removed = true;
+            }
+            let before_i = b.insts.len();
+            b.insts.retain(|inst| {
+                let Some(rid) = inst.result_id() else {
+                    return true;
+                };
+                if uses.get(&rid).copied().unwrap_or(0) > 0 {
+                    return true;
+                }
+                if inst.op == OP_LOAD && inst.ops.len() >= 3 {
+                    let sc = ptr_sc.get(&inst.ops[2]).copied();
+                    return !matches!(
+                        sc,
+                        Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM | SC_FUNCTION)
+                    ) && !(sc == Some(SC_STORAGE_BUFFER) && !tbl.has_ssbo_write);
+                }
+                !inst.is_pure_for_dce()
+            });
+            if b.insts.len() != before_i {
+                any_removed = true;
+            }
+        }
+        if !any_removed {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn compact_module(m: &mut SpvModule) {
+    // Drop unused OpConstants / OpUndefs / OpDecorates / OpNames, and compact all IDs 1..bound.
+    let mut used_ids = BTreeSet::new();
+    for inst in m
+        .caps
+        .iter()
+        .chain(&m.exts)
+        .chain(&m.ext_imports)
+        .chain(&m.memory_model)
+        .chain(&m.entry_points)
+        .chain(&m.exec_modes)
+    {
+        if let Some(r) = inst.result_id() {
+            used_ids.insert(r);
+        }
+        let _ = inst.visit_used_ids(|id| {
+            used_ids.insert(id);
+        });
+    }
+    for inst in &m.types_globals {
+        if !matches!(
+            inst.op,
+            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_COMPOSITE | OP_UNDEF
+        ) {
+            if let Some(r) = inst.result_id() {
+                used_ids.insert(r);
+            }
+            let _ = inst.visit_used_ids(|id| {
+                used_ids.insert(id);
+            });
+        }
+    }
+    for f in &m.functions {
+        if let Some(r) = f.header.result_id() {
+            used_ids.insert(r);
+        }
+        let _ = f.header.visit_used_ids(|id| {
+            used_ids.insert(id);
+        });
+        for p in &f.params {
+            if let Some(r) = p.result_id() {
+                used_ids.insert(r);
+            }
+            let _ = p.visit_used_ids(|id| {
+                used_ids.insert(id);
+            });
+        }
+        for b in &f.blocks {
+            used_ids.insert(b.label_id);
+            for phi in &b.phis {
+                if let Some(r) = phi.result_id() {
+                    used_ids.insert(r);
+                }
+                let _ = phi.visit_used_ids(|id| {
+                    used_ids.insert(id);
+                });
+            }
+            for v in &b.vars {
+                if let Some(r) = v.result_id() {
+                    used_ids.insert(r);
+                }
+                let _ = v.visit_used_ids(|id| {
+                    used_ids.insert(id);
+                });
+            }
+            for inst in &b.insts {
+                if let Some(r) = inst.result_id() {
+                    used_ids.insert(r);
+                }
+                let _ = inst.visit_used_ids(|id| {
+                    used_ids.insert(id);
+                });
+            }
+            if let Some(merge) = &b.merge {
+                let _ = merge.visit_used_ids(|id| {
+                    used_ids.insert(id);
+                });
+            }
+            let _ = b.term.visit_used_ids(|id| {
+                used_ids.insert(id);
+            });
+        }
+    }
+
+    // Propagate used_ids backwards through OP_CONSTANT_COMPOSITE.
+    let mut cc_changed = true;
+    while cc_changed {
+        cc_changed = false;
+        for inst in &m.types_globals {
+            if inst.op == OP_CONSTANT_COMPOSITE {
+                if let Some(r) = inst.result_id() {
+                    if used_ids.contains(&r) {
+                        let _ = inst.visit_used_ids(|id| {
+                            if used_ids.insert(id) {
+                                cc_changed = true;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    m.types_globals.retain(|inst| {
+        if matches!(
+            inst.op,
+            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_COMPOSITE | OP_UNDEF
+        ) {
+            inst.result_id().is_some_and(|id| used_ids.contains(&id))
+        } else {
+            true
+        }
+    });
+    m.decorations
+        .retain(|d| d.ops.first().is_some_and(|id| used_ids.contains(id)));
+    m.debug
+        .retain(|d| d.ops.first().is_some_and(|id| used_ids.contains(id)));
+
+    // Compact IDs sequentially in definition order.
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut next_id = 1u32;
+    let mut assign = |id: u32| {
+        remap.entry(id).or_insert_with(|| {
+            let n = next_id;
+            next_id += 1;
+            n
+        });
+    };
+    for inst in &m.ext_imports {
+        if let Some(r) = inst.result_id() {
+            assign(r);
+        }
+    }
+    for inst in &m.types_globals {
+        if let Some(r) = inst.result_id() {
+            assign(r);
+        }
+    }
+    for f in &m.functions {
+        if let Some(r) = f.header.result_id() {
+            assign(r);
+        }
+        for p in &f.params {
+            if let Some(r) = p.result_id() {
+                assign(r);
+            }
+        }
+        for b in &f.blocks {
+            assign(b.label_id);
+            for phi in &b.phis {
+                if let Some(r) = phi.result_id() {
+                    assign(r);
+                }
+            }
+            for v in &b.vars {
+                if let Some(r) = v.result_id() {
+                    assign(r);
+                }
+            }
+            for inst in &b.insts {
+                if let Some(r) = inst.result_id() {
+                    assign(r);
+                }
+            }
+        }
+    }
+
+    let rw = |id: &mut u32| {
+        if let Some(&n) = remap.get(id) {
+            *id = n;
+        }
+    };
+    let rw_res = |inst: &mut SpvInst| {
+        match inst.op {
+            OP_EXT_INST_IMPORT
+            | OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_VECTOR
+            | OP_TYPE_MATRIX
+            | OP_TYPE_IMAGE
+            | OP_TYPE_SAMPLER
+            | OP_TYPE_SAMPLED_IMAGE
+            | OP_TYPE_ARRAY
+            | OP_TYPE_RUNTIME_ARRAY
+            | OP_TYPE_STRUCT
+            | OP_TYPE_POINTER
+            | OP_TYPE_FUNCTION
+            | OP_LABEL => {
+                if let Some(r) = inst.ops.get_mut(0) {
+                    rw(r);
+                }
+            }
+            _ if inst.result_id().is_some() => {
+                if let Some(r) = inst.ops.get_mut(1) {
+                    rw(r);
+                }
+            }
+            _ => {}
+        }
+        inst.visit_used_ids_mut(rw);
+    };
+
+    for inst in &mut m.ext_imports {
+        rw_res(inst);
+    }
+    for inst in &mut m.entry_points {
+        rw_res(inst);
+    }
+    for inst in &mut m.exec_modes {
+        rw_res(inst);
+    }
+    for inst in &mut m.debug {
+        rw_res(inst);
+    }
+    for inst in &mut m.decorations {
+        rw_res(inst);
+    }
+    for inst in &mut m.types_globals {
+        rw_res(inst);
+    }
+    for f in &mut m.functions {
+        rw_res(&mut f.header);
+        for p in &mut f.params {
+            rw_res(p);
+        }
+        for b in &mut f.blocks {
+            rw(&mut b.label_id);
+            for phi in &mut b.phis {
+                rw_res(phi);
+            }
+            for v in &mut b.vars {
+                rw_res(v);
+            }
+            for inst in &mut b.insts {
+                rw_res(inst);
+            }
+            if let Some(merge) = &mut b.merge {
+                rw_res(merge);
+            }
+            rw_res(&mut b.term);
+        }
+    }
+    m.next_id = next_id;
+}
+
+/// Runs general SSA promotion (`mem2reg`), typed-`OpPhi` bitcast elimination,
+/// constant/peephole folding, dominator-tree GVN, and DCE over a valid SPIR-V 1.5 binary.
+///
+/// Falls back cleanly to the original binary if any unrecognized instruction layout is present.
+pub fn optimize_spirv(words: Vec<u32>) -> Result<Vec<u32>, AlError> {
+    let Some(mut module) = SpvModule::parse(&words) else {
+        return Ok(words);
+    };
+    let mut tbl = ModuleTables::build(&module);
+
+    for f_idx in 0..module.functions.len() {
+        prune_unreachable_blocks(&mut module.functions[f_idx]);
+        if module.functions[f_idx].blocks.is_empty() {
+            continue;
+        }
+        promote_function_vars_mem2reg(&mut module, &mut tbl, f_idx);
+        for _ in 0..6 {
+            let mut changed = false;
+            changed |= simplify_phis_and_typed_bitcasts(&mut module, &mut tbl, f_idx);
+            changed |= peephole_and_gvn_pass(&mut module, &mut tbl, f_idx);
+            changed |= dce_function(&mut module, &tbl, f_idx);
+            prune_unreachable_blocks(&mut module.functions[f_idx]);
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    compact_module(&mut module);
+    Ok(module.encode())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spirv::validate_spirv;
+
+    struct TestSpv {
+        next_id: u32,
+        words: Vec<u32>,
+    }
+
+    impl TestSpv {
+        fn new() -> Self {
+            Self {
+                next_id: 1,
+                words: vec![SPIRV_MAGIC, 0x0001_0500, 0, 0, 0],
+            }
+        }
+
+        fn alloc(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        }
+
+        fn push(&mut self, op: u16, ops: &[u32]) {
+            let wc = (ops.len() + 1) as u32;
+            self.words.push((wc << 16) | u32::from(op));
+            self.words.extend_from_slice(ops);
+        }
+
+        fn finish(mut self) -> Vec<u32> {
+            self.words[3] = self.next_id;
+            self.words
+        }
+    }
+
+    fn count_opcode(words: &[u32], opcode: u16) -> usize {
+        let mut count = 0usize;
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let hdr = words[idx];
+            let wc = ((hdr >> 16) & 0xFFFF) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            if wc == 0 || idx + wc > words.len() {
+                break;
+            }
+            if op == opcode {
+                count += 1;
+            }
+            idx += wc;
+        }
+        count
+    }
+
+    #[test]
+    fn mem2reg_promotes_branch_local_var_to_phi_and_passes_validator() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        let ext = spv.alloc();
+        spv.push(
+            OP_EXT_INST_IMPORT,
+            &[
+                ext,
+                u32::from_le_bytes(*b"GLSL"),
+                u32::from_le_bytes(*b".std"),
+                u32::from_le_bytes(*b".450"),
+                0,
+            ],
+        );
+        spv.push(OP_MEMORY_MODEL, &[0, 1]); // Logical, GLSL450
+
+        let f_main = spv.alloc();
+        let v_in = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(
+            OP_ENTRY_POINT,
+            &[4, f_main, u32::from_le_bytes(*b"main"), 0, v_in, v_out],
+        );
+        spv.push(OP_EXECUTION_MODE, &[f_main, 7]); // OriginUpperLeft
+        spv.push(OP_DECORATE, &[v_in, 30, 0]); // Location 0
+        spv.push(OP_DECORATE, &[v_in, 14]); // Flat
+        spv.push(OP_DECORATE, &[v_out, 30, 0]); // Location 0
+
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_fn_u32_ptr = spv.alloc();
+        let t_in_u32_ptr = spv.alloc();
+        let t_out_f32_ptr = spv.alloc();
+        let t_fn = spv.alloc();
+
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_POINTER, &[t_fn_u32_ptr, SC_FUNCTION, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_in_u32_ptr, SC_INPUT, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_out_f32_ptr, 3, t_f32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+
+        let c_u0 = spv.alloc();
+        let c_f1 = spv.alloc();
+        let c_f2 = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_u32, c_u0, 0]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f1, 1.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f2, 2.0f32.to_bits()]);
+
+        spv.push(OP_VARIABLE, &[t_in_u32_ptr, v_in, SC_INPUT]);
+        spv.push(OP_VARIABLE, &[t_out_f32_ptr, v_out, 3]);
+
+        let l_entry = spv.alloc();
+        let l_then = spv.alloc();
+        let l_else = spv.alloc();
+        let l_merge = spv.alloc();
+
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l_entry]);
+        let var_x = spv.alloc();
+        spv.push(OP_VARIABLE, &[t_fn_u32_ptr, var_x, SC_FUNCTION]);
+        let in_val = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, in_val, v_in]);
+        let cond = spv.alloc();
+        spv.push(OP_I_NOT_EQUAL, &[t_bool, cond, in_val, c_u0]);
+        spv.push(OP_SELECTION_MERGE, &[l_merge, 0]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[cond, l_then, l_else]);
+
+        spv.push(OP_LABEL, &[l_then]);
+        let b1 = spv.alloc();
+        spv.push(OP_BITCAST, &[t_u32, b1, c_f1]);
+        spv.push(OP_STORE, &[var_x, b1]);
+        spv.push(OP_BRANCH, &[l_merge]);
+
+        spv.push(OP_LABEL, &[l_else]);
+        let b2 = spv.alloc();
+        spv.push(OP_BITCAST, &[t_u32, b2, c_f2]);
+        spv.push(OP_STORE, &[var_x, b2]);
+        spv.push(OP_BRANCH, &[l_merge]);
+
+        spv.push(OP_LABEL, &[l_merge]);
+        let ld = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, ld, var_x]);
+        let out_f = spv.alloc();
+        spv.push(OP_BITCAST, &[t_f32, out_f, ld]);
+        spv.push(OP_STORE, &[v_out, out_f]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt spirv must pass validator");
+
+        assert_eq!(count_opcode(&opt, OP_LOAD), 1);
+        assert_eq!(count_opcode(&opt, OP_STORE), 1);
+        assert_eq!(count_opcode(&opt, OP_PHI), 1);
+        assert_eq!(count_opcode(&opt, OP_BITCAST), 0);
+    }
+
+    #[test]
+    fn gvn_and_algebraic_folding_dedup_commutative_ops_and_inputs() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        let ext = spv.alloc();
+        spv.push(
+            OP_EXT_INST_IMPORT,
+            &[
+                ext,
+                u32::from_le_bytes(*b"GLSL"),
+                u32::from_le_bytes(*b".std"),
+                u32::from_le_bytes(*b".450"),
+                0,
+            ],
+        );
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+
+        let f_main = spv.alloc();
+        let v_in_a = spv.alloc();
+        let v_in_b = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(
+            OP_ENTRY_POINT,
+            &[
+                4,
+                f_main,
+                u32::from_le_bytes(*b"main"),
+                0,
+                v_in_a,
+                v_in_b,
+                v_out,
+            ],
+        );
+        spv.push(OP_EXECUTION_MODE, &[f_main, 7]);
+        spv.push(OP_DECORATE, &[v_in_a, 30, 0]);
+        spv.push(OP_DECORATE, &[v_in_b, 30, 1]);
+        spv.push(OP_DECORATE, &[v_out, 30, 0]);
+
+        let t_void = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_in_ptr = spv.alloc();
+        let t_out_ptr = spv.alloc();
+        let t_fn = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_POINTER, &[t_in_ptr, SC_INPUT, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_out_ptr, 3, t_f32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+
+        let c_one = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_f32, c_one, 1.0f32.to_bits()]);
+        spv.push(OP_VARIABLE, &[t_in_ptr, v_in_a, SC_INPUT]);
+        spv.push(OP_VARIABLE, &[t_in_ptr, v_in_b, SC_INPUT]);
+        spv.push(OP_VARIABLE, &[t_out_ptr, v_out, 3]);
+
+        let l0 = spv.alloc();
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l0]);
+        let a1 = spv.alloc();
+        let a2 = spv.alloc();
+        let b1 = spv.alloc();
+        spv.push(OP_LOAD, &[t_f32, a1, v_in_a]);
+        spv.push(OP_LOAD, &[t_f32, a2, v_in_a]);
+        spv.push(OP_LOAD, &[t_f32, b1, v_in_b]);
+        let a1_mul_one = spv.alloc();
+        spv.push(OP_F_MUL, &[t_f32, a1_mul_one, a1, c_one]);
+        let s1 = spv.alloc();
+        let s2 = spv.alloc();
+        spv.push(OP_F_ADD, &[t_f32, s1, a1_mul_one, b1]);
+        spv.push(OP_F_ADD, &[t_f32, s2, b1, a2]);
+        let prod = spv.alloc();
+        spv.push(OP_F_MUL, &[t_f32, prod, s1, s2]);
+        let dead = spv.alloc();
+        spv.push(OP_F_NEGATE, &[t_f32, dead, prod]);
+        spv.push(OP_STORE, &[v_out, prod]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt spirv must pass validator");
+
+        assert_eq!(count_opcode(&opt, OP_LOAD), 2);
+        assert_eq!(count_opcode(&opt, OP_F_ADD), 1);
+        assert_eq!(count_opcode(&opt, OP_F_MUL), 1);
+        assert_eq!(count_opcode(&opt, OP_F_NEGATE), 0);
+    }
+}

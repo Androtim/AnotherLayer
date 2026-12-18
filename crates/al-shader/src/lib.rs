@@ -16,6 +16,7 @@ pub mod passes;
 pub mod rdna2;
 pub mod sm5_spirv;
 pub mod spirv;
+pub mod spv_opt;
 pub mod tessellation;
 
 pub use async_pool::{

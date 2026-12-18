@@ -47,6 +47,8 @@ const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_FUNCTION: u16 = 54;
@@ -84,6 +86,10 @@ const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
 const OP_U_MUL_EXTENDED: u16 = 151;
 const OP_S_MUL_EXTENDED: u16 = 152;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -143,6 +149,7 @@ const GLSL_U_MAX: u32 = 41;
 const GLSL_S_MAX: u32 = 42;
 #[allow(dead_code)]
 const GLSL_F_CLAMP: u32 = 43;
+const GLSL_FMA: u32 = 50;
 const GLSL_FIND_I_LSB: u32 = 73;
 const GLSL_FIND_U_MSB: u32 = 75;
 const GLSL_N_MIN: u32 = 79;
@@ -363,6 +370,7 @@ struct ProgramDecls {
     cb_slots: BTreeMap<(u32, u32), u32>,
     tex_srvs: BTreeMap<(u32, u32), Sm5TexDecl>,
     struct_srvs: BTreeMap<(u32, u32), u32>,
+    vec4_struct_srvs: BTreeSet<(u32, u32)>,
     samplers: BTreeMap<(u32, u32), bool>,
     sampler_arrays: BTreeMap<u32, (u32, u32, bool)>,
     uses_sampler_array: bool,
@@ -845,6 +853,54 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         }
     }
 
+    let mut vec4_struct_srvs: BTreeSet<(u32, u32)> = struct_srvs
+        .iter()
+        .filter(|&(_, &stride)| stride % 16 == 0)
+        .map(|(&k, _)| k)
+        .collect();
+    if !vec4_struct_srvs.is_empty() {
+        for insn in &prog.instructions {
+            if insn.opcode == Sm5Opcode::LdStructured {
+                if let (Some(dst), Some(s_off), Some(s_res)) = (
+                    insn.operands.first(),
+                    insn.operands.get(2),
+                    insn.operands.get(3),
+                ) {
+                    if s_res.reg_type == Sm5RegType::Resource {
+                        let key = LowerCtx::resolve_res_key(is_sm51, &srv_id_space, s_res);
+                        if vec4_struct_srvs.contains(&key) {
+                            let ok = if s_off.reg_type == Sm5RegType::Immediate32 {
+                                let byte_off = s_off.imm32[0];
+                                if (byte_off & 3) != 0 {
+                                    false
+                                } else {
+                                    let base_lane = (byte_off & 15) >> 2;
+                                    let mut max_comp = 0u32;
+                                    for lane in 0..4 {
+                                        if (dst.write_mask & (1 << lane)) != 0 {
+                                            let sc = if s_res.num_components <= 1 {
+                                                0u32
+                                            } else {
+                                                u32::from(s_res.swizzle[lane] & 3)
+                                            };
+                                            max_comp = max_comp.max(sc);
+                                        }
+                                    }
+                                    base_lane + max_comp < 4
+                                }
+                            } else {
+                                false
+                            };
+                            if !ok {
+                                vec4_struct_srvs.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(ProgramDecls {
         is_sm51,
         workgroup_size,
@@ -852,6 +908,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         cb_slots,
         tex_srvs,
         struct_srvs,
+        vec4_struct_srvs,
         samplers,
         sampler_arrays,
         uses_sampler_array,
@@ -1144,6 +1201,7 @@ struct CachedLane {
     u32_id: Option<u32>,
     f32_id: Option<u32>,
     i32_id: Option<u32>,
+    bool_id: Option<u32>,
     const_bits: Option<u32>,
 }
 
@@ -1152,6 +1210,7 @@ impl CachedLane {
         self.u32_id.is_some()
             || self.f32_id.is_some()
             || self.i32_id.is_some()
+            || self.bool_id.is_some()
             || self.const_bits.is_some()
     }
 
@@ -1160,6 +1219,7 @@ impl CachedLane {
             u32_id: Some(id),
             f32_id: None,
             i32_id: None,
+            bool_id: None,
             const_bits: None,
         }
     }
@@ -1169,6 +1229,7 @@ impl CachedLane {
             u32_id: None,
             f32_id: Some(id),
             i32_id: None,
+            bool_id: None,
             const_bits: None,
         }
     }
@@ -1178,6 +1239,17 @@ impl CachedLane {
             u32_id: None,
             f32_id: None,
             i32_id: Some(id),
+            bool_id: None,
+            const_bits: None,
+        }
+    }
+
+    const fn from_bool(id: u32) -> Self {
+        Self {
+            u32_id: None,
+            f32_id: None,
+            i32_id: None,
+            bool_id: Some(id),
             const_bits: None,
         }
     }
@@ -1187,6 +1259,7 @@ impl CachedLane {
             u32_id: None,
             f32_id: None,
             i32_id: None,
+            bool_id: None,
             const_bits: Some(bits),
         }
     }
@@ -1197,6 +1270,14 @@ impl CachedLane {
             RegValKind::F32 => Self::from_f32(id),
             RegValKind::S32 => Self::from_i32(id),
         }
+    }
+
+    fn same_value(self, other: Self) -> bool {
+        (self.const_bits.is_some() && self.const_bits == other.const_bits)
+            || (self.u32_id.is_some() && self.u32_id == other.u32_id)
+            || (self.f32_id.is_some() && self.f32_id == other.f32_id)
+            || (self.i32_id.is_some() && self.i32_id == other.i32_id)
+            || (self.bool_id.is_some() && self.bool_id == other.bool_id)
     }
 }
 
@@ -1237,6 +1318,23 @@ fn int_coord_mask(dim: Sm5ResDim) -> u8 {
     }
 }
 
+fn get_u32_const_for_flush(
+    b: &mut SpvBuilder,
+    t_u32: u32,
+    u32_consts: &mut BTreeMap<u32, u32>,
+    bits: u32,
+) -> u32 {
+    if let Some(&cid) = u32_consts.get(&bits) {
+        cid
+    } else {
+        let cid = b.alloc();
+        SpvBuilder::push_inst(&mut b.types_globals, OP_CONSTANT, &[t_u32, cid, bits]);
+        u32_consts.insert(bits, cid);
+        cid
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flush_cached_reg_entry(
     b: &mut SpvBuilder,
     body_ops: &mut usize,
@@ -1257,14 +1355,17 @@ fn flush_cached_reg_entry(
             continue;
         }
         if let Some(bits) = lane.const_bits {
-            let id = if let Some(&cid) = u32_consts.get(&bits) {
-                cid
-            } else {
-                let cid = b.alloc();
-                SpvBuilder::push_inst(&mut b.types_globals, OP_CONSTANT, &[t_u32, cid, bits]);
-                u32_consts.insert(bits, cid);
-                cid
-            };
+            let id = get_u32_const_for_flush(b, t_u32, u32_consts, bits);
+            lane.u32_id = Some(id);
+            uvals[i] = id;
+            continue;
+        }
+        if let Some(bid) = lane.bool_id {
+            let c_all1 = get_u32_const_for_flush(b, t_u32, u32_consts, 0xFFFF_FFFF);
+            let c_0 = get_u32_const_for_flush(b, t_u32, u32_consts, 0);
+            let id = b.alloc();
+            SpvBuilder::push_inst(&mut b.body, OP_SELECT, &[t_u32, id, bid, c_all1, c_0]);
+            *body_ops += 1;
             lane.u32_id = Some(id);
             uvals[i] = id;
             continue;
@@ -1337,6 +1438,7 @@ struct LowerCtx<'a> {
     u32_consts: BTreeMap<u32, u32>,
     i32_consts: BTreeMap<i32, u32>,
     f32_consts: BTreeMap<u32, u32>,
+    bool_consts: (Option<u32>, Option<u32>),
     ivec_consts: BTreeMap<(u32, [i32; 3]), u32>,
     ptr_types: BTreeMap<(u32, u32), u32>,
     image_types: BTreeMap<(Sm5ResDim, Sm5RetKind, bool), u32>,
@@ -1347,8 +1449,8 @@ struct LowerCtx<'a> {
     tex_vars: TexVarMap,
     sampler_vars: BTreeMap<(u32, u32), u32>,
     bindless_sampler_var: Option<u32>,
-    struct_srv_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, stride_words)
-    uav_vars: BTreeMap<(u32, u32), (u32, u32)>,        // (space, reg) -> (var_id, stride_words)
+    struct_srv_vars: BTreeMap<(u32, u32), (u32, u32, bool)>, // (space, reg) -> (var_id, stride_elems, is_vec4)
+    uav_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, stride_words)
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, Sm5TexDecl)>,
     tgsm_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
 
@@ -1475,6 +1577,7 @@ impl<'a> LowerCtx<'a> {
             u32_consts: BTreeMap::new(),
             i32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
+            bool_consts: (None, None),
             ivec_consts: BTreeMap::new(),
             ptr_types: BTreeMap::new(),
             image_types: BTreeMap::new(),
@@ -1652,6 +1755,30 @@ impl<'a> LowerCtx<'a> {
         self.const_f32_bits(val.to_bits())
     }
 
+    fn const_bool(&mut self, val: bool) -> u32 {
+        let slot = if val {
+            &mut self.bool_consts.1
+        } else {
+            &mut self.bool_consts.0
+        };
+        if let Some(id) = *slot {
+            return id;
+        }
+        let id = self.b.alloc();
+        let op = if val {
+            OP_CONSTANT_TRUE
+        } else {
+            OP_CONSTANT_FALSE
+        };
+        SpvBuilder::push_inst(&mut self.b.types_globals, op, &[self.t_bool, id]);
+        if val {
+            self.bool_consts.1 = Some(id);
+        } else {
+            self.bool_consts.0 = Some(id);
+        }
+        id
+    }
+
     fn ptr_type(&mut self, sc: u32, pointee: u32) -> u32 {
         if let Some(&id) = self.ptr_types.get(&(sc, pointee)) {
             return id;
@@ -1815,26 +1942,60 @@ impl<'a> LowerCtx<'a> {
             iface_vars.push(var_id);
         }
 
-        // Structured SRVs (t#) & UAVs (u#) backed by StorageBuffer u32[]
-        if !self.decls.struct_srvs.is_empty() || !self.decls.uav_strides.is_empty() {
-            let t_rt_arr = self.b.alloc();
+        // Structured SRVs (t#) & UAVs (u#) backed by StorageBuffer v4u32[] (when 16B-aligned) or u32[]
+        let has_vec4_srv = !self.decls.vec4_struct_srvs.is_empty();
+        let has_scalar_srv = self
+            .decls
+            .struct_srvs
+            .keys()
+            .any(|k| !self.decls.vec4_struct_srvs.contains(k));
+        let ptr_ssbo_v4 = if has_vec4_srv {
+            let t_rt_arr_v4 = self.b.alloc();
             SpvBuilder::push_inst(
                 &mut self.b.types_globals,
                 OP_TYPE_RUNTIME_ARRAY,
-                &[t_rt_arr, self.t_u32],
+                &[t_rt_arr_v4, self.t_v4u32],
             );
-            self.b.dec(t_rt_arr, DEC_ARRAY_STRIDE, &[4]);
+            self.b.dec(t_rt_arr_v4, DEC_ARRAY_STRIDE, &[16]);
 
-            let t_ssbo = self.b.alloc();
+            let t_ssbo_v4 = self.b.alloc();
             SpvBuilder::push_inst(
                 &mut self.b.types_globals,
                 OP_TYPE_STRUCT,
-                &[t_ssbo, t_rt_arr],
+                &[t_ssbo_v4, t_rt_arr_v4],
             );
-            self.b.dec(t_ssbo, DEC_BLOCK, &[]);
-            self.b.member_dec(t_ssbo, 0, DEC_OFFSET, &[0]);
+            self.b.dec(t_ssbo_v4, DEC_BLOCK, &[]);
+            self.b.member_dec(t_ssbo_v4, 0, DEC_OFFSET, &[0]);
+            Some(self.ptr_type(SC_STORAGE_BUFFER, t_ssbo_v4))
+        } else {
+            None
+        };
+        if has_scalar_srv
+            || !self.decls.uav_strides.is_empty()
+            || !self.decls.struct_srvs.is_empty()
+        {
+            let ptr_ssbo = if has_scalar_srv || !self.decls.uav_strides.is_empty() {
+                let t_rt_arr = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_RUNTIME_ARRAY,
+                    &[t_rt_arr, self.t_u32],
+                );
+                self.b.dec(t_rt_arr, DEC_ARRAY_STRIDE, &[4]);
 
-            let ptr_ssbo = self.ptr_type(SC_STORAGE_BUFFER, t_ssbo);
+                let t_ssbo = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_STRUCT,
+                    &[t_ssbo, t_rt_arr],
+                );
+                self.b.dec(t_ssbo, DEC_BLOCK, &[]);
+                self.b.member_dec(t_ssbo, 0, DEC_OFFSET, &[0]);
+
+                Some(self.ptr_type(SC_STORAGE_BUFFER, t_ssbo))
+            } else {
+                None
+            };
             let srvs: Vec<((u32, u32), u32)> = self
                 .decls
                 .struct_srvs
@@ -1842,16 +2003,27 @@ impl<'a> LowerCtx<'a> {
                 .map(|(&k, &v)| (k, v))
                 .collect();
             for (key, stride) in srvs {
+                let is_v4 = self.decls.vec4_struct_srvs.contains(&key);
+                let var_ty = if is_v4 {
+                    ptr_ssbo_v4.unwrap()
+                } else {
+                    ptr_ssbo.unwrap()
+                };
                 let var_id = self.b.alloc();
                 SpvBuilder::push_inst(
                     &mut self.b.types_globals,
                     OP_VARIABLE,
-                    &[ptr_ssbo, var_id, SC_STORAGE_BUFFER],
+                    &[var_ty, var_id, SC_STORAGE_BUFFER],
                 );
                 self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
                 self.b.dec(var_id, DEC_BINDING, &[plan.struct_srv[&key]]);
+                let stride_elems = if is_v4 {
+                    (stride / 16).max(1)
+                } else {
+                    (stride / 4).max(1)
+                };
                 self.struct_srv_vars
-                    .insert(key, (var_id, (stride / 4).max(1)));
+                    .insert(key, (var_id, stride_elems, is_v4));
                 iface_vars.push(var_id);
             }
             let uavs: Vec<((u32, u32), u32)> = self
@@ -1865,7 +2037,7 @@ impl<'a> LowerCtx<'a> {
                 SpvBuilder::push_inst(
                     &mut self.b.types_globals,
                     OP_VARIABLE,
-                    &[ptr_ssbo, var_id, SC_STORAGE_BUFFER],
+                    &[ptr_ssbo.unwrap(), var_id, SC_STORAGE_BUFFER],
                 );
                 self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
                 self.b.dec(var_id, DEC_BINDING, &[plan.uav[&key]]);
@@ -2412,6 +2584,10 @@ impl<'a> LowerCtx<'a> {
                 }
                 let id = if let Some(bits) = lane.const_bits {
                     self.const_u32(bits)
+                } else if let Some(bid) = lane.bool_id {
+                    let c_all1 = self.const_u32(0xFFFF_FFFF);
+                    let c0 = self.const_u32(0);
+                    self.emit(OP_SELECT, self.t_u32, &[bid, c_all1, c0])
                 } else {
                     let src = lane
                         .f32_id
@@ -2429,10 +2605,11 @@ impl<'a> LowerCtx<'a> {
                 let id = if let Some(bits) = lane.const_bits {
                     self.const_f32_bits(bits)
                 } else {
-                    let src = lane
-                        .u32_id
-                        .or(lane.i32_id)
-                        .expect("CachedLane missing source ID");
+                    let src = if let Some(s) = lane.u32_id.or(lane.i32_id) {
+                        s
+                    } else {
+                        self.resolve_lane_id(lane, RegValKind::U32Raw)
+                    };
                     self.bitcast(self.t_f32, src)
                 };
                 lane.f32_id = Some(id);
@@ -2445,10 +2622,11 @@ impl<'a> LowerCtx<'a> {
                 let id = if let Some(bits) = lane.const_bits {
                     self.const_i32_global(bits as i32)
                 } else {
-                    let src = lane
-                        .u32_id
-                        .or(lane.f32_id)
-                        .expect("CachedLane missing source ID");
+                    let src = if let Some(s) = lane.u32_id.or(lane.f32_id) {
+                        s
+                    } else {
+                        self.resolve_lane_id(lane, RegValKind::U32Raw)
+                    };
                     self.bitcast(self.t_i32, src)
                 };
                 lane.i32_id = Some(id);
@@ -3048,7 +3226,24 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn eval_bool_cond(&mut self, op: &Sm5Operand, test_nz: bool) -> Result<u32, AlError> {
-        let raw = self.eval_src_masked(op, RegValKind::U32Raw, 0x1)?[0];
+        let comp = if op.num_components <= 1 {
+            0usize
+        } else {
+            usize::from(op.swizzle[0] & 3)
+        };
+        let mut lane = self.read_src_comp_lane(op, comp)?;
+        if let Some(bits) = lane.const_bits {
+            return Ok(self.const_bool((bits != 0) == test_nz));
+        }
+        if let Some(bid) = lane.bool_id {
+            return Ok(if test_nz {
+                bid
+            } else {
+                self.emit(OP_LOGICAL_NOT, self.t_bool, &[bid])
+            });
+        }
+        let raw = self.resolve_lane_id(&mut lane, RegValKind::U32Raw);
+        self.write_back_src_lane_cache(op, comp, lane);
         let c0 = self.const_u32(0);
         Ok(self.emit(
             if test_nz { OP_I_NOT_EQUAL } else { OP_I_EQUAL },
@@ -3416,15 +3611,42 @@ impl<'a> LowerCtx<'a> {
                 if mask == 0 {
                     return Ok(());
                 }
-                let cond = self.eval_src_masked(s_cond, RegValKind::U32Raw, mask)?;
+                let cond_lanes = self.eval_src_lanes(s_cond, mask)?;
                 let c0 = self.const_u32(0);
+                let mut cond_bool_by_comp: [Option<u32>; 4] = [None; 4];
                 if sat || s_t.abs || s_t.negate || s_f.abs || s_f.negate {
                     let vt = self.eval_src_masked(s_t, RegValKind::F32, mask)?;
                     let vf = self.eval_src_masked(s_f, RegValKind::F32, mask)?;
                     let mut out = [0u32; 4];
                     for i in 0..4 {
-                        if (mask & (1 << i)) != 0 {
-                            let b = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[cond[i], c0]);
+                        if (mask & (1 << i)) == 0 {
+                            continue;
+                        }
+                        if let Some(bits) = cond_lanes[i].const_bits {
+                            out[i] = if bits != 0 { vt[i] } else { vf[i] };
+                        } else if vt[i] == vf[i] {
+                            out[i] = vt[i];
+                        } else {
+                            let comp = if s_cond.num_components <= 1 {
+                                0usize
+                            } else {
+                                usize::from(s_cond.swizzle[i] & 3)
+                            };
+                            let b = match cond_bool_by_comp[comp] {
+                                Some(bid) => bid,
+                                None => {
+                                    let bid = if let Some(bid) = cond_lanes[i].bool_id {
+                                        bid
+                                    } else {
+                                        let mut l = cond_lanes[i];
+                                        let raw = self.resolve_lane_id(&mut l, RegValKind::U32Raw);
+                                        self.write_back_src_lane_cache(s_cond, comp, l);
+                                        self.emit(OP_I_NOT_EQUAL, self.t_bool, &[raw, c0])
+                                    };
+                                    cond_bool_by_comp[comp] = Some(bid);
+                                    bid
+                                }
+                            };
                             out[i] = self.emit(OP_SELECT, self.t_f32, &[b, vt[i], vf[i]]);
                         }
                     }
@@ -3437,7 +3659,39 @@ impl<'a> LowerCtx<'a> {
                         if (mask & (1 << i)) == 0 {
                             continue;
                         }
-                        let b = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[cond[i], c0]);
+                        if let Some(bits) = cond_lanes[i].const_bits {
+                            out[i] = if bits != 0 { lt[i] } else { lf[i] };
+                            continue;
+                        }
+                        if lt[i].same_value(lf[i]) {
+                            out[i] = lt[i];
+                            continue;
+                        }
+                        let comp = if s_cond.num_components <= 1 {
+                            0usize
+                        } else {
+                            usize::from(s_cond.swizzle[i] & 3)
+                        };
+                        let b = match cond_bool_by_comp[comp] {
+                            Some(bid) => bid,
+                            None => {
+                                let bid = if let Some(bid) = cond_lanes[i].bool_id {
+                                    bid
+                                } else {
+                                    let mut l = cond_lanes[i];
+                                    let raw = self.resolve_lane_id(&mut l, RegValKind::U32Raw);
+                                    self.write_back_src_lane_cache(s_cond, comp, l);
+                                    self.emit(OP_I_NOT_EQUAL, self.t_bool, &[raw, c0])
+                                };
+                                cond_bool_by_comp[comp] = Some(bid);
+                                bid
+                            }
+                        };
+                        if let (Some(bt), Some(bf)) = (lt[i].bool_id, lf[i].bool_id) {
+                            let sel = self.emit(OP_SELECT, self.t_bool, &[b, bt, bf]);
+                            out[i] = CachedLane::from_bool(sel);
+                            continue;
+                        }
                         let prefer_f32 = (lt[i].f32_id.is_some() || lt[i].const_bits.is_some())
                             && (lf[i].f32_id.is_some() || lf[i].const_bits.is_some())
                             && (lt[i].f32_id.is_some() || lf[i].f32_id.is_some());
@@ -3497,8 +3751,7 @@ impl<'a> LowerCtx<'a> {
                 let mut out = [0u32; 4];
                 for i in 0..4 {
                     if (mask & (1 << i)) != 0 {
-                        let p = self.emit(OP_F_MUL, self.t_f32, &[a[i], b[i]]);
-                        out[i] = self.emit(OP_F_ADD, self.t_f32, &[p, c[i]]);
+                        out[i] = self.glsl(GLSL_FMA, self.t_f32, &[a[i], b[i], c[i]]);
                     }
                 }
                 self.write_dst(dst, out, RegValKind::F32, sat)?;
@@ -3620,22 +3873,20 @@ impl<'a> LowerCtx<'a> {
                 }
                 let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
                 let b = self.eval_src_masked(s1, RegValKind::F32, mask)?;
-                let c_true = self.const_u32(0xFFFF_FFFF);
-                let c_false = self.const_u32(0);
                 let cmp_op = match insn.opcode {
                     Sm5Opcode::Eq => OP_F_ORD_EQUAL,
                     Sm5Opcode::Ne => OP_F_UNORD_NOT_EQUAL,
                     Sm5Opcode::Ge => OP_F_ORD_GREATER_THAN_EQUAL,
                     _ => OP_F_ORD_LESS_THAN,
                 };
-                let mut out = [0u32; 4];
+                let mut out = [CachedLane::default(); 4];
                 for i in 0..4 {
                     if (mask & (1 << i)) != 0 {
                         let cond = self.emit(cmp_op, self.t_bool, &[a[i], b[i]]);
-                        out[i] = self.emit(OP_SELECT, self.t_u32, &[cond, c_true, c_false]);
+                        out[i] = CachedLane::from_bool(cond);
                     }
                 }
-                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+                self.write_dst_lanes(dst, out)?;
             }
 
             Sm5Opcode::Ieq
@@ -3657,8 +3908,6 @@ impl<'a> LowerCtx<'a> {
                 };
                 let a = self.eval_src_masked(s0, kind, mask)?;
                 let b = self.eval_src_masked(s1, kind, mask)?;
-                let c_true = self.const_u32(0xFFFF_FFFF);
-                let c_false = self.const_u32(0);
                 let cmp_op = match insn.opcode {
                     Sm5Opcode::Ieq => OP_I_EQUAL,
                     Sm5Opcode::Ine => OP_I_NOT_EQUAL,
@@ -3667,14 +3916,14 @@ impl<'a> LowerCtx<'a> {
                     Sm5Opcode::Uge => OP_U_GREATER_THAN_EQUAL,
                     _ => OP_U_LESS_THAN,
                 };
-                let mut out = [0u32; 4];
+                let mut out = [CachedLane::default(); 4];
                 for i in 0..4 {
                     if (mask & (1 << i)) != 0 {
                         let cond = self.emit(cmp_op, self.t_bool, &[a[i], b[i]]);
-                        out[i] = self.emit(OP_SELECT, self.t_u32, &[cond, c_true, c_false]);
+                        out[i] = CachedLane::from_bool(cond);
                     }
                 }
-                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+                self.write_dst_lanes(dst, out)?;
             }
 
             Sm5Opcode::Ftoi => {
@@ -4000,20 +4249,71 @@ impl<'a> LowerCtx<'a> {
                 if mask == 0 {
                     return Ok(());
                 }
-                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
-                let b = self.eval_src_masked(s1, RegValKind::U32Raw, mask)?;
+                let mut la = self.eval_src_lanes(s0, mask)?;
+                let mut lb = self.eval_src_lanes(s1, mask)?;
                 let sop = match insn.opcode {
                     Sm5Opcode::And => OP_BITWISE_AND,
                     Sm5Opcode::Or => OP_BITWISE_OR,
                     _ => OP_BITWISE_XOR,
                 };
-                let mut out = [0u32; 4];
+                let mut out = [CachedLane::default(); 4];
                 for i in 0..4 {
-                    if (mask & (1 << i)) != 0 {
-                        out[i] = self.emit(sop, self.t_u32, &[a[i], b[i]]);
+                    if (mask & (1 << i)) == 0 {
+                        continue;
                     }
+                    if let (Some(b0), Some(b1)) = (la[i].bool_id, lb[i].bool_id) {
+                        let lop = match insn.opcode {
+                            Sm5Opcode::And => OP_LOGICAL_AND,
+                            Sm5Opcode::Or => OP_LOGICAL_OR,
+                            _ => OP_LOGICAL_NOT_EQUAL,
+                        };
+                        let res_b = self.emit(lop, self.t_bool, &[b0, b1]);
+                        out[i] = CachedLane::from_bool(res_b);
+                        continue;
+                    }
+                    if insn.opcode == Sm5Opcode::And {
+                        if let Some((bid, k)) = match (la[i].bool_id, lb[i].const_bits) {
+                            (Some(b), Some(k)) => Some((b, k)),
+                            _ => match (lb[i].bool_id, la[i].const_bits) {
+                                (Some(b), Some(k)) => Some((b, k)),
+                                _ => None,
+                            },
+                        } {
+                            out[i] = if k == 0 {
+                                CachedLane::from_const_bits(0)
+                            } else if k == 0xFFFF_FFFF {
+                                CachedLane::from_bool(bid)
+                            } else {
+                                let ck = self.const_u32(k);
+                                let c0 = self.const_u32(0);
+                                let sel = self.emit(OP_SELECT, self.t_u32, &[bid, ck, c0]);
+                                CachedLane::from_u32(sel)
+                            };
+                            continue;
+                        }
+                    } else if insn.opcode == Sm5Opcode::Or {
+                        if let Some((bid, k)) = match (la[i].bool_id, lb[i].const_bits) {
+                            (Some(b), Some(k)) => Some((b, k)),
+                            _ => match (lb[i].bool_id, la[i].const_bits) {
+                                (Some(b), Some(k)) => Some((b, k)),
+                                _ => None,
+                            },
+                        } {
+                            if k == 0 {
+                                out[i] = CachedLane::from_bool(bid);
+                                continue;
+                            } else if k == 0xFFFF_FFFF {
+                                out[i] = CachedLane::from_const_bits(0xFFFF_FFFF);
+                                continue;
+                            }
+                        }
+                    }
+                    let va = self.resolve_lane_id(&mut la[i], RegValKind::U32Raw);
+                    let vb = self.resolve_lane_id(&mut lb[i], RegValKind::U32Raw);
+                    let res = self.emit(sop, self.t_u32, &[va, vb]);
+                    out[i] = CachedLane::from_u32(res);
                 }
-                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+                self.write_dst_lanes(dst, out)?;
             }
 
             Sm5Opcode::Not
@@ -4026,6 +4326,25 @@ impl<'a> LowerCtx<'a> {
                 if mask == 0 {
                     return Ok(());
                 }
+                if insn.opcode == Sm5Opcode::Not {
+                    let mut la = self.eval_src_lanes(s0, mask)?;
+                    let mut out = [CachedLane::default(); 4];
+                    for i in 0..4 {
+                        if (mask & (1 << i)) == 0 {
+                            continue;
+                        }
+                        if let Some(b) = la[i].bool_id {
+                            let nb = self.emit(OP_LOGICAL_NOT, self.t_bool, &[b]);
+                            out[i] = CachedLane::from_bool(nb);
+                        } else {
+                            let va = self.resolve_lane_id(&mut la[i], RegValKind::U32Raw);
+                            let res = self.emit(OP_NOT, self.t_u32, &[va]);
+                            out[i] = CachedLane::from_u32(res);
+                        }
+                    }
+                    self.write_dst_lanes(dst, out)?;
+                    return Ok(());
+                }
                 let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
                 let c0 = self.const_u32(0);
                 let c31 = self.const_u32(31);
@@ -4036,7 +4355,6 @@ impl<'a> LowerCtx<'a> {
                         continue;
                     }
                     out[i] = match insn.opcode {
-                        Sm5Opcode::Not => self.emit(OP_NOT, self.t_u32, &[a[i]]),
                         Sm5Opcode::Countbits => self.emit(OP_BIT_COUNT, self.t_u32, &[a[i]]),
                         Sm5Opcode::Bfrev => self.emit(OP_BIT_REVERSE, self.t_u32, &[a[i]]),
                         Sm5Opcode::FirstbitLo => self.glsl(GLSL_FIND_I_LSB, self.t_u32, &[a[i]]),
@@ -4535,22 +4853,22 @@ impl<'a> LowerCtx<'a> {
             Sm5Opcode::LdStructured => {
                 // ld_structured dst, addr, byte_offset, t#/u#/g#
                 let (dst, s_addr, s_off, s_res) = ops4(insn)?;
-                let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
-                let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
-                let (is_wg, var_id, stride_words) = match s_res.reg_type {
+                let addr_lane = self.eval_src_lanes(s_addr, 0x1)?[0];
+                let off_lane = self.eval_src_lanes(s_off, 0x1)?[0];
+                let (is_wg, var_id, stride_elems, is_vec4) = match s_res.reg_type {
                     Sm5RegType::Resource => {
                         let key = Self::resolve_res_key(
                             self.decls.is_sm51,
                             &self.decls.srv_id_space,
                             s_res,
                         );
-                        let &(v, sw) = self.struct_srv_vars.get(&key).ok_or_else(|| {
+                        let &(v, sw, v4) = self.struct_srv_vars.get(&key).ok_or_else(|| {
                             AlError::parse(
                                 "shader::dxbc",
                                 format!("undeclared structured SRV t{} (space {})", key.1, key.0),
                             )
                         })?;
-                        (false, v, sw)
+                        (false, v, sw, v4)
                     }
                     Sm5RegType::UnorderedAccessView => {
                         let key = Self::resolve_res_key(
@@ -4564,14 +4882,14 @@ impl<'a> LowerCtx<'a> {
                                 format!("undeclared structured UAV u{} (space {})", key.1, key.0),
                             )
                         })?;
-                        (false, v, sw)
+                        (false, v, sw, false)
                     }
                     Sm5RegType::ThreadGroupSharedMemory => {
                         let slot = s_res.indices.first().copied().unwrap_or(0);
                         let &(v, sw) = self.tgsm_vars.get(&slot).ok_or_else(|| {
                             AlError::parse("shader::dxbc", format!("undeclared TGSM g{slot}"))
                         })?;
-                        (true, v, sw)
+                        (true, v, sw, false)
                     }
                     other => {
                         return Err(AlError::parse(
@@ -4581,48 +4899,132 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
                 let c0 = self.const_u32(0);
-                let c2 = self.const_u32(2);
-                let c_stride = self.const_u32(stride_words);
-                let elem_base = self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride]);
-                let word_off = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
-                let base_word = self.emit(OP_I_ADD, self.t_u32, &[elem_base, word_off]);
-                let ptr_u32 = self.ptr_type(
-                    if is_wg {
-                        SC_WORKGROUP
+                if is_vec4 {
+                    let const_byte_off = off_lane
+                        .const_bits
+                        .expect("vec4 structured SRV requires constant byte offset");
+                    let vec4_off = const_byte_off >> 4;
+                    let base_lane = (const_byte_off >> 2) & 3;
+                    let idx = if let Some(addr_c) = addr_lane.const_bits {
+                        self.const_u32(addr_c.wrapping_mul(stride_elems).wrapping_add(vec4_off))
                     } else {
-                        SC_STORAGE_BUFFER
-                    },
-                    self.t_u32,
-                );
-
-                let mut loaded = [0u32; 4];
-                let mut out = [0u32; 4];
-                for (lane, dst_lane) in out.iter_mut().enumerate() {
-                    if (dst.write_mask & (1 << lane)) == 0 {
-                        continue;
-                    }
-                    let src_comp = if s_res.num_components <= 1 {
-                        0usize
-                    } else {
-                        usize::from(s_res.swizzle[lane] & 3)
+                        let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                        let elem_base = if stride_elems == 1 {
+                            addr
+                        } else {
+                            let c_stride = self.const_u32(stride_elems);
+                            self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride])
+                        };
+                        if vec4_off == 0 {
+                            elem_base
+                        } else {
+                            let c_vo = self.const_u32(vec4_off);
+                            self.emit(OP_I_ADD, self.t_u32, &[elem_base, c_vo])
+                        }
                     };
-                    if loaded[src_comp] == 0 {
-                        let idx = if src_comp == 0 {
-                            base_word
+                    let ptr_v4 = self.ptr_type(SC_STORAGE_BUFFER, self.t_v4u32);
+                    let ptr = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[var_id, c0, idx]);
+                    let vec4_val = self.load(self.t_v4u32, ptr);
+                    let mut extracted = [0u32; 4];
+                    let mut out = [0u32; 4];
+                    for (lane, dst_lane) in out.iter_mut().enumerate() {
+                        if (dst.write_mask & (1 << lane)) == 0 {
+                            continue;
+                        }
+                        let src_comp = if s_res.num_components <= 1 {
+                            0usize
                         } else {
-                            let ck = self.const_u32(src_comp as u32);
-                            self.emit(OP_I_ADD, self.t_u32, &[base_word, ck])
+                            usize::from(s_res.swizzle[lane] & 3)
                         };
-                        let ptr = if is_wg {
-                            self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, idx])
-                        } else {
-                            self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, c0, idx])
-                        };
-                        loaded[src_comp] = self.load(self.t_u32, ptr);
+                        let vec_lane = (base_lane as usize) + src_comp;
+                        if extracted[vec_lane] == 0 {
+                            extracted[vec_lane] = self.emit(
+                                OP_COMPOSITE_EXTRACT,
+                                self.t_u32,
+                                &[vec4_val, vec_lane as u32],
+                            );
+                        }
+                        *dst_lane = extracted[vec_lane];
                     }
-                    *dst_lane = loaded[src_comp];
+                    self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+                } else {
+                    let elem_base = addr_lane
+                        .const_bits
+                        .map(|addr_c| addr_c.wrapping_mul(stride_elems));
+                    let const_word_off = off_lane.const_bits.map(|b| b >> 2);
+                    let base_word = match (elem_base, const_word_off) {
+                        (Some(eb), Some(wo)) => Some(eb.wrapping_add(wo)),
+                        _ => None,
+                    };
+                    let base_word_id = if let Some(bw) = base_word {
+                        self.const_u32(bw)
+                    } else {
+                        let eb_id = if let Some(eb) = elem_base {
+                            self.const_u32(eb)
+                        } else {
+                            let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                            if stride_elems == 1 {
+                                addr
+                            } else {
+                                let c_stride = self.const_u32(stride_elems);
+                                self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride])
+                            }
+                        };
+                        if let Some(wo) = const_word_off {
+                            if wo == 0 {
+                                eb_id
+                            } else {
+                                let c_wo = self.const_u32(wo);
+                                self.emit(OP_I_ADD, self.t_u32, &[eb_id, c_wo])
+                            }
+                        } else {
+                            let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                            let c2 = self.const_u32(2);
+                            let word_off =
+                                self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
+                            self.emit(OP_I_ADD, self.t_u32, &[eb_id, word_off])
+                        }
+                    };
+                    let ptr_u32 = self.ptr_type(
+                        if is_wg {
+                            SC_WORKGROUP
+                        } else {
+                            SC_STORAGE_BUFFER
+                        },
+                        self.t_u32,
+                    );
+
+                    let mut loaded = [0u32; 4];
+                    let mut out = [0u32; 4];
+                    for (lane, dst_lane) in out.iter_mut().enumerate() {
+                        if (dst.write_mask & (1 << lane)) == 0 {
+                            continue;
+                        }
+                        let src_comp = if s_res.num_components <= 1 {
+                            0usize
+                        } else {
+                            usize::from(s_res.swizzle[lane] & 3)
+                        };
+                        if loaded[src_comp] == 0 {
+                            let idx = if let Some(bw) = base_word {
+                                self.const_u32(bw.wrapping_add(src_comp as u32))
+                            } else if src_comp == 0 {
+                                base_word_id
+                            } else {
+                                let ck = self.const_u32(src_comp as u32);
+                                self.emit(OP_I_ADD, self.t_u32, &[base_word_id, ck])
+                            };
+                            let ptr = if is_wg {
+                                self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, idx])
+                            } else {
+                                self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, c0, idx])
+                            };
+                            loaded[src_comp] = self.load(self.t_u32, ptr);
+                        }
+                        *dst_lane = loaded[src_comp];
+                    }
+                    self.write_dst(dst, out, RegValKind::U32Raw, false)?;
                 }
-                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
             }
 
             Sm5Opcode::StoreStructured => {
@@ -4632,8 +5034,8 @@ impl<'a> LowerCtx<'a> {
                 if mask == 0 {
                     return Ok(());
                 }
-                let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
-                let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                let addr_lane = self.eval_src_lanes(s_addr, 0x1)?[0];
+                let off_lane = self.eval_src_lanes(s_off, 0x1)?[0];
                 let src_vals = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
                 let (is_wg, var_id, stride_words) = match dst.reg_type {
                     Sm5RegType::UnorderedAccessView => {
@@ -4665,11 +5067,41 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
                 let c0 = self.const_u32(0);
-                let c2 = self.const_u32(2);
-                let c_stride = self.const_u32(stride_words);
-                let elem_base = self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride]);
-                let word_off = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
-                let base_word = self.emit(OP_I_ADD, self.t_u32, &[elem_base, word_off]);
+                let elem_base = addr_lane.const_bits.map(|a| a.wrapping_mul(stride_words));
+                let const_word_off = off_lane.const_bits.map(|b| b >> 2);
+                let base_word = match (elem_base, const_word_off) {
+                    (Some(eb), Some(wo)) => Some(eb.wrapping_add(wo)),
+                    _ => None,
+                };
+                let base_word_id = if let Some(bw) = base_word {
+                    self.const_u32(bw)
+                } else {
+                    let eb_id = if let Some(eb) = elem_base {
+                        self.const_u32(eb)
+                    } else {
+                        let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                        if stride_words == 1 {
+                            addr
+                        } else {
+                            let c_stride = self.const_u32(stride_words);
+                            self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride])
+                        }
+                    };
+                    if let Some(wo) = const_word_off {
+                        if wo == 0 {
+                            eb_id
+                        } else {
+                            let c_wo = self.const_u32(wo);
+                            self.emit(OP_I_ADD, self.t_u32, &[eb_id, c_wo])
+                        }
+                    } else {
+                        let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                        let c2 = self.const_u32(2);
+                        let word_off =
+                            self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
+                        self.emit(OP_I_ADD, self.t_u32, &[eb_id, word_off])
+                    }
+                };
                 let ptr_u32 = self.ptr_type(
                     if is_wg {
                         SC_WORKGROUP
@@ -4683,11 +5115,13 @@ impl<'a> LowerCtx<'a> {
                     if (mask & (1 << i)) == 0 {
                         continue;
                     }
-                    let idx = if i == 0 {
-                        base_word
+                    let idx = if let Some(bw) = base_word {
+                        self.const_u32(bw.wrapping_add(i as u32))
+                    } else if i == 0 {
+                        base_word_id
                     } else {
                         let ck = self.const_u32(i as u32);
-                        self.emit(OP_I_ADD, self.t_u32, &[base_word, ck])
+                        self.emit(OP_I_ADD, self.t_u32, &[base_word_id, ck])
                     };
                     let ptr = if is_wg {
                         self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, idx])
@@ -4914,7 +5348,7 @@ pub fn lower_sm5_dxbc_to_spirv(
 
     let mut ctx = LowerCtx::new(stage, &decls);
     let lowered_ops = ctx.lower_instructions(&prog.instructions)?;
-    let words = ctx.b.finish();
+    let words = crate::spv_opt::optimize_spirv(ctx.b.finish())?;
     let validation = validate_spirv(&words)?;
 
     if let Some(rec) = recorder {
@@ -5437,12 +5871,22 @@ mod tests {
             &[
                 0x0200_00CE,
                 2, // dcl_gs_instance_count 2
+                0x0300_0065,
+                0x0010_2012,
+                0, // dcl_output o0.x
                 0x0200_0068,
                 1, // dcl_temps 1
                 0x0400_0036,
                 0x0010_0012,
                 0,
                 0x0002_5001, // mov r0.x, vGSInstanceID
+                0x0500_0036,
+                0x0010_2012,
+                0,
+                0x0010_000A,
+                0,           // mov o0.x, r0.x
+                0x0100_0013, // emit
+                0x0100_003E, // ret
             ],
         )
         .unwrap();
@@ -6209,13 +6653,13 @@ mod tests {
 
         let insts = spv_instructions(&spv.spirv.words);
         let op_count = |opcode| insts.iter().filter(|&&(op, _)| op == opcode).count();
-        // Only v1 is loaded once; r0/r1/o0 shadow variables need 0 OpLoads.
+        // Only v1 is loaded once; r0/r1/o0 shadow variables are promoted to SSA (0 OpLoads).
         assert_eq!(op_count(OP_LOAD), 1, "expected single OpLoad for v1");
-        // Entry zero-inits (2 r_vars + 1 o_var) + 1 final epilogue store to out_loc_0 = 4.
+        // All Function OpVariables promoted & dead entry zero-inits eliminated -> only 1 epilogue OpStore to out_loc_0.
         assert_eq!(
             op_count(OP_STORE),
-            4,
-            "expected zero intermediate OpStores in straight-line block"
+            1,
+            "expected only final epilogue OpStore in straight-line block after mem2reg + DCE"
         );
         // Native f32 input + f32 OpConstants + cached f32 temps + direct v4f32 output => 0 bitcasts.
         assert_eq!(op_count(OP_BITCAST), 0, "expected zero OpBitcasts");
@@ -6352,30 +6796,25 @@ mod tests {
         let insts = spv_instructions(&spv.spirv.words);
         assert!(spv.spirv.validation.selection_merge_count >= 3);
         assert!(spv.spirv.validation.loop_merge_count >= 1);
-        // Find r0 Function OpVariable (first OpVariable with Function storage class).
-        let r0_var = insts
+        // After SSA promotion (mem2reg), all Function OpVariables and intermediate spills/reloads
+        // are replaced by OpPhi nodes across if/else/endif and loop headers.
+        let fn_vars = insts
             .iter()
-            .find_map(|&(op, a)| {
-                (op == OP_VARIABLE && a.get(2) == Some(&SC_FUNCTION)).then(|| a[1])
-            })
-            .expect("r0 OpVariable");
-        let r0_stores = insts
-            .iter()
-            .filter(|&&(op, a)| op == OP_STORE && a.first() == Some(&r0_var))
+            .filter(|&&(op, a)| op == OP_VARIABLE && a.get(2) == Some(&SC_FUNCTION))
             .count();
-        let r0_loads = insts
-            .iter()
-            .filter(|&&(op, a)| op == OP_LOAD && a.get(2) == Some(&r0_var))
-            .count();
-        // Entry zero-init + pre-if + then + else + post-if/pre-loop + loop-body (before continue)
-        // => r0 must be flushed across every control-flow boundary and loaded fresh after endif/endloop.
-        assert!(
-            r0_stores >= 5,
-            "expected r0 flushed at pre-if, then, else, pre-loop, and loop-body boundaries (got {r0_stores})"
+        assert_eq!(
+            fn_vars, 0,
+            "expected all Function OpVariables promoted to SSA"
         );
+        let phi_count = insts.iter().filter(|&&(op, _)| op == 245).count();
         assert!(
-            r0_loads >= 5,
-            "expected r0 loaded fresh across then/else/post-endif/loop-body/post-endloop boundaries (got {r0_loads})"
+            phi_count >= 3,
+            "expected OpPhi nodes across if/else merge and loop header (got {phi_count})"
+        );
+        let store_count = insts.iter().filter(|&&(op, _)| op == OP_STORE).count();
+        assert_eq!(
+            store_count, 1,
+            "expected only final epilogue output OpStore (got {store_count})"
         );
     }
 }

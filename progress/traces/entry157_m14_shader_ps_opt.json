@@ -1,0 +1,325 @@
+{
+  "schema_version": 1,
+  "entry": 157,
+  "milestone": "M14",
+  "title": "M14 Phase 3: General SM5 & SPIR-V SSA Optimization (mem2reg, typed Phi, FMA, GVN, 128-bit SRV loads)",
+  "base_commit": "59e4a5c",
+  "branch": "entry157-m14-shader-ps-opt",
+  "compiler_version_bump": {
+    "from": "m11.150",
+    "to": "m14.157"
+  },
+  "gpu": "NVIDIA GeForce RTX 4060 Ti",
+  "host_dx_passthrough": false,
+  "optimizations": [
+    "crates/al-shader/src/spv_opt.rs: general SPIR-V 1.5 SSA promotion (mem2reg over scalarized Function OpVariables via dominance frontiers and backward liveness bitsets)",
+    "Typed OpPhi bitcast elimination (rewriting integer OpPhis backed by OpBitcast float inputs to direct f32/vector OpPhis)",
+    "Constant folding, algebraic identity simplification, boolean OpSelect reduction, dominator-tree GVN (commutative canonicalization + immutable uniform/input/read-only SSBO load CSE), DCE, and ID compaction",
+    "crates/al-shader/src/sm5_spirv.rs: Sm5Opcode::Mad lowered to GLSL.std.450 Fma (while Dp2/Dp3/Dp4 stay OpFMul+OpFAdd to preserve bit-exact D3D12 rounding parity), native boolean OpSelect/condition tracking, and 128-bit v4u32 StorageBuffer loads for 16-byte-aligned StructuredBuffers"
+  ],
+  "spirv_codegen": {
+    "PS_Scene_HDR": {
+      "sm5_insns": 863,
+      "before": {
+        "spirv_words": 24452,
+        "spirv_bytes": 97808,
+        "spirv_insts": 5234,
+        "bound": 4754,
+        "top_opcodes": {
+          "OpCompositeExtract": 862,
+          "OpBitcast": 685,
+          "OpFMul": 567,
+          "OpFAdd": 435,
+          "OpLoad": 415,
+          "OpCompositeConstruct": 269,
+          "OpSelect": 261,
+          "OpStore": 249,
+          "OpExtInst": 157,
+          "OpINotEqual": 163,
+          "OpFNegate": 139,
+          "OpSampledImage": 25,
+          "OpAccessChain": 65,
+          "GLSL_Fma": 0
+        }
+      },
+      "after": {
+        "spirv_words": 13257,
+        "spirv_bytes": 53028,
+        "spirv_insts": 2660,
+        "bound": 2427,
+        "word_reduction_pct": 45.78,
+        "insn_reduction_pct": 49.18,
+        "top_opcodes": {
+          "OpExtInst": 348,
+          "GLSL_Fma": 191,
+          "OpFMul": 365,
+          "OpFAdd": 233,
+          "OpSelect": 161,
+          "OpBitcast": 158,
+          "OpCompositeExtract": 152,
+          "OpPhi": 133,
+          "OpConstant": 127,
+          "OpFNegate": 108,
+          "OpFOrdLessThan": 84,
+          "OpLoad": 66,
+          "OpCompositeConstruct": 45,
+          "OpAccessChain": 24,
+          "OpSampledImage": 17,
+          "OpStore": 0
+        }
+      }
+    },
+    "PS_PostFX": {
+      "sm5_insns": 287,
+      "before": {
+        "spirv_words": 8684,
+        "spirv_bytes": 34736,
+        "spirv_insts": 1844,
+        "bound": 1710,
+        "top_opcodes": {
+          "OpCompositeExtract": 301,
+          "OpBitcast": 296,
+          "OpFMul": 205,
+          "OpFAdd": 186,
+          "OpLoad": 115,
+          "OpSelect": 69,
+          "OpStore": 65,
+          "OpINotEqual": 41,
+          "GLSL_Fma": 0
+        }
+      },
+      "after": {
+        "spirv_words": 5326,
+        "spirv_bytes": 21304,
+        "spirv_insts": 1048,
+        "bound": 978,
+        "word_reduction_pct": 38.67,
+        "insn_reduction_pct": 43.17,
+        "top_opcodes": {
+          "OpExtInst": 166,
+          "GLSL_Fma": 105,
+          "OpCompositeExtract": 124,
+          "OpBitcast": 96,
+          "OpFMul": 90,
+          "OpFAdd": 77,
+          "OpLoad": 36,
+          "OpSelect": 33,
+          "OpAccessChain": 29,
+          "OpPhi": 22,
+          "OpSampledImage": 4,
+          "OpStore": 0
+        }
+      }
+    },
+    "VS_Scene_V3": {
+      "sm5_insns": 73,
+      "before": {
+        "spirv_words": 2282,
+        "spirv_bytes": 9128,
+        "spirv_insts": 491,
+        "bound": 442
+      },
+      "after": {
+        "spirv_words": 1786,
+        "spirv_bytes": 7144,
+        "spirv_insts": 375,
+        "bound": 338,
+        "word_reduction_pct": 21.74,
+        "insn_reduction_pct": 23.63,
+        "GLSL_Fma": 13
+      }
+    }
+  },
+  "al_rhi_profile_4k_heavy_vram_off": {
+    "before": {
+      "batch_total_gpu_ms": 576.1881,
+      "render_passes_gpu_ms": 561.4736,
+      "rp_3840x2160_rt2_dsv1": {
+        "count": 27,
+        "draws": 54,
+        "gpu_ms": 331.1186
+      },
+      "rp_3840x2160_rt1_dsv0": {
+        "count": 80,
+        "draws": 80,
+        "gpu_ms": 97.7428
+      },
+      "rp_2560x1440_rt2_dsv1_gpu_ms": 43.8528,
+      "rp_1920x1080_rt2_dsv1_gpu_ms": 30.2316,
+      "copy_gpu_ms": 14.4745,
+      "barrier_gpu_ms": 0.1017
+    },
+    "after": {
+      "batch_total_gpu_ms": 463.2882,
+      "render_passes_gpu_ms": 445.1677,
+      "rp_3840x2160_rt2_dsv1": {
+        "count": 27,
+        "draws": 54,
+        "gpu_ms": 252.4201,
+        "reduction_pct": 23.77
+      },
+      "rp_3840x2160_rt1_dsv0": {
+        "count": 80,
+        "draws": 80,
+        "gpu_ms": 81.2001,
+        "reduction_pct": 16.92
+      },
+      "rp_2560x1440_rt2_dsv1_gpu_ms": 33.0844,
+      "rp_1920x1080_rt2_dsv1_gpu_ms": 23.168,
+      "copy_gpu_ms": 17.8842,
+      "barrier_gpu_ms": 0.0988
+    }
+  },
+  "layerbench_4k_heavy": {
+    "vram_off": {
+      "before": {
+        "avg_fps": 56.66,
+        "one_percent_low_fps": 50.12,
+        "point_one_percent_low_fps": 50.12,
+        "gpu_ms": 16.4883,
+        "matrix_1440p_fps": 114.6,
+        "matrix_1080p_fps": 174.2,
+        "matrix_720p_fps": 306.1,
+        "checks_passed": "15/15"
+      },
+      "after_runs": [
+        {
+          "run": "warm_1",
+          "avg_fps": 75.38,
+          "one_percent_low_fps": 67.62,
+          "point_one_percent_low_fps": 67.62,
+          "gpu_ms": 12.2682,
+          "matrix_1440p_fps": 139.6,
+          "matrix_1080p_fps": 205.8,
+          "matrix_720p_fps": 317.7,
+          "checks_passed": "15/15",
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "rows_lost": 0,
+          "live_com_leaked": 0
+        },
+        {
+          "run": "warm_2",
+          "avg_fps": 71.31,
+          "one_percent_low_fps": 65.82,
+          "point_one_percent_low_fps": 65.82,
+          "gpu_ms": 13.0467,
+          "matrix_1440p_fps": 149.2,
+          "matrix_1080p_fps": 201.4,
+          "matrix_720p_fps": 352.3,
+          "checks_passed": "15/15",
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "rows_lost": 0,
+          "live_com_leaked": 0
+        },
+        {
+          "run": "warm_profile",
+          "avg_fps": 71.25,
+          "one_percent_low_fps": 66.91,
+          "point_one_percent_low_fps": 66.91,
+          "gpu_ms": 13.1332,
+          "checks_passed": "15/15",
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "rows_lost": 0,
+          "live_com_leaked": 0
+        }
+      ],
+      "native_vs_al_4k": {
+        "max_abs_diff": 36,
+        "mae_255": 0.002197,
+        "psnr_db": 69.4847
+      }
+    },
+    "vram_80pct": {
+      "before": {
+        "avg_fps": 57.52,
+        "one_percent_low_fps": 51.88,
+        "point_one_percent_low_fps": 51.88,
+        "gpu_ms": 16.2126,
+        "vram_used_mb": 5813.1094,
+        "vram_budget_mb": 6805.5586,
+        "checks_passed": "15/15"
+      },
+      "after_runs": [
+        {
+          "run": "warm_1",
+          "avg_fps": 60.58,
+          "one_percent_low_fps": 51.42,
+          "point_one_percent_low_fps": 51.42,
+          "gpu_ms": 15.3364,
+          "vram_used_mb": 5749.1094,
+          "vram_budget_mb": 6718.0586,
+          "checks_passed": "15/15",
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "rows_lost": 0,
+          "live_com_leaked": 0
+        },
+        {
+          "run": "warm_2",
+          "avg_fps": 62.57,
+          "one_percent_low_fps": 50.36,
+          "point_one_percent_low_fps": 50.36,
+          "gpu_ms": 14.9348,
+          "vram_used_mb": 5749.1094,
+          "vram_budget_mb": 6718.0586,
+          "checks_passed": "15/15",
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "rows_lost": 0,
+          "live_com_leaked": 0
+        }
+      ]
+    }
+  },
+  "layerbench_full_standard_1080p": {
+    "suites": "9/9",
+    "checks": "102/102",
+    "total_duration_ms": 9194.6083,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "rows_lost": 0,
+    "live_com_leaked": 0
+  },
+  "godot_4_8_forward_plus": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "rows_lost": 0,
+    "live_com_leaked": 0,
+    "viewport_mae_255": 0.846785,
+    "viewport_psnr_db": 40.0048,
+    "swapchain_capture_sha256": "26e35f5fb7d3b79299c57e7c698c4acf24625974e27746c394a438bf9d2abf94"
+  },
+  "sdl3_3d_smoke": {
+    "exit_code": 0,
+    "bit_exact": true,
+    "max_abs_diff": 0,
+    "mae_255": 0.0,
+    "psnr_db": "inf",
+    "sha256": "d8b7574052abc403eeed561a5ba862289adec33644b4c9e42100c2dd39af775a",
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "rows_lost": 0,
+    "live_com_leaked": 1
+  },
+  "wgpu_native_3d_smoke": {
+    "exit_code": 0,
+    "bit_exact": false,
+    "max_abs_diff": 1,
+    "mae_255": 0.000016,
+    "psnr_db": 96.0323,
+    "sha256": "fd6cc87efcfe5cc54ac6a8a30b45914134752afd5aef6ed3dab40897afaecde2",
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "rows_lost": 0,
+    "live_com_leaked": 0
+  },
+  "screenshots": [
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry157_godot4_al.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry157_lb041_after_4k.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry157_lb041_after_hud.png"
+  ]
+}
