@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "entry": 183,
+  "milestone": "M13",
+  "run_id": "entry183-m13-wic-jpeg-gif-encoder",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry183-m13-wic-jpeg-gif-encoder",
+  "base_commit": "9da0d6c",
+  "summary": "Pure-Rust WIC baseline JPEG (ITU-T T.81 SOF0) and multi-frame GIF87a/GIF89a decoders plus pure-Rust WIC BMP and PNG encoders (IWICBitmapEncoder / IWICBitmapFrameEncode) with zero external crates.",
+  "components": {
+    "wic_jpeg": {
+      "file": "crates/al-hle/src/wic_jpeg.rs",
+      "container_guid": "GUID_ContainerFormatJpeg (19E4A5AA-5662-4FC5-A0C0-1758028E1057)",
+      "features": [
+        "ITU-T T.81 SOF0 baseline DCT decoder (1-component Gray8 and 3-component YCbCr with 4:4:4, 4:2:2, and 4:2:0 subsampling)",
+        "8-bit and 16-bit DQT quantization tables, DC/AC canonical DHT Huffman tables, DRI + RST0..RST7 restart intervals, 0xFF 0x00 byte stuffing, and safe APPn/COM skipping",
+        "Zig-zag dequantization, separable 8x8 2D IDCT, BT.601 full-range YCbCr-to-RGB conversion, and strict anti-bomb dimension/allocation bounds",
+        "Honest WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT rejection for progressive SOF2, arithmetic coding, and CMYK with zero panics"
+      ]
+    },
+    "wic_gif": {
+      "file": "crates/al-hle/src/wic_gif.rs",
+      "container_guid": "GUID_ContainerFormatGif (1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5)",
+      "features": [
+        "GIF87a and GIF89a header, Logical Screen Descriptor, and Global/Local Color Tables",
+        "Graphic Control Extension (transparency index, disposal methods 0/1/2/3, delay)",
+        "Non-interlaced and 4-pass interlaced image descriptors, sub-block reassembly, and variable-width LZW decompression (min code size 2..8, deferred clear code safety)",
+        "Multi-frame compositing into 32bppRGBA exposed via IWICBitmapDecoder::GetFrameCount and GetFrame with strict dimension, frame-count, and memory bounds"
+      ]
+    },
+    "wic_encode": {
+      "file": "crates/al-hle/src/wic_encode.rs",
+      "com_wiring": "crates/al-hle/src/wic_com.rs",
+      "com_interfaces": [
+        "IWICImagingFactory::CreateEncoder (GUID_ContainerFormatBmp, GUID_ContainerFormatPng)",
+        "IWICBitmapEncoder (Initialize onto IStream, GetContainerFormat, CreateNewFrame, Commit)",
+        "IWICBitmapFrameEncode (Initialize, SetSize, SetResolution, SetPixelFormat, WritePixels, WriteSource, Commit)"
+      ],
+      "encoders": [
+        "24-bit BGR and 32-bit BGRA bottom-up Windows BMP",
+        "8-bit Grayscale, RGB, and RGBA PNG using al_shader::crc32_ieee, wic_com::adler32, and RFC 1950/1951 stored DEFLATE blocks"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_lib_tests": { "passed": 430, "failed": 0, "ignored": 0 },
+      "xtask_policy": "pass (466 files scanned)",
+      "xtask_devlog_check": "pass (47 progress/trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_lib_tests": { "passed": 467, "failed": 0, "ignored": 0 }
+    }
+  }
+}

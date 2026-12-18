@@ -1,10 +1,13 @@
 //! Pure-Rust, sandboxed Windows Imaging Component (`windowscodecs.dll`) COM
 //! implementation (`IWICImagingFactory`, `IWICImagingFactory2`, `IWICBitmapDecoder`,
-//! `IWICBitmapFrameDecode`, `IWICBitmapSource`, `IWICBitmap`, `IWICFormatConverter`)
-//! with zero-dependency pure-Rust BMP, TGA, and PNG (zlib/DEFLATE + CRC-32) decoders.
+//! `IWICBitmapFrameDecode`, `IWICBitmapSource`, `IWICBitmap`, `IWICFormatConverter`,
+//! `IWICBitmapEncoder`, `IWICBitmapFrameEncode`)
+//! with zero-dependency pure-Rust BMP, TGA, PNG, baseline JPEG (`SOF0`), and GIF87a/GIF89a
+//! decoders plus BMP and PNG encoders.
 //!
-//! Written strictly from public specifications (Microsoft `wincodec.h`, PNG 1.2,
-//! RFC 1950 zlib, RFC 1951 DEFLATE, Truevision TGA, Windows BMP) using Rust `std` only.
+//! Written strictly from public specifications (Microsoft `wincodec.h`, ITU-T T.81 JPEG,
+//! GIF87a/GIF89a, PNG 1.2, RFC 1950 zlib, RFC 1951 DEFLATE, Truevision TGA, Windows BMP)
+//! using Rust `std` only.
 
 use crate::d3d12_com::{
     Guid, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
@@ -112,6 +115,20 @@ pub const IID_IWIC_FORMAT_CONVERTER: Guid = Guid::new(
     0x4877,
     [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94],
 );
+/// `IID_IWICBitmapEncoder` (`00000103-A8F2-4877-BA0A-FD2B6645FB94`).
+pub const IID_IWIC_BITMAP_ENCODER: Guid = Guid::new(
+    0x0000_0103,
+    0xA8F2,
+    0x4877,
+    [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94],
+);
+/// `IID_IWICBitmapFrameEncode` (`00000105-A8F2-4877-BA0A-FD2B6645FB94`).
+pub const IID_IWIC_BITMAP_FRAME_ENCODE: Guid = Guid::new(
+    0x0000_0105,
+    0xA8F2,
+    0x4877,
+    [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94],
+);
 
 /// `GUID_ContainerFormatBmp` (`0AF1D87E-FCFE-4188-BDEB-A7906471CBE3`).
 pub const GUID_CONTAINER_FORMAT_BMP: Guid = Guid::new(
@@ -126,6 +143,20 @@ pub const GUID_CONTAINER_FORMAT_PNG: Guid = Guid::new(
     0x713F,
     0x473C,
     [0xBB, 0xCD, 0x61, 0x37, 0x42, 0x5F, 0xAE, 0xAF],
+);
+/// `GUID_ContainerFormatJpeg` (`19E4A5AA-5662-4FC5-A0C0-1758028E1057`).
+pub const GUID_CONTAINER_FORMAT_JPEG: Guid = Guid::new(
+    0x19E4_A5AA,
+    0x5662,
+    0x4FC5,
+    [0xA0, 0xC0, 0x17, 0x58, 0x02, 0x8E, 0x10, 0x57],
+);
+/// `GUID_ContainerFormatGif` (`1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5`).
+pub const GUID_CONTAINER_FORMAT_GIF: Guid = Guid::new(
+    0x1F8A_5601,
+    0x7D4D,
+    0x4CBD,
+    [0x9C, 0x82, 0x1B, 0xC8, 0xD4, 0xEE, 0xB9, 0xA5],
 );
 /// Container format GUID for TGA streams decoded by AnotherLayer WIC.
 pub const GUID_CONTAINER_FORMAT_TGA: Guid = Guid::new(
@@ -378,7 +409,7 @@ impl DecodedImage {
     }
 }
 
-fn validate_image_dims(width: u32, height: u32, max_bpp: usize) -> Result<usize, i32> {
+pub(crate) fn validate_image_dims(width: u32, height: u32, max_bpp: usize) -> Result<usize, i32> {
     if width == 0 || height == 0 {
         return Err(WINCODEC_ERR_BADHEADER);
     }
@@ -734,7 +765,7 @@ fn fixed_huffman_tables() -> (&'static HuffmanTable, &'static HuffmanTable) {
     (lit, dist)
 }
 
-fn adler32(data: &[u8]) -> u32 {
+pub(crate) fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65521;
     let mut s1 = 1u32;
     let mut s2 = 0u32;
@@ -1150,20 +1181,33 @@ fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
     })
 }
 
-/// Decodes BMP, PNG, or TGA bytes into a [`DecodedImage`].
-pub fn decode_image_bytes(data: &[u8]) -> Result<DecodedImage, i32> {
+/// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a (all frames), or TGA bytes.
+pub fn decode_image_frames(data: &[u8]) -> Result<(Guid, Vec<DecodedImage>), i32> {
     if data.len() > WIC_MAX_INPUT_BYTES {
         return Err(E_OUTOFMEMORY);
     }
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png(data)
+        Ok((GUID_CONTAINER_FORMAT_PNG, vec![decode_png(data)?]))
     } else if data.starts_with(b"BM") {
-        decode_bmp(data)
+        Ok((GUID_CONTAINER_FORMAT_BMP, vec![decode_bmp(data)?]))
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        Ok((
+            GUID_CONTAINER_FORMAT_JPEG,
+            vec![crate::wic_jpeg::decode_jpeg(data)?],
+        ))
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Ok((GUID_CONTAINER_FORMAT_GIF, crate::wic_gif::decode_gif(data)?))
     } else if data.len() >= 18 && data[1] == 0 && data[2] == 2 && matches!(data[16], 24 | 32) {
-        decode_tga(data)
+        Ok((GUID_CONTAINER_FORMAT_TGA, vec![decode_tga(data)?]))
     } else {
         Err(WINCODEC_ERR_COMPONENTNOTFOUND)
     }
+}
+
+/// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a (frame 0), or TGA bytes into a [`DecodedImage`].
+pub fn decode_image_bytes(data: &[u8]) -> Result<DecodedImage, i32> {
+    let (_container, frames) = decode_image_frames(data)?;
+    frames.into_iter().next().ok_or(WINCODEC_ERR_BADIMAGE)
 }
 
 // ---- WIC State & Tracked COM Objects ----
@@ -1298,13 +1342,63 @@ struct WicFactoryState {
 
 #[derive(Debug)]
 struct WicDecoderState {
-    image: Arc<DecodedImage>,
+    container: Guid,
+    frames: Vec<Arc<DecodedImage>>,
     tracker: Arc<WicTracker>,
 }
 
 #[derive(Debug)]
 struct WicConverterState {
     converted: Mutex<Option<Arc<DecodedImage>>>,
+}
+
+#[derive(Debug)]
+struct SendStreamPtr(*mut c_void);
+unsafe impl Send for SendStreamPtr {}
+unsafe impl Sync for SendStreamPtr {}
+
+impl Drop for SendStreamPtr {
+    fn drop(&mut self) {
+        if is_valid_guest_ptr(self.0) {
+            type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+            let vtbl = unsafe { *self.0.cast::<*const *const c_void>() };
+            if is_valid_guest_ptr(vtbl) {
+                let rel: FnRelease = unsafe { std::mem::transmute_copy(&*vtbl.add(2)) };
+                let _ = unsafe { rel(self.0) };
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FrameEncodeInner {
+    initialized: bool,
+    width: u32,
+    height: u32,
+    format: Option<WicPixelFormat>,
+    pixels: Vec<u8>,
+    lines_written: u32,
+    committed: bool,
+}
+
+#[derive(Debug)]
+struct EncoderInner {
+    stream: Option<SendStreamPtr>,
+    frame: Option<Arc<Mutex<FrameEncodeInner>>>,
+    committed: bool,
+}
+
+#[derive(Debug)]
+struct WicEncoderState {
+    container: Guid,
+    inner: Mutex<EncoderInner>,
+    tracker: Arc<WicTracker>,
+}
+
+#[derive(Debug)]
+struct WicFrameEncodeState {
+    container: Guid,
+    inner: Arc<Mutex<FrameEncodeInner>>,
 }
 
 #[derive(Clone)]
@@ -1314,6 +1408,8 @@ enum WicPayload {
     FrameDecode(Arc<DecodedImage>),
     Bitmap(Arc<DecodedImage>),
     FormatConverter(Arc<WicConverterState>),
+    Encoder(Arc<WicEncoderState>),
+    FrameEncode(Arc<WicFrameEncodeState>),
 }
 
 /// Binary Win64 COM object wrapper for WIC interfaces (`lpVtbl` at offset 0).
@@ -1333,6 +1429,8 @@ fn vtable_for(payload: &WicPayload) -> *const *const c_void {
         WicPayload::FrameDecode(_) => frame_decode_vtable(),
         WicPayload::Bitmap(_) => bitmap_vtable(),
         WicPayload::FormatConverter(_) => converter_vtable(),
+        WicPayload::Encoder(_) => encoder_vtable(),
+        WicPayload::FrameEncode(_) => frame_encode_vtable(),
     }
 }
 
@@ -1411,6 +1509,8 @@ unsafe extern "win64" fn wic_query_interface(
             WicPayload::FormatConverter(_) => {
                 iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_FORMAT_CONVERTER
             }
+            WicPayload::Encoder(_) => iid == IID_IWIC_BITMAP_ENCODER,
+            WicPayload::FrameEncode(_) => iid == IID_IWIC_BITMAP_FRAME_ENCODE,
         }
     };
     if supported {
@@ -1488,6 +1588,32 @@ unsafe fn read_all_from_istream(stream: *mut c_void) -> Result<Vec<u8>, i32> {
         }
     }
     Ok(data)
+}
+
+unsafe fn write_all_to_istream(stream: *mut c_void, data: &[u8]) -> Result<(), i32> {
+    if !is_valid_guest_ptr(stream) {
+        return Err(E_INVALIDARG);
+    }
+    type FnStreamWrite = unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32;
+    let vtbl = unsafe { *stream.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(vtbl) {
+        return Err(E_INVALIDARG);
+    }
+    let write_fn: FnStreamWrite = unsafe { std::mem::transmute_copy(&*vtbl.add(4)) };
+    let mut off = 0usize;
+    while off < data.len() {
+        let chunk = (data.len() - off).min(u32::MAX as usize) as u32;
+        let mut written = 0u32;
+        let hr = unsafe { write_fn(stream, data.as_ptr().add(off), chunk, &mut written) };
+        if hr < 0 {
+            return Err(hr);
+        }
+        if written == 0 {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
+        off += (written as usize).min(chunk as usize);
+    }
+    Ok(())
 }
 
 // ---- `IWICBitmapSource` Helper for Reading Any Guest/Local Source ----
@@ -1611,12 +1737,13 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_filename(
     let Ok(bytes) = std::fs::read(&host_path) else {
         return HRESULT_FILE_NOT_FOUND;
     };
-    let decoded = match decode_image_bytes(&bytes) {
-        Ok(img) => img,
+    let (container, decoded_frames) = match decode_image_frames(&bytes) {
+        Ok(res) => res,
         Err(hr) => return hr,
     };
     let dec = Arc::new(WicDecoderState {
-        image: Arc::new(decoded),
+        container,
+        frames: decoded_frames.into_iter().map(Arc::new).collect(),
         tracker: Arc::clone(&fac.tracker),
     });
     let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
@@ -1644,16 +1771,52 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_stream(
         Ok(b) => b,
         Err(hr) => return hr,
     };
-    let decoded = match decode_image_bytes(&bytes) {
-        Ok(img) => img,
+    let (container, decoded_frames) = match decode_image_frames(&bytes) {
+        Ok(res) => res,
         Err(hr) => return hr,
     };
     let dec = Arc::new(WicDecoderState {
-        image: Arc::new(decoded),
+        container,
+        frames: decoded_frames.into_iter().map(Arc::new).collect(),
         tracker: Arc::clone(&fac.tracker),
     });
     let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
     unsafe { ptr::write_unaligned(pp_decoder, dec_obj.cast()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_factory_create_encoder(
+    this: *mut WicComObject,
+    guid_container_format: *const Guid,
+    _pguid_vendor: *const Guid,
+    pp_encoder: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_encoder) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Factory(fac) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let Some(container) = (unsafe { read_guid_unaligned(guid_container_format) }) else {
+        return E_INVALIDARG;
+    };
+    if container != GUID_CONTAINER_FORMAT_BMP && container != GUID_CONTAINER_FORMAT_PNG {
+        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    }
+    let enc = Arc::new(WicEncoderState {
+        container,
+        inner: Mutex::new(EncoderInner {
+            stream: None,
+            frame: None,
+            committed: false,
+        }),
+        tracker: Arc::clone(&fac.tracker),
+    });
+    let enc_obj = alloc_wic_com(WicPayload::Encoder(enc), Some(&fac.tracker));
+    unsafe { ptr::write_unaligned(pp_encoder, enc_obj.cast()) };
     S_OK
 }
 
@@ -1836,7 +1999,7 @@ unsafe extern "win64" fn wic_decoder_get_container_format(
     let WicPayload::Decoder(dec) = &obj.payload else {
         return E_NOINTERFACE;
     };
-    unsafe { ptr::write_unaligned(p_guid, dec.image.container) };
+    unsafe { ptr::write_unaligned(p_guid, dec.container) };
     S_OK
 }
 
@@ -1850,10 +2013,10 @@ unsafe extern "win64" fn wic_decoder_get_frame_count(
     let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
         return E_INVALIDARG;
     };
-    if !matches!(obj.payload, WicPayload::Decoder(_)) {
+    let WicPayload::Decoder(dec) = &obj.payload else {
         return E_NOINTERFACE;
-    }
-    unsafe { ptr::write_unaligned(p_count, 1) };
+    };
+    unsafe { ptr::write_unaligned(p_count, dec.frames.len() as u32) };
     S_OK
 }
 
@@ -1871,11 +2034,11 @@ unsafe extern "win64" fn wic_decoder_get_frame(
     let WicPayload::Decoder(dec) = &obj.payload else {
         return E_NOINTERFACE;
     };
-    if index != 0 {
+    let Some(frame_img) = dec.frames.get(index as usize) else {
         return WINCODEC_ERR_FRAMEMISSING;
-    }
+    };
     let frame_obj = alloc_wic_com(
-        WicPayload::FrameDecode(Arc::clone(&dec.image)),
+        WicPayload::FrameDecode(Arc::clone(frame_img)),
         Some(&dec.tracker),
     );
     unsafe { ptr::write_unaligned(pp_frame, frame_obj.cast()) };
@@ -2112,6 +2275,423 @@ unsafe extern "win64" fn wic_bitmap_set_resolution(
     S_OK
 }
 
+// ---- `IWICBitmapEncoder` & `IWICBitmapFrameEncode` Methods ----
+
+unsafe extern "win64" fn wic_encoder_initialize(
+    this: *mut WicComObject,
+    p_istream: *mut c_void,
+    _cache_option: u32,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Encoder(enc) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if !is_valid_guest_ptr(p_istream) {
+        return E_INVALIDARG;
+    }
+    let mut inner = enc
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.stream.is_some() || inner.committed {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    type FnAddRef = unsafe extern "win64" fn(*mut c_void) -> u32;
+    let vtbl = unsafe { *p_istream.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(vtbl) {
+        return E_INVALIDARG;
+    }
+    let add_ref: FnAddRef = unsafe { std::mem::transmute_copy(&*vtbl.add(1)) };
+    let _ = unsafe { add_ref(p_istream) };
+    inner.stream = Some(SendStreamPtr(p_istream));
+    S_OK
+}
+
+unsafe extern "win64" fn wic_encoder_get_container_format(
+    this: *mut WicComObject,
+    p_guid: *mut Guid,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(p_guid) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Encoder(enc) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    unsafe { ptr::write_unaligned(p_guid, enc.container) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_encoder_set_color_contexts(
+    _this: *mut WicComObject,
+    _count: u32,
+    _pp_ctx: *mut *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn wic_encoder_set_source_not_impl(
+    _this: *mut WicComObject,
+    _p_src: *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn wic_encoder_create_new_frame(
+    this: *mut WicComObject,
+    pp_frame_encode: *mut *mut c_void,
+    pp_encoder_options: *mut *mut c_void,
+) -> i32 {
+    if is_valid_guest_mut_ptr(pp_encoder_options) {
+        unsafe { ptr::write_unaligned(pp_encoder_options, ptr::null_mut()) };
+    }
+    if unsafe { init_out_ptr(pp_frame_encode) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Encoder(enc) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let mut inner = enc
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.stream.is_none() || inner.committed || inner.frame.is_some() {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    let frame_inner = Arc::new(Mutex::new(FrameEncodeInner::default()));
+    inner.frame = Some(Arc::clone(&frame_inner));
+    let frame_state = Arc::new(WicFrameEncodeState {
+        container: enc.container,
+        inner: frame_inner,
+    });
+    let frame_obj = alloc_wic_com(WicPayload::FrameEncode(frame_state), Some(&enc.tracker));
+    unsafe { ptr::write_unaligned(pp_frame_encode, frame_obj.cast()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_encoder_commit(this: *mut WicComObject) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Encoder(enc) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let (stream_ptr, frame_arc) = {
+        let inner = enc
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ref stm) = inner.stream else {
+            return WINCODEC_ERR_WRONGSTATE;
+        };
+        if inner.committed {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+        let Some(ref frame) = inner.frame else {
+            return WINCODEC_ERR_FRAMEMISSING;
+        };
+        (stm.0, Arc::clone(frame))
+    };
+
+    let image = {
+        let frame = frame_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !frame.committed || frame.width == 0 || frame.height == 0 {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+        let Some(format) = frame.format else {
+            return WINCODEC_ERR_WRONGSTATE;
+        };
+        DecodedImage {
+            width: frame.width,
+            height: frame.height,
+            format,
+            container: enc.container,
+            pixels: frame.pixels.clone(),
+        }
+    };
+
+    let encoded = match crate::wic_encode::encode_image_bytes(&enc.container, &image) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
+    if let Err(hr) = unsafe { write_all_to_istream(stream_ptr, &encoded) } {
+        return hr;
+    }
+
+    let mut inner = enc
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    inner.committed = true;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_frame_encode_initialize(
+    this: *mut WicComObject,
+    _p_encoder_options: *mut c_void,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::FrameEncode(frame_state) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let mut inner = frame_state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.initialized || inner.committed {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    inner.initialized = true;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_frame_encode_set_size(
+    this: *mut WicComObject,
+    ui_width: u32,
+    ui_height: u32,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::FrameEncode(frame_state) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if let Err(hr) = validate_image_dims(ui_width, ui_height, 4) {
+        return hr;
+    }
+    let mut inner = frame_state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized || inner.committed || inner.lines_written > 0 {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    inner.width = ui_width;
+    inner.height = ui_height;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_frame_encode_set_pixel_format(
+    this: *mut WicComObject,
+    p_pixel_format: *mut Guid,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(p_pixel_format) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::FrameEncode(frame_state) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let Some(req_guid) = (unsafe { read_guid_unaligned(p_pixel_format) }) else {
+        return E_INVALIDARG;
+    };
+    let mut inner = frame_state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized || inner.committed || inner.lines_written > 0 {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    let chosen = WicPixelFormat::from_guid(&req_guid).unwrap_or_else(|| {
+        if frame_state.container == GUID_CONTAINER_FORMAT_BMP {
+            WicPixelFormat::Bgra32
+        } else {
+            WicPixelFormat::Rgba32
+        }
+    });
+    inner.format = Some(chosen);
+    unsafe { ptr::write_unaligned(p_pixel_format, chosen.to_guid()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_frame_encode_write_pixels(
+    this: *mut WicComObject,
+    line_count: u32,
+    cb_stride: u32,
+    cb_buffer_size: u32,
+    pb_pixels: *const u8,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::FrameEncode(frame_state) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let mut inner = frame_state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized || inner.committed || inner.width == 0 || inner.height == 0 {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    if line_count == 0 {
+        return S_OK;
+    }
+    if !is_valid_guest_ptr(pb_pixels) {
+        return E_POINTER;
+    }
+    let fmt = inner.format.unwrap_or_else(|| {
+        if frame_state.container == GUID_CONTAINER_FORMAT_BMP {
+            WicPixelFormat::Bgra32
+        } else {
+            WicPixelFormat::Rgba32
+        }
+    });
+    inner.format = Some(fmt);
+    let bpp = fmt.bytes_per_pixel();
+    let row_bytes = (inner.width as usize) * bpp;
+    let src_stride = cb_stride as usize;
+    if src_stride < row_bytes {
+        return E_INVALIDARG;
+    }
+    if inner
+        .lines_written
+        .checked_add(line_count)
+        .map_or(true, |next| next > inner.height)
+    {
+        return E_INVALIDARG;
+    }
+    let min_src = (line_count as usize - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(row_bytes));
+    if min_src.map_or(true, |req| (cb_buffer_size as usize) < req) {
+        return WINCODEC_ERR_INSUFFICIENTBUFFER;
+    }
+
+    let total_bytes = match validate_image_dims(inner.width, inner.height, bpp) {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
+    if inner.pixels.len() != total_bytes {
+        inner.pixels.resize(total_bytes, 0);
+    }
+    let src_slice = unsafe { std::slice::from_raw_parts(pb_pixels, cb_buffer_size as usize) };
+    let base_line = inner.lines_written as usize;
+    for row in 0..(line_count as usize) {
+        let src_off = row * src_stride;
+        let dst_off = (base_line + row) * row_bytes;
+        inner.pixels[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&src_slice[src_off..src_off + row_bytes]);
+    }
+    inner.lines_written += line_count;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_frame_encode_write_source(
+    this: *mut WicComObject,
+    p_bitmap_source: *mut c_void,
+    prc: *const WicRect,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::FrameEncode(frame_state) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    {
+        let inner = frame_state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.initialized || inner.committed || inner.lines_written > 0 {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
+
+    let mut src_img = match unsafe { read_bitmap_source(p_bitmap_source) } {
+        Ok(img) => img,
+        Err(hr) => return hr,
+    };
+    if !prc.is_null() {
+        if !is_valid_guest_ptr(prc) {
+            return E_INVALIDARG;
+        }
+        let rect = unsafe { ptr::read_unaligned(prc) };
+        if rect.width <= 0 || rect.height <= 0 {
+            return E_INVALIDARG;
+        }
+        let rw = rect.width as u32;
+        let rh = rect.height as u32;
+        let bpp = src_img.format.bytes_per_pixel();
+        let cropped_bytes = match validate_image_dims(rw, rh, bpp) {
+            Ok(b) => b,
+            Err(hr) => return hr,
+        };
+        let stride = (rw as usize * bpp) as u32;
+        let mut cropped = vec![0u8; cropped_bytes];
+        if let Err(hr) = src_img.copy_pixels(Some(rect), stride, &mut cropped) {
+            return hr;
+        }
+        src_img = DecodedImage {
+            width: rw,
+            height: rh,
+            format: src_img.format,
+            container: src_img.container,
+            pixels: cropped,
+        };
+    }
+
+    let mut inner = frame_state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized || inner.committed || inner.lines_written > 0 {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    if inner.width == 0 && inner.height == 0 {
+        inner.width = src_img.width;
+        inner.height = src_img.height;
+    } else if inner.width != src_img.width || inner.height != src_img.height {
+        return E_INVALIDARG;
+    }
+    let target_fmt = inner.format.unwrap_or(src_img.format);
+    let converted = match src_img.convert(target_fmt) {
+        Ok(img) => img,
+        Err(hr) => return hr,
+    };
+    inner.format = Some(target_fmt);
+    inner.pixels = converted.pixels;
+    inner.lines_written = inner.height;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_frame_encode_commit(this: *mut WicComObject) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::FrameEncode(frame_state) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let mut inner = frame_state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized
+        || inner.committed
+        || inner.width == 0
+        || inner.height == 0
+        || inner.lines_written != inner.height
+        || inner.format.is_none()
+    {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    inner.committed = true;
+    S_OK
+}
+
 // ---- COM Vtables ----
 
 fn factory_vtable() -> *const *const c_void {
@@ -2126,7 +2706,7 @@ fn factory_vtable() -> *const *const c_void {
             wic_factory_not_impl_4 as *const () as usize, // 5 CreateDecoderFromFileHandle
             wic_factory_not_impl_2 as *const () as usize, // 6 CreateComponentInfo
             wic_factory_not_impl_3 as *const () as usize, // 7 CreateDecoder
-            wic_factory_not_impl_3 as *const () as usize, // 8 CreateEncoder
+            wic_factory_create_encoder as *const () as usize, // 8 CreateEncoder
             wic_factory_not_impl_1 as *const () as usize, // 9 CreatePalette
             wic_factory_create_format_converter as *const () as usize, // 10
             wic_factory_not_impl_1 as *const () as usize, // 11 CreateBitmapScaler
@@ -2229,6 +2809,51 @@ fn converter_vtable() -> *const *const c_void {
             wic_source_copy_pixels as *const () as usize,      // 7
             wic_converter_initialize as *const () as usize,    // 8
             wic_converter_can_convert as *const () as usize,   // 9
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn encoder_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 13]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            wic_query_interface as *const () as usize,              // 0
+            wic_add_ref as *const () as usize,                      // 1
+            wic_release as *const () as usize,                      // 2
+            wic_encoder_initialize as *const () as usize,           // 3 Initialize
+            wic_encoder_get_container_format as *const () as usize, // 4 GetContainerFormat
+            wic_factory_not_impl_1 as *const () as usize,           // 5 GetEncoderInfo
+            wic_encoder_set_color_contexts as *const () as usize,   // 6 SetColorContexts
+            wic_bitmap_set_palette as *const () as usize,           // 7 SetPalette
+            wic_encoder_set_source_not_impl as *const () as usize,  // 8 SetThumbnail
+            wic_encoder_set_source_not_impl as *const () as usize,  // 9 SetPreview
+            wic_encoder_create_new_frame as *const () as usize,     // 10 CreateNewFrame
+            wic_encoder_commit as *const () as usize,               // 11 Commit
+            wic_factory_not_impl_1 as *const () as usize,           // 12 GetMetadataQueryWriter
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn frame_encode_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 14]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            wic_query_interface as *const () as usize,         // 0
+            wic_add_ref as *const () as usize,                 // 1
+            wic_release as *const () as usize,                 // 2
+            wic_frame_encode_initialize as *const () as usize, // 3 Initialize
+            wic_frame_encode_set_size as *const () as usize,   // 4 SetSize
+            wic_bitmap_set_resolution as *const () as usize,   // 5 SetResolution
+            wic_frame_encode_set_pixel_format as *const () as usize, // 6 SetPixelFormat
+            wic_encoder_set_color_contexts as *const () as usize, // 7 SetColorContexts
+            wic_bitmap_set_palette as *const () as usize,      // 8 SetPalette
+            wic_encoder_set_source_not_impl as *const () as usize, // 9 SetThumbnail
+            wic_frame_encode_write_pixels as *const () as usize, // 10 WritePixels
+            wic_frame_encode_write_source as *const () as usize, // 11 WriteSource
+            wic_frame_encode_commit as *const () as usize,     // 12 Commit
+            wic_factory_not_impl_1 as *const () as usize,      // 13 GetMetadataQueryWriter
         ]
     });
     table.as_ptr().cast()
@@ -2984,5 +3609,309 @@ mod tests {
         default_os_ext().detach_runtime_hooks();
         assert_eq!(default_os_ext().wic.active_object_count(), 0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wic_com_encoder_roundtrip_and_jpeg_gif_multiframe() {
+        let _os_ext_guard = lock_global_os_ext_for_test();
+
+        unsafe {
+            let co_create: unsafe extern "win64" fn(
+                *const Guid,
+                *mut c_void,
+                u32,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(
+                lookup_win64_os_export("ole32.dll", "CoCreateInstance").unwrap() as usize,
+            );
+            let create_stream: unsafe extern "win64" fn(*mut c_void, i32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(
+                    lookup_win64_os_export("ole32.dll", "CreateStreamOnHGlobal").unwrap() as usize,
+                );
+
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                co_create(
+                    &CLSID_WIC_IMAGING_FACTORY,
+                    ptr::null_mut(),
+                    1,
+                    &IID_IWIC_IMAGING_FACTORY,
+                    &mut factory,
+                ),
+                S_OK
+            );
+
+            type FnCreateEncoder = unsafe extern "win64" fn(
+                *mut c_void,
+                *const Guid,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            type FnEncInit = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> i32;
+            type FnEncNewFrame =
+                unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> i32;
+            type FnEncCommit = unsafe extern "win64" fn(*mut c_void) -> i32;
+            type FnFrameInit = unsafe extern "win64" fn(*mut c_void, *mut c_void) -> i32;
+            type FnFrameSetSize = unsafe extern "win64" fn(*mut c_void, u32, u32) -> i32;
+            type FnFrameSetFmt = unsafe extern "win64" fn(*mut c_void, *mut Guid) -> i32;
+            type FnFrameWritePixels =
+                unsafe extern "win64" fn(*mut c_void, u32, u32, u32, *const u8) -> i32;
+            type FnFrameWriteSource =
+                unsafe extern "win64" fn(*mut c_void, *mut c_void, *const WicRect) -> i32;
+            type FnFrameCommit = unsafe extern "win64" fn(*mut c_void) -> i32;
+
+            let create_dec_stream: FnCreateDecStream = vslot(factory, 4);
+            let create_enc: FnCreateEncoder = vslot(factory, 8);
+            let create_bmp_mem: FnCreateBmpMem = vslot(factory, 20);
+            let rel_fac: FnRelease = vslot(factory, 2);
+
+            // 1. Encode 3x2 24bppBGR BMP via WritePixels (1 line at a time with padded stride).
+            let mut bmp_stm: *mut c_void = ptr::null_mut();
+            assert_eq!(create_stream(ptr::null_mut(), 1, &mut bmp_stm), S_OK);
+            let mut bmp_enc: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_enc(
+                    factory,
+                    &GUID_CONTAINER_FORMAT_BMP,
+                    ptr::null(),
+                    &mut bmp_enc
+                ),
+                S_OK
+            );
+            let enc_init: FnEncInit = vslot(bmp_enc, 3);
+            let enc_new_frame: FnEncNewFrame = vslot(bmp_enc, 10);
+            let enc_commit: FnEncCommit = vslot(bmp_enc, 11);
+            let rel_enc: FnRelease = vslot(bmp_enc, 2);
+            assert_eq!(enc_init(bmp_enc, bmp_stm, 0), S_OK);
+
+            let mut frame_enc: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                enc_new_frame(bmp_enc, &mut frame_enc, ptr::null_mut()),
+                S_OK
+            );
+            let fe_init: FnFrameInit = vslot(frame_enc, 3);
+            let fe_size: FnFrameSetSize = vslot(frame_enc, 4);
+            let fe_fmt: FnFrameSetFmt = vslot(frame_enc, 6);
+            let fe_write_px: FnFrameWritePixels = vslot(frame_enc, 10);
+            let fe_commit: FnFrameCommit = vslot(frame_enc, 12);
+            let rel_fe: FnRelease = vslot(frame_enc, 2);
+
+            assert_eq!(fe_init(frame_enc, ptr::null_mut()), S_OK);
+            assert_eq!(fe_size(frame_enc, 3, 2), S_OK);
+            let mut bgr_fmt = GUID_WIC_PIXEL_FORMAT_24BPP_BGR;
+            assert_eq!(fe_fmt(frame_enc, &mut bgr_fmt), S_OK);
+            let row0 = [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 0xAA, 0xBB, 0xCC];
+            let row1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 0xDD, 0xEE, 0xFF];
+            assert_eq!(fe_write_px(frame_enc, 1, 12, 12, row0.as_ptr()), S_OK);
+            assert_eq!(fe_write_px(frame_enc, 1, 12, 12, row1.as_ptr()), S_OK);
+            assert_eq!(fe_commit(frame_enc), S_OK);
+            assert_eq!(enc_commit(bmp_enc), S_OK);
+            assert_eq!(rel_fe(frame_enc), 0);
+            assert_eq!(rel_enc(bmp_enc), 0);
+
+            // Decode BMP back from stream
+            let mut bmp_dec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_dec_stream(factory, bmp_stm, ptr::null(), 0, &mut bmp_dec),
+                S_OK
+            );
+            let mut bmp_frame: *mut c_void = ptr::null_mut();
+            let dec_get_frame: FnGetFrame = vslot(bmp_dec, 13);
+            assert_eq!(dec_get_frame(bmp_dec, 0, &mut bmp_frame), S_OK);
+            let copy_px: FnCopyPixels = vslot(bmp_frame, 7);
+            let mut decoded_bmp = [0u8; 18];
+            assert_eq!(
+                copy_px(bmp_frame, ptr::null(), 9, 18, decoded_bmp.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(&decoded_bmp[0..9], &row0[0..9]);
+            assert_eq!(&decoded_bmp[9..18], &row1[0..9]);
+            let rel_obj: FnRelease = vslot(bmp_frame, 2);
+            assert_eq!(rel_obj(bmp_frame), 0);
+            assert_eq!(rel_obj(bmp_dec), 0);
+            let rel_stm: FnRelease = vslot(bmp_stm, 2);
+            assert_eq!(rel_stm(bmp_stm), 0);
+
+            // 2. Encode 2x2 sub-rect from 3x2 RGBA bitmap into PNG via WriteSource + Commit.
+            let src_rgba = [
+                10, 20, 30, 255, 40, 50, 60, 200, 70, 80, 90, 150, 100, 110, 120, 100, 130, 140,
+                150, 50, 160, 170, 180, 0,
+            ];
+            let mut src_bmp: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_bmp_mem(
+                    factory,
+                    3,
+                    2,
+                    &GUID_WIC_PIXEL_FORMAT_32BPP_RGBA,
+                    12,
+                    24,
+                    src_rgba.as_ptr(),
+                    &mut src_bmp,
+                ),
+                S_OK
+            );
+            let mut png_stm: *mut c_void = ptr::null_mut();
+            assert_eq!(create_stream(ptr::null_mut(), 1, &mut png_stm), S_OK);
+            let mut png_enc: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_enc(
+                    factory,
+                    &GUID_CONTAINER_FORMAT_PNG,
+                    ptr::null(),
+                    &mut png_enc
+                ),
+                S_OK
+            );
+            assert_eq!(enc_init(png_enc, png_stm, 0), S_OK);
+            let mut png_fe: *mut c_void = ptr::null_mut();
+            assert_eq!(enc_new_frame(png_enc, &mut png_fe, ptr::null_mut()), S_OK);
+            assert_eq!(fe_init(png_fe, ptr::null_mut()), S_OK);
+            let fe_write_src: FnFrameWriteSource = vslot(png_fe, 11);
+            let crop = WicRect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2,
+            };
+            assert_eq!(fe_write_src(png_fe, src_bmp, &crop), S_OK);
+            assert_eq!(fe_commit(png_fe), S_OK);
+            assert_eq!(enc_commit(png_enc), S_OK);
+            assert_eq!(rel_obj(png_fe), 0);
+            assert_eq!(rel_obj(png_enc), 0);
+            assert_eq!(rel_obj(src_bmp), 0);
+
+            let mut png_dec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_dec_stream(factory, png_stm, ptr::null(), 0, &mut png_dec),
+                S_OK
+            );
+            let mut png_cont = Guid::new(0, 0, 0, [0; 8]);
+            let get_cont: FnGetContainer = vslot(png_dec, 5);
+            assert_eq!(get_cont(png_dec, &mut png_cont), S_OK);
+            assert_eq!(png_cont, GUID_CONTAINER_FORMAT_PNG);
+            let mut png_frame: *mut c_void = ptr::null_mut();
+            assert_eq!(dec_get_frame(png_dec, 0, &mut png_frame), S_OK);
+            let get_sz: FnGetSize = vslot(png_frame, 3);
+            let (mut pw, mut ph) = (0u32, 0u32);
+            assert_eq!(get_sz(png_frame, &mut pw, &mut ph), S_OK);
+            assert_eq!((pw, ph), (2, 2));
+            let mut out_rgba = [0u8; 16];
+            assert_eq!(
+                copy_px(png_frame, ptr::null(), 8, 16, out_rgba.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(
+                out_rgba,
+                [40, 50, 60, 200, 70, 80, 90, 150, 130, 140, 150, 50, 160, 170, 180, 0]
+            );
+            assert_eq!(rel_obj(png_frame), 0);
+            assert_eq!(rel_obj(png_dec), 0);
+            assert_eq!(rel_stm(png_stm), 0);
+
+            // 3. Multi-frame GIF via IWICBitmapDecoder::GetFrameCount + GetFrame(0..2).
+            let gif_2frame: &[u8] = &[
+                // GIF89a 1x1, GCT 2 colors (Red, Blue)
+                0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80, 0, 0, 255, 0, 0, 0, 0, 255,
+                // Frame 0: index 0 (Red), min_code=2, clear(4)=100, 0=000, eoi(5)=101 -> bits 0b101_000_100 = 0x44, 0x01
+                0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0,
+                // Frame 1: index 1 (Blue), clear(4)=100, 1=001, eoi(5)=101 -> bits 0b101_001_100 = 0x4C, 0x01
+                0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0, 0x3B,
+            ];
+            let mut gif_stm: *mut c_void = ptr::null_mut();
+            assert_eq!(create_stream(ptr::null_mut(), 1, &mut gif_stm), S_OK);
+            let stm_write: unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32 =
+                vslot(gif_stm, 4);
+            let mut written = 0u32;
+            assert_eq!(
+                stm_write(
+                    gif_stm,
+                    gif_2frame.as_ptr(),
+                    gif_2frame.len() as u32,
+                    &mut written
+                ),
+                S_OK
+            );
+            let mut gif_dec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_dec_stream(factory, gif_stm, ptr::null(), 0, &mut gif_dec),
+                S_OK
+            );
+            assert_eq!(rel_stm(gif_stm), 0);
+
+            let mut gif_cont = Guid::new(0, 0, 0, [0; 8]);
+            assert_eq!(get_cont(gif_dec, &mut gif_cont), S_OK);
+            assert_eq!(gif_cont, GUID_CONTAINER_FORMAT_GIF);
+            let get_fc: FnGetFrameCount = vslot(gif_dec, 12);
+            let mut fcount = 0u32;
+            assert_eq!(get_fc(gif_dec, &mut fcount), S_OK);
+            assert_eq!(fcount, 2);
+
+            let mut f0: *mut c_void = ptr::null_mut();
+            let mut f1: *mut c_void = ptr::null_mut();
+            let mut f2: *mut c_void = ptr::null_mut();
+            assert_eq!(dec_get_frame(gif_dec, 0, &mut f0), S_OK);
+            assert_eq!(dec_get_frame(gif_dec, 1, &mut f1), S_OK);
+            assert_eq!(
+                dec_get_frame(gif_dec, 2, &mut f2),
+                WINCODEC_ERR_FRAMEMISSING
+            );
+            let mut px0 = [0u8; 4];
+            let mut px1 = [0u8; 4];
+            assert_eq!(copy_px(f0, ptr::null(), 4, 4, px0.as_mut_ptr()), S_OK);
+            assert_eq!(copy_px(f1, ptr::null(), 4, 4, px1.as_mut_ptr()), S_OK);
+            assert_eq!(px0, [255, 0, 0, 255]);
+            assert_eq!(px1, [0, 0, 255, 255]);
+            assert_eq!(rel_obj(f0), 0);
+            assert_eq!(rel_obj(f1), 0);
+            assert_eq!(rel_obj(gif_dec), 0);
+
+            // 4. Baseline JPEG via CreateDecoderFromStream -> GetContainerFormat == GUID_CONTAINER_FORMAT_JPEG.
+            let mut jpg_bytes = Vec::new();
+            jpg_bytes.extend_from_slice(&[0xFF, 0xD8]);
+            jpg_bytes.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+            jpg_bytes.extend_from_slice(&[1u8; 64]);
+            jpg_bytes.extend_from_slice(&[
+                0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+                0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+                0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            let mut jpg_stm: *mut c_void = ptr::null_mut();
+            assert_eq!(create_stream(ptr::null_mut(), 1, &mut jpg_stm), S_OK);
+            let mut jpg_written = 0u32;
+            assert_eq!(
+                stm_write(
+                    jpg_stm,
+                    jpg_bytes.as_ptr(),
+                    jpg_bytes.len() as u32,
+                    &mut jpg_written
+                ),
+                S_OK
+            );
+            let mut jpg_dec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_dec_stream(factory, jpg_stm, ptr::null(), 0, &mut jpg_dec),
+                S_OK
+            );
+            assert_eq!(rel_stm(jpg_stm), 0);
+            let mut jpg_cont = Guid::new(0, 0, 0, [0; 8]);
+            assert_eq!(get_cont(jpg_dec, &mut jpg_cont), S_OK);
+            assert_eq!(jpg_cont, GUID_CONTAINER_FORMAT_JPEG);
+            let mut jpg_f: *mut c_void = ptr::null_mut();
+            assert_eq!(dec_get_frame(jpg_dec, 0, &mut jpg_f), S_OK);
+            let mut jpg_px = [0u8; 64];
+            assert_eq!(
+                copy_px(jpg_f, ptr::null(), 8, 64, jpg_px.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(jpg_px, [128u8; 64]);
+            assert_eq!(rel_obj(jpg_f), 0);
+            assert_eq!(rel_obj(jpg_dec), 0);
+            assert_eq!(rel_fac(factory), 0);
+        }
+
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
     }
 }
