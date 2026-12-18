@@ -54,6 +54,16 @@ impl RawMouse {
         self.delivered.retain(|p| p.target != hwnd);
     }
 
+    // A thread can own multiple HWNDs. Match the first eligible packet in
+    // arrival order, even after the registration moved to a lower HWND.
+    pub(super) fn first_for_caller(&self, hwnd: u64) -> Option<u64> {
+        let owner = thread::current().id();
+        self.pending
+            .iter()
+            .find(|p| p.owner == owner && (hwnd == 0 || hwnd == p.target))
+            .map(|p| p.id)
+    }
+
     pub(super) fn status(&mut self, clear_changed: bool) -> u32 {
         let owner = thread::current().id();
         let mut bits = 0;

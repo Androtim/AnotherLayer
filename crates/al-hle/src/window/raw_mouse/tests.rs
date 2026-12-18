@@ -291,3 +291,30 @@ fn raw_mouse_slow_or_absent_reader_preserves_buttons_and_bounds_handles() {
         assert_eq!(rt.raw_queue_status(true), 0);
     }
 }
+
+#[test]
+fn raw_mouse_peek_and_buffer_agree_on_arrival_after_retargeting() {
+    let rt = WindowRuntime::new();
+    let (a, b) = (window(&rt), window(&rt));
+    rt.raw_pointer_focus(a, true);
+    for (n, target) in [(1, b), (2, a), (3, b)] {
+        assert!(rt.register_raw_mouse(Some((target, 0))));
+        rt.post_relative_motion(a, n * 256, 0);
+    }
+    // A later key release on A must not skip the two older mouse packets.
+    assert!(rt.post_message(a, 0x101, 0x11, 0));
+    let first = next(&rt, PM_NOREMOVE).unwrap();
+    assert_eq!(
+        rt.peek_message_a(0, WM_INPUT, 0x101, PM_NOREMOVE, &test_recorder()),
+        Some(first)
+    );
+    assert_eq!(first.hwnd, b);
+    assert_eq!(next(&rt, PM_REMOVE), Some(first));
+    assert_eq!(delta(&rt.raw_input_data(first.lparam).unwrap()), (1, 0));
+    let rest = rt.drain_raw_input(2);
+    assert_eq!(
+        rest.iter().map(|p| delta(p)).collect::<Vec<_>>(),
+        [(2, 0), (3, 0)]
+    );
+    assert!(next(&rt, PM_REMOVE).is_none());
+}

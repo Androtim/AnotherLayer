@@ -1488,13 +1488,18 @@ win64_abi_fn!(hle_register_raw_input_devices(
         // SAFETY: The caller supplies ui_num_devices 16-byte records, aligned to DWORD only.
         unsafe { base.add(i).read_unaligned() }
     }).collect();
+    let live_mouse = updates.iter().any(|device| (device.page, device.usage) == (1, 2))
+        && ui.active_windows().is_some_and(|windows| windows.accepts_raw_input());
+    if live_mouse {
+        // Present can already have dispatched motion. Route it with the old
+        // registration before taking any session or registration locks.
+        super::godot_batch3::poll_window_input();
+    }
     if !ui.register_raw_devices(&updates) {
         ui.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if updates.iter().any(|device| (device.page, device.usage) == (1, 2))
-        && ui.active_windows().is_some_and(|windows| windows.accepts_raw_input())
-    {
+    if live_mouse {
         super::godot_batch3::sync_pointer_lock();
     }
     ui.set_last_error(0);

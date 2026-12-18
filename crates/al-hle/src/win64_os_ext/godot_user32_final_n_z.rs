@@ -821,6 +821,14 @@ impl GodotUser32FinalNZState {
         if (flags & SWP_NOZORDER) == 0 {
             entry.z_order = self.z_order_seq.fetch_add(1, Ordering::AcqRel);
         }
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos
+        if flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) != 0 {
+            let visible = entry.visible;
+            drop(windows);
+            if let Some(runtime) = self.windows() {
+                runtime.set_visibility(hwnd, visible);
+            }
+        }
     }
 
     /// Cleans up per-HWND touch, affinity, region, DPI, geometry, and DC entries on destroy.
@@ -3329,6 +3337,12 @@ mod tests {
             st.window_from_point(Point { x: 450, y: 450 }),
             child_id as usize as *mut c_void
         );
+
+        let keep = SWP_NOMOVE | SWP_NOSIZE;
+        st.note_window_pos(child_id, 0, 0, 0, 0, keep | SWP_HIDEWINDOW);
+        assert!(!windows.window_state(child_id).unwrap().visible);
+        st.note_window_pos(child_id, 0, 0, 0, 0, keep | SWP_SHOWWINDOW);
+        assert!(windows.window_state(child_id).unwrap().visible);
 
         let _ = windows.show_window(child_id, SW_HIDE, &rec);
         st.note_window_visibility(child_id, false);

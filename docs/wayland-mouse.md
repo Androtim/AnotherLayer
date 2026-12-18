@@ -63,3 +63,10 @@ can be lost. If all slots fill, a button transition falls back to a classic
 message. The bridge also keeps the last 128 removed packets that still await
 cleanup. These limits prevent an idle reader from accumulating raw input
 without bound. The limits and the foreground restriction are project choices.
+
+When the application changes its registration, the bridge first delivers input
+that the previous Present collected. Hiding or minimizing the window cancels
+the lock. If the Wayland socket cannot send the release, the client waits up
+to 50 ms for write access. If that fails, it shuts down this window's Wayland
+connection so the compositor can release the pointer even if the guest stops
+polling. This can close the window.
