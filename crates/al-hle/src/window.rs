@@ -523,8 +523,11 @@ impl WindowRuntime {
                     break;
                 }
             }
-            if let Some(msg) = picked.filter(|m| remove && system_input(m.message, m.lparam)) {
-                windows.raw.remove(msg.lparam);
+            if let Some(msg) = picked.filter(|m| system_input(m.message, m.lparam)) {
+                windows.raw.status(true);
+                if remove {
+                    windows.raw.remove(msg.lparam);
+                }
             }
             picked
         };

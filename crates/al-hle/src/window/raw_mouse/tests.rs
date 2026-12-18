@@ -136,6 +136,8 @@ fn raw_mouse_target_thread_owns_removed_handles() {
         let msg = recv.recv_timeout(timeout).unwrap();
         assert!(next(&rt, PM_REMOVE).is_none());
         assert!(rt.raw_input_data(msg.lparam).is_none());
+        assert!(rt.drain_raw_input(1).is_empty());
+        assert_eq!(rt.raw_queue_status(true), 0);
         rt.finish_raw_input(msg.hwnd, msg.lparam);
         ack.send(()).unwrap();
     }
@@ -170,4 +172,122 @@ fn raw_mouse_guest_switch_invalidates_handles_and_remainders() {
     assert!(next(&rt, PM_REMOVE).is_none());
     rt.post_relative_motion(h, 192, 0);
     assert_ne!(next(&rt, PM_REMOVE).unwrap().lparam, msg.lparam);
+}
+
+#[test]
+fn raw_mouse_mixed_reads_preserve_other_messages_and_window_order() {
+    let rt = WindowRuntime::new();
+    let (a, b) = (window(&rt), window(&rt));
+    rt.raw_pointer_focus(a, true);
+    assert!(rt.register_raw_mouse(Some((0, 0))));
+    rt.post_relative_motion(a, 256, -256);
+    let first = next(&rt, PM_NOREMOVE).unwrap();
+    assert_eq!(next(&rt, PM_NOREMOVE), Some(first));
+    assert!(!rt.post_message(a, WM_INPUT, 0, first.lparam));
+    assert!(rt.post_message(a, 0x401, 0, first.lparam));
+    assert!(rt.post_message(a, WM_INPUT, 0, 9));
+    assert!(rt.register_raw_mouse(Some((b, 0))));
+    rt.post_relative_motion(a, 512, -512);
+    assert!(rt.register_raw_mouse(Some((a, 0))));
+    rt.post_relative_motion(a, 768, -768);
+    assert_eq!(next(&rt, PM_REMOVE), Some(first));
+    let buffer = rt.drain_raw_input(2);
+    assert_eq!(
+        buffer.iter().map(|b| delta(b)).collect::<Vec<_>>(),
+        [(2, -2), (3, -3)]
+    );
+    assert_eq!(delta(&rt.raw_input_data(first.lparam).unwrap()), (1, -1));
+    assert_eq!(rt.raw_queue_status(true), 0);
+    assert_eq!(next(&rt, PM_REMOVE).unwrap().lparam, 9);
+    assert_eq!(
+        rt.peek_message_a(0, 0x401, 0x401, PM_REMOVE, &test_recorder())
+            .unwrap()
+            .lparam,
+        first.lparam
+    );
+    assert!(next(&rt, PM_REMOVE).is_none());
+    rt.finish_raw_input(a, first.lparam);
+    assert!(rt.raw_input_data(first.lparam).is_none());
+}
+
+#[test]
+fn raw_mouse_buttons_wheels_and_legacy_fallback() {
+    let rt = WindowRuntime::new();
+    let h = window(&rt);
+    for legacy in [0, RIDEV_NOLEGACY] {
+        assert!(rt.register_raw_mouse(Some((h, legacy))));
+        rt.raw_pointer_focus(h, false);
+        assert!(!rt.route_mouse_message(h, 0x201, 0));
+        rt.raw_pointer_focus(h, true);
+        assert_eq!(rt.route_mouse_message(h, 0x200, 0), legacy != 0);
+        for (msg, flag, value) in [
+            (0x201, 1, 0),
+            (0x202, 2, 0),
+            (0x204, 4, 0),
+            (0x205, 8, 0),
+            (0x207, 16, 0),
+            (0x208, 32, 0),
+            (0x20a, 1024, -120),
+            (0x20e, 2048, 60),
+        ] {
+            assert_eq!(
+                rt.route_mouse_message(h, msg, ((value as u32) << 16) | 9),
+                legacy != 0
+            );
+            let batch = rt.drain_raw_input(2);
+            assert_eq!(batch.len(), 1);
+            let pkt = batch[0];
+            assert_eq!(u16::from_le_bytes(pkt[28..30].try_into().unwrap()), flag);
+            assert_eq!(i16::from_le_bytes(pkt[30..32].try_into().unwrap()), value);
+            assert_eq!(&pkt[32..], &[0; 16]);
+        }
+    }
+}
+
+#[test]
+fn raw_mouse_slow_or_absent_reader_preserves_buttons_and_bounds_handles() {
+    for slow in [false, true] {
+        let rt = WindowRuntime::new();
+        let h = window(&rt);
+        assert!(rt.register_raw_mouse(Some((h, RIDEV_NOLEGACY))));
+        rt.raw_pointer_focus(h, true);
+        let rec = test_recorder();
+        let initial = rt.window_state(h).unwrap().pending_messages;
+        let mut buttons = Vec::new();
+        let mut handles = Vec::new();
+        let mut read = || {
+            let msg = rt.peek_message_a(h, WM_INPUT, WM_INPUT, PM_REMOVE, &rec)?;
+            let bytes = rt.raw_input_data(msg.lparam).unwrap();
+            handles.push(msg.lparam);
+            if bytes[28] != 0 {
+                buttons.push(bytes[28]);
+            } else {
+                assert!(matches!(delta(&bytes), (1, -1) | (-1, 1)));
+            }
+            Some(())
+        };
+        for i in 0..10_000 {
+            let dx = if i % 2 == 0 { 256 } else { -256 };
+            rt.post_relative_motion(h, dx, -dx);
+            if i == 5000 || i == 9000 {
+                assert!(rt.route_mouse_message(h, if i == 5000 { 0x201 } else { 0x202 }, 0));
+            }
+            if slow && i % 10 == 0 {
+                read().unwrap();
+            }
+        }
+        let pending = rt.window_state(h).unwrap().pending_messages - initial;
+        assert!(pending <= MAX_PENDING);
+        while read().is_some() {}
+        assert_eq!(buttons, [1, 2]);
+        assert!(handles.len() > MAX_DELIVERED);
+        assert_eq!(
+            handles
+                .into_iter()
+                .filter(|&id| rt.raw_input_data(id).is_some())
+                .count(),
+            MAX_DELIVERED
+        );
+        assert_eq!(rt.raw_queue_status(true), 0);
+    }
 }

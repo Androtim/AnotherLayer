@@ -3442,6 +3442,24 @@ win64_abi_fn!(hle_get_message_pos() -> u32 {
     ((u32::from(y as i16 as u16)) << 16) | u32::from(x as i16 as u16)
 });
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getqueuestatus
+pub(crate) const QS_RAWINPUT: u32 = 0x0400;
+
+impl Sdl3RaylibWgpuState {
+    fn queue_status(&self, flags: u32, pending: bool) -> u32 {
+        // Other queue classes retain the existing coarse pending-message hint.
+        let ready = if pending { flags & 0x00ff } else { 0 };
+        let mut status = (ready << 16) | ready;
+        if flags & QS_RAWINPUT != 0 {
+            if let Some(windows) = self.windows().filter(|w| w.accepts_raw_input()) {
+                super::godot_batch3::poll_window_input();
+                status |= windows.raw_queue_status(true);
+            }
+        }
+        status
+    }
+}
+
 win64_abi_fn!(hle_get_queue_status(flags: u32) -> u32 {
     default_os_ext().sdl3_raylib_wgpu.record_call(
         USER32_DLL,
@@ -3449,11 +3467,7 @@ win64_abi_fn!(hle_get_queue_status(flags: u32) -> u32 {
         HleCallDisposition::Handled,
     );
     let pending = active_hooks().is_some_and(|h| (h.has_pending_messages)());
-    if !pending {
-        return 0;
-    }
-    let ready = flags & 0x04FF;
-    (ready << 16) | ready
+    default_os_ext().sdl3_raylib_wgpu.queue_status(flags, pending)
 });
 
 win64_abi_fn!(hle_wait_message() -> i32 {
@@ -3767,6 +3781,36 @@ mod tests {
     use super::*;
     use crate::resolver::{classify_import, resolve_ordinal_symbol};
     use al_loader::ImportSymbol;
+
+    #[test]
+    fn raw_queue_status_ignores_paint_and_reports_new_input_once() {
+        use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+        let st = Sdl3RaylibWgpuState::new();
+        let windows = Arc::new(WindowRuntime::new());
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "raw-queue-status",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let hwnd = windows
+            .create_window_ex(true, Default::default(), &recorder)
+            .unwrap();
+        st.attach_windows(Arc::clone(&windows));
+        assert_eq!(st.queue_status(QS_RAWINPUT, true), 0);
+        assert!(windows.register_raw_mouse(Some((0, 0))));
+        windows.raw_pointer_focus(hwnd, true);
+        windows.post_relative_motion(hwnd, 256, 0);
+        let current = QS_RAWINPUT << 16;
+        assert_eq!(st.queue_status(QS_RAWINPUT, false), current | QS_RAWINPUT);
+        assert_eq!(st.queue_status(QS_RAWINPUT, false), current);
+        windows.post_relative_motion(hwnd, 256, 0);
+        assert_eq!(st.queue_status(QS_RAWINPUT, true), current | QS_RAWINPUT);
+        assert_eq!(windows.drain_raw_input(2).len(), 2);
+        assert_eq!(st.queue_status(QS_RAWINPUT, true), 0);
+    }
 
     #[test]
     fn all_87_exports_and_oleaut32_ordinal_6_resolve_and_classify() {

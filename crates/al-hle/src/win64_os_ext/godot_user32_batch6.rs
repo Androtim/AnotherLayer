@@ -5,6 +5,8 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/
 
+use super::engine_ui_sys::{raw_buffer_valid, RAW_HEADER_SIZE};
+use super::sdl3_raylib_wgpu::QS_RAWINPUT;
 use super::{
     default_os_ext, read_wstr_bounded, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
@@ -630,6 +632,10 @@ impl GodotUser32Batch6State {
 
     /// Detaches runtime-scoped hooks when guest execution exits.
     pub fn detach_runtime_hooks(&self) {
+        self.raw_input_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         *self
             .attached_windows
             .write()
@@ -1562,10 +1568,54 @@ impl GodotUser32Batch6State {
         cb_size_header: u32,
     ) -> u32 {
         self.record_call("GetRawInputBuffer", HleCallDisposition::Handled);
-        if !is_valid_guest_ptr(pcb_size) || cb_size_header != 24 {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer
+        if !raw_buffer_valid(pcb_size, 4) || cb_size_header != RAW_HEADER_SIZE {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return u32::MAX;
         }
+        if let Some(windows) = self.windows() {
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinput
+            // Each Win64 mouse record is 48 bytes and already has eight-byte stride alignment.
+            const STRIDE: usize = 48;
+            let capacity = if p_data.is_null() {
+                0
+            } else {
+                // SAFETY: For data calls the caller supplies an initialized UINT.
+                let cap = unsafe { pcb_size.read_unaligned() } as usize;
+                if !raw_buffer_valid(p_data, cap) {
+                    self.set_last_error(ERROR_INVALID_PARAMETER);
+                    return u32::MAX;
+                }
+                cap
+            };
+            if windows.accepts_raw_input() {
+                super::godot_batch3::poll_window_input();
+            }
+            if capacity < STRIDE {
+                let pending = windows.raw_queue_status(false) & (QS_RAWINPUT << 16) != 0;
+                let needed = if pending { STRIDE as u32 } else { 0 };
+                // SAFETY: The caller supplies one writable UINT even for a size query.
+                unsafe { pcb_size.write_unaligned(needed) };
+                if !p_data.is_null() && pending {
+                    self.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                    return u32::MAX;
+                }
+                self.set_last_error(0);
+                return 0;
+            }
+            let packets = windows.drain_raw_input(capacity / STRIDE);
+            let written = std::mem::size_of_val(packets.as_slice());
+            // SAFETY: The queue returns at most capacity / STRIDE complete packets.
+            // Their contiguous snapshot is separate from the caller's writable buffer and UINT.
+            unsafe {
+                ptr::copy_nonoverlapping(packets.as_ptr().cast::<u8>(), p_data.cast(), written);
+                pcb_size.write_unaligned(written as u32);
+            }
+            self.set_last_error(0);
+            return packets.len() as u32;
+        }
+
+        // Synthetic packets are available only in the standalone harness.
         let mut queue = self
             .raw_input_buffer
             .lock()
@@ -2856,6 +2906,59 @@ mod tests {
                 st.display_config_get_device_info((&raw mut sdr.header).cast()),
                 ERROR_INSUFFICIENT_BUFFER as i32
             );
+        }
+    }
+
+    #[test]
+    fn raw_buffer_reads_only_complete_packets_in_queue_order() {
+        let st = GodotUser32Batch6State::new();
+        let windows = Arc::new(WindowRuntime::new());
+        let recorder = test_recorder();
+        let hwnd = windows
+            .create_window_ex(true, Default::default(), &recorder)
+            .unwrap();
+        st.attach_windows(Arc::clone(&windows));
+        assert!(windows.register_raw_mouse(Some((0, 0))));
+        windows.raw_pointer_focus(hwnd, true);
+        for n in 1..=3 {
+            windows.post_relative_motion(hwnd, n * 256, -n * 256);
+        }
+        let mut size = 0;
+        let mut bytes = [u32::MAX; 26];
+        // SAFETY: size is writable. Each data call offers at most the array length.
+        unsafe {
+            assert_eq!(st.get_raw_input_buffer(ptr::null_mut(), &mut size, 24), 0);
+            assert_eq!(size, 48);
+            size -= 1;
+            assert_eq!(
+                st.get_raw_input_buffer(bytes.as_mut_ptr().cast(), &mut size, 24),
+                u32::MAX
+            );
+            assert_eq!(st.last_error(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(size, 48);
+            assert_eq!(bytes, [u32::MAX; 26]);
+            size = 104;
+            assert_eq!(
+                st.get_raw_input_buffer(bytes.as_mut_ptr().cast(), &mut size, 24),
+                2
+            );
+            assert_eq!(size, 96);
+            assert_eq!((bytes[9], bytes[10] as i32), (1, -1));
+            assert_eq!((bytes[21], bytes[22] as i32), (2, -2));
+            assert_eq!(bytes[24..], [u32::MAX; 2]);
+            bytes.fill(u32::MAX);
+            assert_eq!(
+                st.get_raw_input_buffer(bytes.as_mut_ptr().cast(), &mut size, 24),
+                1
+            );
+            assert_eq!(size, 48);
+            assert_eq!((bytes[9], bytes[10] as i32), (3, -3));
+            assert_eq!(bytes[12..], [u32::MAX; 14]);
+            assert_eq!(
+                st.get_raw_input_buffer(bytes.as_mut_ptr().cast(), &mut size, 24),
+                0
+            );
+            assert_eq!(size, 0);
         }
     }
 
