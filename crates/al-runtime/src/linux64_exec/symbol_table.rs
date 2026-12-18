@@ -2805,4 +2805,18 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "_ldclass"),
     ("ucrtbase.dll", "_fdsign"),
     ("ucrtbase.dll", "_ldsign"),
+    // Entry #190: cli_batch16_ext (static-web-server, nats)
+    ("advapi32.dll", "CreateServiceW"),
+    ("advapi32.dll", "OpenServiceW"),
+    ("advapi32.dll", "DeleteService"),
+    ("advapi32.dll", "ChangeServiceConfig2W"),
+    ("advapi32.dll", "ControlService"),
+    ("advapi32.dll", "QueryServiceStatusEx"),
+    ("advapi32.dll", "RegisterServiceCtrlHandlerExW"),
+    ("advapi32.dll", "SetServiceStatus"),
+    ("advapi32.dll", "StartServiceCtrlDispatcherW"),
+    ("pdh.dll", "PdhOpenQuery"),
+    ("pdh.dll", "PdhAddCounterW"),
+    ("pdh.dll", "PdhGetFormattedCounterArrayW"),
+    ("ncrypt.dll", "NCryptSignHash"),
 ];

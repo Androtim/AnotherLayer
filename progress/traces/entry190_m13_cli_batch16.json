@@ -1,0 +1,363 @@
+{
+  "entry": 190,
+  "date": "2026-12-18",
+  "milestone": "M12/M13",
+  "branch": "entry190-m13-cli-batch16",
+  "title": "CLI Batch 16 (27 New Live Linux Binaries -> 155 Unique Tools) & Sandboxed SCM/PDH/NCrypt Exports",
+  "summary": "Added cli_batch16_ext.rs closing 13 Win64 OS exports across advapi32.dll (9 sandboxed Service Control Manager functions plus chained CloseServiceHandle), pdh.dll (PdhOpenQuery, PdhAddCounterW, PdhGetFormattedCounterArrayW sharing cli_batch3_ext handle tables), and ncrypt.dll (NCryptSignHash returning NTE_NOT_SUPPORTED offline). Verified 27 genuinely new, strictly permissive (MIT/Apache-2.0) unmodified Windows x86_64 CLI tools running live natively on WSL Ubuntu (al-run --no-gpu) with exit_code=0, 0 HLE errors, and 0 W^X violations, raising the deduplicated live Linux total from 128 to 155 unique tools with zero overlap.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/win64_os_ext/{cli_batch16_ext.rs,mod.rs}",
+      "description": "Added cli_batch16_ext closing advapi32.dll CreateServiceW, OpenServiceW, DeleteService, ChangeServiceConfig2W, ControlService, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW (returning ERROR_FAILED_SERVICE_CONTROLLER_CONNECT in console mode), and chained CloseServiceHandle (delegating SCM handles to cli_batch15_ext); pdh.dll PdhOpenQuery, PdhAddCounterW, and PdhGetFormattedCounterArrayW (sharing cli_batch3_ext query/counter tables); and ncrypt.dll NCryptSignHash (returning NTE_NOT_SUPPORTED offline)."
+    },
+    {
+      "area": "crates/al-runtime/src/{linux64_exec.rs,linux64_exec/symbol_table.rs,linux64_exec/tests.rs}",
+      "description": "Registered all 12 new Entry #190 exports in PRE_EMIT_HLE_CATALOG, wired cli_batch16_ext.reset() into Linux guest session setup/teardown, and added entry190_cli_batch16_hle_catalog_resolves_all_exports_and_thunks."
+    }
+  ],
+  "deduplication_audit": {
+    "prior_deduplicated_live_count": 128,
+    "prior_side_entries_excluded": [
+      "eza",
+      "gofmt",
+      "htmlq",
+      "layerbench",
+      "miniserve"
+    ],
+    "batch16_unique_count": 27,
+    "overlap_with_prior_128_or_side_5": 0,
+    "note": "Cross-checked every Batch 16 binary name (case-insensitive, stripping .exe) against all 128 verified tools in Entries #124-#185 and the 5 side/additional entries (eza, gofmt, htmlq, layerbench, miniserve). Zero duplicates."
+  },
+  "notable_followup_gaps": [
+    {
+      "binary": "hurl.exe",
+      "version": "8.1.0",
+      "license": "Apache-2.0",
+      "note": "Bundled companion DLLs (libxml2.dll, libcurl.dll) are not yet loaded from the executable directory on Linux; deferred as a companion-DLL loader milestone item."
+    }
+  ],
+  "cli_batch16_live_linux": {
+    "previous_deduplicated_live_count": 128,
+    "newly_verified_count": 27,
+    "overlap_with_prior_batches": 0,
+    "total_deduplicated_live_count": 155,
+    "binaries": [
+      {
+        "name": "act.exe",
+        "version": "v0.2.99",
+        "license": "MIT",
+        "repo_url": "https://github.com/nektos/act",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 346.43
+      },
+      {
+        "name": "anew.exe",
+        "version": "v0.1.1",
+        "license": "MIT",
+        "repo_url": "https://github.com/tomnomnom/anew",
+        "args": "(stdin)",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 21.45
+      },
+      {
+        "name": "argc.exe",
+        "version": "v1.25.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/sigoden/argc",
+        "args": "--argc-version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 32.02
+      },
+      {
+        "name": "bore.exe",
+        "version": "v0.6.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/ekzhang/bore",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 53.13
+      },
+      {
+        "name": "cargo-hack.exe",
+        "version": "v0.6.48",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/taiki-e/cargo-hack",
+        "args": "hack --version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 64.56
+      },
+      {
+        "name": "cargo-insta.exe",
+        "version": "1.49.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/mitsuhiko/insta",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 164.6
+      },
+      {
+        "name": "cog.exe",
+        "version": "7.0.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/cocogitto/cocogitto",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 162.77
+      },
+      {
+        "name": "diskus.exe",
+        "version": "v0.9.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/sharkdp/diskus",
+        "args": ".",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 59.78
+      },
+      {
+        "name": "dufs.exe",
+        "version": "v0.47.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/sigoden/dufs",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 94.91
+      },
+      {
+        "name": "gleam.exe",
+        "version": "v1.19.2",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/gleam-lang/gleam",
+        "args": "format --check sample.gleam",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 547.19
+      },
+      {
+        "name": "jsonnet.exe",
+        "version": "v0.22.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/google/go-jsonnet",
+        "args": "-e \"local x = 21; { answer: x * 2 }\"",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 86.91
+      },
+      {
+        "name": "kubecolor.exe",
+        "version": "v0.9.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/kubecolor/kubecolor",
+        "args": "--kubecolor-version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 131.87
+      },
+      {
+        "name": "kubeconform.exe",
+        "version": "v0.8.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/yannh/kubeconform",
+        "args": "-v",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 176.33
+      },
+      {
+        "name": "nats.exe",
+        "version": "v0.5.2",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/nats-io/natscli",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 432.32
+      },
+      {
+        "name": "numbat.exe",
+        "version": "v1.24.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/sharkdp/numbat",
+        "args": "-e \"3 km + 500 m to m\"",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 1308.86
+      },
+      {
+        "name": "oxipng.exe",
+        "version": "v10.2.1",
+        "license": "MIT",
+        "repo_url": "https://github.com/shssoichiro/oxipng",
+        "args": "-q --out tiny_opt.png tiny.png",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 50.77
+      },
+      {
+        "name": "pinact.exe",
+        "version": "v5.0.2",
+        "license": "MIT",
+        "repo_url": "https://github.com/suzuki-shunsuke/pinact",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 236.62
+      },
+      {
+        "name": "pluto.exe",
+        "version": "v5.24.7",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/FairwindsOps/pluto",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 505.78
+      },
+      {
+        "name": "protolint.exe",
+        "version": "v0.60.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/yoheimuta/protolint",
+        "args": "lint sample.proto",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 235.65
+      },
+      {
+        "name": "revive.exe",
+        "version": "v1.17.1",
+        "license": "MIT",
+        "repo_url": "https://github.com/mgechev/revive",
+        "args": "sample.go",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 182.61
+      },
+      {
+        "name": "sqlc.exe",
+        "version": "v1.31.1",
+        "license": "MIT",
+        "repo_url": "https://github.com/sqlc-dev/sqlc",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 632.69
+      },
+      {
+        "name": "static-web-server.exe",
+        "version": "v2.44.4",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/static-web-server/static-web-server",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 169.7
+      },
+      {
+        "name": "tv.exe",
+        "version": "0.15.9",
+        "license": "MIT",
+        "repo_url": "https://github.com/alexpasmantier/television",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 230.38
+      },
+      {
+        "name": "usage.exe",
+        "version": "v7.6.1",
+        "license": "MIT",
+        "repo_url": "https://github.com/jdx/usage",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 265.41
+      },
+      {
+        "name": "vivid.exe",
+        "version": "v0.11.1",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/sharkdp/vivid",
+        "args": "generate molokai",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 117.16
+      },
+      {
+        "name": "yamlfmt.exe",
+        "version": "v0.21.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/google/yamlfmt",
+        "args": "-dry -in",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 89.32
+      },
+      {
+        "name": "zizmor.exe",
+        "version": "v1.33.1",
+        "license": "MIT",
+        "repo_url": "https://github.com/woodruffw/zizmor",
+        "args": "--no-online-audits --offline --min-severity high workflow.yml",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 863.07
+      }
+    ]
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_cli_batch16": "2 passed, 0 failed",
+      "test_al_hle_lib_single_thread": "453 passed, 0 failed",
+      "test_al_hle_lib_note": "Pre-existing parallel race observed in untouched godot_kernel32_batch6::tests::win64_abi_dispatch_roundtrip_via_lookup_export; passes cleanly with --test-threads=1.",
+      "test_al_runtime_lib": "63 passed, 0 failed, 1 ignored",
+      "xtask_policy": "PASS",
+      "xtask_devlog_check": "PASS"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "490 passed, 0 failed",
+      "test_al_runtime_lib": "140 passed, 0 failed, 2 ignored",
+      "live_cli16_binaries": "27/27 exit_code=0, wx_violations=0, hle_errors=0"
+    }
+  }
+}

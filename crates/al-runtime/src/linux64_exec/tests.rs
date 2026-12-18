@@ -7799,3 +7799,23 @@ fn entry188_dwrite_hle_catalog_resolves_to_dwrite_com() {
         Some(al_hle::dwrite_com::hle_dwrite_create_factory as *const () as usize as u64)
     );
 }
+
+#[test]
+fn entry190_cli_batch16_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("advapi32.dll", "CreateServiceW"),
+        ("advapi32.dll", "OpenServiceW"),
+        ("advapi32.dll", "DeleteService"),
+        ("advapi32.dll", "ChangeServiceConfig2W"),
+        ("advapi32.dll", "ControlService"),
+        ("advapi32.dll", "QueryServiceStatusEx"),
+        ("advapi32.dll", "RegisterServiceCtrlHandlerExW"),
+        ("advapi32.dll", "SetServiceStatus"),
+        ("advapi32.dll", "StartServiceCtrlDispatcherW"),
+        ("advapi32.dll", "CloseServiceHandle"),
+        ("pdh.dll", "PdhOpenQuery"),
+        ("pdh.dll", "PdhAddCounterW"),
+        ("pdh.dll", "PdhGetFormattedCounterArrayW"),
+        ("ncrypt.dll", "NCryptSignHash"),
+    ]);
+}
