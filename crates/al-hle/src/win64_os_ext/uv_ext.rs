@@ -538,7 +538,7 @@ fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
     !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
 }
 
-fn strip_nt_or_dos_prefix(raw: &str) -> &str {
+pub(super) fn strip_nt_or_dos_prefix(raw: &str) -> &str {
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with(r"\??\") || lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
         let rest = &raw[4..];
@@ -554,7 +554,7 @@ fn strip_nt_or_dos_prefix(raw: &str) -> &str {
     raw
 }
 
-fn win32_err_to_ntstatus(err: u32) -> i32 {
+pub(super) fn win32_err_to_ntstatus(err: u32) -> i32 {
     match err {
         ERROR_SUCCESS => NTSTATUS_SUCCESS,
         ERROR_FILE_NOT_FOUND => STATUS_OBJECT_NAME_NOT_FOUND_NT,
@@ -589,7 +589,7 @@ fn nt_disp_to_win32(nt_disp: u32) -> Option<(u32, usize)> {
     }
 }
 
-unsafe fn read_unicode_string(us_ptr: *const UnicodeString) -> Option<String> {
+pub(super) unsafe fn read_unicode_string(us_ptr: *const UnicodeString) -> Option<String> {
     if !is_valid_guest_ptr(us_ptr) {
         return None;
     }
@@ -610,7 +610,7 @@ unsafe fn read_unicode_string(us_ptr: *const UnicodeString) -> Option<String> {
     Some(String::from_utf16_lossy(slice))
 }
 
-unsafe fn write_io_status_block(iosb: *mut IoStatusBlock, status: i32, info: usize) {
+pub(super) unsafe fn write_io_status_block(iosb: *mut IoStatusBlock, status: i32, info: usize) {
     if is_valid_guest_mut_ptr(iosb) {
         // SAFETY: Validated writable `IO_STATUS_BLOCK`.
         unsafe {

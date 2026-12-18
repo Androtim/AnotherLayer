@@ -3018,21 +3018,39 @@ gfinal_abi_fn!(pub hle_ws2_getaddrinfo(
         (h.ai_flags, h.ai_family, h.ai_socktype)
     };
 
+    resolve_addrinfo_common(
+        node_str.as_deref(),
+        svc_str.as_deref(),
+        ai_flags,
+        af_hint,
+        sock_type_hint,
+        false,
+        pp_result,
+    )
+});
+
+/// Shared `getaddrinfo` / `GetAddrInfoW` builder storing tracked blocks in `addrinfo_lists`.
+pub(super) fn resolve_addrinfo_common(
+    node_str: Option<&str>,
+    svc_str: Option<&str>,
+    ai_flags: i32,
+    af_hint: i32,
+    sock_type_hint: i32,
+    wide_canon: bool,
+    pp_result: *mut *mut AddrInfoA,
+) -> i32 {
+    let st = &default_os_ext().godot_msvcrt_gdi_final;
     let entries = if let Some(hooks) = active_hooks() {
-        (hooks.winsock_getaddrinfo)(node_str.as_deref(), svc_str.as_deref(), af_hint, sock_type_hint)
+        (hooks.winsock_getaddrinfo)(node_str, svc_str, af_hint, sock_type_hint)
     } else {
         let guard = st
             .attached_recorder
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rec = guard.as_deref().unwrap_or(&st.fallback_recorder);
-        let res = st.standalone_winsock.getaddrinfo(
-            node_str.as_deref(),
-            svc_str.as_deref(),
-            af_hint,
-            sock_type_hint,
-            rec,
-        );
+        let res =
+            st.standalone_winsock
+                .getaddrinfo(node_str, svc_str, af_hint, sock_type_hint, rec);
         st.wsa_last_error
             .store(st.standalone_winsock.get_last_error(), Ordering::Release);
         res
@@ -3083,9 +3101,18 @@ gfinal_abi_fn!(pub hle_ws2_getaddrinfo(
         unsafe { ptr::copy_nonoverlapping(sa_bytes.as_ptr(), sa_raw, sa_bytes.len()) };
 
         let canon_ptr = if idx == 0 && (ai_flags & AI_CANONNAME) != 0 {
-            let mut cbytes = item.canon_name.into_bytes();
-            cbytes.push(0);
-            let Ok(clayout) = Layout::from_size_align(cbytes.len(), 1) else {
+            let (cbytes, align) = if wide_canon {
+                let mut wide = Vec::with_capacity((item.canon_name.len() + 1) * 2);
+                for u in item.canon_name.encode_utf16().chain(std::iter::once(0)) {
+                    wide.extend_from_slice(&u.to_le_bytes());
+                }
+                (wide, 2usize)
+            } else {
+                let mut bytes = item.canon_name.into_bytes();
+                bytes.push(0);
+                (bytes, 1usize)
+            };
+            let Ok(clayout) = Layout::from_size_align(cbytes.len(), align) else {
                 free_owned_blocks(owned_blocks);
                 st.set_wsa_error(WSAEINVAL);
                 return WSAEINVAL;
@@ -3138,7 +3165,7 @@ gfinal_abi_fn!(pub hle_ws2_getaddrinfo(
     unsafe { ptr::write_unaligned(pp_result, head) };
     st.set_wsa_error(WSA_SUCCESS);
     WSA_SUCCESS
-});
+}
 
 gfinal_abi_fn!(pub hle_ws2_freeaddrinfo(p_addr_info: *mut AddrInfoA) -> () {
     let st = &default_os_ext().godot_msvcrt_gdi_final;
