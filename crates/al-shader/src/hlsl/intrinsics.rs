@@ -3032,7 +3032,7 @@ pub(crate) fn eval_builtin_call(
             let v = l.eval_expr(&args[0])?;
             let (ft, _) = float_or_vec_ty(&v)
                 .ok_or_else(|| l.err(span, "X3017", "derivative intrinsic expects float/vector"))?;
-            if l.target != super::ShaderTarget::Pixel {
+            if l.target.stage != super::ShaderStageKind::Pixel {
                 l.free_val(&v);
                 return Ok(l.make_zero_val(&ft));
             }
@@ -3080,11 +3080,11 @@ fn resolve_resource_by_expr(
     l: &mut Lowerer<'_>,
     expr: &Expr,
     span: Span,
-) -> Result<(Ty, u32), HlslCompileError> {
+) -> Result<(Ty, u32, u32), HlslCompileError> {
     if let ExprKind::Ident(name) = &expr.kind {
         if let Some(res) = l.resources.get(name).cloned() {
             l.used_resources.insert(name.clone());
-            return Ok((res.ty, res.slot));
+            return Ok((res.ty, res.slot, res.sym_id));
         }
     }
     Err(l.err(
@@ -3101,7 +3101,7 @@ pub(crate) fn eval_method_call(
     args: &[Expr],
     span: Span,
 ) -> Result<Val, HlslCompileError> {
-    let (res_ty, t_slot) = resolve_resource_by_expr(l, obj, span)?;
+    let (res_ty, t_slot, t_sym_id) = resolve_resource_by_expr(l, obj, span)?;
     match res_ty {
         Ty::Texture2D(_) => match method {
             "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
@@ -3113,7 +3113,7 @@ pub(crate) fn eval_method_call(
                         format!("`Texture2D.{method}` requires >= 2 args"),
                     ));
                 }
-                let (_, s_slot) = resolve_resource_by_expr(l, &args[0], span)?;
+                let (_, s_slot, s_sym_id) = resolve_resource_by_expr(l, &args[0], span)?;
                 let uv_v = l.eval_expr(&args[1])?;
                 let f2 = l.cast_val(&uv_v, &Ty::Vec(ScalarTy::Float, 2), span)?;
                 l.free_val(&uv_v);
@@ -3128,8 +3128,8 @@ pub(crate) fn eval_method_call(
                             &[
                                 Op::dst_r(dst, 0xF),
                                 Op::src_r(f2.regs[0], [0, 1, 0, 0]),
-                                Op::res_t(t_slot, [0, 1, 2, 3]),
-                                Op::sampler(s_slot),
+                                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                                l.op_s(s_sym_id, s_slot),
                             ],
                         );
                     }
@@ -3156,8 +3156,8 @@ pub(crate) fn eval_method_call(
                             &[
                                 Op::dst_r(dst, 0xF),
                                 Op::src_r(f2.regs[0], [0, 1, 0, 0]),
-                                Op::res_t(t_slot, [0, 1, 2, 3]),
-                                Op::sampler(s_slot),
+                                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                                l.op_s(s_sym_id, s_slot),
                                 Op::src_r(ddx_f2.regs[0], [0, 1, 0, 0]),
                                 Op::src_r(ddy_f2.regs[0], [0, 1, 0, 0]),
                             ],
@@ -3189,8 +3189,8 @@ pub(crate) fn eval_method_call(
                             &[
                                 Op::dst_r(dst, mask),
                                 Op::src_r(f2.regs[0], [0, 1, 0, 0]),
-                                Op::res_t(t_slot, [0, 1, 2, 3]),
-                                Op::sampler(s_slot),
+                                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                                l.op_s(s_sym_id, s_slot),
                                 Op::src_r(f1.regs[0], [0, 0, 0, 0]),
                             ],
                         );
@@ -3254,7 +3254,7 @@ pub(crate) fn eval_method_call(
                         false,
                         false,
                         &[
-                            Op::res_u_dst(t_slot, 0x1),
+                            l.op_u_dst(t_sym_id, t_slot, 0x1),
                             Op::src_r(word_idx, [0, 0, 0, 0]),
                             Op::imm1(0),
                             Op::src_r(val_u.regs[0], [0, 0, 0, 0]),
@@ -3287,9 +3287,9 @@ pub(crate) fn eval_method_call(
             };
             let dst = l.alloc_temp();
             let src_res = if rw {
-                Op::res_u_src(t_slot, [0, 1, 2, 3])
+                l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3])
             } else {
-                Op::res_t(t_slot, [0, 1, 2, 3])
+                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3])
             };
             let word_idx = l.alloc_temp();
             l.sm5.emit_body(

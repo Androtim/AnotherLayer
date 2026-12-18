@@ -28,7 +28,7 @@ pub(crate) struct Op {
     pub sel_mode: u8,       // 0 = mask, 1 = swizzle
     pub mask: u8,
     pub swizzle: [u8; 4],
-    pub indices: [u32; 2],
+    pub indices: [u32; 3],
     pub index_dim: u8,
     pub imm32: [u32; 4],
     pub neg: bool,
@@ -43,7 +43,7 @@ impl Op {
             sel_mode: 0,
             mask,
             swizzle: [0, 1, 2, 3],
-            indices: [idx, 0],
+            indices: [idx, 0, 0],
             index_dim: 1,
             imm32: [0; 4],
             neg: false,
@@ -58,7 +58,7 @@ impl Op {
             sel_mode: 1,
             mask: 0xF,
             swizzle,
-            indices: [idx, 0],
+            indices: [idx, 0, 0],
             index_dim: 1,
             imm32: [0; 4],
             neg: false,
@@ -73,7 +73,7 @@ impl Op {
             sel_mode: 0,
             mask,
             swizzle: [0, 1, 2, 3],
-            indices: [idx, 0],
+            indices: [idx, 0, 0],
             index_dim: 1,
             imm32: [0; 4],
             neg: false,
@@ -88,7 +88,7 @@ impl Op {
             sel_mode: 0,
             mask: 0x1,
             swizzle: [0, 0, 0, 0],
-            indices: [0, 0],
+            indices: [0, 0, 0],
             index_dim: 0,
             imm32: [0; 4],
             neg: false,
@@ -103,7 +103,7 @@ impl Op {
             sel_mode: 1,
             mask: 0xF,
             swizzle,
-            indices: [idx, 0],
+            indices: [idx, 0, 0],
             index_dim: 1,
             imm32: [0; 4],
             neg: false,
@@ -118,7 +118,7 @@ impl Op {
             sel_mode: 0,
             mask,
             swizzle: [0, 1, 2, 3],
-            indices: [idx, 0],
+            indices: [idx, 0, 0],
             index_dim: 1,
             imm32: [0; 4],
             neg: false,
@@ -133,8 +133,23 @@ impl Op {
             sel_mode: 1,
             mask: 0xF,
             swizzle,
-            indices: [slot, vec_idx],
+            indices: [slot, vec_idx, 0],
             index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn src_cb_sm51(sym_id: u32, slot: u32, vec_idx: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::ConstantBuffer,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [sym_id, slot, vec_idx],
+            index_dim: 3,
             imm32: [0; 4],
             neg: false,
             abs: false,
@@ -148,7 +163,7 @@ impl Op {
             sel_mode: 0,
             mask: 0xF,
             swizzle: [0, 0, 0, 0],
-            indices: [0, 0],
+            indices: [0, 0, 0],
             index_dim: 0,
             imm32: [v, v, v, v],
             neg: false,
@@ -163,7 +178,7 @@ impl Op {
             sel_mode: 1,
             mask: 0xF,
             swizzle: [0, 1, 2, 3],
-            indices: [0, 0],
+            indices: [0, 0, 0],
             index_dim: 0,
             imm32: vals,
             neg: false,
@@ -182,7 +197,7 @@ impl Op {
             sel_mode: 0,
             mask: 0,
             swizzle: [0; 4],
-            indices: [0, 0],
+            indices: [0, 0, 0],
             index_dim: 0,
             imm32: [0; 4],
             neg: false,
@@ -197,8 +212,23 @@ impl Op {
             sel_mode: 1,
             mask: 0xF,
             swizzle,
-            indices: [slot, 0],
+            indices: [slot, 0, 0],
             index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_t_sm51(sym_id: u32, slot: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::Resource,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
             imm32: [0; 4],
             neg: false,
             abs: false,
@@ -212,8 +242,23 @@ impl Op {
             sel_mode: 1,
             mask: 0xF,
             swizzle,
-            indices: [slot, 0],
+            indices: [slot, 0, 0],
             index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_u_src_sm51(sym_id: u32, slot: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::Uav,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
             imm32: [0; 4],
             neg: false,
             abs: false,
@@ -227,8 +272,23 @@ impl Op {
             sel_mode: 0,
             mask,
             swizzle: [0, 1, 2, 3],
-            indices: [slot, 0],
+            indices: [slot, 0, 0],
             index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_u_dst_sm51(sym_id: u32, slot: u32, mask: u8) -> Self {
+        Self {
+            reg: Reg::Uav,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
             imm32: [0; 4],
             neg: false,
             abs: false,
@@ -242,7 +302,7 @@ impl Op {
             sel_mode: 1,
             mask: 0xF,
             swizzle,
-            indices: [slot, 0],
+            indices: [slot, 0, 0],
             index_dim: 1,
             imm32: [0; 4],
             neg: false,
@@ -257,7 +317,7 @@ impl Op {
             sel_mode: 0,
             mask,
             swizzle: [0, 1, 2, 3],
-            indices: [slot, 0],
+            indices: [slot, 0, 0],
             index_dim: 1,
             imm32: [0; 4],
             neg: false,
@@ -272,8 +332,38 @@ impl Op {
             sel_mode: 0,
             mask: 0,
             swizzle: [0; 4],
-            indices: [slot, 0],
+            indices: [slot, 0, 0],
             index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn sampler_sm51(sym_id: u32, slot: u32) -> Self {
+        Self {
+            reg: Reg::Sampler,
+            num_components: 0,
+            sel_mode: 0,
+            mask: 0,
+            swizzle: [0; 4],
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn sm51_decl_range(reg: Reg, sym_id: u32, lo: u32, hi: u32) -> Self {
+        Self {
+            reg,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle: [0, 1, 2, 3],
+            indices: [sym_id, lo, hi],
+            index_dim: 3,
             imm32: [0; 4],
             neg: false,
             abs: false,
@@ -288,7 +378,7 @@ impl Op {
             sel_mode: if is_scalar { 0 } else { 1 },
             mask: 0xF,
             swizzle,
-            indices: [0, 0],
+            indices: [0, 0, 0],
             index_dim: 0,
             imm32: [0; 4],
             neg: false,
@@ -365,6 +455,7 @@ impl Op {
 }
 
 pub(crate) struct Sm5Builder {
+    pub is_sm51: bool,
     pub decls: Vec<u32>,
     pub body: Vec<u32>,
 }
@@ -372,6 +463,7 @@ pub(crate) struct Sm5Builder {
 impl Sm5Builder {
     pub fn new() -> Self {
         Self {
+            is_sm51: false,
             decls: Vec::new(),
             body: Vec::new(),
         }
@@ -412,7 +504,8 @@ impl Sm5Builder {
 
     pub fn finish_shex(self, program_type: u16, num_temps: u32) -> Vec<u8> {
         let mut words = Vec::with_capacity(2 + self.decls.len() + self.body.len() + 4);
-        words.push((u32::from(program_type) << 16) | 0x0050);
+        let ver = if self.is_sm51 { 0x0051 } else { 0x0050 };
+        words.push((u32::from(program_type) << 16) | ver);
         words.push(0); // length placeholder
         words.push(0x0100_086A); // dcl_globalFlags refactoringAllowed
         words.extend_from_slice(&self.decls);

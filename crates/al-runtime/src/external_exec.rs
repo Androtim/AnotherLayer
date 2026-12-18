@@ -2697,6 +2697,7 @@ mod win64_exec {
         synthetic_hmods: Mutex<BTreeMap<String, u64>>,
         hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
         patched_sidecar_hmods: Mutex<BTreeSet<u64>>,
+        patched_sidecar_iat_slots: Mutex<Vec<(usize, u64)>>,
         guest_veh_handles: Mutex<Vec<usize>>,
         orig_unhandled_filter: Mutex<Option<usize>>,
         guest_fls_indices: Mutex<Vec<u32>>,
@@ -2760,6 +2761,13 @@ mod win64_exec {
         }
 
         fn cleanup_host_registrations(&self) {
+            let patched_slots = std::mem::take(
+                &mut *self
+                    .patched_sidecar_iat_slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            restore_patched_sidecar_iat_slots(patched_slots);
             if let Some(orig) = self
                 .orig_unhandled_filter
                 .lock()
@@ -3031,6 +3039,41 @@ mod win64_exec {
         normalized.starts_with(&sys_root) || normalized.contains("\\windows\\system32\\")
     }
 
+    pub(super) fn restore_patched_sidecar_iat_slots(patched_slots: Vec<(usize, u64)>) {
+        const MEM_COMMIT: u32 = 0x1000;
+        for (slot_addr, orig_val) in patched_slots.into_iter().rev() {
+            let mut mbi = MemoryBasicInformation::default();
+            if unsafe {
+                VirtualQuery(
+                    slot_addr as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            } != 0
+                && mbi.state == MEM_COMMIT
+            {
+                let mut old_prot = 0u32;
+                if unsafe {
+                    VirtualProtect(
+                        slot_addr as *mut c_void,
+                        8,
+                        al_hle::PAGE_READWRITE,
+                        &mut old_prot,
+                    )
+                } != 0
+                {
+                    unsafe {
+                        ptr::write_unaligned(slot_addr as *mut u64, orig_val);
+                    }
+                    let mut dummy = 0u32;
+                    unsafe {
+                        let _ = VirtualProtect(slot_addr as *mut c_void, 8, old_prot, &mut dummy);
+                    }
+                }
+            }
+        }
+    }
+
     unsafe fn patch_loaded_sidecar_iat(env: &ExternalExecEnv, hmod: *mut c_void) {
         if hmod.is_null() || ((hmod as usize) & 3) != 0 {
             return;
@@ -3161,11 +3204,18 @@ mod win64_exec {
                     };
                     if let Some(hle_addr) = env.hle_thunk_for(&canon, &sym_name) {
                         let slot_ptr = (base + iat_rva) as *mut c_void;
+                        let orig_val = ptr::read_unaligned(slot_ptr as *const u64);
                         let mut old_prot = 0u32;
                         if VirtualProtect(slot_ptr, 8, al_hle::PAGE_READWRITE, &mut old_prot) != 0 {
                             ptr::write_unaligned(slot_ptr as *mut u64, hle_addr);
                             let mut dummy = 0u32;
                             let _ = VirtualProtect(slot_ptr, 8, old_prot, &mut dummy);
+                            if orig_val != hle_addr {
+                                env.patched_sidecar_iat_slots
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push((slot_ptr as usize, orig_val));
+                            }
                         }
                     }
                     slot_idx += 1;
@@ -5887,6 +5937,7 @@ mod win64_exec {
             synthetic_hmods: Mutex::new(synthetic_hmods),
             hmod_to_canonical: Mutex::new(hmod_to_canonical),
             patched_sidecar_hmods: Mutex::new(BTreeSet::new()),
+            patched_sidecar_iat_slots: Mutex::new(Vec::new()),
             guest_veh_handles: Mutex::new(Vec::new()),
             orig_unhandled_filter: Mutex::new(None),
             guest_fls_indices: Mutex::new(Vec::new()),
@@ -9183,5 +9234,22 @@ mod tests {
             r"D:\Temp\sidecar_engine\wgpu_native.dll"
         ));
         assert!(!win64_exec::is_system_module_path(r"D:\Apps\Demo\SDL3.dll"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win64_restore_patched_sidecar_iat_slots_recovers_original_values() {
+        let mut slot_a: u64 = 0x1111_2222_3333_4444;
+        let mut slot_b: u64 = 0x5555_6666_7777_8888;
+        let orig_a = slot_a;
+        let orig_b = slot_b;
+        slot_a = 0xDEAD_BEEF_0000_0001;
+        slot_b = 0xDEAD_BEEF_0000_0002;
+        win64_exec::restore_patched_sidecar_iat_slots(vec![
+            (&raw mut slot_a as usize, orig_a),
+            (&raw mut slot_b as usize, orig_b),
+        ]);
+        assert_eq!(slot_a, orig_a);
+        assert_eq!(slot_b, orig_b);
     }
 }

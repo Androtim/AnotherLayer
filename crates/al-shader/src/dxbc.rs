@@ -1116,7 +1116,21 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
     let cb_offset = read_u32_le(payload, 4)? as usize;
     let rb_count = read_u32_le(payload, 8)? as usize;
     let rb_offset = read_u32_le(payload, 12)? as usize;
+    let target_ver = read_u32_le(payload, 16)?;
     let creator_offset = read_u32_le(payload, 24)? as usize;
+    let is_rd11 = ((target_ver & 0xFFFF) >= 0x0501)
+        && payload.len() >= 60
+        && (payload.get(28..32) == Some(b"RD11") || read_u32_le(payload, 28)? == 0x2544_1313);
+    let rb_stride = if is_rd11 {
+        let declared = read_u32_le(payload, 40)? as usize;
+        if declared >= 40 {
+            declared
+        } else {
+            40
+        }
+    } else {
+        32
+    };
 
     let creator = if creator_offset > 0 && creator_offset < payload.len() {
         read_c_str(payload, creator_offset).ok()
@@ -1152,7 +1166,7 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
     let mut rbs = Vec::with_capacity(rb_count.min(256));
     if rb_count > 0 {
         let rb_end = rb_count
-            .checked_mul(32)
+            .checked_mul(rb_stride)
             .and_then(|v| rb_offset.checked_add(v))
             .ok_or_else(|| {
                 AlError::parse("shader::dxbc", "RDEF resource binding table overflow")
@@ -1164,7 +1178,7 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
             ));
         }
         for i in 0..rb_count {
-            let base = rb_offset + i * 32;
+            let base = rb_offset + i * rb_stride;
             let name_off = read_u32_le(payload, base)? as usize;
             rbs.push(DxbcResourceBindingDesc {
                 name: read_c_str(payload, name_off)?,
@@ -1667,6 +1681,10 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
                 if cursor < inst_end {
                     operands.push(parse_operand(&words[..inst_end], &mut cursor, stage)?);
                 }
+                while cursor < inst_end {
+                    scalar_args.push(words[cursor]);
+                    cursor += 1;
+                }
             }
             Sm5Opcode::DclResource | Sm5Opcode::DclUavTyped => {
                 if cursor < inst_end {
@@ -2039,6 +2057,77 @@ pub fn encode_dxbc_rdef_chunk(
         out.extend_from_slice(&rb.bind_point.to_le_bytes());
         out.extend_from_slice(&rb.bind_count.to_le_bytes());
         out.extend_from_slice(&rb.flags.to_le_bytes());
+    }
+    out.extend_from_slice(&strings);
+    out
+}
+
+/// Encodes an SM5.1 (`RD11`) `RDEF` chunk payload with per-resource register space and symbol ID.
+#[must_use]
+pub(crate) fn encode_dxbc_rdef_chunk_sm51(
+    cbs: &[DxbcConstantBufferDesc],
+    rbs: &[(DxbcResourceBindingDesc, u32, u32)],
+    program_type: u16,
+    creator: &str,
+) -> Vec<u8> {
+    let header_len = 60usize;
+    let cb_offset = if cbs.is_empty() { 0 } else { header_len };
+    let rb_start = header_len + cbs.len() * 24;
+    let rb_offset = if rbs.is_empty() { 0 } else { rb_start };
+    let str_base = rb_start + rbs.len() * 40;
+
+    let mut strings = Vec::new();
+    let mut push_str = |s: &str| -> u32 {
+        let off = (str_base + strings.len()) as u32;
+        strings.extend_from_slice(s.as_bytes());
+        strings.push(0);
+        off
+    };
+
+    let cb_name_offs: Vec<u32> = cbs.iter().map(|c| push_str(&c.name)).collect();
+    let rb_name_offs: Vec<u32> = rbs.iter().map(|(r, _, _)| push_str(&r.name)).collect();
+    let creator_off = push_str(creator);
+    while (str_base + strings.len()) % 4 != 0 {
+        strings.push(0);
+    }
+
+    let mut out = Vec::with_capacity(str_base + strings.len());
+    out.extend_from_slice(&(cbs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(cb_offset as u32).to_le_bytes());
+    out.extend_from_slice(&(rbs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(rb_offset as u32).to_le_bytes());
+    let target_ver = (u32::from(program_type) << 16) | 0x0501;
+    out.extend_from_slice(&target_ver.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&creator_off.to_le_bytes());
+    out.extend_from_slice(b"RD11");
+    out.extend_from_slice(&(header_len as u32).to_le_bytes());
+    out.extend_from_slice(&24u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&36u32.to_le_bytes());
+    out.extend_from_slice(&12u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    for (i, cb) in cbs.iter().enumerate() {
+        out.extend_from_slice(&cb_name_offs[i].to_le_bytes());
+        out.extend_from_slice(&cb.buffer_type.to_le_bytes());
+        out.extend_from_slice(&cb.variables.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&cb.size_bytes.to_le_bytes());
+        out.extend_from_slice(&cb.flags.to_le_bytes());
+    }
+    for (i, (rb, space, u_id)) in rbs.iter().enumerate() {
+        out.extend_from_slice(&rb_name_offs[i].to_le_bytes());
+        out.extend_from_slice(&rb.shader_input_type.to_le_bytes());
+        out.extend_from_slice(&rb.return_type.to_le_bytes());
+        out.extend_from_slice(&rb.dimension.to_le_bytes());
+        out.extend_from_slice(&rb.num_samples.to_le_bytes());
+        out.extend_from_slice(&rb.bind_point.to_le_bytes());
+        out.extend_from_slice(&rb.bind_count.to_le_bytes());
+        out.extend_from_slice(&rb.flags.to_le_bytes());
+        out.extend_from_slice(&space.to_le_bytes());
+        out.extend_from_slice(&u_id.to_le_bytes());
     }
     out.extend_from_slice(&strings);
     out

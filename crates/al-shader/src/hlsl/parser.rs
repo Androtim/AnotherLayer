@@ -608,11 +608,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokKind::RParen, "`)`")?;
-        Ok(Some(RegisterBind {
-            kind,
-            slot,
-            _space: space,
-        }))
+        Ok(Some(RegisterBind { kind, slot, space }))
     }
 
     fn parse_optional_array_dim(&mut self) -> Result<Option<usize>, HlslCompileError> {

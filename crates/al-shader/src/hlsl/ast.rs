@@ -95,7 +95,7 @@ pub(crate) struct Semantic {
 pub(crate) struct RegisterBind {
     pub kind: char, // 'b', 't', 's', 'u'
     pub slot: u32,
-    pub _space: u32,
+    pub space: u32,
 }
 
 #[derive(Debug, Clone)]

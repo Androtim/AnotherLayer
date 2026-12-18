@@ -56,38 +56,50 @@ impl fmt::Display for HlslCompileError {
 impl std::error::Error for HlslCompileError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShaderTarget {
+pub(crate) enum ShaderStageKind {
     Vertex,
     Pixel,
     Compute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShaderTarget {
+    pub stage: ShaderStageKind,
+    pub sm_minor: u8,
+}
+
 impl ShaderTarget {
     pub(crate) fn parse(target: &str, source_name: &str) -> Result<Self, HlslCompileError> {
         let lower = target.trim().to_ascii_lowercase();
-        if lower.starts_with("vs_") {
-            Ok(Self::Vertex)
-        } else if lower.starts_with("ps_") {
-            Ok(Self::Pixel)
-        } else if lower.starts_with("cs_") {
-            Ok(Self::Compute)
+        let (stage, rest) = if let Some(r) = lower.strip_prefix("vs_") {
+            (ShaderStageKind::Vertex, r)
+        } else if let Some(r) = lower.strip_prefix("ps_") {
+            (ShaderStageKind::Pixel, r)
+        } else if let Some(r) = lower.strip_prefix("cs_") {
+            (ShaderStageKind::Compute, r)
         } else {
-            Err(HlslCompileError::new(
+            return Err(HlslCompileError::new(
                 source_name,
                 1,
                 1,
                 "X3500",
                 format!("unsupported shader target `{target}` (expected vs_*, ps_*, or cs_*)"),
-            ))
-        }
+            ));
+        };
+        let sm_minor = if rest == "5_1" { 1 } else { 0 };
+        Ok(Self { stage, sm_minor })
     }
 
     pub(crate) const fn stage_code(self) -> u16 {
-        match self {
-            Self::Pixel => 0,
-            Self::Vertex => 1,
-            Self::Compute => 5,
+        match self.stage {
+            ShaderStageKind::Pixel => 0,
+            ShaderStageKind::Vertex => 1,
+            ShaderStageKind::Compute => 5,
         }
+    }
+
+    pub(crate) const fn is_sm51(self) -> bool {
+        self.sm_minor >= 1
     }
 }
 
@@ -799,5 +811,78 @@ mod tests {
             }
         "#;
         compile_and_validate_spirv(vs_hlsl, "vs_main", "vs_5_1", &[]);
+    }
+
+    #[test]
+    fn sm51_register_spaces_preserved_through_dxbc_and_spirv() {
+        let cs_hlsl = r#"
+            RWStructuredBuffer<uint> out_buf : register(u0, space1);
+            RWStructuredBuffer<uint> alt_buf : register(u0, space0);
+            cbuffer Params : register(b2, space3) {
+                uint mask_val;
+            };
+            Texture2D<float4> tex0 : register(t1, space2);
+            SamplerState smp0 : register(s1, space2);
+
+            [numthreads(64, 1, 1)]
+            void cs_main(uint3 tid : SV_DispatchThreadID) {
+                if (tid.x < 1024u) {
+                    uint t = (uint)(tex0.SampleLevel(smp0, float2(0.5, 0.5), 0.0).x * 255.0);
+                    uint v = (tid.x * 2654435761u) ^ mask_val ^ t;
+                    out_buf[tid.x] = v;
+                    alt_buf[tid.x] = v ^ 1u;
+                }
+            }
+        "#;
+        let compiled = compile_and_validate_spirv(cs_hlsl, "cs_main", "cs_5_1", &[]);
+        let has_uav_space1 = compiled.bindings.iter().any(|b| {
+            b.kind == crate::dxbc::DxbcBindingKind::StructuredUav && b.space == 1 && b.register == 0
+        });
+        let has_uav_space0 = compiled.bindings.iter().any(|b| {
+            b.kind == crate::dxbc::DxbcBindingKind::StructuredUav && b.space == 0 && b.register == 0
+        });
+        let has_cb_space3 = compiled.bindings.iter().any(|b| {
+            b.kind == crate::dxbc::DxbcBindingKind::ConstantBuffer
+                && b.space == 3
+                && b.register == 2
+        });
+        let has_tex_space2 = compiled.bindings.iter().any(|b| {
+            b.kind == crate::dxbc::DxbcBindingKind::TextureSrv && b.space == 2 && b.register == 1
+        });
+        let has_smp_space2 = compiled.bindings.iter().any(|b| {
+            b.kind == crate::dxbc::DxbcBindingKind::Sampler && b.space == 2 && b.register == 1
+        });
+        assert!(
+            has_uav_space1,
+            "missing u0, space1: {:?}",
+            compiled.bindings
+        );
+        assert!(
+            has_uav_space0,
+            "missing u0, space0: {:?}",
+            compiled.bindings
+        );
+        assert!(has_cb_space3, "missing b2, space3: {:?}", compiled.bindings);
+        assert!(
+            has_tex_space2,
+            "missing t1, space2: {:?}",
+            compiled.bindings
+        );
+        assert!(
+            has_smp_space2,
+            "missing s1, space2: {:?}",
+            compiled.bindings
+        );
+
+        let mut spv_bindings: Vec<u32> =
+            compiled.bindings.iter().map(|b| b.spirv_binding).collect();
+        spv_bindings.sort_unstable();
+        spv_bindings.dedup();
+        assert_eq!(
+            spv_bindings.len(),
+            compiled.bindings.len(),
+            "all SM5.1 space bindings must map to distinct SPIR-V bindings: {:?}",
+            compiled.bindings
+        );
     }
 }
