@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 
+#[path = "mfplat_opus.rs"]
+pub(crate) mod mfplat_opus;
+
 const MF_COM_MAGIC: u64 = 0x414C_4D46_434F_4D01;
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 const ZERO_GUID: Guid = Guid::new(0, 0, 0, [0; 8]);
@@ -2609,6 +2612,8 @@ struct StreamCursor {
     h264_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
     h264_config: Option<Result<crate::mfplat_h264::AvccConfig, i32>>,
     h264_decoder: Option<crate::mfplat_h264::H264Decoder>,
+    opus_fmt: Option<mfplat_opus::OpusOutputFormat>,
+    opus_decoder: Option<mfplat_opus::OpusDecoderState>,
 }
 
 #[derive(Debug)]
@@ -2644,6 +2649,8 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                opus_fmt: None,
+                opus_decoder: None,
             }],
             ParsedMediaSource::CompressedWav(cw) => vec![StreamCursor {
                 selected: true,
@@ -2661,6 +2668,8 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                opus_fmt: None,
+                opus_decoder: None,
             }],
             ParsedMediaSource::Y4m(_) => vec![StreamCursor {
                 selected: true,
@@ -2678,6 +2687,8 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                opus_fmt: None,
+                opus_decoder: None,
             }],
             ParsedMediaSource::Mp4(mp4) => {
                 let mp4_aac_configs = crate::mfplat_aac::extract_mp4_aac_configs(&mp4.data);
@@ -2735,6 +2746,8 @@ impl MfSourceReaderState {
                             h264_fmt,
                             h264_config,
                             h264_decoder: None,
+                            opus_fmt: None,
+                            opus_decoder: None,
                         }
                     })
                     .collect()
@@ -2742,7 +2755,7 @@ impl MfSourceReaderState {
             ParsedMediaSource::Ebml(ebml) => ebml
                 .streams
                 .iter()
-                .map(|_| StreamCursor {
+                .map(|st| StreamCursor {
                     selected: true,
                     cursor: 0,
                     chunk_frames: 1,
@@ -2758,6 +2771,12 @@ impl MfSourceReaderState {
                     h264_fmt: None,
                     h264_config: None,
                     h264_decoder: None,
+                    opus_fmt: if st.subtype() == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS {
+                        Some(mfplat_opus::OpusOutputFormat::NativeOpus)
+                    } else {
+                        None
+                    },
+                    opus_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Flac(flac) => vec![StreamCursor {
@@ -2778,6 +2797,8 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                opus_fmt: None,
+                opus_decoder: None,
             }],
             ParsedMediaSource::Ogg(ogg) => ogg
                 .streams
@@ -2810,6 +2831,15 @@ impl MfSourceReaderState {
                     h264_fmt: None,
                     h264_config: None,
                     h264_decoder: None,
+                    opus_fmt: match st {
+                        crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
+                            subtype, ..
+                        } if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS => {
+                            Some(mfplat_opus::OpusOutputFormat::NativeOpus)
+                        }
+                        _ => None,
+                    },
+                    opus_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Avi(avi) => avi
@@ -2838,6 +2868,8 @@ impl MfSourceReaderState {
                     h264_fmt: None,
                     h264_config: None,
                     h264_decoder: None,
+                    opus_fmt: None,
+                    opus_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Mp3(_) => vec![StreamCursor {
@@ -2856,6 +2888,8 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                opus_fmt: None,
+                opus_decoder: None,
             }],
             ParsedMediaSource::AdtsAac(aac) => vec![StreamCursor {
                 selected: true,
@@ -2873,6 +2907,8 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                opus_fmt: None,
+                opus_decoder: None,
             }],
             ParsedMediaSource::AnnexBH264(_) => vec![StreamCursor {
                 selected: true,
@@ -2890,6 +2926,8 @@ impl MfSourceReaderState {
                 h264_fmt: Some(crate::mfplat_h264::H264OutputFormat::NativeH264),
                 h264_config: None,
                 h264_decoder: None,
+                opus_fmt: None,
+                opus_decoder: None,
             }],
         };
         Self {
@@ -3084,6 +3122,7 @@ impl MfSourceReaderState {
             aac_user_data,
             current_h264_fmt,
             h264_user_data,
+            current_opus_fmt,
         ) = {
             let guard = self
                 .inner
@@ -3109,9 +3148,12 @@ impl MfSourceReaderState {
                     asc_bytes,
                     guard.streams[stream_idx].h264_fmt,
                     avcc_bytes,
+                    guard.streams[stream_idx].opus_fmt,
                 )
             } else {
-                (None, None, None, None, None, asc_bytes, None, avcc_bytes)
+                (
+                    None, None, None, None, None, asc_bytes, None, avcc_bytes, None,
+                )
             }
         };
         let hr = match &self.source {
@@ -3190,7 +3232,25 @@ impl MfSourceReaderState {
                     _ => st.populate_media_type(&store),
                 }
             }
-            ParsedMediaSource::Ebml(ebml) => ebml.streams[stream_idx].populate_media_type(&store),
+            ParsedMediaSource::Ebml(ebml) => {
+                let st = &ebml.streams[stream_idx];
+                match st {
+                    crate::mfplat_ebml::EbmlStreamInfo::Audio {
+                        subtype,
+                        channels,
+                        codec_private,
+                        ..
+                    } if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS => {
+                        let fmt = if use_current {
+                            current_opus_fmt.unwrap_or(mfplat_opus::OpusOutputFormat::NativeOpus)
+                        } else {
+                            mfplat_opus::OpusOutputFormat::NativeOpus
+                        };
+                        fmt.populate_media_type(&store, *channels, codec_private)
+                    }
+                    _ => st.populate_media_type(&store),
+                }
+            }
             ParsedMediaSource::Flac(flac) => {
                 let fmt = current_flac_fmt.unwrap_or_else(|| {
                     crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(
@@ -3200,6 +3260,30 @@ impl MfSourceReaderState {
                 flac.populate_media_type(&store, fmt)
             }
             ParsedMediaSource::Ogg(ogg) => {
+                let st = &ogg.streams[stream_idx];
+                if let crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
+                    subtype,
+                    channels,
+                    header_data,
+                    ..
+                } = st
+                {
+                    if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS {
+                        let fmt = if use_current {
+                            current_opus_fmt.unwrap_or(mfplat_opus::OpusOutputFormat::NativeOpus)
+                        } else {
+                            mfplat_opus::OpusOutputFormat::NativeOpus
+                        };
+                        let hr = fmt.populate_media_type(&store, *channels, header_data);
+                        if hr != S_OK {
+                            return Err(hr);
+                        }
+                        return Ok(alloc_mf_com(
+                            MfComPayload::MediaType(store),
+                            self.tracker.clone(),
+                        ));
+                    }
+                }
                 let fmt =
                     current_flac_fmt.unwrap_or(crate::mfplat_ogg_flac::FlacOutputFormat::Pcm16);
                 let vorbis_fmt = if use_current {
@@ -3207,7 +3291,7 @@ impl MfSourceReaderState {
                 } else {
                     crate::mfplat_vorbis::VorbisOutputFormat::NativeVorbis
                 };
-                ogg.streams[stream_idx].populate_media_type(&store, fmt, vorbis_fmt)
+                st.populate_media_type(&store, fmt, vorbis_fmt)
             }
             ParsedMediaSource::Avi(avi) => avi.streams[stream_idx].populate_media_type(
                 &store,
@@ -3419,6 +3503,27 @@ impl MfSourceReaderState {
             }
             ParsedMediaSource::Ebml(ebml) => {
                 let stream = &ebml.streams[stream_idx];
+                if let crate::mfplat_ebml::EbmlStreamInfo::Audio {
+                    subtype, channels, ..
+                } = *stream
+                {
+                    if subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS {
+                        return match mfplat_opus::OpusOutputFormat::validate_media_type(
+                            store, channels,
+                        ) {
+                            Ok(fmt) => {
+                                let mut g = self
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                g.streams[stream_idx].opus_fmt = Some(fmt);
+                                g.streams[stream_idx].opus_decoder = None;
+                                S_OK
+                            }
+                            Err(hr) => hr,
+                        };
+                    }
+                }
                 if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
                     if major != stream.major_type() {
                         return MF_E_INVALIDMEDIATYPE;
@@ -3483,6 +3588,29 @@ impl MfSourceReaderState {
                 }
             }
             ParsedMediaSource::Ogg(ogg) => {
+                if let crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
+                    subtype,
+                    channels,
+                    ..
+                } = &ogg.streams[stream_idx]
+                {
+                    if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS {
+                        return match mfplat_opus::OpusOutputFormat::validate_media_type(
+                            store, *channels,
+                        ) {
+                            Ok(fmt) => {
+                                let mut g = self
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                g.streams[stream_idx].opus_fmt = Some(fmt);
+                                g.streams[stream_idx].opus_decoder = None;
+                                S_OK
+                            }
+                            Err(hr) => hr,
+                        };
+                    }
+                }
                 match ogg.streams[stream_idx].validate_set_media_type(store) {
                     Ok(crate::mfplat_ogg_flac::OggMediaTypeUpdate::None) => S_OK,
                     Ok(crate::mfplat_ogg_flac::OggMediaTypeUpdate::Flac(fmt)) => {
@@ -3647,6 +3775,7 @@ impl MfSourceReaderState {
                     };
                     guard.streams[idx].cursor = target;
                     guard.streams[idx].aac_decoder = None;
+                    guard.streams[idx].opus_decoder = None;
                 }
             }
             ParsedMediaSource::Flac(flac) => {
@@ -3656,6 +3785,7 @@ impl MfSourceReaderState {
                 for (idx, stream) in ogg.streams.iter().enumerate() {
                     guard.streams[idx].cursor = stream.seek_cursor(pos_100ns);
                     guard.streams[idx].vorbis_decoder = None;
+                    guard.streams[idx].opus_decoder = None;
                 }
             }
             ParsedMediaSource::Avi(avi) => {
@@ -5958,16 +6088,86 @@ unsafe fn mf_sr_read_sample_impl(
                 )
             }
         }
-        ParsedMediaSource::Ebml(ebml) => {
-            let smp = ebml.streams[stream_idx].samples()[cursor];
-            (
-                std::borrow::Cow::Borrowed(&ebml.data[smp.offset..smp.offset + smp.size]),
-                smp.timestamp_100ns,
-                smp.duration_100ns,
-                Some(smp.is_keyframe),
-                cursor + 1,
-            )
-        }
+        ParsedMediaSource::Ebml(ebml) => match &ebml.streams[stream_idx] {
+            crate::mfplat_ebml::EbmlStreamInfo::Audio {
+                subtype,
+                channels,
+                codec_private,
+                samples,
+                ..
+            } if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS => {
+                let out_fmt = guard.streams[stream_idx]
+                    .opus_fmt
+                    .unwrap_or(mfplat_opus::OpusOutputFormat::NativeOpus);
+                if out_fmt == mfplat_opus::OpusOutputFormat::NativeOpus {
+                    let smp = samples[cursor];
+                    (
+                        std::borrow::Cow::Borrowed(&ebml.data[smp.offset..smp.offset + smp.size]),
+                        smp.timestamp_100ns,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
+                } else {
+                    match mfplat_opus::decode_demuxed_opus_sample(
+                        &ebml.data,
+                        samples,
+                        cursor,
+                        codec_private,
+                        *channels,
+                        0,
+                        out_fmt,
+                        &mut guard.streams[stream_idx].opus_decoder,
+                    ) {
+                        Ok((bytes, ts, dur, next_cur)) => (
+                            std::borrow::Cow::Owned(bytes),
+                            ts,
+                            dur,
+                            Some(true),
+                            next_cur,
+                        ),
+                        Err(hr) => {
+                            let _ = hr;
+                            guard.streams[stream_idx].cursor = samples.len();
+                            if !pdw_actual_stream_index.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe {
+                                    ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32)
+                                };
+                            }
+                            if !pdw_stream_flags.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe {
+                                    ptr::write_unaligned(
+                                        pdw_stream_flags,
+                                        MF_SOURCE_READERF_ENDOFSTREAM,
+                                    )
+                                };
+                            }
+                            if !pll_timestamp.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                            }
+                            if !pp_sample.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe { ptr::write_unaligned(pp_sample, ptr::null_mut()) };
+                            }
+                            return S_OK;
+                        }
+                    }
+                }
+            }
+            st => {
+                let smp = st.samples()[cursor];
+                (
+                    std::borrow::Cow::Borrowed(&ebml.data[smp.offset..smp.offset + smp.size]),
+                    smp.timestamp_100ns,
+                    smp.duration_100ns,
+                    Some(smp.is_keyframe),
+                    cursor + 1,
+                )
+            }
+        },
         ParsedMediaSource::Flac(flac) => {
             let fmt = guard.streams[stream_idx].flac_fmt.unwrap_or_else(|| {
                 crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(flac.info.bits_per_sample)
@@ -5982,6 +6182,77 @@ unsafe fn mf_sr_read_sample_impl(
             )
         }
         ParsedMediaSource::Ogg(ogg) => match &ogg.streams[stream_idx] {
+            crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
+                subtype,
+                channels,
+                pre_skip,
+                header_data,
+                samples,
+                ..
+            } if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS => {
+                let out_fmt = guard.streams[stream_idx]
+                    .opus_fmt
+                    .unwrap_or(mfplat_opus::OpusOutputFormat::NativeOpus);
+                if out_fmt == mfplat_opus::OpusOutputFormat::NativeOpus {
+                    let smp = samples[cursor];
+                    (
+                        std::borrow::Cow::Borrowed(
+                            &ogg.packet_arena[smp.offset..smp.offset + smp.size],
+                        ),
+                        smp.timestamp_100ns,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
+                } else {
+                    match mfplat_opus::decode_demuxed_opus_sample(
+                        &ogg.packet_arena,
+                        samples,
+                        cursor,
+                        header_data,
+                        *channels,
+                        *pre_skip,
+                        out_fmt,
+                        &mut guard.streams[stream_idx].opus_decoder,
+                    ) {
+                        Ok((bytes, ts, dur, next_cur)) => (
+                            std::borrow::Cow::Owned(bytes),
+                            ts,
+                            dur,
+                            Some(true),
+                            next_cur,
+                        ),
+                        Err(hr) => {
+                            let _ = hr;
+                            guard.streams[stream_idx].cursor = samples.len();
+                            if !pdw_actual_stream_index.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe {
+                                    ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32)
+                                };
+                            }
+                            if !pdw_stream_flags.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe {
+                                    ptr::write_unaligned(
+                                        pdw_stream_flags,
+                                        MF_SOURCE_READERF_ENDOFSTREAM,
+                                    )
+                                };
+                            }
+                            if !pll_timestamp.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                            }
+                            if !pp_sample.is_null() {
+                                // SAFETY: Validated writable above.
+                                unsafe { ptr::write_unaligned(pp_sample, ptr::null_mut()) };
+                            }
+                            return S_OK;
+                        }
+                    }
+                }
+            }
             crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio { samples, .. }
             | crate::mfplat_ogg_flac::OggStreamInfo::CompressedVideo { samples, .. } => {
                 let smp = samples[cursor];
@@ -9157,16 +9428,15 @@ mod tests {
             assert_eq!(set_cur(sr, 0, ptr::null_mut(), mt), S_OK);
             assert_eq!(rel_mt(mt), 0);
 
-            // Requesting PCM decode on compressed Opus returns MF_E_TOPO_CODEC_NOT_FOUND.
+            // Requesting PCM decode on Opus now succeeds, and switching back to native passthrough still works.
             let mut dec_mt: *mut MfComObject = ptr::null_mut();
             assert_eq!(platform.create_media_type(&mut dec_mt), S_OK);
             let set_g: FnSetGuid = vslot(dec_mt, 24);
             assert_eq!(set_g(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
             assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_PCM), S_OK);
-            assert_eq!(
-                set_cur(sr, 0, ptr::null_mut(), dec_mt),
-                MF_E_TOPO_CODEC_NOT_FOUND
-            );
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), dec_mt), S_OK);
+            assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_OPUS), S_OK);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), dec_mt), S_OK);
             assert_eq!(rel_mt(dec_mt), 0);
 
             let mut flags = 0u32;

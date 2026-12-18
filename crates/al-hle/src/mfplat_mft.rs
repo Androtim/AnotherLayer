@@ -201,6 +201,14 @@ pub const CLSID_AL_VORBIS_DECODER_MFT: Guid = Guid::new(
     [0x80, 0x00, 0x41, 0x4c, 0x56, 0x4f, 0x52, 0x01],
 );
 
+/// Built-in CLSID for AnotherLayer Opus Audio Decoder MFT.
+pub const CLSID_AL_OPUS_DECODER_MFT: Guid = Guid::new(
+    0x414c_4d46,
+    0x4f50,
+    0x5553,
+    [0x80, 0x00, 0x41, 0x4c, 0x4f, 0x50, 0x55, 0x01],
+);
+
 /// Built-in CLSID for AnotherLayer AAC-LC Audio Decoder MFT.
 pub const CLSID_AL_AAC_DECODER_MFT: Guid = Guid::new(
     0x414c_4d46,
@@ -710,6 +718,7 @@ enum BuiltinMftKind {
     FlacDecoder,
     Mp3Decoder,
     VorbisDecoder,
+    OpusDecoder,
     AacDecoder,
     H264Decoder,
 }
@@ -749,6 +758,11 @@ const MP3_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[MftRegisterTypeInfo {
 const VORBIS_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[MftRegisterTypeInfo {
     guid_major_type: MF_MEDIA_TYPE_AUDIO,
     guid_subtype: MF_AUDIO_FORMAT_VORBIS,
+}];
+
+const OPUS_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[MftRegisterTypeInfo {
+    guid_major_type: MF_MEDIA_TYPE_AUDIO,
+    guid_subtype: MF_AUDIO_FORMAT_OPUS,
 }];
 
 const AAC_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[
@@ -821,6 +835,15 @@ const BUILTIN_MFTS: &[RegisteredMftEntry] = &[
         flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
         friendly_name: "AnotherLayer Vorbis Audio Decoder MFT",
         input_types: VORBIS_DEC_INPUT_TYPES,
+        output_types: PCM_MFT_TYPES,
+    },
+    RegisteredMftEntry {
+        kind: BuiltinMftKind::OpusDecoder,
+        clsid: CLSID_AL_OPUS_DECODER_MFT,
+        category: MFT_CATEGORY_AUDIO_DECODER,
+        flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
+        friendly_name: "AnotherLayer Opus Audio Decoder MFT",
+        input_types: OPUS_DEC_INPUT_TYPES,
         output_types: PCM_MFT_TYPES,
     },
     RegisteredMftEntry {
@@ -987,6 +1010,13 @@ struct H264MftInputFormat {
     user_data: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+struct OpusMftInputFormat {
+    channels: u16,
+    pre_skip: u16,
+    user_data: Option<Vec<u8>>,
+}
+
 #[derive(Debug)]
 struct TransformInner {
     pcm_in: Option<PcmAudioFormat>,
@@ -999,6 +1029,10 @@ struct TransformInner {
     vorbis_in: Option<VorbisMftInputFormat>,
     vorbis_out: Option<PcmAudioFormat>,
     vorbis_state: VorbisMftState,
+    opus_in: Option<OpusMftInputFormat>,
+    opus_out: Option<PcmAudioFormat>,
+    opus_decoder: Option<crate::mfplat_com::mfplat_opus::OpusDecoder>,
+    opus_pre_skip_rem: usize,
     aac_in: Option<AacMftInputFormat>,
     aac_out: Option<PcmAudioFormat>,
     aac_decoder: Option<AacDecoder>,
@@ -1038,6 +1072,10 @@ impl MfTransformState {
                 vorbis_in: None,
                 vorbis_out: None,
                 vorbis_state: VorbisMftState::default(),
+                opus_in: None,
+                opus_out: None,
+                opus_decoder: None,
+                opus_pre_skip_rem: 0,
                 aac_in: None,
                 aac_out: None,
                 aac_decoder: None,
@@ -1063,6 +1101,10 @@ impl MfTransformState {
         guard.vorbis_state.pending_headers.clear();
         if let Some(dec) = &mut guard.vorbis_state.decoder {
             dec.reset();
+        }
+        if let Some(dec) = &mut guard.opus_decoder {
+            dec.reset();
+            guard.opus_pre_skip_rem = usize::from(dec.pre_skip);
         }
         if let Some(dec) = &mut guard.aac_decoder {
             dec.reset();
@@ -2256,6 +2298,21 @@ unsafe fn mf_mft_get_input_available_type_impl(
                 }
             }
         }
+        BuiltinMftKind::OpusDecoder => {
+            if dw_type_index != 0 {
+                return MF_E_NO_MORE_TYPES;
+            }
+            for hr in [
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO),
+                store.set_guid(MF_MT_SUBTYPE, MF_AUDIO_FORMAT_OPUS),
+                store.set_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ] {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
         BuiltinMftKind::AacDecoder => {
             let subtype = match dw_type_index {
                 0 => MF_AUDIO_FORMAT_AAC,
@@ -2416,6 +2473,37 @@ unsafe fn mf_mft_get_output_available_type_impl(
                     encoding: PcmSampleEncoding::I32,
                     channels: in_fmt.channels,
                     sample_rate: in_fmt.sample_rate,
+                },
+            ];
+            let Some(&fmt) = candidates.get(dw_type_index as usize) else {
+                return MF_E_NO_MORE_TYPES;
+            };
+            let hr = fmt.populate_media_type(&store);
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        BuiltinMftKind::OpusDecoder => {
+            let opus_in = {
+                let guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.opus_in.clone()
+            };
+            let Some(in_fmt) = opus_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            let candidates = [
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::I16,
+                    channels: in_fmt.channels,
+                    sample_rate: 48_000,
+                },
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::F32,
+                    channels: in_fmt.channels,
+                    sample_rate: 48_000,
                 },
             ];
             let Some(&fmt) = candidates.get(dw_type_index as usize) else {
@@ -2596,6 +2684,49 @@ unsafe fn mf_mft_set_input_type_impl(
                 };
             }
         }
+        BuiltinMftKind::OpusDecoder => {
+            let major = store
+                .get_guid(MF_MT_MAJOR_TYPE)
+                .unwrap_or(MF_MEDIA_TYPE_AUDIO);
+            let subtype = store.get_guid(MF_MT_SUBTYPE).unwrap_or(ZERO_GUID);
+            if major != MF_MEDIA_TYPE_AUDIO || subtype != MF_AUDIO_FORMAT_OPUS {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+            let user_data = store
+                .get_blob(MF_MT_USER_DATA)
+                .ok()
+                .filter(|b| !b.is_empty());
+            let parsed_head = user_data
+                .as_deref()
+                .and_then(|b| crate::mfplat_com::mfplat_opus::parse_opus_head(b).ok());
+            let channels = match store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
+                Ok(c) if (1..=8).contains(&c) => c as u16,
+                Ok(_) => return MF_E_INVALIDMEDIATYPE,
+                Err(_) => parsed_head.as_ref().map_or(2, |h| u16::from(h.channels)),
+            };
+            if let Ok(sr) = store.get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND) {
+                if sr != 48_000 && sr != 0 {
+                    return MF_E_INVALIDMEDIATYPE;
+                }
+            }
+            let pre_skip = parsed_head.as_ref().map_or(0, |h| h.pre_skip);
+            let gain_q8 = parsed_head.as_ref().map_or(0, |h| h.output_gain_q8);
+            if !test_only {
+                let mut guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.opus_in = Some(OpusMftInputFormat {
+                    channels,
+                    pre_skip,
+                    user_data,
+                });
+                guard.opus_decoder = Some(crate::mfplat_com::mfplat_opus::OpusDecoder::new(
+                    channels, pre_skip, gain_q8,
+                ));
+                guard.opus_pre_skip_rem = usize::from(pre_skip);
+            }
+        }
         BuiltinMftKind::AacDecoder => {
             let (fmt, dec) = match parse_aac_input_media_type(store) {
                 Ok(v) => v,
@@ -2728,6 +2859,17 @@ unsafe fn mf_mft_set_output_type_impl(
                 guard.vorbis_out = Some(fmt);
             }
         }
+        BuiltinMftKind::OpusDecoder => {
+            let Some(in_fmt) = &guard.opus_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            if fmt.channels != in_fmt.channels || fmt.sample_rate != 48_000 {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+            if !test_only {
+                guard.opus_out = Some(fmt);
+            }
+        }
         BuiltinMftKind::AacDecoder => {
             let Some(in_fmt) = &guard.aac_in else {
                 return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -2815,6 +2957,28 @@ unsafe fn mf_mft_get_input_current_type_impl(
                 store.set_guid(MF_MT_SUBTYPE, MF_AUDIO_FORMAT_VORBIS),
                 store.set_u32(MF_MT_AUDIO_NUM_CHANNELS, u32::from(fmt.channels)),
                 store.set_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND, fmt.sample_rate),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ] {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+            if let Some(blob) = &fmt.user_data {
+                let hr = store.set_blob(MF_MT_USER_DATA, blob);
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
+        BuiltinMftKind::OpusDecoder => {
+            let Some(fmt) = &guard.opus_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            for hr in [
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO),
+                store.set_guid(MF_MT_SUBTYPE, MF_AUDIO_FORMAT_OPUS),
+                store.set_u32(MF_MT_AUDIO_NUM_CHANNELS, u32::from(fmt.channels)),
+                store.set_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000),
                 store.set_u32(MF_MT_COMPRESSED, 1),
             ] {
                 if hr != S_OK {
@@ -2922,6 +3086,7 @@ unsafe fn mf_mft_get_output_current_type_impl(
             BuiltinMftKind::FlacDecoder => guard.flac_out,
             BuiltinMftKind::Mp3Decoder => guard.mp3_out,
             BuiltinMftKind::VorbisDecoder => guard.vorbis_out,
+            BuiltinMftKind::OpusDecoder => guard.opus_out,
             BuiltinMftKind::AacDecoder => guard.aac_out,
             BuiltinMftKind::H264Decoder => None,
         }
@@ -3069,6 +3234,7 @@ unsafe fn mf_mft_process_input_impl(
         BuiltinMftKind::FlacDecoder => guard.flac_in.is_some() && guard.flac_out.is_some(),
         BuiltinMftKind::Mp3Decoder => guard.mp3_in.is_some() && guard.mp3_out.is_some(),
         BuiltinMftKind::VorbisDecoder => guard.vorbis_in.is_some() && guard.vorbis_out.is_some(),
+        BuiltinMftKind::OpusDecoder => guard.opus_in.is_some() && guard.opus_out.is_some(),
         BuiltinMftKind::AacDecoder => guard.aac_in.is_some() && guard.aac_out.is_some(),
         BuiltinMftKind::H264Decoder => guard.h264_in.is_some() && guard.h264_out.is_some(),
     };
@@ -3125,6 +3291,7 @@ unsafe fn mf_mft_process_output_impl(
             BuiltinMftKind::VorbisDecoder => {
                 guard.vorbis_in.is_some() && guard.vorbis_out.is_some()
             }
+            BuiltinMftKind::OpusDecoder => guard.opus_in.is_some() && guard.opus_out.is_some(),
             BuiltinMftKind::AacDecoder => guard.aac_in.is_some() && guard.aac_out.is_some(),
             BuiltinMftKind::H264Decoder => guard.h264_in.is_some() && guard.h264_out.is_some(),
         };
@@ -3204,6 +3371,43 @@ unsafe fn mf_mft_process_output_impl(
                             dec_dur
                         };
                         (out, queued.timestamp_100ns, dur)
+                    }
+                    Err(hr) => return hr,
+                }
+            }
+            BuiltinMftKind::OpusDecoder => {
+                let in_fmt = guard.opus_in.clone().expect("checked above");
+                let out_fmt = guard.opus_out.expect("checked above");
+                let dec = guard.opus_decoder.get_or_insert_with(|| {
+                    crate::mfplat_com::mfplat_opus::OpusDecoder::new(
+                        in_fmt.channels,
+                        in_fmt.pre_skip,
+                        0,
+                    )
+                });
+                match dec.decode_packet(&queued.bytes) {
+                    Ok(pcm) => {
+                        let ch = dec.channels as usize;
+                        let total_frames = pcm.len() / ch;
+                        let skip = guard.opus_pre_skip_rem.min(total_frames);
+                        guard.opus_pre_skip_rem -= skip;
+                        let sliced = &pcm[skip * ch..];
+                        let out_enc = match out_fmt.encoding {
+                            PcmSampleEncoding::F32 => {
+                                crate::mfplat_com::mfplat_opus::OpusOutputFormat::Float32
+                            }
+                            _ => crate::mfplat_com::mfplat_opus::OpusOutputFormat::Pcm16,
+                        };
+                        let bytes =
+                            crate::mfplat_com::mfplat_opus::encode_opus_pcm(sliced, out_enc);
+                        let out_frames = sliced.len() / ch;
+                        let dec_dur = ((out_frames as u128 * 10_000_000u128) / 48_000u128) as i64;
+                        let dur = if queued.duration_100ns > 0 {
+                            queued.duration_100ns
+                        } else {
+                            dec_dur
+                        };
+                        (bytes, queued.timestamp_100ns, dur)
                     }
                     Err(hr) => return hr,
                 }
@@ -4788,12 +4992,13 @@ mod tests {
                 ),
                 S_OK
             );
-            assert_eq!(n_clsids, 6);
+            assert_eq!(n_clsids, 7);
             let clsid_slice = std::slice::from_raw_parts(clsids, n_clsids as usize);
             assert!(clsid_slice.contains(&CLSID_AL_PCM_CONVERTER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_FLAC_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_MP3_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_VORBIS_DECODER_MFT));
+            assert!(clsid_slice.contains(&CLSID_AL_OPUS_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_AAC_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_H264_DECODER_MFT));
             mf_task_mem_free(clsids.cast());
@@ -5832,6 +6037,174 @@ mod tests {
             rel(out_smp);
             rel(sr);
             rel(bs_obj);
+        }
+        assert_eq!(plat.active_object_count(), 0);
+    }
+
+    #[test]
+    fn opus_decoder_mft_and_source_reader_end_to_end() {
+        let plat = Arc::new(MfPlatformState::new());
+        unsafe {
+            let filter = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_AUDIO,
+                guid_subtype: MF_AUDIO_FORMAT_OPUS,
+            };
+            let mut acts = ptr::null_mut();
+            let mut cnt = 0;
+            assert_eq!(
+                mft_enum_ex_with_platform(
+                    &plat,
+                    MFT_CATEGORY_AUDIO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    &filter,
+                    ptr::null(),
+                    &mut acts,
+                    &mut cnt,
+                ),
+                S_OK
+            );
+            assert_eq!(cnt, 1);
+            let act = *acts;
+            let get_clsid: FnGetGuid = vslot(act, 10);
+            let mut clsid = ZERO_GUID;
+            assert_eq!(
+                get_clsid(act, &MFT_TRANSFORM_CLSID_ATTRIBUTE, &mut clsid),
+                S_OK
+            );
+            assert_eq!(clsid, CLSID_AL_OPUS_DECODER_MFT);
+
+            let act_activate: FnActActivate = vslot(act, 33);
+            let mut mft_raw = ptr::null_mut();
+            assert_eq!(act_activate(act, &IID_IMF_TRANSFORM, &mut mft_raw), S_OK);
+            let mft: *mut MfComObject = mft_raw.cast();
+            let rel: FnRelease = vslot(mft, 2);
+
+            let parsed = crate::mfplat_ogg_flac::parse_ogg(
+                crate::mfplat_com::mfplat_opus::tests::CELT_FB_OPUS,
+            )
+            .unwrap();
+            let (hdr, pkt0) = match &parsed.streams[0] {
+                crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
+                    header_data,
+                    samples,
+                    ..
+                } => {
+                    let s0 = samples[0];
+                    (
+                        header_data.clone(),
+                        parsed.packet_arena[s0.offset..s0.offset + s0.size].to_vec(),
+                    )
+                }
+                _ => panic!("expected Opus Ogg audio stream"),
+            };
+
+            let mut in_mt = ptr::null_mut();
+            assert_eq!(plat.create_media_type(&mut in_mt), S_OK);
+            let set_guid: FnSetGuid = vslot(in_mt, 24);
+            let set_blob: FnSetBlob = vslot(in_mt, 26);
+            assert_eq!(
+                set_guid(in_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO),
+                S_OK
+            );
+            assert_eq!(set_guid(in_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_OPUS), S_OK);
+            assert_eq!(
+                set_blob(in_mt, &MF_MT_USER_DATA, hdr.as_ptr(), hdr.len() as u32),
+                S_OK
+            );
+
+            let set_in: FnMftSetType = vslot(mft, 15);
+            let avail_out: FnMftAvailType = vslot(mft, 14);
+            let set_out: FnMftSetType = vslot(mft, 16);
+            let proc_in: FnMftProcIn = vslot(mft, 24);
+            let proc_out: FnMftProcOut = vslot(mft, 25);
+            assert_eq!(set_in(mft, 0, in_mt, 0), S_OK);
+
+            // Output index 1 = Float32 (48 kHz mono)
+            let mut out_mt = ptr::null_mut();
+            assert_eq!(avail_out(mft, 0, 1, &mut out_mt), S_OK);
+            assert_eq!(set_out(mft, 0, out_mt, 0), S_OK);
+            let in_smp = make_sample_with_bytes(&plat, &pkt0, 0);
+            assert_eq!(proc_in(mft, 0, in_smp, 0), S_OK);
+            let mut out_buf = MftOutputDataBuffer {
+                dw_stream_id: 0,
+                p_sample: ptr::null_mut(),
+                dw_status: 0,
+                p_events: ptr::null_mut(),
+            };
+            let mut status = 0u32;
+            assert_eq!(proc_out(mft, 0, 1, &mut out_buf, &mut status), S_OK);
+            let f32_bytes = read_sample_bytes(out_buf.p_sample);
+            assert_eq!(f32_bytes.len(), (960 - 312) * 4);
+            assert!(f32_bytes.iter().any(|&b| b != 0));
+            rel(out_buf.p_sample);
+            rel(in_smp);
+            rel(out_mt);
+            rel(in_mt);
+            rel(mft);
+            rel(act);
+            mf_task_mem_free(acts.cast());
+
+            type FnSrSetCurMtLocal =
+                abi_fn!(fn(*mut MfComObject, u32, *mut u32, *mut MfComObject) -> i32);
+
+            // Verify IMFSourceReader decoded Float32 output on Ogg Opus and WebM A_OPUS
+            for data in [
+                crate::mfplat_com::mfplat_opus::tests::SILK_WB_OPUS,
+                crate::mfplat_com::mfplat_opus::tests::WEBM_A_OPUS,
+            ] {
+                let mut bs = ptr::null_mut();
+                assert_eq!(plat.create_memory_byte_stream(data.to_vec(), &mut bs), S_OK);
+                let mut sr_raw = ptr::null_mut();
+                assert_eq!(
+                    create_source_reader_from_byte_stream_with_platform(
+                        &plat,
+                        bs.cast(),
+                        ptr::null_mut(),
+                        &mut sr_raw
+                    ),
+                    S_OK
+                );
+                let sr: *mut MfComObject = sr_raw.cast();
+                let mut dec_mt = ptr::null_mut();
+                assert_eq!(plat.create_media_type(&mut dec_mt), S_OK);
+                let sg: FnSetGuid = vslot(dec_mt, 24);
+                assert_eq!(sg(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+                assert_eq!(sg(dec_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_FLOAT), S_OK);
+                let sr_set: FnSrSetCurMtLocal = vslot(sr, 7);
+                let sr_read: FnSrReadSample = vslot(sr, 9);
+                assert_eq!(
+                    sr_set(
+                        sr,
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                        ptr::null_mut(),
+                        dec_mt
+                    ),
+                    S_OK
+                );
+                let mut act_idx = 0u32;
+                let mut flgs = 0u32;
+                let mut ts = 0i64;
+                let mut smp = ptr::null_mut();
+                assert_eq!(
+                    sr_read(
+                        sr,
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                        0,
+                        &mut act_idx,
+                        &mut flgs,
+                        &mut ts,
+                        &mut smp
+                    ),
+                    S_OK
+                );
+                let bytes = read_sample_bytes(smp);
+                assert!(!bytes.is_empty());
+                assert!(bytes.iter().any(|&b| b != 0));
+                rel(smp);
+                rel(dec_mt);
+                rel(sr);
+                rel(bs);
+            }
         }
         assert_eq!(plat.active_object_count(), 0);
     }
