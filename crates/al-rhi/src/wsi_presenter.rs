@@ -752,7 +752,7 @@ struct WindowEventSnapshot {
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
-enum KeyUpdate {
+enum InputUpdate {
     Event {
         vkey: u16,
         scan_code: u16,
@@ -760,6 +760,9 @@ enum KeyUpdate {
     },
     // Restore polling state without generating a guest key press.
     Held(u16),
+    // Keep focus and raw motion in the same ordered run as key updates.
+    Pointer(VirtualWindowEvent),
+    PointerRemoved,
 }
 
 trait NativeOsWindow {
@@ -769,7 +772,7 @@ trait NativeOsWindow {
     #[cfg(target_os = "linux")]
     fn set_title(&mut self, _title: &str) {}
     #[cfg(target_os = "linux")]
-    fn take_key_events(&mut self) -> Vec<KeyUpdate> {
+    fn take_input_updates(&mut self) -> Vec<InputUpdate> {
         Vec::new()
     }
     #[cfg(target_os = "linux")]
@@ -1353,7 +1356,7 @@ mod os_window {
     use super::*;
     use std::collections::VecDeque;
     use std::ffi::CString;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     const RTLD_LAZY: i32 = 1;
     const VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_005_000;
@@ -1579,6 +1582,7 @@ mod os_window {
     }
 
     struct LinuxVirtualHwndEntry {
+        bridge: Arc<()>,
         title: String,
         title_dirty: bool,
         width: u32,
@@ -1609,6 +1613,7 @@ mod os_window {
         map.insert(
             hwnd,
             LinuxVirtualHwndEntry {
+                bridge: Arc::new(()),
                 title: title.to_owned(),
                 title_dirty: false,
                 width: width.max(1),
@@ -1730,6 +1735,7 @@ mod os_window {
             .map_or((0, 0), |e| e.cursor)
     }
 
+    #[cfg(test)]
     fn push_virtual_hwnd_mouse(hwnd: u64, events: &[(u32, u32, i32, i32)]) {
         let mut map = virtual_hwnds()
             .lock()
@@ -1737,6 +1743,10 @@ mod os_window {
         let Some(entry) = map.get_mut(&hwnd) else {
             return;
         };
+        push_mouse(entry, events);
+    }
+
+    fn push_mouse(entry: &mut LinuxVirtualHwndEntry, events: &[(u32, u32, i32, i32)]) {
         for &(message, wparam, x, y) in events {
             entry.cursor = (x, y);
             // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON for `GetAsyncKeyState`.
@@ -1753,9 +1763,10 @@ mod os_window {
         }
     }
 
+    #[cfg(test)]
     fn push_virtual_hwnd_events(
         hwnd: u64,
-        keys: &[KeyUpdate],
+        keys: &[InputUpdate],
         resized_to: Option<(u32, u32)>,
         close_requested: bool,
     ) {
@@ -1765,9 +1776,18 @@ mod os_window {
         let Some(entry) = map.get_mut(&hwnd) else {
             return;
         };
+        push_events(entry, keys, resized_to, close_requested);
+    }
+
+    fn push_events(
+        entry: &mut LinuxVirtualHwndEntry,
+        keys: &[InputUpdate],
+        resized_to: Option<(u32, u32)>,
+        close_requested: bool,
+    ) {
         for &update in keys {
             let (vkey, down) = match update {
-                KeyUpdate::Event {
+                InputUpdate::Event {
                     vkey,
                     scan_code,
                     down,
@@ -1779,10 +1799,26 @@ mod os_window {
                     });
                     (vkey, down)
                 }
-                KeyUpdate::Held(vkey) => (vkey, true),
+                InputUpdate::Held(vkey) => (vkey, true),
+                InputUpdate::PointerRemoved => {
+                    for button in [1, 2, 4] {
+                        entry.keys[button].update(false, false);
+                    }
+                    continue;
+                }
+                InputUpdate::Pointer(event) => {
+                    // A guest may present without reading. Keep up to four seconds
+                    // at 1 kHz and drop new motion first. Never drop a focus edge.
+                    if entry.events.len() < 4096
+                        || !matches!(event, VirtualWindowEvent::RelativeMotion { .. })
+                    {
+                        entry.events.push_back(event);
+                    }
+                    continue;
+                }
             };
             if let Some(state) = entry.keys.get_mut(usize::from(vkey)) {
-                state.update(down, matches!(update, KeyUpdate::Event { .. }));
+                state.update(down, matches!(update, InputUpdate::Event { .. }));
             }
         }
         if let Some((w, h)) = resized_to {
@@ -1914,7 +1950,7 @@ mod os_window {
         resized: bool,
         should_close: bool,
         close_on_escape: bool,
-        pending_keys: Vec<KeyUpdate>,
+        pending_keys: Vec<InputUpdate>,
         mouse: super::MouseState,
     }
 
@@ -2068,7 +2104,7 @@ mod os_window {
                             }
                             if let Some(evdev_code) = x_keycode.checked_sub(8) {
                                 if let Some(vk) = evdev_scancode_to_win32_vk(evdev_code) {
-                                    self.pending_keys.push(KeyUpdate::Event {
+                                    self.pending_keys.push(InputUpdate::Event {
                                         vkey: vk,
                                         scan_code: evdev_code as u16,
                                         down,
@@ -2131,7 +2167,7 @@ mod os_window {
             }
         }
 
-        fn take_key_events(&mut self) -> Vec<KeyUpdate> {
+        fn take_input_updates(&mut self) -> Vec<InputUpdate> {
             std::mem::take(&mut self.pending_keys)
         }
 
@@ -2328,6 +2364,7 @@ mod os_window {
         display_read_events: FnWlDisplayReadEvents,
         display_cancel_read: FnWlDisplayCancelRead,
         proxy_add_listener: FnWlProxyAddListener,
+        // Spec: https://wayland.freedesktop.org/docs/html/apb.html (wl_proxy_destroy)
         proxy_destroy: FnWlProxyDestroy,
         proxy_marshal_array_flags: FnWlProxyMarshalArrayFlags,
         wl_registry_interface: *const WlInterface,
@@ -2553,9 +2590,336 @@ mod os_window {
     #[derive(Default)]
     struct WaylandKeyboard {
         held: BTreeMap<u16, u16>, // evdev scan code -> virtual key
-        pending: Vec<KeyUpdate>,
+        pending: Vec<InputUpdate>,
         close_on_escape: bool,
         should_close: bool,
+    }
+
+    // Spec: https://wayland.freedesktop.org/docs/html/apb.html (wl_interface, wl_message)
+    // Keep both interfaces and all their referenced tables in one stable
+    // allocation through display disconnect. Only the requests we use appear.
+    struct PointerProtocol {
+        manager: WlInterface,
+        child: WlInterface,
+        requests: [WlMessage; 2],
+        types: [*const WlInterface; 2],
+        events: [WlMessage; 1],
+        name: u32,
+        global: *mut c_void,
+        object: *mut c_void,
+    }
+
+    impl PointerProtocol {
+        // Spec: https://wayland.app/protocols/relative-pointer-unstable-v1
+        fn relative(fns: &WaylandFns) -> Box<Self> {
+            use std::ffi::CStr;
+            let iface = |name: &CStr, method_count, event_count| WlInterface {
+                name: name.as_ptr().cast(),
+                version: 1,
+                method_count,
+                methods: ptr::null(),
+                event_count,
+                events: ptr::null(),
+            };
+            let msg = |name: &CStr, sig: &CStr| WlMessage {
+                name: name.as_ptr().cast(),
+                signature: sig.as_ptr().cast(),
+                types: ptr::null(),
+            };
+            let mut p = Box::new(Self {
+                manager: iface(c"zwp_relative_pointer_manager_v1", 2, 0),
+                child: iface(c"zwp_relative_pointer_v1", 1, 1),
+                requests: [msg(c"destroy", c""), msg(c"get_relative_pointer", c"no")],
+                types: [ptr::null(), fns.wl_pointer_interface],
+                events: [msg(c"relative_motion", c"uuffff")],
+                name: 0,
+                global: ptr::null_mut(),
+                object: ptr::null_mut(),
+            });
+            p.types[0] = &raw const p.child;
+            p.requests[1].types = p.types.as_ptr();
+            p.manager.methods = p.requests.as_ptr();
+            p.child.methods = p.requests.as_ptr();
+            p.child.events = p.events.as_ptr();
+            p
+        }
+
+        fn bind(&mut self, fns: &WaylandFns, registry: *mut c_void, name: u32) {
+            let mut args = [
+                WlArgument { u: name },
+                WlArgument {
+                    s: self.manager.name,
+                },
+                WlArgument { u: 1 },
+                WlArgument { n: 0 },
+            ];
+            // SAFETY: registry is the source of the current global callback.
+            // wl_registry.bind takes name, interface, version and a new ID.
+            self.global = unsafe {
+                (fns.proxy_marshal_array_flags)(
+                    registry,
+                    0,
+                    &raw const self.manager,
+                    1,
+                    0,
+                    args.as_mut_ptr(),
+                )
+            };
+            self.name = name;
+        }
+    }
+
+    impl WaylandFns {
+        fn release(&self, proxy: &mut *mut c_void, opcode: u32, ver: u32, since: u32) {
+            let obj = std::mem::replace(proxy, ptr::null_mut());
+            if obj.is_null() {
+                return;
+            }
+            // SAFETY: the owner detaches each live proxy once, before its
+            // parent. Older protocol versions lack a wire destructor.
+            unsafe {
+                if ver < since {
+                    (self.proxy_destroy)(obj);
+                } else {
+                    (self.proxy_marshal_array_flags)(
+                        obj,
+                        opcode,
+                        ptr::null(),
+                        ver,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        ptr::null_mut(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PointerFocus {
+        inside: bool,
+        // A pointer-only seat does not send keyboard events. Once the
+        // keyboard exists, a fresh enter is required after focus loss.
+        keyboard: Option<bool>,
+        reported: (bool, bool),
+    }
+
+    impl PointerFocus {
+        fn motion(&self, dx: i32, dy: i32, pending: &mut Vec<InputUpdate>) {
+            if self.reported == (true, true) && (dx, dy) != (0, 0) {
+                pending.push(InputUpdate::Pointer(VirtualWindowEvent::RelativeMotion {
+                    dx,
+                    dy,
+                }));
+            }
+        }
+
+        fn update(&mut self, relative: bool, pending: &mut Vec<InputUpdate>) {
+            let focused = self.inside && self.keyboard != Some(false);
+            if self.reported != (focused, relative) {
+                self.reported = (focused, relative);
+                pending.push(InputUpdate::Pointer(VirtualWindowEvent::PointerFocus {
+                    focused,
+                    relative,
+                }));
+            }
+        }
+    }
+
+    // Spec: https://wayland.app/protocols/relative-pointer-unstable-v1
+    type RelativeMotion =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, i32, i32, i32, i32);
+    static RELATIVE_LISTENER: [RelativeMotion; 1] = [relative_motion];
+
+    unsafe extern "C" fn relative_motion(
+        data: *mut c_void,
+        obj: *mut c_void,
+        _: u32,
+        _: u32,
+        _: i32,
+        _: i32,
+        dx: i32,
+        dy: i32,
+    ) {
+        // SAFETY: the listener's boxed state outlives every proxy. The event
+        // loop serializes callbacks and never dispatches inside a callback.
+        let st = unsafe { &mut *data.cast::<WaylandState>() };
+        if st.relative.object == obj {
+            st.focus.motion(dx, dy, &mut st.keys.pending);
+        }
+    }
+
+    #[test]
+    fn wayland_relative_motion_preserves_focus_key_and_click_order() {
+        use VirtualWindowEvent::{Key, Mouse, PointerFocus as Focus, RelativeMotion};
+        let hwnd = 0xff00_574c_0701;
+        register_virtual_hwnd(hwnd, "relative", 300, 300, false);
+        let mut keys = WaylandKeyboard::default();
+        let mut focus = PointerFocus {
+            inside: true,
+            ..PointerFocus::default()
+        };
+        let mut mouse = MouseState::default();
+        let mut order = InputOrder::default();
+        focus.update(true, &mut keys.pending);
+        focus.update(true, &mut keys.pending);
+        order.before_pointer(keys.pending.len(), 0);
+        mouse.motion(111 << 8, 222 << 8);
+        keys.key(29, true);
+        focus.motion(0, 0, &mut keys.pending);
+        focus.motion(768, -512, &mut keys.pending);
+        order.before_pointer(keys.pending.len(), 1);
+        mouse.button_with_modifiers(0x110, true, MK_CONTROL);
+        focus.keyboard = Some(false);
+        focus.update(true, &mut keys.pending);
+        focus.motion(-1, 1, &mut keys.pending);
+        keys.leave();
+        focus.keyboard = Some(true);
+        focus.update(true, &mut keys.pending);
+        focus.motion(i32::MIN, i32::MAX, &mut keys.pending);
+        order.dispatch(&keys.pending, mouse.pending(), |m, k| {
+            push_virtual_hwnd_mouse(hwnd, m);
+            push_virtual_hwnd_events(hwnd, k, None, false);
+        });
+        let events = drain_virtual_hwnd_events(hwnd);
+        assert!(virtual_hwnd_key_down(Some(hwnd), 1));
+        unregister_virtual_hwnd(hwnd);
+        let key = |down| Key {
+            vkey: 0x11,
+            scan_code: 29,
+            down,
+        };
+        let focus = |focused| Focus {
+            focused,
+            relative: true,
+        };
+        assert_eq!(
+            events,
+            [
+                focus(true),
+                Mouse {
+                    message: 0x200,
+                    wparam: 0,
+                    x: 111,
+                    y: 222
+                },
+                key(true),
+                RelativeMotion { dx: 768, dy: -512 },
+                Mouse {
+                    message: 0x201,
+                    wparam: 9,
+                    x: 111,
+                    y: 222
+                },
+                focus(false),
+                key(false),
+                focus(true),
+                RelativeMotion {
+                    dx: i32::MIN,
+                    dy: i32::MAX
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wayland_relative_motion_backlog_preserves_focus_loss_and_button_release() {
+        let hwnd = 0xff00_574c_0702;
+        register_virtual_hwnd(hwnd, "backlog", 100, 100, false);
+        let motion = VirtualWindowEvent::RelativeMotion { dx: 1, dy: -1 };
+        let lost = VirtualWindowEvent::PointerFocus {
+            focused: false,
+            relative: false,
+        };
+        push_virtual_hwnd_events(
+            hwnd,
+            &vec![InputUpdate::Pointer(motion); 10_000],
+            None,
+            false,
+        );
+        push_virtual_hwnd_mouse(hwnd, &[(0x201, 1, 1, 2)]);
+        push_virtual_hwnd_events(
+            hwnd,
+            &[InputUpdate::Pointer(lost), InputUpdate::PointerRemoved],
+            None,
+            false,
+        );
+        let events = drain_virtual_hwnd_events(hwnd);
+        assert!(!virtual_hwnd_key_down(Some(hwnd), 1));
+        unregister_virtual_hwnd(hwnd);
+        assert_eq!(events.len(), 4098);
+        assert!(events[..4096].iter().all(|e| *e == motion));
+        assert!(matches!(
+            events[4096],
+            VirtualWindowEvent::Mouse { message: 0x201, .. }
+        ));
+        assert_eq!(events[4097], lost);
+    }
+
+    impl WaylandState {
+        fn update_focus(&mut self) {
+            self.focus
+                .update(!self.relative.object.is_null(), &mut self.keys.pending);
+        }
+
+        fn attach_relative(&mut self) {
+            let data = ptr::from_mut(self).cast();
+            let p = &mut self.relative;
+            if p.global.is_null() || self.pointer.is_null() || !p.object.is_null() {
+                return;
+            }
+            let mut args = [WlArgument { n: 0 }, WlArgument { o: self.pointer }];
+            // Spec: https://wayland.app/protocols/relative-pointer-unstable-v1
+            // SAFETY: get_relative_pointer (1) takes this seat's live pointer.
+            // Both the static callback and boxed state outlive the new proxy.
+            unsafe {
+                p.object = (self.fns.proxy_marshal_array_flags)(
+                    p.global,
+                    1,
+                    &raw const p.child,
+                    1,
+                    0,
+                    args.as_mut_ptr(),
+                );
+                if !p.object.is_null()
+                    && (self.fns.proxy_add_listener)(
+                        p.object,
+                        RELATIVE_LISTENER.as_ptr().cast(),
+                        data,
+                    ) != 0
+                {
+                    self.fns.release(&mut p.object, 0, 1, 1);
+                }
+            }
+            self.update_focus();
+        }
+
+        // Spec: https://wayland.freedesktop.org/docs/html/apa.html (release versions and opcodes)
+        fn drop_pointer(&mut self) {
+            self.focus.inside = false;
+            self.fns.release(&mut self.relative.object, 0, 1, 1);
+            self.fns.release(&mut self.pointer, 1, self.seat_ver, 3);
+            self.update_focus();
+            self.mouse.wheel_was_discrete = [false; 2];
+            self.mouse.hwheel_remainder = 0;
+            self.mouse.sync_buttons(0);
+            self.keys.pending.push(InputUpdate::PointerRemoved);
+        }
+
+        fn leave_keyboard(&mut self) {
+            self.focus.keyboard = Some(false);
+            self.update_focus();
+            self.keys.leave();
+            self.mouse.set_wayland_modifiers(0, 0, 0);
+        }
+
+        fn drop_seat(&mut self) {
+            self.drop_pointer();
+            self.leave_keyboard();
+            self.focus.keyboard = None;
+            self.fns.release(&mut self.keyboard, 0, self.seat_ver, 3);
+            self.fns.release(&mut self.seat, 3, self.seat_ver, 5);
+            self.seat_name = 0;
+        }
     }
 
     struct WaylandState {
@@ -2567,6 +2931,10 @@ mod os_window {
         xdg_wm_base_ver: u32,
         seat: *mut c_void,
         seat_ver: u32,
+        seat_name: u32,
+        surface: *mut c_void,
+        focus: PointerFocus,
+        relative: Box<PointerProtocol>,
         keyboard: *mut c_void,
         pointer: *mut c_void,
         input_order: InputOrder,
@@ -2668,14 +3036,24 @@ mod os_window {
                     args.as_mut_ptr(),
                 );
                 if !wm.is_null() {
-                    let _ = (st.fns.proxy_add_listener)(
+                    st.xdg_wm_base = wm;
+                    st.xdg_wm_base_ver = ver;
+                    // SAFETY: the proxy belongs to this registry and the listener is static.
+                    if (st.fns.proxy_add_listener)(
                         wm,
                         (&raw const XDG_WM_BASE_LISTENER).cast(),
                         data,
-                    );
-                    st.xdg_wm_base = wm;
-                    st.xdg_wm_base_ver = ver;
+                    ) != 0
+                    {
+                        st.fns.release(&mut st.xdg_wm_base, 0, ver, 1);
+                    }
                 }
+            }
+            "zwp_relative_pointer_manager_v1"
+                if !st.keys.close_on_escape && st.relative.global.is_null() && version >= 1 =>
+            {
+                st.relative.bind(&st.fns, registry, name);
+                st.attach_relative();
             }
             "wl_seat" if st.seat.is_null() => {
                 let ver = version.clamp(1, 5);
@@ -2696,26 +3074,49 @@ mod os_window {
                     args.as_mut_ptr(),
                 );
                 if !seat.is_null() {
-                    let _ = (st.fns.proxy_add_listener)(
-                        seat,
-                        (&raw const WL_SEAT_LISTENER).cast(),
-                        data,
-                    );
                     st.seat = seat;
                     st.seat_ver = ver;
+                    st.seat_name = name;
+                    // SAFETY: this live seat belongs to the same boxed callback state.
+                    if (st.fns.proxy_add_listener)(seat, (&raw const WL_SEAT_LISTENER).cast(), data)
+                        != 0
+                    {
+                        st.drop_seat();
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    unsafe extern "C" fn wl_on_global_remove(_: *mut c_void, _: *mut c_void, _: u32) {}
+    unsafe extern "C" fn wl_on_global_remove(data: *mut c_void, _: *mut c_void, name: u32) {
+        // SAFETY: the registry listener uses the live, boxed window state.
+        let st = unsafe { &mut *data.cast::<WaylandState>() };
+        if name == st.seat_name {
+            st.drop_seat();
+        } else if name == st.relative.name {
+            st.fns.release(&mut st.relative.object, 0, 1, 1);
+            st.fns.release(&mut st.relative.global, 0, 1, 1);
+            st.relative.name = 0;
+            st.update_focus();
+        }
+    }
 
     unsafe extern "C" fn wl_on_seat_caps(data: *mut c_void, seat: *mut c_void, caps: u32) {
         if data.is_null() {
             return;
         }
         let st = &mut *(data.cast::<WaylandState>());
+        if seat != st.seat {
+            return;
+        }
+        if caps & WL_SEAT_CAPABILITY_POINTER == 0 && !st.pointer.is_null() {
+            st.drop_pointer();
+        }
+        if caps & WL_SEAT_CAPABILITY_KEYBOARD == 0 && !st.keyboard.is_null() {
+            st.leave_keyboard();
+            st.fns.release(&mut st.keyboard, 0, st.seat_ver, 3);
+        }
         if (caps & WL_SEAT_CAPABILITY_POINTER) != 0 && st.pointer.is_null() {
             // wl_seat.get_pointer is opcode 0.
             let mut args = [WlArgument { n: 0 }];
@@ -2728,16 +3129,23 @@ mod os_window {
                 args.as_mut_ptr(),
             );
             if !pointer.is_null() {
-                let _ = (st.fns.proxy_add_listener)(
+                st.pointer = pointer;
+                // SAFETY: the proxy belongs to this seat. The static listener
+                // borrows the same boxed state as the registry listener.
+                if (st.fns.proxy_add_listener)(
                     pointer,
                     (&raw const WL_POINTER_LISTENER).cast(),
                     data,
-                );
-                st.pointer = pointer;
+                ) != 0
+                {
+                    st.drop_pointer();
+                }
             }
         }
         if (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && st.keyboard.is_null() {
             let mut args = [WlArgument { n: 0 }];
+            st.focus.keyboard = Some(false);
+            st.update_focus();
             let kb = (st.fns.proxy_marshal_array_flags)(
                 seat,
                 1,
@@ -2747,17 +3155,29 @@ mod os_window {
                 args.as_mut_ptr(),
             );
             if !kb.is_null() {
-                let _ =
-                    (st.fns.proxy_add_listener)(kb, (&raw const WL_KEYBOARD_LISTENER).cast(), data);
                 st.keyboard = kb;
+                // SAFETY: same listener lifetime as the pointer above.
+                if (st.fns.proxy_add_listener)(kb, (&raw const WL_KEYBOARD_LISTENER).cast(), data)
+                    != 0
+                {
+                    st.fns.release(&mut st.keyboard, 0, st.seat_ver, 3);
+                }
             }
         }
+        st.attach_relative();
     }
 
     unsafe extern "C" fn wl_on_seat_name(_: *mut c_void, _: *mut c_void, _: *const u8) {}
 
-    unsafe fn mouse_state<'a>(data: *mut c_void) -> Option<&'a mut super::MouseState> {
+    unsafe fn mouse_state<'a>(
+        data: *mut c_void,
+        pointer: *mut c_void,
+    ) -> Option<&'a mut super::MouseState> {
+        // SAFETY: callers borrow only for the duration of a pointer callback.
         let st = data.cast::<WaylandState>().as_mut()?;
+        if st.pointer != pointer || !st.focus.inside {
+            return None;
+        }
         st.input_order
             .before_pointer(st.keys.pending.len(), st.mouse.pending.len());
         Some(&mut st.mouse)
@@ -2765,52 +3185,71 @@ mod os_window {
 
     unsafe extern "C" fn wl_on_ptr_enter(
         data: *mut c_void,
-        _: *mut c_void,
+        pointer: *mut c_void,
         _: u32,
-        _: *mut c_void,
+        surface: *mut c_void,
         x: i32,
         y: i32,
     ) {
-        if let Some(m) = mouse_state(data) {
+        // SAFETY: callbacks borrow the boxed state for this dispatch only.
+        let st = unsafe { &mut *data.cast::<WaylandState>() };
+        if st.pointer != pointer || st.surface != surface {
+            return;
+        }
+        st.focus.inside = true;
+        st.update_focus();
+        if let Some(m) = mouse_state(data, pointer) {
             m.motion(x, y);
         }
     }
 
-    unsafe extern "C" fn wl_on_ptr_leave(_: *mut c_void, _: *mut c_void, _: u32, _: *mut c_void) {}
+    unsafe extern "C" fn wl_on_ptr_leave(
+        data: *mut c_void,
+        pointer: *mut c_void,
+        _: u32,
+        surface: *mut c_void,
+    ) {
+        // SAFETY: this listener uses the same boxed state as enter.
+        let st = unsafe { &mut *data.cast::<WaylandState>() };
+        if st.pointer == pointer && st.surface == surface {
+            st.focus.inside = false;
+            st.update_focus();
+        }
+    }
 
     unsafe extern "C" fn wl_on_ptr_motion(
         data: *mut c_void,
-        _: *mut c_void,
+        pointer: *mut c_void,
         _: u32,
         x: i32,
         y: i32,
     ) {
-        if let Some(m) = mouse_state(data) {
+        if let Some(m) = mouse_state(data, pointer) {
             m.motion(x, y);
         }
     }
 
     unsafe extern "C" fn wl_on_ptr_button(
         data: *mut c_void,
-        _: *mut c_void,
+        pointer: *mut c_void,
         _: u32,
         _: u32,
         button: u32,
         state: u32,
     ) {
-        if let Some(m) = mouse_state(data) {
-            m.button(button, state != 0);
+        if let Some(m) = mouse_state(data, pointer) {
+            m.button_with_modifiers(button, state != 0, m.hwheel_modifiers);
         }
     }
 
     unsafe extern "C" fn wl_on_ptr_axis(
         data: *mut c_void,
-        _: *mut c_void,
+        pointer: *mut c_void,
         _: u32,
         axis: u32,
         value: i32,
     ) {
-        if let Some(m) = mouse_state(data) {
+        if let Some(m) = mouse_state(data, pointer) {
             m.axis(axis, value);
         }
     }
@@ -2823,11 +3262,11 @@ mod os_window {
 
     unsafe extern "C" fn wl_on_ptr_axis_discrete(
         data: *mut c_void,
-        _: *mut c_void,
+        pointer: *mut c_void,
         axis: u32,
         discrete: i32,
     ) {
-        if let Some(m) = mouse_state(data) {
+        if let Some(m) = mouse_state(data, pointer) {
             m.axis_discrete(axis, discrete);
         }
     }
@@ -2845,7 +3284,7 @@ mod os_window {
             for key in keys {
                 if let Some(vkey) = evdev_scancode_to_win32_vk(key) {
                     self.held.insert(key as u16, vkey);
-                    self.pending.push(KeyUpdate::Held(vkey));
+                    self.pending.push(InputUpdate::Held(vkey));
                 }
             }
         }
@@ -2854,7 +3293,7 @@ mod os_window {
             // Releases in another window won't reach us. Keep the original scan
             // codes and append after any presses still pending in this dispatch.
             for (scan_code, vkey) in std::mem::take(&mut self.held) {
-                self.pending.push(KeyUpdate::Event {
+                self.pending.push(InputUpdate::Event {
                     vkey,
                     scan_code,
                     down: false,
@@ -2875,28 +3314,33 @@ mod os_window {
             } else if self.held.remove(&scan_code).is_none() {
                 return;
             }
-            self.pending.push(KeyUpdate::Event {
+            self.pending.push(InputUpdate::Event {
                 vkey,
                 scan_code,
                 down,
             });
             // Both sides of a modifier share one virtual key.
             if !down && self.held.values().any(|&vk| vk == vkey) {
-                self.pending.push(KeyUpdate::Held(vkey));
+                self.pending.push(InputUpdate::Held(vkey));
             }
         }
     }
 
     unsafe extern "C" fn wl_on_kb_enter(
         data: *mut c_void,
-        _: *mut c_void,
+        keyboard: *mut c_void,
         _: u32,
-        _: *mut c_void,
+        surface: *mut c_void,
         keys: *const WlArray,
     ) {
         let (Some(st), Some(keys)) = (data.cast::<WaylandState>().as_mut(), keys.as_ref()) else {
             return;
         };
+        if st.keyboard != keyboard || st.surface != surface {
+            return;
+        }
+        st.focus.keyboard = Some(true);
+        st.update_focus();
         if keys.data.is_null() || keys.size % size_of::<u32>() != 0 {
             return;
         }
@@ -2906,22 +3350,31 @@ mod os_window {
             .enter((0..count).map(|i| keys.data.cast::<u32>().add(i).read_unaligned()));
     }
 
-    unsafe extern "C" fn wl_on_kb_leave(data: *mut c_void, _: *mut c_void, _: u32, _: *mut c_void) {
+    unsafe extern "C" fn wl_on_kb_leave(
+        data: *mut c_void,
+        keyboard: *mut c_void,
+        _: u32,
+        surface: *mut c_void,
+    ) {
         if let Some(st) = data.cast::<WaylandState>().as_mut() {
-            st.keys.leave();
-            st.mouse.set_wayland_modifiers(0, 0, 0);
+            if st.keyboard == keyboard && st.surface == surface {
+                st.leave_keyboard();
+            }
         }
     }
 
     unsafe extern "C" fn wl_on_kb_key(
         data: *mut c_void,
-        _: *mut c_void,
+        keyboard: *mut c_void,
         _: u32,
         _: u32,
         key: u32,
         state: u32,
     ) {
         if let Some(st) = data.cast::<WaylandState>().as_mut() {
+            if st.keyboard != keyboard || st.focus.keyboard != Some(true) {
+                return;
+            }
             st.keys.key(key, state != 0);
         }
     }
@@ -3041,15 +3494,17 @@ mod os_window {
     // Spec: https://wayland.freedesktop.org/docs/html/apa.html (wl_keyboard.modifiers)
     unsafe extern "C" fn wl_on_kb_mods(
         data: *mut c_void,
-        _: *mut c_void,
+        keyboard: *mut c_void,
         _: u32,
         depressed: u32,
         latched: u32,
         locked: u32,
         _: u32,
     ) {
-        if let Some(mouse) = mouse_state(data) {
-            mouse.set_wayland_modifiers(depressed, latched, locked);
+        // SAFETY: the keyboard listener borrows the live state during dispatch.
+        let st = unsafe { &mut *data.cast::<WaylandState>() };
+        if st.keyboard == keyboard && st.focus.keyboard == Some(true) {
+            st.mouse.set_wayland_modifiers(depressed, latched, locked);
         }
     }
 
@@ -3160,7 +3615,8 @@ mod os_window {
                 return None;
             }
             let ifaces = XdgIfaces::build(fns.wl_surface_interface);
-            let mut state = Box::new(WaylandState {
+            let state = Box::new(WaylandState {
+                relative: PointerProtocol::relative(&fns),
                 fns,
                 ifaces,
                 registry: ptr::null_mut(),
@@ -3169,6 +3625,9 @@ mod os_window {
                 xdg_wm_base_ver: 1,
                 seat: ptr::null_mut(),
                 seat_ver: 1,
+                seat_name: 0,
+                surface: ptr::null_mut(),
+                focus: PointerFocus::default(),
                 keyboard: ptr::null_mut(),
                 pointer: ptr::null_mut(),
                 input_order: InputOrder::default(),
@@ -3183,7 +3642,17 @@ mod os_window {
                     ..Default::default()
                 },
             });
-            let state_ptr = (&raw mut *state).cast::<c_void>();
+            // Install the owner before creating any proxies. Every partial
+            // setup follows the same dependency order through Drop.
+            let mut win = Self {
+                display,
+                surface: ptr::null_mut(),
+                xdg_surface: ptr::null_mut(),
+                xdg_toplevel: ptr::null_mut(),
+                state,
+            };
+            let state = &mut win.state;
+            let state_ptr = (&raw mut **state).cast::<c_void>();
             let registry = unsafe {
                 let mut args = [WlArgument { n: 0 }];
                 (state.fns.proxy_marshal_array_flags)(
@@ -3196,27 +3665,20 @@ mod os_window {
                 )
             };
             if registry.is_null() {
-                unsafe { (state.fns.display_disconnect)(display) };
                 return None;
             }
             state.registry = registry;
-            unsafe {
-                let _ = (state.fns.proxy_add_listener)(
+            // SAFETY: the listener and boxed state live through disconnect.
+            if unsafe {
+                (state.fns.proxy_add_listener)(
                     registry,
                     (&raw const WL_REGISTRY_LISTENER).cast(),
                     state_ptr,
-                );
-                let _ = (state.fns.display_roundtrip)(display);
-            }
-            if state.compositor.is_null() || state.xdg_wm_base.is_null() {
-                let mut win = Self {
-                    display,
-                    surface: ptr::null_mut(),
-                    xdg_surface: ptr::null_mut(),
-                    xdg_toplevel: ptr::null_mut(),
-                    state,
-                };
-                win.cleanup_proxies();
+                ) != 0
+                    || (state.fns.display_roundtrip)(display) < 0
+            } || state.compositor.is_null()
+                || state.xdg_wm_base.is_null()
+            {
                 return None;
             }
             let surface = unsafe {
@@ -3231,16 +3693,10 @@ mod os_window {
                 )
             };
             if surface.is_null() {
-                let mut win = Self {
-                    display,
-                    surface: ptr::null_mut(),
-                    xdg_surface: ptr::null_mut(),
-                    xdg_toplevel: ptr::null_mut(),
-                    state,
-                };
-                win.cleanup_proxies();
                 return None;
             }
+            win.surface = surface;
+            state.surface = surface;
             let xdg_surface = unsafe {
                 let mut args = [WlArgument { n: 0 }, WlArgument { o: surface }];
                 (state.fns.proxy_marshal_array_flags)(
@@ -3252,23 +3708,18 @@ mod os_window {
                     args.as_mut_ptr(),
                 )
             };
-            if xdg_surface.is_null() {
-                let mut win = Self {
-                    display,
-                    surface,
-                    xdg_surface: ptr::null_mut(),
-                    xdg_toplevel: ptr::null_mut(),
-                    state,
-                };
-                win.cleanup_proxies();
+            win.xdg_surface = xdg_surface;
+            // SAFETY: the static listener uses the original boxed state.
+            if xdg_surface.is_null()
+                || unsafe {
+                    (state.fns.proxy_add_listener)(
+                        xdg_surface,
+                        (&raw const XDG_SURFACE_LISTENER).cast(),
+                        state_ptr,
+                    ) != 0
+                }
+            {
                 return None;
-            }
-            unsafe {
-                let _ = (state.fns.proxy_add_listener)(
-                    xdg_surface,
-                    (&raw const XDG_SURFACE_LISTENER).cast(),
-                    state_ptr,
-                );
             }
             let xdg_toplevel = unsafe {
                 let mut args = [WlArgument { n: 0 }];
@@ -3281,23 +3732,20 @@ mod os_window {
                     args.as_mut_ptr(),
                 )
             };
-            if xdg_toplevel.is_null() {
-                let mut win = Self {
-                    display,
-                    surface,
-                    xdg_surface,
-                    xdg_toplevel: ptr::null_mut(),
-                    state,
-                };
-                win.cleanup_proxies();
+            win.xdg_toplevel = xdg_toplevel;
+            // SAFETY: this live toplevel shares the xdg_surface listener lifetime.
+            if xdg_toplevel.is_null()
+                || unsafe {
+                    (state.fns.proxy_add_listener)(
+                        xdg_toplevel,
+                        (&raw const XDG_TOPLEVEL_LISTENER).cast(),
+                        state_ptr,
+                    ) != 0
+                }
+            {
                 return None;
             }
             unsafe {
-                let _ = (state.fns.proxy_add_listener)(
-                    xdg_toplevel,
-                    (&raw const XDG_TOPLEVEL_LISTENER).cast(),
-                    state_ptr,
-                );
                 if let Ok(title_cs) = CString::new(title) {
                     let mut t_args = [WlArgument {
                         s: title_cs.as_ptr().cast(),
@@ -3320,72 +3768,30 @@ mod os_window {
                     0,
                     ptr::null_mut(),
                 );
-                let _ = (state.fns.display_roundtrip)(display);
+                if (state.fns.display_roundtrip)(display) < 0 {
+                    return None;
+                }
                 let _ = (state.fns.display_flush)(display);
             }
-            Some(Self {
-                display,
-                surface,
-                xdg_surface,
-                xdg_toplevel,
-                state,
-            })
+            Some(win)
         }
 
         fn cleanup_proxies(&mut self) {
+            let st = &mut self.state;
+            st.drop_seat();
+            st.fns.release(&mut st.relative.global, 0, 1, 1);
+            st.fns
+                .release(&mut self.xdg_toplevel, 0, st.xdg_wm_base_ver, 1);
+            st.fns
+                .release(&mut self.xdg_surface, 0, st.xdg_wm_base_ver, 1);
+            st.fns.release(&mut self.surface, 0, 4, 1);
+            st.fns
+                .release(&mut st.xdg_wm_base, 0, st.xdg_wm_base_ver, 1);
+            // wl_compositor and wl_registry have no destructor request.
+            st.fns.release(&mut st.compositor, 0, 0, 1);
+            st.fns.release(&mut st.registry, 0, 0, 1);
+            // SAFETY: disconnect once after destroying dependent objects.
             unsafe {
-                let destroy = |proxy: &mut *mut c_void, opcode: u32, ver: u32| {
-                    if !proxy.is_null() {
-                        let _ = (self.state.fns.proxy_marshal_array_flags)(
-                            *proxy,
-                            opcode,
-                            ptr::null(),
-                            ver,
-                            WL_MARSHAL_FLAG_DESTROY,
-                            ptr::null_mut(),
-                        );
-                        *proxy = ptr::null_mut();
-                    }
-                };
-                destroy(&mut self.xdg_toplevel, 0, self.state.xdg_wm_base_ver);
-                destroy(&mut self.xdg_surface, 0, self.state.xdg_wm_base_ver);
-                destroy(&mut self.surface, 0, 4);
-                if !self.state.pointer.is_null() {
-                    if self.state.seat_ver >= 3 {
-                        // wl_pointer.release is opcode 1; opcode 0 is set_cursor.
-                        destroy(&mut self.state.pointer, 1, self.state.seat_ver);
-                    } else {
-                        (self.state.fns.proxy_destroy)(self.state.pointer);
-                        self.state.pointer = ptr::null_mut();
-                    }
-                }
-                if !self.state.keyboard.is_null() {
-                    if self.state.seat_ver >= 3 {
-                        destroy(&mut self.state.keyboard, 0, self.state.seat_ver);
-                    } else {
-                        (self.state.fns.proxy_destroy)(self.state.keyboard);
-                        self.state.keyboard = ptr::null_mut();
-                    }
-                }
-                if !self.state.seat.is_null() {
-                    if self.state.seat_ver >= 5 {
-                        // wl_seat.release is opcode 3; opcode 0 is get_pointer.
-                        // Spec: https://wayland.app/protocols/wayland#wl_seat:request:release
-                        destroy(&mut self.state.seat, 3, self.state.seat_ver);
-                    } else {
-                        (self.state.fns.proxy_destroy)(self.state.seat);
-                        self.state.seat = ptr::null_mut();
-                    }
-                }
-                destroy(&mut self.state.xdg_wm_base, 0, self.state.xdg_wm_base_ver);
-                if !self.state.compositor.is_null() {
-                    (self.state.fns.proxy_destroy)(self.state.compositor);
-                    self.state.compositor = ptr::null_mut();
-                }
-                if !self.state.registry.is_null() {
-                    (self.state.fns.proxy_destroy)(self.state.registry);
-                    self.state.registry = ptr::null_mut();
-                }
                 if !self.display.is_null() {
                     let _ = (self.state.fns.display_flush)(self.display);
                     (self.state.fns.display_disconnect)(self.display);
@@ -3457,7 +3863,7 @@ mod os_window {
             }
         }
 
-        fn take_key_events(&mut self) -> Vec<KeyUpdate> {
+        fn take_input_updates(&mut self) -> Vec<InputUpdate> {
             std::mem::take(&mut self.state.keys.pending)
         }
 
@@ -3509,6 +3915,7 @@ mod os_window {
     }
 
     struct VirtualHwndBridgeWindow {
+        bridge: Arc<()>,
         hwnd: u64,
         inner: Box<dyn NativeOsWindow>,
         close_forwarded: bool,
@@ -3531,24 +3938,25 @@ mod os_window {
                 self.inner.set_title(&new_title);
             }
             let ev = self.inner.poll_events();
-            let keys = self.inner.take_key_events();
+            let keys = self.inner.take_input_updates();
             let mouse = self.inner.take_mouse_events();
-            self.inner
-                .take_input_order()
-                .dispatch(&keys, &mouse, |mouse, keys| {
-                    if !mouse.is_empty() {
-                        push_virtual_hwnd_mouse(self.hwnd, mouse);
-                    }
-                    if !keys.is_empty() {
-                        push_virtual_hwnd_events(self.hwnd, keys, None, false);
-                    }
+            let order = self.inner.take_input_order();
+            // The Wayland callbacks ran without the registry lock. Publish
+            // this dispatch atomically only to the original HWND attachment.
+            let mut map = virtual_hwnds()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map
+                .get_mut(&self.hwnd)
+                .filter(|e| Arc::ptr_eq(&e.bridge, &self.bridge))
+            {
+                order.dispatch(&keys, &mouse, |mouse, keys| {
+                    push_mouse(entry, mouse);
+                    push_events(entry, keys, None, false);
                 });
-            let new_close = ev.should_close && !self.close_forwarded;
-            if new_close {
-                self.close_forwarded = true;
-            }
-            if ev.resized_to.is_some() || new_close {
-                push_virtual_hwnd_events(self.hwnd, &[], ev.resized_to, new_close);
+                let new_close = ev.should_close && !self.close_forwarded;
+                self.close_forwarded |= ev.should_close;
+                push_events(entry, &[], ev.resized_to, new_close);
             }
             ev
         }
@@ -3559,6 +3967,25 @@ mod os_window {
 
         fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
             self.inner.create_vk_surface(vk_dev)
+        }
+    }
+
+    impl Drop for VirtualHwndBridgeWindow {
+        fn drop(&mut self) {
+            if self.inner.platform() == WsiPlatform::LinuxWayland {
+                let mut map = virtual_hwnds()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = map
+                    .get_mut(&self.hwnd)
+                    .filter(|e| Arc::ptr_eq(&e.bridge, &self.bridge))
+                {
+                    entry.events.push_back(VirtualWindowEvent::PointerFocus {
+                        focused: false,
+                        relative: false,
+                    });
+                }
+            }
         }
     }
 
@@ -3631,7 +4058,15 @@ mod os_window {
         vk_dev: &VulkanDevice,
         hwnd_u64: u64,
     ) -> Option<Box<dyn NativeOsWindow>> {
-        let (title, width, height, allow_live_window) = {
+        open_hwnd_bridge(vk_dev, hwnd_u64, None)
+    }
+
+    fn open_hwnd_bridge(
+        vk_dev: &VulkanDevice,
+        hwnd_u64: u64,
+        failed: Option<WsiPlatform>,
+    ) -> Option<Box<dyn NativeOsWindow>> {
+        let (title, width, height, allow_live_window, previous) = {
             let map = virtual_hwnds()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3641,13 +4076,36 @@ mod os_window {
                 entry.width,
                 entry.height,
                 entry.allow_live_window,
+                entry.bridge.clone(),
             )
         };
         if !allow_live_window {
             return None;
         }
-        let inner = try_open_with_escape_policy(vk_dev, &title, width, height, false)?;
+        let inner = match failed {
+            None => try_open_with_escape_policy(vk_dev, &title, width, height, false),
+            Some(platform) => {
+                try_open_secondary_backend(vk_dev, &title, width, height, false, platform)
+            }
+        }?;
+        let bridge = Arc::new(());
+        {
+            let mut map = virtual_hwnds()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map
+                .get_mut(&hwnd_u64)
+                .filter(|e| Arc::ptr_eq(&e.bridge, &previous))?;
+            entry.bridge = bridge.clone();
+            if inner.platform() == WsiPlatform::LinuxWayland {
+                entry.events.push_back(VirtualWindowEvent::PointerFocus {
+                    focused: false,
+                    relative: false,
+                });
+            }
+        }
         Some(Box::new(VirtualHwndBridgeWindow {
+            bridge,
             hwnd: hwnd_u64,
             inner,
             close_forwarded: false,
@@ -3663,28 +4121,7 @@ mod os_window {
     ) -> Option<Box<dyn NativeOsWindow>> {
         match target {
             SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd_u64) => {
-                let (title, w, h, allow_live_window) = {
-                    let map = virtual_hwnds()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let entry = map.get(hwnd_u64)?;
-                    (
-                        entry.title.clone(),
-                        entry.width,
-                        entry.height,
-                        entry.allow_live_window,
-                    )
-                };
-                if !allow_live_window {
-                    return None;
-                }
-                let inner =
-                    try_open_secondary_backend(vk_dev, &title, w, h, false, failed_platform)?;
-                Some(Box::new(VirtualHwndBridgeWindow {
-                    hwnd: *hwnd_u64,
-                    inner,
-                    close_forwarded: false,
-                }))
+                open_hwnd_bridge(vk_dev, *hwnd_u64, Some(failed_platform))
             }
             SwapchainSurfaceTarget::ManagedOsOrHeadless {
                 title,
