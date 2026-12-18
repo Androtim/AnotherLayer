@@ -976,6 +976,91 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll" | "x3daudio1_7.dll",
             "X3DAudioCalculate",
         ) => al_hle::xaudio2_com::hle_x3daudio_calculate as *const () as usize,
+        // Entry #203: built-from-scratch oleaut32.dll (BSTR, SAFEARRAY, VARIANT, Date/Time, ErrorInfo)
+        ("oleaut32.dll", "SysAllocStringByteLen") => {
+            al_hle::oleaut32_com::hle_sys_alloc_string_byte_len as *const () as usize
+        }
+        ("oleaut32.dll", "SysReAllocString") => {
+            al_hle::oleaut32_com::hle_sys_realloc_string as *const () as usize
+        }
+        ("oleaut32.dll", "SysReAllocStringLen") => {
+            al_hle::oleaut32_com::hle_sys_realloc_string_len as *const () as usize
+        }
+        ("oleaut32.dll", "SysStringByteLen") => {
+            al_hle::oleaut32_com::hle_sys_string_byte_len as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayCreate") => {
+            al_hle::oleaut32_com::hle_safe_array_create as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayCreateEx") => {
+            al_hle::oleaut32_com::hle_safe_array_create_ex as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayCopy") => {
+            al_hle::oleaut32_com::hle_safe_array_copy as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayGetDim") => {
+            al_hle::oleaut32_com::hle_safe_array_get_dim as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayGetElemsize") => {
+            al_hle::oleaut32_com::hle_safe_array_get_elemsize as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayGetLBound") => {
+            al_hle::oleaut32_com::hle_safe_array_get_lbound as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayGetUBound") => {
+            al_hle::oleaut32_com::hle_safe_array_get_ubound as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayLock") => {
+            al_hle::oleaut32_com::hle_safe_array_lock as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayUnlock") => {
+            al_hle::oleaut32_com::hle_safe_array_unlock as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayAccessData") => {
+            al_hle::oleaut32_com::hle_safe_array_access_data as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayUnaccessData") => {
+            al_hle::oleaut32_com::hle_safe_array_unaccess_data as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayGetElement") => {
+            al_hle::oleaut32_com::hle_safe_array_get_element as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayRedim") => {
+            al_hle::oleaut32_com::hle_safe_array_redim as *const () as usize
+        }
+        ("oleaut32.dll", "SafeArrayGetVartype") => {
+            al_hle::oleaut32_com::hle_safe_array_get_vartype as *const () as usize
+        }
+        ("oleaut32.dll", "VariantCopy") => {
+            al_hle::oleaut32_com::hle_variant_copy as *const () as usize
+        }
+        ("oleaut32.dll", "VariantCopyInd") => {
+            al_hle::oleaut32_com::hle_variant_copy_ind as *const () as usize
+        }
+        ("oleaut32.dll", "VariantChangeType") => {
+            al_hle::oleaut32_com::hle_variant_change_type as *const () as usize
+        }
+        ("oleaut32.dll", "VariantChangeTypeEx") => {
+            al_hle::oleaut32_com::hle_variant_change_type_ex as *const () as usize
+        }
+        ("oleaut32.dll", "VariantCompare") => {
+            al_hle::oleaut32_com::hle_variant_compare as *const () as usize
+        }
+        ("oleaut32.dll", "SystemTimeToVariantTime") => {
+            al_hle::oleaut32_com::hle_system_time_to_variant_time as *const () as usize
+        }
+        ("oleaut32.dll", "VariantTimeToSystemTime") => {
+            al_hle::oleaut32_com::hle_variant_time_to_system_time as *const () as usize
+        }
+        ("oleaut32.dll", "DosDateTimeToVariantTime") => {
+            al_hle::oleaut32_com::hle_dos_date_time_to_variant_time as *const () as usize
+        }
+        ("oleaut32.dll", "VariantTimeToDosDateTime") => {
+            al_hle::oleaut32_com::hle_variant_time_to_dos_date_time as *const () as usize
+        }
+        ("oleaut32.dll", "CreateErrorInfo") => {
+            al_hle::oleaut32_com::hle_create_error_info as *const () as usize
+        }
         ("gameinput.dll", "GameInputCreate") => hle_gameinput_create as *const () as usize,
         (
             "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
@@ -2899,4 +2984,33 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetExtendedTcpTable"),
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("advapi32.dll", "CryptImportKey"),
+    // Entry #203: oleaut32_com (BSTR, SAFEARRAY, VARIANT, Date/Time, ErrorInfo)
+    ("oleaut32.dll", "SysAllocStringByteLen"),
+    ("oleaut32.dll", "SysReAllocString"),
+    ("oleaut32.dll", "SysReAllocStringLen"),
+    ("oleaut32.dll", "SysStringByteLen"),
+    ("oleaut32.dll", "SafeArrayCreate"),
+    ("oleaut32.dll", "SafeArrayCreateEx"),
+    ("oleaut32.dll", "SafeArrayCopy"),
+    ("oleaut32.dll", "SafeArrayGetDim"),
+    ("oleaut32.dll", "SafeArrayGetElemsize"),
+    ("oleaut32.dll", "SafeArrayGetLBound"),
+    ("oleaut32.dll", "SafeArrayGetUBound"),
+    ("oleaut32.dll", "SafeArrayLock"),
+    ("oleaut32.dll", "SafeArrayUnlock"),
+    ("oleaut32.dll", "SafeArrayAccessData"),
+    ("oleaut32.dll", "SafeArrayUnaccessData"),
+    ("oleaut32.dll", "SafeArrayGetElement"),
+    ("oleaut32.dll", "SafeArrayRedim"),
+    ("oleaut32.dll", "SafeArrayGetVartype"),
+    ("oleaut32.dll", "VariantCopy"),
+    ("oleaut32.dll", "VariantCopyInd"),
+    ("oleaut32.dll", "VariantChangeType"),
+    ("oleaut32.dll", "VariantChangeTypeEx"),
+    ("oleaut32.dll", "VariantCompare"),
+    ("oleaut32.dll", "SystemTimeToVariantTime"),
+    ("oleaut32.dll", "VariantTimeToSystemTime"),
+    ("oleaut32.dll", "DosDateTimeToVariantTime"),
+    ("oleaut32.dll", "VariantTimeToDosDateTime"),
+    ("oleaut32.dll", "CreateErrorInfo"),
 ];

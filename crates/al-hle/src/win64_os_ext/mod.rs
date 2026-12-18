@@ -1116,6 +1116,9 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("oleaut32.dll", "SafeArrayCreateVector" | "SafeArrayPutElement" | "SysAllocStringLen") => {
             Some(ImportResolution::HleImplemented)
         }
+        ("oleaut32.dll", sym) if crate::oleaut32_com::has_export(sym) => {
+            Some(ImportResolution::HleImplemented)
+        }
         (
             "kernel32.dll" | "kernelbase.dll",
             "ConnectNamedPipe"
@@ -1454,7 +1457,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "oleaut32.dll" => engine_ui_sys::lookup_export(&canonical, sym_name)
             .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
             .or_else(|| godot_batch5::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| crate::oleaut32_com::lookup_export(sym_name)),
         "user32.dll" | "kernel32.dll" | "kernelbase.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
                 .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))

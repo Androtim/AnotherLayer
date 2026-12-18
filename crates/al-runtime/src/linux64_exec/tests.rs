@@ -7965,3 +7965,75 @@ fn entry201_cli_batch20_hle_catalog_resolves_all_exports_and_thunks() {
         ("advapi32.dll", "CryptImportKey"),
     ]);
 }
+
+#[test]
+fn entry203_oleaut32_hle_catalog_resolves_to_oleaut32_com_and_preserves_existing() {
+    assert_hle_catalog_resolves(&[
+        // Existing 11 exports stay intact.
+        ("oleaut32.dll", "SysAllocString"),
+        ("oleaut32.dll", "SysAllocStringLen"),
+        ("oleaut32.dll", "SysFreeString"),
+        ("oleaut32.dll", "SysStringLen"),
+        ("oleaut32.dll", "VariantInit"),
+        ("oleaut32.dll", "VariantClear"),
+        ("oleaut32.dll", "SafeArrayCreateVector"),
+        ("oleaut32.dll", "SafeArrayPutElement"),
+        ("oleaut32.dll", "SafeArrayDestroy"),
+        ("oleaut32.dll", "GetErrorInfo"),
+        ("oleaut32.dll", "SetErrorInfo"),
+        // Entry #203 exports routed to oleaut32_com.
+        ("oleaut32.dll", "SysAllocStringByteLen"),
+        ("oleaut32.dll", "SysReAllocString"),
+        ("oleaut32.dll", "SysReAllocStringLen"),
+        ("oleaut32.dll", "SysStringByteLen"),
+        ("oleaut32.dll", "SafeArrayCreate"),
+        ("oleaut32.dll", "SafeArrayCreateEx"),
+        ("oleaut32.dll", "SafeArrayCopy"),
+        ("oleaut32.dll", "SafeArrayGetDim"),
+        ("oleaut32.dll", "SafeArrayGetElemsize"),
+        ("oleaut32.dll", "SafeArrayGetLBound"),
+        ("oleaut32.dll", "SafeArrayGetUBound"),
+        ("oleaut32.dll", "SafeArrayLock"),
+        ("oleaut32.dll", "SafeArrayUnlock"),
+        ("oleaut32.dll", "SafeArrayAccessData"),
+        ("oleaut32.dll", "SafeArrayUnaccessData"),
+        ("oleaut32.dll", "SafeArrayGetElement"),
+        ("oleaut32.dll", "SafeArrayRedim"),
+        ("oleaut32.dll", "SafeArrayGetVartype"),
+        ("oleaut32.dll", "VariantCopy"),
+        ("oleaut32.dll", "VariantCopyInd"),
+        ("oleaut32.dll", "VariantChangeType"),
+        ("oleaut32.dll", "VariantChangeTypeEx"),
+        ("oleaut32.dll", "VariantCompare"),
+        ("oleaut32.dll", "SystemTimeToVariantTime"),
+        ("oleaut32.dll", "VariantTimeToSystemTime"),
+        ("oleaut32.dll", "DosDateTimeToVariantTime"),
+        ("oleaut32.dll", "VariantTimeToDosDateTime"),
+        ("oleaut32.dll", "CreateErrorInfo"),
+    ]);
+
+    assert_eq!(
+        hle_target_addr_for_symbol("oleaut32.dll", "SysAllocStringByteLen"),
+        Some(al_hle::oleaut32_com::hle_sys_alloc_string_byte_len as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("oleaut32.dll", "SafeArrayCreate"),
+        Some(al_hle::oleaut32_com::hle_safe_array_create as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("oleaut32.dll", "SafeArrayRedim"),
+        Some(al_hle::oleaut32_com::hle_safe_array_redim as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("oleaut32.dll", "VariantChangeType"),
+        Some(al_hle::oleaut32_com::hle_variant_change_type as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("oleaut32.dll", "SystemTimeToVariantTime"),
+        Some(al_hle::oleaut32_com::hle_system_time_to_variant_time as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("oleaut32.dll", "CreateErrorInfo"),
+        Some(al_hle::oleaut32_com::hle_create_error_info as *const () as usize as u64)
+    );
+}
