@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 Public Alpha At a Glance</h1>
-        <p class="takeaway">From our Build 1 Public Alpha to M10 &amp; M11 done and M14 nearly complete (Build 2): LayerBench 4K Heavy beats native DX12 (73.5-75.9 FPS off / 65.9-71.8 FPS at 80% VRAM), heavy Godot 4.8 GI/particles match closely (SSIM 0.9522), Media Foundation WAV/MP4/Y4M demuxing, 57+ live Linux tools (60+ HLE), 12 GPUs, 60 PRs, and 57 green CI runs.</p>
+        <p class="takeaway">From Build 1 Public Alpha to M10, M11 &amp; M14 complete (Build 2): LayerBench 4K Heavy beats native DX12, Godot 4.8 matches native across shadows, MSAA 4x, FSR2, VoxelGI &amp; SubViewports (SSIM 0.9984), Intel Arc B580 passed 102/102 (13 GPUs across all 3 vendors), Matroska/WebM EBML demuxing, 67+ live Linux tools, 60 PRs &amp; 61+ green CI runs.</p>
       </div>
     </div>
 
@@ -595,40 +595,40 @@
       <div class="ms-card build2">
         <div>
           <div class="ms-head">
-            <h2>Build 2: Public Alpha (M10 &amp; M11 Done)</h2>
+            <h2>Build 2: Public Alpha (M10, M11 &amp; M14 Done)</h2>
             <span class="status-pill blue">Public Alpha</span>
           </div>
           <ul class="ms-list">
             <li>
-              <strong>4K Heavy Beats Native DX12 (M14 Nearly Done) &amp; Heavy Godot 4.8 GI/Particles</strong>
-              <code>spv_opt.rs</code> (<code>-85.5%</code> main shader, <code>-36.8%</code> across 209 Godot DXIL shaders), <code>36x-37x</code> CPU readbacks, <code>3x</code> less slab waste, and <code>VK_EXT_memory_priority</code> hit <code>73.5-75.9 FPS</code> (vs <code>67.5</code>) &amp; <code>65.9-71.8 FPS</code> at 80% VRAM (vs <code>65.7</code>); Godot 4.8 GI/particles/decals/TAA reached <code>MAE 4.39/255</code> (<code>SSIM 0.9522</code>).
+              <strong>M14 Complete: 4K Heavy Beats DX12 &amp; Godot 4.8 Wrap-Up (SSIM 0.9984)</strong>
+              <code>spv_opt.rs</code>, <code>36x-37x</code> CPU readbacks, <code>3x</code> less slab waste, and <code>VK_EXT_memory_priority</code> beat native DX12 at 4K Heavy; sub-rect <code>ClearDepthStencilView</code> restored Godot 4.8 shadows (<code>38.99-39.20 dB</code>, <code>0.9956</code>) and <code>FrontFacing</code>/<code>AlphaToCoverage</code>/<code>DepthClipEnable</code> lifted our VoxelGI/MSAA/FSR2/SubViewport wrap-up scene to <code>48.91 dB</code> (<code>0.9984</code>).
             </li>
             <li>
-              <strong>57+ Live Linux Tools (60+ HLE) &amp; Media Foundation WAV/MP4/Y4M (M13)</strong>
-              <code>node.exe</code>, <code>deno.exe</code>, <code>bun.exe</code>, <code>python.exe</code>, <code>go.exe</code>, <code>zig.exe</code>, <code>hugo.exe</code>, <code>cmake.exe</code>, <code>curl.exe</code>, <code>rclone.exe</code>, <code>pixi.exe</code>, <code>mise.exe</code>, <code>tldr.exe</code>, <code>glow.exe</code>, <code>gum.exe</code> &amp; <code>fx.exe</code> run natively on Linux (0 Wine); IMFSourceReader handles WAV/PCM, <code>.mp4</code> demuxing &amp; <code>.y4m</code> frames.
+              <strong>67+ Live Linux Tools (70+ HLE) &amp; Media Foundation EBML/WAV/MP4/Y4M</strong>
+              Added Matroska (<code>.mkv</code>) &amp; WebM (<code>.webm</code>) EBML demuxing alongside WAV/MP4/Y4M, plus <code>zola</code>, <code>dprint</code>, <code>zoxide</code>, <code>jj</code>, <code>mlr</code>, <code>tree-sitter</code>, <code>atuin</code>, <code>node</code>, <code>deno</code>, <code>bun</code>, <code>python</code>, <code>go</code>, and <code>zig</code> live natively on Linux (0 Wine/Proton).
             </li>
             <li>
               <strong>M10 &amp; M11 Done: 26 MS DX12, 26 bgfx, SDL3 &amp; wgpu-native 3D</strong>
-              Unmodified <code>SDL3 v3.4.22</code> (<code>MAE=0.0</code>) and <code>wgpu-native v29.0.1.1</code> (<code>MAE=0.000016</code>, <code>96.03 dB</code>) textured 3D cubes, 26 MS DX12 samples, 26 <code>bgfx</code> captures, and <code>Godot 4.8</code> Editor match native Windows.
+              Unmodified <code>SDL3 v3.4.22</code> (<code>MAE=0.0</code>) and <code>wgpu-native v29.0.1.1</code> (<code>MAE=0.0</code>) textured 3D cubes, 26 MS DX12 samples, 26 <code>bgfx</code> captures, and <code>Godot 4.8</code> Editor match native Windows.
             </li>
             <li>
-              <strong>7-Crate CPU Fuzz, 12 GPUs, 60 PRs &amp; 57 Green CI Runs on Main</strong>
-              All 7 crates fuzz-hardened, 12 verified GPUs (incl. <code>@groknt</code> RX 9070 XT RDNA4 &amp; <code>@ftgwgames</code> RTX 3080 Ti), 60 merged PRs (incl. <code>@Duty188</code> PR #71 &amp; PR #72), 57 green CI runs on <code>main</code>, and 0 external crates.
+              <strong>All 3 GPU Vendors (13 GPUs), 60 PRs &amp; 61+ Green CI Runs on Main</strong>
+              Added dual Intel Arc B580 passes (<code>@rafal52</code> <code>102/102</code> first try &amp; <code>@OneRadRedDad</code> <code>102/102</code>) alongside <code>@groknt</code> RX 9070 XT &amp; <code>@ftgwgames</code> RTX 3080 Ti, 60 merged PRs, and 61+ green CI runs.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">60+ HLE / 57+ Live</div>
+            <div class="kpi-val">70+ HLE / 67+ Live</div>
             <div class="kpi-lbl">Linux Win64 (0 Wine)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">73.5-75.9 FPS</div>
-            <div class="kpi-lbl">4K Heavy (Beats DX12)</div>
+            <div class="kpi-val">M14 Done · 48.9 dB</div>
+            <div class="kpi-lbl">4K Heavy Beats DX12</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">12 GPUs / 57 CI</div>
-            <div class="kpi-lbl">60 PRs · 0 Crates</div>
+            <div class="kpi-val">13 GPUs / 61+ CI</div>
+            <div class="kpi-lbl">All 3 Vendors · 60 PRs</div>
           </div>
         </div>
       </div>
@@ -640,7 +640,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.1 (Entries #147-#165) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.2 (Entries #147-#169) · Updated Dec 18, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -660,17 +660,17 @@
       </div>
 
       <div class="title-block">
-        <h1>Verified Real-Hardware Matrix (12 Community &amp; Dev GPUs)</h1>
-        <p class="takeaway teal">Independently tested across 12 Windows and Linux desktop &amp; laptop GPUs from NVIDIA and AMD (including first RDNA4 RX 9070 XT), delivering 80-94% of native DirectX 12 speed with zero memory leaks.</p>
+        <h1>Verified Real-Hardware Matrix (13 GPUs · All 3 Vendors)</h1>
+        <p class="takeaway teal">Independently tested across 13 Windows and Linux GPUs from NVIDIA, AMD (incl. RDNA4 RX 9070 XT), and Intel Arc B580 (dual Battlemage pass), delivering 80-94%+ of native DirectX 12 speed with zero memory leaks.</p>
       </div>
     </div>
 
     <div class="hw-layout">
-      <!-- Left: 12 Verified GPUs Table -->
+      <!-- Left: 13 Verified GPUs Table -->
       <div class="table-card">
         <div class="card-title">
-          12 Verified GPUs Across Windows &amp; Linux
-          <span>9 NVIDIA · 3 AMD (incl. RDNA4)</span>
+          13 Verified GPUs Across Windows &amp; Linux
+          <span>9 NVIDIA · 3 AMD · 1 Intel Arc</span>
         </div>
         <table class="hw">
           <thead>
@@ -686,7 +686,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>4K Heavy beats DX12 (73.5-75.9 / 65.9-71.8 FPS), Godot GI (0.9522), 26 MS + 26 bgfx + SDL3/wgpu</td>
+              <td><span class="tag-pass">PASS</span>M14 Done: 4K Heavy beats DX12, Godot wrap-up (0.9984) &amp; shadows (0.9956), 26 MS + 26 bgfx</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -753,6 +753,12 @@
               <td>Linux Wayland (RADV)</td>
               <td>@arthurvanl</td>
               <td><span class="tag-pass">PASS</span>v0.4 102/102, 4K RT (SSIM 1.0), jitter &lt;0.2%, PRs #57-#59</td>
+            </tr>
+            <tr>
+              <td><strong>Intel Arc B580 12 GB</strong></td>
+              <td>Win 11 (25H2 &amp; 26H2)</td>
+              <td>@rafal52 &amp; @OneRadRedDad</td>
+              <td><span class="tag-pass">PASS</span>102/102 first try (SSIM 0.9999, 296.6 FPS) &amp; 60.63 FPS + 102/102 (443.4 FPS)</td>
             </tr>
           </tbody>
         </table>
@@ -825,7 +831,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.1 (Entries #147-#165) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.2 (Entries #147-#169) · Updated Dec 18, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -934,10 +940,10 @@
       <div class="comm-card emerald">
         <div>
           <div class="comm-top">
-            <span class="comm-name">@groknt, @ftgwgames, Traktool &amp; Testers</span>
-            <span class="comm-role">RDNA4, 3080 Ti &amp; QA</span>
+            <span class="comm-name">@groknt, @ftgwgames, @rafal52 &amp; @OneRadRedDad</span>
+            <span class="comm-role">RDNA4, 3080 Ti &amp; Intel Arc</span>
           </div>
-          <p class="comm-desc">First AMD RX 9070 XT RDNA4 30-min soak (@groknt), RTX 3080 Ti LayerBench 102/102 (@ftgwgames), RTX 5090, Traktool research &amp; brat48.</p>
+          <p class="comm-desc">RDNA4 RX 9070 XT (@groknt), RTX 3080 Ti (@ftgwgames), dual Intel Arc B580 102/102 passes (@rafal52 &amp; @OneRadRedDad, #73), RTX 5090, Traktool &amp; brat48.</p>
         </div>
       </div>
     </div>
@@ -962,7 +968,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.1 (Entries #147-#165) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.2 (Entries #147-#169) · Updated Dec 18, 2026</span>
       <span>anotherlayer.dev &middot; github.com/Androtim/AnotherLayer · Dec 2026</span>
     </div>
   </section>

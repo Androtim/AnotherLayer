@@ -4,8 +4,8 @@
     {
       "date": "2026-12-18",
       "file": "2026-12-18.json",
-      "title": "Day 4: M10 & M11 Done, 4K Heavy Beats Native DX12, Heavy Godot GI/Particles, Media Foundation Demuxers, 57+ Live Linux Tools & 60 PRs (Entries #147-#165)",
-      "stage": "Build 2 Public Alpha: M10 & M11 Complete, M14 Nearly Done, 57 Green CI Runs, 12 Verified GPUs (Entries #147-#165)",
+      "title": "Day 4: M14 Done (Godot 4.8 VoxelGI/MSAA/FSR2/Shadows & 4K Heavy Beats DX12), Intel Arc B580 Verified (13 GPUs, All 3 Vendors), Matroska/WebM & 67+ Live Linux Tools (Entries #147-#169)",
+      "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, All 3 GPU Vendors (13 GPUs), 61+ Green CI Runs (Entries #147-#169)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

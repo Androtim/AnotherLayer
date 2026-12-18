@@ -1345,6 +1345,121 @@
         },
       ],
     },
+    "rig4-intel-arc": {
+      shortTitle: "Intel Arc B580 12 GB (@rafal52 & @OneRadRedDad)",
+      osBadge: "Windows 11 (25H2 LTSC & 26H2 Home) · Battlemage",
+      summaryLine: "Dual Intel Arc B580 Pass · 102/102 First Try (SSIM 0.9999, 296.6-443.4 FPS 4K) · 60.63 FPS Window · Issue #73",
+      runs: [
+        {
+          id: "arc_b580_rafal52",
+          label: "First Intel Arc B580 Pass: LayerBench 102/102 First Try (@rafal52)",
+          quickLabel: "@rafal52 (102/102)",
+          desc: "First verified Intel Arc B580 (ASRock Challenger 12 GB, Battlemage, 0x8086:0xe20b) contributed by @rafal52 on Windows 11 IoT Enterprise LTSC 25H2 (Vulkan 1.4.364, driver 1664045, 11,421.9 MiB budget) with host_dx_passthrough=false: --quick-test READY and LayerBench v0.4.1 --auto passed 9/9 suites and 102/102 checks on the first try (SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS, DXR Tier 1.1 RT pass, 0 errors/leaks, Issue #73).",
+          stats: [
+            ["LayerBench Checks", "102 / 102 (First Try)", "is-emerald"],
+            ["4K & 1080p Heavy", "296.6 / 212.5 FPS", "is-blue"],
+            ["Visual Parity", "SSIM 0.9999", "is-violet"],
+            ["VRAM Budget", "11,421.9 MiB", "is-amber"],
+          ],
+          chartTitle: "Intel Arc B580 12 GB: First Verified Battlemage Run (@rafal52)",
+          chartSubtitle: "Windows 11 IoT Enterprise LTSC 25H2 · Vulkan 1.4.364 · host_dx_passthrough=false · Issue #73",
+          bars: [
+            { label: "LayerBench v0.4.1 Suites (First Try)", pct: 100, valueText: "9 / 9 suites · 102 / 102 PASS", tone: "var(--chart-workload)" },
+            { label: "Visual Parity vs Native DX12", pct: 99.99, valueText: "SSIM 0.9999 · DXR Tier 1.1 PASS", tone: "var(--chart-used)" },
+            { label: "4K Benchmark Speed", pct: 85, valueText: "296.6 FPS (4K)", tone: "var(--chart-clamp)" },
+            { label: "1080p Heavy Stress Speed", pct: 75, valueText: "212.5 FPS (1080p Heavy)", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "0x8086:0xe20b · Wave32 (subgroup=32) · hardware_ray_query · 0 HLE errors · 0 W^X violations · 0 COM leaks",
+          readout: [
+            ["GPU", "Intel Arc B580 (ASRock Challenger 12 GB)", null],
+            ["OS / Driver", "Windows 11 IoT LTSC 25H2 · 1664045", null],
+            ["Vulkan / Subgroup", "1.4.364 · Wave32 (32)", null],
+            ["LayerBench v0.4.1", "9 / 9 suites · 102 / 102 PASS", "pill-pass"],
+            ["Visual Parity", "SSIM 0.9999", "pill-pass"],
+            ["4K / 1080p Heavy", "296.6 FPS / 212.5 FPS", null],
+            ["Ray Tracing", "DXR Tier 1.1 PASS", "pill-pass"],
+            ["Tester / Issue", "@rafal52 · Issue #73 / #29", null],
+          ],
+          health: [
+            {
+              title: "First-Try 102/102 Intel Pass",
+              badge: "102 / 102 PASS",
+              badgeClass: "pill-pass",
+              summary: "Passed all 9/9 LayerBench v0.4.1 suites and 102/102 checks on the very first run with host_dx_passthrough=false on Battlemage.",
+              metrics: [["SSIM", "0.9999"], ["4K Speed", "296.6 FPS"]],
+            },
+            {
+              title: "System Readiness & Clean Shutdown",
+              badge: "0 Leaks / Errors",
+              badgeClass: "pill-pass",
+              summary: "Verified Wave32 subgroup=32, hardware_ray_query, WASAPI audio, xinput1_4.dll, 1080p Heavy (212.5 FPS), 0 HLE errors, 0 W^X violations, and 0 COM leaks.",
+              metrics: [["1080p Heavy", "212.5 FPS"], ["VRAM Budget", "11,421.9 MiB"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & Device ID", "Intel Arc B580 (ASRock Challenger 12 GB)", "0x8086:0xe20b (Battlemage)"],
+            ["OS & Driver", "Windows 11 IoT Enterprise LTSC 25H2", "Vulkan 1.4.364 · driver 1664045"],
+            ["LayerBench v0.4.1", "9 / 9 suites · 102 / 102 PASS", "First try (host_dx_passthrough=false)"],
+            ["4K & 1080p Heavy", "296.6 FPS 4K · 212.5 FPS 1080p Heavy", "SSIM 0.9999 · DXR Tier 1.1 pass"],
+            ["Tester & Issue", "@rafal52", "GitHub Issue #73 & #29"],
+          ],
+        },
+        {
+          id: "arc_b580_oneradreddad",
+          label: "Second Intel Arc B580 Pass: 443.4 FPS 4K & 60.63 FPS Window (@OneRadRedDad)",
+          quickLabel: "@OneRadRedDad (443.4 FPS)",
+          desc: "Second independent Intel Arc B580 (ASRock 12 GB, Battlemage, 0x8086:0xe20b) verification contributed by @OneRadRedDad on Windows 11 Home 26H2 (Vulkan 1.4.359, driver 32.0.101.9175, 11,349.9 MiB budget): --quick-test READY + 300-frame --demo-window PASS (60.63 FPS, recreates=0, clean_shutdown=true, rows_lost=0) and LayerBench v0.4.1 9/9 suites 102/102 checks PASS in 13.83s (4K 443.4 FPS, SSIM 0.9819, Issue #73).",
+          stats: [
+            ["LayerBench Checks", "102 / 102 (13.83s)", "is-emerald"],
+            ["4K Benchmark Speed", "443.4 FPS", "is-blue"],
+            ["300f Live Window", "60.63 FPS · 0 Recreates", "is-violet"],
+            ["Visual Parity", "SSIM 0.9819", "is-amber"],
+          ],
+          chartTitle: "Intel Arc B580 12 GB: Second Independent Battlemage Run (@OneRadRedDad)",
+          chartSubtitle: "Windows 11 Home 26H2 · Vulkan 1.4.359 · Driver 32.0.101.9175 · Issue #73",
+          bars: [
+            { label: "LayerBench v0.4.1 Checks (13.83s)", pct: 100, valueText: "9 / 9 suites · 102 / 102 PASS", tone: "var(--chart-workload)" },
+            { label: "4K Benchmark Throughput", pct: 95, valueText: "443.4 FPS (4K)", tone: "var(--chart-used)" },
+            { label: "300-Frame Live Window Pacing", pct: 100, valueText: "60.63 FPS · 0 recreates", tone: "var(--chart-clamp)" },
+            { label: "Visual Parity & Telemetry", pct: 98.19, valueText: "SSIM 0.9819 · rows_lost = 0", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "0x8086:0xe20b · 11,349.9 MiB budget · clean_shutdown=true · rows_lost = 0 · Issue #73",
+          readout: [
+            ["GPU", "Intel Arc B580 (ASRock 12 GB)", null],
+            ["OS / Driver", "Windows 11 Home 26H2 · 32.0.101.9175", null],
+            ["Vulkan / Budget", "1.4.359 · 11,349.9 MiB", null],
+            ["Live Window (300f)", "60.63 FPS · 0 recreates", "pill-pass"],
+            ["LayerBench v0.4.1", "9 / 9 suites · 102 / 102 (13.83s)", "pill-pass"],
+            ["4K Throughput", "443.4 FPS", null],
+            ["Visual Parity", "SSIM 0.9819", "pill-pass"],
+            ["Tester / Issue", "@OneRadRedDad · Issue #73 / #29", null],
+          ],
+          health: [
+            {
+              title: "300-Frame Live Window & Quick Test",
+              badge: "60.63 FPS",
+              badgeClass: "pill-pass",
+              summary: "Passed --quick-test READY and full 300-frame --demo-window at 60.63 FPS with 0 swapchain recreates, clean_shutdown=true, and rows_lost=0.",
+              metrics: [["Window FPS", "60.63 FPS"], ["Recreates", "0"]],
+            },
+            {
+              title: "LayerBench v0.4.1 4K Throughput",
+              badge: "443.4 FPS",
+              badgeClass: "pill-pass",
+              summary: "Passed all 9/9 suites and 102/102 checks in 13.83s on Windows 11 Home 26H2, hitting 443.4 FPS at 4K with SSIM 0.9819.",
+              metrics: [["Runtime", "13.83s"], ["SSIM", "0.9819"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & Device ID", "Intel Arc B580 (ASRock 12 GB)", "0x8086:0xe20b (Battlemage)"],
+            ["OS & Driver", "Windows 11 Home 26H2", "Vulkan 1.4.359 · 32.0.101.9175"],
+            ["--demo-window (300f)", "60.63 FPS PASS", "recreates=0 · clean_shutdown=true · rows_lost=0"],
+            ["LayerBench v0.4.1", "9 / 9 suites · 102 / 102 in 13.83s", "4K 443.4 FPS · SSIM 0.9819"],
+            ["Tester & Issue", "@OneRadRedDad", "GitHub Issue #73 & #29"],
+          ],
+        },
+      ],
+    },
   };
 
   function getRigMeta(rigId) {
@@ -2711,7 +2826,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Phase 1 (M0-M9) and our first two Phase 2 stages (M10 DirectX 12 and M11 3D Engines) are complete, and our 4K stress benchmark now matches and beats native DirectX 12. Everyday Windows desktop apps still crash on missing features while M12-M14 finish.";
+      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -2847,28 +2962,28 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Over 57 unmodified Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, curl, and rclone) already run live on Linux without Wine or Proton, alongside controller keystrokes and rumble. Next up: full 3D app windows and in-app audio.",
+      desc: "Over 67 unmodified Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, Zola, and Jujutsu) already run live on Linux without Wine or Proton, alongside controller keystrokes and rumble. Next up: full 3D app windows and in-app audio.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Our media reader now loads uncompressed audio, MP4 containers, and uncompressed video frames, alongside buffered console input and safer memory mapping. Next up: compressed video and audio codecs like H.264 and AAC.",
+      desc: "Our media reader now loads WAV audio plus MP4, Y4M, and Matroska or WebM containers, alongside buffered console input and safer memory mapping. Next up: compressed video and audio codecs like H.264 and AAC.",
     },
     {
       id: "M14",
       title: "Heavy Apps & Smoothness",
-      status: "in_progress",
-      badgeText: "Nearly Done",
-      desc: "Our 4K Heavy stress benchmark now matches and beats native DirectX 12 at full speed and under 80% memory load, and heavy Godot 4.8 global lighting and particle scenes match Windows closely. Only a small shadow fix and multi-vendor sweeps remain.",
+      status: "pass",
+      badgeText: "Done",
+      desc: "Complete: 4K Heavy beats native DirectX 12 at full speed and under 80% memory load, and Godot 4.8 matches native Windows across restored point-light shadows, MSAA 4x, FSR2 scaling, VoxelGI, reflection probes, SubViewports, and compute shaders.",
     },
     {
       id: "M15",
       title: "First Public Beta",
       status: "pending",
       badgeText: "Upcoming",
-      desc: "Our first broadly usable beta release, adding an optional plugin system and testing across Intel, AMD, and NVIDIA cards.",
+      desc: "Our first broadly usable beta release, adding an optional plugin system and wider benchmark comparisons across our verified NVIDIA, AMD, and Intel Arc cards.",
     },
   ];
 

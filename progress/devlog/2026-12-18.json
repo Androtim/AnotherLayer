@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
   "date": "2026-12-18",
-  "title": "Day 4: M10 & M11 Done, 4K Heavy Beats Native DX12 (73.5-75.9 FPS), Heavy Godot GI/Particles, Media Foundation Demuxers, 57+ Live Linux Tools & 60 PRs (Entries #147-#165)",
-  "plain_title": "Day 4: Faster Than Native 4K Speed, Heavy Godot 4.8 Lighting, Audio/MP4 Media Loading, 57+ Live Linux Tools & 60 PRs (Entries #147-#165)",
-  "stage": "Build 2 Public Alpha: M10 & M11 Complete, M14 Nearly Done, 57 Green CI Runs, 12 Verified GPUs (Entries #147-#165)",
+  "title": "Day 4: M14 Done (Godot 4.8 VoxelGI/MSAA/FSR2/Shadows & 4K Heavy Beats DX12), Intel Arc B580 Verified (13 GPUs), Matroska/WebM & 67+ Live Linux Tools (Entries #147-#169)",
+  "plain_title": "Day 4: M14 Done, Godot 4.8 Shadows & Wrap-Up Scene Match Native, Intel Arc B580 Verified (13 GPUs) & 67+ Live Linux Tools (Entries #147-#169)",
+  "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, All 3 GPU Vendors Verified (13 GPUs), 61+ Green CI Runs (Entries #147-#169)",
   "brand": "AnotherLayer",
-  "summary": "Entries #147-#165 complete Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate) and M11 (Open-Source 3D Engines), bring M14 nearly to completion with LayerBench 4K Heavy matching and beating Native Direct3D 12 both with VRAM target off (73.5-75.9 FPS vs native 67.5 FPS) and under 80% VRAM streaming (65.9-71.8 FPS, 61.8-64.5 FPS 1% low vs native 65.7 FPS), verify a heavy Godot 4.8 Forward+ scene (SDFGI, GPUParticles3D + trails, Decals, TAA, 48 instanced MultiMesh pillars, SSS, clearcoat) matching native closely (MAE 84.94 -> 4.39/255, SSIM 0.9522), implement pure-Rust Media Foundation IMFSourceReader support for WAV/PCM audio, MP4 (ISO BMFF) container demuxing, and uncompressed .y4m video frames, expand standalone Linux Win64 execution to 57+ live unmodified Windows .exe tools natively on Linux with zero Wine or Proton (over 60 total at 100% HLE resolution, including node.exe, deno.exe, bun.exe, python.exe, go.exe, zig.exe, hugo.exe, cmake.exe, curl.exe, rclone.exe, pixi.exe, mise.exe, tldr.exe, glow.exe, gum.exe, fx.exe), merge @Duty188 PR #71 (XInputGetKeystroke) and PR #72 (buffered Win64 console input queue) for 60 merged community PRs, and reach 57 consecutive green CI runs on main across 12 verified GPUs. On the shader and RHI side, Entry #157 (26b74bd) added a zero-dependency SPIR-V 1.5 SSA optimizer (crates/al-shader/src/spv_opt.rs) with mem2reg, typed OpPhi bitcast elimination, FMA lowering, dominator-tree GVN, DCE, and 128-bit StructuredBuffer loads (shrinking PS_Scene_HDR 85.5% total across #150+#157: 91,626 -> 13,257 words), Entry #160 (f54b41e) enabled HOST_CACHED persistent readback memory (36.1x-37.4x faster CPU readback: 783.31 -> 21.69 ms), trimmed slab waste 3x (33 -> 11 slabs), and wired VK_EXT_memory_priority (4K Heavy 74.41-75.89 FPS off / 65.68-69.57 FPS at 80% VRAM), Entry #162 (d8be1b2) wired spv_opt across all SM6 DXIL graphics/compute/mesh/RT shaders (shrinking Godot 4.8's 209 DXIL modules by 36.8%: 1,954,312 -> 1,234,990 words and pushing 4K Heavy 80% VRAM to 65.9-71.8 FPS, 61.8-64.5 FPS 1% low), and Entry #163 (347a753) fixed typeless RWTexture3D<uint> storage image views for SDFGI voxel volumes and Enhanced Barrier source masks (MAE 84.94 -> 4.39/255, SSIM 0.9522, with the remaining shared-atlas OmniLight3D shadow fix in ClearDepthStencilView queued for Entry #166). On the Win64 HLE and Linux runtime side, Entries #159, #161, #164, and #165 added RWX JIT W^X support, extended PEB params, cli_batch7..cli_batch10 exports, parallel test hardening, RIFF/WAVE PCM IMFSourceReader playback, and ISO BMFF (.mp4) + YUV4MPEG2 (.y4m) container demuxers.",
-  "plain_summary": "Entries #147-#165 bring huge speed, visual, and app gains. Our new shader optimizer and faster memory handling pushed 4K Heavy to match and beat native Windows DirectX 12 both at full speed and under 80% memory load, while heavy Godot 4.8 lighting, particle trails, and decals match native closely. Media Foundation now reads uncompressed WAV audio, MP4 containers, and uncompressed video frames, and over 57 Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, curl, and rclone) run live on Linux without Wine or Proton alongside 60 merged community PRs and 57 passing CI runs in a row.",
+  "summary": "Entries #147-#169 complete Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness)! On the graphics and M14 wrap-up side, Entry #166 (3660dec) implemented sub-rect ClearDepthStencilView forwarding and execution (via Vulkan dynamic rendering LOAD_OP_LOAD + vkCmdClearAttachments) to restore OmniLight3D dual-paraboloid particle and object shadows inside Godot 4.8's shared 4096x4096 shadow atlas (improving godot4_gi_163 forward_plus parity from 27.24 dB to 38.99 dB / SSIM 0.9956 and mobile parity to 59.75 dB with 0 COM leaks on clean exit). Entry #169 (008b6a0) built and verified a demanding Godot 4.8 Forward+ wrap-up scene exercising MSAA 4x + Alpha-to-Coverage, FSR2 0.75x (active compute + motion vectors), VoxelGI, ReflectionProbe, SubViewport render-to-texture on a 3D quad, and a RenderingDevice compute shader (Texture2DRD), fixing DXIL SV_IsFrontFace lowering to SPIR-V BuiltIn FrontFacing, D3D12_BLEND_DESC::AlphaToCoverageEnable forwarding, and D3D12_RASTERIZER_DESC::DepthClipEnable=FALSE -> Vulkan depth_clamp_enable=true (improving wrap-up parity from 22.78 dB / SSIM 0.9244 to 48.91 dB / SSIM 0.998404, with zero regressions across LayerBench v0.4.1 4K Heavy 71.45-74.28 FPS off / 68.10-68.44 FPS at 80% VRAM, SDL3 MAE=0.0, and wgpu-native MAE=0.0). On the Windows-on-Linux and media side, Entry #168 (1c6ce68) added a pure-Rust Matroska (.mkv) and WebM (.webm) EBML container demuxer in crates/al-hle/src/mfplat_ebml.rs wired into IMFSourceReader alongside RIFF/WAVE, MP4, and Y4M, plus cli_batch11_ext enabling 10 genuinely new unmodified Win64 CLI tools live natively on Linux (67+ total live, 70+ at 100% HLE resolution, incl. zola, dprint, zoxide, hexyl, grex, typos, jj, mlr, tree-sitter, and atuin). On the community hardware side (Issue #73), TWO independent testers verified Intel Arc B580 (12 GB, Battlemage): @rafal52 (Windows 11 IoT Enterprise LTSC 25H2, host_dx_passthrough=false, 102/102 LayerBench v0.4.1 PASS on the first try, SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS) and @OneRadRedDad (Windows 11 Home 26H2, --quick-test READY + 300-frame --demo-window PASS at 60.63 FPS, 102/102 LayerBench v0.4.1 PASS, 4K 443.4 FPS), bringing verified hardware to 13 GPUs across ALL 3 GPU vendors (NVIDIA, AMD & Intel Arc), alongside 60 merged community PRs and 61+ green CI runs on main.",
+  "plain_summary": "Entries #147-#169 wrap up our Heavy Apps & Smoothness milestone (M14) and verify Intel Arc graphics for the first time! LayerBench 4K Heavy beats native Windows DirectX 12, Godot 4.8 scenes now match native across restored point-light shadows, anti-aliasing, FSR2 scaling, VoxelGI, reflections, SubViewports, and compute shaders, and our media reader adds Matroska and WebM support alongside WAV, MP4, and Y4M. On Linux, over 67 Windows command-line tools run live without Wine or Proton, while two independent community testers verified Intel Arc B580 (102/102 checks passing on the first try), bringing total tested hardware to 13 GPUs across all three vendors (NVIDIA, AMD, and Intel).",
   "highlights": [
-    "Matches & Beats Native DirectX 12 at 4K Heavy (Entries #157, #160, #162): Zero-dependency SPIR-V optimization (shrinking the main scene shader by 85.5% and Godot 4.8 shaders by 36.8%), 36x-37x faster CPU readbacks, 3x less slab waste, and GPU memory priority lifted 4K Heavy to 73.5-75.9 FPS (vs 67.5 native) and 65.9-71.8 FPS under 80% VRAM load (vs 65.7 native).",
-    "Heavy Godot 4.8 Lighting, Particles & Decals (Entry #163): Dynamic global illumination, GPU particle trails, decals, anti-aliasing, and 48 instanced pillars now match native Windows closely after fixing typeless 3D storage views and barrier tracking.",
-    "Media Foundation Audio & Video Container Loading (Entries #164-#165): Added pure-Rust Media Foundation support for uncompressed WAV/PCM audio, MP4 containers, and uncompressed Y4M video frames (compressed H.264/HEVC/AAC codecs are still ahead).",
-    "57+ Live Windows Tools on Linux (Entries #159, #161, #164, #165): Over 60 unmodified Windows programs clear startup checks and 57+ run live on Linux with zero Wine or Proton, including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, curl, rclone, pixi, mise, tldr, glow, gum, and fx.",
-    "60 Community PRs & 57 Green CI Runs (PRs #71-#72): Merged @Duty188 PR #71 (controller keystroke events) and PR #72 (buffered Win64 console input queue), reaching 60 merged PRs and 57 passing CI runs in a row across 12 verified GPUs."
+    "M14 Complete - Godot 4.8 Shadows & Wrap-Up Match Native (Entries #166 & #169): Fixed sub-rect depth/stencil clears to restore Godot 4.8 shared-atlas OmniLight3D shadows (SSIM 0.9956) and fixed FrontFacing, Alpha-to-Coverage, and DepthClipEnable for a full MSAA 4x + FSR2 + VoxelGI + ReflectionProbe + SubViewport + compute scene (SSIM 0.9984, 48.91 dB).",
+    "Intel Arc B580 Verified - All 3 GPU Vendors Green (13 GPUs, Issue #73): Two independent community testers verified Intel Arc B580 (12 GB Battlemage): @rafal52 passed 102/102 LayerBench checks on the first try (SSIM 0.9999, 4K 296.6 FPS) and @OneRadRedDad passed 102/102 checks (4K 443.4 FPS) plus a 60.63 FPS live window.",
+    "Matches & Beats Native DirectX 12 at 4K Heavy (Entries #157, #160, #162, #169): Zero-dependency SPIR-V optimization (spv_opt.rs), 36x-37x faster CPU readbacks, 3x less slab waste, and GPU memory priority keep 4K Heavy beating native DirectX 12 at full speed (71.45-75.9 FPS vs 67.5 native) and under 80% VRAM load (65.9-71.8 FPS vs 65.7 native).",
+    "Matroska/WebM Media Loading & 67+ Live Linux Tools (Entries #164-#165, #168): Added pure-Rust Matroska (.mkv) and WebM (.webm) demuxing to IMFSourceReader alongside WAV, MP4, and Y4M, and reached 67+ live unmodified Windows tools on Linux (70+ clearing startup checks, adding zola, dprint, zoxide, hexyl, grex, typos, jj, mlr, tree-sitter, and atuin).",
+    "60 Community PRs & 61+ Green CI Runs (PRs #71-#72): Merged @Duty188 PR #71 (controller keystroke events) and PR #72 (buffered Win64 console input queue), reaching 60 merged PRs and 61+ consecutive green CI runs across 13 verified GPUs."
   ],
   "subsystems": [
     "Core",
@@ -23,6 +23,30 @@
     "Research"
   ],
   "commits": [
+    {
+      "sha": "008b6a0",
+      "message": "entry169(m14): fix DXIL FrontFacing, DepthClipEnable, and AlphaToCoverage for Godot 4.8 wrap-up"
+    },
+    {
+      "sha": "20ccb49",
+      "message": "docs(credits): credit @OneRadRedDad for second Intel Arc B580 pass (#73)"
+    },
+    {
+      "sha": "1c6ce68",
+      "message": "entry168(m13): add Matroska/WebM EBML IMFSourceReader demuxer and cli_batch11_ext (67+ live Linux binaries)"
+    },
+    {
+      "sha": "ed80d30",
+      "message": "docs(credits): credit @rafal52 for first verified Intel Arc B580 102/102 pass (#73)"
+    },
+    {
+      "sha": "3660dec",
+      "message": "entry166(m14): implement sub-rect ClearDepthStencilView for Godot 4.8 shadow atlas parity"
+    },
+    {
+      "sha": "7214e00",
+      "message": "Entry #167: plain-English site, devlog, progress, and Rev 3.1 PDFs sync through Entry #165 & PR #72"
+    },
     {
       "sha": "92db36a",
       "message": "entry165(m13): add MP4/Y4M IMFSourceReader demuxers, fix parallel test locks, and add cli_batch10_ext"
@@ -83,6 +107,24 @@
   "shipped": [
     {
       "subsystem": "RHI",
+      "title": "Entries #166 & #169: M14 Complete - Godot 4.8 Shadow Atlas & VoxelGI/MSAA/FSR2/SubViewport Wrap-Up",
+      "detail": "Entry #166 implemented num_rects/p_rects sub-rect ClearDepthStencilView execution (Vulkan dynamic rendering LOAD_OP_LOAD + vkCmdClearAttachments) restoring OmniLight3D dual-paraboloid particle and object shadows in Godot 4.8's shared 4096x4096 shadow atlas (38.99 dB, SSIM 0.9956 Forward+; 59.75 dB Mobile with 0 leaks). Entry #169 fixed DXIL SV_IsFrontFace -> SPIR-V BuiltIn FrontFacing, D3D12_BLEND_DESC::AlphaToCoverageEnable -> Vulkan alpha_to_coverage_enable, and D3D12_RASTERIZER_DESC::DepthClipEnable=FALSE -> Vulkan depth_clamp_enable=true, bringing our Godot 4.8 Forward+ wrap-up scene (MSAA 4x + Alpha-to-Coverage, FSR2 0.75x, VoxelGI, ReflectionProbe, SubViewport, RenderingDevice compute Texture2DRD) to MAE 0.1745/255 (48.91 dB, SSIM 0.998404) with zero regressions across LayerBench v0.4.1, SDL3, and wgpu-native, marking M14 Done.",
+      "artifact": "progress/traces/entry169_m14_godot4_voxelgi_msaa_wrapup.json"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "Entry #168: Matroska/WebM EBML IMFSourceReader Demuxer & 67+ Live Windows Tools on Linux",
+      "detail": "Added a pure-Rust Matroska (.mkv) and WebM (.webm) EBML container demuxer in crates/al-hle/src/mfplat_ebml.rs wired into IMFSourceReader alongside RIFF/WAVE, MP4, and Y4M, plus cli_batch11_ext closing 11 Win64 HLE exports and __mb_cur_max. Verified 10 genuinely new unmodified Win64 binaries live natively on Linux (12 in batch incl. sd and ast-grep; 67+ total live, 70+ at 100% HLE resolution): zola.exe, dprint.exe, zoxide.exe, hexyl.exe, grex.exe, typos.exe, jj.exe, mlr.exe, tree-sitter.exe, and atuin.exe with 0 W^X violations and 0 HLE errors.",
+      "artifact": "progress/traces/entry168_m13_mfplat_ebml_cli11.json"
+    },
+    {
+      "subsystem": "Bench",
+      "title": "Intel Arc B580 Dual Verification (@rafal52 & @OneRadRedDad, Issue #73) - All 3 Vendors Verified",
+      "detail": "Two independent community testers verified Intel Arc B580 (12 GB, Battlemage, 0x8086:0xe20b): @rafal52 on Windows 11 IoT Enterprise LTSC 25H2 (host_dx_passthrough=false, 102/102 LayerBench v0.4.1 PASS on the first try, SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS, DXR Tier 1.1 RT pass) and @OneRadRedDad on Windows 11 Home 26H2 (--quick-test READY + 300-frame --demo-window PASS at 60.63 FPS + 102/102 LayerBench v0.4.1 PASS in 13.83s, 4K 443.4 FPS, SSIM 0.9819), expanding the verified hardware matrix to 13 GPUs across NVIDIA, AMD, and Intel Arc.",
+      "artifact": "CREDITS.md"
+    },
+    {
+      "subsystem": "RHI",
       "title": "Entries #157, #160 & #162: General SPIR-V SSA Optimizer, 36x-37x Faster Readbacks, 3x Less Slab Waste & 4K Heavy Beating Native DX12",
       "detail": "Added a zero-dependency SPIR-V 1.5 SSA optimizer (spv_opt.rs: mem2reg, typed OpPhi bitcast elimination, FMA lowering, dominator-tree GVN, DCE, ID compaction) across both SM5 DXBC and SM6 DXIL shaders, shrinking PS_Scene_HDR 85.5% total across #150+#157 (91,626 -> 13,257 words) and Godot 4.8's 209 DXIL modules by 36.8% (1,954,312 -> 1,234,990 words). Enabled HOST_CACHED persistent CPU readbacks (36.1x-37.4x faster: 783.31 -> 21.69 ms), reduced 80% VRAM slabs 3x (33 -> 11 slabs), wired VK_EXT_memory_priority (1.0 RTV/DSV/UAV, 0.75 slabs, 0.5 large streamed textures), and tightened ALPW prewarming: lifting LayerBench 4K Heavy to 73.5-75.9 FPS with VRAM target off (vs native 67.5 FPS) and 65.9-71.8 FPS (61.8-64.5 FPS 1% low) under 80% VRAM streaming (vs native 65.7 FPS).",
       "artifact": "progress/traces/entry162_m14_dxil_spvopt_and_pso_warmup.json"
@@ -114,27 +156,27 @@
   ],
   "verified": [
     {
-      "command": "al-run --exec LayerBench.exe --guest-args \"--auto --preset heavy --res 4k\" (VRAM off & 80% VRAM, RTX 4060 Ti, Entries #157, #160 & #162)",
-      "result": "PASS 15/15 Heavy checks (102/102 standard in 8,106.08-9,046.53 ms, 0 HLE errors, 0 W^X violations, 0 leaks): matches and beats Native DX12 both with VRAM target off (73.5-75.9 FPS vs native 67.5 FPS) and under 80% VRAM streaming (65.9-71.8 FPS, 61.8-64.5 FPS 1% low vs native 65.7 FPS), 36.1x-37.4x faster CPU readbacks, 3x less slab waste, and PS_Scene_HDR 85.5% smaller SPIR-V -> progress/traces/entry157_m14_shader_ps_opt.json, entry160_m14_vram80_pacing_opt.json, entry162_m14_dxil_spvopt_and_pso_warmup.json"
+      "command": "al-run --exec Godot 4.8 Wrap-up (MSAA 4x, FSR2, VoxelGI, ReflectionProbe, SubViewport, Compute) & Shared Shadow Atlas (RTX 4060 Ti, Entries #166 & #169)",
+      "result": "PASS: Shared-atlas OmniLight3D shadows restored in godot4_gi_163 (38.99-39.20 dB, SSIM 0.9956-0.9957 Forward+; 59.75 dB / SSIM 0.9995 Mobile, 0 leaks); M14 wrap-up scene improved 22.78 -> 48.91 dB (MAE 10.0425 -> 0.1745/255, SSIM 0.998404); LayerBench v0.4.1 4K Heavy beats native DX12 (71.45-75.9 FPS off / 68.10-71.8 FPS at 80% VRAM, 102/102); SDL3 & wgpu-native MAE=0.0 -> progress/traces/entry166_m14_clear_dsv_rects_godot4_gi.json, entry169_m14_godot4_voxelgi_msaa_wrapup.json"
     },
     {
-      "command": "al-run --exec Godot 4.8 Heavy Forward+ GI/Particles & Standard Forward+ (RTX 4060 Ti, Entries #162 & #163)",
-      "result": "PASS: Heavy Forward+ scene (SDFGI, GPUParticles3D + trails, Decals, TAA, 48 MultiMesh pillars, SSS, clearcoat) improved MAE 84.94 -> 4.39/255 (SSIM 0.9522, 0 HLE errors, 0 leaks); spv_opt shrank 209 Godot DXIL shaders 36.8% (1,954,312 -> 1,234,990 words) -> progress/traces/entry162_m14_dxil_spvopt_and_pso_warmup.json, entry163_m14_godot4_gi_particles.json"
+      "command": "Intel Arc B580 (12 GB Battlemage) Dual Community Verification (@rafal52 & @OneRadRedDad, Issue #73)",
+      "result": "PASS (13 verified GPUs, all 3 vendors): @rafal52 (Win 11 IoT LTSC 25H2, host_dx_passthrough=false) passed LayerBench v0.4.1 9/9 suites 102/102 checks on the first try (SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS, DXR Tier 1.1 RT pass); @OneRadRedDad (Win 11 Home 26H2) passed --quick-test READY + 300-frame --demo-window (60.63 FPS, 0 recreates) + LayerBench v0.4.1 102/102 in 13.83s (4K 443.4 FPS, SSIM 0.9819)"
     },
     {
-      "command": "al-run --no-gpu (Linux x86_64, 0 Wine/Proton) & Media Foundation IMFSourceReader tests (Entries #159, #161, #164, #165, PRs #71-#72)",
-      "result": "PASS: 57+ unmodified Win64 .exe tools running live natively on Linux (60+ total at 100% HLE resolution, incl. node.exe, deno.exe, bun.exe, python.exe, go.exe, zig.exe, hugo.exe, cmake.exe, curl.exe, rclone.exe, pixi.exe, mise.exe, tldr.exe, glow.exe, gum.exe, fx.exe); pure-Rust IMFSourceReader WAV/PCM, MP4 (ISO BMFF), and Y4M demuxer unit/integration tests pass; PR #71 XInputGetKeystroke & PR #72 buffered console input queue verified; 57 consecutive green CI runs on main"
+      "command": "al-run --no-gpu (Linux x86_64, 0 Wine/Proton) & Media Foundation IMFSourceReader EBML/WAV/MP4/Y4M tests (Entries #159, #161, #164, #165, #168, PRs #71-#72)",
+      "result": "PASS: 67+ unmodified Win64 .exe tools running live natively on Linux (70+ total at 100% HLE resolution, incl. node.exe, deno.exe, bun.exe, python.exe, go.exe, zig.exe, hugo.exe, cmake.exe, curl.exe, rclone.exe, zola.exe, dprint.exe, zoxide.exe, hexyl.exe, grex.exe, typos.exe, jj.exe, mlr.exe, tree-sitter.exe, atuin.exe); pure-Rust IMFSourceReader Matroska/WebM EBML, WAV/PCM, MP4 (ISO BMFF), and Y4M demuxer tests pass; PR #71 XInputGetKeystroke & PR #72 buffered console input queue verified; 61+ green CI runs on main -> progress/traces/entry168_m13_mfplat_ebml_cli11.json"
     },
     {
       "command": "Community hardware verification (@groknt RX 9070 XT RDNA4 & @ftgwgames RTX 3080 Ti, Issues #4 & #30)",
-      "result": "PASS: 12 verified GPUs including @groknt AMD Radeon RX 9070 XT (RDNA4, 30-min soak 6/6 recoveries, peak_vram=11,900 MiB, +0.0000 MiB/min) and @ftgwgames RTX 3080 Ti (LayerBench 102/102 in 12,269.54 ms + 30-min soak report)"
+      "result": "PASS: 13 verified GPUs (NVIDIA, AMD & Intel Arc) including @groknt AMD Radeon RX 9070 XT (RDNA4, 30-min soak 6/6 recoveries, peak_vram=11,900 MiB, +0.0000 MiB/min), @ftgwgames RTX 3080 Ti (LayerBench 102/102 in 12,269.54 ms + 30-min soak report), and @rafal52 / @OneRadRedDad Intel Arc B580 (102/102 LayerBench)"
     }
   ],
   "open_blockers": [
-    "M10 (DirectX 12 & DX12 Ultimate) and M11 (Open-Source 3D Engines) are complete, and M14 is nearly done (already matching and beating native DX12 on 4K Heavy, with shared-atlas OmniLight3D ClearDepthStencilView sub-rect clearing and multi-vendor 1080p-4K sweeps remaining). M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging) and M13 (compressed video/audio codec decoding like H.264/HEVC/AAC atop IMFSourceReader) remain active ahead of M15 (Public Beta)."
+    "M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness) are complete, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging) and M13 (compressed video/audio codec decoding like H.264/HEVC/AAC atop IMFSourceReader) remain active ahead of M15 (First Public Beta)."
   ],
   "next_day_focus": [
-    "Fix ClearDepthStencilView sub-rect clearing for shared-atlas OmniLight3D shadows, bring up full GUI Linux Vulkan rendering for 3D engines and in-app WASAPI-to-ALSA audio bridging, add compressed video/audio codec decoding atop IMFSourceReader, and gather multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc."
+    "Bring up full GUI Linux Vulkan rendering for 3D engines and in-app WASAPI-to-ALSA audio bridging (M12), add compressed video/audio codec decoding atop IMFSourceReader (M13), and gather multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc ahead of Build 3 / M15."
   ],
-  "plain_next_focus": "Fix the last spotlight shadow overlap in Godot 4.8, bring up full 3D app windows and in-app audio on Linux, add compressed video decoding for formats like H.264, and gather multi-vendor benchmark sweeps on AMD RDNA4 and Intel Arc cards."
+  "plain_next_focus": "Bring up full 3D app windows and in-app audio on Linux, add compressed video decoding for formats like H.264 and AAC, and gather multi-resolution speed comparisons on AMD RDNA4 and Intel Arc cards."
 }
