@@ -235,6 +235,13 @@ fn active_hooks() -> Option<&'static GodotBatch3RuntimeHooks> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+pub(super) fn poll_window_input() {
+    // active_hooks copies the static reference. Its read guard must not span dispatch.
+    if let Some(hooks) = active_hooks() {
+        (hooks.poll_window_input)();
+    }
+}
+
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
     !ptr.is_null() && (ptr as usize) >= 0x10000
@@ -1576,9 +1583,7 @@ impl GodotBatch3State {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        if let Some(hk) = active_hooks() {
-            (hk.poll_window_input)();
-        }
+        poll_window_input();
         let mut out = *self
             .key_overrides
             .lock()

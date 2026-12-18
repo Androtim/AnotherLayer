@@ -1,8 +1,11 @@
 //! The window queue and its packet store share one lock. A guest call never runs
 //! with that lock held. Each PE64 thread runs on its own host thread.
 use super::{WindowMessage, WindowQueues, WindowRuntime};
-use crate::win64_os_ext::godot_user32_batch6::VIRTUAL_RAW_MOUSE_HANDLE;
-use std::collections::VecDeque;
+use crate::win64_os_ext::{
+    engine_ui_sys::RIDEV_NOLEGACY, godot_user32_batch6::VIRTUAL_RAW_MOUSE_HANDLE,
+    sdl3_raylib_wgpu::QS_RAWINPUT,
+};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 
@@ -17,6 +20,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(RAW_TAG << 48);
 
 #[derive(Debug)]
 struct Packet {
+    changed: bool,
     owner: ThreadId,
     target: u64,
     id: u64,
@@ -50,6 +54,19 @@ impl RawMouse {
         self.delivered.retain(|p| p.target != hwnd);
     }
 
+    pub(super) fn status(&mut self, clear_changed: bool) -> u32 {
+        let owner = thread::current().id();
+        let mut bits = 0;
+        for packet in self.pending.iter_mut().filter(|p| p.owner == owner) {
+            bits |= QS_RAWINPUT << 16;
+            if packet.changed {
+                bits |= QS_RAWINPUT;
+                packet.changed = !clear_changed;
+            }
+        }
+        bits
+    }
+
     pub(super) fn remove(&mut self, id: u64) {
         if let Some(i) = self.pending.iter().position(|p| p.id == id) {
             if self.delivered.len() == MAX_DELIVERED {
@@ -66,12 +83,28 @@ impl RawMouse {
 }
 
 impl WindowQueues {
-    fn enqueue(&mut self, target: u64, time_ms: u32, x: i32, y: i32) {
-        if self.raw.pending.len() == MAX_PENDING {
-            return;
+    fn enqueue(
+        &mut self,
+        target: u64,
+        time_ms: u32,
+        (x, y): (i32, i32),
+        buttons: u16,
+        data: u16,
+    ) -> bool {
+        // Reserve the last 64 entries for button transitions. At saturation
+        // discard new motion or wheel input, never a referenced handle. If even
+        // the reserve fills, keep the corresponding legacy button message.
+        let transition = matches!(buttons, 1..=0x20);
+        let limit = if transition {
+            MAX_PENDING
+        } else {
+            MAX_PENDING - 64
+        };
+        if self.raw.pending.len() >= limit {
+            return false;
         }
         let Some(win) = self.entries.get_mut(&target).filter(|win| !win.destroyed) else {
-            return;
+            return false;
         };
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputheader
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse
@@ -80,10 +113,13 @@ impl WindowQueues {
         let mut bytes = [0; 48];
         bytes[4..8].copy_from_slice(&48u32.to_le_bytes());
         bytes[8..16].copy_from_slice(&(VIRTUAL_RAW_MOUSE_HANDLE as u64).to_le_bytes());
+        bytes[28..30].copy_from_slice(&buttons.to_le_bytes());
+        bytes[30..32].copy_from_slice(&data.to_le_bytes());
         bytes[36..40].copy_from_slice(&x.to_le_bytes());
         bytes[40..44].copy_from_slice(&y.to_le_bytes());
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.raw.pending.push_back(Packet {
+            changed: true,
             owner: win.owner,
             target,
             id,
@@ -96,6 +132,7 @@ impl WindowQueues {
             lparam: id,
             time_ms,
         });
+        true
     }
 }
 
@@ -170,8 +207,67 @@ impl WindowRuntime {
         };
         let (x, y) = (axis(0, dx), axis(1, dy));
         if x != 0 || y != 0 {
-            q.enqueue(target, self.elapsed_ms(), x, y);
+            q.enqueue(target, self.elapsed_ms(), (x, y), 0, 0);
         }
+    }
+
+    /// Return true to suppress the legacy message. The presenter already
+    /// resolved discrete/continuous wheel pairs and the sign of each axis.
+    pub fn route_mouse_message(&self, hwnd: u64, message: u32, wparam: u32) -> bool {
+        let mut q = self.queues();
+        let Some((target, flags)) = q.raw.destination(hwnd) else {
+            return false;
+        };
+        let no_legacy = flags & RIDEV_NOLEGACY == RIDEV_NOLEGACY;
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/mouse-input-notifications
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse
+        let (buttons, data) = match message {
+            0x0200 => return no_legacy, // Never derive motion from absolute coordinates.
+            0x0201 => (1, 0),
+            0x0202 => (2, 0),
+            0x0204 => (4, 0),
+            0x0205 => (8, 0),
+            0x0207 => (16, 0),
+            0x0208 => (32, 0),
+            0x020a => (0x0400, (wparam >> 16) as u16),
+            0x020e => (0x0800, (wparam >> 16) as u16),
+            _ => return false,
+        };
+        q.enqueue(target, self.elapsed_ms(), (0, 0), buttons, data) && no_legacy
+    }
+
+    pub(crate) fn raw_queue_status(&self, clear_changed: bool) -> u32 {
+        if !self.accepts_raw_input() {
+            return 0;
+        }
+        self.queues().raw.status(clear_changed)
+    }
+
+    /// Take whole packets in arrival order, across all windows of this thread.
+    /// No guest memory access or callbacks under the queue lock.
+    pub(crate) fn drain_raw_input(&self, max_packets: usize) -> Vec<[u8; 48]> {
+        if !self.accepts_raw_input() || max_packets == 0 {
+            return Vec::new();
+        }
+        let owner = thread::current().id();
+        let mut q = self.queues();
+        let mut ids = BTreeSet::new();
+        let mut packets = Vec::new();
+        q.raw.pending.retain(|p| {
+            if p.owner != owner || packets.len() >= max_packets {
+                return true;
+            }
+            ids.insert(p.id);
+            packets.push(p.bytes);
+            false
+        });
+        if !ids.is_empty() {
+            for win in q.entries.values_mut().filter(|w| w.owner == owner) {
+                win.messages
+                    .retain(|m| m.message != WM_INPUT || !ids.contains(&m.lparam));
+            }
+        }
+        packets
     }
 
     pub(crate) fn raw_input_data(&self, id: u64) -> Option<[u8; 48]> {

@@ -11092,6 +11092,9 @@ fn post_virtual_mouse_message(
     wparam: u32,
     (x, y): (i32, i32),
 ) {
+    if windows.route_mouse_message(hwnd, message, wparam) {
+        return;
+    }
     // Wheel messages carry screen coordinates. Use the same origin as ScreenToClient.
     let (x, y) = match message {
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => geometry
