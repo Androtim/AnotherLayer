@@ -6,9 +6,9 @@
   "beta_series": "Build 1, Build 2, ...",
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
-  "current_stage": "M9 (Stage 10) Complete - AnotherLayer Build 1 Live",
-  "status_note": "AnotherLayer Build 1 is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-1 (10/10 Stages Complete, M0-M9 Done)! Pre-built Windows (.zip) and Linux (.tar.gz) archives + SHA256SUMS.txt are available via .github/workflows/release.yml with no Rust toolchain needed. Highlights: Entry #41 live interactive windowed LayerBench.exe (60 Mailbox frames, 0 leaks/errors, 86/86 checks PASS, 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON = 89-94% of native DX12), PR #25 (@PEVsufferer RDNA2 MIMG NSA decoding), and PR #26 (@Duty188 bit-exact D3D12<->Vulkan parity, SSIM 1.000000).",
-  "plain_status_note": "AnotherLayer Build 1 is now live (10 of 10 stages complete)! Grab the pre-built Windows (.zip) or Linux (.tar.gz) download on GitHub Releases to test with zero Rust setup needed. Includes live desktop window rendering of LayerBench.exe (up to 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON, 89-94% of native DX12, 86/86 checks passing) plus PR #25 (@PEVsufferer) and PR #26 (@Duty188).",
+  "current_stage": "Build 2 Public Alpha - M10 & M11 Complete (M12-M14 Active)",
+  "status_note": "AnotherLayer Build 2 (Public Alpha) is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-2 alongside LayerBench v0.4.1 (https://github.com/Androtim/LayerBench/releases/tag/v0.4.1)! Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate) and M11 (Open-Source 3D Engines) are now COMPLETE: SDL3 v3.4.22 & wgpu-native v29.0.1.1 textured 3D, Godot 4.8 (5.65x faster CPU command recording 201.93 -> 35.74 ms), 26 MS DX12 samples, 26 bgfx demos, LayerBench 4K Heavy (~58-60.5 FPS, 57.1 FPS 1% low, 1,365 -> 0 global pipeline stalls, ~66 MiB VRAM saved, 102/102 checks), 39 Win64 binaries at 100% standalone Linux HLE (25 running live natively incl. deno v2.9.9, age, caddy, cmake, ninja, sqlite3, wasmtime, nu, typst), 7-crate fuzz hardening, 12 verified GPUs (incl. @groknt RX 9070 XT RDNA4 & @ftgwgames RTX 3080 Ti), 58 merged community PRs, and 49 consecutive green CI runs on main.",
+  "plain_status_note": "AnotherLayer Build 2 (Public Alpha) is out for early testing! DirectX 12 graphics (M10) and open-source 3D engines (M11) are complete, 25 Windows command-line tools now run directly on Linux without Wine or Proton (including Deno, Caddy, CMake, and SQLite), and 12 community and developer GPUs are verified (including our first AMD RX 9070 XT RDNA4 card).",
   "repo_visibility": "public",
   "contact_email": "contact@anotherlayer.dev",
   "planned_public_domain": "anotherlayer.dev",
@@ -24,7 +24,7 @@
       "m2_bringup_label": "VERIFIED: Build 1 Done + Build 2 Stage 2 Live (102/102 Checks + Heavy Citadel 2.28M Tris / 33 ExecuteIndirect / 80% Live VRAM)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0-M9 + Build 2 on RTX 4060 Ti (host_dx_passthrough=false): LayerBench v0.4.1 --auto passes 9/9 suites & 102/102 checks (exit_code=0, SSIM=0.9996, 0 HLE errors, rows_lost=0), Heavy 4K tuned from 36.3 FPS (25.56 ms) to 57.0 FPS (15.67 ms GPU; 1080p Heavy 70.4 FPS) at 0.0027/255 MAE (68.65 dB PSNR) via real SM5 ddx/ddy/fwidth, fast integer pow, and hardware DCC VkImageFormatListCreateInfo flags (progress/traces/entry141_lb041_heavy4k_profile.json, entry143_vk_image_dcc_flags.json), Entry #41 v0.3.0 baseline (86/86 checks, 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON), 26 unmodified MIT MS DX12 apps, 26 verified bgfx captures, Godot 4.8 forward_plus SSR/VolumetricFog/SSIL/glass PBR (MAE 0.885/255, 39.93 dB PSNR, cold-cache, 0 leaks -> entry135_godot4_heavy_lb041.json) + full live sandboxed Editor (2560x1411, 46 PSOs, 0 errors -> entry124_godot4_shadows.json), wgpu-native v29.0.1.1 bit-exact live D3D12 compute & 256x256 render (MAE 0.0, PSNR inf -> entry138_wgpu_native_d3d12.json), 19 unmodified Win64 binaries at 100% standalone Linux HLE resolution (14 live natively on Linux with 0 Wine/Proton incl. Godot 4.8, Alacritty, rg, jq, DuckDB 2.0.1, uv 0.13.17, ruff 0.17.8, zstd 1.6.0, yq 4.55.1 & esbuild 0.28.2), 5 deterministic CPU fuzz suites, and 30-min 6-cycle soak (+0.0000 MiB/min).",
+      "m4_rayquery_note": "Verified across M0-M11 + Build 2 on RTX 4060 Ti (host_dx_passthrough=false): LayerBench v0.4.1 --auto passes 9/9 suites & 102/102 checks in 9,356.59 ms (exit_code=0, SSIM=0.9996, 0 HLE errors, rows_lost=0), Heavy 4K tuned to 58.1-60.5 FPS (57.1 FPS 1% low, 15.56-16.13 ms GPU, 0.0016-0.0022/255 MAE, 69.5-70.7 dB PSNR) with 1,365 -> 0 global pipeline stalls, VK_KHR_push_descriptor (0 descriptor sets allocated in batch), and ~66 MiB VRAM saved (progress/traces/entry154_m14_rhi_barrier_profile.json, entry156_m14_rhi_rp_desc_opt.json), Entry #41 v0.3.0 baseline (86/86 checks, 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON), 26 unmodified MIT MS DX12 apps, 26 verified bgfx captures, Godot 4.8 forward_plus SSR/VolumetricFog/SSIL/glass PBR (MAE 0.885/255, 39.93-40.00 dB PSNR, 5.65x faster CPU command recording 201.93 -> 35.74 ms, 0 leaks) + full live sandboxed Editor (2560x1411, 46 PSOs, 0 errors), SDL3 v3.4.22 & wgpu-native v29.0.1.1 live D3D12 compute & textured 3D cubes (MAE=0.0 / 0.000016 -> entry148, entry152), 39 unmodified Win64 binaries at 100% standalone Linux HLE (25 running live natively on Linux with 0 Wine/Proton incl. deno v2.9.9, age, caddy, cmake, ninja, watchexec, sqlite3, pastel, wasmtime, nu, typst, Godot 4.8, Alacritty, rg, jq, DuckDB, uv, ruff, zstd, yq & esbuild), 7-crate CPU fuzz hardening suites, and 30-min 6-cycle soak (+0.0000 MiB/min).",
       "test_runs": [
         {
           "id": "m8_entry42_heavy_v04",
@@ -336,6 +336,28 @@
       "m2_bringup_status": "pass",
       "m2_bringup_label": "VERIFIED: First 6 GB Turing Pass (LayerBench v0.3 86/86 + v0.4 102/102 + 60.00 FPS Window)",
       "m4_rayquery_note": "Verified by RogueAnubis on Windows 11 (first 6 GB Turing pass, NVIDIA GeForce RTX 2060 Laptop 6 GB, 5.19 GB VRAM budget): LayerBench v0.3.0 (86/86), LayerBench v0.4.0 (102/102), LayerBench v0.4.0 --torture (102/102 checks PASS, SSIM 0.9996), AnotherLayer Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter), and LayerBench v0.4.0 --heavy --auto (9/9 suites, 102/102 checks PASS, 80.5% adaptive VRAM 4.0/5.0 GB, 40.8 FPS 1080p Heavy).",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig11-amd-rx9070xt-groknt",
+      "label": "AMD Radeon RX 9070 XT (@groknt) / RDNA4",
+      "os": "Windows 11 25H2 (Adrenalin 26.12.1)",
+      "backends": ["Vulkan", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: First RDNA4 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy)",
+      "m4_rayquery_note": "First verified AMD Radeon RX 9070 XT (RDNA4) contributed by @groknt on Windows 11 25H2 (AMD Adrenalin 26.12.1 / 32.0.32031.5009, budget=15,419 MiB): full 30-minute --m5-30min-soak PASS (6/6 recoveries, peak_vram=11,900 MiB, +0.0000 MiB/min Healthy, rows_lost=0, Issue #4).",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig12-nvidia-rtx3080ti-ftgwgames",
+      "label": "NVIDIA RTX 3080 Ti (@ftgwgames)",
+      "os": "Windows x86_64 (Driver 621.47)",
+      "backends": ["Vulkan", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (12,269.54 ms) + 30-Min Soak Report",
+      "m4_rayquery_note": "Verified by @ftgwgames on Windows x86_64 + NVIDIA GeForce RTX 3080 Ti (driver 621.47): LayerBench 9/9 suites 102/102 checks PASS in 12,269.54 ms, plus 30-minute soak report on GitHub Issue #4 / #30.",
       "runtime_fps_status": "in_progress",
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },

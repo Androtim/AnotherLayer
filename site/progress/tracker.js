@@ -1227,6 +1227,124 @@
         },
       ],
     },
+    "rig11-amd-rx9070xt-groknt": {
+      shortTitle: "AMD Radeon RX 9070 XT (@groknt)",
+      osBadge: "Windows 11 25H2 · Adrenalin 26.12.1 (RDNA4)",
+      summaryLine: "First Verified RDNA4 · 30-Min Soak PASS (6/6 Recoveries, Peak 11,900 MiB, +0.0000 MiB/min)",
+      runs: [
+        {
+          id: "groknt_rx9070xt_soak",
+          label: "First RDNA4 30-Min Endurance Soak (6/6 Recoveries, +0.0000 MiB/min)",
+          quickLabel: "RDNA4 30-Min Soak",
+          desc: "First verified AMD Radeon RX 9070 XT (RDNA4) report by @groknt on Windows 11 25H2 (AMD Adrenalin 26.12.1, driver 32.0.32031.5009, 15,419 MiB VRAM budget): passed the full 30-minute --m5-30min-soak endurance test with 6/6 clean surge recoveries, 11,900 MiB peak VRAM, +0.0000 MiB/min leak drift, and rows_lost=0 (GitHub Issue #4).",
+          stats: [
+            ["Recovery Cycles", "6 / 6 PASS", "is-emerald"],
+            ["Live VRAM Budget", "15,419 MiB", "is-blue"],
+            ["Peak VRAM Used", "11,900 MiB", "is-amber"],
+            ["OLS Leak Drift", "+0.0000 MiB/min", "is-violet"],
+          ],
+          chartTitle: "AMD Radeon RX 9070 XT (RDNA4): 30-Minute Endurance Soak (Windows 11 25H2)",
+          chartSubtitle: "Verified by @groknt · Adrenalin 26.12.1 (32.0.32031.5009) · Issue #4",
+          bars: [
+            { label: "Live VRAM Budget", pct: 100, valueText: "15,419 MiB", tone: "var(--chart-budget)" },
+            { label: "Peak VRAM Under Surges", pct: 77.2, valueText: "11,900 MiB (77.2% of budget)", tone: "var(--chart-used)" },
+            { label: "Endurance Surge Recoveries", pct: 100, valueText: "6 / 6 cycles PASS", tone: "var(--chart-workload)" },
+            { label: "Steady-State Memory Drift", pct: 100, valueText: "+0.0000 MiB/min (Healthy · 0 rows lost)", tone: "var(--chart-clamp)" },
+          ],
+          chartFooter: "Windows 11 25H2 · AMD Radeon RX 9070 XT (RDNA4) · Adrenalin 26.12.1 · Verified by @groknt",
+          readout: [
+            ["GPU & Arch", "AMD Radeon RX 9070 XT (RDNA4)", null],
+            ["OS / Driver", "Windows 11 25H2 · Adrenalin 26.12.1 (32.0.32031.5009)", null],
+            ["Tester / Issue", "@groknt · Issue #4", null],
+            ["VRAM Budget", "15,419 MiB", null],
+            ["Peak VRAM", "11,900 MiB", null],
+            ["Recoveries", "6 / 6 PASS", "pill-pass"],
+            ["OLS Drift", "+0.0000 MiB/min (Healthy)", "pill-pass"],
+            ["Lost Rows", "0", "pill-pass"],
+          ],
+          health: [
+            {
+              title: "First Verified AMD RDNA4 GPU",
+              badge: "6 / 6 PASS",
+              badgeClass: "pill-pass",
+              summary: "Passed all 6 surge-and-recovery cycles across the 30-minute endurance soak on AMD Adrenalin 26.12.1 with 15,419 MiB live budget and 11,900 MiB peak usage.",
+              metrics: [["Budget", "15,419 MiB"], ["Peak", "11,900 MiB"]],
+            },
+            {
+              title: "Zero-Leak Memory Stability",
+              badge: "+0.0000 MiB/min",
+              badgeClass: "pill-pass",
+              summary: "Maintained flat +0.0000 MiB/min steady-state memory drift with zero lost telemetry rows across the full 30-minute run.",
+              metrics: [["Drift", "+0.0000 MiB/min"], ["Rows Lost", "0"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & Architecture", "AMD Radeon RX 9070 XT (RDNA4)", "First verified RDNA4 GPU"],
+            ["OS & Driver", "Windows 11 25H2", "Adrenalin 26.12.1 (32.0.32031.5009)"],
+            ["Live VRAM Budget", "15,419 MiB", "Peak VRAM: 11,900 MiB"],
+            ["--m5-30min-soak", "6 / 6 recoveries PASS", "+0.0000 MiB/min · rows_lost=0 · Issue #4"],
+          ],
+        },
+      ],
+    },
+    "rig12-nvidia-rtx3080ti-ftgwgames": {
+      shortTitle: "NVIDIA RTX 3080 Ti (@ftgwgames)",
+      osBadge: "Windows x86_64 · Driver 621.47",
+      summaryLine: "LayerBench 9/9 Suites 102/102 Checks PASS (12,269.54 ms) + 30-Min Soak Report",
+      runs: [
+        {
+          id: "ftgwgames_rtx3080ti_lb",
+          label: "LayerBench 102/102 Checks (12,269.54 ms) & 30-Min Soak",
+          quickLabel: "102/102 & Soak",
+          desc: "Verified by @ftgwgames on Windows x86_64 + NVIDIA GeForce RTX 3080 Ti (driver 621.47): passed all 9/9 LayerBench suites and 102/102 checks in 12,269.54 ms, plus a 30-minute soak report on GitHub Issue #4 / #30.",
+          stats: [
+            ["LayerBench Suites", "9 / 9 PASS", "is-emerald"],
+            ["Automated Checks", "102 / 102 PASS", "is-blue"],
+            ["Total Runtime", "12,269.54 ms", "is-amber"],
+            ["30-Min Soak", "Reported (#4/#30)", "is-violet"],
+          ],
+          chartTitle: "NVIDIA GeForce RTX 3080 Ti: LayerBench & Soak Verification (Windows x86_64)",
+          chartSubtitle: "Verified by @ftgwgames · Driver 621.47 · Issues #4 & #30",
+          bars: [
+            { label: "LayerBench Suite Pass Rate", pct: 100, valueText: "9 / 9 suites PASS", tone: "var(--chart-workload)" },
+            { label: "LayerBench Automated Checks", pct: 100, valueText: "102 / 102 checks PASS", tone: "var(--chart-used)" },
+            { label: "Full Run Wall Time", pct: 100, valueText: "12,269.54 ms", tone: "var(--chart-clamp)" },
+            { label: "30-Minute Soak Report", pct: 100, valueText: "Verified on Issues #4 & #30", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "Windows x86_64 · NVIDIA GeForce RTX 3080 Ti · Driver 621.47 · Verified by @ftgwgames",
+          readout: [
+            ["GPU", "NVIDIA GeForce RTX 3080 Ti", null],
+            ["OS / Driver", "Windows x86_64 · Driver 621.47", null],
+            ["Tester / Issues", "@ftgwgames · Issues #4 & #30", null],
+            ["LayerBench Suites", "9 / 9 PASS", "pill-pass"],
+            ["LayerBench Checks", "102 / 102 PASS", "pill-pass"],
+            ["Total Duration", "12,269.54 ms", null],
+            ["30-Min Soak", "Reported", "pill-pass"],
+          ],
+          health: [
+            {
+              title: "Full LayerBench Conformance",
+              badge: "102 / 102 PASS",
+              badgeClass: "pill-pass",
+              summary: "Completed all 9/9 LayerBench suites and 102/102 checks in 12,269.54 ms on Windows x86_64 (driver 621.47).",
+              metrics: [["Suites", "9 / 9"], ["Duration", "12,269.54 ms"]],
+            },
+            {
+              title: "30-Minute Endurance Report",
+              badge: "Verified",
+              badgeClass: "pill-pass",
+              summary: "Submitted 30-minute endurance soak results alongside LayerBench verification on GitHub Issues #4 and #30.",
+              metrics: [["Driver", "621.47"], ["Issues", "#4 / #30"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & Driver", "NVIDIA GeForce RTX 3080 Ti", "Windows x86_64 · Driver 621.47"],
+            ["LayerBench Run", "9 / 9 suites · 102 / 102 checks PASS", "Total time: 12,269.54 ms"],
+            ["30-Min Soak", "Reported", "GitHub Issues #4 & #30 (@ftgwgames)"],
+          ],
+        },
+      ],
+    },
   };
 
   function getRigMeta(rigId) {
@@ -2575,7 +2693,7 @@
 
     document.title = `${brand} Progress Tracker`;
     document.getElementById("brand-name").textContent = brand;
-    document.getElementById("brand-sub").textContent = "Early Alpha Tracker";
+    document.getElementById("brand-sub").textContent = "Public Alpha Tracker";
     document.getElementById("footer-brand").textContent = isLocal
       ? `${brand} Local Preview`
       : `${brand} Progress Tracker`;
@@ -2589,11 +2707,11 @@
 
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
-    eyebrow.textContent = "Early Alpha \u00B7 Build 1";
-    heroTitle.textContent = `${brand} - Early Alpha`;
+    eyebrow.textContent = "Public Alpha \u00B7 Build 2";
+    heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Phase 1 (M0-M9) is complete and Build 1 is out for early testing, though most everyday Windows apps will still crash. Phase 2 (M10-M15) tracks real-world app compatibility.";
+      "Phase 1 (M0-M9) and our first two Phase 2 stages (M10 DirectX 12 and M11 3D Engines) are now complete in Build 2 Public Alpha, though most everyday Windows desktop apps still crash while M12-M14 continue.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -2712,45 +2830,45 @@
   const PHASE2_MILESTONES = [
     {
       id: "M10",
-      title: "DirectX 12 Graphics & Speed",
-      status: "in_progress",
-      badgeText: "In Progress",
-      desc: "Making sure modern DirectX 12 apps look right and run fast. All 26 official Microsoft samples work, and our 4K stress test jumped from 36 to 57 FPS while matching native Windows visuals.",
+      title: "DirectX 12 & DX12 Ultimate",
+      status: "pass",
+      badgeText: "Done",
+      desc: "All 26 official Microsoft DirectX 12 samples (including ray tracing, mesh shaders, and HDR) run cleanly, and LayerBench v0.4.1 passes all 102 checks while matching native Windows visuals.",
     },
     {
       id: "M11",
-      title: "Real 3D Engines",
-      status: "in_progress",
-      badgeText: "In Progress",
-      desc: "Testing full 3D engines instead of tiny demos. Godot 4.8 (including its editor, shadows, reflections, fog, and glass), 26 bgfx examples, and wgpu-native all run and match native rendering.",
+      title: "Open-Source 3D Engines",
+      status: "pass",
+      badgeText: "Done",
+      desc: "Full 3D engines run and match native rendering, including Godot 4.8 (editor, shadows, reflections, fog, and glass), 26 bgfx demos, and textured 3D scenes in SDL3 and wgpu-native.",
     },
     {
       id: "M12",
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Running unmodified Windows programs straight on Linux without Wine or Proton. 14 real tools already run (like DuckDB, uv, ruff, and esbuild), plus Wayland scrolling and controller rumble. Next up: full app windows and audio.",
+      desc: "25 unmodified Windows tools (including Deno v2.9.9, Caddy, Age, CMake, Ninja, SQLite, and DuckDB) already run live on Linux without Wine or Proton, alongside scrolling and controller rumble. Next up: full 3D app windows and in-app audio.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Adding the background Windows features real software expects, like folders, multiple threads, memory, security checks, and timers. Next up: video playback.",
+      desc: "Added cooperative thread fibers, safer memory mapping, pipe endings, and automated safety tests across all 7 modules. Next up: video playback inside apps.",
     },
     {
       id: "M14",
       title: "Heavy Apps & Smoothness",
-      status: "pending",
-      badgeText: "Upcoming",
-      desc: "Keeping demanding 3D apps steady with fewer stutters, faster background shader loading, and better frame pacing.",
+      status: "in_progress",
+      badgeText: "In Progress",
+      desc: "Removed 1,365 global pipeline stalls, saved ~66 MiB of video memory, pushed LayerBench 4K Heavy to ~58-60.5 FPS, and sped up Godot 4.8 CPU command prep by 5.65x. Multi-GPU tuning continues.",
     },
     {
       id: "M15",
       title: "First Public Beta",
       status: "pending",
       badgeText: "Upcoming",
-      desc: "Our first broadly usable release, adding an optional plugin system and testing across Intel, AMD, and NVIDIA.",
+      desc: "Our first broadly usable beta release, adding an optional plugin system and testing across Intel, AMD, and NVIDIA cards.",
     },
   ];
 
@@ -2763,7 +2881,12 @@
       const card = el("article", `phase2-card is-${item.status}`);
       const top = el("div", "phase2-card-top");
       top.appendChild(el("span", "phase2-code mono", item.id));
-      const pillClass = item.status === "in_progress" ? "pill-amber" : "pill-pending";
+      const pillClass =
+        item.status === "pass"
+          ? "pill-pass"
+          : item.status === "in_progress"
+          ? "pill-amber"
+          : "pill-pending";
       top.appendChild(el("span", `pill ${pillClass}`, item.badgeText));
       card.appendChild(top);
       card.appendChild(el("h3", "phase2-card-title", `${item.id} - ${item.title}`));

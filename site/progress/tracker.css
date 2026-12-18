@@ -680,6 +680,12 @@ html[data-theme="dark"] .icon-moon {
   min-width: 0;
 }
 
+.phase2-card.is-pass {
+  background: var(--bg-surface);
+  border-color: var(--accent-emerald-border);
+  border-top-color: var(--accent-emerald);
+}
+
 .phase2-card.is-in_progress {
   background: var(--bg-surface);
   border-color: var(--accent-amber-border);
@@ -708,6 +714,12 @@ html[data-theme="dark"] .icon-moon {
   border: 1.5px solid var(--border);
   border-radius: 7px;
   padding: 2px 9px;
+}
+
+.phase2-card.is-pass .phase2-code {
+  color: var(--accent-emerald-text);
+  background: var(--accent-emerald-bg);
+  border-color: var(--accent-emerald-border);
 }
 
 .phase2-card.is-in_progress .phase2-code {

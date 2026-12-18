@@ -70,7 +70,7 @@
       src: './assets/layerbench-hud.png',
       alt: 'LayerBench v0.3.0 Stress Lab running at 1080p with ray-traced shadows and reflections',
       heroCaption: 'v0.3.0 Stress Lab (1080p): lighter baseline with ray tracing, memory surge testing, and frame telemetry.',
-      benchCaption: 'v0.3.0 Stress Lab (1080p): baseline behind the 10-GPU parity table, with toggles for ray tracing, SSAO, TAA, and memory surges.'
+      benchCaption: 'v0.3.0 Stress Lab (1080p): baseline behind the multi-GPU parity table, with toggles for ray tracing, SSAO, TAA, and memory surges.'
     },
     '4k': {
       src: './assets/layerbench-4k.png',

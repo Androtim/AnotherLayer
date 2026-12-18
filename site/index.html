@@ -21,7 +21,7 @@
     "applicationCategory": "DeveloperApplication",
     "url": "https://anotherlayer.dev/",
     "codeRepository": "https://github.com/Androtim/AnotherLayer",
-    "softwareVersion": "Build 1 (Early Alpha)",
+    "softwareVersion": "Build 2 (Public Alpha)",
     "description": "Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies.",
     "offers": {
       "@type": "Offer",
@@ -48,7 +48,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=146" />
+  <link rel="stylesheet" href="./styles.css?v=158" />
 </head>
 <body>
   <a class="skip-link" href="#overview">Skip to content</a>
@@ -106,24 +106,24 @@
     <section id="overview" class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="hero-eyebrow">Early Alpha &middot; Build 1</p>
+          <p class="hero-eyebrow">Public Alpha &middot; Build 2</p>
           <h1>Run 64-bit apps across Windows &amp; Linux.</h1>
           <p class="hero-subtitle">
             Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies (LICENSE v1.0).
           </p>
           <p class="hero-honest-note">
-            Most complex Windows apps do not run yet. Expect crashes on missing Win32, COM, or media APIs while Phase 2 compatibility is in progress.
+            Most everyday Windows apps do not run yet. Expect crashes on missing Windows system or media features while Phase 2 is in progress.
           </p>
 
           <div class="hero-cta">
-            <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-1" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Build 1</a>
+            <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-2" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Build 2</a>
             <a href="./progress/" class="btn btn-secondary">Progress Tracker</a>
           </div>
 
           <ul class="hero-facts">
-            <li>0 external crates &middot; 42 green CI runs</li>
-            <li>26 MS DX12 + 26 bgfx + Godot 4.8 + wgpu-native</li>
-            <li>19 Windows binaries ready on Linux (14 live) &middot; 10 GPUs</li>
+            <li>0 external crates &middot; 49 green CI runs</li>
+            <li>26 MS DX12 + 26 bgfx + Godot 4.8 + SDL3 + wgpu-native</li>
+            <li>39 Windows binaries ready on Linux (25 live) &middot; 12 GPUs</li>
             <li>58 merged community PRs &middot; 0 Wine/Proton</li>
           </ul>
         </div>
@@ -170,11 +170,11 @@
               <span class="status-pill status-pill-works">Verified</span>
             </div>
             <ul class="status-list">
-              <li>LayerBench passes all 9 test suites (102 checks) on Windows and Linux AMD, reaching 57 FPS in 4K Heavy.</li>
+              <li>LayerBench v0.4.1 passes all 9 test suites (102 checks) on Windows and Linux AMD, reaching ~58-60.5 FPS in 4K Heavy while saving ~66 MiB of video memory.</li>
               <li>26 unmodified Microsoft DirectX 12 samples run, including ray tracing, mesh shaders, and HDR.</li>
-              <li>Godot 4.8 (editor, shadows, reflections, fog, and glass), 26 bgfx demos, and wgpu-native match native rendering.</li>
-              <li>14 unmodified Windows tools (like DuckDB, uv, ruff, zstd, yq, and esbuild) run live on Linux without Wine or Proton.</li>
-              <li>Wayland horizontal scrolling, Windows and Linux controller rumble, and 30-minute memory leak tests pass.</li>
+              <li>Godot 4.8 (5.65x faster CPU command prep, editor, shadows, fog, and glass), 26 bgfx demos, SDL3, and wgpu-native 3D scenes match native rendering.</li>
+              <li>25 unmodified Windows tools (including Deno v2.9.9, Caddy, Age, CMake, Ninja, SQLite, Wasmtime, DuckDB, uv, and esbuild) run live on Linux without Wine or Proton.</li>
+              <li>Wayland horizontal scrolling, controller rumble, and 30-minute memory leak tests pass across 12 GPUs (including our first AMD RX 9070 XT).</li>
             </ul>
           </article>
 
@@ -185,10 +185,10 @@
             </div>
             <ul class="status-list">
               <li>Full graphical 3D windows on Linux for engines like Godot (command-line tools already run natively on Linux).</li>
-              <li>Most everyday Windows desktop apps (many still crash on missing Windows system or shader calls).</li>
+              <li>Most everyday Windows desktop apps (many still crash on missing Windows system or media calls).</li>
               <li>Video playback inside apps (media helper stubs exist, but video decoding is not wired up yet).</li>
               <li>In-app Linux audio (our Linux sound output exists, but app audio is not connected to it yet).</li>
-              <li>Intel Arc graphics cards (only NVIDIA and AMD GPUs have been tested so far).</li>
+              <li>Intel Arc graphics cards (only NVIDIA and AMD GPUs, including RDNA4, have been tested so far).</li>
             </ul>
           </article>
         </div>
@@ -197,10 +197,10 @@
           <summary>See full list &amp; numbers</summary>
           <div class="tech-details-body">
             <ul>
-              <li><strong>LayerBench v0.4.1 &amp; v0.4.0:</strong> 9/9 suites, 102/102 checks on Windows (RTX 4060 Ti) and Linux AMD RX 6600 (Mesa RADV). <code>4K Heavy</code> tuned from <code>36.3</code> to <code>57.0 FPS</code> (<code>15.67 ms</code> GPU) at <code>0.0027/255</code> MAE and <code>68.65 dB</code> PSNR.</li>
+              <li><strong>LayerBench v0.4.1 &amp; RHI Tuning (Entries #141-#156):</strong> 9/9 suites, 102/102 checks in <code>9,356.59 ms</code> on Windows (RTX 4060 Ti) and Linux AMD RX 6600 (Mesa RADV), plus RTX 3080 Ti (<code>12,269.54 ms</code>). Eliminating <code>1,365 -> 0</code> global pipeline stalls, switching <code>128</code> images to <code>VK_SHARING_MODE_EXCLUSIVE</code>, enabling <code>VK_KHR_push_descriptor</code>, and trimming non-RTV mutable/color flags saved <code>~66 MiB</code> VRAM (<code>5,815.11 -> 5,749.11 MiB</code>) and lifted 4K Heavy to <code>58.10-60.52 FPS</code> (<code>57.10 FPS</code> 1% low, <code>0.0016-0.0022/255</code> MAE, <code>69.5-70.7 dB</code> PSNR), while SM5 register caching shrank SPIR-V by <code>63-73%</code>.</li>
               <li><strong>26 Microsoft DX12 Samples &amp; 26 bgfx Captures:</strong> All 26 unmodified MIT MS DX12 apps (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers) and all 26 <code>bgfx</code> captures matching native D3D12 and Vulkan (<code>09-hdr</code>, <code>21-deferred</code>, <code>08-update</code> at <code>656.8 FPS</code>, <code>12-lod</code> at <code>797.3 FPS</code>, shadow maps, RSM, POM, sky, bloom, OIT, NanoVG).</li>
-              <li><strong>Godot 4.8 &amp; wgpu-native v29.0.1.1:</strong> <code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> shadow-mapped 3D PBR (<code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction at <code>39.93 dB</code> PSNR) plus live sandboxed Editor (<code>2560x1411</code>); <code>wgpu-native v29.0.1.1</code> bit-exact D3D12 compute (1,024-element Collatz WGSL) &amp; offscreen <code>256x256</code> render (<code>MAE = 0.0</code>, <code>PSNR = inf</code>) via sidecar DLL IAT patching &amp; SM5.1 HLSL.</li>
-              <li><strong>Standalone Linux PE64 Execution (0 Wine/Proton):</strong> 19 unmodified Win64 binaries at 100% HLE import resolution (<code>unresolved=0</code>) and 14 executing live natively on Linux (exit 0), including <code>Godot 4.8</code>, <code>Alacritty 0.17.0</code>, <code>rg 16.0.0</code>, <code>jq 1.8.2</code>, <code>DuckDB 2.0.1</code> SQL, <code>uv 0.13.17</code>, <code>ruff 0.17.8</code>, <code>zstd 1.6.0</code> + <code>libzstd.dll</code>, <code>yq 4.55.1</code>, and <code>esbuild 0.28.2</code> (60/60 runs), alongside <code>fd 10.5.2</code>, <code>bat 0.27.0</code>, <code>hyperfine 2.0.0</code>, <code>zoxide 0.11.0</code>, <code>SDL3.dll</code>, <code>raylib.dll</code>, <code>wgpu_native.dll</code>, and <code>glfw3.dll</code> (3 builds).</li>
+              <li><strong>Godot 4.8, SDL3 v3.4.22 &amp; wgpu-native v29.0.1.1 (M11 Complete):</strong> <code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> shadow-mapped 3D PBR (<code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction at <code>39.93-40.00 dB</code> PSNR, 5.65x faster CPU command recording <code>201.93 -> 35.74 ms</code>) plus live sandboxed Editor (<code>2560x1411</code>); unmodified <code>SDL3 v3.4.22</code> SDL_GPU compute + <code>512x512</code> textured 3D cubes (bit-exact <code>MAE = 0.0</code>, <code>PSNR = inf</code>) and <code>wgpu-native v29.0.1.1</code> Collatz compute + <code>256x256</code>/<code>512x512</code> textured 3D cubes (<code>MAE = 0.0</code> / <code>0.000016</code>, <code>PSNR = 96.03 dB</code>).</li>
+              <li><strong>Standalone Linux PE64 Execution (0 Wine/Proton):</strong> <code>39</code> unmodified Win64 binaries at 100% HLE import resolution (<code>30</code> before #153, +6 in #153 <code>ninja</code>/<code>watchexec</code>/<code>sqlite3</code>/<code>cmake</code>/<code>pastel</code>/<code>hugo</code>, +3 in #155 <code>deno</code>/<code>age</code>/<code>caddy</code>) and <code>25</code> executing live natively on Linux (exit 0), including <code>deno.exe v2.9.9</code> V8 (<code>eval "console.log(40+2)" -> 42</code>), <code>age</code>, <code>caddy</code>, <code>cmake --version</code>, <code>ninja</code>, <code>watchexec</code>, <code>sqlite3</code>, <code>pastel</code>, <code>wasmtime</code>, <code>nu</code>, <code>typst</code>, <code>Godot 4.8</code>, <code>Alacritty 0.17.0</code>, <code>rg 16.0.0</code>, <code>jq 1.8.2</code>, <code>DuckDB 2.0.1</code>, <code>uv 0.13.17</code>, <code>ruff 0.17.8</code>, <code>zstd 1.6.0</code>, <code>yq 4.55.1</code>, <code>esbuild 0.28.2</code>, <code>fd</code>, <code>bat</code>, <code>hyperfine</code>, and <code>zoxide</code>.</li>
               <li><strong>Remaining Phase 2 Gaps:</strong> GUI Linux Vulkan rendering for complex 3D engines, video codec decoding atop <code>mfplat_com</code>, WASAPI-to-ALSA in-app Linux audio bridging, and Intel Arc hardware verification.</li>
             </ul>
           </div>
@@ -218,22 +218,22 @@
         <div class="features-grid">
           <article class="feature-block accent-cobalt">
             <h3>Zero External Dependencies</h3>
-            <p>Written entirely in standard Rust with no third-party packages. Backed by 42 passing CI checks in a row and automated safety tests.</p>
+            <p>Written entirely in standard Rust with no third-party packages. Backed by 49 passing CI checks in a row and automated safety tests across all 7 modules.</p>
           </article>
 
           <article class="feature-block accent-cyan">
             <h3>DirectX 12 to Vulkan 1.4</h3>
-            <p>Translates DirectX 12 graphics, shaders, ray tracing, and mesh shaders to Vulkan 1.4. Adjusts memory use automatically based on live GPU headroom.</p>
+            <p>Translates DirectX 12 graphics, shaders, ray tracing, and mesh shaders to Vulkan 1.4 without global pipeline stalls. Adjusts memory use automatically based on live GPU headroom.</p>
           </article>
 
           <article class="feature-block accent-emerald">
             <h3>Built-in App Loader &amp; Linux Support</h3>
-            <p>Loads 64-bit Windows apps directly on Windows and Linux without Wine or Proton. Handles Windows system calls, error recovery, scrolling, and controller rumble.</p>
+            <p>Loads 64-bit Windows apps directly on Windows and Linux without Wine or Proton. Handles Windows system calls, fiber switching, error recovery, scrolling, and controller rumble.</p>
           </article>
 
           <article class="feature-block accent-amber">
             <h3>Tested on Real Engines &amp; Suites</h3>
-            <p>Verified with <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, 26 official Microsoft samples, 26 bgfx demos, Godot 4.8, and wgpu-native. Also runs 14 unmodified Windows command-line tools live on Linux.</p>
+            <p>Verified with <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench v0.4.1</a>, 26 Microsoft samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native. Also runs 25 unmodified Windows tools live on Linux.</p>
           </article>
         </div>
       </div>
@@ -244,8 +244,8 @@
         <div class="section-head section-head-split">
           <div>
             <p class="section-kicker">Benchmarks</p>
-            <h2 id="layerbench-heading">LayerBench v0.4.0 &amp; v0.3.0</h2>
-            <p>Both the new <code>v0.4.0</code> Heavy Citadel stress lab (still collecting community GPU reports) and the lighter <code>v0.3.0</code> baseline behind the 10-GPU table run unmodified on Vulkan 1.4.</p>
+            <h2 id="layerbench-heading">LayerBench v0.4.1 &amp; v0.3.0</h2>
+            <p>Both the v0.4.1 Heavy Citadel stress lab (reaching ~58-60.5 FPS at 4K) and the lighter v0.3.0 baseline behind the multi-GPU table run unmodified on Vulkan 1.4.</p>
           </div>
           <div class="view-tabs view-tabs-lg" role="tablist" aria-label="LayerBench render mode">
             <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="v04-hud">v0.4 HUD</button>
@@ -363,10 +363,10 @@
               <summary>What v0.4.1 (102 checks), v0.3.0 (86 checks) &amp; Build 2 cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>Godot 4.8 Forward+ SSR/Fog, wgpu-native &amp; 26 bgfx (Entries #117, #124, #135, #138):</strong> <code>Godot 4.8</code> <code>forward_plus</code> triple shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, and glass refraction matching native D3D12 (<code>MAE = 0.885/255</code>, <code>39.93 dB</code> PSNR, cold-cache, 0 leaks) + live sandboxed Editor (<code>2560x1411</code>); unmodified <code>wgpu-native v29.0.1.1</code> running bit-exact D3D12 Collatz compute &amp; <code>256x256</code> render (<code>MAE = 0.0</code>, <code>PSNR = inf</code>) via recursive sidecar DLL IAT patching &amp; SM5.1 HLSL; and all 26 <code>bgfx</code> captures passing.</li>
-                  <li><strong>LayerBench v0.4.1 4K Heavy Tuning &amp; Fuzz Hardening (Entries #133-#134, #136-#137, #141, #143):</strong> Real SM5 <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, fast integer <code>pow(x, 1..=16)</code>, and spec-accurate Vulkan DCC flags (<code>VkImageFormatListCreateInfo</code>) lifted 4K Heavy from <code>36.3 FPS</code> (<code>25.56 ms</code>) to <code>57.0 FPS</code> (<code>15.67 ms</code> GPU; 1080p Heavy <code>59.4 -&gt; 70.4 FPS</code>) and cut pixel error 350x to <code>0.0027/255</code> (<code>68.65 dB</code> PSNR) with 9/9 suites (102/102 checks) passing, alongside 5 seeded CPU fuzz suites (24 tests) across 5 crates.</li>
-                  <li><strong>19 Win64 Binaries at 100% Linux HLE &amp; 14 Live on Linux (Entries #119-#132, #139-#145):</strong> Added Win64 <code>f64</code> ABI verification, <code>SystemFunction036</code>, static TLS relocation fixes, and Go Windows runtime support (<code>KUSER_SHARED_DATA</code>, <code>/proc/self/maps</code> <code>VirtualQuery</code>, Win32/NT dir listing, exit wakeup, multi-region <code>VirtualAlloc</code> commit), reaching 19 binaries at 100% resolution and 14 live natively on Linux (0 Wine/Proton, exit 0) incl. <code>Godot 4.8</code>, <code>Alacritty</code>, <code>rg</code>, <code>jq</code>, <code>DuckDB 2.0.1</code> SQL, <code>uv 0.13.17</code>, <code>ruff 0.17.8</code>, <code>zstd 1.6.0</code>, <code>yq 4.55.1</code>, and <code>esbuild 0.28.2</code> (60/60 runs).</li>
-                  <li><strong>Test Suite, CI &amp; Controller Rumble:</strong> 58 merged community PRs (incl. @Duty188 PRs #60-#70 for SM5 GS instancing, DXIL <code>ResBind</code>/UAV/SRV, RDNA2 loops, XInput caps, Wayland focus/horizontal scroll, and full Linux/Win64 controller rumble, plus @arthurvanl PRs #57-#59), 42 consecutive first-try green CI runs through <code>7ab583e</code>, 48 kHz WASAPI/ALSA audio, and 30-minute memory surge recovery.</li>
+                  <li><strong>Godot 4.8, SDL3 v3.4.22, wgpu-native &amp; 26 bgfx (Entries #117-#156):</strong> <code>Godot 4.8</code> <code>forward_plus</code> triple shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction (<code>39.93-40.00 dB</code> PSNR), 5.65x faster CPU command recording (<code>201.93 -> 35.74 ms</code>), and live Editor (<code>2560x1411</code>); unmodified <code>SDL3 v3.4.22</code> (<code>MAE = 0.0</code>, <code>PSNR = inf</code>) and <code>wgpu-native v29.0.1.1</code> (<code>MAE = 0.0</code> / <code>0.000016</code>, <code>PSNR = 96.03 dB</code>) textured 3D cubes &amp; compute; and all 26 <code>bgfx</code> captures passing.</li>
+                  <li><strong>LayerBench v0.4.1 4K Heavy &amp; Barrier Tuning (Entries #141-#156):</strong> Eliminated <code>1,365 -> 0</code> global pipeline stalls, enabled <code>VK_KHR_push_descriptor</code> (0 descriptor sets allocated in batch), added a 1 MiB <code>InlineUboChunk</code> arena + persistently mapped upload buffers, trimmed non-RTV mutable/color flags (saving <code>~66 MiB</code> VRAM), and shrank SPIR-V <code>63-73%</code>: lifting 4K Heavy to <code>~58.1-60.5 FPS</code> (<code>57.1 FPS</code> 1% low, <code>0.0016-0.0022/255</code> MAE, <code>69.5-70.7 dB</code> PSNR) and running all <code>9/9</code> suites (<code>102/102</code> checks) in <code>9,356.59 ms</code>, alongside deterministic CPU fuzz suites across all 7 workspace crates.</li>
+                  <li><strong>39 Win64 Binaries at 100% Linux HLE &amp; 25 Live on Linux (Entries #147, #149, #153, #155):</strong> Added Win64 fiber switching, non-relocatable <code>VirtualAlloc2</code> placeholder mapping, and pipe EOF semantics, reaching <code>39</code> binaries at 100% HLE and <code>25</code> live natively on Linux (0 Wine/Proton, exit 0) incl. <code>deno.exe v2.9.9</code> V8 (<code>eval "console.log(40+2)" -> 42</code>), <code>age</code>, <code>caddy</code>, <code>cmake --version</code>, <code>ninja</code>, <code>watchexec</code>, <code>sqlite3</code>, <code>pastel</code>, <code>wasmtime</code>, <code>nu</code>, <code>typst</code>, <code>Godot 4.8</code>, <code>Alacritty</code>, <code>rg</code>, <code>jq</code>, <code>DuckDB</code>, <code>uv</code>, <code>ruff</code>, <code>zstd</code>, <code>yq</code>, and <code>esbuild</code>.</li>
+                  <li><strong>Test Suite, CI &amp; Community Hardware:</strong> 58 merged community PRs, 49 consecutive green CI runs on <code>main</code> through <code>59e4a5c</code>, 12 verified GPUs (incl. first RDNA4 RX 9070 XT by <code>@groknt</code> and RTX 3080 Ti by <code>@ftgwgames</code>), 48 kHz WASAPI/ALSA audio, and 30-minute memory surge recovery.</li>
                 </ul>
               </div>
             </details>
@@ -379,8 +379,8 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Verified Rigs</p>
-          <h2 id="hardware-heading">Community Hardware (10 Verified GPUs)</h2>
-          <p>Test runs across 10 GPUs on Windows and Linux. The 4K parity numbers below were measured on <code>LayerBench v0.3.0</code> while community <code>v0.4.0</code> Heavy Citadel reports are being collected. Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
+          <h2 id="hardware-heading">Community Hardware (12 Verified GPUs)</h2>
+          <p>Test runs across 12 GPUs on Windows and Linux, including our first AMD Radeon RX 9070 XT (RDNA4). Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
         </div>
 
         <div class="table-container">
@@ -398,7 +398,7 @@
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></td>
                 <td class="hw-tester">Androtim</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>26 MS DX12 + 26 bgfx + Godot 4.8 (shadows/fog/Editor) + wgpu-native (pixel-exact), LayerBench 102/102 (4K Heavy 57 FPS)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>26 MS DX12 + 26 bgfx + Godot 4.8 (5.65x faster prep), SDL3 &amp; wgpu-native 3D, LayerBench v0.4.1 102/102 (~58-60.5 FPS 4K)</td>
               </tr>
               <tr>
                 <td class="hw-os">Linux Wayland (RADV)</td>
@@ -456,9 +456,21 @@
               </tr>
               <tr>
                 <td class="hw-os">Windows 11 (64-bit)</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 2060 Laptop 6 GB</strong><span class="hw-sub">Turing · 5.19 GB VRAM budget</span></td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 2060 Laptop 6 GB</strong><span class="hw-sub">Turing &middot; 5.19 GB VRAM budget</span></td>
                 <td class="hw-tester">RogueAnubis</td>
                 <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench v0.4 102/102, Heavy 40.8 FPS, 60.00 FPS window</td>
+              </tr>
+              <tr>
+                <td class="hw-os">Windows 11 25H2</td>
+                <td class="hw-gpu"><strong>AMD Radeon RX 9070 XT</strong><span class="hw-sub">RDNA4 &middot; Adrenalin 26.12.1 (15,419 MiB budget)</span></td>
+                <td class="hw-tester"><code>@groknt</code></td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>First RDNA4 PASS, 30-min soak (6/6 recoveries, peak 11,900 MiB, +0.0000 MiB/min)</td>
+              </tr>
+              <tr>
+                <td class="hw-os">Windows x86_64</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 3080 Ti</strong><span class="hw-sub">Driver 621.47</span></td>
+                <td class="hw-tester"><code>@ftgwgames</code></td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 9/9 suites 102/102 checks (12.27s) + 30-min soak report</td>
               </tr>
             </tbody>
           </table>
@@ -466,8 +478,8 @@
 
         <div class="hw-callout">
           <div>
-            <h3>Running Intel Arc or AMD RDNA3/4?</h3>
-            <p>Share a <code>--quick-test</code> or soak trace on GitHub Issue #4 or in Fluxer.</p>
+            <h3>Running Intel Arc or want to add your GPU?</h3>
+            <p>Run a quick system check or 30-minute soak and share the report on GitHub Issue #4 or in Fluxer.</p>
           </div>
           <div class="hw-callout-actions">
             <a href="https://fluxer.gg/MMCYhEF7" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Join Fluxer</a>
@@ -481,20 +493,20 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">No Rust Required</p>
-          <h2 id="download-heading">Download Build 1</h2>
+          <h2 id="download-heading">Download Build 2</h2>
           <p>Pre-built Windows and Linux archives with checksums. Run in two steps.</p>
         </div>
 
         <div class="download-grid">
           <article class="download-card card-cobalt">
             <div class="download-card-top">
-              <span class="release-tag tag-amber">Early Alpha &middot; Build 1</span>
-              <h3>AnotherLayer Build 1</h3>
-              <p>Pre-built Windows <code>.zip</code> and Linux <code>.tar.gz</code> releases with <code>SHA256SUMS.txt</code>.</p>
+              <span class="release-tag tag-amber">Public Alpha &middot; Build 2</span>
+              <h3>AnotherLayer Build 2</h3>
+              <p>Pre-built Windows and Linux archives with SHA-256 verification checksums.</p>
             </div>
 
             <ol class="quickstart-steps">
-              <li>Download AnotherLayer Build 1 and LayerBench v0.4.0 (or v0.3.0 for the 10-GPU baseline), then unzip both.</li>
+              <li>Download AnotherLayer Build 2 and LayerBench v0.4.1 (or v0.3.0 for the lighter baseline), then unzip both.</li>
               <li>Run a system check or launch LayerBench:</li>
             </ol>
 
@@ -517,26 +529,26 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
             </details>
 
             <div class="download-actions">
-              <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-1" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Build 1</a>
+              <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-2" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Build 2</a>
               <a href="./progress/" class="btn btn-secondary">Progress Tracker</a>
             </div>
           </article>
 
           <article class="download-card card-emerald">
             <div class="download-card-top">
-              <span class="release-tag tag-emerald">MIT / Apache-2.0, v0.4.0 &amp; v0.3.0</span>
-              <h3>LayerBench v0.4.0</h3>
-              <p>New Heavy Citadel stress test (2.28M tris, adaptive VRAM pressure, 102 checks), still collecting community GPU reports. Use v0.3.0 if comparing against the 10-GPU 4K parity table.</p>
+              <span class="release-tag tag-emerald">MIT / Apache-2.0, v0.4.1 &amp; v0.3.0</span>
+              <h3>LayerBench v0.4.1</h3>
+              <p>Heavy Citadel stress lab (2.28M triangles, adaptive memory pressure, 102 checks) plus the lighter v0.3.0 baseline used for older 4K comparisons.</p>
             </div>
 
             <ul class="suite-highlights">
-              <li><strong>v0.4.0 Heavy Citadel:</strong> 32 point lights, RT shadows/reflections, SSAO, SSR, volumetric fog, and 102 checks</li>
-              <li><strong>v0.3.0 Baseline:</strong> lighter 86-check suite used for the 10-GPU 4K parity numbers</li>
-              <li>Pre-compiled Win64 <code>.zip</code>, Stress Lab HUD (<code>Tab</code> to toggle), and automated JSON reports</li>
+              <li><strong>v0.4.1 Heavy Citadel:</strong> 32 point lights, RT shadows and reflections, SSAO, SSR, volumetric fog, and 102 checks</li>
+              <li><strong>v0.3.0 Baseline:</strong> lighter 86-check suite used for early multi-GPU 4K parity numbers</li>
+              <li>Pre-compiled Win64 zip, Stress Lab HUD (Tab to toggle), and automated JSON reports</li>
             </ul>
 
             <div class="download-actions">
-              <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.4.0" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">Download LayerBench v0.4.0</a>
+              <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.4.1" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">Download LayerBench v0.4.1</a>
               <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.3.0" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">v0.3.0 Baseline</a>
               <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">Source on GitHub</a>
             </div>
@@ -602,6 +614,6 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
     </div>
   </footer>
 
-  <script src="./app.js?v=146"></script>
+  <script src="./app.js?v=158"></script>
 </body>
 </html>
