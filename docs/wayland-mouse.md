@@ -37,7 +37,9 @@ focus, device or protocol, window destruction and guest exit also release it.
 [RegisterRawInputDevices](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerrawinputdevices)
 accepts up to 256 records per call. The last valid mouse registration (usage
 page 1, usage 2) selects the receiving window. A null target follows focus.
-An explicit target can be another window in the same guest. RIDEV_REMOVE
+An explicit target can be another window in the same guest. Hidden or minimized
+sources send no raw input. Repeating an identical registration preserves
+fractional motion. RIDEV_REMOVE
 requires a null target. A failed batch leaves prior registrations intact.
 
 RIDEV_NOLEGACY suppresses classic mouse messages when the focused source can
@@ -59,8 +61,12 @@ GetMessage or PeekMessage remains readable by handle and leaves the buffer.
 The bridge limits relative motion when 4,096 window events await delivery.
 The guest queue holds up to 1,024 raw packets per session. The last 64 slots
 are reserved for button transitions. At capacity, new motion and wheel packets
-can be lost. If all slots fill, a button transition falls back to a classic
-message. The bridge also keeps the last 128 removed packets that still await
+can be lost. If all slots fill, a new button edge replaces unread motion or
+wheel data for the same target. If necessary, the queue drops a complete
+unread click instead. A peek or a handle read protects the packet. If the
+target has no such packets to discard, the press and release both use the
+classic path. Each admitted press reserves space for its release.
+The bridge also keeps the last 128 removed packets that still await
 cleanup. These limits prevent an idle reader from accumulating raw input
 without bound. The limits and the foreground restriction are project choices.
 

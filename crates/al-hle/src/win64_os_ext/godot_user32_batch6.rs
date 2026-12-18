@@ -2919,6 +2919,7 @@ mod tests {
             .unwrap();
         st.attach_windows(Arc::clone(&windows));
         assert!(windows.register_raw_mouse(Some((0, 0))));
+        windows.set_visibility(hwnd, true);
         windows.raw_pointer_focus(hwnd, true);
         for n in 1..=3 {
             windows.post_relative_motion(hwnd, n * 256, -n * 256);

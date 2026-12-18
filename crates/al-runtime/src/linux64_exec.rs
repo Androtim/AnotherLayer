@@ -11151,16 +11151,7 @@ impl LinuxExecEnv {
             None
         } else {
             camera_window(&hwnds, geometry.cursor_state(), |h| {
-                let w = self.windows.window_state(h)?;
-                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow
-                const SW_SHOWMINNOACTIVE: i32 = 7;
-                const SW_FORCEMINIMIZE: i32 = 11;
-                if !w.visible
-                    || matches!(
-                        w.show_cmd,
-                        SW_MINIMIZE | SW_SHOWMINIMIZED | SW_SHOWMINNOACTIVE | SW_FORCEMINIMIZE
-                    )
-                {
+                if !self.windows.mouse_source_visible(h) {
                     return None;
                 }
                 geometry.window_rect_for(h)
@@ -11620,6 +11611,8 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
         return 0;
     };
     let h = hwnd as usize as u64;
+    // Route events already collected by Present with the old visibility.
+    pump_virtual_hwnd_events(&env);
     let prev_visible = env.windows.show_window(h, cmd_show, &env.recorder);
     if env.windows.window_state(h).is_some() {
         al_hle::win64_os_ext::default_os_ext()
@@ -12112,6 +12105,10 @@ unsafe extern "win64" fn hle_set_window_pos(
 ) -> i32 {
     if LinuxExecEnv::get_env().is_some_and(|env| !GuestThreadGuard::owns(&env.input_runtime)) {
         return 0;
+    }
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos
+    if flags & 0x00c0 != 0 {
+        gb3_hook_poll_window_input();
     }
     let h = hwnd as usize as u64;
     al_hle::win64_os_ext::default_os_ext()

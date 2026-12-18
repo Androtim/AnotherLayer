@@ -3,8 +3,15 @@ use crate::window::{tests::test_recorder, CreateWindowDesc, PM_NOREMOVE, PM_REMO
 use std::sync::Arc;
 
 fn window(rt: &WindowRuntime) -> u64 {
-    rt.create_window_ex(true, CreateWindowDesc::default(), &test_recorder())
-        .unwrap()
+    rt.create_window_ex(
+        true,
+        CreateWindowDesc {
+            style: 0x10cf0000,
+            ..Default::default()
+        },
+        &test_recorder(),
+    )
+    .unwrap()
 }
 
 fn next(rt: &WindowRuntime, remove: u32) -> Option<WindowMessage> {
@@ -317,4 +324,103 @@ fn raw_mouse_peek_and_buffer_agree_on_arrival_after_retargeting() {
         [(2, 0), (3, 0)]
     );
     assert!(next(&rt, PM_REMOVE).is_none());
+}
+
+#[test]
+fn raw_mouse_hidden_source_and_duplicate_registration() {
+    use crate::window::{SW_HIDE, SW_MINIMIZE, SW_SHOW};
+    let rt = WindowRuntime::new();
+    let (a, b) = (window(&rt), window(&rt));
+    let rec = test_recorder();
+    let register = || assert!(rt.register_raw_mouse(Some((b, 0))));
+    register();
+    rt.raw_pointer_focus(a, true);
+    rt.show_window(b, SW_HIDE, &rec);
+    for cmd in [SW_HIDE, SW_MINIMIZE, 7, 11] {
+        rt.post_relative_motion(a, 192, -192);
+        rt.show_window(a, cmd, &rec);
+        rt.post_relative_motion(a, 256, -256);
+        assert!(next(&rt, PM_REMOVE).is_none());
+        rt.show_window(a, SW_SHOW, &rec);
+        rt.post_relative_motion(a, 64, -64);
+        assert!(next(&rt, PM_REMOVE).is_none());
+        register();
+        rt.post_relative_motion(a, 192, -192);
+        let msg = next(&rt, PM_REMOVE).unwrap();
+        assert_eq!(msg.hwnd, b);
+        assert_eq!(delta(&rt.raw_input_data(msg.lparam).unwrap()), (1, -1));
+    }
+}
+
+#[test]
+fn raw_mouse_order_includes_modifiers_on_the_source_window() {
+    for reverse in [false, true] {
+        let rt = WindowRuntime::new();
+        let rec = test_recorder();
+        let (a, b) = (window(&rt), window(&rt));
+        let (source, target) = if reverse { (b, a) } else { (a, b) };
+        assert!(rt.register_raw_mouse(Some((target, RIDEV_NOLEGACY))));
+        rt.raw_pointer_focus(source, true);
+        assert!(rt.post_message(source, 0x100, 0x11, 0));
+        rt.post_relative_motion(source, 256, 0);
+        assert!(rt.route_mouse_message(source, 0x201, 0));
+        assert!(rt.post_message(source, 0x101, 0x11, 0));
+        let peek = |remove| {
+            rt.peek_message_a(0, WM_INPUT, 0x201, remove, &rec)
+                .unwrap()
+                .message
+        };
+        assert_eq!(peek(PM_NOREMOVE), 0x100);
+        for id in [0x100, WM_INPUT, WM_INPUT, 0x101] {
+            assert_eq!(peek(PM_REMOVE), id);
+        }
+    }
+}
+
+#[test]
+fn raw_mouse_overflow_preserves_press_release_pairs_and_peeked_handle() {
+    for (motion, clicks) in [(959, 33), (0, 600)] {
+        let rt = WindowRuntime::new();
+        let h = window(&rt);
+        assert!(rt.register_raw_mouse(Some((h, RIDEV_NOLEGACY))));
+        rt.raw_pointer_focus(h, true);
+        for _ in 0..motion {
+            rt.post_relative_motion(h, 256, 0);
+        }
+        let mut first = None;
+        for _ in 0..clicks {
+            assert!(rt.route_mouse_message(h, 0x201, 1));
+            if first.is_none() {
+                first = next(&rt, PM_NOREMOVE);
+            }
+            assert!(rt.route_mouse_message(h, 0x202, 0));
+        }
+        assert_eq!(next(&rt, PM_NOREMOVE), first);
+        assert!(rt.raw_input_data(first.unwrap().lparam).is_some());
+        let packets = rt.drain_raw_input(usize::MAX);
+        assert!(packets.len() <= MAX_PENDING);
+        let edges: Vec<_> = packets.iter().map(|p| p[28]).filter(|&b| b != 0).collect();
+        assert_eq!(edges.len(), (2 * clicks).min(MAX_PENDING));
+        assert!(edges.chunks(2).all(|pair| pair == [1, 2]));
+        assert!(next(&rt, PM_REMOVE).is_none());
+    }
+}
+
+#[test]
+fn raw_mouse_overflow_cannot_split_a_new_targets_click() {
+    let rt = WindowRuntime::new();
+    let (a, b) = (window(&rt), window(&rt));
+    rt.raw_pointer_focus(a, true);
+    assert!(rt.register_raw_mouse(Some((a, RIDEV_NOLEGACY))));
+    for _ in 0..MAX_PENDING / 2 {
+        assert!(rt.route_mouse_message(a, 0x201, 1));
+        assert!(rt.route_mouse_message(a, 0x202, 0));
+    }
+    assert_eq!(rt.drain_raw_input(1).len(), 1);
+    assert!(rt.register_raw_mouse(Some((b, RIDEV_NOLEGACY))));
+    let down = rt.route_mouse_message(a, 0x201, 1);
+    let up = rt.route_mouse_message(a, 0x202, 0);
+    assert_eq!(down, up);
+    let p = rt.drain_raw_input(usize::MAX);
+    assert_eq!(p.last().unwrap()[28], 2);
 }
