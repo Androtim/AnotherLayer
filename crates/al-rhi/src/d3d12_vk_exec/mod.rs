@@ -2997,6 +2997,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 clear_flags: 3,
                 depth: 1.0,
                 stencil: 0,
+                rects: Vec::new(),
             },
             D3d12ExecCommand::SetRenderTargets {
                 rtvs: vec![D3d12ExecRenderTarget::mip(4101, 0)],
@@ -3931,6 +3932,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 clear_flags: 1,
                 depth: 0.8,
                 stencil: 0,
+                rects: Vec::new(),
             },
             D3d12ExecCommand::SetTopology(4),
             D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]),
@@ -4035,6 +4037,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                 clear_flags: 3,
                 depth: 0.25,
                 stencil: 0xAA,
+                rects: Vec::new(),
             },
             D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]),
             D3d12ExecCommand::SetScissors(vec![[0, 0, 4, 4]]),
@@ -5206,5 +5209,284 @@ float4 PSMain() : SV_TARGET { return tint; }
                 && px[3] == 255,
             "expected preserved RGBA ~(64, 128, 191, 255) across multi-queue QFOT, got {px:?}"
         );
+    }
+
+    #[test]
+    fn subrect_clear_dsv_and_rtv_preserve_surrounding_pixels() {
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let (vs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_vertex_dxbc(),
+            "e166_subrect_vs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("vs");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_pixel_dxbc(),
+            "e166_subrect_ps",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("ps");
+
+        let pso_spec = D3d12ExecGraphicsPsoSpec {
+            id: 7800,
+            vs_spirv: vs.spirv.words,
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: Vec::new(),
+            vs_inputs: Vec::new(),
+            input_elements: Vec::new(),
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: true,
+            depth_write: true,
+            depth_func: 2, // LESS
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 40, // D32_FLOAT
+        };
+
+        let resources = [
+            D3d12ExecResourceSpec {
+                id: 7801,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 28, // R8G8B8A8_UNORM
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7802,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 40, // D32_FLOAT
+                    is_depth: true,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7803,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7804,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let rt = D3d12ExecRenderTarget::mip(7801, 0);
+        let dsv = D3d12ExecRenderTarget::mip(7802, 0);
+        let cmds = vec![
+            // Full RTV and DSV clears (num_rects == 0 path).
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7801,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [1.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7802,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 1,
+                depth: 0.25,
+                stencil: 0,
+                rects: Vec::new(),
+            },
+            // Draw into top-left quadrant (which writes depth/color inside scissor) so a render pass
+            // precedes the sub-rect clears, exercising LOAD_OP_LOAD + post-draw sub-rect sync.
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![rt],
+                dsv: Some(dsv),
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[6, 6, 8, 8]]),
+            D3d12ExecCommand::SetTopology(4),
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 7800,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            // Sub-rect RTV clears (including empty, inverted, and negative-clamped rects).
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7801,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.0, 1.0, 0.0, 1.0],
+                rects: vec![[2, 2, 6, 6], [7, 7, 7, 7], [6, 2, 4, 6]],
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7801,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.0, 0.0, 1.0, 1.0],
+                rects: vec![[-2, 0, 1, 2]],
+            },
+            // Sub-rect DSV clears (must NOT fold into LOAD_OP_CLEAR and must preserve outside pixels).
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7802,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 1,
+                depth: 0.75,
+                stencil: 0,
+                rects: vec![[2, 2, 6, 6], [7, 7, 7, 7], [6, 2, 4, 6]],
+            },
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7802,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 1,
+                depth: 0.5,
+                stencil: 0,
+                rects: vec![[-2, 0, 1, 2]],
+            },
+            // Bind DSV again and run a degenerate draw (vertex_count=0? use scissor [0,0,0,0]) to confirm
+            // subsequent SetRenderTargets+Draw uses LOAD_OP_LOAD and preserves surrounding depth.
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![rt],
+                dsv: Some(dsv),
+            },
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 0, 0]]),
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 7800,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 7803,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 7801,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 7804,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 7802,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+        ];
+
+        let res = exec
+            .execute_batch(
+                &resources,
+                &[],
+                &[(7803, 256 * 8), (7804, 256 * 8)],
+                &[pso_spec],
+                &[],
+                &cmds,
+                None,
+            )
+            .expect("subrect clear batch");
+
+        let rtv_bytes = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7803)
+            .unwrap()
+            .1;
+        let dsv_bytes = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7804)
+            .unwrap()
+            .1;
+
+        let rtv_px = |x: usize, y: usize| -> [u8; 4] {
+            let off = y * 256 + x * 4;
+            [
+                rtv_bytes[off],
+                rtv_bytes[off + 1],
+                rtv_bytes[off + 2],
+                rtv_bytes[off + 3],
+            ]
+        };
+        let dsv_px = |x: usize, y: usize| -> f32 {
+            let off = y * 256 + x * 4;
+            f32::from_le_bytes([
+                dsv_bytes[off],
+                dsv_bytes[off + 1],
+                dsv_bytes[off + 2],
+                dsv_bytes[off + 3],
+            ])
+        };
+
+        assert_eq!(rtv_px(0, 0), [0, 0, 255, 255]); // clamped [-2, 0, 1, 2] -> blue
+        assert_eq!(rtv_px(1, 0), [255, 0, 0, 255]); // preserved red outside rect
+        assert_eq!(rtv_px(3, 3), [0, 255, 0, 255]); // cleared [2, 2, 6, 6] -> green
+        assert_eq!(rtv_px(5, 5), [0, 255, 0, 255]); // cleared [2, 2, 6, 6] -> green
+
+        assert!((dsv_px(0, 0) - 0.5).abs() < 1e-6); // clamped [-2, 0, 1, 2] -> 0.5
+        assert!((dsv_px(1, 0) - 0.25).abs() < 1e-6); // preserved 0.25 outside rect
+        assert!((dsv_px(3, 3) - 0.75).abs() < 1e-6); // cleared [2, 2, 6, 6] -> 0.75
+        assert!((dsv_px(5, 5) - 0.75).abs() < 1e-6); // cleared [2, 2, 6, 6] -> 0.75
+        assert!((dsv_px(0, 7) - 0.25).abs() < 1e-6); // preserved 0.25 outside rect
     }
 }

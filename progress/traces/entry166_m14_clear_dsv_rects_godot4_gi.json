@@ -1,0 +1,156 @@
+{
+  "entry": 166,
+  "date": "2026-12-18",
+  "milestone": "M14",
+  "branch": "entry166-m14-clear-dsv-rects-godot4-gi",
+  "base_commit": "92db36a",
+  "title": "Sub-Rect ClearDepthStencilView & Godot 4.8 Shared Shadow Atlas Parity",
+  "summary": "Implemented num_rects/p_rects forwarding and execution for ClearDepthStencilView (and unified sub-rect clamping/reading with ClearRenderTargetView) in al-hle and al-rhi using Vulkan dynamic rendering with LOAD_OP_LOAD and vkCmdClearAttachments. Restored OmniLight3D dual-paraboloid particle and object shadows inside Godot 4.8's shared 4096x4096 Spot+Omni shadow atlas, improving godot4_gi_163 forward_plus parity from 27.24 dB to 38.99 dB (SSIM 0.9956), mobile parity from 23.25 dB to 59.75 dB (with 0 COM leaks on clean exit), and godot_proj_135 parity from 39.93 dB to 65.39 dB.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/d3d12_com.rs",
+      "description": "Added shared read_d3d12_rects helper (unaligned-safe, bounds-checked, capped at 1024) for d3d12_cl_clear_dsv_impl and d3d12_cl_clear_rtv_impl, added rects to RecordedD3d12Op::ClearDepthStencil, and forwarded rect bounds into D3d12ExecCommand::ClearDsv."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/{types.rs,submit.rs}",
+      "description": "Added rects: Vec<[i32; 4]> to D3d12ExecCommand::ClearDsv and extracted shared build_vk_clear_rects helper (skipping empty/inverted rects and clamping to mip extent). When rects are non-empty, flushes pending clears for the resource, skips LOAD_OP_CLEAR folding, synchronizes prior depth writes, and executes vkCmdClearAttachments inside a LOAD_OP_LOAD / STORE_OP_STORE dynamic rendering pass over the requested depth/stencil aspects; preserves full-attachment LOAD_OP_CLEAR folding when num_rects == 0."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/mod.rs, crates/al-hle/src/d3d12_com.rs",
+      "description": "Added targeted unit tests subrect_clear_dsv_and_rtv_preserve_surrounding_pixels (al-rhi) and clear_dsv_and_rtv_rects_bounds_and_forwarding (al-hle) verifying sub-rect DSV/RTV clears preserve surrounding pixels, skip empty/inverted rects, clamp out-of-bounds rects, and preserve full-attachment clears when num_rects == 0."
+    }
+  ],
+  "mobile_leak_investigation": {
+    "result": "live_com_leaked=0 on clean shutdown via get_tree().quit() at frame 60 (AL_SAVE_REF_PNG); Entry #163's live_com_leaked=150 came from --max-frames early process termination before Godot teardown ran, not a COM refcount leak in d3d12_com.rs."
+  },
+  "workloads": {
+    "godot4_gi_163_forward_plus": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "cold": {
+        "wall_ms": 5545.13,
+        "alsc_hits": 28,
+        "alsc_misses": 387,
+        "pso_compiled": 116
+      },
+      "warm": {
+        "wall_ms": 2535.24,
+        "alsc_hits": 415,
+        "alsc_misses": 0,
+        "pso_compiled": 118
+      },
+      "rhi_profile_warm": {
+        "batches_direct_compute_copy": [126, 0, 8],
+        "draws": 8876,
+        "dispatches": 6511,
+        "clear_rtv": 355,
+        "clear_dsv": 546,
+        "render_passes": 1318,
+        "explicit_enhanced_barriers": 28417,
+        "vk_barriers_emitted": 8818,
+        "vk_barrier_cmds": 5103,
+        "cpu_ms_total": 245.35,
+        "gpu_ms_batch_total": 216.55
+      },
+      "parity_vs_native": {
+        "mae_per_255_before_fix": 4.3867,
+        "psnr_db_before_fix": 27.24,
+        "ssim_8x8_before_fix": 0.9522,
+        "mae_per_255_after_fix": 1.7454,
+        "psnr_db_after_fix": 38.99,
+        "ssim_8x8_after_fix": 0.9956
+      }
+    },
+    "godot4_gi_163_mobile": {
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "wall_ms": 2676.78,
+      "alsc_hits": 102,
+      "alsc_misses": 80,
+      "pso_compiled": 56,
+      "mae_per_255_vs_native": 0.0430,
+      "psnr_db_vs_native": 59.75
+    },
+    "godot_proj_135_forward_plus": {
+      "resolution": "1280x720",
+      "frame": 30,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0,
+      "wall_ms": 2432.12,
+      "mae_per_255_vs_native": 0.0187,
+      "psnr_db_vs_native": 65.39
+    },
+    "layerbench_040_4k_heavy": {
+      "suite": "06_3d_scene_rendering_shaders",
+      "checks": "15/15",
+      "vram_off_warm1_fps": 71.10,
+      "vram_off_warm2_fps": 72.58,
+      "vram_80_warm1_fps": 65.87,
+      "vram_80_warm2_fps": 67.15,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "layerbench_040_standard_1080p": {
+      "suites": "9/9",
+      "checks": "102/102",
+      "1080p_avg_fps": 1776.67,
+      "4k_avg_fps": 530.50,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "sdl3_3d_smoke": {
+      "exit_code": 0,
+      "mae_per_255_vs_native": 0.0,
+      "max_channel_diff": 0,
+      "hle_errors": 0,
+      "wx_violations": 0
+    },
+    "wgpu_3d_smoke": {
+      "exit_code": 0,
+      "mae_per_255_vs_native": 0.000016,
+      "psnr_db_vs_native": 96.03,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0
+    }
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_rhi": "pass",
+      "test_al_rhi": "255 passed, 0 failed",
+      "test_al_hle": "396 passed, 0 failed",
+      "xtask_policy": "PASS",
+      "xtask_devlog_check": "PASS"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_rhi": "pass",
+      "test_al_rhi": "254 passed, 0 failed",
+      "test_al_hle_lib": "402 passed, 0 failed"
+    }
+  },
+  "screenshots": [
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry166_godot4_gi_al.png",
+    "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry166_lb041_after_4k.png"
+  ]
+}

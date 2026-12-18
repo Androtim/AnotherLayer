@@ -1948,6 +1948,7 @@ enum RecordedD3d12Op {
         clear_flags: u8,
         depth: f32,
         stencil: u8,
+        rects: Vec<D3d12Rect>,
     },
     CopyBufferRegion {
         dst_id: u64,
@@ -4125,6 +4126,7 @@ impl D3D12ComBridge {
                             clear_flags,
                             depth,
                             stencil,
+                            rects,
                         } => {
                             if let Some(&(rid, mip, first_slice, slice_cnt)) =
                                 st.dsv_bindings.get(dsv_ptr)
@@ -4138,6 +4140,10 @@ impl D3D12ComBridge {
                                     clear_flags: *clear_flags,
                                     depth: *depth,
                                     stencil: *stencil,
+                                    rects: rects
+                                        .iter()
+                                        .map(|r| [r.left, r.top, r.right, r.bottom])
+                                        .collect(),
                                 });
                             }
                         }
@@ -5128,6 +5134,7 @@ impl D3D12ComBridge {
                                         clear_flags: *clear_flags,
                                         depth: *depth,
                                         stencil: *stencil,
+                                        rects: Vec::new(),
                                     });
                                 }
                             }
@@ -16923,15 +16930,28 @@ unsafe fn d3d12_cl_om_set_render_targets_impl(
     record_cmd_op(this, RecordedD3d12Op::SetRenderTargets { rtvs, dsv });
 }
 
+unsafe fn read_d3d12_rects(num_rects: u32, p_rects: *const D3d12Rect) -> Vec<D3d12Rect> {
+    if num_rects == 0 || p_rects.is_null() {
+        return Vec::new();
+    }
+    let count = (num_rects as usize).min(1024);
+    let mut rects = Vec::with_capacity(count);
+    for i in 0..count {
+        rects.push(ptr::read_unaligned(p_rects.add(i)));
+    }
+    rects
+}
+
 unsafe fn d3d12_cl_clear_dsv_impl(
     this: *mut GuestComObject,
     dsv: D3d12CpuDescriptorHandle,
     clear_flags: u32,
     depth: f32,
     stencil: u8,
-    _num_rects: u32,
-    _p_rects: *const D3d12Rect,
+    num_rects: u32,
+    p_rects: *const D3d12Rect,
 ) {
+    let rects = read_d3d12_rects(num_rects, p_rects);
     record_cmd_op(
         this,
         RecordedD3d12Op::ClearDepthStencil {
@@ -16939,6 +16959,7 @@ unsafe fn d3d12_cl_clear_dsv_impl(
             clear_flags: (clear_flags & 0x3) as u8,
             depth,
             stencil,
+            rects,
         },
     );
 }
@@ -16954,12 +16975,7 @@ unsafe fn d3d12_cl_clear_rtv_impl(
         return;
     }
     let color = ptr::read_unaligned(color_rgba);
-    let rects = if num_rects > 0 && !p_rects.is_null() {
-        let count = (num_rects as usize).min(1024);
-        std::slice::from_raw_parts(p_rects, count).to_vec()
-    } else {
-        Vec::new()
-    };
+    let rects = read_d3d12_rects(num_rects, p_rects);
     record_cmd_op(
         this,
         RecordedD3d12Op::ClearRenderTarget {
@@ -25652,5 +25668,128 @@ mod tests {
         let st = bridge.stats();
         assert_eq!(st.live_com_objects, 0);
         assert_eq!(st.total_com_created, st.total_com_released);
+    }
+
+    #[test]
+    fn clear_dsv_and_rtv_rects_bounds_and_forwarding() {
+        let rects_in = [
+            D3d12Rect {
+                left: 16,
+                top: 32,
+                right: 128,
+                bottom: 256,
+            },
+            D3d12Rect {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 64,
+            },
+        ];
+        unsafe {
+            assert!(read_d3d12_rects(0, rects_in.as_ptr()).is_empty());
+            assert!(read_d3d12_rects(8, ptr::null()).is_empty());
+            assert_eq!(read_d3d12_rects(2, rects_in.as_ptr()).len(), 2);
+        }
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 4 * 1024 * 1024 * 1024);
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-com-clear-rects-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec,
+        )
+        .unwrap();
+        let dev = bridge.create_d3d12_device();
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+            let f_alloc: AbiFnCreateAlloc = vslot(dev, 9);
+            let f_cl: AbiFnCreateCmdList = vslot(dev, 12);
+            let f_rel: AbiRel = vslot(dev, 2);
+            let mut alloc = ptr::null_mut();
+            assert_eq!(
+                f_alloc(dev, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut alloc),
+                S_OK
+            );
+            let mut cl = ptr::null_mut();
+            assert_eq!(
+                f_cl(dev, 0, 0, alloc, ptr::null_mut(), ptr::null(), &mut cl),
+                S_OK
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            type AbiFnClearDsv = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                D3d12CpuDescriptorHandle,
+                u32,
+                f32,
+                u8,
+                u32,
+                *const D3d12Rect,
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiFnClearDsv = unsafe extern "system" fn(
+                *mut GuestComObject,
+                D3d12CpuDescriptorHandle,
+                u32,
+                f32,
+                u8,
+                u32,
+                *const D3d12Rect,
+            );
+            let f_clear_dsv: AbiFnClearDsv = vslot(cl, 47);
+            let f_clear_rtv: AbiFnClearRtv = vslot(cl, 48);
+            let f_close: AbiFnClose = vslot(cl, 9);
+
+            f_clear_dsv(
+                cl,
+                D3d12CpuDescriptorHandle { ptr: 0x1000 },
+                3,
+                1.0,
+                0,
+                2,
+                rects_in.as_ptr(),
+            );
+            f_clear_rtv(
+                cl,
+                D3d12CpuDescriptorHandle { ptr: 0x2000 },
+                &[0.2, 0.4, 0.6, 1.0],
+                1,
+                rects_in.as_ptr(),
+            );
+            assert_eq!(f_close(cl), S_OK);
+
+            let cl_id = (*cl).object_id();
+            let st = bridge.state.lock().unwrap();
+            let ops = &st.cmd_lists[&cl_id].ops;
+            assert!(matches!(
+                &ops[0],
+                RecordedD3d12Op::ClearDepthStencil { dsv_ptr: 0x1000, rects, .. }
+                    if rects.len() == 2 && rects[0].left == 16 && rects[0].bottom == 256
+            ));
+            assert!(matches!(
+                &ops[1],
+                RecordedD3d12Op::ClearRenderTarget { rtv_ptr: 0x2000, rects, .. }
+                    if rects.len() == 1 && rects[0].right == 128
+            ));
+            drop(st);
+
+            assert_eq!(f_rel(cl), 0);
+            assert_eq!(f_rel(alloc), 0);
+            assert_eq!(f_rel(dev), 0);
+        }
+        assert_eq!(bridge.stats().live_com_objects, 0);
     }
 }

@@ -1028,6 +1028,7 @@ pub enum D3d12ExecCommand {
         clear_flags: u8,
         depth: f32,
         stencil: u8,
+        rects: Vec<[i32; 4]>,
     },
     CopyBufferRegion {
         dst_id: u64,

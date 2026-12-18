@@ -934,6 +934,31 @@ impl D3d12VkExecutor {
         *wrote_gpu_work = true;
     }
 
+    fn build_vk_clear_rects(rects: &[[i32; 4]], mw: u32, mh: u32, lc: u32) -> Vec<VkClearRect> {
+        let mut clear_rects = Vec::with_capacity(rects.len().max(1));
+        let max_w = mw.min(i32::MAX as u32) as i32;
+        let max_h = mh.min(i32::MAX as u32) as i32;
+        for r in rects {
+            let x0 = r[0].clamp(0, max_w);
+            let y0 = r[1].clamp(0, max_h);
+            let x1 = r[2].clamp(x0, max_w);
+            let y1 = r[3].clamp(y0, max_h);
+            let w = (x1 - x0) as u32;
+            let h = (y1 - y0) as u32;
+            if w > 0 && h > 0 {
+                clear_rects.push(VkClearRect {
+                    rect: VkRect2D {
+                        offset: [x0, y0],
+                        extent: [w, h],
+                    },
+                    base_array_layer: 0,
+                    layer_count: lc,
+                });
+            }
+        }
+        clear_rects
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn flush_pending_clears_for_id(
         &mut self,
@@ -1659,54 +1684,36 @@ impl D3d12VkExecutor {
                                     &mut wrote_gpu_work,
                                 );
                             } else {
-                                let mut batch = TranslatedBarrierBatch::default();
-                                self.queue_image_transition_into_batch(
-                                    &mut batch,
-                                    &mut pending_qfots,
-                                    *resource_id,
-                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    Some(VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT),
-                                    Some(
-                                        VkAccessFlags2::COLOR_ATTACHMENT_READ_BIT
-                                            | VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT,
-                                    ),
-                                    queue_kind,
-                                );
-                                self.flush_barrier_batch(
-                                    vk_cmd,
-                                    queue_kind,
-                                    &mut batch,
-                                    &mut vk_barriers,
-                                );
-                                let view = self.get_or_create_layered_view_for_id(
-                                    *resource_id,
-                                    base,
-                                    1,
-                                    bl,
-                                    lc,
-                                    lc > 1,
-                                    false,
-                                )?;
-                                let mut clear_rects = Vec::with_capacity(rects.len().max(1));
-                                for r in rects {
-                                    let x0 = r[0].clamp(0, mw as i32);
-                                    let y0 = r[1].clamp(0, mh as i32);
-                                    let x1 = r[2].clamp(x0, mw as i32);
-                                    let y1 = r[3].clamp(y0, mh as i32);
-                                    let w = (x1 - x0) as u32;
-                                    let h = (y1 - y0) as u32;
-                                    if w > 0 && h > 0 {
-                                        clear_rects.push(VkClearRect {
-                                            rect: VkRect2D {
-                                                offset: [x0, y0],
-                                                extent: [w, h],
-                                            },
-                                            base_array_layer: 0,
-                                            layer_count: lc,
-                                        });
-                                    }
-                                }
+                                let clear_rects = Self::build_vk_clear_rects(rects, mw, mh, lc);
                                 if !clear_rects.is_empty() {
+                                    let mut batch = TranslatedBarrierBatch::default();
+                                    self.queue_image_transition_into_batch(
+                                        &mut batch,
+                                        &mut pending_qfots,
+                                        *resource_id,
+                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        Some(VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT),
+                                        Some(
+                                            VkAccessFlags2::COLOR_ATTACHMENT_READ_BIT
+                                                | VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT,
+                                        ),
+                                        queue_kind,
+                                    );
+                                    self.flush_barrier_batch(
+                                        vk_cmd,
+                                        queue_kind,
+                                        &mut batch,
+                                        &mut vk_barriers,
+                                    );
+                                    let view = self.get_or_create_layered_view_for_id(
+                                        *resource_id,
+                                        base,
+                                        1,
+                                        bl,
+                                        lc,
+                                        lc > 1,
+                                        false,
+                                    )?;
                                     let att_info = VkRenderingAttachmentInfo {
                                         s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
                                         p_next: ptr::null(),
@@ -1775,6 +1782,7 @@ impl D3d12VkExecutor {
                     clear_flags,
                     depth,
                     stencil,
+                    rects,
                 } => {
                     if let Some(prof) = self.profiler.as_mut() {
                         prof.counters.clear_dsv += 1;
@@ -1790,9 +1798,12 @@ impl D3d12VkExecutor {
                             prof_rec,
                         );
                     }
-                    if let Some(img) = self.images.get(resource_id) {
+                    let dsv_dims = self.images.get(resource_id).map(|img| {
                         let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
-                        let (bl, lc) = if img.image_type == VK_IMAGE_TYPE_3D {
+                        let mw = (img.width >> base).max(1);
+                        let mh = (img.height >> base).max(1);
+                        let is_3d = img.image_type == VK_IMAGE_TYPE_3D;
+                        let (bl, lc) = if is_3d {
                             (0u32, 1u32)
                         } else {
                             let max_layers = img.array_layers.max(1);
@@ -1805,10 +1816,205 @@ impl D3d12VkExecutor {
                             };
                             (bl, lc)
                         };
-                        pending_dsv_clears.insert(
-                            (*resource_id, base, bl, lc),
-                            (*clear_flags, *depth, *stencil),
-                        );
+                        (img.vk_format, base, mw, mh, is_3d, bl, lc)
+                    });
+                    if let Some((vk_format, base, mw, mh, is_3d, bl, lc)) = dsv_dims {
+                        if rects.is_empty() && !is_3d {
+                            pending_dsv_clears.insert(
+                                (*resource_id, base, bl, lc),
+                                (*clear_flags, *depth, *stencil),
+                            );
+                        } else {
+                            self.flush_pending_clears_for_id(
+                                vk_cmd,
+                                queue_kind,
+                                *resource_id,
+                                &mut pending_qfots,
+                                &mut pending_rtv_clears,
+                                &mut pending_dsv_clears,
+                                &mut vk_barriers,
+                                &mut wrote_gpu_work,
+                            );
+                            if rects.is_empty() {
+                                self.emit_raw_clear_dsv(
+                                    vk_cmd,
+                                    queue_kind,
+                                    &mut pending_qfots,
+                                    &mut vk_barriers,
+                                    *resource_id,
+                                    base,
+                                    bl,
+                                    lc,
+                                    *clear_flags,
+                                    *depth,
+                                    *stencil,
+                                    &mut wrote_gpu_work,
+                                );
+                            } else {
+                                let clear_depth = (*clear_flags & 1) != 0 || *clear_flags == 0;
+                                let clear_stencil = vk_format_has_stencil(vk_format)
+                                    && ((*clear_flags & 2) != 0 || *clear_flags == 0);
+                                let mut aspect_mask = if clear_depth {
+                                    VK_IMAGE_ASPECT_DEPTH_BIT
+                                } else {
+                                    0
+                                };
+                                if clear_stencil {
+                                    aspect_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                                }
+                                let clear_rects = Self::build_vk_clear_rects(rects, mw, mh, lc);
+                                if aspect_mask != 0 && !clear_rects.is_empty() {
+                                    if let Some(img) = self.images.get_mut(resource_id) {
+                                        if img.current_layout
+                                            == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                            && img.pending_write_stage2 == 0
+                                        {
+                                            img.pending_write_stage2 =
+                                                (VkPipelineStageFlags2::EARLY_FRAGMENT_TESTS_BIT
+                                                    | VkPipelineStageFlags2::LATE_FRAGMENT_TESTS_BIT)
+                                                    .0;
+                                            img.pending_write_access2 =
+                                                VkAccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                                    .0;
+                                        }
+                                    }
+                                    let mut batch = TranslatedBarrierBatch::default();
+                                    self.queue_image_transition_into_batch(
+                                        &mut batch,
+                                        &mut pending_qfots,
+                                        *resource_id,
+                                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                        Some(
+                                            VkPipelineStageFlags2::EARLY_FRAGMENT_TESTS_BIT
+                                                | VkPipelineStageFlags2::LATE_FRAGMENT_TESTS_BIT,
+                                        ),
+                                        Some(
+                                            VkAccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                                                | VkAccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                        ),
+                                        queue_kind,
+                                    );
+                                    self.flush_barrier_batch(
+                                        vk_cmd,
+                                        queue_kind,
+                                        &mut batch,
+                                        &mut vk_barriers,
+                                    );
+                                    let clear_ds = VkClearValue {
+                                        depth_stencil: [depth.to_bits(), u32::from(*stencil)],
+                                    };
+                                    let depth_att_info = if clear_depth {
+                                        let depth_view = self
+                                            .get_or_create_aspect_layered_view_for_id(
+                                                *resource_id,
+                                                base,
+                                                1,
+                                                bl,
+                                                lc,
+                                                lc > 1,
+                                                false,
+                                                Some(VK_IMAGE_ASPECT_DEPTH_BIT),
+                                            )?;
+                                        Some(VkRenderingAttachmentInfo {
+                                            s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+                                            p_next: ptr::null(),
+                                            image_view: depth_view,
+                                            image_layout:
+                                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                            resolve_mode: 0,
+                                            resolve_image_view: 0,
+                                            resolve_image_layout: 0,
+                                            load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
+                                            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                                            clear_value: clear_ds,
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let stencil_att_info = if clear_stencil {
+                                        let st_view = self
+                                            .get_or_create_aspect_layered_view_for_id(
+                                                *resource_id,
+                                                base,
+                                                1,
+                                                bl,
+                                                lc,
+                                                lc > 1,
+                                                false,
+                                                Some(VK_IMAGE_ASPECT_STENCIL_BIT),
+                                            )?;
+                                        Some(VkRenderingAttachmentInfo {
+                                            s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+                                            p_next: ptr::null(),
+                                            image_view: st_view,
+                                            image_layout:
+                                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                            resolve_mode: 0,
+                                            resolve_image_view: 0,
+                                            resolve_image_layout: 0,
+                                            load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
+                                            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                                            clear_value: clear_ds,
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let ri = VkRenderingInfo {
+                                        s_type: VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
+                                        p_next: ptr::null(),
+                                        flags: 0,
+                                        render_area: VkRect2D {
+                                            offset: [0, 0],
+                                            extent: [mw, mh],
+                                        },
+                                        layer_count: lc,
+                                        view_mask: 0,
+                                        color_attachment_count: 0,
+                                        p_color_attachments: ptr::null(),
+                                        p_depth_attachment: depth_att_info.as_ref().map_or(
+                                            ptr::null(),
+                                            |d| {
+                                                (d as *const VkRenderingAttachmentInfo)
+                                                    .cast::<c_void>()
+                                            },
+                                        ),
+                                        p_stencil_attachment: stencil_att_info.as_ref().map_or(
+                                            ptr::null(),
+                                            |s| {
+                                                (s as *const VkRenderingAttachmentInfo)
+                                                    .cast::<c_void>()
+                                            },
+                                        ),
+                                    };
+                                    let clear_att = VkClearAttachment {
+                                        aspect_mask,
+                                        color_attachment: 0,
+                                        clear_value: clear_ds,
+                                    };
+                                    unsafe {
+                                        let d = self.vk_dev.device_fns();
+                                        (d.cmd_begin_rendering)(vk_cmd, &ri);
+                                        (self.fns.cmd_clear_attachments)(
+                                            vk_cmd,
+                                            1,
+                                            &clear_att,
+                                            clear_rects.len() as u32,
+                                            clear_rects.as_ptr(),
+                                        );
+                                        (d.cmd_end_rendering)(vk_cmd);
+                                    }
+                                    if let Some(img) = self.images.get_mut(resource_id) {
+                                        img.pending_write_stage2 =
+                                            (VkPipelineStageFlags2::EARLY_FRAGMENT_TESTS_BIT
+                                                | VkPipelineStageFlags2::LATE_FRAGMENT_TESTS_BIT)
+                                                .0;
+                                        img.pending_write_access2 =
+                                            VkAccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT.0;
+                                    }
+                                    wrote_gpu_work = true;
+                                }
+                            }
+                        }
                     }
                 }
                 D3d12ExecCommand::CopyBufferRegion {
