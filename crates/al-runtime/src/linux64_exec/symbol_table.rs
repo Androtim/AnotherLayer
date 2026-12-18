@@ -2716,4 +2716,13 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "scalbn"),
     ("msvcrt.dll", "__dllonexit"),
     ("msvcrt.dll", "__lconv_init"),
+    // Entry #170: cli_batch12_ext (gping, dua, difft, oha, dasel, gitleaks, mkcert, restic, freeze, bacon, pueue, trip, taplo, sk)
+    ("kernel32.dll", "GetLargestConsoleWindowSize"),
+    ("kernel32.dll", "SetConsoleScreenBufferSize"),
+    ("shell32.dll", "SHGetKnownFolderItem"),
+    ("iphlpapi.dll", "IcmpCreateFile"),
+    ("iphlpapi.dll", "Icmp6CreateFile"),
+    ("iphlpapi.dll", "IcmpCloseHandle"),
+    ("iphlpapi.dll", "IcmpSendEcho"),
+    ("iphlpapi.dll", "Icmp6SendEcho2"),
 ];

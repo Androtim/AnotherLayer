@@ -41,6 +41,7 @@ use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2439,6 +2440,24 @@ fn build_gpu_probe_soak_command(soak_out: &Path) -> Command {
     cmd
 }
 
+fn format_quick_test_step2_completion_line(
+    steps: u8,
+    frames_presented: u64,
+    gpu_mean_us: f64,
+    report_rel: Option<&str>,
+    ok: bool,
+) -> String {
+    let status = if ok { "PASS" } else { "FAIL" };
+    match report_rel {
+        Some(rel) => format!(
+            "[2/{steps}] {status}: {frames_presented} frames presented (GPU mean {gpu_mean_us:.1} us) - report written to {rel}"
+        ),
+        None => format!(
+            "[2/{steps}] {status}: {frames_presented} frames presented (GPU mean {gpu_mean_us:.1} us)"
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_quick_or_full_test(
     full_test: bool,
@@ -2456,14 +2475,16 @@ fn run_quick_or_full_test(
     } else {
         "--quick-test"
     };
-    let steps = if full_test { 3 } else { 2 };
+    let steps = if full_test { 3u8 } else { 2u8 };
     println!("[1/{steps}] Running compatibility readiness check (--compat-report)...");
     let compat = build_compat_report();
     print!("{}", compat.plain_english);
+    let _ = io::stdout().flush();
 
     println!(
         "[2/{steps}] Running {demo_frames}-frame live Vulkan swapchain check (--demo-window)..."
     );
+    let _ = io::stdout().flush();
     let (report_path, resolved_capture_path) =
         resolve_quick_test_paths(out_path.as_deref(), capture_path.as_deref(), no_save);
     let demo = match execute_demo_window(
@@ -2481,6 +2502,7 @@ fn run_quick_or_full_test(
         }
     };
     print!("{}", demo.summary_text);
+    let _ = io::stdout().flush();
 
     let mut soak_section: Option<String> = None;
     let mut soak_saved_abs: Option<String> = None;
@@ -2488,6 +2510,7 @@ fn run_quick_or_full_test(
     let mut soak_ok = true;
     if full_test {
         println!("[3/3] Running 30-minute endurance soak (al-gpu-probe --m5-30min-soak)...");
+        let _ = io::stdout().flush();
         let temp_soak =
             env::temp_dir().join(format!("al_full_test_soak_{}.json", std::process::id()));
         let soak_target = if no_save {
@@ -2541,15 +2564,31 @@ fn run_quick_or_full_test(
     );
 
     let mut report_saved_abs: Option<String> = None;
+    let mut report_saved_rel: Option<String> = None;
     if let Some(p) = report_path {
         match write_report_file(&p, &md) {
-            Ok(abs) => report_saved_abs = Some(abs),
+            Ok(abs) => {
+                report_saved_abs = Some(abs);
+                report_saved_rel = Some(format_report_relative_path(&p));
+            }
             Err(err) => {
                 eprintln!("al-run {label}: {err}");
                 return ExitCode::FAILURE;
             }
         }
     }
+
+    let step2_ok = demo.rows_lost == 0 && demo.report.clean_shutdown;
+    println!(
+        "{}",
+        format_quick_test_step2_completion_line(
+            steps,
+            demo.report.frames_presented,
+            demo.report.gpu_frame_mean_us,
+            report_saved_rel.as_deref(),
+            step2_ok,
+        )
+    );
 
     if !no_save {
         println!();
@@ -2567,8 +2606,10 @@ fn run_quick_or_full_test(
             println!("  Saved soak trace to: {abs}");
         }
     }
+    println!("Done!");
+    let _ = io::stdout().flush();
 
-    if compat.rows_lost == 0 && demo.rows_lost == 0 && demo.report.clean_shutdown && soak_ok {
+    if compat.rows_lost == 0 && step2_ok && soak_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -3985,6 +4026,28 @@ mod tests {
             start.elapsed().as_secs_f64() < 1.0,
             "al_run_cli_and_guest_args_fuzz_hardening exceeded 1.0s: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn quick_test_step2_completion_line_is_clear_and_ascii() {
+        let pass_saved = format_quick_test_step2_completion_line(
+            2,
+            300,
+            412.34,
+            Some("reports/hardware-report.md"),
+            true,
+        );
+        assert_eq!(
+            pass_saved,
+            "[2/2] PASS: 300 frames presented (GPU mean 412.3 us) - report written to reports/hardware-report.md"
+        );
+        assert!(!pass_saved.contains('\u{2014}'));
+
+        let fail_nosave = format_quick_test_step2_completion_line(3, 12, 99.0, None, false);
+        assert_eq!(
+            fail_nosave,
+            "[2/3] FAIL: 12 frames presented (GPU mean 99.0 us)"
         );
     }
 }

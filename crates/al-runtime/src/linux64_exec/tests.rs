@@ -7560,3 +7560,17 @@ fn entry168_cli_batch11_hle_catalog_resolves_all_exports_and_thunks() {
         ("msvcrt.dll", "__lconv_init"),
     ]);
 }
+
+#[test]
+fn entry170_cli_batch12_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("kernel32.dll", "GetLargestConsoleWindowSize"),
+        ("kernel32.dll", "SetConsoleScreenBufferSize"),
+        ("shell32.dll", "SHGetKnownFolderItem"),
+        ("iphlpapi.dll", "IcmpCreateFile"),
+        ("iphlpapi.dll", "Icmp6CreateFile"),
+        ("iphlpapi.dll", "IcmpCloseHandle"),
+        ("iphlpapi.dll", "IcmpSendEcho"),
+        ("iphlpapi.dll", "Icmp6SendEcho2"),
+    ]);
+}

@@ -356,6 +356,13 @@ impl CliBatchState {
         self.active_screen_buffer.load(Ordering::Acquire)
     }
 
+    pub(crate) fn set_console_buffer_size(&self, h: *mut c_void, x: i16, y: i16) -> bool {
+        self.with_console_output_mut(h, |buf| {
+            buf.size = Coord { x, y };
+        })
+        .is_some()
+    }
+
     fn clear_fallback_allocs(&self) {
         let mut allocs = self
             .fallback_allocs

@@ -2262,10 +2262,7 @@ impl ParsedWavPcm {
 
 fn is_compressed_media_signature(bytes: &[u8]) -> bool {
     if bytes.len() >= 4
-        && (&bytes[0..4] == b"OggS"
-            || &bytes[0..4] == b"fLaC"
-            || bytes[0..4] == [0x30, 0x26, 0xB2, 0x75]
-            || bytes[0..4] == [0x00, 0x00, 0x00, 0x01])
+        && (bytes[0..4] == [0x30, 0x26, 0xB2, 0x75] || bytes[0..4] == [0x00, 0x00, 0x00, 0x01])
     {
         return true;
     }
@@ -2287,6 +2284,8 @@ enum ParsedMediaSource {
     Mp4(crate::mfplat_demux::ParsedMp4),
     Y4m(crate::mfplat_demux::ParsedY4m),
     Ebml(crate::mfplat_ebml::ParsedEbml),
+    Flac(crate::mfplat_ogg_flac::ParsedFlac),
+    Ogg(crate::mfplat_ogg_flac::ParsedOgg),
 }
 
 fn parse_guid_le(slice: &[u8]) -> Guid {
@@ -2430,6 +2429,14 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
         return crate::mfplat_ebml::parse_ebml(bytes).map(ParsedMediaSource::Ebml);
     }
 
+    if crate::mfplat_ogg_flac::is_flac_bytes(bytes) {
+        return crate::mfplat_ogg_flac::parse_flac(bytes).map(ParsedMediaSource::Flac);
+    }
+
+    if crate::mfplat_ogg_flac::is_ogg_bytes(bytes) {
+        return crate::mfplat_ogg_flac::parse_ogg(bytes).map(ParsedMediaSource::Ogg);
+    }
+
     if is_compressed_media_signature(bytes) {
         return Err(MF_E_TOPO_CODEC_NOT_FOUND);
     }
@@ -2441,6 +2448,7 @@ struct StreamCursor {
     selected: bool,
     cursor: usize,
     chunk_frames: usize,
+    flac_fmt: Option<crate::mfplat_ogg_flac::FlacOutputFormat>,
 }
 
 #[derive(Debug)]
@@ -2464,11 +2472,13 @@ impl MfSourceReaderState {
                 selected: true,
                 cursor: 0,
                 chunk_frames: ((wav.sample_rate as usize) / 50).clamp(1, 16_384),
+                flac_fmt: None,
             }],
             ParsedMediaSource::Y4m(_) => vec![StreamCursor {
                 selected: true,
                 cursor: 0,
                 chunk_frames: 1,
+                flac_fmt: None,
             }],
             ParsedMediaSource::Mp4(mp4) => mp4
                 .streams
@@ -2477,6 +2487,7 @@ impl MfSourceReaderState {
                     selected: true,
                     cursor: 0,
                     chunk_frames: 1,
+                    flac_fmt: None,
                 })
                 .collect(),
             ParsedMediaSource::Ebml(ebml) => ebml
@@ -2486,6 +2497,32 @@ impl MfSourceReaderState {
                     selected: true,
                     cursor: 0,
                     chunk_frames: 1,
+                    flac_fmt: None,
+                })
+                .collect(),
+            ParsedMediaSource::Flac(flac) => vec![StreamCursor {
+                selected: true,
+                cursor: 0,
+                chunk_frames: 1,
+                flac_fmt: Some(crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(
+                    flac.info.bits_per_sample,
+                )),
+            }],
+            ParsedMediaSource::Ogg(ogg) => ogg
+                .streams
+                .iter()
+                .map(|st| StreamCursor {
+                    selected: true,
+                    cursor: 0,
+                    chunk_frames: 1,
+                    flac_fmt: match st {
+                        crate::mfplat_ogg_flac::OggStreamInfo::FlacAudio { flac, .. } => {
+                            Some(crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(
+                                flac.info.bits_per_sample,
+                            ))
+                        }
+                        _ => None,
+                    },
                 })
                 .collect(),
         };
@@ -2548,6 +2585,30 @@ impl MfSourceReaderState {
                     Err(MF_E_INVALIDSTREAMNUMBER)
                 }
             }
+            ParsedMediaSource::Flac(_) => {
+                if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
+                    Ok(0)
+                } else {
+                    Err(MF_E_INVALIDSTREAMNUMBER)
+                }
+            }
+            ParsedMediaSource::Ogg(ogg) => {
+                if dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
+                    ogg.streams
+                        .iter()
+                        .position(crate::mfplat_ogg_flac::OggStreamInfo::is_audio)
+                        .ok_or(MF_E_INVALIDSTREAMNUMBER)
+                } else if dw_stream_index == MF_SOURCE_READER_FIRST_VIDEO_STREAM {
+                    ogg.streams
+                        .iter()
+                        .position(crate::mfplat_ogg_flac::OggStreamInfo::is_video)
+                        .ok_or(MF_E_INVALIDSTREAMNUMBER)
+                } else if ogg.streams.get(dw_stream_index as usize).is_some() {
+                    Ok(dw_stream_index as usize)
+                } else {
+                    Err(MF_E_INVALIDSTREAMNUMBER)
+                }
+            }
         }
     }
 
@@ -2557,6 +2618,8 @@ impl MfSourceReaderState {
             ParsedMediaSource::Y4m(y4m) => y4m.duration_100ns(),
             ParsedMediaSource::Mp4(mp4) => mp4.movie_duration_100ns,
             ParsedMediaSource::Ebml(ebml) => ebml.duration_100ns,
+            ParsedMediaSource::Flac(flac) => flac.duration_100ns,
+            ParsedMediaSource::Ogg(ogg) => ogg.duration_100ns,
         }
     }
 
@@ -2580,16 +2643,51 @@ impl MfSourceReaderState {
                     ebml.duration_100ns
                 }
             }
+            ParsedMediaSource::Flac(flac) => flac.duration_100ns,
+            ParsedMediaSource::Ogg(ogg) => {
+                let dur = ogg.streams[stream_idx].duration_100ns();
+                if dur > 0 {
+                    dur
+                } else {
+                    ogg.duration_100ns
+                }
+            }
         }
     }
 
-    fn build_media_type(&self, stream_idx: usize) -> Result<*mut MfComObject, i32> {
+    fn build_media_type(
+        &self,
+        stream_idx: usize,
+        use_current: bool,
+    ) -> Result<*mut MfComObject, i32> {
         let store = Arc::new(MfAttributesStore::new());
+        let current_flac_fmt = if use_current {
+            self.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .streams[stream_idx]
+                .flac_fmt
+        } else {
+            None
+        };
         let hr = match &self.source {
             ParsedMediaSource::Wav(wav) => wav.populate_media_type(&store),
             ParsedMediaSource::Y4m(y4m) => y4m.populate_media_type(&store),
             ParsedMediaSource::Mp4(mp4) => mp4.streams[stream_idx].populate_media_type(&store),
             ParsedMediaSource::Ebml(ebml) => ebml.streams[stream_idx].populate_media_type(&store),
+            ParsedMediaSource::Flac(flac) => {
+                let fmt = current_flac_fmt.unwrap_or_else(|| {
+                    crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(
+                        flac.info.bits_per_sample,
+                    )
+                });
+                flac.populate_media_type(&store, fmt)
+            }
+            ParsedMediaSource::Ogg(ogg) => {
+                let fmt =
+                    current_flac_fmt.unwrap_or(crate::mfplat_ogg_flac::FlacOutputFormat::Pcm16);
+                ogg.streams[stream_idx].populate_media_type(&store, fmt)
+            }
         };
         if hr != S_OK {
             return Err(hr);
@@ -2737,6 +2835,38 @@ impl MfSourceReaderState {
                 }
                 S_OK
             }
+            ParsedMediaSource::Flac(flac) => {
+                match crate::mfplat_ogg_flac::FlacOutputFormat::validate_media_type(
+                    store,
+                    flac.info.channels,
+                    flac.info.sample_rate,
+                ) {
+                    Ok(fmt) => {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .streams[stream_idx]
+                            .flac_fmt = Some(fmt);
+                        S_OK
+                    }
+                    Err(hr) => hr,
+                }
+            }
+            ParsedMediaSource::Ogg(ogg) => {
+                match ogg.streams[stream_idx].validate_set_media_type(store) {
+                    Ok(maybe_fmt) => {
+                        if let Some(fmt) = maybe_fmt {
+                            self.inner
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .streams[stream_idx]
+                                .flac_fmt = Some(fmt);
+                        }
+                        S_OK
+                    }
+                    Err(hr) => hr,
+                }
+            }
         }
     }
 
@@ -2807,6 +2937,14 @@ impl MfSourceReaderState {
                     guard.streams[idx].cursor = target;
                 }
             }
+            ParsedMediaSource::Flac(flac) => {
+                guard.streams[0].cursor = flac.seek_frame(pos_100ns);
+            }
+            ParsedMediaSource::Ogg(ogg) => {
+                for (idx, stream) in ogg.streams.iter().enumerate() {
+                    guard.streams[idx].cursor = stream.seek_cursor(pos_100ns);
+                }
+            }
         }
     }
 
@@ -2834,6 +2972,8 @@ impl MfSourceReaderState {
                 .samples()
                 .get(cursor)
                 .map(|s| s.timestamp_100ns),
+            ParsedMediaSource::Flac(flac) => flac.frames.get(cursor).map(|f| f.timestamp_100ns),
+            ParsedMediaSource::Ogg(ogg) => ogg.streams[stream_idx].sample_timestamp_100ns(cursor),
         }
     }
 }
@@ -4657,7 +4797,7 @@ unsafe fn mf_sr_get_native_media_type_impl(
     if dw_media_type_index != 0 {
         return MF_E_NO_MORE_TYPES;
     }
-    match sr.build_media_type(stream_idx) {
+    match sr.build_media_type(stream_idx, false) {
         Ok(mt) => {
             // SAFETY: `pp_media_type` was validated writable above.
             unsafe { ptr::write_unaligned(pp_media_type, mt) };
@@ -4682,7 +4822,7 @@ unsafe fn mf_sr_get_current_media_type_impl(
         Ok(idx) => idx,
         Err(hr) => return hr,
     };
-    match sr.build_media_type(stream_idx) {
+    match sr.build_media_type(stream_idx, true) {
         Ok(mt) => {
             // SAFETY: `pp_media_type` was validated writable above.
             unsafe { ptr::write_unaligned(pp_media_type, mt) };
@@ -4855,7 +4995,7 @@ unsafe fn mf_sr_read_sample_impl(
     }
 
     let (slice, timestamp_100ns, duration_100ns, clean_point, next_cursor): (
-        &[u8],
+        std::borrow::Cow<'_, [u8]>,
         i64,
         i64,
         Option<bool>,
@@ -4871,7 +5011,7 @@ unsafe fn mf_sr_read_sample_impl(
             let dur =
                 ((chunk_frames as u128 * 10_000_000u128) / u128::from(wav.sample_rate)) as i64;
             (
-                &wav.pcm_data[byte_start..byte_start + byte_len],
+                std::borrow::Cow::Borrowed(&wav.pcm_data[byte_start..byte_start + byte_len]),
                 ts,
                 dur,
                 None,
@@ -4883,7 +5023,7 @@ unsafe fn mf_sr_read_sample_impl(
             let ts = y4m.frame_timestamp_100ns(cursor);
             let dur = y4m.frame_duration_100ns();
             (
-                &y4m.data[offset..offset + y4m.frame_bytes],
+                std::borrow::Cow::Borrowed(&y4m.data[offset..offset + y4m.frame_bytes]),
                 ts,
                 dur,
                 Some(true),
@@ -4893,7 +5033,7 @@ unsafe fn mf_sr_read_sample_impl(
         ParsedMediaSource::Mp4(mp4) => {
             let smp = mp4.streams[stream_idx].samples()[cursor];
             (
-                &mp4.data[smp.offset..smp.offset + smp.size],
+                std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
                 smp.timestamp_100ns,
                 smp.duration_100ns,
                 Some(smp.is_keyframe),
@@ -4903,13 +5043,56 @@ unsafe fn mf_sr_read_sample_impl(
         ParsedMediaSource::Ebml(ebml) => {
             let smp = ebml.streams[stream_idx].samples()[cursor];
             (
-                &ebml.data[smp.offset..smp.offset + smp.size],
+                std::borrow::Cow::Borrowed(&ebml.data[smp.offset..smp.offset + smp.size]),
                 smp.timestamp_100ns,
                 smp.duration_100ns,
                 Some(smp.is_keyframe),
                 cursor + 1,
             )
         }
+        ParsedMediaSource::Flac(flac) => {
+            let fmt = guard.streams[stream_idx].flac_fmt.unwrap_or_else(|| {
+                crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(flac.info.bits_per_sample)
+            });
+            let frame = &flac.frames[cursor];
+            (
+                std::borrow::Cow::Owned(flac.encode_frame_bytes(cursor, fmt)),
+                frame.timestamp_100ns,
+                frame.duration_100ns,
+                Some(true),
+                cursor + 1,
+            )
+        }
+        ParsedMediaSource::Ogg(ogg) => match &ogg.streams[stream_idx] {
+            crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio { samples, .. }
+            | crate::mfplat_ogg_flac::OggStreamInfo::CompressedVideo { samples, .. } => {
+                let smp = samples[cursor];
+                (
+                    std::borrow::Cow::Borrowed(
+                        &ogg.packet_arena[smp.offset..smp.offset + smp.size],
+                    ),
+                    smp.timestamp_100ns,
+                    smp.duration_100ns,
+                    Some(smp.is_keyframe),
+                    cursor + 1,
+                )
+            }
+            crate::mfplat_ogg_flac::OggStreamInfo::FlacAudio { flac, .. } => {
+                let fmt = guard.streams[stream_idx].flac_fmt.unwrap_or_else(|| {
+                    crate::mfplat_ogg_flac::FlacOutputFormat::default_for_bps(
+                        flac.info.bits_per_sample,
+                    )
+                });
+                let frame = &flac.frames[cursor];
+                (
+                    std::borrow::Cow::Owned(flac.encode_frame_bytes(cursor, fmt)),
+                    frame.timestamp_100ns,
+                    frame.duration_100ns,
+                    Some(true),
+                    cursor + 1,
+                )
+            }
+        },
     };
 
     if !pp_sample.is_null() {
@@ -4917,7 +5100,7 @@ unsafe fn mf_sr_read_sample_impl(
             Ok(b) => b,
             Err(hr) => return hr,
         };
-        let write_hr = buf_state.write_bytes(slice);
+        let write_hr = buf_state.write_bytes(slice.as_ref());
         if write_hr != S_OK {
             return write_hr;
         }
@@ -7632,6 +7815,265 @@ mod tests {
                 assert!(sr.is_null());
             }
         }
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn source_reader_decodes_flac_and_demuxes_ogg_via_vfs() {
+        use crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS;
+        use crate::mfplat_ogg_flac::{flac_crc16, flac_crc8, ogg_page_crc32};
+
+        let platform = MfPlatformState::new();
+        platform.startup(MF_VERSION, MFSTARTUP_FULL);
+
+        // Build 2-frame mono 16-bit 48kHz FLAC (16 samples per frame, CONSTANT values 120 and -240).
+        let mut si = [0u8; 34];
+        si[0..2].copy_from_slice(&16u16.to_be_bytes());
+        si[2..4].copy_from_slice(&16u16.to_be_bytes());
+        let packed = (48_000u64 << 44) | (15u64 << 36) | 32u64;
+        si[10..18].copy_from_slice(&packed.to_be_bytes());
+
+        let build_const_frame = |frame_idx: u8, val: i16| -> Vec<u8> {
+            let mut f = vec![0xFF, 0xF8, 0x6A, 0x08, frame_idx, 15]; // bs=16 (code 6 => 15), sr=48k (0xA), ch=1 (0), bps=16 (4<<1=8)
+            let c8 = flac_crc8(&f);
+            f.push(c8);
+            // Subframe header: 0 pad, 000000 CONSTANT, 0 no wasted => byte 0x00, followed by 16-bit sample BE
+            f.push(0x00);
+            f.extend_from_slice(&val.to_be_bytes());
+            let c16 = flac_crc16(&f);
+            f.extend_from_slice(&c16.to_be_bytes());
+            f
+        };
+
+        let mut flac_bytes = Vec::new();
+        flac_bytes.extend_from_slice(b"fLaC");
+        flac_bytes.push(0x80);
+        flac_bytes.extend_from_slice(&[0x00, 0x00, 34]);
+        flac_bytes.extend_from_slice(&si);
+        flac_bytes.extend_from_slice(&build_const_frame(0, 120));
+        flac_bytes.extend_from_slice(&build_const_frame(1, -240));
+
+        // Mount VFS directory and verify sandboxed VFS URL opening + traversal rejection.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "al_mf_ogg_flac_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        std::fs::write(tmp_dir.join("tone.flac"), &flac_bytes).expect("write flac");
+
+        let vfs = VfsRouter::default();
+        vfs.mount_root("T:\\", &tmp_dir).expect("mount T:\\");
+
+        unsafe {
+            let bad_url = wide_z("T:\\..\\outside.flac");
+            let mut bad_sr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_source_reader_from_url_with_platform(
+                    &platform,
+                    Some(&vfs),
+                    bad_url.as_ptr(),
+                    ptr::null_mut(),
+                    &mut bad_sr,
+                ),
+                MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+            );
+            assert!(bad_sr.is_null());
+
+            let flac_url = wide_z("file:///T:/tone.flac");
+            let mut sr_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_source_reader_from_url_with_platform(
+                    &platform,
+                    Some(&vfs),
+                    flac_url.as_ptr(),
+                    ptr::null_mut(),
+                    &mut sr_raw,
+                ),
+                S_OK
+            );
+            let sr = sr_raw.cast::<MfComObject>();
+            let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+            let get_cur: FnSrGetCurMt = vslot(sr, 6);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let set_pos: FnSrSetCurPos = vslot(sr, 8);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            let mut nat_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                get_nat(sr, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &mut nat_mt),
+                S_OK
+            );
+            let mt_get_g: FnGetGuid = vslot(nat_mt, 10);
+            let mt_get_u32: FnGetU32 = vslot(nat_mt, 7);
+            let rel_mt: FnRelease = vslot(nat_mt, 2);
+            let mut guid = ZERO_GUID;
+            assert_eq!(mt_get_g(nat_mt, &MF_MT_SUBTYPE, &mut guid), S_OK);
+            assert_eq!(guid, MF_AUDIO_FORMAT_PCM);
+            let mut bps = 0u32;
+            assert_eq!(
+                mt_get_u32(nat_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, &mut bps),
+                S_OK
+            );
+            assert_eq!(bps, 16);
+            assert_eq!(rel_mt(nat_mt), 0);
+
+            // Read frame 0 as PCM16
+            let mut flags = 0u32;
+            let mut ts = -1i64;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            assert_eq!(flags, 0);
+            assert_eq!(ts, 0);
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            let mut buf: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+            let bytes_f0 = (*buf).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(bytes_f0.len(), 32);
+            assert_eq!(&bytes_f0[0..2], &120i16.to_le_bytes());
+            let rel_buf: FnRelease = vslot(buf, 2);
+            assert_eq!(rel_buf(buf), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // Switch current media type to Float32, seek to frame 1, and read float samples.
+            let mut f_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut f_mt), S_OK);
+            let set_g: FnSetGuid = vslot(f_mt, 24);
+            let set_u32: FnSetU32 = vslot(f_mt, 21);
+            assert_eq!(set_g(f_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+            assert_eq!(set_g(f_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_FLOAT), S_OK);
+            assert_eq!(set_u32(f_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, 32), S_OK);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), f_mt), S_OK);
+            assert_eq!(rel_mt(f_mt), 0);
+
+            let mut cur_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_cur(sr, 0, &mut cur_mt), S_OK);
+            assert_eq!(mt_get_g(cur_mt, &MF_MT_SUBTYPE, &mut guid), S_OK);
+            assert_eq!(guid, MF_AUDIO_FORMAT_FLOAT);
+            assert_eq!(rel_mt(cur_mt), 0);
+
+            let seek_f1 = MfPropVariant::from_i64(3_334);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &seek_f1), S_OK);
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            assert_eq!(ts, 3_333);
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            let mut buf2: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf2), S_OK);
+            let bytes_f1 = (*buf2).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(bytes_f1.len(), 64);
+            let s0 = f32::from_le_bytes(bytes_f1[0..4].try_into().unwrap());
+            assert!((s0 - (-240.0 / 32768.0)).abs() < 1e-6);
+            let rel_buf2: FnRelease = vslot(buf2, 2);
+            assert_eq!(rel_buf2(buf2), 1);
+            assert_eq!(rel_smp(smp), 0);
+            assert_eq!(rel_sr(sr), 0);
+        }
+
+        // Verify Ogg Opus passthrough + MF_E_TOPO_CODEC_NOT_FOUND on PCM decode request.
+        let make_ogg_page = |flags: u8, gran: u64, serial: u32, seq: u32, pkt: &[u8]| -> Vec<u8> {
+            let mut p = Vec::with_capacity(28 + pkt.len());
+            p.extend_from_slice(b"OggS");
+            p.push(0);
+            p.push(flags);
+            p.extend_from_slice(&gran.to_le_bytes());
+            p.extend_from_slice(&serial.to_le_bytes());
+            p.extend_from_slice(&seq.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.push(1);
+            p.push(pkt.len() as u8);
+            p.extend_from_slice(pkt);
+            let crc = ogg_page_crc32(&p);
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
+            p
+        };
+        let mut opus_head = vec![0u8; 19];
+        opus_head[0..8].copy_from_slice(b"OpusHead");
+        opus_head[8] = 1;
+        opus_head[9] = 2;
+        opus_head[12..16].copy_from_slice(&48_000u32.to_le_bytes());
+        let mut ogg_bytes = Vec::new();
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x02, 0, 42, 0, &opus_head));
+        ogg_bytes.extend_from_slice(&make_ogg_page(
+            0x00,
+            0,
+            42,
+            1,
+            b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00",
+        ));
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x04, 960, 42, 2, &[0xF8, 0xAA, 0xBB]));
+
+        unsafe {
+            let mut sr: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                platform.create_source_reader_from_bytes(ogg_bytes, &mut sr),
+                S_OK
+            );
+            let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            let mut mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_nat(sr, 0, 0, &mut mt), S_OK);
+            let mt_get_g: FnGetGuid = vslot(mt, 10);
+            let rel_mt: FnRelease = vslot(mt, 2);
+            let mut sub = ZERO_GUID;
+            assert_eq!(mt_get_g(mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_AUDIO_FORMAT_OPUS);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), mt), S_OK);
+            assert_eq!(rel_mt(mt), 0);
+
+            // Requesting PCM decode on compressed Opus returns MF_E_TOPO_CODEC_NOT_FOUND.
+            let mut dec_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut dec_mt), S_OK);
+            let set_g: FnSetGuid = vslot(dec_mt, 24);
+            assert_eq!(set_g(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+            assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_PCM), S_OK);
+            assert_eq!(
+                set_cur(sr, 0, ptr::null_mut(), dec_mt),
+                MF_E_TOPO_CODEC_NOT_FOUND
+            );
+            assert_eq!(rel_mt(dec_mt), 0);
+
+            let mut flags = 0u32;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(
+                    sr,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    &mut flags,
+                    ptr::null_mut(),
+                    &mut smp
+                ),
+                S_OK
+            );
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            let mut buf: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+            assert_eq!(
+                (*buf).as_media_buffer().unwrap().read_bytes(),
+                [0xF8, 0xAA, 0xBB]
+            );
+            let rel_buf: FnRelease = vslot(buf, 2);
+            assert_eq!(rel_buf(buf), 1);
+            assert_eq!(rel_smp(smp), 0);
+            assert_eq!(rel_sr(sr), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         assert_eq!(platform.active_object_count(), 0);
     }
 }

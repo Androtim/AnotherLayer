@@ -1,0 +1,190 @@
+{
+  "entry": 170,
+  "date": "2026-12-18",
+  "milestone": "M13",
+  "branch": "entry170-m13-ogg-flac-cli12",
+  "base_commit": "008b6a0",
+  "title": "Ogg/FLAC Demuxer + Decoder (IMFSourceReader Phase 4), CLI Batch 12 (83+ Live Linux Binaries), and --quick-test UX Polish",
+  "summary": "Implemented a pure-Rust, zero-dependency Ogg container demuxer and native FLAC lossless audio decoder in crates/al-hle/src/mfplat_ogg_flac.rs and wired it into IMFSourceReader alongside RIFF/WAVE, MP4, Y4M, and Matroska/WebM. Added cli_batch12_ext.rs (closing 8 missing Win64 exports across kernel32, shell32, and iphlpapi plus tracked IShellItem COM object) and verified 14 genuinely new unmodified MIT/Apache-2.0/BSD-2-Clause/BSD-3-Clause Win64 CLI binaries running live natively on Linux (83+ total, 0 W^X violations, 0 HLE errors). Polished al-run --quick-test/--full-test step-2 completion output and stdout flushing.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/mfplat_ogg_flac.rs, crates/al-hle/src/mfplat_com.rs, crates/al-hle/src/lib.rs",
+      "description": "Added pure-Rust native FLAC decoder (STREAMINFO, metadata block skipping, CONSTANT/VERBATIM/FIXED 0..4/LPC 1..32 with Rice/Rice2 residuals, independent/left-side/right-side/mid-side stereo decorrelation, CRC-8/CRC-16 validation, PCM16/PCM32/Float32 output via SetCurrentMediaType, 100ns sample-counting seeking, and VfsRouter sandboxing) and Ogg page/packet demuxer (version 0, BOS/EOS/continued flags, CRC-32 validation, segment lacing, OpusHead/A_OPUS, Vorbis/A_VORBIS, Theora/V_THEORA packet passthrough with MF_E_TOPO_CODEC_NOT_FOUND on decode requests, Ogg-FLAC delegation to the FLAC decoder, and granule-position timestamp seeking)."
+    },
+    {
+      "area": "crates/al-hle/src/win64_os_ext/{cli_batch12_ext.rs,cli_batch_ext.rs,mod.rs}, crates/al-runtime/src/{linux64_exec.rs,linux64_exec/symbol_table.rs,linux64_exec/tests.rs}",
+      "description": "Added cli_batch12_ext closing GetLargestConsoleWindowSize, SetConsoleScreenBufferSize, SHGetKnownFolderItem (with tracked IShellItem COM object and GetDisplayName), IcmpCreateFile, Icmp6CreateFile, IcmpCloseHandle, IcmpSendEcho, and Icmp6SendEcho2, registered in PRE_EMIT_HLE_CATALOG and verified with unit and thunk tests."
+    },
+    {
+      "area": "crates/al-runtime/src/bin/al-run.rs",
+      "description": "Added clear step [2/2] completion summary line, Done! footer, and explicit stdout flushes in run_quick_or_full_test so Windows PowerShell users see immediate completion feedback after --demo-window."
+    }
+  ],
+  "cli_batch12_live_linux": {
+    "previous_live_count": "69+",
+    "newly_verified_count": 14,
+    "overlap_with_prior_batches": 0,
+    "total_live_count": "83+",
+    "binaries": [
+      {
+        "name": "gping.exe",
+        "version": "1.21.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 49.44
+      },
+      {
+        "name": "dua.exe",
+        "version": "3.2.0",
+        "license": "MIT",
+        "args": "--format metric .",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 77.76
+      },
+      {
+        "name": "difft.exe",
+        "version": "0.72.0",
+        "license": "MIT",
+        "args": "--color=never a.txt b.txt",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 181.17
+      },
+      {
+        "name": "oha.exe",
+        "version": "1.17.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 107.81
+      },
+      {
+        "name": "dasel.exe",
+        "version": "3.12.1",
+        "license": "MIT",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 135.19
+      },
+      {
+        "name": "gitleaks.exe",
+        "version": "8.30.1",
+        "license": "MIT",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 491.78
+      },
+      {
+        "name": "mkcert.exe",
+        "version": "1.4.4",
+        "license": "BSD-3-Clause",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 28.57
+      },
+      {
+        "name": "restic.exe",
+        "version": "0.20.0",
+        "license": "BSD-2-Clause",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 343.47
+      },
+      {
+        "name": "freeze.exe",
+        "version": "0.2.2",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 116.52
+      },
+      {
+        "name": "bacon.exe",
+        "version": "3.27.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 100.96
+      },
+      {
+        "name": "pueue.exe",
+        "version": "4.0.5",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 122.39
+      },
+      {
+        "name": "trip.exe",
+        "version": "0.13.0",
+        "license": "Apache-2.0",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 116.40
+      },
+      {
+        "name": "taplo.exe",
+        "version": "0.10.0",
+        "license": "MIT",
+        "args": "check sample.toml",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 195.97
+      },
+      {
+        "name": "sk.exe",
+        "version": "5.9.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 152.11
+      }
+    ]
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "381 passed, 0 failed",
+      "test_al_runtime_lib": "58 passed, 0 failed, 1 ignored",
+      "test_al_run_bin": "9 passed, 0 failed",
+      "xtask_policy": "PASS",
+      "xtask_devlog_check": "PASS"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "416 passed, 0 failed",
+      "test_al_runtime_lib": "126 passed, 0 failed, 2 ignored",
+      "test_al_run_bin": "9 passed, 0 failed",
+      "live_cli12_binaries": "14/14 exit_code=0, wx_violations=0, hle_errors=0"
+    }
+  }
+}

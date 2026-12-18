@@ -30,6 +30,7 @@ pub mod bcrypt;
 pub mod bgfx_wgpu_100;
 pub mod cli_batch10_ext;
 pub mod cli_batch11_ext;
+pub mod cli_batch12_ext;
 pub mod cli_batch2_ext;
 pub mod cli_batch3_ext;
 pub mod cli_batch4_ext;
@@ -164,6 +165,7 @@ pub struct Win64OsExtContext {
     pub cli_batch9_ext: cli_batch9_ext::CliBatch9State,
     pub cli_batch10_ext: cli_batch10_ext::CliBatch10State,
     pub cli_batch11_ext: cli_batch11_ext::CliBatch11State,
+    pub cli_batch12_ext: cli_batch12_ext::CliBatch12State,
     pub uv_ext: uv_ext::UvExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
@@ -222,6 +224,7 @@ impl Win64OsExtContext {
             cli_batch9_ext: cli_batch9_ext::CliBatch9State::new(),
             cli_batch10_ext: cli_batch10_ext::CliBatch10State::new(),
             cli_batch11_ext: cli_batch11_ext::CliBatch11State::new(),
+            cli_batch12_ext: cli_batch12_ext::CliBatch12State::new(),
             uv_ext: uv_ext::UvExtState::new(),
             recorder: RwLock::new(None),
         }
@@ -273,6 +276,7 @@ impl Win64OsExtContext {
         self.cli_batch9_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch10_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch11_ext.attach_recorder(Arc::clone(&recorder));
+        self.cli_batch12_ext.attach_recorder(Arc::clone(&recorder));
         self.uv_ext.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
@@ -383,6 +387,7 @@ impl Win64OsExtContext {
         self.cli_batch9_ext.attach_last_error_setter(setter);
         self.cli_batch10_ext.attach_last_error_setter(setter);
         self.cli_batch11_ext.attach_last_error_setter(setter);
+        self.cli_batch12_ext.attach_last_error_setter(setter);
         self.uv_ext.attach_last_error_setter(setter);
     }
 
@@ -426,6 +431,7 @@ impl Win64OsExtContext {
         self.cli_batch9_ext.detach_runtime_hooks();
         self.cli_batch10_ext.detach_runtime_hooks();
         self.cli_batch11_ext.detach_runtime_hooks();
+        self.cli_batch12_ext.detach_runtime_hooks();
         self.uv_ext.detach_runtime_hooks();
         *self
             .recorder
@@ -1246,6 +1252,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| cli_batch9_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch10_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch11_ext::classify_export(&canonical, name))
+            .or_else(|| cli_batch12_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1282,7 +1289,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name))
             .or_else(|| ucrt_cli_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch3_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch11_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch11_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch12_ext::lookup_export(&canonical, sym_name)),
         "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
             crt_gdi_ext::lookup_export(&canonical, sym_name)
                 .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
@@ -1356,6 +1364,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch10_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch11_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| cli_batch12_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
@@ -1378,7 +1387,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch6_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch7_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch8_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch12_ext::lookup_export(&canonical, sym_name)),
         "crypt32.dll" => godot_batch2::lookup_export(&canonical, sym_name)
             .or_else(|| crypt32_ext::lookup_export(sym_name))
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))

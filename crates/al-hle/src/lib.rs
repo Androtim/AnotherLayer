@@ -27,6 +27,7 @@ pub mod loader_hle;
 pub mod mfplat_com;
 pub mod mfplat_demux;
 pub mod mfplat_ebml;
+pub mod mfplat_ogg_flac;
 pub mod pso_library;
 pub mod resolver;
 pub mod runtime;
