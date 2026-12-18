@@ -8,8 +8,8 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/
 
 use super::{
-    default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, E_INVALIDARG, E_NOTIMPL, S_OK,
+    default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, E_INVALIDARG, E_NOTIMPL, S_OK,
 };
 use crate::d3d12_com::Guid;
 use crate::loader_hle::ERROR_MOD_NOT_FOUND;
@@ -66,7 +66,15 @@ const WM_TIMER: u32 = 0x0113;
 pub const RID_INPUT: u32 = 0x1000_0003;
 /// `RID_HEADER` (`0x1000_0005`).
 pub const RID_HEADER: u32 = 0x1000_0005;
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice
 const RIDEV_REMOVE: u32 = 0x0000_0001;
+pub(crate) const RIDEV_NOLEGACY: u32 = 0x0030;
+const RIDEV_INPUTSINK: u32 = 0x0100;
+const RIDEV_CAPTUREMOUSE: u32 = 0x0200;
+const RIDEV_EXINPUTSINK: u32 = 0x1000;
+const RIDEV_DEVNOTIFY: u32 = 0x2000;
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputheader
+pub(super) const RAW_HEADER_SIZE: u32 = 24;
 
 const GW_HWNDFIRST: u32 = 0;
 const GW_HWNDLAST: u32 = 1;
@@ -153,10 +161,36 @@ struct TimerEntry {
     last_fired: Instant,
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RawInputReg {
+    page: u16,
+    usage: u16,
     flags: u32,
     hwnd_target: u64,
+}
+const _: () = assert!(std::mem::size_of::<RawInputReg>() == 16);
+
+impl RawInputReg {
+    fn valid_mouse_flags(self) -> bool {
+        // Accept sink flags for compatibility. Delivery always requires foreground
+        // focus. The virtual device does not support hotplug or host capture.
+        let sinks = self.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK);
+        let legacy = self.flags & RIDEV_NOLEGACY;
+        self.flags & !(RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE | RIDEV_DEVNOTIFY | sinks) == 0
+            && matches!(legacy, 0 | RIDEV_NOLEGACY)
+            && (self.flags & RIDEV_CAPTUREMOUSE == 0 || legacy == RIDEV_NOLEGACY)
+            && (sinks == 0 || (sinks.is_power_of_two() && self.hwnd_target != 0))
+    }
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata
+// DWORD alignment and address arithmetic only. The caller must supply mapped memory.
+pub(super) fn raw_buffer_valid<T>(ptr: *const T, bytes: usize) -> bool {
+    is_valid_guest_ptr(ptr)
+        && ptr as usize % 4 == 0
+        && bytes <= (isize::MAX as usize).saturating_sub(ptr as usize)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -272,10 +306,26 @@ impl EngineUiSysState {
 
     /// Attaches an external [`WindowRuntime`] so monitor/focus/DWM queries observe active windows.
     pub fn attach_windows(&self, windows: Arc<WindowRuntime>) {
-        *self
+        self.set_windows(Some(windows));
+    }
+
+    fn set_windows(&self, next: Option<Arc<WindowRuntime>>) {
+        let mut attached = self
             .attached_windows
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(windows);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!((&*attached,&next), (Some(old), Some(new)) if Arc::ptr_eq(old,new)) {
+            return;
+        }
+        *attached = next;
+        self.raw_input_devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.raw_input_packets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
@@ -300,10 +350,7 @@ impl EngineUiSysState {
             .attached_threading
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .attached_windows
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.set_windows(None);
         *self
             .attached_recorder
             .write()
@@ -323,6 +370,12 @@ impl EngineUiSysState {
 
     /// Clears foreground/capture references when a window is destroyed.
     pub fn note_window_destroyed(&self, hwnd: u64) {
+        if hwnd != 0 {
+            self.raw_input_devices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&key, dev| key != (1, 2) || dev.hwnd_target != hwnd);
+        }
         let _ = self
             .foreground_hwnd
             .compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -1299,48 +1352,133 @@ win64_abi_fn!(hle_kill_timer(hwnd: *mut c_void, u_id_event: usize) -> i32 {
     default_os_ext().engine_ui.kill_timer(hwnd, u_id_event)
 });
 
+impl EngineUiSysState {
+    fn register_raw_devices(&self, updates: &[RawInputReg]) -> bool {
+        // Lock order: attached session, registrations, then the window queue.
+        let attached = self
+            .attached_windows
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut devs = self
+            .raw_input_devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &dev in updates {
+            let remove = dev.flags & RIDEV_REMOVE != 0;
+            if remove && (dev.flags != RIDEV_REMOVE || dev.hwnd_target != 0) {
+                return false;
+            }
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-raw-input
+            if (dev.page, dev.usage) == (1, 2) {
+                if !remove && !dev.valid_mouse_flags() {
+                    return false;
+                }
+                if dev.hwnd_target != 0
+                    && attached.as_ref().is_some_and(|windows| {
+                        !windows
+                            .window_state(dev.hwnd_target)
+                            .is_some_and(|w| !w.destroyed)
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        // Only commit the batch after every record passes validation.
+        for &dev in updates {
+            let key = (dev.page, dev.usage);
+            if dev.flags == RIDEV_REMOVE {
+                devs.remove(&key);
+            } else {
+                devs.insert(key, dev);
+            }
+        }
+        true
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata
+    unsafe fn raw_input_data(
+        &self,
+        handle: u64,
+        command: u32,
+        data: *mut c_void,
+        size: *mut u32,
+        header: u32,
+    ) -> u32 {
+        if !raw_buffer_valid(size, 4)
+            || header != RAW_HEADER_SIZE
+            || !matches!(command, RID_INPUT | RID_HEADER)
+        {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return u32::MAX;
+        }
+        let synthetic;
+        let bytes = if self.active_windows().is_some() {
+            None
+        } else {
+            // Standalone test packets never enter a live session.
+            synthetic = self
+                .raw_input_packets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&handle)
+                .cloned();
+            synthetic.as_deref()
+        };
+        let Some(packet) = bytes.filter(|_| handle != 0) else {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return u32::MAX;
+        };
+        let len = if command == RID_HEADER {
+            packet.len().min(RAW_HEADER_SIZE as usize)
+        } else {
+            packet.len()
+        };
+        if data.is_null() {
+            // SAFETY: A size query provides a writable UINT and requires no input value.
+            unsafe { size.write_unaligned(len as u32) };
+            self.set_last_error(0);
+            return 0;
+        }
+        if !raw_buffer_valid(data, len) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return u32::MAX;
+        }
+        // SAFETY: The caller provides a readable and writable UINT for a data request.
+        let capacity = unsafe { size.replace(len as u32) } as usize;
+        if capacity < len {
+            self.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return u32::MAX;
+        }
+        // SAFETY: The caller provides capacity bytes separate from our packet snapshot.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), data.cast::<u8>(), len) };
+        self.set_last_error(0);
+        len as u32
+    }
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerrawinputdevices
 win64_abi_fn!(hle_register_raw_input_devices(
     p_raw_input_devices: *const c_void,
     ui_num_devices: u32,
     cb_size: u32,
 ) -> i32 {
-    let ctx = default_os_ext();
-    let ui = &ctx.engine_ui;
-    ui.record_call(
-        USER32_DLL,
-        "RegisterRawInputDevices",
-        HleCallDisposition::Handled,
-    );
-    if cb_size != 16
-        || ui_num_devices == 0
-        || ui_num_devices > 256
-        || !is_valid_guest_ptr(p_raw_input_devices)
+    let ui = &default_os_ext().engine_ui;
+    ui.record_call(USER32_DLL, "RegisterRawInputDevices", HleCallDisposition::Handled);
+    if cb_size != 16 || !(1..=256).contains(&ui_num_devices)
+        || !raw_buffer_valid(p_raw_input_devices, ui_num_devices as usize * 16)
     {
         ui.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let base = p_raw_input_devices.cast::<u8>();
-    let mut devs = ui
-        .raw_input_devices
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for idx in 0..ui_num_devices as usize {
-        let entry = unsafe { base.add(idx * 16) };
-        let usage_page = unsafe { u16::from_le_bytes([*entry, *entry.add(1)]) };
-        let usage = unsafe { u16::from_le_bytes([*entry.add(2), *entry.add(3)]) };
-        let flags = unsafe { std::ptr::read_unaligned(entry.add(4).cast::<u32>()) };
-        let hwnd_target = unsafe { std::ptr::read_unaligned(entry.add(8).cast::<u64>()) };
-        if (flags & RIDEV_REMOVE) != 0 {
-            devs.remove(&(usage_page, usage));
-        } else {
-            devs.insert(
-                (usage_page, usage),
-                RawInputReg {
-                    flags,
-                    hwnd_target,
-                },
-            );
-        }
+    let base = p_raw_input_devices.cast::<RawInputReg>();
+    let updates: Vec<_> = (0..ui_num_devices as usize).map(|i| {
+        // SAFETY: The caller supplies ui_num_devices 16-byte records, aligned to DWORD only.
+        unsafe { base.add(i).read_unaligned() }
+    }).collect();
+    if !ui.register_raw_devices(&updates) {
+        ui.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
     }
     ui.set_last_error(0);
     1
@@ -1353,49 +1491,10 @@ win64_abi_fn!(hle_get_raw_input_data(
     pcb_size: *mut u32,
     cb_size_header: u32,
 ) -> u32 {
-    let ctx = default_os_ext();
-    let ui = &ctx.engine_ui;
+    let ui = &default_os_ext().engine_ui;
     ui.record_call(USER32_DLL, "GetRawInputData", HleCallDisposition::Handled);
-    if !is_valid_guest_ptr(pcb_size)
-        || cb_size_header != 24
-        || (ui_command != RID_INPUT && ui_command != RID_HEADER)
-    {
-        ui.set_last_error(ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    }
-    if h_raw_input.is_null() {
-        ui.set_last_error(ERROR_INVALID_HANDLE);
-        return u32::MAX;
-    }
-    let pkts = ui
-        .raw_input_packets
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(pkt) = pkts.get(&(h_raw_input as usize as u64)) else {
-        ui.set_last_error(ERROR_INVALID_HANDLE);
-        return u32::MAX;
-    };
-    let needed = if ui_command == RID_HEADER {
-        24u32.min(pkt.len() as u32)
-    } else {
-        pkt.len() as u32
-    };
-    if p_data.is_null() {
-        unsafe { std::ptr::write_unaligned(pcb_size, needed) };
-        ui.set_last_error(0);
-        return 0;
-    }
-    let cap = unsafe { std::ptr::read_unaligned(pcb_size) };
-    unsafe { std::ptr::write_unaligned(pcb_size, needed) };
-    if !is_valid_guest_ptr(p_data) || cap < needed {
-        ui.set_last_error(ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(pkt.as_ptr(), p_data.cast::<u8>(), needed as usize);
-    }
-    ui.set_last_error(0);
-    needed
+    // SAFETY: The Win64 caller supplies a size pointer and an optional output buffer.
+    unsafe { ui.raw_input_data(h_raw_input as u64, ui_command, p_data, pcb_size, cb_size_header) }
 });
 
 win64_abi_fn!(hle_client_to_screen(hwnd: *mut c_void, lp_point: *mut [i32; 2]) -> i32 {
@@ -2523,7 +2622,102 @@ mod tests {
     }
 
     #[test]
+    fn raw_input_registration_validates_the_whole_batch_before_commit() {
+        let ui = EngineUiSysState::new();
+        let windows = Arc::new(WindowRuntime::new());
+        let target = windows
+            .create_window_ex(true, Default::default(), &ui.active_recorder())
+            .unwrap();
+        ui.attach_windows(Arc::clone(&windows));
+        let mouse = |flags, hwnd_target| RawInputReg {
+            page: 1,
+            usage: 2,
+            flags,
+            hwnd_target,
+        };
+        let keyboard = RawInputReg {
+            usage: 6,
+            ..mouse(0, 0)
+        };
+        let chosen = mouse(RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE, target);
+        assert!(ui.register_raw_devices(&[keyboard, mouse(0, 0), chosen]));
+        for invalid in [
+            mouse(RIDEV_REMOVE, target),
+            mouse(RIDEV_REMOVE | RIDEV_NOLEGACY, 0),
+            mouse(0x10, 0),
+            mouse(0x20, 0),
+            mouse(RIDEV_CAPTUREMOUSE, 0),
+            mouse(RIDEV_INPUTSINK, 0),
+            mouse(RIDEV_EXINPUTSINK, 0),
+            mouse(RIDEV_INPUTSINK | RIDEV_EXINPUTSINK, target),
+            mouse(0x8000, 0),
+            mouse(0, target + 1),
+        ] {
+            assert!(!ui.register_raw_devices(&[mouse(RIDEV_REMOVE, 0), invalid]));
+            let devices = ui.raw_input_devices.lock().unwrap();
+            assert_eq!(devices[&(1, 2)], chosen);
+            assert_eq!(devices[&(1, 6)], keyboard);
+        }
+        for flags in [RIDEV_INPUTSINK, RIDEV_EXINPUTSINK, RIDEV_DEVNOTIFY] {
+            assert!(ui.register_raw_devices(&[mouse(flags, target)]));
+        }
+        assert!(windows.destroy_window(target, &ui.active_recorder()));
+        assert!(!ui.register_raw_devices(&[mouse(0, target)]));
+        assert!(ui.register_raw_devices(&[mouse(RIDEV_REMOVE, 0)]));
+        assert_eq!(ui.registered_raw_input_count(), 1);
+        assert!(ui.register_raw_devices(&[mouse(0, 0)]));
+        ui.detach_runtime_hooks();
+        ui.attach_windows(Arc::new(WindowRuntime::new()));
+        assert_eq!(ui.registered_raw_input_count(), 0);
+    }
+
+    #[test]
+    fn raw_input_data_retries_preserve_guards_and_reject_stale_handles() {
+        let ui = EngineUiSysState::new();
+        ui.push_raw_input_packet(7, vec![0x21; 48]);
+        let mut size = 0;
+        let mut out = [u64::MAX; 8];
+        let null = std::ptr::null_mut();
+        // SAFETY: size points to a UINT. data points at six writable words plus a guard.
+        unsafe {
+            for (command, len) in [(RID_HEADER, 24), (RID_INPUT, 48), (RID_INPUT, 48)] {
+                assert_eq!(ui.raw_input_data(7, command, null, &mut size, 24), 0);
+                assert_eq!(size, len);
+                out.fill(u64::MAX);
+                let data = out[1..].as_mut_ptr().cast();
+                size -= 1;
+                assert_eq!(ui.raw_input_data(7, command, data, &mut size, 24), u32::MAX);
+                assert_eq!(ui.last_error(), ERROR_INSUFFICIENT_BUFFER);
+                assert_eq!(size, len);
+                assert_eq!(out, [u64::MAX; 8]);
+                assert_eq!(ui.raw_input_data(7, command, data, &mut size, 24), len);
+                assert_eq!(size, len);
+                assert_eq!(ui.last_error(), 0);
+                let mut expected = [u64::MAX; 8];
+                expected[1..=len as usize / 8].fill(0x2121_2121_2121_2121);
+                assert_eq!(out, expected);
+            }
+            for (command, header) in [(0, 24), (RID_INPUT, 16)] {
+                assert_eq!(
+                    ui.raw_input_data(7, command, null, &mut size, header),
+                    u32::MAX
+                );
+                assert_eq!(ui.last_error(), ERROR_INVALID_PARAMETER);
+            }
+            ui.attach_windows(Arc::new(WindowRuntime::new()));
+            for handle in [0, 7, 9] {
+                assert_eq!(
+                    ui.raw_input_data(handle, RID_INPUT, null, &mut size, 24),
+                    u32::MAX
+                );
+                assert_eq!(ui.last_error(), ERROR_INVALID_HANDLE);
+            }
+        }
+    }
+
+    #[test]
     fn monitor_info_enum_dpi_dwm_and_user32_window_helpers() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mon_from_win: abi_fn!(fn(*mut c_void, u32) -> *mut c_void) = unsafe {
             std::mem::transmute(
                 lookup_win64_os_export("user32.dll", "MonitorFromWindow").unwrap() as usize,
@@ -2693,10 +2887,8 @@ mod tests {
                 lookup_win64_os_export("user32.dll", "GetRawInputData").unwrap() as usize,
             )
         };
-        let mut rid = [0u8; 16];
-        rid[0..2].copy_from_slice(&1u16.to_le_bytes()); // Generic Desktop
-        rid[2..4].copy_from_slice(&2u16.to_le_bytes()); // Mouse
-        rid[8..16].copy_from_slice(&(fake_hwnd as usize as u64).to_le_bytes());
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice
+        let rid = [0x0002_0001_u64, fake_hwnd as u64]; // Generic Desktop, Mouse, flags 0
         assert_eq!(unsafe { reg_raw(rid.as_ptr().cast(), 1, 16) }, 1);
         assert_eq!(unsafe { reg_raw(rid.as_ptr().cast(), 1, 8) }, 0);
 
@@ -2717,7 +2909,7 @@ mod tests {
             0
         );
         assert_eq!(cb, 48);
-        let mut raw_buf = [0u8; 48];
+        let mut raw_buf = [0u32; 12];
         assert_eq!(
             unsafe {
                 get_raw(
@@ -2730,7 +2922,7 @@ mod tests {
             },
             48
         );
-        assert_eq!(raw_buf[0], 0x11);
+        assert_eq!(raw_buf[0], 0x1111_1111);
 
         let cts: abi_fn!(fn(*mut c_void, *mut [i32; 2]) -> i32) = unsafe {
             std::mem::transmute(
