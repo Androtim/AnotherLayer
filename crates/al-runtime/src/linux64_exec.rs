@@ -11253,6 +11253,9 @@ unsafe fn create_window_common(
     raw_name_ptr: u64,
     raw_class_ptr: u64,
 ) -> *mut c_void {
+    if !GuestThreadGuard::owns(&env.input_runtime) {
+        return ptr::null_mut();
+    }
     let (class_name, wndproc) = match class_key_or_atom {
         Ok(name) => {
             let wp = env
@@ -11529,7 +11532,9 @@ unsafe extern "win64" fn hle_is_window(hwnd: *mut c_void) -> i32 {
 }
 
 unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
+    let Some(env) =
+        LinuxExecEnv::get_env().filter(|env| GuestThreadGuard::owns(&env.input_runtime))
+    else {
         return 0;
     };
     let h = hwnd as usize as u64;
@@ -12022,6 +12027,9 @@ unsafe extern "win64" fn hle_set_window_pos(
     cy: i32,
     flags: u32,
 ) -> i32 {
+    if LinuxExecEnv::get_env().is_some_and(|env| !GuestThreadGuard::owns(&env.input_runtime)) {
+        return 0;
+    }
     let h = hwnd as usize as u64;
     al_hle::win64_os_ext::default_os_ext()
         .godot_batch3
@@ -12040,15 +12048,16 @@ unsafe extern "win64" fn hle_set_window_pos(
     1
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-movewindow
 unsafe extern "win64" fn hle_move_window(
     hwnd: *mut c_void,
-    _x: i32,
-    _y: i32,
+    x: i32,
+    y: i32,
     w: i32,
     h: i32,
     _repaint: i32,
 ) -> i32 {
-    hle_set_window_pos(hwnd, ptr::null_mut(), 0, 0, w, h, 0)
+    hle_set_window_pos(hwnd, ptr::null_mut(), x, y, w, h, 0)
 }
 
 unsafe extern "win64" fn hle_get_async_key_state(vkey: i32) -> i16 {
