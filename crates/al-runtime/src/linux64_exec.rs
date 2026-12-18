@@ -622,6 +622,7 @@ struct CrtDataExports {
     _lconv_dot: Pin<Box<[u8]>>,
     _lconv_empty: Pin<Box<[u8]>>,
     lconv_buf: Pin<Box<[usize; 14]>>,
+    mb_cur_max: Box<i32>,
 }
 
 const HEAP_ALLOC_SHARDS: usize = 64;
@@ -16082,6 +16083,7 @@ fn build_crt_data(init: &CrtDataInit<'_>) -> CrtDataExports {
         _lconv_dot: lconv_dot,
         _lconv_empty: lconv_empty,
         lconv_buf,
+        mb_cur_max: Box::new(1),
     }
 }
 
@@ -18912,6 +18914,7 @@ pub(super) fn run_native_linux64(
             os_ext.cli_batch8_ext.reset();
             os_ext.cli_batch9_ext.reset();
             os_ext.cli_batch10_ext.reset();
+            os_ext.cli_batch11_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -18930,6 +18933,7 @@ pub(super) fn run_native_linux64(
     os_ext.cli_batch8_ext.reset();
     os_ext.cli_batch9_ext.reset();
     os_ext.cli_batch10_ext.reset();
+    os_ext.cli_batch11_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));

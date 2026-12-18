@@ -7505,8 +7505,7 @@ fn linux64_cli_batch8_hooks_stack_alloc_and_pipes() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn entry165_cli_batch10_hle_catalog_resolves_all_exports_and_thunks() {
+fn assert_hle_catalog_resolves(symbols: &[(&str, &str)]) {
     let mut seen = BTreeSet::new();
     for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
         assert!(
@@ -7515,15 +7514,6 @@ fn entry165_cli_batch10_hle_catalog_resolves_all_exports_and_thunks() {
         );
     }
 
-    let symbols: &[(&str, &str)] = &[
-        ("advapi32.dll", "CredEnumerateW"),
-        ("propsys.dll", "InitPropVariantFromStringAsVector"),
-        ("kernel32.dll", "GetCurrentPackageFullName"),
-        ("kernel32.dll", "Thread32First"),
-        ("kernel32.dll", "Thread32Next"),
-        ("ntdll.dll", "RtlDosPathNameToNtPathName_U_WithStatus"),
-        ("ntdll.dll", "RtlFreeUnicodeString"),
-    ];
     let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
     let counter = AtomicU64::new(0);
     for &(dll, sym) in symbols {
@@ -7539,4 +7529,34 @@ fn entry165_cli_batch10_hle_catalog_resolves_all_exports_and_thunks() {
         );
     }
     arena.finalize_rx().expect("finalize RX");
+}
+
+#[test]
+fn entry165_cli_batch10_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("advapi32.dll", "CredEnumerateW"),
+        ("propsys.dll", "InitPropVariantFromStringAsVector"),
+        ("kernel32.dll", "GetCurrentPackageFullName"),
+        ("kernel32.dll", "Thread32First"),
+        ("kernel32.dll", "Thread32Next"),
+        ("ntdll.dll", "RtlDosPathNameToNtPathName_U_WithStatus"),
+        ("ntdll.dll", "RtlFreeUnicodeString"),
+    ]);
+}
+
+#[test]
+fn entry168_cli_batch11_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("kernel32.dll", "ReadConsoleOutputW"),
+        ("kernel32.dll", "WriteConsoleOutputW"),
+        ("kernel32.dll", "ReadConsoleInputA"),
+        ("pdh.dll", "PdhEnumObjectsA"),
+        ("shlwapi.dll", "AssocQueryStringW"),
+        ("ws2_32.dll", "WSAStringToAddressA"),
+        ("ntdll.dll", "wcscat"),
+        ("ucrtbase.dll", "lrint"),
+        ("ucrtbase.dll", "scalbn"),
+        ("msvcrt.dll", "__dllonexit"),
+        ("msvcrt.dll", "__lconv_init"),
+    ]);
 }

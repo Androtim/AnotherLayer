@@ -1,0 +1,163 @@
+{
+  "entry": 168,
+  "date": "2026-12-18",
+  "milestone": "M13",
+  "branch": "entry168-m13-mfplat-ebml-cli11",
+  "base_commit": "3660dec",
+  "title": "Matroska/WebM EBML Demuxer (IMFSourceReader Phase 3) & CLI Batch 11 (69+ Live Linux Binaries)",
+  "summary": "Implemented a pure-Rust, zero-dependency Matroska (.mkv) and WebM (.webm) EBML container demuxer in crates/al-hle/src/mfplat_ebml.rs and wired it into IMFSourceReader alongside RIFF/WAVE, MP4, and Y4M. Added cli_batch11_ext.rs (closing 11 missing Win64 HLE exports across kernel32, pdh, shlwapi, ws2_32, ntdll, msvcrt, and ucrtbase plus __mb_cur_max CRT data export) and verified 12 new unmodified MIT/Apache-2.0/BSD-2-Clause Win64 CLI binaries running live natively on Linux (69+ total, 0 W^X violations, 0 HLE errors).",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/mfplat_ebml.rs, crates/al-hle/src/mfplat_com.rs, crates/al-hle/src/lib.rs",
+      "description": "Added pure-Rust EBML VINT decoder (ID/size plus unknown-size Segment and Cluster support), Info (TimestampScale, Duration), Tracks (TrackNumber, TrackType, CodecID, CodecPrivate, Audio/Video settings), Cluster (Timestamp, SimpleBlock, BlockGroup/Block, none/Xiph/fixed/EBML lacing), seeking in 100ns units, uncompressed A_PCM/INT/LIT and A_PCM/FLOAT/IEEE PCM extraction, compressed codec passthrough (V_VP9, V_VP8, V_AV1, V_MPEG4/ISO/AVC, V_MPEGH/ISO/HEVC, A_OPUS, A_VORBIS, A_FLAC, A_AAC) with MF_E_TOPO_CODEC_NOT_FOUND on decode requests, and VfsRouter sandboxed URL opening."
+    },
+    {
+      "area": "crates/al-hle/src/win64_os_ext/{cli_batch11_ext.rs,mod.rs}, crates/al-runtime/src/{external_exec.rs,linux64_exec.rs,linux64_exec/symbol_table.rs,linux64_exec/tests.rs}",
+      "description": "Added cli_batch11_ext closing ReadConsoleOutputW, WriteConsoleOutputW, ReadConsoleInputA, PdhEnumObjectsA, AssocQueryStringW, WSAStringToAddressA, wcscat, lrint, scalbn, __dllonexit, __lconv_init, and __mb_cur_max CRT data export, registered in PRE_EMIT_HLE_CATALOG and verified with unit and thunk tests."
+    }
+  ],
+  "cli_batch11_live_linux": {
+    "previous_live_count": "57+",
+    "newly_verified_count": 12,
+    "total_live_count": "69+",
+    "binaries": [
+      {
+        "name": "zola.exe",
+        "version": "0.23.6",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 539.90
+      },
+      {
+        "name": "dprint.exe",
+        "version": "0.67.1",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 521.60
+      },
+      {
+        "name": "zoxide.exe",
+        "version": "0.11.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 30.71
+      },
+      {
+        "name": "hexyl.exe",
+        "version": "0.17.0",
+        "license": "MIT OR Apache-2.0",
+        "args": "--color=never sample.txt",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 36.37
+      },
+      {
+        "name": "grex.exe",
+        "version": "1.4.6",
+        "license": "Apache-2.0",
+        "args": "abc abd abef",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 46.19
+      },
+      {
+        "name": "typos.exe",
+        "version": "1.53.0",
+        "license": "MIT OR Apache-2.0",
+        "args": "sample.txt",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 388.26
+      },
+      {
+        "name": "sd.exe",
+        "version": "1.1.0",
+        "license": "MIT",
+        "args": "foo baz sample.txt",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 59.66
+      },
+      {
+        "name": "jj.exe",
+        "version": "0.48.0",
+        "license": "Apache-2.0",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 488.68
+      },
+      {
+        "name": "mlr.exe",
+        "version": "6.24.0",
+        "license": "BSD-2-Clause",
+        "args": "--icsv --ojson cat sample.csv",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 214.54
+      },
+      {
+        "name": "tree-sitter.exe",
+        "version": "0.27.3",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 151.90
+      },
+      {
+        "name": "ast-grep.exe",
+        "version": "0.51.4",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 263.27
+      },
+      {
+        "name": "atuin.exe",
+        "version": "18.29.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 1050.31
+      }
+    ]
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "374 passed, 0 failed",
+      "test_al_runtime_lib": "58 passed, 0 failed, 1 ignored",
+      "xtask_policy": "PASS",
+      "xtask_devlog_check": "PASS"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "409 passed, 0 failed",
+      "test_al_runtime_lib": "125 passed, 0 failed, 2 ignored",
+      "live_cli11_binaries": "12/12 exit_code=0, wx_violations=0, hle_errors=0"
+    }
+  }
+}

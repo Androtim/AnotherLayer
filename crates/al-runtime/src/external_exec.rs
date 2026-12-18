@@ -935,6 +935,7 @@ fn is_known_crt_data_export(canonical_dll: &str, sym_name: &str) -> bool {
             | "_dstbias"
             | "_timezone"
             | "_tzname"
+            | "__mb_cur_max"
     )
 }
 

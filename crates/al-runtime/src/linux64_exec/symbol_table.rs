@@ -22,6 +22,7 @@ pub(super) fn hle_crt_data_addr_for(env: &LinuxExecEnv, sym_name: &str) -> Optio
         "_dstbias" => (&raw const *env.crt_data.dstbias) as usize,
         "_timezone" => (&raw const *env.crt_data.timezone) as usize,
         "_tzname" => env.crt_data.tzname.as_ptr() as usize,
+        "__mb_cur_max" => (&raw const *env.crt_data.mb_cur_max) as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -2703,4 +2704,16 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "Thread32Next"),
     ("ntdll.dll", "RtlDosPathNameToNtPathName_U_WithStatus"),
     ("ntdll.dll", "RtlFreeUnicodeString"),
+    // Entry #168: cli_batch11_ext (jj, dprint, atuin, eza, tree-sitter, zola, zoxide, hexyl, grex, typos, sd, mlr, ast-grep)
+    ("kernel32.dll", "ReadConsoleOutputW"),
+    ("kernel32.dll", "WriteConsoleOutputW"),
+    ("kernel32.dll", "ReadConsoleInputA"),
+    ("pdh.dll", "PdhEnumObjectsA"),
+    ("shlwapi.dll", "AssocQueryStringW"),
+    ("ws2_32.dll", "WSAStringToAddressA"),
+    ("ntdll.dll", "wcscat"),
+    ("ucrtbase.dll", "lrint"),
+    ("ucrtbase.dll", "scalbn"),
+    ("msvcrt.dll", "__dllonexit"),
+    ("msvcrt.dll", "__lconv_init"),
 ];

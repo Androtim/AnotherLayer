@@ -2264,7 +2264,6 @@ fn is_compressed_media_signature(bytes: &[u8]) -> bool {
     if bytes.len() >= 4
         && (&bytes[0..4] == b"OggS"
             || &bytes[0..4] == b"fLaC"
-            || bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
             || bytes[0..4] == [0x30, 0x26, 0xB2, 0x75]
             || bytes[0..4] == [0x00, 0x00, 0x00, 0x01])
     {
@@ -2287,6 +2286,7 @@ enum ParsedMediaSource {
     Wav(ParsedWavPcm),
     Mp4(crate::mfplat_demux::ParsedMp4),
     Y4m(crate::mfplat_demux::ParsedY4m),
+    Ebml(crate::mfplat_ebml::ParsedEbml),
 }
 
 fn parse_guid_le(slice: &[u8]) -> Guid {
@@ -2426,6 +2426,10 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
         return crate::mfplat_demux::parse_y4m(bytes).map(ParsedMediaSource::Y4m);
     }
 
+    if crate::mfplat_ebml::is_ebml_bytes(bytes) {
+        return crate::mfplat_ebml::parse_ebml(bytes).map(ParsedMediaSource::Ebml);
+    }
+
     if is_compressed_media_signature(bytes) {
         return Err(MF_E_TOPO_CODEC_NOT_FOUND);
     }
@@ -2467,6 +2471,15 @@ impl MfSourceReaderState {
                 chunk_frames: 1,
             }],
             ParsedMediaSource::Mp4(mp4) => mp4
+                .streams
+                .iter()
+                .map(|_| StreamCursor {
+                    selected: true,
+                    cursor: 0,
+                    chunk_frames: 1,
+                })
+                .collect(),
+            ParsedMediaSource::Ebml(ebml) => ebml
                 .streams
                 .iter()
                 .map(|_| StreamCursor {
@@ -2517,6 +2530,24 @@ impl MfSourceReaderState {
                     Err(MF_E_INVALIDSTREAMNUMBER)
                 }
             }
+            ParsedMediaSource::Ebml(ebml) => {
+                if dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
+                    ebml.streams
+                        .iter()
+                        .position(crate::mfplat_ebml::EbmlStreamInfo::is_audio)
+                        .ok_or(MF_E_INVALIDSTREAMNUMBER)
+                } else if dw_stream_index == MF_SOURCE_READER_FIRST_VIDEO_STREAM {
+                    ebml.streams
+                        .iter()
+                        .position(crate::mfplat_ebml::EbmlStreamInfo::is_video)
+                        .ok_or(MF_E_INVALIDSTREAMNUMBER)
+                } else if let Some(stream) = ebml.streams.get(dw_stream_index as usize) {
+                    let _ = stream;
+                    Ok(dw_stream_index as usize)
+                } else {
+                    Err(MF_E_INVALIDSTREAMNUMBER)
+                }
+            }
         }
     }
 
@@ -2525,6 +2556,7 @@ impl MfSourceReaderState {
             ParsedMediaSource::Wav(wav) => wav.duration_100ns(),
             ParsedMediaSource::Y4m(y4m) => y4m.duration_100ns(),
             ParsedMediaSource::Mp4(mp4) => mp4.movie_duration_100ns,
+            ParsedMediaSource::Ebml(ebml) => ebml.duration_100ns,
         }
     }
 
@@ -2540,6 +2572,14 @@ impl MfSourceReaderState {
                     mp4.movie_duration_100ns
                 }
             }
+            ParsedMediaSource::Ebml(ebml) => {
+                let dur = ebml.streams[stream_idx].duration_100ns();
+                if dur > 0 {
+                    dur
+                } else {
+                    ebml.duration_100ns
+                }
+            }
         }
     }
 
@@ -2549,6 +2589,7 @@ impl MfSourceReaderState {
             ParsedMediaSource::Wav(wav) => wav.populate_media_type(&store),
             ParsedMediaSource::Y4m(y4m) => y4m.populate_media_type(&store),
             ParsedMediaSource::Mp4(mp4) => mp4.streams[stream_idx].populate_media_type(&store),
+            ParsedMediaSource::Ebml(ebml) => ebml.streams[stream_idx].populate_media_type(&store),
         };
         if hr != S_OK {
             return Err(hr);
@@ -2648,6 +2689,54 @@ impl MfSourceReaderState {
                 }
                 S_OK
             }
+            ParsedMediaSource::Ebml(ebml) => {
+                let stream = &ebml.streams[stream_idx];
+                if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+                    if major != stream.major_type() {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                if let Ok(subtype) = store.get_guid(MF_MT_SUBTYPE) {
+                    if subtype != stream.subtype() {
+                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                    }
+                }
+                match *stream {
+                    crate::mfplat_ebml::EbmlStreamInfo::Video { width, height, .. } => {
+                        if let Ok(sz) = store.get_u64(MF_MT_FRAME_SIZE) {
+                            let expected = (u64::from(width) << 32) | u64::from(height);
+                            if sz != expected {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                    }
+                    crate::mfplat_ebml::EbmlStreamInfo::Audio {
+                        channels,
+                        sample_rate,
+                        bits_per_sample,
+                        ..
+                    } => {
+                        if let Ok(ch) = store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
+                            if ch != u32::from(channels) {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                        if let Ok(rate) = store.get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND) {
+                            if rate != sample_rate {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                        if bits_per_sample > 0 {
+                            if let Ok(bits) = store.get_u32(MF_MT_AUDIO_BITS_PER_SAMPLE) {
+                                if bits != u32::from(bits_per_sample) {
+                                    return MF_E_INVALIDMEDIATYPE;
+                                }
+                            }
+                        }
+                    }
+                }
+                S_OK
+            }
         }
     }
 
@@ -2699,6 +2788,25 @@ impl MfSourceReaderState {
                     guard.streams[idx].cursor = target;
                 }
             }
+            ParsedMediaSource::Ebml(ebml) => {
+                for (idx, stream) in ebml.streams.iter().enumerate() {
+                    let samples = stream.samples();
+                    let dur = self.stream_duration_100ns(idx);
+                    let target = if samples.is_empty() || (dur > 0 && (pos_100ns as u64) >= dur) {
+                        samples.len()
+                    } else if pos_100ns == 0 {
+                        0
+                    } else {
+                        samples
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, s)| s.is_keyframe && s.timestamp_100ns <= pos_100ns)
+                            .map_or(0, |(i, _)| i)
+                    };
+                    guard.streams[idx].cursor = target;
+                }
+            }
         }
     }
 
@@ -2719,6 +2827,10 @@ impl MfSourceReaderState {
                 }
             }
             ParsedMediaSource::Mp4(mp4) => mp4.streams[stream_idx]
+                .samples()
+                .get(cursor)
+                .map(|s| s.timestamp_100ns),
+            ParsedMediaSource::Ebml(ebml) => ebml.streams[stream_idx]
                 .samples()
                 .get(cursor)
                 .map(|s| s.timestamp_100ns),
@@ -4782,6 +4894,16 @@ unsafe fn mf_sr_read_sample_impl(
             let smp = mp4.streams[stream_idx].samples()[cursor];
             (
                 &mp4.data[smp.offset..smp.offset + smp.size],
+                smp.timestamp_100ns,
+                smp.duration_100ns,
+                Some(smp.is_keyframe),
+                cursor + 1,
+            )
+        }
+        ParsedMediaSource::Ebml(ebml) => {
+            let smp = ebml.streams[stream_idx].samples()[cursor];
+            (
+                &ebml.data[smp.offset..smp.offset + smp.size],
                 smp.timestamp_100ns,
                 smp.duration_100ns,
                 Some(smp.is_keyframe),
