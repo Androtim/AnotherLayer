@@ -1626,6 +1626,7 @@ mod tests {
 
     #[test]
     fn cli_batch4_volumes_disk_topology_ui_and_tcp_table_work() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         unsafe {
             let mut vol_buf = [0u16; 64];
             let h = hle_find_first_volume_w(vol_buf.as_mut_ptr(), vol_buf.len() as u32);
@@ -1734,6 +1735,7 @@ mod tests {
 
     #[test]
     fn cli_batch4_security_descriptor_acl_and_sid_round_trip() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         unsafe {
             let mut sd = [0u8; SD_ABS_LEN];
             assert_eq!(hle_initialize_security_descriptor(sd.as_mut_ptr(), 1), 1);

@@ -1511,6 +1511,7 @@ mod tests {
 
     #[test]
     fn console_scroll_job_objects_wer_priority_and_vch_roundtrip() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1645,6 +1646,7 @@ mod tests {
 
     #[test]
     fn crt_mkdir_chmod_utime64_xcpt_filter_and_getchar() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1712,6 +1714,7 @@ mod tests {
 
     #[test]
     fn process32_snapshot_and_wsa_enum_protocols() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

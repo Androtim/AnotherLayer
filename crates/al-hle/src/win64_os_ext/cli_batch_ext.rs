@@ -1898,6 +1898,7 @@ mod tests {
 
     #[test]
     fn sid_impersonation_and_access_check_flow() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1996,6 +1997,7 @@ mod tests {
 
     #[test]
     fn console_handles_and_buffers_behave_consistently() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

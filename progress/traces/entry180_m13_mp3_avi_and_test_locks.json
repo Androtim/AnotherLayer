@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "entry": 180,
+  "milestone": "M13",
+  "run_id": "entry180-m13-mp3-avi-and-test-locks",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry180-m13-mp3-avi-and-test-locks",
+  "base_commit": "cc113f9",
+  "summary": "Parallel test lock audit across cli_batch and Media Foundation tests, pure-Rust RIFF/AVI container demuxer in IMFSourceReader, and pure-Rust MPEG-1/2 Layer III (.mp3) decoder in IMFSourceReader and IMFTransform.",
+  "components": {
+    "parallel_test_lock_audit": {
+      "files": [
+        "crates/al-hle/src/win64_os_ext/cli_batch_ext.rs",
+        "crates/al-hle/src/win64_os_ext/cli_batch2_ext.rs",
+        "crates/al-hle/src/win64_os_ext/cli_batch4_ext.rs",
+        "crates/al-hle/src/win64_os_ext/cli_batch5_ext.rs",
+        "crates/al-hle/src/mfplat_com.rs"
+      ],
+      "details": [
+        "Acquired lock_global_os_ext_for_test() before local TEST_LOCK or MF_GLOBAL_TEST_LOCK in every test touching default_os_ext() or global Media Foundation entrypoints",
+        "Verified 3x parallel cli_batch runs on WSL Ubuntu (41/41 passed each run)"
+      ]
+    },
+    "mfplat_avi": {
+      "file": "crates/al-hle/src/mfplat_avi.rs",
+      "features": [
+        "Parses RIFF/AVI, LIST hdrl (avih, LIST strl with strh and strf BITMAPINFOHEADER/WAVEFORMATEX), LIST movi (00dc/00db/01wb and LIST rec), optional idx1 keyframe flags, and trailing RIFF/AVIX chunks",
+        "Reuses mfplat_adpcm for G.711 A-law/mu-law, MS-ADPCM, and IMA/DVI ADPCM audio streams with PCM16 and Float32 output",
+        "Passes through uncompressed PCM/Float audio and native video/compressed streams with 100ns keyframe-aware seeking and VfsRouter sandboxing"
+      ]
+    },
+    "mfplat_mp3": {
+      "file": "crates/al-hle/src/mfplat_mp3.rs",
+      "features": [
+        "Skips ID3v2 tags safely, strips ID3v1 trailers, parses Xing/Info/VBRI VBR headers and MPEG-1/2/2.5 Layer III frame headers",
+        "Pure-Rust Layer III decoder: bit reservoir, side info, MPEG-1/2 scalefactors, all 32 Huffman tables + count1 quads, requantization, MS/intensity stereo, short-block reorder, alias reduction, IMDCT 12/36 with overlap-add, and 32-band polyphase synthesis filterbank",
+        "Wired into IMFSourceReader (.mp3 detection + 100ns seeking with pre-roll + PCM16/Float32 output) and MFTEnumEx built-in CLSID_AL_MP3_DECODER_MFT IMFTransform"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "al_hle_lib_tests": { "passed": 423, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 63, "failed": 0, "ignored": 1 },
+      "xtask_policy": "pass",
+      "xtask_devlog_check": "pass"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "cli_batch_3x_parallel_runs": { "runs": 3, "passed_per_run": 41, "failed": 0 },
+      "al_hle_lib_tests": { "passed": 460, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 136, "failed": 0, "ignored": 2 }
+    }
+  }
+}

@@ -3302,6 +3302,7 @@ mod tests {
 
     #[test]
     fn date_time_and_cp_info_and_char_prev() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         let sys = SystemTime {
             w_year: 2026,
             w_month: 12,

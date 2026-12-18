@@ -30,6 +30,10 @@ use crate::mfplat_com::{
 use crate::mfplat_ebml::{
     MF_AUDIO_FORMAT_FLAC, MF_AUDIO_FORMAT_OPUS, MF_AUDIO_FORMAT_VORBIS, MF_VIDEO_FORMAT_VP80,
 };
+use crate::mfplat_mp3::{
+    encode_pcm_f64, skip_id3v2_tags, strip_id3v1_end, Mp3Decoder, Mp3FrameHeader, Mp3OutputFormat,
+    MF_AUDIO_FORMAT_MP3,
+};
 use crate::mfplat_ogg_flac::{
     decode_flac_frame, parse_flac, parse_flac_streaminfo, FlacStreamInfo, MF_VIDEO_FORMAT_THEORA,
 };
@@ -167,6 +171,14 @@ pub const CLSID_AL_FLAC_DECODER_MFT: Guid = Guid::new(
     0x464c,
     0x4143,
     [0x80, 0x00, 0x41, 0x4c, 0x46, 0x4c, 0x41, 0x01],
+);
+
+/// Built-in CLSID for AnotherLayer MP3 Audio Decoder MFT.
+pub const CLSID_AL_MP3_DECODER_MFT: Guid = Guid::new(
+    0x414c_4d46,
+    0x4d50,
+    0x3331,
+    [0x80, 0x00, 0x41, 0x4c, 0x4d, 0x50, 0x33, 0x01],
 );
 
 // MFT Enum Flags (`mfapi.h`).
@@ -660,6 +672,7 @@ fn convert_pcm_bytes(
 enum BuiltinMftKind {
     PcmConverter,
     FlacDecoder,
+    Mp3Decoder,
 }
 
 #[derive(Debug, Clone)]
@@ -689,6 +702,11 @@ const FLAC_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[MftRegisterTypeInfo {
     guid_subtype: MF_AUDIO_FORMAT_FLAC,
 }];
 
+const MP3_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[MftRegisterTypeInfo {
+    guid_major_type: MF_MEDIA_TYPE_AUDIO,
+    guid_subtype: MF_AUDIO_FORMAT_MP3,
+}];
+
 const BUILTIN_MFTS: &[RegisteredMftEntry] = &[
     RegisteredMftEntry {
         kind: BuiltinMftKind::PcmConverter,
@@ -706,6 +724,15 @@ const BUILTIN_MFTS: &[RegisteredMftEntry] = &[
         flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
         friendly_name: "AnotherLayer FLAC Audio Decoder MFT",
         input_types: FLAC_DEC_INPUT_TYPES,
+        output_types: PCM_MFT_TYPES,
+    },
+    RegisteredMftEntry {
+        kind: BuiltinMftKind::Mp3Decoder,
+        clsid: CLSID_AL_MP3_DECODER_MFT,
+        category: MFT_CATEGORY_AUDIO_DECODER,
+        flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
+        friendly_name: "AnotherLayer MP3 Audio Decoder MFT",
+        input_types: MP3_DEC_INPUT_TYPES,
         output_types: PCM_MFT_TYPES,
     },
 ];
@@ -809,6 +836,12 @@ struct FlacMftInputFormat {
     bits_per_sample: u16,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Mp3MftInputFormat {
+    channels: u16,
+    sample_rate: u32,
+}
+
 #[derive(Debug)]
 struct QueuedMftSample {
     bytes: Vec<u8>,
@@ -822,11 +855,14 @@ struct TransformInner {
     pcm_out: Option<PcmAudioFormat>,
     flac_in: Option<FlacMftInputFormat>,
     flac_out: Option<PcmAudioFormat>,
+    mp3_in: Option<Mp3MftInputFormat>,
+    mp3_out: Option<PcmAudioFormat>,
+    mp3_decoder: Mp3Decoder,
     queued: Option<QueuedMftSample>,
 }
 
 /// Thread-safe `IMFTransform` state supporting built-in PCM format conversion /
-/// resampling and native FLAC decoding.
+/// resampling, native FLAC decoding, and native MP3 decoding.
 #[derive(Debug)]
 pub struct MfTransformState {
     kind: BuiltinMftKind,
@@ -849,6 +885,9 @@ impl MfTransformState {
                 pcm_out: None,
                 flac_in: None,
                 flac_out: None,
+                mp3_in: None,
+                mp3_out: None,
+                mp3_decoder: Mp3Decoder::new(),
                 queued: None,
             }),
             tracker,
@@ -864,7 +903,85 @@ impl MfTransformState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.queued = None;
+        guard.mp3_decoder.reset();
     }
+}
+
+fn parse_mp3_input_media_type(store: &MfAttributesStore) -> Result<Mp3MftInputFormat, i32> {
+    let major = store
+        .get_guid(MF_MT_MAJOR_TYPE)
+        .map_err(|_| MF_E_INVALIDMEDIATYPE)?;
+    if major != MF_MEDIA_TYPE_AUDIO {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let subtype = store
+        .get_guid(MF_MT_SUBTYPE)
+        .map_err(|_| MF_E_INVALIDMEDIATYPE)?;
+    if subtype != MF_AUDIO_FORMAT_MP3 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let channels = match store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
+        Ok(c) => u16::try_from(c).map_err(|_| MF_E_INVALIDMEDIATYPE)?,
+        Err(_) => 2,
+    };
+    let sample_rate = store
+        .get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND)
+        .unwrap_or(44_100);
+    if !matches!(channels, 1 | 2) || sample_rate == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    Ok(Mp3MftInputFormat {
+        channels,
+        sample_rate,
+    })
+}
+
+fn decode_mp3_bytes_to_pcm(
+    bytes: &[u8],
+    dec: &mut Mp3Decoder,
+    in_fmt: Mp3MftInputFormat,
+    out_fmt: PcmAudioFormat,
+) -> Result<(Vec<u8>, i64), i32> {
+    let start = skip_id3v2_tags(bytes);
+    let end = strip_id3v1_end(bytes, start);
+    let mut pos = start;
+    let mut all_f64: Vec<f64> = Vec::new();
+    let mut total_dur = 0i64;
+    let mut dec_ch = in_fmt.channels;
+    let mut dec_rate = in_fmt.sample_rate;
+
+    while pos.saturating_add(4) <= end {
+        if bytes[pos] == 0xFF && (bytes[pos + 1] & 0xE0) == 0xE0 {
+            if let Some(hdr) = Mp3FrameHeader::parse(&bytes[pos..end]) {
+                let frame_end = pos.saturating_add(hdr.frame_bytes);
+                if frame_end <= end {
+                    let (_, samples) = dec.decode_frame_f64(&bytes[pos..frame_end])?;
+                    dec_ch = hdr.channels;
+                    dec_rate = hdr.sample_rate;
+                    all_f64.extend_from_slice(&samples);
+                    let dur = ((hdr.samples_per_frame as u128 * 10_000_000u128)
+                        / u128::from(hdr.sample_rate)) as i64;
+                    total_dur = total_dur.saturating_add(dur);
+                    pos = frame_end;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    if all_f64.is_empty() {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
+
+    let raw_i16 = encode_pcm_f64(&all_f64, Mp3OutputFormat::Pcm16);
+    let src_fmt = PcmAudioFormat {
+        encoding: PcmSampleEncoding::I16,
+        channels: dec_ch,
+        sample_rate: dec_rate,
+    };
+    let converted = convert_pcm_bytes(&raw_i16, src_fmt, out_fmt)?;
+    Ok((converted, total_dur))
 }
 
 fn parse_flac_input_media_type(store: &MfAttributesStore) -> Result<FlacMftInputFormat, i32> {
@@ -1644,6 +1761,20 @@ unsafe fn mf_mft_get_input_available_type_impl(
                 }
             }
         }
+        BuiltinMftKind::Mp3Decoder => {
+            if dw_type_index != 0 {
+                return MF_E_NO_MORE_TYPES;
+            }
+            for hr in [
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO),
+                store.set_guid(MF_MT_SUBTYPE, MF_AUDIO_FORMAT_MP3),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ] {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -1712,6 +1843,42 @@ unsafe fn mf_mft_get_output_available_type_impl(
                 return hr;
             }
         }
+        BuiltinMftKind::Mp3Decoder => {
+            let mp3_in = {
+                let guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.mp3_in
+            };
+            let Some(in_fmt) = mp3_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            let candidates = [
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::I16,
+                    channels: in_fmt.channels,
+                    sample_rate: in_fmt.sample_rate,
+                },
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::F32,
+                    channels: in_fmt.channels,
+                    sample_rate: in_fmt.sample_rate,
+                },
+                PcmAudioFormat {
+                    encoding: PcmSampleEncoding::I32,
+                    channels: in_fmt.channels,
+                    sample_rate: in_fmt.sample_rate,
+                },
+            ];
+            let Some(&fmt) = candidates.get(dw_type_index as usize) else {
+                return MF_E_NO_MORE_TYPES;
+            };
+            let hr = fmt.populate_media_type(&store);
+            if hr != S_OK {
+                return hr;
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -1739,6 +1906,8 @@ unsafe fn mf_mft_set_input_type_impl(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.pcm_in = None;
             guard.flac_in = None;
+            guard.mp3_in = None;
+            guard.mp3_decoder.reset();
             guard.queued = None;
         }
         return S_OK;
@@ -1774,6 +1943,20 @@ unsafe fn mf_mft_set_input_type_impl(
                     .flac_in = Some(fmt);
             }
         }
+        BuiltinMftKind::Mp3Decoder => {
+            let fmt = match parse_mp3_input_media_type(store) {
+                Ok(f) => f,
+                Err(hr) => return hr,
+            };
+            if !test_only {
+                let mut guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.mp3_in = Some(fmt);
+                guard.mp3_decoder.reset();
+            }
+        }
     }
     S_OK
 }
@@ -1799,6 +1982,7 @@ unsafe fn mf_mft_set_output_type_impl(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.pcm_out = None;
             guard.flac_out = None;
+            guard.mp3_out = None;
         }
         return S_OK;
     }
@@ -1831,6 +2015,17 @@ unsafe fn mf_mft_set_output_type_impl(
             }
             if !test_only {
                 guard.flac_out = Some(fmt);
+            }
+        }
+        BuiltinMftKind::Mp3Decoder => {
+            let Some(in_fmt) = &guard.mp3_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            if fmt.channels != in_fmt.channels || fmt.sample_rate != in_fmt.sample_rate {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+            if !test_only {
+                guard.mp3_out = Some(fmt);
             }
         }
     }
@@ -1883,6 +2078,22 @@ unsafe fn mf_mft_get_input_current_type_impl(
                 }
             }
         }
+        BuiltinMftKind::Mp3Decoder => {
+            let Some(fmt) = &guard.mp3_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            for hr in [
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO),
+                store.set_guid(MF_MT_SUBTYPE, MF_AUDIO_FORMAT_MP3),
+                store.set_u32(MF_MT_AUDIO_NUM_CHANNELS, u32::from(fmt.channels)),
+                store.set_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND, fmt.sample_rate),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ] {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -1911,6 +2122,7 @@ unsafe fn mf_mft_get_output_current_type_impl(
         match mft.kind {
             BuiltinMftKind::PcmConverter => guard.pcm_out,
             BuiltinMftKind::FlacDecoder => guard.flac_out,
+            BuiltinMftKind::Mp3Decoder => guard.mp3_out,
         }
     };
     let Some(fmt) = fmt_opt else {
@@ -2004,10 +2216,12 @@ unsafe fn mf_mft_process_message_impl(
     };
     match e_message {
         MFT_MESSAGE_COMMAND_FLUSH => {
-            mft.inner
+            let mut guard = mft
+                .inner
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .queued = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.queued = None;
+            guard.mp3_decoder.reset();
             S_OK
         }
         MFT_MESSAGE_COMMAND_DRAIN
@@ -2042,6 +2256,7 @@ unsafe fn mf_mft_process_input_impl(
     let types_set = match mft.kind {
         BuiltinMftKind::PcmConverter => guard.pcm_in.is_some() && guard.pcm_out.is_some(),
         BuiltinMftKind::FlacDecoder => guard.flac_in.is_some() && guard.flac_out.is_some(),
+        BuiltinMftKind::Mp3Decoder => guard.mp3_in.is_some() && guard.mp3_out.is_some(),
     };
     if !types_set {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -2092,6 +2307,7 @@ unsafe fn mf_mft_process_output_impl(
         let types_set = match mft.kind {
             BuiltinMftKind::PcmConverter => guard.pcm_in.is_some() && guard.pcm_out.is_some(),
             BuiltinMftKind::FlacDecoder => guard.flac_in.is_some() && guard.flac_out.is_some(),
+            BuiltinMftKind::Mp3Decoder => guard.mp3_in.is_some() && guard.mp3_out.is_some(),
         };
         if !types_set {
             return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -2122,6 +2338,26 @@ unsafe fn mf_mft_process_output_impl(
                 let in_fmt = guard.flac_in.clone().expect("checked above");
                 let out_fmt = guard.flac_out.expect("checked above");
                 match decode_flac_bytes_to_pcm(&queued.bytes, &in_fmt, out_fmt) {
+                    Ok((out, dec_dur)) => {
+                        let dur = if queued.duration_100ns > 0 {
+                            queued.duration_100ns
+                        } else {
+                            dec_dur
+                        };
+                        (out, queued.timestamp_100ns, dur)
+                    }
+                    Err(hr) => return hr,
+                }
+            }
+            BuiltinMftKind::Mp3Decoder => {
+                let in_fmt = guard.mp3_in.expect("checked above");
+                let out_fmt = guard.mp3_out.expect("checked above");
+                match decode_mp3_bytes_to_pcm(
+                    &queued.bytes,
+                    &mut guard.mp3_decoder,
+                    in_fmt,
+                    out_fmt,
+                ) {
                     Ok((out, dec_dur)) => {
                         let dur = if queued.duration_100ns > 0 {
                             queued.duration_100ns
@@ -3646,10 +3882,11 @@ mod tests {
                 ),
                 S_OK
             );
-            assert_eq!(n_clsids, 2);
+            assert_eq!(n_clsids, 3);
             let clsid_slice = std::slice::from_raw_parts(clsids, n_clsids as usize);
             assert!(clsid_slice.contains(&CLSID_AL_PCM_CONVERTER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_FLAC_DECODER_MFT));
+            assert!(clsid_slice.contains(&CLSID_AL_MP3_DECODER_MFT));
             mf_task_mem_free(clsids.cast());
         }
         assert_eq!(plat.active_object_count(), 0);
@@ -3864,6 +4101,81 @@ mod tests {
             mft_rel(fmft);
             act_rel(act_f);
             mf_task_mem_free(flac_acts.cast());
+
+            // 3. MP3 Decoder MFT enumeration, activation, and silence frame decode.
+            let mp3_filter = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_AUDIO,
+                guid_subtype: MF_AUDIO_FORMAT_MP3,
+            };
+            let mut mp3_acts = ptr::null_mut();
+            let mut mp3_cnt = 0;
+            assert_eq!(
+                mft_enum_ex_with_platform(
+                    &plat,
+                    MFT_CATEGORY_AUDIO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    &mp3_filter,
+                    ptr::null(),
+                    &mut mp3_acts,
+                    &mut mp3_cnt,
+                ),
+                S_OK
+            );
+            assert_eq!(mp3_cnt, 1);
+            let act_m = *mp3_acts;
+            let act_m_act: FnActActivate = vslot(act_m, 33);
+            let mut mmft_raw = ptr::null_mut();
+            assert_eq!(act_m_act(act_m, &IID_IMF_TRANSFORM, &mut mmft_raw), S_OK);
+            let mmft: *mut MfComObject = mmft_raw.cast();
+
+            let mut min_mt = ptr::null_mut();
+            assert_eq!(plat.create_media_type(&mut min_mt), S_OK);
+            assert_eq!(
+                set_guid(min_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO),
+                S_OK
+            );
+            assert_eq!(set_guid(min_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_MP3), S_OK);
+            let set_u32_m: unsafe extern "win64" fn(*mut MfComObject, *const Guid, u32) -> i32 =
+                vslot(min_mt, 21);
+            assert_eq!(set_u32_m(min_mt, &MF_MT_AUDIO_NUM_CHANNELS, 2), S_OK);
+            assert_eq!(
+                set_u32_m(min_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44_100),
+                S_OK
+            );
+
+            let mset_in: FnMftSetType = vslot(mmft, 15);
+            let mavail_out: FnMftAvailType = vslot(mmft, 14);
+            let mset_out: FnMftSetType = vslot(mmft, 16);
+            let mproc_in: FnMftProcIn = vslot(mmft, 24);
+            let mproc_out: FnMftProcOut = vslot(mmft, 25);
+
+            assert_eq!(mset_in(mmft, 0, min_mt, 0), S_OK);
+            let mut mout_mt = ptr::null_mut();
+            assert_eq!(mavail_out(mmft, 0, 0, &mut mout_mt), S_OK);
+            assert_eq!(mset_out(mmft, 0, mout_mt, 0), S_OK);
+
+            let mut silent_mp3 = vec![0u8; 417];
+            // MPEG-1 Layer III 128 kbps 44.1 kHz stereo (no CRC, 32-byte zero side info).
+            silent_mp3[0..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            let msmp = make_sample_with_bytes(&plat, &silent_mp3, 0);
+            assert_eq!(mproc_in(mmft, 0, msmp, 0), S_OK);
+            let mut mout_buf = MftOutputDataBuffer {
+                dw_stream_id: 0,
+                p_sample: ptr::null_mut(),
+                dw_status: 0,
+                p_events: ptr::null_mut(),
+            };
+            assert_eq!(mproc_out(mmft, 0, 1, &mut mout_buf, &mut status), S_OK);
+            let mp3_pcm = read_sample_bytes(mout_buf.p_sample);
+            assert_eq!(mp3_pcm.len(), 1152 * 2 * 2);
+
+            smp_rel(msmp);
+            smp_rel(mout_buf.p_sample);
+            rel_mt(min_mt);
+            rel_mt(mout_mt);
+            mft_rel(mmft);
+            act_rel(act_m);
+            mf_task_mem_free(mp3_acts.cast());
         }
         assert_eq!(plat.active_object_count(), 0);
     }
