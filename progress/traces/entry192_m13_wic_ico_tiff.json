@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "entry": 192,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "windowscodecs.dll",
+  "summary": "Pure-Rust ICO/CUR multi-frame and baseline TIFF decoders wired into WIC COM",
+  "external_crates_added": 0,
+  "formats": {
+    "ico_cur": {
+      "container_guid": "a3a860c4-338f-4c17-919a-fba4b5628f21",
+      "decoder_clsid": "c61bfcdf-2e0f-4aad-a8d7-e06bafebcdfe",
+      "types": [1, 2],
+      "max_frames": 64,
+      "max_dimension": 1024,
+      "dib_bit_depths": [1, 4, 8, 24, 32],
+      "png_entries": true,
+      "and_mask_transparency": true,
+      "overlap_rejection": true
+    },
+    "tiff": {
+      "container_guid": "163bcc30-e2e9-4f0b-961d-a3e9fdb788a3",
+      "decoder_clsid": "b54e85d9-fe23-499f-8b88-6acea713752c",
+      "byte_orders": ["II", "MM"],
+      "max_pages": 64,
+      "ifd_cycle_detection": true,
+      "compressions": [1, 5, 8, 32773, 32946],
+      "predictors": [1, 2],
+      "photometric": [0, 1, 2, 3],
+      "layouts": ["strips", "tiles"],
+      "planar_configurations": [1, 2],
+      "bits_per_sample": [1, 4, 8, 16],
+      "dpi_resolution_reporting": true
+    }
+  },
+  "tests_passed_windows": 18,
+  "tests_failed_windows": 0,
+  "tests_passed_wsl": 18,
+  "tests_failed_wsl": 0
+}

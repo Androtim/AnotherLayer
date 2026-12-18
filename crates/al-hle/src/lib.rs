@@ -49,6 +49,7 @@ pub mod vmem;
 pub mod wic_com;
 pub mod wic_encode;
 pub mod wic_gif;
+pub mod wic_ico_tiff;
 pub mod wic_jpeg;
 pub mod win64_os_ext;
 pub mod window;

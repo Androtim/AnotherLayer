@@ -2,12 +2,12 @@
 //! implementation (`IWICImagingFactory`, `IWICImagingFactory2`, `IWICBitmapDecoder`,
 //! `IWICBitmapFrameDecode`, `IWICBitmapSource`, `IWICBitmap`, `IWICFormatConverter`,
 //! `IWICBitmapEncoder`, `IWICBitmapFrameEncode`)
-//! with zero-dependency pure-Rust BMP, TGA, PNG, baseline JPEG (`SOF0`), and GIF87a/GIF89a
-//! decoders plus BMP and PNG encoders.
+//! with zero-dependency pure-Rust BMP, TGA, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a,
+//! ICO/CUR, and baseline TIFF decoders plus BMP and PNG encoders.
 //!
 //! Written strictly from public specifications (Microsoft `wincodec.h`, ITU-T T.81 JPEG,
-//! GIF87a/GIF89a, PNG 1.2, RFC 1950 zlib, RFC 1951 DEFLATE, Truevision TGA, Windows BMP)
-//! using Rust `std` only.
+//! GIF87a/GIF89a, PNG 1.2, TIFF 6.0, Windows ICO/CUR, RFC 1950 zlib, RFC 1951 DEFLATE,
+//! Truevision TGA, Windows BMP) using Rust `std` only.
 
 use crate::d3d12_com::{
     Guid, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
@@ -19,7 +19,7 @@ use al_shader::crc32_ieee;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const WINDOWSCODECS_DLL: &str = "windowscodecs.dll";
@@ -47,6 +47,7 @@ pub const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
 pub const WINCODEC_ERR_BADHEADER: i32 = 0x8898_2F61u32 as i32;
 pub const WINCODEC_ERR_FRAMEMISSING: i32 = 0x8898_2F62u32 as i32;
 pub const WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT: i32 = 0x8898_2F80u32 as i32;
+pub const WINCODEC_ERR_UNSUPPORTEDOPERATION: i32 = 0x8898_2F81u32 as i32;
 pub const WINCODEC_ERR_INSUFFICIENTBUFFER: i32 = 0x8898_2F8Cu32 as i32;
 
 // ---- WIC CLSIDs, IIDs, Container GUIDs, and Pixel Format GUIDs (`wincodec.h`) ----
@@ -64,6 +65,20 @@ pub const CLSID_WIC_IMAGING_FACTORY2: Guid = Guid::new(
     0x5F24,
     0x433D,
     [0xBD, 0x73, 0x7A, 0xF0, 0x74, 0xF1, 0x64, 0xE5],
+);
+/// `CLSID_WICIcoDecoder` (`C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE`).
+pub const CLSID_WIC_ICO_DECODER: Guid = Guid::new(
+    0xC61B_FCDF,
+    0x2E0F,
+    0x4AAD,
+    [0xA8, 0xD7, 0xE0, 0x6B, 0xAF, 0xEB, 0xCD, 0xFE],
+);
+/// `CLSID_WICTiffDecoder` (`B54E85D9-FE23-499F-8B88-6ACEA713752C`).
+pub const CLSID_WIC_TIFF_DECODER: Guid = Guid::new(
+    0xB54E_85D9,
+    0xFE23,
+    0x499F,
+    [0x8B, 0x88, 0x6A, 0xCE, 0xA7, 0x13, 0x75, 0x2C],
 );
 
 /// `IID_IWICImagingFactory` (`EC5EC8A9-C395-4314-9C77-54D7A935FF70`).
@@ -157,6 +172,20 @@ pub const GUID_CONTAINER_FORMAT_GIF: Guid = Guid::new(
     0x7D4D,
     0x4CBD,
     [0x9C, 0x82, 0x1B, 0xC8, 0xD4, 0xEE, 0xB9, 0xA5],
+);
+/// `GUID_ContainerFormatIco` (`A3A860C4-338F-4C17-919A-FBA4B5628F21`).
+pub const GUID_CONTAINER_FORMAT_ICO: Guid = Guid::new(
+    0xA3A8_60C4,
+    0x338F,
+    0x4C17,
+    [0x91, 0x9A, 0xFB, 0xA4, 0xB5, 0x62, 0x8F, 0x21],
+);
+/// `GUID_ContainerFormatTiff` (`163BCC30-E2E9-4F0B-961D-A3E9FDB788A3`).
+pub const GUID_CONTAINER_FORMAT_TIFF: Guid = Guid::new(
+    0x163B_CC30,
+    0xE2E9,
+    0x4F0B,
+    [0x96, 0x1D, 0xA3, 0xE9, 0xFD, 0xB7, 0x88, 0xA3],
 );
 /// Container format GUID for TGA streams decoded by AnotherLayer WIC.
 pub const GUID_CONTAINER_FORMAT_TGA: Guid = Guid::new(
@@ -780,7 +809,7 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-fn inflate_zlib_bounded(zlib: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
+pub(crate) fn inflate_zlib_bounded(zlib: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
     if zlib.len() < 6 {
         return Err(WINCODEC_ERR_BADIMAGE);
     }
@@ -957,7 +986,7 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
+pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if data.len() < 8 || &data[0..8] != PNG_SIG {
         return Err(WINCODEC_ERR_BADHEADER);
@@ -1181,33 +1210,81 @@ fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
     })
 }
 
-/// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a (all frames), or TGA bytes.
-pub fn decode_image_frames(data: &[u8]) -> Result<(Guid, Vec<DecodedImage>), i32> {
+/// Decoded image frame paired with its horizontal and vertical DPI.
+pub type DecodedFrameWithDpi = (DecodedImage, f64, f64);
+
+/// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a, ICO/CUR, TIFF, or TGA bytes
+/// along with per-frame `(dpi_x, dpi_y)` values.
+pub fn decode_image_frames_with_dpi(data: &[u8]) -> Result<(Guid, Vec<DecodedFrameWithDpi>), i32> {
     if data.len() > WIC_MAX_INPUT_BYTES {
         return Err(E_OUTOFMEMORY);
     }
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Ok((GUID_CONTAINER_FORMAT_PNG, vec![decode_png(data)?]))
+        Ok((
+            GUID_CONTAINER_FORMAT_PNG,
+            vec![(decode_png(data)?, 96.0, 96.0)],
+        ))
     } else if data.starts_with(b"BM") {
-        Ok((GUID_CONTAINER_FORMAT_BMP, vec![decode_bmp(data)?]))
+        Ok((
+            GUID_CONTAINER_FORMAT_BMP,
+            vec![(decode_bmp(data)?, 96.0, 96.0)],
+        ))
     } else if data.starts_with(&[0xFF, 0xD8]) {
         Ok((
             GUID_CONTAINER_FORMAT_JPEG,
-            vec![crate::wic_jpeg::decode_jpeg(data)?],
+            vec![(crate::wic_jpeg::decode_jpeg(data)?, 96.0, 96.0)],
         ))
     } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        Ok((GUID_CONTAINER_FORMAT_GIF, crate::wic_gif::decode_gif(data)?))
+        let frames = crate::wic_gif::decode_gif(data)?
+            .into_iter()
+            .map(|img| (img, 96.0, 96.0))
+            .collect();
+        Ok((GUID_CONTAINER_FORMAT_GIF, frames))
+    } else if crate::wic_ico_tiff::is_tiff(data) {
+        Ok((
+            GUID_CONTAINER_FORMAT_TIFF,
+            crate::wic_ico_tiff::decode_tiff_with_dpi(data)?,
+        ))
+    } else if crate::wic_ico_tiff::is_ico_or_cur(data) {
+        let frames = crate::wic_ico_tiff::decode_ico(data)?
+            .into_iter()
+            .map(|img| (img, 96.0, 96.0))
+            .collect();
+        Ok((GUID_CONTAINER_FORMAT_ICO, frames))
     } else if data.len() >= 18 && data[1] == 0 && data[2] == 2 && matches!(data[16], 24 | 32) {
-        Ok((GUID_CONTAINER_FORMAT_TGA, vec![decode_tga(data)?]))
+        Ok((
+            GUID_CONTAINER_FORMAT_TGA,
+            vec![(decode_tga(data)?, 96.0, 96.0)],
+        ))
     } else {
         Err(WINCODEC_ERR_COMPONENTNOTFOUND)
     }
 }
 
-/// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a (frame 0), or TGA bytes into a [`DecodedImage`].
+/// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a (all frames), ICO/CUR, TIFF, or TGA bytes.
+pub fn decode_image_frames(data: &[u8]) -> Result<(Guid, Vec<DecodedImage>), i32> {
+    let (container, frames) = decode_image_frames_with_dpi(data)?;
+    Ok((
+        container,
+        frames.into_iter().map(|(img, _, _)| img).collect(),
+    ))
+}
+
+/// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a (frame 0), ICO/CUR (frame 0),
+/// TIFF (page 0), or TGA bytes into a [`DecodedImage`].
 pub fn decode_image_bytes(data: &[u8]) -> Result<DecodedImage, i32> {
     let (_container, frames) = decode_image_frames(data)?;
     frames.into_iter().next().ok_or(WINCODEC_ERR_BADIMAGE)
+}
+
+fn is_supported_decoder_container(guid: &Guid) -> bool {
+    *guid == GUID_CONTAINER_FORMAT_BMP
+        || *guid == GUID_CONTAINER_FORMAT_PNG
+        || *guid == GUID_CONTAINER_FORMAT_JPEG
+        || *guid == GUID_CONTAINER_FORMAT_GIF
+        || *guid == GUID_CONTAINER_FORMAT_ICO
+        || *guid == GUID_CONTAINER_FORMAT_TIFF
+        || *guid == GUID_CONTAINER_FORMAT_TGA
 }
 
 // ---- WIC State & Tracked COM Objects ----
@@ -1343,13 +1420,17 @@ struct WicFactoryState {
 #[derive(Debug)]
 struct WicDecoderState {
     container: Guid,
-    frames: Vec<Arc<DecodedImage>>,
+    expected_container: Option<Guid>,
+    initialized: AtomicBool,
+    frames: Mutex<Vec<StoredFrame>>,
     tracker: Arc<WicTracker>,
 }
 
+type StoredFrame = (Arc<DecodedImage>, f64, f64);
+
 #[derive(Debug)]
 struct WicConverterState {
-    converted: Mutex<Option<Arc<DecodedImage>>>,
+    converted: Mutex<Option<StoredFrame>>,
 }
 
 #[derive(Debug)]
@@ -1405,7 +1486,7 @@ struct WicFrameEncodeState {
 enum WicPayload {
     Factory(Arc<WicFactoryState>),
     Decoder(Arc<WicDecoderState>),
-    FrameDecode(Arc<DecodedImage>),
+    FrameDecode(Arc<DecodedImage>, f64, f64),
     Bitmap(Arc<DecodedImage>),
     FormatConverter(Arc<WicConverterState>),
     Encoder(Arc<WicEncoderState>),
@@ -1426,7 +1507,7 @@ fn vtable_for(payload: &WicPayload) -> *const *const c_void {
     match payload {
         WicPayload::Factory(_) => factory_vtable(),
         WicPayload::Decoder(_) => decoder_vtable(),
-        WicPayload::FrameDecode(_) => frame_decode_vtable(),
+        WicPayload::FrameDecode(..) => frame_decode_vtable(),
         WicPayload::Bitmap(_) => bitmap_vtable(),
         WicPayload::FormatConverter(_) => converter_vtable(),
         WicPayload::Encoder(_) => encoder_vtable(),
@@ -1502,7 +1583,7 @@ unsafe extern "win64" fn wic_query_interface(
                 iid == IID_IWIC_IMAGING_FACTORY || iid == IID_IWIC_IMAGING_FACTORY2
             }
             WicPayload::Decoder(_) => iid == IID_IWIC_BITMAP_DECODER,
-            WicPayload::FrameDecode(_) => {
+            WicPayload::FrameDecode(..) => {
                 iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_FRAME_DECODE
             }
             WicPayload::Bitmap(_) => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP,
@@ -1624,7 +1705,9 @@ unsafe fn read_bitmap_source(source: *mut c_void) -> Result<DecodedImage, i32> {
     }
     if let Some(obj) = unsafe { valid_wic_obj(source.cast()) } {
         match &obj.payload {
-            WicPayload::FrameDecode(img) | WicPayload::Bitmap(img) => return Ok((**img).clone()),
+            WicPayload::FrameDecode(img, _, _) | WicPayload::Bitmap(img) => {
+                return Ok((**img).clone());
+            }
             WicPayload::FormatConverter(conv) => {
                 let guard = conv
                     .converted
@@ -1632,7 +1715,7 @@ unsafe fn read_bitmap_source(source: *mut c_void) -> Result<DecodedImage, i32> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 return guard
                     .as_ref()
-                    .map(|img| (**img).clone())
+                    .map(|(img, _, _)| (**img).clone())
                     .ok_or(WINCODEC_ERR_WRONGSTATE);
             }
             _ => return Err(E_NOINTERFACE),
@@ -1737,13 +1820,115 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_filename(
     let Ok(bytes) = std::fs::read(&host_path) else {
         return HRESULT_FILE_NOT_FOUND;
     };
-    let (container, decoded_frames) = match decode_image_frames(&bytes) {
+    let (container, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
         Ok(res) => res,
         Err(hr) => return hr,
     };
     let dec = Arc::new(WicDecoderState {
         container,
-        frames: decoded_frames.into_iter().map(Arc::new).collect(),
+        expected_container: None,
+        initialized: AtomicBool::new(true),
+        frames: Mutex::new(
+            decoded_frames
+                .into_iter()
+                .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
+                .collect(),
+        ),
+        tracker: Arc::clone(&fac.tracker),
+    });
+    let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
+    unsafe { ptr::write_unaligned(pp_decoder, dec_obj.cast()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_factory_create_decoder_from_file_handle(
+    this: *mut WicComObject,
+    h_file: usize,
+    _pguid_vendor: *const Guid,
+    _metadata_options: u32,
+    pp_decoder: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_decoder) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Factory(fac) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if h_file == 0 || h_file == usize::MAX {
+        return E_INVALIDARG;
+    }
+    let Some(vfs) = fac.vfs.as_deref() else {
+        return HRESULT_ACCESS_DENIED;
+    };
+    let (host_path, size) = match vfs.resolve_open_handle(crate::vfs::VfsHandle(h_file as u64)) {
+        Ok(info) => info,
+        Err(err) => {
+            return if err.kind() == ErrorKind::PolicyViolation {
+                HRESULT_ACCESS_DENIED
+            } else {
+                HRESULT_FILE_NOT_FOUND
+            };
+        }
+    };
+    if size > WIC_MAX_INPUT_BYTES as u64 {
+        return E_OUTOFMEMORY;
+    }
+    let Ok(bytes) = std::fs::read(&host_path) else {
+        return HRESULT_FILE_NOT_FOUND;
+    };
+    if bytes.len() > WIC_MAX_INPUT_BYTES {
+        return E_OUTOFMEMORY;
+    }
+    let (container, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
+        Ok(res) => res,
+        Err(hr) => return hr,
+    };
+    let dec = Arc::new(WicDecoderState {
+        container,
+        expected_container: None,
+        initialized: AtomicBool::new(true),
+        frames: Mutex::new(
+            decoded_frames
+                .into_iter()
+                .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
+                .collect(),
+        ),
+        tracker: Arc::clone(&fac.tracker),
+    });
+    let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
+    unsafe { ptr::write_unaligned(pp_decoder, dec_obj.cast()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_factory_create_decoder(
+    this: *mut WicComObject,
+    guid_container_format: *const Guid,
+    _pguid_vendor: *const Guid,
+    pp_decoder: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_decoder) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Factory(fac) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let Some(container) = (unsafe { read_guid_unaligned(guid_container_format) }) else {
+        return E_INVALIDARG;
+    };
+    if !is_supported_decoder_container(&container) {
+        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    }
+    let dec = Arc::new(WicDecoderState {
+        container,
+        expected_container: Some(container),
+        initialized: AtomicBool::new(false),
+        frames: Mutex::new(Vec::new()),
         tracker: Arc::clone(&fac.tracker),
     });
     let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
@@ -1771,13 +1956,20 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_stream(
         Ok(b) => b,
         Err(hr) => return hr,
     };
-    let (container, decoded_frames) = match decode_image_frames(&bytes) {
+    let (container, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
         Ok(res) => res,
         Err(hr) => return hr,
     };
     let dec = Arc::new(WicDecoderState {
         container,
-        frames: decoded_frames.into_iter().map(Arc::new).collect(),
+        expected_container: None,
+        initialized: AtomicBool::new(true),
+        frames: Mutex::new(
+            decoded_frames
+                .into_iter()
+                .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
+                .collect(),
+        ),
         tracker: Arc::clone(&fac.tracker),
     });
     let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
@@ -1979,10 +2171,48 @@ unsafe extern "win64" fn wic_decoder_query_capability(
 }
 
 unsafe extern "win64" fn wic_decoder_initialize(
-    _this: *mut WicComObject,
-    _p_istream: *mut c_void,
+    this: *mut WicComObject,
+    p_istream: *mut c_void,
     _cache_options: u32,
 ) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Decoder(dec) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if dec.initialized.load(Ordering::Acquire) {
+        return if dec.expected_container.is_some() {
+            WINCODEC_ERR_WRONGSTATE
+        } else {
+            S_OK
+        };
+    }
+    let bytes = match unsafe { read_all_from_istream(p_istream) } {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
+    let (detected, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
+        Ok(res) => res,
+        Err(hr) => return hr,
+    };
+    if let Some(expected) = dec.expected_container {
+        if detected != expected {
+            return WINCODEC_ERR_BADHEADER;
+        }
+    }
+    let mut frames_guard = dec
+        .frames
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if dec.initialized.load(Ordering::Acquire) {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    *frames_guard = decoded_frames
+        .into_iter()
+        .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
+        .collect();
+    dec.initialized.store(true, Ordering::Release);
     S_OK
 }
 
@@ -2016,7 +2246,11 @@ unsafe extern "win64" fn wic_decoder_get_frame_count(
     let WicPayload::Decoder(dec) = &obj.payload else {
         return E_NOINTERFACE;
     };
-    unsafe { ptr::write_unaligned(p_count, dec.frames.len() as u32) };
+    let frames = dec
+        .frames
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    unsafe { ptr::write_unaligned(p_count, frames.len() as u32) };
     S_OK
 }
 
@@ -2034,11 +2268,18 @@ unsafe extern "win64" fn wic_decoder_get_frame(
     let WicPayload::Decoder(dec) = &obj.payload else {
         return E_NOINTERFACE;
     };
-    let Some(frame_img) = dec.frames.get(index as usize) else {
-        return WINCODEC_ERR_FRAMEMISSING;
+    let (frame_img, dpi_x, dpi_y) = {
+        let frames = dec
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((img, dx, dy)) = frames.get(index as usize) else {
+            return WINCODEC_ERR_FRAMEMISSING;
+        };
+        (Arc::clone(img), *dx, *dy)
     };
     let frame_obj = alloc_wic_com(
-        WicPayload::FrameDecode(Arc::clone(frame_img)),
+        WicPayload::FrameDecode(frame_img, dpi_x, dpi_y),
         Some(&dec.tracker),
     );
     unsafe { ptr::write_unaligned(pp_frame, frame_obj.cast()) };
@@ -2076,18 +2317,23 @@ unsafe extern "win64" fn wic_decoder_get_color_contexts(
 
 // ---- `IWICBitmapSource` / `IWICBitmapFrameDecode` / `IWICBitmap` / `IWICFormatConverter` ----
 
-fn image_of_source(obj: &WicComObject) -> Result<Arc<DecodedImage>, i32> {
+fn image_and_dpi_of_source(obj: &WicComObject) -> Result<StoredFrame, i32> {
     match &obj.payload {
-        WicPayload::FrameDecode(img) | WicPayload::Bitmap(img) => Ok(Arc::clone(img)),
+        WicPayload::FrameDecode(img, dx, dy) => Ok((Arc::clone(img), *dx, *dy)),
+        WicPayload::Bitmap(img) => Ok((Arc::clone(img), 96.0, 96.0)),
         WicPayload::FormatConverter(conv) => conv
             .converted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(Arc::clone)
+            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
             .ok_or(WINCODEC_ERR_WRONGSTATE),
         _ => Err(E_NOINTERFACE),
     }
+}
+
+fn image_of_source(obj: &WicComObject) -> Result<Arc<DecodedImage>, i32> {
+    image_and_dpi_of_source(obj).map(|(img, _, _)| img)
 }
 
 unsafe extern "win64" fn wic_source_get_size(
@@ -2141,12 +2387,13 @@ unsafe extern "win64" fn wic_source_get_resolution(
     let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
         return E_INVALIDARG;
     };
-    if let Err(hr) = image_of_source(obj) {
-        return hr;
-    }
+    let (_, dpi_x, dpi_y) = match image_and_dpi_of_source(obj) {
+        Ok(res) => res,
+        Err(hr) => return hr,
+    };
     unsafe {
-        ptr::write_unaligned(p_dpi_x, 96.0);
-        ptr::write_unaligned(p_dpi_y, 96.0);
+        ptr::write_unaligned(p_dpi_x, dpi_x);
+        ptr::write_unaligned(p_dpi_y, dpi_y);
     }
     S_OK
 }
@@ -2212,9 +2459,17 @@ unsafe extern "win64" fn wic_converter_initialize(
             return WINCODEC_ERR_WRONGSTATE;
         }
     }
-    let src_img = match unsafe { read_bitmap_source(p_source) } {
-        Ok(img) => img,
-        Err(hr) => return hr,
+    let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
+    {
+        match image_and_dpi_of_source(src_obj) {
+            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Err(hr) => return hr,
+        }
+    } else {
+        match unsafe { read_bitmap_source(p_source) } {
+            Ok(img) => (img, 96.0, 96.0),
+            Err(hr) => return hr,
+        }
     };
     let converted = match src_img.convert(dst_fmt) {
         Ok(img) => img,
@@ -2223,7 +2478,8 @@ unsafe extern "win64" fn wic_converter_initialize(
     *conv
         .converted
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(converted));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((Arc::new(converted), src_dx, src_dy));
     S_OK
 }
 
@@ -2703,9 +2959,9 @@ fn factory_vtable() -> *const *const c_void {
             wic_release as *const () as usize,         // 2
             wic_factory_create_decoder_from_filename as *const () as usize, // 3
             wic_factory_create_decoder_from_stream as *const () as usize, // 4
-            wic_factory_not_impl_4 as *const () as usize, // 5 CreateDecoderFromFileHandle
+            wic_factory_create_decoder_from_file_handle as *const () as usize, // 5 CreateDecoderFromFileHandle
             wic_factory_not_impl_2 as *const () as usize, // 6 CreateComponentInfo
-            wic_factory_not_impl_3 as *const () as usize, // 7 CreateDecoder
+            wic_factory_create_decoder as *const () as usize, // 7 CreateDecoder
             wic_factory_create_encoder as *const () as usize, // 8 CreateEncoder
             wic_factory_not_impl_1 as *const () as usize, // 9 CreatePalette
             wic_factory_create_format_converter as *const () as usize, // 10
@@ -2861,9 +3117,10 @@ fn frame_encode_vtable() -> *const *const c_void {
 
 // ---- `CoCreateInstance` & `windowscodecs.dll` Win64 Exports ----
 
-/// Routes `CoCreateInstance` for `CLSID_WICImagingFactory` and `CLSID_WICImagingFactory2`.
+/// Routes `CoCreateInstance` for `CLSID_WICImagingFactory`, `CLSID_WICImagingFactory2`,
+/// `CLSID_WICIcoDecoder`, and `CLSID_WICTiffDecoder`.
 ///
-/// Returns `Some(hr)` when `clsid` matches a WIC factory CLSID, or `None` otherwise.
+/// Returns `Some(hr)` when `clsid` matches a registered WIC CLSID, or `None` otherwise.
 ///
 /// # Safety
 /// When `ppv` is non-null and in guest address space, it must be writable.
@@ -2873,6 +3130,39 @@ pub unsafe fn try_co_create_wic_factory(
     riid: &Guid,
     ppv: *mut *mut c_void,
 ) -> Option<i32> {
+    if *clsid == CLSID_WIC_ICO_DECODER || *clsid == CLSID_WIC_TIFF_DECODER {
+        if !is_valid_guest_mut_ptr(ppv) {
+            return Some(E_POINTER);
+        }
+        unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
+        if !p_unk_outer.is_null() {
+            return Some(super::win64_os_ext::CLASS_E_NOAGGREGATION);
+        }
+        if *riid != IID_IUNKNOWN && *riid != IID_IWIC_BITMAP_DECODER {
+            return Some(E_NOINTERFACE);
+        }
+        let container = if *clsid == CLSID_WIC_ICO_DECODER {
+            GUID_CONTAINER_FORMAT_ICO
+        } else {
+            GUID_CONTAINER_FORMAT_TIFF
+        };
+        let state = &default_os_ext().wic;
+        state.record_call(if *clsid == CLSID_WIC_ICO_DECODER {
+            "CoCreateInstance(CLSID_WICIcoDecoder)"
+        } else {
+            "CoCreateInstance(CLSID_WICTiffDecoder)"
+        });
+        let dec = Arc::new(WicDecoderState {
+            container,
+            expected_container: Some(container),
+            initialized: AtomicBool::new(false),
+            frames: Mutex::new(Vec::new()),
+            tracker: Arc::clone(&state.tracker),
+        });
+        let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&state.tracker));
+        unsafe { ptr::write_unaligned(ppv, dec_obj.cast()) };
+        return Some(S_OK);
+    }
     if *clsid != CLSID_WIC_IMAGING_FACTORY && *clsid != CLSID_WIC_IMAGING_FACTORY2 {
         return None;
     }
@@ -3912,6 +4202,281 @@ mod tests {
             assert_eq!(rel_fac(factory), 0);
         }
 
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn wic_com_ico_and_tiff_stream_clsid_filename_and_file_handle() {
+        let _global_guard = lock_global_os_ext_for_test();
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+
+        type FnCreateDecByFmt = unsafe extern "win64" fn(
+            *mut c_void,
+            *const Guid,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32;
+        type FnCreateDecFromHandle =
+            unsafe extern "win64" fn(*mut c_void, usize, *const Guid, u32, *mut *mut c_void) -> i32;
+        type FnDecInit = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> i32;
+        type FnGetRes = unsafe extern "win64" fn(*mut c_void, *mut f64, *mut f64) -> i32;
+
+        // Build a 2-entry ICO (1x1 32bpp DIB red, 1x1 32bpp DIB blue).
+        let make_dib1x1 = |b: u8, g: u8, r: u8, a: u8| -> Vec<u8> {
+            let mut d = vec![0u8; 40];
+            d[0..4].copy_from_slice(&40u32.to_le_bytes());
+            d[4..8].copy_from_slice(&1i32.to_le_bytes());
+            d[8..12].copy_from_slice(&2i32.to_le_bytes());
+            d[12..14].copy_from_slice(&1u16.to_le_bytes());
+            d[14..16].copy_from_slice(&32u16.to_le_bytes());
+            d.extend_from_slice(&[b, g, r, a, 0, 0, 0, 0]);
+            d
+        };
+        let d0 = make_dib1x1(0, 0, 255, 255);
+        let d1 = make_dib1x1(255, 0, 0, 255);
+        let mut ico = vec![0u8, 0, 1, 0, 2, 0];
+        let off0 = 6 + 32;
+        let off1 = off0 + d0.len();
+        ico.extend_from_slice(&[1, 1, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(d0.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&(off0 as u32).to_le_bytes());
+        ico.extend_from_slice(&[1, 1, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(d1.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&(off1 as u32).to_le_bytes());
+        ico.extend_from_slice(&d0);
+        ico.extend_from_slice(&d1);
+
+        // Build a 1-page LE TIFF (2x1 RGB uncompressed, 240x120 DPI).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        let ifd_entries: [(u16, u16, u32, [u8; 4]); 11] = [
+            (256, 4, 1, 2u32.to_le_bytes()),
+            (257, 4, 1, 1u32.to_le_bytes()),
+            (258, 3, 3, 146u32.to_le_bytes()),
+            (259, 3, 1, [1, 0, 0, 0]),
+            (262, 3, 1, [2, 0, 0, 0]),
+            (273, 4, 1, 152u32.to_le_bytes()),
+            (277, 3, 1, [3, 0, 0, 0]),
+            (278, 4, 1, 1u32.to_le_bytes()),
+            (279, 4, 1, 6u32.to_le_bytes()),
+            (282, 5, 1, 158u32.to_le_bytes()),
+            (283, 5, 1, 166u32.to_le_bytes()),
+        ];
+        tiff.extend_from_slice(&(ifd_entries.len() as u16).to_le_bytes());
+        for (tag, ft, cnt, val) in ifd_entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ft.to_le_bytes());
+            tiff.extend_from_slice(&cnt.to_le_bytes());
+            tiff.extend_from_slice(&val);
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0 (offset 142..146)
+        assert_eq!(tiff.len(), 146);
+        for v in [8u16, 8, 8] {
+            tiff.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(tiff.len(), 152);
+        tiff.extend_from_slice(&[255, 0, 0, 0, 255, 128]);
+        assert_eq!(tiff.len(), 158);
+        tiff.extend_from_slice(&240u32.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&120u32.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+
+        // Create temporary directory for VFS filename & file handle tests.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("al_wic_ico_tiff_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        std::fs::write(tmp_dir.join("test.ico"), &ico).expect("write test.ico");
+        std::fs::write(tmp_dir.join("test.tiff"), &tiff).expect("write test.tiff");
+
+        let vfs = Arc::new(VfsRouter::new(Arc::new(std::sync::atomic::AtomicU64::new(
+            0x2000,
+        ))));
+        vfs.mount_root("T:\\", &tmp_dir).expect("mount vfs");
+        let rec = al_core::FlightRecorder::new(al_core::ProvenanceMetadata::new(
+            "wic-ico-tiff-unit",
+            "AnotherLayer",
+            "dev",
+            al_core::HostCpuFeatures::default(),
+            false,
+            al_core::RunKind::SyntheticUnitHarness,
+        ));
+        let h_tiff = vfs
+            .create_file("T:\\test.tiff", true, &rec)
+            .expect("open test.tiff");
+        default_os_ext().wic.attach_vfs(Arc::clone(&vfs));
+
+        let create_stream_on_hglobal: unsafe extern "win64" fn(
+            *mut c_void,
+            i32,
+            *mut *mut c_void,
+        ) -> i32 = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("ole32.dll", "CreateStreamOnHGlobal").unwrap() as usize,
+            )
+        };
+        let make_stream = |bytes: &[u8]| -> *mut c_void {
+            let mut stm: *mut c_void = ptr::null_mut();
+            unsafe {
+                assert_eq!(create_stream_on_hglobal(ptr::null_mut(), 1, &mut stm), S_OK);
+                let stm_write: unsafe extern "win64" fn(
+                    *mut c_void,
+                    *const u8,
+                    u32,
+                    *mut u32,
+                ) -> i32 = vslot(stm, 4);
+                let mut written = 0u32;
+                assert_eq!(
+                    stm_write(stm, bytes.as_ptr(), bytes.len() as u32, &mut written),
+                    S_OK
+                );
+            }
+            stm
+        };
+
+        unsafe {
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(hle_wic_create_imaging_factory_proxy(0, &mut factory), S_OK);
+            let rel: FnRelease = vslot(factory, 2);
+            let dec_from_file: FnCreateDecFile = vslot(factory, 3);
+            let dec_from_stream: FnCreateDecStream = vslot(factory, 4);
+            let dec_from_handle: FnCreateDecFromHandle = vslot(factory, 5);
+            let dec_by_fmt: FnCreateDecByFmt = vslot(factory, 7);
+            let create_conv: FnCreateFmtConv = vslot(factory, 10);
+
+            // 1. Auto-detect multi-frame ICO from stream.
+            let ico_stm = make_stream(&ico);
+            assert!(!ico_stm.is_null());
+            let mut ico_dec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dec_from_stream(factory, ico_stm, ptr::null(), 0, &mut ico_dec),
+                S_OK
+            );
+            let get_cont: FnGetContainer = vslot(ico_dec, 5);
+            let get_fc: FnGetFrameCount = vslot(ico_dec, 12);
+            let get_frame: FnGetFrame = vslot(ico_dec, 13);
+            let mut cont = Guid::new(0, 0, 0, [0; 8]);
+            assert_eq!(get_cont(ico_dec, &mut cont), S_OK);
+            assert_eq!(cont, GUID_CONTAINER_FORMAT_ICO);
+            let mut fc = 0u32;
+            assert_eq!(get_fc(ico_dec, &mut fc), S_OK);
+            assert_eq!(fc, 2);
+            let mut f1: *mut c_void = ptr::null_mut();
+            assert_eq!(get_frame(ico_dec, 1, &mut f1), S_OK);
+            let copy_px: FnCopyPixels = vslot(f1, 7);
+            let mut px = [0u8; 4];
+            assert_eq!(copy_px(f1, ptr::null(), 4, 4, px.as_mut_ptr()), S_OK);
+            assert_eq!(px, [255, 0, 0, 255]);
+            assert_eq!(rel(f1), 0);
+            assert_eq!(rel(ico_dec), 0);
+            let rel_stm: FnRelease = vslot(ico_stm, 2);
+            assert_eq!(rel_stm(ico_stm), 0);
+
+            // 2. Auto-detect TIFF from file handle, verify DPI + format conversion.
+            let mut tiff_dec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dec_from_handle(factory, h_tiff.0 as usize, ptr::null(), 0, &mut tiff_dec),
+                S_OK
+            );
+            assert_eq!(get_cont(tiff_dec, &mut cont), S_OK);
+            assert_eq!(cont, GUID_CONTAINER_FORMAT_TIFF);
+            let mut tf0: *mut c_void = ptr::null_mut();
+            assert_eq!(get_frame(tiff_dec, 0, &mut tf0), S_OK);
+            let get_res: FnGetRes = vslot(tf0, 5);
+            let (mut dx, mut dy) = (0.0f64, 0.0f64);
+            assert_eq!(get_res(tf0, &mut dx, &mut dy), S_OK);
+            assert!((dx - 240.0).abs() < 1e-6);
+            assert!((dy - 120.0).abs() < 1e-6);
+
+            let mut conv: *mut c_void = ptr::null_mut();
+            assert_eq!(create_conv(factory, &mut conv), S_OK);
+            let conv_init: FnConvInit = vslot(conv, 8);
+            assert_eq!(
+                conv_init(
+                    conv,
+                    tf0,
+                    &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+                    0,
+                    ptr::null_mut(),
+                    0.0,
+                    0
+                ),
+                S_OK
+            );
+            let mut bgra = [0u8; 8];
+            let conv_copy: FnCopyPixels = vslot(conv, 7);
+            assert_eq!(conv_copy(conv, ptr::null(), 8, 8, bgra.as_mut_ptr()), S_OK);
+            assert_eq!(bgra, [0, 0, 255, 255, 128, 255, 0, 255]);
+            let conv_res: FnGetRes = vslot(conv, 5);
+            let (mut cdx, mut cdy) = (0.0f64, 0.0f64);
+            assert_eq!(conv_res(conv, &mut cdx, &mut cdy), S_OK);
+            assert!((cdx - 240.0).abs() < 1e-6);
+            assert!((cdy - 120.0).abs() < 1e-6);
+            assert_eq!(rel(conv), 0);
+            assert_eq!(rel(tf0), 0);
+            assert_eq!(rel(tiff_dec), 0);
+
+            // 3. CreateDecoderFromFilename for ICO.
+            let wpath = wide_z("T:\\test.ico");
+            let mut fdec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dec_from_file(factory, wpath.as_ptr(), ptr::null(), 0, 0, &mut fdec),
+                S_OK
+            );
+            assert_eq!(get_cont(fdec, &mut cont), S_OK);
+            assert_eq!(cont, GUID_CONTAINER_FORMAT_ICO);
+            assert_eq!(rel(fdec), 0);
+
+            // 4. CreateDecoder(GUID_ContainerFormatTiff) + Initialize + mismatch + double-init.
+            let mut cdec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dec_by_fmt(factory, &GUID_CONTAINER_FORMAT_TIFF, ptr::null(), &mut cdec),
+                S_OK
+            );
+            let dec_init: FnDecInit = vslot(cdec, 4);
+            let bad_stm = make_stream(&ico);
+            assert_eq!(dec_init(cdec, bad_stm, 0), WINCODEC_ERR_BADHEADER);
+            assert_eq!(rel_stm(bad_stm), 0);
+            let ok_stm = make_stream(&tiff);
+            assert_eq!(dec_init(cdec, ok_stm, 0), S_OK);
+            assert_eq!(dec_init(cdec, ok_stm, 0), WINCODEC_ERR_WRONGSTATE);
+            assert_eq!(rel_stm(ok_stm), 0);
+            assert_eq!(rel(cdec), 0);
+
+            // 5. CoCreateInstance via CLSID_WIC_ICO_DECODER & CLSID_WIC_TIFF_DECODER.
+            let mut clsid_ico: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                try_co_create_wic_factory(
+                    &CLSID_WIC_ICO_DECODER,
+                    ptr::null_mut(),
+                    &IID_IWIC_BITMAP_DECODER,
+                    &mut clsid_ico,
+                ),
+                Some(S_OK)
+            );
+            let ico_s2 = make_stream(&ico);
+            assert_eq!(dec_init(clsid_ico, ico_s2, 0), S_OK);
+            assert_eq!(rel_stm(ico_s2), 0);
+            assert_eq!(rel(clsid_ico), 0);
+
+            let mut clsid_tiff: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                try_co_create_wic_factory(
+                    &CLSID_WIC_TIFF_DECODER,
+                    ptr::null_mut(),
+                    &IID_IWIC_BITMAP_DECODER,
+                    &mut clsid_tiff,
+                ),
+                Some(S_OK)
+            );
+            assert_eq!(rel(clsid_tiff), 0);
+
+            assert_eq!(rel(factory), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         assert_eq!(default_os_ext().wic.active_object_count(), 0);
     }
 }
