@@ -1550,11 +1550,13 @@ cli5_abi_fn!(pub hle_write_console_input_w(
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // SAFETY: Validated non-null writable pointer.
+    // SAFETY: The caller supplies a writable DWORD, which need not be aligned.
     unsafe { ptr::write_unaligned(lp_number_of_events_written, n_length) };
     if n_length > 0 {
-        // SAFETY: `lp_buffer` validated above for `n_length` 20-byte `INPUT_RECORD` items.
-        let records = unsafe { std::slice::from_raw_parts(lp_buffer, (n_length as usize) * 20) };
+        let bytes = n_length as usize * super::cli_batch6_ext::INPUT_RECORD_BYTES;
+        // SAFETY: The Win64 caller supplies n_length readable records. The address
+        // check alone cannot establish the extent of the guest buffer.
+        let records = unsafe { std::slice::from_raw_parts(lp_buffer, bytes) };
         default_os_ext()
             .cli_batch6_ext
             .push_console_input_records(records);

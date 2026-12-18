@@ -1811,6 +1811,10 @@ mod tests {
             assert_eq!((dacl_present, dacl_def), (1, 0));
             assert_eq!(out_dacl as usize, acl.as_ptr() as usize);
 
+            // A concurrent CLI reset would free the string before we finish reading it.
+            let _guard = crate::win64_os_ext::cli_batch_ext::TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut str_sid: *mut u16 = ptr::null_mut();
             assert_eq!(
                 hle_convert_sid_to_string_sid_w(sid.as_ptr().cast(), &mut str_sid),
