@@ -63,9 +63,11 @@ Individual commands also auto-save into `reports/` by default:
 - `al-run --demo-window` -> `reports/demo-window.txt` + `reports/demo-capture.png`
 - `al-gpu-probe --m5-30min-soak` -> `reports/gpu-soak.json`
 
-The [Linux input probe](./docs/evdev.md) prints gamepad diagnostics and optional keyboard test results to the terminal. Run `cargo run -p al-hle --bin al-evdev-probe` for the self-test and gamepad list.
+See [Win64 keyboard input on Linux](./docs/linux-keyboard.md) for typing and keyboard controls on Wayland and X11. A focused DXGI guest window needs no evdev access.
 
 See [Wayland mouse input](./docs/wayland-mouse.md) for Win64 Raw Input, the optional camera lock and the Escape shortcut.
+
+The separate [Linux device probe](./docs/evdev.md) runs a self-test and lists gamepads with `cargo run -p al-hle --bin al-evdev-probe`. Its optional keyboard test reads system-wide input from a selected device.
 
 ## Build & Verification
 
