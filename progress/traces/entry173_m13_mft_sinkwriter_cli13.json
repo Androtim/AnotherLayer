@@ -1,0 +1,186 @@
+{
+  "entry": 173,
+  "date": "2026-12-18",
+  "milestone": "M13",
+  "branch": "entry173-m13-mft-sinkwriter-cli13",
+  "base_commit": "e455816",
+  "title": "Media Foundation Phase 5 (IMFTransform / MFTEnumEx + IMFSinkWriter WAV/Y4M + MFCreateFile ByteStream Parity) & CLI Batch 13 (97+ Live Linux Binaries)",
+  "summary": "Implemented pure-Rust Media Foundation Phase 5 in crates/al-hle/src/mfplat_mft.rs: MFTEnumEx/MFTEnum software transform registry and IMFActivate/IMFTransform COM interfaces (with a real built-in 8/16/24/32-bit PCM <-> Float32 converter/resampler MFT and a built-in FLAC decoder MFT wrapping mfplat_ogg_flac, returning an empty list for unsupported video decoder categories), IMFSinkWriter (MFCreateSinkWriterFromURL / MFCreateSinkWriterFromMediaSink + IMFMediaSink) writing valid uncompressed RIFF/WAVE (.wav) audio and YUV4MPEG2 (.y4m) video via sandboxed VfsRouter paths or writable IMFByteStream with MF_E_TOPO_CODEC_NOT_FOUND on compressed subtypes, and MFCreateFile sandboxed VFS byte stream parity for MFCreateSourceReaderFromByteStream. Added cli_batch13_ext.rs (closing 7 missing ntdll.dll CRT exports) and verified 14 genuinely new unmodified MIT/Apache-2.0/Unlicense/CC0 Win64 CLI binaries running live natively on Linux (97+ total, 0 overlap with prior batches, 0 W^X violations, 0 HLE errors).",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/{mfplat_mft.rs,mfplat_com.rs,lib.rs,win64_os_ext/mfplat.rs,win64_os_ext/mod.rs}",
+      "description": "Added MFTEnumEx, MFTEnum, IMFActivate, IMFTransform (PCM 8/16/24/32 <-> Float32 converter/resampler MFT with mono/stereo remixing and linear resampling, plus FLAC decoder MFT wrapping mfplat_ogg_flac), IMFSinkWriter (MFCreateSinkWriterFromURL, MFCreateSinkWriterFromMediaSink, IMFMediaSink, AddStream, SetInputMediaType, BeginWriting, WriteSample, SendStreamTick, PlaceMarker, Flush, Finalize, GetStatistics) for RIFF/WAVE and YUV4MPEG2 output, and MFCreateFile with writable IMFByteStream support."
+    },
+    {
+      "area": "crates/al-hle/src/win64_os_ext/{cli_batch13_ext.rs,mod.rs}, crates/al-runtime/src/linux64_exec/{symbol_table.rs,tests.rs}",
+      "description": "Added cli_batch13_ext closing ntdll.dll memcmp, memcpy, memmove, memset, strlen, wcslen, and log exports, registered all 12 new Entry #173 exports in PRE_EMIT_HLE_CATALOG, and verified with unit and thunk tests."
+    }
+  ],
+  "cli_batch13_live_linux": {
+    "previous_live_count": "83+",
+    "newly_verified_count": 14,
+    "overlap_with_prior_batches": 0,
+    "total_live_count": "97+",
+    "binaries": [
+      {
+        "name": "curlie.exe",
+        "version": "1.8.2",
+        "license": "MIT",
+        "args": "--help",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 80.67
+      },
+      {
+        "name": "jaq.exe",
+        "version": "3.2.0",
+        "license": "MIT",
+        "args": "-n 1+2",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 78.14
+      },
+      {
+        "name": "b3sum.exe",
+        "version": "1.8.9",
+        "license": "CC0-1.0 OR Apache-2.0",
+        "args": "/tmp/cli13_samples/sample.txt",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 32.12
+      },
+      {
+        "name": "scc.exe",
+        "version": "4.1.0",
+        "license": "MIT OR Unlicense",
+        "args": ".",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 398.81
+      },
+      {
+        "name": "micro.exe",
+        "version": "2.0.15",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 115.47
+      },
+      {
+        "name": "caddy.exe",
+        "version": "2.11.9",
+        "license": "Apache-2.0",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 446.22
+      },
+      {
+        "name": "gron.exe",
+        "version": "0.7.1",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 31.41
+      },
+      {
+        "name": "gdu.exe",
+        "version": "6.0.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 194.20
+      },
+      {
+        "name": "tspin.exe",
+        "version": "7.0.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 55.62
+      },
+      {
+        "name": "kondo.exe",
+        "version": "0.9",
+        "license": "MIT",
+        "args": "--help",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 49.58
+      },
+      {
+        "name": "doggo.exe",
+        "version": "1.5.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 158.04
+      },
+      {
+        "name": "lychee.exe",
+        "version": "0.24.2",
+        "license": "MIT OR Apache-2.0",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 250.09
+      },
+      {
+        "name": "rage.exe",
+        "version": "0.13.0",
+        "license": "MIT OR Apache-2.0",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 73.43
+      },
+      {
+        "name": "fclones.exe",
+        "version": "0.35.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 70.50
+      }
+    ]
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "387 passed, 0 failed",
+      "test_al_runtime_lib": "58 passed, 0 failed, 1 ignored",
+      "test_al_run_bin": "9 passed, 0 failed",
+      "xtask_policy": "PASS",
+      "xtask_devlog_check": "PASS"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "422 passed, 0 failed",
+      "test_al_runtime_lib": "127 passed, 0 failed, 2 ignored",
+      "test_al_run_bin": "9 passed, 0 failed",
+      "live_cli13_binaries": "14/14 exit_code=0, wx_violations=0, hle_errors=0"
+    }
+  }
+}

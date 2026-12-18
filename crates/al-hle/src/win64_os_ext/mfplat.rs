@@ -5,7 +5,9 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/mfapi/
 
 use super::{default_os_ext, E_NOTIMPL, E_POINTER};
+use crate::d3d12_com::Guid;
 use crate::mfplat_com::{self, MfComObject, MfPlatformState};
+use crate::mfplat_mft::{self, MftRegisterTypeInfo};
 use crate::vfs::VfsRouter;
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::{BTreeMap, VecDeque};
@@ -426,6 +428,176 @@ impl MfPlatState {
         hr
     }
 
+    /// `mfplat.dll!MFTEnumEx`.
+    ///
+    /// # Safety
+    /// Out pointers must be writable when non-null.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn mft_enum_ex(
+        &self,
+        guid_category: Guid,
+        flags: u32,
+        p_input_type: *const MftRegisterTypeInfo,
+        p_output_type: *const MftRegisterTypeInfo,
+        ppp_mft_activate: *mut *mut *mut c_void,
+        pnum_mft_activate: *mut u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        let hr = unsafe {
+            mfplat_mft::mft_enum_ex_with_platform(
+                &self.platform,
+                guid_category,
+                flags,
+                p_input_type,
+                p_output_type,
+                ppp_mft_activate.cast::<*mut *mut MfComObject>(),
+                pnum_mft_activate,
+            )
+        };
+        self.record_log(
+            MFPLAT_DLL,
+            "MFTEnumEx",
+            HleCallDisposition::Handled,
+            format!("MFTEnumEx(flags=0x{flags:x}) -> 0x{hr:08x}"),
+            recorder,
+        );
+        hr
+    }
+
+    /// `mfplat.dll!MFTEnum`.
+    ///
+    /// # Safety
+    /// Out pointers must be writable when non-null.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn mft_enum(
+        &self,
+        guid_category: Guid,
+        flags: u32,
+        p_input_type: *const MftRegisterTypeInfo,
+        p_output_type: *const MftRegisterTypeInfo,
+        p_attributes: *mut c_void,
+        ppclsid_mft: *mut *mut Guid,
+        pc_mfts: *mut u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        let hr = unsafe {
+            mfplat_mft::mft_enum_with_platform(
+                guid_category,
+                flags,
+                p_input_type,
+                p_output_type,
+                p_attributes.cast::<MfComObject>(),
+                ppclsid_mft,
+                pc_mfts,
+            )
+        };
+        self.record_log(
+            MFPLAT_DLL,
+            "MFTEnum",
+            HleCallDisposition::Handled,
+            format!("MFTEnum(flags=0x{flags:x}) -> 0x{hr:08x}"),
+            recorder,
+        );
+        hr
+    }
+
+    /// `mfplat.dll!MFCreateFile`.
+    ///
+    /// # Safety
+    /// `pp_byte_stream` must be writable when non-null.
+    pub unsafe fn create_file(
+        &self,
+        access_mode: u32,
+        open_mode: u32,
+        file_flags: u32,
+        pwsz_file_url: *const u16,
+        pp_byte_stream: *mut *mut c_void,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        let vfs = self.vfs();
+        let hr = unsafe {
+            mfplat_mft::create_file_with_platform(
+                &self.platform,
+                vfs.as_deref(),
+                access_mode,
+                open_mode,
+                file_flags,
+                pwsz_file_url,
+                pp_byte_stream,
+            )
+        };
+        self.record_log(
+            MFPLAT_DLL,
+            "MFCreateFile",
+            HleCallDisposition::Handled,
+            format!("MFCreateFile(access={access_mode}, open={open_mode}) -> 0x{hr:08x}"),
+            recorder,
+        );
+        hr
+    }
+
+    /// `mfreadwrite.dll!MFCreateSinkWriterFromURL`.
+    ///
+    /// # Safety
+    /// `pp_sink_writer` must be writable when non-null.
+    pub unsafe fn create_sink_writer_from_url(
+        &self,
+        pwsz_output_url: *const u16,
+        p_byte_stream: *mut c_void,
+        p_attributes: *mut c_void,
+        pp_sink_writer: *mut *mut c_void,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        let vfs = self.vfs();
+        let hr = unsafe {
+            mfplat_mft::create_sink_writer_from_url_with_platform(
+                &self.platform,
+                vfs.as_deref(),
+                pwsz_output_url,
+                p_byte_stream,
+                p_attributes.cast::<MfComObject>(),
+                pp_sink_writer,
+            )
+        };
+        self.record_log(
+            MFREADWRITE_DLL,
+            "MFCreateSinkWriterFromURL",
+            HleCallDisposition::Handled,
+            format!("MFCreateSinkWriterFromURL() -> 0x{hr:08x}"),
+            recorder,
+        );
+        hr
+    }
+
+    /// `mfreadwrite.dll!MFCreateSinkWriterFromMediaSink`.
+    ///
+    /// # Safety
+    /// `pp_sink_writer` must be writable when non-null.
+    pub unsafe fn create_sink_writer_from_media_sink(
+        &self,
+        p_media_sink: *mut c_void,
+        p_attributes: *mut c_void,
+        pp_sink_writer: *mut *mut c_void,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        let hr = unsafe {
+            mfplat_mft::create_sink_writer_from_media_sink_with_platform(
+                &self.platform,
+                p_media_sink,
+                p_attributes.cast::<MfComObject>(),
+                pp_sink_writer,
+            )
+        };
+        self.record_log(
+            MFREADWRITE_DLL,
+            "MFCreateSinkWriterFromMediaSink",
+            HleCallDisposition::Handled,
+            format!("MFCreateSinkWriterFromMediaSink() -> 0x{hr:08x}"),
+            recorder,
+        );
+        hr
+    }
+
     /// Stubbed async result object creation (`MFCreateAsyncResult`).
     pub fn stub_unimpl(&self, symbol: &str, recorder: Option<&FlightRecorder>) -> i32 {
         self.record_log(
@@ -548,6 +720,106 @@ win64_abi_fn!(hle_mf_create_source_reader_from_byte_stream(
     }
 });
 
+win64_abi_fn!(hle_mft_enum_ex(
+    guid_category: Guid,
+    flags: u32,
+    p_input_type: *const MftRegisterTypeInfo,
+    p_output_type: *const MftRegisterTypeInfo,
+    ppp_mft_activate: *mut *mut *mut c_void,
+    pnum_mft_activate: *mut u32,
+) -> i32 {
+    let ctx = default_os_ext();
+    unsafe {
+        ctx.mfplat.mft_enum_ex(
+            guid_category,
+            flags,
+            p_input_type,
+            p_output_type,
+            ppp_mft_activate,
+            pnum_mft_activate,
+            ctx.recorder(),
+        )
+    }
+});
+
+win64_abi_fn!(hle_mft_enum(
+    guid_category: Guid,
+    flags: u32,
+    p_input_type: *const MftRegisterTypeInfo,
+    p_output_type: *const MftRegisterTypeInfo,
+    p_attributes: *mut c_void,
+    ppclsid_mft: *mut *mut Guid,
+    pc_mfts: *mut u32,
+) -> i32 {
+    let ctx = default_os_ext();
+    unsafe {
+        ctx.mfplat.mft_enum(
+            guid_category,
+            flags,
+            p_input_type,
+            p_output_type,
+            p_attributes,
+            ppclsid_mft,
+            pc_mfts,
+            ctx.recorder(),
+        )
+    }
+});
+
+win64_abi_fn!(hle_mf_create_file(
+    access_mode: u32,
+    open_mode: u32,
+    file_flags: u32,
+    pwsz_file_url: *const u16,
+    pp_byte_stream: *mut *mut c_void,
+) -> i32 {
+    let ctx = default_os_ext();
+    unsafe {
+        ctx.mfplat.create_file(
+            access_mode,
+            open_mode,
+            file_flags,
+            pwsz_file_url,
+            pp_byte_stream,
+            ctx.recorder(),
+        )
+    }
+});
+
+win64_abi_fn!(hle_mf_create_sink_writer_from_url(
+    pwsz_output_url: *const u16,
+    p_byte_stream: *mut c_void,
+    p_attributes: *mut c_void,
+    pp_sink_writer: *mut *mut c_void,
+) -> i32 {
+    let ctx = default_os_ext();
+    unsafe {
+        ctx.mfplat.create_sink_writer_from_url(
+            pwsz_output_url,
+            p_byte_stream,
+            p_attributes,
+            pp_sink_writer,
+            ctx.recorder(),
+        )
+    }
+});
+
+win64_abi_fn!(hle_mf_create_sink_writer_from_media_sink(
+    p_media_sink: *mut c_void,
+    p_attributes: *mut c_void,
+    pp_sink_writer: *mut *mut c_void,
+) -> i32 {
+    let ctx = default_os_ext();
+    unsafe {
+        ctx.mfplat.create_sink_writer_from_media_sink(
+            p_media_sink,
+            p_attributes,
+            pp_sink_writer,
+            ctx.recorder(),
+        )
+    }
+});
+
 pub(super) fn lookup_export(sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "MFStartup" => hle_mf_startup as *const () as usize,
@@ -560,6 +832,9 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "MFCreateAlignedMemoryBuffer" => hle_mf_create_aligned_memory_buffer as *const () as usize,
         "MFCreateSample" => hle_mf_create_sample as *const () as usize,
         "MFCreateAsyncResult" => hle_mf_create_async_result as *const () as usize,
+        "MFTEnumEx" => hle_mft_enum_ex as *const () as usize,
+        "MFTEnum" => hle_mft_enum as *const () as usize,
+        "MFCreateFile" => hle_mf_create_file as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
@@ -570,6 +845,10 @@ pub(super) fn lookup_mfreadwrite_export(sym: &str) -> Option<u64> {
         "MFCreateSourceReaderFromURL" => hle_mf_create_source_reader_from_url as *const () as usize,
         "MFCreateSourceReaderFromByteStream" => {
             hle_mf_create_source_reader_from_byte_stream as *const () as usize
+        }
+        "MFCreateSinkWriterFromURL" => hle_mf_create_sink_writer_from_url as *const () as usize,
+        "MFCreateSinkWriterFromMediaSink" => {
+            hle_mf_create_sink_writer_from_media_sink as *const () as usize
         }
         _ => return None,
     };

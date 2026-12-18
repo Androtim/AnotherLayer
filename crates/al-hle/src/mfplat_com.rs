@@ -108,6 +108,8 @@ pub const MF_SOURCE_READERF_ALLEFFECTSREMOVED: u32 = 0x0000_0200;
 
 /// `IMFByteStream` capability flag: readable stream.
 pub const MFBYTESTREAM_IS_READABLE: u32 = 0x0000_0001;
+/// `IMFByteStream` capability flag: writable stream.
+pub const MFBYTESTREAM_IS_WRITABLE: u32 = 0x0000_0002;
 /// `IMFByteStream` capability flag: seekable stream.
 pub const MFBYTESTREAM_IS_SEEKABLE: u32 = 0x0000_0004;
 
@@ -662,16 +664,16 @@ const _: () = assert!(size_of::<MfAmMediaType>() == 88);
 // ---- Safe Pointer & CoTaskMem Helpers ----
 
 #[inline]
-fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
+pub(crate) fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
     !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
 }
 
 #[inline]
-fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
+pub(crate) fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
     !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
 }
 
-unsafe fn init_out_ptr<T>(out: *mut *mut T) -> Result<(), i32> {
+pub(crate) unsafe fn init_out_ptr<T>(out: *mut *mut T) -> Result<(), i32> {
     if !is_valid_guest_mut_ptr(out) {
         return Err(E_POINTER);
     }
@@ -680,7 +682,7 @@ unsafe fn init_out_ptr<T>(out: *mut *mut T) -> Result<(), i32> {
     Ok(())
 }
 
-unsafe fn read_guid_arg(ptr: *const Guid) -> Result<Guid, i32> {
+pub(crate) unsafe fn read_guid_arg(ptr: *const Guid) -> Result<Guid, i32> {
     if !is_valid_guest_ptr(ptr) {
         return Err(E_INVALIDARG);
     }
@@ -688,7 +690,7 @@ unsafe fn read_guid_arg(ptr: *const Guid) -> Result<Guid, i32> {
     Ok(unsafe { ptr::read_unaligned(ptr) })
 }
 
-unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Result<Vec<u16>, i32> {
+pub(crate) unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Result<Vec<u16>, i32> {
     if !is_valid_guest_ptr(ptr) {
         return Err(E_INVALIDARG);
     }
@@ -707,7 +709,7 @@ unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Result<Vec<u16
     Err(E_OUTOFMEMORY)
 }
 
-fn co_task_alloc(byte_len: usize) -> *mut c_void {
+pub(crate) fn co_task_alloc(byte_len: usize) -> *mut c_void {
     default_os_ext().com.task_mem_alloc(byte_len, None)
 }
 
@@ -814,7 +816,7 @@ type ComRefFn = unsafe extern "win64" fn(*mut c_void) -> u32;
 #[cfg(not(target_arch = "x86_64"))]
 type ComRefFn = unsafe extern "system" fn(*mut c_void) -> u32;
 
-unsafe fn com_vtable_slot(raw: *mut c_void, index: usize) -> Option<*const c_void> {
+pub(crate) unsafe fn com_vtable_slot(raw: *mut c_void, index: usize) -> Option<*const c_void> {
     if !is_valid_guest_mut_ptr(raw) {
         return None;
     }
@@ -827,7 +829,7 @@ unsafe fn com_vtable_slot(raw: *mut c_void, index: usize) -> Option<*const c_voi
     Some(unsafe { *vtbl.add(index) })
 }
 
-unsafe fn com_add_ref_raw(raw: *mut c_void) -> u32 {
+pub(crate) unsafe fn com_add_ref_raw(raw: *mut c_void) -> u32 {
     let Some(slot) = (unsafe { com_vtable_slot(raw, 1) }) else {
         return 0;
     };
@@ -836,7 +838,7 @@ unsafe fn com_add_ref_raw(raw: *mut c_void) -> u32 {
     unsafe { func(raw) }
 }
 
-unsafe fn com_release_raw(raw: *mut c_void) -> u32 {
+pub(crate) unsafe fn com_release_raw(raw: *mut c_void) -> u32 {
     let Some(slot) = (unsafe { com_vtable_slot(raw, 2) }) else {
         return 0;
     };
@@ -845,7 +847,7 @@ unsafe fn com_release_raw(raw: *mut c_void) -> u32 {
     unsafe { func(raw) }
 }
 
-unsafe fn com_query_interface_raw(
+pub(crate) unsafe fn com_query_interface_raw(
     raw: *mut c_void,
     riid: *const Guid,
     ppv: *mut *mut c_void,
@@ -859,7 +861,7 @@ unsafe fn com_query_interface_raw(
 }
 
 #[derive(Debug)]
-struct ComUnknownRef {
+pub(crate) struct ComUnknownRef {
     raw: NonNull<c_void>,
 }
 
@@ -870,7 +872,7 @@ unsafe impl Send for ComUnknownRef {}
 unsafe impl Sync for ComUnknownRef {}
 
 impl ComUnknownRef {
-    unsafe fn from_borrowed(raw: *mut c_void) -> Result<Self, i32> {
+    pub(crate) unsafe fn from_borrowed(raw: *mut c_void) -> Result<Self, i32> {
         if !is_valid_guest_mut_ptr(raw) {
             return Err(E_INVALIDARG);
         }
@@ -886,17 +888,17 @@ impl ComUnknownRef {
         Ok(Self { raw: nn })
     }
 
-    fn from_owned(raw: *mut c_void) -> Result<Self, i32> {
+    pub(crate) fn from_owned(raw: *mut c_void) -> Result<Self, i32> {
         NonNull::new(raw)
             .map(|raw| Self { raw })
             .ok_or(E_INVALIDARG)
     }
 
-    fn as_ptr(&self) -> *mut c_void {
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.raw.as_ptr()
     }
 
-    fn query_interface(&self, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    pub(crate) fn query_interface(&self, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
         // SAFETY: `self.raw` holds an owned COM reference.
         unsafe { com_query_interface_raw(self.raw.as_ptr(), riid, ppv) }
     }
@@ -1746,7 +1748,7 @@ impl MfSampleState {
             .len() as u32
     }
 
-    fn snapshot_buffers(&self) -> Vec<ComUnknownRef> {
+    pub(crate) fn snapshot_buffers(&self) -> Vec<ComUnknownRef> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1770,7 +1772,7 @@ impl MfSampleState {
 // ---- Platform Lifecycle State (`MFStartup` / `MFShutdown` / `MFLockPlatform`) ----
 
 #[derive(Debug, Default)]
-struct MfComTracker {
+pub(crate) struct MfComTracker {
     live_objects: Mutex<BTreeSet<usize>>,
 }
 
@@ -1832,6 +1834,10 @@ impl MfComTracker {
                         store.delete_all_forced();
                     }
                     MfComPayload::Sample(sample) => sample.clear_all_forced(),
+                    MfComPayload::Activate(act) => act.clear_all_forced(),
+                    MfComPayload::Transform(mft) => mft.clear_all_forced(),
+                    MfComPayload::SinkWriter(sw) => sw.clear_all_forced(),
+                    MfComPayload::MediaSink(ms) => ms.clear_all_forced(),
                     MfComPayload::MediaBuffer(_)
                     | MfComPayload::ByteStream(_)
                     | MfComPayload::SourceReader(_) => {}
@@ -1902,7 +1908,7 @@ impl MfPlatformState {
         }
     }
 
-    fn tracker_arc(&self) -> Arc<MfComTracker> {
+    pub(crate) fn tracker_arc(&self) -> Arc<MfComTracker> {
         Arc::clone(
             self.tracker
                 .get_or_init(|| Arc::new(MfComTracker::default())),
@@ -2129,9 +2135,12 @@ struct ByteStreamInner {
     data: Vec<u8>,
     pos: usize,
     closed: bool,
+    writable: bool,
+    host_path: Option<std::path::PathBuf>,
 }
 
-/// Thread-safe in-memory `IMFByteStream` state for `MFCreateSourceReaderFromByteStream`.
+/// Thread-safe in-memory `IMFByteStream` state for `MFCreateSourceReaderFromByteStream`
+/// and `MFCreateFile`.
 #[derive(Debug)]
 pub struct MfByteStreamState {
     inner: Mutex<ByteStreamInner>,
@@ -2146,6 +2155,22 @@ impl MfByteStreamState {
                 data,
                 pos: 0,
                 closed: false,
+                writable: false,
+                host_path: None,
+            }),
+        }
+    }
+
+    /// Creates a readable, writable, seekable byte stream optionally backed by a VFS host path.
+    #[must_use]
+    pub fn new_writable(data: Vec<u8>, host_path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            inner: Mutex::new(ByteStreamInner {
+                data,
+                pos: 0,
+                closed: false,
+                writable: true,
+                host_path,
             }),
         }
     }
@@ -2157,7 +2182,58 @@ impl MfByteStreamState {
             .closed
     }
 
-    fn clone_bytes(&self) -> Vec<u8> {
+    pub(crate) fn is_writable(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .writable
+    }
+
+    pub(crate) fn flush_to_backing(&self) -> i32 {
+        let (path_opt, bytes) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed {
+                return MF_E_INVALIDREQUEST;
+            }
+            (guard.host_path.clone(), guard.data.clone())
+        };
+        if let Some(path) = path_opt {
+            if std::fs::write(&path, &bytes).is_err() {
+                return E_FAIL;
+            }
+        }
+        S_OK
+    }
+
+    pub(crate) fn write_all_and_flush(&self, bytes: &[u8]) -> i32 {
+        if bytes.len() > MF_MAX_BUFFER_BYTES {
+            return E_OUTOFMEMORY;
+        }
+        let path_opt = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed || !guard.writable {
+                return MF_E_INVALIDREQUEST;
+            }
+            guard.data.clear();
+            guard.data.extend_from_slice(bytes);
+            guard.pos = guard.data.len();
+            guard.host_path.clone()
+        };
+        if let Some(path) = path_opt {
+            if std::fs::write(&path, bytes).is_err() {
+                return E_FAIL;
+            }
+        }
+        S_OK
+    }
+
+    pub(crate) fn clone_bytes(&self) -> Vec<u8> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2998,13 +3074,17 @@ pub fn default_mf_platform() -> &'static MfPlatformState {
 // ---- Win64 COM Object Wrapper ----
 
 #[derive(Clone)]
-enum MfComPayload {
+pub(crate) enum MfComPayload {
     Attributes(Arc<MfAttributesStore>),
     MediaType(Arc<MfAttributesStore>),
     MediaBuffer(Arc<MfMediaBufferState>),
     Sample(Arc<MfSampleState>),
     ByteStream(Arc<MfByteStreamState>),
     SourceReader(Arc<MfSourceReaderState>),
+    Activate(Arc<crate::mfplat_mft::MfActivateState>),
+    Transform(Arc<crate::mfplat_mft::MfTransformState>),
+    SinkWriter(Arc<crate::mfplat_mft::MfSinkWriterState>),
+    MediaSink(Arc<crate::mfplat_mft::MfMediaSinkState>),
 }
 
 /// Binary Win64 COM object wrapper for Media Foundation interfaces whose first field is `lpVtbl`.
@@ -3032,16 +3112,24 @@ impl MfComObject {
         self.ref_count.load(Ordering::Acquire)
     }
 
-    /// Borrows the underlying [`MfAttributesStore`] for `IMFAttributes`, `IMFMediaType`, or `IMFSample`.
+    /// Borrows the underlying [`MfAttributesStore`] for `IMFAttributes`, `IMFMediaType`, `IMFSample`, or `IMFActivate`.
     #[must_use]
     pub fn as_attributes_store(&self) -> Option<&Arc<MfAttributesStore>> {
         match &self.payload {
             MfComPayload::Attributes(s) | MfComPayload::MediaType(s) => Some(s),
             MfComPayload::Sample(s) => Some(s.attributes()),
+            MfComPayload::Activate(a) => Some(a.attributes()),
             MfComPayload::MediaBuffer(_)
             | MfComPayload::ByteStream(_)
-            | MfComPayload::SourceReader(_) => None,
+            | MfComPayload::SourceReader(_)
+            | MfComPayload::Transform(_)
+            | MfComPayload::SinkWriter(_)
+            | MfComPayload::MediaSink(_) => None,
         }
+    }
+
+    pub(crate) fn payload(&self) -> &MfComPayload {
+        &self.payload
     }
 
     /// Borrows the underlying [`MfMediaBufferState`] for `IMFMediaBuffer`.
@@ -3096,10 +3184,17 @@ fn vtable_for_payload(payload: &MfComPayload) -> *const *const c_void {
         MfComPayload::Sample(_) => VTBL_IMF_SAMPLE.0.as_ptr(),
         MfComPayload::ByteStream(_) => VTBL_IMF_BYTE_STREAM.0.as_ptr(),
         MfComPayload::SourceReader(_) => VTBL_IMF_SOURCE_READER.0.as_ptr(),
+        MfComPayload::Activate(_) => crate::mfplat_mft::vtbl_imf_activate(),
+        MfComPayload::Transform(_) => crate::mfplat_mft::vtbl_imf_transform(),
+        MfComPayload::SinkWriter(_) => crate::mfplat_mft::vtbl_imf_sink_writer(),
+        MfComPayload::MediaSink(_) => crate::mfplat_mft::vtbl_imf_media_sink(),
     }
 }
 
-fn alloc_mf_com(payload: MfComPayload, tracker: Option<Arc<MfComTracker>>) -> *mut MfComObject {
+pub(crate) fn alloc_mf_com(
+    payload: MfComPayload,
+    tracker: Option<Arc<MfComTracker>>,
+) -> *mut MfComObject {
     let lp_vtbl = vtable_for_payload(&payload);
     let ptr = Box::into_raw(Box::new(MfComObject {
         lp_vtbl,
@@ -3114,7 +3209,7 @@ fn alloc_mf_com(payload: MfComPayload, tracker: Option<Arc<MfComTracker>>) -> *m
     ptr
 }
 
-unsafe fn valid_mf_obj<'a>(ptr: *mut MfComObject) -> Option<&'a MfComObject> {
+pub(crate) unsafe fn valid_mf_obj<'a>(ptr: *mut MfComObject) -> Option<&'a MfComObject> {
     if !is_valid_guest_mut_ptr(ptr) {
         return None;
     }
@@ -3137,6 +3232,12 @@ fn supports_mf_iid(payload: &MfComPayload, iid: &Guid) -> bool {
         MfComPayload::Sample(_) => *iid == IID_IMF_ATTRIBUTES || *iid == IID_IMF_SAMPLE,
         MfComPayload::ByteStream(_) => *iid == IID_IMF_BYTE_STREAM,
         MfComPayload::SourceReader(_) => *iid == IID_IMF_SOURCE_READER,
+        MfComPayload::Activate(_) => {
+            *iid == IID_IMF_ATTRIBUTES || *iid == crate::mfplat_mft::IID_IMF_ACTIVATE
+        }
+        MfComPayload::Transform(_) => *iid == crate::mfplat_mft::IID_IMF_TRANSFORM,
+        MfComPayload::SinkWriter(_) => *iid == crate::mfplat_mft::IID_IMF_SINK_WRITER,
+        MfComPayload::MediaSink(_) => *iid == crate::mfplat_mft::IID_IMF_MEDIA_SINK,
     }
 }
 
@@ -3168,7 +3269,7 @@ unsafe fn mf_add_ref_impl(this: *mut MfComObject) -> u32 {
     obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe fn mf_release_impl(this: *mut MfComObject) -> u32 {
+pub(crate) unsafe fn mf_release_impl(this: *mut MfComObject) -> u32 {
     let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
         return 0;
     };
@@ -4515,6 +4616,8 @@ unsafe fn mf_bs_get_caps_impl(this: *mut MfComObject, pdw_caps: *mut u32) -> i32
     };
     let caps = if bs.is_closed() {
         0
+    } else if bs.is_writable() {
+        MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_WRITABLE | MFBYTESTREAM_IS_SEEKABLE
     } else {
         MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE
     };
@@ -4541,8 +4644,28 @@ unsafe fn mf_bs_get_length_impl(this: *mut MfComObject, pqw_length: *mut u64) ->
     S_OK
 }
 
-unsafe fn mf_bs_set_length_impl(_this: *mut MfComObject, _qw_length: u64) -> i32 {
-    E_NOTIMPL
+unsafe fn mf_bs_set_length_impl(this: *mut MfComObject, qw_length: u64) -> i32 {
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.closed || !guard.writable {
+        return MF_E_INVALIDREQUEST;
+    }
+    let Ok(new_len) = usize::try_from(qw_length) else {
+        return E_OUTOFMEMORY;
+    };
+    if new_len > MF_MAX_BUFFER_BYTES {
+        return E_OUTOFMEMORY;
+    }
+    guard.data.resize(new_len, 0);
+    if guard.pos > new_len {
+        guard.pos = new_len;
+    }
+    S_OK
 }
 
 unsafe fn mf_bs_get_pos_impl(this: *mut MfComObject, pqw_pos: *mut u64) -> i32 {
@@ -4644,12 +4767,49 @@ unsafe fn mf_bs_not_impl_2(_this: *mut MfComObject, _a: *mut c_void, _b: *mut u3
 }
 
 unsafe fn mf_bs_write_impl(
-    _this: *mut MfComObject,
-    _pb: *const u8,
-    _cb: u32,
-    _pcb_written: *mut u32,
+    this: *mut MfComObject,
+    pb: *const u8,
+    cb: u32,
+    pcb_written: *mut u32,
 ) -> i32 {
-    E_NOTIMPL
+    if !pcb_written.is_null() && !is_valid_guest_mut_ptr(pcb_written) {
+        return E_POINTER;
+    }
+    if !pcb_written.is_null() {
+        // SAFETY: `pcb_written` was validated writable above.
+        unsafe { ptr::write_unaligned(pcb_written, 0) };
+    }
+    if cb > 0 && !is_valid_guest_ptr(pb) {
+        return E_POINTER;
+    }
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.closed || !guard.writable {
+        return MF_E_INVALIDREQUEST;
+    }
+    let end = guard.pos.saturating_add(cb as usize);
+    if end > MF_MAX_BUFFER_BYTES {
+        return E_OUTOFMEMORY;
+    }
+    if end > guard.data.len() {
+        guard.data.resize(end, 0);
+    }
+    if cb > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(pb, cb as usize) };
+        let start = guard.pos;
+        guard.data[start..end].copy_from_slice(slice);
+        guard.pos = end;
+    }
+    if !pcb_written.is_null() {
+        // SAFETY: `pcb_written` was validated writable above.
+        unsafe { ptr::write_unaligned(pcb_written, cb) };
+    }
+    S_OK
 }
 
 unsafe fn mf_bs_seek_impl(
@@ -4690,16 +4850,17 @@ unsafe fn mf_bs_seek_impl(
 }
 
 unsafe fn mf_bs_flush_impl(this: *mut MfComObject) -> i32 {
-    if unsafe { byte_stream_of(this) }.is_err() {
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
         return E_INVALIDARG;
-    }
-    S_OK
+    };
+    bs.flush_to_backing()
 }
 
 unsafe fn mf_bs_close_impl(this: *mut MfComObject) -> i32 {
     let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
         return E_INVALIDARG;
     };
+    let _ = bs.flush_to_backing();
     bs.inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5218,6 +5379,25 @@ unsafe fn mf_sr_get_presentation_attribute_impl(
 
 // ---- Win64 ABI VTable Thunks & Static VTables ----
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) type MfSampleAddBufFn =
+    unsafe extern "win64" fn(*mut MfComObject, *mut MfComObject) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) type MfSampleAddBufFn =
+    unsafe extern "system" fn(*mut MfComObject, *mut MfComObject) -> i32;
+
+pub(crate) unsafe fn mf_qi_forward(
+    this: *mut MfComObject,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    unsafe { mf_qi_impl(this, riid, ppv) }
+}
+
+pub(crate) unsafe fn mf_ar_forward(this: *mut MfComObject) -> u32 {
+    unsafe { mf_add_ref_impl(this) }
+}
+
 mf_com_fn!(mf_qi(this: *mut MfComObject, riid: *const Guid, ppv: *mut *mut c_void) -> i32 => mf_qi_impl);
 mf_com_fn!(mf_ar(this: *mut MfComObject) -> u32 => mf_add_ref_impl);
 mf_com_fn!(mf_rl(this: *mut MfComObject) -> u32 => mf_release_impl);
@@ -5313,7 +5493,7 @@ struct MfVTable<const N: usize>([*const c_void; N]);
 // SAFETY: Static vtables hold immutable function pointers safe to share across threads.
 unsafe impl<const N: usize> Sync for MfVTable<N> {}
 
-const fn init_attrs_vtable<const N: usize>() -> [*const c_void; N] {
+pub(crate) const fn init_attrs_vtable<const N: usize>() -> [*const c_void; N] {
     let mut t = [ptr::null(); N];
     t[0] = mf_qi as *const () as *const c_void;
     t[1] = mf_ar as *const () as *const c_void;
@@ -5552,17 +5732,21 @@ mf_pub_abi_fn!(
     }
 );
 
-unsafe fn read_guest_byte_stream(p_byte_stream: *mut c_void) -> Result<Vec<u8>, i32> {
+pub(crate) unsafe fn read_guest_byte_stream(p_byte_stream: *mut c_void) -> Result<Vec<u8>, i32> {
     if !is_valid_guest_mut_ptr(p_byte_stream) {
         return Err(E_INVALIDARG);
     }
     if let Some(obj) = unsafe { valid_mf_obj(p_byte_stream.cast()) } {
-        if let MfComPayload::ByteStream(bs) = &obj.payload {
-            if bs.is_closed() {
-                return Err(MF_E_INVALIDREQUEST);
+        return match &obj.payload {
+            MfComPayload::ByteStream(bs) => {
+                if bs.is_closed() {
+                    Err(MF_E_INVALIDREQUEST)
+                } else {
+                    Ok(bs.clone_bytes())
+                }
             }
-            return Ok(bs.clone_bytes());
-        }
+            _ => Err(E_NOINTERFACE),
+        };
     }
     // External COM `IMFByteStream`: verify vtable pointer is valid first.
     let Some(read_slot) = (unsafe { com_vtable_slot(p_byte_stream, 9) }) else {
@@ -5620,7 +5804,7 @@ unsafe fn read_guest_byte_stream(p_byte_stream: *mut c_void) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-fn strip_file_url_prefix(url: &str) -> Option<&str> {
+pub(crate) fn strip_file_url_prefix(url: &str) -> Option<&str> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("rtsp://")
     {
@@ -5762,6 +5946,9 @@ pub fn lookup_mfplat_export(sym: &str) -> Option<u64> {
         "MFCreateMemoryBuffer" => mf_create_memory_buffer as *const () as usize,
         "MFCreateAlignedMemoryBuffer" => mf_create_aligned_memory_buffer as *const () as usize,
         "MFCreateSample" => mf_create_sample as *const () as usize,
+        "MFTEnumEx" => crate::mfplat_mft::MFTEnumEx as *const () as usize,
+        "MFTEnum" => crate::mfplat_mft::MFTEnum as *const () as usize,
+        "MFCreateFile" => crate::mfplat_mft::MFCreateFile as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
@@ -5774,6 +5961,12 @@ pub fn lookup_mfreadwrite_export(sym: &str) -> Option<u64> {
         "MFCreateSourceReaderFromURL" => MFCreateSourceReaderFromURL as *const () as usize,
         "MFCreateSourceReaderFromByteStream" => {
             MFCreateSourceReaderFromByteStream as *const () as usize
+        }
+        "MFCreateSinkWriterFromURL" => {
+            crate::mfplat_mft::MFCreateSinkWriterFromURL as *const () as usize
+        }
+        "MFCreateSinkWriterFromMediaSink" => {
+            crate::mfplat_mft::MFCreateSinkWriterFromMediaSink as *const () as usize
         }
         _ => return None,
     };

@@ -7574,3 +7574,21 @@ fn entry170_cli_batch12_hle_catalog_resolves_all_exports_and_thunks() {
         ("iphlpapi.dll", "Icmp6SendEcho2"),
     ]);
 }
+
+#[test]
+fn entry173_cli_batch13_and_mft_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("ntdll.dll", "memcmp"),
+        ("ntdll.dll", "memcpy"),
+        ("ntdll.dll", "memmove"),
+        ("ntdll.dll", "memset"),
+        ("ntdll.dll", "strlen"),
+        ("ntdll.dll", "wcslen"),
+        ("ntdll.dll", "log"),
+        ("mfplat.dll", "MFTEnumEx"),
+        ("mfplat.dll", "MFTEnum"),
+        ("mfplat.dll", "MFCreateFile"),
+        ("mfreadwrite.dll", "MFCreateSinkWriterFromURL"),
+        ("mfreadwrite.dll", "MFCreateSinkWriterFromMediaSink"),
+    ]);
+}
