@@ -381,6 +381,29 @@ cli3_abi_fn!(pub hle_pdh_collect_query_data(h_query: *mut c_void) -> i32 {
     }
 });
 
+cli3_abi_fn!(pub hle_pdh_collect_query_data_ex(
+    h_query: *mut c_void,
+    _dw_interval_time: u32,
+    _h_new_data_event: *mut c_void,
+) -> i32 {
+    let st = &default_os_ext().cli_batch3_ext;
+    st.record_call(
+        PDH_DLL,
+        "PdhCollectQueryDataEx",
+        HleCallDisposition::Handled,
+    );
+    let known = st
+        .pdh_queries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(h_query as usize));
+    if known {
+        0
+    } else {
+        PDH_INVALID_HANDLE
+    }
+});
+
 cli3_abi_fn!(pub hle_pdh_get_formatted_counter_value(
     h_counter: *mut c_void,
     _dw_format: u32,
@@ -1744,6 +1767,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "PdhAddEnglishCounterW"
             | "PdhRemoveCounter"
             | "PdhCollectQueryData"
+            | "PdhCollectQueryDataEx"
             | "PdhGetFormattedCounterValue"
             | "PdhEnumObjectsW",
         )
@@ -1805,6 +1829,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (PDH_DLL, "PdhAddEnglishCounterW") => hle_pdh_add_english_counter_w as *const () as usize,
         (PDH_DLL, "PdhRemoveCounter") => hle_pdh_remove_counter as *const () as usize,
         (PDH_DLL, "PdhCollectQueryData") => hle_pdh_collect_query_data as *const () as usize,
+        (PDH_DLL, "PdhCollectQueryDataEx") => hle_pdh_collect_query_data_ex as *const () as usize,
         (PDH_DLL, "PdhGetFormattedCounterValue") => {
             hle_pdh_get_formatted_counter_value as *const () as usize
         }
@@ -1923,6 +1948,7 @@ mod tests {
             ("pdh.dll", "PdhAddEnglishCounterW"),
             ("pdh.dll", "PdhRemoveCounter"),
             ("pdh.dll", "PdhCollectQueryData"),
+            ("pdh.dll", "PdhCollectQueryDataEx"),
             ("pdh.dll", "PdhGetFormattedCounterValue"),
             ("pdh.dll", "PdhEnumObjectsW"),
             ("psapi.dll", "GetModuleFileNameExW"),

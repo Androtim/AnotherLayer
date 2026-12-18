@@ -8157,15 +8157,22 @@ unsafe fn stub_void_impl(_this: *mut GuestComObject) {}
 
 unsafe fn d3d12_get_device_impl(
     this: *mut GuestComObject,
-    _riid: *const Guid,
+    riid: *const Guid,
     pp_device: *mut *mut GuestComObject,
 ) -> i32 {
     if pp_device.is_null() {
         return E_POINTER;
     }
+    *pp_device = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    if !riid.is_null() {
+        let iid = ptr::read_unaligned(riid);
+        if !supports_iid(ComObjectKind::D3d12Device, &iid) {
+            return E_NOINTERFACE;
+        }
+    }
     let dev = obj.bridge.create_d3d12_device();
     *pp_device = dev;
     S_OK
@@ -25504,5 +25511,146 @@ mod tests {
         assert_eq!(bytes_per_pixel_for_format(60), 1); // R8_TYPELESS
         assert_eq!(bytes_per_pixel_for_format(61), 1); // R8_UNORM
         assert_eq!(bytes_per_pixel_for_format(28), 4); // R8G8B8A8_UNORM
+    }
+
+    #[test]
+    fn dxgi_and_root_sig_blob_com_refcount_lifecycle_zero_leaks() {
+        #[cfg(target_arch = "x86_64")]
+        type AbiEnumOutputs =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiEnumOutputs =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiEnumByPref = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiEnumByPref = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiGetDevice = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiGetDevice = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 4 * 1024 * 1024 * 1024);
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-com-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec,
+        )
+        .unwrap();
+
+        unsafe {
+            let f1 = bridge.create_dxgi_factory4();
+            let f_qi: AbiFnQI = vslot(f1, 0);
+            let f_rel: AbiRel = vslot(f1, 2);
+
+            let mut f4_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(f_qi(f1, &IID_IDXGI_FACTORY4, &mut f4_raw), S_OK);
+            let f4 = f4_raw.cast::<GuestComObject>();
+            assert_eq!(f_rel(f1), 1);
+
+            let mut f5_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(f_qi(f4, &IID_IDXGI_FACTORY5, &mut f5_raw), S_OK);
+            assert_eq!(f_rel(f5_raw.cast()), 1);
+
+            let mut f6_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(f_qi(f4, &IID_IDXGI_FACTORY6, &mut f6_raw), S_OK);
+            let f6 = f6_raw.cast::<GuestComObject>();
+            let f_enum_pref: AbiEnumByPref = vslot(f6, 29);
+            let mut ad: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_enum_pref(f6, 0, 2, &IID_IDXGI_ADAPTER1, &mut ad), S_OK);
+            assert_eq!(f_rel(f6), 1);
+            assert_eq!(f_rel(f4), 0);
+
+            let f_enum_out: AbiEnumOutputs = vslot(ad, 7);
+            let mut out0: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_enum_out(ad, 0, &mut out0), S_OK);
+            let mut out_eof: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_enum_out(ad, 1, &mut out_eof), DXGI_ERROR_NOT_FOUND);
+            assert!(out_eof.is_null());
+
+            let out_qi: AbiFnQI = vslot(out0, 0);
+            let out_rel: AbiRel = vslot(out0, 2);
+            let mut out6_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(out_qi(out0, &IID_IDXGI_OUTPUT6, &mut out6_raw), S_OK);
+            assert_eq!(out_rel(out6_raw.cast()), 1);
+            assert_eq!(out_rel(out0), 0);
+            assert_eq!(f_rel(ad), 0);
+
+            let dev = bridge.create_d3d12_device();
+            let blob = bridge.serialize_root_signature_blob(1);
+            let f_blob_ptr: AbiFnBlobPtr = vslot(blob, 3);
+            let f_blob_sz: AbiFnBlobSize = vslot(blob, 4);
+            let f_blob_rel: AbiRel = vslot(blob, 2);
+            let f_create_rs: AbiFnCreateRootSig = vslot(dev, 16);
+            let mut rs: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                f_create_rs(
+                    dev,
+                    0,
+                    f_blob_ptr(blob).cast::<u8>(),
+                    f_blob_sz(blob),
+                    &IID_ID3D12_ROOT_SIGNATURE,
+                    &mut rs,
+                ),
+                S_OK
+            );
+            // Caller owns and must release the serialized root-signature ID3DBlob.
+            assert_eq!(f_blob_rel(blob), 0);
+
+            let f_get_dev: AbiGetDevice = vslot(rs, 7);
+            let mut bad_dev: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                f_get_dev(rs, &IID_IDXGI_FACTORY4, &mut bad_dev),
+                E_NOINTERFACE
+            );
+            assert!(bad_dev.is_null());
+            let mut dev_child_ref: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_get_dev(rs, &IID_ID3D12_DEVICE, &mut dev_child_ref), S_OK);
+            assert_eq!(f_rel(dev_child_ref), 0);
+
+            assert_eq!(f_rel(rs), 0);
+            assert_eq!(f_rel(dev), 0);
+        }
+
+        let st = bridge.stats();
+        assert_eq!(st.live_com_objects, 0);
+        assert_eq!(st.total_com_created, st.total_com_released);
     }
 }

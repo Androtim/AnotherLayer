@@ -573,6 +573,7 @@ struct LinuxExecEnv {
     next_class_atom: AtomicU32,
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
     thread_os_tids: Mutex<BTreeMap<u64, u32>>,
+    fiber_contexts: Mutex<BTreeMap<u64, Arc<LinuxFiberRuntime>>>,
     terminated_thread_exit_codes: Mutex<BTreeMap<u64, u32>>,
     active_workers: (Mutex<usize>, Condvar),
     seh_dispatch: Arc<SehDispatcher>,
@@ -5000,6 +5001,153 @@ unsafe extern "win64" fn hle_get_thread_description(
     al_hle::S_OK
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct FiberCpuContext {
+    rsp: u64,
+    rbp: u64,
+    rbx: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rdi: u64,
+    rsi: u64,
+    rip: u64,
+    mxcsr: u32,
+    fcw: u16,
+    _pad0: u16,
+    _pad1: u64,
+    xmm: [[u8; 16]; 10],
+}
+
+impl Default for FiberCpuContext {
+    fn default() -> Self {
+        Self {
+            rsp: 0,
+            rbp: 0,
+            rbx: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rdi: 0,
+            rsi: 0,
+            rip: 0,
+            mxcsr: 0x1F80,
+            fcw: 0x037F,
+            _pad0: 0,
+            _pad1: 0,
+            xmm: [[0u8; 16]; 10],
+        }
+    }
+}
+
+struct LinuxFiberRuntime {
+    cpu: UnsafeCell<FiberCpuContext>,
+    _stack: Option<LinuxVmMapping>,
+    stack_base: AtomicU64,
+    stack_limit: AtomicU64,
+}
+
+unsafe impl Send for LinuxFiberRuntime {}
+unsafe impl Sync for LinuxFiberRuntime {}
+
+std::arch::global_asm!(
+    ".pushsection .text,\"ax\",@progbits",
+    ".globl al_fiber_swap_context",
+    ".type al_fiber_swap_context, @function",
+    "al_fiber_swap_context:",
+    "test rdi, rdi",
+    "jz .Lal_fiber_load",
+    "mov rax, [rsp]",
+    "lea rcx, [rsp + 8]",
+    "mov [rdi + 0x00], rcx",
+    "mov [rdi + 0x08], rbp",
+    "mov [rdi + 0x10], rbx",
+    "mov [rdi + 0x18], r12",
+    "mov [rdi + 0x20], r13",
+    "mov [rdi + 0x28], r14",
+    "mov [rdi + 0x30], r15",
+    "mov [rdi + 0x38], rdi",
+    "mov [rdi + 0x40], rsi",
+    "mov [rdi + 0x48], rax",
+    "stmxcsr [rdi + 0x50]",
+    "fnstcw [rdi + 0x54]",
+    "movdqu [rdi + 0x60], xmm6",
+    "movdqu [rdi + 0x70], xmm7",
+    "movdqu [rdi + 0x80], xmm8",
+    "movdqu [rdi + 0x90], xmm9",
+    "movdqu [rdi + 0xa0], xmm10",
+    "movdqu [rdi + 0xb0], xmm11",
+    "movdqu [rdi + 0xc0], xmm12",
+    "movdqu [rdi + 0xd0], xmm13",
+    "movdqu [rdi + 0xe0], xmm14",
+    "movdqu [rdi + 0xf0], xmm15",
+    ".Lal_fiber_load:",
+    "mov rbp, [rsi + 0x08]",
+    "mov rbx, [rsi + 0x10]",
+    "mov r12, [rsi + 0x18]",
+    "mov r13, [rsi + 0x20]",
+    "mov r14, [rsi + 0x28]",
+    "mov r15, [rsi + 0x30]",
+    "ldmxcsr [rsi + 0x50]",
+    "fldcw [rsi + 0x54]",
+    "movdqu xmm6,  [rsi + 0x60]",
+    "movdqu xmm7,  [rsi + 0x70]",
+    "movdqu xmm8,  [rsi + 0x80]",
+    "movdqu xmm9,  [rsi + 0x90]",
+    "movdqu xmm10, [rsi + 0xa0]",
+    "movdqu xmm11, [rsi + 0xb0]",
+    "movdqu xmm12, [rsi + 0xc0]",
+    "movdqu xmm13, [rsi + 0xd0]",
+    "movdqu xmm14, [rsi + 0xe0]",
+    "movdqu xmm15, [rsi + 0xf0]",
+    "mov rax, [rsi + 0x48]",
+    "mov rdi, [rsi + 0x38]",
+    "mov rsp, [rsi + 0x00]",
+    "mov rsi, [rsi + 0x40]",
+    "cld",
+    "jmp rax",
+    ".size al_fiber_swap_context, .-al_fiber_swap_context",
+    ".popsection",
+);
+
+extern "C" {
+    fn al_fiber_swap_context(old: *mut FiberCpuContext, new: *const FiberCpuContext);
+}
+
+unsafe extern "C" fn al_fiber_trampoline_entry(start_addr: u64, param: u64) -> ! {
+    if start_addr >= MIN_VALID_GUEST_ADDR {
+        let entry: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(start_addr as usize);
+        entry(param as usize as *mut c_void);
+    }
+    exit_current_guest_thread(0);
+}
+
+unsafe fn active_guest_teb_words() -> Option<*mut u64> {
+    let mut gs_base: u64 = 0;
+    let rc: i64;
+    std::arch::asm!(
+        "syscall",
+        in("rax") 158u64,    // SYS_arch_prctl
+        in("rdi") 0x1004u64, // ARCH_GET_GS
+        in("rsi") &mut gs_base,
+        lateout("rax") rc,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    if rc == 0 && gs_base >= MIN_VALID_GUEST_ADDR {
+        let words = gs_base as usize as *mut u64;
+        // Confirm TEB.Self (offset 0x30) points back to `gs_base`.
+        if *words.add(6) == gs_base {
+            return Some(words);
+        }
+    }
+    None
+}
+
 unsafe extern "win64" fn hle_convert_thread_to_fiber(param: *mut c_void) -> *mut c_void {
     hle_convert_thread_to_fiber_ex(param, 0)
 }
@@ -5016,6 +5164,23 @@ unsafe extern "win64" fn hle_convert_thread_to_fiber_ex(
         .convert_thread_to_fiber_ex(param as usize as u64, flags, &env.recorder)
     {
         Ok(id) => {
+            let (stack_base, stack_limit) = if let Some(teb) = active_guest_teb_words() {
+                (*teb.add(1), *teb.add(2))
+            } else {
+                (0, 0)
+            };
+            env.fiber_contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(id)
+                .or_insert_with(|| {
+                    Arc::new(LinuxFiberRuntime {
+                        cpu: UnsafeCell::new(FiberCpuContext::default()),
+                        _stack: None,
+                        stack_base: AtomicU64::new(stack_base),
+                        stack_limit: AtomicU64::new(stack_limit),
+                    })
+                });
             GuestTeb::set_current_fiber_data(param as usize as u64);
             id as usize as *mut c_void
         }
@@ -5030,6 +5195,10 @@ unsafe extern "win64" fn hle_convert_fiber_to_thread() -> i32 {
     let cur = env.threading.get_current_fiber(&env.recorder);
     if cur != 0 {
         let _ = env.threading.delete_fiber(cur, &env.recorder);
+        env.fiber_contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&cur);
     }
     GuestTeb::set_current_fiber_data(0);
     1
@@ -5053,6 +5222,27 @@ unsafe extern "win64" fn hle_create_fiber_ex(
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
     };
+    let raw_stack = stack_reserve.max(stack_commit);
+    let usable_bytes = if raw_stack == 0 {
+        1024 * 1024
+    } else {
+        raw_stack.clamp(64 * 1024, 16 * 1024 * 1024)
+    }
+    .next_multiple_of(PAGE_SIZE);
+    let total_bytes = usable_bytes + PAGE_SIZE;
+    let Ok(mapping) =
+        LinuxVmMapping::map_with_prot_aligned(None, total_bytes, 65_536, LinuxVmProt::ReadWrite)
+    else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    };
+    let map_base = mapping.base_addr();
+    let _ = linux_mprotect_range(map_base, PAGE_SIZE, LinuxVmProt::NoAccess);
+    let stack_limit = map_base + PAGE_SIZE as u64;
+    let stack_base = map_base + total_bytes as u64;
+    let rsp = stack_base - 8;
+    *(rsp as usize as *mut u64) = 0;
+
     let id = env.threading.create_fiber_ex(
         stack_commit,
         stack_reserve,
@@ -5061,24 +5251,83 @@ unsafe extern "win64" fn hle_create_fiber_ex(
         param as usize as u64,
         &env.recorder,
     );
+    let ctx = FiberCpuContext {
+        rsp,
+        rdi: start_addr as usize as u64,
+        rsi: param as usize as u64,
+        rip: al_fiber_trampoline_entry as *const () as usize as u64,
+        ..FiberCpuContext::default()
+    };
+    env.fiber_contexts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            id,
+            Arc::new(LinuxFiberRuntime {
+                cpu: UnsafeCell::new(ctx),
+                _stack: Some(mapping),
+                stack_base: AtomicU64::new(stack_base),
+                stack_limit: AtomicU64::new(stack_limit),
+            }),
+        );
     id as usize as *mut c_void
 }
 
 unsafe extern "win64" fn hle_switch_to_fiber(fiber: *mut c_void) {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        let _ = env
-            .threading
-            .switch_to_fiber(fiber as usize as u64, &env.recorder);
-        let data = env.threading.get_fiber_data(&env.recorder);
-        GuestTeb::set_current_fiber_data(data);
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    let target_id = fiber as usize as u64;
+    let Ok((prev_id, _entry, param)) = env.threading.switch_to_fiber(target_id, &env.recorder)
+    else {
+        return;
+    };
+    GuestTeb::set_current_fiber_data(param);
+    if prev_id == target_id {
+        return;
     }
+    let (old_rt, new_rt) = {
+        let map = env
+            .fiber_contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (map.get(&prev_id).cloned(), map.get(&target_id).cloned())
+    };
+    let Some(new_rt) = new_rt else {
+        return;
+    };
+    if let Some(teb) = active_guest_teb_words() {
+        if let Some(old) = old_rt.as_ref() {
+            if old.stack_base.load(Ordering::Relaxed) == 0 {
+                old.stack_base.store(*teb.add(1), Ordering::Relaxed);
+                old.stack_limit.store(*teb.add(2), Ordering::Relaxed);
+            }
+        }
+        let nb = new_rt.stack_base.load(Ordering::Relaxed);
+        let nl = new_rt.stack_limit.load(Ordering::Relaxed);
+        if nb != 0 && nl != 0 {
+            *teb.add(1) = nb;
+            *teb.add(2) = nl;
+        }
+    }
+    let old_ptr = old_rt.as_ref().map_or(ptr::null_mut(), |rt| rt.cpu.get());
+    let new_ptr = new_rt.cpu.get().cast_const();
+    al_fiber_swap_context(old_ptr, new_ptr);
 }
 
 unsafe extern "win64" fn hle_delete_fiber(fiber: *mut c_void) {
     if let Some(env) = LinuxExecEnv::get_env() {
-        let _ = env
-            .threading
-            .delete_fiber(fiber as usize as u64, &env.recorder);
+        let id = fiber as usize as u64;
+        let cur = env.threading.get_current_fiber(&env.recorder);
+        let _ = env.threading.delete_fiber(id, &env.recorder);
+        if id != cur {
+            env.fiber_contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+        } else {
+            exit_current_guest_thread(0);
+        }
     }
 }
 
@@ -5291,6 +5540,16 @@ fn create_file_common_with_flags(
         return INVALID_HANDLE_VAL;
     }
     let host_path = resolve_linux_path(env, raw_path);
+    open_linux_host_file_handle(env, host_path, desired_access, creation_disposition, flags)
+}
+
+fn open_linux_host_file_handle(
+    env: &LinuxExecEnv,
+    host_path: PathBuf,
+    desired_access: u32,
+    creation_disposition: u32,
+    flags: u32,
+) -> *mut c_void {
     let is_existing_dir = host_path.is_dir();
     let want_read = (desired_access & 0x8000_0000) != 0
         || (desired_access & 0x1000_0000) != 0
@@ -5366,6 +5625,36 @@ fn create_file_common_with_flags(
             INVALID_HANDLE_VAL
         }
     }
+}
+
+unsafe extern "win64" fn hle_reopen_file(
+    original_file: *mut c_void,
+    desired_access: u32,
+    _share_mode: u32,
+    flags: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "ReOpenFile", HleCallDisposition::Handled);
+    let h = original_file as usize as u64;
+    let host_path = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .map(|arc| {
+            arc.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .host_path
+                .clone()
+        });
+    let Some(host_path) = host_path else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return INVALID_HANDLE_VAL;
+    };
+    open_linux_host_file_handle(&env, host_path, desired_access, 3, flags)
 }
 
 unsafe extern "win64" fn hle_create_file_w(
@@ -6330,6 +6619,35 @@ unsafe extern "win64" fn hle_create_named_pipe_w(
     h as usize as *mut c_void
 }
 
+unsafe extern "win64" fn hle_disconnect_named_pipe(named_pipe: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "DisconnectNamedPipe",
+        HleCallDisposition::Handled,
+    );
+    let h = named_pipe as usize as u64;
+    let pipe = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    if let Some(pipe) = pipe {
+        pipe.buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+}
+
 unsafe extern "win64" fn hle_duplicate_handle(
     _src_proc: *mut c_void,
     src_handle: *mut c_void,
@@ -6892,6 +7210,42 @@ unsafe extern "win64" fn hle_get_file_attributes_ex_a(
     };
     let w = to_wide_z(&raw);
     hle_get_file_attributes_ex_w(w.as_ptr(), info_level, out_info)
+}
+
+unsafe extern "win64" fn hle_get_compressed_file_size_w(
+    path: *const u16,
+    file_size_high: *mut u32,
+) -> u32 {
+    let Some(raw) = read_wstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return u32::MAX;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "GetCompressedFileSizeW",
+        HleCallDisposition::Handled,
+    );
+    let p = resolve_linux_path(&env, &raw);
+    match fs::metadata(&p) {
+        Ok(m) => {
+            let len = m.len();
+            if !file_size_high.is_null() {
+                *file_size_high = (len >> 32) as u32;
+            }
+            set_last_error(0);
+            len as u32
+        }
+        Err(err) => {
+            if !file_size_high.is_null() {
+                *file_size_high = 0;
+            }
+            set_last_error(io_err_to_win32(&err));
+            u32::MAX
+        }
+    }
 }
 
 unsafe fn write_find_data_a(dst: *mut u8, entry: &al_hle::VfsFindData) {
@@ -15562,6 +15916,13 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         ("kernel32.dll" | "kernelbase.dll", "ExpandEnvironmentStringsW") => {
             hle_expand_environment_strings_w as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "ReOpenFile") => hle_reopen_file as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "DisconnectNamedPipe") => {
+            hle_disconnect_named_pipe as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCompressedFileSizeW") => {
+            hle_get_compressed_file_size_w as *const () as usize
+        }
         ("msvcrt.dll" | "ucrtbase.dll", "_msize") => hle_crt_msize as *const () as usize,
         _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
     };
@@ -16757,6 +17118,40 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "_chsize_s"),
     ("ucrtbase.dll", "__stdio_common_vsprintf_s"),
     ("ucrtbase.dll", "__stdio_common_vsnprintf_s"),
+    ("pdh.dll", "PdhCollectQueryDataEx"),
+    ("kernel32.dll", "ReOpenFile"),
+    ("kernel32.dll", "RtlAddFunctionTable"),
+    ("kernel32.dll", "RtlDeleteFunctionTable"),
+    ("kernel32.dll", "FindFirstVolumeW"),
+    ("kernel32.dll", "FindNextVolumeW"),
+    ("kernel32.dll", "FindVolumeClose"),
+    ("kernel32.dll", "GetVolumeNameForVolumeMountPointW"),
+    ("kernel32.dll", "GetVolumePathNamesForVolumeNameW"),
+    ("kernel32.dll", "GetVolumePathNameW"),
+    ("kernel32.dll", "GetDiskFreeSpaceW"),
+    ("kernel32.dll", "GetPriorityClass"),
+    ("kernel32.dll", "GetCompressedFileSizeW"),
+    ("kernel32.dll", "GetLogicalProcessorInformation"),
+    ("kernel32.dll", "GetUserPreferredUILanguages"),
+    ("kernel32.dll", "DisconnectNamedPipe"),
+    ("iphlpapi.dll", "GetTcpTable2"),
+    ("advapi32.dll", "InitializeSecurityDescriptor"),
+    ("advapi32.dll", "GetSecurityDescriptorControl"),
+    ("advapi32.dll", "SetSecurityDescriptorControl"),
+    ("advapi32.dll", "GetSecurityDescriptorOwner"),
+    ("advapi32.dll", "SetSecurityDescriptorOwner"),
+    ("advapi32.dll", "GetSecurityDescriptorGroup"),
+    ("advapi32.dll", "SetSecurityDescriptorGroup"),
+    ("advapi32.dll", "GetSecurityDescriptorDacl"),
+    ("advapi32.dll", "SetSecurityDescriptorDacl"),
+    ("advapi32.dll", "GetSecurityDescriptorSacl"),
+    ("advapi32.dll", "SetSecurityDescriptorSacl"),
+    ("advapi32.dll", "InitializeAcl"),
+    ("advapi32.dll", "GetAclInformation"),
+    ("advapi32.dll", "AddAce"),
+    ("advapi32.dll", "GetAce"),
+    ("advapi32.dll", "GetSidLengthRequired"),
+    ("advapi32.dll", "ConvertSidToStringSidW"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -18861,6 +19256,7 @@ pub(super) fn run_native_linux64(
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
+        fiber_contexts: Mutex::new(BTreeMap::new()),
         terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
         active_workers: (Mutex::new(0), Condvar::new()),
         seh_dispatch: Arc::clone(&seh_dispatch),
@@ -21174,6 +21570,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -21620,6 +22017,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -22163,6 +22561,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -22784,6 +23183,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -23182,6 +23582,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -23593,6 +23994,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -24024,6 +24426,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -24465,6 +24868,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -25757,6 +26161,7 @@ mod tests {
             next_class_atom: AtomicU32::new(0xC001),
             suspended_threads: Mutex::new(BTreeMap::new()),
             thread_os_tids: Mutex::new(BTreeMap::new()),
+            fiber_contexts: Mutex::new(BTreeMap::new()),
             terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
             active_workers: (Mutex::new(0), Condvar::new()),
             seh_dispatch: Arc::new(SehDispatcher::new()),
@@ -26197,5 +26602,123 @@ mod tests {
             assert!(IN_POST_EXIT_TEARDOWN.with(std::cell::Cell::get));
         }
         assert!(!IN_POST_EXIT_TEARDOWN.with(std::cell::Cell::get));
+    }
+
+    #[test]
+    fn entry149_wasmtime_btm_nushell_hle_catalog_resolves_all_exports_and_thunks() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let symbols: &[(&str, &str)] = &[
+            ("pdh.dll", "PdhCollectQueryDataEx"),
+            ("kernel32.dll", "ReOpenFile"),
+            ("kernel32.dll", "RtlAddFunctionTable"),
+            ("kernel32.dll", "RtlDeleteFunctionTable"),
+            ("kernel32.dll", "FindFirstVolumeW"),
+            ("kernel32.dll", "FindNextVolumeW"),
+            ("kernel32.dll", "FindVolumeClose"),
+            ("kernel32.dll", "GetVolumeNameForVolumeMountPointW"),
+            ("kernel32.dll", "GetVolumePathNamesForVolumeNameW"),
+            ("kernel32.dll", "GetVolumePathNameW"),
+            ("kernel32.dll", "GetDiskFreeSpaceW"),
+            ("kernel32.dll", "GetPriorityClass"),
+            ("kernel32.dll", "GetCompressedFileSizeW"),
+            ("kernel32.dll", "GetLogicalProcessorInformation"),
+            ("kernel32.dll", "GetUserPreferredUILanguages"),
+            ("kernel32.dll", "DisconnectNamedPipe"),
+            ("iphlpapi.dll", "GetTcpTable2"),
+            ("advapi32.dll", "InitializeSecurityDescriptor"),
+            ("advapi32.dll", "GetSecurityDescriptorControl"),
+            ("advapi32.dll", "SetSecurityDescriptorControl"),
+            ("advapi32.dll", "GetSecurityDescriptorOwner"),
+            ("advapi32.dll", "SetSecurityDescriptorOwner"),
+            ("advapi32.dll", "GetSecurityDescriptorGroup"),
+            ("advapi32.dll", "SetSecurityDescriptorGroup"),
+            ("advapi32.dll", "GetSecurityDescriptorDacl"),
+            ("advapi32.dll", "SetSecurityDescriptorDacl"),
+            ("advapi32.dll", "GetSecurityDescriptorSacl"),
+            ("advapi32.dll", "SetSecurityDescriptorSacl"),
+            ("advapi32.dll", "InitializeAcl"),
+            ("advapi32.dll", "GetAclInformation"),
+            ("advapi32.dll", "AddAce"),
+            ("advapi32.dll", "GetAce"),
+            ("advapi32.dll", "GetSidLengthRequired"),
+            ("advapi32.dll", "ConvertSidToStringSidW"),
+        ];
+        let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+        let counter = AtomicU64::new(0);
+        for &(dll, sym) in symbols {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let target = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert!(
+                emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+                "failed to emit counter tail jump for {dll}!{sym}"
+            );
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        for dll in ["kernel32.dll", "advapi32.dll", "iphlpapi.dll", "pdh.dll"] {
+            let h = synthetic_hmods
+                .get(dll)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {dll} in build_default_synthetic_hmods()"));
+            assert_eq!(hmod_to_canonical.get(&h).map(String::as_str), Some(dll));
+        }
+    }
+
+    #[test]
+    fn cooperative_win64_fibers_switch_stacks_and_resume() {
+        #[repr(C)]
+        struct FiberTestArg {
+            main_ctx: *mut FiberCpuContext,
+            child_ctx: *mut FiberCpuContext,
+            result: u64,
+        }
+
+        unsafe extern "win64" fn child_fiber_fn(param: *mut c_void) {
+            let arg = &mut *param.cast::<FiberTestArg>();
+            let mut local_val = 19u64;
+            local_val += 23;
+            arg.result = local_val;
+            al_fiber_swap_context(arg.child_ctx, arg.main_ctx.cast_const());
+        }
+
+        let stack_size = 64 * 1024;
+        let stack =
+            LinuxVmMapping::map_with_prot_aligned(None, stack_size, 65_536, LinuxVmProt::ReadWrite)
+                .expect("map fiber stack");
+        let stack_top = stack.base_addr() + stack_size as u64;
+        let rsp = stack_top - 8;
+        unsafe { *(rsp as usize as *mut u64) = 0 };
+
+        let mut main_ctx = FiberCpuContext::default();
+        let mut child_ctx = FiberCpuContext {
+            rsp,
+            rdi: child_fiber_fn as *const () as usize as u64,
+            rsi: 0,
+            rip: al_fiber_trampoline_entry as *const () as usize as u64,
+            ..FiberCpuContext::default()
+        };
+        let mut arg = FiberTestArg {
+            main_ctx: &raw mut main_ctx,
+            child_ctx: &raw mut child_ctx,
+            result: 0,
+        };
+        child_ctx.rsi = (&raw mut arg) as usize as u64;
+
+        unsafe {
+            al_fiber_swap_context(&raw mut main_ctx, &raw const child_ctx);
+        }
+        assert_eq!(arg.result, 42);
     }
 }
