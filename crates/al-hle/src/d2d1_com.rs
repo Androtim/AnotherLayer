@@ -31,6 +31,8 @@ pub const D2D1_MAX_SURFACE_DIM: u32 = 16_384;
 pub const D2D1_MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
 /// Default Direct2D logical DPI.
 pub const D2D1_DEFAULT_DPI: f32 = 96.0;
+pub const D2D1_DRAW_TEXT_OPTIONS_CLIP: u32 = 0x0000_0002;
+const D2D1_MAX_GLYPHS_PER_RUN: usize = 4096;
 
 // ---- HRESULT / DXGI / Direct2D Constants (`d2d1.h` / `d2derror.h`) ----
 
@@ -4316,43 +4318,289 @@ unsafe fn rt_draw_bitmap_impl(
     }
 }
 
+fn composite_extracted_glyph_runs(
+    state: &Arc<Mutex<RenderTargetState>>,
+    brush: &BrushSnapshot,
+    runs: &[crate::dwrite_com::ExtractedGlyphRun],
+    clip_rect: Option<D2d1RectF>,
+) {
+    if runs.is_empty() {
+        return;
+    }
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let w2d = g.world_to_device();
+    let inv = w2d.invert();
+    let (mut cx0, mut cy0, mut cx1, mut cy1) = g.active_clip();
+    if let Some(lr) = clip_rect {
+        let cb = g.transformed_clip_bounds(&lr);
+        cx0 = cx0.max(cb.0);
+        cy0 = cy0.max(cb.1);
+        cx1 = cx1.min(cb.2);
+        cy1 = cy1.min(cb.3);
+    }
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for run in runs {
+        if !run.font_em_size.is_finite() || run.font_em_size <= 0.0 {
+            continue;
+        }
+        let scale = run.font_em_size / f32::from(run.font.units_per_em);
+        let mut pen_x = run.baseline_x;
+        let base_y = run.baseline_y;
+
+        for (i, &gid) in run.glyph_indices.iter().enumerate() {
+            let adv = run
+                .glyph_advances
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| f32::from(run.font.h_metric(gid).0) * scale);
+            let off = run.glyph_offsets.get(i).copied().unwrap_or_default();
+            let fallback_ch = run.fallback_chars.get(i).copied().flatten();
+            let outline = run.font.glyph_outline(gid, fallback_ch);
+            if !outline.is_empty() {
+                let (lm11, lm12, lm21, lm22, wx, wy) = if !run.is_sideways {
+                    (
+                        scale,
+                        0.0,
+                        0.0,
+                        -scale,
+                        pen_x + off.advance_offset,
+                        base_y - off.ascender_offset,
+                    )
+                } else {
+                    (
+                        0.0,
+                        scale,
+                        scale,
+                        0.0,
+                        pen_x + off.ascender_offset,
+                        base_y + off.advance_offset,
+                    )
+                };
+                let full = crate::dwrite_com::glyph::GlyphTransform {
+                    m11: lm11 * w2d.m11 + lm12 * w2d.m21,
+                    m12: lm11 * w2d.m12 + lm12 * w2d.m22,
+                    m21: lm21 * w2d.m11 + lm22 * w2d.m21,
+                    m22: lm21 * w2d.m12 + lm22 * w2d.m22,
+                    dx: wx * w2d.m11 + wy * w2d.m21 + w2d.dx,
+                    dy: wx * w2d.m12 + wy * w2d.m22 + w2d.dy,
+                };
+                let bmp = crate::dwrite_com::glyph::rasterize_outline_matrix(&outline, full);
+                if !bmp.is_empty() {
+                    let bw = bmp.width as usize;
+                    let bh = bmp.height as usize;
+                    for py in 0..bh {
+                        let dy = bmp.offset_y + py as i32;
+                        if dy < cy0 as i32 || dy >= cy1 as i32 {
+                            continue;
+                        }
+                        let row = &bmp.alpha[py * bw..(py + 1) * bw];
+                        for (px, &cov) in row.iter().enumerate() {
+                            if cov == 0 {
+                                continue;
+                            }
+                            let dx = bmp.offset_x + px as i32;
+                            if dx < cx0 as i32 || dx >= cx1 as i32 {
+                                continue;
+                            }
+                            let wp = if let Some(inv_m) = inv {
+                                inv_m.transform_point(D2d1Point2F {
+                                    x: dx as f32 + 0.5,
+                                    y: dy as f32 + 0.5,
+                                })
+                            } else {
+                                D2d1Point2F {
+                                    x: dx as f32 + 0.5,
+                                    y: dy as f32 + 0.5,
+                                }
+                            };
+                            if let Some(lr) = clip_rect {
+                                if wp.x < lr.left
+                                    || wp.x > lr.right
+                                    || wp.y < lr.top
+                                    || wp.y > lr.bottom
+                                {
+                                    continue;
+                                }
+                            }
+                            let mut col = brush.sample_world(wp);
+                            col.a *= f32::from(cov) / 255.0;
+                            surf.blend_pixel_straight(dx as u32, dy as u32, col);
+                        }
+                    }
+                }
+            }
+            pen_x += adv;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn rt_draw_text_impl(
     this: *mut c_void,
     string: *const u16,
     string_len: u32,
-    _text_format: *mut c_void,
+    text_format: *mut c_void,
     layout_rect: *const D2d1RectF,
-    _brush: *mut c_void,
-    _options: u32,
+    brush: *mut c_void,
+    options: u32,
     _measuring_mode: u32,
 ) {
-    if rt_parts(this).is_none() || (string_len > 0 && !is_valid_ptr(string)) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    if string_len == 0 {
         return;
     }
-    if !is_valid_ptr(layout_rect) {
+    if !is_valid_ptr(string) || !is_valid_ptr(layout_rect) || !is_valid_mut_ptr(text_format) {
         return;
     }
-    let _ = unsafe { ptr::read_unaligned(layout_rect) };
+    let Some(brush_snap) = snapshot_brush(brush) else {
+        return;
+    };
+    let lr = unsafe { ptr::read_unaligned(layout_rect) };
+    let text_utf16 = unsafe { std::slice::from_raw_parts(string, string_len as usize) };
+    let max_w = (lr.right - lr.left).max(0.0);
+    let max_h = (lr.bottom - lr.top).max(0.0);
+    let Some(runs) = (unsafe {
+        crate::dwrite_com::layout_text_format_runs(
+            text_format,
+            text_utf16,
+            lr.left,
+            lr.top,
+            max_w,
+            max_h,
+        )
+    }) else {
+        return;
+    };
+    let clip_rect = ((options & D2D1_DRAW_TEXT_OPTIONS_CLIP) != 0).then_some(lr);
+    composite_extracted_glyph_runs(&state, &brush_snap, &runs, clip_rect);
 }
 
 unsafe fn rt_draw_text_layout_impl(
     this: *mut c_void,
-    _origin: D2d1Point2F,
+    origin: D2d1Point2F,
     text_layout: *mut c_void,
-    _brush: *mut c_void,
-    _options: u32,
+    brush: *mut c_void,
+    options: u32,
 ) {
-    let _ = rt_parts(this).is_some() && is_valid_mut_ptr(text_layout);
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    if !is_valid_mut_ptr(text_layout) {
+        return;
+    }
+    let Some(brush_snap) = snapshot_brush(brush) else {
+        return;
+    };
+    let Some(runs) =
+        (unsafe { crate::dwrite_com::extract_text_layout_runs(text_layout, origin.x, origin.y) })
+    else {
+        return;
+    };
+    let clip_rect = if (options & D2D1_DRAW_TEXT_OPTIONS_CLIP) != 0 {
+        let vtbl = unsafe { *text_layout.cast::<*const *const c_void>() };
+        if is_valid_ptr(vtbl) {
+            #[cfg(target_arch = "x86_64")]
+            type FnGetF32 = unsafe extern "win64" fn(*mut c_void) -> f32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetF32 = unsafe extern "system" fn(*mut c_void) -> f32;
+            let get_max_w: FnGetF32 = unsafe { std::mem::transmute_copy(&*vtbl.add(42)) };
+            let get_max_h: FnGetF32 = unsafe { std::mem::transmute_copy(&*vtbl.add(43)) };
+            let mw = unsafe { get_max_w(text_layout) };
+            let mh = unsafe { get_max_h(text_layout) };
+            (mw.is_finite() && mh.is_finite()).then_some(D2d1RectF {
+                left: origin.x,
+                top: origin.y,
+                right: origin.x + mw.max(0.0),
+                bottom: origin.y + mh.max(0.0),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    composite_extracted_glyph_runs(&state, &brush_snap, &runs, clip_rect);
 }
 
 unsafe fn rt_draw_glyph_run_impl(
-    _this: *mut c_void,
-    _baseline_origin: D2d1Point2F,
-    _glyph_run: *const c_void,
-    _brush: *mut c_void,
+    this: *mut c_void,
+    baseline_origin: D2d1Point2F,
+    glyph_run: *const c_void,
+    brush: *mut c_void,
     _measuring_mode: u32,
 ) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    if !is_valid_ptr(glyph_run) {
+        return;
+    }
+    let Some(brush_snap) = snapshot_brush(brush) else {
+        return;
+    };
+    let gr = unsafe { ptr::read_unaligned(glyph_run.cast::<crate::dwrite_com::DwriteGlyphRun>()) };
+    if gr.glyph_count == 0 || gr.glyph_count as usize > D2D1_MAX_GLYPHS_PER_RUN {
+        return;
+    }
+    if !is_valid_ptr(gr.glyph_indices) {
+        return;
+    }
+    let Some(font) = (unsafe { crate::dwrite_com::font_face_sfnt(gr.font_face) }) else {
+        return;
+    };
+    let count = gr.glyph_count as usize;
+    let scale = gr.font_em_size / f32::from(font.units_per_em);
+    let mut indices = Vec::with_capacity(count);
+    let mut advances = Vec::with_capacity(count);
+    let mut offsets = Vec::with_capacity(count);
+    let mut fallback_chars = Vec::with_capacity(count);
+    let is_rtl = (gr.bidi_level & 1) != 0;
+    let mut start_x = baseline_origin.x;
+
+    for i in 0..count {
+        let gid = unsafe { ptr::read_unaligned(gr.glyph_indices.add(i)) };
+        let adv = if is_valid_ptr(gr.glyph_advances) {
+            unsafe { ptr::read_unaligned(gr.glyph_advances.add(i)) }
+        } else {
+            f32::from(font.h_metric(gid).0) * scale
+        };
+        let off = if is_valid_ptr(gr.glyph_offsets) {
+            unsafe { ptr::read_unaligned(gr.glyph_offsets.add(i)) }
+        } else {
+            crate::dwrite_com::DwriteGlyphOffset::default()
+        };
+        if is_rtl {
+            start_x -= adv;
+        }
+        indices.push(gid);
+        advances.push(adv);
+        offsets.push(off);
+        fallback_chars.push(None);
+    }
+
+    let run = crate::dwrite_com::ExtractedGlyphRun {
+        font,
+        font_em_size: gr.font_em_size,
+        baseline_x: start_x,
+        baseline_y: baseline_origin.y,
+        glyph_indices: indices,
+        glyph_advances: advances,
+        glyph_offsets: offsets,
+        fallback_chars,
+        is_sideways: gr.is_sideways != 0,
+    };
+    composite_extracted_glyph_runs(&state, &brush_snap, &[run], None);
 }
 
 unsafe fn rt_set_transform_impl(this: *mut c_void, transform: *const D2d1Matrix3x2F) {
@@ -6776,6 +7024,253 @@ mod tests {
             release(lgb);
             release(gsc);
             release(crt);
+            release(rt);
+            release(fac);
+        }
+    }
+
+    #[test]
+    fn draw_text_layout_wrap_clip_and_glyph_run() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let w = 240u32;
+        let h = 140u32;
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        let rt_props = D2d1RenderTargetProperties::default();
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: 0x20000 as *mut c_void,
+            pixel_size: D2d1SizeU {
+                width: w,
+                height: h,
+            },
+            present_options: 0,
+        };
+        let create_hwnd: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_hwnd(fac, &rt_props, &hwnd_props, &mut rt) },
+            S_OK
+        );
+
+        let create_solid: abi!(
+            fn(*mut c_void, *const D2d1ColorF, *const D2d1BrushProperties, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 8) };
+        let red = D2d1ColorF {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut brush: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_solid(rt, &red, ptr::null(), &mut brush) },
+            S_OK
+        );
+
+        let mut dw_fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                crate::dwrite_com::hle_dwrite_create_factory(
+                    crate::dwrite_com::DWRITE_FACTORY_TYPE_SHARED,
+                    &crate::dwrite_com::IID_IDWRITE_FACTORY,
+                    &mut dw_fac,
+                )
+            },
+            S_OK
+        );
+        let create_tf: abi!(
+            fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(dw_fac, 15) };
+        let create_tl: abi!(
+            fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(dw_fac, 18) };
+        let fam_w: Vec<u16> = "AnotherLayer Sans\0".encode_utf16().collect();
+        let loc_w: Vec<u16> = "en-us\0".encode_utf16().collect();
+        let mut tf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tf(
+                    dw_fac,
+                    fam_w.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    24.0,
+                    loc_w.as_ptr(),
+                    &mut tf,
+                )
+            },
+            S_OK
+        );
+
+        let begin: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let end: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let draw_text: abi!(
+            fn(*mut c_void, *const u16, u32, *mut c_void, *const D2d1RectF, *mut c_void, u32, u32)
+        ) = unsafe { vslot(rt, 27) };
+        let draw_tl: abi!(fn(*mut c_void, D2d1Point2F, *mut c_void, *mut c_void, u32)) =
+            unsafe { vslot(rt, 28) };
+        let push_clip: abi!(fn(*mut c_void, *const D2d1RectF, u32)) = unsafe { vslot(rt, 45) };
+        let pop_clip: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 46) };
+
+        let bg = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let is_redish = |p: [u8; 4]| p[2] > 0 && p[0] == 0 && p[1] == 0; // BGRA8
+
+        // 1. DrawText multi-line rendering inside layout rect leaves exterior untouched.
+        let txt1: Vec<u16> = "HI\nOK".encode_utf16().collect();
+        let lr = D2d1RectF {
+            left: 16.0,
+            top: 12.0,
+            right: 140.0,
+            bottom: 120.0,
+        };
+        unsafe {
+            begin(rt);
+            clear(rt, &bg);
+            // Null safety smoke checks
+            draw_text(rt, ptr::null(), 4, tf, &lr, brush, 0, 0);
+            draw_text(
+                rt,
+                txt1.as_ptr(),
+                txt1.len() as u32,
+                tf,
+                ptr::null(),
+                brush,
+                0,
+                0,
+            );
+            draw_tl(
+                rt,
+                D2d1Point2F { x: 0.0, y: 0.0 },
+                ptr::null_mut(),
+                brush,
+                0,
+            );
+            draw_text(
+                rt,
+                txt1.as_ptr(),
+                txt1.len() as u32,
+                tf,
+                &lr,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                0,
+            );
+            assert_eq!(end(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        let mut line1_hits = 0usize;
+        let mut line2_hits = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let p = pixel_at(&px, w, x, y);
+                if is_redish(p) {
+                    assert!(
+                        (16..140).contains(&x) && (12..120).contains(&y),
+                        "pixel ({x},{y}) escaped layout rect"
+                    );
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                    if y < 34 {
+                        line1_hits += 1;
+                    } else if y >= 36 {
+                        line2_hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(line1_hits > 0 && line2_hits > 0 && max_y > min_y + 20);
+        // Background outside layout rect untouched
+        assert_eq!(pixel_at(&px, w, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&px, w, 239, 139), [0, 0, 0, 255]);
+
+        // 2. DrawTextLayout with PushAxisAlignedClip prevents drawing past clip right edge.
+        let txt2: Vec<u16> = "ABCDEF".encode_utf16().collect();
+        let mut tl: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tl(
+                    dw_fac,
+                    txt2.as_ptr(),
+                    txt2.len() as u32,
+                    tf,
+                    200.0,
+                    100.0,
+                    &mut tl,
+                )
+            },
+            S_OK
+        );
+        let clip = D2d1RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 45.0,
+            bottom: 80.0,
+        };
+        unsafe {
+            begin(rt);
+            clear(rt, &bg);
+            push_clip(rt, &clip, 0);
+            draw_tl(rt, D2d1Point2F { x: 10.0, y: 12.0 }, tl, brush, 0);
+            pop_clip(rt);
+            assert_eq!(end(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px2) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        let mut inside_hits = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if is_redish(pixel_at(&px2, w, x, y)) {
+                    assert!(
+                        (10..45).contains(&x) && (10..80).contains(&y),
+                        "clipped text leaked to ({x},{y})"
+                    );
+                    inside_hits += 1;
+                }
+            }
+        }
+        assert!(inside_hits > 0);
+
+        unsafe {
+            release(tl);
+            release(tf);
+            release(dw_fac);
+            release(brush);
             release(rt);
             release(fac);
         }

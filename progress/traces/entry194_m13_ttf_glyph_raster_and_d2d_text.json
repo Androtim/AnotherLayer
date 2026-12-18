@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "entry": 194,
+  "milestone": "M13",
+  "run_id": "entry194-m13-ttf-glyph-raster-and-d2d-text",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry194-m13-ttf-glyph-raster-and-d2d-text",
+  "mode": "cpu_only",
+  "external_crates_added": 0,
+  "summary": "Built-from-scratch TrueType loca/glyf outline parser, 4x4 supersampled non-zero winding alpha rasterizer, built-in 5x7 ASCII vector fallback, DirectWrite GetGlyphRunOutline and GlyphRunAnalysis COM wiring, and Direct2D DrawText/DrawTextLayout/DrawGlyphRun anti-aliased compositing.",
+  "components": {
+    "dwrite_glyph": {
+      "file": "crates/al-hle/src/dwrite_glyph.rs",
+      "features": [
+        "Bounds-checked big-endian loca parser supporting indexToLocFormat 0 (16-bit * 2) and 1 (32-bit)",
+        "Simple glyph parser decoding repeat-compressed flags, delta coordinates, and implicit on-curve midpoints between consecutive off-curve points",
+        "Compound glyph parser supporting word/byte XY offsets, uniform scale, XY scale, and 2x2 F2Dot14 transforms with ancestor cycle detection and depth cap 8",
+        "Anti-OOM limits: max contours 256, max points 8192, max components 64, max glyph bitmap 256x256 px",
+        "Adaptive quadratic Bezier flattening (0.25 px tolerance, max depth 6) and 4x4 supersampled non-zero winding coverage rasterizer",
+        "Built-in 5x7 ASCII vector outline fallback (0x21..=0x7E) plus hollow .notdef rectangle"
+      ]
+    },
+    "dwrite_com": {
+      "file": "crates/al-hle/src/dwrite_com.rs",
+      "features": [
+        "Wired #[path = \"dwrite_glyph.rs\"] pub(crate) mod glyph",
+        "Implemented IDWriteFontFace::GetGlyphRunOutline (slot 14) emitting SetFillMode, BeginFigure, AddLines, AddBeziers (exact quadratic-to-cubic elevation), EndFigure, and Close",
+        "Implemented IDWriteFactory/Factory2/Factory3::CreateGlyphRunAnalysis (slots 23, 30, 31) and IDWriteGlyphRunAnalysis (GetAlphaTextureBounds, CreateAlphaTexture for ALIASED_1X1 and grayscale-replicated CLEARTYPE_3X1, GetAlphaBlendParams)",
+        "Added pub(crate) helpers extract_text_layout_runs, layout_text_format_runs, and font_face_sfnt for Direct2D compositing"
+      ]
+    },
+    "d2d1_com": {
+      "file": "crates/al-hle/src/d2d1_com.rs",
+      "features": [
+        "Wired real anti-aliased glyph compositing into ID2D1RenderTarget::DrawText, DrawTextLayout, and DrawGlyphRun",
+        "Honors caller brush color/opacity, active D2D1_MATRIX_3X2_F transform, DPI scaling, axis-aligned clip stack, and D2D1_DRAW_TEXT_OPTIONS_CLIP",
+        "Null-pointer safe with zero panics"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_dwrite_tests": { "passed": 5, "failed": 0, "ignored": 0 },
+      "al_hle_d2d1_tests": { "passed": 5, "failed": 0, "ignored": 0 }
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_dwrite_tests": { "passed": 5, "failed": 0, "ignored": 0 },
+      "al_hle_d2d1_tests": { "passed": 5, "failed": 0, "ignored": 0 }
+    }
+  }
+}

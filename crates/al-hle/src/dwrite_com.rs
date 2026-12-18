@@ -20,6 +20,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "dwrite_glyph.rs"]
+pub(crate) mod glyph;
+
 const DWRITE_COM_MAGIC: u64 = 0x414C_4457_5249_5445;
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 
@@ -172,6 +175,18 @@ pub const IID_IDWRITE_TEXT_LAYOUT: Guid = Guid::new(
     0x410b,
     [0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61],
 );
+/// `IID_IDWriteGlyphRunAnalysis` (`7d97dbf7-e085-42d4-81e3-6a883bded118`).
+pub const IID_IDWRITE_GLYPH_RUN_ANALYSIS: Guid = Guid::new(
+    0x7d97_dbf7,
+    0xe085,
+    0x42d4,
+    [0x81, 0xe3, 0x6a, 0x88, 0x3b, 0xde, 0xd1, 0x18],
+);
+
+pub const DWRITE_TEXTURE_ALIASED_1X1: u32 = 0;
+pub const DWRITE_TEXTURE_CLEARTYPE_3X1: u32 = 1;
+const DWRITE_MAX_ANALYSIS_GLYPHS: usize = 4096;
+const DWRITE_MAX_ANALYSIS_PIXELS: usize = 16 * 1024 * 1024;
 
 // ---- DirectWrite Enums & ABI Structs (`dwrite.h`) ----
 
@@ -409,6 +424,33 @@ pub struct DwriteGlyphRunDescription {
     pub text_position: u32,
 }
 
+/// Win32 `RECT` used by `IDWriteGlyphRunAnalysis` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwriteRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// `D2D1_POINT_2F` layout used by `IDWriteGeometrySink` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DwritePoint2F {
+    x: f32,
+    y: f32,
+}
+
+/// `D2D1_BEZIER_SEGMENT` layout used by `IDWriteGeometrySink::AddBeziers` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DwriteBezierSegment {
+    point1: DwritePoint2F,
+    point2: DwritePoint2F,
+    point3: DwritePoint2F,
+}
+
 // ---- Pointer & String Helpers ----
 
 #[inline]
@@ -579,6 +621,56 @@ impl CmapMapping {
             gid
         }
     }
+
+    fn reverse_lookup(&self, glyph_id: u16, num_glyphs: u16) -> Option<char> {
+        if glyph_id == 0 || glyph_id >= num_glyphs {
+            return None;
+        }
+        // Fast path for printable ASCII first.
+        for cp in 0x20u32..=0x7Eu32 {
+            if self.map_codepoint(cp, num_glyphs) == glyph_id {
+                return char::from_u32(cp);
+            }
+        }
+        match self {
+            Self::Format12 { groups } => {
+                for &(start_cp, end_cp, start_gid) in groups {
+                    if u32::from(glyph_id) >= start_gid {
+                        let delta = u32::from(glyph_id) - start_gid;
+                        let cp = start_cp.saturating_add(delta);
+                        if cp <= end_cp {
+                            return char::from_u32(cp);
+                        }
+                    }
+                }
+            }
+            Self::Format4 {
+                subtable,
+                seg_count,
+                end_codes_off,
+                start_codes_off,
+                ..
+            } => {
+                let limit = (*seg_count).min(256);
+                for seg in 0..limit {
+                    let s_off = start_codes_off + seg * 2;
+                    let e_off = end_codes_off + seg * 2;
+                    let sc = u16::from_be_bytes([subtable[s_off], subtable[s_off + 1]]);
+                    let ec = u16::from_be_bytes([subtable[e_off], subtable[e_off + 1]]);
+                    if sc == 0xFFFF {
+                        continue;
+                    }
+                    let span_end = ec.min(sc.saturating_add(512));
+                    for cp in sc..=span_end {
+                        if self.map_codepoint(u32::from(cp), num_glyphs) == glyph_id {
+                            return char::from_u32(u32::from(cp));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Parsed SFNT font face metadata, metrics, character mapping, and raw tables.
@@ -635,6 +727,45 @@ impl SfntFont {
         self.family_names
             .first()
             .map_or("AnotherLayer Sans", |(_, s)| s.as_str())
+    }
+
+    /// Returns a raw SFNT table slice by 4-byte tag if present and in bounds.
+    #[must_use]
+    pub fn raw_table(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        let &(off, len) = self.tables.get(tag)?;
+        self.bytes.get(off..off.checked_add(len)?)
+    }
+
+    /// Reverse-maps a glyph index back to a Unicode scalar if found in `cmap`.
+    #[must_use]
+    pub fn char_for_glyph(&self, glyph_id: u16) -> Option<char> {
+        self.cmap
+            .as_ref()
+            .and_then(|m| m.reverse_lookup(glyph_id, self.num_glyphs))
+    }
+
+    /// Extracts a TrueType vector outline from `loca`/`glyf` when present,
+    /// or returns a built-in 5x7 fallback outline when unavailable.
+    #[must_use]
+    pub fn glyph_outline(&self, glyph_id: u16, fallback_char: Option<char>) -> glyph::GlyphOutline {
+        if let (Some(loca), Some(glyf)) = (self.raw_table(b"loca"), self.raw_table(b"glyf")) {
+            if let Some(outline) = glyph::parse_glyf_outline(
+                glyf,
+                loca,
+                self.index_to_loc_format,
+                self.num_glyphs,
+                glyph_id,
+            ) {
+                return outline;
+            }
+            return glyph::GlyphOutline::default();
+        }
+        let ch = fallback_char.or_else(|| self.char_for_glyph(glyph_id));
+        if let Some(c) = ch {
+            glyph::fallback_glyph_outline(c, self.units_per_em)
+        } else {
+            glyph::fallback_glyph_outline('\u{FFFD}', self.units_per_em)
+        }
     }
 }
 
@@ -2059,6 +2190,7 @@ enum DWritePayload {
     InlineObject(DwriteInlineObjectMetrics),
     TextFormat(Arc<Mutex<TextFormatState>>),
     TextLayout(Arc<Mutex<TextLayoutState>>),
+    GlyphRunAnalysis(Arc<glyph::GlyphBitmap>),
 }
 
 /// Binary Win64 COM object wrapper for DirectWrite interfaces (`lpVtbl` at offset 0).
@@ -2087,6 +2219,7 @@ fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
         DWritePayload::InlineObject(_) => inline_object_vtable(),
         DWritePayload::TextFormat(_) => text_format_vtable(),
         DWritePayload::TextLayout(_) => text_layout_vtable(),
+        DWritePayload::GlyphRunAnalysis(_) => glyph_run_analysis_vtable(),
     }
 }
 
@@ -2140,6 +2273,7 @@ fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
         DWritePayload::TextLayout(_) => {
             *iid == IID_IDWRITE_TEXT_FORMAT || *iid == IID_IDWRITE_TEXT_LAYOUT
         }
+        DWritePayload::GlyphRunAnalysis(_) => *iid == IID_IDWRITE_GLYPH_RUN_ANALYSIS,
     }
 }
 
@@ -2735,6 +2869,310 @@ unsafe fn dw_factory3_get_sys_collection_impl(
 ) -> i32 {
     unsafe { dw_factory_get_sys_collection_impl(this, pp_coll, check_for_updates) }
 }
+
+unsafe fn rasterize_glyph_run_to_bitmap(
+    glyph_run: *const DwriteGlyphRun,
+    pixels_per_dip: f32,
+    transform: *const DwriteMatrix,
+    baseline_origin_x: f32,
+    baseline_origin_y: f32,
+) -> Result<glyph::GlyphBitmap, i32> {
+    if !is_valid_guest_ptr(glyph_run) {
+        return Err(E_INVALIDARG);
+    }
+    if !pixels_per_dip.is_finite() || pixels_per_dip <= 0.0 {
+        return Err(E_INVALIDARG);
+    }
+    let run = unsafe { ptr::read_unaligned(glyph_run) };
+    if !run.font_em_size.is_finite() || run.font_em_size < 0.0 {
+        return Err(E_INVALIDARG);
+    }
+    if run.glyph_count as usize > DWRITE_MAX_ANALYSIS_GLYPHS {
+        return Err(E_INVALIDARG);
+    }
+    let Some(face_obj) = (unsafe { valid_dwrite_obj(run.font_face) }) else {
+        return Err(E_INVALIDARG);
+    };
+    let DWritePayload::FontFace(ref sfnt) = face_obj.payload else {
+        return Err(E_INVALIDARG);
+    };
+    let mat = if is_valid_guest_ptr(transform) {
+        unsafe { ptr::read_unaligned(transform) }
+    } else {
+        DwriteMatrix::default()
+    };
+    if !mat.m11.is_finite()
+        || !mat.m12.is_finite()
+        || !mat.m21.is_finite()
+        || !mat.m22.is_finite()
+        || !mat.dx.is_finite()
+        || !mat.dy.is_finite()
+    {
+        return Err(E_INVALIDARG);
+    }
+    if run.glyph_count == 0 {
+        return Ok(glyph::GlyphBitmap::default());
+    }
+    if !is_valid_guest_ptr(run.glyph_indices) {
+        return Err(E_INVALIDARG);
+    }
+
+    let scale = run.font_em_size / f32::from(sfnt.units_per_em);
+    let is_sideways = run.is_sideways != 0;
+    let is_rtl = (run.bidi_level & 1) != 0;
+    let mut pen_x = 0.0f32;
+    let mut items = Vec::with_capacity(run.glyph_count as usize);
+
+    for i in 0..run.glyph_count as usize {
+        let gid = unsafe { ptr::read_unaligned(run.glyph_indices.add(i)) };
+        let adv = if is_valid_guest_ptr(run.glyph_advances) {
+            unsafe { ptr::read_unaligned(run.glyph_advances.add(i)) }
+        } else {
+            f32::from(sfnt.h_metric(gid).0) * scale
+        };
+        let off = if is_valid_guest_ptr(run.glyph_offsets) {
+            unsafe { ptr::read_unaligned(run.glyph_offsets.add(i)) }
+        } else {
+            DwriteGlyphOffset::default()
+        };
+        if is_rtl {
+            pen_x -= adv;
+        }
+        let outline = sfnt.glyph_outline(gid, None);
+        if !outline.is_empty() {
+            // Map font design coordinates (Y-up) -> DIP run space (Y-down) -> transform -> pixels.
+            let (lm11, lm12, lm21, lm22, lx, ly) = if !is_sideways {
+                (
+                    scale,
+                    0.0,
+                    0.0,
+                    -scale,
+                    pen_x + off.advance_offset,
+                    -off.ascender_offset,
+                )
+            } else {
+                (
+                    0.0,
+                    scale,
+                    scale,
+                    0.0,
+                    pen_x + off.ascender_offset,
+                    off.advance_offset,
+                )
+            };
+            let full = glyph::GlyphTransform {
+                m11: (lm11 * mat.m11 + lm12 * mat.m21) * pixels_per_dip,
+                m12: (lm11 * mat.m12 + lm12 * mat.m22) * pixels_per_dip,
+                m21: (lm21 * mat.m11 + lm22 * mat.m21) * pixels_per_dip,
+                m22: (lm21 * mat.m12 + lm22 * mat.m22) * pixels_per_dip,
+                dx: ((lx * mat.m11 + ly * mat.m21 + mat.dx) + baseline_origin_x) * pixels_per_dip,
+                dy: ((lx * mat.m12 + ly * mat.m22 + mat.dy) + baseline_origin_y) * pixels_per_dip,
+            };
+            let bmp = glyph::rasterize_outline_matrix(&outline, full);
+            if !bmp.is_empty() {
+                items.push(bmp);
+            }
+        }
+        if !is_rtl {
+            pen_x += adv;
+        }
+    }
+
+    Ok(glyph::composite_glyph_bitmaps(&items))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_factory_create_glyph_run_analysis_impl(
+    _this: *mut c_void,
+    glyph_run: *const DwriteGlyphRun,
+    pixels_per_dip: f32,
+    transform: *const DwriteMatrix,
+    _rendering_mode: u32,
+    _measuring_mode: u32,
+    baseline_origin_x: f32,
+    baseline_origin_y: f32,
+    pp_analysis: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_analysis) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_analysis, ptr::null_mut()) };
+    let bmp = match unsafe {
+        rasterize_glyph_run_to_bitmap(
+            glyph_run,
+            pixels_per_dip,
+            transform,
+            baseline_origin_x,
+            baseline_origin_y,
+        )
+    } {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
+    let obj = alloc_dwrite_com(DWritePayload::GlyphRunAnalysis(Arc::new(bmp)));
+    unsafe { ptr::write_unaligned(pp_analysis, obj.cast()) };
+    S_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_factory2_create_glyph_run_analysis_impl(
+    this: *mut c_void,
+    glyph_run: *const DwriteGlyphRun,
+    transform: *const DwriteMatrix,
+    rendering_mode: u32,
+    measuring_mode: u32,
+    _grid_fit_mode: u32,
+    _antialias_mode: u32,
+    baseline_origin_x: f32,
+    baseline_origin_y: f32,
+    pp_analysis: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        dw_factory_create_glyph_run_analysis_impl(
+            this,
+            glyph_run,
+            1.0,
+            transform,
+            rendering_mode,
+            measuring_mode,
+            baseline_origin_x,
+            baseline_origin_y,
+            pp_analysis,
+        )
+    }
+}
+
+unsafe fn dw_gra_get_alpha_texture_bounds_impl(
+    this: *mut c_void,
+    texture_type: u32,
+    texture_bounds: *mut DwriteRect,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(texture_bounds) {
+        return E_POINTER;
+    }
+    if texture_type != DWRITE_TEXTURE_ALIASED_1X1 && texture_type != DWRITE_TEXTURE_CLEARTYPE_3X1 {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::GlyphRunAnalysis(ref bmp) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let rect = if bmp.is_empty() {
+        DwriteRect::default()
+    } else {
+        DwriteRect {
+            left: bmp.offset_x,
+            top: bmp.offset_y,
+            right: bmp.offset_x.saturating_add(bmp.width as i32),
+            bottom: bmp.offset_y.saturating_add(bmp.height as i32),
+        }
+    };
+    unsafe { ptr::write_unaligned(texture_bounds, rect) };
+    S_OK
+}
+
+unsafe fn dw_gra_create_alpha_texture_impl(
+    this: *mut c_void,
+    texture_type: u32,
+    texture_bounds: *const DwriteRect,
+    alpha_values: *mut u8,
+    buffer_size: u32,
+) -> i32 {
+    if !is_valid_guest_ptr(texture_bounds) || !is_valid_guest_mut_ptr(alpha_values) {
+        return E_POINTER;
+    }
+    let channels = match texture_type {
+        DWRITE_TEXTURE_ALIASED_1X1 => 1usize,
+        DWRITE_TEXTURE_CLEARTYPE_3X1 => 3usize,
+        _ => return E_INVALIDARG,
+    };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::GlyphRunAnalysis(ref bmp) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let req = unsafe { ptr::read_unaligned(texture_bounds) };
+    if req.right < req.left || req.bottom < req.top {
+        return E_INVALIDARG;
+    }
+    let rw = (req.right as i64 - req.left as i64) as usize;
+    let rh = (req.bottom as i64 - req.top as i64) as usize;
+    let Some(pixel_count) = rw.checked_mul(rh) else {
+        return E_INVALIDARG;
+    };
+    if pixel_count > DWRITE_MAX_ANALYSIS_PIXELS {
+        return E_INVALIDARG;
+    }
+    let Some(needed) = pixel_count.checked_mul(channels) else {
+        return E_INVALIDARG;
+    };
+    if (buffer_size as usize) < needed {
+        return E_INVALIDARG;
+    }
+    if needed == 0 {
+        return S_OK;
+    }
+
+    let out = unsafe { std::slice::from_raw_parts_mut(alpha_values, needed) };
+    out.fill(0);
+
+    if !bmp.is_empty() {
+        let bw = bmp.width as i64;
+        let bh = bmp.height as i64;
+        let bx0 = i64::from(bmp.offset_x);
+        let by0 = i64::from(bmp.offset_y);
+        for ry in 0..rh {
+            let sy = i64::from(req.top) + ry as i64 - by0;
+            if sy < 0 || sy >= bh {
+                continue;
+            }
+            for rx in 0..rw {
+                let sx = i64::from(req.left) + rx as i64 - bx0;
+                if sx < 0 || sx >= bw {
+                    continue;
+                }
+                let a = bmp.alpha[(sy * bw + sx) as usize];
+                let dst = (ry * rw + rx) * channels;
+                if channels == 1 {
+                    out[dst] = a;
+                } else {
+                    out[dst] = a;
+                    out[dst + 1] = a;
+                    out[dst + 2] = a;
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe fn dw_gra_get_alpha_blend_params_impl(
+    _this: *mut c_void,
+    _rendering_params: *mut c_void,
+    blend_gamma: *mut f32,
+    blend_enhanced_contrast: *mut f32,
+    blend_cleartype_level: *mut f32,
+) -> i32 {
+    if is_valid_guest_mut_ptr(blend_gamma) {
+        unsafe { ptr::write_unaligned(blend_gamma, 2.2) };
+    }
+    if is_valid_guest_mut_ptr(blend_enhanced_contrast) {
+        unsafe { ptr::write_unaligned(blend_enhanced_contrast, 0.5) };
+    }
+    if is_valid_guest_mut_ptr(blend_cleartype_level) {
+        unsafe { ptr::write_unaligned(blend_cleartype_level, 1.0) };
+    }
+    S_OK
+}
+
+dwrite_com_fn!(dw_factory_create_glyph_run_analysis(this: *mut c_void, gr: *const DwriteGlyphRun, ppd: f32, tr: *const DwriteMatrix, rm: u32, mm: u32, bx: f32, by: f32, pp: *mut *mut c_void) -> i32 => dw_factory_create_glyph_run_analysis_impl);
+dwrite_com_fn!(dw_factory2_create_glyph_run_analysis(this: *mut c_void, gr: *const DwriteGlyphRun, tr: *const DwriteMatrix, rm: u32, mm: u32, gfm: u32, aa: u32, bx: f32, by: f32, pp: *mut *mut c_void) -> i32 => dw_factory2_create_glyph_run_analysis_impl);
+dwrite_com_fn!(dw_gra_get_alpha_texture_bounds(this: *mut c_void, tt: u32, tb: *mut DwriteRect) -> i32 => dw_gra_get_alpha_texture_bounds_impl);
+dwrite_com_fn!(dw_gra_create_alpha_texture(this: *mut c_void, tt: u32, tb: *const DwriteRect, av: *mut u8, bs: u32) -> i32 => dw_gra_create_alpha_texture_impl);
+dwrite_com_fn!(dw_gra_get_alpha_blend_params(this: *mut c_void, rp: *mut c_void, g: *mut f32, ec: *mut f32, ct: *mut f32) -> i32 => dw_gra_get_alpha_blend_params_impl);
 
 dwrite_com_fn!(dw_factory_get_sys_collection(this: *mut c_void, pp: *mut *mut c_void, upd: i32) -> i32 => dw_factory_get_sys_collection_impl);
 dwrite_com_fn!(dw_factory_create_font_file_ref(this: *mut c_void, p: *const u16, ft: *const c_void, pp: *mut *mut c_void) -> i32 => dw_factory_create_font_file_ref_impl);
@@ -3586,6 +4024,193 @@ unsafe fn dw_face_release_font_table_impl(_this: *mut c_void, table_context: *mu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_face_get_glyph_run_outline_impl(
+    this: *mut c_void,
+    em_size: f32,
+    glyph_indices: *const u16,
+    glyph_advances: *const f32,
+    glyph_offsets: *const DwriteGlyphOffset,
+    glyph_count: u32,
+    is_sideways: i32,
+    is_right_to_left: i32,
+    geometry_sink: *mut c_void,
+) -> i32 {
+    if !em_size.is_finite() || em_size < 0.0 {
+        return E_INVALIDARG;
+    }
+    if !is_valid_guest_mut_ptr(geometry_sink) {
+        return E_POINTER;
+    }
+    if glyph_count > 0 && !is_valid_guest_ptr(glyph_indices) {
+        return E_INVALIDARG;
+    }
+    if glyph_count as usize > DWRITE_MAX_ANALYSIS_GLYPHS {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFace(ref sfnt) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let vtbl = unsafe { *geometry_sink.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(vtbl) {
+        return E_INVALIDARG;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    type FnSetFillMode = unsafe extern "win64" fn(*mut c_void, u32);
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnSetFillMode = unsafe extern "system" fn(*mut c_void, u32);
+    #[cfg(target_arch = "x86_64")]
+    type FnBeginFigure = unsafe extern "win64" fn(*mut c_void, DwritePoint2F, u32);
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnBeginFigure = unsafe extern "system" fn(*mut c_void, DwritePoint2F, u32);
+    #[cfg(target_arch = "x86_64")]
+    type FnAddLines = unsafe extern "win64" fn(*mut c_void, *const DwritePoint2F, u32);
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnAddLines = unsafe extern "system" fn(*mut c_void, *const DwritePoint2F, u32);
+    #[cfg(target_arch = "x86_64")]
+    type FnAddBeziers = unsafe extern "win64" fn(*mut c_void, *const DwriteBezierSegment, u32);
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnAddBeziers = unsafe extern "system" fn(*mut c_void, *const DwriteBezierSegment, u32);
+    #[cfg(target_arch = "x86_64")]
+    type FnEndFigure = unsafe extern "win64" fn(*mut c_void, u32);
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnEndFigure = unsafe extern "system" fn(*mut c_void, u32);
+    #[cfg(target_arch = "x86_64")]
+    type FnClose = unsafe extern "win64" fn(*mut c_void) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnClose = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    let set_fill_mode: FnSetFillMode = unsafe { std::mem::transmute_copy(&*vtbl.add(3)) };
+    let begin_figure: FnBeginFigure = unsafe { std::mem::transmute_copy(&*vtbl.add(5)) };
+    let add_lines: FnAddLines = unsafe { std::mem::transmute_copy(&*vtbl.add(6)) };
+    let add_beziers: FnAddBeziers = unsafe { std::mem::transmute_copy(&*vtbl.add(7)) };
+    let end_figure: FnEndFigure = unsafe { std::mem::transmute_copy(&*vtbl.add(8)) };
+    let close_sink: FnClose = unsafe { std::mem::transmute_copy(&*vtbl.add(9)) };
+
+    // TrueType outlines use non-zero winding fill mode (`D2D1_FILL_MODE_WINDING = 1`).
+    unsafe { set_fill_mode(geometry_sink, 1) };
+
+    let scale = em_size / f32::from(sfnt.units_per_em);
+    let sideways = is_sideways != 0;
+    let rtl = is_right_to_left != 0;
+    let mut pen_x = 0.0f32;
+    let mut line_batch: Vec<DwritePoint2F> = Vec::new();
+    let mut bezier_batch: Vec<DwriteBezierSegment> = Vec::new();
+
+    for i in 0..glyph_count as usize {
+        let gid = unsafe { ptr::read_unaligned(glyph_indices.add(i)) };
+        let adv = if is_valid_guest_ptr(glyph_advances) {
+            unsafe { ptr::read_unaligned(glyph_advances.add(i)) }
+        } else {
+            f32::from(sfnt.h_metric(gid).0) * scale
+        };
+        let off = if is_valid_guest_ptr(glyph_offsets) {
+            unsafe { ptr::read_unaligned(glyph_offsets.add(i)) }
+        } else {
+            DwriteGlyphOffset::default()
+        };
+        if rtl {
+            pen_x -= adv;
+        }
+
+        let xform = |p: glyph::GlyphPoint| -> DwritePoint2F {
+            if !sideways {
+                DwritePoint2F {
+                    x: pen_x + off.advance_offset + p.x * scale,
+                    y: -off.ascender_offset - p.y * scale,
+                }
+            } else {
+                DwritePoint2F {
+                    x: pen_x + off.ascender_offset + p.y * scale,
+                    y: off.advance_offset + p.x * scale,
+                }
+            }
+        };
+
+        let outline = sfnt.glyph_outline(gid, None);
+        for contour in &outline.contours {
+            let start = xform(contour.start);
+            unsafe { begin_figure(geometry_sink, start, 0) };
+            let mut cur = start;
+            line_batch.clear();
+            bezier_batch.clear();
+
+            for seg in &contour.segments {
+                match *seg {
+                    glyph::GlyphSegment::LineTo(p) => {
+                        if !bezier_batch.is_empty() {
+                            unsafe {
+                                add_beziers(
+                                    geometry_sink,
+                                    bezier_batch.as_ptr(),
+                                    bezier_batch.len() as u32,
+                                )
+                            };
+                            bezier_batch.clear();
+                        }
+                        let np = xform(p);
+                        line_batch.push(np);
+                        cur = np;
+                    }
+                    glyph::GlyphSegment::QuadTo { ctrl, end } => {
+                        if !line_batch.is_empty() {
+                            unsafe {
+                                add_lines(
+                                    geometry_sink,
+                                    line_batch.as_ptr(),
+                                    line_batch.len() as u32,
+                                )
+                            };
+                            line_batch.clear();
+                        }
+                        let c = xform(ctrl);
+                        let e = xform(end);
+                        // Exact degree elevation from quadratic Bezier (cur, c, e) to cubic Bezier.
+                        let c1 = DwritePoint2F {
+                            x: cur.x + (c.x - cur.x) * (2.0 / 3.0),
+                            y: cur.y + (c.y - cur.y) * (2.0 / 3.0),
+                        };
+                        let c2 = DwritePoint2F {
+                            x: e.x + (c.x - e.x) * (2.0 / 3.0),
+                            y: e.y + (c.y - e.y) * (2.0 / 3.0),
+                        };
+                        bezier_batch.push(DwriteBezierSegment {
+                            point1: c1,
+                            point2: c2,
+                            point3: e,
+                        });
+                        cur = e;
+                    }
+                }
+            }
+
+            if !line_batch.is_empty() {
+                unsafe { add_lines(geometry_sink, line_batch.as_ptr(), line_batch.len() as u32) };
+            }
+            if !bezier_batch.is_empty() {
+                unsafe {
+                    add_beziers(
+                        geometry_sink,
+                        bezier_batch.as_ptr(),
+                        bezier_batch.len() as u32,
+                    )
+                };
+            }
+            unsafe { end_figure(geometry_sink, 1) };
+        }
+
+        if !rtl {
+            pen_x += adv;
+        }
+    }
+
+    unsafe { close_sink(geometry_sink) }
+}
+
 unsafe fn dw_face_get_rec_rendering_mode_impl(
     this: *mut c_void,
     _em_size: f32,
@@ -3658,6 +4283,7 @@ dwrite_com_fn!(dw_face_get_design_glyph_metrics(this: *mut c_void, gi: *const u1
 dwrite_com_fn!(dw_face_get_glyph_indices(this: *mut c_void, cp: *const u32, cpc: u32, gi: *mut u16) -> i32 => dw_face_get_glyph_indices_impl);
 dwrite_com_fn!(dw_face_try_get_font_table(this: *mut c_void, tag: u32, td: *mut *const c_void, ts: *mut u32, tc: *mut *mut c_void, ex: *mut i32) -> i32 => dw_face_try_get_font_table_impl);
 dwrite_com_fn!(dw_face_release_font_table(this: *mut c_void, tc: *mut c_void) => dw_face_release_font_table_impl);
+dwrite_com_fn!(dw_face_get_glyph_run_outline(this: *mut c_void, es: f32, gi: *const u16, ga: *const f32, go: *const DwriteGlyphOffset, gc: u32, sw: i32, rtl: i32, gs: *mut c_void) -> i32 => dw_face_get_glyph_run_outline_impl);
 dwrite_com_fn!(dw_face_get_rec_rendering_mode(this: *mut c_void, es: f32, ppd: f32, mm: u32, rp: *mut c_void, rm: *mut u32) -> i32 => dw_face_get_rec_rendering_mode_impl);
 dwrite_com_fn!(dw_face_get_gdi_metrics(this: *mut c_void, es: f32, ppd: f32, tr: *const DwriteMatrix, m: *mut DwriteFontMetrics) -> i32 => dw_face_get_gdi_metrics_impl);
 dwrite_com_fn!(dw_face_get_gdi_glyph_metrics(this: *mut c_void, es: f32, ppd: f32, tr: *const DwriteMatrix, gn: i32, gi: *const u16, gc: u32, gm: *mut DwriteGlyphMetrics, sw: i32) -> i32 => dw_face_get_gdi_glyph_metrics_impl);
@@ -5212,15 +5838,15 @@ fn factory_vtable() -> *const *const c_void {
             dw_factory_create_ellipsis as *const () as usize, // 20 CreateEllipsisTrimmingSign
             ni,                                               // 21 CreateTextAnalyzer
             ni,                                               // 22 CreateNumberSubstitution
-            ni,                                               // 23 CreateGlyphRunAnalysis
+            dw_factory_create_glyph_run_analysis as *const () as usize, // 23 CreateGlyphRunAnalysis
             ni,                                               // 24 Factory1::GetEudcFontCollection
             ni, // 25 Factory1::CreateCustomRenderingParams
             ni, // 26 Factory2::GetSystemFontFallback
             ni, // 27 Factory2::CreateFontFallbackBuilder
             ni, // 28 Factory2::TranslateColorGlyphRun
             ni, // 29 Factory2::CreateCustomRenderingParams
-            ni, // 30 Factory2::CreateGlyphRunAnalysis
-            ni, // 31 Factory3::CreateGlyphRunAnalysis
+            dw_factory2_create_glyph_run_analysis as *const () as usize, // 30 Factory2::CreateGlyphRunAnalysis
+            dw_factory2_create_glyph_run_analysis as *const () as usize, // 31 Factory3::CreateGlyphRunAnalysis
             ni, // 32 Factory3::CreateCustomRenderingParams
             ni, // 33 Factory3::CreateFontFaceReference
             ni, // 34 Factory3::CreateFontFaceReference
@@ -5370,7 +5996,7 @@ fn font_face_vtable() -> *const *const c_void {
             dw_face_get_glyph_indices as *const () as usize,        // 11 GetGlyphIndices
             dw_face_try_get_font_table as *const () as usize,       // 12 TryGetFontTable
             dw_face_release_font_table as *const () as usize,       // 13 ReleaseFontTable
-            dw_not_impl as *const () as usize,                      // 14 GetGlyphRunOutline
+            dw_face_get_glyph_run_outline as *const () as usize,    // 14 GetGlyphRunOutline
             dw_face_get_rec_rendering_mode as *const () as usize, // 15 GetRecommendedRenderingMode
             dw_face_get_gdi_metrics as *const () as usize,        // 16 GetGdiCompatibleMetrics
             dw_face_get_gdi_glyph_metrics as *const () as usize,  // 17 GetGdiCompatibleGlyphMetrics
@@ -5394,6 +6020,156 @@ fn rendering_params_vtable() -> *const *const c_void {
         ]
     });
     table.as_ptr().cast()
+}
+
+fn glyph_run_analysis_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 6]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,
+            dw_add_ref as *const () as usize,
+            dw_release as *const () as usize,
+            dw_gra_get_alpha_texture_bounds as *const () as usize, // 3 GetAlphaTextureBounds
+            dw_gra_create_alpha_texture as *const () as usize,     // 4 CreateAlphaTexture
+            dw_gra_get_alpha_blend_params as *const () as usize,   // 5 GetAlphaBlendParams
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+/// Extracted positioned glyph run ready for CPU rasterization in `d2d1_com.rs`.
+pub(crate) struct ExtractedGlyphRun {
+    pub font: Arc<SfntFont>,
+    pub font_em_size: f32,
+    pub baseline_x: f32,
+    pub baseline_y: f32,
+    pub glyph_indices: Vec<u16>,
+    pub glyph_advances: Vec<f32>,
+    pub glyph_offsets: Vec<DwriteGlyphOffset>,
+    pub fallback_chars: Vec<Option<char>>,
+    pub is_sideways: bool,
+}
+
+fn decode_utf16_cluster(units: &[u16], start: usize, len: usize) -> Option<char> {
+    let u0 = *units.get(start)?;
+    if len >= 2 && (0xD800..=0xDBFF).contains(&u0) {
+        let u1 = *units.get(start + 1)?;
+        if (0xDC00..=0xDFFF).contains(&u1) {
+            let hi = u32::from(u0 - 0xD800);
+            let lo = u32::from(u1 - 0xDC00);
+            return char::from_u32(0x1_0000 + ((hi << 10) | lo));
+        }
+    }
+    char::from_u32(u32::from(u0))
+}
+
+fn extract_runs_from_layout_state(
+    tl: &mut TextLayoutState,
+    origin_x: f32,
+    origin_y: f32,
+) -> Vec<ExtractedGlyphRun> {
+    let has_overrides = !tl.overrides.is_empty();
+    let default_size = tl.format.font_size;
+    let computed = tl.ensure_computed().clone();
+    let mut out = Vec::new();
+
+    for line in &computed.lines {
+        let base_y = origin_y + line.top + line.baseline;
+        let mut cur_x = origin_x + line.left;
+        let mut current: Option<ExtractedGlyphRun> = None;
+
+        for c in &computed.clusters[line.cluster_start..line.cluster_end] {
+            if c.is_newline {
+                continue;
+            }
+            let (font, em_size) = if has_overrides {
+                tl.effective_style_at(c.utf16_start)
+            } else {
+                (Arc::clone(&computed.font), default_size)
+            };
+            let ch = decode_utf16_cluster(
+                &tl.text_utf16,
+                c.utf16_start as usize,
+                usize::from(c.utf16_len),
+            );
+            let same_run = current.as_ref().is_some_and(|r| {
+                Arc::ptr_eq(&r.font, &font) && (r.font_em_size - em_size).abs() < 1e-4
+            });
+            if !same_run {
+                if let Some(prev) = current.take() {
+                    out.push(prev);
+                }
+                current = Some(ExtractedGlyphRun {
+                    font,
+                    font_em_size: em_size,
+                    baseline_x: cur_x,
+                    baseline_y: base_y,
+                    glyph_indices: Vec::new(),
+                    glyph_advances: Vec::new(),
+                    glyph_offsets: Vec::new(),
+                    fallback_chars: Vec::new(),
+                    is_sideways: false,
+                });
+            }
+            if let Some(ref mut r) = current {
+                r.glyph_indices.push(c.glyph_id);
+                r.glyph_advances.push(c.width);
+                r.glyph_offsets.push(DwriteGlyphOffset::default());
+                r.fallback_chars.push(ch);
+            }
+            cur_x += c.width;
+        }
+        if let Some(last) = current.take() {
+            out.push(last);
+        }
+    }
+
+    out
+}
+
+/// Safely extracts positioned glyph runs from an `IDWriteTextLayout` COM pointer.
+pub(crate) unsafe fn extract_text_layout_runs(
+    text_layout: *mut c_void,
+    origin_x: f32,
+    origin_y: f32,
+) -> Option<Vec<ExtractedGlyphRun>> {
+    with_layout(text_layout, |tl| {
+        extract_runs_from_layout_state(tl, origin_x, origin_y)
+    })
+}
+
+/// Creates a transient layout from an `IDWriteTextFormat` COM pointer and UTF-16 slice,
+/// returning positioned glyph runs ready for rasterization.
+pub(crate) unsafe fn layout_text_format_runs(
+    text_format: *mut c_void,
+    text_utf16: &[u16],
+    origin_x: f32,
+    origin_y: f32,
+    max_width: f32,
+    max_height: f32,
+) -> Option<Vec<ExtractedGlyphRun>> {
+    if text_utf16.len() > DWRITE_MAX_TEXT_UNITS {
+        return None;
+    }
+    let fmt = with_format_ref(text_format, |f| f.clone())?;
+    let mut tl = TextLayoutState {
+        text_utf16: text_utf16.to_vec(),
+        format: fmt,
+        max_width,
+        max_height,
+        overrides: Vec::new(),
+        cached: None,
+    };
+    Some(extract_runs_from_layout_state(&mut tl, origin_x, origin_y))
+}
+
+/// Safely extracts the underlying `SfntFont` from an `IDWriteFontFace` COM pointer.
+pub(crate) unsafe fn font_face_sfnt(font_face: *mut c_void) -> Option<Arc<SfntFont>> {
+    let obj = unsafe { valid_dwrite_obj(font_face) }?;
+    match obj.payload {
+        DWritePayload::FontFace(ref sfnt) => Some(Arc::clone(sfnt)),
+        _ => None,
+    }
 }
 
 fn typography_vtable() -> *const *const c_void {
@@ -6687,6 +7463,501 @@ mod tests {
             let _ = rel(tl);
             let _ = rel(tf);
             let _ = rel(synth_coll);
+            let _ = rel(factory);
+        }
+        assert_eq!(active_dwrite_object_count(), initial_live);
+    }
+
+    fn encode_simple_glyph(contours: &[&[(i16, i16, bool)]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut min_x = i16::MAX;
+        let mut min_y = i16::MAX;
+        let mut max_x = i16::MIN;
+        let mut max_y = i16::MIN;
+        let mut end_pts = Vec::with_capacity(contours.len());
+        let mut all_pts = Vec::new();
+        for c in contours {
+            for &(x, y, on) in *c {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                all_pts.push((x, y, on));
+            }
+            end_pts.push((all_pts.len() - 1) as u16);
+        }
+        if all_pts.is_empty() {
+            return out;
+        }
+        out.extend_from_slice(&(contours.len() as i16).to_be_bytes());
+        out.extend_from_slice(&min_x.to_be_bytes());
+        out.extend_from_slice(&min_y.to_be_bytes());
+        out.extend_from_slice(&max_x.to_be_bytes());
+        out.extend_from_slice(&max_y.to_be_bytes());
+        for ep in end_pts {
+            out.extend_from_slice(&ep.to_be_bytes());
+        }
+        out.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+        for &(_, _, on) in &all_pts {
+            out.push(if on { 0x01 } else { 0x00 });
+        }
+        let mut prev_x = 0i16;
+        for &(x, _, _) in &all_pts {
+            let dx = x - prev_x;
+            prev_x = x;
+            out.extend_from_slice(&dx.to_be_bytes());
+        }
+        let mut prev_y = 0i16;
+        for &(_, y, _) in &all_pts {
+            let dy = y - prev_y;
+            prev_y = y;
+            out.extend_from_slice(&dy.to_be_bytes());
+        }
+        if out.len() % 2 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn encode_compound_glyph(components: &[(u16, i16, i16)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(-1i16).to_be_bytes());
+        out.extend_from_slice(&0i16.to_be_bytes());
+        out.extend_from_slice(&0i16.to_be_bytes());
+        out.extend_from_slice(&800i16.to_be_bytes());
+        out.extend_from_slice(&700i16.to_be_bytes());
+        for (i, &(gid, dx, dy)) in components.iter().enumerate() {
+            let more = if i + 1 < components.len() {
+                0x0020u16
+            } else {
+                0
+            };
+            let flags = 0x0001u16 | 0x0002u16 | more; // WORDS | XY_VALUES | MORE
+            out.extend_from_slice(&flags.to_be_bytes());
+            out.extend_from_slice(&gid.to_be_bytes());
+            out.extend_from_slice(&dx.to_be_bytes());
+            out.extend_from_slice(&dy.to_be_bytes());
+        }
+        if out.len() % 2 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn build_glyf_test_ttf(index_to_loc_format: i16) -> Arc<Vec<u8>> {
+        // Glyph 0: .notdef (empty)
+        // Glyph 1: ' ' (empty)
+        // Glyph 2: 'A' (simple filled triangle/rectangle-like polygon with diagonal edge)
+        // Glyph 3: 'O' (simple quadratic Bezier contour with consecutive off-curve points)
+        // Glyph 4: 'I' (thin vertical bar used as component for compound glyph)
+        // Glyph 5: 'H' (compound glyph combining two translated Glyph 4 bars)
+        let g0: Vec<u8> = Vec::new();
+        let g1: Vec<u8> = Vec::new();
+        let g2 = encode_simple_glyph(&[&[
+            (100, 0, true),
+            (700, 0, true),
+            (700, 200, true),
+            (400, 700, true),
+            (100, 700, true),
+        ]]);
+        // All-off-curve closed contour exercises implicit midpoint insertion on every segment.
+        let g3 = encode_simple_glyph(&[&[
+            (100, 100, false),
+            (700, 100, false),
+            (700, 700, false),
+            (100, 700, false),
+        ]]);
+        let g4 = encode_simple_glyph(&[&[
+            (0, 0, true),
+            (180, 0, true),
+            (180, 700, true),
+            (0, 700, true),
+        ]]);
+        let g5 = encode_compound_glyph(&[(4, 60, 0), (4, 460, 0)]);
+
+        let glyphs = [&g0, &g1, &g2, &g3, &g4, &g5];
+        let num_glyphs = glyphs.len() as u16;
+        let mut glyf = Vec::new();
+        let mut offsets = Vec::with_capacity(glyphs.len() + 1);
+        for g in glyphs {
+            offsets.push(glyf.len());
+            glyf.extend_from_slice(g);
+            if glyf.len() % 2 != 0 {
+                glyf.push(0);
+            }
+        }
+        offsets.push(glyf.len());
+
+        let mut loca = Vec::new();
+        for off in offsets {
+            if index_to_loc_format == 0 {
+                loca.extend_from_slice(&((off / 2) as u16).to_be_bytes());
+            } else {
+                loca.extend_from_slice(&(off as u32).to_be_bytes());
+            }
+        }
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&0i16.to_be_bytes());
+        head[38..40].copy_from_slice(&0i16.to_be_bytes());
+        head[40..42].copy_from_slice(&800i16.to_be_bytes());
+        head[42..44].copy_from_slice(&700i16.to_be_bytes());
+        head[50..52].copy_from_slice(&index_to_loc_format.to_be_bytes());
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[8..10].copy_from_slice(&100i16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for adv in [500u16, 300, 800, 800, 260, 720] {
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        // Format 4 cmap: ' '->1, 'A'->2, 'O'->3, 'I'->4, 'H'->5
+        let segs: &[(u16, u16, i16)] = &[
+            (0x0020, 0x0020, 1i16 - 0x0020i16),
+            (0x0041, 0x0041, 2i16 - 0x0041i16),
+            (0x0048, 0x0048, 5i16 - 0x0048i16),
+            (0x0049, 0x0049, 4i16 - 0x0049i16),
+            (0x004F, 0x004F, 3i16 - 0x004Fi16),
+            (0xFFFF, 0xFFFF, 1),
+        ];
+        let seg_count = segs.len() as u16;
+        let seg_x2 = seg_count * 2;
+        let sub_len = 14 + usize::from(seg_x2) * 4 + 2;
+        let mut sub4 = Vec::new();
+        sub4.extend_from_slice(&4u16.to_be_bytes());
+        sub4.extend_from_slice(&(sub_len as u16).to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        sub4.extend_from_slice(&seg_x2.to_be_bytes());
+        sub4.extend_from_slice(&8u16.to_be_bytes());
+        sub4.extend_from_slice(&2u16.to_be_bytes());
+        sub4.extend_from_slice(&4u16.to_be_bytes());
+        for &(_, end_c, _) in segs {
+            sub4.extend_from_slice(&end_c.to_be_bytes());
+        }
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        for &(start_c, _, _) in segs {
+            sub4.extend_from_slice(&start_c.to_be_bytes());
+        }
+        for &(_, _, delta) in segs {
+            sub4.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in segs {
+            sub4.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&sub4);
+
+        let fam_utf16: Vec<u8> = "GlyphTest"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&(6u16 + 12).to_be_bytes());
+        for v in [3u16, 1, 0x0409, 1, fam_utf16.len() as u16, 0] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        name.extend_from_slice(&fam_utf16);
+
+        assemble_sfnt_tables(&[
+            (*b"cmap", &cmap),
+            (*b"glyf", &glyf),
+            (*b"head", &head),
+            (*b"hhea", &hhea),
+            (*b"hmtx", &hmtx),
+            (*b"loca", &loca),
+            (*b"maxp", &maxp),
+            (*b"name", &name),
+        ])
+    }
+
+    #[test]
+    fn truetype_glyph_parser_rasterizer_and_analysis() {
+        // Test both short (`indexToLocFormat = 0`) and long (`indexToLocFormat = 1`) loca tables.
+        for loc_fmt in [0i16, 1i16] {
+            let bytes = build_glyf_test_ttf(loc_fmt);
+            let font = Arc::new(parse_sfnt_font(bytes, 0).expect("valid glyph test ttf"));
+
+            // 1. Space glyph -> empty outline
+            let sp = font.glyph_outline(1, Some(' '));
+            assert!(sp.is_empty());
+
+            // 2. Simple polygon glyph 'A' (diagonal edge produces AA intermediate values)
+            let oa = font.glyph_outline(2, Some('A'));
+            assert_eq!(oa.contours.len(), 1);
+            let bmp_a = glyph::rasterize_outline(&oa, 0.08, 0.08, 0.0, 0.0);
+            assert!(bmp_a.width > 20 && bmp_a.height > 20);
+            assert!(bmp_a.alpha.contains(&255), "interior must reach alpha 255");
+            assert!(bmp_a.alpha.contains(&0), "exterior must include alpha 0");
+            assert!(
+                bmp_a.alpha.iter().any(|&a| a > 0 && a < 255),
+                "diagonal edge must emit anti-aliased intermediate coverage"
+            );
+
+            // 3. Quadratic Bezier glyph 'O' with all-off-curve implicit midpoints
+            let oo = font.glyph_outline(3, Some('O'));
+            assert_eq!(oo.contours.len(), 1);
+            let quad_count = oo.contours[0]
+                .segments
+                .iter()
+                .filter(|s| matches!(s, glyph::GlyphSegment::QuadTo { .. }))
+                .count();
+            assert_eq!(quad_count, 4);
+            let bmp_o = glyph::rasterize_outline(&oo, 0.08, 0.08, 0.0, 0.0);
+            assert!(bmp_o.alpha.contains(&255));
+            assert!(bmp_o.alpha.iter().any(|&a| a > 0 && a < 255));
+
+            // 4. Compound glyph 'H' combining two translated bars
+            let oh = font.glyph_outline(5, Some('H'));
+            assert_eq!(oh.contours.len(), 2);
+            let bmp_h = glyph::rasterize_outline(&oh, 0.08, 0.08, 0.0, 0.0);
+            assert!(bmp_h.width > 30 && bmp_h.alpha.contains(&255));
+        }
+
+        // 5. Security bounds: cyclic compound glyph and truncated/oversized glyf data must fail safely.
+        let mut cyc_glyf = Vec::new();
+        let g0 = encode_compound_glyph(&[(1, 0, 0)]);
+        let g1 = encode_compound_glyph(&[(0, 0, 0)]);
+        let o0 = 0u32;
+        let o1 = g0.len() as u32;
+        cyc_glyf.extend_from_slice(&g0);
+        cyc_glyf.extend_from_slice(&g1);
+        let o2 = cyc_glyf.len() as u32;
+        let mut cyc_loca = Vec::new();
+        for o in [o0, o1, o2] {
+            cyc_loca.extend_from_slice(&o.to_be_bytes());
+        }
+        assert!(glyph::parse_glyf_outline(&cyc_glyf, &cyc_loca, 1, 2, 0).is_none());
+        // Truncated glyf slice
+        assert!(glyph::parse_glyf_outline(&cyc_glyf[..4], &cyc_loca, 1, 2, 0).is_none());
+        // Truncated loca slice
+        assert!(glyph::parse_glyf_outline(&cyc_glyf, &cyc_loca[..4], 1, 2, 0).is_none());
+        // Oversized contour count header (> MAX_GLYPH_CONTOURS)
+        let mut huge = vec![0u8; 16];
+        huge[0..2].copy_from_slice(&500i16.to_be_bytes());
+        let huge_loca: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 16];
+        assert!(glyph::parse_glyf_outline(&huge, &huge_loca, 1, 1, 0).is_none());
+
+        // 6. Fallback 5x7 ASCII outline works with no glyf table present
+        let fb = fallback_font();
+        let fb_a = fb.glyph_outline(fb.glyph_index('A' as u32), Some('A'));
+        assert!(!fb_a.is_empty());
+        let fb_bmp = glyph::rasterize_outline(&fb_a, 0.04, 0.04, 0.0, 0.0);
+        assert!(!fb_bmp.is_empty() && fb_bmp.alpha.contains(&255));
+
+        // 7. COM roundtrip: GetGlyphRunOutline + CreateGlyphRunAnalysis -> CreateAlphaTexture
+        #[repr(C)]
+        struct MockSink {
+            vtbl: *const *const c_void,
+            fill_mode: u32,
+            begins: u32,
+            lines: u32,
+            beziers: u32,
+            ends: u32,
+            closed: u32,
+        }
+        unsafe extern "win64" fn ms_qi(_: *mut c_void, _: *const Guid, _: *mut *mut c_void) -> i32 {
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn ms_ar(_: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "win64" fn ms_rel(_: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "win64" fn ms_fill(this: *mut c_void, fm: u32) {
+            unsafe { (*this.cast::<MockSink>()).fill_mode = fm };
+        }
+        unsafe extern "win64" fn ms_seg(_: *mut c_void, _: u32) {}
+        unsafe extern "win64" fn ms_begin(this: *mut c_void, _: DwritePoint2F, _: u32) {
+            unsafe { (*this.cast::<MockSink>()).begins += 1 };
+        }
+        unsafe extern "win64" fn ms_lines(this: *mut c_void, _: *const DwritePoint2F, n: u32) {
+            unsafe { (*this.cast::<MockSink>()).lines += n };
+        }
+        unsafe extern "win64" fn ms_bz(this: *mut c_void, _: *const DwriteBezierSegment, n: u32) {
+            unsafe { (*this.cast::<MockSink>()).beziers += n };
+        }
+        unsafe extern "win64" fn ms_end(this: *mut c_void, _: u32) {
+            unsafe { (*this.cast::<MockSink>()).ends += 1 };
+        }
+        unsafe extern "win64" fn ms_close(this: *mut c_void) -> i32 {
+            unsafe { (*this.cast::<MockSink>()).closed += 1 };
+            S_OK
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        compile_error!("MockSink ABI wrapper expects x86_64");
+
+        let sink_vtbl: [*const c_void; 10] = [
+            ms_qi as *const () as *const c_void,
+            ms_ar as *const () as *const c_void,
+            ms_rel as *const () as *const c_void,
+            ms_fill as *const () as *const c_void,
+            ms_seg as *const () as *const c_void,
+            ms_begin as *const () as *const c_void,
+            ms_lines as *const () as *const c_void,
+            ms_bz as *const () as *const c_void,
+            ms_end as *const () as *const c_void,
+            ms_close as *const () as *const c_void,
+        ];
+        let mut sink = MockSink {
+            vtbl: sink_vtbl.as_ptr(),
+            fill_mode: 0,
+            begins: 0,
+            lines: 0,
+            beziers: 0,
+            ends: 0,
+            closed: 0,
+        };
+
+        let initial_live = active_dwrite_object_count();
+        unsafe {
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_dwrite_create_factory(
+                    DWRITE_FACTORY_TYPE_SHARED,
+                    &IID_IDWRITE_FACTORY,
+                    &mut factory
+                ),
+                S_OK
+            );
+            let font = Arc::new(parse_sfnt_font(build_glyf_test_ttf(0), 0).unwrap());
+            let face = alloc_dwrite_com(DWritePayload::FontFace(font)).cast::<c_void>();
+
+            type FnGetOutline = unsafe extern "win64" fn(
+                *mut c_void,
+                f32,
+                *const u16,
+                *const f32,
+                *const DwriteGlyphOffset,
+                u32,
+                i32,
+                i32,
+                *mut c_void,
+            ) -> i32;
+            let get_outline: FnGetOutline = vslot(face, 14);
+            let gids = [2u16, 3u16, 5u16]; // 'A', 'O', 'H'
+            assert_eq!(
+                get_outline(
+                    face,
+                    48.0,
+                    gids.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    gids.len() as u32,
+                    0,
+                    0,
+                    (&raw mut sink).cast(),
+                ),
+                S_OK
+            );
+            assert_eq!(sink.fill_mode, 1);
+            assert_eq!(sink.begins, 4); // 1 ('A') + 1 ('O') + 2 ('H')
+            assert_eq!(sink.ends, 4);
+            assert_eq!(sink.closed, 1);
+            assert!(sink.lines > 0);
+            assert_eq!(sink.beziers, 4); // 4 quadratic curves elevated to cubic
+
+            type FnCreateGra = unsafe extern "win64" fn(
+                *mut c_void,
+                *const DwriteGlyphRun,
+                f32,
+                *const DwriteMatrix,
+                u32,
+                u32,
+                f32,
+                f32,
+                *mut *mut c_void,
+            ) -> i32;
+            let create_gra: FnCreateGra = vslot(factory, 23);
+            let gr = DwriteGlyphRun {
+                font_face: face,
+                font_em_size: 40.0,
+                glyph_count: gids.len() as u32,
+                glyph_indices: gids.as_ptr(),
+                glyph_advances: ptr::null(),
+                glyph_offsets: ptr::null(),
+                is_sideways: 0,
+                bidi_level: 0,
+            };
+            let mut gra: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_gra(factory, &gr, 1.0, ptr::null(), 0, 0, 10.0, 50.0, &mut gra),
+                S_OK
+            );
+            assert!(!gra.is_null());
+
+            type FnGetBounds = unsafe extern "win64" fn(*mut c_void, u32, *mut DwriteRect) -> i32;
+            type FnCreateTex =
+                unsafe extern "win64" fn(*mut c_void, u32, *const DwriteRect, *mut u8, u32) -> i32;
+            let get_bounds: FnGetBounds = vslot(gra, 3);
+            let create_tex: FnCreateTex = vslot(gra, 4);
+
+            let mut rect = DwriteRect::default();
+            assert_eq!(get_bounds(gra, DWRITE_TEXTURE_ALIASED_1X1, &mut rect), S_OK);
+            let w = (rect.right - rect.left) as usize;
+            let h = (rect.bottom - rect.top) as usize;
+            assert!(w > 0 && h > 0);
+
+            let mut a1 = vec![0u8; w * h];
+            assert_eq!(
+                create_tex(
+                    gra,
+                    DWRITE_TEXTURE_ALIASED_1X1,
+                    &rect,
+                    a1.as_mut_ptr(),
+                    a1.len() as u32
+                ),
+                S_OK
+            );
+            assert!(a1.contains(&255));
+            assert!(a1.iter().any(|&v| v > 0 && v < 255));
+
+            let mut ct = vec![0u8; w * h * 3];
+            assert_eq!(
+                create_tex(
+                    gra,
+                    DWRITE_TEXTURE_CLEARTYPE_3X1,
+                    &rect,
+                    ct.as_mut_ptr(),
+                    ct.len() as u32
+                ),
+                S_OK
+            );
+            for i in 0..a1.len() {
+                assert_eq!(ct[i * 3], a1[i]);
+                assert_eq!(ct[i * 3 + 1], a1[i]);
+                assert_eq!(ct[i * 3 + 2], a1[i]);
+            }
+            // Buffer too small must fail cleanly.
+            assert_eq!(
+                create_tex(gra, DWRITE_TEXTURE_ALIASED_1X1, &rect, a1.as_mut_ptr(), 1),
+                E_INVALIDARG
+            );
+
+            type FnRel = unsafe extern "win64" fn(*mut c_void) -> u32;
+            let rel: FnRel = vslot(factory, 2);
+            let _ = rel(gra);
+            let _ = rel(face);
             let _ = rel(factory);
         }
         assert_eq!(active_dwrite_object_count(), initial_live);
