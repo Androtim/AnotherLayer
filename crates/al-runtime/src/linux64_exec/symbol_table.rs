@@ -1,0 +1,2654 @@
+//! Symbol table dispatch and pre-emit HLE catalog for `linux64_exec`.
+
+use super::*;
+
+// ---- Symbol Table Dispatch ----
+
+pub(super) fn hle_crt_data_addr_for(env: &LinuxExecEnv, sym_name: &str) -> Option<u64> {
+    let ptr: usize = match sym_name {
+        "_commode" => (&raw const *env.crt_data.commode) as usize,
+        "_fmode" => (&raw const *env.crt_data.fmode) as usize,
+        "_acmdln" => (&raw const *env.crt_data.acmdln) as usize,
+        "_wcmdln" => (&raw const *env.crt_data.wcmdln) as usize,
+        "__argc" => (&raw const *env.crt_data.argc) as usize,
+        "__argv" => (&raw const *env.crt_data.argv) as usize,
+        "__wargv" => (&raw const *env.crt_data.wargv) as usize,
+        "_pgmptr" => (&raw const *env.crt_data.pgmptr) as usize,
+        "_wpgmptr" => (&raw const *env.crt_data.wpgmptr) as usize,
+        "_environ" | "__initenv" => (&raw const *env.crt_data.environ) as usize,
+        "_wenviron" => (&raw const *env.crt_data.wenviron) as usize,
+        "_iob" => env.crt_data.iob.as_ptr() as usize,
+        "_daylight" => (&raw const *env.crt_data.daylight) as usize,
+        "_dstbias" => (&raw const *env.crt_data.dstbias) as usize,
+        "_timezone" => (&raw const *env.crt_data.timezone) as usize,
+        "_tzname" => env.crt_data.tzname.as_ptr() as usize,
+        _ => return None,
+    };
+    Some(ptr as u64)
+}
+
+pub(super) fn hle_target_addr_for(
+    _env: &LinuxExecEnv,
+    canonical_dll: &str,
+    sym_name: &str,
+) -> Option<u64> {
+    hle_target_addr_for_symbol(canonical_dll, sym_name)
+}
+
+pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    let addr: usize = match (canonical_dll, sym_name) {
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleA") => {
+            hle_get_module_handle_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleW") => {
+            hle_get_module_handle_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleExA") => {
+            hle_get_module_handle_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleExW") => {
+            hle_get_module_handle_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleFileNameA") => {
+            hle_get_module_file_name_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleFileNameW") => {
+            hle_get_module_file_name_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryA") => {
+            hle_load_library_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryW") => {
+            hle_load_library_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryExA") => {
+            hle_load_library_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryExW") => {
+            hle_load_library_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeLibrary") => {
+            hle_free_library as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetProcAddress") => {
+            hle_get_proc_address as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCommandLineA") => {
+            hle_get_command_line_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCommandLineW") => {
+            hle_get_command_line_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentVariableA") => {
+            hle_get_environment_variable_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentVariableW") => {
+            hle_get_environment_variable_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetEnvironmentVariableA") => {
+            hle_set_environment_variable_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetEnvironmentVariableW") => {
+            hle_set_environment_variable_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentStringsW") => {
+            hle_get_environment_strings_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeEnvironmentStringsW") => {
+            hle_free_environment_strings_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentStrings" | "GetEnvironmentStringsA") => {
+            hle_get_environment_strings_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeEnvironmentStringsA") => {
+            hle_free_environment_strings_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetLastError")
+        | ("ntdll.dll", "RtlGetLastWin32Error") => hle_get_last_error as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "SetLastError")
+        | ("ntdll.dll", "RtlSetLastWin32Error") => hle_set_last_error as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentProcess") => {
+            hle_get_current_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentProcessId") => {
+            hle_get_current_process_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentThread") => {
+            hle_get_current_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentThreadId") => {
+            hle_get_current_thread_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ExitProcess") => {
+            hle_exit_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TerminateProcess") => {
+            hle_terminate_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ExitThread") => hle_exit_thread as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "OpenProcess") => {
+            hle_open_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetHandleInformation") => {
+            hle_get_handle_information as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetProcessAffinityMask") => {
+            hle_get_process_affinity_mask as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetProcessAffinityMask") => {
+            hle_set_process_affinity_mask as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetStartupInfoA") => {
+            hle_get_startup_info_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetStartupInfoW") => {
+            hle_get_startup_info_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateThread") => {
+            hle_create_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SuspendThread") => {
+            hle_suspend_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ResumeThread") => {
+            hle_resume_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadPriority") => {
+            hle_get_thread_priority as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadPriority") => {
+            hle_set_thread_priority as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadContext") => {
+            hle_get_thread_context as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadContext") => {
+            hle_set_thread_context as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsDBCSLeadByteEx") => {
+            hle_is_dbcs_lead_byte_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadId") => {
+            hle_get_thread_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetExitCodeThread") => {
+            hle_get_exit_code_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateEventW") => {
+            hle_create_event_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateEventA") => {
+            hle_create_event_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetEvent") => hle_set_event as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "ResetEvent") => hle_reset_event as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "CreateMutexW") => {
+            hle_create_mutex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateMutexA") => {
+            hle_create_mutex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateMutexExW") => {
+            hle_create_mutex_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateMutexExA") => {
+            hle_create_mutex_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OpenMutexW") => hle_open_mutex_w as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "OpenMutexA") => hle_open_mutex_a as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "ReleaseMutex") => {
+            hle_release_mutex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeSListHead")
+        | ("ntdll.dll", "RtlInitializeSListHead") => {
+            hle_initialize_slist_head as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InterlockedPushEntrySList")
+        | ("ntdll.dll", "RtlInterlockedPushEntrySList") => {
+            hle_interlocked_push_entry_slist as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InterlockedPopEntrySList")
+        | ("ntdll.dll", "RtlInterlockedPopEntrySList") => {
+            hle_interlocked_pop_entry_slist as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InterlockedFlushSList")
+        | ("ntdll.dll", "RtlInterlockedFlushSList") => {
+            hle_interlocked_flush_slist as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryDepthSList")
+        | ("ntdll.dll", "RtlQueryDepthSList") => hle_query_depth_slist as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "lstrlenW") => hle_lstrlen_w as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "lstrlenA") => hle_lstrlen_a as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreW") => {
+            hle_create_semaphore_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreA") => {
+            hle_create_semaphore_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreExW") => {
+            hle_create_semaphore_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReleaseSemaphore") => {
+            hle_release_semaphore as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateWaitableTimerExW") => {
+            hle_create_waitable_timer_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateWaitableTimerW") => {
+            hle_create_waitable_timer_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetWaitableTimerEx") => {
+            hle_set_waitable_timer_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetWaitableTimer") => {
+            hle_set_waitable_timer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CancelWaitableTimer") => {
+            hle_cancel_waitable_timer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WaitForSingleObject" | "WaitForSingleObjectEx") => {
+            hle_wait_for_single_object as *const () as usize
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll",
+            "WaitForMultipleObjects" | "WaitForMultipleObjectsEx",
+        ) => hle_wait_for_multiple_objects as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "InitializeSRWLock")
+        | ("ntdll.dll", "RtlInitializeSRWLock") => hle_initialize_srw_lock as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "AcquireSRWLockExclusive")
+        | ("ntdll.dll", "RtlAcquireSRWLockExclusive") => {
+            hle_acquire_srw_lock_exclusive as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TryAcquireSRWLockExclusive")
+        | ("ntdll.dll", "RtlTryAcquireSRWLockExclusive") => {
+            hle_try_acquire_srw_lock_exclusive as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReleaseSRWLockExclusive")
+        | ("ntdll.dll", "RtlReleaseSRWLockExclusive") => {
+            hle_release_srw_lock_exclusive as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "AcquireSRWLockShared")
+        | ("ntdll.dll", "RtlAcquireSRWLockShared") => {
+            hle_acquire_srw_lock_shared as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TryAcquireSRWLockShared")
+        | ("ntdll.dll", "RtlTryAcquireSRWLockShared") => {
+            hle_try_acquire_srw_lock_shared as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReleaseSRWLockShared")
+        | ("ntdll.dll", "RtlReleaseSRWLockShared") => {
+            hle_release_srw_lock_shared as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeConditionVariable")
+        | ("ntdll.dll", "RtlInitializeConditionVariable") => {
+            hle_initialize_condition_variable as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SleepConditionVariableSRW")
+        | ("ntdll.dll", "RtlSleepConditionVariableSRW") => {
+            hle_sleep_condition_variable_srw as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SleepConditionVariableCS") => {
+            hle_sleep_condition_variable_cs as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeConditionVariable")
+        | ("ntdll.dll", "RtlWakeConditionVariable") => {
+            hle_wake_condition_variable as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeAllConditionVariable")
+        | ("ntdll.dll", "RtlWakeAllConditionVariable") => {
+            hle_wake_all_condition_variable as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WaitOnAddress") => {
+            hle_wait_on_address as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeByAddressSingle") => {
+            hle_wake_by_address_single as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeByAddressAll") => {
+            hle_wake_by_address_all as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSection")
+        | ("ntdll.dll", "RtlInitializeCriticalSection") => hle_init_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionAndSpinCount")
+        | ("ntdll.dll", "RtlInitializeCriticalSectionAndSpinCount") => {
+            hle_init_crit_sec_spin as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionEx")
+        | ("ntdll.dll", "RtlInitializeCriticalSectionEx") => {
+            hle_init_crit_sec_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "EnterCriticalSection")
+        | ("ntdll.dll", "RtlEnterCriticalSection") => hle_enter_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "TryEnterCriticalSection")
+        | ("ntdll.dll", "RtlTryEnterCriticalSection") => {
+            hle_try_enter_crit_sec as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LeaveCriticalSection")
+        | ("ntdll.dll", "RtlLeaveCriticalSection") => hle_leave_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "DeleteCriticalSection")
+        | ("ntdll.dll", "RtlDeleteCriticalSection") => hle_delete_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceInitialize") => {
+            hle_init_once_initialize as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceBeginInitialize") => {
+            hle_init_once_begin_initialize as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceComplete") => {
+            hle_init_once_complete as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceExecuteOnce") => {
+            hle_init_once_execute_once as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TlsAlloc") => hle_tls_alloc as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "TlsFree") => hle_tls_free as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "TlsGetValue") => {
+            hle_tls_get_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TlsSetValue") => {
+            hle_tls_set_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FlsAlloc") => hle_fls_alloc as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlsFree") => hle_fls_free as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlsGetValue") => {
+            hle_fls_get_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FlsSetValue") => {
+            hle_fls_set_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadDescription") => {
+            hle_set_thread_description as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadDescription") => {
+            hle_get_thread_description as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ConvertThreadToFiber") => {
+            hle_convert_thread_to_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ConvertThreadToFiberEx") => {
+            hle_convert_thread_to_fiber_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ConvertFiberToThread") => {
+            hle_convert_fiber_to_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFiber") => {
+            hle_create_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFiberEx") => {
+            hle_create_fiber_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SwitchToFiber") => {
+            hle_switch_to_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DeleteFiber") => {
+            hle_delete_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentFiber") => {
+            hle_get_current_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsThreadAFiber") => {
+            hle_is_thread_a_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadStackGuarantee") => {
+            hle_set_thread_stack_guarantee as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateToolhelp32Snapshot") => {
+            hle_create_toolhelp32_snapshot as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "Module32FirstW") => {
+            hle_module32_first_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "Module32NextW") => {
+            hle_module32_next_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FormatMessageW") => {
+            hle_format_message_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFiberData") => {
+            hle_get_fiber_data as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualAlloc") => {
+            hle_virtual_alloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualAlloc2") => {
+            hle_virtual_alloc2 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualProtect") => {
+            hle_virtual_protect as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualFree") => {
+            hle_virtual_free as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualQuery") => {
+            hle_virtual_query as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileMapping2") => {
+            hle_create_file_mapping2 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileMappingW") => {
+            hle_create_file_mapping_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileMappingA") => {
+            hle_create_file_mapping_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MapViewOfFile3") => {
+            hle_map_view_of_file3 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MapViewOfFile") => {
+            hle_map_view_of_file as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "UnmapViewOfFile") => {
+            hle_unmap_view_of_file as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "UnmapViewOfFile2") => {
+            hle_unmap_view_of_file2 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FlushViewOfFile") => {
+            hle_flush_view_of_file as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetProcessHeap") => {
+            hle_get_process_heap as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapCreate") => hle_heap_create as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "HeapDestroy") => {
+            hle_heap_destroy as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapAlloc") | ("ntdll.dll", "RtlAllocateHeap") => {
+            hle_heap_alloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapReAlloc") | ("ntdll.dll", "RtlReAllocateHeap") => {
+            hle_heap_realloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapFree") | ("ntdll.dll", "RtlFreeHeap") => {
+            hle_heap_free as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapSize") | ("ntdll.dll", "RtlSizeHeap") => {
+            hle_heap_size as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapValidate") => {
+            hle_heap_validate as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LocalAlloc" | "GlobalAlloc") => {
+            hle_local_alloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LocalFree" | "GlobalFree") => {
+            hle_local_free as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LocalReAlloc" | "GlobalReAlloc") => {
+            hle_local_realloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GlobalLock") => hle_global_lock as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GlobalUnlock") => {
+            hle_global_unlock as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetStdHandle") => {
+            hle_get_std_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileType") => {
+            hle_get_file_type as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetConsoleOutputCP") => {
+            hle_get_console_output_cp as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "AllocConsole") => {
+            hle_alloc_console as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeConsole") => {
+            hle_free_console as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateNamedPipeW") => {
+            hle_create_named_pipe_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DuplicateHandle") => {
+            hle_duplicate_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateIoCompletionPort") => {
+            hle_create_io_completion_port as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "PostQueuedCompletionStatus") => {
+            hle_post_queued_completion_status as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetQueuedCompletionStatus") => {
+            hle_get_queued_completion_status as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetQueuedCompletionStatusEx") => {
+            hle_get_queued_completion_status_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetOverlappedResult") => {
+            hle_get_overlapped_result as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CancelIo") => hle_cancel_io as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "CancelIoEx") => hle_cancel_io_ex as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "ReadFileEx") => hle_read_file_ex as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetFileInformationByHandle") => {
+            hle_get_file_information_by_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileInformationByHandleEx") => {
+            hle_get_file_information_by_handle_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFileInformationByHandle") => {
+            hle_set_file_information_by_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFileTime") => {
+            hle_set_file_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RemoveDirectoryW") => {
+            hle_remove_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RemoveDirectoryA") => {
+            hle_remove_directory_a as *const () as usize
+        }
+        ("ntdll.dll", "NtReadFile") => hle_nt_read_file as *const () as usize,
+        ("ntdll.dll", "NtWriteFile") => hle_nt_write_file as *const () as usize,
+        ("ntdll.dll", "NtQueryDirectoryFile") => hle_nt_query_directory_file as *const () as usize,
+        ("ntdll.dll", "NtQueryDirectoryFileEx") => {
+            hle_nt_query_directory_file_ex as *const () as usize
+        }
+        ("ntdll.dll", "RtlNtStatusToDosError") => {
+            hle_rtl_nt_status_to_dos_error as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetConsoleMode") => {
+            hle_get_console_mode as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetConsoleMode") => {
+            hle_set_console_mode as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WriteConsoleA") => {
+            hle_write_console_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WriteConsoleW") => {
+            hle_write_console_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileW") => {
+            hle_create_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFile2") => {
+            hle_create_file2 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileA") => {
+            hle_create_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReadFile") => hle_read_file as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "WriteFile") => hle_write_file as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlushFileBuffers") => {
+            hle_flush_file_buffers as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileSizeEx") => {
+            hle_get_file_size_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileSize") => {
+            hle_get_file_size as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFilePointerEx") => {
+            hle_set_file_pointer_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFilePointer") => {
+            hle_set_file_pointer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CloseHandle") => {
+            hle_close_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesW") => {
+            hle_get_file_attributes_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesA") => {
+            hle_get_file_attributes_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesExW") => {
+            hle_get_file_attributes_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesExA") => {
+            hle_get_file_attributes_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileW") => {
+            hle_find_first_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileA") => {
+            hle_find_first_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileExW") => {
+            hle_find_first_file_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindNextFileW") => {
+            hle_find_next_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindNextFileA") => {
+            hle_find_next_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindClose") => hle_find_close as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentDirectoryW") => {
+            hle_get_current_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentDirectoryA") => {
+            hle_get_current_directory_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetCurrentDirectoryW") => {
+            hle_set_current_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetCurrentDirectoryA") => {
+            hle_set_current_directory_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFullPathNameW") => {
+            hle_get_full_path_name_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFullPathNameA") => {
+            hle_get_full_path_name_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTempPathW") => {
+            hle_get_temp_path_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTempPathA") => {
+            hle_get_temp_path_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DeleteFileW") => {
+            hle_delete_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DeleteFileA") => {
+            hle_delete_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateDirectoryW") => {
+            hle_create_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateDirectoryA") => {
+            hle_create_directory_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileW") => hle_move_file_w as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileA") => hle_move_file_a as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileExW") => {
+            hle_move_file_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MoveFileExA") => {
+            hle_move_file_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReplaceFileW") => {
+            hle_replace_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryPerformanceCounter") => {
+            hle_query_performance_counter as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryPerformanceFrequency") => {
+            hle_query_performance_frequency as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTickCount64") => {
+            hle_get_tick_count64 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTickCount") => {
+            hle_get_tick_count as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "Sleep") => hle_sleep as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "SleepEx") => hle_sleep_ex as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "SwitchToThread") => {
+            hle_switch_to_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemTimeAsFileTime") => {
+            hle_get_system_time_as_file_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemTimePreciseAsFileTime") => {
+            hle_get_system_time_precise_as_file_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryThreadCycleTime") => {
+            hle_query_thread_cycle_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemInfo" | "GetNativeSystemInfo") => {
+            hle_get_system_info as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetLogicalProcessorInformationEx") => {
+            hle_get_logical_processor_info_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentProcessorNumberEx") => {
+            hle_get_current_processor_number_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsProcessorFeaturePresent") => {
+            hle_is_processor_feature_present as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetVersionExW") => {
+            hle_get_version_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetVersionExA") => {
+            hle_get_version_ex_a as *const () as usize
+        }
+        ("ntdll.dll", "RtlGetVersion") => hle_rtl_get_version as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlushInstructionCache") => {
+            hle_flush_instruction_cache as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsDebuggerPresent") => {
+            hle_is_debugger_present as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CheckRemoteDebuggerPresent") => {
+            hle_check_remote_debugger_present as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OutputDebugStringA") => {
+            hle_output_debug_string_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OutputDebugStringW") => {
+            hle_output_debug_string_w as *const () as usize
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
+            "EncodePointer" | "EncodeSystemPointer" | "RtlEncodePointer",
+        ) => hle_encode_pointer as *const () as usize,
+        (
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
+            "DecodePointer" | "DecodeSystemPointer" | "RtlDecodePointer",
+        ) => hle_decode_pointer as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "MultiByteToWideChar") => {
+            hle_multi_byte_to_wide_char as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WideCharToMultiByte") => {
+            hle_wide_char_to_multi_byte as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetACP") => hle_get_acp as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetOEMCP") => hle_get_oemcp as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "IsValidCodePage") => {
+            hle_is_valid_code_page as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCPInfo") => hle_get_cp_info as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "IsValidLocaleName") => {
+            hle_is_valid_locale_name as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlAddFunctionTable") => {
+            hle_rtl_add_function_table as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlDeleteFunctionTable") => {
+            hle_rtl_delete_function_table as *const () as usize
+        }
+        ("ntdll.dll", "RtlAddGrowableFunctionTable") => {
+            hle_rtl_add_growable_function_table as *const () as usize
+        }
+        ("ntdll.dll", "RtlGrowFunctionTable") => hle_rtl_grow_function_table as *const () as usize,
+        ("ntdll.dll", "RtlDeleteGrowableFunctionTable") => {
+            hle_rtl_delete_growable_function_table as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlLookupFunctionEntry") => {
+            hle_rtl_lookup_function_entry as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlVirtualUnwind") => {
+            hle_rtl_virtual_unwind as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "AddVectoredExceptionHandler")
+        | ("ntdll.dll", "RtlAddVectoredExceptionHandler") => {
+            hle_add_vectored_exception_handler as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RemoveVectoredExceptionHandler")
+        | ("ntdll.dll", "RtlRemoveVectoredExceptionHandler") => {
+            hle_remove_vectored_exception_handler as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetUnhandledExceptionFilter") => {
+            hle_set_unhandled_exception_filter as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RaiseException") => {
+            hle_raise_exception as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FormatMessageA") => {
+            hle_format_message_a as *const () as usize
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
+            "__chkstk" | "_chkstk" | "___chkstk_ms",
+        ) => chkstk_stub_addr() as usize,
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlCaptureContext") => {
+            hle_rtl_capture_context as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwind") => {
+            hle_rtl_unwind as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwindEx") => {
+            hle_rtl_unwind_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "__C_specific_handler") => {
+            hle_c_specific_handler as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlRestoreContext") => {
+            hle_crt_ret_zero as *const () as usize
+        }
+        // USER32 & GDI32
+        ("user32.dll", "RegisterClassExW" | "RegisterClassW") => {
+            hle_register_class_ex_w as *const () as usize
+        }
+        ("user32.dll", "RegisterClassExA" | "RegisterClassA") => {
+            hle_register_class_ex_a as *const () as usize
+        }
+        ("user32.dll", "UnregisterClassW") => hle_unregister_class_w as *const () as usize,
+        ("user32.dll", "UnregisterClassA") => hle_unregister_class_a as *const () as usize,
+        ("user32.dll", "CreateWindowExW") => hle_create_window_ex_w as *const () as usize,
+        ("user32.dll", "CreateWindowExA") => hle_create_window_ex_a as *const () as usize,
+        ("user32.dll", "DestroyWindow") => hle_destroy_window as *const () as usize,
+        ("user32.dll", "IsWindow") => hle_is_window as *const () as usize,
+        ("user32.dll", "ShowWindow") => hle_show_window as *const () as usize,
+        ("user32.dll", "UpdateWindow") => hle_update_window as *const () as usize,
+        ("user32.dll", "SetWindowTextW") => hle_set_window_text_w as *const () as usize,
+        ("user32.dll", "SetWindowTextA") => hle_set_window_text_a as *const () as usize,
+        ("user32.dll", "PeekMessageW") => hle_peek_message_w as *const () as usize,
+        ("user32.dll", "PeekMessageA") => hle_peek_message_a as *const () as usize,
+        ("user32.dll", "GetMessageW") => hle_get_message_w as *const () as usize,
+        ("user32.dll", "GetMessageA") => hle_get_message_a as *const () as usize,
+        ("user32.dll", "TranslateMessage") => hle_translate_message as *const () as usize,
+        ("user32.dll", "DispatchMessageW") => hle_dispatch_message_w as *const () as usize,
+        ("user32.dll", "DispatchMessageA") => hle_dispatch_message_a as *const () as usize,
+        ("user32.dll", "DefWindowProcW") => hle_def_window_proc_w as *const () as usize,
+        ("user32.dll", "DefWindowProcA") => hle_def_window_proc_a as *const () as usize,
+        ("user32.dll", "PostQuitMessage") => hle_post_quit_message as *const () as usize,
+        ("user32.dll", "PostMessageW" | "PostMessageA") => hle_post_message_w as *const () as usize,
+        ("user32.dll", "SendMessageW" | "SendMessageA") => hle_send_message_w as *const () as usize,
+        ("user32.dll", "GetClientRect") => hle_get_client_rect as *const () as usize,
+        ("user32.dll", "GetWindowRect") => hle_get_window_rect as *const () as usize,
+        ("user32.dll", "AdjustWindowRect") => hle_adjust_window_rect as *const () as usize,
+        ("user32.dll", "AdjustWindowRectEx") => hle_adjust_window_rect_ex as *const () as usize,
+        (
+            "user32.dll",
+            "SetWindowLongPtrW" | "SetWindowLongPtrA" | "SetWindowLongW" | "SetWindowLongA",
+        ) => hle_set_window_long_ptr_w as *const () as usize,
+        (
+            "user32.dll",
+            "GetWindowLongPtrW" | "GetWindowLongPtrA" | "GetWindowLongW" | "GetWindowLongA",
+        ) => hle_get_window_long_ptr_w as *const () as usize,
+        ("user32.dll", "SetWindowPos") => hle_set_window_pos as *const () as usize,
+        ("user32.dll", "MoveWindow") => hle_move_window as *const () as usize,
+        ("user32.dll", "GetAsyncKeyState") => hle_get_async_key_state as *const () as usize,
+        ("user32.dll", "GetKeyState") => hle_get_key_state as *const () as usize,
+        ("user32.dll", "GetCursorPos") => hle_get_cursor_pos as *const () as usize,
+        ("user32.dll", "ScreenToClient") => hle_screen_to_client as *const () as usize,
+        ("user32.dll", "SetCursor") => hle_set_cursor as *const () as usize,
+        ("user32.dll", "LoadCursorW" | "LoadCursorA") => hle_load_cursor_w as *const () as usize,
+        ("user32.dll", "LoadIconW" | "LoadIconA") => hle_load_icon_w as *const () as usize,
+        ("user32.dll", "ShowCursor") => hle_show_cursor as *const () as usize,
+        ("user32.dll", "MessageBoxW") => hle_message_box_w as *const () as usize,
+        ("user32.dll", "MessageBoxA") => hle_message_box_a as *const () as usize,
+        ("user32.dll", "SetProcessDPIAware") => hle_set_process_dpi_aware as *const () as usize,
+        ("user32.dll", "SetProcessDpiAwarenessContext") => {
+            hle_set_process_dpi_awareness_context as *const () as usize
+        }
+        ("user32.dll", "GetDpiForWindow") => hle_get_dpi_for_window as *const () as usize,
+        ("user32.dll", "GetSystemMetrics") => hle_get_system_metrics as *const () as usize,
+        ("user32.dll", "EnumDisplaySettingsW") => hle_enum_display_settings_w as *const () as usize,
+        ("user32.dll", "IsIconic") => hle_is_iconic as *const () as usize,
+        ("user32.dll", "SystemParametersInfoW") => {
+            hle_system_parameters_info_w as *const () as usize
+        }
+        ("user32.dll", "GetDC") => hle_get_dc as *const () as usize,
+        ("user32.dll", "ReleaseDC") => hle_release_dc as *const () as usize,
+        ("user32.dll", "BeginPaint") => hle_begin_paint as *const () as usize,
+        ("user32.dll", "EndPaint") => hle_end_paint as *const () as usize,
+        ("gdi32.dll", "GetStockObject") => hle_get_stock_object as *const () as usize,
+        ("gdi32.dll", "CreateSolidBrush") => hle_create_solid_brush as *const () as usize,
+        ("gdi32.dll", "GetDeviceCaps") => hle_get_device_caps as *const () as usize,
+        ("gdi32.dll", "StretchDIBits") => hle_gdi32_stretch_dibits as *const () as usize,
+        // BCrypt / Input / DX / Audio / DirectStorage
+        ("bcrypt.dll", "BCryptGenRandom") => hle_bcrypt_gen_random as *const () as usize,
+        ("bcryptprimitives.dll", "ProcessPrng") => hle_process_prng as *const () as usize,
+        // All XInput versions use the same session-aware OS exports for static
+        // imports, GetProcAddress and direct OS-extension calls.
+        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", _) => {
+            return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name)
+        }
+        ("dxgi.dll", "CreateDXGIFactory" | "CreateDXGIFactory1") => {
+            hle_create_dxgi_factory as *const () as usize
+        }
+        ("dxgi.dll", "CreateDXGIFactory2") => hle_create_dxgi_factory2 as *const () as usize,
+        ("dxgi.dll", "DXGIDeclareAdapterRemovalSupport") => {
+            hle_dxgi_declare_adapter_removal_support as *const () as usize
+        }
+        (
+            "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+            "D3D12CreateDevice" | "D3D12CreateDeviceX",
+        ) => hle_d3d12_create_device as *const () as usize,
+        ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12XboxCreateDevice") => {
+            hle_d3d12_xbox_create_device as *const () as usize
+        }
+        ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12SerializeRootSignature") => {
+            hle_d3d12_serialize_root_signature as *const () as usize
+        }
+        (
+            "d3d12.dll" | "d3d12core.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+            "D3D12SerializeVersionedRootSignature",
+        ) => hle_d3d12_serialize_versioned_root_signature as *const () as usize,
+        (
+            "d3d12.dll" | "d3d12core.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+            "D3D12GetInterface"
+            | "D3D12GetDebugInterface"
+            | "D3D12EnableExperimentalFeatures"
+            | "D3D12CreateRootSignatureDeserializer"
+            | "D3D12CreateVersionedRootSignatureDeserializer"
+            | "D3D12SDKVersion",
+        ) => {
+            return al_hle::d3d12_agility::lookup_d3d12_agility_export(sym_name);
+        }
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCompile",
+        ) => hle_d3d_compile_abi as *const () as usize,
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCompile2",
+        ) => hle_d3d_compile2_abi as *const () as usize,
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCompileFromFile",
+        ) => hle_d3d_compile_from_file_abi as *const () as usize,
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCreateBlob",
+        ) => hle_d3d_create_blob_abi as *const () as usize,
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DReflect",
+        ) => hle_d3d_reflect_abi as *const () as usize,
+        ("d3d11.dll", "D3D11On12CreateDevice") => hle_d3d11on12_create_device as *const () as usize,
+        ("d2d1.dll", "D2D1CreateFactory") => hle_d2d1_create_factory as *const () as usize,
+        ("dwrite.dll", "DWriteCreateFactory") => hle_dwrite_create_factory as *const () as usize,
+        ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
+            hle_xaudio2_create as *const () as usize
+        }
+        ("gameinput.dll", "GameInputCreate") => hle_gameinput_create as *const () as usize,
+        (
+            "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+            "DStorageGetFactory",
+        ) => hle_dstorage_get_factory as *const () as usize,
+        (
+            "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+            "DStorageSetConfiguration" | "DStorageSetConfiguration1",
+        ) => hle_dstorage_set_configuration as *const () as usize,
+        (
+            "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+            "DStorageCreateCompressionCodec",
+        ) => hle_dstorage_create_compression_codec as *const () as usize,
+        // Winsock2
+        ("ws2_32.dll" | "wsock32.dll", "WSAStartup") => hle_ws2_startup as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "WSACleanup") => hle_ws2_cleanup as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "WSAGetLastError") => {
+            hle_ws2_get_last_error as *const () as usize
+        }
+        ("ws2_32.dll" | "wsock32.dll", "WSASetLastError") => {
+            hle_ws2_set_last_error as *const () as usize
+        }
+        ("ws2_32.dll" | "wsock32.dll", "socket") => hle_ws2_socket as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "closesocket") => hle_ws2_closesocket as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "bind") => hle_ws2_bind as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "connect") => hle_ws2_connect as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "listen") => hle_ws2_listen as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "accept") => hle_ws2_accept as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "getsockname") => hle_ws2_getsockname as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "ioctlsocket") => hle_ws2_ioctlsocket as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "select") => hle_ws2_select as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "send") => hle_ws2_send as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "recv") => hle_ws2_recv as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "sendto") => hle_ws2_sendto as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "recvfrom") => hle_ws2_recvfrom as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "getpeername") => hle_ws2_getpeername as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "setsockopt") => hle_ws2_setsockopt as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "getsockopt") => hle_ws2_getsockopt as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "shutdown") => hle_ws2_shutdown as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "htonl") => hle_ws2_htonl as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "ntohl") => hle_ws2_ntohl as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "htons") => hle_ws2_htons as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "ntohs") => hle_ws2_ntohs as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "inet_addr") => hle_ws2_inet_addr as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "inet_ntoa") => hle_ws2_inet_ntoa as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "__WSAFDIsSet") => {
+            hle_ws2_wsa_fd_isset as *const () as usize
+        }
+        ("ws2_32.dll" | "wsock32.dll", "gethostname") => hle_ws2_gethostname as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "gethostbyname") => {
+            hle_ws2_gethostbyname as *const () as usize
+        }
+        ("ws2_32.dll" | "wsock32.dll", "gethostbyaddr") => {
+            hle_ws2_gethostbyaddr as *const () as usize
+        }
+        // CRT
+        ("msvcrt.dll" | "ucrtbase.dll", "exit") => hle_crt_exit as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_exit" | "_Exit") => {
+            hle_crt_underscore_exit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "abort" | "terminate") => {
+            hle_crt_abort as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_wassert") => hle_crt_wassert as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_amsg_exit") => hle_crt_amsg_exit as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_onexit") => hle_crt_onexit as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "atexit" | "_crt_atexit" | "_crt_at_quick_exit") => {
+            hle_crt_atexit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_cexit" | "_c_exit") => {
+            hle_crt_cexit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_register_onexit_function") => {
+            hle_crt_register_onexit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_initialize_onexit_table") => {
+            hle_crt_init_onexit_table as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_execute_onexit_table") => {
+            hle_crt_execute_onexit_table as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "__getmainargs") => {
+            hle_crt_getmainargs as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "__wgetmainargs") => {
+            hle_crt_wgetmainargs as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_initterm") => hle_crt_initterm as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_initterm_e") => hle_crt_initterm_e as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll",
+            "__setusermatherr"
+            | "_set_app_type"
+            | "__set_app_type"
+            | "_set_invalid_parameter_handler"
+            | "_set_new_mode",
+        ) => hle_crt_noop_void as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll",
+            "_configure_narrow_argv"
+            | "_configure_wide_argv"
+            | "_initialize_narrow_environment"
+            | "_initialize_wide_environment"
+            | "_seh_filter_exe",
+        ) => hle_crt_ret_zero as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p___argc") => hle_crt_p_argc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p___argv") => hle_crt_p_argv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p___wargv") => hle_crt_p_wargv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__commode") => hle_crt_p_commode as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__fmode") => hle_crt_p_fmode as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__acmdln") => hle_crt_p_acmdln as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__wcmdln") => hle_crt_p_wcmdln as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_get_initial_narrow_environment") => {
+            hle_crt_initial_narrow_env as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_get_initial_wide_environment") => {
+            hle_crt_initial_wide_env as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "__acrt_iob_func") => {
+            hle_crt_acrt_iob_func as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "__iob_func") => hle_crt_iob_func as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_fpreset") => hle_crt_fpreset as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_errno") => hle_crt_errno as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__doserrno") => hle_crt_doserrno as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "signal") => hle_crt_signal as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "malloc") => hle_crt_malloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "calloc") => hle_crt_calloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "realloc") => hle_crt_realloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "free" | "_aligned_free") => {
+            hle_crt_free as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_aligned_malloc") => {
+            hle_crt_aligned_malloc as *const () as usize
+        }
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
+            "memcpy" | "memmove",
+        ) => hle_crt_memcpy as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "memset") => {
+            hle_crt_memset as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "memcmp") => {
+            hle_crt_memcmp as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "strlen") => hle_crt_strlen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strnlen") => hle_crt_strnlen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strcmp") => hle_crt_strcmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strncmp") => hle_crt_strncmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_stricmp" | "stricmp") => {
+            hle_crt_stricmp as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "wcslen") => hle_crt_wcslen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcscmp") => hle_crt_wcscmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strcoll") => hle_crt_strcmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcscoll") => hle_crt_wcscmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strxfrm") => hle_crt_strxfrm as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcsxfrm") => hle_crt_wcsxfrm as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "setlocale") => hle_crt_setlocale as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "iswctype") => hle_crt_iswctype as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "towlower") => hle_crt_towlower as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "towupper") => hle_crt_towupper as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strftime") => hle_crt_strftime as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcsftime") => hle_crt_wcsftime as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "rand") => hle_crt_rand as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "srand") => hle_crt_srand as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "puts") => hle_crt_puts as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "putchar") => hle_crt_putchar as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fflush" | "_flushall") => {
+            hle_crt_fflush as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "ceil") => hle_crt_ceil as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "ceilf") => hle_crt_ceilf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "floor") => hle_crt_floor as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "floorf") => hle_crt_floorf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sqrt") => hle_crt_sqrt as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sqrtf") => hle_crt_sqrtf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sin") => hle_crt_sin as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sinf") => hle_crt_sinf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "cos") => hle_crt_cos as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "cosf") => hle_crt_cosf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tan") => hle_crt_tan as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tanf") => hle_crt_tanf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "atan2") => hle_crt_atan2 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "atan2f") => hle_crt_atan2f as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "pow") => hle_crt_pow as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "powf") => hle_crt_powf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "exp") => hle_crt_exp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "expf") => hle_crt_expf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "log") => hle_crt_log as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "logf") => hle_crt_logf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fabs") => hle_crt_fabs as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fabsf") => hle_crt_fabsf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "ldexp") => hle_crt_ldexp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "log10") => hle_crt_log10 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "log10f") => hle_crt_log10f as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "log2") => hle_crt_log2 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "log2f") => hle_crt_log2f as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tanh") => hle_crt_tanh as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tanhf") => hle_crt_tanhf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fmod") => hle_crt_fmod as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fmodf") => hle_crt_fmodf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "round") => hle_crt_round as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "roundf") => hle_crt_roundf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "trunc") => hle_crt_trunc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "truncf") => hle_crt_truncf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "exp2") => hle_crt_exp2 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "exp2f") => hle_crt_exp2f as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "cbrt") => hle_crt_cbrt as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "cbrtf") => hle_crt_cbrtf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "hypot") => hle_crt_hypot as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "hypotf") => hle_crt_hypotf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_register_thread_local_exe_atexit_callback") => {
+            hle_crt_register_thread_local_exe_atexit_callback as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_set_fmode") => hle_crt_set_fmode as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_get_fmode") => hle_crt_get_fmode as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_configthreadlocale") => {
+            hle_crt_configthreadlocale as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "fprintf") => hle_crt_fprintf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "printf") => hle_crt_printf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "vfprintf") => hle_crt_vfprintf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_vsnprintf" | "vsnprintf") => {
+            hle_crt_vsnprintf as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "vswprintf_s" | "_vsnwprintf_s") => {
+            hle_crt_vswprintf_s as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_vscprintf") => hle_crt_vscprintf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fopen") => hle_crt_fopen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_wfopen") => hle_crt_wfopen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "freopen_s") => hle_crt_freopen_s as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_fdopen") => hle_crt_fdopen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fclose") => hle_crt_fclose as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_fileno") => hle_crt_fileno as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_get_osfhandle") => {
+            hle_crt_get_osfhandle as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_lseeki64") => hle_crt_lseeki64 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_filelengthi64") => {
+            hle_crt_filelengthi64 as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_fstat64") => hle_crt_fstat64 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fread") => hle_crt_fread as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fwrite") => hle_crt_fwrite as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fputc" | "putc") => hle_crt_fputc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fputs") => hle_crt_fputs as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fgetc" | "getc") => hle_crt_fgetc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "ungetc") => hle_crt_ungetc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fgetwc" | "getwc") => hle_crt_fgetwc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fputwc" | "putwc") => hle_crt_fputwc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "ungetwc") => hle_crt_ungetwc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fgetpos") => hle_crt_fgetpos as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fsetpos") => hle_crt_fsetpos as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "setvbuf") => hle_crt_setvbuf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_write") => hle_crt_write as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_read") => hle_crt_read as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "___lc_codepage_func") => {
+            hle_crt_lc_codepage_func as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "___mb_cur_max_func") => {
+            hle_crt_mb_cur_max_func as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_ismbblead") => hle_crt_ismbblead as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "localeconv") => hle_crt_localeconv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_strdup" | "strdup") => {
+            hle_crt_strdup as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "memchr") => hle_crt_memchr as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strchr") => hle_crt_strchr as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcsrchr") => hle_crt_wcsrchr as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_wcsnicmp" | "wcsnicmp") => {
+            hle_crt_wcsnicmp as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "strtoul") => hle_crt_strtoul as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strerror") => hle_crt_strerror as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "getenv") => hle_crt_getenv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_beginthreadex") => {
+            hle_crt_beginthreadex as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_endthreadex") => {
+            hle_crt_endthreadex as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_setjmp" | "__intrinsic_setjmp") => {
+            hle_crt_setjmp as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "longjmp") => hle_crt_longjmp as *const () as usize,
+        ("vcruntime140.dll" | "vcruntime140_1.dll", "__current_exception") => {
+            hle_vcrt_current_exception as *const () as usize
+        }
+        ("vcruntime140.dll" | "vcruntime140_1.dll", "__current_exception_context") => {
+            hle_vcrt_current_exception_context as *const () as usize
+        }
+        (
+            "vcruntime140.dll" | "vcruntime140_1.dll",
+            "__CxxFrameHandler3" | "__CxxFrameHandler4",
+        ) => hle_vcrt_cxx_frame_handler as *const () as usize,
+        ("vcruntime140.dll" | "vcruntime140_1.dll", "_CxxThrowException") => {
+            hle_vcrt_cxx_throw_exception as *const () as usize
+        }
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
+            "__C_specific_handler",
+        ) => hle_c_specific_handler as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
+            "_purecall",
+        ) => hle_crt_ret_zero as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
+            "__chkstk" | "_chkstk" | "___chkstk_ms",
+        ) => chkstk_stub_addr() as usize,
+        // Advapi32 / Ole32 / Combase / Shell32
+        ("advapi32.dll", "RegOpenKeyExW" | "RegOpenKeyExA") => {
+            hle_advapi_reg_open_not_found as *const () as usize
+        }
+        ("advapi32.dll", "RegQueryValueExW" | "RegQueryValueExA") => {
+            hle_advapi_reg_query_not_found as *const () as usize
+        }
+        ("advapi32.dll", "RegCloseKey") => hle_advapi_reg_close as *const () as usize,
+        ("advapi32.dll", "AllocateLocallyUniqueId") => {
+            hle_advapi_allocate_luid as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoInitializeEx") => hle_ole_co_init_ex as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoInitialize") => hle_ole_co_init as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoUninitialize") => hle_ole_co_uninit as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoTaskMemAlloc") => {
+            hle_ole_co_task_mem_alloc as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoTaskMemRealloc") => {
+            hle_ole_co_task_mem_realloc as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoTaskMemFree") => {
+            hle_ole_co_task_mem_free as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoCreateInstance") => {
+            hle_ole_co_create_instance as *const () as usize
+        }
+        ("shell32.dll", "CommandLineToArgvW") => {
+            hle_shell_command_line_to_argv_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualQueryEx") => {
+            hle_virtual_query_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ExpandEnvironmentStringsW") => {
+            hle_expand_environment_strings_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReOpenFile") => hle_reopen_file as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "DisconnectNamedPipe") => {
+            hle_disconnect_named_pipe as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCompressedFileSizeW") => {
+            hle_get_compressed_file_size_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileExA") => {
+            hle_find_first_file_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateNamedPipeA") => {
+            hle_create_named_pipe_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OpenSemaphoreA") => {
+            hle_open_semaphore_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetNamedPipeServerProcessId") => {
+            hle_get_named_pipe_server_process_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetNamedPipeClientProcessId") => {
+            hle_get_named_pipe_client_process_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetNamedPipeHandleStateA") => {
+            hle_get_named_pipe_handle_state_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CancelSynchronousIo") => {
+            hle_cancel_synchronous_io as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueueUserWorkItem") => {
+            hle_queue_user_work_item as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateThreadpoolWork") => {
+            hle_create_threadpool_work as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SubmitThreadpoolWork") => {
+            hle_submit_threadpool_work as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CloseThreadpoolWork") => {
+            hle_close_threadpool_work as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeLibraryWhenCallbackReturns") => {
+            hle_free_library_when_callback_returns as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_msize") => hle_crt_msize as *const () as usize,
+        _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
+    };
+    Some(addr as u64)
+}
+
+pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
+    ("kernel32.dll", "GetModuleHandleA"),
+    ("kernel32.dll", "GetModuleHandleW"),
+    ("kernel32.dll", "GetModuleHandleExA"),
+    ("kernel32.dll", "GetModuleHandleExW"),
+    ("kernel32.dll", "GetModuleFileNameA"),
+    ("kernel32.dll", "GetModuleFileNameW"),
+    ("kernel32.dll", "LoadLibraryA"),
+    ("kernel32.dll", "LoadLibraryW"),
+    ("kernel32.dll", "LoadLibraryExA"),
+    ("kernel32.dll", "LoadLibraryExW"),
+    ("kernel32.dll", "FreeLibrary"),
+    ("kernel32.dll", "GetProcAddress"),
+    ("kernel32.dll", "GetCommandLineA"),
+    ("kernel32.dll", "GetCommandLineW"),
+    ("kernel32.dll", "GetCurrentThreadId"),
+    ("kernel32.dll", "CreateThread"),
+    ("kernel32.dll", "ExitThread"),
+    ("kernel32.dll", "ExitProcess"),
+    ("kernel32.dll", "TerminateProcess"),
+    ("kernel32.dll", "GetProcessHeap"),
+    ("kernel32.dll", "HeapAlloc"),
+    ("kernel32.dll", "HeapReAlloc"),
+    ("kernel32.dll", "HeapFree"),
+    ("kernel32.dll", "HeapSize"),
+    ("kernel32.dll", "VirtualAlloc"),
+    ("kernel32.dll", "VirtualAlloc2"),
+    ("kernel32.dll", "VirtualFree"),
+    ("kernel32.dll", "VirtualProtect"),
+    ("kernel32.dll", "VirtualQuery"),
+    ("kernel32.dll", "QueryPerformanceCounter"),
+    ("kernel32.dll", "QueryPerformanceFrequency"),
+    ("kernel32.dll", "GetTickCount64"),
+    ("kernel32.dll", "Sleep"),
+    ("kernel32.dll", "CreateIoCompletionPort"),
+    ("kernel32.dll", "PostQueuedCompletionStatus"),
+    ("kernel32.dll", "GetQueuedCompletionStatus"),
+    ("kernel32.dll", "GetQueuedCompletionStatusEx"),
+    ("kernel32.dll", "InitOnceExecuteOnce"),
+    ("kernel32.dll", "InitOnceBeginInitialize"),
+    ("kernel32.dll", "InitOnceComplete"),
+    ("kernel32.dll", "AcquireSRWLockExclusive"),
+    ("kernel32.dll", "ReleaseSRWLockExclusive"),
+    ("kernel32.dll", "SleepConditionVariableSRW"),
+    ("kernel32.dll", "WakeAllConditionVariable"),
+    ("kernel32.dll", "WaitOnAddress"),
+    ("kernel32.dll", "WakeByAddressSingle"),
+    ("kernel32.dll", "WakeByAddressAll"),
+    ("kernel32.dll", "QueryThreadCycleTime"),
+    ("kernel32.dll", "GetSystemTimePreciseAsFileTime"),
+    ("kernel32.dll", "DuplicateHandle"),
+    ("kernel32.dll", "OutputDebugStringA"),
+    ("kernel32.dll", "OutputDebugStringW"),
+    ("kernel32.dll", "RtlLookupFunctionEntry"),
+    ("kernel32.dll", "RtlCaptureContext"),
+    ("kernel32.dll", "RtlUnwind"),
+    ("kernel32.dll", "RtlUnwindEx"),
+    ("kernel32.dll", "__C_specific_handler"),
+    ("kernelbase.dll", "RtlCaptureContext"),
+    ("kernelbase.dll", "RtlUnwind"),
+    ("kernelbase.dll", "RtlUnwindEx"),
+    ("kernelbase.dll", "__C_specific_handler"),
+    ("user32.dll", "RegisterClassExW"),
+    ("user32.dll", "CreateWindowExW"),
+    ("user32.dll", "ShowWindow"),
+    ("user32.dll", "PeekMessageW"),
+    ("user32.dll", "DispatchMessageW"),
+    ("user32.dll", "GetClientRect"),
+    ("user32.dll", "GetWindowLongPtrW"),
+    ("user32.dll", "SetWindowLongPtrW"),
+    ("user32.dll", "GetAsyncKeyState"),
+    ("user32.dll", "EnumDisplaySettingsW"),
+    ("kernel32.dll", "CreateFile2"),
+    ("kernel32.dll", "GetStartupInfoA"),
+    ("ntdll.dll", "RtlLookupFunctionEntry"),
+    ("ntdll.dll", "RtlCaptureContext"),
+    ("ntdll.dll", "RtlUnwind"),
+    ("ntdll.dll", "RtlUnwindEx"),
+    ("ntdll.dll", "__C_specific_handler"),
+    ("bcrypt.dll", "BCryptGenRandom"),
+    ("bcrypt.dll", "BCryptOpenAlgorithmProvider"),
+    ("bcrypt.dll", "BCryptCloseAlgorithmProvider"),
+    ("bcrypt.dll", "BCryptGetProperty"),
+    ("bcrypt.dll", "BCryptSetProperty"),
+    ("bcrypt.dll", "BCryptCreateHash"),
+    ("bcrypt.dll", "BCryptHashData"),
+    ("bcrypt.dll", "BCryptFinishHash"),
+    ("bcrypt.dll", "BCryptDestroyHash"),
+    ("bcrypt.dll", "BCryptGenerateSymmetricKey"),
+    ("bcrypt.dll", "BCryptDestroyKey"),
+    ("bcrypt.dll", "BCryptEncrypt"),
+    ("bcrypt.dll", "BCryptDecrypt"),
+    ("bcrypt.dll", "BCryptDeriveKeyPBKDF2"),
+    ("xinput1_4.dll", "XInputGetState"),
+    ("xinput1_4.dll", "XInputSetState"),
+    ("xinput1_4.dll", "XInputGetCapabilities"),
+    ("xinput1_4.dll", "XInputEnable"),
+    ("xinput1_4.dll", "XInputGetBatteryInformation"),
+    ("xinput1_4.dll", "XInputGetKeystroke"),
+    ("xinput1_4.dll", "XInputGetAudioDeviceIds"),
+    ("xinput1_3.dll", "XInputGetState"),
+    ("xinput1_3.dll", "XInputSetState"),
+    ("xinput1_3.dll", "XInputGetCapabilities"),
+    ("xinput1_3.dll", "XInputEnable"),
+    ("xinput1_3.dll", "XInputGetBatteryInformation"),
+    ("xinput1_3.dll", "XInputGetKeystroke"),
+    ("xinput1_3.dll", "XInputGetAudioDeviceIds"),
+    ("xinput9_1_0.dll", "XInputGetState"),
+    ("xinput9_1_0.dll", "XInputSetState"),
+    ("xinput9_1_0.dll", "XInputGetCapabilities"),
+    ("xinput9_1_0.dll", "XInputEnable"),
+    ("xinput9_1_0.dll", "XInputGetBatteryInformation"),
+    ("xinput9_1_0.dll", "XInputGetKeystroke"),
+    ("xinput9_1_0.dll", "XInputGetAudioDeviceIds"),
+    ("version.dll", "GetFileVersionInfoSizeW"),
+    ("version.dll", "GetFileVersionInfoW"),
+    ("version.dll", "GetFileVersionInfoSizeExW"),
+    ("version.dll", "GetFileVersionInfoExW"),
+    ("version.dll", "VerQueryValueW"),
+    ("msvcrt.dll", "setlocale"),
+    ("msvcrt.dll", "iswctype"),
+    ("msvcrt.dll", "towlower"),
+    ("msvcrt.dll", "towupper"),
+    ("msvcrt.dll", "strcoll"),
+    ("msvcrt.dll", "wcscoll"),
+    ("msvcrt.dll", "strxfrm"),
+    ("msvcrt.dll", "wcsxfrm"),
+    ("msvcrt.dll", "strftime"),
+    ("msvcrt.dll", "wcsftime"),
+    ("dxgi.dll", "CreateDXGIFactory"),
+    ("dxgi.dll", "CreateDXGIFactory1"),
+    ("dxgi.dll", "CreateDXGIFactory2"),
+    ("dxgi.dll", "DXGIDeclareAdapterRemovalSupport"),
+    ("msvcrt.dll", "_wassert"),
+    ("msvcrt.dll", "vswprintf_s"),
+    ("d3d12.dll", "D3D12CreateDevice"),
+    ("d3d12.dll", "D3D12GetInterface"),
+    ("d3d12.dll", "D3D12GetDebugInterface"),
+    ("d3d12.dll", "D3D12SerializeRootSignature"),
+    ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
+    ("d3d12.dll", "D3D12CreateRootSignatureDeserializer"),
+    ("d3d12.dll", "D3D12CreateVersionedRootSignatureDeserializer"),
+    ("d3d12.dll", "D3D12EnableExperimentalFeatures"),
+    ("d3d12_x.dll", "D3D12XboxCreateDevice"),
+    ("d3dcompiler_47.dll", "D3DCompile"),
+    ("d3dcompiler_47.dll", "D3DCompile2"),
+    ("d3dcompiler_47.dll", "D3DCompileFromFile"),
+    ("d3dcompiler_47.dll", "D3DCreateBlob"),
+    ("d3dcompiler_47.dll", "D3DGetBlobPart"),
+    ("d3dcompiler_47.dll", "D3DGetInputSignatureBlob"),
+    ("d3dcompiler_47.dll", "D3DGetOutputSignatureBlob"),
+    ("d3dcompiler_47.dll", "D3DGetInputAndOutputSignatureBlob"),
+    ("d3dcompiler_47.dll", "D3DStripShader"),
+    ("d3dcompiler_47.dll", "D3DReflect"),
+    ("d3dcompiler_46.dll", "D3DCompile"),
+    ("d3dcompiler_46.dll", "D3DCompile2"),
+    ("d3dcompiler_46.dll", "D3DCompileFromFile"),
+    ("d3dcompiler_46.dll", "D3DCreateBlob"),
+    ("d3dcompiler_46.dll", "D3DGetBlobPart"),
+    ("d3dcompiler_46.dll", "D3DGetInputSignatureBlob"),
+    ("d3dcompiler_46.dll", "D3DGetOutputSignatureBlob"),
+    ("d3dcompiler_46.dll", "D3DGetInputAndOutputSignatureBlob"),
+    ("d3dcompiler_46.dll", "D3DStripShader"),
+    ("d3dcompiler_46.dll", "D3DReflect"),
+    ("d3dcompiler_43.dll", "D3DCompile"),
+    ("d3dcompiler_43.dll", "D3DCompile2"),
+    ("d3dcompiler_43.dll", "D3DCompileFromFile"),
+    ("d3dcompiler_43.dll", "D3DCreateBlob"),
+    ("d3dcompiler_43.dll", "D3DGetBlobPart"),
+    ("d3dcompiler_43.dll", "D3DGetInputSignatureBlob"),
+    ("d3dcompiler_43.dll", "D3DGetOutputSignatureBlob"),
+    ("d3dcompiler_43.dll", "D3DGetInputAndOutputSignatureBlob"),
+    ("d3dcompiler_43.dll", "D3DStripShader"),
+    ("d3dcompiler_43.dll", "D3DReflect"),
+    ("d3d11.dll", "D3D11On12CreateDevice"),
+    ("d2d1.dll", "D2D1CreateFactory"),
+    ("dwrite.dll", "DWriteCreateFactory"),
+    ("dstorage.dll", "DStorageGetFactory"),
+    ("xaudio2_9.dll", "XAudio2Create"),
+    ("gameinput.dll", "GameInputCreate"),
+    ("kernel32.dll", "InitializeSListHead"),
+    ("kernel32.dll", "InterlockedPushEntrySList"),
+    ("kernel32.dll", "InterlockedPopEntrySList"),
+    ("kernel32.dll", "InterlockedFlushSList"),
+    ("kernel32.dll", "QueryDepthSList"),
+    ("kernel32.dll", "lstrlenW"),
+    ("kernel32.dll", "lstrlenA"),
+    ("kernel32.dll", "CreateMutexA"),
+    ("kernel32.dll", "CreateMutexW"),
+    ("kernel32.dll", "OpenMutexA"),
+    ("kernel32.dll", "OpenMutexW"),
+    ("kernel32.dll", "ReleaseMutex"),
+    ("ws2_32.dll", "WSAStartup"),
+    ("ws2_32.dll", "WSACleanup"),
+    ("ws2_32.dll", "WSAGetLastError"),
+    ("ws2_32.dll", "WSASetLastError"),
+    ("ws2_32.dll", "socket"),
+    ("ws2_32.dll", "closesocket"),
+    ("ws2_32.dll", "bind"),
+    ("ws2_32.dll", "connect"),
+    ("ws2_32.dll", "listen"),
+    ("ws2_32.dll", "accept"),
+    ("ws2_32.dll", "getpeername"),
+    ("ws2_32.dll", "getsockname"),
+    ("ws2_32.dll", "getsockopt"),
+    ("ws2_32.dll", "setsockopt"),
+    ("ws2_32.dll", "ioctlsocket"),
+    ("ws2_32.dll", "select"),
+    ("ws2_32.dll", "send"),
+    ("ws2_32.dll", "recv"),
+    ("ws2_32.dll", "sendto"),
+    ("ws2_32.dll", "recvfrom"),
+    ("ws2_32.dll", "shutdown"),
+    ("ws2_32.dll", "htonl"),
+    ("ws2_32.dll", "htons"),
+    ("ws2_32.dll", "ntohl"),
+    ("ws2_32.dll", "ntohs"),
+    ("ws2_32.dll", "inet_addr"),
+    ("ws2_32.dll", "inet_ntoa"),
+    ("ws2_32.dll", "__WSAFDIsSet"),
+    ("ws2_32.dll", "gethostname"),
+    ("ws2_32.dll", "gethostbyname"),
+    ("ws2_32.dll", "gethostbyaddr"),
+    ("vcruntime140.dll", "__current_exception"),
+    ("vcruntime140.dll", "__current_exception_context"),
+    ("vcruntime140.dll", "__C_specific_handler"),
+    ("vcruntime140.dll", "__CxxFrameHandler3"),
+    ("vcruntime140.dll", "__CxxFrameHandler4"),
+    ("vcruntime140.dll", "_CxxThrowException"),
+    ("msvcrt.dll", "__C_specific_handler"),
+    ("kernel32.dll", "FlushViewOfFile"),
+    ("kernel32.dll", "AllocConsole"),
+    ("kernel32.dll", "FreeConsole"),
+    ("user32.dll", "MessageBoxW"),
+    ("user32.dll", "MessageBoxA"),
+    ("advapi32.dll", "AllocateLocallyUniqueId"),
+    ("comdlg32.dll", "GetOpenFileNameA"),
+    ("comdlg32.dll", "GetSaveFileNameA"),
+    ("uiautomationcore.dll", "UiaHostProviderFromHwnd"),
+    ("uiautomationcore.dll", "UiaLookupId"),
+    ("uiautomationcore.dll", "UiaRaiseAutomationEvent"),
+    (
+        "uiautomationcore.dll",
+        "UiaRaiseAutomationPropertyChangedEvent",
+    ),
+    ("uiautomationcore.dll", "UiaReturnRawElementProvider"),
+    ("uiautomationcore.dll", "UiaGetReservedMixedAttributeValue"),
+    ("uiautomationcore.dll", "UiaGetReservedNotSupportedValue"),
+    ("user32.dll", "MonitorFromWindow"),
+    ("user32.dll", "GetMonitorInfoW"),
+    ("user32.dll", "GetMonitorInfoA"),
+    ("user32.dll", "EnumDisplayMonitors"),
+    ("user32.dll", "GetForegroundWindow"),
+    ("user32.dll", "MsgWaitForMultipleObjects"),
+    ("user32.dll", "SetTimer"),
+    ("user32.dll", "KillTimer"),
+    ("user32.dll", "RegisterRawInputDevices"),
+    ("user32.dll", "GetRawInputData"),
+    ("user32.dll", "ClientToScreen"),
+    ("user32.dll", "GetWindow"),
+    ("user32.dll", "SetCapture"),
+    ("user32.dll", "ReleaseCapture"),
+    ("user32.dll", "SetCursorPos"),
+    ("user32.dll", "WaitForInputIdle"),
+    ("user32.dll", "FillRect"),
+    ("shcore.dll", "GetDpiForMonitor"),
+    ("shcore.dll", "SetProcessDpiAwareness"),
+    ("dwmapi.dll", "DwmGetWindowAttribute"),
+    ("dwmapi.dll", "DwmSetWindowAttribute"),
+    ("kernel32.dll", "CreateEventExA"),
+    ("kernel32.dll", "VerifyVersionInfoW"),
+    ("kernel32.dll", "VerSetConditionMask"),
+    ("kernel32.dll", "GetEnvironmentStringsW"),
+    ("kernel32.dll", "FreeEnvironmentStringsW"),
+    ("kernel32.dll", "GetTimeZoneInformation"),
+    ("kernel32.dll", "GetDynamicTimeZoneInformation"),
+    ("kernel32.dll", "GlobalMemoryStatusEx"),
+    ("kernel32.dll", "GetSystemDirectoryA"),
+    ("kernel32.dll", "GetSystemDirectoryW"),
+    ("kernel32.dll", "GetThreadGroupAffinity"),
+    ("kernel32.dll", "VirtualUnlock"),
+    ("oleaut32.dll", "SysAllocString"),
+    ("oleaut32.dll", "SysFreeString"),
+    ("oleaut32.dll", "SysStringLen"),
+    ("oleaut32.dll", "VariantInit"),
+    ("oleaut32.dll", "VariantClear"),
+    ("winmm.dll", "timeGetTime"),
+    ("winmm.dll", "timeBeginPeriod"),
+    ("winmm.dll", "timeEndPeriod"),
+    ("winmm.dll", "timeGetDevCaps"),
+    ("winmm.dll", "midiInGetNumDevs"),
+    ("winmm.dll", "midiInGetDevCapsA"),
+    ("winmm.dll", "midiInGetErrorTextA"),
+    ("winmm.dll", "midiInOpen"),
+    ("winmm.dll", "midiInClose"),
+    ("winmm.dll", "midiInStart"),
+    ("winmm.dll", "midiInStop"),
+    ("winmm.dll", "joyGetNumDevs"),
+    ("winmm.dll", "joyGetPos"),
+    ("winmm.dll", "joyGetPosEx"),
+    ("winmm.dll", "joyGetDevCapsA"),
+    ("dbghelp.dll", "ImageDirectoryEntryToData"),
+    ("dbghelp.dll", "ImageDirectoryEntryToDataEx"),
+    ("dbghelp.dll", "ImageRvaToVa"),
+    ("dbghelp.dll", "SymInitialize"),
+    ("dbghelp.dll", "SymCleanup"),
+    ("dbghelp.dll", "SymGetOptions"),
+    ("dbghelp.dll", "SymSetOptions"),
+    ("dbghelp.dll", "SymLoadModule64"),
+    ("dbghelp.dll", "SymGetModuleInfo64"),
+    ("dbghelp.dll", "SymFromAddr"),
+    ("dbghelp.dll", "SymGetLineFromAddr64"),
+    ("dbghelp.dll", "StackWalk64"),
+    ("dbghelp.dll", "MiniDumpWriteDump"),
+    ("imm32.dll", "ImmGetContext"),
+    ("imm32.dll", "ImmReleaseContext"),
+    ("imm32.dll", "ImmAssociateContext"),
+    ("imm32.dll", "ImmGetCompositionStringW"),
+    ("imm32.dll", "ImmSetCompositionWindow"),
+    ("imm32.dll", "ImmSetCandidateWindow"),
+    ("imm32.dll", "ImmSetCompositionFontA"),
+    ("imm32.dll", "ImmSetCompositionFontW"),
+    ("imm32.dll", "ImmNotifyIME"),
+    ("crypt32.dll", "CertOpenSystemStoreA"),
+    ("crypt32.dll", "CertOpenSystemStoreW"),
+    ("crypt32.dll", "CertEnumCertificatesInStore"),
+    ("crypt32.dll", "CertGetCertificateContextProperty"),
+    ("crypt32.dll", "CertCloseStore"),
+    ("crypt32.dll", "CertFreeCertificateContext"),
+    ("crypt32.dll", "CryptProtectData"),
+    ("crypt32.dll", "CryptBinaryToStringA"),
+    ("crypt32.dll", "CryptStringToBinaryA"),
+    ("crypt32.dll", "CryptStringToBinaryW"),
+    ("crypt32.dll", "CryptBinaryToStringW"),
+    ("crypt32.dll", "CertGetCertificateChain"),
+    ("crypt32.dll", "CertFreeCertificateChain"),
+    ("crypt32.dll", "CertVerifyCertificateChainPolicy"),
+    ("crypt32.dll", "CertGetNameStringA"),
+    ("crypt32.dll", "CertGetNameStringW"),
+    ("crypt32.dll", "CertFindCertificateInStore"),
+    ("crypt32.dll", "CertDuplicateCertificateContext"),
+    ("crypt32.dll", "CertCreateCertificateContext"),
+    ("hid.dll", "HidD_GetHidGuid"),
+    ("hid.dll", "HidD_GetAttributes"),
+    ("hid.dll", "HidD_GetPreparsedData"),
+    ("hid.dll", "HidD_FreePreparsedData"),
+    ("hid.dll", "HidD_GetProductString"),
+    ("hid.dll", "HidD_GetManufacturerString"),
+    ("hid.dll", "HidD_GetSerialNumberString"),
+    ("hid.dll", "HidD_GetIndexedString"),
+    ("hid.dll", "HidD_GetFeature"),
+    ("hid.dll", "HidD_SetFeature"),
+    ("hid.dll", "HidD_GetInputReport"),
+    ("hid.dll", "HidD_SetOutputReport"),
+    ("hid.dll", "HidD_SetNumInputBuffers"),
+    ("hid.dll", "HidP_GetCaps"),
+    ("hid.dll", "HidP_GetButtonCaps"),
+    ("hid.dll", "HidP_GetValueCaps"),
+    ("hid.dll", "HidP_MaxDataListLength"),
+    ("hid.dll", "HidP_GetData"),
+    ("avrt.dll", "AvSetMmThreadCharacteristicsW"),
+    ("avrt.dll", "AvSetMmThreadCharacteristicsA"),
+    ("avrt.dll", "AvSetMmThreadPriority"),
+    ("avrt.dll", "AvRevertMmThreadCharacteristics"),
+    ("iphlpapi.dll", "GetAdaptersAddresses"),
+    ("iphlpapi.dll", "GetAdaptersInfo"),
+    ("iphlpapi.dll", "GetBestInterfaceEx"),
+    ("iphlpapi.dll", "GetBestInterface"),
+    ("uxtheme.dll", "SetWindowTheme"),
+    ("uxtheme.dll", "ShouldAppsUseDarkMode"),
+    ("uxtheme.dll", "AllowDarkModeForWindow"),
+    ("uxtheme.dll", "OpenThemeData"),
+    ("uxtheme.dll", "CloseThemeData"),
+    ("uxtheme.dll", "SetPreferredAppMode"),
+    ("uxtheme.dll", "RefreshImmersiveColorPolicyState"),
+    ("uxtheme.dll", "FlushMenuThemes"),
+    ("uxtheme.dll", "IsThemeActive"),
+    ("uxtheme.dll", "IsAppThemed"),
+    ("kernel32.dll", "GetFinalPathNameByHandleW"),
+    ("kernel32.dll", "GetDiskFreeSpaceExW"),
+    ("kernel32.dll", "K32GetProcessMemoryInfo"),
+    ("kernel32.dll", "AddDllDirectory"),
+    ("kernel32.dll", "RemoveDllDirectory"),
+    ("kernel32.dll", "CreatePipe"),
+    ("kernel32.dll", "GetLocaleInfoEx"),
+    ("kernel32.dll", "GetUserDefaultLocaleName"),
+    ("kernel32.dll", "MoveFileExW"),
+    ("kernel32.dll", "PowerCreateRequest"),
+    ("kernel32.dll", "PowerSetRequest"),
+    ("kernel32.dll", "PowerClearRequest"),
+    ("user32.dll", "OpenClipboard"),
+    ("user32.dll", "CloseClipboard"),
+    ("user32.dll", "EmptyClipboard"),
+    ("user32.dll", "GetClipboardData"),
+    ("user32.dll", "SetClipboardData"),
+    ("user32.dll", "ClipCursor"),
+    ("user32.dll", "GetKeyNameTextW"),
+    ("user32.dll", "MapVirtualKeyW"),
+    ("user32.dll", "ToUnicode"),
+    ("user32.dll", "GetKeyboardState"),
+    ("user32.dll", "FlashWindowEx"),
+    ("user32.dll", "GetSystemMetricsForDpi"),
+    ("msvcrt.dll", "strtod"),
+    ("msvcrt.dll", "strtoull"),
+    ("msvcrt.dll", "strtoll"),
+    ("msvcrt.dll", "atoi"),
+    ("msvcrt.dll", "atol"),
+    ("msvcrt.dll", "atof"),
+    ("msvcrt.dll", "sscanf"),
+    ("msvcrt.dll", "toupper"),
+    ("msvcrt.dll", "isspace"),
+    ("msvcrt.dll", "isdigit"),
+    ("msvcrt.dll", "isalpha"),
+    ("msvcrt.dll", "isalnum"),
+    ("msvcrt.dll", "strrchr"),
+    ("msvcrt.dll", "strstr"),
+    ("msvcrt.dll", "_strnicmp"),
+    ("gdi32.dll", "GetDeviceCaps"),
+    ("gdi32.dll", "GetObjectW"),
+    ("gdi32.dll", "CreateFontIndirectW"),
+    ("gdi32.dll", "CreateSolidBrush"),
+    ("gdi32.dll", "GetStockObject"),
+    ("gdi32.dll", "SetBkMode"),
+    ("gdi32.dll", "SetTextColor"),
+    ("ws2_32.dll", "WSAConnect"),
+    ("ws2_32.dll", "getnameinfo"),
+    ("ws2_32.dll", "inet_pton"),
+    ("ws2_32.dll", "inet_ntop"),
+    ("ole32.dll", "OleInitialize"),
+    ("ole32.dll", "OleUninitialize"),
+    ("ole32.dll", "CoTaskMemRealloc"),
+    ("combase.dll", "RoGetActivationFactory"),
+    ("ole32.dll", "RoGetActivationFactory"),
+    ("combase.dll", "CoIncrementMTAUsage"),
+    ("ole32.dll", "CoIncrementMTAUsage"),
+    ("combase.dll", "CoDecrementMTAUsage"),
+    ("ole32.dll", "CoDecrementMTAUsage"),
+    ("ole32.dll", "RegisterDragDrop"),
+    ("ole32.dll", "RevokeDragDrop"),
+    ("ole32.dll", "ReleaseStgMedium"),
+    ("ntdll.dll", "NtQueryInformationFile"),
+    ("combase.dll", "WindowsCreateString"),
+    ("combase.dll", "WindowsCreateStringReference"),
+    ("combase.dll", "WindowsDeleteString"),
+    ("combase.dll", "WindowsDuplicateString"),
+    ("combase.dll", "WindowsGetStringRawBuffer"),
+    ("combase.dll", "WindowsGetStringLen"),
+    ("combase.dll", "CoCreateFreeThreadedMarshaler"),
+    ("kernel32.dll", "OpenProcessToken"),
+    ("advapi32.dll", "OpenProcessToken"),
+    ("advapi32.dll", "GetTokenInformation"),
+    ("advapi32.dll", "AdjustTokenPrivileges"),
+    ("advapi32.dll", "GetSidSubAuthority"),
+    ("advapi32.dll", "GetSidSubAuthorityCount"),
+    ("advapi32.dll", "AllocateAndInitializeSid"),
+    ("advapi32.dll", "CheckTokenMembership"),
+    ("advapi32.dll", "FreeSid"),
+    ("advapi32.dll", "LookupPrivilegeValueW"),
+    ("advapi32.dll", "RegQueryInfoKeyW"),
+    ("advapi32.dll", "RegOpenKeyW"),
+    ("advapi32.dll", "GetCurrentHwProfileA"),
+    ("opengl32.dll", "wglCreateContext"),
+    ("opengl32.dll", "wglDeleteContext"),
+    ("opengl32.dll", "wglGetCurrentContext"),
+    ("opengl32.dll", "wglGetProcAddress"),
+    ("opengl32.dll", "wglMakeCurrent"),
+    ("msvcrt.dll", "_close"),
+    ("msvcrt.dll", "_localtime64"),
+    ("msvcrt.dll", "_lock"),
+    ("msvcrt.dll", "_open_osfhandle"),
+    ("msvcrt.dll", "_strtoi64"),
+    ("msvcrt.dll", "_strtoui64"),
+    ("msvcrt.dll", "_time64"),
+    ("msvcrt.dll", "_unlock"),
+    ("msvcrt.dll", "_wmkdir"),
+    ("msvcrt.dll", "_wremove"),
+    ("msvcrt.dll", "_wrmdir"),
+    ("msvcrt.dll", "isprint"),
+    ("msvcrt.dll", "isxdigit"),
+    ("msvcrt.dll", "mbstowcs"),
+    ("msvcrt.dll", "wcstombs"),
+    ("ucrtbase.dll", "_seh_filter_dll"),
+    ("ucrtbase.dll", "_hypot"),
+    ("ucrtbase.dll", "cosh"),
+    ("ucrtbase.dll", "coshf"),
+    ("ucrtbase.dll", "fma"),
+    ("ucrtbase.dll", "fmaf"),
+    ("ucrtbase.dll", "log1p"),
+    ("ucrtbase.dll", "log1pf"),
+    ("ucrtbase.dll", "sinh"),
+    ("ucrtbase.dll", "sinhf"),
+    ("kernel32.dll", "CreateProcessA"),
+    ("kernel32.dll", "CreateProcessW"),
+    ("kernel32.dll", "DeleteProcThreadAttributeList"),
+    ("kernel32.dll", "GetConsoleWindow"),
+    ("kernel32.dll", "GetExitCodeProcess"),
+    ("kernel32.dll", "GetLargePageMinimum"),
+    ("kernel32.dll", "InitializeProcThreadAttributeList"),
+    ("kernel32.dll", "K32EnumProcessModules"),
+    ("kernel32.dll", "K32GetMappedFileNameW"),
+    ("kernel32.dll", "K32GetModuleBaseNameA"),
+    ("kernel32.dll", "QueryDosDeviceW"),
+    ("kernel32.dll", "SetDllDirectoryA"),
+    ("kernel32.dll", "SetHandleInformation"),
+    ("kernel32.dll", "UpdateProcThreadAttribute"),
+    ("kernel32.dll", "DisableThreadLibraryCalls"),
+    ("kernel32.dll", "SetThreadErrorMode"),
+    ("setupapi.dll", "SetupDiDestroyDeviceInfoList"),
+    ("setupapi.dll", "SetupDiEnumDeviceInfo"),
+    ("setupapi.dll", "SetupDiGetClassDevsW"),
+    ("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW"),
+    ("oleaut32.dll", "GetErrorInfo"),
+    ("oleaut32.dll", "SetErrorInfo"),
+    ("user32.dll", "GetClassInfoExA"),
+    ("vcruntime140.dll", "__std_type_info_destroy_list"),
+    ("dwmapi.dll", "DwmEnableBlurBehindWindow"),
+    ("shell32.dll", "DragAcceptFiles"),
+    ("shell32.dll", "SHChangeNotify"),
+    ("shell32.dll", "SHCreateItemFromParsingName"),
+    ("shell32.dll", "SHFileOperationW"),
+    ("shell32.dll", "SHGetPropertyStoreForWindow"),
+    ("shell32.dll", "SetCurrentProcessExplicitAppUserModelID"),
+    ("shell32.dll", "Shell_NotifyIconGetRect"),
+    ("shell32.dll", "Shell_NotifyIconW"),
+    ("shlwapi.dll", "AssocQueryStringA"),
+    ("shlwapi.dll", "QISearch"),
+    ("shlwapi.dll", "SHLoadIndirectString"),
+    ("shlwapi.dll", "SHStrDupW"),
+    ("oleaut32.dll", "SafeArrayCreateVector"),
+    ("oleaut32.dll", "SafeArrayPutElement"),
+    ("oleaut32.dll", "SysAllocStringLen"),
+    ("kernel32.dll", "SetErrorMode"),
+    ("kernel32.dll", "CompareStringOrdinal"),
+    ("kernel32.dll", "GetFileTime"),
+    ("kernel32.dll", "SystemTimeToFileTime"),
+    ("kernel32.dll", "FileTimeToSystemTime"),
+    ("kernel32.dll", "FileTimeToLocalFileTime"),
+    ("kernel32.dll", "CompareFileTime"),
+    ("kernel32.dll", "GetSystemTime"),
+    ("kernel32.dll", "GetLocalTime"),
+    ("kernel32.dll", "GetLongPathNameW"),
+    ("kernel32.dll", "GetShortPathNameW"),
+    ("kernel32.dll", "GetDriveTypeW"),
+    ("kernel32.dll", "GetLogicalDrives"),
+    ("kernel32.dll", "GetVolumeInformationW"),
+    ("kernel32.dll", "SetStdHandle"),
+    ("kernel32.dll", "AttachConsole"),
+    ("kernel32.dll", "GetConsoleScreenBufferInfo"),
+    ("kernel32.dll", "SetConsoleTextAttribute"),
+    ("kernel32.dll", "SetConsoleCP"),
+    ("kernel32.dll", "SetConsoleOutputCP"),
+    ("kernel32.dll", "SetConsoleCtrlHandler"),
+    ("kernel32.dll", "GetConsoleProcessList"),
+    ("kernel32.dll", "GetCurrentProcessorNumber"),
+    ("kernel32.dll", "SetThreadAffinityMask"),
+    ("kernel32.dll", "SetThreadIdealProcessor"),
+    ("kernel32.dll", "AreFileApisANSI"),
+    ("kernel32.dll", "GlobalSize"),
+    ("kernel32.dll", "SetFileAttributesW"),
+    ("kernel32.dll", "GetUserDefaultUILanguage"),
+    ("user32.dll", "CallWindowProcW"),
+    ("user32.dll", "GetPropW"),
+    ("user32.dll", "SetPropW"),
+    ("user32.dll", "RemovePropW"),
+    ("user32.dll", "GetMessageTime"),
+    ("user32.dll", "GetMessageExtraInfo"),
+    ("user32.dll", "GetDoubleClickTime"),
+    ("user32.dll", "TrackMouseEvent"),
+    ("user32.dll", "GetDisplayConfigBufferSizes"),
+    ("user32.dll", "QueryDisplayConfig"),
+    ("user32.dll", "DisplayConfigGetDeviceInfo"),
+    ("user32.dll", "GetRawInputDeviceList"),
+    ("user32.dll", "GetRawInputDeviceInfoA"),
+    ("user32.dll", "GetRawInputDeviceInfoW"),
+    ("user32.dll", "GetRawInputBuffer"),
+    ("user32.dll", "DisableProcessWindowsGhosting"),
+    ("user32.dll", "IsProcessDPIAware"),
+    ("user32.dll", "GetWindowThreadProcessId"),
+    ("user32.dll", "GetWindowTextLengthW"),
+    ("user32.dll", "GetWindowTextW"),
+    ("user32.dll", "IsWindowVisible"),
+    ("user32.dll", "IsZoomed"),
+    ("user32.dll", "SetFocus"),
+    ("user32.dll", "SetForegroundWindow"),
+    ("user32.dll", "GetParent"),
+    ("user32.dll", "CreateCaret"),
+    ("user32.dll", "SetCaretPos"),
+    ("user32.dll", "DestroyCaret"),
+    ("user32.dll", "CreateIconIndirect"),
+    ("user32.dll", "DestroyIcon"),
+    ("kernel32.dll", "ConnectNamedPipe"),
+    ("kernel32.dll", "PeekNamedPipe"),
+    ("kernel32.dll", "SetNamedPipeHandleState"),
+    ("kernel32.dll", "DeviceIoControl"),
+    ("kernel32.dll", "CopyFileExW"),
+    ("kernel32.dll", "MoveFileW"),
+    ("kernel32.dll", "MoveFileExA"),
+    ("kernel32.dll", "ReplaceFileW"),
+    ("kernel32.dll", "CreateSymbolicLinkW"),
+    ("kernel32.dll", "GetTempFileNameA"),
+    ("kernel32.dll", "SearchPathW"),
+    ("kernel32.dll", "GetLocaleInfoW"),
+    ("kernel32.dll", "LCIDToLocaleName"),
+    ("kernel32.dll", "LocaleNameToLCID"),
+    ("kernel32.dll", "GetUserGeoID"),
+    ("kernel32.dll", "GetGeoInfoW"),
+    ("kernel32.dll", "K32GetModuleFileNameExA"),
+    ("kernel32.dll", "K32GetModuleFileNameExW"),
+    ("kernel32.dll", "K32GetModuleInformation"),
+    ("kernel32.dll", "K32GetPerformanceInfo"),
+    ("kernel32.dll", "QueryFullProcessImageNameW"),
+    ("kernel32.dll", "GetProcessTimes"),
+    ("kernel32.dll", "GetThreadTimes"),
+    ("kernel32.dll", "SetPriorityClass"),
+    ("kernel32.dll", "TerminateThread"),
+    ("msvcrt.dll", "_assert"),
+    ("msvcrt.dll", "_chsize"),
+    ("msvcrt.dll", "_fstat"),
+    ("msvcrt.dll", "_getmaxstdio"),
+    ("msvcrt.dll", "_getpid"),
+    ("msvcrt.dll", "_gmtime64"),
+    ("msvcrt.dll", "_itoa_s"),
+    ("msvcrt.dll", "_memicmp"),
+    ("msvcrt.dll", "_nextafter"),
+    ("msvcrt.dll", "_open"),
+    ("msvcrt.dll", "_set_error_mode"),
+    ("msvcrt.dll", "_setmaxstdio"),
+    ("msvcrt.dll", "_tzset"),
+    ("msvcrt.dll", "_vsnprintf_s"),
+    ("msvcrt.dll", "_wfsopen"),
+    ("msvcrt.dll", "clock"),
+    ("msvcrt.dll", "fwprintf"),
+    ("msvcrt.dll", "perror"),
+    ("msvcrt.dll", "remove"),
+    ("msvcrt.dll", "rewind"),
+    ("msvcrt.dll", "setbuf"),
+    ("msvcrt.dll", "strcat"),
+    ("msvcrt.dll", "strcspn"),
+    ("msvcrt.dll", "strncat"),
+    ("msvcrt.dll", "strpbrk"),
+    ("msvcrt.dll", "wcscpy"),
+    ("msvcrt.dll", "wcscpy_s"),
+    ("msvcrt.dll", "wcstol"),
+    ("gdi32.dll", "ChoosePixelFormat"),
+    ("gdi32.dll", "CombineRgn"),
+    ("gdi32.dll", "CreateBitmap"),
+    ("gdi32.dll", "CreatePolygonRgn"),
+    ("gdi32.dll", "CreateRectRgn"),
+    ("gdi32.dll", "GetDIBits"),
+    ("gdi32.dll", "GetPixel"),
+    ("gdi32.dll", "SetDIBitsToDevice"),
+    ("gdi32.dll", "SetPixelFormat"),
+    ("gdi32.dll", "SwapBuffers"),
+    ("ws2_32.dll", "getaddrinfo"),
+    ("ws2_32.dll", "freeaddrinfo"),
+    ("user32.dll", "ActivateKeyboardLayout"),
+    ("user32.dll", "AllowSetForegroundWindow"),
+    ("user32.dll", "AttachThreadInput"),
+    ("user32.dll", "CallNextHookEx"),
+    ("user32.dll", "CloseTouchInputHandle"),
+    ("user32.dll", "CreateIconFromResourceEx"),
+    ("user32.dll", "CreatePopupMenu"),
+    ("user32.dll", "DestroyMenu"),
+    ("user32.dll", "DialogBoxIndirectParamW"),
+    ("user32.dll", "DrawTextW"),
+    ("user32.dll", "EndDialog"),
+    ("user32.dll", "EnumChildWindows"),
+    ("user32.dll", "EnumWindows"),
+    ("user32.dll", "GetDCEx"),
+    ("user32.dll", "GetDlgItem"),
+    ("user32.dll", "GetKeyboardLayout"),
+    ("user32.dll", "GetKeyboardLayoutList"),
+    ("user32.dll", "GetMenuItemCount"),
+    ("user32.dll", "GetMenuItemInfoW"),
+    ("user32.dll", "GetMenuItemRect"),
+    ("user32.dll", "GetPointerPenInfo"),
+    ("user32.dll", "GetPointerType"),
+    ("user32.dll", "GetTouchInputInfo"),
+    ("user32.dll", "GetUpdateRect"),
+    ("user32.dll", "InsertMenuItemW"),
+    ("user32.dll", "IsClipboardFormatAvailable"),
+    ("user32.dll", "LogicalToPhysicalPointForPerMonitorDPI"),
+    ("user32.dll", "MapVirtualKeyA"),
+    ("user32.dll", "MapVirtualKeyExA"),
+    ("user32.dll", "MessageBeep"),
+    ("user32.dll", "PhysicalToLogicalPointForPerMonitorDPI"),
+    ("user32.dll", "PostThreadMessageW"),
+    ("user32.dll", "RegisterClipboardFormatA"),
+    ("user32.dll", "RegisterDeviceNotificationW"),
+    ("user32.dll", "RegisterTouchWindow"),
+    ("user32.dll", "RemoveMenu"),
+    ("user32.dll", "SendInput"),
+    ("user32.dll", "SetMenuInfo"),
+    ("user32.dll", "SetMenuItemInfoW"),
+    ("user32.dll", "SetWindowDisplayAffinity"),
+    ("user32.dll", "SetWindowRgn"),
+    ("user32.dll", "SetWindowsHookExA"),
+    ("user32.dll", "SystemParametersInfoA"),
+    ("user32.dll", "ToUnicodeEx"),
+    ("user32.dll", "TrackPopupMenuEx"),
+    ("user32.dll", "UnhookWindowsHookEx"),
+    ("user32.dll", "UnregisterDeviceNotification"),
+    ("user32.dll", "WindowFromDC"),
+    ("user32.dll", "WindowFromPoint"),
+    ("mfplat.dll", "MFStartup"),
+    ("mfplat.dll", "MFShutdown"),
+    ("mfplat.dll", "MFLockPlatform"),
+    ("mfplat.dll", "MFUnlockPlatform"),
+    ("mfplat.dll", "MFCreateAttributes"),
+    ("mfplat.dll", "MFCreateMediaType"),
+    ("mfplat.dll", "MFCreateMemoryBuffer"),
+    ("mfplat.dll", "MFCreateAlignedMemoryBuffer"),
+    ("mfplat.dll", "MFCreateSample"),
+    ("mfplat.dll", "MFCreateAsyncResult"),
+    ("mfreadwrite.dll", "MFCreateSourceReaderFromURL"),
+    ("mfreadwrite.dll", "MFCreateSourceReaderFromByteStream"),
+    ("kernel32.dll", "FindResourceA"),
+    ("kernel32.dll", "FindResourceW"),
+    ("kernel32.dll", "FindResourceExA"),
+    ("kernel32.dll", "FindResourceExW"),
+    ("kernel32.dll", "LoadResource"),
+    ("kernel32.dll", "SizeofResource"),
+    ("kernel32.dll", "LockResource"),
+    ("kernel32.dll", "FreeResource"),
+    ("kernel32.dll", "EnumResourceNamesW"),
+    ("kernelbase.dll", "FindResourceA"),
+    ("kernelbase.dll", "FindResourceW"),
+    ("kernelbase.dll", "FindResourceExA"),
+    ("kernelbase.dll", "FindResourceExW"),
+    ("kernelbase.dll", "LoadResource"),
+    ("kernelbase.dll", "SizeofResource"),
+    ("kernelbase.dll", "LockResource"),
+    ("kernelbase.dll", "FreeResource"),
+    ("kernelbase.dll", "EnumResourceNamesW"),
+    ("winhttp.dll", "WinHttpCheckPlatform"),
+    ("winhttp.dll", "WinHttpOpen"),
+    ("winhttp.dll", "WinHttpConnect"),
+    ("winhttp.dll", "WinHttpOpenRequest"),
+    ("winhttp.dll", "WinHttpCloseHandle"),
+    ("winhttp.dll", "WinHttpSetTimeouts"),
+    ("winhttp.dll", "WinHttpSetOption"),
+    ("winhttp.dll", "WinHttpQueryOption"),
+    ("winhttp.dll", "WinHttpAddRequestHeaders"),
+    ("winhttp.dll", "WinHttpSendRequest"),
+    ("winhttp.dll", "WinHttpReceiveResponse"),
+    ("winhttp.dll", "WinHttpQueryHeaders"),
+    ("winhttp.dll", "WinHttpQueryDataAvailable"),
+    ("winhttp.dll", "WinHttpReadData"),
+    ("winhttp.dll", "WinHttpCrackUrl"),
+    ("winhttp.dll", "WinHttpGetIEProxyConfigForCurrentUser"),
+    ("winhttp.dll", "WinHttpGetDefaultProxyConfiguration"),
+    ("wininet.dll", "InternetGetConnectedState"),
+    ("wininet.dll", "InternetCheckConnectionA"),
+    ("wininet.dll", "InternetCheckConnectionW"),
+    ("wininet.dll", "InternetOpenA"),
+    ("wininet.dll", "InternetOpenW"),
+    ("wininet.dll", "InternetConnectA"),
+    ("wininet.dll", "InternetConnectW"),
+    ("wininet.dll", "HttpOpenRequestA"),
+    ("wininet.dll", "HttpOpenRequestW"),
+    ("wininet.dll", "InternetOpenUrlA"),
+    ("wininet.dll", "InternetOpenUrlW"),
+    ("wininet.dll", "HttpAddRequestHeadersA"),
+    ("wininet.dll", "HttpAddRequestHeadersW"),
+    ("wininet.dll", "HttpSendRequestA"),
+    ("wininet.dll", "HttpSendRequestW"),
+    ("wininet.dll", "HttpQueryInfoA"),
+    ("wininet.dll", "HttpQueryInfoW"),
+    ("wininet.dll", "InternetQueryDataAvailable"),
+    ("wininet.dll", "InternetReadFile"),
+    ("wininet.dll", "InternetSetOptionA"),
+    ("wininet.dll", "InternetSetOptionW"),
+    ("wininet.dll", "InternetQueryOptionA"),
+    ("wininet.dll", "InternetQueryOptionW"),
+    ("wininet.dll", "InternetCloseHandle"),
+    ("wininet.dll", "InternetCrackUrlA"),
+    ("wininet.dll", "InternetCrackUrlW"),
+    ("secur32.dll", "GetUserNameExA"),
+    ("secur32.dll", "GetUserNameExW"),
+    ("secur32.dll", "GetComputerObjectNameA"),
+    ("secur32.dll", "GetComputerObjectNameW"),
+    ("secur32.dll", "AcquireCredentialsHandleA"),
+    ("secur32.dll", "AcquireCredentialsHandleW"),
+    ("secur32.dll", "FreeCredentialsHandle"),
+    ("secur32.dll", "InitializeSecurityContextA"),
+    ("secur32.dll", "InitializeSecurityContextW"),
+    ("secur32.dll", "DeleteSecurityContext"),
+    ("secur32.dll", "QueryContextAttributesA"),
+    ("secur32.dll", "QueryContextAttributesW"),
+    ("secur32.dll", "EnumerateSecurityPackagesA"),
+    ("secur32.dll", "EnumerateSecurityPackagesW"),
+    ("secur32.dll", "QuerySecurityPackageInfoA"),
+    ("secur32.dll", "QuerySecurityPackageInfoW"),
+    ("secur32.dll", "FreeContextBuffer"),
+    ("sspicli.dll", "GetUserNameExA"),
+    ("sspicli.dll", "GetUserNameExW"),
+    ("sspicli.dll", "GetComputerObjectNameA"),
+    ("sspicli.dll", "GetComputerObjectNameW"),
+    ("sspicli.dll", "AcquireCredentialsHandleA"),
+    ("sspicli.dll", "AcquireCredentialsHandleW"),
+    ("sspicli.dll", "FreeCredentialsHandle"),
+    ("sspicli.dll", "InitializeSecurityContextA"),
+    ("sspicli.dll", "InitializeSecurityContextW"),
+    ("sspicli.dll", "DeleteSecurityContext"),
+    ("sspicli.dll", "QueryContextAttributesA"),
+    ("sspicli.dll", "QueryContextAttributesW"),
+    ("sspicli.dll", "EnumerateSecurityPackagesA"),
+    ("sspicli.dll", "EnumerateSecurityPackagesW"),
+    ("sspicli.dll", "QuerySecurityPackageInfoA"),
+    ("sspicli.dll", "QuerySecurityPackageInfoW"),
+    ("sspicli.dll", "FreeContextBuffer"),
+    ("userenv.dll", "GetUserProfileDirectoryA"),
+    ("userenv.dll", "GetUserProfileDirectoryW"),
+    ("userenv.dll", "GetDefaultUserProfileDirectoryA"),
+    ("userenv.dll", "GetDefaultUserProfileDirectoryW"),
+    ("userenv.dll", "GetProfilesDirectoryA"),
+    ("userenv.dll", "GetProfilesDirectoryW"),
+    ("userenv.dll", "GetAllUsersProfileDirectoryA"),
+    ("userenv.dll", "GetAllUsersProfileDirectoryW"),
+    ("userenv.dll", "CreateEnvironmentBlock"),
+    ("userenv.dll", "DestroyEnvironmentBlock"),
+    ("netapi32.dll", "NetApiBufferAllocate"),
+    ("netapi32.dll", "NetApiBufferFree"),
+    ("netapi32.dll", "NetGetJoinInformation"),
+    ("netapi32.dll", "NetWkstaGetInfo"),
+    ("netapi32.dll", "NetUserGetInfo"),
+    ("dnsapi.dll", "DnsQuery_A"),
+    ("dnsapi.dll", "DnsQuery_W"),
+    ("dnsapi.dll", "DnsQuery_UTF8"),
+    ("dnsapi.dll", "DnsRecordListFree"),
+    ("dnsapi.dll", "DnsFree"),
+    ("dnsapi.dll", "DnsFlushResolverCache"),
+    // Entry #127: sdl3 / raylib / wgpu-native 100% standalone HLE coverage
+    ("version.dll", "GetFileVersionInfoSizeA"),
+    ("version.dll", "GetFileVersionInfoA"),
+    ("version.dll", "VerQueryValueA"),
+    ("setupapi.dll", "SetupDiGetClassDevsA"),
+    ("setupapi.dll", "SetupDiGetDeviceInstanceIdA"),
+    ("setupapi.dll", "CM_Locate_DevNodeA"),
+    ("setupapi.dll", "CM_Get_Parent"),
+    ("setupapi.dll", "CM_Get_Device_IDA"),
+    ("imm32.dll", "ImmSetCompositionStringW"),
+    ("imm32.dll", "ImmGetCandidateListW"),
+    ("imm32.dll", "ImmGetCompositionFontW"),
+    ("imm32.dll", "ImmGetIMEFileNameA"),
+    ("ole32.dll", "CLSIDFromString"),
+    ("shell32.dll", "DragFinish"),
+    ("shell32.dll", "DragQueryPoint"),
+    ("shell32.dll", "SHBrowseForFolderW"),
+    ("shell32.dll", "SHGetPathFromIDListW"),
+    ("gdi32.dll", "GetPixelFormat"),
+    ("gdi32.dll", "DescribePixelFormat"),
+    ("gdi32.dll", "CreateDCW"),
+    ("gdi32.dll", "GetDeviceGammaRamp"),
+    ("gdi32.dll", "SetDeviceGammaRamp"),
+    ("gdi32.dll", "GetICMProfileW"),
+    ("gdi32.dll", "GetTextMetricsW"),
+    ("gdi32.dll", "GetTextExtentPoint32A"),
+    ("gdi32.dll", "SetPixel"),
+    ("kernel32.dll", "SetThreadExecutionState"),
+    ("kernel32.dll", "SetEndOfFile"),
+    ("kernel32.dll", "GetStringTypeW"),
+    ("kernel32.dll", "ReadConsoleW"),
+    ("kernel32.dll", "LCMapStringW"),
+    ("kernel32.dll", "CompareStringW"),
+    ("kernel32.dll", "CompareStringA"),
+    ("kernel32.dll", "UnhandledExceptionFilter"),
+    ("kernel32.dll", "SystemTimeToTzSpecificLocalTime"),
+    ("kernel32.dll", "RtlPcToFileHeader"),
+    ("kernel32.dll", "GetLocaleInfoA"),
+    ("kernel32.dll", "GetSystemPowerStatus"),
+    ("kernel32.dll", "GenerateConsoleCtrlEvent"),
+    ("kernel32.dll", "IsWow64Process"),
+    ("kernel32.dll", "MulDiv"),
+    ("kernel32.dll", "FreeLibraryAndExitThread"),
+    ("user32.dll", "BringWindowToTop"),
+    ("user32.dll", "ChangeDisplaySettingsExW"),
+    ("user32.dll", "ChangeWindowMessageFilterEx"),
+    ("user32.dll", "CheckMenuItem"),
+    ("user32.dll", "CreateIconFromResource"),
+    ("user32.dll", "DeleteMenu"),
+    ("user32.dll", "DestroyCursor"),
+    ("user32.dll", "EnableMenuItem"),
+    ("user32.dll", "EnableWindow"),
+    ("user32.dll", "EnumClipboardFormats"),
+    ("user32.dll", "EnumDisplayDevicesW"),
+    ("user32.dll", "EnumDisplaySettingsExW"),
+    ("user32.dll", "FlashWindow"),
+    ("user32.dll", "GetActiveWindow"),
+    ("user32.dll", "GetClassInfoExW"),
+    ("user32.dll", "GetClassLongPtrW"),
+    ("user32.dll", "GetClipCursor"),
+    ("user32.dll", "GetClipboardFormatNameA"),
+    ("user32.dll", "GetClipboardSequenceNumber"),
+    ("user32.dll", "GetDesktopWindow"),
+    ("user32.dll", "GetFocus"),
+    ("user32.dll", "GetLayeredWindowAttributes"),
+    ("user32.dll", "GetMenu"),
+    ("user32.dll", "GetMessagePos"),
+    ("user32.dll", "GetQueueStatus"),
+    ("user32.dll", "GetWindowPlacement"),
+    ("user32.dll", "InsertMenuW"),
+    ("user32.dll", "IntersectRect"),
+    ("user32.dll", "LoadImageW"),
+    ("user32.dll", "MonitorFromPoint"),
+    ("user32.dll", "OffsetRect"),
+    ("user32.dll", "PtInRect"),
+    ("user32.dll", "RegisterClipboardFormatW"),
+    ("user32.dll", "RegisterWindowMessageA"),
+    ("user32.dll", "RegisterWindowMessageW"),
+    ("user32.dll", "SetActiveWindow"),
+    ("user32.dll", "SetLayeredWindowAttributes"),
+    ("user32.dll", "SetParent"),
+    ("user32.dll", "SetRect"),
+    ("user32.dll", "SetRectEmpty"),
+    ("user32.dll", "SetWindowPlacement"),
+    ("user32.dll", "SetWindowsHookExW"),
+    ("user32.dll", "TrackPopupMenu"),
+    ("user32.dll", "ValidateRect"),
+    ("user32.dll", "WaitMessage"),
+    // Entry #128: Alacritty 100% standalone HLE coverage + Entry #126 wintrust/imagehlp
+    ("kernel32.dll", "GetProcessId"),
+    ("kernel32.dll", "RegisterWaitForSingleObject"),
+    ("kernel32.dll", "UnregisterWait"),
+    ("kernel32.dll", "ReadDirectoryChangesW"),
+    ("kernel32.dll", "WriteFileEx"),
+    ("kernel32.dll", "GetWindowsDirectoryW"),
+    ("kernel32.dll", "CreatePseudoConsole"),
+    ("kernel32.dll", "ResizePseudoConsole"),
+    ("kernel32.dll", "ClosePseudoConsole"),
+    ("advapi32.dll", "RevertToSelf"),
+    ("advapi32.dll", "ImpersonateAnonymousToken"),
+    ("ntdll.dll", "NtOpenFile"),
+    ("ntdll.dll", "NtCreateNamedPipeFile"),
+    ("opengl32.dll", "wglShareLists"),
+    ("opengl32.dll", "wglGetCurrentDC"),
+    ("user32.dll", "GetClassNameW"),
+    ("user32.dll", "RedrawWindow"),
+    ("user32.dll", "MonitorFromRect"),
+    ("user32.dll", "MapVirtualKeyExW"),
+    ("user32.dll", "MsgWaitForMultipleObjectsEx"),
+    ("user32.dll", "GetSystemMenu"),
+    ("user32.dll", "InvalidateRgn"),
+    ("imm32.dll", "ImmAssociateContextEx"),
+    ("ucrtbase.dll", "_hypotf"),
+    ("wintrust.dll", "WinVerifyTrust"),
+    ("wintrust.dll", "WinVerifyTrustEx"),
+    ("wintrust.dll", "WTHelperProvDataFromStateData"),
+    ("wintrust.dll", "WTHelperGetProvSignerFromChain"),
+    ("wintrust.dll", "WTHelperGetProvCertFromChain"),
+    ("wintrust.dll", "CryptCATAdminAcquireContext"),
+    ("wintrust.dll", "CryptCATAdminAcquireContext2"),
+    ("wintrust.dll", "CryptCATAdminReleaseContext"),
+    ("wintrust.dll", "CryptCATAdminEnumCatalogFromHash"),
+    ("wintrust.dll", "CryptCATAdminReleaseCatalogContext"),
+    ("wintrust.dll", "CryptCATCatalogInfoFromContext"),
+    ("imagehlp.dll", "CheckSumMappedFile"),
+    ("imagehlp.dll", "ImageNtHeader"),
+    ("imagehlp.dll", "MakeSureDirectoryPathExists"),
+    // Entry #129: ripgrep + jq 100% standalone Linux HLE coverage
+    ("kernel32.dll", "GetComputerNameExW"),
+    ("ntdll.dll", "NtQueryVolumeInformationFile"),
+    ("shlwapi.dll", "PathIsRelativeA"),
+    ("ucrtbase.dll", "mbrtowc"),
+    ("ucrtbase.dll", "mbsrtowcs"),
+    ("ucrtbase.dll", "wcrtomb"),
+    ("ucrtbase.dll", "__p__environ"),
+    ("ucrtbase.dll", "__p__wenviron"),
+    ("ucrtbase.dll", "_fullpath"),
+    ("ucrtbase.dll", "_lock_file"),
+    ("ucrtbase.dll", "_stat64"),
+    ("ucrtbase.dll", "_unlock_file"),
+    ("ucrtbase.dll", "_j0"),
+    ("ucrtbase.dll", "_j1"),
+    ("ucrtbase.dll", "_jn"),
+    ("ucrtbase.dll", "_y0"),
+    ("ucrtbase.dll", "_y1"),
+    ("ucrtbase.dll", "_yn"),
+    ("ucrtbase.dll", "acosh"),
+    ("ucrtbase.dll", "asinh"),
+    ("ucrtbase.dll", "atanh"),
+    ("ucrtbase.dll", "erf"),
+    ("ucrtbase.dll", "erfc"),
+    ("ucrtbase.dll", "expm1"),
+    ("ucrtbase.dll", "fdim"),
+    ("ucrtbase.dll", "fmax"),
+    ("ucrtbase.dll", "fmin"),
+    ("ucrtbase.dll", "frexp"),
+    ("ucrtbase.dll", "logb"),
+    ("ucrtbase.dll", "modf"),
+    ("ucrtbase.dll", "nearbyint"),
+    ("ucrtbase.dll", "nextafter"),
+    ("ucrtbase.dll", "remainder"),
+    ("ucrtbase.dll", "tgamma"),
+    ("ucrtbase.dll", "__intrinsic_setjmp"),
+    ("ucrtbase.dll", "raise"),
+    ("ucrtbase.dll", "__stdio_common_vfprintf"),
+    ("ucrtbase.dll", "__stdio_common_vsprintf"),
+    ("ucrtbase.dll", "_isatty"),
+    ("ucrtbase.dll", "_setmode"),
+    ("ucrtbase.dll", "clearerr"),
+    ("ucrtbase.dll", "strspn"),
+    ("ucrtbase.dll", "wcsnlen"),
+    ("ucrtbase.dll", "__daylight"),
+    ("ucrtbase.dll", "__timezone"),
+    ("ucrtbase.dll", "__tzname"),
+    ("ucrtbase.dll", "_localtime64_s"),
+    ("ucrtbase.dll", "_mkgmtime64"),
+    ("ucrtbase.dll", "_mktime64"),
+    ("ucrtbase.dll", "rand_s"),
+    // Entry #139: glfw3.dll, fd.exe, bat.exe, duckdb.exe 100% standalone Linux HLE coverage
+    ("vcruntime140.dll", "strstr"),
+    ("ucrtbase.dll", "__stdio_common_vsscanf"),
+    ("ucrtbase.dll", "fmaxf"),
+    ("ucrtbase.dll", "fminf"),
+    ("msvcrt.dll", "strtok"),
+    ("ntdll.dll", "RtlPcToFileHeader"),
+    ("advapi32.dll", "IsValidSid"),
+    ("advapi32.dll", "GetSidIdentifierAuthority"),
+    ("advapi32.dll", "EqualSid"),
+    ("advapi32.dll", "IsWellKnownSid"),
+    ("advapi32.dll", "ImpersonateSelf"),
+    ("advapi32.dll", "OpenThreadToken"),
+    ("advapi32.dll", "MapGenericMask"),
+    ("advapi32.dll", "GetNamedSecurityInfoW"),
+    ("advapi32.dll", "AccessCheck"),
+    ("advapi32.dll", "SystemFunction036"),
+    ("kernel32.dll", "GetConsoleCP"),
+    ("kernel32.dll", "GetNumberOfConsoleInputEvents"),
+    ("kernel32.dll", "ReadConsoleInputW"),
+    ("kernel32.dll", "CreateConsoleScreenBuffer"),
+    ("kernel32.dll", "SetConsoleActiveScreenBuffer"),
+    ("kernel32.dll", "SetConsoleCursorPosition"),
+    ("kernel32.dll", "SetConsoleCursorInfo"),
+    ("kernel32.dll", "SetConsoleWindowInfo"),
+    ("kernel32.dll", "FillConsoleOutputCharacterA"),
+    ("kernel32.dll", "FillConsoleOutputAttribute"),
+    ("kernel32.dll", "CompareObjectHandles"),
+    ("kernel32.dll", "GetPhysicallyInstalledSystemMemory"),
+    ("kernel32.dll", "HeapQueryInformation"),
+    ("kernel32.dll", "VirtualLock"),
+    ("kernel32.dll", "GetVolumeInformationByHandleW"),
+    ("kernel32.dll", "GetUserDefaultLCID"),
+    ("kernel32.dll", "IsValidLocale"),
+    ("kernel32.dll", "EnumSystemLocalesW"),
+    ("kernel32.dll", "LCMapStringEx"),
+    ("rstrtmgr.dll", "RmStartSession"),
+    ("rstrtmgr.dll", "RmRegisterResources"),
+    ("rstrtmgr.dll", "RmGetList"),
+    ("rstrtmgr.dll", "RmEndSession"),
+    ("ws2_32.dll", "WSASocketW"),
+    ("ws2_32.dll", "WSAPoll"),
+    // Entry #142: uv.exe 100% standalone Linux HLE coverage (29 symbols)
+    ("ntdll.dll", "NtCreateFile"),
+    ("ntdll.dll", "NtDeviceIoControlFile"),
+    ("ntdll.dll", "NtCancelIoFileEx"),
+    ("advapi32.dll", "CredWriteW"),
+    ("advapi32.dll", "CredReadW"),
+    ("advapi32.dll", "CredDeleteW"),
+    ("advapi32.dll", "CredFree"),
+    ("advapi32.dll", "RegGetValueA"),
+    ("advapi32.dll", "RegDeleteTreeW"),
+    ("advapi32.dll", "RegCreateKeyTransactedW"),
+    ("advapi32.dll", "RegOpenKeyTransactedW"),
+    ("advapi32.dll", "LookupPrivilegeValueA"),
+    ("kernel32.dll", "GetConsoleCursorInfo"),
+    ("kernel32.dll", "LockFileEx"),
+    ("kernel32.dll", "UnlockFile"),
+    ("kernel32.dll", "SetFileCompletionNotificationModes"),
+    ("kernel32.dll", "CreateHardLinkW"),
+    ("kernel32.dll", "UnregisterWaitEx"),
+    ("kernel32.dll", "GetBinaryTypeW"),
+    ("user32.dll", "SendMessageTimeoutW"),
+    ("cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW"),
+    ("cfgmgr32.dll", "CM_Get_Device_ID_ListW"),
+    ("ws2_32.dll", "WSAIoctl"),
+    ("ws2_32.dll", "WSASend"),
+    ("crypt32.dll", "CertOpenStore"),
+    ("crypt32.dll", "CertCreateCertificateChainEngine"),
+    ("crypt32.dll", "CertFreeCertificateChainEngine"),
+    ("crypt32.dll", "CertSetCertificateContextProperty"),
+    ("crypt32.dll", "CertAddEncodedCertificateToStore"),
+    // Entry #144: ruff, zstd, hyperfine, yq, esbuild 100% standalone Linux HLE batch
+    ("kernel32.dll", "ScrollConsoleScreenBufferW"),
+    ("kernel32.dll", "CreateJobObjectW"),
+    ("kernel32.dll", "AssignProcessToJobObject"),
+    ("kernel32.dll", "QueryInformationJobObject"),
+    ("kernel32.dll", "CreateWaitableTimerA"),
+    ("kernel32.dll", "GetErrorMode"),
+    ("kernel32.dll", "SetProcessPriorityBoost"),
+    ("kernel32.dll", "WerSetFlags"),
+    ("kernel32.dll", "WerGetFlags"),
+    ("kernel32.dll", "AddVectoredContinueHandler"),
+    ("kernel32.dll", "RemoveVectoredContinueHandler"),
+    ("kernel32.dll", "RaiseFailFastException"),
+    ("ntdll.dll", "RtlAddVectoredContinueHandler"),
+    ("ntdll.dll", "RtlRemoveVectoredContinueHandler"),
+    ("ntdll.dll", "RtlGetCurrentPeb"),
+    ("msvcrt.dll", "_XcptFilter"),
+    ("msvcrt.dll", "_chmod"),
+    ("msvcrt.dll", "_mkdir"),
+    ("msvcrt.dll", "_utime64"),
+    ("msvcrt.dll", "getchar"),
+    ("kernel32.dll", "Process32FirstW"),
+    ("kernel32.dll", "Process32NextW"),
+    ("kernel32.dll", "Process32First"),
+    ("kernel32.dll", "Process32Next"),
+    ("ws2_32.dll", "WSAEnumProtocolsW"),
+    ("ws2_32.dll", "WSAEnumProtocolsA"),
+    // Entry #145: Go Windows directory listing & NT directory query
+    ("ntdll.dll", "NtQueryDirectoryFile"),
+    ("ntdll.dll", "NtQueryDirectoryFileEx"),
+    // Entry #147: typst, starship, delta, lazygit Win64 ABI HLE batch
+    ("kernel32.dll", "GetTimeZoneInformationForYear"),
+    ("kernel32.dll", "SetInformationJobObject"),
+    ("kernel32.dll", "ExpandEnvironmentStringsW"),
+    ("kernel32.dll", "VerifyVersionInfoA"),
+    ("kernel32.dll", "UnlockFileEx"),
+    ("kernel32.dll", "VirtualQueryEx"),
+    ("kernel32.dll", "HeapCompact"),
+    ("kernel32.dll", "GetSystemTimes"),
+    ("kernel32.dll", "GetProcessIoCounters"),
+    ("kernel32.dll", "ReadProcessMemory"),
+    ("crypt32.dll", "CertAddCertificateContextToStore"),
+    ("crypt32.dll", "CertDuplicateStore"),
+    ("crypt32.dll", "CertDuplicateCertificateChain"),
+    ("secur32.dll", "AcceptSecurityContext"),
+    ("secur32.dll", "EncryptMessage"),
+    ("secur32.dll", "DecryptMessage"),
+    ("secur32.dll", "CompleteAuthToken"),
+    ("secur32.dll", "LsaEnumerateLogonSessions"),
+    ("secur32.dll", "LsaGetLogonSessionData"),
+    ("secur32.dll", "LsaFreeReturnBuffer"),
+    ("ws2_32.dll", "WSARecv"),
+    ("ws2_32.dll", "WSADuplicateSocketW"),
+    ("advapi32.dll", "GetUserNameW"),
+    ("advapi32.dll", "CreateWellKnownSid"),
+    ("advapi32.dll", "GetLengthSid"),
+    ("advapi32.dll", "CopySid"),
+    ("advapi32.dll", "LookupAccountSidW"),
+    ("advapi32.dll", "DuplicateToken"),
+    ("advapi32.dll", "DuplicateTokenEx"),
+    ("advapi32.dll", "GetFileSecurityW"),
+    ("advapi32.dll", "GetSecurityInfo"),
+    ("advapi32.dll", "CryptAcquireContextA"),
+    ("shlwapi.dll", "PathIsNetworkPathW"),
+    ("setupapi.dll", "SetupDiEnumDeviceInterfaces"),
+    ("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW"),
+    ("pdh.dll", "PdhOpenQueryA"),
+    ("pdh.dll", "PdhOpenQueryW"),
+    ("pdh.dll", "PdhCloseQuery"),
+    ("pdh.dll", "PdhAddEnglishCounterW"),
+    ("pdh.dll", "PdhRemoveCounter"),
+    ("pdh.dll", "PdhCollectQueryData"),
+    ("pdh.dll", "PdhGetFormattedCounterValue"),
+    ("pdh.dll", "PdhEnumObjectsW"),
+    ("psapi.dll", "GetModuleFileNameExW"),
+    ("psapi.dll", "GetProcessMemoryInfo"),
+    ("psapi.dll", "GetPerformanceInfo"),
+    ("powrprof.dll", "CallNtPowerInformation"),
+    ("iphlpapi.dll", "GetIfTable2"),
+    ("iphlpapi.dll", "GetIfEntry2"),
+    ("iphlpapi.dll", "FreeMibTable"),
+    ("netapi32.dll", "NetUserEnum"),
+    ("netapi32.dll", "NetUserGetLocalGroups"),
+    ("ole32.dll", "CoInitializeSecurity"),
+    ("ole32.dll", "CoSetProxyBlanket"),
+    ("ntdll.dll", "RtlGetNtVersionNumbers"),
+    ("ntdll.dll", "NtQuerySystemInformation"),
+    ("ntdll.dll", "NtQueryInformationProcess"),
+    ("vcruntime140.dll", "wcschr"),
+    ("vcruntime140.dll", "memchr"),
+    ("vcruntime140.dll", "strchr"),
+    ("vcruntime140.dll", "strrchr"),
+    ("ucrtbase.dll", "_wtoi64"),
+    ("ucrtbase.dll", "_dsign"),
+    ("ucrtbase.dll", "isupper"),
+    ("ucrtbase.dll", "islower"),
+    ("ucrtbase.dll", "ispunct"),
+    ("ucrtbase.dll", "iscntrl"),
+    ("ucrtbase.dll", "wcsncmp"),
+    ("ucrtbase.dll", "_msize"),
+    ("ucrtbase.dll", "_difftime64"),
+    ("ucrtbase.dll", "_getdrive"),
+    ("ucrtbase.dll", "_wchmod"),
+    ("ucrtbase.dll", "_waccess"),
+    ("ucrtbase.dll", "_chsize_s"),
+    ("ucrtbase.dll", "__stdio_common_vsprintf_s"),
+    ("ucrtbase.dll", "__stdio_common_vsnprintf_s"),
+    ("pdh.dll", "PdhCollectQueryDataEx"),
+    ("kernel32.dll", "ReOpenFile"),
+    ("kernel32.dll", "RtlAddFunctionTable"),
+    ("kernel32.dll", "RtlDeleteFunctionTable"),
+    ("kernel32.dll", "FindFirstVolumeW"),
+    ("kernel32.dll", "FindNextVolumeW"),
+    ("kernel32.dll", "FindVolumeClose"),
+    ("kernel32.dll", "GetVolumeNameForVolumeMountPointW"),
+    ("kernel32.dll", "GetVolumePathNamesForVolumeNameW"),
+    ("kernel32.dll", "GetVolumePathNameW"),
+    ("kernel32.dll", "GetDiskFreeSpaceW"),
+    ("kernel32.dll", "GetPriorityClass"),
+    ("kernel32.dll", "GetCompressedFileSizeW"),
+    ("kernel32.dll", "GetLogicalProcessorInformation"),
+    ("kernel32.dll", "GetUserPreferredUILanguages"),
+    ("kernel32.dll", "DisconnectNamedPipe"),
+    ("iphlpapi.dll", "GetTcpTable2"),
+    ("advapi32.dll", "InitializeSecurityDescriptor"),
+    ("advapi32.dll", "GetSecurityDescriptorControl"),
+    ("advapi32.dll", "SetSecurityDescriptorControl"),
+    ("advapi32.dll", "GetSecurityDescriptorOwner"),
+    ("advapi32.dll", "SetSecurityDescriptorOwner"),
+    ("advapi32.dll", "GetSecurityDescriptorGroup"),
+    ("advapi32.dll", "SetSecurityDescriptorGroup"),
+    ("advapi32.dll", "GetSecurityDescriptorDacl"),
+    ("advapi32.dll", "SetSecurityDescriptorDacl"),
+    ("advapi32.dll", "GetSecurityDescriptorSacl"),
+    ("advapi32.dll", "SetSecurityDescriptorSacl"),
+    ("advapi32.dll", "InitializeAcl"),
+    ("advapi32.dll", "GetAclInformation"),
+    ("advapi32.dll", "AddAce"),
+    ("advapi32.dll", "GetAce"),
+    ("advapi32.dll", "GetSidLengthRequired"),
+    ("advapi32.dll", "ConvertSidToStringSidW"),
+    ("kernel32.dll", "TerminateJobObject"),
+    ("ntdll.dll", "NtResumeProcess"),
+    ("ntdll.dll", "NtSetInformationFile"),
+    ("kernel32.dll", "DebugBreak"),
+    ("kernel32.dll", "GetDateFormatW"),
+    ("kernel32.dll", "GetTimeFormatW"),
+    ("kernel32.dll", "FindFirstFileExA"),
+    ("kernel32.dll", "SetFileAttributesA"),
+    ("kernel32.dll", "WriteConsoleOutputA"),
+    ("kernel32.dll", "GetActiveProcessorCount"),
+    ("kernel32.dll", "CreateNamedPipeA"),
+    ("kernel32.dll", "OpenSemaphoreA"),
+    ("kernel32.dll", "CompareStringEx"),
+    ("kernel32.dll", "CreateThreadpoolWork"),
+    ("kernel32.dll", "SubmitThreadpoolWork"),
+    ("kernel32.dll", "CloseThreadpoolWork"),
+    ("kernel32.dll", "FreeLibraryWhenCallbackReturns"),
+    ("kernel32.dll", "QueueUserWorkItem"),
+    ("kernel32.dll", "WriteConsoleInputW"),
+    ("kernel32.dll", "GetNamedPipeServerProcessId"),
+    ("kernel32.dll", "GetNamedPipeClientProcessId"),
+    ("kernel32.dll", "GetNamedPipeHandleStateA"),
+    ("kernel32.dll", "GetCPInfoExW"),
+    ("kernel32.dll", "GetVolumeInformationA"),
+    ("kernel32.dll", "GetWindowsDirectoryA"),
+    ("kernel32.dll", "RtlCaptureStackBackTrace"),
+    ("kernel32.dll", "SearchPathA"),
+    ("kernel32.dll", "CopyFileW"),
+    ("kernel32.dll", "NeedCurrentDirectoryForExePathW"),
+    ("kernel32.dll", "CancelSynchronousIo"),
+    ("advapi32.dll", "CryptCreateHash"),
+    ("advapi32.dll", "CryptHashData"),
+    ("advapi32.dll", "CryptGetHashParam"),
+    ("advapi32.dll", "CryptDestroyHash"),
+    ("advapi32.dll", "RegEnumKeyW"),
+    ("ws2_32.dll", "WSACreateEvent"),
+    ("ws2_32.dll", "WSACloseEvent"),
+    ("ws2_32.dll", "WSASetEvent"),
+    ("ws2_32.dll", "WSAResetEvent"),
+    ("ws2_32.dll", "WSAWaitForMultipleEvents"),
+    ("ws2_32.dll", "WSAEventSelect"),
+    ("ws2_32.dll", "WSAEnumNetworkEvents"),
+    ("ws2_32.dll", "WSARecvFrom"),
+    ("crypt32.dll", "PFXIsPFXBlob"),
+    ("crypt32.dll", "PFXImportCertStore"),
+    ("crypt32.dll", "CryptDecodeObjectEx"),
+    ("crypt32.dll", "CertFindExtension"),
+    ("crypt32.dll", "CryptQueryObject"),
+    ("secur32.dll", "InitSecurityInterfaceW"),
+    ("dbghelp.dll", "SymGetModuleBase64"),
+    ("iphlpapi.dll", "if_nametoindex"),
+    ("ole32.dll", "CreateBindCtx"),
+    ("ole32.dll", "GetRunningObjectTable"),
+    ("user32.dll", "CharPrevExA"),
+    ("oleaut32.dll", "SafeArrayDestroy"),
+    ("kernel32.dll", "OpenThread"),
+    ("kernel32.dll", "WaitNamedPipeW"),
+    ("kernel32.dll", "GetNamedPipeInfo"),
+    ("kernel32.dll", "GetNumberFormatEx"),
+    ("kernel32.dll", "GetCurrencyFormatEx"),
+    ("kernel32.dll", "SetConsoleTitleW"),
+    ("kernel32.dll", "GetTimeFormatEx"),
+    ("kernel32.dll", "PeekConsoleInputW"),
+    ("kernel32.dll", "FlushConsoleInputBuffer"),
+    ("kernel32.dll", "GetDateFormatEx"),
+    ("kernel32.dll", "ResolveLocaleName"),
+    ("kernel32.dll", "GetDiskFreeSpaceA"),
+    ("kernel32.dll", "LockFile"),
+    ("kernel32.dll", "MapViewOfFileEx"),
+    ("kernel32.dll", "GetSystemDefaultLangID"),
+    ("ws2_32.dll", "GetNameInfoW"),
+    ("ws2_32.dll", "WSASendMsg"),
+    ("ws2_32.dll", "GetHostNameW"),
+    ("crypt32.dll", "CertVerifyTimeValidity"),
+    ("crypt32.dll", "CertGetEnhancedKeyUsage"),
+    ("advapi32.dll", "EventWriteTransfer"),
+    ("advapi32.dll", "EventSetInformation"),
+    ("dbghelp.dll", "SymGetSearchPathW"),
+    ("dbghelp.dll", "SymSetSearchPathW"),
+    ("dbghelp.dll", "SymFunctionTableAccess64"),
+    ("psapi.dll", "GetModuleBaseNameW"),
+    ("ntdll.dll", "RtlAddGrowableFunctionTable"),
+    ("ntdll.dll", "RtlGrowFunctionTable"),
+    ("ntdll.dll", "RtlDeleteGrowableFunctionTable"),
+    ("ncrypt.dll", "NCryptOpenStorageProvider"),
+    ("ncrypt.dll", "NCryptFreeObject"),
+    ("ncrypt.dll", "NCryptOpenKey"),
+    ("ncrypt.dll", "NCryptGetProperty"),
+    ("ncrypt.dll", "NCryptSetProperty"),
+    ("ncrypt.dll", "NCryptCreatePersistedKey"),
+    ("ncrypt.dll", "NCryptFinalizeKey"),
+    ("ncrypt.dll", "NCryptDeleteKey"),
+    ("ncrypt.dll", "NCryptExportKey"),
+];
