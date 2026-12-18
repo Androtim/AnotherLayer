@@ -1,5 +1,11 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
+  - name: Hardware Testing Guide (No Coding Needed)
+    url: https://github.com/Androtim/AnotherLayer/blob/main/docs/HARDWARE_TESTING.md
+    about: Step-by-step instructions for running AnotherLayer Build 2 and LayerBench v0.4.1 and finding your report files.
+  - name: Fluxer Community Chat
+    url: https://fluxer.gg/MMCYhEF7
+    about: Share quick test results, ask setup questions, or chat with contributors on Fluxer.
   - name: Security Vulnerability or Copyrighted Upload Report
     url: https://github.com/Androtim/AnotherLayer/security/advisories/new
     about: Report security issues or accidental copyrighted uploads privately instead of opening a public issue.

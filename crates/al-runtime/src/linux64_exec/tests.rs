@@ -7757,3 +7757,36 @@ fn entry176_cli_batch14_linux_crt_contracts() {
     drop(env);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry185_cli_batch15_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("kernel32.dll", "GetMaximumProcessorCount"),
+        ("kernel32.dll", "GetMaximumProcessorGroupCount"),
+        ("kernel32.dll", "OpenSemaphoreW"),
+        ("kernel32.dll", "PathCchRemoveBackslash"),
+        ("kernel32.dll", "PathCchRemoveFileSpec"),
+        ("advapi32.dll", "OpenSCManagerW"),
+        ("advapi32.dll", "EnumServicesStatusExW"),
+        ("advapi32.dll", "CloseServiceHandle"),
+        ("shell32.dll", "SHEvaluateSystemCommandTemplate"),
+        ("vcruntime140.dll", "__std_type_info_compare"),
+        ("ucrtbase.dll", "_invalid_parameter_noinfo"),
+        ("ucrtbase.dll", "_set_doserrno"),
+        ("ucrtbase.dll", "wcstoul"),
+        ("ucrtbase.dll", "nearbyintf"),
+        ("ucrtbase.dll", "rintf"),
+        ("ucrtbase.dll", "remainderf"),
+        ("ucrtbase.dll", "scalbnf"),
+        ("ucrtbase.dll", "ilogbf"),
+        ("ucrtbase.dll", "ilogb"),
+        ("ucrtbase.dll", "asinhf"),
+        ("ucrtbase.dll", "acoshf"),
+        ("ucrtbase.dll", "atanhf"),
+        ("ucrtbase.dll", "llroundl"),
+        ("ucrtbase.dll", "_fdclass"),
+        ("ucrtbase.dll", "_ldclass"),
+        ("ucrtbase.dll", "_fdsign"),
+        ("ucrtbase.dll", "_ldsign"),
+    ]);
+}

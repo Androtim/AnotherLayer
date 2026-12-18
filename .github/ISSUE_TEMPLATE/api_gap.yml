@@ -1,0 +1,51 @@
+name: Missing API / Export Request
+description: Request a missing Win64 DLL/export, DX12/DXGI method, or Media Foundation/WIC feature
+title: "[API Gap]: "
+labels: ["enhancement", "api-gap"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AnotherLayer implements compatibility shims from scratch using public vendor specifications and open-source test cases.
+
+        > **Important reminder:** Never attach third-party copyrighted binaries, proprietary SDK headers, third-party code snippets, or encryption/signing keys.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Subsystem / Area
+      options:
+        - Win64 DLL / Export
+        - DX12 / DXGI Method
+        - Media Foundation / WIC
+        - Audio / Input
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: missing_api
+    attributes:
+      label: Missing DLL/Export, Method, or Feature
+      description: List the exact DLL and symbol name, COM interface method, or media container/codec feature.
+      placeholder: "e.g., kernel32.dll!SomeExport, ID3D12Device::SomeMethod, or IMFSourceReader feature"
+    validations:
+      required: true
+
+  - type: input
+    id: doc_link
+    attributes:
+      label: Public Specification or Documentation Link
+      description: Link to official Microsoft Learn, DirectX-Specs, Khronos Vulkan/SPIR-V, or public format documentation.
+      placeholder: "https://learn.microsoft.com/..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_use_case
+    attributes:
+      label: Open-Source Repro / Use Case
+      description: Which open-source engine, test suite, or CLI tool requires this API, and how can we reproduce the gap?
+      placeholder: "Describe the open-source binary/project and command that hits this missing API..."
+    validations:
+      required: true

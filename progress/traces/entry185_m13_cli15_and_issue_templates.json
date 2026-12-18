@@ -1,0 +1,249 @@
+{
+  "entry": 185,
+  "date": "2026-12-18",
+  "milestone": "M13/M15",
+  "branch": "entry185-m13-cli15-and-issue-templates",
+  "base_commit": "1787236",
+  "title": "CLI Batch 15 (19 New Live Linux Binaries -> 128 Unique Tools), GitHub Issue Templates & Simplified Hardware Testing Guide",
+  "summary": "Added three structured YAML GitHub issue forms (hardware_report.yml, engine_bug.yml, api_gap.yml) and enabled blank issues in config.yml with links to Fluxer and docs/HARDWARE_TESTING.md; authored a friendly, zero-jargon docs/HARDWARE_TESTING.md matching the !test bot command; added cli_batch15_ext.rs closing 27 Win64 OS, SCM, PathCch, RTTI, and UCRT math/string exports across kernel32/kernelbase, advapi32, shell32, vcruntime140, and ucrtbase/msvcrt; and verified 19 genuinely new strictly permissive (MIT/Apache-2.0/BSD-3-Clause) unmodified Win64 CLI tools running live natively on WSL Ubuntu (al-run --no-gpu) with exit_code=0, 0 HLE errors, and 0 W^X violations, raising the deduplicated live Linux total from 109 to 128 unique tools.",
+  "changes": [
+    {
+      "area": ".github/ISSUE_TEMPLATE/{config.yml,hardware_report.yml,engine_bug.yml,api_gap.yml}",
+      "description": "Added hardware_report.yml, engine_bug.yml, and api_gap.yml YAML issue forms passing xtask policy, and updated config.yml with blank_issues_enabled: true plus contact links to docs/HARDWARE_TESTING.md, Fluxer, and private security/copyright reporting."
+    },
+    {
+      "area": "docs/HARDWARE_TESTING.md",
+      "description": "Created a concise, no-coding-needed hardware testing guide covering AnotherLayer Build 2 and LayerBench v0.4.1 downloads, Open in Terminal steps, --quick-test, --exec .\\LayerBench.exe --guest-args \"--auto\", the explicit warning that --interactive does not save report files, optional --full-test 30-minute soak, and exact reports/ filenames to upload."
+    },
+    {
+      "area": "crates/al-hle/src/win64_os_ext/{cli_batch15_ext.rs,mod.rs}",
+      "description": "Added cli_batch15_ext closing 27 Win64 OS and CRT exports: kernel32/kernelbase GetMaximumProcessorCount, GetMaximumProcessorGroupCount, OpenSemaphoreW, PathCchRemoveBackslash, and PathCchRemoveFileSpec; sandboxed advapi32 Service Control Manager exports OpenSCManagerW, EnumServicesStatusExW, and CloseServiceHandle; shell32 SHEvaluateSystemCommandTemplate (allocating UTF-16 outputs via CoTaskMemAlloc); vcruntime140 __std_type_info_compare; and ucrtbase/msvcrt _invalid_parameter_noinfo, _set_doserrno, wcstoul, nearbyintf, rintf, remainderf, scalbnf, ilogbf, ilogb, asinhf, acoshf, atanhf, llroundl, _fdclass, _ldclass, _fdsign, and _ldsign."
+    },
+    {
+      "area": "crates/al-runtime/src/{linux64_exec.rs,linux64_exec/symbol_table.rs,linux64_exec/tests.rs}",
+      "description": "Registered all 27 Entry #185 exports in PRE_EMIT_HLE_CATALOG, wired cli_batch15_ext.reset() into Linux guest session setup/teardown, and added entry185_cli_batch15_hle_catalog_resolves_all_exports_and_thunks."
+    }
+  ],
+  "deduplication_audit": {
+    "entry176_total_deduplicated_live_count": 109,
+    "task_exe_overlap_with_entry164": false,
+    "note": "Verified task.exe appears only in Entry #176 (Batch 14) and did not overlap with Entry #164 or any earlier batch; prior count remains 109 unique tools."
+  },
+  "cli_batch15_live_linux": {
+    "previous_deduplicated_live_count": 109,
+    "newly_verified_count": 19,
+    "overlap_with_prior_batches": 0,
+    "total_deduplicated_live_count": 128,
+    "binaries": [
+      {
+        "name": "actionlint.exe",
+        "version": "1.7.12",
+        "license": "MIT",
+        "args": "workflow.yml",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 132.20
+      },
+      {
+        "name": "cargo-deny.exe",
+        "version": "0.22.3",
+        "license": "MIT / Apache-2.0",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 111.10
+      },
+      {
+        "name": "cargo-nextest.exe",
+        "version": "0.9.154",
+        "license": "MIT / Apache-2.0",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 346.55
+      },
+      {
+        "name": "chezmoi.exe",
+        "version": "v2.75.0",
+        "license": "MIT",
+        "args": "execute-template \"{{ 1 | add 2 }}\"",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 464.83
+      },
+      {
+        "name": "cue.exe",
+        "version": "v0.18.1",
+        "license": "Apache-2.0",
+        "args": "eval schema.cue",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 274.67
+      },
+      {
+        "name": "dbmate.exe",
+        "version": "2.39.0",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 322.73
+      },
+      {
+        "name": "fend.exe",
+        "version": "1.5.9",
+        "license": "MIT",
+        "args": "2 + 3 * 4",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 98.93
+      },
+      {
+        "name": "git-cliff.exe",
+        "version": "2.14.2",
+        "license": "Apache-2.0",
+        "args": "--init",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 206.21
+      },
+      {
+        "name": "grpcurl.exe",
+        "version": "v1.9.4",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 287.05
+      },
+      {
+        "name": "lefthook.exe",
+        "version": "2.3.3",
+        "license": "MIT",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 154.43
+      },
+      {
+        "name": "lf.exe",
+        "version": "r42",
+        "license": "MIT",
+        "args": "-version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 67.69
+      },
+      {
+        "name": "opa.exe",
+        "version": "1.23.3",
+        "license": "Apache-2.0",
+        "args": "eval -i /dev/null data.test.allow -d policy.rego",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 421.02
+      },
+      {
+        "name": "oxlint.exe",
+        "version": "1.98.0",
+        "license": "MIT",
+        "args": "sample.js",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 270.67
+      },
+      {
+        "name": "shfmt.exe",
+        "version": "v3.15.0",
+        "license": "BSD-3-Clause",
+        "args": "-d sample.sh",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 48.31
+      },
+      {
+        "name": "stern.exe",
+        "version": "1.35.0",
+        "license": "Apache-2.0",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 449.90
+      },
+      {
+        "name": "usql.exe",
+        "version": "0.21.6",
+        "license": "MIT",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 1345.84
+      },
+      {
+        "name": "vale.exe",
+        "version": "3.32.0",
+        "license": "MIT",
+        "args": "test.md",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 303.77
+      },
+      {
+        "name": "wasm-tools.exe",
+        "version": "1.264.0",
+        "license": "Apache-2.0",
+        "args": "parse add.wat -o add.wasm",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 200.41
+      },
+      {
+        "name": "yj.exe",
+        "version": "v5.1.0",
+        "license": "Apache-2.0",
+        "args": "-jy (stdin)",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 25.72
+      }
+    ]
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_cli_batch15": "2 passed, 0 failed",
+      "test_al_hle_lib": "434 passed, 0 failed",
+      "test_al_runtime_lib": "63 passed, 0 failed, 1 ignored",
+      "xtask_policy": "PASS",
+      "xtask_devlog_check": "PASS"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_lib": "471 passed, 0 failed",
+      "test_al_runtime_lib": "138 passed, 0 failed, 2 ignored",
+      "test_al_run_bin": "11 passed, 0 failed",
+      "live_cli15_binaries": "19/19 exit_code=0, wx_violations=0, hle_errors=0"
+    }
+  }
+}

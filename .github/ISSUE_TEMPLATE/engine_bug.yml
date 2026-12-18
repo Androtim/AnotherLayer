@@ -1,0 +1,71 @@
+name: Supported Engine or Suite Bug
+description: Report a bug in Godot 4.8, LayerBench, bgfx, SDL3, wgpu-native, MS DX12 samples, or CLI tools
+title: "[Engine Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Public Alpha Scope:** AnotherLayer is currently in public alpha and **cannot troubleshoot individual closed-source apps yet**. Please use this form for supported open-source engines, test suites, or open-source CLI tools.
+        >
+        > **Important reminder:** Never attach third-party copyrighted binaries, assets, archives, modified shaders, proprietary SDK headers, memory dumps, or encryption/signing keys.
+
+  - type: dropdown
+    id: target
+    attributes:
+      label: Supported Open-Source Engine or Test Suite
+      options:
+        - Godot 4.8
+        - LayerBench
+        - bgfx
+        - SDL3
+        - wgpu-native
+        - Microsoft DX12 sample
+        - CLI tool
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Describe what you expected to happen and what actually happened.
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Include the exact command (`al-run --exec ... --guest-args "..."`), flags, and engine/tool version.
+      placeholder: |
+        1. Download / build ...
+        2. Run `al-run --exec ... --guest-args "..."`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware_os
+    attributes:
+      label: Hardware & OS
+      description: Include GPU model & VRAM, driver version, OS & version, and AnotherLayer build/commit.
+      placeholder: |
+        - OS: ...
+        - GPU & VRAM: ...
+        - Driver: ...
+        - AnotherLayer build / commit: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Trace, or Screenshot
+      description: Paste terminal output, `reports/hardware-report.md`, or drag-and-drop a PNG screenshot (remove personal paths if needed).
+      render: text
+    validations:
+      required: true

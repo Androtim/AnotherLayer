@@ -1,0 +1,79 @@
+name: Hardware Verification Report
+description: Share GPU and OS test results from --quick-test, --full-test, or LayerBench v0.4.1
+title: "[Hardware]: "
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing AnotherLayer on your hardware! See [docs/HARDWARE_TESTING.md](https://github.com/Androtim/AnotherLayer/blob/main/docs/HARDWARE_TESTING.md) for a quick step-by-step guide.
+
+        > **Important reminder:** Never upload third-party copyrighted binaries, assets, archives, modified shaders, memory dumps, or encryption/signing keys to GitHub issues.
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model & VRAM
+      description: Include the exact GPU model and VRAM capacity.
+      placeholder: "e.g., NVIDIA GeForce RTX 4070 12 GB / AMD Radeon RX 9070 XT 16 GB / Intel Arc B580 12 GB"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS & Version
+      description: Include your operating system, version/build, and Linux desktop session (Wayland/X11) if applicable.
+      placeholder: "e.g., Windows 11 24H2 / Ubuntu 24.04 (Wayland) / CachyOS Linux"
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: GPU Driver Version
+      description: Include your GPU driver version (and Vulkan version if shown in hardware-report.md).
+      placeholder: "e.g., NVIDIA 572.16 / AMD Adrenalin 26.12.1 / Mesa 25.0 RADV / Intel 32.0.101.9175"
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: AnotherLayer & LayerBench Versions
+      description: Specify the release tag or commit hash you tested.
+      placeholder: "e.g., AnotherLayer Build 2 + LayerBench v0.4.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reports
+    attributes:
+      label: Generated Reports (reports/)
+      description: |
+        Paste the contents or drag-and-drop your generated files from `reports/`:
+        - `reports/hardware-report.md`
+        - `reports/layerbench-report.json`
+        - `reports/gpu-soak.json` (if you ran `--full-test`)
+        - `reports/demo-capture.png` (optional screenshot)
+      placeholder: "Paste reports/hardware-report.md or drag-and-drop your reports/ files here..."
+    validations:
+      required: true
+
+  - type: input
+    id: credit_handle
+    attributes:
+      label: Optional Credit Handle (CREDITS.md)
+      description: If your report is added to the hardware matrix, how would you like to be credited in CREDITS.md?
+      placeholder: "e.g., @your-github-handle (leave blank to stay anonymous)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Notes (Optional)
+      description: Share anything notable (FPS numbers, window behavior, resize behavior, or any errors).
+      placeholder: "Optional notes..."
+    validations:
+      required: false
