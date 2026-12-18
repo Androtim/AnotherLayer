@@ -790,6 +790,7 @@ trait NativeOsWindow {
     fn take_mouse_events(&mut self) -> Vec<(u32, u32, i32, i32)> {
         Vec::new()
     }
+    fn sync_pending_resize(&mut self) {}
     fn request_resize(&mut self, width: u32, height: u32);
     fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError>;
 }
@@ -1600,6 +1601,7 @@ mod os_window {
         title_dirty: bool,
         width: u32,
         height: u32,
+        extent_dirty: bool,
         allow_live_window: bool,
         events: VecDeque<VirtualWindowEvent>,
         keys: [VirtualKeyState; 256],
@@ -1653,6 +1655,7 @@ mod os_window {
                 title_dirty: false,
                 width: width.max(1),
                 height: height.max(1),
+                extent_dirty: false,
                 allow_live_window,
                 events: VecDeque::new(),
                 keys: [VirtualKeyState::default(); 256],
@@ -1700,9 +1703,53 @@ mod os_window {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&hwnd) {
-            entry.width = width;
-            entry.height = height;
+            if entry.width != width || entry.height != height {
+                entry.width = width;
+                entry.height = height;
+                entry.extent_dirty = width > 0 && height > 0;
+            }
         }
+    }
+
+    pub(super) fn take_virtual_hwnd_extent_if_dirty(
+        hwnd: u64,
+        bridge: Option<&Arc<()>>,
+    ) -> Option<(u32, u32)> {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.get_mut(&hwnd)?;
+        // An older swapchain may still poll or present the same HWND after replacement.
+        if bridge.is_some_and(|id| !Arc::ptr_eq(id, &entry.bridge)) {
+            return None;
+        }
+        if entry.width == 0 || entry.height == 0 {
+            return None;
+        }
+        std::mem::take(&mut entry.extent_dirty).then_some((entry.width, entry.height))
+    }
+
+    pub(super) fn attach_headless_hwnd_bridge(hwnd_u64: u64) -> Option<(u64, Arc<()>)> {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.get_mut(&hwnd_u64)?;
+        let bridge = Arc::new(());
+        entry.extent_dirty = false;
+        entry.replace_bridge(bridge.clone());
+        Some((hwnd_u64, bridge))
+    }
+
+    pub(super) fn query_bridge_client_extent(hwnd: u64, bridge: &Arc<()>) -> Option<(u32, u32)> {
+        let map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.get(&hwnd)?;
+        if entry.width == 0 || entry.height == 0 {
+            return Some((0, 0));
+        }
+        (entry.extent_dirty && Arc::ptr_eq(bridge, &entry.bridge))
+            .then_some((entry.width, entry.height))
     }
 
     pub(super) fn post_close_to_virtual_hwnd(hwnd: u64) {
@@ -1859,12 +1906,14 @@ mod os_window {
             }
         }
         if let Some((w, h)) = resized_to {
-            entry.width = w;
-            entry.height = h;
-            entry.events.push_back(VirtualWindowEvent::Resized {
-                width: w,
-                height: h,
-            });
+            if entry.width != w || entry.height != h {
+                entry.width = w;
+                entry.height = h;
+                entry.events.push_back(VirtualWindowEvent::Resized {
+                    width: w,
+                    height: h,
+                });
+            }
         }
         if close_requested {
             entry.events.push_back(VirtualWindowEvent::CloseRequested);
@@ -2214,19 +2263,22 @@ mod os_window {
 
         fn request_resize(&mut self, width: u32, height: u32) {
             let vals = [width.max(64), height.max(64)];
-            unsafe {
-                let _ = (self.fns.configure_window)(
-                    self.conn,
-                    self.window,
-                    XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
-                    vals.as_ptr(),
-                );
-                let _ = (self.fns.flush)(self.conn);
+            if !self.conn.is_null() {
+                unsafe {
+                    let _ = (self.fns.configure_window)(
+                        self.conn,
+                        self.window,
+                        XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
+                        vals.as_ptr(),
+                    );
+                    let _ = (self.fns.flush)(self.conn);
+                }
+                let _ = self.poll_events();
             }
-            let _ = self.poll_events();
+            let changed = self.width != vals[0] || self.height != vals[1];
             self.width = vals[0];
             self.height = vals[1];
-            self.resized = true;
+            self.resized |= changed;
         }
 
         fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
@@ -4304,9 +4356,31 @@ mod os_window {
         }
 
         fn request_resize(&mut self, width: u32, height: u32) {
-            self.state.width = width.max(64);
-            self.state.height = height.max(64);
-            self.state.resized = true;
+            let w = width.max(64);
+            let h = height.max(64);
+            let changed = self.state.width != w || self.state.height != h;
+            self.state.width = w;
+            self.state.height = h;
+            self.state.resized |= changed;
+            if !self.xdg_surface.is_null() && !self.display.is_null() {
+                unsafe {
+                    let mut args = [
+                        WlArgument { i: 0 },
+                        WlArgument { i: 0 },
+                        WlArgument { i: w as i32 },
+                        WlArgument { i: h as i32 },
+                    ];
+                    let _ = (self.state.fns.proxy_marshal_array_flags)(
+                        self.xdg_surface,
+                        3,
+                        ptr::null(),
+                        self.state.xdg_wm_base_ver.max(1),
+                        0,
+                        args.as_mut_ptr(),
+                    );
+                    let _ = (self.state.fns.display_flush)(self.display);
+                }
+            }
         }
 
         fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
@@ -4355,8 +4429,8 @@ mod os_window {
         }
 
         fn client_extent(&self) -> (u32, u32) {
-            if query_win32_client_extent(self.hwnd) == Some((0, 0)) {
-                return (0, 0);
+            if let Some(ext) = query_bridge_client_extent(self.hwnd, &self.bridge) {
+                return ext;
             }
             self.inner.client_extent()
         }
@@ -4374,6 +4448,7 @@ mod os_window {
         }
 
         fn poll_events(&mut self) -> WindowEventSnapshot {
+            self.sync_pending_resize();
             if let Some(new_title) = take_virtual_hwnd_title_if_dirty(self.hwnd, Some(&self.bridge))
             {
                 self.inner.set_title(&new_title);
@@ -4402,6 +4477,12 @@ mod os_window {
                 push_events(entry, &[], ev.resized_to, new_close);
             }
             ev
+        }
+
+        fn sync_pending_resize(&mut self) {
+            if let Some((w, h)) = take_virtual_hwnd_extent_if_dirty(self.hwnd, Some(&self.bridge)) {
+                self.inner.request_resize(w, h);
+            }
         }
 
         fn request_resize(&mut self, width: u32, height: u32) {
@@ -4474,6 +4555,102 @@ mod os_window {
         unregister_virtual_hwnd(hwnd);
         assert_eq!(events, vec![VirtualWindowEvent::CloseRequested]);
         assert_eq!(&*titles.borrow(), &["Current"]);
+    }
+
+    #[test]
+    fn wayland_replaced_bridge_cannot_consume_extent_resize() {
+        use std::{cell::RefCell, rc::Rc};
+
+        struct ResizeTestWindow {
+            extent: (u32, u32),
+            resized: bool,
+            requests: Rc<RefCell<Vec<(u32, u32)>>>,
+        }
+
+        impl ResizeTestWindow {
+            fn new() -> Self {
+                Self {
+                    extent: (640, 360),
+                    resized: false,
+                    requests: Rc::new(RefCell::new(Vec::new())),
+                }
+            }
+        }
+
+        impl NativeOsWindow for ResizeTestWindow {
+            fn platform(&self) -> WsiPlatform {
+                WsiPlatform::LinuxWayland
+            }
+            fn client_extent(&self) -> (u32, u32) {
+                self.extent
+            }
+            fn poll_events(&mut self) -> WindowEventSnapshot {
+                let resized_to = self.resized.then_some(self.extent);
+                self.resized = false;
+                WindowEventSnapshot {
+                    resized_to,
+                    ..Default::default()
+                }
+            }
+            fn request_resize(&mut self, width: u32, height: u32) {
+                let next = (width.max(64), height.max(64));
+                self.requests.borrow_mut().push(next);
+                self.resized |= self.extent != next;
+                self.extent = next;
+            }
+            fn create_vk_surface(&self, _: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
+                unreachable!()
+            }
+        }
+
+        let hwnd = 0xff00_574c_0705;
+        register_virtual_hwnd(hwnd, "Initial", 640, 360, true);
+        let attach = |inner| {
+            let bridge = Arc::new(());
+            virtual_hwnds()
+                .lock()
+                .unwrap()
+                .get_mut(&hwnd)
+                .unwrap()
+                .replace_bridge(bridge.clone());
+            VirtualHwndBridgeWindow {
+                bridge,
+                hwnd,
+                inner: Box::new(inner),
+                close_forwarded: false,
+            }
+        };
+        let old_inner = ResizeTestWindow::new();
+        let old_reqs = old_inner.requests.clone();
+        let mut old = attach(old_inner);
+        let cur_inner = ResizeTestWindow::new();
+        let cur_reqs = cur_inner.requests.clone();
+        let mut current = attach(cur_inner);
+        drain_virtual_hwnd_events(hwnd);
+
+        // Guest SetWindowPos without SWP_NOSIZE marks the extent dirty for the current bridge only.
+        update_virtual_hwnd_extent(hwnd, 800, 450);
+        assert_eq!(old.client_extent(), (640, 360));
+        assert_eq!(current.client_extent(), (800, 450));
+        old.sync_pending_resize();
+        let _ = old.poll_events();
+        drop(old);
+        assert!(old_reqs.borrow().is_empty());
+
+        // Current bridge consumes the guest resize once and does not echo WM_SIZE back to the guest.
+        current.sync_pending_resize();
+        assert_eq!(&*cur_reqs.borrow(), &[(800, 450)]);
+        assert_eq!(current.client_extent(), (800, 450));
+        let _ = current.poll_events();
+        assert!(drain_virtual_hwnd_events(hwnd).is_empty());
+
+        // Minimized 0x0 survival must remain intact without sending 0x0 to request_resize.
+        update_virtual_hwnd_extent(hwnd, 0, 0);
+        assert_eq!(current.client_extent(), (0, 0));
+        current.sync_pending_resize();
+        assert_eq!(&*cur_reqs.borrow(), &[(800, 450)]);
+
+        unregister_virtual_hwnd(hwnd);
     }
 
     impl Drop for VirtualHwndBridgeWindow {
@@ -4602,6 +4779,9 @@ mod os_window {
             let entry = map
                 .get_mut(&hwnd_u64)
                 .filter(|e| Arc::ptr_eq(&e.bridge, &previous))?;
+            if entry.width == width && entry.height == height {
+                entry.extent_dirty = false;
+            }
             entry.replace_bridge(bridge.clone());
         }
         Some(Box::new(VirtualHwndBridgeWindow {
@@ -7778,6 +7958,8 @@ struct LiveSwapchainCleanup {
 /// and clean headless fallback) for DXGI swapchains (`IDXGIFactory4::CreateSwapChainForHwnd`).
 pub struct LiveVkSwapchain {
     native_win: Option<Box<dyn NativeOsWindow>>,
+    #[cfg(target_os = "linux")]
+    headless_hwnd_bridge: Option<(u64, std::sync::Arc<()>)>,
     surface: VkSurfaceKHR,
     surface_fns: Option<WsiSurfaceFns>,
     sc_fns: Option<SwapchainFns>,
@@ -7918,6 +8100,17 @@ impl LiveVkSwapchain {
         if is_headless_fallback {
             native_win = None;
         }
+        #[cfg(target_os = "linux")]
+        let headless_hwnd_bridge = if is_headless_fallback {
+            match &cfg.target {
+                SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd) => {
+                    os_window::attach_headless_hwnd_bridge(*hwnd)
+                }
+                SwapchainSurfaceTarget::ManagedOsOrHeadless { .. } => None,
+            }
+        } else {
+            None
+        };
         let wsi_platform = native_win
             .as_ref()
             .map_or(WsiPlatform::Headless, |w| w.platform());
@@ -7978,6 +8171,8 @@ impl LiveVkSwapchain {
 
         Ok(Self {
             native_win,
+            #[cfg(target_os = "linux")]
+            headless_hwnd_bridge,
             surface,
             surface_fns,
             sc_fns,
@@ -8014,6 +8209,12 @@ impl LiveVkSwapchain {
         if let Some(ref win) = self.native_win {
             win.client_extent()
         } else {
+            #[cfg(target_os = "linux")]
+            if let Some((hwnd, ref bridge)) = self.headless_hwnd_bridge {
+                if let Some(ext) = os_window::query_bridge_client_extent(hwnd, bridge) {
+                    return ext;
+                }
+            }
             (self.logical_w, self.logical_h)
         }
     }
@@ -8083,6 +8284,10 @@ impl LiveVkSwapchain {
         let target_h = height.max(1);
 
         if self.is_headless_fallback {
+            #[cfg(target_os = "linux")]
+            if let Some((hwnd, ref bridge)) = self.headless_hwnd_bridge {
+                let _ = os_window::take_virtual_hwnd_extent_if_dirty(hwnd, Some(bridge));
+            }
             if self.headless_extent == (target_w, target_h) && self.headless_image != VK_NULL_HANDLE
             {
                 self.logical_w = target_w;
@@ -8114,6 +8319,9 @@ impl LiveVkSwapchain {
 
         let sfns = self.surface_fns.as_ref().expect("surface fns");
         let sc_api = self.sc_fns.as_ref().expect("swapchain fns");
+        if let Some(ref mut win) = self.native_win {
+            win.sync_pending_resize();
+        }
         let eff = self
             .native_win
             .as_ref()
@@ -8777,10 +8985,25 @@ impl LiveVkSwapchain {
     ) -> Result<(SwapchainPresentOutcome, Option<CapturedSwapchainRgba8>), AlError> {
         let _ = self.poll_window_events();
         if self.is_headless_fallback {
+            #[cfg(target_os = "linux")]
+            if let Some((hwnd, ref bridge)) = self.headless_hwnd_bridge {
+                if os_window::query_win32_client_extent(hwnd) == Some((0, 0)) {
+                    self.minimized = true;
+                    return Ok((SwapchainPresentOutcome::Minimized, None));
+                }
+                if let Some((w, h)) =
+                    os_window::take_virtual_hwnd_extent_if_dirty(hwnd, Some(bridge))
+                {
+                    let _ = self.resize(vk_dev, w, h)?;
+                }
+            }
             if self.minimized || self.logical_w == 0 || self.logical_h == 0 {
                 return Ok((SwapchainPresentOutcome::Minimized, None));
             }
         } else {
+            if let Some(ref mut win) = self.native_win {
+                win.sync_pending_resize();
+            }
             if self.active_sc.is_none() || self.logical_w == 0 || self.logical_h == 0 {
                 return Ok((SwapchainPresentOutcome::Minimized, None));
             }

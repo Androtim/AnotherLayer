@@ -1748,6 +1748,7 @@ impl GodotBatch3State {
         }
         self.note_window_pos(h, x, y, cx, cy, u_flags);
         if (u_flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
+            al_rhi::update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
             if let Some(wins) = self.windows() {
                 if let Some(rec) = self
                     .attached_recorder

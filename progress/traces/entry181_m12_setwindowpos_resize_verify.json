@@ -1,0 +1,81 @@
+{
+  "entry": 181,
+  "date": "2026-12-18",
+  "milestone": "M12",
+  "issue": 30,
+  "branch": "entry181-m12-setwindowpos-resize-verify",
+  "base_commit": "cc113f9",
+  "title": "SetWindowPos Guest-to-Swapchain Resize Propagation & Entry 178 Slab Parity Check",
+  "summary": "Fixed @Duty188's PR #74 finding where guest SetWindowPos/MoveWindow updated the Win32 virtual HWND size without resizing the Wayland/XCB host window or Vulkan swapchain until an external compositor resize arrived. Added dirty-extent tracking guarded by PR #74's current-bridge Arc ownership check so only the active VirtualHwndBridgeWindow (or Linux headless HWND bridge) consumes pending guest resizes, wired WaylandWindow::request_resize to issue xdg_surface.set_window_geometry + wl_display_flush, kept XcbWindow::request_resize xcb_configure_window + 0x0 minimized survival intact, and suppressed duplicate WM_SIZE echoes back to the guest. Also verified Entry #178 4 MiB slab parity on godot4_m14_wrapup and reported both an AL_SAVE_REF_PNG env collision introduced in Entry #174 and a real frame-60 visual diff concentrated on the Alpha-to-Coverage circular grate.",
+  "changes": [
+    {
+      "area": "crates/al-rhi/src/wsi_presenter.rs",
+      "description": "Added extent_dirty tracking on LinuxVirtualHwndEntry with bridge-ownership-guarded take_virtual_hwnd_extent_if_dirty and query_bridge_client_extent, added NativeOsWindow::sync_pending_resize wired into VirtualHwndBridgeWindow::poll_events, LiveVkSwapchain::resize, and LiveVkSwapchain::present_vk_image (plus Linux headless HWND bridge fallback), issued xdg_surface.set_window_geometry + wl_display_flush in WaylandWindow::request_resize, suppressed duplicate VirtualWindowEvent::Resized echoes when entry extent already matches, and added wayland_replaced_bridge_cannot_consume_extent_resize unit test."
+    },
+    {
+      "area": "crates/al-hle/src/win64_os_ext/godot_batch3.rs",
+      "description": "Forwarded non-SWP_NOSIZE positive SetWindowPos dimensions to al_rhi::update_linux_virtual_hwnd_extent."
+    },
+    {
+      "area": "crates/al-runtime/src/linux64_exec/wsi_swapchain_tests.rs",
+      "description": "Added linux_set_window_pos_and_move_window_propagate_to_swapchain verifying SWP_NOSIZE no-op, SetWindowPos propagation, MoveWindow propagation, 0x0 ignore, and old-swapchain bridge replacement isolation."
+    }
+  ],
+  "windows_verification": {
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "fmt_check": "PASS",
+    "clippy_al_rhi_hle_runtime": "PASS (0 warnings)",
+    "tests": {
+      "al_rhi_wsi_presenter": "12 passed, 0 failed",
+      "al_hle_godot_batch3_and_window": "27 passed, 0 failed",
+      "al_runtime_lib": "63 passed, 0 failed, 1 ignored"
+    },
+    "xtask_policy": "PASS (459 files scanned)",
+    "xtask_devlog_check": "PASS (47 trace files validated)",
+    "godot4_m14_wrapup_entry178_parity_check": {
+      "gpu": "NVIDIA GeForce RTX 4060 Ti",
+      "resolution": "1280x720",
+      "driver": "d3d12",
+      "fixed_fps": 60,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "rows_lost": 0,
+      "live_com_leaked": 1,
+      "al_save_ref_png_env_collision": {
+        "mae_per_255_vs_entry169_native": 3.3269,
+        "psnr_db": 24.85,
+        "ssim_8x8": 0.961270,
+        "cause": "Entry #174 added AL_SAVE_REF_PNG capture to d3d12_com.rs (flush_ref_png_capture), which overwrites the frame-60 Godot viewport PNG on exit with the frame-63 swapchain backbuffer after main.gd already freed ComputePlaque."
+      },
+      "isolated_frame60_viewport_vs_entry169_native": {
+        "artifact": "entry181_godot4_wrapup_al.png",
+        "mae_per_255_vs_entry169_native": 2.6621,
+        "psnr_db": 28.84,
+        "ssim_8x8": 0.982480,
+        "native_recheck_mae_per_255": 0.0424,
+        "native_recheck_psnr_db": 58.26,
+        "grate_roi_mae_per_255": 20.1488,
+        "finding": "Real visual regression > 0.5/255 remains compared to Entry #169/172 (0.1745/255), concentrated on the Alpha-to-Coverage circular grate and its SubViewport reflection; flagged for follow-up without touching out-of-scope memory.rs."
+      }
+    }
+  },
+  "wsl_ubuntu_verification": {
+    "fmt_check": "PASS",
+    "clippy_al_rhi_hle_runtime": "PASS (0 warnings)",
+    "tests": {
+      "al_rhi_lib": "242 passed, 0 failed",
+      "al_rhi_al_gpu_probe": "18 passed, 0 failed",
+      "al_rhi_integration": "3+1+4+... passed (cargo test -p al-rhi exit 0)",
+      "al_rhi_wsi_presenter_shared_cache": "25 passed, 0 failed",
+      "al_hle_lib_single_thread": "453 passed, 0 failed",
+      "al_runtime_lib": "137 passed, 0 failed, 2 ignored",
+      "wslg_wayland_wsi_swapchain_tests": "2 passed, 0 failed (WAYLAND_DISPLAY=wayland-0)",
+      "wslg_xcb_wsi_swapchain_tests": "2 passed, 0 failed (DISPLAY=:0)"
+    },
+    "live_wslg_demo_window": {
+      "wayland": "8 frames presented, 1280x720, headless_fallback=false, clean_shutdown=true",
+      "xcb": "8 frames presented, 1280x720, headless_fallback=false, clean_shutdown=true"
+    }
+  }
+}
