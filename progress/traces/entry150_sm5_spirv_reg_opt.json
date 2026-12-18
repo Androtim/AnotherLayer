@@ -1,0 +1,169 @@
+{
+  "entry": 150,
+  "branch": "entry150-sm5-spirv-reg-opt",
+  "base_commit": "a60a6fc",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti (8188 MiB)",
+  "vulkan_api": "1.4.357",
+  "host_dx_passthrough": false,
+  "summary": "Added basic-block-local SSA register value forwarding, dead-store elimination, lazy per-lane extraction, typed f32/i32 constant emission, bitcast elision, and read-only input/cbuffer/resource load caching in crates/al-shader/src/sm5_spirv.rs, plus ALSC compiler tag bump to m11.150 in cache.rs.",
+  "spirv_size_comparison": {
+    "PS_Scene_HDR": {
+      "sm5_insns": 863,
+      "before": {
+        "spirv_words": 91626,
+        "spirv_bytes": 366504,
+        "spirv_insts": 20023,
+        "op_load": 2030,
+        "op_store": 768,
+        "op_composite_construct": 786,
+        "op_composite_extract": 7820,
+        "op_bitcast": 5709,
+        "op_fnegate": 292
+      },
+      "after": {
+        "spirv_words": 24452,
+        "spirv_bytes": 97808,
+        "spirv_insts": 5234,
+        "op_load": 415,
+        "op_store": 249,
+        "op_composite_construct": 269,
+        "op_composite_extract": 862,
+        "op_bitcast": 685,
+        "op_fnegate": 139
+      },
+      "word_reduction_pct": 73.31
+    },
+    "PS_PostFX": {
+      "sm5_insns": 287,
+      "before": {
+        "spirv_words": 31818,
+        "spirv_bytes": 127272,
+        "spirv_insts": 6940,
+        "op_load": 670,
+        "op_store": 263,
+        "op_composite_extract": 2612,
+        "op_bitcast": 2075
+      },
+      "after": {
+        "spirv_words": 8684,
+        "spirv_bytes": 34736,
+        "spirv_insts": 1844,
+        "op_load": 115,
+        "op_store": 65,
+        "op_composite_extract": 301,
+        "op_bitcast": 296
+      },
+      "word_reduction_pct": 72.71
+    },
+    "VS_Scene_V3": {
+      "sm5_insns": 73,
+      "before": {
+        "spirv_words": 6178,
+        "spirv_bytes": 24712,
+        "spirv_insts": 1328,
+        "op_load": 152,
+        "op_store": 76,
+        "op_composite_extract": 500,
+        "op_bitcast": 216
+      },
+      "after": {
+        "spirv_words": 2282,
+        "spirv_bytes": 9128,
+        "spirv_insts": 491,
+        "op_load": 40,
+        "op_store": 21,
+        "op_composite_extract": 56,
+        "op_bitcast": 43
+      },
+      "word_reduction_pct": 63.06
+    }
+  },
+  "layerbench_4k_heavy": {
+    "native_d3d12_default_80pct": {
+      "avg_fps": 65.82,
+      "gpu_ms": 14.00,
+      "vram_used_mb": 5770
+    },
+    "native_d3d12_vram_target_off": {
+      "avg_fps": 68.33,
+      "gpu_ms": 13.55,
+      "vram_used_mb": 452
+    },
+    "anotherlayer_default_80pct_warm": [
+      {
+        "run": 1,
+        "avg_fps": 54.27,
+        "gpu_ms": 17.34,
+        "vram_used_mb": 5815
+      },
+      {
+        "run": 2,
+        "avg_fps": 55.57,
+        "gpu_ms": 16.55,
+        "vram_used_mb": 5815
+      }
+    ],
+    "anotherlayer_vram_target_off_warm": [
+      {
+        "run": 1,
+        "avg_fps": 57.78,
+        "gpu_ms": 16.06,
+        "vram_used_mb": 500
+      },
+      {
+        "run": 2,
+        "avg_fps": 59.87,
+        "gpu_ms": 15.64,
+        "vram_used_mb": 500
+      }
+    ],
+    "native_vs_al_mae_255": 0.0020,
+    "native_vs_al_psnr_db": 69.95,
+    "checks_passed": 15,
+    "checks_total": 15,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0
+  },
+  "layerbench_full_standard_1080p": {
+    "suites_passed": 9,
+    "suites_total": 9,
+    "checks_passed": 102,
+    "checks_total": 102,
+    "total_ms": 10704.28,
+    "ssim_1080p": 0.9827,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0
+  },
+  "godot4_forward_plus": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0,
+    "capture_sha256": "0b21ef4ca1c29576bce2a603997fef5119499497f974f710cbd84c28df878f72",
+    "native_vk_vs_al_viewport_mae_255": 1.0683,
+    "native_vk_vs_al_capture_mae_255": 1.1069
+  },
+  "wgpu_native_smoke": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "compute_mismatches": 0,
+    "compute_fnv1a64": "0x26fe10f3fdbb9f7e",
+    "render_fnv1a64": "0x8d32a3c03bce25ed"
+  },
+  "sdl3_smoke": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "compute_mismatches": 0,
+    "compute_sha256": "96918c41d7cd6b262a58f6a6ad933e9b8dbe43426e3c02f7382bb29d6b5acbfe",
+    "render_sha256": "db5842ef64e6d1cd62e684eb3e7d7d8bf86dace650401aa75207f9064637b6c9"
+  },
+  "driver_finding": "NVIDIA Vulkan SPIR-V driver already promotes Function-scope OpVariable shadow registers during SPIR-V->SASS compilation, so 4K Heavy GPU ms stays ~15.64 ms (--vram-target off) vs Native 13.55 ms (+2.09 ms). Remaining gap stems from D3D12-on-Vulkan runtime/image-usage overhead (VK_IMAGE_USAGE_STORAGE_BIT / MUTABLE_FORMAT / CONCURRENT sharing mode in memory.rs, render-pass / barrier structure, and WDDM 80% VRAM residency pressure) rather than SM5 Function OpVariable bloat. The optimization cleanly shrinks emitted SPIR-V by 63-73% (3.75x on PS_Scene_HDR) and removes ~88% of OpBitcast and ~89% of OpCompositeExtract instructions."
+}

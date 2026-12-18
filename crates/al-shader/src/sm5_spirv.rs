@@ -1088,6 +1088,176 @@ enum RegValKind {
     S32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedLane {
+    u32_id: Option<u32>,
+    f32_id: Option<u32>,
+    i32_id: Option<u32>,
+    const_bits: Option<u32>,
+}
+
+impl CachedLane {
+    const fn has_any(self) -> bool {
+        self.u32_id.is_some()
+            || self.f32_id.is_some()
+            || self.i32_id.is_some()
+            || self.const_bits.is_some()
+    }
+
+    const fn from_u32(id: u32) -> Self {
+        Self {
+            u32_id: Some(id),
+            f32_id: None,
+            i32_id: None,
+            const_bits: None,
+        }
+    }
+
+    const fn from_f32(id: u32) -> Self {
+        Self {
+            u32_id: None,
+            f32_id: Some(id),
+            i32_id: None,
+            const_bits: None,
+        }
+    }
+
+    const fn from_i32(id: u32) -> Self {
+        Self {
+            u32_id: None,
+            f32_id: None,
+            i32_id: Some(id),
+            const_bits: None,
+        }
+    }
+
+    const fn from_const_bits(bits: u32) -> Self {
+        Self {
+            u32_id: None,
+            f32_id: None,
+            i32_id: None,
+            const_bits: Some(bits),
+        }
+    }
+
+    const fn from_kind_id(kind: RegValKind, id: u32) -> Self {
+        match kind {
+            RegValKind::U32Raw => Self::from_u32(id),
+            RegValKind::F32 => Self::from_f32(id),
+            RegValKind::S32 => Self::from_i32(id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedReg {
+    lanes: [CachedLane; 4],
+    loaded_vec_id: Option<u32>,
+    dirty_mask: u8,
+}
+
+#[derive(Debug, Clone)]
+struct CachedInput {
+    loaded_vec_id: u32,
+    native_kind: RegValKind,
+    native_comp_ty: u32,
+    lanes: [CachedLane; 4],
+}
+
+#[derive(Debug, Clone)]
+struct CachedCb {
+    loaded_vec_id: u32,
+    lanes: [CachedLane; 4],
+}
+
+fn dst_mask(dst: &Sm5Operand) -> u8 {
+    match dst.reg_type {
+        Sm5RegType::Null => 0,
+        Sm5RegType::OutputDepth => 0x1,
+        _ => dst.write_mask & 0xF,
+    }
+}
+
+fn int_coord_mask(dim: Sm5ResDim) -> u8 {
+    match dim {
+        Sm5ResDim::Buffer | Sm5ResDim::Tex1D => 0x1,
+        Sm5ResDim::Tex2D | Sm5ResDim::Tex2DMS | Sm5ResDim::Tex1DArray => 0x3,
+        _ => 0x7,
+    }
+}
+
+fn flush_cached_reg_entry(
+    b: &mut SpvBuilder,
+    body_ops: &mut usize,
+    t_u32: u32,
+    t_v4u32: u32,
+    u32_consts: &mut BTreeMap<u32, u32>,
+    ptr: u32,
+    entry: &mut CachedReg,
+) {
+    let dirty = entry.dirty_mask & 0xF;
+    if dirty == 0 {
+        return;
+    }
+    let mut uvals = [0u32; 4];
+    for (i, lane) in entry.lanes.iter_mut().enumerate() {
+        if let Some(id) = lane.u32_id {
+            uvals[i] = id;
+            continue;
+        }
+        if let Some(bits) = lane.const_bits {
+            let id = if let Some(&cid) = u32_consts.get(&bits) {
+                cid
+            } else {
+                let cid = b.alloc();
+                SpvBuilder::push_inst(&mut b.types_globals, OP_CONSTANT, &[t_u32, cid, bits]);
+                u32_consts.insert(bits, cid);
+                cid
+            };
+            lane.u32_id = Some(id);
+            uvals[i] = id;
+            continue;
+        }
+        if let Some(src) = lane.f32_id.or(lane.i32_id) {
+            let id = b.alloc();
+            SpvBuilder::push_inst(&mut b.body, OP_BITCAST, &[t_u32, id, src]);
+            *body_ops += 1;
+            lane.u32_id = Some(id);
+            uvals[i] = id;
+            continue;
+        }
+        let vec_id = match entry.loaded_vec_id {
+            Some(v) => v,
+            None => {
+                let v = b.alloc();
+                SpvBuilder::push_inst(&mut b.body, OP_LOAD, &[t_v4u32, v, ptr]);
+                *body_ops += 1;
+                entry.loaded_vec_id = Some(v);
+                v
+            }
+        };
+        let id = b.alloc();
+        SpvBuilder::push_inst(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[t_u32, id, vec_id, i as u32],
+        );
+        *body_ops += 1;
+        lane.u32_id = Some(id);
+        uvals[i] = id;
+    }
+    let vec = b.alloc();
+    SpvBuilder::push_inst(
+        &mut b.body,
+        OP_COMPOSITE_CONSTRUCT,
+        &[t_v4u32, vec, uvals[0], uvals[1], uvals[2], uvals[3]],
+    );
+    *body_ops += 1;
+    SpvBuilder::push_inst(&mut b.body, OP_STORE, &[ptr, vec]);
+    *body_ops += 1;
+    entry.dirty_mask = 0;
+}
+
 struct LowerCtx<'a> {
     stage: ShaderStage,
     decls: &'a ProgramDecls,
@@ -1115,6 +1285,7 @@ struct LowerCtx<'a> {
     // Interned constants, pointer & image types
     u32_consts: BTreeMap<u32, u32>,
     i32_consts: BTreeMap<i32, u32>,
+    f32_consts: BTreeMap<u32, u32>,
     ivec_consts: BTreeMap<(u32, [i32; 3]), u32>,
     ptr_types: BTreeMap<(u32, u32), u32>,
     image_types: BTreeMap<(Sm5ResDim, Sm5RetKind, bool), u32>,
@@ -1147,6 +1318,12 @@ struct LowerCtx<'a> {
     r_vars: Vec<u32>,
     o_vars: BTreeMap<u32, u32>,
     o_depth_shadow: Option<u32>,
+    // Basic-block-local register / read-only load caches (flushed & cleared on every CF boundary)
+    r_cache: Vec<CachedReg>,
+    o_cache: BTreeMap<u32, CachedReg>,
+    cb_cache: BTreeMap<((u32, u32), u32), CachedCb>,
+    in_cache: BTreeMap<(u32, u32), CachedInput>,
+    res_load_cache: BTreeMap<u32, u32>,
     cur_terminated: bool,
     body_ops: usize,
 }
@@ -1245,6 +1422,7 @@ impl<'a> LowerCtx<'a> {
             t_sampler,
             u32_consts: BTreeMap::new(),
             i32_consts: BTreeMap::new(),
+            f32_consts: BTreeMap::new(),
             ivec_consts: BTreeMap::new(),
             ptr_types: BTreeMap::new(),
             image_types: BTreeMap::new(),
@@ -1271,6 +1449,11 @@ impl<'a> LowerCtx<'a> {
             r_vars: Vec::new(),
             o_vars: BTreeMap::new(),
             o_depth_shadow: None,
+            r_cache: Vec::new(),
+            o_cache: BTreeMap::new(),
+            cb_cache: BTreeMap::new(),
+            in_cache: BTreeMap::new(),
+            res_load_cache: BTreeMap::new(),
             cur_terminated: false,
             body_ops: 0,
         };
@@ -1398,9 +1581,22 @@ impl<'a> LowerCtx<'a> {
         id
     }
 
+    fn const_f32_bits(&mut self, bits: u32) -> u32 {
+        if let Some(&id) = self.f32_consts.get(&bits) {
+            return id;
+        }
+        let id = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_CONSTANT,
+            &[self.t_f32, id, bits],
+        );
+        self.f32_consts.insert(bits, id);
+        id
+    }
+
     fn const_f32_as_f32(&mut self, val: f32) -> u32 {
-        let cu = self.const_u32(val.to_bits());
-        self.bitcast(self.t_f32, cu)
+        self.const_f32_bits(val.to_bits())
     }
 
     fn ptr_type(&mut self, sc: u32, pointee: u32) -> u32 {
@@ -1973,6 +2169,7 @@ impl<'a> LowerCtx<'a> {
             );
             self.r_vars.push(rv);
         }
+        self.r_cache = vec![CachedReg::default(); self.r_vars.len()];
         let out_keys: Vec<u32> = self.decls.output_regs.keys().copied().collect();
         for reg in out_keys {
             let ov = self.b.alloc();
@@ -2042,28 +2239,187 @@ impl<'a> LowerCtx<'a> {
         self.emit(OP_LOAD, res_ty, &[ptr])
     }
 
-    fn extract_4(&mut self, comp_ty: u32, vec4: u32) -> [u32; 4] {
-        [
-            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 0]),
-            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 1]),
-            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 2]),
-            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 3]),
-        ]
+    fn load_cached_resource(&mut self, res_ty: u32, var_id: u32) -> u32 {
+        if let Some(&id) = self.res_load_cache.get(&var_id) {
+            return id;
+        }
+        let id = self.load(res_ty, var_id);
+        self.res_load_cache.insert(var_id, id);
+        id
     }
 
-    fn load_input_u32x4(&mut self, reg: u32) -> Result<[u32; 4], AlError> {
-        let c0 = self.const_u32(0);
+    fn extract_swizzled_masked(
+        &mut self,
+        comp_ty: u32,
+        vec4: u32,
+        src_op: &Sm5Operand,
+        mask: u8,
+    ) -> [u32; 4] {
+        let mut extracted = [None; 4];
+        let mut out = [0u32; 4];
+        for (i, dst_lane) in out.iter_mut().enumerate() {
+            if (mask & (1 << i)) == 0 {
+                continue;
+            }
+            let sc = if src_op.num_components <= 1 {
+                0usize
+            } else {
+                usize::from(src_op.swizzle[i] & 3)
+            };
+            let id = match extracted[sc] {
+                Some(id) => id,
+                None => {
+                    let id = self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, sc as u32]);
+                    extracted[sc] = Some(id);
+                    id
+                }
+            };
+            *dst_lane = id;
+        }
+        out
+    }
+
+    fn invalidate_reg_cache(&mut self) {
+        for entry in &mut self.r_cache {
+            *entry = CachedReg::default();
+        }
+        self.o_cache.clear();
+        self.cb_cache.clear();
+        self.in_cache.clear();
+        self.res_load_cache.clear();
+    }
+
+    fn flush_and_invalidate_reg_cache(&mut self) {
+        for (idx, entry) in self.r_cache.iter_mut().enumerate() {
+            if entry.dirty_mask != 0 {
+                let ptr = self.r_vars[idx];
+                flush_cached_reg_entry(
+                    &mut self.b,
+                    &mut self.body_ops,
+                    self.t_u32,
+                    self.t_v4u32,
+                    &mut self.u32_consts,
+                    ptr,
+                    entry,
+                );
+            }
+            *entry = CachedReg::default();
+        }
+        for (&reg, entry) in &mut self.o_cache {
+            if entry.dirty_mask != 0 {
+                if let Some(&ptr) = self.o_vars.get(&reg) {
+                    flush_cached_reg_entry(
+                        &mut self.b,
+                        &mut self.body_ops,
+                        self.t_u32,
+                        self.t_v4u32,
+                        &mut self.u32_consts,
+                        ptr,
+                        entry,
+                    );
+                }
+            }
+        }
+        self.o_cache.clear();
+        self.cb_cache.clear();
+        self.in_cache.clear();
+        self.res_load_cache.clear();
+    }
+
+    fn resolve_lane_id(&mut self, lane: &mut CachedLane, kind: RegValKind) -> u32 {
+        match kind {
+            RegValKind::U32Raw => {
+                if let Some(id) = lane.u32_id {
+                    return id;
+                }
+                let id = if let Some(bits) = lane.const_bits {
+                    self.const_u32(bits)
+                } else {
+                    let src = lane
+                        .f32_id
+                        .or(lane.i32_id)
+                        .expect("CachedLane missing source ID");
+                    self.bitcast(self.t_u32, src)
+                };
+                lane.u32_id = Some(id);
+                id
+            }
+            RegValKind::F32 => {
+                if let Some(id) = lane.f32_id {
+                    return id;
+                }
+                let id = if let Some(bits) = lane.const_bits {
+                    self.const_f32_bits(bits)
+                } else {
+                    let src = lane
+                        .u32_id
+                        .or(lane.i32_id)
+                        .expect("CachedLane missing source ID");
+                    self.bitcast(self.t_f32, src)
+                };
+                lane.f32_id = Some(id);
+                id
+            }
+            RegValKind::S32 => {
+                if let Some(id) = lane.i32_id {
+                    return id;
+                }
+                let id = if let Some(bits) = lane.const_bits {
+                    self.const_i32_global(bits as i32)
+                } else {
+                    let src = lane
+                        .u32_id
+                        .or(lane.f32_id)
+                        .expect("CachedLane missing source ID");
+                    self.bitcast(self.t_i32, src)
+                };
+                lane.i32_id = Some(id);
+                id
+            }
+        }
+    }
+
+    fn ensure_input_loaded(&mut self, vtx: u32, reg: u32) -> Result<(), AlError> {
+        if self.in_cache.contains_key(&(vtx, reg)) {
+            return Ok(());
+        }
         if self.stage == ShaderStage::Vertex {
             if let Some((vreg, mask)) = self.decls.uses_vertex_id {
                 if vreg == reg {
                     if let Some(vid_var) = self.in_vertex_id {
                         let v = self.load(self.t_u32, vid_var);
-                        return Ok([
-                            if (mask & 1) != 0 { v } else { c0 },
-                            if (mask & 2) != 0 { v } else { c0 },
-                            if (mask & 4) != 0 { v } else { c0 },
-                            if (mask & 8) != 0 { v } else { c0 },
-                        ]);
+                        let lanes = [
+                            if (mask & 1) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                            if (mask & 2) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                            if (mask & 4) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                            if (mask & 8) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                        ];
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::U32Raw,
+                                native_comp_ty: self.t_u32,
+                                lanes,
+                            },
+                        );
+                        return Ok(());
                     }
                 }
             }
@@ -2071,87 +2427,149 @@ impl<'a> LowerCtx<'a> {
                 if ireg == reg {
                     if let Some(iid_var) = self.in_instance_id {
                         let v = self.load(self.t_u32, iid_var);
-                        return Ok([
-                            if (mask & 1) != 0 { v } else { c0 },
-                            if (mask & 2) != 0 { v } else { c0 },
-                            if (mask & 4) != 0 { v } else { c0 },
-                            if (mask & 8) != 0 { v } else { c0 },
-                        ]);
+                        let lanes = [
+                            if (mask & 1) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                            if (mask & 2) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                            if (mask & 4) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                            if (mask & 8) != 0 {
+                                CachedLane::from_u32(v)
+                            } else {
+                                CachedLane::from_const_bits(0)
+                            },
+                        ];
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::U32Raw,
+                                native_comp_ty: self.t_u32,
+                                lanes,
+                            },
+                        );
+                        return Ok(());
                     }
                 }
             }
         }
+
         if self.stage == ShaderStage::Geometry {
-            return self.load_gs_input_u32x4(0, reg);
+            let c0 = self.const_u32(0);
+            let c_vtx = self.const_u32(vtx);
+            if self
+                .decls
+                .input_regs
+                .get(&reg)
+                .is_some_and(|i| i.is_sys_pos)
+            {
+                if let Some(pos_var) = self.in_pos_var {
+                    let ptr_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
+                    let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[pos_var, c_vtx, c0]);
+                    let fv = self.load(self.t_v4f32, elem);
+                    self.in_cache.insert(
+                        (vtx, reg),
+                        CachedInput {
+                            loaded_vec_id: fv,
+                            native_kind: RegValKind::F32,
+                            native_comp_ty: self.t_f32,
+                            lanes: [CachedLane::default(); 4],
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some(&(loc_var, comp_ty)) = self.in_loc_vars.get(&reg) {
+                let (vec_ty, comp_scalar_ty, native_kind) = match comp_ty {
+                    1 => (self.t_v4u32, self.t_u32, RegValKind::U32Raw),
+                    2 => (self.t_v4i32, self.t_i32, RegValKind::S32),
+                    _ => (self.t_v4f32, self.t_f32, RegValKind::F32),
+                };
+                let ptr_v4 = self.ptr_type(SC_INPUT, vec_ty);
+                let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[loc_var, c_vtx]);
+                let vec_id = self.load(vec_ty, elem);
+                self.in_cache.insert(
+                    (vtx, reg),
+                    CachedInput {
+                        loaded_vec_id: vec_id,
+                        native_kind,
+                        native_comp_ty: comp_scalar_ty,
+                        lanes: [CachedLane::default(); 4],
+                    },
+                );
+                return Ok(());
+            }
+            self.in_cache.insert(
+                (vtx, reg),
+                CachedInput {
+                    loaded_vec_id: 0,
+                    native_kind: RegValKind::U32Raw,
+                    native_comp_ty: self.t_u32,
+                    lanes: [CachedLane::from_const_bits(0); 4],
+                },
+            );
+            return Ok(());
         }
+
         if let Some(&(loc_var, comp_ty)) = self.in_loc_vars.get(&reg) {
-            let uv = match comp_ty {
-                1 => self.load(self.t_v4u32, loc_var),
-                2 => {
-                    let iv = self.load(self.t_v4i32, loc_var);
-                    self.bitcast(self.t_v4u32, iv)
-                }
-                _ => {
-                    let fv = self.load(self.t_v4f32, loc_var);
-                    self.bitcast(self.t_v4u32, fv)
-                }
+            let (vec_ty, comp_scalar_ty, native_kind) = match comp_ty {
+                1 => (self.t_v4u32, self.t_u32, RegValKind::U32Raw),
+                2 => (self.t_v4i32, self.t_i32, RegValKind::S32),
+                _ => (self.t_v4f32, self.t_f32, RegValKind::F32),
             };
-            return Ok(self.extract_4(self.t_u32, uv));
+            let vec_id = self.load(vec_ty, loc_var);
+            self.in_cache.insert(
+                (vtx, reg),
+                CachedInput {
+                    loaded_vec_id: vec_id,
+                    native_kind,
+                    native_comp_ty: comp_scalar_ty,
+                    lanes: [CachedLane::default(); 4],
+                },
+            );
+            return Ok(());
         }
+
         if self.stage == ShaderStage::Fragment && reg == 0 {
             if let Some(pos_var) = self.in_pos_var {
                 let fv = self.load(self.t_v4f32, pos_var);
-                let uv = self.bitcast(self.t_v4u32, fv);
-                return Ok(self.extract_4(self.t_u32, uv));
+                self.in_cache.insert(
+                    (vtx, reg),
+                    CachedInput {
+                        loaded_vec_id: fv,
+                        native_kind: RegValKind::F32,
+                        native_comp_ty: self.t_f32,
+                        lanes: [CachedLane::default(); 4],
+                    },
+                );
+                return Ok(());
             }
         }
-        Ok([c0; 4])
+
+        self.in_cache.insert(
+            (vtx, reg),
+            CachedInput {
+                loaded_vec_id: 0,
+                native_kind: RegValKind::U32Raw,
+                native_comp_ty: self.t_u32,
+                lanes: [CachedLane::from_const_bits(0); 4],
+            },
+        );
+        Ok(())
     }
 
-    fn load_gs_input_u32x4(&mut self, vtx: u32, reg: u32) -> Result<[u32; 4], AlError> {
-        let c0 = self.const_u32(0);
-        let c_vtx = self.const_u32(vtx);
-        if self
-            .decls
-            .input_regs
-            .get(&reg)
-            .is_some_and(|i| i.is_sys_pos)
-        {
-            if let Some(pos_var) = self.in_pos_var {
-                let ptr_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
-                let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[pos_var, c_vtx, c0]);
-                let fv = self.load(self.t_v4f32, elem);
-                let uv = self.bitcast(self.t_v4u32, fv);
-                return Ok(self.extract_4(self.t_u32, uv));
-            }
-        }
-        if let Some(&(loc_var, comp_ty)) = self.in_loc_vars.get(&reg) {
-            let vec_ty = match comp_ty {
-                1 => self.t_v4u32,
-                2 => self.t_v4i32,
-                _ => self.t_v4f32,
-            };
-            let ptr_v4 = self.ptr_type(SC_INPUT, vec_ty);
-            let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[loc_var, c_vtx]);
-            let uv = match comp_ty {
-                1 => self.load(self.t_v4u32, elem),
-                2 => {
-                    let iv = self.load(self.t_v4i32, elem);
-                    self.bitcast(self.t_v4u32, iv)
-                }
-                _ => {
-                    let fv = self.load(self.t_v4f32, elem);
-                    self.bitcast(self.t_v4u32, fv)
-                }
-            };
-            return Ok(self.extract_4(self.t_u32, uv));
-        }
-        Ok([c0; 4])
-    }
-
-    fn eval_src_raw_u32x4(&mut self, op: &Sm5Operand) -> Result<[u32; 4], AlError> {
-        let c0 = self.const_u32(0);
-        let raw: [u32; 4] = match op.reg_type {
+    fn read_src_comp_lane(&mut self, op: &Sm5Operand, comp: usize) -> Result<CachedLane, AlError> {
+        match op.reg_type {
             Sm5RegType::Temp => {
                 let idx = op.indices.first().copied().unwrap_or(0) as usize;
                 let ptr = *self.r_vars.get(idx).ok_or_else(|| {
@@ -2160,131 +2578,279 @@ impl<'a> LowerCtx<'a> {
                         format!("temp register r{idx} out of bounds"),
                     )
                 })?;
-                let v = self.load(self.t_v4u32, ptr);
-                self.extract_4(self.t_u32, v)
-            }
-            Sm5RegType::Input => {
-                if self.stage == ShaderStage::Geometry && op.indices.len() >= 2 {
-                    self.load_gs_input_u32x4(op.indices[0], op.indices[1])?
-                } else {
-                    let reg = op.indices.first().copied().unwrap_or(0);
-                    self.load_input_u32x4(reg)?
+                if self.r_cache[idx].lanes[comp].has_any() {
+                    return Ok(self.r_cache[idx].lanes[comp]);
                 }
+                let vec_id = match self.r_cache[idx].loaded_vec_id {
+                    Some(v) => v,
+                    None => {
+                        let v = self.load(self.t_v4u32, ptr);
+                        self.r_cache[idx].loaded_vec_id = Some(v);
+                        v
+                    }
+                };
+                let elem = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[vec_id, comp as u32]);
+                let lane = CachedLane::from_u32(elem);
+                self.r_cache[idx].lanes[comp] = lane;
+                Ok(lane)
             }
             Sm5RegType::Output => {
                 let reg = op.indices.first().copied().unwrap_or(0);
-                if let Some(&ptr) = self.o_vars.get(&reg) {
-                    let v = self.load(self.t_v4u32, ptr);
-                    self.extract_4(self.t_u32, v)
-                } else {
-                    [c0; 4]
+                let Some(&ptr) = self.o_vars.get(&reg) else {
+                    return Ok(CachedLane::from_const_bits(0));
+                };
+                if let Some(entry) = self.o_cache.get(&reg) {
+                    if entry.lanes[comp].has_any() {
+                        return Ok(entry.lanes[comp]);
+                    }
                 }
+                let loaded_opt = self.o_cache.get(&reg).and_then(|e| e.loaded_vec_id);
+                let vec_id = match loaded_opt {
+                    Some(v) => v,
+                    None => {
+                        let v = self.load(self.t_v4u32, ptr);
+                        self.o_cache.entry(reg).or_default().loaded_vec_id = Some(v);
+                        v
+                    }
+                };
+                let elem = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[vec_id, comp as u32]);
+                let lane = CachedLane::from_u32(elem);
+                self.o_cache.entry(reg).or_default().lanes[comp] = lane;
+                Ok(lane)
             }
-            Sm5RegType::Immediate32 => [
-                self.const_u32(op.imm32[0]),
-                self.const_u32(op.imm32[1]),
-                self.const_u32(op.imm32[2]),
-                self.const_u32(op.imm32[3]),
-            ],
+            Sm5RegType::Immediate32 => Ok(CachedLane::from_const_bits(op.imm32[comp])),
+            Sm5RegType::Input => {
+                let (vtx, reg) = if self.stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                    (op.indices[0], op.indices[1])
+                } else {
+                    (0, op.indices.first().copied().unwrap_or(0))
+                };
+                self.ensure_input_loaded(vtx, reg)?;
+                let (loaded_vec_id, native_kind, native_comp_ty, existing) = {
+                    let cached = self.in_cache.get(&(vtx, reg)).unwrap();
+                    (
+                        cached.loaded_vec_id,
+                        cached.native_kind,
+                        cached.native_comp_ty,
+                        cached.lanes[comp],
+                    )
+                };
+                if existing.has_any() {
+                    return Ok(existing);
+                }
+                let elem = self.emit(
+                    OP_COMPOSITE_EXTRACT,
+                    native_comp_ty,
+                    &[loaded_vec_id, comp as u32],
+                );
+                let lane = CachedLane::from_kind_id(native_kind, elem);
+                self.in_cache.get_mut(&(vtx, reg)).unwrap().lanes[comp] = lane;
+                Ok(lane)
+            }
             Sm5RegType::ConstantBuffer => {
                 let (key, vec_idx) = self.resolve_cb_key(op);
-                let (cb_var, ptr_elem) = *self.cb_vars.get(&key).ok_or_else(|| {
-                    AlError::parse(
-                        "shader::dxbc",
-                        format!("undeclared constant buffer cb{} (space {})", key.1, key.0),
-                    )
-                })?;
-                let ci = self.const_u32(vec_idx);
-                let ptr = self.emit(OP_ACCESS_CHAIN, ptr_elem, &[cb_var, c0, ci]);
-                let v = self.load(self.t_v4u32, ptr);
-                self.extract_4(self.t_u32, v)
+                if !self.cb_cache.contains_key(&(key, vec_idx)) {
+                    let (cb_var, ptr_elem) = *self.cb_vars.get(&key).ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxbc",
+                            format!("undeclared constant buffer cb{} (space {})", key.1, key.0),
+                        )
+                    })?;
+                    let c0 = self.const_u32(0);
+                    let ci = self.const_u32(vec_idx);
+                    let ptr = self.emit(OP_ACCESS_CHAIN, ptr_elem, &[cb_var, c0, ci]);
+                    let v = self.load(self.t_v4u32, ptr);
+                    self.cb_cache.insert(
+                        (key, vec_idx),
+                        CachedCb {
+                            loaded_vec_id: v,
+                            lanes: [CachedLane::default(); 4],
+                        },
+                    );
+                }
+                let (loaded_vec_id, existing) = {
+                    let cached = self.cb_cache.get(&(key, vec_idx)).unwrap();
+                    (cached.loaded_vec_id, cached.lanes[comp])
+                };
+                if existing.has_any() {
+                    return Ok(existing);
+                }
+                let elem = self.emit(
+                    OP_COMPOSITE_EXTRACT,
+                    self.t_u32,
+                    &[loaded_vec_id, comp as u32],
+                );
+                let lane = CachedLane::from_u32(elem);
+                self.cb_cache.get_mut(&(key, vec_idx)).unwrap().lanes[comp] = lane;
+                Ok(lane)
             }
             Sm5RegType::ThreadId => {
-                let v = self.load(self.t_v3u32, self.in_global_id.unwrap());
-                [
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 0]),
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 1]),
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 2]),
-                    c0,
-                ]
+                if comp >= 3 {
+                    return Ok(CachedLane::from_const_bits(0));
+                }
+                let var = self.in_global_id.unwrap();
+                let v = self.load_cached_resource(self.t_v3u32, var);
+                Ok(CachedLane::from_u32(self.emit(
+                    OP_COMPOSITE_EXTRACT,
+                    self.t_u32,
+                    &[v, comp as u32],
+                )))
             }
             Sm5RegType::ThreadGroupId => {
-                let v = self.load(self.t_v3u32, self.in_group_id.unwrap());
-                [
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 0]),
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 1]),
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 2]),
-                    c0,
-                ]
+                if comp >= 3 {
+                    return Ok(CachedLane::from_const_bits(0));
+                }
+                let var = self.in_group_id.unwrap();
+                let v = self.load_cached_resource(self.t_v3u32, var);
+                Ok(CachedLane::from_u32(self.emit(
+                    OP_COMPOSITE_EXTRACT,
+                    self.t_u32,
+                    &[v, comp as u32],
+                )))
             }
             Sm5RegType::ThreadIdInGroup => {
-                let v = self.load(self.t_v3u32, self.in_local_id.unwrap());
-                [
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 0]),
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 1]),
-                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 2]),
-                    c0,
-                ]
+                if comp >= 3 {
+                    return Ok(CachedLane::from_const_bits(0));
+                }
+                let var = self.in_local_id.unwrap();
+                let v = self.load_cached_resource(self.t_v3u32, var);
+                Ok(CachedLane::from_u32(self.emit(
+                    OP_COMPOSITE_EXTRACT,
+                    self.t_u32,
+                    &[v, comp as u32],
+                )))
             }
             Sm5RegType::ThreadIdInGroupFlattened => {
-                let x = self.load(self.t_u32, self.in_local_index.unwrap());
-                [x, x, x, x]
+                let var = self.in_local_index.unwrap();
+                Ok(CachedLane::from_u32(
+                    self.load_cached_resource(self.t_u32, var),
+                ))
             }
             Sm5RegType::GsInstanceId => {
                 let var = self
                     .in_gs_instance_id
                     .ok_or_else(|| AlError::parse("shader::dxbc", "missing vGSInstanceID input"))?;
-                [self.load(self.t_u32, var); 4]
+                Ok(CachedLane::from_u32(
+                    self.load_cached_resource(self.t_u32, var),
+                ))
             }
-            other => {
-                return Err(AlError::parse(
-                    "shader::dxbc",
-                    format!("unsupported SM5 source register type {other:?}"),
-                ));
-            }
-        };
-
-        if op.num_components <= 1 {
-            Ok([raw[0]; 4])
-        } else {
-            Ok([
-                raw[usize::from(op.swizzle[0] & 3)],
-                raw[usize::from(op.swizzle[1] & 3)],
-                raw[usize::from(op.swizzle[2] & 3)],
-                raw[usize::from(op.swizzle[3] & 3)],
-            ])
+            other => Err(AlError::parse(
+                "shader::dxbc",
+                format!("unsupported SM5 source register type {other:?}"),
+            )),
         }
     }
 
-    fn eval_src(&mut self, op: &Sm5Operand, kind: RegValKind) -> Result<[u32; 4], AlError> {
-        let raw = self.eval_src_raw_u32x4(op)?;
+    fn write_back_src_lane_cache(&mut self, op: &Sm5Operand, comp: usize, lane: CachedLane) {
+        match op.reg_type {
+            Sm5RegType::Temp => {
+                let idx = op.indices.first().copied().unwrap_or(0) as usize;
+                if let Some(entry) = self.r_cache.get_mut(idx) {
+                    entry.lanes[comp] = lane;
+                }
+            }
+            Sm5RegType::Output => {
+                let reg = op.indices.first().copied().unwrap_or(0);
+                if let Some(entry) = self.o_cache.get_mut(&reg) {
+                    entry.lanes[comp] = lane;
+                }
+            }
+            Sm5RegType::Input => {
+                let (vtx, reg) = if self.stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                    (op.indices[0], op.indices[1])
+                } else {
+                    (0, op.indices.first().copied().unwrap_or(0))
+                };
+                if let Some(entry) = self.in_cache.get_mut(&(vtx, reg)) {
+                    entry.lanes[comp] = lane;
+                }
+            }
+            Sm5RegType::ConstantBuffer => {
+                let key = self.resolve_cb_key(op);
+                if let Some(entry) = self.cb_cache.get_mut(&key) {
+                    entry.lanes[comp] = lane;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_src_lanes(
+        &mut self,
+        op: &Sm5Operand,
+        lane_mask: u8,
+    ) -> Result<[CachedLane; 4], AlError> {
+        let mut by_comp: [Option<CachedLane>; 4] = [None; 4];
+        let mut out = [CachedLane::default(); 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            if (lane_mask & (1 << i)) == 0 {
+                continue;
+            }
+            let comp = if op.num_components <= 1 {
+                0usize
+            } else {
+                usize::from(op.swizzle[i] & 3)
+            };
+            let lane = match by_comp[comp] {
+                Some(l) => l,
+                None => {
+                    let l = self.read_src_comp_lane(op, comp)?;
+                    by_comp[comp] = Some(l);
+                    l
+                }
+            };
+            *slot = lane;
+        }
+        Ok(out)
+    }
+
+    fn eval_src_masked(
+        &mut self,
+        op: &Sm5Operand,
+        kind: RegValKind,
+        lane_mask: u8,
+    ) -> Result<[u32; 4], AlError> {
+        if (lane_mask & 0xF) == 0 {
+            return Ok([0u32; 4]);
+        }
         let effective_kind = if kind == RegValKind::U32Raw && (op.abs || op.negate) {
             RegValKind::F32
         } else {
             kind
         };
+        let mut by_comp: [Option<u32>; 4] = [None; 4];
         let mut out = [0u32; 4];
-        match effective_kind {
-            RegValKind::U32Raw => return Ok(raw),
-            RegValKind::F32 => {
-                for i in 0..4 {
-                    let mut v = self.bitcast(self.t_f32, raw[i]);
+        for (i, dst_lane) in out.iter_mut().enumerate() {
+            if (lane_mask & (1 << i)) == 0 {
+                continue;
+            }
+            let comp = if op.num_components <= 1 {
+                0usize
+            } else {
+                usize::from(op.swizzle[i] & 3)
+            };
+            if let Some(cached_id) = by_comp[comp] {
+                *dst_lane = cached_id;
+                continue;
+            }
+            let mut lane = self.read_src_comp_lane(op, comp)?;
+            let mut v = self.resolve_lane_id(&mut lane, effective_kind);
+            self.write_back_src_lane_cache(op, comp, lane);
+
+            match effective_kind {
+                RegValKind::U32Raw => {}
+                RegValKind::F32 => {
                     if op.abs {
                         v = self.glsl(GLSL_F_ABS, self.t_f32, &[v]);
                     }
                     if op.negate {
                         v = self.emit(OP_F_NEGATE, self.t_f32, &[v]);
                     }
-                    out[i] = if kind == RegValKind::U32Raw {
-                        self.bitcast(self.t_u32, v)
-                    } else {
-                        v
-                    };
+                    if kind == RegValKind::U32Raw {
+                        v = self.bitcast(self.t_u32, v);
+                    }
                 }
-            }
-            RegValKind::S32 => {
-                for i in 0..4 {
-                    let mut v = self.bitcast(self.t_i32, raw[i]);
+                RegValKind::S32 => {
                     if op.abs {
                         let c0 = self.const_u32(0);
                         let zero_i = self.bitcast(self.t_i32, c0);
@@ -2295,11 +2861,67 @@ impl<'a> LowerCtx<'a> {
                     if op.negate {
                         v = self.emit(OP_S_NEGATE, self.t_i32, &[v]);
                     }
-                    out[i] = v;
                 }
             }
+            by_comp[comp] = Some(v);
+            *dst_lane = v;
         }
         Ok(out)
+    }
+
+    fn write_dst_lanes(&mut self, dst: &Sm5Operand, lanes: [CachedLane; 4]) -> Result<(), AlError> {
+        let mask = dst_mask(dst);
+        if mask == 0 {
+            return Ok(());
+        }
+        if dst.reg_type == Sm5RegType::OutputDepth {
+            if let Some(dv) = self.o_depth_shadow {
+                let mut l0 = lanes[0];
+                let u0 = self.resolve_lane_id(&mut l0, RegValKind::U32Raw);
+                self.emit_void(OP_STORE, &[dv, u0]);
+            }
+            return Ok(());
+        }
+        match dst.reg_type {
+            Sm5RegType::Temp => {
+                let idx = dst.indices.first().copied().unwrap_or(0) as usize;
+                if idx >= self.r_vars.len() {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        format!("temp dst r{idx} out of bounds"),
+                    ));
+                }
+                let entry = &mut self.r_cache[idx];
+                for (i, &lane) in lanes.iter().enumerate() {
+                    if (mask & (1 << i)) != 0 {
+                        entry.lanes[i] = lane;
+                    }
+                }
+                entry.dirty_mask |= mask;
+                Ok(())
+            }
+            Sm5RegType::Output => {
+                let reg = dst.indices.first().copied().unwrap_or(0);
+                if !self.o_vars.contains_key(&reg) {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        format!("undeclared output o{reg}"),
+                    ));
+                }
+                let entry = self.o_cache.entry(reg).or_default();
+                for (i, &lane) in lanes.iter().enumerate() {
+                    if (mask & (1 << i)) != 0 {
+                        entry.lanes[i] = lane;
+                    }
+                }
+                entry.dirty_mask |= mask;
+                Ok(())
+            }
+            other => Err(AlError::parse(
+                "shader::dxbc",
+                format!("unsupported SM5 destination register type {other:?}"),
+            )),
+        }
     }
 
     fn write_dst(
@@ -2309,15 +2931,11 @@ impl<'a> LowerCtx<'a> {
         val_kind: RegValKind,
         saturate: bool,
     ) -> Result<(), AlError> {
-        if dst.reg_type == Sm5RegType::Null {
-            return Ok(());
-        }
-        let mask = dst.write_mask & 0xF;
+        let mask = dst_mask(dst);
         if mask == 0 {
             return Ok(());
         }
-
-        let mut uvals = [0u32; 4];
+        let mut lanes = [CachedLane::default(); 4];
         let (f0, f1) = if saturate {
             (self.const_f32_as_f32(0.0), self.const_f32_as_f32(1.0))
         } else {
@@ -2327,14 +2945,14 @@ impl<'a> LowerCtx<'a> {
             if (mask & (1 << i)) == 0 {
                 continue;
             }
-            let raw_u = match val_kind {
+            lanes[i] = match val_kind {
                 RegValKind::U32Raw => {
                     if saturate {
                         let f = self.bitcast(self.t_f32, vals[i]);
                         let cl = self.glsl(GLSL_N_CLAMP, self.t_f32, &[f, f0, f1]);
-                        self.bitcast(self.t_u32, cl)
+                        CachedLane::from_f32(cl)
                     } else {
-                        vals[i]
+                        CachedLane::from_u32(vals[i])
                     }
                 }
                 RegValKind::F32 => {
@@ -2343,60 +2961,16 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         vals[i]
                     };
-                    self.bitcast(self.t_u32, f)
+                    CachedLane::from_f32(f)
                 }
-                RegValKind::S32 => self.bitcast(self.t_u32, vals[i]),
+                RegValKind::S32 => CachedLane::from_i32(vals[i]),
             };
-            uvals[i] = raw_u;
         }
-
-        if dst.reg_type == Sm5RegType::OutputDepth {
-            if let Some(dv) = self.o_depth_shadow {
-                self.emit_void(OP_STORE, &[dv, uvals[0]]);
-            }
-            return Ok(());
-        }
-
-        let ptr = match dst.reg_type {
-            Sm5RegType::Temp => {
-                let idx = dst.indices.first().copied().unwrap_or(0) as usize;
-                *self.r_vars.get(idx).ok_or_else(|| {
-                    AlError::parse("shader::dxbc", format!("temp dst r{idx} out of bounds"))
-                })?
-            }
-            Sm5RegType::Output => {
-                let reg = dst.indices.first().copied().unwrap_or(0);
-                *self.o_vars.get(&reg).ok_or_else(|| {
-                    AlError::parse("shader::dxbc", format!("undeclared output o{reg}"))
-                })?
-            }
-            other => {
-                return Err(AlError::parse(
-                    "shader::dxbc",
-                    format!("unsupported SM5 destination register type {other:?}"),
-                ));
-            }
-        };
-
-        let merged = if mask == 0xF {
-            uvals
-        } else {
-            let prev = self.load(self.t_v4u32, ptr);
-            let prev_c = self.extract_4(self.t_u32, prev);
-            [
-                if (mask & 1) != 0 { uvals[0] } else { prev_c[0] },
-                if (mask & 2) != 0 { uvals[1] } else { prev_c[1] },
-                if (mask & 4) != 0 { uvals[2] } else { prev_c[2] },
-                if (mask & 8) != 0 { uvals[3] } else { prev_c[3] },
-            ]
-        };
-        let vec = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4u32, &merged);
-        self.emit_void(OP_STORE, &[ptr, vec]);
-        Ok(())
+        self.write_dst_lanes(dst, lanes)
     }
 
     fn eval_bool_cond(&mut self, op: &Sm5Operand, test_nz: bool) -> Result<u32, AlError> {
-        let raw = self.eval_src_raw_u32x4(op)?[0];
+        let raw = self.eval_src_masked(op, RegValKind::U32Raw, 0x1)?[0];
         let c0 = self.const_u32(0);
         Ok(self.emit(
             if test_nz { OP_I_NOT_EQUAL } else { OP_I_EQUAL },
@@ -2468,7 +3042,10 @@ impl<'a> LowerCtx<'a> {
                         _ => return Err(AlError::parse("shader::dxbc", "malformed SM5 `else`")),
                     };
                     if !self.cur_terminated {
+                        self.flush_and_invalidate_reg_cache();
                         self.emit_void(OP_BRANCH, &[merge_lbl]);
+                    } else {
+                        self.invalidate_reg_cache();
                     }
                     self.emit_void(OP_LABEL, &[else_lbl]);
                     self.cur_terminated = false;
@@ -2494,7 +3071,10 @@ impl<'a> LowerCtx<'a> {
                         }
                     };
                     if !self.cur_terminated {
+                        self.flush_and_invalidate_reg_cache();
                         self.emit_void(OP_BRANCH, &[merge_lbl]);
+                    } else {
+                        self.invalidate_reg_cache();
                     }
                     if !seen_else {
                         // `else_or_merge_lbl` was already equal to `merge_lbl` when there was no `else`?
@@ -2527,7 +3107,10 @@ impl<'a> LowerCtx<'a> {
                         }
                     };
                     if !self.cur_terminated {
+                        self.flush_and_invalidate_reg_cache();
                         self.emit_void(OP_BRANCH, &[continue_lbl]);
+                    } else {
+                        self.invalidate_reg_cache();
                     }
                     self.emit_void(OP_LABEL, &[continue_lbl]);
                     self.emit_void(OP_BRANCH, &[header_lbl]);
@@ -2550,8 +3133,9 @@ impl<'a> LowerCtx<'a> {
 
         if !self.cur_terminated {
             if self.stage != ShaderStage::Geometry {
-                self.emit_epilogue_writes()?;
+                self.emit_epilogue_writes(true)?;
             }
+            self.invalidate_reg_cache();
             self.emit_void(OP_RETURN, &[]);
         }
         self.emit_void(OP_FUNCTION_END, &[]);
@@ -2575,6 +3159,7 @@ impl<'a> LowerCtx<'a> {
                     AlError::parse("shader::dxbc", "SM5 `if` missing condition operand")
                 })?;
                 let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                self.flush_and_invalidate_reg_cache();
                 let then_lbl = self.b.alloc();
                 let else_lbl = self.b.alloc();
                 let merge_lbl = self.b.alloc();
@@ -2589,6 +3174,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             Sm5Opcode::Loop => {
+                self.flush_and_invalidate_reg_cache();
                 let header_lbl = self.b.alloc();
                 let body_lbl = self.b.alloc();
                 let continue_lbl = self.b.alloc();
@@ -2614,6 +3200,7 @@ impl<'a> LowerCtx<'a> {
                         _ => None,
                     })
                     .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `break` outside loop"))?;
+                self.flush_and_invalidate_reg_cache();
                 self.emit_void(OP_BRANCH, &[loop_merge]);
                 self.cur_terminated = true;
             }
@@ -2631,6 +3218,7 @@ impl<'a> LowerCtx<'a> {
                     AlError::parse("shader::dxbc", "SM5 `breakc` missing operand")
                 })?;
                 let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                self.flush_and_invalidate_reg_cache();
                 let break_lbl = self.b.alloc();
                 let fallthrough_lbl = self.b.alloc();
                 self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
@@ -2649,6 +3237,7 @@ impl<'a> LowerCtx<'a> {
                         _ => None,
                     })
                     .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `continue` outside loop"))?;
+                self.flush_and_invalidate_reg_cache();
                 self.emit_void(OP_BRANCH, &[loop_cont]);
                 self.cur_terminated = true;
             }
@@ -2668,6 +3257,7 @@ impl<'a> LowerCtx<'a> {
                     AlError::parse("shader::dxbc", "SM5 `continuec` missing operand")
                 })?;
                 let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                self.flush_and_invalidate_reg_cache();
                 let cont_lbl = self.b.alloc();
                 let fallthrough_lbl = self.b.alloc();
                 self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
@@ -2682,6 +3272,7 @@ impl<'a> LowerCtx<'a> {
                     AlError::parse("shader::dxbc", "SM5 `discard` missing operand")
                 })?;
                 let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                self.flush_and_invalidate_reg_cache();
                 let kill_lbl = self.b.alloc();
                 let fallthrough_lbl = self.b.alloc();
                 self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
@@ -2695,14 +3286,16 @@ impl<'a> LowerCtx<'a> {
                 // Emit epilogue writes and `OpReturn` directly so early returns inside
                 // `if`/`loop` remain valid structured SPIR-V without jumping past merges.
                 if self.stage != ShaderStage::Geometry {
-                    self.emit_epilogue_writes()?;
+                    self.emit_epilogue_writes(true)?;
                 }
+                self.invalidate_reg_cache();
                 self.emit_void(OP_RETURN, &[]);
                 self.cur_terminated = true;
             }
 
             Sm5Opcode::Emit | Sm5Opcode::EmitStream => {
-                self.emit_epilogue_writes()?;
+                self.flush_and_invalidate_reg_cache();
+                self.emit_epilogue_writes(false)?;
                 self.emit_void(OP_EMIT_VERTEX, &[]);
             }
 
@@ -2711,12 +3304,14 @@ impl<'a> LowerCtx<'a> {
             }
 
             Sm5Opcode::EmitThenCut | Sm5Opcode::EmitThenCutStream => {
-                self.emit_epilogue_writes()?;
+                self.flush_and_invalidate_reg_cache();
+                self.emit_epilogue_writes(false)?;
                 self.emit_void(OP_EMIT_VERTEX, &[]);
                 self.emit_void(OP_END_PRIMITIVE, &[]);
             }
 
             Sm5Opcode::Sync => {
+                self.flush_and_invalidate_reg_cache();
                 let sg = self.const_u32(SCOPE_WORKGROUP);
                 let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
                 self.emit_void(OP_CONTROL_BARRIER, &[sg, sg, sem]);
@@ -2724,33 +3319,81 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Mov => {
                 let (dst, s0) = ops2(insn)?;
-                let v = self.eval_src(s0, RegValKind::U32Raw)?;
-                self.write_dst(dst, v, RegValKind::U32Raw, sat)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                if sat || s0.abs || s0.negate {
+                    let v = self.eval_src_masked(s0, RegValKind::F32, mask)?;
+                    self.write_dst(dst, v, RegValKind::F32, sat)?;
+                } else {
+                    let lanes = self.eval_src_lanes(s0, mask)?;
+                    self.write_dst_lanes(dst, lanes)?;
+                }
             }
 
             Sm5Opcode::Movc => {
                 let (dst, s_cond, s_t, s_f) = ops4(insn)?;
-                let cond = self.eval_src(s_cond, RegValKind::U32Raw)?;
-                let vt = self.eval_src(s_t, RegValKind::U32Raw)?;
-                let vf = self.eval_src(s_f, RegValKind::U32Raw)?;
-                let c0 = self.const_u32(0);
-                let mut out = [0u32; 4];
-                for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
-                        let b = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[cond[i], c0]);
-                        out[i] = self.emit(OP_SELECT, self.t_u32, &[b, vt[i], vf[i]]);
-                    }
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
                 }
-                self.write_dst(dst, out, RegValKind::U32Raw, sat)?;
+                let cond = self.eval_src_masked(s_cond, RegValKind::U32Raw, mask)?;
+                let c0 = self.const_u32(0);
+                if sat || s_t.abs || s_t.negate || s_f.abs || s_f.negate {
+                    let vt = self.eval_src_masked(s_t, RegValKind::F32, mask)?;
+                    let vf = self.eval_src_masked(s_f, RegValKind::F32, mask)?;
+                    let mut out = [0u32; 4];
+                    for i in 0..4 {
+                        if (mask & (1 << i)) != 0 {
+                            let b = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[cond[i], c0]);
+                            out[i] = self.emit(OP_SELECT, self.t_f32, &[b, vt[i], vf[i]]);
+                        }
+                    }
+                    self.write_dst(dst, out, RegValKind::F32, sat)?;
+                } else {
+                    let mut lt = self.eval_src_lanes(s_t, mask)?;
+                    let mut lf = self.eval_src_lanes(s_f, mask)?;
+                    let mut out = [CachedLane::default(); 4];
+                    for i in 0..4 {
+                        if (mask & (1 << i)) == 0 {
+                            continue;
+                        }
+                        let b = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[cond[i], c0]);
+                        let prefer_f32 = (lt[i].f32_id.is_some() || lt[i].const_bits.is_some())
+                            && (lf[i].f32_id.is_some() || lf[i].const_bits.is_some())
+                            && (lt[i].f32_id.is_some() || lf[i].f32_id.is_some());
+                        let prefer_i32 = !prefer_f32
+                            && (lt[i].i32_id.is_some() || lt[i].const_bits.is_some())
+                            && (lf[i].i32_id.is_some() || lf[i].const_bits.is_some())
+                            && (lt[i].i32_id.is_some() || lf[i].i32_id.is_some());
+                        let (kind, sel_ty) = if prefer_f32 {
+                            (RegValKind::F32, self.t_f32)
+                        } else if prefer_i32 {
+                            (RegValKind::S32, self.t_i32)
+                        } else {
+                            (RegValKind::U32Raw, self.t_u32)
+                        };
+                        let vt = self.resolve_lane_id(&mut lt[i], kind);
+                        let vf = self.resolve_lane_id(&mut lf[i], kind);
+                        let sel = self.emit(OP_SELECT, sel_ty, &[b, vt, vf]);
+                        out[i] = CachedLane::from_kind_id(kind, sel);
+                    }
+                    self.write_dst_lanes(dst, out)?;
+                }
             }
 
             Sm5Opcode::Add | Sm5Opcode::Mul | Sm5Opcode::Div | Sm5Opcode::Min | Sm5Opcode::Max => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
-                let b = self.eval_src(s1, RegValKind::F32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::F32, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = match insn.opcode {
                             Sm5Opcode::Add => self.emit(OP_F_ADD, self.t_f32, &[a[i], b[i]]),
                             Sm5Opcode::Mul => self.emit(OP_F_MUL, self.t_f32, &[a[i], b[i]]),
@@ -2766,12 +3409,16 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Mad => {
                 let (dst, s0, s1, s2) = ops4(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
-                let b = self.eval_src(s1, RegValKind::F32)?;
-                let c = self.eval_src(s2, RegValKind::F32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::F32, mask)?;
+                let c = self.eval_src_masked(s2, RegValKind::F32, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         let p = self.emit(OP_F_MUL, self.t_f32, &[a[i], b[i]]);
                         out[i] = self.emit(OP_F_ADD, self.t_f32, &[p, c[i]]);
                     }
@@ -2781,13 +3428,17 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Dp2 | Sm5Opcode::Dp3 | Sm5Opcode::Dp4 => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
-                let b = self.eval_src(s1, RegValKind::F32)?;
+                if dst_mask(dst) == 0 {
+                    return Ok(());
+                }
                 let lanes = match insn.opcode {
                     Sm5Opcode::Dp2 => 2,
                     Sm5Opcode::Dp3 => 3,
                     _ => 4,
                 };
+                let lane_mask = (1u8 << lanes) - 1;
+                let a = self.eval_src_masked(s0, RegValKind::F32, lane_mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::F32, lane_mask)?;
                 let mut sum = self.emit(OP_F_MUL, self.t_f32, &[a[0], b[0]]);
                 for k in 1..lanes {
                     let p = self.emit(OP_F_MUL, self.t_f32, &[a[k], b[k]]);
@@ -2811,7 +3462,11 @@ impl<'a> LowerCtx<'a> {
             | Sm5Opcode::DerivRtyCoarse
             | Sm5Opcode::DerivRtyFine => {
                 let (dst, s0) = ops2(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
                 let f1 = if insn.opcode == Sm5Opcode::Rcp {
                     self.const_f32_as_f32(1.0)
                 } else {
@@ -2819,7 +3474,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = match insn.opcode {
                             Sm5Opcode::Exp => self.glsl(GLSL_EXP2, self.t_f32, &[a[i]]),
                             Sm5Opcode::Log => {
@@ -2852,20 +3507,26 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Sincos => {
                 let (dst_sin, dst_cos, s0) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
-                if dst_sin.reg_type != Sm5RegType::Null {
+                let mask_sin = dst_mask(dst_sin);
+                let mask_cos = dst_mask(dst_cos);
+                let mask = mask_sin | mask_cos;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
+                if mask_sin != 0 {
                     let mut out = [0u32; 4];
                     for i in 0..4 {
-                        if (dst_sin.write_mask & (1 << i)) != 0 {
+                        if (mask_sin & (1 << i)) != 0 {
                             out[i] = self.glsl(GLSL_SIN, self.t_f32, &[a[i]]);
                         }
                     }
                     self.write_dst(dst_sin, out, RegValKind::F32, sat)?;
                 }
-                if dst_cos.reg_type != Sm5RegType::Null {
+                if mask_cos != 0 {
                     let mut out = [0u32; 4];
                     for i in 0..4 {
-                        if (dst_cos.write_mask & (1 << i)) != 0 {
+                        if (mask_cos & (1 << i)) != 0 {
                             out[i] = self.glsl(GLSL_COS, self.t_f32, &[a[i]]);
                         }
                     }
@@ -2875,8 +3536,12 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Eq | Sm5Opcode::Ne | Sm5Opcode::Ge | Sm5Opcode::Lt => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
-                let b = self.eval_src(s1, RegValKind::F32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::F32, mask)?;
                 let c_true = self.const_u32(0xFFFF_FFFF);
                 let c_false = self.const_u32(0);
                 let cmp_op = match insn.opcode {
@@ -2887,7 +3552,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         let cond = self.emit(cmp_op, self.t_bool, &[a[i], b[i]]);
                         out[i] = self.emit(OP_SELECT, self.t_u32, &[cond, c_true, c_false]);
                     }
@@ -2902,23 +3567,18 @@ impl<'a> LowerCtx<'a> {
             | Sm5Opcode::Uge
             | Sm5Opcode::Ult => {
                 let (dst, s0, s1) = ops3(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
                 let signed = matches!(insn.opcode, Sm5Opcode::Ige | Sm5Opcode::Ilt);
-                let a = self.eval_src(
-                    s0,
-                    if signed {
-                        RegValKind::S32
-                    } else {
-                        RegValKind::U32Raw
-                    },
-                )?;
-                let b = self.eval_src(
-                    s1,
-                    if signed {
-                        RegValKind::S32
-                    } else {
-                        RegValKind::U32Raw
-                    },
-                )?;
+                let kind = if signed {
+                    RegValKind::S32
+                } else {
+                    RegValKind::U32Raw
+                };
+                let a = self.eval_src_masked(s0, kind, mask)?;
+                let b = self.eval_src_masked(s1, kind, mask)?;
                 let c_true = self.const_u32(0xFFFF_FFFF);
                 let c_false = self.const_u32(0);
                 let cmp_op = match insn.opcode {
@@ -2931,7 +3591,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         let cond = self.emit(cmp_op, self.t_bool, &[a[i], b[i]]);
                         out[i] = self.emit(OP_SELECT, self.t_u32, &[cond, c_true, c_false]);
                     }
@@ -2941,10 +3601,14 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Ftoi => {
                 let (dst, s0) = ops2(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.emit(OP_CONVERT_F_TO_S, self.t_i32, &[a[i]]);
                     }
                 }
@@ -2953,10 +3617,14 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Ftou => {
                 let (dst, s0) = ops2(insn)?;
-                let a = self.eval_src(s0, RegValKind::F32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.emit(OP_CONVERT_F_TO_U, self.t_u32, &[a[i]]);
                     }
                 }
@@ -2965,10 +3633,14 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Itof => {
                 let (dst, s0) = ops2(insn)?;
-                let a = self.eval_src(s0, RegValKind::S32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::S32, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.emit(OP_CONVERT_S_TO_F, self.t_f32, &[a[i]]);
                     }
                 }
@@ -2977,10 +3649,14 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Utof => {
                 let (dst, s0) = ops2(insn)?;
-                let a = self.eval_src(s0, RegValKind::U32Raw)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.emit(OP_CONVERT_U_TO_F, self.t_f32, &[a[i]]);
                     }
                 }
@@ -2989,11 +3665,15 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Iadd => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::S32)?;
-                let b = self.eval_src(s1, RegValKind::S32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::S32, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::S32, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.emit(OP_I_ADD, self.t_i32, &[a[i], b[i]]);
                     }
                 }
@@ -3002,6 +3682,10 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Imad | Sm5Opcode::Umad => {
                 let (dst, s0, s1, s2) = ops4(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
                 let kind = if insn.opcode == Sm5Opcode::Imad {
                     RegValKind::S32
                 } else {
@@ -3012,12 +3696,12 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     self.t_u32
                 };
-                let a = self.eval_src(s0, kind)?;
-                let b = self.eval_src(s1, kind)?;
-                let c = self.eval_src(s2, kind)?;
+                let a = self.eval_src_masked(s0, kind, mask)?;
+                let b = self.eval_src_masked(s1, kind, mask)?;
+                let c = self.eval_src_masked(s2, kind, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         let p = self.emit(OP_I_MUL, ty, &[a[i], b[i]]);
                         out[i] = self.emit(OP_I_ADD, ty, &[p, c[i]]);
                     }
@@ -3034,19 +3718,14 @@ impl<'a> LowerCtx<'a> {
                     RegValKind::U32Raw
                 };
                 let elem_ty = if signed { self.t_i32 } else { self.t_u32 };
-                let a = self.eval_src(s0, kind)?;
-                let b = self.eval_src(s1, kind)?;
-                let mask_hi = if dst_hi.reg_type == Sm5RegType::Null {
-                    0
-                } else {
-                    dst_hi.write_mask & 0xF
-                };
-                let mask_lo = if dst_lo.reg_type == Sm5RegType::Null {
-                    0
-                } else {
-                    dst_lo.write_mask & 0xF
-                };
+                let mask_hi = dst_mask(dst_hi);
+                let mask_lo = dst_mask(dst_lo);
                 let combined = mask_hi | mask_lo;
+                if combined == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, kind, combined)?;
+                let b = self.eval_src_masked(s1, kind, combined)?;
                 let mut out_hi = [0u32; 4];
                 let mut out_lo = [0u32; 4];
                 if mask_hi == 0 {
@@ -3089,10 +3768,14 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Ineg => {
                 let (dst, s0) = ops2(insn)?;
-                let a = self.eval_src(s0, RegValKind::S32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::S32, mask)?;
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.emit(OP_S_NEGATE, self.t_i32, &[a[i]]);
                     }
                 }
@@ -3101,12 +3784,16 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Ishl => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::U32Raw)?;
-                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, mask)?;
                 let c31 = self.const_u32(0x1F);
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         let sh = self.emit(OP_BITWISE_AND, self.t_u32, &[b[i], c31]);
                         out[i] = self.emit(OP_SHIFT_LEFT_LOGICAL, self.t_u32, &[a[i], sh]);
                     }
@@ -3116,8 +3803,12 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Imin | Sm5Opcode::Imax => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::S32)?;
-                let b = self.eval_src(s1, RegValKind::S32)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::S32, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::S32, mask)?;
                 let gop = if insn.opcode == Sm5Opcode::Imin {
                     GLSL_S_MIN
                 } else {
@@ -3125,7 +3816,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.glsl(gop, self.t_i32, &[a[i], b[i]]);
                     }
                 }
@@ -3134,8 +3825,12 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Umin | Sm5Opcode::Umax => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::U32Raw)?;
-                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, mask)?;
                 let gop = if insn.opcode == Sm5Opcode::Umin {
                     GLSL_U_MIN
                 } else {
@@ -3143,7 +3838,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.glsl(gop, self.t_u32, &[a[i], b[i]]);
                     }
                 }
@@ -3152,20 +3847,25 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Ishr | Sm5Opcode::Ushr => {
                 let (dst, s0, s1) = ops3(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
                 let signed = insn.opcode == Sm5Opcode::Ishr;
-                let a = self.eval_src(
+                let a = self.eval_src_masked(
                     s0,
                     if signed {
                         RegValKind::S32
                     } else {
                         RegValKind::U32Raw
                     },
+                    mask,
                 )?;
-                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, mask)?;
                 let c31 = self.const_u32(0x1F);
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         let sh = self.emit(OP_BITWISE_AND, self.t_u32, &[b[i], c31]);
                         if signed {
                             let s = self.emit(OP_SHIFT_RIGHT_ARITHMETIC, self.t_i32, &[a[i], sh]);
@@ -3180,22 +3880,17 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Udiv => {
                 let (dst_q, dst_r, s0, s1) = ops4(insn)?;
-                let a = self.eval_src(s0, RegValKind::U32Raw)?;
-                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let mask_q = dst_mask(dst_q);
+                let mask_r = dst_mask(dst_r);
+                let combined = mask_q | mask_r;
+                if combined == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, combined)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, combined)?;
                 let c0 = self.const_u32(0);
                 let c1 = self.const_u32(1);
                 let c_all1 = self.const_u32(0xFFFF_FFFF);
-                let mask_q = if dst_q.reg_type == Sm5RegType::Null {
-                    0
-                } else {
-                    dst_q.write_mask & 0xF
-                };
-                let mask_r = if dst_r.reg_type == Sm5RegType::Null {
-                    0
-                } else {
-                    dst_r.write_mask & 0xF
-                };
-                let combined = mask_q | mask_r;
                 let mut out_q = [0u32; 4];
                 let mut out_r = [0u32; 4];
                 for i in 0..4 {
@@ -3223,8 +3918,12 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::And | Sm5Opcode::Or | Sm5Opcode::Xor => {
                 let (dst, s0, s1) = ops3(insn)?;
-                let a = self.eval_src(s0, RegValKind::U32Raw)?;
-                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, mask)?;
                 let sop = match insn.opcode {
                     Sm5Opcode::And => OP_BITWISE_AND,
                     Sm5Opcode::Or => OP_BITWISE_OR,
@@ -3232,7 +3931,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) != 0 {
+                    if (mask & (1 << i)) != 0 {
                         out[i] = self.emit(sop, self.t_u32, &[a[i], b[i]]);
                     }
                 }
@@ -3245,13 +3944,17 @@ impl<'a> LowerCtx<'a> {
             | Sm5Opcode::FirstbitLo
             | Sm5Opcode::FirstbitHi => {
                 let (dst, s0) = ops2(insn)?;
-                let a = self.eval_src(s0, RegValKind::U32Raw)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
                 let c0 = self.const_u32(0);
                 let c31 = self.const_u32(31);
                 let c_all1 = self.const_u32(0xFFFF_FFFF);
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) == 0 {
+                    if (mask & (1 << i)) == 0 {
                         continue;
                     }
                     out[i] = match insn.opcode {
@@ -3274,23 +3977,28 @@ impl<'a> LowerCtx<'a> {
             Sm5Opcode::Ubfe | Sm5Opcode::Ibfe => {
                 // SM5: dst, width, offset, base
                 let (dst, s_w, s_o, s_base) = ops4(insn)?;
-                let w = self.eval_src(s_w, RegValKind::U32Raw)?;
-                let o = self.eval_src(s_o, RegValKind::U32Raw)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let w = self.eval_src_masked(s_w, RegValKind::U32Raw, mask)?;
+                let o = self.eval_src_masked(s_o, RegValKind::U32Raw, mask)?;
                 let signed = insn.opcode == Sm5Opcode::Ibfe;
-                let base = self.eval_src(
+                let base = self.eval_src_masked(
                     s_base,
                     if signed {
                         RegValKind::S32
                     } else {
                         RegValKind::U32Raw
                     },
+                    mask,
                 )?;
                 let c0 = self.const_u32(0);
                 let c31 = self.const_u32(0x1F);
                 let c32 = self.const_u32(32);
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) == 0 {
+                    if (mask & (1 << i)) == 0 {
                         continue;
                     }
                     let wm = self.emit(OP_BITWISE_AND, self.t_u32, &[w[i], c31]);
@@ -3331,16 +4039,20 @@ impl<'a> LowerCtx<'a> {
                     .operands
                     .get(4)
                     .ok_or_else(|| AlError::parse("shader::dxbc", "bfi missing base"))?;
-                let w = self.eval_src(s_w, RegValKind::U32Raw)?;
-                let o = self.eval_src(s_o, RegValKind::U32Raw)?;
-                let ins_v = self.eval_src(s_ins, RegValKind::U32Raw)?;
-                let base_v = self.eval_src(s_base, RegValKind::U32Raw)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let w = self.eval_src_masked(s_w, RegValKind::U32Raw, mask)?;
+                let o = self.eval_src_masked(s_o, RegValKind::U32Raw, mask)?;
+                let ins_v = self.eval_src_masked(s_ins, RegValKind::U32Raw, mask)?;
+                let base_v = self.eval_src_masked(s_base, RegValKind::U32Raw, mask)?;
                 let c0 = self.const_u32(0);
                 let c31 = self.const_u32(0x1F);
                 let c32 = self.const_u32(32);
                 let mut out = [0u32; 4];
                 for i in 0..4 {
-                    if (dst.write_mask & (1 << i)) == 0 {
+                    if (mask & (1 << i)) == 0 {
                         continue;
                     }
                     let wm = self.emit(OP_BITWISE_AND, self.t_u32, &[w[i], c31]);
@@ -3406,15 +4118,18 @@ impl<'a> LowerCtx<'a> {
                         format!("undeclared sampler s{} (space {})", s_key.1, s_key.0),
                     )
                 })?;
-                let coord_c = self.eval_src(s_coord, RegValKind::F32)?;
-                let uv = self.build_float_coord(decl.dim.sample_coord_comps(), coord_c);
+                let coord_comps = decl.dim.sample_coord_comps();
+                let coord_mask = (1u8 << coord_comps) - 1;
+                let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
+                let uv = self.build_float_coord(coord_comps, coord_c);
                 let const_off = self.decode_sample_const_offset(&insn.raw_words, decl.dim);
-                let img_val = self.load(t_img, tex_var);
-                let samp_val = self.load(self.t_sampler, samp_var);
+                let img_val = self.load_cached_resource(t_img, tex_var);
+                let samp_val = self.load_cached_resource(self.t_sampler, samp_var);
                 let sampled_img = self.emit(OP_SAMPLED_IMAGE, t_sampled_img, &[img_val, samp_val]);
                 let (ret_comp_ty, ret_vec4_ty) = self.ret_vec4_ty(decl.ret);
+                let out_mask = dst_mask(dst);
 
-                let (raw_rgba, out_kind): ([u32; 4], RegValKind) = match insn.opcode {
+                let (swizzled, out_kind): ([u32; 4], RegValKind) = match insn.opcode {
                     Sm5Opcode::Sample => {
                         let texel = if self.stage == ShaderStage::Fragment {
                             if let Some(off_id) = const_off {
@@ -3452,13 +4167,16 @@ impl<'a> LowerCtx<'a> {
                                 )
                             }
                         };
-                        (self.extract_4(ret_comp_ty, texel), decl.ret.reg_val_kind())
+                        (
+                            self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, out_mask),
+                            decl.ret.reg_val_kind(),
+                        )
                     }
                     Sm5Opcode::SampleL => {
                         let s_lod = insn.operands.get(4).ok_or_else(|| {
                             AlError::parse("shader::dxbc", "sample_l missing lod")
                         })?;
-                        let lod = self.eval_src(s_lod, RegValKind::F32)?[0];
+                        let lod = self.eval_src_masked(s_lod, RegValKind::F32, 0x1)?[0];
                         let texel = if let Some(off_id) = const_off {
                             self.emit(
                                 OP_IMAGE_SAMPLE_EXPLICIT_LOD,
@@ -3478,7 +4196,10 @@ impl<'a> LowerCtx<'a> {
                                 &[sampled_img, uv, IMAGE_OPERAND_LOD, lod],
                             )
                         };
-                        (self.extract_4(ret_comp_ty, texel), decl.ret.reg_val_kind())
+                        (
+                            self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, out_mask),
+                            decl.ret.reg_val_kind(),
+                        )
                     }
                     Sm5Opcode::SampleD => {
                         let s_ddx = insn.operands.get(4).ok_or_else(|| {
@@ -3487,9 +4208,10 @@ impl<'a> LowerCtx<'a> {
                         let s_ddy = insn.operands.get(5).ok_or_else(|| {
                             AlError::parse("shader::dxbc", "sample_d missing ddy")
                         })?;
-                        let ddx_c = self.eval_src(s_ddx, RegValKind::F32)?;
-                        let ddy_c = self.eval_src(s_ddy, RegValKind::F32)?;
                         let gc = decl.dim.grad_comps();
+                        let g_mask = (1u8 << gc) - 1;
+                        let ddx_c = self.eval_src_masked(s_ddx, RegValKind::F32, g_mask)?;
+                        let ddy_c = self.eval_src_masked(s_ddy, RegValKind::F32, g_mask)?;
                         let dx = self.build_float_coord(gc, ddx_c);
                         let dy = self.build_float_coord(gc, ddy_c);
                         let texel = if let Some(off_id) = const_off {
@@ -3512,13 +4234,16 @@ impl<'a> LowerCtx<'a> {
                                 &[sampled_img, uv, IMAGE_OPERAND_GRAD, dx, dy],
                             )
                         };
-                        (self.extract_4(ret_comp_ty, texel), decl.ret.reg_val_kind())
+                        (
+                            self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, out_mask),
+                            decl.ret.reg_val_kind(),
+                        )
                     }
                     Sm5Opcode::SampleB => {
                         let s_bias = insn.operands.get(4).ok_or_else(|| {
                             AlError::parse("shader::dxbc", "sample_b missing bias")
                         })?;
-                        let bias = self.eval_src(s_bias, RegValKind::F32)?[0];
+                        let bias = self.eval_src_masked(s_bias, RegValKind::F32, 0x1)?[0];
                         let texel = if let Some(off_id) = const_off {
                             self.emit(
                                 OP_IMAGE_SAMPLE_IMPLICIT_LOD,
@@ -3538,13 +4263,16 @@ impl<'a> LowerCtx<'a> {
                                 &[sampled_img, uv, IMAGE_OPERAND_BIAS, bias],
                             )
                         };
-                        (self.extract_4(ret_comp_ty, texel), decl.ret.reg_val_kind())
+                        (
+                            self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, out_mask),
+                            decl.ret.reg_val_kind(),
+                        )
                     }
                     Sm5Opcode::SampleC => {
                         let s_ref = insn.operands.get(4).ok_or_else(|| {
                             AlError::parse("shader::dxbc", "sample_c missing dref")
                         })?;
-                        let dref = self.eval_src(s_ref, RegValKind::F32)?[0];
+                        let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
                         let d = if let Some(off_id) = const_off {
                             self.emit(
                                 OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
@@ -3564,7 +4292,7 @@ impl<'a> LowerCtx<'a> {
                         let s_ref = insn.operands.get(4).ok_or_else(|| {
                             AlError::parse("shader::dxbc", "sample_c_lz missing dref")
                         })?;
-                        let dref = self.eval_src(s_ref, RegValKind::F32)?[0];
+                        let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
                         let f0 = self.const_f32_as_f32(0.0);
                         let d = if let Some(off_id) = const_off {
                             self.emit(
@@ -3591,17 +4319,6 @@ impl<'a> LowerCtx<'a> {
                     _ => unreachable!(),
                 };
 
-                // Apply `t#` operand channel swizzle (e.g., `t4.yzwx` maps `.x` to `.w`)
-                let swizzled = if s_tex.num_components <= 1 {
-                    [raw_rgba[0]; 4]
-                } else {
-                    [
-                        raw_rgba[usize::from(s_tex.swizzle[0] & 3)],
-                        raw_rgba[usize::from(s_tex.swizzle[1] & 3)],
-                        raw_rgba[usize::from(s_tex.swizzle[2] & 3)],
-                        raw_rgba[usize::from(s_tex.swizzle[3] & 3)],
-                    ]
-                };
                 self.write_dst(dst, swizzled, out_kind, sat)?;
             }
 
@@ -3616,10 +4333,16 @@ impl<'a> LowerCtx<'a> {
                         format!("undeclared texture/buffer t{} (space {})", t_key.1, t_key.0),
                     )
                 })?;
-                let coord_c = self.eval_src(s_coord, RegValKind::S32)?;
+                let coord_mask = int_coord_mask(decl.dim)
+                    | if decl.dim != Sm5ResDim::Buffer {
+                        0x8
+                    } else {
+                        0
+                    };
+                let coord_c = self.eval_src_masked(s_coord, RegValKind::S32, coord_mask)?;
                 let coord = self.build_int_coord(decl.dim, coord_c);
                 let const_off = self.decode_sample_const_offset(&insn.raw_words, decl.dim);
-                let img_val = self.load(t_img, tex_var);
+                let img_val = self.load_cached_resource(t_img, tex_var);
                 let (ret_comp_ty, ret_vec4_ty) = self.ret_vec4_ty(decl.ret);
                 let texel = if decl.dim == Sm5ResDim::Buffer {
                     self.emit(OP_IMAGE_FETCH, ret_vec4_ty, &[img_val, coord])
@@ -3642,17 +4365,8 @@ impl<'a> LowerCtx<'a> {
                         &[img_val, coord, IMAGE_OPERAND_LOD, coord_c[3]],
                     )
                 };
-                let raw_rgba = self.extract_4(ret_comp_ty, texel);
-                let swizzled = if s_tex.num_components <= 1 {
-                    [raw_rgba[0]; 4]
-                } else {
-                    [
-                        raw_rgba[usize::from(s_tex.swizzle[0] & 3)],
-                        raw_rgba[usize::from(s_tex.swizzle[1] & 3)],
-                        raw_rgba[usize::from(s_tex.swizzle[2] & 3)],
-                        raw_rgba[usize::from(s_tex.swizzle[3] & 3)],
-                    ]
-                };
+                let swizzled =
+                    self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, dst_mask(dst));
                 self.write_dst(dst, swizzled, decl.ret.reg_val_kind(), sat)?;
             }
 
@@ -3667,22 +4381,14 @@ impl<'a> LowerCtx<'a> {
                         format!("undeclared typed UAV u{} (space {})", u_key.1, u_key.0),
                     )
                 })?;
-                let coord_c = self.eval_src(s_coord, RegValKind::S32)?;
+                let coord_c =
+                    self.eval_src_masked(s_coord, RegValKind::S32, int_coord_mask(decl.dim))?;
                 let coord = self.build_int_coord(decl.dim, coord_c);
                 let img_val = self.load(t_img, uav_var);
                 let (ret_comp_ty, ret_vec4_ty) = self.ret_vec4_ty(decl.ret);
                 let texel = self.emit(OP_IMAGE_READ, ret_vec4_ty, &[img_val, coord]);
-                let raw_rgba = self.extract_4(ret_comp_ty, texel);
-                let swizzled = if s_uav.num_components <= 1 {
-                    [raw_rgba[0]; 4]
-                } else {
-                    [
-                        raw_rgba[usize::from(s_uav.swizzle[0] & 3)],
-                        raw_rgba[usize::from(s_uav.swizzle[1] & 3)],
-                        raw_rgba[usize::from(s_uav.swizzle[2] & 3)],
-                        raw_rgba[usize::from(s_uav.swizzle[3] & 3)],
-                    ]
-                };
+                let swizzled =
+                    self.extract_swizzled_masked(ret_comp_ty, texel, s_uav, dst_mask(dst));
                 self.write_dst(dst, swizzled, decl.ret.reg_val_kind(), sat)?;
             }
 
@@ -3697,9 +4403,10 @@ impl<'a> LowerCtx<'a> {
                         format!("undeclared typed UAV u{} (space {})", u_key.1, u_key.0),
                     )
                 })?;
-                let coord_c = self.eval_src(s_coord, RegValKind::S32)?;
+                let coord_c =
+                    self.eval_src_masked(s_coord, RegValKind::S32, int_coord_mask(decl.dim))?;
                 let coord = self.build_int_coord(decl.dim, coord_c);
-                let src_c = self.eval_src(s_src, decl.ret.reg_val_kind())?;
+                let src_c = self.eval_src_masked(s_src, decl.ret.reg_val_kind(), 0xF)?;
                 let (_, ret_vec4_ty) = self.ret_vec4_ty(decl.ret);
                 let texel = self.emit(OP_COMPOSITE_CONSTRUCT, ret_vec4_ty, &src_c);
                 let img_val = self.load(t_img, uav_var);
@@ -3709,8 +4416,8 @@ impl<'a> LowerCtx<'a> {
             Sm5Opcode::LdStructured => {
                 // ld_structured dst, addr, byte_offset, t#/u#/g#
                 let (dst, s_addr, s_off, s_res) = ops4(insn)?;
-                let addr = self.eval_src(s_addr, RegValKind::U32Raw)?[0];
-                let byte_off = self.eval_src(s_off, RegValKind::U32Raw)?[0];
+                let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
                 let (is_wg, var_id, stride_words) = match s_res.reg_type {
                     Sm5RegType::Resource => {
                         let key = Self::resolve_res_key(
@@ -3802,9 +4509,13 @@ impl<'a> LowerCtx<'a> {
             Sm5Opcode::StoreStructured => {
                 // store_structured u#/g#[.mask], addr, byte_offset, src
                 let (dst, s_addr, s_off, s_src) = ops4(insn)?;
-                let addr = self.eval_src(s_addr, RegValKind::U32Raw)?[0];
-                let byte_off = self.eval_src(s_off, RegValKind::U32Raw)?[0];
-                let src_vals = self.eval_src(s_src, RegValKind::U32Raw)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                let src_vals = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
                 let (is_wg, var_id, stride_words) = match dst.reg_type {
                     Sm5RegType::UnorderedAccessView => {
                         let key = Self::resolve_res_key(
@@ -3849,7 +4560,6 @@ impl<'a> LowerCtx<'a> {
                     self.t_u32,
                 );
 
-                let mask = dst.write_mask & 0xF;
                 for (i, &src_word) in src_vals.iter().enumerate() {
                     if (mask & (1 << i)) == 0 {
                         continue;
@@ -3880,12 +4590,41 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    fn emit_epilogue_writes(&mut self) -> Result<(), AlError> {
+    fn emit_epilogue_writes(&mut self, at_return: bool) -> Result<(), AlError> {
         let out_regs: Vec<u32> = self.o_vars.keys().copied().collect();
         for reg in out_regs {
             let shadow_ptr = self.o_vars[&reg];
-            let uv = self.load(self.t_v4u32, shadow_ptr);
-            let fv = self.bitcast(self.t_v4f32, uv);
+            let fv = if at_return {
+                let has_dirty = self.o_cache.get(&reg).is_some_and(|e| e.dirty_mask != 0);
+                if has_dirty {
+                    let mut entry = self.o_cache.remove(&reg).unwrap();
+                    let mut fvals = [0u32; 4];
+                    for (i, lane) in entry.lanes.iter_mut().enumerate() {
+                        if lane.has_any() {
+                            fvals[i] = self.resolve_lane_id(lane, RegValKind::F32);
+                        } else {
+                            let vec_id = match entry.loaded_vec_id {
+                                Some(v) => v,
+                                None => {
+                                    let v = self.load(self.t_v4u32, shadow_ptr);
+                                    entry.loaded_vec_id = Some(v);
+                                    v
+                                }
+                            };
+                            let u =
+                                self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[vec_id, i as u32]);
+                            fvals[i] = self.bitcast(self.t_f32, u);
+                        }
+                    }
+                    self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4f32, &fvals)
+                } else {
+                    let uv = self.load(self.t_v4u32, shadow_ptr);
+                    self.bitcast(self.t_v4f32, uv)
+                }
+            } else {
+                let uv = self.load(self.t_v4u32, shadow_ptr);
+                self.bitcast(self.t_v4f32, uv)
+            };
             if matches!(self.stage, ShaderStage::Vertex | ShaderStage::Geometry)
                 && self
                     .decls
@@ -5266,6 +6005,258 @@ mod tests {
                 .iter()
                 .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD),
             "expected OpImageSampleImplicitLod on same Texture2D t0"
+        );
+    }
+
+    #[test]
+    fn sm5_basic_block_reg_cache_reduces_loads_stores_and_bitcasts() {
+        let isgn = encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x0F),
+        ]);
+        let osgn = encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)]);
+        let f05 = 0.5f32.to_bits();
+        let f1 = 1.0f32.to_bits();
+        let f2 = 2.0f32.to_bits();
+        let f3 = 3.0f32.to_bits();
+        let shex = pack_shex(
+            0x0000_0050,
+            &[
+                // dcl_input_ps linear v1.xyzw
+                0x0300_1062,
+                0x0010_10F2,
+                1,
+                // dcl_output o0.xyzw
+                0x0300_0065,
+                0x0010_20F2,
+                0,
+                // dcl_temps 2
+                0x0200_0068,
+                2,
+                // add r0.xyz, v1.xyzw, l(1.0, 2.0, 3.0, 0.0)
+                0x0A00_0000,
+                0x0010_0072,
+                0,
+                0x0010_1E46,
+                1,
+                0x0000_4002,
+                f1,
+                f2,
+                f3,
+                0,
+                // mul r0.xyz, r0.xyzw, -r0.xxxx (negate on splatted scalar .xxxx)
+                0x0800_0038,
+                0x0010_0072,
+                0,
+                0x0010_0E46,
+                0,
+                0x8010_0006,
+                0x0000_0041,
+                0,
+                // mad r1.xy, r0.xyzw, l(0.5, 0.5, 0.0, 0.0), v1.xyzw (reuses cached v1 & r0)
+                0x0C00_0032,
+                0x0010_0032,
+                1,
+                0x0010_0E46,
+                0,
+                0x0000_4002,
+                f05,
+                f05,
+                0,
+                0,
+                0x0010_1E46,
+                1,
+                // mov r1.zw, r0.zzzz (partial write coalesces with r1.xy)
+                0x0500_0036,
+                0x0010_00C2,
+                1,
+                0x0010_0AA6,
+                0,
+                // mov_sat o0.xyzw, r1.xyzw
+                0x0500_2036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                1,
+                // ret
+                0x0100_003E,
+            ],
+        );
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse basic-block cache test DXBC");
+        let spv = lower_dxbc_to_spirv(&container, "ps_bb_cache", WaveTarget::Wave32, None)
+            .expect("lower basic-block cache test");
+        crate::spirv::validate_spirv(&spv.spirv.words).expect("valid SPIR-V");
+
+        let insts = spv_instructions(&spv.spirv.words);
+        let op_count = |opcode| insts.iter().filter(|&&(op, _)| op == opcode).count();
+        // Only v1 is loaded once; r0/r1/o0 shadow variables need 0 OpLoads.
+        assert_eq!(op_count(OP_LOAD), 1, "expected single OpLoad for v1");
+        // Entry zero-inits (2 r_vars + 1 o_var) + 1 final epilogue store to out_loc_0 = 4.
+        assert_eq!(
+            op_count(OP_STORE),
+            4,
+            "expected zero intermediate OpStores in straight-line block"
+        );
+        // Native f32 input + f32 OpConstants + cached f32 temps + direct v4f32 output => 0 bitcasts.
+        assert_eq!(op_count(OP_BITCAST), 0, "expected zero OpBitcasts");
+        // Splatted `-r0.xxxx` deduplicates to 1 OpFNegate instead of 3.
+        assert_eq!(op_count(OP_F_NEGATE), 1, "expected deduplicated OpFNegate");
+    }
+
+    #[test]
+    fn sm5_control_flow_boundaries_flush_and_invalidate_reg_cache() {
+        let isgn = encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x0F),
+        ]);
+        let osgn = encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)]);
+        let f1 = 1.0f32.to_bits();
+        let f2 = 2.0f32.to_bits();
+        let f3 = 3.0f32.to_bits();
+        let f4 = 4.0f32.to_bits();
+        let shex = pack_shex(
+            0x0000_0050,
+            &[
+                // dcl_input_ps linear v1.xyzw
+                0x0300_1062,
+                0x0010_10F2,
+                1,
+                // dcl_output o0.xyzw
+                0x0300_0065,
+                0x0010_20F2,
+                0,
+                // dcl_temps 2
+                0x0200_0068,
+                2,
+                // mov r0.xyzw, l(1.0, 1.0, 1.0, 1.0)
+                0x0800_0036,
+                0x0010_00F2,
+                0,
+                0x0000_4002,
+                f1,
+                f1,
+                f1,
+                f1,
+                // if_nz v1.x
+                0x0304_001F,
+                0x0010_100A,
+                1,
+                //   mov r0.x, l(2.0)
+                0x0500_0036,
+                0x0010_0012,
+                0,
+                0x0000_4001,
+                f2,
+                // else
+                0x0100_0012,
+                //   mov r0.x, l(3.0)
+                0x0500_0036,
+                0x0010_0012,
+                0,
+                0x0000_4001,
+                f3,
+                // endif
+                0x0100_0015,
+                // add r0.x, r0.x, l(4.0)  (must reload r0 from memory, not stale cache)
+                0x0700_0000,
+                0x0010_0012,
+                0,
+                0x0010_000A,
+                0,
+                0x0000_4001,
+                f4,
+                // mov r1.x, l(0)
+                0x0500_0036,
+                0x0010_0012,
+                1,
+                0x0000_4001,
+                0,
+                // loop
+                0x0100_0030,
+                //   uge r1.y, r1.x, l(2)
+                0x0700_0050,
+                0x0010_0022,
+                1,
+                0x0010_100A,
+                1,
+                0x0000_4001,
+                2,
+                //   breakc_nz r1.y
+                0x0304_0003,
+                0x0010_001A,
+                1,
+                //   add r0.y, r0.y, l(1.0)
+                0x0700_0000,
+                0x0010_0022,
+                0,
+                0x0010_001A,
+                0,
+                0x0000_4001,
+                f1,
+                //   iadd r1.x, r1.x, l(1)
+                0x0700_001E,
+                0x0010_0012,
+                1,
+                0x0010_000A,
+                1,
+                0x0000_4001,
+                1,
+                //   if_nz r1.x
+                0x0304_001F,
+                0x0010_000A,
+                1,
+                //     continue
+                0x0100_000B,
+                //   endif
+                0x0100_0015,
+                //   break
+                0x0100_0002,
+                // endloop
+                0x0100_0016,
+                // mov o0.xyzw, r0.xyzw
+                0x0500_0036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                0,
+                // ret
+                0x0100_003E,
+            ],
+        );
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse CF cache invalidation DXBC");
+        let spv = lower_dxbc_to_spirv(&container, "ps_cf_invalidate", WaveTarget::Wave32, None)
+            .expect("lower CF cache invalidation test");
+        crate::spirv::validate_spirv(&spv.spirv.words).expect("valid SPIR-V");
+
+        let insts = spv_instructions(&spv.spirv.words);
+        assert!(spv.spirv.validation.selection_merge_count >= 3);
+        assert!(spv.spirv.validation.loop_merge_count >= 1);
+        // Find r0 Function OpVariable (first OpVariable with Function storage class).
+        let r0_var = insts
+            .iter()
+            .find_map(|&(op, a)| {
+                (op == OP_VARIABLE && a.get(2) == Some(&SC_FUNCTION)).then(|| a[1])
+            })
+            .expect("r0 OpVariable");
+        let r0_stores = insts
+            .iter()
+            .filter(|&&(op, a)| op == OP_STORE && a.first() == Some(&r0_var))
+            .count();
+        let r0_loads = insts
+            .iter()
+            .filter(|&&(op, a)| op == OP_LOAD && a.get(2) == Some(&r0_var))
+            .count();
+        // Entry zero-init + pre-if + then + else + post-if/pre-loop + loop-body (before continue)
+        // => r0 must be flushed across every control-flow boundary and loaded fresh after endif/endloop.
+        assert!(
+            r0_stores >= 5,
+            "expected r0 flushed at pre-if, then, else, pre-loop, and loop-body boundaries (got {r0_stores})"
+        );
+        assert!(
+            r0_loads >= 5,
+            "expected r0 loaded fresh across then/else/post-endif/loop-body/post-endloop boundaries (got {r0_loads})"
         );
     }
 }
