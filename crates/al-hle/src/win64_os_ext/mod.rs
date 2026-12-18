@@ -607,6 +607,14 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             Some(ImportResolution::HleImplemented)
         }
         ("dwrite.dll", "DWriteCreateFactory") => Some(ImportResolution::HleImplemented),
+        (
+            "d2d1.dll",
+            "D2D1CreateFactory"
+            | "D2D1MakeRotateMatrix"
+            | "D2D1MakeSkewMatrix"
+            | "D2D1IsMatrixInvertible"
+            | "D2D1InvertMatrix",
+        ) => Some(ImportResolution::HleImplemented),
         ("comdlg32.dll", "GetOpenFileNameA" | "GetSaveFileNameA") => {
             Some(ImportResolution::HleStubbed)
         }
@@ -1383,6 +1391,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
         "windowscodecs.dll" => crate::wic_com::lookup_export(sym_name),
         "dwrite.dll" => crate::dwrite_com::lookup_export(sym_name),
+        "d2d1.dll" => crate::d2d1_com::lookup_export(sym_name),
         "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
         }

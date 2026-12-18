@@ -1,0 +1,6783 @@
+//! Built-from-scratch, sandboxed Direct2D (`d2d1.dll`) COM implementation
+//! (`ID2D1Factory`, `ID2D1Resource`, `ID2D1Brush`, `ID2D1SolidColorBrush`,
+//! `ID2D1GradientStopCollection`, `ID2D1LinearGradientBrush`, `ID2D1StrokeStyle`,
+//! `ID2D1DrawingStateBlock`, `ID2D1Bitmap`, `ID2D1Geometry` and subclasses,
+//! `ID2D1GeometrySink`, `ID2D1RenderTarget`, `ID2D1BitmapRenderTarget`,
+//! `ID2D1HwndRenderTarget`, `ID2D1DCRenderTarget`) with a pure-Rust CPU
+//! BGRA8/RGBA8 software 2D rasterizer.
+//!
+//! Written from public Microsoft `d2d1.h` / `d2d1_1.h` specifications using
+//! Rust `std` only and zero external crates.
+
+use crate::d3d12_com::{
+    Guid, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
+};
+use crate::wic_com::{
+    GUID_WIC_PIXEL_FORMAT_32BPP_BGRA, GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA,
+    GUID_WIC_PIXEL_FORMAT_32BPP_RGBA,
+};
+use crate::win64_os_ext::read_guid_unaligned;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const D2D1_COM_MAGIC: u64 = 0x414C_4432_4431_434D;
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+
+/// Maximum accepted render target or bitmap width/height in pixels.
+pub const D2D1_MAX_SURFACE_DIM: u32 = 16_384;
+/// Maximum accepted pixel buffer allocation size in bytes (64 MiB).
+pub const D2D1_MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
+/// Default Direct2D logical DPI.
+pub const D2D1_DEFAULT_DPI: f32 = 96.0;
+
+// ---- HRESULT / DXGI / Direct2D Constants (`d2d1.h` / `d2derror.h`) ----
+
+pub const D2DERR_UNSUPPORTED_PIXEL_FORMAT: i32 = 0x8898_2F80u32 as i32;
+pub const D2DERR_INVALID_CALL: i32 = 0x8899_000Au32 as i32;
+pub const D2DERR_WRONG_STATE: i32 = 0x8899_0001u32 as i32;
+
+pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+
+pub const D2D1_ALPHA_MODE_UNKNOWN: u32 = 0;
+pub const D2D1_ALPHA_MODE_PREMULTIPLIED: u32 = 1;
+pub const D2D1_ALPHA_MODE_STRAIGHT: u32 = 2;
+pub const D2D1_ALPHA_MODE_IGNORE: u32 = 3;
+
+pub const D2D1_FACTORY_TYPE_SINGLE_THREADED: u32 = 0;
+pub const D2D1_FACTORY_TYPE_MULTI_THREADED: u32 = 1;
+
+pub const D2D1_FILL_MODE_ALTERNATE: u32 = 0;
+pub const D2D1_FILL_MODE_WINDING: u32 = 1;
+
+pub const D2D1_FIGURE_BEGIN_FILLED: u32 = 0;
+pub const D2D1_FIGURE_BEGIN_HOLLOW: u32 = 1;
+pub const D2D1_FIGURE_END_OPEN: u32 = 0;
+pub const D2D1_FIGURE_END_CLOSED: u32 = 1;
+
+pub const D2D1_EXTEND_MODE_CLAMP: u32 = 0;
+pub const D2D1_EXTEND_MODE_WRAP: u32 = 1;
+pub const D2D1_EXTEND_MODE_MIRROR: u32 = 2;
+
+pub const D2D1_GAMMA_2_2: u32 = 0;
+pub const D2D1_GAMMA_1_0: u32 = 1;
+
+pub const D2D1_WINDOW_STATE_NONE: u32 = 0;
+
+pub const D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR: u32 = 0;
+pub const D2D1_BITMAP_INTERPOLATION_MODE_LINEAR: u32 = 1;
+
+pub const D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE: u32 = 0;
+pub const D2D1_ARC_SIZE_LARGE: u32 = 1;
+
+pub const D2D1_COMBINE_MODE_UNION: u32 = 0;
+pub const D2D1_COMBINE_MODE_INTERSECT: u32 = 1;
+pub const D2D1_COMBINE_MODE_XOR: u32 = 2;
+pub const D2D1_COMBINE_MODE_EXCLUDE: u32 = 3;
+
+const WIC_BITMAP_LOCK_WRITE: u32 = 2;
+
+/// `GUID_WICPixelFormat32bppPRGBA` (`3cc4a650-a527-4d37-a916-3142c7ebedba`).
+const GUID_WIC_PIXEL_FORMAT_32BPP_PRGBA: Guid = Guid::new(
+    0x3cc4_a650,
+    0xa527,
+    0x4d37,
+    [0xa9, 0x16, 0x31, 0x42, 0xc7, 0xeb, 0xed, 0xba],
+);
+
+// ---- Direct2D Interface GUIDs (`d2d1.h` / `d2d1_1.h`) ----
+
+/// `IID_ID2D1Factory` (`06152247-6f50-465a-9245-118bfd3b6007`).
+pub const IID_ID2D1_FACTORY: Guid = Guid::new(
+    0x0615_2247,
+    0x6f50,
+    0x465a,
+    [0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07],
+);
+/// `IID_ID2D1Factory1` (`bb12d362-daee-4b9a-aa1d-14ba401cfa1f`).
+pub const IID_ID2D1_FACTORY1: Guid = Guid::new(
+    0xbb12_d362,
+    0xdaee,
+    0x4b9a,
+    [0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f],
+);
+/// `IID_ID2D1Resource` (`2cd90691-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_RESOURCE: Guid = Guid::new(
+    0x2cd9_0691,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1Image` (`65019f75-8da2-497c-b32c-dfa34e48ede6`).
+pub const IID_ID2D1_IMAGE: Guid = Guid::new(
+    0x6501_9f75,
+    0x8da2,
+    0x497c,
+    [0xb3, 0x2c, 0xdf, 0xa3, 0x4e, 0x48, 0xed, 0xe6],
+);
+/// `IID_ID2D1Bitmap` (`a2296057-ea42-4099-983b-539fb6505426`).
+pub const IID_ID2D1_BITMAP: Guid = Guid::new(
+    0xa229_6057,
+    0xea42,
+    0x4099,
+    [0x98, 0x3b, 0x53, 0x9f, 0xb6, 0x50, 0x54, 0x26],
+);
+/// `IID_ID2D1Brush` (`2cd906a8-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_BRUSH: Guid = Guid::new(
+    0x2cd9_06a8,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1SolidColorBrush` (`2cd906a9-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_SOLID_COLOR_BRUSH: Guid = Guid::new(
+    0x2cd9_06a9,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1GradientStopCollection` (`2cd906a7-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_GRADIENT_STOP_COLLECTION: Guid = Guid::new(
+    0x2cd9_06a7,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1LinearGradientBrush` (`2cd906ab-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_LINEAR_GRADIENT_BRUSH: Guid = Guid::new(
+    0x2cd9_06ab,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1StrokeStyle` (`2cd9069d-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_STROKE_STYLE: Guid = Guid::new(
+    0x2cd9_069d,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1DrawingStateBlock` (`28506e39-ebf6-46a1-bb47-fd85565ab957`).
+pub const IID_ID2D1_DRAWING_STATE_BLOCK: Guid = Guid::new(
+    0x2850_6e39,
+    0xebf6,
+    0x46a1,
+    [0xbb, 0x47, 0xfd, 0x85, 0x56, 0x5a, 0xb9, 0x57],
+);
+/// `IID_ID2D1Geometry` (`2cd906a1-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_GEOMETRY: Guid = Guid::new(
+    0x2cd9_06a1,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1RectangleGeometry` (`2cd906a2-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_RECTANGLE_GEOMETRY: Guid = Guid::new(
+    0x2cd9_06a2,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1RoundedRectangleGeometry` (`2cd906a3-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_ROUNDED_RECTANGLE_GEOMETRY: Guid = Guid::new(
+    0x2cd9_06a3,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1EllipseGeometry` (`2cd906a4-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_ELLIPSE_GEOMETRY: Guid = Guid::new(
+    0x2cd9_06a4,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1GeometryGroup` (`2cd906a6-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_GEOMETRY_GROUP: Guid = Guid::new(
+    0x2cd9_06a6,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1TransformedGeometry` (`2cd906bb-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_TRANSFORMED_GEOMETRY: Guid = Guid::new(
+    0x2cd9_06bb,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1PathGeometry` (`2cd906a5-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_PATH_GEOMETRY: Guid = Guid::new(
+    0x2cd9_06a5,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1SimplifiedGeometrySink` (`2cd9069e-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_SIMPLIFIED_GEOMETRY_SINK: Guid = Guid::new(
+    0x2cd9_069e,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1GeometrySink` (`2cd9069f-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_GEOMETRY_SINK: Guid = Guid::new(
+    0x2cd9_069f,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1RenderTarget` (`2cd90694-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_RENDER_TARGET: Guid = Guid::new(
+    0x2cd9_0694,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1BitmapRenderTarget` (`2cd90695-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_BITMAP_RENDER_TARGET: Guid = Guid::new(
+    0x2cd9_0695,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1HwndRenderTarget` (`2cd90698-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_HWND_RENDER_TARGET: Guid = Guid::new(
+    0x2cd9_0698,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1DCRenderTarget` (`1c51bc64-de61-46fd-9899-63a5d8f03950`).
+pub const IID_ID2D1_DC_RENDER_TARGET: Guid = Guid::new(
+    0x1c51_bc64,
+    0xde61,
+    0x46fd,
+    [0x98, 0x99, 0x63, 0xa5, 0xd8, 0xf0, 0x39, 0x50],
+);
+
+// ---- ABI Structs (`d2d1.h`) ----
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct D2d1Point2F {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct D2d1Point2U {
+    pub x: u32,
+    pub y: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct D2d1SizeF {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct D2d1SizeU {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct D2d1RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct D2d1RectU {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct D2d1RectI {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct D2d1ColorF {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct D2d1PixelFormat {
+    pub format: u32,
+    pub alpha_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct D2d1Matrix3x2F {
+    pub m11: f32,
+    pub m12: f32,
+    pub m21: f32,
+    pub m22: f32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+impl Default for D2d1Matrix3x2F {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl D2d1Matrix3x2F {
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn rotation(angle_deg: f32, center: D2d1Point2F) -> Self {
+        let rad = angle_deg.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        Self {
+            m11: cos,
+            m12: sin,
+            m21: -sin,
+            m22: cos,
+            dx: center.x - center.x * cos + center.y * sin,
+            dy: center.y - center.x * sin - center.y * cos,
+        }
+    }
+
+    #[must_use]
+    pub fn skew(angle_x_deg: f32, angle_y_deg: f32, center: D2d1Point2F) -> Self {
+        let tx = angle_x_deg.to_radians().tan();
+        let ty = angle_y_deg.to_radians().tan();
+        Self {
+            m11: 1.0,
+            m12: ty,
+            m21: tx,
+            m22: 1.0,
+            dx: -center.y * tx,
+            dy: -center.x * ty,
+        }
+    }
+
+    #[must_use]
+    pub fn determinant(&self) -> f32 {
+        self.m11 * self.m22 - self.m12 * self.m21
+    }
+
+    #[must_use]
+    pub fn is_invertible(&self) -> bool {
+        let det = self.determinant();
+        det.is_finite() && det.abs() > 1e-12
+    }
+
+    #[must_use]
+    pub fn invert(&self) -> Option<Self> {
+        let det = self.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        Some(Self {
+            m11: self.m22 * inv,
+            m12: -self.m12 * inv,
+            m21: -self.m21 * inv,
+            m22: self.m11 * inv,
+            dx: (self.m21 * self.dy - self.m22 * self.dx) * inv,
+            dy: (self.m12 * self.dx - self.m11 * self.dy) * inv,
+        })
+    }
+
+    #[must_use]
+    pub fn multiply(&self, rhs: &Self) -> Self {
+        Self {
+            m11: self.m11 * rhs.m11 + self.m12 * rhs.m21,
+            m12: self.m11 * rhs.m12 + self.m12 * rhs.m22,
+            m21: self.m21 * rhs.m11 + self.m22 * rhs.m21,
+            m22: self.m21 * rhs.m12 + self.m22 * rhs.m22,
+            dx: self.dx * rhs.m11 + self.dy * rhs.m21 + rhs.dx,
+            dy: self.dx * rhs.m12 + self.dy * rhs.m22 + rhs.dy,
+        }
+    }
+
+    #[must_use]
+    pub fn transform_point(&self, p: D2d1Point2F) -> D2d1Point2F {
+        D2d1Point2F {
+            x: p.x * self.m11 + p.y * self.m21 + self.dx,
+            y: p.x * self.m12 + p.y * self.m22 + self.dy,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct D2d1RoundedRect {
+    pub rect: D2d1RectF,
+    pub radius_x: f32,
+    pub radius_y: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct D2d1Ellipse {
+    pub point: D2d1Point2F,
+    pub radius_x: f32,
+    pub radius_y: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct D2d1GradientStop {
+    pub position: f32,
+    pub color: D2d1ColorF,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct D2d1BrushProperties {
+    pub opacity: f32,
+    pub transform: D2d1Matrix3x2F,
+}
+
+impl Default for D2d1BrushProperties {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            transform: D2d1Matrix3x2F::identity(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D2d1LinearGradientBrushProperties {
+    pub start_point: D2d1Point2F,
+    pub end_point: D2d1Point2F,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct D2d1BitmapProperties {
+    pub pixel_format: D2d1PixelFormat,
+    pub dpi_x: f32,
+    pub dpi_y: f32,
+}
+
+impl Default for D2d1BitmapProperties {
+    fn default() -> Self {
+        Self {
+            pixel_format: D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpi_x: D2D1_DEFAULT_DPI,
+            dpi_y: D2D1_DEFAULT_DPI,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D2d1RenderTargetProperties {
+    pub rt_type: u32,
+    pub pixel_format: D2d1PixelFormat,
+    pub dpi_x: f32,
+    pub dpi_y: f32,
+    pub usage: u32,
+    pub min_level: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct D2d1HwndRenderTargetProperties {
+    pub hwnd: *mut c_void,
+    pub pixel_size: D2d1SizeU,
+    pub present_options: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct D2d1StrokeStyleProperties {
+    pub start_cap: u32,
+    pub end_cap: u32,
+    pub dash_cap: u32,
+    pub line_join: u32,
+    pub miter_limit: f32,
+    pub dash_style: u32,
+    pub dash_offset: f32,
+}
+
+impl Default for D2d1StrokeStyleProperties {
+    fn default() -> Self {
+        Self {
+            start_cap: 0,
+            end_cap: 0,
+            dash_cap: 0,
+            line_join: 0,
+            miter_limit: 10.0,
+            dash_style: 0,
+            dash_offset: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D2d1DrawingStateDescription {
+    pub antialias_mode: u32,
+    pub text_antialias_mode: u32,
+    pub tag1: u64,
+    pub tag2: u64,
+    pub transform: D2d1Matrix3x2F,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D2d1BezierSegment {
+    pub point1: D2d1Point2F,
+    pub point2: D2d1Point2F,
+    pub point3: D2d1Point2F,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D2d1QuadraticBezierSegment {
+    pub point1: D2d1Point2F,
+    pub point2: D2d1Point2F,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D2d1ArcSegment {
+    pub point: D2d1Point2F,
+    pub size: D2d1SizeF,
+    pub rotation_angle: f32,
+    pub sweep_direction: u32,
+    pub arc_size: u32,
+}
+
+// ---- Pointer & Format Helpers ----
+
+#[inline]
+fn is_valid_ptr<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+fn resolve_pixel_format(
+    requested: D2d1PixelFormat,
+    fallback: D2d1PixelFormat,
+) -> Option<D2d1PixelFormat> {
+    let format = match requested.format {
+        DXGI_FORMAT_UNKNOWN => fallback.format,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM => requested.format,
+        _ => return None,
+    };
+    let alpha_mode = match requested.alpha_mode {
+        D2D1_ALPHA_MODE_UNKNOWN => fallback.alpha_mode,
+        D2D1_ALPHA_MODE_PREMULTIPLIED | D2D1_ALPHA_MODE_STRAIGHT | D2D1_ALPHA_MODE_IGNORE => {
+            requested.alpha_mode
+        }
+        _ => return None,
+    };
+    Some(D2d1PixelFormat { format, alpha_mode })
+}
+
+fn resolve_dpi(dpi_x: f32, dpi_y: f32, fallback_x: f32, fallback_y: f32) -> (f32, f32) {
+    let x = if dpi_x.is_finite() && dpi_x > 0.0 {
+        dpi_x
+    } else {
+        fallback_x
+    };
+    let y = if dpi_y.is_finite() && dpi_y > 0.0 {
+        dpi_y
+    } else {
+        fallback_y
+    };
+    (x, y)
+}
+
+fn checked_surface_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > D2D1_MAX_SURFACE_DIM || height > D2D1_MAX_SURFACE_DIM {
+        return None;
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    (len <= D2D1_MAX_SURFACE_BYTES).then_some(len)
+}
+
+#[inline]
+fn f32_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn u8_to_f32(v: u8) -> f32 {
+    (v as f32) / 255.0
+}
+
+// ---- CPU Pixel Surface & Blending ----
+
+#[derive(Debug, Clone)]
+struct PixelSurface {
+    width: u32,
+    height: u32,
+    format: D2d1PixelFormat,
+    dpi_x: f32,
+    dpi_y: f32,
+    pixels: Vec<u8>,
+}
+
+impl PixelSurface {
+    fn new(
+        width: u32,
+        height: u32,
+        format: D2d1PixelFormat,
+        dpi_x: f32,
+        dpi_y: f32,
+    ) -> Option<Self> {
+        let len = checked_surface_len(width, height)?;
+        Some(Self {
+            width,
+            height,
+            format,
+            dpi_x,
+            dpi_y,
+            pixels: vec![0u8; len],
+        })
+    }
+
+    fn stride(&self) -> usize {
+        (self.width as usize) * 4
+    }
+
+    fn read_pixel_premul(&self, x: u32, y: u32) -> [f32; 4] {
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let p = &self.pixels[idx..idx + 4];
+        let (r, g, b, a) = if self.format.format == DXGI_FORMAT_R8G8B8A8_UNORM {
+            (
+                u8_to_f32(p[0]),
+                u8_to_f32(p[1]),
+                u8_to_f32(p[2]),
+                u8_to_f32(p[3]),
+            )
+        } else {
+            (
+                u8_to_f32(p[2]),
+                u8_to_f32(p[1]),
+                u8_to_f32(p[0]),
+                u8_to_f32(p[3]),
+            )
+        };
+        match self.format.alpha_mode {
+            D2D1_ALPHA_MODE_PREMULTIPLIED => [r, g, b, a],
+            D2D1_ALPHA_MODE_STRAIGHT => [r * a, g * a, b * a, a],
+            _ => [r, g, b, 1.0],
+        }
+    }
+
+    fn write_pixel_premul(&mut self, x: u32, y: u32, pr: f32, pg: f32, pb: f32, a: f32) {
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let a_clamped = a.clamp(0.0, 1.0);
+        let (r, g, b, out_a) = match self.format.alpha_mode {
+            D2D1_ALPHA_MODE_PREMULTIPLIED => (pr, pg, pb, a_clamped),
+            D2D1_ALPHA_MODE_STRAIGHT => {
+                if a_clamped > 1e-6 {
+                    (pr / a_clamped, pg / a_clamped, pb / a_clamped, a_clamped)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                }
+            }
+            _ => (pr, pg, pb, 1.0),
+        };
+        let dst = &mut self.pixels[idx..idx + 4];
+        if self.format.format == DXGI_FORMAT_R8G8B8A8_UNORM {
+            dst[0] = f32_to_u8(r);
+            dst[1] = f32_to_u8(g);
+            dst[2] = f32_to_u8(b);
+            dst[3] = f32_to_u8(out_a);
+        } else {
+            dst[0] = f32_to_u8(b);
+            dst[1] = f32_to_u8(g);
+            dst[2] = f32_to_u8(r);
+            dst[3] = f32_to_u8(out_a);
+        }
+    }
+
+    fn blend_pixel_straight(&mut self, x: u32, y: u32, color: D2d1ColorF) {
+        let sa = color.a.clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            return;
+        }
+        let spr = color.r.clamp(0.0, 1.0) * sa;
+        let spg = color.g.clamp(0.0, 1.0) * sa;
+        let spb = color.b.clamp(0.0, 1.0) * sa;
+        let [dpr, dpg, dpb, da] = self.read_pixel_premul(x, y);
+        let inv = 1.0 - sa;
+        self.write_pixel_premul(
+            x,
+            y,
+            spr + dpr * inv,
+            spg + dpg * inv,
+            spb + dpb * inv,
+            sa + da * inv,
+        );
+    }
+
+    fn blend_pixel_premul(&mut self, x: u32, y: u32, spr: f32, spg: f32, spb: f32, sa: f32) {
+        let sa = sa.clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            return;
+        }
+        let [dpr, dpg, dpb, da] = self.read_pixel_premul(x, y);
+        let inv = 1.0 - sa;
+        self.write_pixel_premul(
+            x,
+            y,
+            spr + dpr * inv,
+            spg + dpg * inv,
+            spb + dpb * inv,
+            sa + da * inv,
+        );
+    }
+
+    fn clear_region(&mut self, clip: (u32, u32, u32, u32), color: D2d1ColorF) {
+        let a = color.a.clamp(0.0, 1.0);
+        let pr = color.r.clamp(0.0, 1.0) * a;
+        let pg = color.g.clamp(0.0, 1.0) * a;
+        let pb = color.b.clamp(0.0, 1.0) * a;
+        for y in clip.1..clip.3 {
+            for x in clip.0..clip.2 {
+                self.write_pixel_premul(x, y, pr, pg, pb, a);
+            }
+        }
+    }
+
+    fn sample_premul_nearest(&self, u: f32, v: f32) -> [f32; 4] {
+        let x = (u.floor() as i64).clamp(0, self.width as i64 - 1) as u32;
+        let y = (v.floor() as i64).clamp(0, self.height as i64 - 1) as u32;
+        self.read_pixel_premul(x, y)
+    }
+
+    fn sample_premul_linear(&self, u: f32, v: f32) -> [f32; 4] {
+        let fx = (u - 0.5).clamp(0.0, (self.width - 1) as f32);
+        let fy = (v - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let x0 = fx.floor() as u32;
+        let y0 = fy.floor() as u32;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let c00 = self.read_pixel_premul(x0, y0);
+        let c10 = self.read_pixel_premul(x1, y0);
+        let c01 = self.read_pixel_premul(x0, y1);
+        let c11 = self.read_pixel_premul(x1, y1);
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            let top = c00[i] * (1.0 - tx) + c10[i] * tx;
+            let bot = c01[i] * (1.0 - tx) + c11[i] * tx;
+            out[i] = top * (1.0 - ty) + bot * ty;
+        }
+        out
+    }
+
+    fn copy_from_memory(
+        &mut self,
+        dst_rect: Option<D2d1RectU>,
+        src_data: *const u8,
+        pitch: u32,
+    ) -> i32 {
+        if !is_valid_ptr(src_data) {
+            return E_POINTER;
+        }
+        let rect = dst_rect.unwrap_or(D2d1RectU {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        });
+        if rect.left >= rect.right
+            || rect.top >= rect.bottom
+            || rect.right > self.width
+            || rect.bottom > self.height
+        {
+            return E_INVALIDARG;
+        }
+        let copy_w = (rect.right - rect.left) as usize;
+        let row_bytes = copy_w * 4;
+        if (pitch as usize) < row_bytes {
+            return E_INVALIDARG;
+        }
+        let dst_stride = self.stride();
+        let rows = (rect.bottom - rect.top) as usize;
+        for row in 0..rows {
+            let src_off = row * (pitch as usize);
+            let dst_off = ((rect.top as usize) + row) * dst_stride + (rect.left as usize) * 4;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    src_data.add(src_off),
+                    self.pixels.as_mut_ptr().add(dst_off),
+                    row_bytes,
+                );
+            }
+        }
+        S_OK
+    }
+
+    fn copy_from_surface(
+        &mut self,
+        dst_point: D2d1Point2U,
+        src: &PixelSurface,
+        src_rect: Option<D2d1RectU>,
+    ) -> i32 {
+        let srect = src_rect.unwrap_or(D2d1RectU {
+            left: 0,
+            top: 0,
+            right: src.width,
+            bottom: src.height,
+        });
+        if srect.left >= srect.right
+            || srect.top >= srect.bottom
+            || srect.right > src.width
+            || srect.bottom > src.height
+        {
+            return E_INVALIDARG;
+        }
+        let copy_w = srect.right - srect.left;
+        let copy_h = srect.bottom - srect.top;
+        if dst_point.x.saturating_add(copy_w) > self.width
+            || dst_point.y.saturating_add(copy_h) > self.height
+        {
+            return E_INVALIDARG;
+        }
+        for row in 0..copy_h {
+            for col in 0..copy_w {
+                let [pr, pg, pb, a] = src.read_pixel_premul(srect.left + col, srect.top + row);
+                self.write_pixel_premul(dst_point.x + col, dst_point.y + row, pr, pg, pb, a);
+            }
+        }
+        S_OK
+    }
+}
+
+// ---- Geometry Flattening & Math ----
+
+#[derive(Debug, Clone)]
+struct PathFigure {
+    points: Vec<D2d1Point2F>,
+    closed: bool,
+    filled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PathGeometryState {
+    fill_mode: u32,
+    segment_count: u32,
+    figures: Vec<PathFigure>,
+    active_figure: Option<PathFigure>,
+    sink_open: bool,
+}
+
+impl Default for PathGeometryState {
+    fn default() -> Self {
+        Self {
+            fill_mode: D2D1_FILL_MODE_ALTERNATE,
+            segment_count: 0,
+            figures: Vec::new(),
+            active_figure: None,
+            sink_open: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum GeometryKind {
+    Rectangle(D2d1RectF),
+    RoundedRectangle(D2d1RoundedRect),
+    Ellipse(D2d1Ellipse),
+    Group {
+        fill_mode: u32,
+        sources: Vec<Arc<GeometryData>>,
+    },
+    Transformed {
+        source: Arc<GeometryData>,
+        transform: D2d1Matrix3x2F,
+    },
+    Path(Arc<Mutex<PathGeometryState>>),
+}
+
+#[derive(Debug)]
+struct GeometryData {
+    factory: Arc<D2d1FactoryState>,
+    kind: GeometryKind,
+}
+
+fn flatten_cubic(
+    p0: D2d1Point2F,
+    p1: D2d1Point2F,
+    p2: D2d1Point2F,
+    p3: D2d1Point2F,
+    out: &mut Vec<D2d1Point2F>,
+) {
+    const STEPS: usize = 16;
+    for i in 1..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let mt = 1.0 - t;
+        let mt2 = mt * mt;
+        let t2 = t * t;
+        let x = mt2 * mt * p0.x + 3.0 * mt2 * t * p1.x + 3.0 * mt * t2 * p2.x + t2 * t * p3.x;
+        let y = mt2 * mt * p0.y + 3.0 * mt2 * t * p1.y + 3.0 * mt * t2 * p2.y + t2 * t * p3.y;
+        out.push(D2d1Point2F { x, y });
+    }
+}
+
+fn flatten_quadratic(
+    p0: D2d1Point2F,
+    p1: D2d1Point2F,
+    p2: D2d1Point2F,
+    out: &mut Vec<D2d1Point2F>,
+) {
+    const STEPS: usize = 12;
+    for i in 1..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let mt = 1.0 - t;
+        let x = mt * mt * p0.x + 2.0 * mt * t * p1.x + t * t * p2.x;
+        let y = mt * mt * p0.y + 2.0 * mt * t * p1.y + t * t * p2.y;
+        out.push(D2d1Point2F { x, y });
+    }
+}
+
+fn flatten_arc(p0: D2d1Point2F, arc: &D2d1ArcSegment, out: &mut Vec<D2d1Point2F>) {
+    let mut rx = arc.size.width.abs();
+    let mut ry = arc.size.height.abs();
+    let p1 = arc.point;
+    if (p0.x - p1.x).abs() < 1e-6 && (p0.y - p1.y).abs() < 1e-6 {
+        return;
+    }
+    if rx < 1e-6 || ry < 1e-6 {
+        out.push(p1);
+        return;
+    }
+    let phi = arc.rotation_angle.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    let dx2 = (p0.x - p1.x) * 0.5;
+    let dy2 = (p0.y - p1.y) * 0.5;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let num = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2).max(0.0);
+    let den = (rx2 * y1p2 + ry2 * x1p2).max(1e-12);
+    let f_large = arc.arc_size == D2D1_ARC_SIZE_LARGE;
+    let f_sweep = arc.sweep_direction != D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
+    let sign = if f_large == f_sweep { -1.0 } else { 1.0 };
+    let coef = sign * (num / den).sqrt();
+    let cxp = coef * (rx * y1p / ry);
+    let cyp = coef * (-ry * x1p / rx);
+    let cx = cos_phi * cxp - sin_phi * cyp + (p0.x + p1.x) * 0.5;
+    let cy = sin_phi * cxp + cos_phi * cyp + (p0.y + p1.y) * 0.5;
+    let theta1 = ((y1p - cyp) / ry).atan2((x1p - cxp) / rx);
+    let mut dtheta = ((-y1p - cyp) / ry).atan2((-x1p - cxp) / rx) - theta1;
+    let two_pi = std::f32::consts::TAU;
+    if !f_sweep && dtheta > 0.0 {
+        dtheta -= two_pi;
+    } else if f_sweep && dtheta < 0.0 {
+        dtheta += two_pi;
+    }
+    const STEPS: usize = 24;
+    for i in 1..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let ang = theta1 + dtheta * t;
+        let (sa, ca) = ang.sin_cos();
+        let lx = rx * ca;
+        let ly = ry * sa;
+        out.push(D2d1Point2F {
+            x: cos_phi * lx - sin_phi * ly + cx,
+            y: sin_phi * lx + cos_phi * ly + cy,
+        });
+    }
+}
+
+fn flatten_geometry(geo: &GeometryData, transform: &D2d1Matrix3x2F) -> (u32, Vec<PathFigure>) {
+    match &geo.kind {
+        GeometryKind::Rectangle(r) => {
+            let pts = [
+                D2d1Point2F {
+                    x: r.left,
+                    y: r.top,
+                },
+                D2d1Point2F {
+                    x: r.right,
+                    y: r.top,
+                },
+                D2d1Point2F {
+                    x: r.right,
+                    y: r.bottom,
+                },
+                D2d1Point2F {
+                    x: r.left,
+                    y: r.bottom,
+                },
+            ]
+            .into_iter()
+            .map(|p| transform.transform_point(p))
+            .collect();
+            (
+                D2D1_FILL_MODE_WINDING,
+                vec![PathFigure {
+                    points: pts,
+                    closed: true,
+                    filled: true,
+                }],
+            )
+        }
+        GeometryKind::RoundedRectangle(rr) => {
+            let r = rr.rect;
+            let hw = ((r.right - r.left) * 0.5).max(0.0);
+            let hh = ((r.bottom - r.top) * 0.5).max(0.0);
+            let rx = rr.radius_x.abs().min(hw);
+            let ry = rr.radius_y.abs().min(hh);
+            let mut pts = Vec::with_capacity(32);
+            let corners = [
+                (r.right - rx, r.top + ry, -std::f32::consts::FRAC_PI_2),
+                (r.right - rx, r.bottom - ry, 0.0),
+                (r.left + rx, r.bottom - ry, std::f32::consts::FRAC_PI_2),
+                (r.left + rx, r.top + ry, std::f32::consts::PI),
+            ];
+            for (cx, cy, start) in corners {
+                for i in 0..=6 {
+                    let a = start + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+                    let (sa, ca) = a.sin_cos();
+                    pts.push(transform.transform_point(D2d1Point2F {
+                        x: cx + rx * ca,
+                        y: cy + ry * sa,
+                    }));
+                }
+            }
+            (
+                D2D1_FILL_MODE_WINDING,
+                vec![PathFigure {
+                    points: pts,
+                    closed: true,
+                    filled: true,
+                }],
+            )
+        }
+        GeometryKind::Ellipse(e) => {
+            const SEGMENTS: usize = 48;
+            let mut pts = Vec::with_capacity(SEGMENTS);
+            for i in 0..SEGMENTS {
+                let a = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+                let (sa, ca) = a.sin_cos();
+                pts.push(transform.transform_point(D2d1Point2F {
+                    x: e.point.x + e.radius_x * ca,
+                    y: e.point.y + e.radius_y * sa,
+                }));
+            }
+            (
+                D2D1_FILL_MODE_WINDING,
+                vec![PathFigure {
+                    points: pts,
+                    closed: true,
+                    filled: true,
+                }],
+            )
+        }
+        GeometryKind::Group { fill_mode, sources } => {
+            let mut figs = Vec::new();
+            for s in sources {
+                let (_, sub) = flatten_geometry(s, transform);
+                figs.extend(sub);
+            }
+            (*fill_mode, figs)
+        }
+        GeometryKind::Transformed {
+            source,
+            transform: inner,
+        } => {
+            let combined = inner.multiply(transform);
+            flatten_geometry(source, &combined)
+        }
+        GeometryKind::Path(path) => {
+            let guard = path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let figs = guard
+                .figures
+                .iter()
+                .map(|f| PathFigure {
+                    points: f
+                        .points
+                        .iter()
+                        .copied()
+                        .map(|p| transform.transform_point(p))
+                        .collect(),
+                    closed: f.closed,
+                    filled: f.filled,
+                })
+                .collect();
+            (guard.fill_mode, figs)
+        }
+    }
+}
+
+fn figures_bounds(figures: &[PathFigure]) -> D2d1RectF {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for fig in figures {
+        for p in &fig.points {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    }
+    if min_x.is_finite() {
+        D2d1RectF {
+            left: min_x,
+            top: min_y,
+            right: max_x,
+            bottom: max_y,
+        }
+    } else {
+        D2d1RectF::default()
+    }
+}
+
+fn figures_area(figures: &[PathFigure]) -> f32 {
+    let mut total = 0.0f32;
+    for fig in figures {
+        if !fig.filled || fig.points.len() < 3 {
+            continue;
+        }
+        let mut s = 0.0f32;
+        let n = fig.points.len();
+        for i in 0..n {
+            let a = fig.points[i];
+            let b = fig.points[(i + 1) % n];
+            s += a.x * b.y - b.x * a.y;
+        }
+        total += (s * 0.5).abs();
+    }
+    total
+}
+
+fn figures_length(figures: &[PathFigure]) -> f32 {
+    let mut total = 0.0f32;
+    for fig in figures {
+        if fig.points.len() < 2 {
+            continue;
+        }
+        let n = fig.points.len();
+        let segs = if fig.closed { n } else { n - 1 };
+        for i in 0..segs {
+            let a = fig.points[i];
+            let b = fig.points[(i + 1) % n];
+            total += (b.x - a.x).hypot(b.y - a.y);
+        }
+    }
+    total
+}
+
+fn point_in_figures(pt: D2d1Point2F, figures: &[PathFigure], fill_mode: u32) -> bool {
+    let mut crossings = 0i32;
+    let mut winding = 0i32;
+    for fig in figures {
+        if !fig.filled || fig.points.len() < 3 {
+            continue;
+        }
+        let n = fig.points.len();
+        for i in 0..n {
+            let a = fig.points[i];
+            let b = fig.points[(i + 1) % n];
+            let crosses_y = (a.y <= pt.y && b.y > pt.y) || (b.y <= pt.y && a.y > pt.y);
+            if !crosses_y {
+                continue;
+            }
+            let t = (pt.y - a.y) / (b.y - a.y);
+            let ix = a.x + t * (b.x - a.x);
+            if pt.x < ix {
+                crossings += 1;
+            }
+            let cross = (b.x - a.x) * (pt.y - a.y) - (pt.x - a.x) * (b.y - a.y);
+            if a.y <= pt.y && b.y > pt.y && cross > 0.0 {
+                winding += 1;
+            } else if b.y <= pt.y && a.y > pt.y && cross < 0.0 {
+                winding -= 1;
+            }
+        }
+    }
+    if fill_mode == D2D1_FILL_MODE_WINDING {
+        winding != 0
+    } else {
+        (crossings & 1) != 0
+    }
+}
+
+fn dist_to_segment(pt: D2d1Point2F, a: D2d1Point2F, b: D2d1Point2F) -> f32 {
+    let vx = b.x - a.x;
+    let vy = b.y - a.y;
+    let wx = pt.x - a.x;
+    let wy = pt.y - a.y;
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 1e-12 {
+        return wx.hypot(wy);
+    }
+    let t = ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0);
+    let px = a.x + t * vx;
+    let py = a.y + t * vy;
+    (pt.x - px).hypot(pt.y - py)
+}
+
+fn point_on_stroke(pt: D2d1Point2F, figures: &[PathFigure], half_width: f32) -> bool {
+    for fig in figures {
+        if fig.points.is_empty() {
+            continue;
+        }
+        if fig.points.len() == 1 {
+            let p = fig.points[0];
+            if (pt.x - p.x).hypot(pt.y - p.y) <= half_width {
+                return true;
+            }
+            continue;
+        }
+        let n = fig.points.len();
+        let segs = if fig.closed { n } else { n - 1 };
+        for i in 0..segs {
+            if dist_to_segment(pt, fig.points[i], fig.points[(i + 1) % n]) <= half_width {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rounded_rect_sdf(pt: D2d1Point2F, rr: &D2d1RoundedRect) -> f32 {
+    let r = rr.rect;
+    let cx = (r.left + r.right) * 0.5;
+    let cy = (r.top + r.bottom) * 0.5;
+    let hw = ((r.right - r.left) * 0.5).max(0.0);
+    let hh = ((r.bottom - r.top) * 0.5).max(0.0);
+    let rx = rr.radius_x.abs().min(hw);
+    let ry = rr.radius_y.abs().min(hh);
+    let px = (pt.x - cx).abs();
+    let py = (pt.y - cy).abs();
+    if rx <= 1e-6 || ry <= 1e-6 {
+        let qx = px - hw;
+        let qy = py - hh;
+        return qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0);
+    }
+    let ix = (hw - rx).max(0.0);
+    let iy = (hh - ry).max(0.0);
+    let dx = px - ix;
+    let dy = py - iy;
+    if dx > 0.0 && dy > 0.0 {
+        let norm = (dx / rx).hypot(dy / ry);
+        (norm - 1.0) * rx.min(ry)
+    } else {
+        (px - hw).max(py - hh)
+    }
+}
+
+fn ellipse_contains(pt: D2d1Point2F, e: &D2d1Ellipse) -> bool {
+    let rx = e.radius_x.abs();
+    let ry = e.radius_y.abs();
+    if rx <= 1e-6 || ry <= 1e-6 {
+        return false;
+    }
+    let dx = (pt.x - e.point.x) / rx;
+    let dy = (pt.y - e.point.y) / ry;
+    dx * dx + dy * dy <= 1.0
+}
+
+fn ellipse_stroke_dist(pt: D2d1Point2F, e: &D2d1Ellipse) -> f32 {
+    let rx = e.radius_x.abs();
+    let ry = e.radius_y.abs();
+    if rx <= 1e-6 || ry <= 1e-6 {
+        return f32::INFINITY;
+    }
+    let dx = (pt.x - e.point.x) / rx;
+    let dy = (pt.y - e.point.y) / ry;
+    let norm = dx.hypot(dy);
+    if norm <= 1e-6 {
+        return rx.min(ry);
+    }
+    ((norm - 1.0) * (rx + ry) * 0.5).abs()
+}
+
+// ---- Brush State & Sampling ----
+
+#[derive(Debug, Clone)]
+struct SolidBrushState {
+    color: D2d1ColorF,
+    opacity: f32,
+    transform: D2d1Matrix3x2F,
+}
+
+#[derive(Debug, Clone)]
+struct GradientStopCollectionState {
+    stops: Vec<D2d1GradientStop>,
+    gamma: u32,
+    extend_mode: u32,
+}
+
+impl GradientStopCollectionState {
+    fn sample(&self, mut t: f32) -> D2d1ColorF {
+        if self.stops.is_empty() {
+            return D2d1ColorF::default();
+        }
+        t = match self.extend_mode {
+            D2D1_EXTEND_MODE_WRAP => t.rem_euclid(1.0),
+            D2D1_EXTEND_MODE_MIRROR => {
+                let m = t.rem_euclid(2.0);
+                if m > 1.0 {
+                    2.0 - m
+                } else {
+                    m
+                }
+            }
+            _ => t.clamp(0.0, 1.0),
+        };
+        if t <= self.stops[0].position {
+            return self.stops[0].color;
+        }
+        let last = self.stops.len() - 1;
+        if t >= self.stops[last].position {
+            return self.stops[last].color;
+        }
+        for i in 0..last {
+            let a = &self.stops[i];
+            let b = &self.stops[i + 1];
+            if t >= a.position && t <= b.position {
+                let span = (b.position - a.position).max(1e-6);
+                let f = ((t - a.position) / span).clamp(0.0, 1.0);
+                return D2d1ColorF {
+                    r: a.color.r + (b.color.r - a.color.r) * f,
+                    g: a.color.g + (b.color.g - a.color.g) * f,
+                    b: a.color.b + (b.color.b - a.color.b) * f,
+                    a: a.color.a + (b.color.a - a.color.a) * f,
+                };
+            }
+        }
+        self.stops[last].color
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LinearGradientBrushState {
+    start: D2d1Point2F,
+    end: D2d1Point2F,
+    opacity: f32,
+    transform: D2d1Matrix3x2F,
+    stops: Arc<GradientStopCollectionState>,
+}
+
+#[derive(Debug, Clone)]
+enum BrushSnapshot {
+    Solid {
+        color: D2d1ColorF,
+    },
+    Linear {
+        start: D2d1Point2F,
+        end: D2d1Point2F,
+        opacity: f32,
+        inv_transform: D2d1Matrix3x2F,
+        stops: Arc<GradientStopCollectionState>,
+    },
+}
+
+impl BrushSnapshot {
+    fn sample_world(&self, p: D2d1Point2F) -> D2d1ColorF {
+        match self {
+            BrushSnapshot::Solid { color } => *color,
+            BrushSnapshot::Linear {
+                start,
+                end,
+                opacity,
+                inv_transform,
+                stops,
+            } => {
+                let q = inv_transform.transform_point(p);
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 <= 1e-12 {
+                    0.0
+                } else {
+                    ((q.x - start.x) * dx + (q.y - start.y) * dy) / len2
+                };
+                let mut c = stops.sample(t);
+                c.a = (c.a * *opacity).clamp(0.0, 1.0);
+                c
+            }
+        }
+    }
+}
+
+fn snapshot_brush(ptr: *mut c_void) -> Option<BrushSnapshot> {
+    let obj = unsafe { valid_d2d1_obj(ptr) }?;
+    match &obj.payload {
+        D2d1Payload::SolidColorBrush { state, .. } => {
+            let g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut c = g.color;
+            c.a = (c.a * g.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            Some(BrushSnapshot::Solid { color: c })
+        }
+        D2d1Payload::LinearGradientBrush { state, .. } => {
+            let g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let inv = g
+                .transform
+                .invert()
+                .unwrap_or_else(D2d1Matrix3x2F::identity);
+            Some(BrushSnapshot::Linear {
+                start: g.start,
+                end: g.end,
+                opacity: g.opacity.clamp(0.0, 1.0),
+                inv_transform: inv,
+                stops: Arc::clone(&g.stops),
+            })
+        }
+        _ => None,
+    }
+}
+
+// ---- Factory, StrokeStyle, DrawingStateBlock, RenderTarget States ----
+
+#[derive(Debug)]
+struct D2d1FactoryState {
+    factory_type: u32,
+}
+
+#[derive(Debug, Clone)]
+struct StrokeStyleState {
+    props: D2d1StrokeStyleProperties,
+    dashes: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct DrawingStateBlockState {
+    desc: D2d1DrawingStateDescription,
+    text_rendering_params: Option<*mut c_void>,
+}
+
+unsafe impl Send for DrawingStateBlockState {}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum RenderTargetKind {
+    Hwnd,
+    Bitmap,
+    Wic,
+    Dc,
+}
+
+#[derive(Debug)]
+struct RenderTargetState {
+    kind: RenderTargetKind,
+    hwnd: *mut c_void,
+    wic_bitmap: *mut c_void,
+    surface: Arc<Mutex<PixelSurface>>,
+    transform: D2d1Matrix3x2F,
+    antialias_mode: u32,
+    text_antialias_mode: u32,
+    text_rendering_params: *mut c_void,
+    tag1: u64,
+    tag2: u64,
+    clip_stack: Vec<(u32, u32, u32, u32)>,
+    in_draw: bool,
+}
+
+unsafe impl Send for RenderTargetState {}
+
+impl RenderTargetState {
+    fn surface_size(&self) -> (u32, u32, f32, f32) {
+        let s = self
+            .surface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (s.width, s.height, s.dpi_x, s.dpi_y)
+    }
+
+    fn world_to_device(&self) -> D2d1Matrix3x2F {
+        let (_, _, dpi_x, dpi_y) = self.surface_size();
+        let sx = dpi_x / D2D1_DEFAULT_DPI;
+        let sy = dpi_y / D2D1_DEFAULT_DPI;
+        let scale = D2d1Matrix3x2F {
+            m11: sx,
+            m12: 0.0,
+            m21: 0.0,
+            m22: sy,
+            dx: 0.0,
+            dy: 0.0,
+        };
+        self.transform.multiply(&scale)
+    }
+
+    fn active_clip(&self) -> (u32, u32, u32, u32) {
+        let (w, h, _, _) = self.surface_size();
+        if let Some(&c) = self.clip_stack.last() {
+            (c.0.min(w), c.1.min(h), c.2.min(w), c.3.min(h))
+        } else {
+            (0, 0, w, h)
+        }
+    }
+
+    fn transformed_clip_bounds(&self, rect: &D2d1RectF) -> (u32, u32, u32, u32) {
+        let m = self.world_to_device();
+        let corners = [
+            m.transform_point(D2d1Point2F {
+                x: rect.left,
+                y: rect.top,
+            }),
+            m.transform_point(D2d1Point2F {
+                x: rect.right,
+                y: rect.top,
+            }),
+            m.transform_point(D2d1Point2F {
+                x: rect.right,
+                y: rect.bottom,
+            }),
+            m.transform_point(D2d1Point2F {
+                x: rect.left,
+                y: rect.bottom,
+            }),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for c in corners {
+            min_x = min_x.min(c.x);
+            min_y = min_y.min(c.y);
+            max_x = max_x.max(c.x);
+            max_y = max_y.max(c.y);
+        }
+        let parent = self.active_clip();
+        let x0 = (min_x.floor() as i64).clamp(parent.0 as i64, parent.2 as i64) as u32;
+        let y0 = (min_y.floor() as i64).clamp(parent.1 as i64, parent.3 as i64) as u32;
+        let x1 = (max_x.ceil() as i64).clamp(parent.0 as i64, parent.2 as i64) as u32;
+        let y1 = (max_y.ceil() as i64).clamp(parent.1 as i64, parent.3 as i64) as u32;
+        (x0, y0, x1.max(x0), y1.max(y0))
+    }
+
+    fn flush_to_wic_if_needed(&self) {
+        if self.kind != RenderTargetKind::Wic || !is_valid_mut_ptr(self.wic_bitmap) {
+            return;
+        }
+        let surf = self
+            .surface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        unsafe { write_surface_to_wic_bitmap(self.wic_bitmap, &surf) };
+    }
+}
+
+// ---- WIC COM Interop Helpers ----
+
+#[cfg(not(target_arch = "x86_64"))]
+type ComAddRefFn = unsafe extern "system" fn(*mut c_void) -> u32;
+#[cfg(not(target_arch = "x86_64"))]
+type ComReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+#[cfg(not(target_arch = "x86_64"))]
+type WicGetSizeFn = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type WicGetPixelFormatFn = unsafe extern "system" fn(*mut c_void, *mut Guid) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type WicGetResolutionFn = unsafe extern "system" fn(*mut c_void, *mut f64, *mut f64) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type WicCopyPixelsFn =
+    unsafe extern "system" fn(*mut c_void, *const D2d1RectI, u32, u32, *mut u8) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type WicLockFn =
+    unsafe extern "system" fn(*mut c_void, *const D2d1RectI, u32, *mut *mut c_void) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type WicLockGetStrideFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type WicLockGetDataPtrFn = unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut u8) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+type WinAddRefFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+#[cfg(target_arch = "x86_64")]
+type WinReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+#[cfg(target_arch = "x86_64")]
+type WinWicGetSizeFn = unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> i32;
+#[cfg(target_arch = "x86_64")]
+type WinWicGetPixelFormatFn = unsafe extern "win64" fn(*mut c_void, *mut Guid) -> i32;
+#[cfg(target_arch = "x86_64")]
+type WinWicGetResolutionFn = unsafe extern "win64" fn(*mut c_void, *mut f64, *mut f64) -> i32;
+#[cfg(target_arch = "x86_64")]
+type WinWicCopyPixelsFn =
+    unsafe extern "win64" fn(*mut c_void, *const D2d1RectI, u32, u32, *mut u8) -> i32;
+#[cfg(target_arch = "x86_64")]
+type WinWicLockFn =
+    unsafe extern "win64" fn(*mut c_void, *const D2d1RectI, u32, *mut *mut c_void) -> i32;
+#[cfg(target_arch = "x86_64")]
+type WinWicLockGetStrideFn = unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32;
+#[cfg(target_arch = "x86_64")]
+type WinWicLockGetDataPtrFn = unsafe extern "win64" fn(*mut c_void, *mut u32, *mut *mut u8) -> i32;
+
+unsafe fn wic_vslot<T: Copy>(obj: *mut c_void, idx: usize) -> T {
+    let vtbl = unsafe { *obj.cast::<*const *const c_void>() };
+    unsafe { std::mem::transmute_copy(&*vtbl.add(idx)) }
+}
+
+fn wic_guid_to_d2d_format(g: Guid) -> Option<D2d1PixelFormat> {
+    if g == GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA {
+        Some(D2d1PixelFormat {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        })
+    } else if g == GUID_WIC_PIXEL_FORMAT_32BPP_BGRA {
+        Some(D2d1PixelFormat {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alpha_mode: D2D1_ALPHA_MODE_STRAIGHT,
+        })
+    } else if g == GUID_WIC_PIXEL_FORMAT_32BPP_PRGBA {
+        Some(D2d1PixelFormat {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        })
+    } else if g == GUID_WIC_PIXEL_FORMAT_32BPP_RGBA {
+        Some(D2d1PixelFormat {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            alpha_mode: D2D1_ALPHA_MODE_STRAIGHT,
+        })
+    } else {
+        None
+    }
+}
+
+unsafe fn read_surface_from_wic_source(
+    wic_src: *mut c_void,
+    override_props: Option<D2d1BitmapProperties>,
+) -> Result<PixelSurface, i32> {
+    if !is_valid_mut_ptr(wic_src) {
+        return Err(E_POINTER);
+    }
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut pf = Guid::new(0, 0, 0, [0; 8]);
+    let mut dpi_x = D2D1_DEFAULT_DPI as f64;
+    let mut dpi_y = D2D1_DEFAULT_DPI as f64;
+
+    #[cfg(target_arch = "x86_64")]
+    let (hr_sz, hr_pf, hr_res) = {
+        let get_size: WinWicGetSizeFn = unsafe { wic_vslot(wic_src, 3) };
+        let get_pf: WinWicGetPixelFormatFn = unsafe { wic_vslot(wic_src, 4) };
+        let get_res: WinWicGetResolutionFn = unsafe { wic_vslot(wic_src, 5) };
+        (
+            unsafe { get_size(wic_src, &mut w, &mut h) },
+            unsafe { get_pf(wic_src, &mut pf) },
+            unsafe { get_res(wic_src, &mut dpi_x, &mut dpi_y) },
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (hr_sz, hr_pf, hr_res) = {
+        let get_size: WicGetSizeFn = unsafe { wic_vslot(wic_src, 3) };
+        let get_pf: WicGetPixelFormatFn = unsafe { wic_vslot(wic_src, 4) };
+        let get_res: WicGetResolutionFn = unsafe { wic_vslot(wic_src, 5) };
+        (
+            unsafe { get_size(wic_src, &mut w, &mut h) },
+            unsafe { get_pf(wic_src, &mut pf) },
+            unsafe { get_res(wic_src, &mut dpi_x, &mut dpi_y) },
+        )
+    };
+    if hr_sz < 0 {
+        return Err(hr_sz);
+    }
+    if hr_pf < 0 {
+        return Err(hr_pf);
+    }
+    let src_fmt = wic_guid_to_d2d_format(pf).ok_or(D2DERR_UNSUPPORTED_PIXEL_FORMAT)?;
+    let (res_x, res_y) = if hr_res >= 0 {
+        resolve_dpi(
+            dpi_x as f32,
+            dpi_y as f32,
+            D2D1_DEFAULT_DPI,
+            D2D1_DEFAULT_DPI,
+        )
+    } else {
+        (D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI)
+    };
+    let final_fmt = if let Some(props) = override_props {
+        resolve_pixel_format(props.pixel_format, src_fmt).ok_or(D2DERR_UNSUPPORTED_PIXEL_FORMAT)?
+    } else {
+        src_fmt
+    };
+    let (fx, fy) = if let Some(props) = override_props {
+        resolve_dpi(props.dpi_x, props.dpi_y, res_x, res_y)
+    } else {
+        (res_x, res_y)
+    };
+    let mut surf = PixelSurface::new(w, h, final_fmt, fx, fy).ok_or(E_OUTOFMEMORY)?;
+    let stride = surf.stride() as u32;
+    let buf_len = surf.pixels.len() as u32;
+    let hr_cp = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let copy_pixels: WinWicCopyPixelsFn = unsafe { wic_vslot(wic_src, 7) };
+            unsafe {
+                copy_pixels(
+                    wic_src,
+                    ptr::null(),
+                    stride,
+                    buf_len,
+                    surf.pixels.as_mut_ptr(),
+                )
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let copy_pixels: WicCopyPixelsFn = unsafe { wic_vslot(wic_src, 7) };
+            unsafe {
+                copy_pixels(
+                    wic_src,
+                    ptr::null(),
+                    stride,
+                    buf_len,
+                    surf.pixels.as_mut_ptr(),
+                )
+            }
+        }
+    };
+    if hr_cp < 0 {
+        return Err(hr_cp);
+    }
+    Ok(surf)
+}
+
+unsafe fn write_surface_to_wic_bitmap(wic_bmp: *mut c_void, surf: &PixelSurface) {
+    let mut lock: *mut c_void = ptr::null_mut();
+    let rc = D2d1RectI {
+        left: 0,
+        top: 0,
+        right: surf.width as i32,
+        bottom: surf.height as i32,
+    };
+    #[cfg(target_arch = "x86_64")]
+    let hr = {
+        let lock_fn: WinWicLockFn = unsafe { wic_vslot(wic_bmp, 8) };
+        unsafe { lock_fn(wic_bmp, &rc, WIC_BITMAP_LOCK_WRITE, &mut lock) }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let hr = {
+        let lock_fn: WicLockFn = unsafe { wic_vslot(wic_bmp, 8) };
+        unsafe { lock_fn(wic_bmp, &rc, WIC_BITMAP_LOCK_WRITE, &mut lock) }
+    };
+    if hr < 0 || !is_valid_mut_ptr(lock) {
+        return;
+    }
+    let mut stride = 0u32;
+    let mut size = 0u32;
+    let mut data: *mut u8 = ptr::null_mut();
+    #[cfg(target_arch = "x86_64")]
+    let (hr_s, hr_d) = {
+        let get_stride: WinWicLockGetStrideFn = unsafe { wic_vslot(lock, 4) };
+        let get_data: WinWicLockGetDataPtrFn = unsafe { wic_vslot(lock, 5) };
+        (unsafe { get_stride(lock, &mut stride) }, unsafe {
+            get_data(lock, &mut size, &mut data)
+        })
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (hr_s, hr_d) = {
+        let get_stride: WicLockGetStrideFn = unsafe { wic_vslot(lock, 4) };
+        let get_data: WicLockGetDataPtrFn = unsafe { wic_vslot(lock, 5) };
+        (unsafe { get_stride(lock, &mut stride) }, unsafe {
+            get_data(lock, &mut size, &mut data)
+        })
+    };
+    if hr_s >= 0 && hr_d >= 0 && is_valid_mut_ptr(data) {
+        let row_bytes = surf.stride();
+        let rows = surf.height as usize;
+        if (stride as usize) >= row_bytes && (size as usize) >= rows.saturating_mul(stride as usize)
+        {
+            for r in 0..rows {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        surf.pixels.as_ptr().add(r * row_bytes),
+                        data.add(r * stride as usize),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rel: WinReleaseFn = unsafe { wic_vslot(lock, 2) };
+        unsafe { rel(lock) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let rel: ComReleaseFn = unsafe { wic_vslot(lock, 2) };
+        unsafe { rel(lock) };
+    }
+}
+
+unsafe fn com_add_ref_raw(ptr: *mut c_void) {
+    if !is_valid_mut_ptr(ptr) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let add_ref: WinAddRefFn = unsafe { wic_vslot(ptr, 1) };
+        unsafe { add_ref(ptr) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let add_ref: ComAddRefFn = unsafe { wic_vslot(ptr, 1) };
+        unsafe { add_ref(ptr) };
+    }
+}
+
+unsafe fn com_release_raw(ptr: *mut c_void) {
+    if !is_valid_mut_ptr(ptr) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let release: WinReleaseFn = unsafe { wic_vslot(ptr, 2) };
+        unsafe { release(ptr) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let release: ComReleaseFn = unsafe { wic_vslot(ptr, 2) };
+        unsafe { release(ptr) };
+    }
+}
+
+// ---- COM Object Wrapper ----
+
+enum D2d1Payload {
+    Factory(Arc<D2d1FactoryState>),
+    SolidColorBrush {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<Mutex<SolidBrushState>>,
+    },
+    GradientStopCollection {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<GradientStopCollectionState>,
+    },
+    LinearGradientBrush {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<Mutex<LinearGradientBrushState>>,
+    },
+    StrokeStyle {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<StrokeStyleState>,
+    },
+    DrawingStateBlock {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<Mutex<DrawingStateBlockState>>,
+    },
+    Bitmap {
+        factory: Arc<D2d1FactoryState>,
+        surface: Arc<Mutex<PixelSurface>>,
+    },
+    Geometry(Arc<GeometryData>),
+    GeometrySink {
+        path: Arc<Mutex<PathGeometryState>>,
+    },
+    RenderTarget {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<Mutex<RenderTargetState>>,
+    },
+}
+
+impl Drop for D2d1Payload {
+    fn drop(&mut self) {
+        if let D2d1Payload::RenderTarget { state, .. } = self {
+            let mut g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !g.wic_bitmap.is_null() {
+                let bmp = g.wic_bitmap;
+                g.wic_bitmap = ptr::null_mut();
+                unsafe { com_release_raw(bmp) };
+            }
+            if !g.text_rendering_params.is_null() {
+                let p = g.text_rendering_params;
+                g.text_rendering_params = ptr::null_mut();
+                unsafe { com_release_raw(p) };
+            }
+        } else if let D2d1Payload::DrawingStateBlock { state, .. } = self {
+            let mut g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(p) = g.text_rendering_params.take() {
+                unsafe { com_release_raw(p) };
+            }
+        }
+    }
+}
+
+/// Binary Win64 COM object wrapper for Direct2D interfaces (`lpVtbl` at offset 0).
+#[repr(C)]
+pub struct D2d1ComObject {
+    pub lp_vtbl: *const *const c_void,
+    magic: u64,
+    ref_count: AtomicU32,
+    payload: D2d1Payload,
+}
+
+fn factory_of(payload: &D2d1Payload) -> Option<Arc<D2d1FactoryState>> {
+    match payload {
+        D2d1Payload::Factory(f) => Some(Arc::clone(f)),
+        D2d1Payload::SolidColorBrush { factory, .. }
+        | D2d1Payload::GradientStopCollection { factory, .. }
+        | D2d1Payload::LinearGradientBrush { factory, .. }
+        | D2d1Payload::StrokeStyle { factory, .. }
+        | D2d1Payload::DrawingStateBlock { factory, .. }
+        | D2d1Payload::Bitmap { factory, .. }
+        | D2d1Payload::RenderTarget { factory, .. } => Some(Arc::clone(factory)),
+        D2d1Payload::Geometry(g) => Some(Arc::clone(&g.factory)),
+        D2d1Payload::GeometrySink { .. } => None,
+    }
+}
+
+fn vtable_for(payload: &D2d1Payload) -> *const *const c_void {
+    match payload {
+        D2d1Payload::Factory(_) => factory_vtable(),
+        D2d1Payload::SolidColorBrush { .. } => solid_brush_vtable(),
+        D2d1Payload::GradientStopCollection { .. } => gradient_stop_collection_vtable(),
+        D2d1Payload::LinearGradientBrush { .. } => linear_gradient_brush_vtable(),
+        D2d1Payload::StrokeStyle { .. } => stroke_style_vtable(),
+        D2d1Payload::DrawingStateBlock { .. } => drawing_state_block_vtable(),
+        D2d1Payload::Bitmap { .. } => bitmap_vtable(),
+        D2d1Payload::Geometry(g) => match g.kind {
+            GeometryKind::Rectangle(_) => rect_geometry_vtable(),
+            GeometryKind::RoundedRectangle(_) => rounded_rect_geometry_vtable(),
+            GeometryKind::Ellipse(_) => ellipse_geometry_vtable(),
+            GeometryKind::Group { .. } => geometry_group_vtable(),
+            GeometryKind::Transformed { .. } => transformed_geometry_vtable(),
+            GeometryKind::Path(_) => path_geometry_vtable(),
+        },
+        D2d1Payload::GeometrySink { .. } => geometry_sink_vtable(),
+        D2d1Payload::RenderTarget { state, .. } => {
+            let kind = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kind;
+            match kind {
+                RenderTargetKind::Hwnd => hwnd_render_target_vtable(),
+                RenderTargetKind::Bitmap => bitmap_render_target_vtable(),
+                RenderTargetKind::Wic => render_target_vtable(),
+                RenderTargetKind::Dc => dc_render_target_vtable(),
+            }
+        }
+    }
+}
+
+fn alloc_d2d1_com(payload: D2d1Payload) -> *mut D2d1ComObject {
+    let lp_vtbl = vtable_for(&payload);
+    Box::into_raw(Box::new(D2d1ComObject {
+        lp_vtbl,
+        magic: D2D1_COM_MAGIC,
+        ref_count: AtomicU32::new(1),
+        payload,
+    }))
+}
+
+unsafe fn valid_d2d1_obj<'a>(ptr: *mut c_void) -> Option<&'a D2d1ComObject> {
+    if !is_valid_mut_ptr(ptr) {
+        return None;
+    }
+    let obj = unsafe { &*ptr.cast::<D2d1ComObject>() };
+    (obj.magic == D2D1_COM_MAGIC).then_some(obj)
+}
+
+fn supports_iid(payload: &D2d1Payload, iid: &Guid) -> bool {
+    if *iid == IID_IUNKNOWN {
+        return true;
+    }
+    match payload {
+        D2d1Payload::Factory(_) => *iid == IID_ID2D1_FACTORY || *iid == IID_ID2D1_FACTORY1,
+        D2d1Payload::SolidColorBrush { .. } => {
+            *iid == IID_ID2D1_RESOURCE
+                || *iid == IID_ID2D1_BRUSH
+                || *iid == IID_ID2D1_SOLID_COLOR_BRUSH
+        }
+        D2d1Payload::GradientStopCollection { .. } => {
+            *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_GRADIENT_STOP_COLLECTION
+        }
+        D2d1Payload::LinearGradientBrush { .. } => {
+            *iid == IID_ID2D1_RESOURCE
+                || *iid == IID_ID2D1_BRUSH
+                || *iid == IID_ID2D1_LINEAR_GRADIENT_BRUSH
+        }
+        D2d1Payload::StrokeStyle { .. } => {
+            *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_STROKE_STYLE
+        }
+        D2d1Payload::DrawingStateBlock { .. } => {
+            *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_DRAWING_STATE_BLOCK
+        }
+        D2d1Payload::Bitmap { .. } => {
+            *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_IMAGE || *iid == IID_ID2D1_BITMAP
+        }
+        D2d1Payload::Geometry(g) => {
+            *iid == IID_ID2D1_RESOURCE
+                || *iid == IID_ID2D1_GEOMETRY
+                || match g.kind {
+                    GeometryKind::Rectangle(_) => *iid == IID_ID2D1_RECTANGLE_GEOMETRY,
+                    GeometryKind::RoundedRectangle(_) => {
+                        *iid == IID_ID2D1_ROUNDED_RECTANGLE_GEOMETRY
+                    }
+                    GeometryKind::Ellipse(_) => *iid == IID_ID2D1_ELLIPSE_GEOMETRY,
+                    GeometryKind::Group { .. } => *iid == IID_ID2D1_GEOMETRY_GROUP,
+                    GeometryKind::Transformed { .. } => *iid == IID_ID2D1_TRANSFORMED_GEOMETRY,
+                    GeometryKind::Path(_) => *iid == IID_ID2D1_PATH_GEOMETRY,
+                }
+        }
+        D2d1Payload::GeometrySink { .. } => {
+            *iid == IID_ID2D1_SIMPLIFIED_GEOMETRY_SINK || *iid == IID_ID2D1_GEOMETRY_SINK
+        }
+        D2d1Payload::RenderTarget { state, .. } => {
+            let kind = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kind;
+            *iid == IID_ID2D1_RESOURCE
+                || *iid == IID_ID2D1_RENDER_TARGET
+                || match kind {
+                    RenderTargetKind::Hwnd => *iid == IID_ID2D1_HWND_RENDER_TARGET,
+                    RenderTargetKind::Bitmap => *iid == IID_ID2D1_BITMAP_RENDER_TARGET,
+                    RenderTargetKind::Dc => *iid == IID_ID2D1_DC_RENDER_TARGET,
+                    RenderTargetKind::Wic => false,
+                }
+        }
+    }
+}
+
+/// Test/diagnostic helper to inspect the CPU pixel buffer backing an
+/// `ID2D1RenderTarget` created by this module.
+///
+/// # Safety
+/// `rt` must be a valid pointer returned by `CreateHwndRenderTarget`,
+/// `CreateWicBitmapRenderTarget`, `CreateDxgiSurfaceRenderTarget`,
+/// `CreateDCRenderTarget`, or `CreateCompatibleRenderTarget`.
+#[must_use]
+pub unsafe fn read_render_target_pixels(
+    rt: *mut c_void,
+) -> Option<(u32, u32, D2d1PixelFormat, Vec<u8>)> {
+    let obj = unsafe { valid_d2d1_obj(rt) }?;
+    let D2d1Payload::RenderTarget { state, .. } = &obj.payload else {
+        return None;
+    };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let s = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some((s.width, s.height, s.format, s.pixels.clone()))
+}
+
+// ---- ABI Wrapper Macro ----
+
+macro_rules! d2d1_com_fn {
+    ($name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty => $body:ident) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret {
+            unsafe { $body($($arg),*) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn $name($($arg: $ty),*) -> $ret {
+            unsafe { $body($($arg),*) }
+        }
+    };
+    ($name:ident($($arg:ident : $ty:ty),* $(,)?) => $body:ident) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn $name($($arg: $ty),*) {
+            unsafe { $body($($arg),*) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn $name($($arg: $ty),*) {
+            unsafe { $body($($arg),*) }
+        }
+    };
+}
+
+// ---- IUnknown & ID2D1Resource ----
+
+unsafe fn unk_qi_impl(this: *mut c_void, iid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(ppv) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let Some(req) = (unsafe { read_guid_unaligned(iid) }) else {
+        return E_POINTER;
+    };
+    if supports_iid(&obj.payload, &req) {
+        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        unsafe { ptr::write_unaligned(ppv, this) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe fn unk_add_ref_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+        return 0;
+    };
+    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe fn unk_release_impl(this: *mut c_void) -> u32 {
+    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+        return 0;
+    };
+    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let _ = unsafe { Box::from_raw(this.cast::<D2d1ComObject>()) };
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe fn res_get_factory_impl(this: *mut c_void, pp_factory: *mut *mut c_void) {
+    if !is_valid_mut_ptr(pp_factory) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(pp_factory, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+        return;
+    };
+    if let Some(factory) = factory_of(&obj.payload) {
+        let f_obj = alloc_d2d1_com(D2d1Payload::Factory(factory));
+        unsafe { ptr::write_unaligned(pp_factory, f_obj.cast()) };
+    }
+}
+
+unsafe fn stub_notimpl_impl(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+
+d2d1_com_fn!(unk_qi(this: *mut c_void, iid: *const Guid, ppv: *mut *mut c_void) -> i32 => unk_qi_impl);
+d2d1_com_fn!(unk_add_ref(this: *mut c_void) -> u32 => unk_add_ref_impl);
+d2d1_com_fn!(unk_release(this: *mut c_void) -> u32 => unk_release_impl);
+d2d1_com_fn!(res_get_factory(this: *mut c_void, pp_factory: *mut *mut c_void) => res_get_factory_impl);
+d2d1_com_fn!(stub_notimpl(this: *mut c_void) -> i32 => stub_notimpl_impl);
+
+// ---- ID2D1Brush / Solid / Gradient ----
+
+unsafe fn brush_set_opacity_impl(this: *mut c_void, opacity: f32) {
+    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+        return;
+    };
+    match &obj.payload {
+        D2d1Payload::SolidColorBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .opacity = opacity;
+        }
+        D2d1Payload::LinearGradientBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .opacity = opacity;
+        }
+        _ => {}
+    }
+}
+
+unsafe fn brush_set_transform_impl(this: *mut c_void, transform: *const D2d1Matrix3x2F) {
+    if !is_valid_ptr(transform) {
+        return;
+    }
+    let m = unsafe { ptr::read_unaligned(transform) };
+    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+        return;
+    };
+    match &obj.payload {
+        D2d1Payload::SolidColorBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transform = m;
+        }
+        D2d1Payload::LinearGradientBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transform = m;
+        }
+        _ => {}
+    }
+}
+
+unsafe fn brush_get_opacity_impl(this: *mut c_void) -> f32 {
+    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+        return 1.0;
+    };
+    match &obj.payload {
+        D2d1Payload::SolidColorBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .opacity
+        }
+        D2d1Payload::LinearGradientBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .opacity
+        }
+        _ => 1.0,
+    }
+}
+
+unsafe fn brush_get_transform_impl(this: *mut c_void, out: *mut D2d1Matrix3x2F) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    let m = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::SolidColorBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transform
+        }
+        Some(D2d1Payload::LinearGradientBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transform
+        }
+        _ => D2d1Matrix3x2F::identity(),
+    };
+    unsafe { ptr::write_unaligned(out, m) };
+}
+
+unsafe fn solid_brush_set_color_impl(this: *mut c_void, color: *const D2d1ColorF) {
+    if !is_valid_ptr(color) {
+        return;
+    }
+    if let Some(D2d1Payload::SolidColorBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .color = unsafe { ptr::read_unaligned(color) };
+    }
+}
+
+unsafe fn solid_brush_get_color_impl(this: *mut c_void, out: *mut D2d1ColorF) -> *mut D2d1ColorF {
+    let c = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::SolidColorBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .color
+        }
+        _ => D2d1ColorF::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, c) };
+    }
+    out
+}
+
+unsafe fn gsc_get_count_impl(this: *mut c_void) -> u32 {
+    match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::GradientStopCollection { state, .. }) => state.stops.len() as u32,
+        _ => 0,
+    }
+}
+
+unsafe fn gsc_get_stops_impl(this: *mut c_void, out: *mut D2d1GradientStop, count: u32) {
+    if !is_valid_mut_ptr(out) || count == 0 {
+        return;
+    }
+    if let Some(D2d1Payload::GradientStopCollection { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        let n = (count as usize).min(state.stops.len());
+        for (i, stop) in state.stops.iter().enumerate().take(n) {
+            unsafe { ptr::write_unaligned(out.add(i), *stop) };
+        }
+    }
+}
+
+unsafe fn gsc_get_gamma_impl(this: *mut c_void) -> u32 {
+    match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::GradientStopCollection { state, .. }) => state.gamma,
+        _ => D2D1_GAMMA_2_2,
+    }
+}
+
+unsafe fn gsc_get_extend_mode_impl(this: *mut c_void) -> u32 {
+    match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::GradientStopCollection { state, .. }) => state.extend_mode,
+        _ => D2D1_EXTEND_MODE_CLAMP,
+    }
+}
+
+unsafe fn lgb_set_start_impl(this: *mut c_void, pt: D2d1Point2F) {
+    if let Some(D2d1Payload::LinearGradientBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start = pt;
+    }
+}
+
+unsafe fn lgb_set_end_impl(this: *mut c_void, pt: D2d1Point2F) {
+    if let Some(D2d1Payload::LinearGradientBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .end = pt;
+    }
+}
+
+unsafe fn lgb_get_start_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F {
+    let p = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::LinearGradientBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .start
+        }
+        _ => D2d1Point2F::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, p) };
+    }
+    out
+}
+
+unsafe fn lgb_get_end_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F {
+    let p = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::LinearGradientBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .end
+        }
+        _ => D2d1Point2F::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, p) };
+    }
+    out
+}
+
+unsafe fn lgb_get_stops_impl(this: *mut c_void, pp_stops: *mut *mut c_void) {
+    if !is_valid_mut_ptr(pp_stops) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(pp_stops, ptr::null_mut()) };
+    if let Some(D2d1Payload::LinearGradientBrush { factory, state }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        let stops = Arc::clone(
+            &state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stops,
+        );
+        let obj = alloc_d2d1_com(D2d1Payload::GradientStopCollection {
+            factory: Arc::clone(factory),
+            state: stops,
+        });
+        unsafe { ptr::write_unaligned(pp_stops, obj.cast()) };
+    }
+}
+
+d2d1_com_fn!(brush_set_opacity(this: *mut c_void, opacity: f32) => brush_set_opacity_impl);
+d2d1_com_fn!(brush_set_transform(this: *mut c_void, transform: *const D2d1Matrix3x2F) => brush_set_transform_impl);
+d2d1_com_fn!(brush_get_opacity(this: *mut c_void) -> f32 => brush_get_opacity_impl);
+d2d1_com_fn!(brush_get_transform(this: *mut c_void, out: *mut D2d1Matrix3x2F) => brush_get_transform_impl);
+d2d1_com_fn!(solid_brush_set_color(this: *mut c_void, color: *const D2d1ColorF) => solid_brush_set_color_impl);
+d2d1_com_fn!(solid_brush_get_color(this: *mut c_void, out: *mut D2d1ColorF) -> *mut D2d1ColorF => solid_brush_get_color_impl);
+d2d1_com_fn!(gsc_get_count(this: *mut c_void) -> u32 => gsc_get_count_impl);
+d2d1_com_fn!(gsc_get_stops(this: *mut c_void, out: *mut D2d1GradientStop, count: u32) => gsc_get_stops_impl);
+d2d1_com_fn!(gsc_get_gamma(this: *mut c_void) -> u32 => gsc_get_gamma_impl);
+d2d1_com_fn!(gsc_get_extend_mode(this: *mut c_void) -> u32 => gsc_get_extend_mode_impl);
+d2d1_com_fn!(lgb_set_start(this: *mut c_void, pt: D2d1Point2F) => lgb_set_start_impl);
+d2d1_com_fn!(lgb_set_end(this: *mut c_void, pt: D2d1Point2F) => lgb_set_end_impl);
+d2d1_com_fn!(lgb_get_start(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F => lgb_get_start_impl);
+d2d1_com_fn!(lgb_get_end(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F => lgb_get_end_impl);
+d2d1_com_fn!(lgb_get_stops(this: *mut c_void, pp_stops: *mut *mut c_void) => lgb_get_stops_impl);
+
+// ---- ID2D1StrokeStyle ----
+
+macro_rules! stroke_prop_getter {
+    ($fn_name:ident, $ret:ty, $default:expr, $field:ident) => {
+        unsafe fn $fn_name(this: *mut c_void) -> $ret {
+            match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+                Some(D2d1Payload::StrokeStyle { state, .. }) => state.props.$field,
+                _ => $default,
+            }
+        }
+    };
+}
+
+stroke_prop_getter!(ss_get_start_cap_impl, u32, 0, start_cap);
+stroke_prop_getter!(ss_get_end_cap_impl, u32, 0, end_cap);
+stroke_prop_getter!(ss_get_dash_cap_impl, u32, 0, dash_cap);
+stroke_prop_getter!(ss_get_miter_limit_impl, f32, 10.0, miter_limit);
+stroke_prop_getter!(ss_get_line_join_impl, u32, 0, line_join);
+stroke_prop_getter!(ss_get_dash_offset_impl, f32, 0.0, dash_offset);
+stroke_prop_getter!(ss_get_dash_style_impl, u32, 0, dash_style);
+
+unsafe fn ss_get_dashes_count_impl(this: *mut c_void) -> u32 {
+    match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::StrokeStyle { state, .. }) => state.dashes.len() as u32,
+        _ => 0,
+    }
+}
+
+unsafe fn ss_get_dashes_impl(this: *mut c_void, out: *mut f32, count: u32) {
+    if !is_valid_mut_ptr(out) || count == 0 {
+        return;
+    }
+    if let Some(D2d1Payload::StrokeStyle { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        let n = (count as usize).min(state.dashes.len());
+        for (i, dash) in state.dashes.iter().enumerate().take(n) {
+            unsafe { ptr::write_unaligned(out.add(i), *dash) };
+        }
+    }
+}
+
+d2d1_com_fn!(ss_get_start_cap(this: *mut c_void) -> u32 => ss_get_start_cap_impl);
+d2d1_com_fn!(ss_get_end_cap(this: *mut c_void) -> u32 => ss_get_end_cap_impl);
+d2d1_com_fn!(ss_get_dash_cap(this: *mut c_void) -> u32 => ss_get_dash_cap_impl);
+d2d1_com_fn!(ss_get_miter_limit(this: *mut c_void) -> f32 => ss_get_miter_limit_impl);
+d2d1_com_fn!(ss_get_line_join(this: *mut c_void) -> u32 => ss_get_line_join_impl);
+d2d1_com_fn!(ss_get_dash_offset(this: *mut c_void) -> f32 => ss_get_dash_offset_impl);
+d2d1_com_fn!(ss_get_dash_style(this: *mut c_void) -> u32 => ss_get_dash_style_impl);
+d2d1_com_fn!(ss_get_dashes_count(this: *mut c_void) -> u32 => ss_get_dashes_count_impl);
+d2d1_com_fn!(ss_get_dashes(this: *mut c_void, out: *mut f32, count: u32) => ss_get_dashes_impl);
+
+// ---- ID2D1DrawingStateBlock ----
+
+unsafe fn dsb_get_desc_impl(this: *mut c_void, out: *mut D2d1DrawingStateDescription) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    let desc = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::DrawingStateBlock { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .desc
+        }
+        _ => D2d1DrawingStateDescription::default(),
+    };
+    unsafe { ptr::write_unaligned(out, desc) };
+}
+
+unsafe fn dsb_set_desc_impl(this: *mut c_void, desc: *const D2d1DrawingStateDescription) {
+    if !is_valid_ptr(desc) {
+        return;
+    }
+    if let Some(D2d1Payload::DrawingStateBlock { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .desc = unsafe { ptr::read_unaligned(desc) };
+    }
+}
+
+unsafe fn dsb_set_trp_impl(this: *mut c_void, trp: *mut c_void) {
+    if let Some(D2d1Payload::DrawingStateBlock { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        let mut g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_valid_mut_ptr(trp) {
+            unsafe { com_add_ref_raw(trp) };
+        }
+        if let Some(old) = g.text_rendering_params.replace(trp) {
+            if is_valid_mut_ptr(old) {
+                unsafe { com_release_raw(old) };
+            }
+        }
+    }
+}
+
+unsafe fn dsb_get_trp_impl(this: *mut c_void, out: *mut *mut c_void) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(out, ptr::null_mut()) };
+    if let Some(D2d1Payload::DrawingStateBlock { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        if let Some(p) = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .text_rendering_params
+        {
+            if is_valid_mut_ptr(p) {
+                unsafe { com_add_ref_raw(p) };
+                unsafe { ptr::write_unaligned(out, p) };
+            }
+        }
+    }
+}
+
+d2d1_com_fn!(dsb_get_desc(this: *mut c_void, out: *mut D2d1DrawingStateDescription) => dsb_get_desc_impl);
+d2d1_com_fn!(dsb_set_desc(this: *mut c_void, desc: *const D2d1DrawingStateDescription) => dsb_set_desc_impl);
+d2d1_com_fn!(dsb_set_trp(this: *mut c_void, trp: *mut c_void) => dsb_set_trp_impl);
+d2d1_com_fn!(dsb_get_trp(this: *mut c_void, out: *mut *mut c_void) => dsb_get_trp_impl);
+
+// ---- ID2D1Bitmap ----
+
+unsafe fn bmp_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF {
+    let sz = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::Bitmap { surface, .. }) => {
+            let s = surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            D2d1SizeF {
+                width: (s.width as f32) * D2D1_DEFAULT_DPI / s.dpi_x,
+                height: (s.height as f32) * D2D1_DEFAULT_DPI / s.dpi_y,
+            }
+        }
+        _ => D2d1SizeF::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, sz) };
+    }
+    out
+}
+
+unsafe fn bmp_get_pixel_size_impl(this: *mut c_void, out: *mut D2d1SizeU) -> *mut D2d1SizeU {
+    let sz = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::Bitmap { surface, .. }) => {
+            let s = surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            D2d1SizeU {
+                width: s.width,
+                height: s.height,
+            }
+        }
+        _ => D2d1SizeU::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, sz) };
+    }
+    out
+}
+
+unsafe fn bmp_get_pixel_format_impl(
+    this: *mut c_void,
+    out: *mut D2d1PixelFormat,
+) -> *mut D2d1PixelFormat {
+    let pf = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::Bitmap { surface, .. }) => {
+            surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .format
+        }
+        _ => D2d1PixelFormat::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, pf) };
+    }
+    out
+}
+
+unsafe fn bmp_get_dpi_impl(this: *mut c_void, dpi_x: *mut f32, dpi_y: *mut f32) {
+    let (x, y) = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::Bitmap { surface, .. }) => {
+            let s = surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.dpi_x, s.dpi_y)
+        }
+        _ => (D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI),
+    };
+    if is_valid_mut_ptr(dpi_x) {
+        unsafe { ptr::write_unaligned(dpi_x, x) };
+    }
+    if is_valid_mut_ptr(dpi_y) {
+        unsafe { ptr::write_unaligned(dpi_y, y) };
+    }
+}
+
+unsafe fn bmp_copy_from_bitmap_impl(
+    this: *mut c_void,
+    dest_pt: *const D2d1Point2U,
+    src_bmp: *mut c_void,
+    src_rect: *const D2d1RectU,
+) -> i32 {
+    let Some(D2d1Payload::Bitmap { surface, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    else {
+        return E_INVALIDARG;
+    };
+    let Some(D2d1Payload::Bitmap {
+        surface: src_surface,
+        ..
+    }) = (unsafe { valid_d2d1_obj(src_bmp) }).map(|o| &o.payload)
+    else {
+        return E_INVALIDARG;
+    };
+    let pt = if is_valid_ptr(dest_pt) {
+        unsafe { ptr::read_unaligned(dest_pt) }
+    } else {
+        D2d1Point2U::default()
+    };
+    let sr = if is_valid_ptr(src_rect) {
+        Some(unsafe { ptr::read_unaligned(src_rect) })
+    } else {
+        None
+    };
+    let src_clone = src_surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut dst = surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dst.copy_from_surface(pt, &src_clone, sr)
+}
+
+unsafe fn bmp_copy_from_rt_impl(
+    this: *mut c_void,
+    dest_pt: *const D2d1Point2U,
+    src_rt: *mut c_void,
+    src_rect: *const D2d1RectU,
+) -> i32 {
+    let Some(D2d1Payload::Bitmap { surface, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    else {
+        return E_INVALIDARG;
+    };
+    let Some(D2d1Payload::RenderTarget {
+        state: rt_state, ..
+    }) = (unsafe { valid_d2d1_obj(src_rt) }).map(|o| &o.payload)
+    else {
+        return E_INVALIDARG;
+    };
+    let pt = if is_valid_ptr(dest_pt) {
+        unsafe { ptr::read_unaligned(dest_pt) }
+    } else {
+        D2d1Point2U::default()
+    };
+    let sr = if is_valid_ptr(src_rect) {
+        Some(unsafe { ptr::read_unaligned(src_rect) })
+    } else {
+        None
+    };
+    let src_clone = rt_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut dst = surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dst.copy_from_surface(pt, &src_clone, sr)
+}
+
+unsafe fn bmp_copy_from_memory_impl(
+    this: *mut c_void,
+    dst_rect: *const D2d1RectU,
+    src_data: *const c_void,
+    pitch: u32,
+) -> i32 {
+    let Some(D2d1Payload::Bitmap { surface, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    else {
+        return E_INVALIDARG;
+    };
+    let dr = if is_valid_ptr(dst_rect) {
+        Some(unsafe { ptr::read_unaligned(dst_rect) })
+    } else {
+        None
+    };
+    let mut dst = surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dst.copy_from_memory(dr, src_data.cast::<u8>(), pitch)
+}
+
+d2d1_com_fn!(bmp_get_size(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF => bmp_get_size_impl);
+d2d1_com_fn!(bmp_get_pixel_size(this: *mut c_void, out: *mut D2d1SizeU) -> *mut D2d1SizeU => bmp_get_pixel_size_impl);
+d2d1_com_fn!(bmp_get_pixel_format(this: *mut c_void, out: *mut D2d1PixelFormat) -> *mut D2d1PixelFormat => bmp_get_pixel_format_impl);
+d2d1_com_fn!(bmp_get_dpi(this: *mut c_void, dpi_x: *mut f32, dpi_y: *mut f32) => bmp_get_dpi_impl);
+d2d1_com_fn!(bmp_copy_from_bitmap(this: *mut c_void, dest_pt: *const D2d1Point2U, src_bmp: *mut c_void, src_rect: *const D2d1RectU) -> i32 => bmp_copy_from_bitmap_impl);
+d2d1_com_fn!(bmp_copy_from_rt(this: *mut c_void, dest_pt: *const D2d1Point2U, src_rt: *mut c_void, src_rect: *const D2d1RectU) -> i32 => bmp_copy_from_rt_impl);
+d2d1_com_fn!(bmp_copy_from_memory(this: *mut c_void, dst_rect: *const D2d1RectU, src_data: *const c_void, pitch: u32) -> i32 => bmp_copy_from_memory_impl);
+
+// ---- ID2D1Geometry & Subclasses ----
+
+fn geometry_data(ptr: *mut c_void) -> Option<Arc<GeometryData>> {
+    match (unsafe { valid_d2d1_obj(ptr) }).map(|o| &o.payload) {
+        Some(D2d1Payload::Geometry(g)) => Some(Arc::clone(g)),
+        _ => None,
+    }
+}
+
+unsafe fn read_opt_matrix(ptr: *const D2d1Matrix3x2F) -> D2d1Matrix3x2F {
+    if is_valid_ptr(ptr) {
+        unsafe { ptr::read_unaligned(ptr) }
+    } else {
+        D2d1Matrix3x2F::identity()
+    }
+}
+
+unsafe fn geo_get_bounds_impl(
+    this: *mut c_void,
+    world_transform: *const D2d1Matrix3x2F,
+    bounds: *mut D2d1RectF,
+) -> i32 {
+    if !is_valid_mut_ptr(bounds) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (_, figs) = flatten_geometry(&g, &m);
+    unsafe { ptr::write_unaligned(bounds, figures_bounds(&figs)) };
+    S_OK
+}
+
+unsafe fn geo_get_widened_bounds_impl(
+    this: *mut c_void,
+    stroke_width: f32,
+    _stroke_style: *mut c_void,
+    world_transform: *const D2d1Matrix3x2F,
+    _flattening_tolerance: f32,
+    bounds: *mut D2d1RectF,
+) -> i32 {
+    if !is_valid_mut_ptr(bounds) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (_, figs) = flatten_geometry(&g, &m);
+    let mut b = figures_bounds(&figs);
+    let hw = stroke_width.abs() * 0.5;
+    b.left -= hw;
+    b.top -= hw;
+    b.right += hw;
+    b.bottom += hw;
+    unsafe { ptr::write_unaligned(bounds, b) };
+    S_OK
+}
+
+unsafe fn geo_stroke_contains_point_impl(
+    this: *mut c_void,
+    point: D2d1Point2F,
+    stroke_width: f32,
+    _stroke_style: *mut c_void,
+    world_transform: *const D2d1Matrix3x2F,
+    _flattening_tolerance: f32,
+    contains: *mut i32,
+) -> i32 {
+    if !is_valid_mut_ptr(contains) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (_, figs) = flatten_geometry(&g, &m);
+    let hit = point_on_stroke(point, &figs, stroke_width.abs() * 0.5);
+    unsafe { ptr::write_unaligned(contains, i32::from(hit)) };
+    S_OK
+}
+
+unsafe fn geo_fill_contains_point_impl(
+    this: *mut c_void,
+    point: D2d1Point2F,
+    world_transform: *const D2d1Matrix3x2F,
+    _flattening_tolerance: f32,
+    contains: *mut i32,
+) -> i32 {
+    if !is_valid_mut_ptr(contains) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (fill_mode, figs) = flatten_geometry(&g, &m);
+    let hit = point_in_figures(point, &figs, fill_mode);
+    unsafe { ptr::write_unaligned(contains, i32::from(hit)) };
+    S_OK
+}
+
+unsafe fn geo_compare_impl(
+    _this: *mut c_void,
+    _input: *mut c_void,
+    _transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    relation: *mut u32,
+) -> i32 {
+    if !is_valid_mut_ptr(relation) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(relation, 0) };
+    E_NOTIMPL
+}
+
+unsafe fn emit_figures_to_sink(sink: *mut c_void, figs: &[PathFigure]) {
+    if !is_valid_mut_ptr(sink) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        type BeginFn = unsafe extern "win64" fn(*mut c_void, D2d1Point2F, u32);
+        type AddLinesFn = unsafe extern "win64" fn(*mut c_void, *const D2d1Point2F, u32);
+        type EndFn = unsafe extern "win64" fn(*mut c_void, u32);
+        let begin_fn: BeginFn = unsafe { wic_vslot(sink, 5) };
+        let lines_fn: AddLinesFn = unsafe { wic_vslot(sink, 6) };
+        let end_fn: EndFn = unsafe { wic_vslot(sink, 8) };
+        for fig in figs {
+            if let Some(&first) = fig.points.first() {
+                let fb = if fig.filled {
+                    D2D1_FIGURE_BEGIN_FILLED
+                } else {
+                    D2D1_FIGURE_BEGIN_HOLLOW
+                };
+                unsafe { begin_fn(sink, first, fb) };
+                if fig.points.len() > 1 {
+                    unsafe {
+                        lines_fn(
+                            sink,
+                            fig.points[1..].as_ptr(),
+                            (fig.points.len() - 1) as u32,
+                        )
+                    };
+                }
+                let fe = if fig.closed {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                };
+                unsafe { end_fn(sink, fe) };
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        type BeginFn = unsafe extern "system" fn(*mut c_void, D2d1Point2F, u32);
+        type AddLinesFn = unsafe extern "system" fn(*mut c_void, *const D2d1Point2F, u32);
+        type EndFn = unsafe extern "system" fn(*mut c_void, u32);
+        let begin_fn: BeginFn = unsafe { wic_vslot(sink, 5) };
+        let lines_fn: AddLinesFn = unsafe { wic_vslot(sink, 6) };
+        let end_fn: EndFn = unsafe { wic_vslot(sink, 8) };
+        for fig in figs {
+            if let Some(&first) = fig.points.first() {
+                let fb = if fig.filled {
+                    D2D1_FIGURE_BEGIN_FILLED
+                } else {
+                    D2D1_FIGURE_BEGIN_HOLLOW
+                };
+                unsafe { begin_fn(sink, first, fb) };
+                if fig.points.len() > 1 {
+                    unsafe {
+                        lines_fn(
+                            sink,
+                            fig.points[1..].as_ptr(),
+                            (fig.points.len() - 1) as u32,
+                        )
+                    };
+                }
+                let fe = if fig.closed {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                };
+                unsafe { end_fn(sink, fe) };
+            }
+        }
+    }
+}
+
+unsafe fn geo_simplify_impl(
+    this: *mut c_void,
+    _option: u32,
+    world_transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    sink: *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(sink) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (_, figs) = flatten_geometry(&g, &m);
+    unsafe { emit_figures_to_sink(sink, &figs) };
+    S_OK
+}
+
+unsafe fn geo_tessellate_impl(
+    _this: *mut c_void,
+    _transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    _sink: *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn geo_combine_impl(
+    this: *mut c_void,
+    input: *mut c_void,
+    combine_mode: u32,
+    input_transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    sink: *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(sink) {
+        return E_POINTER;
+    }
+    let Some(g1) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let Some(g2) = geometry_data(input) else {
+        return E_INVALIDARG;
+    };
+    let (_, mut figs1) = flatten_geometry(&g1, &D2d1Matrix3x2F::identity());
+    let m2 = unsafe { read_opt_matrix(input_transform) };
+    let (_, figs2) = flatten_geometry(&g2, &m2);
+    match combine_mode {
+        D2D1_COMBINE_MODE_UNION | D2D1_COMBINE_MODE_XOR => {
+            figs1.extend(figs2);
+            unsafe { emit_figures_to_sink(sink, &figs1) };
+            S_OK
+        }
+        D2D1_COMBINE_MODE_INTERSECT | D2D1_COMBINE_MODE_EXCLUDE => E_NOTIMPL,
+        _ => E_INVALIDARG,
+    }
+}
+
+unsafe fn geo_outline_impl(
+    this: *mut c_void,
+    world_transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    sink: *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(sink) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (_, figs) = flatten_geometry(&g, &m);
+    unsafe { emit_figures_to_sink(sink, &figs) };
+    S_OK
+}
+
+unsafe fn geo_compute_area_impl(
+    this: *mut c_void,
+    world_transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    area: *mut f32,
+) -> i32 {
+    if !is_valid_mut_ptr(area) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (_, figs) = flatten_geometry(&g, &m);
+    unsafe { ptr::write_unaligned(area, figures_area(&figs)) };
+    S_OK
+}
+
+unsafe fn geo_compute_length_impl(
+    this: *mut c_void,
+    world_transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    length: *mut f32,
+) -> i32 {
+    if !is_valid_mut_ptr(length) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let m = unsafe { read_opt_matrix(world_transform) };
+    let (_, figs) = flatten_geometry(&g, &m);
+    unsafe { ptr::write_unaligned(length, figures_length(&figs)) };
+    S_OK
+}
+
+unsafe fn geo_compute_point_at_length_impl(
+    _this: *mut c_void,
+    _length: f32,
+    _transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    _point: *mut D2d1Point2F,
+    _tangent: *mut D2d1Point2F,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn geo_widen_impl(
+    _this: *mut c_void,
+    _stroke_width: f32,
+    _stroke_style: *mut c_void,
+    _transform: *const D2d1Matrix3x2F,
+    _tol: f32,
+    _sink: *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn rect_geo_get_rect_impl(this: *mut c_void, out: *mut D2d1RectF) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    if let Some(g) = geometry_data(this) {
+        if let GeometryKind::Rectangle(r) = g.kind {
+            unsafe { ptr::write_unaligned(out, r) };
+        }
+    }
+}
+
+unsafe fn rrect_geo_get_rect_impl(this: *mut c_void, out: *mut D2d1RoundedRect) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    if let Some(g) = geometry_data(this) {
+        if let GeometryKind::RoundedRectangle(rr) = g.kind {
+            unsafe { ptr::write_unaligned(out, rr) };
+        }
+    }
+}
+
+unsafe fn ellipse_geo_get_ellipse_impl(this: *mut c_void, out: *mut D2d1Ellipse) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    if let Some(g) = geometry_data(this) {
+        if let GeometryKind::Ellipse(e) = g.kind {
+            unsafe { ptr::write_unaligned(out, e) };
+        }
+    }
+}
+
+unsafe fn grp_get_fill_mode_impl(this: *mut c_void) -> u32 {
+    match geometry_data(this).map(|g| g.kind.clone()) {
+        Some(GeometryKind::Group { fill_mode, .. }) => fill_mode,
+        _ => D2D1_FILL_MODE_ALTERNATE,
+    }
+}
+
+unsafe fn grp_get_count_impl(this: *mut c_void) -> u32 {
+    match geometry_data(this) {
+        Some(g) => match &g.kind {
+            GeometryKind::Group { sources, .. } => sources.len() as u32,
+            _ => 0,
+        },
+        None => 0,
+    }
+}
+
+unsafe fn grp_get_sources_impl(this: *mut c_void, out: *mut *mut c_void, count: u32) {
+    if !is_valid_mut_ptr(out) || count == 0 {
+        return;
+    }
+    if let Some(g) = geometry_data(this) {
+        if let GeometryKind::Group { sources, .. } = &g.kind {
+            let n = (count as usize).min(sources.len());
+            for (i, src) in sources.iter().enumerate().take(n) {
+                let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::clone(src)));
+                unsafe { ptr::write_unaligned(out.add(i), obj.cast()) };
+            }
+        }
+    }
+}
+
+unsafe fn xform_get_source_impl(this: *mut c_void, out: *mut *mut c_void) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(out, ptr::null_mut()) };
+    if let Some(g) = geometry_data(this) {
+        if let GeometryKind::Transformed { source, .. } = &g.kind {
+            let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::clone(source)));
+            unsafe { ptr::write_unaligned(out, obj.cast()) };
+        }
+    }
+}
+
+unsafe fn xform_get_transform_impl(this: *mut c_void, out: *mut D2d1Matrix3x2F) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    if let Some(g) = geometry_data(this) {
+        if let GeometryKind::Transformed { transform, .. } = &g.kind {
+            unsafe { ptr::write_unaligned(out, *transform) };
+        }
+    }
+}
+
+unsafe fn path_open_impl(this: *mut c_void, pp_sink: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(pp_sink) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_sink, ptr::null_mut()) };
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let GeometryKind::Path(path) = &g.kind else {
+        return E_INVALIDARG;
+    };
+    {
+        let mut p = path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if p.sink_open {
+            return D2DERR_WRONG_STATE;
+        }
+        p.sink_open = true;
+    }
+    let sink = alloc_d2d1_com(D2d1Payload::GeometrySink {
+        path: Arc::clone(path),
+    });
+    unsafe { ptr::write_unaligned(pp_sink, sink.cast()) };
+    S_OK
+}
+
+unsafe fn path_stream_impl(this: *mut c_void, sink: *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(sink) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let (_, figs) = flatten_geometry(&g, &D2d1Matrix3x2F::identity());
+    unsafe { emit_figures_to_sink(sink, &figs) };
+    S_OK
+}
+
+unsafe fn path_get_segment_count_impl(this: *mut c_void, out: *mut u32) -> i32 {
+    if !is_valid_mut_ptr(out) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let GeometryKind::Path(path) = &g.kind else {
+        return E_INVALIDARG;
+    };
+    let c = path
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .segment_count;
+    unsafe { ptr::write_unaligned(out, c) };
+    S_OK
+}
+
+unsafe fn path_get_figure_count_impl(this: *mut c_void, out: *mut u32) -> i32 {
+    if !is_valid_mut_ptr(out) {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_data(this) else {
+        return E_INVALIDARG;
+    };
+    let GeometryKind::Path(path) = &g.kind else {
+        return E_INVALIDARG;
+    };
+    let c = path
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .figures
+        .len() as u32;
+    unsafe { ptr::write_unaligned(out, c) };
+    S_OK
+}
+
+d2d1_com_fn!(geo_get_bounds(this: *mut c_void, wt: *const D2d1Matrix3x2F, out: *mut D2d1RectF) -> i32 => geo_get_bounds_impl);
+d2d1_com_fn!(geo_get_widened_bounds(this: *mut c_void, sw: f32, ss: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, out: *mut D2d1RectF) -> i32 => geo_get_widened_bounds_impl);
+d2d1_com_fn!(geo_stroke_contains_point(this: *mut c_void, pt: D2d1Point2F, sw: f32, ss: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, out: *mut i32) -> i32 => geo_stroke_contains_point_impl);
+d2d1_com_fn!(geo_fill_contains_point(this: *mut c_void, pt: D2d1Point2F, wt: *const D2d1Matrix3x2F, tol: f32, out: *mut i32) -> i32 => geo_fill_contains_point_impl);
+d2d1_com_fn!(geo_compare(this: *mut c_void, inp: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, rel: *mut u32) -> i32 => geo_compare_impl);
+d2d1_com_fn!(geo_simplify(this: *mut c_void, opt: u32, wt: *const D2d1Matrix3x2F, tol: f32, sink: *mut c_void) -> i32 => geo_simplify_impl);
+d2d1_com_fn!(geo_tessellate(this: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, sink: *mut c_void) -> i32 => geo_tessellate_impl);
+d2d1_com_fn!(geo_combine(this: *mut c_void, inp: *mut c_void, mode: u32, wt: *const D2d1Matrix3x2F, tol: f32, sink: *mut c_void) -> i32 => geo_combine_impl);
+d2d1_com_fn!(geo_outline(this: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, sink: *mut c_void) -> i32 => geo_outline_impl);
+d2d1_com_fn!(geo_compute_area(this: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, out: *mut f32) -> i32 => geo_compute_area_impl);
+d2d1_com_fn!(geo_compute_length(this: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, out: *mut f32) -> i32 => geo_compute_length_impl);
+d2d1_com_fn!(geo_compute_point_at_length(this: *mut c_void, len: f32, wt: *const D2d1Matrix3x2F, tol: f32, pt: *mut D2d1Point2F, tan: *mut D2d1Point2F) -> i32 => geo_compute_point_at_length_impl);
+d2d1_com_fn!(geo_widen(this: *mut c_void, sw: f32, ss: *mut c_void, wt: *const D2d1Matrix3x2F, tol: f32, sink: *mut c_void) -> i32 => geo_widen_impl);
+d2d1_com_fn!(rect_geo_get_rect(this: *mut c_void, out: *mut D2d1RectF) => rect_geo_get_rect_impl);
+d2d1_com_fn!(rrect_geo_get_rect(this: *mut c_void, out: *mut D2d1RoundedRect) => rrect_geo_get_rect_impl);
+d2d1_com_fn!(ellipse_geo_get_ellipse(this: *mut c_void, out: *mut D2d1Ellipse) => ellipse_geo_get_ellipse_impl);
+d2d1_com_fn!(grp_get_fill_mode(this: *mut c_void) -> u32 => grp_get_fill_mode_impl);
+d2d1_com_fn!(grp_get_count(this: *mut c_void) -> u32 => grp_get_count_impl);
+d2d1_com_fn!(grp_get_sources(this: *mut c_void, out: *mut *mut c_void, count: u32) => grp_get_sources_impl);
+d2d1_com_fn!(xform_get_source(this: *mut c_void, out: *mut *mut c_void) => xform_get_source_impl);
+d2d1_com_fn!(xform_get_transform(this: *mut c_void, out: *mut D2d1Matrix3x2F) => xform_get_transform_impl);
+d2d1_com_fn!(path_open(this: *mut c_void, pp_sink: *mut *mut c_void) -> i32 => path_open_impl);
+d2d1_com_fn!(path_stream(this: *mut c_void, sink: *mut c_void) -> i32 => path_stream_impl);
+d2d1_com_fn!(path_get_segment_count(this: *mut c_void, out: *mut u32) -> i32 => path_get_segment_count_impl);
+d2d1_com_fn!(path_get_figure_count(this: *mut c_void, out: *mut u32) -> i32 => path_get_figure_count_impl);
+
+// ---- ID2D1GeometrySink ----
+
+fn sink_path(ptr: *mut c_void) -> Option<Arc<Mutex<PathGeometryState>>> {
+    match (unsafe { valid_d2d1_obj(ptr) }).map(|o| &o.payload) {
+        Some(D2d1Payload::GeometrySink { path }) => Some(Arc::clone(path)),
+        _ => None,
+    }
+}
+
+unsafe fn sink_set_fill_mode_impl(this: *mut c_void, fill_mode: u32) {
+    if let Some(p) = sink_path(this) {
+        p.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fill_mode = fill_mode;
+    }
+}
+
+unsafe fn sink_set_segment_flags_impl(_this: *mut c_void, _flags: u32) {}
+
+unsafe fn sink_begin_figure_impl(this: *mut c_void, start: D2d1Point2F, figure_begin: u32) {
+    if let Some(p) = sink_path(this) {
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.active_figure = Some(PathFigure {
+            points: vec![start],
+            closed: false,
+            filled: figure_begin == D2D1_FIGURE_BEGIN_FILLED,
+        });
+    }
+}
+
+unsafe fn sink_add_lines_impl(this: *mut c_void, points: *const D2d1Point2F, count: u32) {
+    if !is_valid_ptr(points) || count == 0 {
+        return;
+    }
+    if let Some(p) = sink_path(this) {
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fig) = g.active_figure.as_mut() {
+            for i in 0..count as usize {
+                fig.points
+                    .push(unsafe { ptr::read_unaligned(points.add(i)) });
+            }
+            g.segment_count = g.segment_count.saturating_add(count);
+        }
+    }
+}
+
+unsafe fn sink_add_beziers_impl(this: *mut c_void, beziers: *const D2d1BezierSegment, count: u32) {
+    if !is_valid_ptr(beziers) || count == 0 {
+        return;
+    }
+    if let Some(p) = sink_path(this) {
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fig) = g.active_figure.as_mut() {
+            for i in 0..count as usize {
+                let seg = unsafe { ptr::read_unaligned(beziers.add(i)) };
+                let p0 = fig.points.last().copied().unwrap_or_default();
+                flatten_cubic(p0, seg.point1, seg.point2, seg.point3, &mut fig.points);
+            }
+            g.segment_count = g.segment_count.saturating_add(count);
+        }
+    }
+}
+
+unsafe fn sink_end_figure_impl(this: *mut c_void, figure_end: u32) {
+    if let Some(p) = sink_path(this) {
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut fig) = g.active_figure.take() {
+            fig.closed = figure_end == D2D1_FIGURE_END_CLOSED;
+            g.figures.push(fig);
+        }
+    }
+}
+
+unsafe fn sink_close_impl(this: *mut c_void) -> i32 {
+    let Some(p) = sink_path(this) else {
+        return E_INVALIDARG;
+    };
+    let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(fig) = g.active_figure.take() {
+        g.figures.push(fig);
+    }
+    g.sink_open = false;
+    S_OK
+}
+
+unsafe fn sink_add_line_impl(this: *mut c_void, point: D2d1Point2F) {
+    if let Some(p) = sink_path(this) {
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fig) = g.active_figure.as_mut() {
+            fig.points.push(point);
+            g.segment_count = g.segment_count.saturating_add(1);
+        }
+    }
+}
+
+unsafe fn sink_add_bezier_impl(this: *mut c_void, bezier: *const D2d1BezierSegment) {
+    if !is_valid_ptr(bezier) {
+        return;
+    }
+    unsafe { sink_add_beziers_impl(this, bezier, 1) };
+}
+
+unsafe fn sink_add_qbezier_impl(this: *mut c_void, bezier: *const D2d1QuadraticBezierSegment) {
+    if !is_valid_ptr(bezier) {
+        return;
+    }
+    unsafe { sink_add_qbeziers_impl(this, bezier, 1) };
+}
+
+unsafe fn sink_add_qbeziers_impl(
+    this: *mut c_void,
+    beziers: *const D2d1QuadraticBezierSegment,
+    count: u32,
+) {
+    if !is_valid_ptr(beziers) || count == 0 {
+        return;
+    }
+    if let Some(p) = sink_path(this) {
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fig) = g.active_figure.as_mut() {
+            for i in 0..count as usize {
+                let seg = unsafe { ptr::read_unaligned(beziers.add(i)) };
+                let p0 = fig.points.last().copied().unwrap_or_default();
+                flatten_quadratic(p0, seg.point1, seg.point2, &mut fig.points);
+            }
+            g.segment_count = g.segment_count.saturating_add(count);
+        }
+    }
+}
+
+unsafe fn sink_add_arc_impl(this: *mut c_void, arc: *const D2d1ArcSegment) {
+    if !is_valid_ptr(arc) {
+        return;
+    }
+    let seg = unsafe { ptr::read_unaligned(arc) };
+    if let Some(p) = sink_path(this) {
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fig) = g.active_figure.as_mut() {
+            let p0 = fig.points.last().copied().unwrap_or_default();
+            flatten_arc(p0, &seg, &mut fig.points);
+            g.segment_count = g.segment_count.saturating_add(1);
+        }
+    }
+}
+
+d2d1_com_fn!(sink_set_fill_mode(this: *mut c_void, fm: u32) => sink_set_fill_mode_impl);
+d2d1_com_fn!(sink_set_segment_flags(this: *mut c_void, flags: u32) => sink_set_segment_flags_impl);
+d2d1_com_fn!(sink_begin_figure(this: *mut c_void, start: D2d1Point2F, fb: u32) => sink_begin_figure_impl);
+d2d1_com_fn!(sink_add_lines(this: *mut c_void, pts: *const D2d1Point2F, count: u32) => sink_add_lines_impl);
+d2d1_com_fn!(sink_add_beziers(this: *mut c_void, bz: *const D2d1BezierSegment, count: u32) => sink_add_beziers_impl);
+d2d1_com_fn!(sink_end_figure(this: *mut c_void, fe: u32) => sink_end_figure_impl);
+d2d1_com_fn!(sink_close(this: *mut c_void) -> i32 => sink_close_impl);
+d2d1_com_fn!(sink_add_line(this: *mut c_void, pt: D2d1Point2F) => sink_add_line_impl);
+d2d1_com_fn!(sink_add_bezier(this: *mut c_void, bz: *const D2d1BezierSegment) => sink_add_bezier_impl);
+d2d1_com_fn!(sink_add_qbezier(this: *mut c_void, bz: *const D2d1QuadraticBezierSegment) => sink_add_qbezier_impl);
+d2d1_com_fn!(sink_add_qbeziers(this: *mut c_void, bz: *const D2d1QuadraticBezierSegment, count: u32) => sink_add_qbeziers_impl);
+d2d1_com_fn!(sink_add_arc(this: *mut c_void, arc: *const D2d1ArcSegment) => sink_add_arc_impl);
+
+// ---- ID2D1RenderTarget ----
+
+fn rt_parts(ptr: *mut c_void) -> Option<(Arc<D2d1FactoryState>, Arc<Mutex<RenderTargetState>>)> {
+    match (unsafe { valid_d2d1_obj(ptr) }).map(|o| &o.payload) {
+        Some(D2d1Payload::RenderTarget { factory, state }) => {
+            Some((Arc::clone(factory), Arc::clone(state)))
+        }
+        _ => None,
+    }
+}
+
+unsafe fn rt_create_bitmap_impl(
+    this: *mut c_void,
+    size: D2d1SizeU,
+    src_data: *const c_void,
+    pitch: u32,
+    props: *const D2d1BitmapProperties,
+    pp_bitmap: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_bitmap) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_bitmap, ptr::null_mut()) };
+    let Some((factory, state)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let (rt_fmt, rt_dpi_x, rt_dpi_y) = {
+        let g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = g
+            .surface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (s.format, s.dpi_x, s.dpi_y)
+    };
+    let bp = if is_valid_ptr(props) {
+        unsafe { ptr::read_unaligned(props) }
+    } else {
+        D2d1BitmapProperties {
+            pixel_format: rt_fmt,
+            dpi_x: rt_dpi_x,
+            dpi_y: rt_dpi_y,
+        }
+    };
+    let Some(fmt) = resolve_pixel_format(bp.pixel_format, rt_fmt) else {
+        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    };
+    let (dpi_x, dpi_y) = resolve_dpi(bp.dpi_x, bp.dpi_y, rt_dpi_x, rt_dpi_y);
+    let Some(mut surf) = PixelSurface::new(size.width, size.height, fmt, dpi_x, dpi_y) else {
+        return E_INVALIDARG;
+    };
+    if is_valid_ptr(src_data) {
+        let hr = surf.copy_from_memory(None, src_data.cast::<u8>(), pitch);
+        if hr < 0 {
+            return hr;
+        }
+    }
+    let bmp = alloc_d2d1_com(D2d1Payload::Bitmap {
+        factory,
+        surface: Arc::new(Mutex::new(surf)),
+    });
+    unsafe { ptr::write_unaligned(pp_bitmap, bmp.cast()) };
+    S_OK
+}
+
+unsafe fn rt_create_bitmap_from_wic_impl(
+    this: *mut c_void,
+    wic_src: *mut c_void,
+    props: *const D2d1BitmapProperties,
+    pp_bitmap: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_bitmap) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_bitmap, ptr::null_mut()) };
+    let Some((factory, _)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let override_props = if is_valid_ptr(props) {
+        Some(unsafe { ptr::read_unaligned(props) })
+    } else {
+        None
+    };
+    let surf = match unsafe { read_surface_from_wic_source(wic_src, override_props) } {
+        Ok(s) => s,
+        Err(hr) => return hr,
+    };
+    let bmp = alloc_d2d1_com(D2d1Payload::Bitmap {
+        factory,
+        surface: Arc::new(Mutex::new(surf)),
+    });
+    unsafe { ptr::write_unaligned(pp_bitmap, bmp.cast()) };
+    S_OK
+}
+
+unsafe fn rt_create_shared_bitmap_impl(
+    _this: *mut c_void,
+    _riid: *const Guid,
+    _data: *mut c_void,
+    _props: *const D2d1BitmapProperties,
+    pp_bitmap: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_bitmap) {
+        unsafe { ptr::write_unaligned(pp_bitmap, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+unsafe fn rt_create_bitmap_brush_impl(
+    _this: *mut c_void,
+    _bitmap: *mut c_void,
+    _bbp: *const c_void,
+    _bp: *const D2d1BrushProperties,
+    pp_brush: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_brush) {
+        unsafe { ptr::write_unaligned(pp_brush, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+unsafe fn rt_create_solid_brush_impl(
+    this: *mut c_void,
+    color: *const D2d1ColorF,
+    props: *const D2d1BrushProperties,
+    pp_brush: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_brush) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_brush, ptr::null_mut()) };
+    if !is_valid_ptr(color) {
+        return E_POINTER;
+    }
+    let Some((factory, _)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let bp = if is_valid_ptr(props) {
+        unsafe { ptr::read_unaligned(props) }
+    } else {
+        D2d1BrushProperties::default()
+    };
+    let brush = alloc_d2d1_com(D2d1Payload::SolidColorBrush {
+        factory,
+        state: Arc::new(Mutex::new(SolidBrushState {
+            color: unsafe { ptr::read_unaligned(color) },
+            opacity: bp.opacity,
+            transform: bp.transform,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_brush, brush.cast()) };
+    S_OK
+}
+
+unsafe fn rt_create_gradient_stops_impl(
+    this: *mut c_void,
+    stops_ptr: *const D2d1GradientStop,
+    count: u32,
+    gamma: u32,
+    extend_mode: u32,
+    pp_stops: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_stops) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_stops, ptr::null_mut()) };
+    if !is_valid_ptr(stops_ptr) || count == 0 {
+        return E_INVALIDARG;
+    }
+    let Some((factory, _)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let mut stops = Vec::with_capacity((count as usize).min(4096));
+    for i in 0..(count as usize).min(4096) {
+        stops.push(unsafe { ptr::read_unaligned(stops_ptr.add(i)) });
+    }
+    stops.sort_by(|a, b| a.position.total_cmp(&b.position));
+    let obj = alloc_d2d1_com(D2d1Payload::GradientStopCollection {
+        factory,
+        state: Arc::new(GradientStopCollectionState {
+            stops,
+            gamma,
+            extend_mode,
+        }),
+    });
+    unsafe { ptr::write_unaligned(pp_stops, obj.cast()) };
+    S_OK
+}
+
+unsafe fn rt_create_linear_gradient_brush_impl(
+    this: *mut c_void,
+    lg_props: *const D2d1LinearGradientBrushProperties,
+    brush_props: *const D2d1BrushProperties,
+    stop_collection: *mut c_void,
+    pp_brush: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_brush) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_brush, ptr::null_mut()) };
+    if !is_valid_ptr(lg_props) {
+        return E_POINTER;
+    }
+    let Some((factory, _)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let Some(D2d1Payload::GradientStopCollection { state: stops, .. }) =
+        (unsafe { valid_d2d1_obj(stop_collection) }).map(|o| &o.payload)
+    else {
+        return E_INVALIDARG;
+    };
+    let lgp = unsafe { ptr::read_unaligned(lg_props) };
+    let bp = if is_valid_ptr(brush_props) {
+        unsafe { ptr::read_unaligned(brush_props) }
+    } else {
+        D2d1BrushProperties::default()
+    };
+    let brush = alloc_d2d1_com(D2d1Payload::LinearGradientBrush {
+        factory,
+        state: Arc::new(Mutex::new(LinearGradientBrushState {
+            start: lgp.start_point,
+            end: lgp.end_point,
+            opacity: bp.opacity,
+            transform: bp.transform,
+            stops: Arc::clone(stops),
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_brush, brush.cast()) };
+    S_OK
+}
+
+unsafe fn rt_create_radial_gradient_brush_impl(
+    _this: *mut c_void,
+    _rg_props: *const c_void,
+    _bp: *const D2d1BrushProperties,
+    _stops: *mut c_void,
+    pp_brush: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_brush) {
+        unsafe { ptr::write_unaligned(pp_brush, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+unsafe fn rt_create_compatible_rt_impl(
+    this: *mut c_void,
+    desired_size: *const D2d1SizeF,
+    desired_pixel_size: *const D2d1SizeU,
+    desired_format: *const D2d1PixelFormat,
+    _options: u32,
+    pp_rt: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_rt) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_rt, ptr::null_mut()) };
+    let Some((factory, state)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let (pw, ph, pfmt, pdx, pdy) = {
+        let g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = g
+            .surface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (s.width, s.height, s.format, s.dpi_x, s.dpi_y)
+    };
+    let fmt = if is_valid_ptr(desired_format) {
+        let req = unsafe { ptr::read_unaligned(desired_format) };
+        match resolve_pixel_format(req, pfmt) {
+            Some(f) => f,
+            None => return D2DERR_UNSUPPORTED_PIXEL_FORMAT,
+        }
+    } else {
+        pfmt
+    };
+    let (w, h) = if is_valid_ptr(desired_pixel_size) {
+        let ps = unsafe { ptr::read_unaligned(desired_pixel_size) };
+        (ps.width, ps.height)
+    } else if is_valid_ptr(desired_size) {
+        let ds = unsafe { ptr::read_unaligned(desired_size) };
+        (
+            (ds.width * pdx / D2D1_DEFAULT_DPI).ceil().max(1.0) as u32,
+            (ds.height * pdy / D2D1_DEFAULT_DPI).ceil().max(1.0) as u32,
+        )
+    } else {
+        (pw, ph)
+    };
+    let Some(surf) = PixelSurface::new(w, h, fmt, pdx, pdy) else {
+        return E_INVALIDARG;
+    };
+    let rt = alloc_d2d1_com(D2d1Payload::RenderTarget {
+        factory,
+        state: Arc::new(Mutex::new(RenderTargetState {
+            kind: RenderTargetKind::Bitmap,
+            hwnd: ptr::null_mut(),
+            wic_bitmap: ptr::null_mut(),
+            surface: Arc::new(Mutex::new(surf)),
+            transform: D2d1Matrix3x2F::identity(),
+            antialias_mode: 0,
+            text_antialias_mode: 0,
+            text_rendering_params: ptr::null_mut(),
+            tag1: 0,
+            tag2: 0,
+            clip_stack: Vec::new(),
+            in_draw: false,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_rt, rt.cast()) };
+    S_OK
+}
+
+unsafe fn rt_create_layer_impl(
+    _this: *mut c_void,
+    _size: *const D2d1SizeF,
+    pp_layer: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_layer) {
+        unsafe { ptr::write_unaligned(pp_layer, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+unsafe fn rt_create_mesh_impl(_this: *mut c_void, pp_mesh: *mut *mut c_void) -> i32 {
+    if is_valid_mut_ptr(pp_mesh) {
+        unsafe { ptr::write_unaligned(pp_mesh, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+unsafe fn rt_draw_line_impl(
+    this: *mut c_void,
+    p0: D2d1Point2F,
+    p1: D2d1Point2F,
+    brush_ptr: *mut c_void,
+    stroke_width: f32,
+    _stroke_style: *mut c_void,
+) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let clip = g.active_clip();
+    let d0 = m.transform_point(p0);
+    let d1 = m.transform_point(p1);
+    let scale = (m.m11.hypot(m.m12)).max(m.m21.hypot(m.m22)).max(1.0);
+    let pad = hw * scale + 2.0;
+    let x0 = ((d0.x.min(d1.x) - pad).floor() as i64).clamp(clip.0 as i64, clip.2 as i64) as u32;
+    let y0 = ((d0.y.min(d1.y) - pad).floor() as i64).clamp(clip.1 as i64, clip.3 as i64) as u32;
+    let x1 = ((d0.x.max(d1.x) + pad).ceil() as i64).clamp(clip.0 as i64, clip.2 as i64) as u32;
+    let y1 = ((d0.y.max(d1.y) + pad).ceil() as i64).clamp(clip.1 as i64, clip.3 as i64) as u32;
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if dist_to_segment(wp, p0, p1) <= hw {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_draw_rect_impl(
+    this: *mut c_void,
+    rect_ptr: *const D2d1RectF,
+    brush_ptr: *mut c_void,
+    stroke_width: f32,
+    _stroke_style: *mut c_void,
+) {
+    if !is_valid_ptr(rect_ptr) {
+        return;
+    }
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let r = unsafe { ptr::read_unaligned(rect_ptr) };
+    let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let expanded = D2d1RectF {
+        left: r.left - hw - 1.0,
+        top: r.top - hw - 1.0,
+        right: r.right + hw + 1.0,
+        bottom: r.bottom + hw + 1.0,
+    };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
+    let edges = [
+        (
+            D2d1Point2F {
+                x: r.left,
+                y: r.top,
+            },
+            D2d1Point2F {
+                x: r.right,
+                y: r.top,
+            },
+        ),
+        (
+            D2d1Point2F {
+                x: r.right,
+                y: r.top,
+            },
+            D2d1Point2F {
+                x: r.right,
+                y: r.bottom,
+            },
+        ),
+        (
+            D2d1Point2F {
+                x: r.right,
+                y: r.bottom,
+            },
+            D2d1Point2F {
+                x: r.left,
+                y: r.bottom,
+            },
+        ),
+        (
+            D2d1Point2F {
+                x: r.left,
+                y: r.bottom,
+            },
+            D2d1Point2F {
+                x: r.left,
+                y: r.top,
+            },
+        ),
+    ];
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if edges.iter().any(|&(a, b)| dist_to_segment(wp, a, b) <= hw) {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_fill_rect_impl(this: *mut c_void, rect_ptr: *const D2d1RectF, brush_ptr: *mut c_void) {
+    if !is_valid_ptr(rect_ptr) {
+        return;
+    }
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let r = unsafe { ptr::read_unaligned(rect_ptr) };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&r);
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if wp.x >= r.left && wp.x <= r.right && wp.y >= r.top && wp.y <= r.bottom {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_draw_rrect_impl(
+    this: *mut c_void,
+    rr_ptr: *const D2d1RoundedRect,
+    brush_ptr: *mut c_void,
+    stroke_width: f32,
+    _stroke_style: *mut c_void,
+) {
+    if !is_valid_ptr(rr_ptr) {
+        return;
+    }
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let rr = unsafe { ptr::read_unaligned(rr_ptr) };
+    let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let expanded = D2d1RectF {
+        left: rr.rect.left - hw - 1.0,
+        top: rr.rect.top - hw - 1.0,
+        right: rr.rect.right + hw + 1.0,
+        bottom: rr.rect.bottom + hw + 1.0,
+    };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if rounded_rect_sdf(wp, &rr).abs() <= hw {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_fill_rrect_impl(
+    this: *mut c_void,
+    rr_ptr: *const D2d1RoundedRect,
+    brush_ptr: *mut c_void,
+) {
+    if !is_valid_ptr(rr_ptr) {
+        return;
+    }
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let rr = unsafe { ptr::read_unaligned(rr_ptr) };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&rr.rect);
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if rounded_rect_sdf(wp, &rr) <= 0.0 {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_draw_ellipse_impl(
+    this: *mut c_void,
+    e_ptr: *const D2d1Ellipse,
+    brush_ptr: *mut c_void,
+    stroke_width: f32,
+    _stroke_style: *mut c_void,
+) {
+    if !is_valid_ptr(e_ptr) {
+        return;
+    }
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let e = unsafe { ptr::read_unaligned(e_ptr) };
+    let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let expanded = D2d1RectF {
+        left: e.point.x - e.radius_x.abs() - hw - 1.0,
+        top: e.point.y - e.radius_y.abs() - hw - 1.0,
+        right: e.point.x + e.radius_x.abs() + hw + 1.0,
+        bottom: e.point.y + e.radius_y.abs() + hw + 1.0,
+    };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if ellipse_stroke_dist(wp, &e) <= hw {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_fill_ellipse_impl(
+    this: *mut c_void,
+    e_ptr: *const D2d1Ellipse,
+    brush_ptr: *mut c_void,
+) {
+    if !is_valid_ptr(e_ptr) {
+        return;
+    }
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let e = unsafe { ptr::read_unaligned(e_ptr) };
+    let r = D2d1RectF {
+        left: e.point.x - e.radius_x.abs(),
+        top: e.point.y - e.radius_y.abs(),
+        right: e.point.x + e.radius_x.abs(),
+        bottom: e.point.y + e.radius_y.abs(),
+    };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&r);
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if ellipse_contains(wp, &e) {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_draw_geometry_impl(
+    this: *mut c_void,
+    geo_ptr: *mut c_void,
+    brush_ptr: *mut c_void,
+    stroke_width: f32,
+    _stroke_style: *mut c_void,
+) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(geo) = geometry_data(geo_ptr) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let (_, world_figs) = flatten_geometry(&geo, &D2d1Matrix3x2F::identity());
+    let mut bounds = figures_bounds(&world_figs);
+    bounds.left -= hw + 1.0;
+    bounds.top -= hw + 1.0;
+    bounds.right += hw + 1.0;
+    bounds.bottom += hw + 1.0;
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&bounds);
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if point_on_stroke(wp, &world_figs, hw) {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_fill_geometry_impl(
+    this: *mut c_void,
+    geo_ptr: *mut c_void,
+    brush_ptr: *mut c_void,
+    _opacity_brush: *mut c_void,
+) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(geo) = geometry_data(geo_ptr) else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let (fill_mode, world_figs) = flatten_geometry(&geo, &D2d1Matrix3x2F::identity());
+    let bounds = figures_bounds(&world_figs);
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&bounds);
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if point_in_figures(wp, &world_figs, fill_mode) {
+                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+            }
+        }
+    }
+}
+
+unsafe fn rt_fill_mesh_impl(_this: *mut c_void, _mesh: *mut c_void, _brush: *mut c_void) {}
+
+unsafe fn rt_fill_opacity_mask_impl(
+    _this: *mut c_void,
+    _mask: *mut c_void,
+    _brush: *mut c_void,
+    _content: u32,
+    _dst: *const D2d1RectF,
+    _src: *const D2d1RectF,
+) {
+}
+
+unsafe fn rt_draw_bitmap_impl(
+    this: *mut c_void,
+    bmp_ptr: *mut c_void,
+    dst_ptr: *const D2d1RectF,
+    opacity: f32,
+    interp_mode: u32,
+    src_ptr: *const D2d1RectF,
+) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(D2d1Payload::Bitmap {
+        surface: bmp_surface,
+        ..
+    }) = (unsafe { valid_d2d1_obj(bmp_ptr) }).map(|o| &o.payload)
+    else {
+        return;
+    };
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.0 {
+        return;
+    }
+    let src_surf = bmp_surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if src_surf.width == 0 || src_surf.height == 0 {
+        return;
+    }
+    let dip_w = (src_surf.width as f32) * D2D1_DEFAULT_DPI / src_surf.dpi_x;
+    let dip_h = (src_surf.height as f32) * D2D1_DEFAULT_DPI / src_surf.dpi_y;
+    let sr = if is_valid_ptr(src_ptr) {
+        unsafe { ptr::read_unaligned(src_ptr) }
+    } else {
+        D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: dip_w,
+            bottom: dip_h,
+        }
+    };
+    let dr = if is_valid_ptr(dst_ptr) {
+        unsafe { ptr::read_unaligned(dst_ptr) }
+    } else {
+        D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: (sr.right - sr.left).max(0.0),
+            bottom: (sr.bottom - sr.top).max(0.0),
+        }
+    };
+    let dw = dr.right - dr.left;
+    let dh = dr.bottom - dr.top;
+    if dw <= 1e-6 || dh <= 1e-6 {
+        return;
+    }
+    let sx_scale = src_surf.dpi_x / D2D1_DEFAULT_DPI;
+    let sy_scale = src_surf.dpi_y / D2D1_DEFAULT_DPI;
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&dr);
+    let mut dst_surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if wp.x < dr.left || wp.x > dr.right || wp.y < dr.top || wp.y > dr.bottom {
+                continue;
+            }
+            let tx = (wp.x - dr.left) / dw;
+            let ty = (wp.y - dr.top) / dh;
+            let su = (sr.left + tx * (sr.right - sr.left)) * sx_scale;
+            let sv = (sr.top + ty * (sr.bottom - sr.top)) * sy_scale;
+            let [pr, pg, pb, a] = if interp_mode == D2D1_BITMAP_INTERPOLATION_MODE_LINEAR {
+                src_surf.sample_premul_linear(su, sv)
+            } else {
+                src_surf.sample_premul_nearest(su, sv)
+            };
+            dst_surf.blend_pixel_premul(x, y, pr * op, pg * op, pb * op, a * op);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn rt_draw_text_impl(
+    this: *mut c_void,
+    string: *const u16,
+    string_len: u32,
+    _text_format: *mut c_void,
+    layout_rect: *const D2d1RectF,
+    _brush: *mut c_void,
+    _options: u32,
+    _measuring_mode: u32,
+) {
+    if rt_parts(this).is_none() || (string_len > 0 && !is_valid_ptr(string)) {
+        return;
+    }
+    if !is_valid_ptr(layout_rect) {
+        return;
+    }
+    let _ = unsafe { ptr::read_unaligned(layout_rect) };
+}
+
+unsafe fn rt_draw_text_layout_impl(
+    this: *mut c_void,
+    _origin: D2d1Point2F,
+    text_layout: *mut c_void,
+    _brush: *mut c_void,
+    _options: u32,
+) {
+    let _ = rt_parts(this).is_some() && is_valid_mut_ptr(text_layout);
+}
+
+unsafe fn rt_draw_glyph_run_impl(
+    _this: *mut c_void,
+    _baseline_origin: D2d1Point2F,
+    _glyph_run: *const c_void,
+    _brush: *mut c_void,
+    _measuring_mode: u32,
+) {
+}
+
+unsafe fn rt_set_transform_impl(this: *mut c_void, transform: *const D2d1Matrix3x2F) {
+    if !is_valid_ptr(transform) {
+        return;
+    }
+    if let Some((_, state)) = rt_parts(this) {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transform = unsafe { ptr::read_unaligned(transform) };
+    }
+}
+
+unsafe fn rt_get_transform_impl(this: *mut c_void, out: *mut D2d1Matrix3x2F) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    let m = match rt_parts(this) {
+        Some((_, state)) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transform
+        }
+        None => D2d1Matrix3x2F::identity(),
+    };
+    unsafe { ptr::write_unaligned(out, m) };
+}
+
+unsafe fn rt_set_aa_impl(this: *mut c_void, mode: u32) {
+    if let Some((_, state)) = rt_parts(this) {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .antialias_mode = mode;
+    }
+}
+
+unsafe fn rt_get_aa_impl(this: *mut c_void) -> u32 {
+    match rt_parts(this) {
+        Some((_, state)) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .antialias_mode
+        }
+        None => 0,
+    }
+}
+
+unsafe fn rt_set_text_aa_impl(this: *mut c_void, mode: u32) {
+    if let Some((_, state)) = rt_parts(this) {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .text_antialias_mode = mode;
+    }
+}
+
+unsafe fn rt_get_text_aa_impl(this: *mut c_void) -> u32 {
+    match rt_parts(this) {
+        Some((_, state)) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .text_antialias_mode
+        }
+        None => 0,
+    }
+}
+
+unsafe fn rt_set_trp_impl(this: *mut c_void, trp: *mut c_void) {
+    if let Some((_, state)) = rt_parts(this) {
+        let mut g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_valid_mut_ptr(trp) {
+            unsafe { com_add_ref_raw(trp) };
+        }
+        let old = g.text_rendering_params;
+        g.text_rendering_params = trp;
+        if is_valid_mut_ptr(old) {
+            unsafe { com_release_raw(old) };
+        }
+    }
+}
+
+unsafe fn rt_get_trp_impl(this: *mut c_void, out: *mut *mut c_void) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(out, ptr::null_mut()) };
+    if let Some((_, state)) = rt_parts(this) {
+        let p = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .text_rendering_params;
+        if is_valid_mut_ptr(p) {
+            unsafe { com_add_ref_raw(p) };
+            unsafe { ptr::write_unaligned(out, p) };
+        }
+    }
+}
+
+unsafe fn rt_set_tags_impl(this: *mut c_void, tag1: u64, tag2: u64) {
+    if let Some((_, state)) = rt_parts(this) {
+        let mut g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.tag1 = tag1;
+        g.tag2 = tag2;
+    }
+}
+
+unsafe fn rt_get_tags_impl(this: *mut c_void, tag1: *mut u64, tag2: *mut u64) {
+    let (t1, t2) = match rt_parts(this) {
+        Some((_, state)) => {
+            let g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (g.tag1, g.tag2)
+        }
+        None => (0, 0),
+    };
+    if is_valid_mut_ptr(tag1) {
+        unsafe { ptr::write_unaligned(tag1, t1) };
+    }
+    if is_valid_mut_ptr(tag2) {
+        unsafe { ptr::write_unaligned(tag2, t2) };
+    }
+}
+
+unsafe fn rt_push_layer_impl(_this: *mut c_void, _params: *const c_void, _layer: *mut c_void) {}
+unsafe fn rt_pop_layer_impl(_this: *mut c_void) {}
+
+unsafe fn rt_flush_impl(this: *mut c_void, tag1: *mut u64, tag2: *mut u64) -> i32 {
+    let Some((_, state)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.flush_to_wic_if_needed();
+    if is_valid_mut_ptr(tag1) {
+        unsafe { ptr::write_unaligned(tag1, g.tag1) };
+    }
+    if is_valid_mut_ptr(tag2) {
+        unsafe { ptr::write_unaligned(tag2, g.tag2) };
+    }
+    S_OK
+}
+
+unsafe fn rt_save_drawing_state_impl(this: *mut c_void, block_ptr: *mut c_void) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(D2d1Payload::DrawingStateBlock { state: block, .. }) =
+        (unsafe { valid_d2d1_obj(block_ptr) }).map(|o| &o.payload)
+    else {
+        return;
+    };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut b = block
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    b.desc = D2d1DrawingStateDescription {
+        antialias_mode: g.antialias_mode,
+        text_antialias_mode: g.text_antialias_mode,
+        tag1: g.tag1,
+        tag2: g.tag2,
+        transform: g.transform,
+    };
+}
+
+unsafe fn rt_restore_drawing_state_impl(this: *mut c_void, block_ptr: *mut c_void) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(D2d1Payload::DrawingStateBlock { state: block, .. }) =
+        (unsafe { valid_d2d1_obj(block_ptr) }).map(|o| &o.payload)
+    else {
+        return;
+    };
+    let desc = block
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .desc;
+    let mut g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.antialias_mode = desc.antialias_mode;
+    g.text_antialias_mode = desc.text_antialias_mode;
+    g.tag1 = desc.tag1;
+    g.tag2 = desc.tag2;
+    g.transform = desc.transform;
+}
+
+unsafe fn rt_push_clip_impl(this: *mut c_void, clip_rect: *const D2d1RectF, _aa: u32) {
+    if !is_valid_ptr(clip_rect) {
+        return;
+    }
+    if let Some((_, state)) = rt_parts(this) {
+        let rc = unsafe { ptr::read_unaligned(clip_rect) };
+        let mut g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bounds = g.transformed_clip_bounds(&rc);
+        g.clip_stack.push(bounds);
+    }
+}
+
+unsafe fn rt_pop_clip_impl(this: *mut c_void) {
+    if let Some((_, state)) = rt_parts(this) {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clip_stack
+            .pop();
+    }
+}
+
+unsafe fn rt_clear_impl(this: *mut c_void, color_ptr: *const D2d1ColorF) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let color = if is_valid_ptr(color_ptr) {
+        unsafe { ptr::read_unaligned(color_ptr) }
+    } else {
+        D2d1ColorF::default()
+    };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clip = g.active_clip();
+    let mut surf = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    surf.clear_region(clip, color);
+}
+
+unsafe fn rt_begin_draw_impl(this: *mut c_void) {
+    if let Some((_, state)) = rt_parts(this) {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_draw = true;
+    }
+}
+
+unsafe fn rt_end_draw_impl(this: *mut c_void, tag1: *mut u64, tag2: *mut u64) -> i32 {
+    let Some((_, state)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let mut g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.in_draw = false;
+    g.flush_to_wic_if_needed();
+    if is_valid_mut_ptr(tag1) {
+        unsafe { ptr::write_unaligned(tag1, g.tag1) };
+    }
+    if is_valid_mut_ptr(tag2) {
+        unsafe { ptr::write_unaligned(tag2, g.tag2) };
+    }
+    S_OK
+}
+
+unsafe fn rt_get_pixel_format_impl(
+    this: *mut c_void,
+    out: *mut D2d1PixelFormat,
+) -> *mut D2d1PixelFormat {
+    let pf = match rt_parts(this) {
+        Some((_, state)) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .format
+        }
+        None => D2d1PixelFormat::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, pf) };
+    }
+    out
+}
+
+unsafe fn rt_set_dpi_impl(this: *mut c_void, dpi_x: f32, dpi_y: f32) {
+    if let Some((_, state)) = rt_parts(this) {
+        let g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = g
+            .surface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (x, y) = resolve_dpi(dpi_x, dpi_y, D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI);
+        s.dpi_x = x;
+        s.dpi_y = y;
+    }
+}
+
+unsafe fn rt_get_dpi_impl(this: *mut c_void, dpi_x: *mut f32, dpi_y: *mut f32) {
+    let (x, y) = match rt_parts(this) {
+        Some((_, state)) => {
+            let g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let s = g
+                .surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.dpi_x, s.dpi_y)
+        }
+        None => (D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI),
+    };
+    if is_valid_mut_ptr(dpi_x) {
+        unsafe { ptr::write_unaligned(dpi_x, x) };
+    }
+    if is_valid_mut_ptr(dpi_y) {
+        unsafe { ptr::write_unaligned(dpi_y, y) };
+    }
+}
+
+unsafe fn rt_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF {
+    let sz = match rt_parts(this) {
+        Some((_, state)) => {
+            let g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let s = g
+                .surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            D2d1SizeF {
+                width: (s.width as f32) * D2D1_DEFAULT_DPI / s.dpi_x,
+                height: (s.height as f32) * D2D1_DEFAULT_DPI / s.dpi_y,
+            }
+        }
+        None => D2d1SizeF::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, sz) };
+    }
+    out
+}
+
+unsafe fn rt_get_pixel_size_impl(this: *mut c_void, out: *mut D2d1SizeU) -> *mut D2d1SizeU {
+    let sz = match rt_parts(this) {
+        Some((_, state)) => {
+            let g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let s = g
+                .surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            D2d1SizeU {
+                width: s.width,
+                height: s.height,
+            }
+        }
+        None => D2d1SizeU::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, sz) };
+    }
+    out
+}
+
+unsafe fn rt_get_max_bitmap_size_impl(_this: *mut c_void) -> u32 {
+    D2D1_MAX_SURFACE_DIM
+}
+
+unsafe fn rt_is_supported_impl(
+    _this: *mut c_void,
+    props: *const D2d1RenderTargetProperties,
+) -> i32 {
+    if !is_valid_ptr(props) {
+        return 0;
+    }
+    let p = unsafe { ptr::read_unaligned(props) };
+    let fallback = D2d1PixelFormat {
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+    };
+    i32::from(resolve_pixel_format(p.pixel_format, fallback).is_some())
+}
+
+// Derived render target methods
+unsafe fn brt_get_bitmap_impl(this: *mut c_void, pp_bitmap: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(pp_bitmap) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_bitmap, ptr::null_mut()) };
+    let Some((factory, state)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let surface = Arc::clone(
+        &state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .surface,
+    );
+    let bmp = alloc_d2d1_com(D2d1Payload::Bitmap { factory, surface });
+    unsafe { ptr::write_unaligned(pp_bitmap, bmp.cast()) };
+    S_OK
+}
+
+unsafe fn hwnd_rt_check_window_state_impl(_this: *mut c_void) -> u32 {
+    D2D1_WINDOW_STATE_NONE
+}
+
+unsafe fn hwnd_rt_resize_impl(this: *mut c_void, size_ptr: *const D2d1SizeU) -> i32 {
+    if !is_valid_ptr(size_ptr) {
+        return E_POINTER;
+    }
+    let Some((_, state)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let sz = unsafe { ptr::read_unaligned(size_ptr) };
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = g
+        .surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(new_surf) = PixelSurface::new(sz.width, sz.height, s.format, s.dpi_x, s.dpi_y) else {
+        return E_INVALIDARG;
+    };
+    *s = new_surf;
+    S_OK
+}
+
+unsafe fn hwnd_rt_get_hwnd_impl(this: *mut c_void) -> *mut c_void {
+    match rt_parts(this) {
+        Some((_, state)) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hwnd
+        }
+        None => ptr::null_mut(),
+    }
+}
+
+unsafe fn dc_rt_bind_dc_impl(
+    _this: *mut c_void,
+    _hdc: *mut c_void,
+    _sub_rect: *const D2d1RectI,
+) -> i32 {
+    S_OK
+}
+
+d2d1_com_fn!(rt_create_bitmap(this: *mut c_void, sz: D2d1SizeU, data: *const c_void, pitch: u32, props: *const D2d1BitmapProperties, out: *mut *mut c_void) -> i32 => rt_create_bitmap_impl);
+d2d1_com_fn!(rt_create_bitmap_from_wic(this: *mut c_void, src: *mut c_void, props: *const D2d1BitmapProperties, out: *mut *mut c_void) -> i32 => rt_create_bitmap_from_wic_impl);
+d2d1_com_fn!(rt_create_shared_bitmap(this: *mut c_void, riid: *const Guid, data: *mut c_void, props: *const D2d1BitmapProperties, out: *mut *mut c_void) -> i32 => rt_create_shared_bitmap_impl);
+d2d1_com_fn!(rt_create_bitmap_brush(this: *mut c_void, bmp: *mut c_void, bbp: *const c_void, bp: *const D2d1BrushProperties, out: *mut *mut c_void) -> i32 => rt_create_bitmap_brush_impl);
+d2d1_com_fn!(rt_create_solid_brush(this: *mut c_void, color: *const D2d1ColorF, bp: *const D2d1BrushProperties, out: *mut *mut c_void) -> i32 => rt_create_solid_brush_impl);
+d2d1_com_fn!(rt_create_gradient_stops(this: *mut c_void, stops: *const D2d1GradientStop, count: u32, gamma: u32, ext: u32, out: *mut *mut c_void) -> i32 => rt_create_gradient_stops_impl);
+d2d1_com_fn!(rt_create_linear_gradient_brush(this: *mut c_void, lgp: *const D2d1LinearGradientBrushProperties, bp: *const D2d1BrushProperties, gsc: *mut c_void, out: *mut *mut c_void) -> i32 => rt_create_linear_gradient_brush_impl);
+d2d1_com_fn!(rt_create_radial_gradient_brush(this: *mut c_void, rgp: *const c_void, bp: *const D2d1BrushProperties, gsc: *mut c_void, out: *mut *mut c_void) -> i32 => rt_create_radial_gradient_brush_impl);
+d2d1_com_fn!(rt_create_compatible_rt(this: *mut c_void, ds: *const D2d1SizeF, dps: *const D2d1SizeU, df: *const D2d1PixelFormat, opts: u32, out: *mut *mut c_void) -> i32 => rt_create_compatible_rt_impl);
+d2d1_com_fn!(rt_create_layer(this: *mut c_void, sz: *const D2d1SizeF, out: *mut *mut c_void) -> i32 => rt_create_layer_impl);
+d2d1_com_fn!(rt_create_mesh(this: *mut c_void, out: *mut *mut c_void) -> i32 => rt_create_mesh_impl);
+d2d1_com_fn!(rt_draw_line(this: *mut c_void, p0: D2d1Point2F, p1: D2d1Point2F, brush: *mut c_void, sw: f32, ss: *mut c_void) => rt_draw_line_impl);
+d2d1_com_fn!(rt_draw_rect(this: *mut c_void, rc: *const D2d1RectF, brush: *mut c_void, sw: f32, ss: *mut c_void) => rt_draw_rect_impl);
+d2d1_com_fn!(rt_fill_rect(this: *mut c_void, rc: *const D2d1RectF, brush: *mut c_void) => rt_fill_rect_impl);
+d2d1_com_fn!(rt_draw_rrect(this: *mut c_void, rr: *const D2d1RoundedRect, brush: *mut c_void, sw: f32, ss: *mut c_void) => rt_draw_rrect_impl);
+d2d1_com_fn!(rt_fill_rrect(this: *mut c_void, rr: *const D2d1RoundedRect, brush: *mut c_void) => rt_fill_rrect_impl);
+d2d1_com_fn!(rt_draw_ellipse(this: *mut c_void, e: *const D2d1Ellipse, brush: *mut c_void, sw: f32, ss: *mut c_void) => rt_draw_ellipse_impl);
+d2d1_com_fn!(rt_fill_ellipse(this: *mut c_void, e: *const D2d1Ellipse, brush: *mut c_void) => rt_fill_ellipse_impl);
+d2d1_com_fn!(rt_draw_geometry(this: *mut c_void, geo: *mut c_void, brush: *mut c_void, sw: f32, ss: *mut c_void) => rt_draw_geometry_impl);
+d2d1_com_fn!(rt_fill_geometry(this: *mut c_void, geo: *mut c_void, brush: *mut c_void, ob: *mut c_void) => rt_fill_geometry_impl);
+d2d1_com_fn!(rt_fill_mesh(this: *mut c_void, mesh: *mut c_void, brush: *mut c_void) => rt_fill_mesh_impl);
+d2d1_com_fn!(rt_fill_opacity_mask(this: *mut c_void, mask: *mut c_void, brush: *mut c_void, content: u32, dst: *const D2d1RectF, src: *const D2d1RectF) => rt_fill_opacity_mask_impl);
+d2d1_com_fn!(rt_draw_bitmap(this: *mut c_void, bmp: *mut c_void, dst: *const D2d1RectF, op: f32, interp: u32, src: *const D2d1RectF) => rt_draw_bitmap_impl);
+d2d1_com_fn!(rt_draw_text(this: *mut c_void, s: *const u16, slen: u32, tf: *mut c_void, lr: *const D2d1RectF, brush: *mut c_void, opts: u32, mm: u32) => rt_draw_text_impl);
+d2d1_com_fn!(rt_draw_text_layout(this: *mut c_void, orig: D2d1Point2F, tl: *mut c_void, brush: *mut c_void, opts: u32) => rt_draw_text_layout_impl);
+d2d1_com_fn!(rt_draw_glyph_run(this: *mut c_void, orig: D2d1Point2F, gr: *const c_void, brush: *mut c_void, mm: u32) => rt_draw_glyph_run_impl);
+d2d1_com_fn!(rt_set_transform(this: *mut c_void, t: *const D2d1Matrix3x2F) => rt_set_transform_impl);
+d2d1_com_fn!(rt_get_transform(this: *mut c_void, out: *mut D2d1Matrix3x2F) => rt_get_transform_impl);
+d2d1_com_fn!(rt_set_aa(this: *mut c_void, m: u32) => rt_set_aa_impl);
+d2d1_com_fn!(rt_get_aa(this: *mut c_void) -> u32 => rt_get_aa_impl);
+d2d1_com_fn!(rt_set_text_aa(this: *mut c_void, m: u32) => rt_set_text_aa_impl);
+d2d1_com_fn!(rt_get_text_aa(this: *mut c_void) -> u32 => rt_get_text_aa_impl);
+d2d1_com_fn!(rt_set_trp(this: *mut c_void, trp: *mut c_void) => rt_set_trp_impl);
+d2d1_com_fn!(rt_get_trp(this: *mut c_void, out: *mut *mut c_void) => rt_get_trp_impl);
+d2d1_com_fn!(rt_set_tags(this: *mut c_void, t1: u64, t2: u64) => rt_set_tags_impl);
+d2d1_com_fn!(rt_get_tags(this: *mut c_void, t1: *mut u64, t2: *mut u64) => rt_get_tags_impl);
+d2d1_com_fn!(rt_push_layer(this: *mut c_void, p: *const c_void, l: *mut c_void) => rt_push_layer_impl);
+d2d1_com_fn!(rt_pop_layer(this: *mut c_void) => rt_pop_layer_impl);
+d2d1_com_fn!(rt_flush(this: *mut c_void, t1: *mut u64, t2: *mut u64) -> i32 => rt_flush_impl);
+d2d1_com_fn!(rt_save_drawing_state(this: *mut c_void, b: *mut c_void) => rt_save_drawing_state_impl);
+d2d1_com_fn!(rt_restore_drawing_state(this: *mut c_void, b: *mut c_void) => rt_restore_drawing_state_impl);
+d2d1_com_fn!(rt_push_clip(this: *mut c_void, rc: *const D2d1RectF, aa: u32) => rt_push_clip_impl);
+d2d1_com_fn!(rt_pop_clip(this: *mut c_void) => rt_pop_clip_impl);
+d2d1_com_fn!(rt_clear(this: *mut c_void, c: *const D2d1ColorF) => rt_clear_impl);
+d2d1_com_fn!(rt_begin_draw(this: *mut c_void) => rt_begin_draw_impl);
+d2d1_com_fn!(rt_end_draw(this: *mut c_void, t1: *mut u64, t2: *mut u64) -> i32 => rt_end_draw_impl);
+d2d1_com_fn!(rt_get_pixel_format(this: *mut c_void, out: *mut D2d1PixelFormat) -> *mut D2d1PixelFormat => rt_get_pixel_format_impl);
+d2d1_com_fn!(rt_set_dpi(this: *mut c_void, x: f32, y: f32) => rt_set_dpi_impl);
+d2d1_com_fn!(rt_get_dpi(this: *mut c_void, x: *mut f32, y: *mut f32) => rt_get_dpi_impl);
+d2d1_com_fn!(rt_get_size(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF => rt_get_size_impl);
+d2d1_com_fn!(rt_get_pixel_size(this: *mut c_void, out: *mut D2d1SizeU) -> *mut D2d1SizeU => rt_get_pixel_size_impl);
+d2d1_com_fn!(rt_get_max_bitmap_size(this: *mut c_void) -> u32 => rt_get_max_bitmap_size_impl);
+d2d1_com_fn!(rt_is_supported(this: *mut c_void, p: *const D2d1RenderTargetProperties) -> i32 => rt_is_supported_impl);
+d2d1_com_fn!(brt_get_bitmap(this: *mut c_void, out: *mut *mut c_void) -> i32 => brt_get_bitmap_impl);
+d2d1_com_fn!(hwnd_rt_check_window_state(this: *mut c_void) -> u32 => hwnd_rt_check_window_state_impl);
+d2d1_com_fn!(hwnd_rt_resize(this: *mut c_void, sz: *const D2d1SizeU) -> i32 => hwnd_rt_resize_impl);
+d2d1_com_fn!(hwnd_rt_get_hwnd(this: *mut c_void) -> *mut c_void => hwnd_rt_get_hwnd_impl);
+d2d1_com_fn!(dc_rt_bind_dc(this: *mut c_void, hdc: *mut c_void, sr: *const D2d1RectI) -> i32 => dc_rt_bind_dc_impl);
+
+// ---- ID2D1Factory ----
+
+fn get_factory(ptr: *mut c_void) -> Option<Arc<D2d1FactoryState>> {
+    match (unsafe { valid_d2d1_obj(ptr) }).map(|o| &o.payload) {
+        Some(D2d1Payload::Factory(f)) => Some(Arc::clone(f)),
+        _ => None,
+    }
+}
+
+unsafe fn fac_reload_metrics_impl(_this: *mut c_void) -> i32 {
+    S_OK
+}
+
+unsafe fn fac_get_desktop_dpi_impl(_this: *mut c_void, dpi_x: *mut f32, dpi_y: *mut f32) {
+    if is_valid_mut_ptr(dpi_x) {
+        unsafe { ptr::write_unaligned(dpi_x, D2D1_DEFAULT_DPI) };
+    }
+    if is_valid_mut_ptr(dpi_y) {
+        unsafe { ptr::write_unaligned(dpi_y, D2D1_DEFAULT_DPI) };
+    }
+}
+
+unsafe fn fac_create_rect_geo_impl(
+    this: *mut c_void,
+    rect: *const D2d1RectF,
+    pp_geo: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_geo) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_geo, ptr::null_mut()) };
+    if !is_valid_ptr(rect) {
+        return E_POINTER;
+    }
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
+        factory,
+        kind: GeometryKind::Rectangle(unsafe { ptr::read_unaligned(rect) }),
+    })));
+    unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_rrect_geo_impl(
+    this: *mut c_void,
+    rr: *const D2d1RoundedRect,
+    pp_geo: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_geo) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_geo, ptr::null_mut()) };
+    if !is_valid_ptr(rr) {
+        return E_POINTER;
+    }
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
+        factory,
+        kind: GeometryKind::RoundedRectangle(unsafe { ptr::read_unaligned(rr) }),
+    })));
+    unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_ellipse_geo_impl(
+    this: *mut c_void,
+    ellipse: *const D2d1Ellipse,
+    pp_geo: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_geo) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_geo, ptr::null_mut()) };
+    if !is_valid_ptr(ellipse) {
+        return E_POINTER;
+    }
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
+        factory,
+        kind: GeometryKind::Ellipse(unsafe { ptr::read_unaligned(ellipse) }),
+    })));
+    unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_geo_group_impl(
+    this: *mut c_void,
+    fill_mode: u32,
+    geos: *const *mut c_void,
+    count: u32,
+    pp_geo: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_geo) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_geo, ptr::null_mut()) };
+    if count > 0 && !is_valid_ptr(geos) {
+        return E_POINTER;
+    }
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let mut sources = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let gp = unsafe { ptr::read_unaligned(geos.add(i)) };
+        let Some(g) = geometry_data(gp) else {
+            return E_INVALIDARG;
+        };
+        sources.push(g);
+    }
+    let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
+        factory,
+        kind: GeometryKind::Group { fill_mode, sources },
+    })));
+    unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_xform_geo_impl(
+    this: *mut c_void,
+    source_ptr: *mut c_void,
+    transform_ptr: *const D2d1Matrix3x2F,
+    pp_geo: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_geo) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_geo, ptr::null_mut()) };
+    if !is_valid_ptr(transform_ptr) {
+        return E_POINTER;
+    }
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let Some(source) = geometry_data(source_ptr) else {
+        return E_INVALIDARG;
+    };
+    let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
+        factory,
+        kind: GeometryKind::Transformed {
+            source,
+            transform: unsafe { ptr::read_unaligned(transform_ptr) },
+        },
+    })));
+    unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_path_geo_impl(this: *mut c_void, pp_geo: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(pp_geo) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_geo, ptr::null_mut()) };
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
+        factory,
+        kind: GeometryKind::Path(Arc::new(Mutex::new(PathGeometryState::default()))),
+    })));
+    unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_stroke_style_impl(
+    this: *mut c_void,
+    props_ptr: *const D2d1StrokeStyleProperties,
+    dashes_ptr: *const f32,
+    dashes_count: u32,
+    pp_style: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_style) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_style, ptr::null_mut()) };
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let props = if is_valid_ptr(props_ptr) {
+        unsafe { ptr::read_unaligned(props_ptr) }
+    } else {
+        D2d1StrokeStyleProperties::default()
+    };
+    let mut dashes = Vec::new();
+    if dashes_count > 0 && is_valid_ptr(dashes_ptr) {
+        for i in 0..(dashes_count as usize).min(1024) {
+            dashes.push(unsafe { ptr::read_unaligned(dashes_ptr.add(i)) });
+        }
+    }
+    let obj = alloc_d2d1_com(D2d1Payload::StrokeStyle {
+        factory,
+        state: Arc::new(StrokeStyleState { props, dashes }),
+    });
+    unsafe { ptr::write_unaligned(pp_style, obj.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_dsb_impl(
+    this: *mut c_void,
+    desc_ptr: *const D2d1DrawingStateDescription,
+    trp: *mut c_void,
+    pp_block: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_block) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_block, ptr::null_mut()) };
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let desc = if is_valid_ptr(desc_ptr) {
+        unsafe { ptr::read_unaligned(desc_ptr) }
+    } else {
+        D2d1DrawingStateDescription::default()
+    };
+    let text_rendering_params = if is_valid_mut_ptr(trp) {
+        unsafe { com_add_ref_raw(trp) };
+        Some(trp)
+    } else {
+        None
+    };
+    let obj = alloc_d2d1_com(D2d1Payload::DrawingStateBlock {
+        factory,
+        state: Arc::new(Mutex::new(DrawingStateBlockState {
+            desc,
+            text_rendering_params,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_block, obj.cast()) };
+    S_OK
+}
+
+fn default_rt_format() -> D2d1PixelFormat {
+    D2d1PixelFormat {
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+    }
+}
+
+unsafe fn fac_create_wic_rt_impl(
+    this: *mut c_void,
+    wic_bmp: *mut c_void,
+    rt_props_ptr: *const D2d1RenderTargetProperties,
+    pp_rt: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_rt) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_rt, ptr::null_mut()) };
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let override_props = if is_valid_ptr(rt_props_ptr) {
+        let p = unsafe { ptr::read_unaligned(rt_props_ptr) };
+        Some(D2d1BitmapProperties {
+            pixel_format: p.pixel_format,
+            dpi_x: p.dpi_x,
+            dpi_y: p.dpi_y,
+        })
+    } else {
+        None
+    };
+    let surf = match unsafe { read_surface_from_wic_source(wic_bmp, override_props) } {
+        Ok(s) => s,
+        Err(hr) => return hr,
+    };
+    unsafe { com_add_ref_raw(wic_bmp) };
+    let rt = alloc_d2d1_com(D2d1Payload::RenderTarget {
+        factory,
+        state: Arc::new(Mutex::new(RenderTargetState {
+            kind: RenderTargetKind::Wic,
+            hwnd: ptr::null_mut(),
+            wic_bitmap: wic_bmp,
+            surface: Arc::new(Mutex::new(surf)),
+            transform: D2d1Matrix3x2F::identity(),
+            antialias_mode: 0,
+            text_antialias_mode: 0,
+            text_rendering_params: ptr::null_mut(),
+            tag1: 0,
+            tag2: 0,
+            clip_stack: Vec::new(),
+            in_draw: false,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_rt, rt.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_hwnd_rt_impl(
+    this: *mut c_void,
+    rt_props_ptr: *const D2d1RenderTargetProperties,
+    hwnd_props_ptr: *const D2d1HwndRenderTargetProperties,
+    pp_rt: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_rt) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_rt, ptr::null_mut()) };
+    if !is_valid_ptr(hwnd_props_ptr) {
+        return E_POINTER;
+    }
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let hp = unsafe { ptr::read_unaligned(hwnd_props_ptr) };
+    let rp = if is_valid_ptr(rt_props_ptr) {
+        unsafe { ptr::read_unaligned(rt_props_ptr) }
+    } else {
+        D2d1RenderTargetProperties::default()
+    };
+    let Some(fmt) = resolve_pixel_format(rp.pixel_format, default_rt_format()) else {
+        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    };
+    let (dpi_x, dpi_y) = resolve_dpi(rp.dpi_x, rp.dpi_y, D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI);
+    let w = hp.pixel_size.width.max(1);
+    let h = hp.pixel_size.height.max(1);
+    let Some(surf) = PixelSurface::new(w, h, fmt, dpi_x, dpi_y) else {
+        return E_INVALIDARG;
+    };
+    let rt = alloc_d2d1_com(D2d1Payload::RenderTarget {
+        factory,
+        state: Arc::new(Mutex::new(RenderTargetState {
+            kind: RenderTargetKind::Hwnd,
+            hwnd: hp.hwnd,
+            wic_bitmap: ptr::null_mut(),
+            surface: Arc::new(Mutex::new(surf)),
+            transform: D2d1Matrix3x2F::identity(),
+            antialias_mode: 0,
+            text_antialias_mode: 0,
+            text_rendering_params: ptr::null_mut(),
+            tag1: 0,
+            tag2: 0,
+            clip_stack: Vec::new(),
+            in_draw: false,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_rt, rt.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_dxgi_rt_impl(
+    this: *mut c_void,
+    _dxgi_surface: *mut c_void,
+    rt_props_ptr: *const D2d1RenderTargetProperties,
+    pp_rt: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_rt) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_rt, ptr::null_mut()) };
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let rp = if is_valid_ptr(rt_props_ptr) {
+        unsafe { ptr::read_unaligned(rt_props_ptr) }
+    } else {
+        D2d1RenderTargetProperties::default()
+    };
+    let Some(fmt) = resolve_pixel_format(rp.pixel_format, default_rt_format()) else {
+        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    };
+    let (dpi_x, dpi_y) = resolve_dpi(rp.dpi_x, rp.dpi_y, D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI);
+    let Some(surf) = PixelSurface::new(256, 256, fmt, dpi_x, dpi_y) else {
+        return E_OUTOFMEMORY;
+    };
+    let rt = alloc_d2d1_com(D2d1Payload::RenderTarget {
+        factory,
+        state: Arc::new(Mutex::new(RenderTargetState {
+            kind: RenderTargetKind::Wic,
+            hwnd: ptr::null_mut(),
+            wic_bitmap: ptr::null_mut(),
+            surface: Arc::new(Mutex::new(surf)),
+            transform: D2d1Matrix3x2F::identity(),
+            antialias_mode: 0,
+            text_antialias_mode: 0,
+            text_rendering_params: ptr::null_mut(),
+            tag1: 0,
+            tag2: 0,
+            clip_stack: Vec::new(),
+            in_draw: false,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_rt, rt.cast()) };
+    S_OK
+}
+
+unsafe fn fac_create_dc_rt_impl(
+    this: *mut c_void,
+    rt_props_ptr: *const D2d1RenderTargetProperties,
+    pp_rt: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_rt) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_rt, ptr::null_mut()) };
+    let Some(factory) = get_factory(this) else {
+        return E_INVALIDARG;
+    };
+    let rp = if is_valid_ptr(rt_props_ptr) {
+        unsafe { ptr::read_unaligned(rt_props_ptr) }
+    } else {
+        D2d1RenderTargetProperties::default()
+    };
+    let Some(fmt) = resolve_pixel_format(rp.pixel_format, default_rt_format()) else {
+        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    };
+    let (dpi_x, dpi_y) = resolve_dpi(rp.dpi_x, rp.dpi_y, D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI);
+    let Some(surf) = PixelSurface::new(256, 256, fmt, dpi_x, dpi_y) else {
+        return E_OUTOFMEMORY;
+    };
+    let rt = alloc_d2d1_com(D2d1Payload::RenderTarget {
+        factory,
+        state: Arc::new(Mutex::new(RenderTargetState {
+            kind: RenderTargetKind::Dc,
+            hwnd: ptr::null_mut(),
+            wic_bitmap: ptr::null_mut(),
+            surface: Arc::new(Mutex::new(surf)),
+            transform: D2d1Matrix3x2F::identity(),
+            antialias_mode: 0,
+            text_antialias_mode: 0,
+            text_rendering_params: ptr::null_mut(),
+            tag1: 0,
+            tag2: 0,
+            clip_stack: Vec::new(),
+            in_draw: false,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_rt, rt.cast()) };
+    S_OK
+}
+
+d2d1_com_fn!(fac_reload_metrics(this: *mut c_void) -> i32 => fac_reload_metrics_impl);
+d2d1_com_fn!(fac_get_desktop_dpi(this: *mut c_void, dx: *mut f32, dy: *mut f32) => fac_get_desktop_dpi_impl);
+d2d1_com_fn!(fac_create_rect_geo(this: *mut c_void, rc: *const D2d1RectF, out: *mut *mut c_void) -> i32 => fac_create_rect_geo_impl);
+d2d1_com_fn!(fac_create_rrect_geo(this: *mut c_void, rr: *const D2d1RoundedRect, out: *mut *mut c_void) -> i32 => fac_create_rrect_geo_impl);
+d2d1_com_fn!(fac_create_ellipse_geo(this: *mut c_void, e: *const D2d1Ellipse, out: *mut *mut c_void) -> i32 => fac_create_ellipse_geo_impl);
+d2d1_com_fn!(fac_create_geo_group(this: *mut c_void, fm: u32, gs: *const *mut c_void, c: u32, out: *mut *mut c_void) -> i32 => fac_create_geo_group_impl);
+d2d1_com_fn!(fac_create_xform_geo(this: *mut c_void, s: *mut c_void, t: *const D2d1Matrix3x2F, out: *mut *mut c_void) -> i32 => fac_create_xform_geo_impl);
+d2d1_com_fn!(fac_create_path_geo(this: *mut c_void, out: *mut *mut c_void) -> i32 => fac_create_path_geo_impl);
+d2d1_com_fn!(fac_create_stroke_style(this: *mut c_void, p: *const D2d1StrokeStyleProperties, d: *const f32, c: u32, out: *mut *mut c_void) -> i32 => fac_create_stroke_style_impl);
+d2d1_com_fn!(fac_create_dsb(this: *mut c_void, d: *const D2d1DrawingStateDescription, trp: *mut c_void, out: *mut *mut c_void) -> i32 => fac_create_dsb_impl);
+d2d1_com_fn!(fac_create_wic_rt(this: *mut c_void, t: *mut c_void, rp: *const D2d1RenderTargetProperties, out: *mut *mut c_void) -> i32 => fac_create_wic_rt_impl);
+d2d1_com_fn!(fac_create_hwnd_rt(this: *mut c_void, rp: *const D2d1RenderTargetProperties, hp: *const D2d1HwndRenderTargetProperties, out: *mut *mut c_void) -> i32 => fac_create_hwnd_rt_impl);
+d2d1_com_fn!(fac_create_dxgi_rt(this: *mut c_void, s: *mut c_void, rp: *const D2d1RenderTargetProperties, out: *mut *mut c_void) -> i32 => fac_create_dxgi_rt_impl);
+d2d1_com_fn!(fac_create_dc_rt(this: *mut c_void, rp: *const D2d1RenderTargetProperties, out: *mut *mut c_void) -> i32 => fac_create_dc_rt_impl);
+
+// ---- Static VTables (Exact Windows x64 Slot Order) ----
+
+fn make_ptr(f: usize) -> *const c_void {
+    f as *const c_void
+}
+
+struct SyncVTable<const N: usize>([*const c_void; N]);
+unsafe impl<const N: usize> Send for SyncVTable<N> {}
+unsafe impl<const N: usize> Sync for SyncVTable<N> {}
+
+impl<const N: usize> SyncVTable<N> {
+    fn as_ptr(&self) -> *const *const c_void {
+        self.0.as_ptr()
+    }
+}
+
+macro_rules! vtable_fn {
+    ($name:ident, $len:expr, [ $($slot:expr),* $(,)? ]) => {
+        fn $name() -> *const *const c_void {
+            static VTBL: OnceLock<SyncVTable<$len>> = OnceLock::new();
+            VTBL.get_or_init(|| SyncVTable([ $( make_ptr($slot as *const () as usize) ),* ]))
+                .as_ptr()
+        }
+    };
+}
+
+// ID2D1Factory (17 slots) + ID2D1Factory1 (slots 17..=26 -> 27 slots total)
+vtable_fn!(
+    factory_vtable,
+    27,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        fac_reload_metrics,
+        fac_get_desktop_dpi,
+        fac_create_rect_geo,
+        fac_create_rrect_geo,
+        fac_create_ellipse_geo,
+        fac_create_geo_group,
+        fac_create_xform_geo,
+        fac_create_path_geo,
+        fac_create_stroke_style,
+        fac_create_dsb,
+        fac_create_wic_rt,
+        fac_create_hwnd_rt,
+        fac_create_dxgi_rt,
+        fac_create_dc_rt,
+        // ID2D1Factory1 slots 17..=26 (explicitly unimplemented)
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+        stub_notimpl,
+    ]
+);
+
+// ID2D1SolidColorBrush (10 slots)
+vtable_fn!(
+    solid_brush_vtable,
+    10,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        brush_set_opacity,
+        brush_set_transform,
+        brush_get_opacity,
+        brush_get_transform,
+        solid_brush_set_color,
+        solid_brush_get_color,
+    ]
+);
+
+// ID2D1GradientStopCollection (8 slots)
+vtable_fn!(
+    gradient_stop_collection_vtable,
+    8,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        gsc_get_count,
+        gsc_get_stops,
+        gsc_get_gamma,
+        gsc_get_extend_mode,
+    ]
+);
+
+// ID2D1LinearGradientBrush (13 slots)
+vtable_fn!(
+    linear_gradient_brush_vtable,
+    13,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        brush_set_opacity,
+        brush_set_transform,
+        brush_get_opacity,
+        brush_get_transform,
+        lgb_set_start,
+        lgb_set_end,
+        lgb_get_start,
+        lgb_get_end,
+        lgb_get_stops,
+    ]
+);
+
+// ID2D1StrokeStyle (13 slots)
+vtable_fn!(
+    stroke_style_vtable,
+    13,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        ss_get_start_cap,
+        ss_get_end_cap,
+        ss_get_dash_cap,
+        ss_get_miter_limit,
+        ss_get_line_join,
+        ss_get_dash_offset,
+        ss_get_dash_style,
+        ss_get_dashes_count,
+        ss_get_dashes,
+    ]
+);
+
+// ID2D1DrawingStateBlock (8 slots)
+vtable_fn!(
+    drawing_state_block_vtable,
+    8,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        dsb_get_desc,
+        dsb_set_desc,
+        dsb_set_trp,
+        dsb_get_trp,
+    ]
+);
+
+// ID2D1Bitmap (11 slots)
+vtable_fn!(
+    bitmap_vtable,
+    11,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        bmp_get_size,
+        bmp_get_pixel_size,
+        bmp_get_pixel_format,
+        bmp_get_dpi,
+        bmp_copy_from_bitmap,
+        bmp_copy_from_rt,
+        bmp_copy_from_memory,
+    ]
+);
+
+// ID2D1RectangleGeometry (18 slots)
+vtable_fn!(
+    rect_geometry_vtable,
+    18,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        geo_get_bounds,
+        geo_get_widened_bounds,
+        geo_stroke_contains_point,
+        geo_fill_contains_point,
+        geo_compare,
+        geo_simplify,
+        geo_tessellate,
+        geo_combine,
+        geo_outline,
+        geo_compute_area,
+        geo_compute_length,
+        geo_compute_point_at_length,
+        geo_widen,
+        rect_geo_get_rect,
+    ]
+);
+
+// ID2D1RoundedRectangleGeometry (18 slots)
+vtable_fn!(
+    rounded_rect_geometry_vtable,
+    18,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        geo_get_bounds,
+        geo_get_widened_bounds,
+        geo_stroke_contains_point,
+        geo_fill_contains_point,
+        geo_compare,
+        geo_simplify,
+        geo_tessellate,
+        geo_combine,
+        geo_outline,
+        geo_compute_area,
+        geo_compute_length,
+        geo_compute_point_at_length,
+        geo_widen,
+        rrect_geo_get_rect,
+    ]
+);
+
+// ID2D1EllipseGeometry (18 slots)
+vtable_fn!(
+    ellipse_geometry_vtable,
+    18,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        geo_get_bounds,
+        geo_get_widened_bounds,
+        geo_stroke_contains_point,
+        geo_fill_contains_point,
+        geo_compare,
+        geo_simplify,
+        geo_tessellate,
+        geo_combine,
+        geo_outline,
+        geo_compute_area,
+        geo_compute_length,
+        geo_compute_point_at_length,
+        geo_widen,
+        ellipse_geo_get_ellipse,
+    ]
+);
+
+// ID2D1GeometryGroup (20 slots)
+vtable_fn!(
+    geometry_group_vtable,
+    20,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        geo_get_bounds,
+        geo_get_widened_bounds,
+        geo_stroke_contains_point,
+        geo_fill_contains_point,
+        geo_compare,
+        geo_simplify,
+        geo_tessellate,
+        geo_combine,
+        geo_outline,
+        geo_compute_area,
+        geo_compute_length,
+        geo_compute_point_at_length,
+        geo_widen,
+        grp_get_fill_mode,
+        grp_get_count,
+        grp_get_sources,
+    ]
+);
+
+// ID2D1TransformedGeometry (19 slots)
+vtable_fn!(
+    transformed_geometry_vtable,
+    19,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        geo_get_bounds,
+        geo_get_widened_bounds,
+        geo_stroke_contains_point,
+        geo_fill_contains_point,
+        geo_compare,
+        geo_simplify,
+        geo_tessellate,
+        geo_combine,
+        geo_outline,
+        geo_compute_area,
+        geo_compute_length,
+        geo_compute_point_at_length,
+        geo_widen,
+        xform_get_source,
+        xform_get_transform,
+    ]
+);
+
+// ID2D1PathGeometry (21 slots)
+vtable_fn!(
+    path_geometry_vtable,
+    21,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        geo_get_bounds,
+        geo_get_widened_bounds,
+        geo_stroke_contains_point,
+        geo_fill_contains_point,
+        geo_compare,
+        geo_simplify,
+        geo_tessellate,
+        geo_combine,
+        geo_outline,
+        geo_compute_area,
+        geo_compute_length,
+        geo_compute_point_at_length,
+        geo_widen,
+        path_open,
+        path_stream,
+        path_get_segment_count,
+        path_get_figure_count,
+    ]
+);
+
+// ID2D1GeometrySink (15 slots)
+vtable_fn!(
+    geometry_sink_vtable,
+    15,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        sink_set_fill_mode,
+        sink_set_segment_flags,
+        sink_begin_figure,
+        sink_add_lines,
+        sink_add_beziers,
+        sink_end_figure,
+        sink_close,
+        sink_add_line,
+        sink_add_bezier,
+        sink_add_qbezier,
+        sink_add_qbeziers,
+        sink_add_arc,
+    ]
+);
+
+// ID2D1RenderTarget (57 slots: indices 0..=56)
+vtable_fn!(
+    render_target_vtable,
+    57,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        rt_create_bitmap,
+        rt_create_bitmap_from_wic,
+        rt_create_shared_bitmap,
+        rt_create_bitmap_brush,
+        rt_create_solid_brush,
+        rt_create_gradient_stops,
+        rt_create_linear_gradient_brush,
+        rt_create_radial_gradient_brush,
+        rt_create_compatible_rt,
+        rt_create_layer,
+        rt_create_mesh,
+        rt_draw_line,
+        rt_draw_rect,
+        rt_fill_rect,
+        rt_draw_rrect,
+        rt_fill_rrect,
+        rt_draw_ellipse,
+        rt_fill_ellipse,
+        rt_draw_geometry,
+        rt_fill_geometry,
+        rt_fill_mesh,
+        rt_fill_opacity_mask,
+        rt_draw_bitmap,
+        rt_draw_text,
+        rt_draw_text_layout,
+        rt_draw_glyph_run,
+        rt_set_transform,
+        rt_get_transform,
+        rt_set_aa,
+        rt_get_aa,
+        rt_set_text_aa,
+        rt_get_text_aa,
+        rt_set_trp,
+        rt_get_trp,
+        rt_set_tags,
+        rt_get_tags,
+        rt_push_layer,
+        rt_pop_layer,
+        rt_flush,
+        rt_save_drawing_state,
+        rt_restore_drawing_state,
+        rt_push_clip,
+        rt_pop_clip,
+        rt_clear,
+        rt_begin_draw,
+        rt_end_draw,
+        rt_get_pixel_format,
+        rt_set_dpi,
+        rt_get_dpi,
+        rt_get_size,
+        rt_get_pixel_size,
+        rt_get_max_bitmap_size,
+        rt_is_supported,
+    ]
+);
+
+// ID2D1BitmapRenderTarget (58 slots)
+vtable_fn!(
+    bitmap_render_target_vtable,
+    58,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        rt_create_bitmap,
+        rt_create_bitmap_from_wic,
+        rt_create_shared_bitmap,
+        rt_create_bitmap_brush,
+        rt_create_solid_brush,
+        rt_create_gradient_stops,
+        rt_create_linear_gradient_brush,
+        rt_create_radial_gradient_brush,
+        rt_create_compatible_rt,
+        rt_create_layer,
+        rt_create_mesh,
+        rt_draw_line,
+        rt_draw_rect,
+        rt_fill_rect,
+        rt_draw_rrect,
+        rt_fill_rrect,
+        rt_draw_ellipse,
+        rt_fill_ellipse,
+        rt_draw_geometry,
+        rt_fill_geometry,
+        rt_fill_mesh,
+        rt_fill_opacity_mask,
+        rt_draw_bitmap,
+        rt_draw_text,
+        rt_draw_text_layout,
+        rt_draw_glyph_run,
+        rt_set_transform,
+        rt_get_transform,
+        rt_set_aa,
+        rt_get_aa,
+        rt_set_text_aa,
+        rt_get_text_aa,
+        rt_set_trp,
+        rt_get_trp,
+        rt_set_tags,
+        rt_get_tags,
+        rt_push_layer,
+        rt_pop_layer,
+        rt_flush,
+        rt_save_drawing_state,
+        rt_restore_drawing_state,
+        rt_push_clip,
+        rt_pop_clip,
+        rt_clear,
+        rt_begin_draw,
+        rt_end_draw,
+        rt_get_pixel_format,
+        rt_set_dpi,
+        rt_get_dpi,
+        rt_get_size,
+        rt_get_pixel_size,
+        rt_get_max_bitmap_size,
+        rt_is_supported,
+        brt_get_bitmap,
+    ]
+);
+
+// ID2D1HwndRenderTarget (60 slots)
+vtable_fn!(
+    hwnd_render_target_vtable,
+    60,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        rt_create_bitmap,
+        rt_create_bitmap_from_wic,
+        rt_create_shared_bitmap,
+        rt_create_bitmap_brush,
+        rt_create_solid_brush,
+        rt_create_gradient_stops,
+        rt_create_linear_gradient_brush,
+        rt_create_radial_gradient_brush,
+        rt_create_compatible_rt,
+        rt_create_layer,
+        rt_create_mesh,
+        rt_draw_line,
+        rt_draw_rect,
+        rt_fill_rect,
+        rt_draw_rrect,
+        rt_fill_rrect,
+        rt_draw_ellipse,
+        rt_fill_ellipse,
+        rt_draw_geometry,
+        rt_fill_geometry,
+        rt_fill_mesh,
+        rt_fill_opacity_mask,
+        rt_draw_bitmap,
+        rt_draw_text,
+        rt_draw_text_layout,
+        rt_draw_glyph_run,
+        rt_set_transform,
+        rt_get_transform,
+        rt_set_aa,
+        rt_get_aa,
+        rt_set_text_aa,
+        rt_get_text_aa,
+        rt_set_trp,
+        rt_get_trp,
+        rt_set_tags,
+        rt_get_tags,
+        rt_push_layer,
+        rt_pop_layer,
+        rt_flush,
+        rt_save_drawing_state,
+        rt_restore_drawing_state,
+        rt_push_clip,
+        rt_pop_clip,
+        rt_clear,
+        rt_begin_draw,
+        rt_end_draw,
+        rt_get_pixel_format,
+        rt_set_dpi,
+        rt_get_dpi,
+        rt_get_size,
+        rt_get_pixel_size,
+        rt_get_max_bitmap_size,
+        rt_is_supported,
+        hwnd_rt_check_window_state,
+        hwnd_rt_resize,
+        hwnd_rt_get_hwnd,
+    ]
+);
+
+// ID2D1DCRenderTarget (58 slots)
+vtable_fn!(
+    dc_render_target_vtable,
+    58,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        rt_create_bitmap,
+        rt_create_bitmap_from_wic,
+        rt_create_shared_bitmap,
+        rt_create_bitmap_brush,
+        rt_create_solid_brush,
+        rt_create_gradient_stops,
+        rt_create_linear_gradient_brush,
+        rt_create_radial_gradient_brush,
+        rt_create_compatible_rt,
+        rt_create_layer,
+        rt_create_mesh,
+        rt_draw_line,
+        rt_draw_rect,
+        rt_fill_rect,
+        rt_draw_rrect,
+        rt_fill_rrect,
+        rt_draw_ellipse,
+        rt_fill_ellipse,
+        rt_draw_geometry,
+        rt_fill_geometry,
+        rt_fill_mesh,
+        rt_fill_opacity_mask,
+        rt_draw_bitmap,
+        rt_draw_text,
+        rt_draw_text_layout,
+        rt_draw_glyph_run,
+        rt_set_transform,
+        rt_get_transform,
+        rt_set_aa,
+        rt_get_aa,
+        rt_set_text_aa,
+        rt_get_text_aa,
+        rt_set_trp,
+        rt_get_trp,
+        rt_set_tags,
+        rt_get_tags,
+        rt_push_layer,
+        rt_pop_layer,
+        rt_flush,
+        rt_save_drawing_state,
+        rt_restore_drawing_state,
+        rt_push_clip,
+        rt_pop_clip,
+        rt_clear,
+        rt_begin_draw,
+        rt_end_draw,
+        rt_get_pixel_format,
+        rt_set_dpi,
+        rt_get_dpi,
+        rt_get_size,
+        rt_get_pixel_size,
+        rt_get_max_bitmap_size,
+        rt_is_supported,
+        dc_rt_bind_dc,
+    ]
+);
+
+// ---- `d2d1.dll` Export Entrypoints ----
+
+unsafe fn d2d1_create_factory_core(
+    factory_type: u32,
+    riid: *const Guid,
+    _factory_options: *const c_void,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_factory) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_factory, ptr::null_mut()) };
+    if factory_type > D2D1_FACTORY_TYPE_MULTI_THREADED {
+        return E_INVALIDARG;
+    }
+    let Some(req_iid) = (unsafe { read_guid_unaligned(riid) }) else {
+        return E_POINTER;
+    };
+    if req_iid != IID_IUNKNOWN && req_iid != IID_ID2D1_FACTORY && req_iid != IID_ID2D1_FACTORY1 {
+        return E_NOINTERFACE;
+    }
+    let obj = alloc_d2d1_com(D2d1Payload::Factory(Arc::new(D2d1FactoryState {
+        factory_type,
+    })));
+    let _ = obj_factory_type(obj);
+    unsafe { ptr::write_unaligned(pp_factory, obj.cast()) };
+    S_OK
+}
+
+fn obj_factory_type(obj: *mut D2d1ComObject) -> u32 {
+    match unsafe { &(*obj).payload } {
+        D2d1Payload::Factory(f) => f.factory_type,
+        _ => 0,
+    }
+}
+
+unsafe fn d2d1_make_rotate_matrix_core(
+    angle: f32,
+    center: D2d1Point2F,
+    matrix: *mut D2d1Matrix3x2F,
+) {
+    if !is_valid_mut_ptr(matrix) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(matrix, D2d1Matrix3x2F::rotation(angle, center)) };
+}
+
+unsafe fn d2d1_make_skew_matrix_core(
+    angle_x: f32,
+    angle_y: f32,
+    center: D2d1Point2F,
+    matrix: *mut D2d1Matrix3x2F,
+) {
+    if !is_valid_mut_ptr(matrix) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(matrix, D2d1Matrix3x2F::skew(angle_x, angle_y, center)) };
+}
+
+unsafe fn d2d1_is_matrix_invertible_core(matrix: *const D2d1Matrix3x2F) -> i32 {
+    if !is_valid_ptr(matrix) {
+        return 0;
+    }
+    let m = unsafe { ptr::read_unaligned(matrix) };
+    i32::from(m.is_invertible())
+}
+
+unsafe fn d2d1_invert_matrix_core(matrix: *mut D2d1Matrix3x2F) -> i32 {
+    if !is_valid_mut_ptr(matrix) {
+        return 0;
+    }
+    let m = unsafe { ptr::read_unaligned(matrix) };
+    let Some(inv) = m.invert() else {
+        return 0;
+    };
+    unsafe { ptr::write_unaligned(matrix, inv) };
+    1
+}
+
+/// HLE implementation of `d2d1.dll!D2D1CreateFactory`.
+///
+/// # Safety
+/// `riid`, `p_factory_options`, and `pp_factory` must point to valid guest memory when non-null.
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn hle_d2d1_create_factory(
+    factory_type: u32,
+    riid: *const Guid,
+    p_factory_options: *const c_void,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    unsafe { d2d1_create_factory_core(factory_type, riid, p_factory_options, pp_factory) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1CreateFactory`.
+///
+/// # Safety
+/// `riid`, `p_factory_options`, and `pp_factory` must point to valid guest memory when non-null.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "system" fn hle_d2d1_create_factory(
+    factory_type: u32,
+    riid: *const Guid,
+    p_factory_options: *const c_void,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    unsafe { d2d1_create_factory_core(factory_type, riid, p_factory_options, pp_factory) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1MakeRotateMatrix`.
+///
+/// # Safety
+/// `matrix` must be non-null and writable.
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn hle_d2d1_make_rotate_matrix(
+    angle: f32,
+    center: D2d1Point2F,
+    matrix: *mut D2d1Matrix3x2F,
+) {
+    unsafe { d2d1_make_rotate_matrix_core(angle, center, matrix) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1MakeRotateMatrix`.
+///
+/// # Safety
+/// `matrix` must be non-null and writable.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "system" fn hle_d2d1_make_rotate_matrix(
+    angle: f32,
+    center: D2d1Point2F,
+    matrix: *mut D2d1Matrix3x2F,
+) {
+    unsafe { d2d1_make_rotate_matrix_core(angle, center, matrix) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1MakeSkewMatrix`.
+///
+/// # Safety
+/// `matrix` must be non-null and writable.
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn hle_d2d1_make_skew_matrix(
+    angle_x: f32,
+    angle_y: f32,
+    center: D2d1Point2F,
+    matrix: *mut D2d1Matrix3x2F,
+) {
+    unsafe { d2d1_make_skew_matrix_core(angle_x, angle_y, center, matrix) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1MakeSkewMatrix`.
+///
+/// # Safety
+/// `matrix` must be non-null and writable.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "system" fn hle_d2d1_make_skew_matrix(
+    angle_x: f32,
+    angle_y: f32,
+    center: D2d1Point2F,
+    matrix: *mut D2d1Matrix3x2F,
+) {
+    unsafe { d2d1_make_skew_matrix_core(angle_x, angle_y, center, matrix) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1IsMatrixInvertible`.
+///
+/// # Safety
+/// `matrix` must point to a valid `D2d1Matrix3x2F` when non-null.
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn hle_d2d1_is_matrix_invertible(matrix: *const D2d1Matrix3x2F) -> i32 {
+    unsafe { d2d1_is_matrix_invertible_core(matrix) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1IsMatrixInvertible`.
+///
+/// # Safety
+/// `matrix` must point to a valid `D2d1Matrix3x2F` when non-null.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "system" fn hle_d2d1_is_matrix_invertible(matrix: *const D2d1Matrix3x2F) -> i32 {
+    unsafe { d2d1_is_matrix_invertible_core(matrix) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1InvertMatrix`.
+///
+/// # Safety
+/// `matrix` must point to a valid writable `D2d1Matrix3x2F` when non-null.
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn hle_d2d1_invert_matrix(matrix: *mut D2d1Matrix3x2F) -> i32 {
+    unsafe { d2d1_invert_matrix_core(matrix) }
+}
+
+/// HLE implementation of `d2d1.dll!D2D1InvertMatrix`.
+///
+/// # Safety
+/// `matrix` must point to a valid writable `D2d1Matrix3x2F` when non-null.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "system" fn hle_d2d1_invert_matrix(matrix: *mut D2d1Matrix3x2F) -> i32 {
+    unsafe { d2d1_invert_matrix_core(matrix) }
+}
+
+/// Resolves an exported `d2d1.dll` function pointer (`u64`) by symbol name.
+#[must_use]
+pub fn lookup_export(sym: &str) -> Option<u64> {
+    match sym {
+        "D2D1CreateFactory" => Some(hle_d2d1_create_factory as *const () as usize as u64),
+        "D2D1MakeRotateMatrix" => Some(hle_d2d1_make_rotate_matrix as *const () as usize as u64),
+        "D2D1MakeSkewMatrix" => Some(hle_d2d1_make_skew_matrix as *const () as usize as u64),
+        "D2D1IsMatrixInvertible" => {
+            Some(hle_d2d1_is_matrix_invertible as *const () as usize as u64)
+        }
+        "D2D1InvertMatrix" => Some(hle_d2d1_invert_matrix as *const () as usize as u64),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win64_os_ext::lookup_win64_os_export;
+
+    unsafe fn vslot<T: Copy>(obj: *mut c_void, idx: usize) -> T {
+        let vtbl = unsafe { *obj.cast::<*const *const c_void>() };
+        unsafe { std::mem::transmute_copy(&*vtbl.add(idx)) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! abi {
+        ($($tt:tt)*) => { unsafe extern "win64" $($tt)* };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    macro_rules! abi {
+        ($($tt:tt)*) => { unsafe extern "system" $($tt)* };
+    }
+
+    unsafe fn release(obj: *mut c_void) -> u32 {
+        let f: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(obj, 2) };
+        unsafe { f(obj) }
+    }
+
+    fn pixel_at(pixels: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    }
+
+    #[test]
+    fn factory_creation_and_math_helpers() {
+        assert!(lookup_win64_os_export("d2d1.dll", "D2D1CreateFactory").is_some());
+        assert!(lookup_win64_os_export("d2d1.dll", "D2D1MakeRotateMatrix").is_some());
+        assert!(lookup_win64_os_export("d2d1.dll", "D2D1MakeSkewMatrix").is_some());
+        assert!(lookup_win64_os_export("d2d1.dll", "D2D1IsMatrixInvertible").is_some());
+        assert!(lookup_win64_os_export("d2d1.dll", "D2D1InvertMatrix").is_some());
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            hle_d2d1_create_factory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                &IID_ID2D1_FACTORY,
+                ptr::null(),
+                &mut fac,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!fac.is_null());
+
+        let mut dpi_x = 0.0f32;
+        let mut dpi_y = 0.0f32;
+        let get_dpi: abi!(fn(*mut c_void, *mut f32, *mut f32)) = unsafe { vslot(fac, 4) };
+        unsafe { get_dpi(fac, &mut dpi_x, &mut dpi_y) };
+        assert_eq!((dpi_x, dpi_y), (96.0, 96.0));
+
+        // QI for ID2D1Factory1 succeeds
+        let qi: abi!(fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32) =
+            unsafe { vslot(fac, 0) };
+        let mut fac1: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { qi(fac, &IID_ID2D1_FACTORY1, &mut fac1) }, S_OK);
+        assert_eq!(unsafe { release(fac1) }, 1);
+        assert_eq!(unsafe { release(fac) }, 0);
+
+        // Rotate matrix 90 degrees around (10, 20)
+        let mut rot = D2d1Matrix3x2F::default();
+        unsafe { hle_d2d1_make_rotate_matrix(90.0, D2d1Point2F { x: 10.0, y: 20.0 }, &mut rot) };
+        let p = rot.transform_point(D2d1Point2F { x: 15.0, y: 20.0 });
+        assert!((p.x - 10.0).abs() < 1e-4 && (p.y - 25.0).abs() < 1e-4);
+
+        // Skew matrix
+        let mut skew = D2d1Matrix3x2F::default();
+        unsafe { hle_d2d1_make_skew_matrix(45.0, 0.0, D2d1Point2F { x: 0.0, y: 0.0 }, &mut skew) };
+        assert!((skew.m21 - 1.0).abs() < 1e-4);
+
+        // Invertible roundtrip
+        let mut inv = rot;
+        assert_eq!(unsafe { hle_d2d1_is_matrix_invertible(&inv) }, 1);
+        assert_eq!(unsafe { hle_d2d1_invert_matrix(&mut inv) }, 1);
+        let id = rot.multiply(&inv);
+        assert!((id.m11 - 1.0).abs() < 1e-4 && (id.m22 - 1.0).abs() < 1e-4);
+        assert!(id.dx.abs() < 1e-4 && id.dy.abs() < 1e-4);
+
+        // Singular matrix returns 0
+        let mut singular = D2d1Matrix3x2F {
+            m11: 1.0,
+            m12: 2.0,
+            m21: 2.0,
+            m22: 4.0,
+            dx: 5.0,
+            dy: 6.0,
+        };
+        assert_eq!(unsafe { hle_d2d1_is_matrix_invertible(&singular) }, 0);
+        assert_eq!(unsafe { hle_d2d1_invert_matrix(&mut singular) }, 0);
+    }
+
+    #[test]
+    fn hwnd_rt_primitives_clip_transform_and_bitmap() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+
+        let rt_props = D2d1RenderTargetProperties::default();
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: 0x12340usize as *mut c_void,
+            pixel_size: D2d1SizeU {
+                width: 64,
+                height: 64,
+            },
+            present_options: 0,
+        };
+        let create_hwnd_rt: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_hwnd_rt(fac, &rt_props, &hwnd_props, &mut rt) },
+            S_OK
+        );
+
+        let create_solid: abi!(
+            fn(*mut c_void, *const D2d1ColorF, *const D2d1BrushProperties, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 8) };
+        let mut red_brush: *mut c_void = ptr::null_mut();
+        let mut green_brush: *mut c_void = ptr::null_mut();
+        let mut blue_brush: *mut c_void = ptr::null_mut();
+        let red = D2d1ColorF {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let green = D2d1ColorF {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let blue = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        assert_eq!(
+            unsafe { create_solid(rt, &red, ptr::null(), &mut red_brush) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { create_solid(rt, &green, ptr::null(), &mut green_brush) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { create_solid(rt, &blue, ptr::null(), &mut blue_brush) },
+            S_OK
+        );
+
+        // Create a 2x2 opaque white BGRA bitmap
+        let bmp_data = [255u8; 2 * 2 * 4];
+        let create_bmp: abi!(
+            fn(
+                *mut c_void,
+                D2d1SizeU,
+                *const c_void,
+                u32,
+                *const D2d1BitmapProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 4) };
+        let mut bmp: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_bmp(
+                    rt,
+                    D2d1SizeU {
+                        width: 2,
+                        height: 2,
+                    },
+                    bmp_data.as_ptr().cast(),
+                    8,
+                    ptr::null(),
+                    &mut bmp,
+                )
+            },
+            S_OK
+        );
+
+        let begin_draw: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let fill_rect: abi!(fn(*mut c_void, *const D2d1RectF, *mut c_void)) =
+            unsafe { vslot(rt, 17) };
+        let fill_ellipse: abi!(fn(*mut c_void, *const D2d1Ellipse, *mut c_void)) =
+            unsafe { vslot(rt, 21) };
+        let draw_line: abi!(
+            fn(*mut c_void, D2d1Point2F, D2d1Point2F, *mut c_void, f32, *mut c_void)
+        ) = unsafe { vslot(rt, 15) };
+        let draw_bmp: abi!(
+            fn(*mut c_void, *mut c_void, *const D2d1RectF, f32, u32, *const D2d1RectF)
+        ) = unsafe { vslot(rt, 26) };
+        let push_clip: abi!(fn(*mut c_void, *const D2d1RectF, u32)) = unsafe { vslot(rt, 45) };
+        let pop_clip: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 46) };
+        let set_xform: abi!(fn(*mut c_void, *const D2d1Matrix3x2F)) = unsafe { vslot(rt, 30) };
+        let end_draw: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+
+        let bg = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &bg);
+            // Red rect [4,4]-[20,20] clipped to [4,4]-[12,20]
+            push_clip(
+                rt,
+                &D2d1RectF {
+                    left: 4.0,
+                    top: 4.0,
+                    right: 12.0,
+                    bottom: 20.0,
+                },
+                0,
+            );
+            fill_rect(
+                rt,
+                &D2d1RectF {
+                    left: 4.0,
+                    top: 4.0,
+                    right: 20.0,
+                    bottom: 20.0,
+                },
+                red_brush,
+            );
+            pop_clip(rt);
+
+            // Green ellipse centered at (40, 16) radius 8
+            fill_ellipse(
+                rt,
+                &D2d1Ellipse {
+                    point: D2d1Point2F { x: 40.0, y: 16.0 },
+                    radius_x: 8.0,
+                    radius_y: 8.0,
+                },
+                green_brush,
+            );
+
+            // Blue line with translation transform (0, 30) -> y=35
+            let shift = D2d1Matrix3x2F {
+                dx: 0.0,
+                dy: 30.0,
+                ..D2d1Matrix3x2F::identity()
+            };
+            set_xform(rt, &shift);
+            draw_line(
+                rt,
+                D2d1Point2F { x: 4.0, y: 5.0 },
+                D2d1Point2F { x: 30.0, y: 5.0 },
+                blue_brush,
+                3.0,
+                ptr::null_mut(),
+            );
+            set_xform(rt, &D2d1Matrix3x2F::identity());
+
+            // White bitmap at [40, 40]-[50, 50]
+            draw_bmp(
+                rt,
+                bmp,
+                &D2d1RectF {
+                    left: 40.0,
+                    top: 40.0,
+                    right: 50.0,
+                    bottom: 50.0,
+                },
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                ptr::null(),
+            );
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+
+        let (w, h, _fmt, px) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        assert_eq!((w, h), (64, 64));
+        // Inside clipped red rect (BGRA)
+        assert_eq!(pixel_at(&px, w, 8, 10), [0, 0, 255, 255]);
+        // Outside clip region stays black
+        assert_eq!(pixel_at(&px, w, 16, 10), [0, 0, 0, 255]);
+        // Inside green ellipse
+        assert_eq!(pixel_at(&px, w, 40, 16), [0, 255, 0, 255]);
+        // Outside ellipse corner
+        assert_eq!(pixel_at(&px, w, 48, 24), [0, 0, 0, 255]);
+        // Transformed blue line at y=35
+        assert_eq!(pixel_at(&px, w, 15, 35), [255, 0, 0, 255]);
+        // Drawn white bitmap
+        assert_eq!(pixel_at(&px, w, 45, 45), [255, 255, 255, 255]);
+
+        unsafe {
+            release(bmp);
+            release(red_brush);
+            release(green_brush);
+            release(blue_brush);
+            release(rt);
+            release(fac);
+        }
+    }
+
+    #[test]
+    fn path_geometry_fill_bounds_and_contains() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        let create_path: abi!(fn(*mut c_void, *mut *mut c_void) -> i32) = unsafe { vslot(fac, 10) };
+        let mut path: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_path(fac, &mut path) }, S_OK);
+
+        let open: abi!(fn(*mut c_void, *mut *mut c_void) -> i32) = unsafe { vslot(path, 17) };
+        let mut sink: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { open(path, &mut sink) }, S_OK);
+
+        let begin_fig: abi!(fn(*mut c_void, D2d1Point2F, u32)) = unsafe { vslot(sink, 5) };
+        let add_line: abi!(fn(*mut c_void, D2d1Point2F)) = unsafe { vslot(sink, 10) };
+        let end_fig: abi!(fn(*mut c_void, u32)) = unsafe { vslot(sink, 8) };
+        let close: abi!(fn(*mut c_void) -> i32) = unsafe { vslot(sink, 9) };
+        unsafe {
+            begin_fig(
+                sink,
+                D2d1Point2F { x: 10.0, y: 10.0 },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            add_line(sink, D2d1Point2F { x: 50.0, y: 10.0 });
+            add_line(sink, D2d1Point2F { x: 30.0, y: 50.0 });
+            end_fig(sink, D2D1_FIGURE_END_CLOSED);
+            assert_eq!(close(sink), S_OK);
+        }
+
+        let get_bounds: abi!(fn(*mut c_void, *const D2d1Matrix3x2F, *mut D2d1RectF) -> i32) =
+            unsafe { vslot(path, 4) };
+        let mut bounds = D2d1RectF::default();
+        assert_eq!(unsafe { get_bounds(path, ptr::null(), &mut bounds) }, S_OK);
+        assert_eq!(bounds.left, 10.0);
+        assert_eq!(bounds.top, 10.0);
+        assert_eq!(bounds.right, 50.0);
+        assert_eq!(bounds.bottom, 50.0);
+
+        let fill_contains: abi!(
+            fn(*mut c_void, D2d1Point2F, *const D2d1Matrix3x2F, f32, *mut i32) -> i32
+        ) = unsafe { vslot(path, 7) };
+        let mut inside = 0i32;
+        let mut outside = 0i32;
+        assert_eq!(
+            unsafe {
+                fill_contains(
+                    path,
+                    D2d1Point2F { x: 30.0, y: 25.0 },
+                    ptr::null(),
+                    0.25,
+                    &mut inside,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(
+            unsafe {
+                fill_contains(
+                    path,
+                    D2d1Point2F { x: 12.0, y: 45.0 },
+                    ptr::null(),
+                    0.25,
+                    &mut outside,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(inside, 1);
+        assert_eq!(outside, 0);
+
+        // Render triangle into a 64x64 target
+        let create_hwnd_rt: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let mut rt: *mut c_void = ptr::null_mut();
+        let hp = D2d1HwndRenderTargetProperties {
+            hwnd: ptr::null_mut(),
+            pixel_size: D2d1SizeU {
+                width: 64,
+                height: 64,
+            },
+            present_options: 0,
+        };
+        assert_eq!(
+            unsafe { create_hwnd_rt(fac, &D2d1RenderTargetProperties::default(), &hp, &mut rt) },
+            S_OK
+        );
+        let create_solid: abi!(
+            fn(*mut c_void, *const D2d1ColorF, *const D2d1BrushProperties, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 8) };
+        let mut brush: *mut c_void = ptr::null_mut();
+        let c = D2d1ColorF {
+            r: 1.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        assert_eq!(
+            unsafe { create_solid(rt, &c, ptr::null(), &mut brush) },
+            S_OK
+        );
+        let fill_geo: abi!(fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void)) =
+            unsafe { vslot(rt, 23) };
+        unsafe { fill_geo(rt, path, brush, ptr::null_mut()) };
+
+        let (w, _h, _f, px) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        assert_eq!(pixel_at(&px, w, 30, 25), [0, 255, 255, 255]);
+        assert_eq!(pixel_at(&px, w, 12, 45), [0, 0, 0, 0]);
+
+        unsafe {
+            release(brush);
+            release(rt);
+            release(sink);
+            release(path);
+            release(fac);
+        }
+    }
+
+    #[test]
+    fn compatible_rt_get_bitmap_copy_memory_and_linear_gradient() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        let create_hwnd_rt: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let mut rt: *mut c_void = ptr::null_mut();
+        let hp = D2d1HwndRenderTargetProperties {
+            hwnd: ptr::null_mut(),
+            pixel_size: D2d1SizeU {
+                width: 32,
+                height: 16,
+            },
+            present_options: 0,
+        };
+        assert_eq!(
+            unsafe { create_hwnd_rt(fac, &D2d1RenderTargetProperties::default(), &hp, &mut rt) },
+            S_OK
+        );
+
+        let create_compat: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1SizeF,
+                *const D2d1SizeU,
+                *const D2d1PixelFormat,
+                u32,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 12) };
+        let mut crt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_compat(rt, ptr::null(), ptr::null(), ptr::null(), 0, &mut crt,) },
+            S_OK
+        );
+
+        // Linear gradient from black (x=0) to white (x=32)
+        let stops = [
+            D2d1GradientStop {
+                position: 0.0,
+                color: D2d1ColorF {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            },
+            D2d1GradientStop {
+                position: 1.0,
+                color: D2d1ColorF {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            },
+        ];
+        let create_gsc: abi!(
+            fn(*mut c_void, *const D2d1GradientStop, u32, u32, u32, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(crt, 9) };
+        let mut gsc: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_gsc(
+                    crt,
+                    stops.as_ptr(),
+                    2,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    &mut gsc,
+                )
+            },
+            S_OK
+        );
+
+        let create_lgb: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1LinearGradientBrushProperties,
+                *const D2d1BrushProperties,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(crt, 10) };
+        let mut lgb: *mut c_void = ptr::null_mut();
+        let lgp = D2d1LinearGradientBrushProperties {
+            start_point: D2d1Point2F { x: 0.0, y: 0.0 },
+            end_point: D2d1Point2F { x: 32.0, y: 0.0 },
+        };
+        assert_eq!(
+            unsafe { create_lgb(crt, &lgp, ptr::null(), gsc, &mut lgb) },
+            S_OK
+        );
+
+        let fill_rect: abi!(fn(*mut c_void, *const D2d1RectF, *mut c_void)) =
+            unsafe { vslot(crt, 17) };
+        unsafe {
+            fill_rect(
+                crt,
+                &D2d1RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 32.0,
+                    bottom: 16.0,
+                },
+                lgb,
+            );
+        }
+
+        let (w, _h, _f, px) = unsafe { read_render_target_pixels(crt) }.unwrap();
+        let mid = pixel_at(&px, w, 16, 8);
+        assert!(
+            (mid[0] as i32 - 131).abs() <= 4
+                && (mid[1] as i32 - 131).abs() <= 4
+                && (mid[2] as i32 - 131).abs() <= 4
+                && mid[3] == 255,
+            "unexpected midpoint pixel {mid:?}"
+        );
+
+        let get_bmp: abi!(fn(*mut c_void, *mut *mut c_void) -> i32) = unsafe { vslot(crt, 57) };
+        let mut bmp: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { get_bmp(crt, &mut bmp) }, S_OK);
+        let copy_mem: abi!(fn(*mut c_void, *const D2d1RectU, *const c_void, u32) -> i32) =
+            unsafe { vslot(bmp, 10) };
+        let red_px = [0u8, 0, 255, 255];
+        assert_eq!(
+            unsafe {
+                copy_mem(
+                    bmp,
+                    &D2d1RectU {
+                        left: 0,
+                        top: 0,
+                        right: 1,
+                        bottom: 1,
+                    },
+                    red_px.as_ptr().cast(),
+                    4,
+                )
+            },
+            S_OK
+        );
+        let (_w, _h, _f, px2) = unsafe { read_render_target_pixels(crt) }.unwrap();
+        assert_eq!(pixel_at(&px2, w, 0, 0), [0, 0, 255, 255]);
+
+        unsafe {
+            release(bmp);
+            release(lgb);
+            release(gsc);
+            release(crt);
+            release(rt);
+            release(fac);
+        }
+    }
+}

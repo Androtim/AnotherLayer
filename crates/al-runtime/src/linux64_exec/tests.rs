@@ -7819,3 +7819,34 @@ fn entry190_cli_batch16_hle_catalog_resolves_all_exports_and_thunks() {
         ("ncrypt.dll", "NCryptSignHash"),
     ]);
 }
+
+#[test]
+fn entry191_d2d1_hle_catalog_resolves_to_d2d1_com() {
+    assert_hle_catalog_resolves(&[
+        ("d2d1.dll", "D2D1CreateFactory"),
+        ("d2d1.dll", "D2D1MakeRotateMatrix"),
+        ("d2d1.dll", "D2D1MakeSkewMatrix"),
+        ("d2d1.dll", "D2D1IsMatrixInvertible"),
+        ("d2d1.dll", "D2D1InvertMatrix"),
+    ]);
+    assert_eq!(
+        hle_target_addr_for_symbol("d2d1.dll", "D2D1CreateFactory"),
+        Some(al_hle::d2d1_com::hle_d2d1_create_factory as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("d2d1.dll", "D2D1MakeRotateMatrix"),
+        Some(al_hle::d2d1_com::hle_d2d1_make_rotate_matrix as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("d2d1.dll", "D2D1MakeSkewMatrix"),
+        Some(al_hle::d2d1_com::hle_d2d1_make_skew_matrix as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("d2d1.dll", "D2D1IsMatrixInvertible"),
+        Some(al_hle::d2d1_com::hle_d2d1_is_matrix_invertible as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("d2d1.dll", "D2D1InvertMatrix"),
+        Some(al_hle::d2d1_com::hle_d2d1_invert_matrix as *const () as usize as u64)
+    );
+}

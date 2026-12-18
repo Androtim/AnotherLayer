@@ -934,7 +934,22 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             "D3DReflect",
         ) => hle_d3d_reflect_abi as *const () as usize,
         ("d3d11.dll", "D3D11On12CreateDevice") => hle_d3d11on12_create_device as *const () as usize,
-        ("d2d1.dll", "D2D1CreateFactory") => hle_d2d1_create_factory as *const () as usize,
+        ("d2d1.dll", "D2D1CreateFactory") => {
+            let _ = hle_d2d1_create_factory;
+            al_hle::d2d1_com::hle_d2d1_create_factory as *const () as usize
+        }
+        ("d2d1.dll", "D2D1MakeRotateMatrix") => {
+            al_hle::d2d1_com::hle_d2d1_make_rotate_matrix as *const () as usize
+        }
+        ("d2d1.dll", "D2D1MakeSkewMatrix") => {
+            al_hle::d2d1_com::hle_d2d1_make_skew_matrix as *const () as usize
+        }
+        ("d2d1.dll", "D2D1IsMatrixInvertible") => {
+            al_hle::d2d1_com::hle_d2d1_is_matrix_invertible as *const () as usize
+        }
+        ("d2d1.dll", "D2D1InvertMatrix") => {
+            al_hle::d2d1_com::hle_d2d1_invert_matrix as *const () as usize
+        }
         ("dwrite.dll", "DWriteCreateFactory") => {
             let _ = hle_dwrite_create_factory;
             al_hle::dwrite_com::hle_dwrite_create_factory as *const () as usize
@@ -1526,6 +1541,10 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("d3dcompiler_43.dll", "D3DReflect"),
     ("d3d11.dll", "D3D11On12CreateDevice"),
     ("d2d1.dll", "D2D1CreateFactory"),
+    ("d2d1.dll", "D2D1MakeRotateMatrix"),
+    ("d2d1.dll", "D2D1MakeSkewMatrix"),
+    ("d2d1.dll", "D2D1IsMatrixInvertible"),
+    ("d2d1.dll", "D2D1InvertMatrix"),
     ("dwrite.dll", "DWriteCreateFactory"),
     ("dstorage.dll", "DStorageGetFactory"),
     ("xaudio2_9.dll", "XAudio2Create"),

@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "entry": 191,
+  "milestone": "M13",
+  "run_id": "entry191-m13-d2d1-and-test-lock",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry191-m13-d2d1-and-test-lock",
+  "base_commit": "5270f63",
+  "summary": "Built-from-scratch Direct2D (d2d1.dll) COM implementation with CPU BGRA8/RGBA8 software 2D rasterizer and parallel global OS-ext test lock fix in godot_kernel32_batch6.rs.",
+  "components": {
+    "test_lock_fix": {
+      "file": "crates/al-hle/src/win64_os_ext/godot_kernel32_batch6.rs",
+      "change": "Acquired lock_global_os_ext_for_test() before local ABI_TEST_LOCK in win64_abi_dispatch_roundtrip_via_lookup_export and resolver_and_export_lookup_cover_all_29_kernel32_batch6_symbols."
+    },
+    "d2d1_com": {
+      "file": "crates/al-hle/src/d2d1_com.rs",
+      "dll": "d2d1.dll",
+      "exports": [
+        "D2D1CreateFactory",
+        "D2D1MakeRotateMatrix",
+        "D2D1MakeSkewMatrix",
+        "D2D1IsMatrixInvertible",
+        "D2D1InvertMatrix"
+      ],
+      "factory_iids": [
+        "IID_ID2D1Factory (06152247-6f50-465a-9245-118bfd3b6007)",
+        "IID_ID2D1Factory1 (bb12d362-daee-4b9a-aa1d-14ba401cfa1f)"
+      ],
+      "com_interfaces": [
+        "ID2D1Factory / ID2D1Factory1",
+        "ID2D1Resource",
+        "ID2D1Brush",
+        "ID2D1SolidColorBrush",
+        "ID2D1GradientStopCollection",
+        "ID2D1LinearGradientBrush",
+        "ID2D1StrokeStyle",
+        "ID2D1DrawingStateBlock",
+        "ID2D1Bitmap",
+        "ID2D1Geometry",
+        "ID2D1RectangleGeometry",
+        "ID2D1RoundedRectangleGeometry",
+        "ID2D1EllipseGeometry",
+        "ID2D1GeometryGroup",
+        "ID2D1TransformedGeometry",
+        "ID2D1PathGeometry",
+        "ID2D1GeometrySink",
+        "ID2D1RenderTarget (57-slot vtable)",
+        "ID2D1BitmapRenderTarget",
+        "ID2D1HwndRenderTarget",
+        "ID2D1DCRenderTarget"
+      ],
+      "rasterizer": [
+        "CPU BGRA8/RGBA8 software rasterizer supporting premultiplied, straight, and ignore alpha modes",
+        "Affine D2D1_MATRIX_3X2_F transforms and axis-aligned clip stack",
+        "Clear, DrawLine, DrawRectangle/FillRectangle, DrawRoundedRectangle/FillRoundedRectangle, DrawEllipse/FillEllipse, DrawGeometry/FillGeometry (even-odd and winding scanline fill), DrawBitmap (nearest and linear sampling), linear gradients",
+        "Path geometry sink supporting lines, cubic Beziers, quadratic Beziers, and elliptical arcs",
+        "WIC bitmap interop via IWICBitmapSource/IWICBitmap COM vtables for CreateBitmapFromWicBitmap and CreateWicBitmapRenderTarget"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "al_hle_d2d1_tests": { "passed": 4, "failed": 0, "ignored": 0 },
+      "al_hle_lib_tests": { "passed": 457, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 63, "failed": 0, "ignored": 1 },
+      "xtask_policy": "pass",
+      "xtask_devlog_check": "pass"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "al_hle_d2d1_tests": { "passed": 4, "failed": 0, "ignored": 0 },
+      "al_runtime_lib_tests": { "passed": 141, "failed": 0, "ignored": 2 }
+    }
+  }
+}

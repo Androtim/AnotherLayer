@@ -2241,6 +2241,7 @@ mod tests {
 
     #[test]
     fn resolver_and_export_lookup_cover_all_29_kernel32_batch6_symbols() {
+        let _os_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let expected: &[&str] = &[
             "SetErrorMode",
             "CompareStringOrdinal",
@@ -2836,6 +2837,7 @@ mod tests {
 
     #[test]
     fn win64_abi_dispatch_roundtrip_via_lookup_export() {
+        let _os_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
