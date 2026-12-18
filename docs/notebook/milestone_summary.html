@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 Public Alpha At a Glance</h1>
-        <p class="takeaway">From our 10-stage Build 1 Public Alpha to M10 &amp; M11 completion (Build 2): Godot 4.8 (5.65x faster CPU prep), SDL3 &amp; wgpu-native 3D cubes, LayerBench v0.4.1 4K Heavy at ~58-60.5 FPS (0 stalls, ~66 MiB saved), 39 Linux HLE binaries (25 live), 12 GPUs, and 49 green CI runs.</p>
+        <p class="takeaway">From our Build 1 Public Alpha to M10 &amp; M11 done and M14 nearly complete (Build 2): LayerBench 4K Heavy beats native DX12 (73.5-75.9 FPS off / 65.9-71.8 FPS at 80% VRAM), heavy Godot 4.8 GI/particles match closely (SSIM 0.9522), Media Foundation WAV/MP4/Y4M demuxing, 57+ live Linux tools (60+ HLE), 12 GPUs, 60 PRs, and 57 green CI runs.</p>
       </div>
     </div>
 
@@ -600,35 +600,35 @@
           </div>
           <ul class="ms-list">
             <li>
-              <strong>Godot 4.8 (5.65x Faster CPU), SDL3 v3.4.22 &amp; wgpu-native v29.0.1.1 (M11 Done)</strong>
-              <code>Godot 4.8</code> CPU command recording sped up 5.65x (<code>201.93 -&gt; 35.74 ms</code>) + live Editor; unmodified <code>SDL3</code> (<code>MAE=0.0</code>) and <code>wgpu-native</code> (<code>MAE=0.000016</code>, <code>96.03 dB</code>) textured 3D cubes match native Windows.
+              <strong>4K Heavy Beats Native DX12 (M14 Nearly Done) &amp; Heavy Godot 4.8 GI/Particles</strong>
+              <code>spv_opt.rs</code> (<code>-85.5%</code> main shader, <code>-36.8%</code> across 209 Godot DXIL shaders), <code>36x-37x</code> CPU readbacks, <code>3x</code> less slab waste, and <code>VK_EXT_memory_priority</code> hit <code>73.5-75.9 FPS</code> (vs <code>67.5</code>) &amp; <code>65.9-71.8 FPS</code> at 80% VRAM (vs <code>65.7</code>); Godot 4.8 GI/particles/decals/TAA reached <code>MAE 4.39/255</code> (<code>SSIM 0.9522</code>).
             </li>
             <li>
-              <strong>LayerBench v0.4.1 4K Heavy (~58-60.5 FPS, 57.1 FPS 1% Low) &amp; Zero Stalls</strong>
-              Removed <code>1,365 -&gt; 0</code> global pipeline stalls, enabled <code>VK_KHR_push_descriptor</code>, added 1 MiB <code>InlineUboChunk</code> + persistent staging, saved <code>~66 MiB</code> VRAM, shrank SPIR-V <code>63-73%</code>, and ran <code>102/102</code> checks in <code>9.36s</code>.
+              <strong>57+ Live Linux Tools (60+ HLE) &amp; Media Foundation WAV/MP4/Y4M (M13)</strong>
+              <code>node.exe</code>, <code>deno.exe</code>, <code>bun.exe</code>, <code>python.exe</code>, <code>go.exe</code>, <code>zig.exe</code>, <code>hugo.exe</code>, <code>cmake.exe</code>, <code>curl.exe</code>, <code>rclone.exe</code>, <code>pixi.exe</code>, <code>mise.exe</code>, <code>tldr.exe</code>, <code>glow.exe</code>, <code>gum.exe</code> &amp; <code>fx.exe</code> run natively on Linux (0 Wine); IMFSourceReader handles WAV/PCM, <code>.mp4</code> demuxing &amp; <code>.y4m</code> frames.
             </li>
             <li>
-              <strong>39 Win64 Binaries at 100% Linux HLE &amp; 25 Live on Linux (0 Wine/Proton)</strong>
-              <code>deno v2.9.9</code> V8 (<code>40+2 -&gt; 42</code>), <code>age</code>, <code>caddy</code>, <code>cmake</code>, <code>ninja</code>, <code>watchexec</code>, <code>sqlite3</code>, <code>pastel</code>, <code>wasmtime</code>, <code>nu</code>, <code>typst</code>, <code>Godot 4.8</code>, <code>Alacritty</code>, <code>DuckDB</code>, <code>uv</code>, <code>ruff</code>, <code>yq</code> &amp; <code>esbuild</code> run natively on Linux.
+              <strong>M10 &amp; M11 Done: 26 MS DX12, 26 bgfx, SDL3 &amp; wgpu-native 3D</strong>
+              Unmodified <code>SDL3 v3.4.22</code> (<code>MAE=0.0</code>) and <code>wgpu-native v29.0.1.1</code> (<code>MAE=0.000016</code>, <code>96.03 dB</code>) textured 3D cubes, 26 MS DX12 samples, 26 <code>bgfx</code> captures, and <code>Godot 4.8</code> Editor match native Windows.
             </li>
             <li>
-              <strong>7-Crate CPU Fuzz Hardening, 12 GPUs, 58 PRs &amp; 49 Green CI Runs</strong>
-              Deterministic fuzz suites across all 7 crates, 12 verified GPUs (incl. <code>@groknt</code> RX 9070 XT RDNA4 &amp; <code>@ftgwgames</code> RTX 3080 Ti), 58 merged PRs, 49 green CI runs on <code>main</code> through <code>59e4a5c</code>, and 0 external crates.
+              <strong>7-Crate CPU Fuzz, 12 GPUs, 60 PRs &amp; 57 Green CI Runs on Main</strong>
+              All 7 crates fuzz-hardened, 12 verified GPUs (incl. <code>@groknt</code> RX 9070 XT RDNA4 &amp; <code>@ftgwgames</code> RTX 3080 Ti), 60 merged PRs (incl. <code>@Duty188</code> PR #71 &amp; PR #72), 57 green CI runs on <code>main</code>, and 0 external crates.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">39 HLE / 25 Live</div>
+            <div class="kpi-val">60+ HLE / 57+ Live</div>
             <div class="kpi-lbl">Linux Win64 (0 Wine)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">~58-60.5 FPS</div>
-            <div class="kpi-lbl">4K Heavy (57.1 1% Low)</div>
+            <div class="kpi-val">73.5-75.9 FPS</div>
+            <div class="kpi-lbl">4K Heavy (Beats DX12)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">12 GPUs / 49 CI</div>
-            <div class="kpi-lbl">58 PRs · 0 Crates</div>
+            <div class="kpi-val">12 GPUs / 57 CI</div>
+            <div class="kpi-lbl">60 PRs · 0 Crates</div>
           </div>
         </div>
       </div>
@@ -640,7 +640,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.0 (Entries #147-#158) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.1 (Entries #147-#165) · Updated Dec 18, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -686,7 +686,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>26 MS DX12 + 26 bgfx + Godot (5.65x CPU) + SDL3/wgpu, v0.4.1 102/102 (~58-60.5 FPS 4K)</td>
+              <td><span class="tag-pass">PASS</span>4K Heavy beats DX12 (73.5-75.9 / 65.9-71.8 FPS), Godot GI (0.9522), 26 MS + 26 bgfx + SDL3/wgpu</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -698,7 +698,7 @@
               <td><strong>NVIDIA RTX 4070 12 GB</strong></td>
               <td>Nobara Linux 44</td>
               <td>@Duty188</td>
-              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), PRs #60-#70 (scroll &amp; rumble)</td>
+              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), PRs #60-#72 (scroll, rumble, keystrokes &amp; console input)</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 3080 Ti</strong></td>
@@ -767,7 +767,7 @@
 
         <svg viewBox="0 0 440 315" fill="none" aria-label="Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
           <!-- Section 1: LayerBench v0.4.0 Heavy Adaptive -->
-          <text x="4" y="18" font-size="11.5" font-weight="800" fill="#1E3A8A">LayerBench v0.4.1 4K Heavy: ~58-60.5 FPS (57.1 1% Low)</text>
+          <text x="4" y="18" font-size="11.5" font-weight="800" fill="#1E3A8A">LayerBench v0.4.1 4K Heavy: 73.5-75.9 FPS (Beats DX12)</text>
 
           <!-- 1080p Heavy -->
           <text x="4" y="46" font-size="11.5" font-weight="700" fill="#111827">1080p</text>
@@ -825,7 +825,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.0 (Entries #147-#158) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.1 (Entries #147-#165) · Updated Dec 18, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -877,7 +877,7 @@
             <span class="comm-name">@Duty188</span>
             <span class="comm-role">Parity &amp; Linux GPU</span>
           </div>
-          <p class="comm-desc">Delivered D3D12-to-Vulkan parity, SM5 GS (#60), DXIL ResBind (#61), UAV/SRV (#62-#63), RDNA2 loops (#64), XInput (#65), Wayland focus/scroll (#66-#67), Linux/Win64 rumble (#68-#70) &amp; RTX 4070 soaks.</p>
+          <p class="comm-desc">Delivered D3D12 parity, SM5 GS (#60), DXIL ResBind (#61), UAV/SRV (#62-#63), RDNA2 loops (#64), XInput (#65), Wayland (#66-#67), rumble (#68-#70), XInputGetKeystroke (#71), console input (#72) &amp; RTX 4070 soaks.</p>
         </div>
       </div>
 
@@ -962,8 +962,8 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.0 (Entries #147-#158) · Updated Dec 18, 2026</span>
-      <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.1 (Entries #147-#165) · Updated Dec 18, 2026</span>
+      <span>anotherlayer.dev &middot; github.com/Androtim/AnotherLayer · Dec 2026</span>
     </div>
   </section>
 

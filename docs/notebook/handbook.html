@@ -590,7 +590,7 @@
       <div class="doc-ctrl">
         <span><strong>Document ID:</strong> AL-ARCH-001</span>
         <span class="doc-sep">·</span>
-        <span><strong>Revision:</strong> 3.0 (Build 2 Public Alpha · Entries #147-#158)</span>
+        <span><strong>Revision:</strong> 3.1 (Build 2 Public Alpha · Entries #147-#165)</span>
         <span class="doc-sep">·</span>
         <span><strong>Targets:</strong> Windows &amp; Linux x86-64</span>
         <span class="doc-sep">·</span>
@@ -695,7 +695,7 @@
               <span class="toc-item-name">07 · OS Integration &amp; Safety</span>
               <span class="toc-page-num">p. 9</span>
             </div>
-            <p class="toc-item-desc">Win32/Wayland/X11/ALSA/evdev rumble, 39 binaries 100% Linux HLE (25 live incl. Deno/Caddy/CMake), fibers, 7-crate fuzz &amp; SEH.</p>
+            <p class="toc-item-desc">Win32/Wayland/X11/ALSA/evdev rumble &amp; XInputGetKeystroke (#71), IMFSourceReader WAV/MP4/Y4M, 57+ live Linux binaries (60+ HLE), fibers, 7-crate fuzz &amp; SEH.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
@@ -709,14 +709,14 @@
               <span class="toc-item-name">09 · Verification &amp; Quality</span>
               <span class="toc-page-num">p. 11</span>
             </div>
-            <p class="toc-item-desc">26 MS DX12 + 26 bgfx + Godot 4.8 (5.65x faster CPU prep) + SDL3 &amp; wgpu-native 3D, LayerBench v0.4.1 (~58-60.5 FPS 4K, 0 stalls) &amp; 12 GPUs.</p>
+            <p class="toc-item-desc">26 MS DX12 + 26 bgfx + Godot 4.8 GI/particles (SSIM 0.9522) + SDL3 &amp; wgpu-native 3D, LayerBench 4K Heavy beating native DX12 (73.5-75.9 FPS) &amp; 12 GPUs.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
               <span class="toc-item-name">10 · Philosophy &amp; Roadmap</span>
               <span class="toc-page-num">p. 12</span>
             </div>
-            <p class="toc-item-desc">Zero external crates, public-spec engineering, 58 community PRs, 49 green CI runs, and Build 1 through Build 2.</p>
+            <p class="toc-item-desc">Zero external crates, public-spec engineering, 60 community PRs, 57 green CI runs, and Build 1 through Build 2.</p>
           </div>
         </div>
       </div>
@@ -1794,14 +1794,14 @@
         <rect x="16" y="20" width="262" height="234" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
         <rect x="34" y="38" width="96" height="22" rx="11" fill="#2563EB"/>
         <text x="82" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 1</text>
-        <text x="34" y="88" class="svg-title" fill="#1E3A8A">102 + 39 Linux HLE Apps</text>
+        <text x="34" y="88" class="svg-title" fill="#1E3A8A">102 + 57+ Linux Apps</text>
         <text x="34" y="108" class="svg-sub">LayerBench v0.4.1, MS DX12 &amp; Engines</text>
         <line x1="34" y1="122" x2="260" y2="122" stroke="#BFDBFE" stroke-width="1.5"/>
-        <text x="34" y="144" class="svg-sub">• LayerBench 102/102 · 39 Linux HLE</text>
-        <text x="34" y="166" class="svg-sub">• 26 MS DX12 + 26 bgfx + Godot + SDL3</text>
-        <text x="34" y="188" class="svg-sub">• wgpu 3D · 4K Heavy ~58-60.5 FPS</text>
-        <text x="34" y="210" class="svg-sub">• 25 Live Linux: Deno, Caddy, CMake, uv</text>
-        <text x="34" y="236" font-size="12" font-weight="800" fill="#1D4ED8">Result: 0 Global Stalls / 0 Leaks</text>
+        <text x="34" y="144" class="svg-sub">• LayerBench 102/102 · 60+ Linux HLE</text>
+        <text x="34" y="166" class="svg-sub">• 26 MS DX12 + 26 bgfx + Godot GI</text>
+        <text x="34" y="188" class="svg-sub">• 4K Heavy 73.5-75.9 / 65.9-71.8 FPS</text>
+        <text x="34" y="210" class="svg-sub">• 57+ Live: Node, Deno, Bun, Go, Python</text>
+        <text x="34" y="236" font-size="12" font-weight="800" fill="#1D4ED8">Result: Beats Native DX12 at 4K</text>
 
         <rect x="298" y="20" width="262" height="234" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
         <rect x="316" y="38" width="96" height="22" rx="11" fill="#0D9488"/>
@@ -1841,7 +1841,7 @@
 
         <!-- Bottom Banner: Multi-Vendor & Lossless Telemetry -->
         <rect x="16" y="272" width="1108" height="72" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
-        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 12 Real Community &amp; Developer GPUs (Windows &amp; Linux · 58 Community PRs · 49 Green CI)</text>
+        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 12 Real Community &amp; Developer GPUs (Windows &amp; Linux · 60 Community PRs · 57 Green CI)</text>
         <text x="570" y="324" text-anchor="middle" class="svg-sub">NVIDIA RTX 2060L / 3060 / 3060 Ti / 3070 / 3070L / 3080 Ti / 4060 Ti / 4070 / 5090 · AMD RX 6600 (RADV), RX 6800 &amp; RX 9070 XT (RDNA4)</text>
       </svg>
     </div>
@@ -1914,13 +1914,13 @@
         <rect x="399" y="100" width="342" height="236" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2.2"/>
         <rect x="417" y="118" width="118" height="24" rx="12" fill="#2563EB"/>
         <text x="476" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 2 · ALPHA</text>
-        <text x="417" y="168" class="svg-title" fill="#1E3A8A">M10 &amp; M11 Done · 39 Linux HLE</text>
-        <text x="417" y="192" class="svg-sub">• Godot 5.65x CPU · SDL3 &amp; wgpu 3D</text>
-        <text x="417" y="214" class="svg-sub">• LayerBench v0.4.1 ~58-60.5 FPS (0 stalls)</text>
-        <text x="417" y="236" class="svg-sub">• 39 Win64 HLE (25 live: Deno/Caddy/CMake)</text>
-        <text x="417" y="258" class="svg-sub">• 7-crate fuzz · ~66 MiB VRAM saved</text>
-        <text x="417" y="280" class="svg-sub">• 58 PRs · 49 green CI · 12 GPUs (RDNA4)</text>
-        <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">102/102 Checks · 1,365 -> 0 Stalls · 0 Leaks</text>
+        <text x="417" y="168" class="svg-title" fill="#1E3A8A">M10/M11 Done · M14 Nearly Done</text>
+        <text x="417" y="192" class="svg-sub">• 4K Heavy beats DX12 (spv_opt + cache)</text>
+        <text x="417" y="214" class="svg-sub">• Godot GI/particles (SSIM 0.9522)</text>
+        <text x="417" y="236" class="svg-sub">• 57+ live Linux tools (60+ HLE)</text>
+        <text x="417" y="258" class="svg-sub">• Media Foundation WAV / MP4 / Y4M</text>
+        <text x="417" y="280" class="svg-sub">• 60 PRs · 57 green CI · 12 GPUs (RDNA4)</text>
+        <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">73.5-75.9 FPS 4K · 36x Readbacks · 0 Leaks</text>
 
         <line x1="741" y1="218" x2="767" y2="218" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr11)"/>
 

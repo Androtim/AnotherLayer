@@ -4,8 +4,8 @@
     {
       "date": "2026-12-18",
       "file": "2026-12-18.json",
-      "title": "Day 4: DirectX 12 & 3D Engines Complete, 5.65x Faster Godot CPU Prep, Deno & Caddy Live on Linux, and 12 Verified GPUs (Entries #147-#158)",
-      "stage": "Build 2 Public Alpha: M10 & M11 Complete, 49 Green CI Runs, 12 Verified GPUs (Entries #147-#158)",
+      "title": "Day 4: M10 & M11 Done, 4K Heavy Beats Native DX12, Heavy Godot GI/Particles, Media Foundation Demuxers, 57+ Live Linux Tools & 60 PRs (Entries #147-#165)",
+      "stage": "Build 2 Public Alpha: M10 & M11 Complete, M14 Nearly Done, 57 Green CI Runs, 12 Verified GPUs (Entries #147-#165)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

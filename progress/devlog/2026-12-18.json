@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
   "date": "2026-12-18",
-  "title": "Day 4: M10 & M11 Done - SDL3 & wgpu-native 3D, 5.65x Faster Godot CPU Recording, Zero Pipeline Stalls, 39 Linux HLE Binaries (25 Live incl. Deno/Caddy) & 12 GPUs (Entries #147-#158)",
-  "plain_title": "Day 4: DirectX 12 & 3D Engines Complete, 5.65x Faster Godot CPU Prep, Deno & Caddy Live on Linux, and 12 Verified GPUs (Entries #147-#158)",
-  "stage": "Build 2 Public Alpha: M10 & M11 Complete, 49 Green CI Runs, 12 Verified GPUs (Entries #147-#158)",
+  "title": "Day 4: M10 & M11 Done, 4K Heavy Beats Native DX12 (73.5-75.9 FPS), Heavy Godot GI/Particles, Media Foundation Demuxers, 57+ Live Linux Tools & 60 PRs (Entries #147-#165)",
+  "plain_title": "Day 4: Faster Than Native 4K Speed, Heavy Godot 4.8 Lighting, Audio/MP4 Media Loading, 57+ Live Linux Tools & 60 PRs (Entries #147-#165)",
+  "stage": "Build 2 Public Alpha: M10 & M11 Complete, M14 Nearly Done, 57 Green CI Runs, 12 Verified GPUs (Entries #147-#165)",
   "brand": "AnotherLayer",
-  "summary": "Entries #147-#158 complete Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate) and M11 (Open-Source 3D Engines), accelerate Vulkan CPU/GPU execution across Godot 4.8 and LayerBench v0.4.1, expand standalone Linux Win64 execution to 39 binaries at 100% HLE resolution (25 running live natively with zero Wine or Proton), add deterministic CPU fuzz suites across all 7 workspace crates, and verify our first AMD RDNA4 RX 9070 XT (@groknt) and RTX 3080 Ti (@ftgwgames) rigs for 12 total verified GPUs. Entry #148 (a60a6fc) verified unmodified SDL3 v3.4.22 SDL_GPU D3D12 compute and 256x256 render bit-exact against Native D3D12 (MAE = 0.0, PSNR = inf -> progress/traces/entry148_sdl3_gpu_d3d12.json) via SM5.1 register-space support and sidecar IAT teardown restoration. Entry #150 (e9ccd3c) added basic-block SM5->SPIR-V register caching and bitcast elision shrinking emitted SPIR-V by 63-73% (PS_Scene_HDR 91,626 -> 24,452 words, -88% OpBitcast -> progress/traces/entry150_sm5_spirv_reg_opt.json). Entry #151 (ebcc0ba) added deterministic CPU fuzz hardening suites for al-bench and al-runtime parsers (all 7 crates now fuzzed). Entry #152 (6c442ec) completed M11 by running textured, depth-tested 3D cubes on both unmodified SDL3 v3.4.22 (bit-exact MAE = 0.0) and wgpu-native v29.0.1.1 (MAE = 0.000016, PSNR = 96.0323 dB -> progress/traces/entry152_m11_sdl3_wgpu_3d.json) via float4x4->float3x3 casts and SM5.1 dynamic sampler descriptor arrays. Entries #154 (1cdfdbc) and #156 (59e4a5c) eliminated 1,365 global ALL_COMMANDS pipeline stalls (1,365 -> 0), converted all 128 images to VK_SHARING_MODE_EXCLUSIVE with QFOT, enabled VK_KHR_push_descriptor (0 descriptor sets allocated in 4K Heavy), added a 1 MiB InlineUboChunk ring arena + persistently mapped host buffers, trimmed non-RTV mutable/color-attachment flags (~66 MiB VRAM saved at 80% streaming), and hoisted pre-pass barriers: lifting LayerBench v0.4.1 4K Heavy to ~58-60.5 FPS (57.1 FPS 1% low, 102/102 checks in 9,356.59 ms) and accelerating Godot 4.8 forward_plus CPU command recording 5.65x (201.93 -> 35.74 ms -> progress/traces/entry154_m14_rhi_barrier_profile.json, entry156_m14_rhi_rp_desc_opt.json). Entries #147, #149, #153, and #155 added cooperative Win64 fiber switching, non-relocatable preferred-base VirtualAlloc2/MapViewOfFile3 mapping, anonymous pipe EOF semantics, and Win64 HLE batches bringing 39 unmodified Win64 binaries to 100% standalone Linux HLE resolution (30 before #153, +6 in #153 ninja/watchexec/sqlite3/cmake/pastel/hugo, +3 in #155 deno/age/caddy) with 25 executing live natively on Linux (including deno.exe v2.9.9 V8 running eval 'console.log(40+2)' -> 42, age, caddy, cmake --version, ninja, watchexec, sqlite3, pastel, wasmtime, nu, and typst), backed by 58 merged community PRs and 49 consecutive green CI runs on main through 59e4a5c. Entry #158 added @groknt (first AMD RX 9070 XT RDNA4, 30-min soak PASS 6/6 recoveries, +0.0000 MiB/min) and @ftgwgames (RTX 3080 Ti, LayerBench 102/102 in 12,269.54 ms), marked M10 and M11 complete, and refreshed the plain-English site, tracker, README, and PDFs.",
-  "plain_summary": "Entries #147-#158 finish our first two Phase 2 milestones: DirectX 12 graphics (M10) and open-source 3D engines (M11). SDL3 and wgpu-native now render textured 3D scenes matching Windows, Godot 4.8 prepares graphics commands 5.65x faster on the CPU, and removing 1,365 global pipeline stalls pushed LayerBench 4K Heavy to around 58-60.5 FPS while saving about 66 MiB of video memory. On Linux, 39 Windows programs now clear startup checks and 25 run live without Wine or Proton (including Deno v2.9.9, Caddy, Age, CMake, Ninja, and SQLite), while community testing reached 12 verified GPUs with our first AMD Radeon RX 9070 XT RDNA4 card (@groknt) and an NVIDIA RTX 3080 Ti (@ftgwgames), backed by 49 passing CI runs in a row.",
+  "summary": "Entries #147-#165 complete Phase 2 milestones M10 (DirectX 12 & DX12 Ultimate) and M11 (Open-Source 3D Engines), bring M14 nearly to completion with LayerBench 4K Heavy matching and beating Native Direct3D 12 both with VRAM target off (73.5-75.9 FPS vs native 67.5 FPS) and under 80% VRAM streaming (65.9-71.8 FPS, 61.8-64.5 FPS 1% low vs native 65.7 FPS), verify a heavy Godot 4.8 Forward+ scene (SDFGI, GPUParticles3D + trails, Decals, TAA, 48 instanced MultiMesh pillars, SSS, clearcoat) matching native closely (MAE 84.94 -> 4.39/255, SSIM 0.9522), implement pure-Rust Media Foundation IMFSourceReader support for WAV/PCM audio, MP4 (ISO BMFF) container demuxing, and uncompressed .y4m video frames, expand standalone Linux Win64 execution to 57+ live unmodified Windows .exe tools natively on Linux with zero Wine or Proton (over 60 total at 100% HLE resolution, including node.exe, deno.exe, bun.exe, python.exe, go.exe, zig.exe, hugo.exe, cmake.exe, curl.exe, rclone.exe, pixi.exe, mise.exe, tldr.exe, glow.exe, gum.exe, fx.exe), merge @Duty188 PR #71 (XInputGetKeystroke) and PR #72 (buffered Win64 console input queue) for 60 merged community PRs, and reach 57 consecutive green CI runs on main across 12 verified GPUs. On the shader and RHI side, Entry #157 (26b74bd) added a zero-dependency SPIR-V 1.5 SSA optimizer (crates/al-shader/src/spv_opt.rs) with mem2reg, typed OpPhi bitcast elimination, FMA lowering, dominator-tree GVN, DCE, and 128-bit StructuredBuffer loads (shrinking PS_Scene_HDR 85.5% total across #150+#157: 91,626 -> 13,257 words), Entry #160 (f54b41e) enabled HOST_CACHED persistent readback memory (36.1x-37.4x faster CPU readback: 783.31 -> 21.69 ms), trimmed slab waste 3x (33 -> 11 slabs), and wired VK_EXT_memory_priority (4K Heavy 74.41-75.89 FPS off / 65.68-69.57 FPS at 80% VRAM), Entry #162 (d8be1b2) wired spv_opt across all SM6 DXIL graphics/compute/mesh/RT shaders (shrinking Godot 4.8's 209 DXIL modules by 36.8%: 1,954,312 -> 1,234,990 words and pushing 4K Heavy 80% VRAM to 65.9-71.8 FPS, 61.8-64.5 FPS 1% low), and Entry #163 (347a753) fixed typeless RWTexture3D<uint> storage image views for SDFGI voxel volumes and Enhanced Barrier source masks (MAE 84.94 -> 4.39/255, SSIM 0.9522, with the remaining shared-atlas OmniLight3D shadow fix in ClearDepthStencilView queued for Entry #166). On the Win64 HLE and Linux runtime side, Entries #159, #161, #164, and #165 added RWX JIT W^X support, extended PEB params, cli_batch7..cli_batch10 exports, parallel test hardening, RIFF/WAVE PCM IMFSourceReader playback, and ISO BMFF (.mp4) + YUV4MPEG2 (.y4m) container demuxers.",
+  "plain_summary": "Entries #147-#165 bring huge speed, visual, and app gains. Our new shader optimizer and faster memory handling pushed 4K Heavy to match and beat native Windows DirectX 12 both at full speed and under 80% memory load, while heavy Godot 4.8 lighting, particle trails, and decals match native closely. Media Foundation now reads uncompressed WAV audio, MP4 containers, and uncompressed video frames, and over 57 Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, curl, and rclone) run live on Linux without Wine or Proton alongside 60 merged community PRs and 57 passing CI runs in a row.",
   "highlights": [
-    "M10 & M11 Complete (Entries #148, #150, #152): Verified unmodified SDL3 v3.4.22 and wgpu-native v29.0.1.1 textured 3D cubes matching Windows, and shrank compiled shader size by 63-73%.",
-    "5.65x Faster Godot CPU Prep & 0 Pipeline Stalls (Entries #154 & #156): Removed 1,365 global pipeline stalls, saved ~66 MiB of video memory, pushed LayerBench 4K Heavy to ~58-60.5 FPS (57.1 FPS 1% low), and sped up Godot 4.8 command recording from 201.93 ms to 35.74 ms.",
-    "39 Windows Tools Ready on Linux, 25 Running Live (Entries #147, #149, #153 & #155): Added Deno v2.9.9 (running V8 JavaScript natively), Caddy, Age, CMake, Ninja, Watchexec, SQLite, Pastel, Wasmtime, Nushell, and Typst natively on Linux with zero Wine or Proton.",
-    "All 7 Modules Covered by Automated Safety Tests (Entry #151): Added randomized stress tests for the benchmark and runtime parsers so every crate in the workspace is fuzz-tested.",
-    "12 Verified GPUs & 49 Green CI Runs (Entry #158): Welcomed @groknt (first AMD Radeon RX 9070 XT RDNA4 card passing the 30-min soak) and @ftgwgames (RTX 3080 Ti passing all 102 LayerBench checks), alongside 58 merged community PRs and 49 passing CI runs in a row."
+    "Matches & Beats Native DirectX 12 at 4K Heavy (Entries #157, #160, #162): Zero-dependency SPIR-V optimization (shrinking the main scene shader by 85.5% and Godot 4.8 shaders by 36.8%), 36x-37x faster CPU readbacks, 3x less slab waste, and GPU memory priority lifted 4K Heavy to 73.5-75.9 FPS (vs 67.5 native) and 65.9-71.8 FPS under 80% VRAM load (vs 65.7 native).",
+    "Heavy Godot 4.8 Lighting, Particles & Decals (Entry #163): Dynamic global illumination, GPU particle trails, decals, anti-aliasing, and 48 instanced pillars now match native Windows closely after fixing typeless 3D storage views and barrier tracking.",
+    "Media Foundation Audio & Video Container Loading (Entries #164-#165): Added pure-Rust Media Foundation support for uncompressed WAV/PCM audio, MP4 containers, and uncompressed Y4M video frames (compressed H.264/HEVC/AAC codecs are still ahead).",
+    "57+ Live Windows Tools on Linux (Entries #159, #161, #164, #165): Over 60 unmodified Windows programs clear startup checks and 57+ run live on Linux with zero Wine or Proton, including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, curl, rclone, pixi, mise, tldr, glow, gum, and fx.",
+    "60 Community PRs & 57 Green CI Runs (PRs #71-#72): Merged @Duty188 PR #71 (controller keystroke events) and PR #72 (buffered Win64 console input queue), reaching 60 merged PRs and 57 passing CI runs in a row across 12 verified GPUs."
   ],
   "subsystems": [
     "Core",
@@ -24,101 +24,117 @@
   ],
   "commits": [
     {
+      "sha": "92db36a",
+      "message": "entry165(m13): add MP4/Y4M IMFSourceReader demuxers, fix parallel test locks, and add cli_batch10_ext"
+    },
+    {
+      "sha": "347a753",
+      "message": "Entry #163 (M14): fix typeless storage image views and enhanced barrier src masks for Godot 4.8 GI/particles"
+    },
+    {
+      "sha": "b20b3b3",
+      "message": "entry164(m13): implement IMFSourceReader RIFF/WAVE PCM and cli_batch9_ext (50+ live Linux binaries)"
+    },
+    {
+      "sha": "df9b4d4",
+      "message": "entry161: harden parallel al-hle tests and enable live Python, Go, and Bun on Linux"
+    },
+    {
+      "sha": "d8be1b2",
+      "message": "entry162(m14): wire general spv_opt into SM6 DXIL and tighten ALPW prewarming"
+    },
+    {
+      "sha": "c620f29",
+      "message": "Entry #158: plain-English site, credits, devlog, and Rev 3.0 PDFs sync through Entry #156"
+    },
+    {
+      "sha": "79ac81e",
+      "message": "docs(credits): credit @Duty188 for PR #72"
+    },
+    {
+      "sha": "6bebe57",
+      "message": "fix(hle): count and read buffered Win64 console input events"
+    },
+    {
+      "sha": "f54b41e",
+      "message": "entry160(rhi): cache readback memory, reduce slab waste, enable VK_EXT_memory_priority"
+    },
+    {
+      "sha": "d4be93d",
+      "message": "hle/runtime: Entry #159 M13 Win64 CLI batch7 exports, extended PEB params, and RWX JIT W^X support (node, zig, procs, ouch, dust, tokei, hugo)"
+    },
+    {
+      "sha": "26b74bd",
+      "message": "Entry #157: M14 Phase 3 general SPIR-V SSA optimization and SM5 lowering improvements"
+    },
+    {
+      "sha": "979e89b",
+      "message": "docs(credits): credit @Duty188 for PR #71"
+    },
+    {
+      "sha": "a173915",
+      "message": "feat(hle): deliver Linux gamepad events through XInputGetKeystroke"
+    },
+    {
       "sha": "59e4a5c",
       "message": "m14(rhi): push descriptors, persistent host/UBO arena, non-RTV DCC & RP barrier hoisting (Entry #156)"
-    },
-    {
-      "sha": "a4f6219",
-      "message": "hle/runtime: fix non-relocatable preferred-base mapping, pipe EOF, and close deno/age/caddy (Entry #155)"
-    },
-    {
-      "sha": "1cdfdbc",
-      "message": "perf(rhi): narrow Sync2 barriers, exclusive image QFOT, load-op clears, and state dedup (Entry #154)"
-    },
-    {
-      "sha": "64a9869",
-      "message": "Entry #153: add cli_batch5 Win64 HLE for ninja, watchexec, sqlite3, cmake, hugo, pastel"
-    },
-    {
-      "sha": "6c442ec",
-      "message": "Entry #152: verify textured depth-tested 3D cubes on SDL3 SDL_GPU and wgpu-native under AnotherLayer"
-    },
-    {
-      "sha": "ebcc0ba",
-      "message": "Entry #151: add deterministic CPU fuzz hardening suites for al-bench and al-runtime parsers"
-    },
-    {
-      "sha": "fda4257",
-      "message": "Entry #149: root-cause SDL3 COM blob leak, add cli_batch4 Win64 HLE, and implement Win64 fiber switching"
-    },
-    {
-      "sha": "e9ccd3c",
-      "message": "Entry #150: basic-block SM5->SPIR-V register caching and bitcast elision"
-    },
-    {
-      "sha": "a60a6fc",
-      "message": "Entry #148: SDL3 SDL_GPU live D3D12 smoke test under AnotherLayer"
-    },
-    {
-      "sha": "84dd7c4",
-      "message": "Entry #147: close Win64 ABI HLE exports for typst, starship, delta, lazygit, and fzf stdin piping"
     }
   ],
   "shipped": [
     {
       "subsystem": "RHI",
-      "title": "Entries #154 & #156: Zero Global Pipeline Stalls, Push Descriptors, Persistent UBO Arena & 5.65x Faster Godot CPU Recording",
-      "detail": "Replaced 1,365 global ALL_COMMANDS pipeline barriers with D3D12-state-derived Sync2 barrier narrowing (0 global stalls, 2,544 -> 1,532 Vulkan barriers), converted all 128 images to VK_SHARING_MODE_EXCLUSIVE with QFOT, folded ClearRtv/ClearDsv into LOAD_OP_CLEAR, enabled VK_KHR_push_descriptor (0 VkDescriptorSet allocations in 4K Heavy), added a 1 MiB InlineUboChunk ring arena + persistently mapped host upload/readback buffers, trimmed non-RTV mutable/color-attachment flags (~66 MiB VRAM saved: 5,815.11 -> 5,749.11 MiB), and hoisted pre-pass barriers. Godot 4.8 forward_plus CPU command recording jumped 5.65x faster (201.93 -> 35.74 ms), LayerBench v0.4.1 102/102 checks fell to 9,356.59 ms, and 4K Heavy reached ~58-60.5 FPS (57.10 FPS 1% low).",
-      "artifact": "progress/traces/entry156_m14_rhi_rp_desc_opt.json"
+      "title": "Entries #157, #160 & #162: General SPIR-V SSA Optimizer, 36x-37x Faster Readbacks, 3x Less Slab Waste & 4K Heavy Beating Native DX12",
+      "detail": "Added a zero-dependency SPIR-V 1.5 SSA optimizer (spv_opt.rs: mem2reg, typed OpPhi bitcast elimination, FMA lowering, dominator-tree GVN, DCE, ID compaction) across both SM5 DXBC and SM6 DXIL shaders, shrinking PS_Scene_HDR 85.5% total across #150+#157 (91,626 -> 13,257 words) and Godot 4.8's 209 DXIL modules by 36.8% (1,954,312 -> 1,234,990 words). Enabled HOST_CACHED persistent CPU readbacks (36.1x-37.4x faster: 783.31 -> 21.69 ms), reduced 80% VRAM slabs 3x (33 -> 11 slabs), wired VK_EXT_memory_priority (1.0 RTV/DSV/UAV, 0.75 slabs, 0.5 large streamed textures), and tightened ALPW prewarming: lifting LayerBench 4K Heavy to 73.5-75.9 FPS with VRAM target off (vs native 67.5 FPS) and 65.9-71.8 FPS (61.8-64.5 FPS 1% low) under 80% VRAM streaming (vs native 65.7 FPS).",
+      "artifact": "progress/traces/entry162_m14_dxil_spvopt_and_pso_warmup.json"
     },
     {
       "subsystem": "RHI",
-      "title": "Entries #148, #150 & #152: SDL3 & wgpu-native Textured 3D Cubes (M11 Complete) + 63-73% Smaller SPIR-V",
-      "detail": "Verified unmodified SDL3 v3.4.22 (bit-exact MAE = 0.0, PSNR = inf) and wgpu-native v29.0.1.1 (MAE = 0.000016, PSNR = 96.0323 dB) running D3D12 compute and textured depth-tested 512x512 3D cubes under AnotherLayer via SM5.1 register-space support, sidecar IAT restoration, float4x4->float3x3 narrowing casts, and SM5.1 dynamic sampler descriptor arrays. Added basic-block SM5->SPIR-V register caching and bitcast elision shrinking emitted SPIR-V by 63-73% (PS_Scene_HDR 91,626 -> 24,452 words, -88% OpBitcast).",
-      "artifact": "progress/traces/entry152_m11_sdl3_wgpu_3d.json"
+      "title": "Entry #163: Heavy Godot 4.8 Forward+ Scene (SDFGI, GPUParticles3D + Trails, Decals, TAA, MultiMesh)",
+      "detail": "Fixed typeless RWTexture3D<uint> storage image views (inspecting SPIR-V OpTypeImage scalar types) and preserved Enhanced Barrier prior queue stage/access masks across layout updates. Brought the heavy Godot 4.8 Forward+ scene (SDFGI, GPUParticles3D + trails, Decals, TAA, 48 instanced MultiMesh pillars, SSS, clearcoat) from MAE 84.94/255 to 4.39/255 (SSIM 0.9522, 0 HLE errors, 0 leaks), with the remaining shared-atlas OmniLight3D shadow sub-rect clear fix in ClearDepthStencilView queued next.",
+      "artifact": "progress/traces/entry163_m14_godot4_gi_particles.json"
     },
     {
       "subsystem": "Loader",
-      "title": "Entries #147, #149, #153 & #155: 39 Win64 Binaries at 100% Linux HLE & 25 Live on Linux (incl. Deno v2.9.9, Caddy, Age, CMake, Ninja, SQLite, Wasmtime, Nu, Typst)",
-      "detail": "Added cooperative Win64 fiber switching, VirtualAlloc2 placeholder/preferred-base mapping, anonymous pipe EOF semantics, and cli_batch3..cli_batch6 Win64 HLE modules. Reached 39 unmodified Win64 binaries at 100% standalone Linux HLE resolution (30 before #153, +6 in #153 ninja/watchexec/sqlite3/cmake/pastel/hugo, +3 in #155 deno/age/caddy) with 25 executing live natively on Linux (0 Wine/Proton, exit 0), including deno.exe v2.9.9 V8 running eval 'console.log(40+2)' -> 42, age, caddy, cmake --version, ninja, watchexec, sqlite3, pastel, wasmtime, nu, and typst.",
-      "artifact": "crates/al-hle/src/win64_os_ext/cli_batch6_ext.rs"
+      "title": "Entries #159, #161, #164 & #165: Media Foundation WAV/MP4/Y4M IMFSourceReader & 57+ Live Windows Tools on Linux",
+      "detail": "Implemented pure-Rust Media Foundation IMFSourceReader support for uncompressed RIFF/WAVE PCM audio, ISO BMFF (.mp4) container demuxing, and uncompressed YUV4MPEG2 (.y4m) video frames (compressed codecs like H.264/HEVC/AAC remain ahead). Expanded Win64 HLE (cli_batch7..cli_batch10, RWX JIT W^X support, extended PEB params, parallel test lock hardening) to 57+ live unmodified Windows .exe tools natively on Linux with zero Wine or Proton (over 60 total at 100% HLE resolution), including node.exe, deno.exe, bun.exe, python.exe, go.exe, zig.exe, hugo.exe, cmake.exe, curl.exe, rclone.exe, pixi.exe, mise.exe, tldr.exe, glow.exe, gum.exe, and fx.exe.",
+      "artifact": "crates/al-hle/src/mfplat_demux.rs"
     },
     {
-      "subsystem": "Core",
-      "title": "Entry #151: Deterministic CPU Fuzz Hardening Across All 7 Workspace Crates",
-      "detail": "Added deterministic CPU fuzz hardening suites for al-bench (bench_fuzz_hardening.rs) and al-runtime (runtime_fuzz_hardening.rs), completing seeded parser and bounds fuzz hardening across all 7 workspace crates (al-core, al-loader, al-rhi, al-shader, al-hle, al-bench, al-runtime).",
-      "artifact": "crates/al-runtime/tests/runtime_fuzz_hardening.rs"
+      "subsystem": "Loader",
+      "title": "PRs #71 & #72 (@Duty188): XInputGetKeystroke & Buffered Win64 Console Input Queue (60 Merged PRs)",
+      "detail": "Merged @Duty188 PR #71 (delivering Linux gamepad events through XInputGetKeystroke with deadline-ordered repeats) and PR #72 (counting and reading buffered Win64 console input events in the virtual console queue), bringing total merged community PRs to 60 and consecutive green CI runs on main to 57.",
+      "artifact": "CREDITS.md"
     },
     {
-      "subsystem": "Infra",
-      "title": "Entry #158: 12 Verified GPUs (@groknt RX 9070 XT RDNA4 & @ftgwgames RTX 3080 Ti), M10/M11 Done, Site & Docs Sync",
-      "detail": "Credited @groknt (first verified AMD Radeon RX 9070 XT RDNA4, 30-min soak PASS 6/6 recoveries, peak_vram=11,900 MiB, +0.0000 MiB/min, Issue #4) and @ftgwgames (RTX 3080 Ti, LayerBench 9/9 suites 102/102 checks PASS in 12,269.54 ms + 30-min soak report on Issue #4 / #30) across CREDITS.md, progress/config.json, site/, and PDFs. Updated Build 2 Public Alpha and LayerBench v0.4.1 release links, marked M10 and M11 Done, added Entry #152 SDL3 & wgpu-native 3D cube gallery captures, updated CI streak to 49 consecutive green runs on main, and rebuilt Rev 3.0 PDFs.",
-      "artifact": "docs/MILESTONE_SUMMARY.pdf"
+      "subsystem": "RHI",
+      "title": "Entries #148, #150, #152, #154 & #156: M10 & M11 Complete, Zero Stalls, Push Descriptors & 5.65x Faster Godot CPU Recording",
+      "detail": "Completed M10 and M11 with bit-exact SDL3 v3.4.22 (MAE 0.0) and wgpu-native v29.0.1.1 (MAE 0.000016) textured 3D cubes, eliminated 1,365 global ALL_COMMANDS pipeline stalls, enabled VK_KHR_push_descriptor and InlineUboChunk ring arena, saved ~66 MiB VRAM, and sped up Godot 4.8 forward_plus CPU command recording 5.65x (201.93 -> 35.74 ms).",
+      "artifact": "progress/traces/entry156_m14_rhi_rp_desc_opt.json"
     }
   ],
   "verified": [
     {
-      "command": "al-run --exec LayerBench.exe --guest-args \"--auto --preset heavy --res 4k\" & full --preset standard + Godot 4.8 forward_plus (RTX 4060 Ti, Vulkan 1.4.357, Entries #154 & #156)",
-      "result": "PASS 9/9 suites (102/102 checks in 9,356.59 ms, 0 HLE errors, 0 W^X violations, 0 leaks): 4K Heavy ~58.1-60.5 FPS (57.10 FPS 1% low, 15.56-16.13 ms GPU, 0.0016-0.0022/255 MAE, 69.5-70.7 dB PSNR), 1,365 -> 0 global pipeline stalls, ~66 MiB VRAM saved (5,815.11 -> 5,749.11 MiB), and Godot 4.8 forward_plus CPU command recording 5.65x faster (201.93 -> 35.74 ms) -> progress/traces/entry154_m14_rhi_barrier_profile.json & entry156_m14_rhi_rp_desc_opt.json"
+      "command": "al-run --exec LayerBench.exe --guest-args \"--auto --preset heavy --res 4k\" (VRAM off & 80% VRAM, RTX 4060 Ti, Entries #157, #160 & #162)",
+      "result": "PASS 15/15 Heavy checks (102/102 standard in 8,106.08-9,046.53 ms, 0 HLE errors, 0 W^X violations, 0 leaks): matches and beats Native DX12 both with VRAM target off (73.5-75.9 FPS vs native 67.5 FPS) and under 80% VRAM streaming (65.9-71.8 FPS, 61.8-64.5 FPS 1% low vs native 65.7 FPS), 36.1x-37.4x faster CPU readbacks, 3x less slab waste, and PS_Scene_HDR 85.5% smaller SPIR-V -> progress/traces/entry157_m14_shader_ps_opt.json, entry160_m14_vram80_pacing_opt.json, entry162_m14_dxil_spvopt_and_pso_warmup.json"
     },
     {
-      "command": "al-run --exec sdl3_3d_smoke & wgpu_native_3d_smoke (RTX 4060 Ti, Vulkan 1.4.357, host_dx_passthrough=false, Entries #148 & #152)",
-      "result": "PASS: SDL3 v3.4.22 compute + 256x256 + 512x512 textured 3D cubes bit-exact vs Native D3D12 (MAE = 0.0, PSNR = inf); wgpu-native v29.0.1.1 512x512 textured 3D cubes MAE = 0.000016, PSNR = 96.0323 dB, 0 HLE errors, 0 leaks -> progress/traces/entry148_sdl3_gpu_d3d12.json & entry152_m11_sdl3_wgpu_3d.json"
+      "command": "al-run --exec Godot 4.8 Heavy Forward+ GI/Particles & Standard Forward+ (RTX 4060 Ti, Entries #162 & #163)",
+      "result": "PASS: Heavy Forward+ scene (SDFGI, GPUParticles3D + trails, Decals, TAA, 48 MultiMesh pillars, SSS, clearcoat) improved MAE 84.94 -> 4.39/255 (SSIM 0.9522, 0 HLE errors, 0 leaks); spv_opt shrank 209 Godot DXIL shaders 36.8% (1,954,312 -> 1,234,990 words) -> progress/traces/entry162_m14_dxil_spvopt_and_pso_warmup.json, entry163_m14_godot4_gi_particles.json"
     },
     {
-      "command": "al-run --no-gpu (Linux x86_64, 0 Wine/Proton) across 39 unmodified Win64 binaries (Entries #147, #149, #153, #155)",
-      "result": "PASS 39/39 at 100% standalone Linux HLE import resolution (30 before #153, +6 in #153, +3 in #155); 25 executing live natively on Linux (exit 0, 0 W^X violations) incl. deno v2.9.9 V8 (eval 'console.log(40+2)' -> 42), age, caddy, cmake --version, ninja, watchexec, sqlite3, pastel, wasmtime, nu, typst, Godot 4.8, Alacritty, rg, jq, DuckDB, uv, ruff, zstd, yq & esbuild"
+      "command": "al-run --no-gpu (Linux x86_64, 0 Wine/Proton) & Media Foundation IMFSourceReader tests (Entries #159, #161, #164, #165, PRs #71-#72)",
+      "result": "PASS: 57+ unmodified Win64 .exe tools running live natively on Linux (60+ total at 100% HLE resolution, incl. node.exe, deno.exe, bun.exe, python.exe, go.exe, zig.exe, hugo.exe, cmake.exe, curl.exe, rclone.exe, pixi.exe, mise.exe, tldr.exe, glow.exe, gum.exe, fx.exe); pure-Rust IMFSourceReader WAV/PCM, MP4 (ISO BMFF), and Y4M demuxer unit/integration tests pass; PR #71 XInputGetKeystroke & PR #72 buffered console input queue verified; 57 consecutive green CI runs on main"
     },
     {
       "command": "Community hardware verification (@groknt RX 9070 XT RDNA4 & @ftgwgames RTX 3080 Ti, Issues #4 & #30)",
-      "result": "PASS: @groknt first verified AMD Radeon RX 9070 XT (RDNA4, Win11 25H2, Adrenalin 26.12.1, budget=15419 MiB) passed 30-min --m5-30min-soak (6/6 recoveries, peak_vram=11900 MiB, +0.0000 MiB/min, rows_lost=0); @ftgwgames RTX 3080 Ti (driver 621.47) passed LayerBench 9/9 suites 102/102 checks in 12,269.54 ms + 30-min soak report"
+      "result": "PASS: 12 verified GPUs including @groknt AMD Radeon RX 9070 XT (RDNA4, 30-min soak 6/6 recoveries, peak_vram=11,900 MiB, +0.0000 MiB/min) and @ftgwgames RTX 3080 Ti (LayerBench 102/102 in 12,269.54 ms + 30-min soak report)"
     }
   ],
   "open_blockers": [
-    "M10 (DirectX 12 & DX12 Ultimate) and M11 (Open-Source 3D Engines) are complete. M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging), M13 (video codec decoding atop mfplat_com), and M14 (heavy workload pacing & multi-vendor 1080p-4K sweeps across AMD RDNA4 and Intel Arc) remain active ahead of M15 (Public Beta)."
+    "M10 (DirectX 12 & DX12 Ultimate) and M11 (Open-Source 3D Engines) are complete, and M14 is nearly done (already matching and beating native DX12 on 4K Heavy, with shared-atlas OmniLight3D ClearDepthStencilView sub-rect clearing and multi-vendor 1080p-4K sweeps remaining). M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging) and M13 (compressed video/audio codec decoding like H.264/HEVC/AAC atop IMFSourceReader) remain active ahead of M15 (Public Beta)."
   ],
   "next_day_focus": [
-    "Bring up full GUI Linux Vulkan rendering for Godot 4.8 and bgfx, connect the in-app WASAPI-to-ALSA audio bridge, implement video codec decoding atop mfplat_com, expand native Linux Win64 execution, and collect multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc."
+    "Fix ClearDepthStencilView sub-rect clearing for shared-atlas OmniLight3D shadows, bring up full GUI Linux Vulkan rendering for 3D engines and in-app WASAPI-to-ALSA audio bridging, add compressed video/audio codec decoding atop IMFSourceReader, and gather multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc."
   ],
-  "plain_next_focus": "Get full 3D app windows and in-app audio working on Linux, add video playback support, keep expanding native Linux support for everyday Windows tools, and gather benchmark sweeps on AMD RDNA4 and Intel Arc graphics cards."
+  "plain_next_focus": "Fix the last spotlight shadow overlap in Godot 4.8, bring up full 3D app windows and in-app audio on Linux, add compressed video decoding for formats like H.264, and gather multi-vendor benchmark sweeps on AMD RDNA4 and Intel Arc cards."
 }

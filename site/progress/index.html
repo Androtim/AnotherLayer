@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./tracker.css?v=158" />
+  <link rel="stylesheet" href="./tracker.css?v=167" />
 </head>
 <body>
   <header class="topbar">
@@ -74,7 +74,7 @@
             <div>
               <div class="eyebrow" id="hero-eyebrow">Public Alpha &middot; Build 2</div>
               <h1 class="hero-title" id="hero-title">AnotherLayer - Public Alpha</h1>
-              <p class="hero-subtitle">Phase 1 core foundation is done (10/10). Phase 2 DirectX 12 and 3D engines are complete, while Linux apps and tuning continue.</p>
+              <p class="hero-subtitle">Phase 1 core foundation is complete (10/10). Phase 2 graphics and 3D engines are done, and our 4K stress benchmark now matches and beats native Windows DirectX 12.</p>
             </div>
             <div class="hero-actions">
               <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-2" class="hero-cta hero-cta-primary" target="_blank" rel="noopener noreferrer">Download Build 2</a>
@@ -101,11 +101,11 @@
             </summary>
             <div class="disclosure-body">
               <ul class="plain-list">
-                <li><strong>M10 (DirectX 12 &amp; DX12 Ultimate - Done):</strong> 26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers), <code>LayerBench v0.4.1</code> 102/102 checks in <code>9,356.59 ms</code> (4K Heavy <code>~58.1-60.5 FPS</code>, <code>57.10 FPS</code> 1% low, <code>0.0016-0.0022/255</code> MAE, <code>69.5-70.7 dB</code> PSNR), <code>63-73%</code> smaller SPIR-V via SM5 basic-block register caching (<code>m11.150</code>), real SM5 <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, <code>VK_EXT_custom_border_color</code>, and hardware DCC flags.</li>
-                <li><strong>M11 (Open-Source 3D Engines - Done):</strong> 26 verified <code>bgfx</code> captures matching native D3D12 &amp; Vulkan (0 HLE errors), <code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> (triple shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction at <code>39.93-40.00 dB</code> PSNR + live Editor <code>2560x1411</code>), unmodified <code>SDL3 v3.4.22</code> SDL_GPU compute &amp; <code>512x512</code> textured 3D cubes (bit-exact <code>MAE = 0.0</code>, <code>PSNR = inf</code>), and <code>wgpu-native v29.0.1.1</code> compute &amp; textured 3D cubes (<code>MAE = 0.0</code> / <code>0.000016</code>, <code>PSNR = 96.03 dB</code>) via SM5.1 register spaces, <code>float4x4-&gt;float3x3</code> casts, and dynamic sampler arrays.</li>
-                <li><strong>M12 (Windows Apps on Linux - In Progress):</strong> <code>39</code> unmodified Win64 binaries at 100% standalone Linux HLE (<code>30</code> before #153, +6 in #153 <code>ninja</code>/<code>watchexec</code>/<code>sqlite3</code>/<code>cmake</code>/<code>pastel</code>/<code>hugo</code>, +3 in #155 <code>deno</code>/<code>age</code>/<code>caddy</code>) and <code>25</code> executing live natively on Linux (0 Wine/Proton, exit 0), incl. <code>deno.exe v2.9.9</code> V8 (<code>eval "console.log(40+2)" -&gt; 42</code>), <code>age</code>, <code>caddy</code>, <code>cmake --version</code>, <code>ninja</code>, <code>watchexec</code>, <code>sqlite3</code>, <code>pastel</code>, <code>wasmtime</code>, <code>nu</code>, <code>typst</code>, <code>Godot 4.8</code>, <code>Alacritty</code>, <code>rg</code>, <code>jq</code>, <code>DuckDB</code>, <code>uv</code>, <code>ruff</code>, <code>zstd</code>, <code>yq</code>, <code>esbuild</code>, <code>fd</code>, <code>bat</code>, <code>hyperfine</code>, and <code>zoxide</code>, plus Wayland horizontal scroll (<code>#67</code>) and Linux/Win64 rumble (<code>#68-#70</code>). Full GUI Linux Vulkan rendering &amp; WASAPI-to-ALSA bridging remain ahead.</li>
-                <li><strong>M13 (Everyday Windows Features - In Progress):</strong> Win64 fiber switching, <code>VirtualAlloc2</code> placeholder/preferred-base mapping, anonymous pipe EOF semantics, Go Windows runtime primitives (<code>KUSER_SHARED_DATA</code>, <code>/proc/self/maps</code> <code>VirtualQuery</code>, dir listing, exit wakeup), deterministic CPU fuzz suites across all 7 workspace crates, <code>crypt32</code>, <code>wintrust</code>/<code>imagehlp</code>, PE64 Load Config &amp; delay-load parsers, offline <code>userenv</code>/<code>netapi32</code>/<code>dnsapi</code>/<code>winhttp</code>/<code>wininet</code>/<code>secur32</code>, <code>xinput</code>, and <code>mfplat_com</code>; video codec decoding is next.</li>
-                <li><strong>M14 (Heavy Apps &amp; Smoothness - In Progress):</strong> Eliminated <code>1,365 -&gt; 0</code> global pipeline stalls, switched <code>128</code> images to <code>VK_SHARING_MODE_EXCLUSIVE</code>, enabled <code>VK_KHR_push_descriptor</code> (0 descriptor sets allocated in 4K Heavy), added a 1 MiB <code>InlineUboChunk</code> arena + persistently mapped upload buffers, trimmed non-RTV mutable/color flags (saving <code>~66 MiB</code> VRAM), and accelerated <code>Godot 4.8</code> CPU command recording 5.65x (<code>201.93 -&gt; 35.74 ms</code>); multi-vendor scaling sweeps continue.</li>
+                <li><strong>M10 (DirectX 12 &amp; DX12 Ultimate - Done):</strong> 26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers), <code>LayerBench v0.4.1</code> 102/102 checks in <code>8,106.08-9,046.53 ms</code>, real SM5 <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, <code>VK_EXT_custom_border_color</code>, and hardware DCC flags.</li>
+                <li><strong>M11 (Open-Source 3D Engines - Done):</strong> 26 verified <code>bgfx</code> captures matching native D3D12 &amp; Vulkan (0 HLE errors), <code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> (shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction + live Editor <code>2560x1411</code>), unmodified <code>SDL3 v3.4.22</code> SDL_GPU compute &amp; <code>512x512</code> textured 3D cubes (bit-exact <code>MAE = 0.0</code>, <code>PSNR = inf</code>), and <code>wgpu-native v29.0.1.1</code> compute &amp; textured 3D cubes (<code>MAE = 0.0</code> / <code>0.000016</code>, <code>PSNR = 96.03 dB</code>).</li>
+                <li><strong>M12 (Windows Apps on Linux - In Progress):</strong> Over <code>60</code> unmodified Win64 binaries at <code>100%</code> standalone Linux HLE resolution and <code>57+</code> executing live natively on Linux (0 Wine/Proton), including <code>node.exe</code>, <code>deno.exe</code>, <code>bun.exe</code>, <code>python.exe</code>, <code>go.exe</code>, <code>zig.exe</code>, <code>hugo.exe</code>, <code>cmake.exe</code>, <code>curl.exe</code>, <code>rclone.exe</code>, <code>pixi.exe</code>, <code>mise.exe</code>, <code>tldr.exe</code>, <code>glow.exe</code>, <code>gum.exe</code>, and <code>fx.exe</code>, plus Wayland horizontal scroll (<code>#67</code>), Linux/Win64 rumble (<code>#68-#70</code>), <code>XInputGetKeystroke</code> (<code>#71</code>), and buffered console input (<code>#72</code>). Full GUI Linux Vulkan rendering &amp; WASAPI-to-ALSA bridging remain ahead.</li>
+                <li><strong>M13 (Everyday Windows Features - In Progress):</strong> Pure-Rust Media Foundation <code>IMFSourceReader</code> for uncompressed WAV/PCM audio, ISO BMFF (<code>.mp4</code>) container demuxing, and uncompressed <code>.y4m</code> video frames (Entries #164-#165; compressed H.264/HEVC/AAC decoding still ahead), RWX JIT W^X support, extended PEB params, Win64 fiber switching, <code>VirtualAlloc2</code> mapping, pipe EOF semantics, Go Windows runtime primitives, 7-crate CPU fuzz suites, <code>crypt32</code>, <code>wintrust</code>, offline networking, <code>xinput</code>, and buffered console input queue (<code>#72</code>).</li>
+                <li><strong>M14 (Heavy Apps &amp; Smoothness - In Progress, Nearly Done):</strong> LayerBench 4K Heavy matches and beats Native DX12 both with VRAM target off (<code>73.5-75.9 FPS</code> vs native <code>67.5 FPS</code>) and under <code>80%</code> VRAM streaming (<code>65.9-71.8 FPS</code>, <code>61.8-64.5 FPS</code> 1% low vs native <code>65.7 FPS</code>) via <code>spv_opt.rs</code> (shrinking <code>PS_Scene_HDR</code> <code>85.5%</code> total and Godot 4.8's 209 DXIL shaders by <code>36.8%</code>), <code>36x-37x</code> faster <code>HOST_CACHED</code> CPU readbacks, <code>3x</code> less slab waste (<code>33 -&gt; 11</code> slabs), and <code>VK_EXT_memory_priority</code>. Heavy Godot 4.8 <code>forward_plus</code> GI/particles/decals/TAA/MultiMesh scene reached <code>MAE 4.39/255</code> (<code>SSIM 0.9522</code>), with the remaining shared-atlas <code>OmniLight3D</code> shadow <code>ClearDepthStencilView</code> sub-rect fix queued next.</li>
                 <li><strong>M15 (First Public Beta - Upcoming):</strong> Opt-in C-ABI plugins SDK and Intel/AMD/NVIDIA cross-vendor verification across 12+ GPUs.</li>
               </ul>
             </div>
@@ -132,11 +132,10 @@
             <span class="pill pill-pass">Verified</span>
           </div>
           <ul class="status-box-list">
-            <li>LayerBench v0.4.1 passes all 9 test suites (102 checks) on Windows and Linux AMD, reaching ~58-60.5 FPS in 4K Heavy while saving ~66 MiB of video memory.</li>
-            <li>26 unmodified Microsoft DirectX 12 samples run, including ray tracing, mesh shaders, and HDR.</li>
-            <li>Godot 4.8 (5.65x faster CPU command prep, editor, shadows, fog, and glass), 26 bgfx demos, SDL3, and wgpu-native 3D scenes match native rendering.</li>
-            <li>25 unmodified Windows tools (including Deno v2.9.9, Caddy, Age, CMake, Ninja, SQLite, Wasmtime, DuckDB, uv, and esbuild) run live on Linux without Wine or Proton.</li>
-            <li>Wayland horizontal scrolling, controller rumble, and 30-minute memory leak tests pass across 12 GPUs (including our first AMD RX 9070 XT).</li>
+            <li>Our 4K Heavy benchmark now matches and beats native Windows DirectX 12 at full speed and under 80% memory load. All 102 LayerBench checks pass on Windows and Linux AMD.</li>
+            <li>Heavy Godot 4.8 3D scenes with global lighting, particle trails, and decals match native Windows closely. All 26 Microsoft DirectX 12 samples, 26 bgfx demos, SDL3, and wgpu-native run cleanly too.</li>
+            <li>Over 57 unmodified Windows command-line tools run live on Linux without Wine or Proton. That includes Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, curl, and rclone.</li>
+            <li>Our built-in media reader loads uncompressed WAV audio, MP4 video containers, and uncompressed video frames. Wayland scrolling, buffered console input, controller keystrokes, and rumble work across 12 GPUs.</li>
           </ul>
         </article>
 
@@ -146,11 +145,10 @@
             <span class="pill pill-amber">Phase 2 Gaps</span>
           </div>
           <ul class="status-box-list">
-            <li>Full graphical 3D windows on Linux for engines like Godot (command-line tools already run natively on Linux).</li>
-            <li>Most everyday Windows desktop apps (many still crash on missing Windows system or media calls).</li>
-            <li>Video playback inside apps (media helper stubs exist, but video decoding is not wired up yet).</li>
-            <li>In-app Linux audio (our Linux sound output exists, but app audio is not connected to it yet).</li>
-            <li>Intel Arc graphics cards (only NVIDIA and AMD GPUs, including RDNA4, have been tested so far).</li>
+            <li>Full graphical 3D windows on Linux for engines like Godot are still ahead. Over 57 Windows command-line tools already run natively on Linux today.</li>
+            <li>Most everyday Windows desktop apps do not work yet. Many still crash on missing desktop or media features while Phase 2 is in progress.</li>
+            <li>Compressed video and audio decoding such as H.264, HEVC, and AAC is not wired up yet. Uncompressed audio, MP4 containers, and uncompressed video frames already load cleanly.</li>
+            <li>In-app Linux audio and Intel Arc graphics cards are still ahead. Our Linux sound output works on its own, and 12 NVIDIA and AMD GPUs are verified so far.</li>
           </ul>
         </article>
       </section>
@@ -162,14 +160,62 @@
         </summary>
         <div class="disclosure-body">
           <ul class="plain-list">
-            <li><strong>LayerBench v0.4.1 &amp; RHI Tuning (Entries #141-#156):</strong> 9/9 suites, 102/102 checks in <code>9,356.59 ms</code> on Windows (RTX 4060 Ti) and Linux AMD RX 6600 (Mesa RADV), plus RTX 3080 Ti (<code>12,269.54 ms</code>). Eliminating <code>1,365 -&gt; 0</code> global pipeline stalls, switching <code>128</code> images to <code>VK_SHARING_MODE_EXCLUSIVE</code>, enabling <code>VK_KHR_push_descriptor</code>, and trimming non-RTV mutable/color flags saved <code>~66 MiB</code> VRAM (<code>5,815.11 -&gt; 5,749.11 MiB</code>) and lifted 4K Heavy to <code>58.10-60.52 FPS</code> (<code>57.10 FPS</code> 1% low, <code>0.0016-0.0022/255</code> MAE, <code>69.5-70.7 dB</code> PSNR), while SM5 register caching shrank SPIR-V by <code>63-73%</code>.</li>
-            <li><strong>26 Microsoft DX12 Samples &amp; 26 bgfx Captures:</strong> All 26 unmodified MIT MS DX12 apps (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers) and all 26 <code>bgfx</code> captures matching native D3D12 and Vulkan (<code>09-hdr</code>, <code>21-deferred</code>, <code>08-update</code> at <code>656.8 FPS</code>, <code>12-lod</code> at <code>797.3 FPS</code>, shadow maps, RSM, POM, sky, bloom, OIT, NanoVG).</li>
-            <li><strong>Godot 4.8, SDL3 v3.4.22 &amp; wgpu-native v29.0.1.1 (M11 Complete):</strong> <code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> shadow-mapped 3D PBR (<code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction at <code>39.93-40.00 dB</code> PSNR, 5.65x faster CPU command recording <code>201.93 -&gt; 35.74 ms</code>) plus live sandboxed Editor (<code>2560x1411</code>); unmodified <code>SDL3 v3.4.22</code> SDL_GPU compute + <code>512x512</code> textured 3D cubes (bit-exact <code>MAE = 0.0</code>, <code>PSNR = inf</code>) and <code>wgpu-native v29.0.1.1</code> Collatz compute + <code>256x256</code>/<code>512x512</code> textured 3D cubes (<code>MAE = 0.0</code> / <code>0.000016</code>, <code>PSNR = 96.03 dB</code>).</li>
-            <li><strong>Standalone Linux PE64 Execution (0 Wine/Proton):</strong> <code>39</code> unmodified Win64 binaries at 100% HLE import resolution (<code>30</code> before #153, +6 in #153 <code>ninja</code>/<code>watchexec</code>/<code>sqlite3</code>/<code>cmake</code>/<code>pastel</code>/<code>hugo</code>, +3 in #155 <code>deno</code>/<code>age</code>/<code>caddy</code>) and <code>25</code> executing live natively on Linux (exit 0), including <code>deno.exe v2.9.9</code> V8 (<code>eval "console.log(40+2)" -&gt; 42</code>), <code>age</code>, <code>caddy</code>, <code>cmake --version</code>, <code>ninja</code>, <code>watchexec</code>, <code>sqlite3</code>, <code>pastel</code>, <code>wasmtime</code>, <code>nu</code>, <code>typst</code>, <code>Godot 4.8</code>, <code>Alacritty 0.17.0</code>, <code>rg 16.0.0</code>, <code>jq 1.8.2</code>, <code>DuckDB 2.0.1</code>, <code>uv 0.13.17</code>, <code>ruff 0.17.8</code>, <code>zstd 1.6.0</code>, <code>yq 4.55.1</code>, <code>esbuild 0.28.2</code>, <code>fd</code>, <code>bat</code>, <code>hyperfine</code>, and <code>zoxide</code>.</li>
-            <li><strong>Remaining Phase 2 Gaps:</strong> GUI Linux Vulkan rendering for complex 3D engines, video codec decoding atop <code>mfplat_com</code>, WASAPI-to-ALSA in-app Linux audio bridging, and Intel Arc verification.</li>
+            <li><strong>LayerBench v0.4.1 4K Heavy Beats Native DX12 (Entries #154-#162):</strong> Passes <code>9/9</code> suites and <code>102/102</code> checks in <code>8,106.08-9,046.53 ms</code> (RTX 4060 Ti), plus Linux AMD RX 6600 (Mesa RADV) and RTX 3080 Ti (<code>12,269.54 ms</code>). Our zero-dependency SPIR-V 1.5 SSA optimizer (<code>spv_opt.rs</code>, shrinking <code>PS_Scene_HDR</code> <code>85.5%</code> total and Godot 4.8's 209 DXIL shaders by <code>36.8%</code>), <code>36x-37x</code> faster <code>HOST_CACHED</code> CPU readbacks, <code>3x</code> less slab waste (<code>33 -&gt; 11</code> slabs), and <code>VK_EXT_memory_priority</code> lifted 4K Heavy to match and beat Native D3D12 both with VRAM target off (<code>73.5-75.9 FPS</code> vs native <code>67.5 FPS</code>) and under <code>80%</code> VRAM streaming (<code>65.9-71.8 FPS</code>, <code>61.8-64.5 FPS</code> 1% low vs native <code>65.7 FPS</code>).</li>
+            <li><strong>Heavy Godot 4.8 GI/Particles, 26 MS DX12, 26 bgfx, SDL3 &amp; wgpu-native (Entry #163):</strong> Heavy <code>Godot 4.8</code> <code>forward_plus</code> scene (<code>SDFGI</code>, <code>GPUParticles3D</code> + trails, <code>Decals</code>, <code>TAA</code>, 48 instanced <code>MultiMesh</code> pillars, <code>SSS</code>, clearcoat) improved from <code>MAE 84.94</code> to <code>4.39/255</code> (<code>SSIM 0.9522</code>) after fixing typeless <code>RWTexture3D&lt;uint&gt;</code> views and Enhanced Barrier masks (shared-atlas <code>OmniLight3D</code> shadow <code>ClearDepthStencilView</code> sub-rect fix queued next), alongside 26 MIT MS DX12 samples, 26 <code>bgfx</code> captures, <code>SDL3 v3.4.22</code> (<code>MAE = 0.0</code>), and <code>wgpu-native v29.0.1.1</code> (<code>MAE = 0.000016</code>, <code>96.03 dB</code> PSNR).</li>
+            <li><strong>57+ Live Windows Tools on Linux &amp; Media Foundation (Entries #159, #161, #164-#165, PRs #71-#72):</strong> Over <code>60</code> unmodified Win64 binaries reach <code>100%</code> HLE resolution on Linux and <code>57+</code> run live natively (0 Wine/Proton), including <code>node.exe</code>, <code>deno.exe</code>, <code>bun.exe</code>, <code>python.exe</code>, <code>go.exe</code>, <code>zig.exe</code>, <code>hugo.exe</code>, <code>cmake.exe</code>, <code>curl.exe</code>, <code>rclone.exe</code>, <code>pixi.exe</code>, <code>mise.exe</code>, <code>tldr.exe</code>, <code>glow.exe</code>, <code>gum.exe</code>, <code>fx.exe</code>, <code>age</code>, <code>caddy</code>, <code>ninja</code>, <code>sqlite3</code>, <code>DuckDB</code>, <code>uv</code>, <code>ruff</code>, and <code>esbuild</code>. Pure-Rust Media Foundation <code>IMFSourceReader</code> supports WAV/PCM audio, MP4 (ISO BMFF) container demuxing, and uncompressed <code>.y4m</code> frames; <code>@Duty188</code> PR #71 (<code>XInputGetKeystroke</code>) and PR #72 (buffered Win64 console input queue) bring total merged PRs to <code>60</code> and green CI runs on <code>main</code> to <code>57</code>.</li>
+            <li><strong>Remaining Phase 2 Gaps:</strong> Shared-atlas <code>ClearDepthStencilView</code> sub-rect fix, GUI Linux Vulkan rendering for complex 3D engines, compressed video/audio codecs (H.264/HEVC/AAC) atop <code>IMFSourceReader</code>, WASAPI-to-ALSA in-app Linux audio bridging, and Intel Arc verification.</li>
           </ul>
         </div>
       </details>
+
+      <article class="card engine-gallery-card" aria-label="Entries #157-#165 4K speedup, Godot 4.8 global lighting, Media Foundation and 57+ Linux tools">
+        <div class="status-box-head">
+          <h2 class="status-box-title">Entries #157-#165: Faster Than Native 4K, Heavy Godot Lighting &amp; 57+ Linux Tools</h2>
+          <span class="pill pill-pass">M14 Nearly Done &middot; 57 Green CI &middot; 60 PRs</span>
+        </div>
+
+        <div class="engine-gallery-grid engine-gallery-grid-2x2">
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/godot4-gi-particles.jpg"
+              alt="Heavy Godot 4.8 3D scene with global illumination, particle trails, decals, and instanced pillars inside AnotherLayer"
+              width="1280"
+              height="720"
+              loading="lazy"
+            />
+            <figcaption><strong>Godot 4.8 Global Lighting &amp; Particles</strong>: Dynamic indirect lighting, glowing particles, trails, decals, and 48 pillars matching native Windows closely.</figcaption>
+          </figure>
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/lb041-4k-hud-spvopt.jpg"
+              alt="LayerBench 4K Heavy stress lab HUD running smoothly under 80 percent memory load inside AnotherLayer"
+              width="1920"
+              height="1080"
+              loading="lazy"
+            />
+            <figcaption><strong>4K Heavy Under 80% Memory Load</strong>: Shader optimization and faster memory transfers match and beat native DirectX 12 at 4K.</figcaption>
+          </figure>
+        </div>
+
+        <div class="engine-capture-copy">
+          <p class="engine-capture-desc">
+            Our new pure-Rust shader optimizer, faster memory transfers, and memory priority controls pushed 4K Heavy to match and beat native Windows DirectX 12 both at full speed and under 80% memory load. Heavy Godot 4.8 scenes with global lighting, particle trails, and decals match native Windows closely, while our media reader now loads uncompressed audio, MP4 containers, and uncompressed video frames. Over 57 unmodified Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, and CMake) run live on Linux without Wine or Proton across 60 merged PRs and 57 passing CI runs in a row.
+          </p>
+          <details class="tech-disclosure gallery-tech-disclosure">
+            <summary>
+              <span>Technical details</span>
+              <span class="disclosure-meta mono">Entries #157-#165 &amp; PRs #71-#72</span>
+            </summary>
+            <div class="disclosure-body">
+              <ul class="plain-list">
+                <li><strong>4K Heavy Matches &amp; Beats Native DX12 (Entries #157, #160, #162):</strong> Built a zero-dependency SPIR-V 1.5 SSA optimizer (<code>spv_opt.rs</code>: <code>mem2reg</code>, typed <code>OpPhi</code> bitcast elimination, FMA lowering, dominator-tree GVN, DCE, ID compaction) shrinking <code>PS_Scene_HDR</code> by <code>85.5%</code> total (<code>91,626 -&gt; 13,257</code> words across #150+#157) and Godot 4.8's 209 DXIL modules by <code>36.8%</code> (<code>1,954,312 -&gt; 1,234,990</code> words). Combined with <code>HOST_CACHED</code> persistent readbacks (<code>36x-37x</code> faster CPU readback: <code>783.31 -&gt; 21.69 ms</code>), <code>3x</code> less slab waste (<code>33 -&gt; 11</code> slabs), and <code>VK_EXT_memory_priority</code>, 4K Heavy hit <code>73.5-75.9 FPS</code> with VRAM target off (vs native <code>67.5 FPS</code>) and <code>65.9-71.8 FPS</code> (<code>61.8-64.5 FPS</code> 1% low) under <code>80%</code> VRAM streaming (vs native <code>65.7 FPS</code>).</li>
+                <li><strong>Heavy Godot 4.8 GI &amp; Particles (Entry #163):</strong> Fixed typeless <code>RWTexture3D&lt;uint&gt;</code> storage image views and Enhanced Barrier source stage/access preservation across layout updates, bringing the heavy Godot 4.8 <code>forward_plus</code> scene (<code>SDFGI</code>, <code>GPUParticles3D</code> + trails, <code>Decals</code>, <code>TAA</code>, 48 instanced <code>MultiMesh</code> pillars, <code>SSS</code>, clearcoat) from <code>MAE 84.94/255</code> to <code>4.39/255</code> (<code>SSIM 0.9522</code>, 0 errors, 0 leaks), with the remaining shared-atlas <code>OmniLight3D</code> shadow <code>ClearDepthStencilView</code> sub-rect fix queued next.</li>
+                <li><strong>Media Foundation, 57+ Live Linux Tools &amp; PRs #71-#72 (Entries #159, #161, #164-#165):</strong> Pure-Rust <code>IMFSourceReader</code> now handles uncompressed WAV/PCM audio, ISO BMFF (<code>.mp4</code>) container demuxing, and uncompressed <code>.y4m</code> video frames (compressed H.264/HEVC/AAC decoding still ahead). Over <code>60</code> unmodified Win64 binaries reach <code>100%</code> HLE resolution on Linux and <code>57+</code> execute live natively (0 Wine/Proton), including <code>node.exe</code>, <code>deno.exe</code>, <code>bun.exe</code>, <code>python.exe</code>, <code>go.exe</code>, <code>zig.exe</code>, <code>hugo.exe</code>, <code>cmake.exe</code>, <code>curl.exe</code>, <code>rclone.exe</code>, <code>pixi.exe</code>, <code>mise.exe</code>, <code>tldr.exe</code>, <code>glow.exe</code>, <code>gum.exe</code>, and <code>fx.exe</code>. Merged <code>@Duty188</code> PR #71 (<code>XInputGetKeystroke</code>) and PR #72 (buffered Win64 console input queue) for <code>60</code> total PRs and <code>57</code> consecutive green CI runs on <code>main</code>.</li>
+              </ul>
+            </div>
+          </details>
+        </div>
+      </article>
 
       <article class="card engine-gallery-card" aria-label="Entries #147-#156 SDL3, wgpu-native 3D, RHI tuning and Linux execution highlights">
         <div class="status-box-head">
@@ -505,11 +551,11 @@
           </summary>
           <div class="disclosure-body">
             <ul class="plain-list">
-              <li><strong>M10 (DirectX 12 &amp; DX12 Ultimate - Done):</strong> 26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers), <code>LayerBench v0.4.1</code> 102/102 checks in <code>9,356.59 ms</code> (4K Heavy <code>~58.1-60.5 FPS</code>, <code>57.10 FPS</code> 1% low, <code>0.0016-0.0022/255</code> MAE, <code>69.5-70.7 dB</code> PSNR), <code>63-73%</code> smaller SPIR-V via SM5 register caching, real SM5 <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, <code>VK_EXT_custom_border_color</code>, and hardware DCC flags.</li>
-              <li><strong>M11 (Open-Source 3D Engines - Done):</strong> 26 verified <code>bgfx</code> captures matching native D3D12 &amp; Vulkan (0 HLE errors), <code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> (triple shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction at <code>39.93-40.00 dB</code> PSNR + live Editor <code>2560x1411</code>), unmodified <code>SDL3 v3.4.22</code> compute &amp; textured 3D cubes (bit-exact <code>MAE = 0.0</code>), and <code>wgpu-native v29.0.1.1</code> compute &amp; textured 3D cubes (<code>MAE = 0.0</code> / <code>0.000016</code>, <code>PSNR = 96.03 dB</code>).</li>
-              <li><strong>M12 (Windows Apps on Linux - In Progress):</strong> <code>39</code> unmodified Win64 binaries at 100% standalone Linux HLE (<code>unresolved=0</code>) and <code>25</code> executing live natively on Linux (0 Wine/Proton, exit 0), incl. <code>deno.exe v2.9.9</code> V8, <code>age</code>, <code>caddy</code>, <code>cmake</code>, <code>ninja</code>, <code>watchexec</code>, <code>sqlite3</code>, <code>pastel</code>, <code>wasmtime</code>, <code>nu</code>, <code>typst</code>, <code>Godot 4.8</code>, <code>Alacritty</code>, <code>rg</code>, <code>jq</code>, <code>DuckDB</code>, <code>uv</code>, <code>ruff</code>, <code>zstd</code>, <code>yq</code>, and <code>esbuild</code>, plus Wayland scroll (<code>#67</code>) and Linux/Win64 rumble (<code>#68-#70</code>). Full GUI Linux Vulkan rendering &amp; WASAPI-to-ALSA bridging remain ahead.</li>
-              <li><strong>M13 (Everyday Windows Features - In Progress):</strong> Win64 fiber switching, <code>VirtualAlloc2</code> placeholder mapping, pipe EOF semantics, Go Windows runtime primitives, 7-crate deterministic CPU fuzz suites, <code>crypt32</code>, <code>wintrust</code>/<code>imagehlp</code>, PE64 Load Config &amp; delay-load parsers, offline <code>userenv</code>/<code>netapi32</code>/<code>dnsapi</code>/<code>winhttp</code>/<code>wininet</code>/<code>secur32</code>, <code>xinput</code>, and <code>mfplat_com</code>; video codec decoding is next.</li>
-              <li><strong>M14 (Heavy Apps &amp; Smoothness - In Progress):</strong> Eliminated <code>1,365 -&gt; 0</code> global pipeline stalls, enabled <code>VK_KHR_push_descriptor</code>, added a 1 MiB <code>InlineUboChunk</code> arena + persistently mapped host buffers, saved <code>~66 MiB</code> VRAM, and sped up <code>Godot 4.8</code> CPU command recording 5.65x (<code>201.93 -&gt; 35.74 ms</code>).</li>
+              <li><strong>M10 (DirectX 12 &amp; DX12 Ultimate - Done):</strong> 26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers), <code>LayerBench v0.4.1</code> 102/102 checks in <code>8,106.08-9,046.53 ms</code>, real SM5 <code>ddx</code>/<code>ddy</code>/<code>fwidth</code>, <code>VK_EXT_custom_border_color</code>, and hardware DCC flags.</li>
+              <li><strong>M11 (Open-Source 3D Engines - Done):</strong> 26 verified <code>bgfx</code> captures matching native D3D12 &amp; Vulkan (0 HLE errors), <code>Godot 4.8</code> <code>forward_plus</code> &amp; <code>mobile</code> (shadows, <code>SSAO</code>, <code>SSIL</code>, <code>SSR</code>, <code>VolumetricFog</code>, glow, <code>ACES</code>, glass refraction + live Editor <code>2560x1411</code>), unmodified <code>SDL3 v3.4.22</code> compute &amp; textured 3D cubes (bit-exact <code>MAE = 0.0</code>), and <code>wgpu-native v29.0.1.1</code> compute &amp; textured 3D cubes (<code>MAE = 0.0</code> / <code>0.000016</code>, <code>PSNR = 96.03 dB</code>).</li>
+              <li><strong>M12 (Windows Apps on Linux - In Progress):</strong> Over <code>60</code> unmodified Win64 binaries at <code>100%</code> standalone Linux HLE and <code>57+</code> executing live natively on Linux (0 Wine/Proton), incl. <code>node.exe</code>, <code>deno.exe</code>, <code>bun.exe</code>, <code>python.exe</code>, <code>go.exe</code>, <code>zig.exe</code>, <code>hugo.exe</code>, <code>cmake.exe</code>, <code>curl.exe</code>, <code>rclone.exe</code>, <code>pixi.exe</code>, <code>mise.exe</code>, <code>tldr.exe</code>, <code>glow.exe</code>, <code>gum.exe</code>, and <code>fx.exe</code>, plus Wayland scroll (<code>#67</code>), rumble (<code>#68-#70</code>), <code>XInputGetKeystroke</code> (<code>#71</code>), and buffered console input (<code>#72</code>). Full GUI Linux Vulkan rendering &amp; WASAPI-to-ALSA bridging remain ahead.</li>
+              <li><strong>M13 (Everyday Windows Features - In Progress):</strong> Pure-Rust Media Foundation <code>IMFSourceReader</code> for WAV/PCM audio, ISO BMFF (<code>.mp4</code>) container demuxing, and uncompressed <code>.y4m</code> video frames (compressed H.264/HEVC/AAC decoding still ahead), RWX JIT W^X support, Win64 fiber switching, <code>VirtualAlloc2</code> placeholder mapping, pipe EOF semantics, Go Windows runtime primitives, 7-crate deterministic CPU fuzz suites, <code>crypt32</code>, offline networking, <code>xinput</code>, and buffered console input queue (<code>#72</code>).</li>
+              <li><strong>M14 (Heavy Apps &amp; Smoothness - In Progress, Nearly Done):</strong> LayerBench 4K Heavy matches and beats Native DX12 both with VRAM target off (<code>73.5-75.9 FPS</code> vs native <code>67.5 FPS</code>) and under <code>80%</code> VRAM streaming (<code>65.9-71.8 FPS</code>, <code>61.8-64.5 FPS</code> 1% low vs native <code>65.7 FPS</code>) via <code>spv_opt.rs</code> (shrinking <code>PS_Scene_HDR</code> <code>85.5%</code> total and Godot 4.8's 209 DXIL shaders by <code>36.8%</code>), <code>36x-37x</code> faster <code>HOST_CACHED</code> readbacks, <code>3x</code> less slab waste, and <code>VK_EXT_memory_priority</code>; Godot 4.8 heavy GI/particles scene hit <code>MAE 4.39/255</code> (<code>SSIM 0.9522</code>) with shared-atlas <code>OmniLight3D</code> shadow <code>ClearDepthStencilView</code> fix queued next.</li>
               <li><strong>M15 (First Public Beta - Upcoming):</strong> Opt-in C-ABI plugins SDK and Intel/AMD/NVIDIA cross-vendor verification across 12+ GPUs.</li>
             </ul>
           </div>
@@ -539,7 +585,7 @@
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M12 16v-4M12 8h.01"></path>
         </svg>
-        <span id="trace-disclaimer-text">Verified across 12 Windows &amp; Linux graphics cards: NVIDIA RTX 4060 Ti (LayerBench, 26 MS DX12 samples, 26 bgfx demos, Godot 4.8 + Editor, SDL3, wgpu-native, and 25 live Windows tools on Linux), Linux AMD RX 6600 (@arthurvanl), Linux NVIDIA RTX 4070 (@Duty188), Windows RTX 5090 (smkog &amp; Community Tester), Linux RTX 3060 (@chemoc), Windows RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), Windows AMD RX 6800 (vl4d), Windows AMD RX 9070 XT RDNA4 (@groknt), and Windows RTX 3080 Ti (@ftgwgames).</span>
+        <span id="trace-disclaimer-text">Verified across 12 Windows &amp; Linux graphics cards: NVIDIA RTX 4060 Ti (LayerBench 4K Heavy matching &amp; beating native DX12, 26 MS DX12 samples, 26 bgfx demos, Godot 4.8 GI/particles + Editor, SDL3, wgpu-native, and 57+ live Windows tools on Linux), Linux AMD RX 6600 (@arthurvanl), Linux NVIDIA RTX 4070 (@Duty188), Windows RTX 5090 (smkog &amp; Community Tester), Linux RTX 3060 (@chemoc), Windows RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), Windows AMD RX 6800 (vl4d), Windows AMD RX 9070 XT RDNA4 (@groknt), and Windows RTX 3080 Ti (@ftgwgames).</span>
       </div>
 
       <article class="card rig-selector-card" id="rig-selector-card">
@@ -696,6 +742,6 @@
     </div>
   </div>
 
-  <script src="./tracker.js?v=158" defer></script>
+  <script src="./tracker.js?v=167" defer></script>
 </body>
 </html>

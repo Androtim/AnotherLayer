@@ -2711,7 +2711,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Phase 1 (M0-M9) and our first two Phase 2 stages (M10 DirectX 12 and M11 3D Engines) are now complete in Build 2 Public Alpha, though most everyday Windows desktop apps still crash while M12-M14 continue.";
+      "Phase 1 (M0-M9) and our first two Phase 2 stages (M10 DirectX 12 and M11 3D Engines) are complete, and our 4K stress benchmark now matches and beats native DirectX 12. Everyday Windows desktop apps still crash on missing features while M12-M14 finish.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -2847,21 +2847,21 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "25 unmodified Windows tools (including Deno v2.9.9, Caddy, Age, CMake, Ninja, SQLite, and DuckDB) already run live on Linux without Wine or Proton, alongside scrolling and controller rumble. Next up: full 3D app windows and in-app audio.",
+      desc: "Over 57 unmodified Windows command-line tools (including Node.js, Deno, Bun, Python, Go, Zig, Hugo, CMake, curl, and rclone) already run live on Linux without Wine or Proton, alongside controller keystrokes and rumble. Next up: full 3D app windows and in-app audio.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Added cooperative thread fibers, safer memory mapping, pipe endings, and automated safety tests across all 7 modules. Next up: video playback inside apps.",
+      desc: "Our media reader now loads uncompressed audio, MP4 containers, and uncompressed video frames, alongside buffered console input and safer memory mapping. Next up: compressed video and audio codecs like H.264 and AAC.",
     },
     {
       id: "M14",
       title: "Heavy Apps & Smoothness",
       status: "in_progress",
-      badgeText: "In Progress",
-      desc: "Removed 1,365 global pipeline stalls, saved ~66 MiB of video memory, pushed LayerBench 4K Heavy to ~58-60.5 FPS, and sped up Godot 4.8 CPU command prep by 5.65x. Multi-GPU tuning continues.",
+      badgeText: "Nearly Done",
+      desc: "Our 4K Heavy stress benchmark now matches and beats native DirectX 12 at full speed and under 80% memory load, and heavy Godot 4.8 global lighting and particle scenes match Windows closely. Only a small shadow fix and multi-vendor sweeps remain.",
     },
     {
       id: "M15",
