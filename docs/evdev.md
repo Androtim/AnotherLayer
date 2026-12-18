@@ -119,8 +119,11 @@ read only the injected state. The probe runs independently of the bridge.
 
 `XInputGetKeystroke` polls the gamepads even if the guest never calls
 `XInputGetState`. Pass a slot from 0 to 3 or `XUSER_INDEX_ANY` for the
-oldest available event across all slots. A successful call returns one
-event and its slot. A connected slot with no event returns `ERROR_EMPTY`.
+oldest available event across all slots. The runtime orders presses and
+releases by the time it processes each report and repeats by their due
+time. It reads pads in slot order during a poll, so the order across pads
+can differ from the physical order. A successful call returns one event
+and its slot. A connected slot with no event returns `ERROR_EMPTY`.
 A disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`. As with
 `XInputGetState`, the runtime starts with a virtual controller in slot 0.
 

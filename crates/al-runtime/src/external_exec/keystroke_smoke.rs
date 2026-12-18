@@ -121,6 +121,8 @@ fn smoke_pe(fixture: Option<&[(u16, u16)]>) -> Vec<u8> {
     a.emit_rip_disp32(&[0x8b, 0x05], EVENT); // VK and Unicode (must be zero)
     a.emit(&[0x2d, 0, 0x58, 0, 0, 0x83, 0xf8, 0x37]);
     a.jcc_fail(0x87, FAILED); // unsigned bounds before indexing
+    a.emit(&[0xa8, 0x08]); // test al, 8: each VK_PAD bank has only eight codes
+    a.jcc_fail(0x85, FAILED);
     a.emit_rip_disp32(&[0x48, 0x8d, 0x15], PRESSED); // rdx = pressed state per VK
     a.emit_rip_disp32(&[0x0f, 0xb7, 0x0d], EVENT + 4); // ecx = flags
     a.emit(&[0x83, 0xf9, 2]);
@@ -233,6 +235,9 @@ fn smoke_verdict_requires_matching_releases_and_a_repeat() {
     assert_eq!(run(Some(&events)), 1); // A without repeat
     events.insert(events.len() - 1, (0x5800, 5));
     assert_eq!(run(Some(&events)), 0);
+    let mut invalid = events.clone();
+    invalid.extend([(0x5808, 1), (0x5808, 2)]);
+    assert_eq!(run(Some(&invalid)), 2);
     events.push((0x5827, 1)); // still off center
     assert_eq!(run(Some(&events)), 1);
     events[1].0 = 0x5807; // LT down followed by RT up

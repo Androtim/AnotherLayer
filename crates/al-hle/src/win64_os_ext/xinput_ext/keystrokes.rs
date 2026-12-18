@@ -43,24 +43,36 @@ impl Keystrokes {
     }
 
     fn repeat(&self, now: Duration) -> Option<usize> {
-        if self.held == 0 {
+        let eligible = self.held & self.delivered;
+        if eligible == 0 {
             return None;
         }
+        // A busy second key must not hide an older repeat. Actual transitions
+        // win ties, including the press that starts this repeat timer.
         (0..KEYS.len())
-            .filter(|&i| self.held & (1 << i) != 0 && self.repeat_at[i] <= now)
+            .filter(|&i| eligible & (1 << i) != 0 && self.repeat_at[i] <= now)
             .min_by_key(|&i| self.repeat_at[i])
+            .filter(|&i| {
+                self.edges
+                    .front()
+                    .map_or(true, |edge| self.repeat_at[i] < edge.0)
+            })
     }
 
     pub(crate) fn next_time(&self, now: Duration) -> Option<Duration> {
-        self.edges
-            .front()
-            .map(|edge| edge.0)
-            .or_else(|| self.repeat(now).map(|i| self.repeat_at[i]))
+        self.repeat(now)
+            .map(|i| self.repeat_at[i])
+            .or_else(|| self.edges.front().map(|edge| edge.0))
     }
 
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_keystroke
     pub(crate) fn pop(&mut self, user_index: u8, now: Duration) -> Option<XINPUT_KEYSTROKE> {
-        let (virtual_key, flags) = if let Some((_, key)) = self.edges.pop_front() {
+        let (virtual_key, flags) = if let Some(i) = self.repeat(now) {
+            // Coalesce missed repeats without using space in the queue.
+            self.repeat_at[i] = now + PERIOD;
+            (KEYS[i], XINPUT_KEYSTROKE_KEYDOWN | XINPUT_KEYSTROKE_REPEAT)
+        } else {
+            let (_, key) = self.edges.pop_front()?;
             self.delivered ^= 1 << key;
             let down = self.delivered & (1 << key) != 0;
             (
@@ -71,11 +83,6 @@ impl Keystrokes {
                     XINPUT_KEYSTROKE_KEYUP
                 },
             )
-        } else {
-            // Coalesce missed repeats. They never displace a real press or release.
-            let i = self.repeat(now)?;
-            self.repeat_at[i] = now + PERIOD;
-            (KEYS[i], XINPUT_KEYSTROKE_KEYDOWN | XINPUT_KEYSTROKE_REPEAT)
         };
         Some(XINPUT_KEYSTROKE {
             virtual_key,
@@ -121,6 +128,27 @@ mod tests {
         assert_eq!(keys.pop(0, later).unwrap().flags, XINPUT_KEYSTROKE_KEYUP);
         assert_eq!(keys.pop(0, later).unwrap().flags, XINPUT_KEYSTROKE_KEYUP);
         assert_eq!(keys.pop(0, later + DELAY), None);
+    }
+
+    #[test]
+    fn a_due_repeat_precedes_newer_changes_but_never_its_own_press() {
+        let mut keys = Keystrokes::default();
+        keys.report(&pad(XINPUT_GAMEPAD_A), Duration::ZERO);
+        assert_eq!(keys.pop(0, DELAY).unwrap().flags, XINPUT_KEYSTROKE_KEYDOWN);
+        for i in 0..10 {
+            let now = DELAY + Duration::from_millis(1 + 101 * i);
+            let b = if i % 2 == 0 { XINPUT_GAMEPAD_B } else { 0 };
+            keys.report(&pad(XINPUT_GAMEPAD_A | b), now);
+            assert!(keys.next_time(now).unwrap() < now);
+            let repeat = keys.pop(0, now).unwrap();
+            assert_eq!((repeat.virtual_key, repeat.flags), (0x5800, 5));
+            let change = keys.pop(0, now).unwrap();
+            assert_eq!(
+                (change.virtual_key, change.flags),
+                (0x5801, if b == 0 { 2 } else { 1 })
+            );
+            assert_eq!(keys.pop(0, now), None);
+        }
     }
 
     #[test]

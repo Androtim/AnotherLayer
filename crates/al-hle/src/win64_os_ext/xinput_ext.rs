@@ -509,6 +509,10 @@ impl XInputExtState {
 
     /// Resets all 4 internal slots to disconnected, clears queues/rumble, and enables XInput.
     pub fn reset(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = self.attached_input() {
+            input.restart_keystrokes();
+        }
         self.enabled.store(true, Ordering::Release);
         let mut guard = self
             .slots
@@ -2172,6 +2176,21 @@ mod tests {
         tap();
         assert_eq!(next(), (ERROR_EMPTY, 0, 0));
         ext.enable(1);
+        assert_eq!(next(), (ERROR_EMPTY, 0, 0));
+        tap();
+        input
+            .push_input(
+                0,
+                XInputGamepad {
+                    buttons: crate::input::XINPUT_GAMEPAD_B,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        ext.reset();
+        input.push_input(0, XInputGamepad::default()).unwrap();
+        assert_eq!(next(), (ERROR_SUCCESS, 0x5801, XINPUT_KEYSTROKE_KEYDOWN));
+        assert_eq!(next(), (ERROR_SUCCESS, 0x5801, XINPUT_KEYSTROKE_KEYUP));
         assert_eq!(next(), (ERROR_EMPTY, 0, 0));
     }
 }
