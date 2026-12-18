@@ -151,6 +151,7 @@ struct SmallTexDeviceSlab {
     size_bytes: u64,
     /// Allocation bitmap at `4 KiB` granularity (512 bits for a 2 MiB slab).
     occupied: Vec<bool>,
+    used_blocks: usize,
 }
 
 impl SmallTexDeviceSlab {
@@ -161,31 +162,75 @@ impl SmallTexDeviceSlab {
             memory,
             size_bytes,
             occupied: vec![false; block_count],
+            used_blocks: 0,
         }
     }
 
-    fn try_alloc_aligned(&mut self, aligned_bytes: u64, align_bytes: u64) -> Option<u64> {
+    fn free_blocks_count(&self) -> usize {
+        self.occupied.len().saturating_sub(self.used_blocks)
+    }
+
+    /// Finds the aligned `(start_block, run_len)` inside the tightest contiguous free run.
+    fn find_best_aligned_run(
+        &self,
+        aligned_bytes: u64,
+        align_bytes: u64,
+    ) -> Option<(usize, usize)> {
         let align_blocks =
-            (align_bytes.max(SMALL_TEX_BLOCK_BYTES) / SMALL_TEX_BLOCK_BYTES) as usize;
+            (align_bytes.max(SMALL_TEX_BLOCK_BYTES) / SMALL_TEX_BLOCK_BYTES).max(1) as usize;
         let blocks_needed =
             (aligned_bytes.max(SMALL_TEX_BLOCK_BYTES) / SMALL_TEX_BLOCK_BYTES) as usize;
-        if blocks_needed == 0 || blocks_needed > self.occupied.len() {
+        if blocks_needed == 0 || blocks_needed > self.free_blocks_count() {
             return None;
         }
-        let mut start = 0usize;
-        while start + blocks_needed <= self.occupied.len() {
-            if self.occupied[start..start + blocks_needed]
-                .iter()
-                .all(|&used| !used)
-            {
-                for slot in &mut self.occupied[start..start + blocks_needed] {
-                    *slot = true;
-                }
-                return Some((start as u64) * SMALL_TEX_BLOCK_BYTES);
+        let mut best: Option<(usize, usize)> = None;
+        let mut idx = 0usize;
+        let total = self.occupied.len();
+        while idx < total {
+            if self.occupied[idx] {
+                idx += 1;
+                continue;
             }
-            start += align_blocks.max(1);
+            let run_start = idx;
+            while idx < total && !self.occupied[idx] {
+                idx += 1;
+            }
+            let run_end = idx;
+            let run_len = run_end - run_start;
+            if run_len < blocks_needed {
+                continue;
+            }
+            let rem = run_start % align_blocks;
+            let aligned_start = if rem == 0 {
+                run_start
+            } else {
+                run_start + (align_blocks - rem)
+            };
+            if aligned_start + blocks_needed <= run_end
+                && best.map_or(true, |(_, best_len)| run_len < best_len)
+            {
+                best = Some((aligned_start, run_len));
+                if run_len == blocks_needed {
+                    break;
+                }
+            }
         }
-        None
+        best
+    }
+
+    fn alloc_blocks_at(&mut self, start_block: usize, aligned_bytes: u64) -> u64 {
+        let blocks_needed =
+            (aligned_bytes.max(SMALL_TEX_BLOCK_BYTES) / SMALL_TEX_BLOCK_BYTES) as usize;
+        for slot in &mut self.occupied[start_block..start_block + blocks_needed] {
+            *slot = true;
+        }
+        self.used_blocks = self.used_blocks.saturating_add(blocks_needed);
+        (start_block as u64) * SMALL_TEX_BLOCK_BYTES
+    }
+
+    fn try_alloc_aligned(&mut self, aligned_bytes: u64, align_bytes: u64) -> Option<u64> {
+        let (start, _) = self.find_best_aligned_run(aligned_bytes, align_bytes)?;
+        Some(self.alloc_blocks_at(start, aligned_bytes))
     }
 
     fn free_range(&mut self, offset: u64, aligned_bytes: u64) {
@@ -193,12 +238,15 @@ impl SmallTexDeviceSlab {
         let count = (aligned_bytes / SMALL_TEX_BLOCK_BYTES).max(1) as usize;
         let end = start.saturating_add(count).min(self.occupied.len());
         for slot in &mut self.occupied[start..end] {
-            *slot = false;
+            if *slot {
+                *slot = false;
+                self.used_blocks = self.used_blocks.saturating_sub(1);
+            }
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.occupied.iter().all(|&used| !used)
+        self.used_blocks == 0
     }
 }
 
@@ -883,13 +931,27 @@ impl<'dev> VulkanStreamingEngine<'dev> {
             ));
         }
 
-        let mut placement: Option<(usize, u64)> = None;
-        for (idx, slab) in self.small_slabs.iter_mut().enumerate() {
-            if let Some(offset) = slab.try_alloc_aligned(aligned_bytes, effective_align) {
-                placement = Some((idx, offset));
-                break;
+        let mut best_placement: Option<(usize, usize, u64, usize, usize)> = None;
+        for (idx, slab) in self.small_slabs.iter().enumerate() {
+            if let Some((start_block, run_len)) =
+                slab.find_best_aligned_run(aligned_bytes, effective_align)
+            {
+                let cand = (
+                    slab.free_blocks_count(),
+                    run_len,
+                    slab.slab_id,
+                    idx,
+                    start_block,
+                );
+                if best_placement.map_or(true, |b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
+                    best_placement = Some(cand);
+                }
             }
         }
+        let placement = best_placement.map(|(_, _, _, idx, start_block)| {
+            let offset = self.small_slabs[idx].alloc_blocks_at(start_block, aligned_bytes);
+            (idx, offset)
+        });
         let (slab_idx, offset_in_slab) = match placement {
             Some(hit) => hit,
             None => {

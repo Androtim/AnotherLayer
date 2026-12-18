@@ -1203,19 +1203,30 @@ impl D3d12VkExecutor {
         Ok(*dt.views.values().next().unwrap())
     }
 
-    pub(super) fn destroy_buffer_views_for_vk_buffer(&mut self, vk_buf: crate::vulkan::VkBuffer) {
-        let dev = self.vk_dev.vk_device();
-        let destroy_fn = self.fns.destroy_buffer_view;
+    pub(super) fn take_buffer_views_for_vk_buffer(
+        &mut self,
+        vk_buf: crate::vulkan::VkBuffer,
+    ) -> Vec<super::ffi::VkBufferView> {
         let matching: Vec<(u64, u32, u64, u64)> = self
             .buffer_views
             .keys()
             .copied()
             .filter(|&(buf, _, _, _)| buf == vk_buf)
             .collect();
+        let mut out = Vec::with_capacity(matching.len());
         for key in matching {
             if let Some(bv) = self.buffer_views.remove(&key) {
-                unsafe { destroy_fn(dev, bv, ptr::null()) };
+                out.push(bv);
             }
+        }
+        out
+    }
+
+    pub(super) fn destroy_buffer_views_for_vk_buffer(&mut self, vk_buf: crate::vulkan::VkBuffer) {
+        let dev = self.vk_dev.vk_device();
+        let destroy_fn = self.fns.destroy_buffer_view;
+        for bv in self.take_buffer_views_for_vk_buffer(vk_buf) {
+            unsafe { destroy_fn(dev, bv, ptr::null()) };
         }
     }
 

@@ -89,6 +89,7 @@ struct SmallTexSlab {
     slab_id: u64,
     size_bytes: u64,
     occupied: Vec<bool>,
+    used_blocks: usize,
 }
 
 impl SmallTexSlab {
@@ -97,40 +98,67 @@ impl SmallTexSlab {
             slab_id,
             size_bytes: slab_size.bytes(),
             occupied: vec![false; slab_size.block_count()],
+            used_blocks: 0,
         }
     }
 
-    fn try_alloc_blocks(&mut self, count: usize) -> Option<usize> {
-        if count == 0 || count > self.occupied.len() {
+    fn free_blocks_count(&self) -> usize {
+        self.occupied.len().saturating_sub(self.used_blocks)
+    }
+
+    /// Finds the shortest contiguous free run of at least `count` blocks (best-fit).
+    fn find_best_run_blocks(&self, count: usize) -> Option<(usize, usize)> {
+        if count == 0 || count > self.free_blocks_count() {
             return None;
         }
-        let mut run = 0usize;
-        for (idx, used) in self.occupied.iter().enumerate() {
-            if *used {
-                run = 0;
-            } else {
-                run += 1;
-                if run == count {
-                    let start = idx + 1 - count;
-                    for slot in &mut self.occupied[start..=idx] {
-                        *slot = true;
-                    }
-                    return Some(start);
+        let mut best: Option<(usize, usize)> = None;
+        let mut idx = 0usize;
+        let len = self.occupied.len();
+        while idx < len {
+            if self.occupied[idx] {
+                idx += 1;
+                continue;
+            }
+            let run_start = idx;
+            while idx < len && !self.occupied[idx] {
+                idx += 1;
+            }
+            let run_len = idx - run_start;
+            if run_len >= count && best.map_or(true, |(_, best_len)| run_len < best_len) {
+                best = Some((run_start, run_len));
+                if run_len == count {
+                    break;
                 }
             }
         }
-        None
+        best
+    }
+
+    fn alloc_blocks_at(&mut self, start_block: usize, count: usize) {
+        for slot in &mut self.occupied[start_block..start_block + count] {
+            *slot = true;
+        }
+        self.used_blocks = self.used_blocks.saturating_add(count);
+    }
+
+    fn try_alloc_blocks(&mut self, count: usize) -> Option<usize> {
+        let (start, _) = self.find_best_run_blocks(count)?;
+        self.alloc_blocks_at(start, count);
+        Some(start)
     }
 
     fn free_blocks(&mut self, start_block: usize, count: usize) {
         let end = start_block.saturating_add(count).min(self.occupied.len());
         for slot in &mut self.occupied[start_block..end] {
-            *slot = false;
+            if *slot {
+                *slot = false;
+                self.used_blocks = self.used_blocks.saturating_sub(1);
+            }
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.occupied.iter().all(|&used| !used)
+        self.used_blocks == 0
     }
 }
 
@@ -214,13 +242,20 @@ impl SmallTexturePool {
         let aligned_bytes = align_up(requested_bytes, gran);
         let blocks_needed = (aligned_bytes / SMALL_TEX_BLOCK_BYTES) as usize;
 
-        let mut found: Option<(u64, usize)> = None;
-        for slab in &mut self.slabs {
-            if let Some(start_block) = slab.try_alloc_blocks(blocks_needed) {
-                found = Some((slab.slab_id, start_block));
-                break;
+        let mut best_hit: Option<(usize, usize, usize, u64, usize)> = None;
+        for (idx, slab) in self.slabs.iter().enumerate() {
+            if let Some((start_block, run_len)) = slab.find_best_run_blocks(blocks_needed) {
+                let free_blocks = slab.free_blocks_count();
+                let cand = (free_blocks, run_len, idx, slab.slab_id, start_block);
+                if best_hit.map_or(true, |b| (cand.0, cand.1, cand.3) < (b.0, b.1, b.3)) {
+                    best_hit = Some(cand);
+                }
             }
         }
+        let found = best_hit.map(|(_, _, idx, slab_id, start_block)| {
+            self.slabs[idx].alloc_blocks_at(start_block, blocks_needed);
+            (slab_id, start_block)
+        });
 
         let (slab_id, start_block) = match found {
             Some(hit) => hit,
@@ -1008,6 +1043,40 @@ mod tests {
         }
         assert_eq!(alloc.small_pool().active_slab_count(), 0);
         assert_eq!(alloc.small_pool().committed_slab_bytes(), 0);
+    }
+
+    #[test]
+    fn small_texture_pool_packs_fullest_slab_first_and_reclaims_drained_slab() {
+        let mut pool = SmallTexturePool::new(SmallTexSlabSize::Slab64KiB, true);
+        // Fill Slab 1 (64 KiB) completely with 4 x 16 KiB textures.
+        let a1 = pool.alloc(16 * 1024, None).unwrap();
+        let a2 = pool.alloc(16 * 1024, None).unwrap();
+        let a3 = pool.alloc(16 * 1024, None).unwrap();
+        let a4 = pool.alloc(16 * 1024, None).unwrap();
+        assert_eq!(pool.active_slab_count(), 1);
+
+        // Open Slab 2 with 2 x 16 KiB textures (32 KiB used, 32 KiB free).
+        let b1 = pool.alloc(16 * 1024, None).unwrap();
+        let b2 = pool.alloc(16 * 1024, None).unwrap();
+        assert_eq!(b1.slab_id, 2);
+        assert_eq!(b2.slab_id, 2);
+
+        // Drain 3 of 4 textures from Slab 1 (16 KiB used, 48 KiB free), leaving Slab 2 fuller (32 KiB used).
+        pool.free(a2.id, None).unwrap();
+        pool.free(a3.id, None).unwrap();
+        pool.free(a4.id, None).unwrap();
+
+        // Next 16 KiB texture MUST land in Slab 2 (fullest eligible slab), leaving Slab 1 to drain.
+        let c1 = pool.alloc(16 * 1024, None).unwrap();
+        assert_eq!(c1.slab_id, 2);
+
+        pool.free(a1.id, None).unwrap();
+        assert_eq!(pool.active_slab_count(), 1);
+        pool.free(b1.id, None).unwrap();
+        pool.free(b2.id, None).unwrap();
+        pool.free(c1.id, None).unwrap();
+        assert_eq!(pool.active_slab_count(), 0);
+        assert_eq!(pool.committed_slab_bytes(), 0);
     }
 
     #[test]

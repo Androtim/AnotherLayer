@@ -194,7 +194,10 @@ impl D3d12VkExecutor {
     }
 
     pub(super) fn retire_completed_submissions(&mut self) {
-        if self.pending_submits.is_empty() {
+        if self.pending_submits.is_empty()
+            && self.pending_res_destroys.is_empty()
+            && self.slab_pool.pending_retire_count() == 0
+        {
             return;
         }
         let completed = [
@@ -259,6 +262,26 @@ impl D3d12VkExecutor {
         for chunk in overflow_chunks {
             self.destroy_inline_ubo_chunk(chunk);
         }
+        let has_deferred = !self.deferred_shared_submits.is_empty();
+        if !self.pending_res_destroys.is_empty() {
+            let pending = std::mem::take(&mut self.pending_res_destroys);
+            let mut keep = Vec::with_capacity(pending.len());
+            for entry in pending {
+                let ready = (!entry.blocked_by_deferred || !has_deferred)
+                    && completed[0] >= entry.retire_seqs[0]
+                    && completed[1] >= entry.retire_seqs[1]
+                    && completed[2] >= entry.retire_seqs[2];
+                if ready {
+                    self.destroy_pending_resource_entry(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            self.pending_res_destroys = keep;
+        }
+        for backing in self.slab_pool.reclaim_completed(completed, has_deferred) {
+            self.free_slab_backing(backing);
+        }
     }
 
     pub fn retire_completed(&mut self) {
@@ -322,7 +345,10 @@ impl D3d12VkExecutor {
     }
 
     pub fn wait_all_pending_submissions(&mut self) -> Result<(), AlError> {
-        if !self.pending_submits.is_empty() {
+        if !self.pending_submits.is_empty()
+            || !self.pending_res_destroys.is_empty()
+            || self.slab_pool.pending_retire_count() > 0
+        {
             for slot in 0..3 {
                 if self.exec_tracker_seqs[slot] > 0 {
                     self.vk_dev.wait_timeline_semaphore(
@@ -480,6 +506,17 @@ impl D3d12VkExecutor {
             return Err(e);
         }
         self.exec_tracker_seqs[queue_slot] = tracker_val;
+        let still_has_deferred = !self.deferred_shared_submits.is_empty();
+        for entry in &mut self.pending_res_destroys {
+            if entry.blocked_by_deferred {
+                entry.retire_seqs[queue_slot] = entry.retire_seqs[queue_slot].max(tracker_val);
+                if !still_has_deferred {
+                    entry.blocked_by_deferred = false;
+                }
+            }
+        }
+        self.slab_pool
+            .on_deferred_submit(queue_slot, tracker_val, still_has_deferred);
         for (fid, val) in signaled_user_fences {
             if let Some(entry) = self.fences.get_mut(&fid) {
                 entry.1 = entry.1.max(val);

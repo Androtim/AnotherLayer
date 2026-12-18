@@ -65,7 +65,9 @@ use ffi::{
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 };
 use memory::{
-    ExecMemSlab, GpuBufferRes, GpuHeapRes, GpuImageRes, InlineUboChunk, SparseImageState,
+    GpuBufferRes, GpuHeapRes, GpuImageRes, InlineUboChunk, PendingResourceDestroy, SlabBlockKey,
+    SlabPool, SparseImageState, VkSlabBacking, COMMITTED_SLAB_BYTES,
+    COMMITTED_SLAB_MAX_ALLOC_BYTES,
 };
 use pipelines::{CachedComputePipe, CachedGraphicsPsoData, ExecGfxPsoCompiler, GfxPipelineKey};
 use submit::{DeferredQueueOp, PendingTimelineSubmit};
@@ -110,10 +112,9 @@ pub struct D3d12VkExecutor {
     placed_fallback_count: u64,
     buffers: BTreeMap<u64, GpuBufferRes>,
     images: BTreeMap<u64, GpuImageRes>,
-    mem_slabs: BTreeMap<u64, ExecMemSlab>,
-    slab_allocs_by_res: BTreeMap<u64, (u64, u64, u64)>,
+    slab_pool: SlabPool<SlabBlockKey, VkSlabBacking>,
+    pending_res_destroys: Vec<PendingResourceDestroy>,
     res_allocated_bytes: BTreeMap<u64, u64>,
-    next_slab_id: u64,
     evicted_resources: BTreeSet<u64>,
     uav_image_ids: BTreeSet<u64>,
     sparse_images: BTreeMap<u64, SparseImageState>,
@@ -269,10 +270,9 @@ impl D3d12VkExecutor {
             placed_fallback_count: 0,
             buffers: BTreeMap::new(),
             images: BTreeMap::new(),
-            mem_slabs: BTreeMap::new(),
-            slab_allocs_by_res: BTreeMap::new(),
+            slab_pool: SlabPool::new(COMMITTED_SLAB_BYTES, COMMITTED_SLAB_MAX_ALLOC_BYTES),
+            pending_res_destroys: Vec::new(),
             res_allocated_bytes: BTreeMap::new(),
-            next_slab_id: 1,
             evicted_resources: BTreeSet::new(),
             uav_image_ids: BTreeSet::new(),
             sparse_images: BTreeMap::new(),
@@ -1147,8 +1147,13 @@ impl Drop for D3d12VkExecutor {
                 }
                 (dfns.free_memory)(dev, h.memory, ptr::null());
             }
-            for slab in self.mem_slabs.values() {
-                (dfns.free_memory)(dev, slab.memory, ptr::null());
+            let pending_res = std::mem::take(&mut self.pending_res_destroys);
+            for entry in pending_res {
+                self.destroy_pending_resource_entry(entry);
+            }
+            let slab_backings = self.slab_pool.drain_all_backings();
+            for backing in slab_backings {
+                self.free_slab_backing(backing);
             }
             for &(sem, _) in self.fences.values() {
                 self.vk_dev.destroy_semaphore_raw(sem);
@@ -3059,7 +3064,9 @@ float4 PSMain() : SV_TARGET { return tint; }
         assert!(freed > 0);
         assert!(exec.evicted_resources.contains(&4101));
         assert!(exec.evicted_resources.contains(&4102));
-        assert!(exec.mem_slabs.is_empty());
+        assert_eq!(exec.slab_pool.slabs_matching(|k| !k.host_visible), 0);
+        exec.destroy_resource(4103);
+        assert!(exec.slab_pool.is_empty());
         exec.mark_resources_resident(&[4101, 4102]);
         assert!(!exec.evicted_resources.contains(&4101));
 

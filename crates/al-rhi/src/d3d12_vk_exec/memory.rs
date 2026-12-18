@@ -284,12 +284,390 @@ pub(super) struct GpuHeapRes {
     pub mapped_addr: usize,
 }
 
-pub(super) struct ExecMemSlab {
+pub(super) struct VkSlabBacking {
     pub memory: VkDeviceMemory,
+    pub mapped_addr: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlabBlockKey {
     pub memory_type_index: u32,
     pub bda: bool,
+    pub host_visible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SlabBlock<K, B> {
+    pub key: K,
+    pub backing: B,
+    pub size_bytes: u64,
     pub free_ranges: Vec<(u64, u64)>,
+    pub free_bytes: u64,
     pub alloc_count: u32,
+    pub pending_retire_count: u32,
+}
+
+impl<K, B> SlabBlock<K, B> {
+    fn new(key: K, backing: B, size_bytes: u64) -> Self {
+        Self {
+            key,
+            backing,
+            size_bytes,
+            free_ranges: vec![(0, size_bytes)],
+            free_bytes: size_bytes,
+            alloc_count: 0,
+            pending_retire_count: 0,
+        }
+    }
+
+    /// Best-fit aligned range search within this slab: minimizes `(range_len, align_pad, r_idx)`.
+    fn find_best_range(&self, size: u64, align: u64) -> Option<(usize, u64, u64, u64)> {
+        let align = align.max(1);
+        let mut best: Option<(u64, u64, usize, u64)> = None;
+        for (r_idx, &(r_start, r_end)) in self.free_ranges.iter().enumerate() {
+            let rem = r_start % align;
+            let aligned = if rem == 0 {
+                r_start
+            } else {
+                match r_start.checked_add(align - rem) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            };
+            if aligned.checked_add(size).is_some_and(|end| end <= r_end) {
+                let range_len = r_end - r_start;
+                let pad = aligned - r_start;
+                let cand = (range_len, pad, r_idx, aligned);
+                if best.map_or(true, |b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best.map(|(range_len, pad, r_idx, aligned)| (r_idx, aligned, range_len, pad))
+    }
+
+    fn alloc_at_range(&mut self, r_idx: usize, aligned: u64, size: u64) {
+        let (r_start, r_end) = self.free_ranges.remove(r_idx);
+        if aligned > r_start {
+            self.free_ranges.push((r_start, aligned));
+        }
+        let end = aligned.saturating_add(size);
+        if end < r_end {
+            self.free_ranges.push((end, r_end));
+        }
+        self.free_ranges.sort_unstable_by_key(|r| r.0);
+        self.free_bytes = self.free_bytes.saturating_sub(size);
+        self.alloc_count = self.alloc_count.saturating_add(1);
+    }
+
+    fn free_and_coalesce(&mut self, off: u64, len: u64) {
+        let end = off.saturating_add(len);
+        self.free_ranges.push((off, end));
+        self.free_ranges.sort_unstable_by_key(|r| r.0);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.free_ranges.len());
+        let mut coalesced_bytes = 0u64;
+        for (s, e) in self.free_ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    let prev_end = last.1;
+                    last.1 = last.1.max(e);
+                    coalesced_bytes = coalesced_bytes.saturating_add(last.1 - prev_end);
+                    continue;
+                }
+            }
+            coalesced_bytes = coalesced_bytes.saturating_add(e.saturating_sub(s));
+            merged.push((s, e));
+        }
+        self.free_ranges = merged;
+        self.free_bytes = coalesced_bytes;
+    }
+
+    fn is_reclaimable(&self) -> bool {
+        self.alloc_count == 0 && self.pending_retire_count == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingSlabRetire {
+    slab_id: u64,
+    offset: u64,
+    len: u64,
+    retire_seqs: [u64; 3],
+    blocked_by_deferred: bool,
+}
+
+/// General fullest-slab-first, best-fit, fence-gated slab suballocator.
+pub(super) struct SlabPool<K, B> {
+    slab_bytes: u64,
+    max_alloc_bytes: u64,
+    slabs: BTreeMap<u64, SlabBlock<K, B>>,
+    allocs_by_res: BTreeMap<u64, (u64, u64, u64)>,
+    pending_retires: Vec<PendingSlabRetire>,
+    next_slab_id: u64,
+    resident_slab_bytes: u64,
+    live_alloc_bytes: u64,
+}
+
+impl<K: Eq + Copy, B> SlabPool<K, B> {
+    pub fn new(slab_bytes: u64, max_alloc_bytes: u64) -> Self {
+        Self {
+            slab_bytes,
+            max_alloc_bytes,
+            slabs: BTreeMap::new(),
+            allocs_by_res: BTreeMap::new(),
+            pending_retires: Vec::new(),
+            next_slab_id: 1,
+            resident_slab_bytes: 0,
+            live_alloc_bytes: 0,
+        }
+    }
+
+    pub const fn slab_bytes(&self) -> u64 {
+        self.slab_bytes
+    }
+
+    pub const fn max_alloc_bytes(&self) -> u64 {
+        self.max_alloc_bytes
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.slabs.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn slabs_matching(&self, pred: impl Fn(&K) -> bool) -> usize {
+        self.slabs.values().filter(|s| pred(&s.key)).count()
+    }
+
+    #[cfg(test)]
+    pub fn active_slab_count(&self) -> usize {
+        self.slabs.len()
+    }
+
+    #[cfg(test)]
+    pub const fn resident_slab_bytes(&self) -> u64 {
+        self.resident_slab_bytes
+    }
+
+    #[cfg(test)]
+    pub const fn live_alloc_bytes(&self) -> u64 {
+        self.live_alloc_bytes
+    }
+
+    pub fn pending_retire_count(&self) -> usize {
+        self.pending_retires.len()
+    }
+
+    /// Selects the fullest compatible slab that can fit `(size, align)`, using best-fit
+    /// within that slab so nearly-empty slabs drain and return memory promptly.
+    pub fn find_best_placement(&self, key: K, size: u64, align: u64) -> Option<(u64, usize, u64)> {
+        let mut best: Option<(u64, u64, u64, u64, usize, u64)> = None;
+        for (&slab_id, slab) in &self.slabs {
+            if slab.key != key || slab.free_bytes < size {
+                continue;
+            }
+            if let Some((r_idx, aligned, range_len, pad)) = slab.find_best_range(size, align) {
+                let cand = (slab.free_bytes, range_len, pad, slab_id, r_idx, aligned);
+                if best.map_or(true, |b| {
+                    (cand.0, cand.1, cand.2, cand.3) < (b.0, b.1, b.2, b.3)
+                }) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best.map(|(_, _, _, slab_id, r_idx, aligned)| (slab_id, r_idx, aligned))
+    }
+
+    pub fn alloc_in_existing(
+        &mut self,
+        res_id: u64,
+        slab_id: u64,
+        r_idx: usize,
+        aligned: u64,
+        size: u64,
+    ) -> Option<&B> {
+        let slab = self.slabs.get_mut(&slab_id)?;
+        slab.alloc_at_range(r_idx, aligned, size);
+        self.allocs_by_res.insert(res_id, (slab_id, aligned, size));
+        self.live_alloc_bytes = self.live_alloc_bytes.saturating_add(size);
+        Some(&slab.backing)
+    }
+
+    pub fn insert_slab_and_alloc(
+        &mut self,
+        res_id: u64,
+        key: K,
+        backing: B,
+        slab_size: u64,
+        size: u64,
+        align: u64,
+    ) -> (u64, u64, &B) {
+        let sid = self.next_slab_id;
+        self.next_slab_id = self.next_slab_id.saturating_add(1);
+        let mut slab = SlabBlock::new(key, backing, slab_size);
+        let (r_idx, aligned, _, _) = slab
+            .find_best_range(size, align)
+            .expect("fresh slab fits committed allocation");
+        slab.alloc_at_range(r_idx, aligned, size);
+        self.resident_slab_bytes = self.resident_slab_bytes.saturating_add(slab_size);
+        self.slabs.insert(sid, slab);
+        self.allocs_by_res.insert(res_id, (sid, aligned, size));
+        self.live_alloc_bytes = self.live_alloc_bytes.saturating_add(size);
+        let backing_ref = &self.slabs.get(&sid).expect("inserted slab").backing;
+        (sid, aligned, backing_ref)
+    }
+
+    pub fn free_immediate(&mut self, res_id: u64) -> Option<B> {
+        let (slab_id, off, len) = self.allocs_by_res.remove(&res_id)?;
+        self.live_alloc_bytes = self.live_alloc_bytes.saturating_sub(len);
+        let mut empty_slab = false;
+        if let Some(slab) = self.slabs.get_mut(&slab_id) {
+            slab.free_and_coalesce(off, len);
+            slab.alloc_count = slab.alloc_count.saturating_sub(1);
+            empty_slab = slab.is_reclaimable();
+        }
+        if empty_slab {
+            if let Some(removed) = self.slabs.remove(&slab_id) {
+                self.resident_slab_bytes =
+                    self.resident_slab_bytes.saturating_sub(removed.size_bytes);
+                return Some(removed.backing);
+            }
+        }
+        None
+    }
+
+    pub fn retire_after_fence(
+        &mut self,
+        res_id: u64,
+        retire_seqs: [u64; 3],
+        blocked_by_deferred: bool,
+    ) -> bool {
+        let Some((slab_id, off, len)) = self.allocs_by_res.remove(&res_id) else {
+            return false;
+        };
+        self.live_alloc_bytes = self.live_alloc_bytes.saturating_sub(len);
+        if let Some(slab) = self.slabs.get_mut(&slab_id) {
+            slab.alloc_count = slab.alloc_count.saturating_sub(1);
+            slab.pending_retire_count = slab.pending_retire_count.saturating_add(1);
+        }
+        self.pending_retires.push(PendingSlabRetire {
+            slab_id,
+            offset: off,
+            len,
+            retire_seqs,
+            blocked_by_deferred,
+        });
+        true
+    }
+
+    pub fn reclaim_completed(&mut self, completed: [u64; 3], has_deferred_submits: bool) -> Vec<B> {
+        if self.pending_retires.is_empty() {
+            return Vec::new();
+        }
+        let mut remaining = Vec::with_capacity(self.pending_retires.len());
+        let mut freed_backings = Vec::new();
+        for p in self.pending_retires.drain(..) {
+            let ready = (!p.blocked_by_deferred || !has_deferred_submits)
+                && completed[0] >= p.retire_seqs[0]
+                && completed[1] >= p.retire_seqs[1]
+                && completed[2] >= p.retire_seqs[2];
+            if ready {
+                let mut empty_slab = false;
+                if let Some(slab) = self.slabs.get_mut(&p.slab_id) {
+                    slab.free_and_coalesce(p.offset, p.len);
+                    slab.pending_retire_count = slab.pending_retire_count.saturating_sub(1);
+                    empty_slab = slab.is_reclaimable();
+                }
+                if empty_slab {
+                    if let Some(removed) = self.slabs.remove(&p.slab_id) {
+                        self.resident_slab_bytes =
+                            self.resident_slab_bytes.saturating_sub(removed.size_bytes);
+                        freed_backings.push(removed.backing);
+                    }
+                }
+            } else {
+                remaining.push(p);
+            }
+        }
+        self.pending_retires = remaining;
+        freed_backings
+    }
+
+    pub fn on_deferred_submit(
+        &mut self,
+        queue_slot: usize,
+        tracker_val: u64,
+        still_has_deferred: bool,
+    ) {
+        if queue_slot >= 3 {
+            return;
+        }
+        for p in &mut self.pending_retires {
+            if p.blocked_by_deferred {
+                p.retire_seqs[queue_slot] = p.retire_seqs[queue_slot].max(tracker_val);
+                if !still_has_deferred {
+                    p.blocked_by_deferred = false;
+                }
+            }
+        }
+    }
+
+    pub fn drain_all_backings(&mut self) -> Vec<B> {
+        self.allocs_by_res.clear();
+        self.pending_retires.clear();
+        self.live_alloc_bytes = 0;
+        self.resident_slab_bytes = 0;
+        let slabs = std::mem::take(&mut self.slabs);
+        slabs.into_values().map(|s| s.backing).collect()
+    }
+
+    #[cfg(test)]
+    pub fn alloc_info(&self, res_id: u64) -> Option<(u64, u64, u64)> {
+        self.allocs_by_res.get(&res_id).copied()
+    }
+
+    #[cfg(test)]
+    pub fn live_ranges_disjoint_and_valid(&self) -> bool {
+        let mut per_slab: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+        for &(sid, off, len) in self.allocs_by_res.values() {
+            per_slab.entry(sid).or_default().push((off, off + len));
+        }
+        for p in &self.pending_retires {
+            per_slab
+                .entry(p.slab_id)
+                .or_default()
+                .push((p.offset, p.offset + p.len));
+        }
+        for (&sid, slab) in &self.slabs {
+            let mut spans = per_slab.remove(&sid).unwrap_or_default();
+            spans.extend_from_slice(&slab.free_ranges);
+            spans.sort_unstable_by_key(|r| r.0);
+            let mut cursor = 0u64;
+            for (s, e) in spans {
+                if s != cursor || e < s {
+                    return false;
+                }
+                cursor = e;
+            }
+            if cursor != slab.size_bytes {
+                return false;
+            }
+        }
+        per_slab.is_empty()
+    }
+}
+
+pub(super) struct PendingResourceDestroy {
+    pub retire_seqs: [u64; 3],
+    pub blocked_by_deferred: bool,
+    pub buffer: Option<VkBuffer>,
+    pub buffer_views: Vec<super::ffi::VkBufferView>,
+    pub buffer_dedicated_mem: Option<(VkDeviceMemory, usize)>,
+    pub image: Option<VkImage>,
+    pub image_views: Vec<VkImageView>,
+    pub image_dedicated_mem: Option<VkDeviceMemory>,
+    pub accel_structs: Vec<u64>,
 }
 
 pub(super) struct SparseImageState {
@@ -301,8 +679,8 @@ pub(super) struct SparseImageState {
     pub mappings: Vec<Option<(u64, u32)>>,
 }
 
-const COMMITTED_SLAB_BYTES: u64 = 32 * 1024 * 1024;
-const COMMITTED_SLAB_MAX_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const COMMITTED_SLAB_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const COMMITTED_SLAB_MAX_ALLOC_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Enumerates linear overall tile indices covered by a D3D12 tile coordinate + region size.
 #[must_use]
@@ -968,83 +1346,141 @@ impl D3d12VkExecutor {
         unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), out_memory) }
     }
 
+    pub(super) fn free_slab_backing(&self, backing: VkSlabBacking) {
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        unsafe {
+            if backing.mapped_addr != 0 {
+                (dfns.unmap_memory)(dev, backing.memory);
+            }
+            (dfns.free_memory)(dev, backing.memory, ptr::null());
+        }
+    }
+
+    pub(super) fn destroy_pending_resource_entry(&self, entry: PendingResourceDestroy) {
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        unsafe {
+            for bv in entry.buffer_views {
+                (self.fns.destroy_buffer_view)(dev, bv, ptr::null());
+            }
+            if let Some(buf) = entry.buffer {
+                (dfns.destroy_buffer)(dev, buf, ptr::null());
+            }
+            if let Some((mem, mapped_addr)) = entry.buffer_dedicated_mem {
+                if mapped_addr != 0 {
+                    (dfns.unmap_memory)(dev, mem);
+                }
+                (dfns.free_memory)(dev, mem, ptr::null());
+            }
+            for iv in entry.image_views {
+                (dfns.destroy_image_view)(dev, iv, ptr::null());
+            }
+            if let Some(img) = entry.image {
+                (dfns.destroy_image)(dev, img, ptr::null());
+            }
+            if let Some(mem) = entry.image_dedicated_mem {
+                (dfns.free_memory)(dev, mem, ptr::null());
+            }
+            if let Some(destroy_as) = self.rt_fns.destroy_as {
+                for handle in entry.accel_structs {
+                    destroy_as(dev, handle, ptr::null());
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn alloc_committed_memory_or_slab(
         &mut self,
         res_id: u64,
         reqs: VkMemoryRequirements,
         mem_idx: u32,
         bda: bool,
+        host_visible: bool,
         p_next: *const c_void,
         priority: f32,
-    ) -> Result<(VkDeviceMemory, u64, bool), AlError> {
+    ) -> Result<(VkDeviceMemory, u64, bool, usize), AlError> {
         let align = reqs.alignment.max(1);
-        let size = reqs.size.max(align);
-        if size <= COMMITTED_SLAB_MAX_ALLOC_BYTES {
-            let mut chosen: Option<(u64, usize, u64)> = None;
-            for (&slab_id, slab) in &self.mem_slabs {
-                if slab.memory_type_index != mem_idx || slab.bda != bda {
-                    continue;
-                }
-                for (r_idx, &(r_start, r_end)) in slab.free_ranges.iter().enumerate() {
-                    let rem = r_start % align;
-                    let aligned = if rem == 0 {
-                        r_start
+        let size = reqs.size.max(1);
+        if size <= self.slab_pool.max_alloc_bytes() {
+            if self.slab_pool.pending_retire_count() > 0 {
+                self.retire_completed_submissions();
+            }
+            let key = SlabBlockKey {
+                memory_type_index: mem_idx,
+                bda,
+                host_visible,
+            };
+            if let Some((slab_id, r_idx, aligned)) =
+                self.slab_pool.find_best_placement(key, size, align)
+            {
+                if let Some(backing) = self
+                    .slab_pool
+                    .alloc_in_existing(res_id, slab_id, r_idx, aligned, size)
+                {
+                    let mem = backing.memory;
+                    let mapped_addr = if backing.mapped_addr != 0 {
+                        backing.mapped_addr + aligned as usize
                     } else {
-                        r_start.saturating_add(align - rem)
+                        0
                     };
-                    if aligned.saturating_add(size) <= r_end {
-                        chosen = Some((slab_id, r_idx, aligned));
-                        break;
+                    self.res_allocated_bytes.insert(res_id, size);
+                    return Ok((mem, aligned, false, mapped_addr));
+                }
+            }
+            let slab_size = self.slab_pool.slab_bytes().max(size);
+            let mut slab_mem: VkDeviceMemory = 0;
+            let alloc_res =
+                self.allocate_vk_memory(slab_size, mem_idx, p_next, 0.75, &mut slab_mem);
+            if alloc_res == VK_SUCCESS {
+                let mut slab_mapped_addr = 0usize;
+                let mut map_ok = true;
+                if host_visible {
+                    let dfns = self.vk_dev.device_fns();
+                    let dev = self.vk_dev.vk_device();
+                    let mut mapped: *mut c_void = ptr::null_mut();
+                    if unsafe { (dfns.map_memory)(dev, slab_mem, 0, slab_size, 0, &mut mapped) }
+                        == VK_SUCCESS
+                    {
+                        slab_mapped_addr = mapped as usize;
+                    } else {
+                        map_ok = false;
                     }
                 }
-                if chosen.is_some() {
-                    break;
-                }
-            }
-            let (slab_id, r_idx, aligned) = if let Some(hit) = chosen {
-                hit
-            } else {
-                let slab_size = COMMITTED_SLAB_BYTES.max(size);
-                let mut slab_mem: VkDeviceMemory = 0;
-                let alloc_res =
-                    self.allocate_vk_memory(slab_size, mem_idx, p_next, 0.75, &mut slab_mem);
-                if alloc_res == VK_SUCCESS {
-                    let sid = self.next_slab_id;
-                    self.next_slab_id = self.next_slab_id.saturating_add(1);
-                    self.mem_slabs.insert(
-                        sid,
-                        ExecMemSlab {
+                if map_ok {
+                    let (_, aligned, backing) = self.slab_pool.insert_slab_and_alloc(
+                        res_id,
+                        key,
+                        VkSlabBacking {
                             memory: slab_mem,
-                            memory_type_index: mem_idx,
-                            bda,
-                            free_ranges: vec![(0, slab_size)],
-                            alloc_count: 0,
+                            mapped_addr: slab_mapped_addr,
                         },
+                        slab_size,
+                        size,
+                        align,
                     );
-                    (sid, 0, 0)
-                } else {
-                    return self.alloc_dedicated_memory(res_id, size, mem_idx, p_next, priority);
+                    let mem = backing.memory;
+                    let mapped_addr = if backing.mapped_addr != 0 {
+                        backing.mapped_addr + aligned as usize
+                    } else {
+                        0
+                    };
+                    self.res_allocated_bytes.insert(res_id, size);
+                    return Ok((mem, aligned, false, mapped_addr));
                 }
-            };
-            if let Some(slab) = self.mem_slabs.get_mut(&slab_id) {
-                let (r_start, r_end) = slab.free_ranges.remove(r_idx);
-                if aligned > r_start {
-                    slab.free_ranges.push((r_start, aligned));
+                unsafe {
+                    (self.vk_dev.device_fns().free_memory)(
+                        self.vk_dev.vk_device(),
+                        slab_mem,
+                        ptr::null(),
+                    );
                 }
-                let end = aligned.saturating_add(size);
-                if end < r_end {
-                    slab.free_ranges.push((end, r_end));
-                }
-                slab.free_ranges.sort_unstable_by_key(|r| r.0);
-                slab.alloc_count = slab.alloc_count.saturating_add(1);
-                let mem = slab.memory;
-                self.slab_allocs_by_res
-                    .insert(res_id, (slab_id, aligned, size));
-                self.res_allocated_bytes.insert(res_id, size);
-                return Ok((mem, aligned, false));
             }
         }
-        self.alloc_dedicated_memory(res_id, size, mem_idx, p_next, priority)
+        let (mem, off, owns) =
+            self.alloc_dedicated_memory(res_id, size, mem_idx, p_next, priority)?;
+        Ok((mem, off, owns, 0))
     }
 
     fn alloc_dedicated_memory(
@@ -1099,31 +1535,8 @@ impl D3d12VkExecutor {
         if let Some(bytes) = self.res_allocated_bytes.remove(&res_id) {
             freed = freed.saturating_add(bytes);
         }
-        if let Some((slab_id, off, len)) = self.slab_allocs_by_res.remove(&res_id) {
-            let mut empty_slab_mem: Option<VkDeviceMemory> = None;
-            if let Some(slab) = self.mem_slabs.get_mut(&slab_id) {
-                slab.free_ranges.push((off, off.saturating_add(len)));
-                slab.free_ranges.sort_unstable_by_key(|r| r.0);
-                let mut merged: Vec<(u64, u64)> = Vec::with_capacity(slab.free_ranges.len());
-                for (s, e) in slab.free_ranges.drain(..) {
-                    if let Some(last) = merged.last_mut() {
-                        if s <= last.1 {
-                            last.1 = last.1.max(e);
-                            continue;
-                        }
-                    }
-                    merged.push((s, e));
-                }
-                slab.free_ranges = merged;
-                slab.alloc_count = slab.alloc_count.saturating_sub(1);
-                if slab.alloc_count == 0 {
-                    empty_slab_mem = Some(slab.memory);
-                }
-            }
-            if let Some(mem) = empty_slab_mem {
-                self.mem_slabs.remove(&slab_id);
-                unsafe { (dfns.free_memory)(dev, mem, ptr::null()) };
-            }
+        if let Some(empty_backing) = self.slab_pool.free_immediate(res_id) {
+            self.free_slab_backing(empty_backing);
         }
         if drop_sparse_meta {
             self.sparse_images.remove(&res_id);
@@ -1668,36 +2081,90 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
-    /// Frees Vulkan handles owned by a destroyed D3D12 resource ID.
+    /// Frees Vulkan handles owned by a destroyed D3D12 resource ID, deferring destruction
+    /// and slab range reuse behind active GPU timeline fences whenever work is in flight.
     pub fn destroy_resource(&mut self, res_id: u64) {
-        let _ = self.wait_all_pending_submissions();
-        let dfns = self.vk_dev.device_fns();
-        let dev = self.vk_dev.vk_device();
+        self.retire_completed_submissions();
         let as_keys: Vec<(u64, u64)> = self
             .accel_structs
             .keys()
             .copied()
             .filter(|(rid, _)| *rid == res_id)
             .collect();
-        if self.buffers.contains_key(&res_id)
-            || self.images.contains_key(&res_id)
-            || !as_keys.is_empty()
-        {
-            unsafe {
-                (dfns.device_wait_idle)(dev);
-            }
-        }
-        for key in as_keys {
-            if let Some(as_res) = self.accel_structs.remove(&key) {
-                if let Some(destroy_as) = self.rt_fns.destroy_as {
-                    unsafe {
-                        destroy_as(dev, as_res.handle, ptr::null());
+        self.uav_image_ids.remove(&res_id);
+
+        if self.pending_submits.is_empty() && self.deferred_shared_submits.is_empty() {
+            let dev = self.vk_dev.vk_device();
+            for key in as_keys {
+                if let Some(as_res) = self.accel_structs.remove(&key) {
+                    if let Some(destroy_as) = self.rt_fns.destroy_as {
+                        unsafe {
+                            destroy_as(dev, as_res.handle, ptr::null());
+                        }
                     }
                 }
             }
+            let _ = self.release_exec_resource_inner(res_id, true);
+            return;
         }
-        self.uav_image_ids.remove(&res_id);
-        let _ = self.release_exec_resource_inner(res_id, true);
+
+        let blocked_by_deferred = !self.deferred_shared_submits.is_empty();
+        let retire_seqs = self.exec_tracker_seqs;
+
+        let mut buffer = None;
+        let mut buffer_views = Vec::new();
+        let mut buffer_dedicated_mem = None;
+        if let Some(b) = self.buffers.remove(&res_id) {
+            buffer_views = self.take_buffer_views_for_vk_buffer(b.buffer);
+            buffer = Some(b.buffer);
+            if b.owns_memory {
+                buffer_dedicated_mem = Some((b.memory, b.mapped_addr));
+            }
+        }
+
+        let mut image = None;
+        let mut image_views = Vec::new();
+        let mut image_dedicated_mem = None;
+        if let Some(img) = self.images.remove(&res_id) {
+            image_views = img.views.into_values().collect();
+            image = Some(img.image);
+            if img.owns_memory {
+                image_dedicated_mem = Some(img.memory);
+            }
+        }
+
+        let mut accel_structs = Vec::with_capacity(as_keys.len());
+        for key in as_keys {
+            if let Some(as_res) = self.accel_structs.remove(&key) {
+                accel_structs.push(as_res.handle);
+            }
+        }
+
+        self.res_allocated_bytes.remove(&res_id);
+        self.sparse_images.remove(&res_id);
+        self.slab_pool
+            .retire_after_fence(res_id, retire_seqs, blocked_by_deferred);
+
+        if buffer.is_some()
+            || !buffer_views.is_empty()
+            || buffer_dedicated_mem.is_some()
+            || image.is_some()
+            || !image_views.is_empty()
+            || image_dedicated_mem.is_some()
+            || !accel_structs.is_empty()
+        {
+            self.pending_res_destroys.push(PendingResourceDestroy {
+                retire_seqs,
+                blocked_by_deferred,
+                buffer,
+                buffer_views,
+                buffer_dedicated_mem,
+                image,
+                image_views,
+                image_dedicated_mem,
+                accel_structs,
+            });
+        }
     }
 
     pub(super) fn promote_image_to_storage_usage(&mut self, res_id: u64) -> Result<(), AlError> {
@@ -2048,10 +2515,11 @@ impl D3d12VkExecutor {
         } else {
             0.5
         };
-        let (memory, memory_offset, owns_memory) = match self.alloc_committed_memory_or_slab(
+        let (memory, memory_offset, owns_memory, _) = match self.alloc_committed_memory_or_slab(
             res_id,
             alloc.reqs,
             mem_idx,
+            false,
             false,
             ptr::null(),
             img_prio,
@@ -2215,16 +2683,8 @@ impl D3d12VkExecutor {
                 };
                 let destroy_buffer_fn = self.vk_dev.device_fns().destroy_buffer;
                 let bind_buffer_fn = self.vk_dev.device_fns().bind_buffer_memory;
-                let (memory, memory_offset, owns_memory) = match if *is_upload || *is_readback {
-                    self.alloc_dedicated_memory(
-                        spec.id,
-                        reqs.size.max(alloc_bytes),
-                        mem_idx,
-                        p_next,
-                        0.5,
-                    )
-                } else {
-                    self.alloc_committed_memory_or_slab(
+                let (memory, memory_offset, owns_memory, slab_mapped_addr) = match self
+                    .alloc_committed_memory_or_slab(
                         spec.id,
                         VkMemoryRequirements {
                             size: reqs.size.max(alloc_bytes),
@@ -2233,14 +2693,14 @@ impl D3d12VkExecutor {
                         },
                         mem_idx,
                         bda,
+                        host_visible,
                         p_next,
                         if alloc_bytes <= 8 * 1024 * 1024 {
                             0.75
                         } else {
                             0.5
                         },
-                    )
-                } {
+                    ) {
                     Ok(v) => v,
                     Err(err) => {
                         unsafe { destroy_buffer_fn(dev, buf, ptr::null()) };
@@ -2256,7 +2716,7 @@ impl D3d12VkExecutor {
                         "vkBindBufferMemory failed",
                     ));
                 }
-                let mut mapped_addr = 0usize;
+                let mut mapped_addr = slab_mapped_addr;
                 if owns_memory && host_visible {
                     let dfns = self.vk_dev.device_fns();
                     let dev = self.vk_dev.vk_device();
@@ -3198,5 +3658,419 @@ mod tests {
         sim_params.allow_simultaneous_access = true;
         let sim = compute_image_create_spec(sim_params, 0, VK_FORMAT_R8G8B8A8_UNORM, true, 3, true);
         assert_eq!(sim.sharing_mode, VK_SHARING_MODE_CONCURRENT);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct StressRunMetrics {
+        total_allocs: usize,
+        peak_live_bytes: u64,
+        peak_slab_bytes: u64,
+        peak_slab_count: usize,
+        peak_overhead_ratio: f64,
+        post_drain_slab_bytes: u64,
+        post_drain_live_bytes: u64,
+    }
+
+    /// Legacy oldest-slab-first, first-fit, `size.max(align)` baseline used solely in tests
+    /// to quantify before-vs-after peak slab overhead and straggler pinning.
+    fn run_legacy_first_fit_baseline(
+        slab_bytes: u64,
+        workload: &[(usize, u64, u64, bool)],
+    ) -> StressRunMetrics {
+        struct LegacySlab {
+            free_ranges: Vec<(u64, u64)>,
+            alloc_count: u32,
+        }
+        let mut slabs: BTreeMap<u64, LegacySlab> = BTreeMap::new();
+        let mut allocs: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
+        let mut next_sid = 1u64;
+        let mut resident = 0u64;
+        let mut live = 0u64;
+        let mut peak_live = 0u64;
+        let mut peak_slab = 0u64;
+        let mut peak_count = 0usize;
+
+        let mut live_ids: Vec<(u64, bool)> = Vec::new();
+        for (idx, &(_, raw_size, align, keep_long)) in workload.iter().enumerate() {
+            let res_id = (idx + 1) as u64;
+            let eff_size = raw_size.max(align);
+            let mut chosen = None;
+            for (&sid, slab) in &slabs {
+                for (r_idx, &(rs, re)) in slab.free_ranges.iter().enumerate() {
+                    let rem = rs % align;
+                    let aligned = if rem == 0 { rs } else { rs + (align - rem) };
+                    if aligned + eff_size <= re {
+                        chosen = Some((sid, r_idx, aligned));
+                        break;
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
+            }
+            let (sid, r_idx, aligned) = match chosen {
+                Some(hit) => hit,
+                None => {
+                    let sid = next_sid;
+                    next_sid += 1;
+                    let s_sz = slab_bytes.max(eff_size);
+                    slabs.insert(
+                        sid,
+                        LegacySlab {
+                            free_ranges: vec![(0, s_sz)],
+                            alloc_count: 0,
+                        },
+                    );
+                    resident += s_sz;
+                    (sid, 0, 0)
+                }
+            };
+            let slab = slabs.get_mut(&sid).unwrap();
+            let (rs, re) = slab.free_ranges.remove(r_idx);
+            if aligned > rs {
+                slab.free_ranges.push((rs, aligned));
+            }
+            let end = aligned + eff_size;
+            if end < re {
+                slab.free_ranges.push((end, re));
+            }
+            slab.free_ranges.sort_unstable_by_key(|r| r.0);
+            slab.alloc_count += 1;
+            allocs.insert(res_id, (sid, aligned, eff_size));
+            live += eff_size;
+            live_ids.push((res_id, keep_long));
+
+            peak_live = peak_live.max(live);
+            peak_slab = peak_slab.max(resident);
+            peak_count = peak_count.max(slabs.len());
+
+            // Interleaved out-of-order frees at wave boundaries and mid-wave churn.
+            if idx % 5 == 3 && live_ids.len() > 24 {
+                let target_idx = (idx * 7) % live_ids.len();
+                if !live_ids[target_idx].1 {
+                    let (fid, _) = live_ids.swap_remove(target_idx);
+                    if let Some((fsid, off, len)) = allocs.remove(&fid) {
+                        live -= len;
+                        let mut empty = false;
+                        if let Some(s) = slabs.get_mut(&fsid) {
+                            s.free_ranges.push((off, off + len));
+                            s.free_ranges.sort_unstable_by_key(|r| r.0);
+                            let mut merged: Vec<(u64, u64)> =
+                                Vec::with_capacity(s.free_ranges.len());
+                            for (a, b) in s.free_ranges.drain(..) {
+                                if let Some(last) = merged.last_mut() {
+                                    if a <= last.1 {
+                                        last.1 = last.1.max(b);
+                                        continue;
+                                    }
+                                }
+                                merged.push((a, b));
+                            }
+                            s.free_ranges = merged;
+                            s.alloc_count -= 1;
+                            empty = s.alloc_count == 0;
+                        }
+                        if empty {
+                            slabs.remove(&fsid);
+                            resident -= slab_bytes;
+                        }
+                    }
+                }
+            }
+        }
+        // Drain all transient buffers, leaving only long-lived stragglers.
+        let mut remaining = Vec::new();
+        for (fid, keep_long) in live_ids {
+            if keep_long {
+                remaining.push(fid);
+            } else if let Some((fsid, off, len)) = allocs.remove(&fid) {
+                live -= len;
+                let mut empty = false;
+                if let Some(s) = slabs.get_mut(&fsid) {
+                    s.free_ranges.push((off, off + len));
+                    s.free_ranges.sort_unstable_by_key(|r| r.0);
+                    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(s.free_ranges.len());
+                    for (a, b) in s.free_ranges.drain(..) {
+                        if let Some(last) = merged.last_mut() {
+                            if a <= last.1 {
+                                last.1 = last.1.max(b);
+                                continue;
+                            }
+                        }
+                        merged.push((a, b));
+                    }
+                    s.free_ranges = merged;
+                    s.alloc_count -= 1;
+                    empty = s.alloc_count == 0;
+                }
+                if empty {
+                    slabs.remove(&fsid);
+                    resident -= slab_bytes;
+                }
+            }
+        }
+        let post_drain_slab_bytes = resident;
+        let post_drain_live_bytes = live;
+        for fid in remaining {
+            if let Some((fsid, off, len)) = allocs.remove(&fid) {
+                let _ = (off, len);
+                let mut empty = false;
+                if let Some(s) = slabs.get_mut(&fsid) {
+                    s.alloc_count -= 1;
+                    empty = s.alloc_count == 0;
+                }
+                if empty {
+                    slabs.remove(&fsid);
+                    resident -= slab_bytes;
+                }
+            }
+        }
+        assert_eq!(resident, 0);
+        StressRunMetrics {
+            total_allocs: workload.len(),
+            peak_live_bytes: peak_live,
+            peak_slab_bytes: peak_slab,
+            peak_slab_count: peak_count,
+            peak_overhead_ratio: peak_slab as f64 / peak_live.max(1) as f64,
+            post_drain_slab_bytes,
+            post_drain_live_bytes,
+        }
+    }
+
+    fn run_slab_pool_stress(
+        slab_bytes: u64,
+        max_alloc_bytes: u64,
+        workload: &[(usize, u64, u64, bool)],
+    ) -> StressRunMetrics {
+        let mut pool: SlabPool<u32, u64> = SlabPool::new(slab_bytes, max_alloc_bytes);
+        let mut next_backing = 1u64;
+        let mut peak_live = 0u64;
+        let mut peak_slab = 0u64;
+        let mut peak_count = 0usize;
+        let mut submitted_fence = 1u64;
+        let mut live_ids: Vec<(u64, bool)> = Vec::new();
+
+        for (idx, &(_, size, align, keep_long)) in workload.iter().enumerate() {
+            let res_id = (idx + 1) as u64;
+            let key = 0u32;
+            if let Some((sid, r_idx, aligned)) = pool.find_best_placement(key, size, align) {
+                pool.alloc_in_existing(res_id, sid, r_idx, aligned, size)
+                    .unwrap();
+            } else {
+                let b = next_backing;
+                next_backing += 1;
+                pool.insert_slab_and_alloc(res_id, key, b, slab_bytes.max(size), size, align);
+            }
+            live_ids.push((res_id, keep_long));
+
+            if idx % 100 == 0 {
+                assert!(pool.live_ranges_disjoint_and_valid());
+            }
+
+            peak_live = peak_live.max(pool.live_alloc_bytes());
+            peak_slab = peak_slab.max(pool.resident_slab_bytes());
+            peak_count = peak_count.max(pool.active_slab_count());
+
+            // Retire transient allocations gated on timeline fences and advance completed fence.
+            if idx % 5 == 3 && live_ids.len() > 24 {
+                let target_idx = (idx * 7) % live_ids.len();
+                if !live_ids[target_idx].1 {
+                    let (fid, _) = live_ids.swap_remove(target_idx);
+                    pool.retire_after_fence(fid, [submitted_fence, 0, 0], false);
+                    if idx % 20 == 18 {
+                        submitted_fence += 1;
+                        let completed_fence = submitted_fence.saturating_sub(1);
+                        let _ = pool.reclaim_completed([completed_fence, 0, 0], false);
+                    }
+                }
+            }
+        }
+        assert!(pool.live_ranges_disjoint_and_valid());
+
+        // Drain all transient buffers, leaving only long-lived stragglers, and retire fences.
+        let mut remaining = Vec::new();
+        for (fid, keep_long) in live_ids {
+            if keep_long {
+                remaining.push(fid);
+            } else {
+                pool.retire_after_fence(fid, [submitted_fence, 0, 0], false);
+            }
+        }
+        let _ = pool.reclaim_completed([submitted_fence, 0, 0], false);
+        assert!(pool.live_ranges_disjoint_and_valid());
+
+        let post_drain_slab_bytes = pool.resident_slab_bytes();
+        let post_drain_live_bytes = pool.live_alloc_bytes();
+
+        for fid in remaining {
+            pool.retire_after_fence(fid, [submitted_fence + 1, 0, 0], false);
+        }
+        // Before fence retires, slabs MUST stay pinned (not prematurely freed).
+        assert!(pool.resident_slab_bytes() >= post_drain_slab_bytes.min(1));
+        let _ = pool.reclaim_completed([submitted_fence + 1, 0, 0], false);
+        assert_eq!(pool.active_slab_count(), 0);
+        assert_eq!(pool.resident_slab_bytes(), 0);
+        assert_eq!(pool.live_alloc_bytes(), 0);
+
+        StressRunMetrics {
+            total_allocs: workload.len(),
+            peak_live_bytes: peak_live,
+            peak_slab_bytes: peak_slab,
+            peak_slab_count: peak_count,
+            peak_overhead_ratio: peak_slab as f64 / peak_live.max(1) as f64,
+            post_drain_slab_bytes,
+            post_drain_live_bytes,
+        }
+    }
+
+    #[test]
+    fn small_buffer_slab_6500_mixed_stress_compares_granularity_and_reclaims_all() {
+        // Deterministic multi-wave workload: 6,600 mixed-size small buffers (256 B .. 256 KiB)
+        // with alignments 16B / 64B / 256B / 4096B and ~2% long-lived stragglers.
+        let alignments = [16u64, 64, 256, 4096];
+        let sizes = [
+            256u64, 512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536, 131_072, 262_144,
+        ];
+        let mut workload = Vec::with_capacity(6600);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..6600usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let sz = sizes[(rng as usize) % sizes.len()];
+            let al = alignments[((rng >> 8) as usize) % alignments.len()];
+            // Keep ~2% as long-lived stragglers from early waves so slab-packing behavior is tested.
+            let keep_long = i < 1500 && (i % 37 == 0);
+            workload.push((i, sz, al, keep_long));
+        }
+
+        let baseline_32m = run_legacy_first_fit_baseline(32 * 1024 * 1024, &workload);
+        let improved_8m = run_slab_pool_stress(8 * 1024 * 1024, 2 * 1024 * 1024, &workload);
+        let improved_4m = run_slab_pool_stress(4 * 1024 * 1024, 2 * 1024 * 1024, &workload);
+
+        eprintln!(
+            "[slab-stress 6600] baseline_32m: peak_live={:.2} MiB peak_slab={:.2} MiB ({} slabs) ratio={:.3} post_drain_slab={:.2} MiB post_drain_live={:.2} MiB",
+            baseline_32m.peak_live_bytes as f64 / (1024.0 * 1024.0),
+            baseline_32m.peak_slab_bytes as f64 / (1024.0 * 1024.0),
+            baseline_32m.peak_slab_count,
+            baseline_32m.peak_overhead_ratio,
+            baseline_32m.post_drain_slab_bytes as f64 / (1024.0 * 1024.0),
+            baseline_32m.post_drain_live_bytes as f64 / (1024.0 * 1024.0),
+        );
+        eprintln!(
+            "[slab-stress 6600] improved_8m : peak_live={:.2} MiB peak_slab={:.2} MiB ({} slabs) ratio={:.3} post_drain_slab={:.2} MiB post_drain_live={:.2} MiB",
+            improved_8m.peak_live_bytes as f64 / (1024.0 * 1024.0),
+            improved_8m.peak_slab_bytes as f64 / (1024.0 * 1024.0),
+            improved_8m.peak_slab_count,
+            improved_8m.peak_overhead_ratio,
+            improved_8m.post_drain_slab_bytes as f64 / (1024.0 * 1024.0),
+            improved_8m.post_drain_live_bytes as f64 / (1024.0 * 1024.0),
+        );
+        eprintln!(
+            "[slab-stress 6600] improved_4m : peak_live={:.2} MiB peak_slab={:.2} MiB ({} slabs) ratio={:.3} post_drain_slab={:.2} MiB post_drain_live={:.2} MiB",
+            improved_4m.peak_live_bytes as f64 / (1024.0 * 1024.0),
+            improved_4m.peak_slab_bytes as f64 / (1024.0 * 1024.0),
+            improved_4m.peak_slab_count,
+            improved_4m.peak_overhead_ratio,
+            improved_4m.post_drain_slab_bytes as f64 / (1024.0 * 1024.0),
+            improved_4m.post_drain_live_bytes as f64 / (1024.0 * 1024.0),
+        );
+
+        assert!(improved_4m.total_allocs >= 6500);
+        assert!(improved_4m.peak_overhead_ratio <= 1.25);
+        assert!(improved_4m.peak_slab_bytes < baseline_32m.peak_slab_bytes);
+        assert!(improved_4m.post_drain_slab_bytes < baseline_32m.post_drain_slab_bytes);
+        assert!(improved_8m.post_drain_slab_bytes < baseline_32m.post_drain_slab_bytes);
+    }
+
+    #[test]
+    fn fence_gated_slab_retirement_blocks_premature_reuse_and_reclaims_when_signaled() {
+        let mut pool: SlabPool<SlabBlockKey, u64> =
+            SlabPool::new(COMMITTED_SLAB_BYTES, COMMITTED_SLAB_MAX_ALLOC_BYTES);
+        let key = SlabBlockKey {
+            memory_type_index: 0,
+            bda: true,
+            host_visible: false,
+        };
+
+        pool.insert_slab_and_alloc(1, key, 100, COMMITTED_SLAB_BYTES, 65_536, 256);
+        let (sid1, off1, len1) = pool.alloc_info(1).unwrap();
+        assert_eq!(off1, 0);
+        assert_eq!(len1, 65_536);
+
+        let (sid2, r_idx2, aligned2) = pool.find_best_placement(key, 65_536, 256).unwrap();
+        assert_eq!(sid2, sid1);
+        pool.alloc_in_existing(2, sid2, r_idx2, aligned2, 65_536)
+            .unwrap();
+        assert_eq!(pool.alloc_info(2).unwrap().1, 65_536);
+
+        // Retire resource 1 at Direct fence 5 while GPU has only reached fence 4.
+        assert!(pool.retire_after_fence(1, [5, 0, 0], false));
+        let freed_early = pool.reclaim_completed([4, 0, 0], false);
+        assert!(freed_early.is_empty());
+
+        // New allocation MUST NOT reuse offset 0 while fence 5 is incomplete.
+        let (sid3, r_idx3, aligned3) = pool.find_best_placement(key, 65_536, 256).unwrap();
+        pool.alloc_in_existing(3, sid3, r_idx3, aligned3, 65_536)
+            .unwrap();
+        assert_ne!(
+            aligned3, 0,
+            "retired range must stay quarantined before fence 5"
+        );
+        assert!(pool.live_ranges_disjoint_and_valid());
+
+        // Even if resources 2 and 3 are retired, the slab MUST stay resident until fence 5 completes.
+        assert!(pool.retire_after_fence(2, [5, 0, 0], false));
+        assert!(pool.retire_after_fence(3, [6, 0, 0], false));
+        assert!(pool.reclaim_completed([4, 0, 0], false).is_empty());
+        assert_eq!(pool.active_slab_count(), 1);
+
+        // At fence 5, resources 1 & 2 coalesce back into free_ranges, but resource 3 (fence 6) keeps slab alive.
+        assert!(pool.reclaim_completed([5, 0, 0], false).is_empty());
+        assert_eq!(pool.active_slab_count(), 1);
+        // Offset 0 is now safe to reuse!
+        let (sid4, r_idx4, aligned4) = pool.find_best_placement(key, 65_536, 256).unwrap();
+        assert_eq!(sid4, sid1);
+        assert_eq!(aligned4, 0);
+        pool.alloc_in_existing(4, sid4, r_idx4, aligned4, 65_536)
+            .unwrap();
+        assert!(pool.live_ranges_disjoint_and_valid());
+
+        // Retire resource 4 at fence 6, then advance fence to 6 -> all empty slabs reclaim to 0 bytes.
+        assert!(pool.retire_after_fence(4, [6, 0, 0], false));
+        let freed = pool.reclaim_completed([6, 0, 0], false);
+        assert_eq!(freed, vec![100]);
+        assert_eq!(pool.active_slab_count(), 0);
+        assert_eq!(pool.resident_slab_bytes(), 0);
+    }
+
+    #[test]
+    fn fullest_slab_first_drains_nearly_empty_slab_instead_of_pinning_it() {
+        let slab_sz = 1024 * 1024;
+        let mut pool: SlabPool<u32, u64> = SlabPool::new(slab_sz, slab_sz / 2);
+        // Slab 1: allocate 2 x 256 KiB + 1 x 128 KiB (640 KiB used, 384 KiB free).
+        pool.insert_slab_and_alloc(1, 0, 1, slab_sz, 256 * 1024, 256);
+        let (s, ri, al) = pool.find_best_placement(0, 256 * 1024, 256).unwrap();
+        pool.alloc_in_existing(2, s, ri, al, 256 * 1024).unwrap();
+        let (s, ri, al) = pool.find_best_placement(0, 128 * 1024, 256).unwrap();
+        pool.alloc_in_existing(3, s, ri, al, 128 * 1024).unwrap();
+
+        // Slab 2: 512 KiB + 256 KiB directly in Slab 2 (768 KiB used, 256 KiB free).
+        let (sid2, _, _) = pool.insert_slab_and_alloc(4, 0, 2, slab_sz, 512 * 1024, 256);
+        assert_eq!(sid2, 2);
+        pool.alloc_in_existing(5, sid2, 0, 512 * 1024, 256 * 1024)
+            .unwrap();
+
+        // Drain Slab 1 down to just 1 x 256 KiB (768 KiB free), while Slab 2 has 768 KiB used (256 KiB free).
+        assert!(pool.free_immediate(2).is_none());
+        assert!(pool.free_immediate(3).is_none());
+
+        // Next 128 KiB allocation MUST land in Slab 2 (the fullest slab), leaving Slab 1 untouched to drain!
+        let (chosen_sid, _, _) = pool.find_best_placement(0, 128 * 1024, 256).unwrap();
+        assert_eq!(chosen_sid, 2, "must pack into fullest eligible slab");
+
+        // Free Slab 1's remaining allocation -> Slab 1 immediately drains and returns backing 1.
+        assert_eq!(pool.free_immediate(1), Some(1));
+        assert_eq!(pool.active_slab_count(), 1);
     }
 }

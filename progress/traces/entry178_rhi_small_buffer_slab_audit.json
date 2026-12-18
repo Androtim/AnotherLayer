@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "entry": 178,
+  "date": "2026-12-18",
+  "milestone": "M14",
+  "branch": "entry178-rhi-small-buffer-slab-audit",
+  "base_commit": "cee64e5",
+  "title": "Small-Buffer Slab Suballocator Audit and 6-8 GB VRAM Fragmentation Hardening",
+  "summary": "Audited all slab and suballocator implementations across crates/al-rhi/ (D3d12VkExecutor committed slab pool, SmallTexturePool, VulkanStreamingEngine small-texture slabs, and inline UBO chunks). Replaced oldest-slab first-fit placement with fullest-slab-first best-fit placement, added non-blocking fence-gated slab range and resource retirement, enabled persistent slab mapping for small host-visible upload/readback buffers, fixed alignment-inflated size accounting, and reduced committed slab granularity from 32 MiB (max suballoc 8 MiB) to 4 MiB (max suballoc 2 MiB) for 6-8 GB GPUs. Verified on 6,600 mixed-size small-buffer stress (320.00 MiB -> 304.00 MiB peak slab, 96.00 MiB -> 68.00 MiB post-drain straggler slab, 0 overlaps, 100% empty-slab reclamation) plus live RTX 4060 Ti LayerBench 4K Heavy, Standard 1080p, and Godot 4.8 wrapup.",
+  "audit_findings": {
+    "gap_reuse_and_coalescing": {
+      "status": "hardened",
+      "detail": "ExecMemSlab already sorted and merged adjacent free_ranges on free, but alloc_committed_memory_or_slab used reqs.size.max(align) (inflating small resources with large alignment requirements) and ensure_resource forced all committed is_upload/is_readback buffers onto dedicated vkAllocateMemory calls. Fixed size accounting to reqs.size.max(1) and routed small host-visible committed buffers through persistently mapped slabs."
+    },
+    "fullest_block_first_best_fit": {
+      "status": "fixed",
+      "detail": "ExecMemSlab (d3d12_vk_exec/memory.rs), SmallTexturePool (allocator.rs), and SmallTexDeviceSlab (vulkan_streaming.rs) all used first-slab-first first-fit placement, pinning nearly-empty older slabs in VRAM. Replaced all three with fullest-slab-first (minimum free bytes/blocks) and best-fit contiguous range selection."
+    },
+    "fence_gated_retirement_safety": {
+      "status": "fixed",
+      "detail": "D3d12VkExecutor::destroy_resource previously called wait_all_pending_submissions() + vkDeviceWaitIdle synchronously before returning slab ranges. Added fence-gated PendingSlabRetire and PendingResourceDestroy tracking across all three queue timeline semaphores (Direct/Compute/Copy) plus deferred-submit tracking so freed ranges stay quarantined until their retiring GPU fence signals and empty slabs free immediately upon completion."
+    },
+    "slab_granularity_and_empty_reclamation": {
+      "status": "fixed",
+      "detail": "Compared 32 MiB legacy vs 8 MiB vs 4 MiB committed slabs on 6,600 mixed-size buffers (256 B..256 KiB, alignments 16B/64B/256B/4096B). Lowering COMMITTED_SLAB_BYTES from 32 MiB to 4 MiB (and COMMITTED_SLAB_MAX_ALLOC_BYTES from 8 MiB to 2 MiB) cut post-drain straggler slab memory from 96.00 MiB (32 MiB) and 72.00 MiB (8 MiB) down to 68.00 MiB (4 MiB) with 1.009 peak overhead ratio and 100% reclamation to 0 resident bytes after all fences retire."
+    }
+  },
+  "changes": [
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/memory.rs",
+      "description": "Implemented general fullest-slab-first best-fit fence-gated SlabPool, persistent host-visible slab mapping for small upload/readback buffers, non-blocking fence-gated destroy_resource, 4 MiB slab / 2 MiB max suballoc granularity, and unit tests for 6,600 mixed-size stress, fence quarantine, and fullest-slab drainage."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "description": "Integrated SlabPool and pending_res_destroys into D3d12VkExecutor lifecycle, Drop cleanup, and residency eviction test."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "description": "Wired PendingResourceDestroy and SlabPool::reclaim_completed into retire_completed_submissions, wait_all_pending_submissions, and submit_ready_op deferred queue tracking."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+      "description": "Added take_buffer_views_for_vk_buffer so buffer views are destroyed alongside their VkBuffer after GPU fence completion."
+    },
+    {
+      "area": "crates/al-rhi/src/allocator.rs",
+      "description": "Upgraded SmallTexturePool::alloc and SmallTexSlab to fullest-slab-first best-fit contiguous block placement and added drainage unit test."
+    },
+    {
+      "area": "crates/al-rhi/src/vulkan_streaming.rs",
+      "description": "Upgraded SmallTexDeviceSlab and VulkanStreamingEngine::alloc_and_upload_small_texture to fullest-slab-first best-fit aligned run placement."
+    }
+  ],
+  "stress_test_metrics_6600_buffers": {
+    "workload": "6600 mixed-size small buffers (256 B..256 KiB), alignments 16B/64B/256B/4096B, interleaved out-of-order frees, ~2% long-lived stragglers",
+    "baseline_32mib_oldest_first_fit": {
+      "peak_live_mib": 303.17,
+      "peak_slab_mib": 320.00,
+      "peak_slab_count": 10,
+      "peak_overhead_ratio": 1.056,
+      "post_drain_slab_mib": 96.00,
+      "post_drain_live_mib": 1.91
+    },
+    "improved_8mib_fullest_best_fit": {
+      "peak_live_mib": 301.41,
+      "peak_slab_mib": 304.00,
+      "peak_slab_count": 38,
+      "peak_overhead_ratio": 1.009,
+      "post_drain_slab_mib": 72.00,
+      "post_drain_live_mib": 1.91,
+      "final_slab_bytes_after_fence": 0
+    },
+    "improved_4mib_fullest_best_fit_selected": {
+      "peak_live_mib": 301.41,
+      "peak_slab_mib": 304.00,
+      "peak_slab_count": 76,
+      "peak_overhead_ratio": 1.009,
+      "post_drain_slab_mib": 68.00,
+      "post_drain_live_mib": 1.91,
+      "final_slab_bytes_after_fence": 0
+    }
+  },
+  "verification": {
+    "windows_1_98_1_gnu": {
+      "fmt_check": "PASS",
+      "clippy_al_rhi_all_targets": "PASS",
+      "test_al_rhi": "PASS (234 lib + 18 al-gpu-probe + 3 d3d12_vk_bindless_sync_stress + 1 frame_arena_zero_alloc + 4 rhi_cpu_fuzz_hardening + 3 sm66_dxil_bindless_wave_gpu)",
+      "xtask_policy": "PASS",
+      "xtask_devlog_check": "PASS"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "PASS",
+      "clippy_al_rhi_all_targets": "PASS",
+      "test_al_rhi": "PASS (234 lib + 18 al-gpu-probe + 3 d3d12_vk_bindless_sync_stress + 1 frame_arena_zero_alloc + 4 rhi_cpu_fuzz_hardening + 3 sm66_dxil_bindless_wave_gpu)"
+    },
+    "gpu_benchmarks_rtx4060ti_8gb": {
+      "layerbench_standard_1080p": {
+        "suites": "9/9",
+        "checks": "102/102",
+        "total_duration_ms": 8743.34,
+        "1080p_avg_fps": 1517.67,
+        "4k_avg_fps": 695.45,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "live_com_leaked": 0,
+        "rows_lost": 0
+      },
+      "layerbench_4k_heavy_vram_off": {
+        "suites": "9/9",
+        "checks": "102/102",
+        "warm1": {
+          "total_duration_ms": 9658.88,
+          "4k_avg_fps": 74.08,
+          "4k_1pct_low_fps": 68.50,
+          "4k_gpu_ms": 12.58,
+          "4k_vram_used_mb": 457.34,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0,
+          "rows_lost": 0
+        },
+        "warm2": {
+          "total_duration_ms": 9440.40,
+          "4k_avg_fps": 71.43,
+          "4k_1pct_low_fps": 67.60,
+          "4k_gpu_ms": 13.05,
+          "4k_vram_used_mb": 457.34,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0,
+          "rows_lost": 0
+        }
+      },
+      "layerbench_4k_heavy_vram_80pct": {
+        "suites": "9/9",
+        "checks": "102/102",
+        "warm1": {
+          "total_duration_ms": 14471.33,
+          "4k_avg_fps": 68.71,
+          "4k_1pct_low_fps": 64.86,
+          "4k_gpu_ms": 13.40,
+          "4k_vram_used_mb": 5710.36,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0,
+          "rows_lost": 0
+        },
+        "warm2": {
+          "total_duration_ms": 13695.71,
+          "4k_avg_fps": 67.31,
+          "4k_1pct_low_fps": 53.03,
+          "4k_gpu_ms": 13.66,
+          "4k_vram_used_mb": 5710.36,
+          "hle_errors": 0,
+          "wx_violations": 0,
+          "live_com_leaked": 0,
+          "rows_lost": 0
+        }
+      },
+      "godot4_m14_wrapup_forward_plus": {
+        "resolution": "1280x720",
+        "driver": "d3d12",
+        "exit_code": 0,
+        "frames_presented": 61,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "rows_lost": 0,
+        "live_com_leaked": 1,
+        "live_com_leaked_note": "Known guest ID3DBlob #750 from D3D12SerializeVersionedRootSignature in Godot 4.8",
+        "capture_method": "al-run --capture (swapchain backbuffer vs e172_wrapup_native.png)",
+        "mae_per_255_vs_native": 1.8370,
+        "psnr_db_vs_native": 29.94,
+        "ssim_8x8_vs_native": 0.986184
+      }
+    }
+  }
+}
