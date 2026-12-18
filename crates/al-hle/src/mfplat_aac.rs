@@ -906,8 +906,8 @@ pub fn parse_adts_aac(bytes: &[u8]) -> Result<ParsedAdtsAac, i32> {
 // ---- Scale Factor Band Offset Tables (ISO/IEC 14496-3 Tables 4.112..4.119) ----
 
 const SFB_LONG_96K_88K: [u16; 42] = [
-    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 104, 112, 128,
-    144, 160, 176, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 1024,
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,
+    144, 156, 172, 188, 212, 240, 276, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024,
 ];
 const SFB_SHORT_96K_88K_64K: [u16; 13] = [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128];
 
@@ -942,8 +942,8 @@ const SFB_SHORT_24K_22K: [u16; 16] = [
 
 const SFB_LONG_16K_12K_11K: [u16; 44] = [
     0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 100, 112, 124, 136, 148, 160, 172, 184, 196, 212,
-    228, 244, 260, 280, 300, 320, 344, 368, 396, 424, 456, 492, 532, 576, 624, 676, 732, 792, 856,
-    924, 996, 1024,
+    228, 244, 260, 280, 300, 320, 344, 368, 396, 424, 456, 492, 532, 572, 616, 664, 716, 772, 832,
+    896, 960, 1024,
 ];
 const SFB_SHORT_16K_12K_11K: [u16; 16] = [
     0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 88, 108, 128,
@@ -951,7 +951,7 @@ const SFB_SHORT_16K_12K_11K: [u16; 16] = [
 
 const SFB_LONG_8K_7K: [u16; 41] = [
     0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132, 144, 156, 172, 188, 204, 220, 236, 252, 268,
-    288, 308, 328, 348, 372, 396, 420, 448, 476, 508, 544, 584, 628, 676, 728, 784, 844, 908, 976,
+    288, 308, 328, 348, 372, 396, 420, 448, 476, 508, 544, 580, 620, 664, 712, 764, 820, 880, 944,
     1024,
 ];
 const SFB_SHORT_8K_7K: [u16; 16] = [
@@ -1053,169 +1053,1415 @@ impl AacHuffmanTable {
     }
 }
 
-/// Builds a depth-limited canonical Huffman table from nonnegative weights.
-/// If `pin_zero` is `Some((zero_sym, zero_len))`, reserves `0..0` of length `zero_len`
-/// for `zero_sym` and distributes the remaining Kraft space canonically across all other symbols.
-fn build_canonical_aac_codebook(
-    weights: &[u64],
-    max_depth: u8,
-    pin_zero: Option<(usize, u8)>,
-) -> AacHuffmanTable {
-    // Build a bounded-depth length assignment by scaling weights until Huffman tree depth <= max_depth.
-    let n = weights.len();
-    let mut items: Vec<(usize, u64)> = weights
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| pin_zero.map_or(true, |(z, _)| i != z))
-        .map(|(i, &w)| (i, w.max(1)))
-        .collect();
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.1 (HCB_SF, 121 entries, max len 19).
+const HCB_SF_TABLE: [(u32, u8); 121] = [
+    (0x3ffe8, 18),
+    (0x3ffe6, 18),
+    (0x3ffe7, 18),
+    (0x3ffe5, 18),
+    (0x7fff5, 19),
+    (0x7fff1, 19),
+    (0x7ffed, 19),
+    (0x7fff6, 19),
+    (0x7ffee, 19),
+    (0x7ffef, 19),
+    (0x7fff0, 19),
+    (0x7fffc, 19),
+    (0x7fffd, 19),
+    (0x7ffff, 19),
+    (0x7fffe, 19),
+    (0x7fff7, 19),
+    (0x7fff8, 19),
+    (0x7fffb, 19),
+    (0x7fff9, 19),
+    (0x3ffe4, 18),
+    (0x7fffa, 19),
+    (0x3ffe3, 18),
+    (0x1ffef, 17),
+    (0x1fff0, 17),
+    (0xfff5, 16),
+    (0x1ffee, 17),
+    (0xfff2, 16),
+    (0xfff3, 16),
+    (0xfff4, 16),
+    (0xfff1, 16),
+    (0x7ff6, 15),
+    (0x7ff7, 15),
+    (0x3ff9, 14),
+    (0x3ff5, 14),
+    (0x3ff7, 14),
+    (0x3ff3, 14),
+    (0x3ff6, 14),
+    (0x3ff2, 14),
+    (0x1ff7, 13),
+    (0x1ff5, 13),
+    (0xff9, 12),
+    (0xff7, 12),
+    (0xff6, 12),
+    (0x7f9, 11),
+    (0xff4, 12),
+    (0x7f8, 11),
+    (0x3f9, 10),
+    (0x3f7, 10),
+    (0x3f5, 10),
+    (0x1f8, 9),
+    (0x1f7, 9),
+    (0xfa, 8),
+    (0xf8, 8),
+    (0xf6, 8),
+    (0x79, 7),
+    (0x3a, 6),
+    (0x38, 6),
+    (0x1a, 5),
+    (0xb, 4),
+    (0x4, 3),
+    (0x0, 1),
+    (0xa, 4),
+    (0xc, 4),
+    (0x1b, 5),
+    (0x39, 6),
+    (0x3b, 6),
+    (0x78, 7),
+    (0x7a, 7),
+    (0xf7, 8),
+    (0xf9, 8),
+    (0x1f6, 9),
+    (0x1f9, 9),
+    (0x3f4, 10),
+    (0x3f6, 10),
+    (0x3f8, 10),
+    (0x7f5, 11),
+    (0x7f4, 11),
+    (0x7f6, 11),
+    (0x7f7, 11),
+    (0xff5, 12),
+    (0xff8, 12),
+    (0x1ff4, 13),
+    (0x1ff6, 13),
+    (0x1ff8, 13),
+    (0x3ff8, 14),
+    (0x3ff4, 14),
+    (0xfff0, 16),
+    (0x7ff4, 15),
+    (0xfff6, 16),
+    (0x7ff5, 15),
+    (0x3ffe2, 18),
+    (0x7ffd9, 19),
+    (0x7ffda, 19),
+    (0x7ffdb, 19),
+    (0x7ffdc, 19),
+    (0x7ffdd, 19),
+    (0x7ffde, 19),
+    (0x7ffd8, 19),
+    (0x7ffd2, 19),
+    (0x7ffd3, 19),
+    (0x7ffd4, 19),
+    (0x7ffd5, 19),
+    (0x7ffd6, 19),
+    (0x7fff2, 19),
+    (0x7ffdf, 19),
+    (0x7ffe7, 19),
+    (0x7ffe8, 19),
+    (0x7ffe9, 19),
+    (0x7ffea, 19),
+    (0x7ffeb, 19),
+    (0x7ffe6, 19),
+    (0x7ffe0, 19),
+    (0x7ffe1, 19),
+    (0x7ffe2, 19),
+    (0x7ffe3, 19),
+    (0x7ffe4, 19),
+    (0x7ffe5, 19),
+    (0x7ffd7, 19),
+    (0x7ffec, 19),
+    (0x7fff4, 19),
+    (0x7fff3, 19),
+];
 
-    let (eff_max_depth, zero_prefix_len) = match pin_zero {
-        Some((_, zlen)) => (max_depth, zlen),
-        None => (max_depth, 0),
-    };
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.2 (HCB 1, 81 entries, 4-tuple signed, LAV=1, max len 11).
+const HCB_1_TABLE: [(u32, u8); 81] = [
+    (0x7f8, 11),
+    (0x1f1, 9),
+    (0x7fd, 11),
+    (0x3f5, 10),
+    (0x68, 7),
+    (0x3f0, 10),
+    (0x7f7, 11),
+    (0x1ec, 9),
+    (0x7f5, 11),
+    (0x3f1, 10),
+    (0x72, 7),
+    (0x3f4, 10),
+    (0x74, 7),
+    (0x11, 5),
+    (0x76, 7),
+    (0x1eb, 9),
+    (0x6c, 7),
+    (0x3f6, 10),
+    (0x7fc, 11),
+    (0x1e1, 9),
+    (0x7f1, 11),
+    (0x1f0, 9),
+    (0x61, 7),
+    (0x1f6, 9),
+    (0x7f2, 11),
+    (0x1ea, 9),
+    (0x7fb, 11),
+    (0x1f2, 9),
+    (0x69, 7),
+    (0x1ed, 9),
+    (0x77, 7),
+    (0x17, 5),
+    (0x6f, 7),
+    (0x1e6, 9),
+    (0x64, 7),
+    (0x1e5, 9),
+    (0x67, 7),
+    (0x15, 5),
+    (0x62, 7),
+    (0x12, 5),
+    (0x0, 1),
+    (0x14, 5),
+    (0x65, 7),
+    (0x16, 5),
+    (0x6d, 7),
+    (0x1e9, 9),
+    (0x63, 7),
+    (0x1e4, 9),
+    (0x6b, 7),
+    (0x13, 5),
+    (0x71, 7),
+    (0x1e3, 9),
+    (0x70, 7),
+    (0x1f3, 9),
+    (0x7fe, 11),
+    (0x1e7, 9),
+    (0x7f3, 11),
+    (0x1ef, 9),
+    (0x60, 7),
+    (0x1ee, 9),
+    (0x7f0, 11),
+    (0x1e2, 9),
+    (0x7fa, 11),
+    (0x3f3, 10),
+    (0x6a, 7),
+    (0x1e8, 9),
+    (0x75, 7),
+    (0x10, 5),
+    (0x73, 7),
+    (0x1f4, 9),
+    (0x6e, 7),
+    (0x3f7, 10),
+    (0x7f6, 11),
+    (0x1e0, 9),
+    (0x7f9, 11),
+    (0x3f2, 10),
+    (0x66, 7),
+    (0x1f5, 9),
+    (0x7ff, 11),
+    (0x1f7, 9),
+    (0x7f4, 11),
+];
 
-    // Binary search or iterative floor boost so tree depth fits inside `eff_max_depth - zero_prefix_len?`
-    // Note: with zero_sym taking prefix `0` of length `zlen`, the remaining symbols share `2^zlen - 1`
-    // subtrees (if zlen == 1, single subtree `1` of max depth `max_depth - 1`).
-    let mut lengths = vec![0u8; n];
-    if let Some((zsym, zlen)) = pin_zero {
-        lengths[zsym] = zlen;
-    }
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.3 (HCB 2, 81 entries, 4-tuple signed, LAV=1, max len 9).
+const HCB_2_TABLE: [(u32, u8); 81] = [
+    (0x1f3, 9),
+    (0x6f, 7),
+    (0x1fd, 9),
+    (0xeb, 8),
+    (0x23, 6),
+    (0xea, 8),
+    (0x1f7, 9),
+    (0xe8, 8),
+    (0x1fa, 9),
+    (0xf2, 8),
+    (0x2d, 6),
+    (0x70, 7),
+    (0x20, 6),
+    (0x6, 5),
+    (0x2b, 6),
+    (0x6e, 7),
+    (0x28, 6),
+    (0xe9, 8),
+    (0x1f9, 9),
+    (0x66, 7),
+    (0xf8, 8),
+    (0xe7, 8),
+    (0x1b, 6),
+    (0xf1, 8),
+    (0x1f4, 9),
+    (0x6b, 7),
+    (0x1f5, 9),
+    (0xec, 8),
+    (0x2a, 6),
+    (0x6c, 7),
+    (0x2c, 6),
+    (0xa, 5),
+    (0x27, 6),
+    (0x67, 7),
+    (0x1a, 6),
+    (0xf5, 8),
+    (0x24, 6),
+    (0x8, 5),
+    (0x1f, 6),
+    (0x9, 5),
+    (0x0, 3),
+    (0x7, 5),
+    (0x1d, 6),
+    (0xb, 5),
+    (0x30, 6),
+    (0xef, 8),
+    (0x1c, 6),
+    (0x64, 7),
+    (0x1e, 6),
+    (0xc, 5),
+    (0x29, 6),
+    (0xf3, 8),
+    (0x2f, 6),
+    (0xf0, 8),
+    (0x1fc, 9),
+    (0x71, 7),
+    (0x1f2, 9),
+    (0xf4, 8),
+    (0x21, 6),
+    (0xe6, 8),
+    (0xf7, 8),
+    (0x68, 7),
+    (0x1f8, 9),
+    (0xee, 8),
+    (0x22, 6),
+    (0x65, 7),
+    (0x31, 6),
+    (0x2, 4),
+    (0x26, 6),
+    (0xed, 8),
+    (0x25, 6),
+    (0x6a, 7),
+    (0x1fb, 9),
+    (0x72, 7),
+    (0x1fe, 9),
+    (0x69, 7),
+    (0x2e, 6),
+    (0xf6, 8),
+    (0x1ff, 9),
+    (0x6d, 7),
+    (0x1f6, 9),
+];
 
-    let sub_limit = if zero_prefix_len == 1 {
-        eff_max_depth.saturating_sub(1)
-    } else {
-        eff_max_depth
-    };
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.4 (HCB 3, 81 entries, 4-tuple unsigned, LAV=2, max len 16).
+const HCB_3_TABLE: [(u32, u8); 81] = [
+    (0x0, 1),
+    (0x9, 4),
+    (0xef, 8),
+    (0xb, 4),
+    (0x19, 5),
+    (0xf0, 8),
+    (0x1eb, 9),
+    (0x1e6, 9),
+    (0x3f2, 10),
+    (0xa, 4),
+    (0x35, 6),
+    (0x1ef, 9),
+    (0x34, 6),
+    (0x37, 6),
+    (0x1e9, 9),
+    (0x1ed, 9),
+    (0x1e7, 9),
+    (0x3f3, 10),
+    (0x1ee, 9),
+    (0x3ed, 10),
+    (0x1ffa, 13),
+    (0x1ec, 9),
+    (0x1f2, 9),
+    (0x7f9, 11),
+    (0x7f8, 11),
+    (0x3f8, 10),
+    (0xff8, 12),
+    (0x8, 4),
+    (0x38, 6),
+    (0x3f6, 10),
+    (0x36, 6),
+    (0x75, 7),
+    (0x3f1, 10),
+    (0x3eb, 10),
+    (0x3ec, 10),
+    (0xff4, 12),
+    (0x18, 5),
+    (0x76, 7),
+    (0x7f4, 11),
+    (0x39, 6),
+    (0x74, 7),
+    (0x3ef, 10),
+    (0x1f3, 9),
+    (0x1f4, 9),
+    (0x7f6, 11),
+    (0x1e8, 9),
+    (0x3ea, 10),
+    (0x1ffc, 13),
+    (0xf2, 8),
+    (0x1f1, 9),
+    (0xffb, 12),
+    (0x3f5, 10),
+    (0x7f3, 11),
+    (0xffc, 12),
+    (0xee, 8),
+    (0x3f7, 10),
+    (0x7ffe, 15),
+    (0x1f0, 9),
+    (0x7f5, 11),
+    (0x7ffd, 15),
+    (0x1ffb, 13),
+    (0x3ffa, 14),
+    (0xffff, 16),
+    (0xf1, 8),
+    (0x3f0, 10),
+    (0x3ffc, 14),
+    (0x1ea, 9),
+    (0x3ee, 10),
+    (0x3ffb, 14),
+    (0xff6, 12),
+    (0xffa, 12),
+    (0x7ffc, 15),
+    (0x7f2, 11),
+    (0xff5, 12),
+    (0xfffe, 16),
+    (0x3f4, 10),
+    (0x7f7, 11),
+    (0x7ffb, 15),
+    (0xff7, 12),
+    (0xff9, 12),
+    (0x7ffa, 15),
+];
 
-    type HuffBuildNode = (u64, usize, Option<(usize, usize)>);
-    // Adjust minimum weight floor until Huffman lengths fit within `sub_limit`.
-    let mut floor_shift = 0u32;
-    let sub_lengths = loop {
-        let m = items.len();
-        let floor_val = 1u64 << floor_shift;
-        let mut nodes: Vec<HuffBuildNode> = items
-            .iter()
-            .enumerate()
-            .map(|(idx, &(_, w))| (w.max(floor_val), idx, None))
-            .collect();
-        let mut active: Vec<usize> = (0..m).collect();
-        while active.len() > 1 {
-            active.sort_by_key(|&id| (nodes[id].0, nodes[id].1));
-            let a = active.remove(0);
-            let b = active.remove(0);
-            let new_id = nodes.len();
-            nodes.push((
-                nodes[a].0.saturating_add(nodes[b].0),
-                nodes[a].1.min(nodes[b].1),
-                Some((a, b)),
-            ));
-            active.push(new_id);
-        }
-        let mut lens = vec![0u8; m];
-        let mut stack = vec![(active[0], 0u8)];
-        let mut deepest = 0u8;
-        while let Some((id, d)) = stack.pop() {
-            if let Some((l, r)) = nodes[id].2 {
-                stack.push((l, d + 1));
-                stack.push((r, d + 1));
-            } else {
-                let actual_d = d.max(1) + if zero_prefix_len == 1 { 1 } else { 0 };
-                lens[id] = actual_d;
-                deepest = deepest.max(actual_d);
-            }
-        }
-        if deepest <= eff_max_depth || floor_shift >= 60 {
-            if zero_prefix_len > 1 {
-                // If zero_sym took `0..0` of length zlen, adjust other lengths using Kraft-valid canonical assignment
-                // by including zero_sym directly in the Kraft budget below.
-                break lens;
-            }
-            break lens;
-        }
-        floor_shift += 2;
-        for (_, w) in &mut items {
-            *w = (*w).max(1u64 << floor_shift);
-        }
-        let _ = sub_limit;
-    };
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.5 (HCB 4, 81 entries, 4-tuple unsigned, LAV=2, max len 12).
+const HCB_4_TABLE: [(u32, u8); 81] = [
+    (0x7, 4),
+    (0x16, 5),
+    (0xf6, 8),
+    (0x18, 5),
+    (0x8, 4),
+    (0xef, 8),
+    (0x1ef, 9),
+    (0xf3, 8),
+    (0x7f8, 11),
+    (0x19, 5),
+    (0x17, 5),
+    (0xed, 8),
+    (0x15, 5),
+    (0x1, 4),
+    (0xe2, 8),
+    (0xf0, 8),
+    (0x70, 7),
+    (0x3f0, 10),
+    (0x1ee, 9),
+    (0xf1, 8),
+    (0x7fa, 11),
+    (0xee, 8),
+    (0xe4, 8),
+    (0x3f2, 10),
+    (0x7f6, 11),
+    (0x3ef, 10),
+    (0x7fd, 11),
+    (0x5, 4),
+    (0x14, 5),
+    (0xf2, 8),
+    (0x9, 4),
+    (0x4, 4),
+    (0xe5, 8),
+    (0xf4, 8),
+    (0xe8, 8),
+    (0x3f4, 10),
+    (0x6, 4),
+    (0x2, 4),
+    (0xe7, 8),
+    (0x3, 4),
+    (0x0, 4),
+    (0x6b, 7),
+    (0xe3, 8),
+    (0x69, 7),
+    (0x1f3, 9),
+    (0xeb, 8),
+    (0xe6, 8),
+    (0x3f6, 10),
+    (0x6e, 7),
+    (0x6a, 7),
+    (0x1f4, 9),
+    (0x3ec, 10),
+    (0x1f0, 9),
+    (0x3f9, 10),
+    (0xf5, 8),
+    (0xec, 8),
+    (0x7fb, 11),
+    (0xea, 8),
+    (0x6f, 7),
+    (0x3f7, 10),
+    (0x7f9, 11),
+    (0x3f3, 10),
+    (0xfff, 12),
+    (0xe9, 8),
+    (0x6d, 7),
+    (0x3f8, 10),
+    (0x6c, 7),
+    (0x68, 7),
+    (0x1f5, 9),
+    (0x3ee, 10),
+    (0x1f2, 9),
+    (0x7f4, 11),
+    (0x7f7, 11),
+    (0x3f1, 10),
+    (0xffe, 12),
+    (0x3ed, 10),
+    (0x1f1, 9),
+    (0x7f5, 11),
+    (0x7fe, 11),
+    (0x3f5, 10),
+    (0x7fc, 11),
+];
 
-    if zero_prefix_len <= 1 {
-        for (pos, &(orig_idx, _)) in items.iter().enumerate() {
-            lengths[orig_idx] = sub_lengths[pos];
-        }
-    } else {
-        // Re-solve including zero_sym with a boosted weight so zero_sym gets exact `zero_prefix_len`,
-        // or pack canonical lengths so sum(2^(max_len - l)) == 2^max_len.
-        // Simpler: build canonical lengths on all `n` items with zero_sym weight boosted to achieve zlen.
-        let total_rest: u64 = items.iter().map(|&(_, w)| w).sum();
-        let target_w = total_rest / ((1u64 << zero_prefix_len) - 1).max(1);
-        let mut all_weights = weights.to_vec();
-        if let Some((zsym, _)) = pin_zero {
-            all_weights[zsym] = target_w.max(1);
-        }
-        let mut boost = 0u32;
-        loop {
-            let mut nodes: Vec<HuffBuildNode> = all_weights
-                .iter()
-                .enumerate()
-                .map(|(i, &w)| (w.max(1u64 << boost), i, None))
-                .collect();
-            let mut active: Vec<usize> = (0..n).collect();
-            while active.len() > 1 {
-                active.sort_by_key(|&id| (nodes[id].0, nodes[id].1));
-                let a = active.remove(0);
-                let b = active.remove(0);
-                let new_id = nodes.len();
-                nodes.push((
-                    nodes[a].0.saturating_add(nodes[b].0),
-                    nodes[a].1.min(nodes[b].1),
-                    Some((a, b)),
-                ));
-                active.push(new_id);
-            }
-            let mut lens = vec![0u8; n];
-            let mut stack = vec![(active[0], 0u8)];
-            let mut deepest = 0u8;
-            while let Some((id, d)) = stack.pop() {
-                if let Some((l, r)) = nodes[id].2 {
-                    stack.push((l, d + 1));
-                    stack.push((r, d + 1));
-                } else {
-                    lens[id] = d.max(1);
-                    deepest = deepest.max(lens[id]);
-                }
-            }
-            if deepest <= eff_max_depth || boost >= 60 {
-                lengths = lens;
-                break;
-            }
-            boost += 2;
-        }
-    }
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.6 (HCB 5, 81 entries, 2-tuple signed, LAV=4, max len 13).
+const HCB_5_TABLE: [(u32, u8); 81] = [
+    (0x1fff, 13),
+    (0xff7, 12),
+    (0x7f4, 11),
+    (0x7e8, 11),
+    (0x3f1, 10),
+    (0x7ee, 11),
+    (0x7f9, 11),
+    (0xff8, 12),
+    (0x1ffd, 13),
+    (0xffd, 12),
+    (0x7f1, 11),
+    (0x3e8, 10),
+    (0x1e8, 9),
+    (0xf0, 8),
+    (0x1ec, 9),
+    (0x3ee, 10),
+    (0x7f2, 11),
+    (0xffa, 12),
+    (0xff4, 12),
+    (0x3ef, 10),
+    (0x1f2, 9),
+    (0xe8, 8),
+    (0x70, 7),
+    (0xec, 8),
+    (0x1f0, 9),
+    (0x3ea, 10),
+    (0x7f3, 11),
+    (0x7eb, 11),
+    (0x1eb, 9),
+    (0xea, 8),
+    (0x1a, 5),
+    (0x8, 4),
+    (0x19, 5),
+    (0xee, 8),
+    (0x1ef, 9),
+    (0x7ed, 11),
+    (0x3f0, 10),
+    (0xf2, 8),
+    (0x73, 7),
+    (0xb, 4),
+    (0x0, 1),
+    (0xa, 4),
+    (0x71, 7),
+    (0xf3, 8),
+    (0x7e9, 11),
+    (0x7ef, 11),
+    (0x1ee, 9),
+    (0xef, 8),
+    (0x18, 5),
+    (0x9, 4),
+    (0x1b, 5),
+    (0xeb, 8),
+    (0x1e9, 9),
+    (0x7ec, 11),
+    (0x7f6, 11),
+    (0x3eb, 10),
+    (0x1f3, 9),
+    (0xed, 8),
+    (0x72, 7),
+    (0xe9, 8),
+    (0x1f1, 9),
+    (0x3ed, 10),
+    (0x7f7, 11),
+    (0xff6, 12),
+    (0x7f0, 11),
+    (0x3e9, 10),
+    (0x1ed, 9),
+    (0xf1, 8),
+    (0x1ea, 9),
+    (0x3ec, 10),
+    (0x7f8, 11),
+    (0xff9, 12),
+    (0x1ffc, 13),
+    (0xffc, 12),
+    (0xff5, 12),
+    (0x7ea, 11),
+    (0x3f3, 10),
+    (0x3f2, 10),
+    (0x7f5, 11),
+    (0xffb, 12),
+    (0x1ffe, 13),
+];
 
-    // Assign canonical MSB-first codewords ordered by (length, symbol_index).
-    let mut order: Vec<(u8, usize)> = lengths
-        .iter()
-        .enumerate()
-        .map(|(sym, &len)| (len, sym))
-        .collect();
-    order.sort();
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.7 (HCB 6, 81 entries, 2-tuple signed, LAV=4, max len 11).
+const HCB_6_TABLE: [(u32, u8); 81] = [
+    (0x7fe, 11),
+    (0x3fd, 10),
+    (0x1f1, 9),
+    (0x1eb, 9),
+    (0x1f4, 9),
+    (0x1ea, 9),
+    (0x1f0, 9),
+    (0x3fc, 10),
+    (0x7fd, 11),
+    (0x3f6, 10),
+    (0x1e5, 9),
+    (0xea, 8),
+    (0x6c, 7),
+    (0x71, 7),
+    (0x68, 7),
+    (0xf0, 8),
+    (0x1e6, 9),
+    (0x3f7, 10),
+    (0x1f3, 9),
+    (0xef, 8),
+    (0x32, 6),
+    (0x27, 6),
+    (0x28, 6),
+    (0x26, 6),
+    (0x31, 6),
+    (0xeb, 8),
+    (0x1f7, 9),
+    (0x1e8, 9),
+    (0x6f, 7),
+    (0x2e, 6),
+    (0x8, 4),
+    (0x4, 4),
+    (0x6, 4),
+    (0x29, 6),
+    (0x6b, 7),
+    (0x1ee, 9),
+    (0x1ef, 9),
+    (0x72, 7),
+    (0x2d, 6),
+    (0x2, 4),
+    (0x0, 4),
+    (0x3, 4),
+    (0x2f, 6),
+    (0x73, 7),
+    (0x1fa, 9),
+    (0x1e7, 9),
+    (0x6e, 7),
+    (0x2b, 6),
+    (0x7, 4),
+    (0x1, 4),
+    (0x5, 4),
+    (0x2c, 6),
+    (0x6d, 7),
+    (0x1ec, 9),
+    (0x1f9, 9),
+    (0xee, 8),
+    (0x30, 6),
+    (0x24, 6),
+    (0x2a, 6),
+    (0x25, 6),
+    (0x33, 6),
+    (0xec, 8),
+    (0x1f2, 9),
+    (0x3f8, 10),
+    (0x1e4, 9),
+    (0xed, 8),
+    (0x6a, 7),
+    (0x70, 7),
+    (0x69, 7),
+    (0x74, 7),
+    (0xf1, 8),
+    (0x3fa, 10),
+    (0x7ff, 11),
+    (0x3f9, 10),
+    (0x1f6, 9),
+    (0x1ed, 9),
+    (0x1f8, 9),
+    (0x1e9, 9),
+    (0x1f5, 9),
+    (0x3fb, 10),
+    (0x7fc, 11),
+];
 
-    let mut codewords = vec![(0u32, 0u8); n];
-    let mut code = 0u32;
-    let mut prev_len = 0u8;
-    for (len, sym) in order {
-        if prev_len > 0 {
-            code = (code + 1) << (len - prev_len);
-        }
-        codewords[sym] = (code, len);
-        prev_len = len;
-    }
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.8 (HCB 7, 64 entries, 2-tuple unsigned, LAV=7, max len 12).
+const HCB_7_TABLE: [(u32, u8); 64] = [
+    (0x0, 1),
+    (0x5, 3),
+    (0x37, 6),
+    (0x74, 7),
+    (0xf2, 8),
+    (0x1eb, 9),
+    (0x3ed, 10),
+    (0x7f7, 11),
+    (0x4, 3),
+    (0xc, 4),
+    (0x35, 6),
+    (0x71, 7),
+    (0xec, 8),
+    (0xee, 8),
+    (0x1ee, 9),
+    (0x1f5, 9),
+    (0x36, 6),
+    (0x34, 6),
+    (0x72, 7),
+    (0xea, 8),
+    (0xf1, 8),
+    (0x1e9, 9),
+    (0x1f3, 9),
+    (0x3f5, 10),
+    (0x73, 7),
+    (0x70, 7),
+    (0xeb, 8),
+    (0xf0, 8),
+    (0x1f1, 9),
+    (0x1f0, 9),
+    (0x3ec, 10),
+    (0x3fa, 10),
+    (0xf3, 8),
+    (0xed, 8),
+    (0x1e8, 9),
+    (0x1ef, 9),
+    (0x3ef, 10),
+    (0x3f1, 10),
+    (0x3f9, 10),
+    (0x7fb, 11),
+    (0x1ed, 9),
+    (0xef, 8),
+    (0x1ea, 9),
+    (0x1f2, 9),
+    (0x3f3, 10),
+    (0x3f8, 10),
+    (0x7f9, 11),
+    (0x7fc, 11),
+    (0x3ee, 10),
+    (0x1ec, 9),
+    (0x1f4, 9),
+    (0x3f4, 10),
+    (0x3f7, 10),
+    (0x7f8, 11),
+    (0xffd, 12),
+    (0xffe, 12),
+    (0x7f6, 11),
+    (0x3f0, 10),
+    (0x3f2, 10),
+    (0x3f6, 10),
+    (0x7fa, 11),
+    (0x7fd, 11),
+    (0xffc, 12),
+    (0xfff, 12),
+];
 
-    AacHuffmanTable::from_codewords(&codewords)
-}
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.9 (HCB 8, 64 entries, 2-tuple unsigned, LAV=7, max len 10).
+const HCB_8_TABLE: [(u32, u8); 64] = [
+    (0xe, 5),
+    (0x5, 4),
+    (0x10, 5),
+    (0x30, 6),
+    (0x6f, 7),
+    (0xf1, 8),
+    (0x1fa, 9),
+    (0x3fe, 10),
+    (0x3, 4),
+    (0x0, 3),
+    (0x4, 4),
+    (0x12, 5),
+    (0x2c, 6),
+    (0x6a, 7),
+    (0x75, 7),
+    (0xf8, 8),
+    (0xf, 5),
+    (0x2, 4),
+    (0x6, 4),
+    (0x14, 5),
+    (0x2e, 6),
+    (0x69, 7),
+    (0x72, 7),
+    (0xf5, 8),
+    (0x2f, 6),
+    (0x11, 5),
+    (0x13, 5),
+    (0x2a, 6),
+    (0x32, 6),
+    (0x6c, 7),
+    (0xec, 8),
+    (0xfa, 8),
+    (0x71, 7),
+    (0x2b, 6),
+    (0x2d, 6),
+    (0x31, 6),
+    (0x6d, 7),
+    (0x70, 7),
+    (0xf2, 8),
+    (0x1f9, 9),
+    (0xef, 8),
+    (0x68, 7),
+    (0x33, 6),
+    (0x6b, 7),
+    (0x6e, 7),
+    (0xee, 8),
+    (0xf9, 8),
+    (0x3fc, 10),
+    (0x1f8, 9),
+    (0x74, 7),
+    (0x73, 7),
+    (0xed, 8),
+    (0xf0, 8),
+    (0xf6, 8),
+    (0x1f6, 9),
+    (0x1fd, 9),
+    (0x3fd, 10),
+    (0xf3, 8),
+    (0xf4, 8),
+    (0xf7, 8),
+    (0x1f7, 9),
+    (0x1fb, 9),
+    (0x1fc, 9),
+    (0x3ff, 10),
+];
+
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.10 (HCB 9, 169 entries, 2-tuple unsigned, LAV=12, max len 15).
+const HCB_9_TABLE: [(u32, u8); 169] = [
+    (0x0, 1),
+    (0x5, 3),
+    (0x37, 6),
+    (0xe7, 8),
+    (0x1de, 9),
+    (0x3ce, 10),
+    (0x3d9, 10),
+    (0x7c8, 11),
+    (0x7cd, 11),
+    (0xfc8, 12),
+    (0xfdd, 12),
+    (0x1fe4, 13),
+    (0x1fec, 13),
+    (0x4, 3),
+    (0xc, 4),
+    (0x35, 6),
+    (0x72, 7),
+    (0xea, 8),
+    (0xed, 8),
+    (0x1e2, 9),
+    (0x3d1, 10),
+    (0x3d3, 10),
+    (0x3e0, 10),
+    (0x7d8, 11),
+    (0xfcf, 12),
+    (0xfd5, 12),
+    (0x36, 6),
+    (0x34, 6),
+    (0x71, 7),
+    (0xe8, 8),
+    (0xec, 8),
+    (0x1e1, 9),
+    (0x3cf, 10),
+    (0x3dd, 10),
+    (0x3db, 10),
+    (0x7d0, 11),
+    (0xfc7, 12),
+    (0xfd4, 12),
+    (0xfe4, 12),
+    (0xe6, 8),
+    (0x70, 7),
+    (0xe9, 8),
+    (0x1dd, 9),
+    (0x1e3, 9),
+    (0x3d2, 10),
+    (0x3dc, 10),
+    (0x7cc, 11),
+    (0x7ca, 11),
+    (0x7de, 11),
+    (0xfd8, 12),
+    (0xfea, 12),
+    (0x1fdb, 13),
+    (0x1df, 9),
+    (0xeb, 8),
+    (0x1dc, 9),
+    (0x1e6, 9),
+    (0x3d5, 10),
+    (0x3de, 10),
+    (0x7cb, 11),
+    (0x7dd, 11),
+    (0x7dc, 11),
+    (0xfcd, 12),
+    (0xfe2, 12),
+    (0xfe7, 12),
+    (0x1fe1, 13),
+    (0x3d0, 10),
+    (0x1e0, 9),
+    (0x1e4, 9),
+    (0x3d6, 10),
+    (0x7c5, 11),
+    (0x7d1, 11),
+    (0x7db, 11),
+    (0xfd2, 12),
+    (0x7e0, 11),
+    (0xfd9, 12),
+    (0xfeb, 12),
+    (0x1fe3, 13),
+    (0x1fe9, 13),
+    (0x7c4, 11),
+    (0x1e5, 9),
+    (0x3d7, 10),
+    (0x7c6, 11),
+    (0x7cf, 11),
+    (0x7da, 11),
+    (0xfcb, 12),
+    (0xfda, 12),
+    (0xfe3, 12),
+    (0xfe9, 12),
+    (0x1fe6, 13),
+    (0x1ff3, 13),
+    (0x1ff7, 13),
+    (0x7d3, 11),
+    (0x3d8, 10),
+    (0x3e1, 10),
+    (0x7d4, 11),
+    (0x7d9, 11),
+    (0xfd3, 12),
+    (0xfde, 12),
+    (0x1fdd, 13),
+    (0x1fd9, 13),
+    (0x1fe2, 13),
+    (0x1fea, 13),
+    (0x1ff1, 13),
+    (0x1ff6, 13),
+    (0x7d2, 11),
+    (0x3d4, 10),
+    (0x3da, 10),
+    (0x7c7, 11),
+    (0x7d7, 11),
+    (0x7e2, 11),
+    (0xfce, 12),
+    (0xfdb, 12),
+    (0x1fd8, 13),
+    (0x1fee, 13),
+    (0x3ff0, 14),
+    (0x1ff4, 13),
+    (0x3ff2, 14),
+    (0x7e1, 11),
+    (0x3df, 10),
+    (0x7c9, 11),
+    (0x7d6, 11),
+    (0xfca, 12),
+    (0xfd0, 12),
+    (0xfe5, 12),
+    (0xfe6, 12),
+    (0x1feb, 13),
+    (0x1fef, 13),
+    (0x3ff3, 14),
+    (0x3ff4, 14),
+    (0x3ff5, 14),
+    (0xfe0, 12),
+    (0x7ce, 11),
+    (0x7d5, 11),
+    (0xfc6, 12),
+    (0xfd1, 12),
+    (0xfe1, 12),
+    (0x1fe0, 13),
+    (0x1fe8, 13),
+    (0x1ff0, 13),
+    (0x3ff1, 14),
+    (0x3ff8, 14),
+    (0x3ff6, 14),
+    (0x7ffc, 15),
+    (0xfe8, 12),
+    (0x7df, 11),
+    (0xfc9, 12),
+    (0xfd7, 12),
+    (0xfdc, 12),
+    (0x1fdc, 13),
+    (0x1fdf, 13),
+    (0x1fed, 13),
+    (0x1ff5, 13),
+    (0x3ff9, 14),
+    (0x3ffb, 14),
+    (0x7ffd, 15),
+    (0x7ffe, 15),
+    (0x1fe7, 13),
+    (0xfcc, 12),
+    (0xfd6, 12),
+    (0xfdf, 12),
+    (0x1fde, 13),
+    (0x1fda, 13),
+    (0x1fe5, 13),
+    (0x1ff2, 13),
+    (0x3ffa, 14),
+    (0x3ff7, 14),
+    (0x3ffc, 14),
+    (0x3ffd, 14),
+    (0x7fff, 15),
+];
+
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.11 (HCB 10, 169 entries, 2-tuple unsigned, LAV=12, max len 12).
+const HCB_10_TABLE: [(u32, u8); 169] = [
+    (0x22, 6),
+    (0x8, 5),
+    (0x1d, 6),
+    (0x26, 6),
+    (0x5f, 7),
+    (0xd3, 8),
+    (0x1cf, 9),
+    (0x3d0, 10),
+    (0x3d7, 10),
+    (0x3ed, 10),
+    (0x7f0, 11),
+    (0x7f6, 11),
+    (0xffd, 12),
+    (0x7, 5),
+    (0x0, 4),
+    (0x1, 4),
+    (0x9, 5),
+    (0x20, 6),
+    (0x54, 7),
+    (0x60, 7),
+    (0xd5, 8),
+    (0xdc, 8),
+    (0x1d4, 9),
+    (0x3cd, 10),
+    (0x3de, 10),
+    (0x7e7, 11),
+    (0x1c, 6),
+    (0x2, 4),
+    (0x6, 5),
+    (0xc, 5),
+    (0x1e, 6),
+    (0x28, 6),
+    (0x5b, 7),
+    (0xcd, 8),
+    (0xd9, 8),
+    (0x1ce, 9),
+    (0x1dc, 9),
+    (0x3d9, 10),
+    (0x3f1, 10),
+    (0x25, 6),
+    (0xb, 5),
+    (0xa, 5),
+    (0xd, 5),
+    (0x24, 6),
+    (0x57, 7),
+    (0x61, 7),
+    (0xcc, 8),
+    (0xdd, 8),
+    (0x1cc, 9),
+    (0x1de, 9),
+    (0x3d3, 10),
+    (0x3e7, 10),
+    (0x5d, 7),
+    (0x21, 6),
+    (0x1f, 6),
+    (0x23, 6),
+    (0x27, 6),
+    (0x59, 7),
+    (0x64, 7),
+    (0xd8, 8),
+    (0xdf, 8),
+    (0x1d2, 9),
+    (0x1e2, 9),
+    (0x3dd, 10),
+    (0x3ee, 10),
+    (0xd1, 8),
+    (0x55, 7),
+    (0x29, 6),
+    (0x56, 7),
+    (0x58, 7),
+    (0x62, 7),
+    (0xce, 8),
+    (0xe0, 8),
+    (0xe2, 8),
+    (0x1da, 9),
+    (0x3d4, 10),
+    (0x3e3, 10),
+    (0x7eb, 11),
+    (0x1c9, 9),
+    (0x5e, 7),
+    (0x5a, 7),
+    (0x5c, 7),
+    (0x63, 7),
+    (0xca, 8),
+    (0xda, 8),
+    (0x1c7, 9),
+    (0x1ca, 9),
+    (0x1e0, 9),
+    (0x3db, 10),
+    (0x3e8, 10),
+    (0x7ec, 11),
+    (0x1e3, 9),
+    (0xd2, 8),
+    (0xcb, 8),
+    (0xd0, 8),
+    (0xd7, 8),
+    (0xdb, 8),
+    (0x1c6, 9),
+    (0x1d5, 9),
+    (0x1d8, 9),
+    (0x3ca, 10),
+    (0x3da, 10),
+    (0x7ea, 11),
+    (0x7f1, 11),
+    (0x1e1, 9),
+    (0xd4, 8),
+    (0xcf, 8),
+    (0xd6, 8),
+    (0xde, 8),
+    (0xe1, 8),
+    (0x1d0, 9),
+    (0x1d6, 9),
+    (0x3d1, 10),
+    (0x3d5, 10),
+    (0x3f2, 10),
+    (0x7ee, 11),
+    (0x7fb, 11),
+    (0x3e9, 10),
+    (0x1cd, 9),
+    (0x1c8, 9),
+    (0x1cb, 9),
+    (0x1d1, 9),
+    (0x1d7, 9),
+    (0x1df, 9),
+    (0x3cf, 10),
+    (0x3e0, 10),
+    (0x3ef, 10),
+    (0x7e6, 11),
+    (0x7f8, 11),
+    (0xffa, 12),
+    (0x3eb, 10),
+    (0x1dd, 9),
+    (0x1d3, 9),
+    (0x1d9, 9),
+    (0x1db, 9),
+    (0x3d2, 10),
+    (0x3cc, 10),
+    (0x3dc, 10),
+    (0x3ea, 10),
+    (0x7ed, 11),
+    (0x7f3, 11),
+    (0x7f9, 11),
+    (0xff9, 12),
+    (0x7f2, 11),
+    (0x3ce, 10),
+    (0x1e4, 9),
+    (0x3cb, 10),
+    (0x3d8, 10),
+    (0x3d6, 10),
+    (0x3e2, 10),
+    (0x3e5, 10),
+    (0x7e8, 11),
+    (0x7f4, 11),
+    (0x7f5, 11),
+    (0x7f7, 11),
+    (0xffb, 12),
+    (0x7fa, 11),
+    (0x3ec, 10),
+    (0x3df, 10),
+    (0x3e1, 10),
+    (0x3e4, 10),
+    (0x3e6, 10),
+    (0x3f0, 10),
+    (0x7e9, 11),
+    (0x7ef, 11),
+    (0xff8, 12),
+    (0xffe, 12),
+    (0xffc, 12),
+    (0xfff, 12),
+];
+
+/// ISO/IEC 14496-3 Subpart 4 Annex A, Table A.12 (HCB 11, 289 entries, 2-tuple unsigned, LAV=16 + escape, max len 12).
+const HCB_11_TABLE: [(u32, u8); 289] = [
+    (0x0, 4),
+    (0x6, 5),
+    (0x19, 6),
+    (0x3d, 7),
+    (0x9c, 8),
+    (0xc6, 8),
+    (0x1a7, 9),
+    (0x390, 10),
+    (0x3c2, 10),
+    (0x3df, 10),
+    (0x7e6, 11),
+    (0x7f3, 11),
+    (0xffb, 12),
+    (0x7ec, 11),
+    (0xffa, 12),
+    (0xffe, 12),
+    (0x38e, 10),
+    (0x5, 5),
+    (0x1, 4),
+    (0x8, 5),
+    (0x14, 6),
+    (0x37, 7),
+    (0x42, 7),
+    (0x92, 8),
+    (0xaf, 8),
+    (0x191, 9),
+    (0x1a5, 9),
+    (0x1b5, 9),
+    (0x39e, 10),
+    (0x3c0, 10),
+    (0x3a2, 10),
+    (0x3cd, 10),
+    (0x7d6, 11),
+    (0xae, 8),
+    (0x17, 6),
+    (0x7, 5),
+    (0x9, 5),
+    (0x18, 6),
+    (0x39, 7),
+    (0x40, 7),
+    (0x8e, 8),
+    (0xa3, 8),
+    (0xb8, 8),
+    (0x199, 9),
+    (0x1ac, 9),
+    (0x1c1, 9),
+    (0x3b1, 10),
+    (0x396, 10),
+    (0x3be, 10),
+    (0x3ca, 10),
+    (0x9d, 8),
+    (0x3c, 7),
+    (0x15, 6),
+    (0x16, 6),
+    (0x1a, 6),
+    (0x3b, 7),
+    (0x44, 7),
+    (0x91, 8),
+    (0xa5, 8),
+    (0xbe, 8),
+    (0x196, 9),
+    (0x1ae, 9),
+    (0x1b9, 9),
+    (0x3a1, 10),
+    (0x391, 10),
+    (0x3a5, 10),
+    (0x3d5, 10),
+    (0x94, 8),
+    (0x9a, 8),
+    (0x36, 7),
+    (0x38, 7),
+    (0x3a, 7),
+    (0x41, 7),
+    (0x8c, 8),
+    (0x9b, 8),
+    (0xb0, 8),
+    (0xc3, 8),
+    (0x19e, 9),
+    (0x1ab, 9),
+    (0x1bc, 9),
+    (0x39f, 10),
+    (0x38f, 10),
+    (0x3a9, 10),
+    (0x3cf, 10),
+    (0x93, 8),
+    (0xbf, 8),
+    (0x3e, 7),
+    (0x3f, 7),
+    (0x43, 7),
+    (0x45, 7),
+    (0x9e, 8),
+    (0xa7, 8),
+    (0xb9, 8),
+    (0x194, 9),
+    (0x1a2, 9),
+    (0x1ba, 9),
+    (0x1c3, 9),
+    (0x3a6, 10),
+    (0x3a7, 10),
+    (0x3bb, 10),
+    (0x3d4, 10),
+    (0x9f, 8),
+    (0x1a0, 9),
+    (0x8f, 8),
+    (0x8d, 8),
+    (0x90, 8),
+    (0x98, 8),
+    (0xa6, 8),
+    (0xb6, 8),
+    (0xc4, 8),
+    (0x19f, 9),
+    (0x1af, 9),
+    (0x1bf, 9),
+    (0x399, 10),
+    (0x3bf, 10),
+    (0x3b4, 10),
+    (0x3c9, 10),
+    (0x3e7, 10),
+    (0xa8, 8),
+    (0x1b6, 9),
+    (0xab, 8),
+    (0xa4, 8),
+    (0xaa, 8),
+    (0xb2, 8),
+    (0xc2, 8),
+    (0xc5, 8),
+    (0x198, 9),
+    (0x1a4, 9),
+    (0x1b8, 9),
+    (0x38c, 10),
+    (0x3a4, 10),
+    (0x3c4, 10),
+    (0x3c6, 10),
+    (0x3dd, 10),
+    (0x3e8, 10),
+    (0xad, 8),
+    (0x3af, 10),
+    (0x192, 9),
+    (0xbd, 8),
+    (0xbc, 8),
+    (0x18e, 9),
+    (0x197, 9),
+    (0x19a, 9),
+    (0x1a3, 9),
+    (0x1b1, 9),
+    (0x38d, 10),
+    (0x398, 10),
+    (0x3b7, 10),
+    (0x3d3, 10),
+    (0x3d1, 10),
+    (0x3db, 10),
+    (0x7dd, 11),
+    (0xb4, 8),
+    (0x3de, 10),
+    (0x1a9, 9),
+    (0x19b, 9),
+    (0x19c, 9),
+    (0x1a1, 9),
+    (0x1aa, 9),
+    (0x1ad, 9),
+    (0x1b3, 9),
+    (0x38b, 10),
+    (0x3b2, 10),
+    (0x3b8, 10),
+    (0x3ce, 10),
+    (0x3e1, 10),
+    (0x3e0, 10),
+    (0x7d2, 11),
+    (0x7e5, 11),
+    (0xb7, 8),
+    (0x7e3, 11),
+    (0x1bb, 9),
+    (0x1a8, 9),
+    (0x1a6, 9),
+    (0x1b0, 9),
+    (0x1b2, 9),
+    (0x1b7, 9),
+    (0x39b, 10),
+    (0x39a, 10),
+    (0x3ba, 10),
+    (0x3b5, 10),
+    (0x3d6, 10),
+    (0x7d7, 11),
+    (0x3e4, 10),
+    (0x7d8, 11),
+    (0x7ea, 11),
+    (0xba, 8),
+    (0x7e8, 11),
+    (0x3a0, 10),
+    (0x1bd, 9),
+    (0x1b4, 9),
+    (0x38a, 10),
+    (0x1c4, 9),
+    (0x392, 10),
+    (0x3aa, 10),
+    (0x3b0, 10),
+    (0x3bc, 10),
+    (0x3d7, 10),
+    (0x7d4, 11),
+    (0x7dc, 11),
+    (0x7db, 11),
+    (0x7d5, 11),
+    (0x7f0, 11),
+    (0xc1, 8),
+    (0x7fb, 11),
+    (0x3c8, 10),
+    (0x3a3, 10),
+    (0x395, 10),
+    (0x39d, 10),
+    (0x3ac, 10),
+    (0x3ae, 10),
+    (0x3c5, 10),
+    (0x3d8, 10),
+    (0x3e2, 10),
+    (0x3e6, 10),
+    (0x7e4, 11),
+    (0x7e7, 11),
+    (0x7e0, 11),
+    (0x7e9, 11),
+    (0x7f7, 11),
+    (0x190, 9),
+    (0x7f2, 11),
+    (0x393, 10),
+    (0x1be, 9),
+    (0x1c0, 9),
+    (0x394, 10),
+    (0x397, 10),
+    (0x3ad, 10),
+    (0x3c3, 10),
+    (0x3c1, 10),
+    (0x3d2, 10),
+    (0x7da, 11),
+    (0x7d9, 11),
+    (0x7df, 11),
+    (0x7eb, 11),
+    (0x7f4, 11),
+    (0x7fa, 11),
+    (0x195, 9),
+    (0x7f8, 11),
+    (0x3bd, 10),
+    (0x39c, 10),
+    (0x3ab, 10),
+    (0x3a8, 10),
+    (0x3b3, 10),
+    (0x3b9, 10),
+    (0x3d0, 10),
+    (0x3e3, 10),
+    (0x3e5, 10),
+    (0x7e2, 11),
+    (0x7de, 11),
+    (0x7ed, 11),
+    (0x7f1, 11),
+    (0x7f9, 11),
+    (0x7fc, 11),
+    (0x193, 9),
+    (0xffd, 12),
+    (0x3dc, 10),
+    (0x3b6, 10),
+    (0x3c7, 10),
+    (0x3cc, 10),
+    (0x3cb, 10),
+    (0x3d9, 10),
+    (0x3da, 10),
+    (0x7d3, 11),
+    (0x7e1, 11),
+    (0x7ee, 11),
+    (0x7ef, 11),
+    (0x7f5, 11),
+    (0x7f6, 11),
+    (0xffc, 12),
+    (0xfff, 12),
+    (0x19d, 9),
+    (0x1c2, 9),
+    (0xb5, 8),
+    (0xa1, 8),
+    (0x96, 8),
+    (0x97, 8),
+    (0x95, 8),
+    (0x99, 8),
+    (0xa0, 8),
+    (0xa2, 8),
+    (0xac, 8),
+    (0xa9, 8),
+    (0xb1, 8),
+    (0xb3, 8),
+    (0xbb, 8),
+    (0xc0, 8),
+    (0x18f, 9),
+    (0x4, 5),
+];
 
 #[derive(Debug)]
 struct AacCodebooks {
@@ -1225,81 +2471,21 @@ struct AacCodebooks {
 
 fn aac_codebooks() -> &'static AacCodebooks {
     static BOOKS: OnceLock<AacCodebooks> = OnceLock::new();
-    BOOKS.get_or_init(|| {
-        // HCB_SF: 121 entries (-60..=+60), max_len = 19, diff=0 (idx 60) pinned to len 1 (0x0).
-        let sf_weights: Vec<u64> = (0..121usize)
-            .map(|i| {
-                let d = i.abs_diff(60) as u32;
-                let shift = (d * 2).min(56);
-                1u64 << (58 - shift)
-            })
-            .collect();
-        let hcb_sf = build_canonical_aac_codebook(&sf_weights, 19, Some((60, 1)));
-
-        // Helper for 4-tuple codebooks (HCB 1..4) and 2-tuple codebooks (HCB 5..11).
-        let build_quad = |signed: bool, lav: i32, decay: u32, max_len: u8, zero_len: Option<u8>| {
-            let base = if signed { 2 * lav + 1 } else { lav + 1 };
-            let off = if signed { lav } else { 0 };
-            let total = (base * base * base * base) as usize;
-            let mut weights = Vec::with_capacity(total);
-            for w in 0..base {
-                for x in 0..base {
-                    for y in 0..base {
-                        for z in 0..base {
-                            let l1 = ((w - off).abs()
-                                + (x - off).abs()
-                                + (y - off).abs()
-                                + (z - off).abs()) as u32;
-                            let shift = (l1 * decay).min(56);
-                            weights.push(1u64 << (58 - shift));
-                        }
-                    }
-                }
-            }
-            let zero_sym = if signed {
-                ((off * base * base * base) + (off * base * base) + (off * base) + off) as usize
-            } else {
-                0
-            };
-            build_canonical_aac_codebook(&weights, max_len, zero_len.map(|zl| (zero_sym, zl)))
-        };
-
-        let build_pair = |signed: bool, lav: i32, decay: u32, max_len: u8, zero_len: Option<u8>| {
-            let base = if signed { 2 * lav + 1 } else { lav + 1 };
-            let off = if signed { lav } else { 0 };
-            let total = (base * base) as usize;
-            let mut weights = Vec::with_capacity(total);
-            for y in 0..base {
-                for z in 0..base {
-                    let l1 = ((y - off).abs() + (z - off).abs()) as u32;
-                    let shift = (l1 * decay).min(56);
-                    weights.push(1u64 << (58 - shift));
-                }
-            }
-            let zero_sym = if signed {
-                (off * base + off) as usize
-            } else {
-                0
-            };
-            build_canonical_aac_codebook(&weights, max_len, zero_len.map(|zl| (zero_sym, zl)))
-        };
-
-        AacCodebooks {
-            hcb_sf,
-            hcb: [
-                build_quad(true, 1, 3, 11, Some(1)),   // HCB 1
-                build_quad(true, 1, 2, 9, Some(3)),    // HCB 2
-                build_quad(false, 2, 3, 16, Some(1)),  // HCB 3
-                build_quad(false, 2, 2, 12, None),     // HCB 4
-                build_pair(true, 4, 2, 13, Some(1)),   // HCB 5
-                build_pair(true, 4, 1, 11, None),      // HCB 6
-                build_pair(false, 7, 2, 12, Some(1)),  // HCB 7
-                build_pair(false, 7, 1, 10, Some(2)),  // HCB 8
-                build_pair(false, 12, 2, 15, Some(1)), // HCB 9
-                build_pair(false, 12, 1, 13, None),    // HCB 10
-                build_pair(false, 16, 1, 12, Some(4)), // HCB 11
-            ],
-        }
+    BOOKS.get_or_init(|| AacCodebooks {
+        hcb_sf: AacHuffmanTable::from_codewords(&HCB_SF_TABLE),
+        hcb: [
+            AacHuffmanTable::from_codewords(&HCB_1_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_2_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_3_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_4_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_5_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_6_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_7_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_8_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_9_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_10_TABLE),
+            AacHuffmanTable::from_codewords(&HCB_11_TABLE),
+        ],
     })
 }
 
@@ -2885,22 +4071,95 @@ pub(crate) mod tests {
             }
         }
 
-        // Verify Kraft-McMillan == 1.0 and round-trip decode for HCB_SF and all HCB 1..=11.
+        // Verify exact ISO/IEC 14496-3 Annex A table sizes, max lengths, Kraft sum == 1.0,
+        // zero duplicate/prefix collisions, and normative codeword spot-checks.
         let books = aac_codebooks();
-        let verify_kraft = |name: &str, tbl: &AacHuffmanTable| {
-            let max_l = u32::from(tbl.max_len);
-            let mut sum = 0u128;
-            for &(cw, len) in &tbl.codewords {
-                assert!(len >= 1 && len <= tbl.max_len, "{name} bad len {len}");
-                assert!(cw < (1u32 << len), "{name} cw overflow");
-                sum += 1u128 << (max_l - u32::from(len));
-            }
-            assert_eq!(sum, 1u128 << max_l, "{name} Kraft sum mismatch");
-        };
-        verify_kraft("HCB_SF", &books.hcb_sf);
-        for (idx, tbl) in books.hcb.iter().enumerate() {
-            verify_kraft(&format!("HCB_{}", idx + 1), tbl);
+        let verify_table =
+            |name: &str, tbl: &AacHuffmanTable, expected_len: usize, expected_max: u8| {
+                assert_eq!(tbl.codewords.len(), expected_len, "{name} entry count");
+                assert_eq!(tbl.max_len, expected_max, "{name} max length");
+                let max_l = u32::from(tbl.max_len);
+                let mut sum = 0u64;
+                // Trie walk checks duplicate and prefix-colliding codewords directly.
+                #[derive(Default)]
+                struct TrieNode {
+                    leaf: Option<usize>,
+                    next: [Option<usize>; 2],
+                }
+                let mut trie = vec![TrieNode::default()];
+                for (sym, &(cw, len)) in tbl.codewords.iter().enumerate() {
+                    assert!(len >= 1 && len <= tbl.max_len, "{name} bad len {len}");
+                    assert!(cw < (1u32 << len), "{name} cw overflow");
+                    sum += 1u64 << (max_l - u32::from(len));
+                    let mut cur = 0usize;
+                    for bit_idx in (0..len).rev() {
+                        assert!(
+                            trie[cur].leaf.is_none(),
+                            "{name} prefix collision at sym={sym}"
+                        );
+                        let b = ((cw >> bit_idx) & 1) as usize;
+                        if let Some(child) = trie[cur].next[b] {
+                            cur = child;
+                        } else {
+                            let child = trie.len();
+                            trie.push(TrieNode::default());
+                            trie[cur].next[b] = Some(child);
+                            cur = child;
+                        }
+                    }
+                    assert!(
+                        trie[cur].leaf.is_none(),
+                        "{name} duplicate codeword at sym={sym}"
+                    );
+                    assert!(
+                        trie[cur].next[0].is_none() && trie[cur].next[1].is_none(),
+                        "{name} prefix collision (internal) at sym={sym}"
+                    );
+                    trie[cur].leaf = Some(sym);
+                }
+                assert_eq!(sum, 1u64 << max_l, "{name} Kraft sum mismatch");
+            };
+        verify_table("HCB_SF", &books.hcb_sf, 121, 19);
+        let expected_shapes: [(usize, u8); 11] = [
+            (81, 11),  // HCB 1
+            (81, 9),   // HCB 2
+            (81, 16),  // HCB 3
+            (81, 12),  // HCB 4
+            (81, 13),  // HCB 5
+            (81, 11),  // HCB 6
+            (64, 12),  // HCB 7
+            (64, 10),  // HCB 8
+            (169, 15), // HCB 9
+            (169, 12), // HCB 10
+            (289, 12), // HCB 11
+        ];
+        for (idx, (tbl, &(cnt, mx))) in books.hcb.iter().zip(expected_shapes.iter()).enumerate() {
+            verify_table(&format!("HCB_{}", idx + 1), tbl, cnt, mx);
         }
+
+        // Normative ISO/IEC 14496-3 Tables A.1-A.12 spot-checks (codeword, bit_len).
+        assert_eq!(books.hcb_sf.codewords[0], (0x3ffe8, 18)); // delta -60
+        assert_eq!(books.hcb_sf.codewords[58], (0b1011, 4)); // delta -2
+        assert_eq!(books.hcb_sf.codewords[59], (0b100, 3)); // delta -1
+        assert_eq!(books.hcb_sf.codewords[60], (0b0, 1)); // delta  0
+        assert_eq!(books.hcb_sf.codewords[61], (0b1010, 4)); // delta +1
+        assert_eq!(books.hcb_sf.codewords[62], (0b1100, 4)); // delta +2
+        assert_eq!(books.hcb_sf.codewords[120], (0x7fff3, 19)); // delta +60
+        assert_eq!(books.hcb[0].codewords[40], (0b0, 1)); // HCB 1 (0,0,0,0)
+        assert_eq!(books.hcb[2].codewords[0], (0b0, 1)); // HCB 3 (0,0,0,0)
+        assert_eq!(books.hcb[4].codewords[40], (0b0, 1)); // HCB 5 (0,0)
+        assert_eq!(books.hcb[6].codewords[0], (0b0, 1)); // HCB 7 (0,0)
+        assert_eq!(books.hcb[7].codewords[0], (0b01110, 5)); // HCB 8 (0,0)
+        assert_eq!(books.hcb[7].codewords[9], (0b000, 3)); // HCB 8 (1,1)
+        assert_eq!(books.hcb[8].codewords[0], (0b0, 1)); // HCB 9 (0,0)
+        assert_eq!(books.hcb[8].codewords[168], (0x7fff, 15)); // HCB 9 (12,12)
+        assert_eq!(books.hcb[9].codewords[0], (0b100010, 6)); // HCB 10 (0,0)
+        assert_eq!(books.hcb[9].codewords[14], (0b0000, 4)); // HCB 10 (1,1)
+        assert_eq!(books.hcb[10].codewords[0], (0b0000, 4)); // HCB 11 (0,0)
+        assert_eq!(books.hcb[10].codewords[18], (0b0001, 4)); // HCB 11 (1,1)
+        assert_eq!(books.hcb[10].codewords[16], (0x38e, 10)); // HCB 11 (0,16)
+        assert_eq!(books.hcb[10].codewords[272], (0x1c2, 9)); // HCB 11 (16,0)
+        assert_eq!(books.hcb[10].codewords[288], (0b00100, 5)); // HCB 11 (16,16)
 
         // Round-trip every HCB 1..=11 + HCB_SF + HCB 11 escape values.
         let mut bw = AacBitWriter::new();

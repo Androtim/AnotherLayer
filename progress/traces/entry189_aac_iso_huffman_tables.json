@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "entry": 189,
+  "milestone": "M13",
+  "run_id": "entry189-aac-iso-huffman-tables",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness + Runtime FFmpeg Interop",
+  "branch": "entry189-aac-iso-huffman-tables",
+  "base_commit": "b95aaed",
+  "summary": "Replaced placeholder canonical AAC-LC Huffman codebooks in crates/al-hle/src/mfplat_aac.rs with exact normative ISO/IEC 14496-3 Subpart 4 Annex A Tables A.1-A.12 (HCB_SF and HCB 1..=11), fixed three scale-factor band offset tables (96k/88.2k, 16k/12k/11.025k, 8k/7.35k long windows) to match ISO/IEC 14496-3, strengthened unit checks for exact sizes, max lengths, Kraft sum, prefix-freeness, and codeword spot-checks, and verified end-to-end decoding against real runtime ffmpeg AAC-LC bitstreams (ADTS and M4A).",
+  "components": {
+    "huffman_tables": {
+      "file": "crates/al-hle/src/mfplat_aac.rs",
+      "spec": "ISO/IEC 14496-3 Subpart 4 Annex A, Tables A.1-A.12",
+      "tables": [
+        { "name": "HCB_SF", "iso_table": "A.1", "entries": 121, "max_len": 19, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_1", "iso_table": "A.2", "entries": 81, "max_len": 11, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_2", "iso_table": "A.3", "entries": 81, "max_len": 9, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_3", "iso_table": "A.4", "entries": 81, "max_len": 16, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_4", "iso_table": "A.5", "entries": 81, "max_len": 12, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_5", "iso_table": "A.6", "entries": 81, "max_len": 13, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_6", "iso_table": "A.7", "entries": 81, "max_len": 11, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_7", "iso_table": "A.8", "entries": 64, "max_len": 12, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_8", "iso_table": "A.9", "entries": 64, "max_len": 10, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_9", "iso_table": "A.10", "entries": 169, "max_len": 15, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_10", "iso_table": "A.11", "entries": 169, "max_len": 12, "kraft_sum_exact": true, "collisions": 0 },
+        { "name": "HCB_11", "iso_table": "A.12", "entries": 289, "max_len": 12, "kraft_sum_exact": true, "collisions": 0 }
+      ],
+      "sfb_fixes": [
+        "SFB_LONG_96K_88K (aligned tail boundaries to ISO/IEC 14496-3)",
+        "SFB_LONG_16K_12K_11K (aligned upper boundaries 572..960 to ISO/IEC 14496-3)",
+        "SFB_LONG_8K_7K (aligned upper boundaries 580..944 to ISO/IEC 14496-3)"
+      ]
+    }
+  },
+  "runtime_ffmpeg_interop": {
+    "note": "Generated at runtime in D:\\Temp\\aac189 with local ffmpeg 8.0.1 and deleted after verification (no audio binaries committed).",
+    "vectors": [
+      { "file": "tone440_mono.aac", "samples": 25600, "rms": 0.0854, "corr": 1.0, "snr_db": 66.52, "max_err": 0.00045, "peak_hz": 440 },
+      { "file": "tone440_stereo.aac", "samples": 51200, "rms": 0.0605, "corr": 1.0, "snr_db": 76.37, "max_err": 0.00014, "peak_hz": 440 },
+      { "file": "tone440_96k_stereo.aac", "samples": 79872, "rms": 0.0612, "corr": 1.0, "snr_db": 61.54, "max_err": 0.00066, "peak_hz": 440 },
+      { "file": "tone440_16k_mono.aac", "samples": 11264, "rms": 0.0824, "corr": 1.0, "snr_db": 64.14, "max_err": 0.00055, "peak_hz": 440 },
+      { "file": "tone440_8k_mono.aac", "samples": 8192, "rms": 0.0786, "corr": 1.0, "snr_db": 100.77, "max_err": 0.00001, "peak_hz": 440 },
+      { "file": "multi_transient_stereo.aac", "samples": 61440, "rms": 0.4331, "corr": 0.999985, "snr_db": 45.09, "max_err": 0.04566, "note": "unclamped f64; frames 2..29 all < 0.01 max_err" },
+      { "file": "noise_stereo.aac", "samples": 51200, "rms": 0.0663, "corr": 0.944435, "snr_db": 9.54, "max_err": 0.09746, "note": "PNS uses deterministic PRNG seed" },
+      { "file": "tone440_mono.m4a", "samples": 25600, "ref_samples": 24576, "rms": 0.0864, "shifted_1024_snr_db": 67.38, "shifted_1024_max_err": 0.00045, "peak_hz": 440 },
+      { "file": "tone440_stereo_44k.m4a", "samples": 47104, "ref_samples": 45056, "rms": 0.0610, "shifted_1024_snr_db": 77.46, "shifted_1024_max_err": 0.00010, "peak_hz": 440 }
+    ]
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "mfplat_aac_tests": { "passed": 7, "failed": 0, "ignored": 0 },
+      "al_hle_lib_tests": { "passed": 450, "failed": 1, "note": "Unrelated parallel race in win64_os_ext::godot_kernel32_batch6::tests::win64_abi_dispatch_roundtrip_via_lookup_export; passes standalone (1/1)" },
+      "xtask_policy": "pass (482 files scanned)",
+      "xtask_devlog_check": "pass (47 progress/trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_lib_tests": { "passed": 488, "failed": 0, "ignored": 0 }
+    }
+  }
+}
