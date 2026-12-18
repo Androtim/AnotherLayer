@@ -2978,6 +2978,19 @@ impl D3D12ComBridge {
             .clone()
     }
 
+    /// Update the existing window on the same executor that owns its proxies.
+    /// This does not dispatch events or wait for compositor confirmation.
+    #[cfg(target_os = "linux")]
+    pub fn set_pointer_lock(&self, hwnd: u64, enabled: bool) {
+        let mut guard = self
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = guard.as_mut() {
+            exec.0.set_pointer_lock(hwnd, enabled);
+        }
+    }
+
     /// Non-blockingly polls all live swapchain OS windows so Wayland/X11 events reach guest `PeekMessageW`.
     pub fn poll_swapchain_events(&self) {
         let sc_ids: Vec<u64> = {

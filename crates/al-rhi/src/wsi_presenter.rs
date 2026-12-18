@@ -772,6 +772,12 @@ trait NativeOsWindow {
     #[cfg(target_os = "linux")]
     fn set_title(&mut self, _title: &str) {}
     #[cfg(target_os = "linux")]
+    fn set_pointer_lock(&mut self, _hwnd: u64, _enabled: bool) {}
+    #[cfg(target_os = "linux")]
+    fn pointer_lock_inhibited(&self) -> bool {
+        false
+    }
+    #[cfg(target_os = "linux")]
     fn take_input_updates(&mut self) -> Vec<InputUpdate> {
         Vec::new()
     }
@@ -1583,6 +1589,7 @@ mod os_window {
 
     struct LinuxVirtualHwndEntry {
         bridge: Arc<()>,
+        lock_inhibited: bool,
         title: String,
         title_dirty: bool,
         width: u32,
@@ -1591,6 +1598,17 @@ mod os_window {
         events: VecDeque<VirtualWindowEvent>,
         keys: [VirtualKeyState; 256],
         cursor: (i32, i32),
+    }
+
+    impl LinuxVirtualHwndEntry {
+        fn allow_pointer_lock(&mut self, bridge: &Arc<()>, enabled: bool) -> bool {
+            if !Arc::ptr_eq(&self.bridge, bridge) {
+                return false;
+            }
+            // Escape and unlock apply to the HWND across swapchain changes.
+            self.lock_inhibited &= enabled;
+            enabled && !self.lock_inhibited
+        }
     }
 
     static LINUX_VIRTUAL_HWNDS: OnceLock<Mutex<BTreeMap<u64, LinuxVirtualHwndEntry>>> =
@@ -1614,6 +1632,7 @@ mod os_window {
             hwnd,
             LinuxVirtualHwndEntry {
                 bridge: Arc::new(()),
+                lock_inhibited: false,
                 title: title.to_owned(),
                 title_dirty: false,
                 width: width.max(1),
@@ -2373,6 +2392,7 @@ mod os_window {
         wl_seat_interface: *const WlInterface,
         wl_keyboard_interface: *const WlInterface,
         wl_pointer_interface: *const WlInterface,
+        wl_region_interface: *const WlInterface,
     }
 
     impl WaylandFns {
@@ -2407,6 +2427,7 @@ mod os_window {
                         wl_seat_interface: iface_ptr(c"wl_seat_interface")?,
                         wl_keyboard_interface: iface_ptr(c"wl_keyboard_interface")?,
                         wl_pointer_interface: iface_ptr(c"wl_pointer_interface")?,
+                        wl_region_interface: iface_ptr(c"wl_region_interface")?,
                     })
                 })();
                 if loaded.is_none() {
@@ -2598,22 +2619,71 @@ mod os_window {
     // Spec: https://wayland.freedesktop.org/docs/html/apb.html (wl_interface, wl_message)
     // Keep both interfaces and all their referenced tables in one stable
     // allocation through display disconnect. Only the requests we use appear.
-    struct PointerProtocol {
+    struct PointerProtocol<const ARGS: usize, const EVENTS: usize> {
         manager: WlInterface,
         child: WlInterface,
         requests: [WlMessage; 2],
-        types: [*const WlInterface; 2],
-        events: [WlMessage; 1],
+        types: [*const WlInterface; ARGS],
+        events: [WlMessage; EVENTS],
         name: u32,
         global: *mut c_void,
         object: *mut c_void,
     }
 
-    impl PointerProtocol {
+    impl WlMessage {
+        fn new(name: &'static std::ffi::CStr, sig: &'static std::ffi::CStr) -> Self {
+            Self {
+                name: name.as_ptr().cast(),
+                signature: sig.as_ptr().cast(),
+                types: ptr::null(),
+            }
+        }
+    }
+
+    impl PointerProtocol<2, 1> {
         // Spec: https://wayland.app/protocols/relative-pointer-unstable-v1
         fn relative(fns: &WaylandFns) -> Box<Self> {
-            use std::ffi::CStr;
-            let iface = |name: &CStr, method_count, event_count| WlInterface {
+            Self::new(
+                c"zwp_relative_pointer_manager_v1",
+                c"zwp_relative_pointer_v1",
+                WlMessage::new(c"get_relative_pointer", c"no"),
+                [ptr::null(), fns.wl_pointer_interface],
+                [WlMessage::new(c"relative_motion", c"uuffff")],
+            )
+        }
+    }
+
+    impl PointerProtocol<5, 2> {
+        // Spec: https://wayland.app/protocols/pointer-constraints-unstable-v1
+        fn constraints(fns: &WaylandFns) -> Box<Self> {
+            Self::new(
+                c"zwp_pointer_constraints_v1",
+                c"zwp_locked_pointer_v1",
+                WlMessage::new(c"lock_pointer", c"noo?ou"),
+                [
+                    ptr::null(),
+                    fns.wl_surface_interface,
+                    fns.wl_pointer_interface,
+                    fns.wl_region_interface,
+                    ptr::null(),
+                ],
+                [
+                    WlMessage::new(c"locked", c""),
+                    WlMessage::new(c"unlocked", c""),
+                ],
+            )
+        }
+    }
+
+    impl<const ARGS: usize, const EVENTS: usize> PointerProtocol<ARGS, EVENTS> {
+        fn new(
+            manager: &'static std::ffi::CStr,
+            child: &'static std::ffi::CStr,
+            create: WlMessage,
+            types: [*const WlInterface; ARGS],
+            events: [WlMessage; EVENTS],
+        ) -> Box<Self> {
+            let iface = |name: &'static std::ffi::CStr, method_count, event_count| WlInterface {
                 name: name.as_ptr().cast(),
                 version: 1,
                 method_count,
@@ -2621,17 +2691,12 @@ mod os_window {
                 event_count,
                 events: ptr::null(),
             };
-            let msg = |name: &CStr, sig: &CStr| WlMessage {
-                name: name.as_ptr().cast(),
-                signature: sig.as_ptr().cast(),
-                types: ptr::null(),
-            };
             let mut p = Box::new(Self {
-                manager: iface(c"zwp_relative_pointer_manager_v1", 2, 0),
-                child: iface(c"zwp_relative_pointer_v1", 1, 1),
-                requests: [msg(c"destroy", c""), msg(c"get_relative_pointer", c"no")],
-                types: [ptr::null(), fns.wl_pointer_interface],
-                events: [msg(c"relative_motion", c"uuffff")],
+                manager: iface(manager, 2, 0),
+                child: iface(child, 1, EVENTS as i32),
+                requests: [WlMessage::new(c"destroy", c""), create],
+                types,
+                events,
                 name: 0,
                 global: ptr::null_mut(),
                 object: ptr::null_mut(),
@@ -2855,10 +2920,165 @@ mod os_window {
         assert_eq!(events[4097], lost);
     }
 
+    // Spec: https://wayland.app/protocols/pointer-constraints-unstable-v1
+    // A oneshot may stay pending forever. After revocation, require the guest
+    // to leave camera mode before permitting another request.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    enum PointerLock {
+        #[default]
+        Free,
+        Pending,
+        Locked,
+        Inhibited,
+    }
+
+    impl PointerLock {
+        fn request(&mut self, focus: &PointerFocus, available: bool) -> bool {
+            // Require a focused keyboard so Escape can always release the lock.
+            if *self == Self::Free
+                && focus.reported == (true, true)
+                && focus.keyboard == Some(true)
+                && available
+            {
+                *self = Self::Pending;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn confirm(&mut self) {
+            if *self == Self::Pending {
+                *self = Self::Locked;
+            }
+        }
+    }
+
+    #[test]
+    fn wayland_pointer_lock_needs_focus_and_waits_for_confirmation() {
+        let mut focus = PointerFocus {
+            inside: true,
+            ..PointerFocus::default()
+        };
+        let mut lock = PointerLock::Free;
+        let mut events = Vec::new();
+        focus.update(true, &mut events);
+        assert!(!lock.request(&focus, true));
+        focus.keyboard = Some(true);
+        focus.update(false, &mut events);
+        assert!(!lock.request(&focus, true));
+        focus.update(true, &mut events);
+        assert!(!lock.request(&focus, false));
+        assert!(lock.request(&focus, true));
+        assert_eq!(lock, PointerLock::Pending);
+        assert!(!lock.request(&focus, true));
+        lock.confirm();
+        assert_eq!(lock, PointerLock::Locked);
+        assert!(!lock.request(&focus, true));
+        lock = PointerLock::Inhibited;
+        lock.confirm();
+        assert_eq!(lock, PointerLock::Inhibited);
+        assert!(!lock.request(&focus, true));
+    }
+
+    #[test]
+    fn wayland_pointer_lock_keeps_escape_effective_across_swapchain_changes() {
+        let hwnd = 0xff00_574c_0703;
+        register_virtual_hwnd(hwnd, "camera", 100, 100, false);
+        {
+            let mut map = virtual_hwnds()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let e = map.get_mut(&hwnd).unwrap();
+            let old = e.bridge.clone();
+            assert!(e.allow_pointer_lock(&old, true));
+            e.lock_inhibited = true;
+            let current = Arc::new(());
+            e.bridge = current.clone();
+            assert!(!e.allow_pointer_lock(&old, false));
+            assert!(!e.allow_pointer_lock(&current, true));
+            assert!(!e.allow_pointer_lock(&current, false));
+            assert!(e.allow_pointer_lock(&current, true));
+            assert!(!e.allow_pointer_lock(&old, true));
+        }
+        unregister_virtual_hwnd(hwnd);
+    }
+
+    // Spec: https://wayland.app/protocols/pointer-constraints-unstable-v1 (locked, unlocked)
+    static LOCK_LISTENER: [unsafe extern "C" fn(*mut c_void, *mut c_void); 2] = [locked, unlocked];
+
+    unsafe extern "C" fn locked(data: *mut c_void, object: *mut c_void) {
+        // SAFETY: the live listener borrows boxed state on the dispatch thread.
+        let st = unsafe { &mut *data.cast::<WaylandState>() };
+        if st.constraints.object == object {
+            st.lock.confirm();
+        }
+    }
+
+    unsafe extern "C" fn unlocked(data: *mut c_void, object: *mut c_void) {
+        // SAFETY: same listener as locked. Reject stale notifications.
+        let st = unsafe { &mut *data.cast::<WaylandState>() };
+        if st.constraints.object == object {
+            st.cancel_lock();
+        }
+    }
+
     impl WaylandState {
+        fn cancel_lock(&mut self) {
+            self.fns.release(&mut self.constraints.object, 0, 1, 1);
+            self.lock = PointerLock::Inhibited;
+        }
+
+        fn update_lock(&mut self, enabled: bool) {
+            if !enabled {
+                self.fns.release(&mut self.constraints.object, 0, 1, 1);
+                self.lock = PointerLock::Free;
+                return;
+            }
+            if !self.lock.request(
+                &self.focus,
+                !self.constraints.global.is_null() && !self.should_close,
+            ) {
+                return;
+            }
+            let data = ptr::from_mut(self).cast();
+            let p = &mut self.constraints;
+            // Spec: https://wayland.app/protocols/pointer-constraints-unstable-v1
+            // lock_pointer (1), whole input region, oneshot (1). Leave the host
+            // cursor image and position alone so release needs no cursor serial.
+            let mut args = [
+                WlArgument { n: 0 },
+                WlArgument { o: self.surface },
+                WlArgument { o: self.pointer },
+                WlArgument { o: ptr::null_mut() },
+                WlArgument { u: 1 },
+            ];
+            // SAFETY: focus implies live pointer and surface proxies. The
+            // listener and its boxed callback data outlive this constraint.
+            unsafe {
+                p.object = (self.fns.proxy_marshal_array_flags)(
+                    p.global,
+                    1,
+                    &raw const p.child,
+                    1,
+                    0,
+                    args.as_mut_ptr(),
+                );
+                if p.object.is_null()
+                    || (self.fns.proxy_add_listener)(p.object, LOCK_LISTENER.as_ptr().cast(), data)
+                        != 0
+                {
+                    self.cancel_lock();
+                }
+            }
+        }
+
         fn update_focus(&mut self) {
             self.focus
                 .update(!self.relative.object.is_null(), &mut self.keys.pending);
+            if self.focus.reported != (true, true) && !self.constraints.object.is_null() {
+                self.cancel_lock();
+            }
         }
 
         fn attach_relative(&mut self) {
@@ -2895,6 +3115,9 @@ mod os_window {
 
         // Spec: https://wayland.freedesktop.org/docs/html/apa.html (release versions and opcodes)
         fn drop_pointer(&mut self) {
+            if !self.constraints.object.is_null() {
+                self.cancel_lock();
+            }
             self.focus.inside = false;
             self.fns.release(&mut self.relative.object, 0, 1, 1);
             self.fns.release(&mut self.pointer, 1, self.seat_ver, 3);
@@ -2934,7 +3157,9 @@ mod os_window {
         seat_name: u32,
         surface: *mut c_void,
         focus: PointerFocus,
-        relative: Box<PointerProtocol>,
+        relative: Box<PointerProtocol<2, 1>>,
+        constraints: Box<PointerProtocol<5, 2>>,
+        lock: PointerLock,
         keyboard: *mut c_void,
         pointer: *mut c_void,
         input_order: InputOrder,
@@ -3049,6 +3274,11 @@ mod os_window {
                     }
                 }
             }
+            "zwp_pointer_constraints_v1"
+                if !st.keys.close_on_escape && st.constraints.global.is_null() && version >= 1 =>
+            {
+                st.constraints.bind(&st.fns, registry, name);
+            }
             "zwp_relative_pointer_manager_v1"
                 if !st.keys.close_on_escape && st.relative.global.is_null() && version >= 1 =>
             {
@@ -3094,7 +3324,12 @@ mod os_window {
         let st = unsafe { &mut *data.cast::<WaylandState>() };
         if name == st.seat_name {
             st.drop_seat();
+        } else if name == st.constraints.name {
+            st.cancel_lock();
+            st.fns.release(&mut st.constraints.global, 0, 1, 1);
+            st.constraints.name = 0;
         } else if name == st.relative.name {
+            st.cancel_lock();
             st.fns.release(&mut st.relative.object, 0, 1, 1);
             st.fns.release(&mut st.relative.global, 0, 1, 1);
             st.relative.name = 0;
@@ -3375,6 +3610,10 @@ mod os_window {
             if st.keyboard != keyboard || st.focus.keyboard != Some(true) {
                 return;
             }
+            // The normal key transition still reaches the guest.
+            if key == 1 && state != 0 {
+                st.cancel_lock();
+            }
             st.keys.key(key, state != 0);
         }
     }
@@ -3574,6 +3813,7 @@ mod os_window {
             return;
         }
         let st = &mut *(data.cast::<WaylandState>());
+        st.cancel_lock();
         st.should_close = true;
     }
 
@@ -3617,6 +3857,8 @@ mod os_window {
             let ifaces = XdgIfaces::build(fns.wl_surface_interface);
             let state = Box::new(WaylandState {
                 relative: PointerProtocol::relative(&fns),
+                constraints: PointerProtocol::constraints(&fns),
+                lock: PointerLock::Free,
                 fns,
                 ifaces,
                 registry: ptr::null_mut(),
@@ -3779,6 +4021,7 @@ mod os_window {
         fn cleanup_proxies(&mut self) {
             let st = &mut self.state;
             st.drop_seat();
+            st.fns.release(&mut st.constraints.global, 0, 1, 1);
             st.fns.release(&mut st.relative.global, 0, 1, 1);
             st.fns
                 .release(&mut self.xdg_toplevel, 0, st.xdg_wm_base_ver, 1);
@@ -3810,10 +4053,28 @@ mod os_window {
             (self.state.width, self.state.height)
         }
 
+        fn pointer_lock_inhibited(&self) -> bool {
+            self.state.lock == PointerLock::Inhibited
+        }
+
+        fn set_pointer_lock(&mut self, _hwnd: u64, enabled: bool) {
+            let previous = self.state.constraints.object;
+            self.state.update_lock(enabled);
+            if self.state.constraints.object != previous {
+                // SAFETY: this window owns the live display. Flush without a
+                // roundtrip even when the guest will never poll again.
+                unsafe {
+                    (self.state.fns.display_flush)(self.display);
+                }
+            }
+        }
+
         fn poll_events(&mut self) -> WindowEventSnapshot {
+            // SAFETY: callbacks use this live display on the owning event
+            // loop. Each successful prepare is paired with read or cancel.
             unsafe {
-                let _ = (self.state.fns.display_dispatch_pending)(self.display);
-                if (self.state.fns.display_prepare_read)(self.display) == 0 {
+                let mut failed = (self.state.fns.display_dispatch_pending)(self.display) < 0;
+                if !failed && (self.state.fns.display_prepare_read)(self.display) == 0 {
                     let fd = (self.state.fns.display_get_fd)(self.display);
                     let mut pfd = PollFd {
                         fd,
@@ -3821,11 +4082,15 @@ mod os_window {
                         revents: 0,
                     };
                     if poll(&raw mut pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0 {
-                        let _ = (self.state.fns.display_read_events)(self.display);
+                        failed = (self.state.fns.display_read_events)(self.display) < 0;
                     } else {
                         (self.state.fns.display_cancel_read)(self.display);
                     }
-                    let _ = (self.state.fns.display_dispatch_pending)(self.display);
+                    failed |= (self.state.fns.display_dispatch_pending)(self.display) < 0;
+                }
+                if failed && !self.state.should_close {
+                    self.state.drop_seat();
+                    self.state.should_close = true;
                 }
                 let _ = (self.state.fns.display_flush)(self.display);
             }
@@ -3933,6 +4198,18 @@ mod os_window {
             self.inner.client_extent()
         }
 
+        fn set_pointer_lock(&mut self, hwnd: u64, enabled: bool) {
+            if hwnd != self.hwnd {
+                return;
+            }
+            let current = virtual_hwnds()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(&hwnd)
+                .is_some_and(|e| e.allow_pointer_lock(&self.bridge, enabled));
+            self.inner.set_pointer_lock(hwnd, current);
+        }
+
         fn poll_events(&mut self) -> WindowEventSnapshot {
             if let Some(new_title) = take_virtual_hwnd_title_if_dirty(self.hwnd) {
                 self.inner.set_title(&new_title);
@@ -3941,6 +4218,7 @@ mod os_window {
             let keys = self.inner.take_input_updates();
             let mouse = self.inner.take_mouse_events();
             let order = self.inner.take_input_order();
+            let inhibited = self.inner.pointer_lock_inhibited();
             // The Wayland callbacks ran without the registry lock. Publish
             // this dispatch atomically only to the original HWND attachment.
             let mut map = virtual_hwnds()
@@ -3950,6 +4228,7 @@ mod os_window {
                 .get_mut(&self.hwnd)
                 .filter(|e| Arc::ptr_eq(&e.bridge, &self.bridge))
             {
+                entry.lock_inhibited |= inhibited;
                 order.dispatch(&keys, &mouse, |mouse, keys| {
                     push_mouse(entry, mouse);
                     push_events(entry, keys, None, false);
@@ -7515,6 +7794,13 @@ impl LiveVkSwapchain {
             win.client_extent()
         } else {
             (self.logical_w, self.logical_h)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_pointer_lock(&mut self, hwnd: u64, enabled: bool) {
+        if let Some(win) = self.native_win.as_mut() {
+            win.set_pointer_lock(hwnd, enabled);
         }
     }
 

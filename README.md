@@ -60,6 +60,8 @@ Individual commands also auto-save into `reports/` by default:
 
 The [Linux input probe](./docs/evdev.md) prints gamepad diagnostics and optional keyboard test results to the terminal. Run `cargo run -p al-hle --bin al-evdev-probe` for the self-test and gamepad list.
 
+See [Wayland mouse input](./docs/wayland-mouse.md) for Win64 Raw Input, the optional camera lock and the Escape shortcut.
+
 ## Build & Verification
 
 Set `CARGO_TARGET_DIR` inside your local workspace clone to keep build artifacts off the system drive:

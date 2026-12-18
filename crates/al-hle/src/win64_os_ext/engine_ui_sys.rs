@@ -1492,6 +1492,11 @@ win64_abi_fn!(hle_register_raw_input_devices(
         ui.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if updates.iter().any(|device| (device.page, device.usage) == (1, 2))
+        && ui.active_windows().is_some_and(|windows| windows.accepts_raw_input())
+    {
+        super::godot_batch3::sync_pointer_lock();
+    }
     ui.set_last_error(0);
     1
 });
