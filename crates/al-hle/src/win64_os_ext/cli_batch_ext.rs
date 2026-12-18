@@ -981,7 +981,9 @@ cli_abi_fn!(pub hle_get_number_of_console_input_events(
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    unsafe { ptr::write_unaligned(lpc_number_of_events, 0) };
+    let count = default_os_ext().cli_batch6_ext.console_input_count();
+    // SAFETY: The caller supplies a writable DWORD, which need not be aligned.
+    unsafe { ptr::write_unaligned(lpc_number_of_events, count) };
     st.set_last_error(ERROR_SUCCESS);
     1
 });
@@ -1008,7 +1010,15 @@ cli_abi_fn!(pub hle_read_console_input_w(
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    unsafe { ptr::write_unaligned(lp_number_of_events_read, 0) };
+    // The virtual console returns immediately even when no records are available.
+    // SAFETY: The caller supplies space for n_length records and a writable DWORD.
+    // The address checks above only reject null and low pointers.
+    unsafe {
+        let count = default_os_ext()
+            .cli_batch6_ext
+            .copy_console_input(lp_buffer.cast(), n_length, true);
+        ptr::write_unaligned(lp_number_of_events_read, count);
+    }
     st.set_last_error(ERROR_SUCCESS);
     1
 });
@@ -1784,6 +1794,10 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
     Some(addr as u64)
 }
 
+// CLI tests share console input, fallback allocations and last error in default_os_ext().
+#[cfg(test)]
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1795,7 +1809,6 @@ mod tests {
     use al_loader::ImportSymbol;
     use std::sync::atomic::AtomicUsize;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static LOCALE_ENUM_HITS: AtomicUsize = AtomicUsize::new(0);
 
     #[cfg(target_arch = "x86_64")]
@@ -1984,6 +1997,14 @@ mod tests {
 
         unsafe {
             assert_eq!(hle_get_console_cp(), 65001);
+            // SAFETY: The virtual stdin handle needs no pointers. reset() only
+            // clears this batch's state, while batch 6 owns the input queue.
+            assert_eq!(
+                crate::win64_os_ext::cli_batch6_ext::hle_flush_console_input_buffer(
+                    0x10 as *mut c_void
+                ),
+                1
+            );
             let mut events = 99u32;
             assert_eq!(
                 hle_get_number_of_console_input_events(0x10 as *mut c_void, &mut events),

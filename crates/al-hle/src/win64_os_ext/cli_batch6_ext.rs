@@ -41,7 +41,8 @@ const NTE_NOT_SUPPORTED: u32 = 0x8009_0029;
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 const INVALID_HANDLE_VAL: usize = usize::MAX;
-const INPUT_RECORD_BYTES: usize = 20;
+// Spec: https://learn.microsoft.com/en-us/windows/console/input-record-str
+pub(super) const INPUT_RECORD_BYTES: usize = 20;
 const MAX_CONSOLE_INPUT_EVENTS: usize = 4096;
 const SANDBOX_HOSTNAME: &str = "anotherlayer-sandbox";
 const SOCKET_ERROR: i32 = -1;
@@ -284,6 +285,47 @@ impl CliBatch6State {
             rec.copy_from_slice(chunk);
             q.push_back(rec);
         }
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/console/getnumberofconsoleinputevents
+    pub(super) fn console_input_count(&self) -> u32 {
+        self.console_input_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len() as u32
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/console/peekconsoleinput
+    // Spec: https://learn.microsoft.com/en-us/windows/console/readconsoleinput
+    /// # Safety
+    /// For nonzero length, the caller must provide writable guest storage for
+    /// `length` records, disjoint from the private queue.
+    pub(super) unsafe fn copy_console_input(
+        &self,
+        buffer: *mut u8,
+        length: u32,
+        consume: bool,
+    ) -> u32 {
+        let mut queue = self
+            .console_input_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = queue.len().min(length as usize);
+        for (index, record) in queue.iter().take(count).enumerate() {
+            // SAFETY: Each record fits in one slot of the caller's separate buffer.
+            // The queue bounds the byte offset and zero length skips the loop.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    record.as_ptr(),
+                    buffer.add(index * INPUT_RECORD_BYTES),
+                    INPUT_RECORD_BYTES,
+                );
+            }
+        }
+        if consume {
+            queue.drain(..count);
+        }
+        count as u32
     }
 
     fn recorder(&self) -> Arc<FlightRecorder> {
@@ -793,23 +835,12 @@ cli6_abi_fn!(pub hle_peek_console_input_w(
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let q = st
-        .console_input_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let count = q.len().min(n_length as usize);
-    for (idx, rec) in q.iter().take(count).enumerate() {
-        // SAFETY: `lp_buffer` is validated and has room for `n_length * INPUT_RECORD_BYTES`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                rec.as_ptr(),
-                lp_buffer.add(idx * INPUT_RECORD_BYTES),
-                INPUT_RECORD_BYTES,
-            );
-        }
+    // SAFETY: The caller supplies space for n_length records and a writable DWORD.
+    // The address checks above only reject null and low pointers.
+    unsafe {
+        let count = st.copy_console_input(lp_buffer, n_length, false);
+        ptr::write_unaligned(lp_number_of_events_read, count);
     }
-    // SAFETY: `lp_number_of_events_read` passed `is_valid_guest_mut_ptr`.
-    unsafe { ptr::write_unaligned(lp_number_of_events_read, count as u32) };
     st.set_last_error(ERROR_SUCCESS);
     1
 });
@@ -1527,6 +1558,9 @@ mod tests {
     use super::*;
     use crate::resolver::classify_import;
     use crate::win64_os_ext::cli_batch5_ext::hle_write_console_input_w;
+    use crate::win64_os_ext::cli_batch_ext::{
+        hle_get_number_of_console_input_events, hle_read_console_input_w, TEST_LOCK,
+    };
     use crate::win64_os_ext::lookup_win64_os_export;
     use al_loader::ImportSymbol;
 
@@ -1584,8 +1618,261 @@ mod tests {
         }
     }
 
+    const STDIN: *mut c_void = 0x10 as *mut c_void;
+
+    // Spec: https://learn.microsoft.com/en-us/windows/console/input-record-str
+    // Spec: https://learn.microsoft.com/en-us/windows/console/key-event-record-str
+    fn key_event(down: bool) -> [u8; INPUT_RECORD_BYTES] {
+        let mut record = [0; INPUT_RECORD_BYTES];
+        record[0] = 1; // KEY_EVENT
+        record[4] = u8::from(down);
+        record[8] = 1; // repeat count
+        record[10] = b'A';
+        record[12] = 0x1e;
+        record[14] = b'a';
+        record
+    }
+
+    fn empty_console() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: The virtual stdin handle needs no guest pointers.
+        assert_eq!(unsafe { hle_flush_console_input_buffer(STDIN) }, 1);
+        guard
+    }
+
+    #[test]
+    fn console_input_counts_and_consumes_only_the_read_prefix() {
+        let _guard = empty_console();
+        let records = [key_event(true), key_event(false)];
+        let untouched = [0xccu8; INPUT_RECORD_BYTES];
+        let mut peek = [untouched; 2];
+        let mut first = untouched;
+        let mut rest = [untouched; 2];
+        let mut counts = [u32::MAX; 5];
+        // SAFETY: Each buffer holds the requested number of complete records and each
+        // count points to its own writable DWORD. Run all calls before any assertion.
+        let results = unsafe {
+            [
+                hle_write_console_input_w(STDIN, records.as_ptr().cast(), 2, &mut counts[0]),
+                hle_peek_console_input_w(STDIN, peek.as_mut_ptr().cast(), 2, &mut counts[1]),
+                hle_get_number_of_console_input_events(STDIN, &mut counts[2]),
+                hle_read_console_input_w(STDIN, first.as_mut_ptr().cast(), 1, &mut counts[3]),
+                hle_peek_console_input_w(STDIN, rest.as_mut_ptr().cast(), 2, &mut counts[4]),
+            ]
+        };
+        assert_eq!(results, [1; 5]);
+        assert_eq!(counts, [2, 2, 2, 1, 1]);
+        assert_eq!(peek, records);
+        assert_eq!(first, records[0]);
+        assert_eq!(rest, [records[1], untouched]);
+        // SAFETY: The two-record buffer and count remain writable.
+        unsafe {
+            assert_eq!(
+                hle_get_number_of_console_input_events(STDIN, &mut counts[0]),
+                1
+            );
+            assert_eq!(counts[0], 1);
+            rest.fill(untouched);
+            assert_eq!(
+                hle_read_console_input_w(STDIN, rest.as_mut_ptr().cast(), 2, &mut counts[0]),
+                1
+            );
+            assert_eq!(counts[0], 1);
+            assert_eq!(rest, [records[1], untouched]);
+            assert_eq!(
+                hle_get_number_of_console_input_events(STDIN, &mut counts[0]),
+                1
+            );
+            assert_eq!(counts[0], 0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_input_exports_share_mixed_records_across_dlls() {
+        let _guard = empty_console();
+        let export = |dll, name| lookup_win64_os_export(dll, name).unwrap() as usize;
+        // Spec: https://learn.microsoft.com/en-us/windows/console/input-record-str
+        let mut mouse = [0u8; INPUT_RECORD_BYTES];
+        mouse[0] = 2; // MOUSE_EVENT
+        mouse[4] = 17;
+        mouse[16] = 1;
+        let mut resize = [0u8; INPUT_RECORD_BYTES];
+        resize[0] = 4; // WINDOW_BUFFER_SIZE_EVENT
+        resize[4] = 80;
+        resize[6] = 25;
+        let records = [mouse, resize, key_event(true)];
+        let mut out = [[0u8; INPUT_RECORD_BYTES]; 2];
+        let mut n = u32::MAX;
+        // SAFETY: Each resolved address uses the Win64 signature of the named export.
+        // The input holds three records, the output holds two and n is writable.
+        unsafe {
+            let write: unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32 =
+                std::mem::transmute(export(KERNEL32_DLL, "WriteConsoleInputW"));
+            let peek: unsafe extern "win64" fn(*mut c_void, *mut u8, u32, *mut u32) -> i32 =
+                std::mem::transmute(export(KERNELBASE_DLL, "PeekConsoleInputW"));
+            let read: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32 =
+                std::mem::transmute(export(KERNELBASE_DLL, "ReadConsoleInputW"));
+            let count: unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32 =
+                std::mem::transmute(export(KERNEL32_DLL, "GetNumberOfConsoleInputEvents"));
+            let flush: unsafe extern "win64" fn(*mut c_void) -> i32 =
+                std::mem::transmute(export(KERNELBASE_DLL, "FlushConsoleInputBuffer"));
+
+            assert_eq!(write(STDIN, records.as_ptr().cast(), 3, &mut n), 1);
+            assert_eq!(n, 3);
+            for _ in 0..2 {
+                out.fill([0; INPUT_RECORD_BYTES]);
+                assert_eq!(peek(STDIN, out.as_mut_ptr().cast(), 2, &mut n), 1);
+                assert_eq!(n, 2);
+                assert_eq!(out, [mouse, resize]);
+            }
+            let mut pending = u32::MAX;
+            assert_eq!(count(STDIN, &mut pending), 1);
+            out.fill([0; INPUT_RECORD_BYTES]);
+            assert_eq!(read(STDIN, out.as_mut_ptr().cast(), 2, &mut n), 1);
+            assert_eq!(n, 2);
+            assert_eq!(out, [mouse, resize]);
+            assert_eq!(pending, 3);
+            assert_eq!(count(STDIN, &mut n), 1);
+            assert_eq!(n, 1);
+            assert_eq!(flush(STDIN), 1);
+            assert_eq!(count(STDIN, &mut n), 1);
+            assert_eq!(n, 0);
+        }
+    }
+
+    #[test]
+    fn console_input_validates_before_reading_and_accepts_unaligned_outputs() {
+        let _guard = empty_console();
+        let cli = &default_os_ext().cli_batch_ext;
+        let record = key_event(true);
+        let mut data = [u32::MAX; 6];
+        let mut count = [u32::MAX; 2];
+        // SAFETY: Each output starts one byte into a DWORD-aligned array with
+        // room for the entire value. Null arguments exercise early returns only.
+        unsafe {
+            let buffer = data.as_mut_ptr().cast::<u8>().add(1);
+            let n = count.as_mut_ptr().cast::<u8>().add(1).cast::<u32>();
+            assert_eq!(hle_write_console_input_w(STDIN, record.as_ptr(), 1, n), 1);
+            assert_eq!(n.read_unaligned(), 1);
+            assert_eq!(
+                hle_get_number_of_console_input_events(ptr::null_mut(), n),
+                0
+            );
+            assert_eq!(cli.last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(
+                hle_get_number_of_console_input_events(STDIN, ptr::null_mut()),
+                0
+            );
+            assert_eq!(cli.last_error(), ERROR_INVALID_PARAMETER);
+
+            let read = hle_read_console_input_w;
+            n.write_unaligned(u32::MAX);
+            assert_eq!(read(ptr::null_mut(), buffer.cast(), 1, n), 0);
+            assert_eq!(cli.last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(read(STDIN, ptr::null_mut(), 1, n), 0);
+            assert_eq!(cli.last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(read(STDIN, buffer.cast(), 1, ptr::null_mut()), 0);
+            assert_eq!(cli.last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(read(STDIN, ptr::null_mut(), 0, ptr::null_mut()), 0);
+            assert_eq!(cli.last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(n.read_unaligned(), u32::MAX);
+            assert_eq!(data, [u32::MAX; 6]);
+
+            assert_eq!(read(STDIN, ptr::null_mut(), 0, n), 1);
+            assert_eq!(n.read_unaligned(), 0);
+            assert_eq!(cli.last_error(), ERROR_SUCCESS);
+            assert_eq!(hle_get_number_of_console_input_events(STDIN, n), 1);
+            assert_eq!(n.read_unaligned(), 1);
+            assert_eq!(cli.last_error(), ERROR_SUCCESS);
+            n.write_unaligned(u32::MAX);
+            assert_eq!(read(STDIN, buffer.cast(), 1, n), 1);
+            assert_eq!(n.read_unaligned(), 1);
+            assert_eq!(
+                std::slice::from_raw_parts(buffer, INPUT_RECORD_BYTES),
+                record
+            );
+            let saved = data;
+            assert_eq!(read(STDIN, buffer.cast(), 1, n), 1);
+            assert_eq!(n.read_unaligned(), 0);
+            assert_eq!(data, saved);
+        }
+    }
+
+    #[test]
+    fn console_input_overflow_and_concurrent_reads_preserve_fifo_order() {
+        let _guard = empty_console();
+        // Give each key event a distinct repeat count, including the oldest one.
+        let records: Vec<_> = (1..=4097u16)
+            .map(|id| {
+                let mut record = key_event(true);
+                record[8..10].copy_from_slice(&id.to_le_bytes());
+                record
+            })
+            .collect();
+        let mut written = 0;
+        // SAFETY: The vector holds 4,097 contiguous records and written is writable.
+        unsafe {
+            assert_eq!(
+                hle_write_console_input_w(STDIN, records.as_ptr().cast(), 4097, &mut written),
+                1
+            );
+        }
+        assert_eq!(written, 4097);
+        let console = &default_os_ext().cli_batch6_ext;
+        assert_eq!(console.console_input_count(), 4096);
+
+        let start = std::sync::Barrier::new(2);
+        let read_half = || {
+            let mut out = vec![[0u8; INPUT_RECORD_BYTES]; 2048];
+            let mut n = 0;
+            start.wait();
+            // SAFETY: Each reader owns its 2,048 output records and count.
+            unsafe {
+                assert_eq!(
+                    hle_read_console_input_w(STDIN, out.as_mut_ptr().cast(), 2048, &mut n),
+                    1
+                );
+            }
+            assert_eq!(n, 2048);
+            out
+        };
+        let (mut a, mut b) = std::thread::scope(|scope| {
+            let other = scope.spawn(read_half);
+            (read_half(), other.join().unwrap())
+        });
+        if b[0] == records[1] {
+            std::mem::swap(&mut a, &mut b);
+        }
+        assert_eq!(a, records[1..2049]);
+        assert_eq!(b, records[2049..]);
+        assert_eq!(console.console_input_count(), 0);
+    }
+
+    #[test]
+    fn console_input_does_not_survive_runtime_detach() {
+        // Detach only this session. Other tests use the process-wide hooks.
+        let state = CliBatch6State::new();
+        state.push_console_input_records(&key_event(true));
+        assert_eq!(state.console_input_count(), 1);
+        state.detach_runtime_hooks();
+        assert_eq!(state.console_input_count(), 0);
+        let next = key_event(false);
+        state.push_console_input_records(&next);
+        let mut out = [0u8; INPUT_RECORD_BYTES];
+        // SAFETY: out holds one complete record and is separate from the queue.
+        assert_eq!(
+            unsafe { state.copy_console_input(out.as_mut_ptr(), 1, true) },
+            1
+        );
+        assert_eq!(out, next);
+    }
+
     #[test]
     fn cli_batch6_functional_helpers_and_sandbox_contracts() {
+        let _guard = empty_console();
         unsafe {
             let st = &default_os_ext().cli_batch6_ext;
 

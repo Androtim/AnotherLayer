@@ -3160,6 +3160,10 @@ mod tests {
             )
         };
         unsafe {
+            // Cursor calls also write the CLI fallback last error.
+            let cli_guard = cli_batch_ext::TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let con = create_buf(0, 0, std::ptr::null(), 1, std::ptr::null_mut());
             assert!(!con.is_null());
             let desired = cli_batch_ext::ConsoleCursorInfo {
@@ -3173,6 +3177,7 @@ mod tests {
             };
             assert_eq!(get_cursor(con, &mut read_back), 1);
             assert_eq!(read_back, desired);
+            drop(cli_guard);
 
             let mut wait_h = std::ptr::null_mut();
             let cb_dummy = 0x1000_0000usize as *const c_void;
