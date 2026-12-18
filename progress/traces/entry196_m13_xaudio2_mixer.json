@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "entry": 196,
+  "milestone": "M13",
+  "run_id": "entry196-m13-xaudio2-mixer",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry196-m13-xaudio2-mixer",
+  "mode": "cpu_only",
+  "external_crates_added": 0,
+  "summary": "Built-from-scratch XAudio2 (xaudio2_9.dll / xaudio2_8.dll) COM engine and pull-based software audio mixer with exact Windows x64 vtable layouts, deferred CommitChanges operation sets, submix routing, linear resampling, biquad filtering, looping, and deadlock-safe callbacks.",
+  "components": {
+    "xaudio2_com": {
+      "file": "crates/al-hle/src/xaudio2_com.rs",
+      "exports": [
+        "XAudio2Create",
+        "XAudio2CreateWithVersionInfo",
+        "CreateAudioReverb (E_NOTIMPL stub)",
+        "CreateAudioVolumeMeter (E_NOTIMPL stub)"
+      ],
+      "interfaces": [
+        "IXAudio2 (IUnknown + 10 methods, IID_IXAudio2 and IID_IXAudio2_8)",
+        "IXAudio2Voice (19 methods without IUnknown base, DestroyVoice destructor)",
+        "IXAudio2SourceVoice (29 methods with owned buffer queue, loop control, GetState, frequency ratio, sample rate)",
+        "IXAudio2SubmixVoice (19 methods with stage ordering up to 64 stages)",
+        "IXAudio2MasteringVoice (20 methods including GetChannelMask)"
+      ],
+      "features": [
+        "WAVE_FORMAT_PCM (8-bit unsigned, 16/24/32-bit signed LE), WAVE_FORMAT_IEEE_FLOAT (32-bit LE), and WAVE_FORMAT_EXTENSIBLE decoding",
+        "Linear interpolation resampling for (src_rate * frequency_ratio) / dst_rate with frequency ratio in 1/1024..=1024",
+        "Channel volumes, row-major output matrix mixing, and default mono-to-stereo/stereo-to-mono/diagonal fallbacks",
+        "Trapezoidal state-variable biquad filter (LowPass, BandPass, HighPass, Notch, LowPassOnePole, HighPassOnePole)",
+        "Accurate finite loops (LoopCount plays N+1 times), XAUDIO2_LOOP_INFINITE (255), and ExitLoop()",
+        "Deferred operation sets applied atomically by CommitChanges(operation_set)",
+        "Safe pull-based render_frames helper backed by a live-engine registry with callbacks fired outside the internal mutex lock"
+      ]
+    },
+    "lib_rs": {
+      "file": "crates/al-hle/src/lib.rs",
+      "change": "Added pub mod xaudio2_com; only (win64_os_ext/mod.rs and symbol_table.rs intentionally untouched for parallel Entry #195)."
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_xaudio2_tests": { "passed": 8, "failed": 0, "ignored": 0 },
+      "xtask_policy": "pass",
+      "xtask_devlog_check": "pass"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_xaudio2_tests": { "passed": 8, "failed": 0, "ignored": 0 }
+    }
+  }
+}

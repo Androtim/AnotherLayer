@@ -54,6 +54,7 @@ pub mod wic_jpeg;
 pub mod win64_os_ext;
 pub mod window;
 pub mod winsock_sandbox;
+pub mod xaudio2_com;
 pub mod xg_layout;
 
 pub use async_io::{
