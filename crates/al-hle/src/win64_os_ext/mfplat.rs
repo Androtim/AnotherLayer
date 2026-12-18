@@ -1,10 +1,12 @@
 //! Pure-Rust Media Foundation (`mfplat.dll` / `mfreadwrite.dll`) Win64 OS extension shims
 //! delegating to [`crate::mfplat_com`] for lifecycle tracking, refcounted COM objects
-//! (`IMFAttributes`, `IMFMediaType`, `IMFMediaBuffer`, `IMFSample`), and Phase 2 source-reader stubs.
+//! (`IMFAttributes`, `IMFMediaType`, `IMFMediaBuffer`, `IMFSample`, `IMFByteStream`,
+//! `IMFSourceReader`), and RIFF/WAVE PCM decoding.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/mfapi/
 
 use super::{default_os_ext, E_NOTIMPL, E_POINTER};
 use crate::mfplat_com::{self, MfComObject, MfPlatformState};
+use crate::vfs::VfsRouter;
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -21,6 +23,7 @@ pub struct MfPlatState {
     platform: MfPlatformState,
     logs: Mutex<VecDeque<String>>,
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
+    attached_vfs: RwLock<Option<Arc<VfsRouter>>>,
 }
 
 impl Default for MfPlatState {
@@ -43,7 +46,25 @@ impl MfPlatState {
             platform: MfPlatformState::new(),
             logs: Mutex::new(VecDeque::new()),
             attached_recorder: RwLock::new(None),
+            attached_vfs: RwLock::new(None),
         }
+    }
+
+    /// Attaches a sandboxed [`VfsRouter`] so `MFCreateSourceReaderFromURL` resolves mounted paths.
+    pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
+        *self
+            .attached_vfs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vfs);
+    }
+
+    /// Snapshot of the attached [`VfsRouter`], if any.
+    #[must_use]
+    pub fn vfs(&self) -> Option<Arc<VfsRouter>> {
+        self.attached_vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Underlying Media Foundation COM platform state.
@@ -354,9 +375,12 @@ impl MfPlatState {
         pp_source_reader: *mut *mut c_void,
         recorder: Option<&FlightRecorder>,
     ) -> i32 {
-        // SAFETY: Delegates to `mfplat_com::MFCreateSourceReaderFromURL` which validates pointers.
+        let vfs = self.vfs();
+        // SAFETY: Delegates to `create_source_reader_from_url_with_platform` which validates pointers.
         let hr = unsafe {
-            mfplat_com::MFCreateSourceReaderFromURL(
+            mfplat_com::create_source_reader_from_url_with_platform(
+                &self.platform,
+                vfs.as_deref(),
                 pwsz_url,
                 p_attributes.cast::<MfComObject>(),
                 pp_source_reader,
@@ -365,7 +389,7 @@ impl MfPlatState {
         self.record_log(
             MFREADWRITE_DLL,
             "MFCreateSourceReaderFromURL",
-            HleCallDisposition::Stubbed,
+            HleCallDisposition::Handled,
             format!("MFCreateSourceReaderFromURL() -> 0x{hr:08x}"),
             recorder,
         );
@@ -383,9 +407,10 @@ impl MfPlatState {
         pp_source_reader: *mut *mut c_void,
         recorder: Option<&FlightRecorder>,
     ) -> i32 {
-        // SAFETY: Delegates to `mfplat_com::MFCreateSourceReaderFromByteStream` which validates pointers.
+        // SAFETY: Delegates to `create_source_reader_from_byte_stream_with_platform` which validates pointers.
         let hr = unsafe {
-            mfplat_com::MFCreateSourceReaderFromByteStream(
+            mfplat_com::create_source_reader_from_byte_stream_with_platform(
+                &self.platform,
                 p_byte_stream,
                 p_attributes.cast::<MfComObject>(),
                 pp_source_reader,
@@ -394,7 +419,7 @@ impl MfPlatState {
         self.record_log(
             MFREADWRITE_DLL,
             "MFCreateSourceReaderFromByteStream",
-            HleCallDisposition::Stubbed,
+            HleCallDisposition::Handled,
             format!("MFCreateSourceReaderFromByteStream() -> 0x{hr:08x}"),
             recorder,
         );

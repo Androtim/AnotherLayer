@@ -1,15 +1,17 @@
 //! Pure-Rust, sandboxed Windows Media Foundation (`mfplat.dll` / `mfreadwrite.dll`)
 //! COM interface implementation (`IUnknown`, `IMFAttributes`, `IMFMediaType`,
-//! `IMFMediaBuffer`, `IMFSample`) plus lifecycle/factory exports and deterministic
-//! `MFCreateSourceReaderFromURL` / `MFCreateSourceReaderFromByteStream` Phase 2 stubs.
+//! `IMFMediaBuffer`, `IMFSample`, `IMFByteStream`, `IMFSourceReader`) plus
+//! lifecycle/factory exports and real uncompressed RIFF/WAVE PCM parsing.
 //!
 //! Written strictly from public Microsoft Media Foundation COM ABI specifications
 //! (`mfobjects.h`, `mfapi.h`, `mfreadwrite.h`, `mferror.h`) using Rust `std` only.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/medfound/microsoft-media-foundation-sdk
 
 use crate::d3d12_com::{
-    Guid, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
+    Guid, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN,
+    S_OK,
 };
+use crate::vfs::VfsRouter;
 use crate::win64_os_ext::default_os_ext;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -47,10 +49,18 @@ pub const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
 pub const MF_E_BUFFERTOOSMALL: i32 = 0xC00D_36B1u32 as i32;
 /// Request is invalid in the object's current state (`0xC00D36B2`).
 pub const MF_E_INVALIDREQUEST: i32 = 0xC00D_36B2u32 as i32;
+/// Stream index is invalid (`0xC00D36B3`).
+pub const MF_E_INVALIDSTREAMNUMBER: i32 = 0xC00D_36B3u32 as i32;
+/// Media type is invalid (`0xC00D36B4`).
+pub const MF_E_INVALIDMEDIATYPE: i32 = 0xC00D_36B4u32 as i32;
 /// Object has not been initialized (`0xC00D36B6`).
 pub const MF_E_NOT_INITIALIZED: i32 = 0xC00D_36B6u32 as i32;
 /// Media type representation GUID is unsupported (`0xC00D36B7`).
 pub const MF_E_UNSUPPORTED_REPRESENTATION: i32 = 0xC00D_36B7u32 as i32;
+/// No more media types are available (`0xC00D36B9`).
+pub const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+/// Service GUID is unsupported (`0xC00D36BA`).
+pub const MF_E_UNSUPPORTED_SERVICE: i32 = 0xC00D_36BAu32 as i32;
 /// Attribute or media type mismatch (`0xC00D36BD`).
 pub const MF_E_INVALIDTYPE: i32 = 0xC00D_36BDu32 as i32;
 /// Index out of valid bounds (`0xC00D36BF`).
@@ -67,8 +77,39 @@ pub const MF_E_NOT_FOUND: i32 = 0xC00D_36D5u32 as i32;
 pub const MF_E_BAD_STARTUP_VERSION: i32 = 0xC00D_36E3u32 as i32;
 /// Requested attribute key was not found (`0xC00D36E6`).
 pub const MF_E_ATTRIBUTENOTFOUND: i32 = 0xC00D_36E6u32 as i32;
+/// Time format GUID is unsupported (`0xC00D36E8`).
+pub const MF_E_UNSUPPORTED_TIME_FORMAT: i32 = 0xC00D_36E8u32 as i32;
+/// End of stream reached (`0xC00D3E84`).
+pub const MF_E_END_OF_STREAM: i32 = 0xC00D_3E84u32 as i32;
 /// Object has already been shut down (`0xC00D3E85`).
 pub const MF_E_SHUTDOWN: i32 = 0xC00D_3E85u32 as i32;
+/// Suitable decoder/transform codec was not found (`0xC00D5212`).
+pub const MF_E_TOPO_CODEC_NOT_FOUND: i32 = 0xC00D_5212u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` (`0x80070002`).
+pub const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+
+// ---- `IMFSourceReader` Stream Index & Flag Constants (`mfreadwrite.h`) ----
+
+pub const MF_SOURCE_READER_ALL_STREAMS: u32 = 0xFFFF_FFFE;
+pub const MF_SOURCE_READER_ANY_STREAM: u32 = 0xFFFF_FFFE;
+pub const MF_SOURCE_READER_FIRST_AUDIO_STREAM: u32 = 0xFFFF_FFFD;
+pub const MF_SOURCE_READER_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
+pub const MF_SOURCE_READER_CURRENT_TYPE_INDEX: u32 = 0xFFFF_FFFF;
+
+pub const MF_SOURCE_READER_CONTROLF_DRAIN: u32 = 0x0000_0001;
+
+pub const MF_SOURCE_READERF_ERROR: u32 = 0x0000_0001;
+pub const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x0000_0002;
+pub const MF_SOURCE_READERF_NEWSTREAM: u32 = 0x0000_0004;
+pub const MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED: u32 = 0x0000_0010;
+pub const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x0000_0020;
+pub const MF_SOURCE_READERF_STREAMTICK: u32 = 0x0000_0100;
+pub const MF_SOURCE_READERF_ALLEFFECTSREMOVED: u32 = 0x0000_0200;
+
+/// `IMFByteStream` capability flag: readable stream.
+pub const MFBYTESTREAM_IS_READABLE: u32 = 0x0000_0001;
+/// `IMFByteStream` capability flag: seekable stream.
+pub const MFBYTESTREAM_IS_SEEKABLE: u32 = 0x0000_0004;
 
 // ---- Media Foundation Version & Startup Flags (`mfapi.h`) ----
 
@@ -88,6 +129,7 @@ pub const VT_R8: u16 = 5;
 pub const VT_UNKNOWN: u16 = 13;
 pub const VT_UI1: u16 = 17;
 pub const VT_UI4: u16 = 19;
+pub const VT_I8: u16 = 20;
 pub const VT_UI8: u16 = 21;
 pub const VT_LPWSTR: u16 = 31;
 pub const VT_CLSID: u16 = 72;
@@ -169,6 +211,14 @@ pub const IID_IMF_SOURCE_READER: Guid = Guid::new(
     0xc809,
     0x4e4f,
     [0x89, 0x15, 0xbd, 0xcb, 0x40, 0x6b, 0x79, 0x93],
+);
+
+/// `IMFByteStream` (`ad4c1b00-4bf7-422f-9175-756693d9130d`).
+pub const IID_IMF_BYTE_STREAM: Guid = Guid::new(
+    0xad4c_1b00,
+    0x4bf7,
+    0x422f,
+    [0x91, 0x75, 0x75, 0x66, 0x93, 0xd9, 0x13, 0x0d],
 );
 
 // ---- Standard Media Foundation Attribute & Format GUIDs (`mfapi.h`) ----
@@ -341,6 +391,62 @@ pub const MF_AUDIO_FORMAT_FLOAT: Guid = Guid::new(
     [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
 );
 
+/// `MFAudioFormat_AAC` (`00001610-0000-0010-8000-00aa00389b71`).
+pub const MF_AUDIO_FORMAT_AAC: Guid = Guid::new(
+    0x0000_1610,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_H264` (`34363248-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_H264: Guid = Guid::new(
+    0x3436_3248,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_HEVC` (`43564548-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_HEVC: Guid = Guid::new(
+    0x4356_4548,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MF_MT_AUDIO_BLOCK_ALIGNMENT` (`322de230-9eeb-43bd-ab7a-ff412251541d`).
+pub const MF_MT_AUDIO_BLOCK_ALIGNMENT: Guid = Guid::new(
+    0x322d_e230,
+    0x9eeb,
+    0x43bd,
+    [0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d],
+);
+
+/// `MF_MT_AUDIO_AVG_BYTES_PER_SECOND` (`1aab75c8-cfef-451c-ab95-ac034b8e1731`).
+pub const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: Guid = Guid::new(
+    0x1aab_75c8,
+    0xcfef,
+    0x451c,
+    [0xab, 0x95, 0xac, 0x03, 0x4b, 0x8e, 0x17, 0x31],
+);
+
+/// `MF_MT_AUDIO_CHANNEL_MASK` (`55fb5765-644a-4caf-8479-938983bb1588`).
+pub const MF_MT_AUDIO_CHANNEL_MASK: Guid = Guid::new(
+    0x55fb_5765,
+    0x644a,
+    0x4caf,
+    [0x84, 0x79, 0x93, 0x89, 0x83, 0xbb, 0x15, 0x88],
+);
+
+/// `MF_PD_DURATION` (`6c990d33-bb8e-477a-8598-0d5d96fcd88a`).
+pub const MF_PD_DURATION: Guid = Guid::new(
+    0x6c99_0d33,
+    0xbb8e,
+    0x477a,
+    [0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a],
+);
+
 /// `AM_MEDIA_TYPE_REPRESENTATION` (`e2e42ad2-132c-491e-a268-3c7c2dca181f`).
 pub const AM_MEDIA_TYPE_REPRESENTATION: Guid = Guid::new(
     0xe2e4_2ad2,
@@ -418,6 +524,18 @@ impl MfPropVariant {
     pub const fn from_u32(val: u32) -> Self {
         Self {
             vt: VT_UI4,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            payload: [val as u64, 0],
+        }
+    }
+
+    /// Constructs a `VT_I8` (`INT64`) `PROPVARIANT`.
+    #[must_use]
+    pub const fn from_i64(val: i64) -> Self {
+        Self {
+            vt: VT_I8,
             w_reserved1: 0,
             w_reserved2: 0,
             w_reserved3: 0,
@@ -1658,7 +1776,9 @@ impl MfComTracker {
                         store.delete_all_forced();
                     }
                     MfComPayload::Sample(sample) => sample.clear_all_forced(),
-                    MfComPayload::MediaBuffer(_) => {}
+                    MfComPayload::MediaBuffer(_)
+                    | MfComPayload::ByteStream(_)
+                    | MfComPayload::SourceReader(_) => {}
                 }
                 mf_release_impl(ptr);
             }
@@ -1895,6 +2015,440 @@ impl MfPlatformState {
         unsafe { ptr::write_unaligned(pp_sample, obj) };
         S_OK
     }
+
+    /// Allocates an in-memory `IMFByteStream` COM object tracked by this platform state.
+    ///
+    /// # Safety
+    /// `pp_byte_stream` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_memory_byte_stream(
+        &self,
+        data: Vec<u8>,
+        pp_byte_stream: *mut *mut MfComObject,
+    ) -> i32 {
+        if unsafe { init_out_ptr(pp_byte_stream) }.is_err() {
+            return E_POINTER;
+        }
+        if data.len() > MF_MAX_BUFFER_BYTES {
+            return E_OUTOFMEMORY;
+        }
+        let obj = alloc_mf_com(
+            MfComPayload::ByteStream(Arc::new(MfByteStreamState::new(data))),
+            Some(self.tracker_arc()),
+        );
+        // SAFETY: `pp_byte_stream` was verified writable above.
+        unsafe { ptr::write_unaligned(pp_byte_stream, obj) };
+        S_OK
+    }
+
+    /// Allocates an `IMFSourceReader` from raw container bytes (RIFF/WAVE PCM) tracked by
+    /// this platform state.
+    ///
+    /// # Safety
+    /// `pp_source_reader` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_source_reader_from_bytes(
+        &self,
+        bytes: Vec<u8>,
+        pp_source_reader: *mut *mut MfComObject,
+    ) -> i32 {
+        if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
+            return E_POINTER;
+        }
+        let wav = match parse_media_source_bytes(&bytes) {
+            Ok(w) => w,
+            Err(hr) => return hr,
+        };
+        let tracker = self.tracker_arc();
+        let reader = Arc::new(MfSourceReaderState::new(wav, Some(Arc::clone(&tracker))));
+        let obj = alloc_mf_com(MfComPayload::SourceReader(reader), Some(tracker));
+        // SAFETY: `pp_source_reader` was verified writable above.
+        unsafe { ptr::write_unaligned(pp_source_reader, obj) };
+        S_OK
+    }
+}
+
+// ---- `IMFByteStream` & RIFF/WAVE PCM `IMFSourceReader` State ----
+
+#[derive(Debug)]
+struct ByteStreamInner {
+    data: Vec<u8>,
+    pos: usize,
+    closed: bool,
+}
+
+/// Thread-safe in-memory `IMFByteStream` state for `MFCreateSourceReaderFromByteStream`.
+#[derive(Debug)]
+pub struct MfByteStreamState {
+    inner: Mutex<ByteStreamInner>,
+}
+
+impl MfByteStreamState {
+    /// Creates a readable, seekable in-memory byte stream over `data`.
+    #[must_use]
+    pub fn new(data: Vec<u8>) -> Self {
+        Self {
+            inner: Mutex::new(ByteStreamInner {
+                data,
+                pos: 0,
+                closed: false,
+            }),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    }
+
+    fn clone_bytes(&self) -> Vec<u8> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .data
+            .clone()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WavSampleFormat {
+    Pcm,
+    IeeeFloat,
+}
+
+impl WavSampleFormat {
+    const fn subtype_guid(self) -> Guid {
+        match self {
+            Self::Pcm => MF_AUDIO_FORMAT_PCM,
+            Self::IeeeFloat => MF_AUDIO_FORMAT_FLOAT,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedWavPcm {
+    format: WavSampleFormat,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    block_align: u16,
+    avg_bytes_per_sec: u32,
+    pcm_data: Arc<Vec<u8>>,
+    total_frames: usize,
+}
+
+impl ParsedWavPcm {
+    fn channel_mask(&self) -> u32 {
+        match self.channels {
+            1 => 0x0000_0004, // SPEAKER_FRONT_CENTER
+            2 => 0x0000_0003, // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+            4 => 0x0000_0033, // quad
+            6 => 0x0000_003F, // 5.1
+            8 => 0x0000_063F, // 7.1
+            _ => 0,
+        }
+    }
+
+    fn duration_100ns(&self) -> u64 {
+        if self.sample_rate == 0 {
+            return 0;
+        }
+        ((self.total_frames as u128 * 10_000_000u128) / (self.sample_rate as u128)) as u64
+    }
+
+    fn populate_media_type(&self, store: &MfAttributesStore) -> i32 {
+        let mut hr = store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO);
+        if hr != S_OK {
+            return hr;
+        }
+        hr = store.set_guid(MF_MT_SUBTYPE, self.format.subtype_guid());
+        if hr != S_OK {
+            return hr;
+        }
+        hr = store.set_u32(MF_MT_AUDIO_NUM_CHANNELS, u32::from(self.channels));
+        if hr != S_OK {
+            return hr;
+        }
+        hr = store.set_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND, self.sample_rate);
+        if hr != S_OK {
+            return hr;
+        }
+        hr = store.set_u32(MF_MT_AUDIO_BITS_PER_SAMPLE, u32::from(self.bits_per_sample));
+        if hr != S_OK {
+            return hr;
+        }
+        hr = store.set_u32(MF_MT_AUDIO_BLOCK_ALIGNMENT, u32::from(self.block_align));
+        if hr != S_OK {
+            return hr;
+        }
+        hr = store.set_u32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, self.avg_bytes_per_sec);
+        if hr != S_OK {
+            return hr;
+        }
+        let mask = self.channel_mask();
+        if mask != 0 {
+            hr = store.set_u32(MF_MT_AUDIO_CHANNEL_MASK, mask);
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        hr = store.set_u32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        if hr != S_OK {
+            return hr;
+        }
+        hr = store.set_u32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+        if hr != S_OK {
+            return hr;
+        }
+        store.set_u32(MF_MT_SAMPLE_SIZE, u32::from(self.block_align))
+    }
+}
+
+fn is_compressed_media_signature(bytes: &[u8]) -> bool {
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return true;
+    }
+    if bytes.len() >= 4
+        && (&bytes[0..4] == b"OggS"
+            || &bytes[0..4] == b"fLaC"
+            || bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
+            || bytes[0..4] == [0x30, 0x26, 0xB2, 0x75]
+            || bytes[0..4] == [0x00, 0x00, 0x00, 0x01])
+    {
+        return true;
+    }
+    if bytes.len() >= 3 && (&bytes[0..3] == b"ID3" || bytes[0..3] == [0x00, 0x00, 0x01]) {
+        return true;
+    }
+    if bytes.len() >= 2
+        && ((bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0)
+            || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0))
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_guid_le(slice: &[u8]) -> Guid {
+    let data1 = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    let data2 = u16::from_le_bytes([slice[4], slice[5]]);
+    let data3 = u16::from_le_bytes([slice[6], slice[7]]);
+    let mut data4 = [0u8; 8];
+    data4.copy_from_slice(&slice[8..16]);
+    Guid::new(data1, data2, data3, data4)
+}
+
+fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedWavPcm, i32> {
+    if bytes.len() > MF_MAX_BUFFER_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let mut fmt_parsed: Option<(WavSampleFormat, u16, u32, u32, u16, u16)> = None;
+        let mut data_range: Option<(usize, usize)> = None;
+        let mut pos = 12usize;
+
+        while pos.saturating_add(8) <= bytes.len() {
+            let chunk_id = &bytes[pos..pos + 4];
+            let chunk_size = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize;
+            let data_start = pos + 8;
+            let data_end = data_start
+                .checked_add(chunk_size)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+
+            if chunk_id == b"fmt " {
+                if data_end > bytes.len() || chunk_size < 16 {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
+                let fmt = &bytes[data_start..data_end];
+                let format_tag = u16::from_le_bytes([fmt[0], fmt[1]]);
+                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                let sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                let avg_bytes_per_sec = u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]);
+                let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
+                let bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+
+                let sample_format = match format_tag {
+                    1 => WavSampleFormat::Pcm,
+                    3 => WavSampleFormat::IeeeFloat,
+                    0xFFFE => {
+                        if chunk_size < 40 {
+                            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                        }
+                        let subformat = parse_guid_le(&fmt[24..40]);
+                        if subformat == MF_AUDIO_FORMAT_PCM {
+                            WavSampleFormat::Pcm
+                        } else if subformat == MF_AUDIO_FORMAT_FLOAT {
+                            WavSampleFormat::IeeeFloat
+                        } else {
+                            return Err(MF_E_TOPO_CODEC_NOT_FOUND);
+                        }
+                    }
+                    _ => return Err(MF_E_TOPO_CODEC_NOT_FOUND),
+                };
+
+                let valid_bits = match sample_format {
+                    WavSampleFormat::Pcm => matches!(bits_per_sample, 8 | 16 | 24 | 32),
+                    WavSampleFormat::IeeeFloat => bits_per_sample == 32,
+                };
+                if !valid_bits {
+                    return Err(MF_E_TOPO_CODEC_NOT_FOUND);
+                }
+                if !(1..=8).contains(&channels) || sample_rate == 0 {
+                    return Err(MF_E_INVALIDMEDIATYPE);
+                }
+                let expected_align = channels.saturating_mul(bits_per_sample / 8);
+                if block_align == 0 || block_align != expected_align {
+                    return Err(MF_E_INVALIDMEDIATYPE);
+                }
+                let computed_avg = if avg_bytes_per_sec > 0 {
+                    avg_bytes_per_sec
+                } else {
+                    sample_rate.saturating_mul(u32::from(block_align))
+                };
+                fmt_parsed = Some((
+                    sample_format,
+                    channels,
+                    sample_rate,
+                    computed_avg,
+                    block_align,
+                    bits_per_sample,
+                ));
+            } else if chunk_id == b"data" {
+                let clamped_end = data_end.min(bytes.len());
+                data_range = Some((data_start, clamped_end));
+            }
+
+            let padded = chunk_size
+                .checked_add(chunk_size & 1)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            pos = data_start
+                .checked_add(padded)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        }
+
+        let Some((format, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample)) =
+            fmt_parsed
+        else {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        };
+        let Some((data_start, data_end)) = data_range else {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        };
+
+        let raw_len = data_end.saturating_sub(data_start);
+        let align_usize = block_align as usize;
+        let total_frames = raw_len / align_usize;
+        let aligned_bytes = total_frames * align_usize;
+        let pcm_data = Arc::new(bytes[data_start..data_start + aligned_bytes].to_vec());
+
+        return Ok(ParsedWavPcm {
+            format,
+            channels,
+            sample_rate,
+            bits_per_sample,
+            block_align,
+            avg_bytes_per_sec,
+            pcm_data,
+            total_frames,
+        });
+    }
+
+    if is_compressed_media_signature(bytes) {
+        return Err(MF_E_TOPO_CODEC_NOT_FOUND);
+    }
+    Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+}
+
+#[derive(Debug)]
+struct SourceReaderInner {
+    selected: bool,
+    frame_cursor: usize,
+    chunk_frames: usize,
+}
+
+/// Thread-safe `IMFSourceReader` state decoding uncompressed RIFF/WAVE PCM streams.
+#[derive(Debug)]
+pub struct MfSourceReaderState {
+    wav: ParsedWavPcm,
+    tracker: Option<Arc<MfComTracker>>,
+    inner: Mutex<SourceReaderInner>,
+}
+
+impl MfSourceReaderState {
+    fn new(wav: ParsedWavPcm, tracker: Option<Arc<MfComTracker>>) -> Self {
+        let chunk_frames = ((wav.sample_rate as usize) / 50).clamp(1, 16_384);
+        Self {
+            wav,
+            tracker,
+            inner: Mutex::new(SourceReaderInner {
+                selected: true,
+                frame_cursor: 0,
+                chunk_frames,
+            }),
+        }
+    }
+
+    fn normalize_stream_index(dw_stream_index: u32, allow_any: bool) -> Result<(), i32> {
+        if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
+            return Ok(());
+        }
+        if allow_any && dw_stream_index == MF_SOURCE_READER_ANY_STREAM {
+            return Ok(());
+        }
+        Err(MF_E_INVALIDSTREAMNUMBER)
+    }
+
+    fn build_media_type(&self) -> Result<*mut MfComObject, i32> {
+        let store = Arc::new(MfAttributesStore::new());
+        let hr = self.wav.populate_media_type(&store);
+        if hr != S_OK {
+            return Err(hr);
+        }
+        Ok(alloc_mf_com(
+            MfComPayload::MediaType(store),
+            self.tracker.clone(),
+        ))
+    }
+
+    fn validate_set_media_type(&self, store: &MfAttributesStore) -> i32 {
+        if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+            if major != MF_MEDIA_TYPE_AUDIO {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+        }
+        if let Ok(subtype) = store.get_guid(MF_MT_SUBTYPE) {
+            if subtype == MF_VIDEO_FORMAT_H264
+                || subtype == MF_VIDEO_FORMAT_HEVC
+                || subtype == MF_AUDIO_FORMAT_AAC
+            {
+                return MF_E_TOPO_CODEC_NOT_FOUND;
+            }
+            if subtype != self.wav.format.subtype_guid() {
+                return MF_E_TOPO_CODEC_NOT_FOUND;
+            }
+        }
+        if let Ok(ch) = store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
+            if ch != u32::from(self.wav.channels) {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+        }
+        if let Ok(rate) = store.get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND) {
+            if rate != self.wav.sample_rate {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+        }
+        if let Ok(bits) = store.get_u32(MF_MT_AUDIO_BITS_PER_SAMPLE) {
+            if bits != u32::from(self.wav.bits_per_sample) {
+                return MF_E_INVALIDMEDIATYPE;
+            }
+        }
+        S_OK
+    }
 }
 
 fn saturating_dec(counter: &AtomicU32) -> u32 {
@@ -1922,6 +2476,8 @@ enum MfComPayload {
     MediaType(Arc<MfAttributesStore>),
     MediaBuffer(Arc<MfMediaBufferState>),
     Sample(Arc<MfSampleState>),
+    ByteStream(Arc<MfByteStreamState>),
+    SourceReader(Arc<MfSourceReaderState>),
 }
 
 /// Binary Win64 COM object wrapper for Media Foundation interfaces whose first field is `lpVtbl`.
@@ -1955,7 +2511,9 @@ impl MfComObject {
         match &self.payload {
             MfComPayload::Attributes(s) | MfComPayload::MediaType(s) => Some(s),
             MfComPayload::Sample(s) => Some(s.attributes()),
-            MfComPayload::MediaBuffer(_) => None,
+            MfComPayload::MediaBuffer(_)
+            | MfComPayload::ByteStream(_)
+            | MfComPayload::SourceReader(_) => None,
         }
     }
 
@@ -2009,6 +2567,8 @@ fn vtable_for_payload(payload: &MfComPayload) -> *const *const c_void {
         MfComPayload::MediaType(_) => VTBL_IMF_MEDIA_TYPE.0.as_ptr(),
         MfComPayload::MediaBuffer(_) => VTBL_IMF_MEDIA_BUFFER.0.as_ptr(),
         MfComPayload::Sample(_) => VTBL_IMF_SAMPLE.0.as_ptr(),
+        MfComPayload::ByteStream(_) => VTBL_IMF_BYTE_STREAM.0.as_ptr(),
+        MfComPayload::SourceReader(_) => VTBL_IMF_SOURCE_READER.0.as_ptr(),
     }
 }
 
@@ -2048,6 +2608,8 @@ fn supports_mf_iid(payload: &MfComPayload, iid: &Guid) -> bool {
         MfComPayload::MediaType(_) => *iid == IID_IMF_ATTRIBUTES || *iid == IID_IMF_MEDIA_TYPE,
         MfComPayload::MediaBuffer(_) => *iid == IID_IMF_MEDIA_BUFFER,
         MfComPayload::Sample(_) => *iid == IID_IMF_ATTRIBUTES || *iid == IID_IMF_SAMPLE,
+        MfComPayload::ByteStream(_) => *iid == IID_IMF_BYTE_STREAM,
+        MfComPayload::SourceReader(_) => *iid == IID_IMF_SOURCE_READER,
     }
 }
 
@@ -3405,6 +3967,573 @@ unsafe fn mf_sample_copy_to_buffer_impl(this: *mut MfComObject, p_buffer: *mut M
     unsafe { write_bytes_to_com_buffer(p_buffer, &merged) }
 }
 
+// ---- `IMFByteStream` Method Implementations (Slots 3..=17) ----
+
+unsafe fn byte_stream_of<'a>(this: *mut MfComObject) -> Result<&'a Arc<MfByteStreamState>, i32> {
+    let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
+        return Err(E_INVALIDARG);
+    };
+    match &obj.payload {
+        MfComPayload::ByteStream(bs) => Ok(bs),
+        _ => Err(E_NOINTERFACE),
+    }
+}
+
+unsafe fn mf_bs_get_caps_impl(this: *mut MfComObject, pdw_caps: *mut u32) -> i32 {
+    if !is_valid_guest_mut_ptr(pdw_caps) {
+        return E_POINTER;
+    }
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let caps = if bs.is_closed() {
+        0
+    } else {
+        MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE
+    };
+    // SAFETY: `pdw_caps` was validated writable above.
+    unsafe { ptr::write_unaligned(pdw_caps, caps) };
+    S_OK
+}
+
+unsafe fn mf_bs_get_length_impl(this: *mut MfComObject, pqw_length: *mut u64) -> i32 {
+    if !is_valid_guest_mut_ptr(pqw_length) {
+        return E_POINTER;
+    }
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let len = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .data
+        .len() as u64;
+    // SAFETY: `pqw_length` was validated writable above.
+    unsafe { ptr::write_unaligned(pqw_length, len) };
+    S_OK
+}
+
+unsafe fn mf_bs_set_length_impl(_this: *mut MfComObject, _qw_length: u64) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn mf_bs_get_pos_impl(this: *mut MfComObject, pqw_pos: *mut u64) -> i32 {
+    if !is_valid_guest_mut_ptr(pqw_pos) {
+        return E_POINTER;
+    }
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let pos = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pos as u64;
+    // SAFETY: `pqw_pos` was validated writable above.
+    unsafe { ptr::write_unaligned(pqw_pos, pos) };
+    S_OK
+}
+
+unsafe fn mf_bs_set_pos_impl(this: *mut MfComObject, qw_pos: u64) -> i32 {
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.closed {
+        return MF_E_INVALIDREQUEST;
+    }
+    guard.pos = (qw_pos as usize).min(guard.data.len());
+    S_OK
+}
+
+unsafe fn mf_bs_is_eos_impl(this: *mut MfComObject, pf_eos: *mut i32) -> i32 {
+    if !is_valid_guest_mut_ptr(pf_eos) {
+        return E_POINTER;
+    }
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let eos = i32::from(guard.pos >= guard.data.len());
+    // SAFETY: `pf_eos` was validated writable above.
+    unsafe { ptr::write_unaligned(pf_eos, eos) };
+    S_OK
+}
+
+unsafe fn mf_bs_read_impl(this: *mut MfComObject, pb: *mut u8, cb: u32, pcb_read: *mut u32) -> i32 {
+    if !pcb_read.is_null() && !is_valid_guest_mut_ptr(pcb_read) {
+        return E_POINTER;
+    }
+    if !pcb_read.is_null() {
+        // SAFETY: `pcb_read` was validated writable above.
+        unsafe { ptr::write_unaligned(pcb_read, 0) };
+    }
+    if cb > 0 && !is_valid_guest_mut_ptr(pb) {
+        return E_POINTER;
+    }
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.closed {
+        return MF_E_INVALIDREQUEST;
+    }
+    let avail = guard.data.len().saturating_sub(guard.pos);
+    let to_copy = avail.min(cb as usize);
+    if to_copy > 0 {
+        // SAFETY: `pb` is non-null guest pointer and `to_copy <= avail`.
+        unsafe { ptr::copy_nonoverlapping(guard.data.as_ptr().add(guard.pos), pb, to_copy) };
+        guard.pos += to_copy;
+    }
+    if !pcb_read.is_null() {
+        // SAFETY: `pcb_read` was validated writable above.
+        unsafe { ptr::write_unaligned(pcb_read, to_copy as u32) };
+    }
+    S_OK
+}
+
+unsafe fn mf_bs_not_impl_4(
+    _this: *mut MfComObject,
+    _a: *mut c_void,
+    _b: u32,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn mf_bs_not_impl_2(_this: *mut MfComObject, _a: *mut c_void, _b: *mut u32) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn mf_bs_write_impl(
+    _this: *mut MfComObject,
+    _pb: *const u8,
+    _cb: u32,
+    _pcb_written: *mut u32,
+) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn mf_bs_seek_impl(
+    this: *mut MfComObject,
+    seek_origin: u32,
+    ll_offset: i64,
+    _dw_flags: u32,
+    pqw_pos: *mut u64,
+) -> i32 {
+    if !pqw_pos.is_null() && !is_valid_guest_mut_ptr(pqw_pos) {
+        return E_POINTER;
+    }
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let mut guard = bs
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.closed {
+        return MF_E_INVALIDREQUEST;
+    }
+    let base: i128 = match seek_origin {
+        0 => 0,                 // msoBegin
+        1 => guard.pos as i128, // msoCurrent
+        _ => return E_INVALIDARG,
+    };
+    let target = base + i128::from(ll_offset);
+    if target < 0 || target > (guard.data.len() as i128) {
+        return E_INVALIDARG;
+    }
+    guard.pos = target as usize;
+    if !pqw_pos.is_null() {
+        // SAFETY: `pqw_pos` was validated writable above.
+        unsafe { ptr::write_unaligned(pqw_pos, guard.pos as u64) };
+    }
+    S_OK
+}
+
+unsafe fn mf_bs_flush_impl(this: *mut MfComObject) -> i32 {
+    if unsafe { byte_stream_of(this) }.is_err() {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
+unsafe fn mf_bs_close_impl(this: *mut MfComObject) -> i32 {
+    let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    bs.inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .closed = true;
+    S_OK
+}
+
+// ---- `IMFSourceReader` Method Implementations (Slots 3..=12) ----
+
+unsafe fn source_reader_of<'a>(
+    this: *mut MfComObject,
+) -> Result<&'a Arc<MfSourceReaderState>, i32> {
+    let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
+        return Err(E_INVALIDARG);
+    };
+    match &obj.payload {
+        MfComPayload::SourceReader(sr) => Ok(sr),
+        _ => Err(E_NOINTERFACE),
+    }
+}
+
+unsafe fn mf_sr_get_stream_selection_impl(
+    this: *mut MfComObject,
+    dw_stream_index: u32,
+    pf_selected: *mut i32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pf_selected) {
+        return E_POINTER;
+    }
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
+        return hr;
+    }
+    let selected = sr
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .selected;
+    // SAFETY: `pf_selected` was validated writable above.
+    unsafe { ptr::write_unaligned(pf_selected, i32::from(selected)) };
+    S_OK
+}
+
+unsafe fn mf_sr_set_stream_selection_impl(
+    this: *mut MfComObject,
+    dw_stream_index: u32,
+    f_selected: i32,
+) -> i32 {
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dw_stream_index != MF_SOURCE_READER_ALL_STREAMS
+        && MfSourceReaderState::normalize_stream_index(dw_stream_index, false).is_err()
+    {
+        return MF_E_INVALIDSTREAMNUMBER;
+    }
+    sr.inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .selected = f_selected != 0;
+    S_OK
+}
+
+unsafe fn mf_sr_get_native_media_type_impl(
+    this: *mut MfComObject,
+    dw_stream_index: u32,
+    dw_media_type_index: u32,
+    pp_media_type: *mut *mut MfComObject,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_media_type) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
+        return hr;
+    }
+    if dw_media_type_index != 0 {
+        return MF_E_NO_MORE_TYPES;
+    }
+    match sr.build_media_type() {
+        Ok(mt) => {
+            // SAFETY: `pp_media_type` was validated writable above.
+            unsafe { ptr::write_unaligned(pp_media_type, mt) };
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+unsafe fn mf_sr_get_current_media_type_impl(
+    this: *mut MfComObject,
+    dw_stream_index: u32,
+    pp_media_type: *mut *mut MfComObject,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_media_type) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
+        return hr;
+    }
+    match sr.build_media_type() {
+        Ok(mt) => {
+            // SAFETY: `pp_media_type` was validated writable above.
+            unsafe { ptr::write_unaligned(pp_media_type, mt) };
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+unsafe fn mf_sr_set_current_media_type_impl(
+    this: *mut MfComObject,
+    dw_stream_index: u32,
+    _pdw_reserved: *mut u32,
+    p_media_type: *mut MfComObject,
+) -> i32 {
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
+        return hr;
+    }
+    if p_media_type.is_null() {
+        return E_POINTER;
+    }
+    let Ok(store) = (unsafe { store_of(p_media_type) }) else {
+        return E_INVALIDARG;
+    };
+    sr.validate_set_media_type(store)
+}
+
+unsafe fn mf_sr_set_current_position_impl(
+    this: *mut MfComObject,
+    guid_time_format: *const Guid,
+    var_position: *const MfPropVariant,
+) -> i32 {
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if !guid_time_format.is_null() {
+        let Ok(fmt_guid) = (unsafe { read_guid_arg(guid_time_format) }) else {
+            return E_INVALIDARG;
+        };
+        if fmt_guid != ZERO_GUID {
+            return MF_E_UNSUPPORTED_TIME_FORMAT;
+        }
+    }
+    if !is_valid_guest_ptr(var_position) {
+        return E_POINTER;
+    }
+    // SAFETY: `var_position` was validated readable for 24 bytes above.
+    let pv = unsafe { ptr::read_unaligned(var_position) };
+    let pos_100ns: i64 = match pv.vt {
+        VT_I8 => pv.payload[0] as i64,
+        VT_UI8 => {
+            if pv.payload[0] > i64::MAX as u64 {
+                return E_INVALIDARG;
+            }
+            pv.payload[0] as i64
+        }
+        _ => return E_INVALIDARG,
+    };
+    if pos_100ns < 0 {
+        return E_INVALIDARG;
+    }
+    let target_frame =
+        ((pos_100ns as u128 * u128::from(sr.wav.sample_rate)) / 10_000_000u128) as usize;
+    let mut guard = sr
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.frame_cursor = target_frame.min(sr.wav.total_frames);
+    S_OK
+}
+
+unsafe fn mf_sr_read_sample_impl(
+    this: *mut MfComObject,
+    dw_stream_index: u32,
+    dw_control_flags: u32,
+    pdw_actual_stream_index: *mut u32,
+    pdw_stream_flags: *mut u32,
+    pll_timestamp: *mut i64,
+    pp_sample: *mut *mut MfComObject,
+) -> i32 {
+    if !pdw_actual_stream_index.is_null() && !is_valid_guest_mut_ptr(pdw_actual_stream_index) {
+        return E_POINTER;
+    }
+    if !pdw_stream_flags.is_null() && !is_valid_guest_mut_ptr(pdw_stream_flags) {
+        return E_POINTER;
+    }
+    if !pll_timestamp.is_null() && !is_valid_guest_mut_ptr(pll_timestamp) {
+        return E_POINTER;
+    }
+    if !pp_sample.is_null() && unsafe { init_out_ptr(pp_sample) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, true) {
+        return hr;
+    }
+
+    let mut guard = sr
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.selected {
+        return MF_E_INVALIDREQUEST;
+    }
+    if (dw_control_flags & MF_SOURCE_READER_CONTROLF_DRAIN) != 0
+        || guard.frame_cursor >= sr.wav.total_frames
+    {
+        if !pdw_actual_stream_index.is_null() {
+            // SAFETY: Validated writable above.
+            unsafe { ptr::write_unaligned(pdw_actual_stream_index, 0) };
+        }
+        if !pdw_stream_flags.is_null() {
+            // SAFETY: Validated writable above.
+            unsafe { ptr::write_unaligned(pdw_stream_flags, MF_SOURCE_READERF_ENDOFSTREAM) };
+        }
+        if !pll_timestamp.is_null() {
+            // SAFETY: Validated writable above.
+            unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+        }
+        return S_OK;
+    }
+
+    let start_frame = guard.frame_cursor;
+    let remaining_frames = sr.wav.total_frames.saturating_sub(start_frame);
+    let chunk_frames = remaining_frames.min(guard.chunk_frames);
+    let align = sr.wav.block_align as usize;
+    let byte_start = start_frame * align;
+    let byte_len = chunk_frames * align;
+    let timestamp_100ns =
+        ((start_frame as u128 * 10_000_000u128) / u128::from(sr.wav.sample_rate)) as i64;
+    let duration_100ns =
+        ((chunk_frames as u128 * 10_000_000u128) / u128::from(sr.wav.sample_rate)) as i64;
+
+    if !pp_sample.is_null() {
+        let buf_state = match MfMediaBufferState::new(byte_len, 16) {
+            Ok(b) => b,
+            Err(hr) => return hr,
+        };
+        let slice = &sr.wav.pcm_data[byte_start..byte_start + byte_len];
+        let write_hr = buf_state.write_bytes(slice);
+        if write_hr != S_OK {
+            return write_hr;
+        }
+        let buf_obj = alloc_mf_com(
+            MfComPayload::MediaBuffer(Arc::new(buf_state)),
+            sr.tracker.clone(),
+        );
+        let Ok(buf_ref) = ComUnknownRef::from_owned(buf_obj.cast()) else {
+            return E_FAIL;
+        };
+        let sample_state = Arc::new(MfSampleState::new());
+        sample_state.set_sample_time(timestamp_100ns);
+        sample_state.set_sample_duration(duration_100ns);
+        sample_state.set_sample_flags(0);
+        {
+            let mut s_guard = sample_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s_guard.buffers.push(buf_ref);
+        }
+        let sample_obj = alloc_mf_com(MfComPayload::Sample(sample_state), sr.tracker.clone());
+        // SAFETY: `pp_sample` was validated writable above.
+        unsafe { ptr::write_unaligned(pp_sample, sample_obj) };
+    }
+
+    guard.frame_cursor = start_frame + chunk_frames;
+    drop(guard);
+
+    if !pdw_actual_stream_index.is_null() {
+        // SAFETY: Validated writable above.
+        unsafe { ptr::write_unaligned(pdw_actual_stream_index, 0) };
+    }
+    if !pdw_stream_flags.is_null() {
+        // SAFETY: Validated writable above.
+        unsafe { ptr::write_unaligned(pdw_stream_flags, 0) };
+    }
+    if !pll_timestamp.is_null() {
+        // SAFETY: Validated writable above.
+        unsafe { ptr::write_unaligned(pll_timestamp, timestamp_100ns) };
+    }
+    S_OK
+}
+
+unsafe fn mf_sr_flush_impl(this: *mut MfComObject, dw_stream_index: u32) -> i32 {
+    if unsafe { source_reader_of(this) }.is_err() {
+        return E_INVALIDARG;
+    }
+    if dw_stream_index != MF_SOURCE_READER_ALL_STREAMS
+        && MfSourceReaderState::normalize_stream_index(dw_stream_index, false).is_err()
+    {
+        return MF_E_INVALIDSTREAMNUMBER;
+    }
+    S_OK
+}
+
+unsafe fn mf_sr_get_service_for_stream_impl(
+    this: *mut MfComObject,
+    _dw_stream_index: u32,
+    _guid_service: *const Guid,
+    _riid: *const Guid,
+    ppv_object: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(ppv_object) }.is_err() {
+        return E_POINTER;
+    }
+    if unsafe { source_reader_of(this) }.is_err() {
+        return E_INVALIDARG;
+    }
+    MF_E_UNSUPPORTED_SERVICE
+}
+
+unsafe fn mf_sr_get_presentation_attribute_impl(
+    this: *mut MfComObject,
+    dw_stream_index: u32,
+    guid_attribute: *const Guid,
+    pvar_attribute: *mut MfPropVariant,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pvar_attribute) {
+        return E_POINTER;
+    }
+    // SAFETY: `pvar_attribute` was validated writable above.
+    unsafe { ptr::write_unaligned(pvar_attribute, MfPropVariant::empty()) };
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if dw_stream_index != 0
+        && dw_stream_index != MF_SOURCE_READER_FIRST_AUDIO_STREAM
+        && dw_stream_index != MF_SOURCE_READER_ALL_STREAMS
+    {
+        return MF_E_INVALIDSTREAMNUMBER;
+    }
+    let Ok(attr) = (unsafe { read_guid_arg(guid_attribute) }) else {
+        return E_INVALIDARG;
+    };
+    if attr == MF_PD_DURATION {
+        // SAFETY: `pvar_attribute` was validated writable above.
+        unsafe {
+            ptr::write_unaligned(
+                pvar_attribute,
+                MfPropVariant::from_u64(sr.wav.duration_100ns()),
+            );
+        }
+        return S_OK;
+    }
+    MF_E_ATTRIBUTENOTFOUND
+}
+
 // ---- Win64 ABI VTable Thunks & Static VTables ----
 
 mf_com_fn!(mf_qi(this: *mut MfComObject, riid: *const Guid, ppv: *mut *mut c_void) -> i32 => mf_qi_impl);
@@ -3468,6 +4597,33 @@ mf_com_fn!(mf_smp_rem_buf_idx(this: *mut MfComObject, idx: u32) -> i32 => mf_sam
 mf_com_fn!(mf_smp_rem_all(this: *mut MfComObject) -> i32 => mf_sample_remove_all_buffers_impl);
 mf_com_fn!(mf_smp_get_tot_len(this: *mut MfComObject, ptot: *mut u32) -> i32 => mf_sample_get_total_length_impl);
 mf_com_fn!(mf_smp_copy_to_buf(this: *mut MfComObject, pb: *mut MfComObject) -> i32 => mf_sample_copy_to_buffer_impl);
+
+mf_com_fn!(mf_bs_get_caps(this: *mut MfComObject, pdw: *mut u32) -> i32 => mf_bs_get_caps_impl);
+mf_com_fn!(mf_bs_get_len(this: *mut MfComObject, pqw: *mut u64) -> i32 => mf_bs_get_length_impl);
+mf_com_fn!(mf_bs_set_len(this: *mut MfComObject, qw: u64) -> i32 => mf_bs_set_length_impl);
+mf_com_fn!(mf_bs_get_pos(this: *mut MfComObject, pqw: *mut u64) -> i32 => mf_bs_get_pos_impl);
+mf_com_fn!(mf_bs_set_pos(this: *mut MfComObject, qw: u64) -> i32 => mf_bs_set_pos_impl);
+mf_com_fn!(mf_bs_is_eos(this: *mut MfComObject, pf: *mut i32) -> i32 => mf_bs_is_eos_impl);
+mf_com_fn!(mf_bs_read(this: *mut MfComObject, pb: *mut u8, cb: u32, pcb: *mut u32) -> i32 => mf_bs_read_impl);
+mf_com_fn!(mf_bs_begin_read(this: *mut MfComObject, pb: *mut c_void, cb: u32, pcb: *mut c_void, ps: *mut c_void) -> i32 => mf_bs_not_impl_4);
+mf_com_fn!(mf_bs_end_read(this: *mut MfComObject, pr: *mut c_void, pcb: *mut u32) -> i32 => mf_bs_not_impl_2);
+mf_com_fn!(mf_bs_write(this: *mut MfComObject, pb: *const u8, cb: u32, pcb: *mut u32) -> i32 => mf_bs_write_impl);
+mf_com_fn!(mf_bs_begin_write(this: *mut MfComObject, pb: *mut c_void, cb: u32, pcb: *mut c_void, ps: *mut c_void) -> i32 => mf_bs_not_impl_4);
+mf_com_fn!(mf_bs_end_write(this: *mut MfComObject, pr: *mut c_void, pcb: *mut u32) -> i32 => mf_bs_not_impl_2);
+mf_com_fn!(mf_bs_seek(this: *mut MfComObject, org: u32, off: i64, flg: u32, pqw: *mut u64) -> i32 => mf_bs_seek_impl);
+mf_com_fn!(mf_bs_flush(this: *mut MfComObject) -> i32 => mf_bs_flush_impl);
+mf_com_fn!(mf_bs_close(this: *mut MfComObject) -> i32 => mf_bs_close_impl);
+
+mf_com_fn!(mf_sr_get_stream_sel(this: *mut MfComObject, idx: u32, pf: *mut i32) -> i32 => mf_sr_get_stream_selection_impl);
+mf_com_fn!(mf_sr_set_stream_sel(this: *mut MfComObject, idx: u32, f: i32) -> i32 => mf_sr_set_stream_selection_impl);
+mf_com_fn!(mf_sr_get_native_mt(this: *mut MfComObject, idx: u32, mti: u32, ppmt: *mut *mut MfComObject) -> i32 => mf_sr_get_native_media_type_impl);
+mf_com_fn!(mf_sr_get_cur_mt(this: *mut MfComObject, idx: u32, ppmt: *mut *mut MfComObject) -> i32 => mf_sr_get_current_media_type_impl);
+mf_com_fn!(mf_sr_set_cur_mt(this: *mut MfComObject, idx: u32, pres: *mut u32, pmt: *mut MfComObject) -> i32 => mf_sr_set_current_media_type_impl);
+mf_com_fn!(mf_sr_set_cur_pos(this: *mut MfComObject, gfmt: *const Guid, pv: *const MfPropVariant) -> i32 => mf_sr_set_current_position_impl);
+mf_com_fn!(mf_sr_read_sample(this: *mut MfComObject, idx: u32, flg: u32, pact: *mut u32, pflgs: *mut u32, pts: *mut i64, ppsmp: *mut *mut MfComObject) -> i32 => mf_sr_read_sample_impl);
+mf_com_fn!(mf_sr_flush(this: *mut MfComObject, idx: u32) -> i32 => mf_sr_flush_impl);
+mf_com_fn!(mf_sr_get_svc(this: *mut MfComObject, idx: u32, gsvc: *const Guid, riid: *const Guid, ppv: *mut *mut c_void) -> i32 => mf_sr_get_service_for_stream_impl);
+mf_com_fn!(mf_sr_get_pres_attr(this: *mut MfComObject, idx: u32, gattr: *const Guid, pvar: *mut MfPropVariant) -> i32 => mf_sr_get_presentation_attribute_impl);
 
 #[repr(transparent)]
 struct MfVTable<const N: usize>([*const c_void; N]);
@@ -3555,7 +4711,44 @@ static VTBL_IMF_SAMPLE: MfVTable<47> = {
     MfVTable(t)
 };
 
-// ---- Factory, Lifecycle & Phase 2 SourceReader Stubs ----
+static VTBL_IMF_BYTE_STREAM: MfVTable<18> = MfVTable([
+    mf_qi as *const () as *const c_void,
+    mf_ar as *const () as *const c_void,
+    mf_rl as *const () as *const c_void,
+    mf_bs_get_caps as *const () as *const c_void,
+    mf_bs_get_len as *const () as *const c_void,
+    mf_bs_set_len as *const () as *const c_void,
+    mf_bs_get_pos as *const () as *const c_void,
+    mf_bs_set_pos as *const () as *const c_void,
+    mf_bs_is_eos as *const () as *const c_void,
+    mf_bs_read as *const () as *const c_void,
+    mf_bs_begin_read as *const () as *const c_void,
+    mf_bs_end_read as *const () as *const c_void,
+    mf_bs_write as *const () as *const c_void,
+    mf_bs_begin_write as *const () as *const c_void,
+    mf_bs_end_write as *const () as *const c_void,
+    mf_bs_seek as *const () as *const c_void,
+    mf_bs_flush as *const () as *const c_void,
+    mf_bs_close as *const () as *const c_void,
+]);
+
+static VTBL_IMF_SOURCE_READER: MfVTable<13> = MfVTable([
+    mf_qi as *const () as *const c_void,
+    mf_ar as *const () as *const c_void,
+    mf_rl as *const () as *const c_void,
+    mf_sr_get_stream_sel as *const () as *const c_void,
+    mf_sr_set_stream_sel as *const () as *const c_void,
+    mf_sr_get_native_mt as *const () as *const c_void,
+    mf_sr_get_cur_mt as *const () as *const c_void,
+    mf_sr_set_cur_mt as *const () as *const c_void,
+    mf_sr_set_cur_pos as *const () as *const c_void,
+    mf_sr_read_sample as *const () as *const c_void,
+    mf_sr_flush as *const () as *const c_void,
+    mf_sr_get_svc as *const () as *const c_void,
+    mf_sr_get_pres_attr as *const () as *const c_void,
+]);
+
+// ---- Factory, Lifecycle & SourceReader Implementations ----
 
 mf_pub_abi_fn!(
     /// Initializes Media Foundation (`MFStartup`).
@@ -3677,49 +4870,200 @@ mf_pub_abi_fn!(
     }
 );
 
+unsafe fn read_guest_byte_stream(p_byte_stream: *mut c_void) -> Result<Vec<u8>, i32> {
+    if !is_valid_guest_mut_ptr(p_byte_stream) {
+        return Err(E_INVALIDARG);
+    }
+    if let Some(obj) = unsafe { valid_mf_obj(p_byte_stream.cast()) } {
+        if let MfComPayload::ByteStream(bs) = &obj.payload {
+            if bs.is_closed() {
+                return Err(MF_E_INVALIDREQUEST);
+            }
+            return Ok(bs.clone_bytes());
+        }
+    }
+    // External COM `IMFByteStream`: verify vtable pointer is valid first.
+    let Some(read_slot) = (unsafe { com_vtable_slot(p_byte_stream, 9) }) else {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    };
+    if !is_valid_guest_ptr(read_slot) {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
+    #[cfg(target_arch = "x86_64")]
+    type FnBsSetPos = unsafe extern "win64" fn(*mut c_void, u64) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnBsSetPos = unsafe extern "system" fn(*mut c_void, u64) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnBsRead = unsafe extern "win64" fn(*mut c_void, *mut u8, u32, *mut u32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnBsRead = unsafe extern "system" fn(*mut c_void, *mut u8, u32, *mut u32) -> i32;
+
+    if let Some(set_pos_slot) = unsafe { com_vtable_slot(p_byte_stream, 7) } {
+        if is_valid_guest_ptr(set_pos_slot) {
+            // SAFETY: Slot 7 on `IMFByteStream` is `SetCurrentPosition`.
+            let set_pos_fn: FnBsSetPos = unsafe { std::mem::transmute(set_pos_slot) };
+            let _ = unsafe { set_pos_fn(p_byte_stream, 0) };
+        }
+    }
+
+    // SAFETY: Slot 9 on `IMFByteStream` is `Read`.
+    let read_fn: FnBsRead = unsafe { std::mem::transmute(read_slot) };
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 65_536];
+    loop {
+        let mut bytes_read = 0u32;
+        let hr = unsafe {
+            read_fn(
+                p_byte_stream,
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                &mut bytes_read,
+            )
+        };
+        if hr < 0 {
+            return Err(hr);
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        let n = (bytes_read as usize).min(chunk.len());
+        if out.len().saturating_add(n) > MF_MAX_BUFFER_BYTES {
+            return Err(E_OUTOFMEMORY);
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if hr == S_FALSE {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn strip_file_url_prefix(url: &str) -> Option<&str> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("rtsp://")
+    {
+        return None;
+    }
+    if lower.starts_with("file://localhost/") {
+        return Some(&url["file://localhost/".len()..]);
+    }
+    if lower.starts_with("file:///") {
+        return Some(&url["file:///".len()..]);
+    }
+    Some(url)
+}
+
+/// Resolves `pwsz_url` against `vfs` (when mounted) and creates a real `IMFSourceReader`
+/// for uncompressed RIFF/WAVE PCM streams.
+///
+/// # Safety
+/// `pp_source_reader` must be writable when non-null.
+pub unsafe fn create_source_reader_from_url_with_platform(
+    platform: &MfPlatformState,
+    vfs: Option<&VfsRouter>,
+    pwsz_url: *const u16,
+    _p_attributes: *mut MfComObject,
+    pp_source_reader: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(units) = (unsafe { read_wstr_bounded(pwsz_url, 4096) }) else {
+        return E_INVALIDARG;
+    };
+    if units.is_empty() {
+        return E_INVALIDARG;
+    }
+    let url = String::from_utf16_lossy(&units);
+    let Some(guest_path) = strip_file_url_prefix(&url) else {
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    };
+    let Some(vfs_router) = vfs else {
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    };
+    let Ok((_, host_path)) = vfs_router.resolve_guest_path(guest_path) else {
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    };
+    let Ok(meta) = std::fs::metadata(&host_path) else {
+        return HRESULT_FILE_NOT_FOUND;
+    };
+    if meta.len() > MF_MAX_BUFFER_BYTES as u64 {
+        return E_OUTOFMEMORY;
+    }
+    let Ok(bytes) = std::fs::read(&host_path) else {
+        return HRESULT_FILE_NOT_FOUND;
+    };
+    // SAFETY: `pp_source_reader` was validated writable above.
+    unsafe { platform.create_source_reader_from_bytes(bytes, pp_source_reader.cast()) }
+}
+
+/// Reads from `p_byte_stream` via COM `IMFByteStream` and creates a real `IMFSourceReader`
+/// for uncompressed RIFF/WAVE PCM streams.
+///
+/// # Safety
+/// `pp_source_reader` must be writable when non-null.
+pub unsafe fn create_source_reader_from_byte_stream_with_platform(
+    platform: &MfPlatformState,
+    p_byte_stream: *mut c_void,
+    _p_attributes: *mut MfComObject,
+    pp_source_reader: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
+        return E_POINTER;
+    }
+    let bytes = match unsafe { read_guest_byte_stream(p_byte_stream) } {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
+    // SAFETY: `pp_source_reader` was validated writable above.
+    unsafe { platform.create_source_reader_from_bytes(bytes, pp_source_reader.cast()) }
+}
+
 mf_pub_abi_fn!(
-    /// Deterministic Phase 2 decode stub for `mfreadwrite.dll!MFCreateSourceReaderFromURL`.
-    /// Clears `*pp_source_reader` to null and returns `MF_E_UNSUPPORTED_BYTESTREAM_TYPE`
-    /// (`E_POINTER` if out-ptr is invalid, `E_INVALIDARG` if URL pointer is invalid).
+    /// Creates an `IMFSourceReader` from a VFS URL (`mfreadwrite.dll!MFCreateSourceReaderFromURL`).
     ///
     /// # Safety
     /// `pp_source_reader` must be writable when non-null.
     #[allow(non_snake_case)]
     MFCreateSourceReaderFromURL(
         pwsz_url: *const u16,
-        _p_attributes: *mut MfComObject,
+        p_attributes: *mut MfComObject,
         pp_source_reader: *mut *mut c_void,
     ) -> i32 {
-        if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
-            return E_POINTER;
+        let vfs = default_os_ext().mfplat.vfs();
+        // SAFETY: Forwards validated pointers to `create_source_reader_from_url_with_platform`.
+        unsafe {
+            create_source_reader_from_url_with_platform(
+                default_mf_platform(),
+                vfs.as_deref(),
+                pwsz_url,
+                p_attributes,
+                pp_source_reader,
+            )
         }
-        if !is_valid_guest_ptr(pwsz_url) {
-            return E_INVALIDARG;
-        }
-        MF_E_UNSUPPORTED_BYTESTREAM_TYPE
     }
 );
 
 mf_pub_abi_fn!(
-    /// Deterministic Phase 2 decode stub for `mfreadwrite.dll!MFCreateSourceReaderFromByteStream`.
-    /// Clears `*pp_source_reader` to null and returns `MF_E_UNSUPPORTED_BYTESTREAM_TYPE`
-    /// (`E_POINTER` if out-ptr is invalid, `E_INVALIDARG` if byte stream pointer is invalid).
+    /// Creates an `IMFSourceReader` from an `IMFByteStream` (`mfreadwrite.dll!MFCreateSourceReaderFromByteStream`).
     ///
     /// # Safety
     /// `pp_source_reader` must be writable when non-null.
     #[allow(non_snake_case)]
     MFCreateSourceReaderFromByteStream(
         p_byte_stream: *mut c_void,
-        _p_attributes: *mut MfComObject,
+        p_attributes: *mut MfComObject,
         pp_source_reader: *mut *mut c_void,
     ) -> i32 {
-        if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
-            return E_POINTER;
+        // SAFETY: Forwards validated pointers to `create_source_reader_from_byte_stream_with_platform`.
+        unsafe {
+            create_source_reader_from_byte_stream_with_platform(
+                default_mf_platform(),
+                p_byte_stream,
+                p_attributes,
+                pp_source_reader,
+            )
         }
-        if !is_valid_guest_mut_ptr(p_byte_stream) {
-            return E_INVALIDARG;
-        }
-        MF_E_UNSUPPORTED_BYTESTREAM_TYPE
     }
 );
 
@@ -3828,6 +5172,19 @@ mod tests {
     type FnSmpSetTime = abi_fn!(fn(*mut MfComObject, i64) -> i32);
     type FnSmpGetBufCnt = abi_fn!(fn(*mut MfComObject, *mut u32) -> i32);
     type FnSmpGetBufIdx = abi_fn!(fn(*mut MfComObject, u32, *mut *mut MfComObject) -> i32);
+
+    type FnSrGetSel = abi_fn!(fn(*mut MfComObject, u32, *mut i32) -> i32);
+    type FnSrSetSel = abi_fn!(fn(*mut MfComObject, u32, i32) -> i32);
+    type FnSrGetNativeMt = abi_fn!(fn(*mut MfComObject, u32, u32, *mut *mut MfComObject) -> i32);
+    type FnSrGetCurMt = abi_fn!(fn(*mut MfComObject, u32, *mut *mut MfComObject) -> i32);
+    type FnSrSetCurMt = abi_fn!(fn(*mut MfComObject, u32, *mut u32, *mut MfComObject) -> i32);
+    type FnSrSetCurPos = abi_fn!(fn(*mut MfComObject, *const Guid, *const MfPropVariant) -> i32);
+    type FnSrReadSample = abi_fn!(
+        fn(*mut MfComObject, u32, u32, *mut u32, *mut u32, *mut i64, *mut *mut MfComObject) -> i32
+    );
+    type FnSrFlush = abi_fn!(fn(*mut MfComObject, u32) -> i32);
+    type FnSrGetPresAttr =
+        abi_fn!(fn(*mut MfComObject, u32, *const Guid, *mut MfPropVariant) -> i32);
     type FnSmpToContig = abi_fn!(fn(*mut MfComObject, *mut *mut MfComObject) -> i32);
     type FnSmpAddBuf = abi_fn!(fn(*mut MfComObject, *mut MfComObject) -> i32);
     type FnSmpRemBufIdx = abi_fn!(fn(*mut MfComObject, u32) -> i32);
@@ -4617,5 +5974,436 @@ mod tests {
         handle.join().expect("worker join");
         assert!(worker_done.load(Ordering::Acquire));
         assert_eq!(store.get_u32(TEST_KEY_A), Ok(2));
+    }
+
+    fn build_synthetic_wav(
+        format_tag: u16,
+        channels: u16,
+        sample_rate: u32,
+        bits_per_sample: u16,
+        pcm_payload: &[u8],
+    ) -> Vec<u8> {
+        let block_align = channels * (bits_per_sample / 8);
+        let avg_bytes_per_sec = sample_rate * u32::from(block_align);
+        let fmt_chunk_size = 16u32;
+        let data_chunk_size = pcm_payload.len() as u32;
+        let riff_size = 4 + (8 + fmt_chunk_size) + (8 + data_chunk_size);
+        let mut wav = Vec::with_capacity((riff_size + 8) as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&fmt_chunk_size.to_le_bytes());
+        wav.extend_from_slice(&format_tag.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_chunk_size.to_le_bytes());
+        wav.extend_from_slice(pcm_payload);
+        wav
+    }
+
+    struct GlobalMfResetGuard;
+    impl Drop for GlobalMfResetGuard {
+        fn drop(&mut self) {
+            default_os_ext().mfplat.reset();
+        }
+    }
+
+    #[test]
+    fn source_reader_wav_pcm_16bit_stereo_48khz_read_to_eof_and_seek() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _global_guard = MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset_guard = GlobalMfResetGuard;
+        let initial_objects = default_mf_platform().active_object_count();
+
+        // 2400 frames at 48 kHz, 16-bit stereo = 9600 bytes (50 ms).
+        let total_frames = 2400usize;
+        let mut expected_pcm = Vec::with_capacity(total_frames * 4);
+        for f in 0..total_frames {
+            let l = ((f as i32 * 37) % 32760) as i16;
+            let r = (-(f as i32 * 23) % 32760) as i16;
+            expected_pcm.extend_from_slice(&l.to_le_bytes());
+            expected_pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let wav = build_synthetic_wav(1, 2, 48_000, 16, &expected_pcm);
+
+        unsafe {
+            let mut bs: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                default_mf_platform().create_memory_byte_stream(wav, &mut bs),
+                S_OK
+            );
+            assert!(!bs.is_null());
+
+            let mut reader_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                MFCreateSourceReaderFromByteStream(bs.cast(), ptr::null_mut(), &mut reader_raw),
+                S_OK
+            );
+            assert!(!reader_raw.is_null());
+            let reader = reader_raw.cast::<MfComObject>();
+
+            let qi: FnQi = vslot(reader, 0);
+            let rel: FnRelease = vslot(reader, 2);
+            let get_sel: FnSrGetSel = vslot(reader, 3);
+            let set_sel: FnSrSetSel = vslot(reader, 4);
+            let get_native: FnSrGetNativeMt = vslot(reader, 5);
+            let get_cur: FnSrGetCurMt = vslot(reader, 6);
+            let set_cur: FnSrSetCurMt = vslot(reader, 7);
+            let set_pos: FnSrSetCurPos = vslot(reader, 8);
+            let read_sample: FnSrReadSample = vslot(reader, 9);
+            let flush: FnSrFlush = vslot(reader, 10);
+            let get_pres_attr: FnSrGetPresAttr = vslot(reader, 12);
+
+            let mut qi_sr = ptr::null_mut();
+            assert_eq!(qi(reader, &IID_IMF_SOURCE_READER, &mut qi_sr), S_OK);
+            assert_eq!(rel(qi_sr.cast()), 1);
+
+            let mut selected = 0i32;
+            assert_eq!(
+                get_sel(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &mut selected),
+                S_OK
+            );
+            assert_eq!(selected, 1);
+
+            // Inspect native and current media types.
+            let mut native_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                get_native(
+                    reader,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    0,
+                    &mut native_mt
+                ),
+                S_OK
+            );
+            let mt_get_guid: FnGetGuid = vslot(native_mt, 10);
+            let mt_get_u32: FnGetU32 = vslot(native_mt, 7);
+            let mt_rel: FnRelease = vslot(native_mt, 2);
+            let mut major = ZERO_GUID;
+            let mut subtype = ZERO_GUID;
+            let mut ch = 0u32;
+            let mut rate = 0u32;
+            let mut bits = 0u32;
+            let mut align = 0u32;
+            assert_eq!(mt_get_guid(native_mt, &MF_MT_MAJOR_TYPE, &mut major), S_OK);
+            assert_eq!(mt_get_guid(native_mt, &MF_MT_SUBTYPE, &mut subtype), S_OK);
+            assert_eq!(
+                mt_get_u32(native_mt, &MF_MT_AUDIO_NUM_CHANNELS, &mut ch),
+                S_OK
+            );
+            assert_eq!(
+                mt_get_u32(native_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &mut rate),
+                S_OK
+            );
+            assert_eq!(
+                mt_get_u32(native_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, &mut bits),
+                S_OK
+            );
+            assert_eq!(
+                mt_get_u32(native_mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, &mut align),
+                S_OK
+            );
+            assert_eq!(major, MF_MEDIA_TYPE_AUDIO);
+            assert_eq!(subtype, MF_AUDIO_FORMAT_PCM);
+            assert_eq!(ch, 2);
+            assert_eq!(rate, 48_000);
+            assert_eq!(bits, 16);
+            assert_eq!(align, 4);
+
+            let mut no_more_mt: *mut MfComObject = 1usize as *mut MfComObject;
+            assert_eq!(
+                get_native(
+                    reader,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    1,
+                    &mut no_more_mt
+                ),
+                MF_E_NO_MORE_TYPES
+            );
+            assert!(no_more_mt.is_null());
+
+            let mut cur_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                get_cur(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &mut cur_mt),
+                S_OK
+            );
+            assert_eq!(
+                set_cur(
+                    reader,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    ptr::null_mut(),
+                    cur_mt
+                ),
+                S_OK
+            );
+            assert_eq!(mt_rel(cur_mt), 0);
+            assert_eq!(mt_rel(native_mt), 0);
+
+            // Unsupported compressed codecs on SetCurrentMediaType return MF_E_TOPO_CODEC_NOT_FOUND.
+            for codec in [
+                MF_VIDEO_FORMAT_H264,
+                MF_VIDEO_FORMAT_HEVC,
+                MF_AUDIO_FORMAT_AAC,
+            ] {
+                let mut bad_mt: *mut MfComObject = ptr::null_mut();
+                assert_eq!(mf_create_media_type(&mut bad_mt), S_OK);
+                let set_g: FnSetGuid = vslot(bad_mt, 24);
+                assert_eq!(set_g(bad_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+                assert_eq!(set_g(bad_mt, &MF_MT_SUBTYPE, &codec), S_OK);
+                assert_eq!(
+                    set_cur(
+                        reader,
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                        ptr::null_mut(),
+                        bad_mt
+                    ),
+                    MF_E_TOPO_CODEC_NOT_FOUND
+                );
+                assert_eq!(mt_rel(bad_mt), 0);
+            }
+
+            // Presentation duration = 50 ms = 500,000 (100ns units).
+            let mut dur_pv = MfPropVariant::empty();
+            assert_eq!(get_pres_attr(reader, 0, &MF_PD_DURATION, &mut dur_pv), S_OK);
+            assert_eq!(dur_pv.vt, VT_UI8);
+            assert_eq!(dur_pv.payload[0], 500_000);
+
+            // Read all samples until MF_SOURCE_READERF_ENDOFSTREAM.
+            let mut collected = Vec::new();
+            let mut timestamps = Vec::new();
+            let mut durations = Vec::new();
+            loop {
+                let mut actual_stream = 99u32;
+                let mut flags = 0u32;
+                let mut ts = -1i64;
+                let mut smp: *mut MfComObject = ptr::null_mut();
+                assert_eq!(
+                    read_sample(
+                        reader,
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                        0,
+                        &mut actual_stream,
+                        &mut flags,
+                        &mut ts,
+                        &mut smp,
+                    ),
+                    S_OK
+                );
+                assert_eq!(actual_stream, 0);
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                    assert!(smp.is_null());
+                    break;
+                }
+                assert!(!smp.is_null());
+                let smp_get_dur: FnSmpGetTime = vslot(smp, 37);
+                let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+                let smp_rel: FnRelease = vslot(smp, 2);
+                let mut dur = 0i64;
+                assert_eq!(smp_get_dur(smp, &mut dur), S_OK);
+                timestamps.push(ts);
+                durations.push(dur);
+
+                let mut buf: *mut MfComObject = ptr::null_mut();
+                assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+                let buf_lock: FnBufLock = vslot(buf, 3);
+                let buf_unlock: FnBufUnlock = vslot(buf, 4);
+                let buf_rel: FnRelease = vslot(buf, 2);
+                let mut raw_ptr: *mut u8 = ptr::null_mut();
+                let mut max_len = 0u32;
+                let mut cur_len = 0u32;
+                assert_eq!(
+                    buf_lock(buf, &mut raw_ptr, &mut max_len, &mut cur_len),
+                    S_OK
+                );
+                collected.extend_from_slice(std::slice::from_raw_parts(raw_ptr, cur_len as usize));
+                assert_eq!(buf_unlock(buf), S_OK);
+                assert_eq!(buf_rel(buf), 1);
+                assert_eq!(smp_rel(smp), 0);
+            }
+            assert_eq!(collected, expected_pcm);
+            assert_eq!(timestamps, vec![0, 200_000, 400_000]);
+            assert_eq!(durations, vec![200_000, 200_000, 100_000]);
+
+            // Seek back to 20 ms (frame 960, byte 3840) and verify sample bytes + timestamp.
+            let seek_pv = MfPropVariant::from_i64(200_000);
+            assert_eq!(set_pos(reader, &ZERO_GUID, &seek_pv), S_OK);
+            let mut flags = 0u32;
+            let mut ts = -1i64;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_sample(
+                    reader,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    0,
+                    ptr::null_mut(),
+                    &mut flags,
+                    &mut ts,
+                    &mut smp,
+                ),
+                S_OK
+            );
+            assert_eq!(flags, 0);
+            assert_eq!(ts, 200_000);
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let smp_rel: FnRelease = vslot(smp, 2);
+            let mut buf: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+            assert_eq!(
+                (*buf).as_media_buffer().unwrap().read_bytes(),
+                expected_pcm[3840..7680]
+            );
+            let buf_rel: FnRelease = vslot(buf, 2);
+            assert_eq!(buf_rel(buf), 1);
+            assert_eq!(smp_rel(smp), 0);
+
+            // Deselected stream rejects ReadSample until re-selected, Flush succeeds.
+            assert_eq!(set_sel(reader, 0, 0), S_OK);
+            assert_eq!(
+                read_sample(reader, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp,),
+                MF_E_INVALIDREQUEST
+            );
+            assert_eq!(set_sel(reader, MF_SOURCE_READER_ALL_STREAMS, 1), S_OK);
+            assert_eq!(flush(reader, MF_SOURCE_READER_ALL_STREAMS), S_OK);
+
+            // Release all COM objects cleanly to refcount 0.
+            let bs_rel: FnRelease = vslot(bs, 2);
+            assert_eq!(bs_rel(bs), 0);
+            assert_eq!(rel(reader), 0);
+            assert_eq!(default_mf_platform().active_object_count(), initial_objects);
+        }
+    }
+
+    #[test]
+    fn source_reader_wav_variants_url_and_codec_not_found() {
+        let platform = MfPlatformState::new();
+
+        // 8-bit mono, 24-bit stereo, 32-bit PCM mono, 32-bit IEEE float stereo.
+        for &(tag, ch, rate, bits, sample_bytes) in &[
+            (1u16, 1u16, 22_050u32, 8u16, &[0x80u8, 0x90, 0x70, 0x80][..]),
+            (1, 2, 44_100, 24, &[1, 2, 3, 4, 5, 6][..]),
+            (1, 1, 48_000, 32, &[0, 1, 2, 3, 4, 5, 6, 7][..]),
+            (3, 2, 48_000, 32, &[0, 0, 0x80, 0x3F, 0, 0, 0x80, 0xBF][..]),
+        ] {
+            let wav = build_synthetic_wav(tag, ch, rate, bits, sample_bytes);
+            unsafe {
+                let mut sr: *mut MfComObject = ptr::null_mut();
+                assert_eq!(platform.create_source_reader_from_bytes(wav, &mut sr), S_OK);
+                assert!(!sr.is_null());
+                let read_sample: FnSrReadSample = vslot(sr, 9);
+                let rel: FnRelease = vslot(sr, 2);
+                let mut flags = 0u32;
+                let mut smp: *mut MfComObject = ptr::null_mut();
+                assert_eq!(
+                    read_sample(
+                        sr,
+                        0,
+                        0,
+                        ptr::null_mut(),
+                        &mut flags,
+                        ptr::null_mut(),
+                        &mut smp
+                    ),
+                    S_OK
+                );
+                assert_eq!(flags, 0);
+                let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+                let smp_rel: FnRelease = vslot(smp, 2);
+                let mut buf: *mut MfComObject = ptr::null_mut();
+                assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+                assert_eq!((*buf).as_media_buffer().unwrap().read_bytes(), sample_bytes);
+                let buf_rel: FnRelease = vslot(buf, 2);
+                assert_eq!(buf_rel(buf), 1);
+                assert_eq!(smp_rel(smp), 0);
+                assert_eq!(rel(sr), 0);
+            }
+        }
+
+        // Compressed codecs & containers return MF_E_TOPO_CODEC_NOT_FOUND (0xC00D5212).
+        let compressed_samples: &[&[u8]] = &[
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom", // MP4 / H.264/HEVC container
+            b"\x00\x00\x00\x01\x67\x42\x00\x1e",                 // Annex-B H.264 SPS
+            b"\xFF\xF1\x50\x80\x02\x1F\xFC",                     // ADTS AAC
+        ];
+        for bytes in compressed_samples {
+            unsafe {
+                let mut sr: *mut MfComObject = 1usize as *mut MfComObject;
+                assert_eq!(
+                    platform.create_source_reader_from_bytes((*bytes).to_vec(), &mut sr),
+                    MF_E_TOPO_CODEC_NOT_FOUND
+                );
+                assert!(sr.is_null());
+            }
+        }
+        // Compressed WAV wFormatTag (AAC 0x1610, MP3 0x0055).
+        for bad_tag in [0x1610u16, 0x0055u16] {
+            let wav = build_synthetic_wav(bad_tag, 2, 48_000, 16, &[0u8; 16]);
+            unsafe {
+                let mut sr: *mut MfComObject = 1usize as *mut MfComObject;
+                assert_eq!(
+                    platform.create_source_reader_from_bytes(wav, &mut sr),
+                    MF_E_TOPO_CODEC_NOT_FOUND
+                );
+                assert!(sr.is_null());
+            }
+        }
+
+        // MFCreateSourceReaderFromURL via mounted VfsRouter reads real WAV and rejects MP4.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "al_mf_vfs_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let wav_path = tmp_dir.join("tone.wav");
+        let mp4_path = tmp_dir.join("clip.mp4");
+        let pcm = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        std::fs::write(&wav_path, build_synthetic_wav(1, 2, 48_000, 16, &pcm)).expect("write wav");
+        std::fs::write(&mp4_path, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").expect("write mp4");
+
+        let vfs = VfsRouter::default();
+        vfs.mount_root("T:\\", &tmp_dir).expect("mount T:\\");
+
+        unsafe {
+            let wav_url = wide_z("file:///T:/tone.wav");
+            let mut sr_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_source_reader_from_url_with_platform(
+                    &platform,
+                    Some(&vfs),
+                    wav_url.as_ptr(),
+                    ptr::null_mut(),
+                    &mut sr_raw,
+                ),
+                S_OK
+            );
+            let sr = sr_raw.cast::<MfComObject>();
+            let rel: FnRelease = vslot(sr, 2);
+            assert_eq!(rel(sr), 0);
+
+            let mp4_url = wide_z("T:\\clip.mp4");
+            let mut bad_sr: *mut c_void = 1usize as *mut c_void;
+            assert_eq!(
+                create_source_reader_from_url_with_platform(
+                    &platform,
+                    Some(&vfs),
+                    mp4_url.as_ptr(),
+                    ptr::null_mut(),
+                    &mut bad_sr,
+                ),
+                MF_E_TOPO_CODEC_NOT_FOUND
+            );
+            assert!(bad_sr.is_null());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(platform.active_object_count(), 0);
     }
 }

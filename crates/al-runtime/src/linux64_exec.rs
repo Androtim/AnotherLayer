@@ -18910,6 +18910,7 @@ pub(super) fn run_native_linux64(
             os_ext.cli_batch2_ext.reset();
             os_ext.cli_batch7_ext.reset();
             os_ext.cli_batch8_ext.reset();
+            os_ext.cli_batch9_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -18926,6 +18927,7 @@ pub(super) fn run_native_linux64(
     os_ext.cli_batch2_ext.reset();
     os_ext.cli_batch7_ext.reset();
     os_ext.cli_batch8_ext.reset();
+    os_ext.cli_batch9_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));
