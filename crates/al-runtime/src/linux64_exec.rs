@@ -11106,13 +11106,17 @@ fn post_virtual_mouse_message(
 }
 
 fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
+    if !GuestThreadGuard::owns(&env.input_runtime) || env.guest_exited.load(Ordering::Acquire) {
+        return;
+    }
     env.d3d12_com.poll_swapchain_events();
-    let hwnds: Vec<u64> = env
+    // Serialize drain and delivery across guest callers. No guest calls or
+    // Wayland dispatch while the list is locked.
+    let hwnds = env
         .tracked_hwnds
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    for hwnd in hwnds {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for &hwnd in hwnds.iter() {
         for ev in drain_linux_virtual_hwnd_events(hwnd) {
             match ev {
                 VirtualWindowEvent::CloseRequested => {
@@ -11122,6 +11126,12 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
                     let _ = env
                         .windows
                         .resize_window(hwnd, width, height, &env.recorder);
+                }
+                VirtualWindowEvent::PointerFocus { focused, relative } => {
+                    env.windows.raw_pointer_focus(hwnd, focused && relative);
+                }
+                VirtualWindowEvent::RelativeMotion { dx, dy } => {
+                    env.windows.post_relative_motion(hwnd, dx, dy);
                 }
                 VirtualWindowEvent::Mouse {
                     message,
@@ -11750,9 +11760,16 @@ unsafe extern "win64" fn hle_translate_message(_lp_msg: *const Win64Msg) -> i32 
 unsafe extern "win64" fn hle_def_window_proc_w(
     hwnd: *mut c_void,
     msg: u32,
-    _wparam: u64,
-    _lparam: i64,
+    wparam: u64,
+    lparam: i64,
 ) -> isize {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-input
+    if msg == al_hle::window::WM_INPUT && wparam == 0 {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.windows.finish_raw_input(hwnd as u64, lparam as u64);
+        }
+        return 0;
+    }
     if msg == WM_CLOSE {
         let _ = hle_destroy_window(hwnd);
         return 0;
@@ -18790,7 +18807,7 @@ pub(super) fn run_native_linux64(
         vfs,
         sandbox_c_root,
         guest_cwd: Mutex::new(initial_guest_cwd),
-        windows: Arc::new(WindowRuntime::new()),
+        windows: Arc::new(WindowRuntime::for_linux_guest(&input_runtime)),
         winsock: Arc::new(WinsockSandbox::new()),
         d3d12_com,
         dstorage_com,

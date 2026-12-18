@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod raw_mouse;
+pub use raw_mouse::WM_INPUT;
+use raw_mouse::{system_input, RawMouse};
+
 const USER32_DLL: &str = "user32.dll";
 
 /// Sentinel coordinate/dimension used by Win32 `CreateWindowEx*` (`CW_USEDEFAULT`).
@@ -70,6 +74,7 @@ pub struct WindowState {
 
 #[derive(Debug, Clone)]
 struct WindowEntry {
+    owner: std::thread::ThreadId,
     hwnd: u64,
     class_name: String,
     title: String,
@@ -134,12 +139,20 @@ impl Default for CreateWindowDesc {
     }
 }
 
+#[derive(Default, Debug)]
+struct WindowQueues {
+    entries: BTreeMap<u64, WindowEntry>,
+    raw: RawMouse,
+}
+
 /// Thread-safe Win32 window handle registry, message queue, and `SwapchainBridge` resize router.
 #[derive(Debug)]
 pub struct WindowRuntime {
     epoch: Instant,
     next_hwnd: AtomicU64,
-    windows: Mutex<BTreeMap<u64, WindowEntry>>,
+    #[cfg(target_os = "linux")]
+    guest: Option<std::sync::Weak<crate::InputRuntime>>,
+    windows: Mutex<WindowQueues>,
     swapchain: Mutex<Option<Arc<Mutex<SwapchainBridge>>>>,
 }
 
@@ -155,10 +168,18 @@ impl WindowRuntime {
     pub fn new() -> Self {
         Self {
             epoch: Instant::now(),
+            #[cfg(target_os = "linux")]
+            guest: None,
             next_hwnd: AtomicU64::new(0x0001_0001),
-            windows: Mutex::new(BTreeMap::new()),
+            windows: Mutex::default(),
             swapchain: Mutex::new(None),
         }
+    }
+
+    fn queues(&self) -> std::sync::MutexGuard<'_, WindowQueues> {
+        self.windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn elapsed_ms(&self) -> u32 {
@@ -233,6 +254,7 @@ impl WindowRuntime {
         }
 
         let entry = WindowEntry {
+            owner: std::thread::current().id(),
             hwnd,
             class_name: class_name.clone(),
             title: desc.title.clone(),
@@ -254,11 +276,8 @@ impl WindowRuntime {
         };
 
         {
-            let mut windows = self
-                .windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            windows.insert(hwnd, entry);
+            let mut windows = self.queues();
+            windows.entries.insert(hwnd, entry);
         }
 
         if width > 0 && height > 0 {
@@ -294,11 +313,8 @@ impl WindowRuntime {
     pub fn show_window(&self, hwnd: u64, n_cmd_show: i32, recorder: &FlightRecorder) -> bool {
         let now_ms = self.elapsed_ms();
         let (found, prev_visible, new_visible, resize_dim) = {
-            let mut windows = self
-                .windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(win) = windows.get_mut(&hwnd).filter(|w| !w.destroyed) else {
+            let mut windows = self.queues();
+            let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
                 return false;
             };
             let prev = win.visible;
@@ -375,11 +391,8 @@ impl WindowRuntime {
     ) -> Result<Option<SwapchainState>, AlError> {
         let now_ms = self.elapsed_ms();
         {
-            let mut windows = self
-                .windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(win) = windows.get_mut(&hwnd).filter(|w| !w.destroyed) else {
+            let mut windows = self.queues();
+            let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
                 return Err(AlError::invalid_input(
                     "hle::window",
                     format!("unknown or destroyed window handle 0x{hwnd:x}"),
@@ -456,11 +469,8 @@ impl WindowRuntime {
         recorder: Option<&FlightRecorder>,
     ) -> Result<usize, AlError> {
         let pending: Vec<(u32, u32)> = {
-            let mut windows = self
-                .windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(win) = windows.get_mut(&hwnd) else {
+            let mut windows = self.queues();
+            let Some(win) = windows.entries.get_mut(&hwnd) else {
                 return Err(AlError::invalid_input(
                     "hle::window",
                     format!("unknown window handle 0x{hwnd:x}"),
@@ -492,18 +502,18 @@ impl WindowRuntime {
             msg_filter_max
         };
 
+        let accepts_raw = self.accepts_raw_input();
         let found = {
-            let mut windows = self
-                .windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut windows = self.queues();
             let mut picked: Option<WindowMessage> = None;
-            for (&win_hwnd, win) in windows.iter_mut() {
+            for (&win_hwnd, win) in windows.entries.iter_mut() {
                 if hwnd_filter != 0 && win_hwnd != hwnd_filter {
                     continue;
                 }
                 if let Some(pos) = win.messages.iter().position(|msg| {
-                    !has_range || (msg.message >= msg_filter_min && msg.message <= range_max)
+                    (!has_range || (msg.message >= msg_filter_min && msg.message <= range_max))
+                        && (!system_input(msg.message, msg.lparam)
+                            || (accepts_raw && win.owner == std::thread::current().id()))
                 }) {
                     picked = if remove {
                         win.messages.remove(pos)
@@ -512,6 +522,9 @@ impl WindowRuntime {
                     };
                     break;
                 }
+            }
+            if let Some(msg) = picked.filter(|m| remove && system_input(m.message, m.lparam)) {
+                windows.raw.remove(msg.lparam);
             }
             picked
         };
@@ -522,12 +535,13 @@ impl WindowRuntime {
 
     /// Enqueues an arbitrary Win32 message into `hwnd`'s message queue.
     pub fn post_message(&self, hwnd: u64, message: u32, wparam: u64, lparam: u64) -> bool {
+        // Only the packet store can post a message in its handle namespace.
+        if system_input(message, lparam) {
+            return false;
+        }
         let now_ms = self.elapsed_ms();
-        let mut windows = self
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(win) = windows.get_mut(&hwnd).filter(|w| !w.destroyed) else {
+        let mut windows = self.queues();
+        let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
             return false;
         };
         win.messages.push_back(WindowMessage {
@@ -544,13 +558,11 @@ impl WindowRuntime {
     pub fn destroy_window(&self, hwnd: u64, recorder: &FlightRecorder) -> bool {
         let now_ms = self.elapsed_ms();
         let destroyed = {
-            let mut windows = self
-                .windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(win) = windows.get_mut(&hwnd).filter(|w| !w.destroyed) else {
+            let mut windows = self.queues();
+            let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
                 return false;
             };
+            win.messages.retain(|m| !system_input(m.message, m.lparam));
             win.destroyed = true;
             win.visible = false;
             win.messages.push_back(WindowMessage {
@@ -567,6 +579,7 @@ impl WindowRuntime {
                 lparam: 0,
                 time_ms: now_ms,
             });
+            windows.raw.destroy(hwnd);
             true
         };
 
@@ -587,21 +600,15 @@ impl WindowRuntime {
     /// Returns a snapshot of the tracked window's current state, if known.
     #[must_use]
     pub fn window_state(&self, hwnd: u64) -> Option<WindowState> {
-        let windows = self
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        windows.get(&hwnd).map(WindowEntry::to_state)
+        let windows = self.queues();
+        windows.entries.get(&hwnd).map(WindowEntry::to_state)
     }
 
     /// Number of currently live (non-destroyed) windows tracked by this runtime.
     #[must_use]
     pub fn active_window_count(&self) -> usize {
-        let windows = self
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        windows.values().filter(|w| !w.destroyed).count()
+        let windows = self.queues();
+        windows.entries.values().filter(|w| !w.destroyed).count()
     }
 }
 
@@ -611,7 +618,7 @@ mod tests {
     use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
     use al_rhi::{SwapchainCapabilities, SwapchainConfig};
 
-    fn test_recorder() -> FlightRecorder {
+    pub(super) fn test_recorder() -> FlightRecorder {
         FlightRecorder::new(ProvenanceMetadata::new(
             "test-window",
             "AnotherLayer",
@@ -733,5 +740,16 @@ mod tests {
         assert_eq!(bridge.lock().unwrap().dimensions(), (1920, 1080));
         assert_eq!(bridge.lock().unwrap().resize_count(), 2);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+    #[test]
+    fn guest_posts_cannot_impersonate_system_input() {
+        let rec = test_recorder();
+        let rt = WindowRuntime::new();
+        let h = rt
+            .create_window_ex(true, CreateWindowDesc::default(), &rec)
+            .unwrap();
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-input
+        assert!(!rt.post_message(h, 0xff, 0, 0x5241_0000_0000_0001));
+        assert!(rt.peek_message_a(h, 0xff, 0xff, PM_REMOVE, &rec).is_none());
     }
 }

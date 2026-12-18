@@ -6033,6 +6033,17 @@ pub enum VirtualWindowEvent {
         scan_code: u16,
         down: bool,
     },
+    /// Wayland pointer focus and relative protocol availability, in dispatch order.
+    PointerFocus {
+        focused: bool,
+        relative: bool,
+    },
+    /// Unaccelerated compositor deltas in signed 24.8 units, independent of cursor motion.
+    // Spec: https://wayland.app/protocols/relative-pointer-unstable-v1
+    RelativeMotion {
+        dx: i32,
+        dy: i32,
+    },
     /// A ready-made mouse window message with client coordinates.
     Mouse {
         message: u32,
