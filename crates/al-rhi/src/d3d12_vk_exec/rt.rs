@@ -1036,6 +1036,8 @@ impl D3d12VkExecutor {
             owns_memory: true,
             size_bytes: size,
             host_visible: true,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
         });
         Ok(buf)
     }

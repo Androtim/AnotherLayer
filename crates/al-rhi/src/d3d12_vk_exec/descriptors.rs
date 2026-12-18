@@ -40,6 +40,7 @@ use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageBufferUpdateAfterBind-03009
 fn bindless_binding_flags(
@@ -121,7 +122,7 @@ pub(super) struct CompiledPsoSetLayout {
     pub set_layout: VkDescriptorSetLayout,
     pub pipe_layout: VkPipelineLayout,
     /// `(logical_spirv_binding, vk_desc_type, vulkan_binding)` entries.
-    pub binding_defs: Vec<(u32, u32, u32)>,
+    pub binding_defs: Arc<[(u32, u32, u32)]>,
     pub descriptor_counts: [u32; 8], // [ubo, ssbo, sampled_image, sampler, storage_image, accel_struct, utb, stb]
     pub uses_update_after_bind: bool,
     /// Present only when sparse/high virtual SPIR-V bindings (`>= 1024`) were compacted to `0..N`.
@@ -242,6 +243,196 @@ pub(super) fn for_each_storage_image_id(bindings: &[D3d12ExecBoundSlot], mut f: 
     });
 }
 
+fn resolved_binding_eq(a: &D3d12ExecResolvedBinding, b: &D3d12ExecResolvedBinding) -> bool {
+    match (a, b) {
+        (
+            D3d12ExecResolvedBinding::UniformBuffer {
+                resource_id: r1,
+                offset: o1,
+                size: s1,
+            },
+            D3d12ExecResolvedBinding::UniformBuffer {
+                resource_id: r2,
+                offset: o2,
+                size: s2,
+            },
+        )
+        | (
+            D3d12ExecResolvedBinding::StorageBuffer {
+                resource_id: r1,
+                offset: o1,
+                size: s1,
+            },
+            D3d12ExecResolvedBinding::StorageBuffer {
+                resource_id: r2,
+                offset: o2,
+                size: s2,
+            },
+        ) => r1 == r2 && o1 == o2 && s1 == s2,
+        (
+            D3d12ExecResolvedBinding::InlineConstants { words: w1 },
+            D3d12ExecResolvedBinding::InlineConstants { words: w2 },
+        ) => w1 == w2,
+        (
+            D3d12ExecResolvedBinding::TextureSrv {
+                resource_id: r1,
+                most_detailed_mip: m1,
+                mip_levels: l1,
+                dxgi_format: f1,
+                view_dimension: d1,
+                shader_4_component_mapping: c1,
+                first_array_slice: a1,
+                array_size: z1,
+            },
+            D3d12ExecResolvedBinding::TextureSrv {
+                resource_id: r2,
+                most_detailed_mip: m2,
+                mip_levels: l2,
+                dxgi_format: f2,
+                view_dimension: d2,
+                shader_4_component_mapping: c2,
+                first_array_slice: a2,
+                array_size: z2,
+            },
+        ) => {
+            r1 == r2
+                && m1 == m2
+                && l1 == l2
+                && f1 == f2
+                && d1 == d2
+                && c1 == c2
+                && a1 == a2
+                && z1 == z2
+        }
+        (
+            D3d12ExecResolvedBinding::TexelBuffer {
+                resource_id: r1,
+                dxgi_format: f1,
+                offset: o1,
+                size: s1,
+            },
+            D3d12ExecResolvedBinding::TexelBuffer {
+                resource_id: r2,
+                dxgi_format: f2,
+                offset: o2,
+                size: s2,
+            },
+        ) => r1 == r2 && f1 == f2 && o1 == o2 && s1 == s2,
+        (
+            D3d12ExecResolvedBinding::StorageImage {
+                resource_id: r1,
+                mip_slice: m1,
+                first_array_slice: f1,
+                array_size: a1,
+                view_dimension: v1,
+            },
+            D3d12ExecResolvedBinding::StorageImage {
+                resource_id: r2,
+                mip_slice: m2,
+                first_array_slice: f2,
+                array_size: a2,
+                view_dimension: v2,
+            },
+        ) => r1 == r2 && m1 == m2 && f1 == f2 && a1 == a2 && v1 == v2,
+        (
+            D3d12ExecResolvedBinding::AccelerationStructure {
+                resource_id: r1,
+                offset: o1,
+            },
+            D3d12ExecResolvedBinding::AccelerationStructure {
+                resource_id: r2,
+                offset: o2,
+            },
+        ) => r1 == r2 && o1 == o2,
+        (
+            D3d12ExecResolvedBinding::Sampler {
+                filter: f1,
+                address_u: u1,
+                address_v: v1,
+                address_w: w1,
+                mip_lod_bias: b1,
+                max_anisotropy: a1,
+                comparison_func: c1,
+                border_color: bc1,
+                custom_border_rgba: cb1,
+                min_lod: mn1,
+                max_lod: mx1,
+            },
+            D3d12ExecResolvedBinding::Sampler {
+                filter: f2,
+                address_u: u2,
+                address_v: v2,
+                address_w: w2,
+                mip_lod_bias: b2,
+                max_anisotropy: a2,
+                comparison_func: c2,
+                border_color: bc2,
+                custom_border_rgba: cb2,
+                min_lod: mn2,
+                max_lod: mx2,
+            },
+        ) => {
+            f1 == f2
+                && u1 == u2
+                && v1 == v2
+                && w1 == w2
+                && b1.to_bits() == b2.to_bits()
+                && a1 == a2
+                && c1 == c2
+                && bc1 == bc2
+                && cb1.map(|x| x.map(f32::to_bits)) == cb2.map(|x| x.map(f32::to_bits))
+                && mn1.to_bits() == mn2.to_bits()
+                && mx1.to_bits() == mx2.to_bits()
+        }
+        (
+            D3d12ExecResolvedBinding::DescriptorArray(v1),
+            D3d12ExecResolvedBinding::DescriptorArray(v2),
+        ) => {
+            v1.len() == v2.len()
+                && v1
+                    .iter()
+                    .zip(v2.iter())
+                    .all(|((i1, p1), (i2, p2))| i1 == i2 && resolved_binding_eq(p1, p2))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn bound_slots_eq(a: &[D3d12ExecBoundSlot], b: &[D3d12ExecBoundSlot]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(sa, sb)| {
+            sa.spirv_binding == sb.spirv_binding
+                && sa.kind == sb.kind
+                && sa.stages == sb.stages
+                && resolved_binding_eq(&sa.payload, &sb.payload)
+        })
+}
+
+pub(super) fn for_each_srv_and_uav_buffer_ids(
+    bindings: &[D3d12ExecBoundSlot],
+    mut f: impl FnMut(u64, bool),
+) {
+    fn visit(payload: &D3d12ExecResolvedBinding, is_uav_slot: bool, f: &mut impl FnMut(u64, bool)) {
+        match payload {
+            D3d12ExecResolvedBinding::DescriptorArray(items) => {
+                for (_, sub) in items {
+                    visit(sub, is_uav_slot, f);
+                }
+            }
+            D3d12ExecResolvedBinding::UniformBuffer { resource_id, .. } => f(*resource_id, false),
+            D3d12ExecResolvedBinding::StorageBuffer { resource_id, .. }
+            | D3d12ExecResolvedBinding::TexelBuffer { resource_id, .. } => {
+                f(*resource_id, is_uav_slot)
+            }
+            _ => {}
+        }
+    }
+    for slot in bindings {
+        let is_uav = matches!(slot.kind, 4 | 9 | 13);
+        visit(&slot.payload, is_uav, &mut f);
+    }
+}
+
 impl D3d12VkExecutor {
     pub(super) fn init_fallbacks(&mut self) -> Result<(), AlError> {
         let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
@@ -264,6 +455,8 @@ impl D3d12VkExecutor {
             owns_memory: true,
             size_bytes: 256,
             host_visible: true,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
         });
 
         let img_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -327,6 +520,10 @@ impl D3d12VkExecutor {
             has_storage_usage: (img_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0,
             is_sparse: false,
             is_mutable: false,
+            is_exclusive: false,
+            owner_queue_family: None,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
             views: BTreeMap::new(),
         };
@@ -651,13 +848,14 @@ impl D3d12VkExecutor {
                 }
             }
         }
-        let binding_defs = seen
+        let binding_defs: Arc<[(u32, u32, u32)]> = seen
             .into_iter()
             .map(|(b, (ty, _, _))| {
                 let vk_b = binding_remap.get(&b).copied().unwrap_or(b);
                 (b, ty, vk_b)
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         Ok(CompiledPsoSetLayout {
             set_layout,
             pipe_layout,
@@ -1438,5 +1636,44 @@ mod tests {
             true
         )
         .is_empty());
+    }
+
+    #[test]
+    fn bound_slots_eq_matches_exact_slots_and_detects_differences() {
+        use super::super::types::{D3d12ExecBoundSlot, D3d12ExecResolvedBinding};
+        use super::bound_slots_eq;
+
+        let make_slots = |ubo_off: u64, tex_id: u64| {
+            vec![
+                D3d12ExecBoundSlot {
+                    spirv_binding: 0,
+                    kind: 0,
+                    stages: 0x11,
+                    payload: D3d12ExecResolvedBinding::UniformBuffer {
+                        resource_id: 1,
+                        offset: ubo_off,
+                        size: 256,
+                    },
+                },
+                D3d12ExecBoundSlot {
+                    spirv_binding: 16,
+                    kind: 5,
+                    stages: 0x10,
+                    payload: D3d12ExecResolvedBinding::DescriptorArray(vec![(
+                        0,
+                        D3d12ExecResolvedBinding::texture_srv_2d(tex_id, 0, 1),
+                    )]),
+                },
+            ]
+        };
+
+        let a = make_slots(0, 7);
+        let b = make_slots(0, 7);
+        let diff_off = make_slots(256, 7);
+        let diff_tex = make_slots(0, 8);
+        assert!(bound_slots_eq(&a, &b));
+        assert!(!bound_slots_eq(&a, &diff_off));
+        assert!(!bound_slots_eq(&a, &diff_tex));
+        assert!(!bound_slots_eq(&a, &a[..1]));
     }
 }

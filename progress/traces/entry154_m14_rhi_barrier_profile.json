@@ -1,0 +1,208 @@
+{
+  "entry": 154,
+  "branch": "entry154-m14-rhi-barrier-profile",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti (8188 MiB)",
+  "vulkan_api": "1.4.357",
+  "host_dx_passthrough": false,
+  "summary": "Replaced global ALL_COMMANDS RW barriers in crates/al-rhi/src/d3d12_vk_exec/ with D3D12-state-derived Sync2 barrier narrowing and batching, converted non-simultaneous images from CONCURRENT to VK_SHARING_MODE_EXCLUSIVE with cross-queue QFOT, kept optimal layouts across COMMON/PRESENT transitions, folded ClearRtv/ClearDsv into dynamic rendering LOAD_OP_CLEAR, and eliminated redundant pipeline/viewport/scissor/VB/IB/descriptor-set binds.",
+  "rhi_profile_counters_4k_heavy": {
+    "before": {
+      "batches_direct_compute_copy": [83, 0, 0],
+      "draws": 670,
+      "dispatches": 2,
+      "clear_rtv": 1,
+      "clear_dsv": 133,
+      "legacy_image_barriers": 1236,
+      "legacy_image_to_general_or_common": 67,
+      "legacy_buffer_barriers": 137,
+      "consecutive_legacy_barrier_cmds": 692,
+      "global_rw_all_commands_barriers": {
+        "total": 1365,
+        "buffer": 137,
+        "draw_uav": 360,
+        "compute_pre": 2,
+        "compute_post": 2,
+        "clear": 134,
+        "copy": 730
+      },
+      "vk_barriers_emitted": 2544,
+      "render_passes": 466,
+      "render_pass_breaks_by_barrier": 466,
+      "images_created": 128,
+      "images_concurrent": 128,
+      "images_mutable": 61,
+      "binds": {
+        "pipeline": 670,
+        "pipeline_redundant_skipped": 194,
+        "viewport": 670,
+        "viewport_redundant_skipped": 421,
+        "scissor": 670,
+        "scissor_redundant_skipped": 421,
+        "vertex_buffers": 1228,
+        "vertex_buffers_redundant_skipped": 90,
+        "index_buffers": 171,
+        "index_buffers_redundant_skipped": 154,
+        "descriptor_sets": 670,
+        "descriptor_sets_identical": 0,
+        "descriptor_writes": 4088
+      }
+    },
+    "after": {
+      "batches_direct_compute_copy": [83, 0, 0],
+      "draws": 670,
+      "dispatches": 2,
+      "clear_rtv": 1,
+      "clear_dsv": 133,
+      "legacy_image_barriers": 1236,
+      "legacy_buffer_barriers": 137,
+      "consecutive_legacy_barrier_cmds_batched": 692,
+      "global_rw_all_commands_barriers": {
+        "total": 0,
+        "buffer": 0,
+        "draw_uav": 0,
+        "compute_pre": 0,
+        "compute_post": 0,
+        "clear": 0,
+        "copy": 0
+      },
+      "vk_barriers_emitted": 1532,
+      "render_passes": 466,
+      "render_pass_breaks_by_barrier": 420,
+      "images_created": 128,
+      "images_concurrent": 0,
+      "images_exclusive": 128,
+      "images_mutable": 61,
+      "binds": {
+        "pipeline": 670,
+        "pipeline_redundant_skipped": 194,
+        "viewport": 670,
+        "viewport_redundant_skipped": 421,
+        "scissor": 670,
+        "scissor_redundant_skipped": 421,
+        "vertex_buffers": 1228,
+        "vertex_buffers_redundant_skipped": 1104,
+        "index_buffers": 171,
+        "index_buffers_redundant_skipped": 154,
+        "descriptor_sets": 670,
+        "descriptor_sets_identical_reused": 2,
+        "descriptor_writes": 4046
+      }
+    }
+  },
+  "layerbench_4k_heavy": {
+    "native_d3d12_vram_target_off": {
+      "avg_fps": 71.94,
+      "one_percent_low_fps": 65.96,
+      "point_one_percent_low_fps": 65.96,
+      "gpu_ms": 12.87,
+      "vram_used_mb": 452
+    },
+    "native_d3d12_default_80pct": {
+      "avg_fps": 67.12,
+      "one_percent_low_fps": 46.64,
+      "point_one_percent_low_fps": 46.64,
+      "gpu_ms": 13.96,
+      "vram_used_mb": 5770
+    },
+    "anotherlayer_before_vram_target_off": {
+      "avg_fps": 55.85,
+      "one_percent_low_fps": 49.81,
+      "point_one_percent_low_fps": 49.81,
+      "gpu_ms": 16.69,
+      "vram_used_mb": 500
+    },
+    "anotherlayer_before_default_80pct": {
+      "avg_fps": 55.42,
+      "one_percent_low_fps": 51.21,
+      "point_one_percent_low_fps": 51.21,
+      "gpu_ms": 16.89,
+      "vram_used_mb": 5815
+    },
+    "anotherlayer_after_vram_target_off_warm": [
+      {
+        "run": 1,
+        "avg_fps": 58.10,
+        "one_percent_low_fps": 54.84,
+        "point_one_percent_low_fps": 54.84,
+        "gpu_ms": 15.90,
+        "vram_used_mb": 500
+      },
+      {
+        "run": 2,
+        "avg_fps": 60.52,
+        "one_percent_low_fps": 56.66,
+        "point_one_percent_low_fps": 56.66,
+        "gpu_ms": 15.56,
+        "vram_used_mb": 500
+      }
+    ],
+    "anotherlayer_after_default_80pct_warm": [
+      {
+        "run": 1,
+        "avg_fps": 55.26,
+        "one_percent_low_fps": 51.08,
+        "point_one_percent_low_fps": 51.08,
+        "gpu_ms": 16.88,
+        "vram_used_mb": 5815
+      },
+      {
+        "run": 2,
+        "avg_fps": 56.28,
+        "one_percent_low_fps": 48.81,
+        "point_one_percent_low_fps": 48.81,
+        "gpu_ms": 16.52,
+        "vram_used_mb": 5815
+      }
+    ],
+    "native_vs_al_4k_mae_255": 0.0016,
+    "native_vs_al_4k_psnr_db": 70.73,
+    "checks_passed": 15,
+    "checks_total": 15,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0
+  },
+  "layerbench_full_standard_1080p": {
+    "suites_passed": 9,
+    "suites_total": 9,
+    "checks_passed": 102,
+    "checks_total": 102,
+    "total_ms": 10285.33,
+    "ssim_1080p": 0.9827,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0
+  },
+  "godot4_forward_plus": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0,
+    "capture_sha256": "c0ee86e032adac6f789d26ab1a0ea59088083ea9b49b4900e9848a35fe5be11f",
+    "native_vs_al_viewport_mae_255": 0.8468,
+    "native_vs_al_viewport_psnr_db": 40.00
+  },
+  "sdl3_3d_smoke": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "rows_lost": 0,
+    "bit_exact": true,
+    "max_abs_diff": 0,
+    "mae_255": 0.0
+  },
+  "wgpu_native_3d_smoke": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0,
+    "render_pass": true,
+    "max_abs_diff": 1,
+    "mae_255": 0.000016,
+    "psnr_db": 96.0323
+  }
+}

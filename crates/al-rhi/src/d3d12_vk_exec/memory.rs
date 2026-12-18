@@ -52,6 +52,8 @@ pub(super) struct GpuBufferRes {
     pub owns_memory: bool,
     pub size_bytes: u64,
     pub host_visible: bool,
+    pub pending_write_stage2: u64,
+    pub pending_write_access2: u64,
 }
 
 /// Allocated raw Vulkan image and geometry/memory requirements before binding backing storage.
@@ -61,6 +63,7 @@ pub(super) struct RawTextureAlloc {
     pub is_depth: bool,
     pub has_storage_usage: bool,
     pub is_mutable: bool,
+    pub is_exclusive: bool,
     pub image_type: u32,
     pub depth: u32,
     pub array_layers: u32,
@@ -97,6 +100,10 @@ pub(super) struct GpuImageRes {
     pub has_storage_usage: bool,
     pub is_sparse: bool,
     pub is_mutable: bool,
+    pub is_exclusive: bool,
+    pub owner_queue_family: Option<u32>,
+    pub pending_write_stage2: u64,
+    pub pending_write_access2: u64,
     pub current_layout: u32,
     pub views: BTreeMap<ImageViewKey, VkImageView>,
 }
@@ -628,9 +635,13 @@ impl D3d12VkExecutor {
             vk_format,
             supports_storage_tiling,
             self.queue_family_indices.len(),
-            false,
+            true,
         );
-        let (sharing_mode, qf_count, qf_ptr) = self.image_sharing_mode_params();
+        let (sharing_mode, qf_count, qf_ptr) = if spec.sharing_mode == VK_SHARING_MODE_CONCURRENT {
+            self.image_sharing_mode_params()
+        } else {
+            (VK_SHARING_MODE_EXCLUSIVE, 0, ptr::null())
+        };
         let info = self.vk_dev.adapter_info();
         let supports_format_list = info.api_version_major > 1
             || (info.api_version_major == 1 && info.api_version_minor >= 2);
@@ -688,6 +699,7 @@ impl D3d12VkExecutor {
             is_depth: effective_depth,
             has_storage_usage: spec.has_storage_usage,
             is_mutable: spec.is_mutable,
+            is_exclusive: sharing_mode == VK_SHARING_MODE_EXCLUSIVE,
             image_type,
             depth: eff_depth_dim,
             array_layers: eff_layers,
@@ -1209,6 +1221,8 @@ impl D3d12VkExecutor {
                 owns_memory: false,
                 size_bytes: sz,
                 host_visible: false,
+                pending_write_stage2: 0,
+                pending_write_access2: 0,
             },
         );
         Ok(tiling)
@@ -1318,6 +1332,10 @@ impl D3d12VkExecutor {
                 has_storage_usage: false,
                 is_sparse: true,
                 is_mutable: false,
+                is_exclusive: true,
+                owner_queue_family: None,
+                pending_write_stage2: 0,
+                pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                 views: BTreeMap::new(),
             },
@@ -1729,6 +1747,10 @@ impl D3d12VkExecutor {
             return self.create_committed_image_resource(res_id, params, None);
         }
 
+        let old_owner = self.images.get(&res_id).and_then(|i| i.owner_queue_family);
+        if old_owner.is_some_and(|qf| qf != self.vk_dev.graphics_queue_family()) {
+            let _ = self.wait_all_pending_submissions();
+        }
         let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
@@ -1773,7 +1795,6 @@ impl D3d12VkExecutor {
                 "vkBindImageMemory failed during UAV promotion",
             ));
         }
-
         let old_img = self.images.get(&res_id).unwrap().image;
         let cmd = match self.vk_dev.alloc_and_begin_cmd() {
             Ok(c) => c,
@@ -1906,6 +1927,10 @@ impl D3d12VkExecutor {
                 has_storage_usage: alloc.has_storage_usage,
                 is_sparse: false,
                 is_mutable: alloc.is_mutable,
+                is_exclusive: alloc.is_exclusive,
+                owner_queue_family: Some(self.vk_dev.graphics_queue_family()),
+                pending_write_stage2: 0,
+                pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 views: BTreeMap::new(),
             },
@@ -1953,6 +1978,10 @@ impl D3d12VkExecutor {
                             has_storage_usage: alloc.has_storage_usage,
                             is_sparse: false,
                             is_mutable: alloc.is_mutable,
+                            is_exclusive: alloc.is_exclusive,
+                            owner_queue_family: None,
+                            pending_write_stage2: 0,
+                            pending_write_access2: 0,
                             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                             views: BTreeMap::new(),
                         },
@@ -2026,6 +2055,10 @@ impl D3d12VkExecutor {
                 has_storage_usage: alloc.has_storage_usage,
                 is_sparse: false,
                 is_mutable: alloc.is_mutable,
+                is_exclusive: alloc.is_exclusive,
+                owner_queue_family: None,
+                pending_write_stage2: 0,
+                pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                 views: BTreeMap::new(),
             },
@@ -2073,6 +2106,8 @@ impl D3d12VkExecutor {
                                     owns_memory: false,
                                     size_bytes: alloc_bytes,
                                     host_visible,
+                                    pending_write_stage2: 0,
+                                    pending_write_access2: 0,
                                 },
                             );
                             return Ok(());
@@ -2166,6 +2201,8 @@ impl D3d12VkExecutor {
                         owns_memory,
                         size_bytes: alloc_bytes,
                         host_visible,
+                        pending_write_stage2: 0,
+                        pending_write_access2: 0,
                     },
                 );
             }
@@ -2738,6 +2775,8 @@ impl D3d12VkExecutor {
             owns_memory: true,
             size_bytes: alloc_bytes,
             host_visible: true,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
         });
         Ok(buf)
     }

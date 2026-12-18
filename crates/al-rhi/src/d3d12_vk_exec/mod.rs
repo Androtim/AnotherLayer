@@ -433,6 +433,65 @@ impl D3d12VkExecutor {
         ),
         AlError,
     > {
+        if backbuffer_res_id != 0 {
+            let gfx_qf = self.vk_dev.graphics_queue_family();
+            let cur_layout = self.images.get(&backbuffer_res_id).and_then(|img| {
+                if img.is_exclusive
+                    && img.current_layout != crate::vulkan::VK_IMAGE_LAYOUT_UNDEFINED
+                    && img.owner_queue_family.is_some_and(|pq| pq != gfx_qf)
+                {
+                    Some(img.current_layout)
+                } else {
+                    None
+                }
+            });
+            if let Some(layout) = cur_layout {
+                // Ensure the exclusive backbuffer image is transferred to the graphics queue family before present.
+                let mut tmp_barriers = 0usize;
+                let mut tmp_qfots = Vec::new();
+                let mut acq_batch = crate::enhanced_barriers::TranslatedBarrierBatch::default();
+                self.queue_image_transition_into_batch(
+                    &mut acq_batch,
+                    &mut tmp_qfots,
+                    backbuffer_res_id,
+                    layout,
+                    Some(crate::enhanced_barriers::VkPipelineStageFlags2::TRANSFER_BIT),
+                    Some(crate::enhanced_barriers::VkAccessFlags2::TRANSFER_READ_BIT),
+                    D3d12ExecQueueKind::Direct,
+                );
+                if !tmp_qfots.is_empty() {
+                    let wait_sems =
+                        self.submit_qfot_releases(D3d12ExecQueueKind::Direct, &tmp_qfots)?;
+                    let (_, pool, _) = self.resolve_queue(D3d12ExecQueueKind::Direct);
+                    let acq_cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
+                    self.flush_barrier_batch(
+                        acq_cmd,
+                        D3d12ExecQueueKind::Direct,
+                        &mut acq_batch,
+                        &mut tmp_barriers,
+                    );
+                    let end_res = unsafe { (self.vk_dev.device_fns().end_command_buffer)(acq_cmd) };
+                    if end_res != VK_SUCCESS {
+                        self.vk_dev.free_cmd_in_pool(pool, acq_cmd);
+                        return Err(AlError::new(
+                            ErrorKind::BackendFailure,
+                            "rhi::d3d12_vk_exec",
+                            format!("vkEndCommandBuffer(present_qfot_acquire) failed: {end_res}"),
+                        ));
+                    }
+                    self.submit_or_defer_op(DeferredQueueOp {
+                        queue: D3d12ExecQueueKind::Direct,
+                        pool,
+                        cmd: acq_cmd,
+                        desc_pool: VK_NULL_HANDLE,
+                        inline_ubos: Vec::new(),
+                        wait_fences: Vec::new(),
+                        extra_wait_sems: wait_sems,
+                        signal_fences: Vec::new(),
+                    })?;
+                }
+            }
+        }
         self.wait_queue_submissions(0)?;
         let src = if backbuffer_res_id != 0 && self.images.contains_key(&backbuffer_res_id) {
             let view = self.get_or_create_view_for_id(backbuffer_res_id, 0, 1)?;
@@ -4731,6 +4790,293 @@ float4 PSMain() : SV_TARGET { return tint; }
                 && (190..=192).contains(&px[2])
                 && px[3] == 255,
             "expected preserved RGBA ~(64, 128, 191, 255) after UAV promotion, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_barrier_batching_uav_preservation_and_read_to_read_elision() {
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let resources = [
+            D3d12ExecResourceSpec {
+                id: 7601,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 1024,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7602,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+        ];
+        for r in &resources {
+            exec.ensure_resource(r).expect("resource");
+        }
+        exec.promote_image_to_storage_usage(7602)
+            .expect("uav promote");
+
+        // 1. Read-to-read buffer barrier (VERTEX_AND_CONSTANT_BUFFER -> PIXEL_SHADER_RESOURCE) is elided.
+        let mut qfots = Vec::new();
+        let mut batch = crate::enhanced_barriers::TranslatedBarrierBatch::default();
+        exec.queue_legacy_barrier_into_batch(
+            &mut batch,
+            &mut qfots,
+            D3d12ExecQueueKind::Direct,
+            7601,
+            0x0000_0001,
+            0x0000_0080,
+        );
+        batch.coalesce();
+        assert!(
+            batch.is_empty(),
+            "read-to-read buffer barrier must elide cleanly"
+        );
+
+        // 2. Buffer UAV-to-UAV barrier (0x8 -> 0x8) MUST NEVER be dropped, even after coalesce().
+        exec.queue_legacy_barrier_into_batch(
+            &mut batch,
+            &mut qfots,
+            D3d12ExecQueueKind::Direct,
+            7601,
+            0x0000_0008,
+            0x0000_0008,
+        );
+        batch.coalesce();
+        assert_eq!(
+            batch.buffer_barriers.len(),
+            1,
+            "buffer UAV barrier must never be dropped"
+        );
+        assert!(
+            batch.buffer_barriers[0]
+                .src_access_mask
+                .contains(crate::enhanced_barriers::VkAccessFlags2::SHADER_WRITE_BIT),
+            "buffer UAV barrier must preserve SHADER_WRITE_BIT hazard"
+        );
+
+        // 3. Image transition into GENERAL -> UAV-to-UAV barrier NEVER dropped, while after==0 keeps SHADER_READ_ONLY_OPTIMAL.
+        let mut img_batch = crate::enhanced_barriers::TranslatedBarrierBatch::default();
+        exec.queue_legacy_barrier_into_batch(
+            &mut img_batch,
+            &mut qfots,
+            D3d12ExecQueueKind::Direct,
+            7602,
+            0,
+            0x0000_0080, // PIXEL_SHADER_RESOURCE
+        );
+        assert_eq!(img_batch.image_barriers.len(), 1);
+        assert_eq!(
+            exec.images.get(&7602).unwrap().current_layout,
+            super::ffi::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+
+        // Transition to COMMON/PRESENT (after == 0) from SRV must keep SHADER_READ_ONLY_OPTIMAL (no GENERAL fallback!).
+        img_batch.image_barriers.clear();
+        exec.queue_legacy_barrier_into_batch(
+            &mut img_batch,
+            &mut qfots,
+            D3d12ExecQueueKind::Direct,
+            7602,
+            0x0000_0080,
+            0,
+        );
+        assert!(img_batch.is_empty());
+        assert_eq!(
+            exec.images.get(&7602).unwrap().current_layout,
+            super::ffi::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+
+        // Transition to UAV (0x8) and then UAV->UAV (0x8 -> 0x8) must NOT be dropped.
+        exec.queue_legacy_barrier_into_batch(
+            &mut img_batch,
+            &mut qfots,
+            D3d12ExecQueueKind::Direct,
+            7602,
+            0x0000_0080,
+            0x0000_0008,
+        );
+        assert_eq!(img_batch.image_barriers.len(), 1);
+        img_batch.image_barriers.clear();
+        exec.queue_legacy_barrier_into_batch(
+            &mut img_batch,
+            &mut qfots,
+            D3d12ExecQueueKind::Direct,
+            7602,
+            0x0000_0008,
+            0x0000_0008,
+        );
+        img_batch.coalesce();
+        assert_eq!(
+            img_batch.image_barriers.len(),
+            1,
+            "image UAV-to-UAV barrier must never be dropped"
+        );
+        assert!(img_batch.image_barriers[0]
+            .src_access_mask
+            .contains(crate::enhanced_barriers::VkAccessFlags2::SHADER_WRITE_BIT));
+    }
+
+    #[test]
+    fn exclusive_image_qfot_preserves_pixels_across_queues() {
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let resources = [
+            D3d12ExecResourceSpec {
+                id: 7701,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28, // R8G8B8A8_UNORM
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7702,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7703,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        // Clear 7701 on Direct queue. Non-simultaneous image must use EXCLUSIVE sharing.
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            &resources,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::ClearRtv {
+                resource_id: 7701,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.25, 0.5, 0.75, 1.0],
+                rects: Vec::new(),
+            }],
+            &[],
+            &[],
+            true,
+            None,
+        )
+        .expect("direct clear");
+
+        let gfx_qf = exec.vk_device().graphics_queue_family();
+        let src_img = exec.images.get(&7701).expect("7701");
+        assert!(src_img.is_exclusive);
+        assert_eq!(src_img.owner_queue_family, Some(gfx_qf));
+
+        // Copy 7701 -> 7702 on Compute queue (triggers QFOT if compute queue family != graphics queue family),
+        // then copy 7702 -> 7703 readback on Direct queue (triggers reverse QFOT back to graphics).
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Compute,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::CopyTextureToTexture {
+                dst_id: 7702,
+                src_id: 7701,
+                dst_mip: 0,
+                dst_array_slice: 0,
+                src_mip: 0,
+                src_array_slice: 0,
+            }],
+            &[],
+            &[],
+            true,
+            None,
+        )
+        .expect("compute copy with qfot");
+
+        let cmp_qf = exec.vk_device().async_compute_queue_family();
+        assert_eq!(
+            exec.images.get(&7701).unwrap().owner_queue_family,
+            Some(cmp_qf)
+        );
+        assert_eq!(
+            exec.images.get(&7702).unwrap().owner_queue_family,
+            Some(cmp_qf)
+        );
+
+        let rb_res = exec
+            .execute_batch_on_queue(
+                D3d12ExecQueueKind::Direct,
+                &[],
+                &[],
+                &[(7703, 256 * 4)],
+                &[],
+                &[],
+                &[D3d12ExecCommand::CopyTextureToBuffer {
+                    dst_buf_id: 7703,
+                    dst_offset: 0,
+                    row_pitch: 256,
+                    width: 4,
+                    height: 4,
+                    src_tex_id: 7702,
+                    src_mip: 0,
+                    src_array_slice: 0,
+                }],
+                &[],
+                &[],
+                true,
+                None,
+            )
+            .expect("direct readback with reverse qfot");
+
+        assert_eq!(
+            exec.images.get(&7702).unwrap().owner_queue_family,
+            Some(gfx_qf)
+        );
+        let out = &rb_res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7703)
+            .unwrap()
+            .1;
+        let px = &out[0..4];
+        assert!(
+            (63..=65).contains(&px[0])
+                && (127..=129).contains(&px[1])
+                && (190..=192).contains(&px[2])
+                && px[3] == 255,
+            "expected preserved RGBA ~(64, 128, 191, 255) across multi-queue QFOT, got {px:?}"
         );
     }
 }

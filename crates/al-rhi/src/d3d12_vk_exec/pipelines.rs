@@ -49,6 +49,7 @@ use al_core::{sha256, AlError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct GfxPipelineKey {
@@ -80,7 +81,7 @@ pub(super) type ResolvedGfxPipeline = (
     VkPipeline,
     VkPipelineLayout,
     VkDescriptorSetLayout,
-    Vec<(u32, u32, u32)>,
+    Arc<[(u32, u32, u32)]>,
 );
 
 #[derive(Clone)]
@@ -820,10 +821,10 @@ impl D3d12VkExecutor {
         Ok(true)
     }
 
-    pub(super) fn get_or_create_graphics_pipeline(
+    pub(super) fn get_or_create_graphics_pipeline_sorted(
         &mut self,
         pso_id: u64,
-        vb_strides: &BTreeMap<u32, u32>,
+        sorted_strides: &[(u32, u32)],
         d3d_topology: u32,
         rt_formats: &[u32],
         depth_format: u32,
@@ -836,12 +837,6 @@ impl D3d12VkExecutor {
             )
         })?;
         let is_mesh = pso_data.ms_mod.is_some();
-        let mut strides_vec: Vec<(u32, u32)> = if is_mesh {
-            Vec::new()
-        } else {
-            vb_strides.iter().map(|(&k, &v)| (k, v)).collect()
-        };
-        strides_vec.sort_by_key(|x| x.0);
         let eff_samples = match sample_count {
             2 | 4 | 8 | 16 => sample_count,
             _ => match pso_data.spec.sample_count {
@@ -849,19 +844,25 @@ impl D3d12VkExecutor {
                 _ => 1,
             },
         };
+        let eff_topo = if is_mesh { 0 } else { d3d_topology };
+        let eff_strides: &[(u32, u32)] = if is_mesh { &[] } else { sorted_strides };
         let key = GfxPipelineKey {
             pso_id,
-            strides: strides_vec,
-            topology: if is_mesh { 0 } else { d3d_topology },
+            strides: eff_strides.to_vec(),
+            topology: eff_topo,
             rt_formats: rt_formats.to_vec(),
             depth_format,
             sample_count: eff_samples,
         };
         let pipe_layout = pso_data.layout.pipe_layout;
         let set_layout = pso_data.layout.set_layout;
-        let binding_defs = pso_data.layout.binding_defs.clone();
+        let binding_defs = Arc::clone(&pso_data.layout.binding_defs);
         if let Some(&pipe) = self.gfx_pipelines.get(&key) {
             return Ok((pipe, pipe_layout, set_layout, binding_defs));
+        }
+        let mut vb_strides = BTreeMap::new();
+        for &(slot, stride) in eff_strides {
+            vb_strides.insert(slot, stride);
         }
 
         let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec);
@@ -890,7 +891,7 @@ impl D3d12VkExecutor {
                     pso_data.as_mod,
                     pso_data.ms_mod,
                     pso_data.ps_mod,
-                    vb_strides,
+                    &vb_strides,
                     d3d_topology,
                     rt_formats,
                     depth_format,
@@ -911,7 +912,7 @@ impl D3d12VkExecutor {
                 pso_data.as_mod,
                 pso_data.ms_mod,
                 pso_data.ps_mod,
-                vb_strides,
+                &vb_strides,
                 d3d_topology,
                 rt_formats,
                 depth_format,
@@ -924,5 +925,27 @@ impl D3d12VkExecutor {
         }
         self.gfx_pipelines.insert(key, pipeline);
         Ok((pipeline, pipe_layout, set_layout, binding_defs))
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_or_create_graphics_pipeline(
+        &mut self,
+        pso_id: u64,
+        vb_strides: &BTreeMap<u32, u32>,
+        d3d_topology: u32,
+        rt_formats: &[u32],
+        depth_format: u32,
+        sample_count: u32,
+    ) -> Result<ResolvedGfxPipeline, AlError> {
+        let mut strides_vec: Vec<(u32, u32)> = vb_strides.iter().map(|(&k, &v)| (k, v)).collect();
+        strides_vec.sort_by_key(|x| x.0);
+        self.get_or_create_graphics_pipeline_sorted(
+            pso_id,
+            &strides_vec,
+            d3d_topology,
+            rt_formats,
+            depth_format,
+            sample_count,
+        )
     }
 }

@@ -60,6 +60,7 @@ impl D3d12VkExecutor {
         &self,
         vk_cmd: VkCommandBuffer,
         cur_ib: Option<(u64, u64, u32)>,
+        last_bound_ib: &mut Option<(crate::vulkan::VkBuffer, u64, u32)>,
         arg_buf_id: u64,
         arg_offset: u64,
         count_buf_id: Option<u64>,
@@ -92,8 +93,12 @@ impl D3d12VkExecutor {
         } else {
             VK_INDEX_TYPE_UINT16
         };
-        unsafe {
-            (self.vk_dev.device_fns().cmd_bind_index_buffer)(vk_cmd, ib.buffer, ib_off, idx_ty);
+        let ib_key = (ib.buffer, ib_off, idx_ty);
+        if *last_bound_ib != Some(ib_key) {
+            unsafe {
+                (self.vk_dev.device_fns().cmd_bind_index_buffer)(vk_cmd, ib.buffer, ib_off, idx_ty);
+            }
+            *last_bound_ib = Some(ib_key);
         }
         if let (Some(cnt_id), Some(count_fn)) =
             (count_buf_id, self.fns.cmd_draw_indexed_indirect_count)

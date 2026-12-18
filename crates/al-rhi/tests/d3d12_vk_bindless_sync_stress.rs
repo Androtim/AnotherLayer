@@ -539,9 +539,9 @@ fn compute_bindless_descriptor_array_transitions_uploaded_srvs() {
             )
             .expect("compute dispatch with DescriptorArray");
 
-        // Dispatch always emits 2 global RW barriers (pre + post dispatch).
-        // The image layout transition for tex 3 must add +1 (total >= 3).
-        let srv_barriers = dispatch_res.vk_barriers.saturating_sub(2);
+        // Pre/post global RW barriers are elided via explicit hazard tracking, so any emitted barrier
+        // on dispatch corresponds directly to the SRV image layout transition for tex 3.
+        let srv_barriers = dispatch_res.vk_barriers;
         total_srv_barriers_observed += srv_barriers;
         if srv_barriers < 1 {
             missing_transition_iters += 1;
@@ -862,9 +862,9 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
         }
 
         // On frame 0: RTV 4 transitions UNDEFINED -> COLOR_ATTACHMENT (+1). On frame + 1 == FRAMES:
-        // CopyTextureToBuffer adds 2 global barriers + 1 TRANSFER_SRC transition = 3 barriers.
-        // So non-SRV barriers are: frame 0 -> 1, steady frames -> 0, final frame -> 3.
-        let non_srv_barriers = usize::from(frame == 0) + if frame + 1 == FRAMES { 3 } else { 0 };
+        // CopyTextureToBuffer adds 1 TRANSFER_SRC transition (no extra global RW barriers).
+        // So non-SRV barriers are: frame 0 -> 1, steady frames -> 0, final frame -> 1.
+        let non_srv_barriers = usize::from(frame == 0) + usize::from(frame + 1 == FRAMES);
         let pass2_srv_barriers = p2_res.vk_barriers.saturating_sub(non_srv_barriers);
         if pass2_srv_barriers < 1 {
             missing_pass2_transitions += 1;
