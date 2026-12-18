@@ -1680,17 +1680,19 @@ mod os_window {
         }
     }
 
-    pub(super) fn take_virtual_hwnd_title_if_dirty(hwnd: u64) -> Option<String> {
+    pub(super) fn take_virtual_hwnd_title_if_dirty(
+        hwnd: u64,
+        bridge: Option<&Arc<()>>,
+    ) -> Option<String> {
         let mut map = virtual_hwnds()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.get_mut(&hwnd)?;
-        if entry.title_dirty {
-            entry.title_dirty = false;
-            Some(entry.title.clone())
-        } else {
-            None
+        // An older swapchain may still poll the same HWND after replacement.
+        if bridge.is_some_and(|id| !Arc::ptr_eq(id, &entry.bridge)) {
+            return None;
         }
+        std::mem::take(&mut entry.title_dirty).then(|| entry.title.clone())
     }
 
     pub(super) fn update_virtual_hwnd_extent(hwnd: u64, width: u32, height: u32) {
@@ -4372,7 +4374,8 @@ mod os_window {
         }
 
         fn poll_events(&mut self) -> WindowEventSnapshot {
-            if let Some(new_title) = take_virtual_hwnd_title_if_dirty(self.hwnd) {
+            if let Some(new_title) = take_virtual_hwnd_title_if_dirty(self.hwnd, Some(&self.bridge))
+            {
                 self.inner.set_title(&new_title);
             }
             let ev = self.inner.poll_events();
@@ -4408,6 +4411,69 @@ mod os_window {
         fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
             self.inner.create_vk_surface(vk_dev)
         }
+    }
+
+    #[test]
+    fn wayland_replaced_bridge_cannot_take_title_or_forward_close() {
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Default)]
+        struct TestWindow(Rc<RefCell<Vec<String>>>);
+
+        impl NativeOsWindow for TestWindow {
+            fn platform(&self) -> WsiPlatform {
+                WsiPlatform::LinuxWayland
+            }
+            fn client_extent(&self) -> (u32, u32) {
+                (640, 360)
+            }
+            fn set_title(&mut self, title: &str) {
+                self.0.borrow_mut().push(title.to_owned());
+            }
+            fn poll_events(&mut self) -> WindowEventSnapshot {
+                WindowEventSnapshot {
+                    should_close: true,
+                    ..Default::default()
+                }
+            }
+            fn request_resize(&mut self, _: u32, _: u32) {}
+            fn create_vk_surface(&self, _: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
+                unreachable!()
+            }
+        }
+
+        let hwnd = 0xff00_574c_0704;
+        register_virtual_hwnd(hwnd, "Initial", 640, 360, true);
+        let attach = |inner| {
+            let bridge = Arc::new(());
+            virtual_hwnds()
+                .lock()
+                .unwrap()
+                .get_mut(&hwnd)
+                .unwrap()
+                .replace_bridge(bridge.clone());
+            VirtualHwndBridgeWindow {
+                bridge,
+                hwnd,
+                inner: Box::new(inner),
+                close_forwarded: false,
+            }
+        };
+        let mut old = attach(TestWindow::default());
+        let next = TestWindow::default();
+        let titles = next.0.clone();
+        let mut current = attach(next);
+        drain_virtual_hwnd_events(hwnd);
+        update_virtual_hwnd_title(hwnd, "Current");
+        old.poll_events();
+        drop(old);
+        assert!(drain_virtual_hwnd_events(hwnd).is_empty());
+        current.poll_events();
+        current.poll_events();
+        let events = drain_virtual_hwnd_events(hwnd);
+        unregister_virtual_hwnd(hwnd);
+        assert_eq!(events, vec![VirtualWindowEvent::CloseRequested]);
+        assert_eq!(&*titles.borrow(), &["Current"]);
     }
 
     impl Drop for VirtualHwndBridgeWindow {
@@ -9518,10 +9584,13 @@ mod tests {
 
         update_linux_virtual_hwnd_title(hwnd, "Updated Title");
         assert_eq!(
-            os_window::take_virtual_hwnd_title_if_dirty(hwnd),
+            os_window::take_virtual_hwnd_title_if_dirty(hwnd, None),
             Some("Updated Title".to_owned())
         );
-        assert_eq!(os_window::take_virtual_hwnd_title_if_dirty(hwnd), None);
+        assert_eq!(
+            os_window::take_virtual_hwnd_title_if_dirty(hwnd, None),
+            None
+        );
 
         update_linux_virtual_hwnd_extent(hwnd, 0, 0);
         assert_eq!(query_external_hwnd_client_extent(hwnd), Some((0, 0)));
