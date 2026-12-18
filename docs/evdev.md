@@ -145,11 +145,14 @@ When the guest enables XInput again, held keys count as fresh presses.
 
 ### Test a physical controller
 
-On Linux x86_64, connect one gamepad and run this interactive Win64 test.
-The test uses the local checkout and needs no GPU.
+On Linux x86_64, connect one physical gamepad. Run discovery with
+`cargo run -p al-hle --bin al-evdev-probe`. Follow only step 1 of the
+[optional rumble test](#optional-rumble-test) to rule out virtual copies.
+Note the device node and name. Then run the Win64 test below. It needs no
+GPU. The trace shows the device binding. The test never starts the motors.
 
 ```sh
-cargo test -p al-runtime --lib keystroke_smoke::linux_xinput_keystroke_live -- --ignored --nocapture --test-threads=1
+AL_RUMBLE_TRACE=1 cargo test -p al-runtime --lib keystroke_smoke::linux_xinput_keystroke_live -- --ignored --nocapture --test-threads=1
 ```
 
 After `READY`, complete these steps within 120 seconds.
@@ -159,8 +162,13 @@ After `READY`, complete these steps within 120 seconds.
 3. Press and release a direction on the D-pad.
 4. Tilt each stick and let it return to center.
 
-The guest reports `PASS` after it sees all six inputs, a repeat for A,
-matching releases and an empty queue on the same controller.
+The guest reports each completed action. It prints `PASS` after it sees
+all six inputs, a repeat for A, matching releases and an empty queue on
+one slot. Match the `CONNECTED user` number to `bound slot` in the trace.
+Make sure the event node matches the one from discovery. If the trace
+only says `input only`, record the name from discovery for that node.
+If the node, slot or generation changes, or the binding is unclear,
+repeat discovery and the test. A slot number alone cannot identify a pad.
 
 ## Win64 XInput rumble on Linux
 

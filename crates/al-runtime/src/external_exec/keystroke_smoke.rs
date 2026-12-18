@@ -12,8 +12,8 @@ const USER: u32 = 0x3118;
 const SEEN: u32 = 0x311c;
 const HELD: u32 = 0x311d;
 const PRESSED: u32 = 0x3200;
-const CATEGORY: u32 = 0x2200;
-const FIXTURE: u32 = 0x2300;
+const CATEGORY: u32 = 0x2400;
+const FIXTURE: u32 = 0x2500;
 const INDEX: u32 = 0x3300;
 
 const POLL: u32 = 1;
@@ -24,6 +24,18 @@ const REPEAT: u32 = 5;
 const DONE: u32 = 6;
 const TIMEOUT: u32 = 7;
 const FAILED: u32 = 8;
+const API_ERROR: u32 = 9;
+const BAD_USER: u32 = 10;
+const COMPLETE: u32 = 20;
+const SKIP: u32 = 30;
+const ACTIONS: [&str; 6] = [
+    "A with repeat",
+    "LT",
+    "RT",
+    "D-pad",
+    "left stick",
+    "right stick",
+];
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_keystroke
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/nf-xinput-xinputgetkeystroke
@@ -45,6 +57,9 @@ fn smoke_pe(fixture: Option<&[(u16, u16)]>) -> Vec<u8> {
     let mut labels = std::collections::BTreeMap::new();
     let mut text = 0x2040;
     let mut say = |a: &mut X64Asm<'_>, msg: &str| {
+        if fixture.is_some() {
+            return; // Keep CI quiet. The replay still takes the same verdict branches.
+        }
         a.emit_rip_disp32(&[0x48, 0x8d, 0x0d], text); // rcx = format
         text += write_cstr(a.buf, text as usize, msg) as u32;
         assert!(text <= CATEGORY);
@@ -62,21 +77,20 @@ fn smoke_pe(fixture: Option<&[(u16, u16)]>) -> Vec<u8> {
     a.buf[USER as usize] = 0xff;
 
     a.emit(&[0x48, 0x83, 0xec, 0x48]); // match the builder's unwind data
-    if fixture.is_none() {
-        say(&mut a, "READY (120 s): hold A for 2 s and release. Press and release each trigger and the D-pad. Tilt and center both sticks.\n");
-    }
+    say(&mut a, "READY (120 s): hold A for 2 s and release. Press and release each trigger and the D-pad. Tilt and center both sticks.\n");
     a.emit_rip_disp32(&[0xff, 0x15], ticks);
     a.emit_rip_disp32(&[0x48, 0x89, 0x05], START);
     labels.insert(POLL, a.cur_rva());
     if let Some(events) = fixture {
         // Exercise the same PE verdict logic in CI without calling any input API.
-        assert!(events.len() < 128);
+        assert!(events.len() <= (0x3000 - FIXTURE) as usize / 8);
         for (pair, &(vk, flags)) in a.buf[FIXTURE as usize..].chunks_exact_mut(8).zip(events) {
             pair[..2].copy_from_slice(&vk.to_le_bytes());
             pair[4..6].copy_from_slice(&flags.to_le_bytes());
         }
         a.emit_rip_disp32(&[0x8b, 0x05], INDEX);
-        a.emit(&[0x83, 0xf8, events.len() as u8]);
+        a.emit(&[0x3d]); // cmp eax, event count
+        a.emit(&(events.len() as u32).to_le_bytes());
         a.jcc_fail(0x83, WAIT);
         a.emit_rip_disp32(&[0xff, 0x05], INDEX);
         a.emit_rip_disp32(&[0x48, 0x8d, 0x0d], FIXTURE);
@@ -95,29 +109,25 @@ fn smoke_pe(fixture: Option<&[(u16, u16)]>) -> Vec<u8> {
         a.emit(&4306u32.to_le_bytes()); // ERROR_EMPTY, not proof of a physical pad
         a.jcc_fail(0x84, WAIT);
         a.emit(&[0x85, 0xc0]);
-        a.jcc_fail(0x85, FAILED);
+        a.jcc_fail(0x85, API_ERROR);
     }
 
     a.emit_rip_disp32(&[0x0f, 0xb6, 0x15], EVENT + 6); // edx = UserIndex
     a.emit(&[0x83, 0xfa, 4]);
-    a.jcc_fail(0x83, FAILED);
+    a.jcc_fail(0x83, BAD_USER);
     a.emit_rip_disp32(&[0x3a, 0x15], USER);
     a.jcc_fail(0x84, REPORT);
     a.emit_rip_disp32(&[0x0f, 0xb6, 0x05], USER);
     a.emit(&[0x3c, 0xff]); // only accept events from one pad
-    a.jcc_fail(0x85, FAILED);
+    a.jcc_fail(0x85, BAD_USER);
     a.emit_rip_disp32(&[0x88, 0x15], USER);
-    if fixture.is_none() {
-        say(&mut a, "CONNECTED user=%u (first event)\n");
-    }
+    say(&mut a, "CONNECTED user=%u (first event)\n");
 
     labels.insert(REPORT, a.cur_rva());
-    if fixture.is_none() {
-        a.emit_rip_disp32(&[0x0f, 0xb6, 0x15], USER);
-        a.emit_rip_disp32(&[0x44, 0x0f, 0xb7, 0x05], EVENT);
-        a.emit_rip_disp32(&[0x44, 0x0f, 0xb7, 0x0d], EVENT + 4);
-        say(&mut a, "user=%u vk=0x%x flags=0x%x\n");
-    }
+    a.emit_rip_disp32(&[0x0f, 0xb6, 0x15], USER);
+    a.emit_rip_disp32(&[0x44, 0x0f, 0xb7, 0x05], EVENT);
+    a.emit_rip_disp32(&[0x44, 0x0f, 0xb7, 0x0d], EVENT + 4);
+    say(&mut a, "user=%u vk=0x%x flags=0x%x\n");
     a.emit_rip_disp32(&[0x8b, 0x05], EVENT); // VK and Unicode (must be zero)
     a.emit(&[0x2d, 0, 0x58, 0, 0, 0x83, 0xf8, 0x37]);
     a.jcc_fail(0x87, FAILED); // unsigned bounds before indexing
@@ -152,8 +162,19 @@ fn smoke_pe(fixture: Option<&[(u16, u16)]>) -> Vec<u8> {
     a.jcc_fail(0x84, POLL);
     a.emit_rip_disp32(&[0x48, 0x8d, 0x15], CATEGORY);
     a.emit(&[0x8a, 0x0c, 0x02]); // cl = category[vk]
+    a.emit_rip_disp32(&[0x84, 0x0d], SEEN); // test [seen], cl
+    a.jcc_fail(0x85, POLL); // only acknowledge the first completion
     a.emit_rip_disp32(&[0x08, 0x0d], SEEN); // completed |= category
+    for i in 0..ACTIONS.len() {
+        a.emit(&[0x80, 0xf9, 1 << i]); // cmp cl, mask
+        a.jcc_fail(0x84, COMPLETE + i as u32);
+    }
     a.emit_rip_disp32(&[0xe9], labels[&POLL]);
+    for (i, name) in ACTIONS.iter().enumerate() {
+        labels.insert(COMPLETE + i as u32, a.cur_rva());
+        say(&mut a, &format!("OK {name}\n"));
+        a.emit_rip_disp32(&[0xe9], labels[&POLL]);
+    }
 
     labels.insert(WAIT, a.cur_rva());
     // A stick rotation can queue UP then DOWN. Drain the queue and wait for neutral.
@@ -165,31 +186,42 @@ fn smoke_pe(fixture: Option<&[(u16, u16)]>) -> Vec<u8> {
         a.emit_rip_disp32(&[0xff, 0x15], slot("kernel32.dll", "Sleep"));
         a.emit_rip_disp32(&[0xe9], labels[&POLL]);
     }
-    for (label, code, message) in [
-        (
-            TIMEOUT,
-            1,
-            "TIMEOUT: mask=0x%x held=%u (A=1 LT=2 RT=4 D-pad=8 LS=16 RS=32)\n",
-        ),
-        (
-            DONE,
-            0,
-            "PASS: A with repeat, LT, RT, D-pad and both sticks.\n",
-        ),
-        (
-            FAILED,
-            2,
-            "FAIL: unexpected return code, user index or key transition.\n",
-        ),
-    ] {
-        labels.insert(label, a.cur_rva());
-        if fixture.is_none() {
-            a.emit_rip_disp32(&[0x0f, 0xb6, 0x15], SEEN);
-            a.emit_rip_disp32(&[0x44, 0x0f, 0xb6, 0x05], HELD);
-            say(&mut a, message);
-        }
+    let exit = |a: &mut X64Asm<'_>, code| {
         a.emit(&[0xb8, code, 0, 0, 0, 0x48, 0x83, 0xc4, 0x48, 0xc3]);
+    };
+    labels.insert(TIMEOUT, a.cur_rva());
+    a.emit_rip_disp32(&[0x0f, 0xb6, 0x15], HELD);
+    say(&mut a, "TIMEOUT. Controls still held: %u\n");
+    for (i, name) in ACTIONS.iter().enumerate() {
+        a.emit_rip_disp32(&[0x8a, 0x05], SEEN);
+        a.emit(&[0xa8, 1 << i]); // test al, mask
+        a.jcc_fail(0x85, SKIP + i as u32);
+        say(&mut a, &format!("Missing {name}\n"));
+        labels.insert(SKIP + i as u32, a.cur_rva());
     }
+    exit(&mut a, 1);
+    labels.insert(DONE, a.cur_rva());
+    say(
+        &mut a,
+        "PASS: A with repeat, LT, RT, D-pad and both sticks.\n",
+    );
+    exit(&mut a, 0);
+    labels.insert(API_ERROR, a.cur_rva());
+    a.emit(&[0x89, 0xc2]); // edx = return code
+    say(&mut a, "FAIL: XInputGetKeystroke returned %u\n");
+    exit(&mut a, 2);
+    labels.insert(BAD_USER, a.cur_rva());
+    a.emit_rip_disp32(&[0x44, 0x0f, 0xb6, 0x05], USER);
+    say(
+        &mut a,
+        "FAIL: user=%u first=%u (255 means no prior event)\n",
+    );
+    exit(&mut a, 2);
+    labels.insert(FAILED, a.cur_rva());
+    a.emit_rip_disp32(&[0x0f, 0xb7, 0x15], EVENT);
+    a.emit_rip_disp32(&[0x44, 0x0f, 0xb7, 0x05], EVENT + 4);
+    say(&mut a, "FAIL: invalid transition vk=0x%x flags=0x%x\n");
+    exit(&mut a, 2);
     for (offset, label) in std::mem::take(&mut a.fail_jumps) {
         a.patch_rel32(offset, labels[&label]);
     }
