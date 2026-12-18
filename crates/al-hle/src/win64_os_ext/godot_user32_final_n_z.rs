@@ -220,41 +220,16 @@ const SWP_NOZORDER: u32 = 0x0004;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SWP_HIDEWINDOW: u32 = 0x0080;
 
-const VK_BACK: u16 = 0x08;
-const VK_TAB: u16 = 0x09;
-const VK_RETURN: u16 = 0x0D;
+#[cfg(test)]
 const VK_SHIFT: u16 = 0x10;
+#[cfg(test)]
 const VK_CONTROL: u16 = 0x11;
-const VK_MENU: u16 = 0x12;
+#[cfg(test)]
 const VK_CAPITAL: u16 = 0x14;
-const VK_ESCAPE: u16 = 0x1B;
-const VK_SPACE: u16 = 0x20;
+#[cfg(test)]
 const VK_NUMPAD0: u16 = 0x60;
-const VK_NUMPAD9: u16 = 0x69;
-const VK_MULTIPLY: u16 = 0x6A;
-const VK_ADD: u16 = 0x6B;
-const VK_SUBTRACT: u16 = 0x6D;
-const VK_DECIMAL: u16 = 0x6E;
-const VK_DIVIDE: u16 = 0x6F;
+#[cfg(test)]
 const VK_NUMLOCK: u16 = 0x90;
-const VK_LSHIFT: u16 = 0xA0;
-const VK_RSHIFT: u16 = 0xA1;
-const VK_LCONTROL: u16 = 0xA2;
-const VK_RCONTROL: u16 = 0xA3;
-const VK_LMENU: u16 = 0xA4;
-const VK_RMENU: u16 = 0xA5;
-const VK_OEM_1: u16 = 0xBA;
-const VK_OEM_PLUS: u16 = 0xBB;
-const VK_OEM_COMMA: u16 = 0xBC;
-const VK_OEM_MINUS: u16 = 0xBD;
-const VK_OEM_PERIOD: u16 = 0xBE;
-const VK_OEM_2: u16 = 0xBF;
-const VK_OEM_3: u16 = 0xC0;
-const VK_OEM_4: u16 = 0xDB;
-const VK_OEM_5: u16 = 0xDC;
-const VK_OEM_6: u16 = 0xDD;
-const VK_OEM_7: u16 = 0xDE;
-const VK_OEM_102: u16 = 0xE2;
 
 thread_local! {
     static THREAD_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
@@ -606,6 +581,7 @@ impl Default for SystemParamsState {
 /// Thread-safe, sandboxed Win64 HLE state for remaining `user32.dll` (`N`-`Z`) symbols.
 #[derive(Debug)]
 pub struct GodotUser32FinalNZState {
+    keyboard: Arc<super::godot_user32_final_a_m::GodotUser32FinalAMState>,
     epoch: Instant,
     z_order_seq: AtomicU64,
     tracked_windows: Mutex<BTreeMap<u64, TrackedWindowGeom>>,
@@ -647,7 +623,13 @@ impl GodotUser32FinalNZState {
     /// Creates an isolated, sandboxed state container for `godot_user32_final_n_z` handlers.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_keyboard(Arc::default())
+    }
+    pub(super) fn with_keyboard(
+        keyboard: Arc<super::godot_user32_final_a_m::GodotUser32FinalAMState>,
+    ) -> Self {
         Self {
+            keyboard,
             epoch: Instant::now(),
             z_order_seq: AtomicU64::new(1),
             tracked_windows: Mutex::new(BTreeMap::new()),
@@ -2122,41 +2104,31 @@ impl GodotUser32FinalNZState {
     pub unsafe fn to_unicode_ex(
         &self,
         w_virt_key: u32,
-        _w_scan_code: u32,
+        w_scan_code: u32,
         lp_key_state: *const u8,
         pwsz_buff: *mut u16,
         cch_buff: i32,
-        _w_flags: u32,
-        _dwhkl: *mut c_void,
+        w_flags: u32,
+        dwhkl: *mut c_void,
     ) -> i32 {
         self.record_call("ToUnicodeEx", HleCallDisposition::Handled);
         if cch_buff <= 0 || !is_valid_guest_ptr(pwsz_buff) || !is_valid_guest_ptr(lp_key_state) {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        let mut state = [0u8; 256];
-        // SAFETY: Validated guest pointer for 256-byte keyboard state.
-        unsafe { ptr::copy_nonoverlapping(lp_key_state, state.as_mut_ptr(), 256) };
-        let Some(ch) = translate_vk_to_char(w_virt_key, &state) else {
-            self.set_last_error(0);
-            return 0;
-        };
-        let mut utf16 = [0u16; 2];
-        let encoded = ch.encode_utf16(&mut utf16);
-        let max_out = cch_buff as usize;
-        if encoded.len() > max_out {
-            self.set_last_error(0);
-            return 0;
-        }
-        // SAFETY: Validated guest pointer and `encoded.len() <= max_out`.
-        unsafe {
-            ptr::copy_nonoverlapping(encoded.as_ptr(), pwsz_buff, encoded.len());
-            if encoded.len() < max_out {
-                *pwsz_buff.add(encoded.len()) = 0;
-            }
-        }
         self.set_last_error(0);
-        encoded.len() as i32
+        // SAFETY: Both pointers and the positive output capacity were checked above.
+        unsafe {
+            self.keyboard.unicode(
+                w_virt_key,
+                w_scan_code,
+                lp_key_state,
+                pwsz_buff,
+                cch_buff,
+                w_flags,
+                dwhkl as usize,
+            )
+        }
     }
 
     // ---- 18. WindowFromDC ----
@@ -2301,91 +2273,6 @@ fn apply_menu_item_update(item: &mut TrackedMenuItem, mii: &MenuItemInfoW, text:
     if let Some(s) = text {
         item.text = Some(s);
     }
-}
-
-fn translate_vk_to_char(w_virt_key: u32, key_state: &[u8; 256]) -> Option<char> {
-    let vk = u16::try_from(w_virt_key).ok()?;
-    let shift = ((key_state[VK_SHIFT as usize]
-        | key_state[VK_LSHIFT as usize]
-        | key_state[VK_RSHIFT as usize])
-        & 0x80)
-        != 0;
-    let ctrl = ((key_state[VK_CONTROL as usize]
-        | key_state[VK_LCONTROL as usize]
-        | key_state[VK_RCONTROL as usize])
-        & 0x80)
-        != 0;
-    let alt = ((key_state[VK_MENU as usize]
-        | key_state[VK_LMENU as usize]
-        | key_state[VK_RMENU as usize])
-        & 0x80)
-        != 0;
-    let caps = (key_state[VK_CAPITAL as usize] & 0x01) != 0;
-    let numlock = (key_state[VK_NUMLOCK as usize] & 0x01) != 0;
-
-    if alt && !ctrl {
-        return None;
-    }
-    if ctrl && !alt {
-        if (b'A' as u16..=b'Z' as u16).contains(&vk) {
-            return Some(((vk as u8) - b'A' + 1) as char);
-        }
-        return None;
-    }
-    if (VK_NUMPAD0..=VK_NUMPAD9).contains(&vk) {
-        if !numlock || shift {
-            return None;
-        }
-        return Some(char::from(b'0' + ((vk - VK_NUMPAD0) as u8)));
-    }
-    if vk == VK_DECIMAL {
-        return (numlock && !shift).then_some('.');
-    }
-    if (b'A' as u16..=b'Z' as u16).contains(&vk) {
-        let base = vk as u8;
-        let ch = if shift ^ caps {
-            base
-        } else {
-            base.to_ascii_lowercase()
-        };
-        return Some(char::from(ch));
-    }
-
-    let (unshifted, shifted) = match vk {
-        0x30 => ('0', ')'),
-        0x31 => ('1', '!'),
-        0x32 => ('2', '@'),
-        0x33 => ('3', '#'),
-        0x34 => ('4', '$'),
-        0x35 => ('5', '%'),
-        0x36 => ('6', '^'),
-        0x37 => ('7', '&'),
-        0x38 => ('8', '*'),
-        0x39 => ('9', '('),
-        VK_SPACE => (' ', ' '),
-        VK_RETURN => ('\r', '\r'),
-        VK_BACK => ('\x08', '\x08'),
-        VK_TAB => ('\t', '\t'),
-        VK_ESCAPE => ('\x1B', '\x1B'),
-        VK_MULTIPLY => ('*', '*'),
-        VK_ADD => ('+', '+'),
-        VK_SUBTRACT => ('-', '-'),
-        VK_DIVIDE => ('/', '/'),
-        VK_OEM_1 => (';', ':'),
-        VK_OEM_PLUS => ('=', '+'),
-        VK_OEM_COMMA => (',', '<'),
-        VK_OEM_MINUS => ('-', '_'),
-        VK_OEM_PERIOD => ('.', '>'),
-        VK_OEM_2 => ('/', '?'),
-        VK_OEM_3 => ('`', '~'),
-        VK_OEM_4 => ('[', '{'),
-        VK_OEM_5 => ('\\', '|'),
-        VK_OEM_6 => (']', '}'),
-        VK_OEM_7 => ('\'', '"'),
-        VK_OEM_102 => ('\\', '|'),
-        _ => return None,
-    };
-    Some(if shift { shifted } else { unshifted })
 }
 
 // ---- Win64 ABI Exports (`user32.dll`) ----
@@ -3582,5 +3469,57 @@ mod tests {
             def.godot_user32_final_n_z
                 .note_window_destroyed(abi_hwnd_val);
         }
+    }
+}
+
+#[test]
+fn keyboard_unicode_ex_respects_layout_state_and_capacity() {
+    let api = GodotUser32FinalNZState::new();
+    let mut keys = [0; 256];
+    let call = |keys: &[u8; 256], vk, scan, flags, len| {
+        let mut out = [0xbeef; 4];
+        // SAFETY: Tests supply a complete state and at most two writable units.
+        let count = unsafe {
+            api.to_unicode_ex(
+                vk,
+                scan,
+                keys.as_ptr(),
+                out[1..].as_mut_ptr(),
+                len,
+                flags,
+                0x04070407usize as _,
+            )
+        };
+        assert_eq!((out[0], out[3]), (0xbeef, 0xbeef));
+        (count, out[1], out[2])
+    };
+    assert_eq!(call(&keys, 0xdd, 13, 4, 2), (-1, 180, 0xbeef));
+    assert_eq!(call(&keys, 69, 18, 0, 2), (1, 101, 0xbeef));
+    assert_eq!(call(&keys, 0xdd, 13, 0, 1).0, -1);
+    assert_eq!(call(&keys, 69, 18, 4, 1).1, 233);
+    assert_eq!(call(&keys, 69, 18, 0, 1).1, 233);
+    assert_eq!(call(&keys, 0xdd, 13, 0, 1).0, -1);
+    assert_eq!(call(&keys, 88, 45, 0, 1), (0, 0xbeef, 0xbeef));
+    assert_eq!(call(&keys, 88, 45, 0, 2), (2, 180, 120));
+    assert_eq!(call(&keys, 0xdd, 13, 0, 1).0, -1);
+    assert_eq!(call(&keys, 32, 57, 0, 1), (1, 180, 0xbeef));
+    assert_eq!(call(&keys, 0xdd, 13, 0, 1).0, -1);
+    assert_eq!(call(&keys, 27, 1, 0, 1).1, 27);
+    assert_eq!(call(&keys, 69, 18, 0, 1).1, 101);
+    assert_eq!(call(&keys, 69, 0x8012, 0, 1).0, 0);
+    keys[0xa5] = 128;
+    assert_eq!(call(&keys, 69, 18, 0, 1).1, 0x20ac);
+    assert_eq!(call(&keys, 81, 16, 0, 1).1, 64);
+    keys[0xa5] = 0;
+    for (vk, lower, upper) in [
+        (0xba, 'ü', 'Ü'),
+        (0xc0, 'ö', 'Ö'),
+        (0xde, 'ä', 'Ä'),
+        (0xdb, 'ß', '?'),
+    ] {
+        keys[16] = 0;
+        assert_eq!(call(&keys, vk, 0, 0, 1).1, lower as u16);
+        keys[16] = 128;
+        assert_eq!(call(&keys, vk, 0, 0, 1).1, upper as u16);
     }
 }

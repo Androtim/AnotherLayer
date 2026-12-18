@@ -2353,7 +2353,7 @@ impl BridgeState {
 }
 
 /// Serialized wrapper around [`D3d12VkExecutor`] ensuring strict single-thread queue/pool access.
-struct SendD3d12VkExecutor(D3d12VkExecutor);
+struct SendD3d12VkExecutor(D3d12VkExecutor, Vec<u64>);
 // SAFETY: `SendD3d12VkExecutor` is stored exclusively inside a `Mutex`, guaranteeing
 // serialized single-thread access to the underlying `D3d12VkExecutor` and `VulkanDevice` handles.
 unsafe impl Send for SendD3d12VkExecutor {}
@@ -2423,7 +2423,7 @@ impl D3D12ComBridge {
     ) -> Result<Arc<Self>, AlError> {
         let vram_ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())?;
         let vk_exec = match vk_dev {
-            Some(dev) => Some(SendD3d12VkExecutor(D3d12VkExecutor::new(dev)?)),
+            Some(dev) => Some(SendD3d12VkExecutor(D3d12VkExecutor::new(dev)?, Vec::new())),
             None => None,
         };
         let ref_png_pre_run_snapshot = save_ref_png_path_from_env().map(|path| {
@@ -3017,21 +3017,25 @@ impl D3D12ComBridge {
 
     /// Non-blockingly polls all live swapchain OS windows so Wayland/X11 events reach guest `PeekMessageW`.
     pub fn poll_swapchain_events(&self) {
-        let sc_ids: Vec<u64> = {
-            let st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.swapchains.keys().copied().collect()
-        };
-        if sc_ids.is_empty() {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.swapchains.is_empty() {
             return;
         }
-        if let Ok(mut vk_guard) = self.vk_exec.try_lock() {
-            if let Some(exec) = vk_guard.as_mut() {
-                for sc_id in sc_ids {
-                    let _ = exec.0.poll_swapchain_events(sc_id);
-                }
+        // Never wait for the executor while holding COM state. Reuse its
+        // snapshot storage and release state before dispatching OS events.
+        let Ok(mut guard) = self.vk_exec.try_lock() else {
+            return;
+        };
+        if let Some(SendD3d12VkExecutor(exec, ids)) = guard.as_mut() {
+            // Discard stale IDs but keep capacity for the next poll.
+            ids.clear();
+            ids.extend(st.swapchains.keys().copied());
+            drop(st);
+            for &id in ids.iter() {
+                let _ = exec.poll_swapchain_events(id);
             }
         }
     }
@@ -20080,6 +20084,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
+    fn check_swapchain_poll(bridge: &Arc<D3D12ComBridge>) {
+        let id = *bridge
+            .state
+            .lock()
+            .unwrap()
+            .swapchains
+            .keys()
+            .next()
+            .unwrap();
+        let mut guard = bridge.vk_exec.lock().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = Arc::clone(bridge);
+        let poll = std::thread::spawn(move || {
+            worker.poll_swapchain_events();
+            send.send(()).unwrap();
+        });
+        let result = recv.recv_timeout(std::time::Duration::from_secs(5));
+        let storage = guard.as_mut().map(|SendD3d12VkExecutor(_, ids)| {
+            ids.push(u64::MAX);
+            ids.as_ptr()
+        });
+        drop(guard);
+        poll.join().unwrap();
+        result.expect("poll must skip a busy executor");
+        for _ in 0..2 {
+            bridge.poll_swapchain_events();
+            if let Some(SendD3d12VkExecutor(_, ids)) = bridge.vk_exec.lock().unwrap().as_ref() {
+                assert_eq!(Some(ids.as_ptr()), storage);
+                assert_eq!(ids.as_slice(), &[id]);
+            }
+        }
+    }
+
     #[test]
     fn com_dxil_pso_placed_heap_cross_queue_fences_and_swapchain_resize_zero_leak() {
         use al_shader::{build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc};
@@ -20224,6 +20261,7 @@ mod tests {
                 ),
                 S_OK
             );
+            check_swapchain_poll(&bridge);
             let f_get_bb: AbiFnGetBbIdx = vslot(sc, 36);
             assert_eq!(f_get_bb(sc), 0);
 

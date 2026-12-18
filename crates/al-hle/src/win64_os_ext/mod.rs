@@ -63,6 +63,7 @@ pub mod godot_user32_batch6;
 pub mod godot_user32_final_a_m;
 pub mod godot_user32_final_n_z;
 pub mod kernel32_rsrc;
+pub(crate) mod keyboard;
 pub mod mfplat;
 pub mod ole32;
 pub mod sdl3_raylib_wgpu;
@@ -143,7 +144,7 @@ pub struct Win64OsExtContext {
     pub godot_batch4: godot_batch4::GodotBatch4State,
     pub godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State,
     pub godot_user32_batch6: godot_user32_batch6::GodotUser32Batch6State,
-    pub godot_user32_final_a_m: godot_user32_final_a_m::GodotUser32FinalAMState,
+    pub godot_user32_final_a_m: Arc<godot_user32_final_a_m::GodotUser32FinalAMState>,
     pub godot_user32_final_n_z: godot_user32_final_n_z::GodotUser32FinalNZState,
     pub api_set_ext: api_set_ext::ApiSetExtState,
     pub bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State,
@@ -197,6 +198,7 @@ impl Win64OsExtContext {
     /// Creates an isolated, sandboxed Win64 OS HLE state context.
     #[must_use]
     pub fn new() -> Self {
+        let keyboard = Arc::new(godot_user32_final_a_m::GodotUser32FinalAMState::new());
         Self {
             advapi32: advapi32::Advapi32State::new(),
             bcrypt: bcrypt::BcryptStore::new(),
@@ -207,12 +209,14 @@ impl Win64OsExtContext {
             engine_ui: engine_ui_sys::EngineUiSysState::new(),
             crt_gdi: crt_gdi_ext::CrtGdiSandboxState::new(),
             godot_batch2: godot_batch2::GodotBatch2State::new(),
-            godot_batch3: godot_batch3::GodotBatch3State::new(),
+            godot_batch3: godot_batch3::GodotBatch3State::with_keyboard(Arc::clone(&keyboard)),
             godot_batch4: godot_batch4::GodotBatch4State::new(),
             godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State::new(),
             godot_user32_batch6: godot_user32_batch6::GodotUser32Batch6State::new(),
-            godot_user32_final_a_m: godot_user32_final_a_m::GodotUser32FinalAMState::new(),
-            godot_user32_final_n_z: godot_user32_final_n_z::GodotUser32FinalNZState::new(),
+            godot_user32_final_a_m: Arc::clone(&keyboard),
+            godot_user32_final_n_z: godot_user32_final_n_z::GodotUser32FinalNZState::with_keyboard(
+                Arc::clone(&keyboard),
+            ),
             api_set_ext: api_set_ext::ApiSetExtState::new(),
             bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State::new(),
             godot_batch5: godot_batch5::GodotBatch5State::new(),

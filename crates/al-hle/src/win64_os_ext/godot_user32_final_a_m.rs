@@ -11,7 +11,7 @@ use super::{
     default_os_ext, read_wstr_bounded, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
 };
-use crate::window::{WindowRuntime, SW_HIDE, SW_MINIMIZE, SW_SHOWMINIMIZED};
+use crate::window::{WindowRuntime, SW_HIDE};
 use al_core::{FlightRecorder, HleCallDisposition};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -108,10 +108,15 @@ pub const PT_MOUSE: u32 = 4;
 /// `PT_TOUCHPAD` (`5`).
 pub const PT_TOUCHPAD: u32 = 5;
 
+#[cfg(test)]
 const MAPVK_VK_TO_VSC: u32 = 0;
+#[cfg(test)]
 const MAPVK_VSC_TO_VK: u32 = 1;
+#[cfg(test)]
 const MAPVK_VK_TO_CHAR: u32 = 2;
+#[cfg(test)]
 const MAPVK_VSC_TO_VK_EX: u32 = 3;
+#[cfg(test)]
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -160,6 +165,10 @@ pub fn set_runtime_hooks(hooks: Option<&'static GodotUser32FinalAMRuntimeHooks>)
     *ACTIVE_RUNTIME_HOOKS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
+}
+
+pub(crate) fn guest_tid() -> u32 {
+    active_hooks().map_or(1, |hk| (hk.current_thread_id)())
 }
 
 fn active_hooks() -> Option<&'static GodotUser32FinalAMRuntimeHooks> {
@@ -569,8 +578,10 @@ impl StoredTouchInput {
 /// Thread-safe state container for remaining `A`-`M` `user32.dll` Win64 HLE handlers.
 #[derive(Debug)]
 pub struct GodotUser32FinalAMState {
+    pub(crate) accents: Mutex<BTreeMap<u32, (u64, Arc<super::keyboard::Composition>)>>,
     loaded_hkls: Mutex<Vec<usize>>,
     thread_hkls: Mutex<BTreeMap<u32, usize>>,
+    host_hkls: Mutex<BTreeMap<u32, usize>>,
     active_process_hkl: AtomicUsize,
     allowed_foreground_pid: Mutex<Option<u32>>,
     attached_thread_inputs: Mutex<BTreeSet<(u32, u32)>>,
@@ -614,9 +625,11 @@ impl GodotUser32FinalAMState {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            accents: Mutex::default(),
             loaded_hkls: Mutex::new(vec![DEFAULT_HKL]),
             thread_hkls: Mutex::new(BTreeMap::new()),
-            active_process_hkl: AtomicUsize::new(DEFAULT_HKL),
+            host_hkls: Mutex::default(),
+            active_process_hkl: AtomicUsize::new(0),
             allowed_foreground_pid: Mutex::new(None),
             attached_thread_inputs: Mutex::new(BTreeSet::new()),
             hook_chains: Mutex::new(BTreeMap::new()),
@@ -675,6 +688,23 @@ impl GodotUser32FinalAMState {
 
     /// Detaches runtime-scoped hooks when guest execution exits.
     pub fn detach_runtime_hooks(&self) {
+        self.accents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.thread_hkls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.active_process_hkl.store(0, Ordering::Release);
+        self.host_hkls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *self
+            .loaded_hkls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = vec![DEFAULT_HKL];
         *self
             .attached_windows
             .write()
@@ -1019,8 +1049,8 @@ impl GodotUser32FinalAMState {
             .clone()
     }
 
-    fn current_tid(&self) -> u32 {
-        active_hooks().map_or(1, |hk| (hk.current_thread_id)())
+    pub(super) fn current_tid(&self) -> u32 {
+        guest_tid()
     }
 
     fn current_pid(&self) -> u32 {
@@ -1106,7 +1136,7 @@ impl GodotUser32FinalAMState {
         if let Some(wins) = self.windows() {
             if let Some(st) = wins.window_state(hwnd) {
                 if !st.destroyed {
-                    if st.show_cmd == SW_MINIMIZE || st.show_cmd == SW_SHOWMINIMIZED {
+                    if st.minimized {
                         return Some((st.x, st.y, 0, 0));
                     }
                     return Some((st.x, st.y, st.width as i32, st.height as i32));
@@ -1162,6 +1192,59 @@ impl GodotUser32FinalAMState {
 
     // ---- Group 1: Keyboard Layout & Virtual Key Mapping ----
 
+    // Explicit activation wins over a host change. Ex queries pass the HKL
+    // directly to the translation and never reach these maps.
+    pub(crate) fn selection(&self, tid: u32) -> Option<usize> {
+        self.thread_hkls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tid)
+            .copied()
+            .or_else(|| {
+                let process = self.active_process_hkl.load(Ordering::Acquire);
+                (process != 0).then_some(process)
+            })
+    }
+
+    pub(super) fn active_layout(&self, tid: u32) -> usize {
+        self.selection(tid).unwrap_or_else(|| {
+            self.host_hkls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&tid)
+                .copied()
+                .unwrap_or(DEFAULT_HKL)
+        })
+    }
+
+    pub(crate) fn host_layout(&self, tid: u32, lang: u16) {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayout
+        // Model known standard profiles as repeated LANGIDs. Report zero
+        // for an unidentified host map, including the US position fallback.
+        let hkl = match lang {
+            0x407 | 0x409 | 0x40c => usize::from(lang) * 0x10001,
+            _ => 0,
+        };
+        self.register_keyboard_layout(hkl);
+        self.host_hkls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tid, hkl);
+    }
+
+    pub(crate) fn cancel_accent(&self, tid: u32, hwnd: u64) {
+        let mut current = self
+            .accents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current
+            .get(&tid)
+            .is_some_and(|(owner, _)| *owner == 0 || *owner == hwnd)
+        {
+            current.remove(&tid);
+        }
+    }
+
     /// `user32.dll!ActivateKeyboardLayout` activating a loaded keyboard layout for the calling thread/process.
     pub fn activate_keyboard_layout(&self, hkl: *mut c_void, flags: u32) -> *mut c_void {
         self.record_call("ActivateKeyboardLayout", HleCallDisposition::Handled);
@@ -1170,15 +1253,16 @@ impl GodotUser32FinalAMState {
             return ptr::null_mut();
         }
         let tid = self.current_tid();
-        let prev = self
-            .thread_hkls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&tid)
-            .copied()
-            .unwrap_or_else(|| self.active_process_hkl.load(Ordering::Acquire));
+        let prev = self.active_layout(tid);
 
         let raw = hkl as usize;
+        // These layouts also have a local implementation before any host
+        // window is focused. Register on demand to keep the initial list.
+        match raw {
+            0x407 | GERMAN_HKL => self.register_keyboard_layout(GERMAN_HKL),
+            0x40c | 0x040c040c => self.register_keyboard_layout(0x040c040c),
+            _ => {}
+        }
         let next = {
             let mut list = self
                 .loaded_hkls
@@ -1224,6 +1308,10 @@ impl GodotUser32FinalAMState {
 
         if (flags & KLF_SETFORPROCESS) != 0 {
             self.active_process_hkl.store(next, Ordering::Release);
+            self.accents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             let mut thread_map = self
                 .thread_hkls
                 .lock()
@@ -1237,7 +1325,10 @@ impl GodotUser32FinalAMState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(tid, next);
-            self.active_process_hkl.store(next, Ordering::Release);
+            self.accents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&tid);
         }
 
         self.set_last_error(0);
@@ -1252,13 +1343,7 @@ impl GodotUser32FinalAMState {
         } else {
             id_thread
         };
-        let hkl = self
-            .thread_hkls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&tid)
-            .copied()
-            .unwrap_or_else(|| self.active_process_hkl.load(Ordering::Acquire));
+        let hkl = self.active_layout(tid);
         self.set_last_error(0);
         hkl as *mut c_void
     }
@@ -1298,16 +1383,27 @@ impl GodotUser32FinalAMState {
     /// `user32.dll!MapVirtualKeyA` translating virtual keys, scan codes, and ANSI characters.
     pub fn map_virtual_key_a(&self, u_code: u32, u_map_type: u32) -> u32 {
         self.record_call("MapVirtualKeyA", HleCallDisposition::Handled);
-        let active = self.active_process_hkl.load(Ordering::Acquire);
+        let active = self.resolve(0);
         self.set_last_error(0);
-        map_virtual_key_ansi_for_hkl(u_code, u_map_type, active)
+        super::keyboard::map(u_code, u_map_type, active)
     }
 
     /// `user32.dll!MapVirtualKeyExA` translating virtual keys/scan codes against `dwhkl`.
     pub fn map_virtual_key_ex_a(&self, u_code: u32, u_map_type: u32, dwhkl: *mut c_void) -> u32 {
         self.record_call("MapVirtualKeyExA", HleCallDisposition::Handled);
+        self.map_virtual_key_ex(u_code, u_map_type, dwhkl)
+    }
+
+    pub(super) fn map_virtual_key_ex(
+        &self,
+        u_code: u32,
+        u_map_type: u32,
+        dwhkl: *mut c_void,
+    ) -> u32 {
         let hkl = if dwhkl.is_null() {
-            self.active_process_hkl.load(Ordering::Acquire)
+            self.resolve(0) as usize
+        } else if matches!(dwhkl as usize, 0x407 | 0x4070407 | 0x40c | 0x40c040c) {
+            dwhkl as usize
         } else if let Some(resolved) = self.is_loaded_hkl(dwhkl as usize) {
             resolved
         } else {
@@ -1315,7 +1411,7 @@ impl GodotUser32FinalAMState {
             return 0;
         };
         self.set_last_error(0);
-        map_virtual_key_ansi_for_hkl(u_code, u_map_type, hkl)
+        super::keyboard::map(u_code, u_map_type, hkl as u16)
     }
 
     // ---- Group 2: Foreground, Thread Input, Window Enumeration & DPI ----
@@ -2515,726 +2611,10 @@ fn parse_icon_dimensions(img: &[u8]) -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
-#[derive(Clone, Copy)]
-struct KeySpec {
-    vk: u16,
-    vsc: u8,
-    extended: bool,
-    unshifted: Option<u8>,
-}
-
-const KEY_SPECS: &[KeySpec] = &[
-    KeySpec {
-        vk: 0x1B,
-        vsc: 0x01,
-        extended: false,
-        unshifted: Some(0x1B),
-    }, // VK_ESCAPE
-    KeySpec {
-        vk: b'1' as u16,
-        vsc: 0x02,
-        extended: false,
-        unshifted: Some(b'1'),
-    },
-    KeySpec {
-        vk: b'2' as u16,
-        vsc: 0x03,
-        extended: false,
-        unshifted: Some(b'2'),
-    },
-    KeySpec {
-        vk: b'3' as u16,
-        vsc: 0x04,
-        extended: false,
-        unshifted: Some(b'3'),
-    },
-    KeySpec {
-        vk: b'4' as u16,
-        vsc: 0x05,
-        extended: false,
-        unshifted: Some(b'4'),
-    },
-    KeySpec {
-        vk: b'5' as u16,
-        vsc: 0x06,
-        extended: false,
-        unshifted: Some(b'5'),
-    },
-    KeySpec {
-        vk: b'6' as u16,
-        vsc: 0x07,
-        extended: false,
-        unshifted: Some(b'6'),
-    },
-    KeySpec {
-        vk: b'7' as u16,
-        vsc: 0x08,
-        extended: false,
-        unshifted: Some(b'7'),
-    },
-    KeySpec {
-        vk: b'8' as u16,
-        vsc: 0x09,
-        extended: false,
-        unshifted: Some(b'8'),
-    },
-    KeySpec {
-        vk: b'9' as u16,
-        vsc: 0x0A,
-        extended: false,
-        unshifted: Some(b'9'),
-    },
-    KeySpec {
-        vk: b'0' as u16,
-        vsc: 0x0B,
-        extended: false,
-        unshifted: Some(b'0'),
-    },
-    KeySpec {
-        vk: 0xBD,
-        vsc: 0x0C,
-        extended: false,
-        unshifted: Some(b'-'),
-    }, // VK_OEM_MINUS
-    KeySpec {
-        vk: 0xBB,
-        vsc: 0x0D,
-        extended: false,
-        unshifted: Some(b'='),
-    }, // VK_OEM_PLUS
-    KeySpec {
-        vk: 0x08,
-        vsc: 0x0E,
-        extended: false,
-        unshifted: Some(0x08),
-    }, // VK_BACK
-    KeySpec {
-        vk: 0x09,
-        vsc: 0x0F,
-        extended: false,
-        unshifted: Some(b'\t'),
-    }, // VK_TAB
-    KeySpec {
-        vk: b'Q' as u16,
-        vsc: 0x10,
-        extended: false,
-        unshifted: Some(b'Q'),
-    },
-    KeySpec {
-        vk: b'W' as u16,
-        vsc: 0x11,
-        extended: false,
-        unshifted: Some(b'W'),
-    },
-    KeySpec {
-        vk: b'E' as u16,
-        vsc: 0x12,
-        extended: false,
-        unshifted: Some(b'E'),
-    },
-    KeySpec {
-        vk: b'R' as u16,
-        vsc: 0x13,
-        extended: false,
-        unshifted: Some(b'R'),
-    },
-    KeySpec {
-        vk: b'T' as u16,
-        vsc: 0x14,
-        extended: false,
-        unshifted: Some(b'T'),
-    },
-    KeySpec {
-        vk: b'Y' as u16,
-        vsc: 0x15,
-        extended: false,
-        unshifted: Some(b'Y'),
-    },
-    KeySpec {
-        vk: b'U' as u16,
-        vsc: 0x16,
-        extended: false,
-        unshifted: Some(b'U'),
-    },
-    KeySpec {
-        vk: b'I' as u16,
-        vsc: 0x17,
-        extended: false,
-        unshifted: Some(b'I'),
-    },
-    KeySpec {
-        vk: b'O' as u16,
-        vsc: 0x18,
-        extended: false,
-        unshifted: Some(b'O'),
-    },
-    KeySpec {
-        vk: b'P' as u16,
-        vsc: 0x19,
-        extended: false,
-        unshifted: Some(b'P'),
-    },
-    KeySpec {
-        vk: 0xDB,
-        vsc: 0x1A,
-        extended: false,
-        unshifted: Some(b'['),
-    }, // VK_OEM_4
-    KeySpec {
-        vk: 0xDD,
-        vsc: 0x1B,
-        extended: false,
-        unshifted: Some(b']'),
-    }, // VK_OEM_6
-    KeySpec {
-        vk: 0x0D,
-        vsc: 0x1C,
-        extended: false,
-        unshifted: Some(b'\r'),
-    }, // VK_RETURN
-    KeySpec {
-        vk: 0xA2,
-        vsc: 0x1D,
-        extended: false,
-        unshifted: None,
-    }, // VK_LCONTROL
-    KeySpec {
-        vk: 0xA3,
-        vsc: 0x1D,
-        extended: true,
-        unshifted: None,
-    }, // VK_RCONTROL
-    KeySpec {
-        vk: b'A' as u16,
-        vsc: 0x1E,
-        extended: false,
-        unshifted: Some(b'A'),
-    },
-    KeySpec {
-        vk: b'S' as u16,
-        vsc: 0x1F,
-        extended: false,
-        unshifted: Some(b'S'),
-    },
-    KeySpec {
-        vk: b'D' as u16,
-        vsc: 0x20,
-        extended: false,
-        unshifted: Some(b'D'),
-    },
-    KeySpec {
-        vk: b'F' as u16,
-        vsc: 0x21,
-        extended: false,
-        unshifted: Some(b'F'),
-    },
-    KeySpec {
-        vk: b'G' as u16,
-        vsc: 0x22,
-        extended: false,
-        unshifted: Some(b'G'),
-    },
-    KeySpec {
-        vk: b'H' as u16,
-        vsc: 0x23,
-        extended: false,
-        unshifted: Some(b'H'),
-    },
-    KeySpec {
-        vk: b'J' as u16,
-        vsc: 0x24,
-        extended: false,
-        unshifted: Some(b'J'),
-    },
-    KeySpec {
-        vk: b'K' as u16,
-        vsc: 0x25,
-        extended: false,
-        unshifted: Some(b'K'),
-    },
-    KeySpec {
-        vk: b'L' as u16,
-        vsc: 0x26,
-        extended: false,
-        unshifted: Some(b'L'),
-    },
-    KeySpec {
-        vk: 0xBA,
-        vsc: 0x27,
-        extended: false,
-        unshifted: Some(b';'),
-    }, // VK_OEM_1
-    KeySpec {
-        vk: 0xDE,
-        vsc: 0x28,
-        extended: false,
-        unshifted: Some(b'\''),
-    }, // VK_OEM_7
-    KeySpec {
-        vk: 0xC0,
-        vsc: 0x29,
-        extended: false,
-        unshifted: Some(b'`'),
-    }, // VK_OEM_3
-    KeySpec {
-        vk: 0xA0,
-        vsc: 0x2A,
-        extended: false,
-        unshifted: None,
-    }, // VK_LSHIFT
-    KeySpec {
-        vk: 0xDC,
-        vsc: 0x2B,
-        extended: false,
-        unshifted: Some(b'\\'),
-    }, // VK_OEM_5
-    KeySpec {
-        vk: b'Z' as u16,
-        vsc: 0x2C,
-        extended: false,
-        unshifted: Some(b'Z'),
-    },
-    KeySpec {
-        vk: b'X' as u16,
-        vsc: 0x2D,
-        extended: false,
-        unshifted: Some(b'X'),
-    },
-    KeySpec {
-        vk: b'C' as u16,
-        vsc: 0x2E,
-        extended: false,
-        unshifted: Some(b'C'),
-    },
-    KeySpec {
-        vk: b'V' as u16,
-        vsc: 0x2F,
-        extended: false,
-        unshifted: Some(b'V'),
-    },
-    KeySpec {
-        vk: b'B' as u16,
-        vsc: 0x30,
-        extended: false,
-        unshifted: Some(b'B'),
-    },
-    KeySpec {
-        vk: b'N' as u16,
-        vsc: 0x31,
-        extended: false,
-        unshifted: Some(b'N'),
-    },
-    KeySpec {
-        vk: b'M' as u16,
-        vsc: 0x32,
-        extended: false,
-        unshifted: Some(b'M'),
-    },
-    KeySpec {
-        vk: 0xBC,
-        vsc: 0x33,
-        extended: false,
-        unshifted: Some(b','),
-    }, // VK_OEM_COMMA
-    KeySpec {
-        vk: 0xBE,
-        vsc: 0x34,
-        extended: false,
-        unshifted: Some(b'.'),
-    }, // VK_OEM_PERIOD
-    KeySpec {
-        vk: 0xBF,
-        vsc: 0x35,
-        extended: false,
-        unshifted: Some(b'/'),
-    }, // VK_OEM_2
-    KeySpec {
-        vk: 0x6F,
-        vsc: 0x35,
-        extended: true,
-        unshifted: Some(b'/'),
-    }, // VK_DIVIDE
-    KeySpec {
-        vk: 0xA1,
-        vsc: 0x36,
-        extended: false,
-        unshifted: None,
-    }, // VK_RSHIFT
-    KeySpec {
-        vk: 0x6A,
-        vsc: 0x37,
-        extended: false,
-        unshifted: Some(b'*'),
-    }, // VK_MULTIPLY
-    KeySpec {
-        vk: 0x2C,
-        vsc: 0x37,
-        extended: true,
-        unshifted: None,
-    }, // VK_SNAPSHOT
-    KeySpec {
-        vk: 0xA4,
-        vsc: 0x38,
-        extended: false,
-        unshifted: None,
-    }, // VK_LMENU
-    KeySpec {
-        vk: 0xA5,
-        vsc: 0x38,
-        extended: true,
-        unshifted: None,
-    }, // VK_RMENU
-    KeySpec {
-        vk: 0x20,
-        vsc: 0x39,
-        extended: false,
-        unshifted: Some(b' '),
-    }, // VK_SPACE
-    KeySpec {
-        vk: 0x14,
-        vsc: 0x3A,
-        extended: false,
-        unshifted: None,
-    }, // VK_CAPITAL
-    KeySpec {
-        vk: 0x70,
-        vsc: 0x3B,
-        extended: false,
-        unshifted: None,
-    }, // VK_F1
-    KeySpec {
-        vk: 0x71,
-        vsc: 0x3C,
-        extended: false,
-        unshifted: None,
-    }, // VK_F2
-    KeySpec {
-        vk: 0x72,
-        vsc: 0x3D,
-        extended: false,
-        unshifted: None,
-    }, // VK_F3
-    KeySpec {
-        vk: 0x73,
-        vsc: 0x3E,
-        extended: false,
-        unshifted: None,
-    }, // VK_F4
-    KeySpec {
-        vk: 0x74,
-        vsc: 0x3F,
-        extended: false,
-        unshifted: None,
-    }, // VK_F5
-    KeySpec {
-        vk: 0x75,
-        vsc: 0x40,
-        extended: false,
-        unshifted: None,
-    }, // VK_F6
-    KeySpec {
-        vk: 0x76,
-        vsc: 0x41,
-        extended: false,
-        unshifted: None,
-    }, // VK_F7
-    KeySpec {
-        vk: 0x77,
-        vsc: 0x42,
-        extended: false,
-        unshifted: None,
-    }, // VK_F8
-    KeySpec {
-        vk: 0x78,
-        vsc: 0x43,
-        extended: false,
-        unshifted: None,
-    }, // VK_F9
-    KeySpec {
-        vk: 0x79,
-        vsc: 0x44,
-        extended: false,
-        unshifted: None,
-    }, // VK_F10
-    KeySpec {
-        vk: 0x13,
-        vsc: 0x45,
-        extended: false,
-        unshifted: None,
-    }, // VK_PAUSE
-    KeySpec {
-        vk: 0x90,
-        vsc: 0x45,
-        extended: true,
-        unshifted: None,
-    }, // VK_NUMLOCK
-    KeySpec {
-        vk: 0x91,
-        vsc: 0x46,
-        extended: false,
-        unshifted: None,
-    }, // VK_SCROLL
-    KeySpec {
-        vk: 0x67,
-        vsc: 0x47,
-        extended: false,
-        unshifted: Some(b'7'),
-    }, // VK_NUMPAD7
-    KeySpec {
-        vk: 0x24,
-        vsc: 0x47,
-        extended: true,
-        unshifted: None,
-    }, // VK_HOME
-    KeySpec {
-        vk: 0x68,
-        vsc: 0x48,
-        extended: false,
-        unshifted: Some(b'8'),
-    }, // VK_NUMPAD8
-    KeySpec {
-        vk: 0x26,
-        vsc: 0x48,
-        extended: true,
-        unshifted: None,
-    }, // VK_UP
-    KeySpec {
-        vk: 0x69,
-        vsc: 0x49,
-        extended: false,
-        unshifted: Some(b'9'),
-    }, // VK_NUMPAD9
-    KeySpec {
-        vk: 0x21,
-        vsc: 0x49,
-        extended: true,
-        unshifted: None,
-    }, // VK_PRIOR
-    KeySpec {
-        vk: 0x6D,
-        vsc: 0x4A,
-        extended: false,
-        unshifted: Some(b'-'),
-    }, // VK_SUBTRACT
-    KeySpec {
-        vk: 0x64,
-        vsc: 0x4B,
-        extended: false,
-        unshifted: Some(b'4'),
-    }, // VK_NUMPAD4
-    KeySpec {
-        vk: 0x25,
-        vsc: 0x4B,
-        extended: true,
-        unshifted: None,
-    }, // VK_LEFT
-    KeySpec {
-        vk: 0x65,
-        vsc: 0x4C,
-        extended: false,
-        unshifted: Some(b'5'),
-    }, // VK_NUMPAD5
-    KeySpec {
-        vk: 0x66,
-        vsc: 0x4D,
-        extended: false,
-        unshifted: Some(b'6'),
-    }, // VK_NUMPAD6
-    KeySpec {
-        vk: 0x27,
-        vsc: 0x4D,
-        extended: true,
-        unshifted: None,
-    }, // VK_RIGHT
-    KeySpec {
-        vk: 0x6B,
-        vsc: 0x4E,
-        extended: false,
-        unshifted: Some(b'+'),
-    }, // VK_ADD
-    KeySpec {
-        vk: 0x61,
-        vsc: 0x4F,
-        extended: false,
-        unshifted: Some(b'1'),
-    }, // VK_NUMPAD1
-    KeySpec {
-        vk: 0x23,
-        vsc: 0x4F,
-        extended: true,
-        unshifted: None,
-    }, // VK_END
-    KeySpec {
-        vk: 0x62,
-        vsc: 0x50,
-        extended: false,
-        unshifted: Some(b'2'),
-    }, // VK_NUMPAD2
-    KeySpec {
-        vk: 0x28,
-        vsc: 0x50,
-        extended: true,
-        unshifted: None,
-    }, // VK_DOWN
-    KeySpec {
-        vk: 0x63,
-        vsc: 0x51,
-        extended: false,
-        unshifted: Some(b'3'),
-    }, // VK_NUMPAD3
-    KeySpec {
-        vk: 0x22,
-        vsc: 0x51,
-        extended: true,
-        unshifted: None,
-    }, // VK_NEXT
-    KeySpec {
-        vk: 0x60,
-        vsc: 0x52,
-        extended: false,
-        unshifted: Some(b'0'),
-    }, // VK_NUMPAD0
-    KeySpec {
-        vk: 0x2D,
-        vsc: 0x52,
-        extended: true,
-        unshifted: None,
-    }, // VK_INSERT
-    KeySpec {
-        vk: 0x6E,
-        vsc: 0x53,
-        extended: false,
-        unshifted: Some(b'.'),
-    }, // VK_DECIMAL
-    KeySpec {
-        vk: 0x2E,
-        vsc: 0x53,
-        extended: true,
-        unshifted: None,
-    }, // VK_DELETE
-    KeySpec {
-        vk: 0xE2,
-        vsc: 0x56,
-        extended: false,
-        unshifted: Some(b'\\'),
-    }, // VK_OEM_102
-    KeySpec {
-        vk: 0x7A,
-        vsc: 0x57,
-        extended: false,
-        unshifted: None,
-    }, // VK_F11
-    KeySpec {
-        vk: 0x7B,
-        vsc: 0x58,
-        extended: false,
-        unshifted: None,
-    }, // VK_F12
-    KeySpec {
-        vk: 0x5B,
-        vsc: 0x5B,
-        extended: true,
-        unshifted: None,
-    }, // VK_LWIN
-    KeySpec {
-        vk: 0x5C,
-        vsc: 0x5C,
-        extended: true,
-        unshifted: None,
-    }, // VK_RWIN
-    KeySpec {
-        vk: 0x5D,
-        vsc: 0x5D,
-        extended: true,
-        unshifted: None,
-    }, // VK_APPS
-];
-
-fn normalize_generic_vk(vk: u16) -> u16 {
-    match vk {
-        0xA0 | 0xA1 => 0x10, // VK_LSHIFT | VK_RSHIFT -> VK_SHIFT
-        0xA2 | 0xA3 => 0x11, // VK_LCONTROL | VK_RCONTROL -> VK_CONTROL
-        0xA4 | 0xA5 => 0x12, // VK_LMENU | VK_RMENU -> VK_MENU
-        other => other,
-    }
-}
-
-fn adjust_vk_for_hkl(vk: u16, hkl: usize) -> u16 {
-    let lang = hkl & 0xFFFF;
-    if lang == 0x0407 {
-        return match vk {
-            0x59 => b'Z' as u16, // Y <-> Z on QWERTZ
-            0x5A => b'Y' as u16,
-            other => other,
-        };
-    }
-    vk
-}
-
-fn find_key_by_vk(vk: u16, hkl: usize) -> Option<&'static KeySpec> {
-    let layout_vk = adjust_vk_for_hkl(vk, hkl);
-    let resolved = match layout_vk {
-        0x10 => 0xA0, // VK_SHIFT -> VK_LSHIFT
-        0x11 => 0xA2, // VK_CONTROL -> VK_LCONTROL
-        0x12 => 0xA4, // VK_MENU -> VK_LMENU
-        other => other,
-    };
-    KEY_SPECS.iter().find(|k| k.vk == resolved)
-}
-
-fn map_virtual_key_ansi_for_hkl(u_code: u32, u_map_type: u32, hkl: usize) -> u32 {
-    match u_map_type {
-        MAPVK_VK_TO_VSC => {
-            let Ok(vk) = u16::try_from(u_code) else {
-                return 0;
-            };
-            find_key_by_vk(vk, hkl).map_or(0, |k| u32::from(k.vsc))
-        }
-        MAPVK_VK_TO_VSC_EX => {
-            let Ok(vk) = u16::try_from(u_code) else {
-                return 0;
-            };
-            find_key_by_vk(vk, hkl).map_or(0, |k| {
-                let prefix = if k.extended { 0xE000u32 } else { 0 };
-                prefix | u32::from(k.vsc)
-            })
-        }
-        MAPVK_VSC_TO_VK => {
-            let vsc = (u_code & 0xFF) as u8;
-            let ext = (u_code & 0xFF00) == 0xE000;
-            KEY_SPECS
-                .iter()
-                .find(|k| k.vsc == vsc && k.extended == ext)
-                .or_else(|| KEY_SPECS.iter().find(|k| k.vsc == vsc && !k.extended))
-                .map_or(0, |k| {
-                    u32::from(adjust_vk_for_hkl(normalize_generic_vk(k.vk), hkl))
-                })
-        }
-        MAPVK_VSC_TO_VK_EX => {
-            let vsc = (u_code & 0xFF) as u8;
-            let ext = (u_code & 0xFF00) == 0xE000;
-            KEY_SPECS
-                .iter()
-                .find(|k| k.vsc == vsc && k.extended == ext)
-                .map_or(0, |k| u32::from(adjust_vk_for_hkl(k.vk, hkl)))
-        }
-        MAPVK_VK_TO_CHAR => {
-            let Ok(vk) = u16::try_from(u_code) else {
-                return 0;
-            };
-            KEY_SPECS
-                .iter()
-                .find(|k| k.vk == vk)
-                .and_then(|k| k.unshifted)
-                .map_or(0, u32::from)
-        }
-        _ => 0,
-    }
-}
-
 // ---- Win64 ABI Exports (`user32.dll`) ----
 
 win64_abi_fn!(hle_activate_keyboard_layout(hkl: *mut c_void, flags: u32) -> *mut c_void {
+    super::godot_batch3::poll_window_input();
     default_os_ext()
         .godot_user32_final_a_m
         .activate_keyboard_layout(hkl, flags)
@@ -3382,12 +2762,14 @@ win64_abi_fn!(hle_get_dlg_item(h_dlg: *mut c_void, n_id_dlg_item: i32) -> *mut c
 });
 
 win64_abi_fn!(hle_get_keyboard_layout(id_thread: u32) -> *mut c_void {
+    super::godot_batch3::poll_window_input();
     default_os_ext()
         .godot_user32_final_a_m
         .get_keyboard_layout(id_thread)
 });
 
 win64_abi_fn!(hle_get_keyboard_layout_list(n_buff: i32, lp_list: *mut *mut c_void) -> i32 {
+    super::godot_batch3::poll_window_input();
     unsafe {
         default_os_ext()
             .godot_user32_final_a_m
@@ -3661,6 +3043,21 @@ mod tests {
         }
         assert_eq!(lookup_export("kernel32.dll", "CreatePopupMenu"), None);
         assert_eq!(lookup_export("user32.dll", "NonExistentUser32Api"), None);
+    }
+
+    #[test]
+    fn keyboard_map_de_and_us_are_local() {
+        let s = GodotUser32FinalAMState::new();
+        s.register_keyboard_layout(GERMAN_HKL);
+        s.activate_keyboard_layout(GERMAN_HKL as _, 0);
+        assert_eq!(s.get_keyboard_layout(u32::MAX) as usize, DEFAULT_HKL);
+        assert_eq!(s.map_virtual_key_a(0x15, 3), 0x5a);
+        assert_eq!(s.map_virtual_key_a(0x1a, 3), 0xba);
+        assert_eq!(s.map_virtual_key_a(0xe01c, 3), 13);
+        assert_eq!(s.map_virtual_key_a(0xe01d, 3), 0xa3);
+        assert_eq!(s.map_virtual_key_a(0xdd, 2), 0x800000b4);
+        assert_eq!(s.map_virtual_key_ex_a(0x15, 3, DEFAULT_HKL as _), 0x59);
+        assert_eq!(s.map_virtual_key_a(0x15, 3), 0x5a);
     }
 
     #[test]
@@ -4727,4 +4124,16 @@ mod tests {
         assert_eq!(res, 1);
         assert_eq!(rect, [0, 0, 1280, 720]);
     }
+}
+
+#[test]
+fn keyboard_activate_known_layout_and_reset() {
+    let api = GodotUser32FinalAMState::new();
+    assert_eq!(
+        api.activate_keyboard_layout(GERMAN_HKL as _, 0) as usize,
+        DEFAULT_HKL
+    );
+    assert_eq!(api.get_keyboard_layout(0) as usize, GERMAN_HKL);
+    api.detach_runtime_hooks();
+    assert_eq!(api.get_keyboard_layout(0) as usize, DEFAULT_HKL);
 }

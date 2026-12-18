@@ -56,8 +56,7 @@ use al_hle::{
     SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter, WindowRuntime,
     WinsockSandbox, AF_INET, AF_INET6, ERROR_SUCCESS, FILE_ATTRIBUTE_ARCHIVE,
     FILE_ATTRIBUTE_DIRECTORY, FLS_OUT_OF_INDEXES, INIT_ONCE_ASYNC, INIT_ONCE_INIT_FAILED,
-    INVALID_SOCKET, SOCKET_ERROR, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINIMIZED, TLS_OUT_OF_INDEXES,
-    WAIT_FAILED, WSAEINVAL,
+    INVALID_SOCKET, SOCKET_ERROR, TLS_OUT_OF_INDEXES, WAIT_FAILED, WSAEINVAL,
 };
 use al_loader::debug_exports::{parse_export_directory, ExportDirectory, ForwardedSymbol};
 use al_loader::load_config::{parse_load_config, LoadConfig64, DEFAULT_SECURITY_COOKIE_64};
@@ -67,10 +66,9 @@ use al_loader::{
     TlsSlotManager,
 };
 use al_rhi::{
-    drain_linux_virtual_hwnd_events, linux_virtual_hwnd_async_key_state,
-    linux_virtual_hwnd_cursor_pos, linux_virtual_hwnd_key_down, register_linux_virtual_hwnd,
-    resolve_cache_root, unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
-    update_linux_virtual_hwnd_title, GraphicsDevice, VirtualWindowEvent, VulkanDevice,
+    linux_virtual_hwnd_cursor_pos, register_linux_virtual_hwnd, resolve_cache_root,
+    unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_title, GraphicsDevice,
+    VirtualWindowEvent, VulkanDevice,
 };
 use al_shader::LocalShaderCache;
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
@@ -11263,6 +11261,14 @@ fn keyboard_message_sides_and_make() {
     assert_eq!(key_message(13, 0xe01c, true), (0x100, 13, 0x011c0001));
 }
 
+fn post_keyboard(env: &LinuxExecEnv, hwnd: u64, key: al_rhi::wsi_presenter::HostKey) {
+    env.windows.post_keyboard(
+        hwnd,
+        key,
+        &al_hle::win64_os_ext::default_os_ext().godot_user32_final_a_m,
+    );
+}
+
 fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
     if !GuestThreadGuard::owns(&env.input_runtime) || env.guest_exited.load(Ordering::Acquire) {
         return;
@@ -11274,60 +11280,45 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
         .tracked_hwnds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for &hwnd in hwnds.iter() {
-        for ev in drain_linux_virtual_hwnd_events(hwnd) {
-            match ev {
-                VirtualWindowEvent::CloseRequested => {
-                    let _ = env.windows.post_message(hwnd, WM_CLOSE, 0, 0);
-                }
-                VirtualWindowEvent::Resized { width, height } => {
-                    let _ = env
-                        .windows
-                        .resize_window(hwnd, width, height, &env.recorder);
-                }
-                VirtualWindowEvent::PointerFocus { focused, relative } => {
-                    env.windows.raw_pointer_focus(hwnd, focused && relative);
-                }
-                VirtualWindowEvent::RelativeMotion { dx, dy } => {
-                    env.windows.post_relative_motion(hwnd, dx, dy);
-                }
-                VirtualWindowEvent::Mouse {
+    for (hwnd, ev) in al_rhi::wsi_presenter::drain_linux_virtual_input_events(&hwnds) {
+        match ev {
+            VirtualWindowEvent::CloseRequested => {
+                let _ = env.windows.post_message(hwnd, WM_CLOSE, 0, 0);
+            }
+            VirtualWindowEvent::Resized { width, height } => {
+                let _ = env
+                    .windows
+                    .resize_window(hwnd, width, height, &env.recorder);
+            }
+            VirtualWindowEvent::PointerFocus { focused, relative } => {
+                env.windows.raw_pointer_focus(hwnd, focused && relative);
+            }
+            VirtualWindowEvent::RelativeMotion { dx, dy } => {
+                env.windows.post_relative_motion(hwnd, dx, dy);
+            }
+            VirtualWindowEvent::Mouse {
+                message,
+                wparam,
+                x,
+                y,
+            } => {
+                post_virtual_mouse_message(
+                    &env.windows,
+                    &al_hle::win64_os_ext::default_os_ext().godot_batch3,
+                    hwnd,
                     message,
                     wparam,
-                    x,
-                    y,
-                } => {
-                    post_virtual_mouse_message(
-                        &env.windows,
-                        &al_hle::win64_os_ext::default_os_ext().godot_batch3,
-                        hwnd,
-                        message,
-                        wparam,
-                        (x, y),
-                    );
-                }
-                VirtualWindowEvent::Keyboard(key) => {
-                    use al_rhi::wsi_presenter::KeyAction::*;
-                    let down = match key.action {
-                        Down | Repeat => true,
-                        Up => false,
-                        Held | Layout | Locks | Reset => continue,
-                    };
-                    // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#scan-codes
-                    // Pause exposes its terminal 45 without the E0 flag.
-                    let scan = if key.scan == 0xe11d { 0x45 } else { key.scan };
-                    let (msg, vk, bits) = key_message(key.vkey, scan, down);
-                    let bits = bits | (u64::from(key.action == Repeat) << 30);
-                    let _ = env.windows.post_message(hwnd, msg, vk, bits);
-                }
-                VirtualWindowEvent::Key {
-                    vkey,
-                    scan_code,
-                    down,
-                } => {
-                    let (msg, key, bits) = key_message(vkey, scan_code, down);
-                    let _ = env.windows.post_message(hwnd, msg, key, bits);
-                }
+                    (x, y),
+                );
+            }
+            VirtualWindowEvent::Keyboard(key) => post_keyboard(env, hwnd, key),
+            VirtualWindowEvent::Key {
+                vkey,
+                scan_code,
+                down,
+            } => {
+                let (msg, key, bits) = key_message(vkey, scan_code, down);
+                let _ = env.windows.post_message(hwnd, msg, key, bits);
             }
         }
     }
@@ -11471,6 +11462,10 @@ unsafe fn create_window_common(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(hwnd);
     register_linux_virtual_hwnd(hwnd, &title, eff_w, eff_h, env.live_gpu);
+    al_rhi::wsi_presenter::set_linux_virtual_hwnd_keyboard_visible(
+        hwnd,
+        eff_visible && !state.as_ref().is_some_and(|st| st.minimized),
+    );
     env.sync_pointer_lock();
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
@@ -11714,36 +11709,18 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
     // Route events already collected by Present with the old visibility.
     pump_virtual_hwnd_events(&env);
     let prev_visible = env.windows.show_window(h, cmd_show, &env.recorder);
-    if env.windows.window_state(h).is_some() {
+    if let Some(st) = env.windows.window_state(h).filter(|st| !st.destroyed) {
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_final_n_z
-            .note_window_visibility(h, cmd_show != 0);
-        if cmd_show == SW_MINIMIZE || cmd_show == SW_SHOWMINIMIZED {
-            update_linux_virtual_hwnd_extent(h, 0, 0);
-            env.dirty_paint_hwnds
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&h);
+            .note_window_visibility(h, st.visible);
+        let mut dirty = env
+            .dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.visible && !st.minimized {
+            dirty.insert(h);
         } else {
-            if cmd_show == SW_RESTORE {
-                if let Some(st) = env.windows.window_state(h) {
-                    if st.width > 0 && st.height > 0 {
-                        update_linux_virtual_hwnd_extent(h, st.width, st.height);
-                    }
-                }
-            }
-            if cmd_show != 0 {
-                // SW_HIDE == 0; any show command makes the client update region dirty for WM_PAINT.
-                env.dirty_paint_hwnds
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(h);
-            } else {
-                env.dirty_paint_hwnds
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&h);
-            }
+            dirty.remove(&h);
         }
     }
     env.sync_pointer_lock();
@@ -12073,10 +12050,7 @@ unsafe extern "win64" fn hle_get_client_rect(hwnd: *mut c_void, rect: *mut [i32;
     };
     let h = hwnd as usize as u64;
     let win_state = env.windows.window_state(h);
-    if win_state
-        .as_ref()
-        .is_some_and(|st| st.show_cmd == SW_MINIMIZE || st.show_cmd == SW_SHOWMINIMIZED)
-    {
+    if win_state.as_ref().is_some_and(|st| st.minimized) {
         *rect = [0, 0, 0, 0];
         return 1;
     }
@@ -12218,11 +12192,13 @@ unsafe extern "win64" fn hle_set_window_pos(
         .godot_user32_final_n_z
         .note_window_pos(h, x, y, cx, cy, flags);
     if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
-        update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
         if let Some(env) = LinuxExecEnv::get_env() {
-            let _ = env
+            if env
                 .windows
-                .resize_window(h, cx as u32, cy as u32, &env.recorder);
+                .request_client_resize(h, cx as u32, cy as u32, &env.recorder)
+            {
+                al_rhi::update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
+            }
         }
     }
     gb3_sync_pointer_lock();
@@ -12242,23 +12218,26 @@ unsafe extern "win64" fn hle_move_window(
 }
 
 unsafe extern "win64" fn hle_get_async_key_state(vkey: i32) -> i16 {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        pump_virtual_hwnd_events(&env);
-    }
-    u16::try_from(vkey).map_or(0, |vk| linux_virtual_hwnd_async_key_state(None, vk))
+    let Some(env) = LinuxExecEnv::get_env().filter(|env| {
+        GuestThreadGuard::owns(&env.input_runtime) && !env.guest_exited.load(Ordering::Acquire)
+    }) else {
+        return 0;
+    };
+    pump_virtual_hwnd_events(&env);
+    u8::try_from(vkey).map_or(0, |vk| env.windows.async_key_state(vk))
 }
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeystate
 unsafe extern "win64" fn hle_get_key_state(vkey: i32) -> i16 {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        pump_virtual_hwnd_events(&env);
-    }
-    // The low bit is for toggle state, not the async recent-press bit.
-    if u16::try_from(vkey).is_ok_and(|vk| linux_virtual_hwnd_key_down(None, vk)) {
-        i16::MIN
-    } else {
-        0
-    }
+    let Some(env) =
+        LinuxExecEnv::get_env().filter(|env| GuestThreadGuard::owns(&env.input_runtime))
+    else {
+        return 0;
+    };
+    pump_virtual_hwnd_events(&env);
+    let Ok(vk) = u8::try_from(vkey) else { return 0 };
+    let state = env.windows.key_state(vk);
+    ((state as i16 & 128) << 8) | i16::from(state & 1)
 }
 
 unsafe extern "win64" fn hle_get_cursor_pos(pt: *mut [i32; 2]) -> i32 {
@@ -12403,7 +12382,7 @@ unsafe extern "win64" fn hle_is_iconic(hwnd: *mut c_void) -> i32 {
     let minimized = env
         .windows
         .window_state(hwnd as usize as u64)
-        .is_some_and(|st| st.show_cmd == SW_SHOWMINIMIZED || st.show_cmd == SW_MINIMIZE);
+        .is_some_and(|st| st.minimized);
     i32::from(minimized)
 }
 

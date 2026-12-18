@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::win64_os_ext::godot_user32_final_a_m::guest_tid;
+mod host_keys;
+mod keyboard;
 mod raw_mouse;
 pub use raw_mouse::WM_INPUT;
 use raw_mouse::{system_input, RawMouse};
@@ -54,6 +57,15 @@ pub struct WindowMessage {
     pub time_ms: u32,
 }
 
+/// Position and extent without copying the window title and class on each poll.
+pub(crate) struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub destroyed: bool,
+}
+
 /// Public snapshot of a tracked Win32 window's lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowState {
@@ -68,6 +80,7 @@ pub struct WindowState {
     pub ex_style: u32,
     pub visible: bool,
     pub show_cmd: i32,
+    pub minimized: bool,
     pub destroyed: bool,
     pub pending_messages: usize,
 }
@@ -78,10 +91,13 @@ pub struct WindowState {
 struct Messages(VecDeque<(u64, WindowMessage)>);
 
 impl Messages {
-    fn push_back(&mut self, message: WindowMessage) {
+    fn next_order() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        self.0
-            .push_back((NEXT.fetch_add(1, Ordering::Relaxed), message));
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn push_back(&mut self, message: WindowMessage) {
+        self.0.push_back((Self::next_order(), message));
     }
 
     fn retain(&mut self, keep: impl Fn(&WindowMessage) -> bool) {
@@ -101,6 +117,11 @@ fn minimized(cmd: i32) -> bool {
 
 #[derive(Debug, Clone)]
 struct WindowEntry {
+    wide: bool,
+    streams: keyboard::CharacterStreams,
+    keyboard: host_keys::Keyboard,
+    queued_keys: usize,
+    guest_tid: u32,
     owner: std::thread::ThreadId,
     hwnd: u64,
     class_name: String,
@@ -113,12 +134,52 @@ struct WindowEntry {
     ex_style: u32,
     visible: bool,
     show_cmd: i32,
+    minimized: bool,
+    pending_placement: bool,
     destroyed: bool,
     messages: Messages,
     pending_resizes: VecDeque<(u32, u32)>,
 }
 
 impl WindowEntry {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-size
+    fn queue_size(&mut self, width: u32, height: u32, time_ms: u32, maximized: bool) {
+        const SIZE_MAXIMIZED: u64 = 2;
+        self.pending_resizes.push_back((width, height));
+        self.messages.push_back(WindowMessage {
+            hwnd: self.hwnd,
+            message: WM_SIZE,
+            wparam: if width == 0 || height == 0 {
+                SIZE_MINIMIZED
+            } else if maximized {
+                SIZE_MAXIMIZED
+            } else {
+                SIZE_RESTORED
+            },
+            lparam: ((u64::from(height) & 0xffff) << 16) | (u64::from(width) & 0xffff),
+            time_ms,
+        });
+    }
+
+    fn take_placement(&mut self, time_ms: u32) -> Option<(u32, u32)> {
+        if !self.pending_placement
+            || !self.visible
+            || self.minimized
+            || self.width == 0
+            || self.height == 0
+        {
+            return None;
+        }
+        self.pending_placement = false;
+        self.queue_size(
+            self.width,
+            self.height,
+            time_ms,
+            self.show_cmd == SW_SHOWMAXIMIZED,
+        );
+        Some((self.width, self.height))
+    }
+
     fn to_state(&self) -> WindowState {
         WindowState {
             hwnd: self.hwnd,
@@ -132,6 +193,7 @@ impl WindowEntry {
             ex_style: self.ex_style,
             visible: self.visible,
             show_cmd: self.show_cmd,
+            minimized: self.minimized,
             destroyed: self.destroyed,
             pending_messages: self.messages.0.len(),
         }
@@ -166,10 +228,43 @@ impl Default for CreateWindowDesc {
     }
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardstate
+// A thread may remove messages out of order via HWND or message filters.
+// Its newest applied snapshot spans all windows on that thread.
+#[derive(Debug)]
+struct SyncKeys {
+    hwnd: u64,
+    order: u64,
+    keys: [u8; 256],
+}
+
 #[derive(Default, Debug)]
 struct WindowQueues {
     entries: BTreeMap<u64, WindowEntry>,
     raw: RawMouse,
+    sync_keys: std::collections::HashMap<std::thread::ThreadId, SyncKeys>,
+}
+
+impl WindowQueues {
+    fn clear_keys(&mut self, hwnd: u64) {
+        // Keep the order when retiring a snapshot. Older packets from a
+        // different HWND must not resurrect this thread's previous state.
+        let win = &self.entries[&hwnd];
+        let owner = win.owner;
+        if !self.sync_keys.contains_key(&owner) {
+            return;
+        }
+        if win.destroyed
+            && !self
+                .entries
+                .values()
+                .any(|w| !w.destroyed && w.owner == owner)
+        {
+            self.sync_keys.remove(&owner);
+        } else if let Some(state) = self.sync_keys.get_mut(&owner).filter(|s| s.hwnd == hwnd) {
+            state.keys.fill(0);
+        }
+    }
 }
 
 /// Thread-safe Win32 window handle registry, message queue, and `SwapchainBridge` resize router.
@@ -230,6 +325,18 @@ impl WindowRuntime {
         desc: CreateWindowDesc,
         recorder: &FlightRecorder,
     ) -> Result<u64, AlError> {
+        self.create_window_for_class(is_wide, is_wide, desc, recorder)
+    }
+
+    /// The entry point selects the recorded API. The registered class
+    /// independently selects the character format delivered to its procedure.
+    pub fn create_window_for_class(
+        &self,
+        is_wide: bool,
+        class_wide: bool,
+        desc: CreateWindowDesc,
+        recorder: &FlightRecorder,
+    ) -> Result<u64, AlError> {
         let hwnd = self.next_hwnd.fetch_add(1, Ordering::Relaxed);
         debug_assert!(hwnd != 0);
 
@@ -281,6 +388,11 @@ impl WindowRuntime {
         }
 
         let entry = WindowEntry {
+            wide: class_wide,
+            streams: Default::default(),
+            keyboard: Default::default(),
+            queued_keys: 0,
+            guest_tid: guest_tid(),
             owner: std::thread::current().id(),
             hwnd,
             class_name: class_name.clone(),
@@ -292,6 +404,9 @@ impl WindowRuntime {
             style: desc.style,
             ex_style: desc.ex_style,
             visible: initial_visible,
+            pending_placement: false,
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/winmsg/window-styles
+            minimized: desc.style & 0x2000_0000 != 0, // WS_MINIMIZE
             show_cmd: if initial_visible {
                 SW_SHOWNORMAL
             } else {
@@ -340,65 +455,121 @@ impl WindowRuntime {
     pub(crate) fn set_visibility(&self, hwnd: u64, visible: bool) {
         let mut windows = self.queues();
         if let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) {
+            let was_active = win.visible && !win.minimized;
             win.visible = visible;
+            let focused = visible && !win.minimized;
+            let size = win.take_placement(self.elapsed_ms());
             if !visible {
                 windows.raw.reset_source_motion(hwnd);
             }
+            drop(windows);
+            self.publish_visibility(hwnd, was_active, focused, size);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owns_virtual_windows(&self) -> bool {
+        self.guest.is_some() && self.accepts_raw_input()
+    }
+
+    fn publish_visibility(
+        &self,
+        hwnd: u64,
+        was_active: bool,
+        visible: bool,
+        size: Option<(u32, u32)>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if self.owns_virtual_windows() {
+            if let Some((w, h)) = size {
+                al_rhi::update_linux_virtual_hwnd_extent(hwnd, w, h);
+            }
+            al_rhi::wsi_presenter::set_linux_virtual_hwnd_keyboard_visible(hwnd, visible);
+            if !visible {
+                let mut queues = self.queues();
+                if let Some(win) = queues.entries.get_mut(&hwnd) {
+                    win.end_focus(
+                        &crate::win64_os_ext::default_os_ext().godot_user32_final_a_m,
+                        true,
+                    );
+                    queues.clear_keys(hwnd);
+                }
+            } else if !was_active {
+                // The first active poll carries the focused host's current
+                // layout and LEDs. Drain it before non-pumping HKL queries.
+                // Both the window queue and registry locks are released.
+                crate::win64_os_ext::godot_batch3::poll_window_input();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (hwnd, was_active, visible, size);
     }
 
     /// Updates visibility for `hwnd` (`ShowWindow`), returning its prior visibility state.
     pub fn show_window(&self, hwnd: u64, n_cmd_show: i32, recorder: &FlightRecorder) -> bool {
+        self.show_with_placement(hwnd, n_cmd_show, None, recorder)
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement
+    pub(crate) fn show_with_placement(
+        &self,
+        hwnd: u64,
+        n_cmd_show: i32,
+        normal_size: Option<(u32, u32)>,
+        recorder: &FlightRecorder,
+    ) -> bool {
+        const SW_SHOWNOACTIVATE: i32 = 4;
         let now_ms = self.elapsed_ms();
-        let (found, prev_visible, new_visible, resize_dim) = {
+        let new_visible = n_cmd_show != SW_HIDE;
+        let (prev_visible, was_active, active, resize_dim) = {
             let mut windows = self.queues();
             let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
                 return false;
             };
             let prev = win.visible;
-            let next = n_cmd_show != SW_HIDE;
-            win.visible = next;
+            let was_minimized = win.minimized;
+            // Preserve the project's raw mouse contract: SW_SHOW resumes
+            // virtual input. SW_HIDE and SW_SHOWNA retain minimization.
+            if minimized(n_cmd_show) {
+                win.minimized = true;
+            } else if matches!(
+                n_cmd_show,
+                SW_SHOWNORMAL | SW_SHOWMAXIMIZED | SW_SHOWNOACTIVATE | SW_RESTORE | SW_SHOW
+            ) {
+                win.minimized = false;
+            }
+            if let Some((width, height)) = normal_size {
+                win.width = width;
+                win.height = height;
+                win.pending_placement = true;
+            }
+            win.visible = new_visible;
             win.show_cmd = n_cmd_show;
             win.messages.push_back(WindowMessage {
                 hwnd,
                 message: WM_SHOWWINDOW,
-                wparam: u64::from(next),
+                wparam: u64::from(new_visible),
                 lparam: 0,
                 time_ms: now_ms,
             });
-            let resize_dim = if n_cmd_show == SW_MINIMIZE || n_cmd_show == SW_SHOWMINIMIZED {
-                win.pending_resizes.push_back((0, 0));
-                win.messages.push_back(WindowMessage {
-                    hwnd,
-                    message: WM_SIZE,
-                    wparam: SIZE_MINIMIZED,
-                    lparam: 0,
-                    time_ms: now_ms,
-                });
+            let active = new_visible && !win.minimized;
+            // A virtual minimize leaves the saved client dimensions intact.
+            // A native resize, including an actual zero extent, replaces them.
+            let resize_dim = if minimized(n_cmd_show) {
+                win.queue_size(0, 0, now_ms, false);
                 Some((0, 0))
-            } else if n_cmd_show == SW_RESTORE && win.width > 0 && win.height > 0 {
-                win.pending_resizes.push_back((win.width, win.height));
-                win.messages.push_back(WindowMessage {
-                    hwnd,
-                    message: WM_SIZE,
-                    wparam: SIZE_RESTORED,
-                    lparam: ((u64::from(win.height) & 0xFFFF) << 16)
-                        | (u64::from(win.width) & 0xFFFF),
-                    time_ms: now_ms,
-                });
-                Some((win.width, win.height))
             } else {
-                None
+                win.pending_placement |= was_minimized && !win.minimized;
+                win.take_placement(now_ms)
             };
-            if !next || minimized(n_cmd_show) {
+            if !active {
                 windows.raw.reset_source_motion(hwnd);
             }
-            (true, prev, next, resize_dim)
+            (prev, prev && !was_minimized, active, resize_dim)
         };
 
-        if !found {
-            return false;
-        }
+        self.publish_visibility(hwnd, was_active, active, resize_dim);
         if let Some((w, h)) = resize_dim {
             let _ = self.forward_resize_to_attached_bridge(w, h, recorder);
         }
@@ -422,6 +593,35 @@ impl WindowRuntime {
         prev_visible
     }
 
+    /// Return whether the guest's SetWindowPos size should reach the
+    /// virtual HWND now. Minimized windows only change their saved size.
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos
+    pub fn request_client_resize(
+        &self,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+        recorder: &FlightRecorder,
+    ) -> bool {
+        if !self.accepts_raw_input() {
+            return false;
+        }
+        let mut windows = self.queues();
+        let Some(win) = windows.entries.get_mut(&hwnd).filter(|win| !win.destroyed) else {
+            return false;
+        };
+        win.width = width;
+        win.height = height;
+        if win.minimized {
+            return false;
+        }
+        win.pending_placement = false;
+        win.queue_size(width, height, self.elapsed_ms(), false);
+        drop(windows);
+        let _ = self.report_resize(hwnd, width, height, recorder);
+        true
+    }
+
     /// Applies a resize event to `hwnd`, queues `WM_SIZE`, and updates any attached `SwapchainBridge`.
     pub fn resize_window(
         &self,
@@ -441,22 +641,20 @@ impl WindowRuntime {
             };
             win.width = width;
             win.height = height;
-            let minimized = width == 0 || height == 0;
-            let lparam_size = ((u64::from(height) & 0xFFFF) << 16) | (u64::from(width) & 0xFFFF);
-            win.messages.push_back(WindowMessage {
-                hwnd,
-                message: WM_SIZE,
-                wparam: if minimized {
-                    SIZE_MINIMIZED
-                } else {
-                    SIZE_RESTORED
-                },
-                lparam: lparam_size,
-                time_ms: now_ms,
-            });
-            win.pending_resizes.push_back((width, height));
+            win.pending_placement = false;
+            win.queue_size(width, height, now_ms, false);
         }
 
+        self.report_resize(hwnd, width, height, recorder)
+    }
+
+    fn report_resize(
+        &self,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<Option<SwapchainState>, AlError> {
         let swapchain_state = self.forward_resize_to_attached_bridge(width, height, recorder)?;
 
         let mut fields = BTreeMap::new();
@@ -535,6 +733,49 @@ impl WindowRuntime {
         remove_flags: u32,
         recorder: &FlightRecorder,
     ) -> Option<WindowMessage> {
+        self.peek_message(
+            false,
+            hwnd_filter,
+            msg_filter_min,
+            msg_filter_max,
+            remove_flags,
+            recorder,
+        )
+        .map(|(msg, _)| msg)
+    }
+    /// Retrieve the next eligible message with the caller's character format.
+    pub fn peek_message(
+        &self,
+        wide: bool,
+        hwnd_filter: u64,
+        msg_filter_min: u32,
+        msg_filter_max: u32,
+        remove_flags: u32,
+        recorder: &FlightRecorder,
+    ) -> Option<(WindowMessage, u32)> {
+        recorder.record_hle_call(
+            USER32_DLL,
+            if wide { "PeekMessageW" } else { "PeekMessageA" },
+            HleCallDisposition::Handled,
+        );
+        self.poll_message(
+            wide,
+            hwnd_filter,
+            msg_filter_min,
+            msg_filter_max,
+            remove_flags,
+        )
+    }
+
+    /// Read the queue without attributing internal retries to a guest API call.
+    pub fn poll_message(
+        &self,
+        wide: bool,
+        hwnd_filter: u64,
+        msg_filter_min: u32,
+        msg_filter_max: u32,
+        remove_flags: u32,
+    ) -> Option<(WindowMessage, u32)> {
         let remove = (remove_flags & PM_REMOVE) != 0;
         let has_range = msg_filter_min != 0 || msg_filter_max != 0;
         let range_max = if msg_filter_max == 0 {
@@ -544,11 +785,11 @@ impl WindowRuntime {
         };
 
         let accepts_raw = self.accepts_raw_input();
-        let found = {
+        let caller = guest_tid();
+        {
             let mut windows = self.queues();
             let owner = std::thread::current().id();
-            // Only merge queues for a read which can include this thread's
-            // pending raw input. Preserve the existing selection otherwise.
+            // Raw Input requires the entire merged read to belong to the caller.
             let merge = hwnd_filter == 0
                 && accepts_raw
                 && (msg_filter_min..=range_max).contains(&WM_INPUT)
@@ -558,31 +799,61 @@ impl WindowRuntime {
                 if (hwnd_filter != 0 && hwnd != hwnd_filter) || (merge && win.owner != owner) {
                     continue;
                 }
-                if let Some((pos, &(order, _))) =
+                if let Some((pos, &(order, candidate))) =
                     win.messages.0.iter().enumerate().find(|(_, (_, msg))| {
                         (!has_range || (msg_filter_min..=range_max).contains(&msg.message))
+                            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew
+                            && (!(0x100..=0x109).contains(&msg.message)
+                                || (accepts_raw && win.owner == owner && caller==win.guest_tid))
                             && (!system_input(msg.message, msg.lparam)
                                 || (accepts_raw && win.owner == owner))
                     })
                 {
+                    // Preserve HWND order for unrelated messages. Compare queue
+                    // sequence only between eligible input heads or on a raw read.
+                    let input = matches!(candidate.message,0x100..=0x109|0x200..=0x20e);
+                    if !merge && !input {
+                        if first.is_none() {
+                            first = Some((order, hwnd, pos));
+                            break;
+                        }
+                        continue;
+                    }
                     if !matches!(first, Some((prior, _, _)) if prior <= order) {
                         first = Some((order, hwnd, pos));
                     }
-                    if !merge {
-                        break;
-                    }
                 }
             }
-            let picked = first
-                .and_then(|(_, hwnd, pos)| {
-                    let queue = &mut windows.entries.get_mut(&hwnd)?.messages.0;
-                    if remove {
-                        queue.remove(pos)
-                    } else {
-                        queue.get(pos).copied()
+            let mut tag = 0;
+            let picked = first.and_then(|(_, hwnd, pos)| {
+                let win = windows.entries.get_mut(&hwnd)?;
+                let (order, msg) = win.messages.0[pos];
+                if keyboard::character(msg.message) {
+                    return Some(win.read_char(pos, msg, wide, remove));
+                }
+                if remove {
+                    win.messages.0.remove(pos);
+                }
+                if (0x100..=0x109).contains(&msg.message) {
+                    if let Some((id, state)) = win.keyboard.dequeue(order, remove) {
+                        tag = id;
+                        if let Some(keys) = state {
+                            if windows
+                                .sync_keys
+                                .get(&owner)
+                                .map_or(true, |s| order > s.order)
+                            {
+                                windows
+                                    .sync_keys
+                                    .insert(owner, SyncKeys { hwnd, order, keys });
+                            }
+                        }
+                    } else if remove {
+                        win.queued_keys -= 1;
                     }
-                })
-                .map(|(_, msg)| msg);
+                }
+                Some(msg)
+            });
             if let Some(msg) = picked.filter(|m| system_input(m.message, m.lparam)) {
                 windows.raw.status(true);
                 if remove {
@@ -591,11 +862,8 @@ impl WindowRuntime {
                     windows.raw.protect(msg.lparam);
                 }
             }
-            picked
-        };
-
-        recorder.record_hle_call(USER32_DLL, "PeekMessageA", HleCallDisposition::Handled);
-        found
+            picked.map(|msg| (msg, tag))
+        }
     }
 
     /// Enqueues an arbitrary Win32 message into `hwnd`'s message queue.
@@ -609,6 +877,12 @@ impl WindowRuntime {
         let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
             return false;
         };
+        if (0x100..=0x109).contains(&message) {
+            if win.queued_keys >= keyboard::KEY_LIMIT {
+                return false;
+            }
+            win.queued_keys += 1;
+        }
         win.messages.push_back(WindowMessage {
             hwnd,
             message,
@@ -627,7 +901,16 @@ impl WindowRuntime {
             let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
                 return false;
             };
-            win.messages.retain(|m| !system_input(m.message, m.lparam));
+            win.messages.retain(|m| {
+                !system_input(m.message, m.lparam) && !(0x100..=0x109).contains(&m.message)
+            });
+            #[cfg(target_os = "linux")]
+            if self.guest.is_some() {
+                crate::win64_os_ext::default_os_ext()
+                    .godot_user32_final_a_m
+                    .cancel_accent(win.guest_tid, hwnd);
+            }
+            win.keyboard = Default::default();
             win.destroyed = true;
             win.visible = false;
             win.messages.push_back(WindowMessage {
@@ -644,6 +927,7 @@ impl WindowRuntime {
                 lparam: 0,
                 time_ms: now_ms,
             });
+            windows.clear_keys(hwnd);
             windows.raw.destroy(hwnd);
             true
         };
@@ -662,11 +946,29 @@ impl WindowRuntime {
         destroyed
     }
 
+    /// Check lifetime without cloning window properties across a guest callback.
+    pub fn is_live_window(&self, hwnd: u64) -> bool {
+        self.queues()
+            .entries
+            .get(&hwnd)
+            .is_some_and(|win| !win.destroyed)
+    }
+
     /// Returns a snapshot of the tracked window's current state, if known.
     #[must_use]
     pub fn window_state(&self, hwnd: u64) -> Option<WindowState> {
         let windows = self.queues();
         windows.entries.get(&hwnd).map(WindowEntry::to_state)
+    }
+
+    pub(crate) fn window_geometry(&self, hwnd: u64) -> Option<WindowGeometry> {
+        self.queues().entries.get(&hwnd).map(|w| WindowGeometry {
+            x: w.x,
+            y: w.y,
+            width: w.width,
+            height: w.height,
+            destroyed: w.destroyed,
+        })
     }
 
     /// Number of currently live (non-destroyed) windows tracked by this runtime.
@@ -692,6 +994,63 @@ mod tests {
             false,
             RunKind::SyntheticUnitHarness,
         ))
+    }
+
+    #[test]
+    fn keyboard_merge_preserves_non_input_selection() {
+        let rec = test_recorder();
+        let rt = WindowRuntime::new();
+        let a = rt
+            .create_window_ex(false, CreateWindowDesc::default(), &rec)
+            .unwrap();
+        let b = rt
+            .create_window_ex(true, CreateWindowDesc::default(), &rec)
+            .unwrap();
+        for msg in [0x12, 0x0f, 0x401] {
+            assert!(rt.post_message(b, msg, 1, 1));
+            assert!(rt.post_message(a, msg, 2, 1));
+            assert_eq!(
+                rt.peek_message_a(0, msg, msg, PM_REMOVE, &rec)
+                    .unwrap()
+                    .hwnd,
+                a
+            );
+            assert_eq!(
+                rt.peek_message_a(0, msg, msg, PM_REMOVE, &rec)
+                    .unwrap()
+                    .hwnd,
+                b
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_filter_preview_and_foreign_thread() {
+        let rec = test_recorder();
+        let rt = WindowRuntime::new();
+        let a = rt
+            .create_window_ex(false, CreateWindowDesc::default(), &rec)
+            .unwrap();
+        let b = rt
+            .create_window_ex(true, CreateWindowDesc::default(), &rec)
+            .unwrap();
+        assert!(rt.post_message(b, 0x100, 65, 1));
+        assert!(rt.post_message(a, 0x102, 97, 1));
+        let peek = |hwnd, remove| rt.peek_message_a(hwnd, 0x100, 0x107, remove, &rec);
+        let first = peek(0, 0).unwrap();
+        assert_eq!(first.hwnd, b);
+        assert_eq!(peek(0, 0), Some(first));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(peek(a, 0), None);
+                assert_eq!(peek(b, PM_REMOVE), None);
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(peek(a, PM_REMOVE).unwrap().wparam, 97);
+        assert_eq!(peek(0, PM_REMOVE), Some(first));
+        assert_eq!(peek(0, 0), None);
     }
 
     #[test]
