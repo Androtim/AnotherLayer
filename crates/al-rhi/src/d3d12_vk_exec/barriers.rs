@@ -620,7 +620,7 @@ impl D3d12VkExecutor {
     }
 
     pub(super) fn flush_barrier_batch(
-        &self,
+        &mut self,
         vk_cmd: VkCommandBuffer,
         queue_kind: D3d12ExecQueueKind,
         batch: &mut TranslatedBarrierBatch,
@@ -631,6 +631,10 @@ impl D3d12VkExecutor {
             return;
         }
         let emitted = batch.total_barriers();
+        if let Some(prof) = self.profiler.as_mut() {
+            prof.counters.vk_barrier_cmds += 1;
+            prof.counters.vk_barriers_emitted += emitted as u64;
+        }
         if let Some(cmd_pb2) = self.vk_dev.device_fns().cmd_pipeline_barrier2 {
             let dep_info = batch.as_vk_dependency_info();
             unsafe { cmd_pb2(vk_cmd, &dep_info) };
@@ -1060,14 +1064,15 @@ impl D3d12VkExecutor {
         *vk_barriers += emitted;
     }
 
-    pub(super) fn execute_enhanced_barriers(
+    pub(super) fn prepare_enhanced_barriers(
         &mut self,
         translator: &mut crate::enhanced_barriers::EnhancedBarrierTranslator,
-        vk_cmd: VkCommandBuffer,
         queue_kind: D3d12ExecQueueKind,
         barriers: &[D3d12ExecEnhancedBarrier],
         pending_qfots: &mut Vec<PendingImageQfot>,
-        vk_barriers: &mut usize,
+    ) -> (
+        crate::enhanced_barriers::TranslatedBarrierBatch,
+        std::collections::BTreeMap<u64, u64>,
     ) {
         use crate::enhanced_barriers::{
             BufferBarrierResourceInfo, D3d12BarrierAccess, D3d12BarrierLayout,
@@ -1140,14 +1145,74 @@ impl D3d12VkExecutor {
             }
         }
         let mut batch = translator.translate_descs(&descs);
-        self.flush_translated_barrier_batch(
-            vk_cmd,
-            queue_kind,
-            &mut batch,
-            &vk_to_id,
-            pending_qfots,
-            vk_barriers,
-        );
+        let cur_qf = self.resolve_queue_family(queue_kind);
+        for ib in &mut batch.image_barriers {
+            if let Some(&res_id) = vk_to_id.get(&ib.image) {
+                if let Some(img) = self.images.get_mut(&res_id) {
+                    if ib.old_layout != VkImageLayout::UNDEFINED
+                        && ib.old_layout.0 != img.current_layout
+                    {
+                        ib.old_layout = VkImageLayout(img.current_layout);
+                        if ib.old_layout == VkImageLayout::UNDEFINED {
+                            ib.src_access_mask = VkAccessFlags2::NONE;
+                        }
+                    }
+                    if img.is_exclusive
+                        && ib.old_layout != VkImageLayout::UNDEFINED
+                        && img.owner_queue_family.is_some_and(|pq| pq != cur_qf)
+                    {
+                        let prev_qf = img.owner_queue_family.unwrap();
+                        pending_qfots.push(PendingImageQfot {
+                            prev_qf,
+                            image: img.image,
+                            old_layout: ib.old_layout.0,
+                            new_layout: ib.new_layout.0,
+                            aspect_mask: ib.subresource_range.aspect_mask,
+                            mip_levels: ib.subresource_range.level_count,
+                            array_layers: ib.subresource_range.layer_count,
+                        });
+                        ib.src_queue_family_index = prev_qf;
+                        ib.dst_queue_family_index = cur_qf;
+                        ib.src_stage_mask = VkPipelineStageFlags2::NONE;
+                        ib.src_access_mask = VkAccessFlags2::NONE;
+                    }
+                    img.owner_queue_family = Some(cur_qf);
+                    img.pending_write_stage2 = 0;
+                    img.pending_write_access2 = 0;
+                }
+            }
+        }
+        batch.coalesce();
+        (batch, vk_to_id)
+    }
+
+    pub(super) fn emit_translated_barrier_batch(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        batch: &crate::enhanced_barriers::TranslatedBarrierBatch,
+        vk_to_id: &std::collections::BTreeMap<u64, u64>,
+        vk_barriers: &mut usize,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let emitted = batch.total_barriers();
+        if let Some(cmd_pb2) = self.vk_dev.device_fns().cmd_pipeline_barrier2 {
+            let dep_info = batch.as_vk_dependency_info();
+            unsafe { cmd_pb2(vk_cmd, &dep_info) };
+        } else {
+            self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+            return;
+        }
+        for ib in &batch.image_barriers {
+            if let Some(&res_id) = vk_to_id.get(&ib.image) {
+                if let Some(img) = self.images.get_mut(&res_id) {
+                    img.current_layout = ib.new_layout.0;
+                }
+            }
+        }
+        *vk_barriers += emitted;
     }
 }
 

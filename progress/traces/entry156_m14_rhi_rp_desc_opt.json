@@ -1,0 +1,263 @@
+{
+  "entry": 156,
+  "branch": "entry156-m14-rhi-rp-desc-opt",
+  "base_commit": "1cdfdbc",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti (8188 MiB)",
+  "vulkan_api": "1.4.357",
+  "host_dx_passthrough": false,
+  "summary": "Added opt-in AL_RHI_PROFILE CPU phase and Vulkan GPU timestamp profiler, enabled VK_KHR_push_descriptor for non-bindless <=32-descriptor pipelines (skipping VkDescriptorPool creation and vkAllocateDescriptorSets completely when all batch draws use push descriptors) plus a zero-alloc DescriptorWriteScratch and per-batch BatchDsetCache for bindless/larger sets, added persistently mapped host upload/readback buffers and a sub-allocated 1 MiB InlineUboChunk ring arena, removed redundant VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT and VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT from non-RTV non-typeless textures (saving ~66 MiB VRAM at 80% VRAM streaming), omitted unused VK_DYNAMIC_STATE_DEPTH_BOUNDS when depth bounds test is disabled, and added pre-pass non-conflicting barrier hoisting plus empty-batch EnhancedBarriers RP-break avoidance.",
+  "rhi_profile_counters_4k_heavy": {
+    "before_1cdfdbc": {
+      "batches_direct_compute_copy": [83, 0, 0],
+      "draws": 670,
+      "dispatches": 2,
+      "copies": 365,
+      "vk_barriers_emitted": 1532,
+      "vk_barrier_cmds": 888,
+      "render_passes": 466,
+      "render_pass_breaks_by_barrier": 420,
+      "images_created": 128,
+      "images_mutable": 61,
+      "images_exclusive": 128,
+      "binds": {
+        "descriptor_sets": 670,
+        "descriptor_sets_identical_reused": 2,
+        "descriptor_writes": 4046,
+        "push_descriptor_sets": 0,
+        "inline_ubo_allocs": 0
+      },
+      "gpu_ms": {
+        "batch_total": 565.00,
+        "rp_3840x2160_rt2_dsv1": 331.69,
+        "rp_3840x2160_rt1_dsv0": 94.41,
+        "barrier": 1.78
+      }
+    },
+    "after_entry156": {
+      "batches_direct_compute_copy": [83, 0, 0],
+      "draws": 670,
+      "dispatches": 2,
+      "copies": 365,
+      "vk_barriers_emitted": 1532,
+      "vk_barrier_cmds": 888,
+      "render_passes": 466,
+      "render_pass_breaks_by_barrier": 419,
+      "mid_pass_rp_continuations_brk": 0,
+      "images_created": 128,
+      "images_mutable": 20,
+      "images_exclusive": 128,
+      "binds": {
+        "descriptor_sets": 0,
+        "descriptor_sets_identical_reused": 2,
+        "descriptor_sets_cached_reused": 0,
+        "descriptor_writes": 4046,
+        "push_descriptor_sets": 670,
+        "inline_ubo_allocs": 0
+      },
+      "cpu_ms": {
+        "execute_batch_total": 1419.26,
+        "ensure_resources": 32.67,
+        "upload_copy": 3.64,
+        "ensure_psos": 6.43,
+        "desc_pool_create": 0.00,
+        "record_commands": 8.36,
+        "queue_submit": 3.19,
+        "sync_wait": 598.36,
+        "readback": 765.32
+      },
+      "gpu_ms": {
+        "batch_total": 571.74,
+        "render_passes": 557.03,
+        "rp_3840x2160_rt2_dsv1": 340.99,
+        "rp_3840x2160_rt1_dsv0": 86.67,
+        "copy": 14.46,
+        "barrier": 0.11
+      }
+    }
+  },
+  "rhi_profile_counters_godot4_forward_plus": {
+    "before_1cdfdbc": {
+      "batches_direct_compute_copy": [67, 0, 8],
+      "draws": 1831,
+      "dispatches": 2629,
+      "render_passes": 316,
+      "render_pass_breaks_by_barrier": 169,
+      "mid_pass_rp_brk_rt1_dsv0": 32,
+      "mid_pass_rp_brk_rt1_dsv1": 70,
+      "descriptor_sets": 1831,
+      "descriptor_writes": 84662,
+      "push_descriptor_sets": 0,
+      "inline_ubo_allocs": 4444,
+      "cpu_execute_batch_ms": 238.95,
+      "cpu_record_commands_ms": 201.93,
+      "cpu_rec_descriptor_ms": 87.51,
+      "gpu_batch_ms": 46.41,
+      "gpu_barrier_ms": 10.42
+    },
+    "after_entry156": {
+      "batches_direct_compute_copy": [65, 0, 8],
+      "draws": 1775,
+      "dispatches": 2548,
+      "render_passes": 305,
+      "render_pass_breaks_by_barrier": 159,
+      "mid_pass_rp_brk_rt1_dsv0": 0,
+      "mid_pass_rp_brk_rt1_dsv1": 67,
+      "descriptor_sets": 1587,
+      "descriptor_writes": 82042,
+      "push_descriptor_sets": 2736,
+      "inline_ubo_allocs_ring_suballoc": 4310,
+      "cpu_execute_batch_ms": 73.33,
+      "cpu_record_commands_ms": 35.74,
+      "cpu_rec_descriptor_ms": 10.36,
+      "gpu_batch_ms": 45.64,
+      "gpu_barrier_ms": 8.05
+    }
+  },
+  "layerbench_4k_heavy": {
+    "native_d3d12_vram_target_off": {
+      "avg_fps": 67.95,
+      "one_percent_low_fps": 64.11,
+      "point_one_percent_low_fps": 64.11,
+      "gpu_ms": 13.82,
+      "vram_used_mb": 452.29
+    },
+    "native_d3d12_default_80pct": {
+      "avg_fps": 65.88,
+      "one_percent_low_fps": 62.92,
+      "point_one_percent_low_fps": 62.92,
+      "gpu_ms": 14.16,
+      "vram_used_mb": 5769.66
+    },
+    "anotherlayer_before_1cdfdbc_vram_target_off": [
+      {
+        "run": 1,
+        "avg_fps": 56.62,
+        "one_percent_low_fps": 49.73,
+        "point_one_percent_low_fps": 49.73,
+        "gpu_ms": 16.73,
+        "vram_used_mb": 499.84
+      },
+      {
+        "run": 2,
+        "avg_fps": 58.31,
+        "one_percent_low_fps": 54.36,
+        "point_one_percent_low_fps": 54.36,
+        "gpu_ms": 16.09,
+        "vram_used_mb": 499.84
+      }
+    ],
+    "anotherlayer_before_1cdfdbc_default_80pct": [
+      {
+        "run": 1,
+        "avg_fps": 54.78,
+        "one_percent_low_fps": 47.89,
+        "point_one_percent_low_fps": 47.89,
+        "gpu_ms": 17.11,
+        "vram_used_mb": 5815.11
+      },
+      {
+        "run": 2,
+        "avg_fps": 54.60,
+        "one_percent_low_fps": 45.65,
+        "point_one_percent_low_fps": 45.65,
+        "gpu_ms": 17.19,
+        "vram_used_mb": 5815.11
+      }
+    ],
+    "anotherlayer_after_vram_target_off_warm": [
+      {
+        "run": 1,
+        "avg_fps": 58.2,
+        "one_percent_low_fps": 53.0,
+        "point_one_percent_low_fps": 53.0,
+        "gpu_ms": 15.99,
+        "vram_used_mb": 498
+      },
+      {
+        "run": 2,
+        "avg_fps": 58.84,
+        "one_percent_low_fps": 57.10,
+        "point_one_percent_low_fps": 57.10,
+        "gpu_ms": 16.13,
+        "vram_used_mb": 497.84
+      }
+    ],
+    "anotherlayer_after_default_80pct_warm": [
+      {
+        "run": 1,
+        "avg_fps": 57.85,
+        "one_percent_low_fps": 53.36,
+        "point_one_percent_low_fps": 53.36,
+        "gpu_ms": 16.19,
+        "vram_used_mb": 5749.11
+      },
+      {
+        "run": 2,
+        "avg_fps": 55.42,
+        "one_percent_low_fps": 48.14,
+        "point_one_percent_low_fps": 48.14,
+        "gpu_ms": 17.05,
+        "vram_used_mb": 5749.11
+      }
+    ],
+    "native_vs_al_4k_mae_255": 0.002197,
+    "native_vs_al_4k_psnr_db": 69.4845,
+    "checks_passed": 15,
+    "checks_total": 15,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0
+  },
+  "layerbench_full_standard_1080p": {
+    "suites_passed": 9,
+    "suites_total": 9,
+    "checks_passed": 102,
+    "checks_total": 102,
+    "total_ms": 9356.59,
+    "ssim_1080p": 0.9827,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0
+  },
+  "godot4_forward_plus": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0,
+    "presented_frames": 31,
+    "capture_sha256": "0b21ef4ca1c29576bce2a603997fef5119499497f974f710cbd84c28df878f72",
+    "native_vs_al_mae_255": 0.885,
+    "native_vs_al_psnr_db": 39.93
+  },
+  "sdl3_3d_smoke": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 1,
+    "rows_lost": 0,
+    "bit_exact": true,
+    "max_abs_diff": 0,
+    "mae_255": 0.0,
+    "sha256": "d8b7574052abc403eeed561a5ba862289adec33644b4c9e42100c2dd39af775a"
+  },
+  "wgpu_native_3d_smoke": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0,
+    "render_pass": true,
+    "max_abs_diff": 1,
+    "mae_255": 0.000016,
+    "psnr_db": 96.0323,
+    "sha256": "fd6cc87efcfe5cc54ac6a8a30b45914134752afd5aef6ed3dab40897afaecde2"
+  },
+  "screenshots": {
+    "godot4_al": "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry156_godot4_al.png",
+    "lb041_after_4k": "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry156_lb041_after_4k.png",
+    "lb041_after_hud": "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\entry156_lb041_after_hud.png"
+  }
+}

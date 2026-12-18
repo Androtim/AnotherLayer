@@ -43,6 +43,7 @@ pub(super) const VK_QUERY_CONTROL_PRECISE_BIT: VkFlags = 0x0000_0001;
 pub(super) const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
 pub(super) const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
 
+pub(super) const VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR: VkFlags = 0x0000_0001;
 pub(super) const VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT: VkFlags = 0x0000_0002;
 pub(super) const VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0002;
 pub(super) const VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0001;
@@ -498,6 +499,14 @@ pub(super) type FnCmdBindDescriptorSets = unsafe extern "system" fn(
     u32,
     *const u32,
 );
+pub(super) type FnCmdPushDescriptorSetKHR = unsafe extern "system" fn(
+    VkCommandBuffer,
+    u32,
+    VkPipelineLayout,
+    u32,
+    u32,
+    *const VkWriteDescriptorSet,
+);
 pub(super) type FnCreateBufferView = unsafe extern "system" fn(
     VkDevice,
     *const VkBufferViewCreateInfo,
@@ -627,6 +636,7 @@ pub(super) struct D3d12VkFns {
     pub allocate_descriptor_sets: FnAllocateDescriptorSets,
     pub update_descriptor_sets: FnUpdateDescriptorSets,
     pub cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
+    pub cmd_push_descriptor_set_khr: Option<FnCmdPushDescriptorSetKHR>,
     pub create_compute_pipelines: FnCreateComputePipelines,
     pub create_pipeline_cache: FnCreatePipelineCache,
     pub destroy_pipeline_cache: FnDestroyPipelineCache,
@@ -685,6 +695,11 @@ impl D3d12VkFns {
             allocate_descriptor_sets: device_proc(gdpa, dev, b"vkAllocateDescriptorSets\0")?,
             update_descriptor_sets: device_proc(gdpa, dev, b"vkUpdateDescriptorSets\0")?,
             cmd_bind_descriptor_sets: device_proc(gdpa, dev, b"vkCmdBindDescriptorSets\0")?,
+            cmd_push_descriptor_set_khr: if vk_dev.adapter_info().capabilities.push_descriptor {
+                device_proc(gdpa, dev, b"vkCmdPushDescriptorSetKHR\0").ok()
+            } else {
+                None
+            },
             create_compute_pipelines: device_proc(gdpa, dev, b"vkCreateComputePipelines\0")?,
             create_pipeline_cache: device_proc(gdpa, dev, b"vkCreatePipelineCache\0")?,
             destroy_pipeline_cache: device_proc(gdpa, dev, b"vkDestroyPipelineCache\0")?,

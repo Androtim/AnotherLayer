@@ -11,6 +11,7 @@ use super::ffi::{
     BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
     VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
     VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+    VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -28,17 +29,18 @@ use super::memory::{GpuBufferRes, GpuImageRes};
 use super::types::{D3d12ExecBoundSlot, D3d12ExecResolvedBinding, D3d12ExecShaderBindingSpec};
 use super::D3d12VkExecutor;
 use crate::vulkan::{
-    VkPipelineLayout, VkPipelineLayoutCreateInfo, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_FORMAT_R8G8B8A8_UNORM,
-    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
-    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
+    VkCommandBuffer, VkPipelineLayout, VkPipelineLayoutCreateInfo,
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL, VK_SUCCESS, VK_WHOLE_SIZE,
 };
 use al_core::{AlError, ErrorKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::ptr;
 use std::sync::Arc;
 
@@ -125,8 +127,128 @@ pub(super) struct CompiledPsoSetLayout {
     pub binding_defs: Arc<[(u32, u32, u32)]>,
     pub descriptor_counts: [u32; 8], // [ubo, ssbo, sampled_image, sampler, storage_image, accel_struct, utb, stb]
     pub uses_update_after_bind: bool,
+    pub uses_push_descriptor: bool,
     /// Present only when sparse/high virtual SPIR-V bindings (`>= 1024`) were compacted to `0..N`.
     pub binding_remap: BTreeMap<u32, u32>,
+}
+
+#[repr(C)]
+pub(super) struct VkWriteDescriptorSetAccelerationStructureKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub acceleration_structure_count: u32,
+    pub p_acceleration_structures: *const u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ResolvedDescInfo {
+    Buffer {
+        buffer: u64,
+        offset: u64,
+        range: u64,
+    },
+    Image {
+        sampler: u64,
+        image_view: u64,
+        image_layout: u32,
+    },
+    TexelBuf(u64),
+    Accel(u64),
+}
+
+impl ResolvedDescInfo {
+    #[allow(non_snake_case)]
+    const fn Buf(b: VkDescriptorBufferInfo) -> Self {
+        Self::Buffer {
+            buffer: b.buffer,
+            offset: b.offset,
+            range: b.range,
+        }
+    }
+
+    #[allow(non_snake_case)]
+    const fn Img(i: VkDescriptorImageInfo) -> Self {
+        Self::Image {
+            sampler: i.sampler,
+            image_view: i.image_view,
+            image_layout: i.image_layout,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DescriptorWriteScratch {
+    pub infos: Vec<(u32, u32, u32, ResolvedDescInfo)>,
+    pub buf_infos: Vec<VkDescriptorBufferInfo>,
+    pub img_infos: Vec<VkDescriptorImageInfo>,
+    pub texel_bufs: Vec<VkBufferView>,
+    pub accel_handles: Vec<u64>,
+    pub accel_writes: Vec<VkWriteDescriptorSetAccelerationStructureKHR>,
+    pub writes: Vec<VkWriteDescriptorSet>,
+}
+
+#[derive(Default)]
+pub(super) struct BatchDsetCache {
+    arena: Vec<(u32, u32, u32, ResolvedDescInfo)>,
+    buckets: HashMap<u64, Vec<(VkDescriptorSetLayout, usize, usize, VkDescriptorSet)>>,
+}
+
+impl BatchDsetCache {
+    fn hash_key(
+        set_layout: VkDescriptorSetLayout,
+        infos: &[(u32, u32, u32, ResolvedDescInfo)],
+    ) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        set_layout.hash(&mut FnvHasher(&mut h));
+        for entry in infos {
+            entry.hash(&mut FnvHasher(&mut h));
+        }
+        h
+    }
+
+    pub(super) fn lookup(
+        &self,
+        set_layout: VkDescriptorSetLayout,
+        infos: &[(u32, u32, u32, ResolvedDescInfo)],
+    ) -> Option<VkDescriptorSet> {
+        let hash = Self::hash_key(set_layout, infos);
+        let bucket = self.buckets.get(&hash)?;
+        for &(sl, start, end, dset) in bucket {
+            if sl == set_layout && self.arena.get(start..end) == Some(infos) {
+                return Some(dset);
+            }
+        }
+        None
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        set_layout: VkDescriptorSetLayout,
+        infos: &[(u32, u32, u32, ResolvedDescInfo)],
+        dset: VkDescriptorSet,
+    ) {
+        let hash = Self::hash_key(set_layout, infos);
+        let start = self.arena.len();
+        self.arena.extend_from_slice(infos);
+        let end = self.arena.len();
+        self.buckets
+            .entry(hash)
+            .or_default()
+            .push((set_layout, start, end, dset));
+    }
+}
+
+struct FnvHasher<'a>(&'a mut u64);
+impl Hasher for FnvHasher<'_> {
+    fn finish(&self) -> u64 {
+        *self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            *self.0 ^= u64::from(b);
+            *self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
 }
 
 impl CompiledPsoSetLayout {
@@ -455,6 +577,7 @@ impl D3d12VkExecutor {
             owns_memory: true,
             size_bytes: 256,
             host_visible: true,
+            mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
         });
@@ -643,6 +766,15 @@ impl D3d12VkExecutor {
         bindings: &[D3d12ExecShaderBindingSpec],
         default_stages: u32,
     ) -> Result<CompiledPsoSetLayout, AlError> {
+        self.build_layout_for_bindings_opt(bindings, default_stages, true)
+    }
+
+    pub(super) fn build_layout_for_bindings_opt(
+        &self,
+        bindings: &[D3d12ExecShaderBindingSpec],
+        default_stages: u32,
+        allow_push_descriptor: bool,
+    ) -> Result<CompiledPsoSetLayout, AlError> {
         let mut seen: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
         let mut any_bindless = false;
         let allow_bindless = self.vk_dev.adapter_info().capabilities.descriptor_indexing;
@@ -731,6 +863,17 @@ impl D3d12VkExecutor {
         let any_uab_flag = bind_flags
             .iter()
             .any(|&f| (f & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0);
+        let total_descriptors: u32 = dsl_bindings
+            .iter()
+            .map(|b| b.descriptor_count)
+            .fold(0u32, u32::saturating_add);
+        let uses_push_descriptor = allow_push_descriptor
+            && !any_bindless
+            && !has_binding_flags
+            && total_descriptors > 0
+            && total_descriptors <= 32
+            && caps.push_descriptor
+            && self.fns.cmd_push_descriptor_set_khr.is_some();
         let flags_ci = VkDescriptorSetLayoutBindingFlagsCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
             p_next: ptr::null(),
@@ -744,7 +887,9 @@ impl D3d12VkExecutor {
             } else {
                 ptr::null()
             },
-            flags: if any_uab_flag {
+            flags: if uses_push_descriptor {
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR
+            } else if any_uab_flag {
                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
             } else {
                 0
@@ -862,6 +1007,7 @@ impl D3d12VkExecutor {
             binding_defs,
             descriptor_counts,
             uses_update_after_bind,
+            uses_push_descriptor,
             binding_remap,
         })
     }
@@ -1003,8 +1149,119 @@ impl D3d12VkExecutor {
         binding_defs: &[(u32, u32, u32)],
         provided: &[D3d12ExecBoundSlot],
     ) -> Result<VkDescriptorSet, AlError> {
+        let mut scratch = DescriptorWriteScratch::default();
+        self.allocate_and_write_descriptor_set_cached(
+            pool,
+            set_layout,
+            binding_defs,
+            provided,
+            &mut scratch,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_or_push_descriptors<'cmd>(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        bind_point: u32,
+        pool: VkDescriptorPool,
+        pipe_layout: VkPipelineLayout,
+        set_layout: VkDescriptorSetLayout,
+        binding_defs: &[(u32, u32, u32)],
+        uses_push_descriptor: bool,
+        provided: &'cmd [D3d12ExecBoundSlot],
+        scratch: &mut DescriptorWriteScratch,
+        dset_cache: &mut BatchDsetCache,
+        last_desc_key: &mut Option<(VkPipelineLayout, &'cmd [D3d12ExecBoundSlot])>,
+        last_bound_dset: &mut (VkPipelineLayout, VkDescriptorSet),
+    ) -> Result<(), AlError> {
+        if binding_defs.is_empty() {
+            return Ok(());
+        }
+        if let Some((cached_pl, cached_slots)) = *last_desc_key {
+            if cached_pl == pipe_layout && bound_slots_eq(cached_slots, provided) {
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.bind_dset_identical_reused += 1;
+                }
+                return Ok(());
+            }
+        }
+        if uses_push_descriptor {
+            if let Some(push_fn) = self.fns.cmd_push_descriptor_set_khr {
+                self.resolve_descriptor_infos_into_scratch(scratch, binding_defs, provided)?;
+                build_writes_from_scratch(scratch, VK_NULL_HANDLE);
+                if !scratch.writes.is_empty() {
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.push_descriptor_sets += 1;
+                        prof.counters.descriptor_writes += scratch.writes.len() as u64;
+                    }
+                    unsafe {
+                        push_fn(
+                            vk_cmd,
+                            bind_point,
+                            pipe_layout,
+                            0,
+                            scratch.writes.len() as u32,
+                            scratch.writes.as_ptr(),
+                        );
+                    }
+                }
+                *last_desc_key = Some((pipe_layout, provided));
+                *last_bound_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                return Ok(());
+            }
+        }
+        let dset = self.allocate_and_write_descriptor_set_cached(
+            pool,
+            set_layout,
+            binding_defs,
+            provided,
+            scratch,
+            Some(dset_cache),
+        )?;
+        *last_desc_key = Some((pipe_layout, provided));
+        if dset != VK_NULL_HANDLE && *last_bound_dset != (pipe_layout, dset) {
+            *last_bound_dset = (pipe_layout, dset);
+            if let Some(prof) = self.profiler.as_mut() {
+                prof.counters.bind_dset += 1;
+            }
+            unsafe {
+                (self.fns.cmd_bind_descriptor_sets)(
+                    vk_cmd,
+                    bind_point,
+                    pipe_layout,
+                    0,
+                    1,
+                    &dset,
+                    0,
+                    ptr::null(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn allocate_and_write_descriptor_set_cached(
+        &mut self,
+        pool: VkDescriptorPool,
+        set_layout: VkDescriptorSetLayout,
+        binding_defs: &[(u32, u32, u32)],
+        provided: &[D3d12ExecBoundSlot],
+        scratch: &mut DescriptorWriteScratch,
+        dset_cache: Option<&mut BatchDsetCache>,
+    ) -> Result<VkDescriptorSet, AlError> {
         if binding_defs.is_empty() {
             return Ok(VK_NULL_HANDLE);
+        }
+        self.resolve_descriptor_infos_into_scratch(scratch, binding_defs, provided)?;
+        if let Some(cache) = &dset_cache {
+            if let Some(cached) = cache.lookup(set_layout, &scratch.infos) {
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.bind_dset_cached_reused += 1;
+                }
+                return Ok(cached);
+            }
         }
         let alloc_ci = VkDescriptorSetAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -1024,22 +1281,36 @@ impl D3d12VkExecutor {
                 format!("vkAllocateDescriptorSets failed: {alloc_res}"),
             ));
         }
+        build_writes_from_scratch(scratch, dset);
+        if !scratch.writes.is_empty() {
+            if let Some(prof) = self.profiler.as_mut() {
+                prof.counters.descriptor_writes += scratch.writes.len() as u64;
+            }
+            unsafe {
+                (self.fns.update_descriptor_sets)(
+                    self.vk_dev.vk_device(),
+                    scratch.writes.len() as u32,
+                    scratch.writes.as_ptr(),
+                    0,
+                    ptr::null(),
+                );
+            }
+        }
+        if let Some(cache) = dset_cache {
+            cache.insert(set_layout, &scratch.infos, dset);
+        }
+        Ok(dset)
+    }
 
-        // Pre-allocate storage so pointers in VkWriteDescriptorSet stay valid until update_descriptor_sets.
-        #[repr(C)]
-        struct VkWriteDescriptorSetAccelerationStructureKHR {
-            s_type: u32,
-            p_next: *const std::ffi::c_void,
-            acceleration_structure_count: u32,
-            p_acceleration_structures: *const u64,
-        }
-        enum InfoKind {
-            Buf(VkDescriptorBufferInfo),
-            Img(VkDescriptorImageInfo),
-            TexelBuf(VkBufferView),
-            Accel(u64),
-        }
-        let mut infos: Vec<(u32, u32, u32, InfoKind)> = Vec::with_capacity(binding_defs.len());
+    fn resolve_descriptor_infos_into_scratch(
+        &mut self,
+        scratch: &mut DescriptorWriteScratch,
+        binding_defs: &[(u32, u32, u32)],
+        provided: &[D3d12ExecBoundSlot],
+    ) -> Result<(), AlError> {
+        type InfoKind = ResolvedDescInfo;
+        let infos = &mut scratch.infos;
+        infos.clear();
 
         for &(logical_binding, vk_ty, binding) in binding_defs {
             let matched = provided.iter().find(|p| p.spirv_binding == logical_binding);
@@ -1296,11 +1567,11 @@ impl D3d12VkExecutor {
                             }
                         }
                         Some(D3d12ExecResolvedBinding::InlineConstants { words }) => {
-                            let buf = self.alloc_inline_ubo(words)?;
+                            let (buf, offset, range) = self.alloc_inline_ubo_slice(words)?;
                             VkDescriptorBufferInfo {
                                 buffer: buf,
-                                offset: 0,
-                                range: (words.len() * 4).max(256) as u64,
+                                offset,
+                                range,
                             }
                         }
                         _ => {
@@ -1490,87 +1761,134 @@ impl D3d12VkExecutor {
             }
         }
 
-        let mut accel_writes = Vec::new();
-        for (_, _, _, info) in &infos {
-            if let InfoKind::Accel(h) = info {
-                accel_writes.push(VkWriteDescriptorSetAccelerationStructureKHR {
-                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+        Ok(())
+    }
+}
+
+fn build_writes_from_scratch(scratch: &mut DescriptorWriteScratch, dset: VkDescriptorSet) {
+    scratch.buf_infos.clear();
+    scratch.img_infos.clear();
+    scratch.texel_bufs.clear();
+    scratch.accel_handles.clear();
+    scratch.accel_writes.clear();
+    scratch.writes.clear();
+
+    for (_, _, _, info) in &scratch.infos {
+        match *info {
+            ResolvedDescInfo::Buffer {
+                buffer,
+                offset,
+                range,
+            } => {
+                scratch.buf_infos.push(VkDescriptorBufferInfo {
+                    buffer,
+                    offset,
+                    range,
+                });
+            }
+            ResolvedDescInfo::Image {
+                sampler,
+                image_view,
+                image_layout,
+            } => {
+                scratch.img_infos.push(VkDescriptorImageInfo {
+                    sampler,
+                    image_view,
+                    image_layout,
+                });
+            }
+            ResolvedDescInfo::TexelBuf(bv) => {
+                scratch.texel_bufs.push(bv);
+            }
+            ResolvedDescInfo::Accel(h) => {
+                scratch.accel_handles.push(h);
+            }
+        }
+    }
+
+    for i in 0..scratch.accel_handles.len() {
+        scratch
+            .accel_writes
+            .push(VkWriteDescriptorSetAccelerationStructureKHR {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                p_next: ptr::null(),
+                acceleration_structure_count: 1,
+                p_acceleration_structures: (&raw const scratch.accel_handles[i]),
+            });
+    }
+
+    let mut b_cur = 0usize;
+    let mut i_cur = 0usize;
+    let mut t_cur = 0usize;
+    let mut a_cur = 0usize;
+    scratch.writes.reserve(scratch.infos.len());
+    for &(binding, arr_idx, vk_ty, info) in &scratch.infos {
+        match info {
+            ResolvedDescInfo::Buffer { .. } => {
+                let p_buf = &raw const scratch.buf_infos[b_cur];
+                b_cur += 1;
+                scratch.writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                     p_next: ptr::null(),
-                    acceleration_structure_count: 1,
-                    p_acceleration_structures: (h as *const u64),
+                    dst_set: dset,
+                    dst_binding: binding,
+                    dst_array_element: arr_idx,
+                    descriptor_count: 1,
+                    descriptor_type: vk_ty,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: p_buf,
+                    p_texel_buffer_view: ptr::null(),
+                });
+            }
+            ResolvedDescInfo::Image { .. } => {
+                let p_img = &raw const scratch.img_infos[i_cur];
+                i_cur += 1;
+                scratch.writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: binding,
+                    dst_array_element: arr_idx,
+                    descriptor_count: 1,
+                    descriptor_type: vk_ty,
+                    p_image_info: p_img,
+                    p_buffer_info: ptr::null(),
+                    p_texel_buffer_view: ptr::null(),
+                });
+            }
+            ResolvedDescInfo::TexelBuf(_) => {
+                let p_tb = &raw const scratch.texel_bufs[t_cur];
+                t_cur += 1;
+                scratch.writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: binding,
+                    dst_array_element: arr_idx,
+                    descriptor_count: 1,
+                    descriptor_type: vk_ty,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: ptr::null(),
+                    p_texel_buffer_view: p_tb,
+                });
+            }
+            ResolvedDescInfo::Accel(_) => {
+                let p_as = (&raw const scratch.accel_writes[a_cur]).cast();
+                a_cur += 1;
+                scratch.writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: p_as,
+                    dst_set: dset,
+                    dst_binding: binding,
+                    dst_array_element: arr_idx,
+                    descriptor_count: 1,
+                    descriptor_type: vk_ty,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: ptr::null(),
+                    p_texel_buffer_view: ptr::null(),
                 });
             }
         }
-        let mut accel_cursor = 0usize;
-        let mut writes = Vec::with_capacity(infos.len());
-        for (binding, arr_idx, vk_ty, info) in &infos {
-            match info {
-                InfoKind::Buf(bi) => writes.push(VkWriteDescriptorSet {
-                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    p_next: ptr::null(),
-                    dst_set: dset,
-                    dst_binding: *binding,
-                    dst_array_element: *arr_idx,
-                    descriptor_count: 1,
-                    descriptor_type: *vk_ty,
-                    p_image_info: ptr::null(),
-                    p_buffer_info: bi,
-                    p_texel_buffer_view: ptr::null(),
-                }),
-                InfoKind::Img(ii) => writes.push(VkWriteDescriptorSet {
-                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    p_next: ptr::null(),
-                    dst_set: dset,
-                    dst_binding: *binding,
-                    dst_array_element: *arr_idx,
-                    descriptor_count: 1,
-                    descriptor_type: *vk_ty,
-                    p_image_info: ii,
-                    p_buffer_info: ptr::null(),
-                    p_texel_buffer_view: ptr::null(),
-                }),
-                InfoKind::TexelBuf(bv) => writes.push(VkWriteDescriptorSet {
-                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    p_next: ptr::null(),
-                    dst_set: dset,
-                    dst_binding: *binding,
-                    dst_array_element: *arr_idx,
-                    descriptor_count: 1,
-                    descriptor_type: *vk_ty,
-                    p_image_info: ptr::null(),
-                    p_buffer_info: ptr::null(),
-                    p_texel_buffer_view: bv,
-                }),
-                InfoKind::Accel(_) => {
-                    let p_as = (&raw const accel_writes[accel_cursor]).cast();
-                    accel_cursor += 1;
-                    writes.push(VkWriteDescriptorSet {
-                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                        p_next: p_as,
-                        dst_set: dset,
-                        dst_binding: *binding,
-                        dst_array_element: *arr_idx,
-                        descriptor_count: 1,
-                        descriptor_type: *vk_ty,
-                        p_image_info: ptr::null(),
-                        p_buffer_info: ptr::null(),
-                        p_texel_buffer_view: ptr::null(),
-                    });
-                }
-            }
-        }
-        if !writes.is_empty() {
-            unsafe {
-                (self.fns.update_descriptor_sets)(
-                    self.vk_dev.vk_device(),
-                    writes.len() as u32,
-                    writes.as_ptr(),
-                    0,
-                    ptr::null(),
-                );
-            }
-        }
-        Ok(dset)
     }
 }
 

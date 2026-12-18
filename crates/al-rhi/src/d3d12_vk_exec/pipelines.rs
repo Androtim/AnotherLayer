@@ -82,6 +82,7 @@ pub(super) type ResolvedGfxPipeline = (
     VkPipelineLayout,
     VkDescriptorSetLayout,
     Arc<[(u32, u32, u32)]>,
+    bool,
 );
 
 #[derive(Clone)]
@@ -388,7 +389,7 @@ fn compile_graphics_pipeline_raw(
     if fragment_shading_rate_supported {
         dyn_states.push(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
     }
-    if depth_bounds_supported {
+    if depth_bounds_supported && spec.depth_bounds_test_enable {
         dyn_states.push(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
     }
     let dyn_ci = VkPipelineDynamicStateCreateInfo {
@@ -857,8 +858,15 @@ impl D3d12VkExecutor {
         let pipe_layout = pso_data.layout.pipe_layout;
         let set_layout = pso_data.layout.set_layout;
         let binding_defs = Arc::clone(&pso_data.layout.binding_defs);
+        let uses_push_descriptor = pso_data.layout.uses_push_descriptor;
         if let Some(&pipe) = self.gfx_pipelines.get(&key) {
-            return Ok((pipe, pipe_layout, set_layout, binding_defs));
+            return Ok((
+                pipe,
+                pipe_layout,
+                set_layout,
+                binding_defs,
+                uses_push_descriptor,
+            ));
         }
         let mut vb_strides = BTreeMap::new();
         for &(slot, stride) in eff_strides {
@@ -924,7 +932,13 @@ impl D3d12VkExecutor {
             st.pipelines_compiled += 1;
         }
         self.gfx_pipelines.insert(key, pipeline);
-        Ok((pipeline, pipe_layout, set_layout, binding_defs))
+        Ok((
+            pipeline,
+            pipe_layout,
+            set_layout,
+            binding_defs,
+            uses_push_descriptor,
+        ))
     }
 
     #[cfg(test)]

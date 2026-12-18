@@ -753,8 +753,11 @@ impl D3d12VkExecutor {
         for s in &spec.shaders {
             merged_bindings.extend_from_slice(&s.bindings);
         }
-        let layout =
-            self.build_layout_for_bindings(&merged_bindings, VK_SHADER_STAGE_ALL_RT_KHR)?;
+        let layout = self.build_layout_for_bindings_opt(
+            &merged_bindings,
+            VK_SHADER_STAGE_ALL_RT_KHR,
+            false,
+        )?;
 
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
@@ -1036,6 +1039,7 @@ impl D3d12VkExecutor {
             owns_memory: true,
             size_bytes: size,
             host_visible: true,
+            mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
         });

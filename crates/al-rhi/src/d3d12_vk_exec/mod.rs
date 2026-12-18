@@ -14,6 +14,7 @@ mod indirect;
 mod memory;
 mod mesh;
 mod pipelines;
+mod profile;
 mod rt;
 mod submit;
 pub mod timestamps;
@@ -63,7 +64,9 @@ use ffi::{
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 };
-use memory::{ExecMemSlab, GpuBufferRes, GpuHeapRes, GpuImageRes, SparseImageState};
+use memory::{
+    ExecMemSlab, GpuBufferRes, GpuHeapRes, GpuImageRes, InlineUboChunk, SparseImageState,
+};
 use pipelines::{CachedComputePipe, CachedGraphicsPsoData, ExecGfxPsoCompiler, GfxPipelineKey};
 use submit::{DeferredQueueOp, PendingTimelineSubmit};
 use timestamps::GpuQueryHeapRes;
@@ -121,6 +124,8 @@ pub struct D3d12VkExecutor {
     gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
     cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
     inline_ubo_bufs: Vec<GpuBufferRes>,
+    inline_ubo_active_chunks: Vec<InlineUboChunk>,
+    inline_ubo_free_chunks: Vec<InlineUboChunk>,
     dummy_buf: Option<GpuBufferRes>,
     dummy_tex: Option<GpuImageRes>,
     dummy_storage_tex: Option<GpuImageRes>,
@@ -137,6 +142,7 @@ pub struct D3d12VkExecutor {
     prewarm_consumed: BTreeSet<PipelineKey>,
     pipelines_compiled_since_flush: usize,
     start_instant: Instant,
+    profiler: Option<profile::RhiProfiler>,
 }
 
 // SAFETY: Managed strictly behind `Mutex` in `D3D12ComBridge`.
@@ -240,6 +246,7 @@ impl D3d12VkExecutor {
             stats.pso_prewarm_manifest_entries = manifest.entries().len() as u64;
         }
 
+        let profiler = profile::RhiProfiler::from_env(vk_dev.adapter_info().timestamp_period_ns());
         let mut exec = Self {
             vk_dev,
             fns,
@@ -271,6 +278,8 @@ impl D3d12VkExecutor {
             gfx_pipelines: BTreeMap::new(),
             cmp_pipelines: BTreeMap::new(),
             inline_ubo_bufs: Vec::new(),
+            inline_ubo_active_chunks: Vec::new(),
+            inline_ubo_free_chunks: Vec::new(),
             dummy_buf: None,
             dummy_tex: None,
             dummy_storage_tex: None,
@@ -287,6 +296,7 @@ impl D3d12VkExecutor {
             prewarm_consumed: BTreeSet::new(),
             pipelines_compiled_since_flush: 0,
             start_instant: Instant::now(),
+            profiler,
         };
         exec.init_fallbacks()?;
         Ok(exec)
@@ -485,9 +495,11 @@ impl D3d12VkExecutor {
                         cmd: acq_cmd,
                         desc_pool: VK_NULL_HANDLE,
                         inline_ubos: Vec::new(),
+                        inline_ubo_chunks: Vec::new(),
                         wait_fences: Vec::new(),
                         extra_wait_sems: wait_sems,
                         signal_fences: Vec::new(),
+                        prof_query: None,
                     })?;
                 }
             }
@@ -582,7 +594,16 @@ impl D3d12VkExecutor {
         recorder: Option<&FlightRecorder>,
     ) -> Result<D3d12ExecBatchResult, AlError> {
         let t0 = Instant::now();
+        let prof_on = self.profiler.is_some();
+        if let Some(prof) = self.profiler.as_mut() {
+            let slot = submit::queue_kind_slot(queue_kind).min(2);
+            prof.counters.batches_direct_compute_copy[slot] += 1;
+        }
+        let t_ret0 = if prof_on { Some(Instant::now()) } else { None };
         self.retire_completed_submissions();
+        if let (Some(t), Some(prof)) = (t_ret0, self.profiler.as_mut()) {
+            prof.counters.cpu_retire_ns += t.elapsed().as_nanos() as u64;
+        }
         let mut batch_uav_ids = Vec::<u64>::new();
         for cmd in commands {
             match cmd {
@@ -642,25 +663,45 @@ impl D3d12VkExecutor {
                 _ => {}
             }
         }
+        let t_res0 = if prof_on { Some(Instant::now()) } else { None };
         for res in resources {
             self.ensure_resource(res)?;
         }
+        if let (Some(t), Some(prof)) = (t_res0, self.profiler.as_mut()) {
+            prof.counters.cpu_ensure_resources_ns += t.elapsed().as_nanos() as u64;
+        }
+        let t_uav0 = if prof_on { Some(Instant::now()) } else { None };
         for id in batch_uav_ids {
             if self.images.get(&id).is_some_and(|i| !i.has_storage_usage) {
                 self.promote_image_to_storage_usage(id)?;
             }
         }
+        if let (Some(t), Some(prof)) = (t_uav0, self.profiler.as_mut()) {
+            prof.counters.cpu_uav_promote_ns += t.elapsed().as_nanos() as u64;
+        }
         if !upload_data.is_empty() {
+            let t_uw0 = if prof_on { Some(Instant::now()) } else { None };
             self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
+            if let (Some(t), Some(prof)) = (t_uw0, self.profiler.as_mut()) {
+                prof.counters.cpu_upload_wait_ns += t.elapsed().as_nanos() as u64;
+            }
+            let t_uc0 = if prof_on { Some(Instant::now()) } else { None };
             for &(res_id, bytes) in upload_data {
                 self.upload_bytes_to_buffer(res_id, bytes)?;
             }
+            if let (Some(t), Some(prof)) = (t_uc0, self.profiler.as_mut()) {
+                prof.counters.cpu_upload_copy_ns += t.elapsed().as_nanos() as u64;
+            }
         }
+        let t_pso0 = if prof_on { Some(Instant::now()) } else { None };
         for p in gfx_psos {
             self.ensure_graphics_pso_data(p)?;
         }
         for p in cmp_psos {
             self.ensure_compute_pso(p)?;
+        }
+        if let (Some(t), Some(prof)) = (t_pso0, self.profiler.as_mut()) {
+            prof.counters.cpu_ensure_psos_ns += t.elapsed().as_nanos() as u64;
         }
 
         let mut budget = BatchDescriptorPoolBudget::default();
@@ -682,10 +723,12 @@ impl D3d12VkExecutor {
                     pso_id, bindings, ..
                 } => {
                     if let Some(pso) = self.gfx_pso_data.get(pso_id) {
-                        budget.add_layout(
-                            pso.layout.descriptor_counts,
-                            pso.layout.uses_update_after_bind,
-                        );
+                        if !pso.layout.uses_push_descriptor {
+                            budget.add_layout(
+                                pso.layout.descriptor_counts,
+                                pso.layout.uses_update_after_bind,
+                            );
+                        }
                     } else {
                         budget.add_fallback_slots(bindings);
                     }
@@ -697,10 +740,12 @@ impl D3d12VkExecutor {
                     pso_id, bindings, ..
                 } => {
                     if let Some(cp) = self.cmp_pipelines.get(pso_id) {
-                        budget.add_layout(
-                            cp.layout.descriptor_counts,
-                            cp.layout.uses_update_after_bind,
-                        );
+                        if !cp.layout.uses_push_descriptor {
+                            budget.add_layout(
+                                cp.layout.descriptor_counts,
+                                cp.layout.uses_update_after_bind,
+                            );
+                        }
                     } else {
                         budget.add_fallback_slots(bindings);
                     }
@@ -709,10 +754,12 @@ impl D3d12VkExecutor {
                     pso_id, bindings, ..
                 } => {
                     if let Some(rp) = self.rt_pipelines.get(pso_id) {
-                        budget.add_layout(
-                            rp.layout.descriptor_counts,
-                            rp.layout.uses_update_after_bind,
-                        );
+                        if !rp.layout.uses_push_descriptor {
+                            budget.add_layout(
+                                rp.layout.descriptor_counts,
+                                rp.layout.uses_update_after_bind,
+                            );
+                        }
                     } else {
                         budget.add_fallback_slots(bindings);
                     }
@@ -720,72 +767,78 @@ impl D3d12VkExecutor {
                 _ => {}
             }
         }
-        let mut pool_sizes = vec![
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                descriptor_count: budget.ubo_cnt.max(16),
-            },
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: budget.ssbo_cnt.max(16),
-            },
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: budget.img_cnt.max(16),
-            },
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: budget.samp_cnt.max(16),
-            },
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                descriptor_count: budget.storage_img_cnt.max(16),
-            },
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
-                descriptor_count: budget.utb_cnt.max(8),
-            },
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-                descriptor_count: budget.stb_cnt.max(8),
-            },
-        ];
-        if self.vk_dev.adapter_info().ray_tracing_supported {
-            pool_sizes.push(VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-                descriptor_count: budget.as_cnt.max(4),
-            });
-        }
-        let dp_ci = VkDescriptorPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: if budget.needs_update_after_bind
-                && self.vk_dev.adapter_info().capabilities.descriptor_indexing
-                && self.vk_dev.adapter_info().capabilities.update_after_bind
-            {
-                VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
-            } else {
-                0
-            },
-            max_sets: budget.set_count.max(1).saturating_add(4),
-            pool_size_count: pool_sizes.len() as u32,
-            p_pool_sizes: pool_sizes.as_ptr(),
-        };
+        let t_dp0 = if prof_on { Some(Instant::now()) } else { None };
         let mut batch_pool: VkDescriptorPool = VK_NULL_HANDLE;
-        if unsafe {
-            (self.fns.create_descriptor_pool)(
-                self.vk_dev.vk_device(),
-                &dp_ci,
-                ptr::null(),
-                &mut batch_pool,
-            )
-        } != VK_SUCCESS
-        {
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::d3d12_vk_exec",
-                "vkCreateDescriptorPool failed",
-            ));
+        if budget.set_count > 0 {
+            let mut pool_sizes = vec![
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    descriptor_count: budget.ubo_cnt.max(16),
+                },
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: budget.ssbo_cnt.max(16),
+                },
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    descriptor_count: budget.img_cnt.max(16),
+                },
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_SAMPLER,
+                    descriptor_count: budget.samp_cnt.max(16),
+                },
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    descriptor_count: budget.storage_img_cnt.max(16),
+                },
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                    descriptor_count: budget.utb_cnt.max(8),
+                },
+                VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                    descriptor_count: budget.stb_cnt.max(8),
+                },
+            ];
+            if self.vk_dev.adapter_info().ray_tracing_supported {
+                pool_sizes.push(VkDescriptorPoolSize {
+                    ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                    descriptor_count: budget.as_cnt.max(4),
+                });
+            }
+            let dp_ci = VkDescriptorPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: if budget.needs_update_after_bind
+                    && self.vk_dev.adapter_info().capabilities.descriptor_indexing
+                    && self.vk_dev.adapter_info().capabilities.update_after_bind
+                {
+                    VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
+                } else {
+                    0
+                },
+                max_sets: budget.set_count.max(1).saturating_add(4),
+                pool_size_count: pool_sizes.len() as u32,
+                p_pool_sizes: pool_sizes.as_ptr(),
+            };
+            if unsafe {
+                (self.fns.create_descriptor_pool)(
+                    self.vk_dev.vk_device(),
+                    &dp_ci,
+                    ptr::null(),
+                    &mut batch_pool,
+                )
+            } != VK_SUCCESS
+            {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::d3d12_vk_exec",
+                    "vkCreateDescriptorPool failed",
+                ));
+            }
+        }
+        if let (Some(t), Some(prof)) = (t_dp0, self.profiler.as_mut()) {
+            prof.counters.cpu_desc_pool_create_ns += t.elapsed().as_nanos() as u64;
         }
 
         let exec_result = self.record_and_submit(
@@ -813,7 +866,11 @@ impl D3d12VkExecutor {
         };
 
         if sync_wait || !readback_targets.is_empty() || !pending_queries.is_empty() {
+            let t_sw0 = if prof_on { Some(Instant::now()) } else { None };
             self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
+            if let (Some(t), Some(prof)) = (t_sw0, self.profiler.as_mut()) {
+                prof.counters.cpu_sync_wait_ns += t.elapsed().as_nanos() as u64;
+            }
         }
 
         let resolved_queries = if pending_queries.is_empty() {
@@ -822,13 +879,21 @@ impl D3d12VkExecutor {
             self.resolve_pending_queries(&pending_queries)?
         };
 
+        let t_rb0 = if prof_on { Some(Instant::now()) } else { None };
         let mut readback_buffers = Vec::with_capacity(readback_targets.len());
         for &(res_id, len) in readback_targets {
             let bytes = self.readback_buffer_bytes(res_id, len)?;
             readback_buffers.push((res_id, bytes));
         }
+        if let (Some(t), Some(prof)) = (t_rb0, self.profiler.as_mut()) {
+            prof.counters.cpu_readback_ns += t.elapsed().as_nanos() as u64;
+        }
 
-        let exec_time_us = t0.elapsed().as_micros() as u64;
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        if let Some(prof) = self.profiler.as_mut() {
+            prof.counters.cpu_execute_batch_total_ns += elapsed_ns;
+        }
+        let exec_time_us = elapsed_ns / 1000;
         if let Some(rec) = recorder {
             let mut fields = BTreeMap::new();
             fields.insert("draws".to_owned(), TelemetryValue::U64(draw_calls as u64));
@@ -869,6 +934,9 @@ impl D3d12VkExecutor {
 impl Drop for D3d12VkExecutor {
     fn drop(&mut self) {
         let _ = self.wait_all_pending_submissions();
+        if let Some(prof) = self.profiler.take() {
+            prof.flush();
+        }
         let manifest_path = self
             .disk_cache
             .prewarm_manifest_path(&self.pipeline_cache_key);
@@ -900,8 +968,25 @@ impl Drop for D3d12VkExecutor {
                 for b in sub.inline_ubos {
                     (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                     if b.owns_memory {
+                        if b.mapped_addr != 0 {
+                            (dfns.unmap_memory)(dev, b.memory);
+                        }
                         (dfns.free_memory)(dev, b.memory, ptr::null());
                     }
+                }
+                for chunk in sub.inline_ubo_chunks {
+                    if chunk.mapped_addr != 0 {
+                        (dfns.unmap_memory)(dev, chunk.memory);
+                    }
+                    (dfns.destroy_buffer)(dev, chunk.buffer, ptr::null());
+                    (dfns.free_memory)(dev, chunk.memory, ptr::null());
+                }
+                if let Some(pq) = sub.prof_query {
+                    profile::RhiProfiler::destroy_pending_only(
+                        dev,
+                        self.fns.destroy_query_pool,
+                        pq,
+                    );
                 }
             }
             for sub in self.deferred_shared_submits.drain(..) {
@@ -912,8 +997,25 @@ impl Drop for D3d12VkExecutor {
                 for b in sub.inline_ubos {
                     (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                     if b.owns_memory {
+                        if b.mapped_addr != 0 {
+                            (dfns.unmap_memory)(dev, b.memory);
+                        }
                         (dfns.free_memory)(dev, b.memory, ptr::null());
                     }
+                }
+                for chunk in sub.inline_ubo_chunks {
+                    if chunk.mapped_addr != 0 {
+                        (dfns.unmap_memory)(dev, chunk.memory);
+                    }
+                    (dfns.destroy_buffer)(dev, chunk.buffer, ptr::null());
+                    (dfns.free_memory)(dev, chunk.memory, ptr::null());
+                }
+                if let Some(pq) = sub.prof_query {
+                    profile::RhiProfiler::destroy_pending_only(
+                        dev,
+                        self.fns.destroy_query_pool,
+                        pq,
+                    );
                 }
             }
             for &pkey in &self.prewarm_submitted {
@@ -993,9 +1095,26 @@ impl Drop for D3d12VkExecutor {
                 (dfns.destroy_buffer)(dev, db.buffer, ptr::null());
                 (dfns.free_memory)(dev, db.memory, ptr::null());
             }
+            for chunk in self.inline_ubo_active_chunks.drain(..) {
+                if chunk.mapped_addr != 0 {
+                    (dfns.unmap_memory)(dev, chunk.memory);
+                }
+                (dfns.destroy_buffer)(dev, chunk.buffer, ptr::null());
+                (dfns.free_memory)(dev, chunk.memory, ptr::null());
+            }
+            for chunk in self.inline_ubo_free_chunks.drain(..) {
+                if chunk.mapped_addr != 0 {
+                    (dfns.unmap_memory)(dev, chunk.memory);
+                }
+                (dfns.destroy_buffer)(dev, chunk.buffer, ptr::null());
+                (dfns.free_memory)(dev, chunk.memory, ptr::null());
+            }
             for b in self.buffers.values() {
                 (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                 if b.owns_memory {
+                    if b.mapped_addr != 0 {
+                        (dfns.unmap_memory)(dev, b.memory);
+                    }
                     (dfns.free_memory)(dev, b.memory, ptr::null());
                 }
             }
@@ -1009,6 +1128,9 @@ impl Drop for D3d12VkExecutor {
                 }
             }
             for h in self.heaps.values() {
+                if h.mapped_addr != 0 {
+                    (dfns.unmap_memory)(dev, h.memory);
+                }
                 (dfns.free_memory)(dev, h.memory, ptr::null());
             }
             for slab in self.mem_slabs.values() {

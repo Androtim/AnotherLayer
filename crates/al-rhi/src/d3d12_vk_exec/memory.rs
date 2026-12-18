@@ -52,8 +52,17 @@ pub(super) struct GpuBufferRes {
     pub owns_memory: bool,
     pub size_bytes: u64,
     pub host_visible: bool,
+    pub mapped_addr: usize,
     pub pending_write_stage2: u64,
     pub pending_write_access2: u64,
+}
+
+pub(super) struct InlineUboChunk {
+    pub buffer: VkBuffer,
+    pub memory: VkDeviceMemory,
+    pub size_bytes: u64,
+    pub mapped_addr: usize,
+    pub used_bytes: u64,
 }
 
 /// Allocated raw Vulkan image and geometry/memory requirements before binding backing storage.
@@ -207,28 +216,7 @@ pub(super) fn compute_image_create_spec(
     if effective_depth {
         usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     } else {
-        if params.is_rtv
-            || is_msaa
-            || (!is_sparse
-                && matches!(
-                    vk_format,
-                    9 | 16
-                        | 37
-                        | 43
-                        | 44
-                        | 50
-                        | 64
-                        | 70
-                        | 76
-                        | 77
-                        | 83
-                        | 97
-                        | 100
-                        | 103
-                        | 109
-                        | 122
-                ))
-        {
+        if params.is_rtv || is_msaa {
             usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
         if params.is_uav && !is_sparse && !is_msaa && supports_storage_tiling {
@@ -247,7 +235,7 @@ pub(super) fn compute_image_create_spec(
     let mut is_mutable = false;
     let mut format_list = None;
     if !is_sparse && !effective_depth {
-        if is_typeless || paired_formats.is_some() {
+        if is_typeless || (params.is_rtv && paired_formats.is_some()) {
             eff_create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             is_mutable = true;
             if is_typeless || has_storage_usage {
@@ -293,6 +281,7 @@ pub(super) struct GpuHeapRes {
     pub size_bytes: u64,
     pub memory_type_index: u32,
     pub host_visible: bool,
+    pub mapped_addr: usize,
 }
 
 pub(super) struct ExecMemSlab {
@@ -840,6 +829,15 @@ impl D3d12VkExecutor {
                 format!("vkAllocateMemory(heap) failed: {res}"),
             ));
         }
+        let mut mapped_addr = 0usize;
+        if spec.host_visible {
+            let mut mapped: *mut c_void = ptr::null_mut();
+            if unsafe { (dfns.map_memory)(dev, memory, 0, alloc_size, 0, &mut mapped) }
+                == VK_SUCCESS
+            {
+                mapped_addr = mapped as usize;
+            }
+        }
         self.heaps.insert(
             spec.id,
             GpuHeapRes {
@@ -847,6 +845,7 @@ impl D3d12VkExecutor {
                 size_bytes: alloc_size,
                 memory_type_index,
                 host_visible: spec.host_visible,
+                mapped_addr,
             },
         );
         Ok(())
@@ -887,6 +886,9 @@ impl D3d12VkExecutor {
                 }
             }
             unsafe {
+                if h.mapped_addr != 0 {
+                    (dfns.unmap_memory)(dev, h.memory);
+                }
                 (dfns.free_memory)(dev, h.memory, ptr::null());
             }
         }
@@ -1059,6 +1061,9 @@ impl D3d12VkExecutor {
             unsafe {
                 (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                 if b.owns_memory {
+                    if b.mapped_addr != 0 {
+                        (dfns.unmap_memory)(dev, b.memory);
+                    }
                     (dfns.free_memory)(dev, b.memory, ptr::null());
                 }
             }
@@ -1221,6 +1226,7 @@ impl D3d12VkExecutor {
                 owns_memory: false,
                 size_bytes: sz,
                 host_visible: false,
+                mapped_addr: 0,
                 pending_write_stage2: 0,
                 pending_write_access2: 0,
             },
@@ -1958,6 +1964,17 @@ impl D3d12VkExecutor {
                     } == VK_SUCCESS
                 {
                     self.placed_bound_count += 1;
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.images_created += 1;
+                        if alloc.is_mutable {
+                            prof.counters.images_mutable += 1;
+                        }
+                        if alloc.is_exclusive {
+                            prof.counters.images_exclusive += 1;
+                        } else {
+                            prof.counters.images_concurrent += 1;
+                        }
+                    }
                     self.images.insert(
                         res_id,
                         GpuImageRes {
@@ -2035,6 +2052,17 @@ impl D3d12VkExecutor {
                 "vkBindImageMemory failed",
             ));
         }
+        if let Some(prof) = self.profiler.as_mut() {
+            prof.counters.images_created += 1;
+            if alloc.is_mutable {
+                prof.counters.images_mutable += 1;
+            }
+            if alloc.is_exclusive {
+                prof.counters.images_exclusive += 1;
+            } else {
+                prof.counters.images_concurrent += 1;
+            }
+        }
         self.images.insert(
             res_id,
             GpuImageRes {
@@ -2096,6 +2124,11 @@ impl D3d12VkExecutor {
                             } == VK_SUCCESS
                         {
                             host_visible = heap.host_visible;
+                            let mapped_addr = if heap.mapped_addr != 0 {
+                                heap.mapped_addr + heap_offset as usize
+                            } else {
+                                0
+                            };
                             self.placed_bound_count += 1;
                             self.buffers.insert(
                                 spec.id,
@@ -2106,6 +2139,7 @@ impl D3d12VkExecutor {
                                     owns_memory: false,
                                     size_bytes: alloc_bytes,
                                     host_visible,
+                                    mapped_addr,
                                     pending_write_stage2: 0,
                                     pending_write_access2: 0,
                                 },
@@ -2192,6 +2226,17 @@ impl D3d12VkExecutor {
                         "vkBindBufferMemory failed",
                     ));
                 }
+                let mut mapped_addr = 0usize;
+                if owns_memory && host_visible {
+                    let dfns = self.vk_dev.device_fns();
+                    let dev = self.vk_dev.vk_device();
+                    let mut mapped: *mut c_void = ptr::null_mut();
+                    if unsafe { (dfns.map_memory)(dev, memory, 0, alloc_bytes, 0, &mut mapped) }
+                        == VK_SUCCESS
+                    {
+                        mapped_addr = mapped as usize;
+                    }
+                }
                 self.buffers.insert(
                     spec.id,
                     GpuBufferRes {
@@ -2201,6 +2246,7 @@ impl D3d12VkExecutor {
                         owns_memory,
                         size_bytes: alloc_bytes,
                         host_visible,
+                        mapped_addr,
                         pending_write_stage2: 0,
                         pending_write_access2: 0,
                     },
@@ -2262,53 +2308,6 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
-    fn create_cached_image_view(
-        &self,
-        img: &mut GpuImageRes,
-        key: ImageViewKey,
-    ) -> Result<VkImageView, AlError> {
-        if let Some(&v) = img.views.get(&key) {
-            return Ok(v);
-        }
-        let ci = VkImageViewCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            image: img.image,
-            view_type: key.view_type,
-            format: key.vk_format,
-            components: key.components,
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask: key.aspect_mask,
-                base_mip_level: key.base_mip,
-                level_count: key.level_count,
-                base_array_layer: key.base_layer,
-                layer_count: key.layer_count,
-            },
-        };
-        let mut view: VkImageView = VK_NULL_HANDLE;
-        let res = unsafe {
-            (self.vk_dev.device_fns().create_image_view)(
-                self.vk_dev.vk_device(),
-                &ci,
-                ptr::null(),
-                &mut view,
-            )
-        };
-        if res != VK_SUCCESS {
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::d3d12_vk_exec",
-                format!(
-                    "vkCreateImageView failed ({res}): fmt={} img_fmt={} view_type={} swizzle={:?}",
-                    key.vk_format, img.vk_format, key.view_type, key.components
-                ),
-            ));
-        }
-        img.views.insert(key, view);
-        Ok(view)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn get_or_create_aspect_layered_view(
         &self,
@@ -2321,56 +2320,17 @@ impl D3d12VkExecutor {
         is_3d_view: bool,
         aspect_override: Option<VkFlags>,
     ) -> Result<VkImageView, AlError> {
-        let base = base_mip.min(img.mip_levels.saturating_sub(1));
-        let max_avail = img.mip_levels.saturating_sub(base).max(1);
-        let levels = if level_count == 0 || level_count == u32::MAX {
-            max_avail
-        } else {
-            level_count.min(max_avail)
-        };
-        let aspect = aspect_override.unwrap_or_else(|| {
-            super::barriers::image_barrier_aspect_mask(img.is_depth, img.vk_format)
-        });
-        let (view_type, base_layer, layer_count) =
-            if is_3d_view && img.image_type == VK_IMAGE_TYPE_3D {
-                (VK_IMAGE_VIEW_TYPE_3D, 0, 1)
-            } else {
-                let max_layers = if img.image_type == VK_IMAGE_TYPE_3D {
-                    (img.depth >> base).max(1)
-                } else {
-                    img.array_layers.max(1)
-                };
-                let bl = first_array_slice.min(max_layers - 1);
-                let avail = max_layers - bl;
-                let lc = if array_size == 0 || array_size == u32::MAX {
-                    avail
-                } else {
-                    array_size.min(avail).max(1)
-                };
-                let vt = if img.image_type == VK_IMAGE_TYPE_1D {
-                    if is_array_view || lc > 1 {
-                        VK_IMAGE_VIEW_TYPE_1D_ARRAY
-                    } else {
-                        VK_IMAGE_VIEW_TYPE_1D
-                    }
-                } else if is_array_view || lc > 1 {
-                    VK_IMAGE_VIEW_TYPE_2D_ARRAY
-                } else {
-                    VK_IMAGE_VIEW_TYPE_2D_VAL
-                };
-                (vt, bl, lc)
-            };
-        let key = ImageViewKey {
-            view_type,
-            vk_format: img.vk_format,
-            components: [0, 0, 0, 0],
-            aspect_mask: aspect,
-            base_mip: base,
-            level_count: levels,
-            base_layer,
-            layer_count,
-        };
-        self.create_cached_image_view(img, key)
+        get_or_create_aspect_layered_view_with_dev(
+            &self.vk_dev,
+            img,
+            base_mip,
+            level_count,
+            first_array_slice,
+            array_size,
+            is_array_view,
+            is_3d_view,
+            aspect_override,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2426,11 +2386,13 @@ impl D3d12VkExecutor {
         is_3d_view: bool,
         aspect_override: Option<VkFlags>,
     ) -> Result<VkImageView, AlError> {
-        let mut img = self.images.remove(&res_id).ok_or_else(|| {
+        let vk_dev = &self.vk_dev;
+        let img = self.images.get_mut(&res_id).ok_or_else(|| {
             AlError::invalid_input("rhi::d3d12_vk_exec", format!("missing image {res_id}"))
         })?;
-        let out = self.get_or_create_aspect_layered_view(
-            &mut img,
+        get_or_create_aspect_layered_view_with_dev(
+            vk_dev,
+            img,
             base_mip,
             level_count,
             first_array_slice,
@@ -2438,9 +2400,7 @@ impl D3d12VkExecutor {
             is_array_view,
             is_3d_view,
             aspect_override,
-        );
-        self.images.insert(res_id, img);
-        out
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2478,7 +2438,8 @@ impl D3d12VkExecutor {
         first_array_slice: u32,
         array_size: u32,
     ) -> Result<VkImageView, AlError> {
-        let mut img = self.images.remove(&res_id).ok_or_else(|| {
+        let vk_dev = &self.vk_dev;
+        let img = self.images.get_mut(&res_id).ok_or_else(|| {
             AlError::invalid_input("rhi::d3d12_vk_exec", format!("missing image {res_id}"))
         })?;
         let base = most_detailed_mip.min(img.mip_levels.saturating_sub(1));
@@ -2575,9 +2536,7 @@ impl D3d12VkExecutor {
             base_layer,
             layer_count,
         };
-        let out = self.create_cached_image_view(&mut img, key);
-        self.images.insert(res_id, img);
-        out
+        create_cached_image_view_with_dev(vk_dev, img, key)
     }
 
     pub(super) fn upload_bytes_to_buffer(&self, res_id: u64, data: &[u8]) -> Result<(), AlError> {
@@ -2598,6 +2557,16 @@ impl D3d12VkExecutor {
         }
         let copy_len = data.len().min((buf.size_bytes - offset) as usize);
         if copy_len == 0 {
+            return Ok(());
+        }
+        if buf.mapped_addr != 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    (buf.mapped_addr as *mut u8).add(offset as usize),
+                    copy_len,
+                );
+            }
             return Ok(());
         }
         let dfns = self.vk_dev.device_fns();
@@ -2654,6 +2623,17 @@ impl D3d12VkExecutor {
             return Ok(Vec::new());
         }
         if buf.host_visible {
+            if buf.mapped_addr != 0 {
+                let mut out = vec![0u8; read_len];
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        (buf.mapped_addr as *const u8).add(off as usize),
+                        out.as_mut_ptr(),
+                        read_len,
+                    );
+                }
+                return Ok(out);
+            }
             return self.map_and_read_memory(buf.memory, buf.memory_offset + off, read_len);
         }
         let src_buf = buf.buffer;
@@ -2775,27 +2755,95 @@ impl D3d12VkExecutor {
             owns_memory: true,
             size_bytes: alloc_bytes,
             host_visible: true,
+            mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
         });
         Ok(buf)
     }
 
-    pub(super) fn alloc_inline_ubo(&mut self, words: &[u32]) -> Result<VkBuffer, AlError> {
-        let needed = (words.len() * 4).max(256) as u64;
-        self.alloc_transient_host_buffer(
-            needed,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            "inline_ubo",
-            |dst| {
-                if !words.is_empty() {
-                    let src_bytes = unsafe {
-                        std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4)
-                    };
-                    dst[..src_bytes.len()].copy_from_slice(src_bytes);
+    pub(super) fn alloc_inline_ubo_slice(
+        &mut self,
+        words: &[u32],
+    ) -> Result<(VkBuffer, u64, u64), AlError> {
+        if let Some(prof) = self.profiler.as_mut() {
+            prof.counters.inline_ubo_allocs += 1;
+        }
+        const CHUNK_BYTES: u64 = 1024 * 1024;
+        let align = self
+            .vk_dev
+            .adapter_info()
+            .min_uniform_buffer_offset_alignment
+            .max(256);
+        let raw_bytes = (words.len() * 4).max(256) as u64;
+        let aligned_bytes = raw_bytes.next_multiple_of(align);
+
+        if let Some(chunk) = self.inline_ubo_active_chunks.last_mut() {
+            if chunk.used_bytes + aligned_bytes <= chunk.size_bytes {
+                let offset = chunk.used_bytes;
+                chunk.used_bytes += aligned_bytes;
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(
+                        (chunk.mapped_addr as *mut u8).add(offset as usize),
+                        raw_bytes as usize,
+                    );
+                    write_inline_ubo_words(dst, words);
                 }
-            },
-        )
+                return Ok((chunk.buffer, offset, raw_bytes));
+            }
+        }
+
+        let reuse_idx = self
+            .inline_ubo_free_chunks
+            .iter()
+            .position(|c| c.size_bytes >= aligned_bytes);
+        let mut chunk = if let Some(idx) = reuse_idx {
+            let mut c = self.inline_ubo_free_chunks.swap_remove(idx);
+            c.used_bytes = 0;
+            c
+        } else {
+            let chunk_size = aligned_bytes.max(CHUNK_BYTES);
+            let props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            let (buf, mem) = self.vk_dev.create_buffer_with_memory(
+                chunk_size,
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                props,
+                props,
+            )?;
+            let dfns = self.vk_dev.device_fns();
+            let dev = self.vk_dev.vk_device();
+            let mut mapped: *mut c_void = ptr::null_mut();
+            let map_res = unsafe { (dfns.map_memory)(dev, mem, 0, chunk_size, 0, &mut mapped) };
+            if map_res != VK_SUCCESS {
+                unsafe {
+                    (dfns.destroy_buffer)(dev, buf, ptr::null());
+                    (dfns.free_memory)(dev, mem, ptr::null());
+                }
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::d3d12_vk_exec",
+                    format!("vkMapMemory(inline_ubo_chunk) failed: {map_res}"),
+                ));
+            }
+            InlineUboChunk {
+                buffer: buf,
+                memory: mem,
+                size_bytes: chunk_size,
+                mapped_addr: mapped as usize,
+                used_bytes: 0,
+            }
+        };
+
+        let offset = 0u64;
+        chunk.used_bytes = aligned_bytes;
+        unsafe {
+            let dst =
+                std::slice::from_raw_parts_mut(chunk.mapped_addr as *mut u8, raw_bytes as usize);
+            write_inline_ubo_words(dst, words);
+        }
+        let buffer = chunk.buffer;
+        self.inline_ubo_active_chunks.push(chunk);
+        Ok((buffer, offset, raw_bytes))
     }
 
     pub(super) fn alloc_staging_fill_buffer(
@@ -2823,6 +2871,18 @@ impl D3d12VkExecutor {
         )
     }
 
+    pub(super) fn destroy_inline_ubo_chunk(&self, chunk: InlineUboChunk) {
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        unsafe {
+            if chunk.mapped_addr != 0 {
+                (dfns.unmap_memory)(dev, chunk.memory);
+            }
+            (dfns.destroy_buffer)(dev, chunk.buffer, ptr::null());
+            (dfns.free_memory)(dev, chunk.memory, ptr::null());
+        }
+    }
+
     pub(super) fn clear_inline_ubos(&mut self) {
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
@@ -2830,9 +2890,20 @@ impl D3d12VkExecutor {
             unsafe {
                 (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                 if b.owns_memory {
+                    if b.mapped_addr != 0 {
+                        (dfns.unmap_memory)(dev, b.memory);
+                    }
                     (dfns.free_memory)(dev, b.memory, ptr::null());
                 }
             }
+        }
+        let active = std::mem::take(&mut self.inline_ubo_active_chunks);
+        for chunk in active {
+            self.destroy_inline_ubo_chunk(chunk);
+        }
+        let free = std::mem::take(&mut self.inline_ubo_free_chunks);
+        for chunk in free {
+            self.destroy_inline_ubo_chunk(chunk);
         }
     }
 
@@ -2845,6 +2916,122 @@ impl D3d12VkExecutor {
         self.ensure_resource(spec)?;
         self.upload_bytes_to_buffer(spec.id, bytes)
     }
+}
+
+fn write_inline_ubo_words(dst: &mut [u8], words: &[u32]) {
+    let byte_len = (words.len() * 4).min(dst.len());
+    if byte_len > 0 {
+        let src_bytes =
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), byte_len) };
+        dst[..byte_len].copy_from_slice(src_bytes);
+    }
+    if byte_len < dst.len() {
+        dst[byte_len..].fill(0);
+    }
+}
+
+fn create_cached_image_view_with_dev(
+    vk_dev: &crate::vulkan::VulkanDevice,
+    img: &mut GpuImageRes,
+    key: ImageViewKey,
+) -> Result<VkImageView, AlError> {
+    if let Some(&v) = img.views.get(&key) {
+        return Ok(v);
+    }
+    let ci = VkImageViewCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        image: img.image,
+        view_type: key.view_type,
+        format: key.vk_format,
+        components: key.components,
+        subresource_range: VkImageSubresourceRange {
+            aspect_mask: key.aspect_mask,
+            base_mip_level: key.base_mip,
+            level_count: key.level_count,
+            base_array_layer: key.base_layer,
+            layer_count: key.layer_count,
+        },
+    };
+    let mut view: VkImageView = VK_NULL_HANDLE;
+    let res = unsafe {
+        (vk_dev.device_fns().create_image_view)(vk_dev.vk_device(), &ci, ptr::null(), &mut view)
+    };
+    if res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::d3d12_vk_exec",
+            format!(
+                "vkCreateImageView failed ({res}): fmt={} img_fmt={} view_type={} swizzle={:?}",
+                key.vk_format, img.vk_format, key.view_type, key.components
+            ),
+        ));
+    }
+    img.views.insert(key, view);
+    Ok(view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_create_aspect_layered_view_with_dev(
+    vk_dev: &crate::vulkan::VulkanDevice,
+    img: &mut GpuImageRes,
+    base_mip: u32,
+    level_count: u32,
+    first_array_slice: u32,
+    array_size: u32,
+    is_array_view: bool,
+    is_3d_view: bool,
+    aspect_override: Option<VkFlags>,
+) -> Result<VkImageView, AlError> {
+    let base = base_mip.min(img.mip_levels.saturating_sub(1));
+    let max_avail = img.mip_levels.saturating_sub(base).max(1);
+    let levels = if level_count == 0 || level_count == u32::MAX {
+        max_avail
+    } else {
+        level_count.min(max_avail)
+    };
+    let aspect = aspect_override
+        .unwrap_or_else(|| super::barriers::image_barrier_aspect_mask(img.is_depth, img.vk_format));
+    let (view_type, base_layer, layer_count) = if is_3d_view && img.image_type == VK_IMAGE_TYPE_3D {
+        (VK_IMAGE_VIEW_TYPE_3D, 0, 1)
+    } else {
+        let max_layers = if img.image_type == VK_IMAGE_TYPE_3D {
+            (img.depth >> base).max(1)
+        } else {
+            img.array_layers.max(1)
+        };
+        let bl = first_array_slice.min(max_layers - 1);
+        let avail = max_layers - bl;
+        let lc = if array_size == 0 || array_size == u32::MAX {
+            avail
+        } else {
+            array_size.min(avail).max(1)
+        };
+        let vt = if img.image_type == VK_IMAGE_TYPE_1D {
+            if is_array_view || lc > 1 {
+                VK_IMAGE_VIEW_TYPE_1D_ARRAY
+            } else {
+                VK_IMAGE_VIEW_TYPE_1D
+            }
+        } else if is_array_view || lc > 1 {
+            VK_IMAGE_VIEW_TYPE_2D_ARRAY
+        } else {
+            VK_IMAGE_VIEW_TYPE_2D_VAL
+        };
+        (vt, bl, lc)
+    };
+    let key = ImageViewKey {
+        view_type,
+        vk_format: img.vk_format,
+        components: [0, 0, 0, 0],
+        aspect_mask: aspect,
+        base_mip: base,
+        level_count: levels,
+        base_layer,
+        layer_count,
+    };
+    create_cached_image_view_with_dev(vk_dev, img, key)
 }
 
 #[cfg(test)]
