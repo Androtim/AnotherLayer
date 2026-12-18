@@ -14,6 +14,80 @@ pub const ZIGZAG_4X4: [usize; 16] = [
     7, 11, 14, 15, //
 ];
 
+/// 8x8 frame zig-zag scan order mapping scan index `0..64` to row-major `(y * 8 + x)`.
+/// ITU-T H.264 Table 8-14.
+pub const ZIGZAG_8X8: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, //
+    17, 24, 32, 25, 18, 11, 4, 5, //
+    12, 19, 26, 33, 40, 48, 41, 34, //
+    27, 20, 13, 6, 7, 14, 21, 28, //
+    35, 42, 49, 56, 57, 50, 43, 36, //
+    29, 22, 15, 23, 30, 37, 44, 51, //
+    58, 59, 52, 45, 38, 31, 39, 46, //
+    53, 60, 61, 54, 47, 55, 62, 63, //
+];
+
+/// Default 4x4 Intra scaling list in zig-zag scan order (ITU-T H.264 Table 7-3).
+pub const DEFAULT_4X4_INTRA: [u8; 16] = [
+    6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
+];
+
+/// Default 4x4 Inter scaling list in zig-zag scan order (ITU-T H.264 Table 7-3).
+pub const DEFAULT_4X4_INTER: [u8; 16] = [
+    10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34,
+];
+
+/// Default 8x8 Intra scaling list in zig-zag scan order (ITU-T H.264 Table 7-4).
+pub const DEFAULT_8X8_INTRA: [u8; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, //
+    16, 16, 18, 18, 18, 18, 18, 23, //
+    23, 23, 23, 23, 23, 25, 25, 25, //
+    25, 25, 25, 25, 27, 27, 27, 27, //
+    27, 27, 27, 27, 29, 29, 29, 29, //
+    29, 29, 29, 31, 31, 31, 31, 31, //
+    31, 33, 33, 33, 33, 33, 36, 36, //
+    36, 36, 38, 38, 38, 40, 40, 42, //
+];
+
+/// Default 8x8 Inter scaling list in zig-zag scan order (ITU-T H.264 Table 7-4).
+pub const DEFAULT_8X8_INTER: [u8; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, //
+    17, 17, 19, 19, 19, 19, 19, 21, //
+    21, 21, 21, 21, 21, 22, 22, 22, //
+    22, 22, 22, 22, 24, 24, 24, 24, //
+    24, 24, 24, 24, 25, 25, 25, 25, //
+    25, 25, 25, 27, 27, 27, 27, 27, //
+    27, 28, 28, 28, 28, 28, 30, 30, //
+    30, 30, 32, 32, 32, 33, 33, 35, //
+];
+
+/// 4x4 normalization adjustment factors `v[m][class]` (ITU-T H.264 eq. 8-321).
+pub const NORM_ADJUST_4X4: [[i32; 3]; 6] = [
+    [10, 13, 16],
+    [11, 14, 18],
+    [13, 16, 20],
+    [14, 18, 23],
+    [16, 20, 25],
+    [18, 23, 29],
+];
+
+/// 8x8 normalization adjustment factors `v[m][class]` (ITU-T H.264 eq. 8-324).
+/// Class mapping:
+/// - 0: `(i % 4, j % 4) == (0, 0)`
+/// - 1: `(i % 2, j % 2) == (1, 1)`
+/// - 2: `(i % 4, j % 4) == (2, 2)`
+/// - 3: `(i % 4, j % 4)` is `(0, 1)`/`(0, 3)`/`(1, 0)`/`(3, 0)` etc. (eq. 8-323)
+/// - 4: `(i % 4, j % 4)` is `(0, 2)` or `(2, 0)`
+/// - 5: otherwise
+pub const NORM_ADJUST_8X8: [[i32; 6]; 6] = [
+    [20, 18, 32, 19, 25, 24],
+    [22, 19, 35, 21, 28, 26],
+    [26, 23, 42, 24, 33, 31],
+    [28, 25, 45, 26, 35, 33],
+    [32, 28, 51, 30, 40, 38],
+    [36, 32, 58, 34, 46, 43],
+];
+
 /// Intra 4x4 `coded_block_pattern` mapping from `me(v)` `codeNum` (`0..48`).
 /// ITU-T H.264 Table 9-4 (`Intra_4x4`).
 pub const CBP_INTRA_4X4: [u8; 48] = [
@@ -34,22 +108,6 @@ pub const CBP_INTER: [u8; 48] = [
 /// ITU-T H.264 Table 8-15.
 pub const CHROMA_QP_TABLE: [u8; 22] = [
     29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
-];
-
-/// Default 4x4 dequantization matrix factors `normAdjust4x4(m, i, j) * 16`
-/// indexed by `[qp % 6][class]`, where:
-/// - class 0: `i % 2 == 0 && j % 2 == 0`
-/// - class 1: `i % 2 != j % 2`
-/// - class 2: `i % 2 == 1 && j % 2 == 1`
-///
-/// Derived from ITU-T H.264 Section 8.5.9 (`v(m, i, j) * 16`).
-pub const LEVEL_SCALE_4X4: [[i32; 3]; 6] = [
-    [10 * 16, 13 * 16, 16 * 16],
-    [11 * 16, 14 * 16, 18 * 16],
-    [13 * 16, 16 * 16, 20 * 16],
-    [14 * 16, 18 * 16, 23 * 16],
-    [16 * 16, 20 * 16, 25 * 16],
-    [18 * 16, 23 * 16, 29 * 16],
 ];
 
 /// Deblocking filter `alpha(indexA)` threshold table.

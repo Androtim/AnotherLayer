@@ -5,7 +5,7 @@
 //! only (zero external crates). Normative constant tables (Tables 9-12..9-23,
 //! 9-44, and 9-45) cross-checked against BSD-2-Clause OpenH264.
 
-use super::tables::ZIGZAG_4X4;
+use super::tables::{ZIGZAG_4X4, ZIGZAG_8X8};
 use crate::mfplat_com::MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 
 // Generated normative ITU-T H.264 CABAC constant tables (Tables 9-12..9-23, 9-44, 9-45).
@@ -397,6 +397,76 @@ const SIG_BASE: [usize; 5] = [105, 120, 134, 149, 152];
 const LAST_BASE: [usize; 5] = [166, 181, 195, 210, 213];
 const ABS_BASE: [usize; 5] = [227, 237, 247, 257, 266];
 
+/// Base `ctxIdx` for High Profile 8x8 transform syntax elements (`399..=435`).
+pub const CTX_8X8_BASE: usize = 399;
+/// Number of progressive-frame High Profile 8x8 context models (`ctxIdx` `399..=435`).
+pub const NUM_CABAC_CTX_8X8: usize = 37;
+
+/// Normative `(m, n)` context initialization pairs for `ctxIdx` `399..=435`.
+/// Model index: `0` = I-slice, `1` = `cabac_init_idc 0`, `2` = `cabac_init_idc 1`, `3` = `cabac_init_idc 2`.
+/// Extracted directly from ITU-T Rec. H.264 (11/2007) Tables 9-16 and 9-24.
+pub const CTX_INIT_MN_8X8: [[(i8, i8); 4]; NUM_CABAC_CTX_8X8] = [
+    // transform_size_8x8_flag (399..=401, Table 9-16)
+    [(31, 21), (12, 40), (25, 32), (21, 33)], // 399
+    [(31, 31), (11, 51), (21, 49), (19, 50)], // 400
+    [(25, 50), (14, 59), (21, 54), (17, 61)], // 401
+    // significant_coeff_flag for 8x8 frame blocks (402..=416, Table 9-24)
+    [(-17, 120), (-4, 79), (-5, 85), (-3, 78)],   // 402
+    [(-20, 112), (-7, 71), (-6, 81), (-8, 74)],   // 403
+    [(-18, 114), (-5, 69), (-10, 77), (-9, 72)],  // 404
+    [(-11, 85), (-9, 70), (-7, 81), (-10, 72)],   // 405
+    [(-15, 92), (-8, 66), (-17, 80), (-18, 75)],  // 406
+    [(-14, 89), (-10, 68), (-18, 73), (-12, 71)], // 407
+    [(-26, 71), (-19, 73), (-4, 74), (-11, 63)],  // 408
+    [(-15, 81), (-12, 69), (-10, 83), (-5, 70)],  // 409
+    [(-14, 80), (-16, 70), (-9, 71), (-17, 75)],  // 410
+    [(0, 68), (-15, 67), (-9, 67), (-14, 72)],    // 411
+    [(-14, 70), (-20, 62), (-1, 61), (-16, 67)],  // 412
+    [(-24, 56), (-19, 70), (-8, 66), (-8, 53)],   // 413
+    [(-23, 68), (-16, 66), (-14, 66), (-14, 59)], // 414
+    [(-24, 50), (-22, 65), (0, 59), (-9, 52)],    // 415
+    [(-11, 74), (-20, 63), (2, 59), (-11, 68)],   // 416
+    // last_significant_coeff_flag for 8x8 blocks (417..=425, Table 9-24)
+    [(23, -13), (9, -2), (17, -10), (9, -2)],    // 417
+    [(26, -13), (26, -9), (32, -13), (30, -10)], // 418
+    [(40, -15), (33, -9), (42, -9), (31, -4)],   // 419
+    [(49, -14), (39, -7), (49, -5), (33, -1)],   // 420
+    [(44, 3), (41, -2), (53, 0), (33, 7)],       // 421
+    [(45, 6), (45, 3), (64, 3), (31, 12)],       // 422
+    [(44, 34), (49, 9), (68, 10), (37, 23)],     // 423
+    [(33, 54), (45, 27), (66, 27), (31, 38)],    // 424
+    [(19, 82), (36, 59), (47, 57), (20, 64)],    // 425
+    // coeff_abs_level_minus1 for 8x8 blocks (426..=435, Table 9-24)
+    [(-3, 75), (-6, 66), (-5, 71), (-9, 71)],   // 426
+    [(-1, 23), (-7, 35), (0, 24), (-7, 37)],    // 427
+    [(1, 34), (-7, 42), (-1, 36), (-8, 44)],    // 428
+    [(1, 43), (-8, 45), (-2, 42), (-11, 49)],   // 429
+    [(0, 54), (-5, 48), (-2, 52), (-10, 56)],   // 430
+    [(-2, 55), (-12, 56), (-9, 57), (-12, 59)], // 431
+    [(0, 61), (-6, 60), (-6, 63), (-8, 63)],    // 432
+    [(1, 64), (-5, 62), (-4, 65), (-9, 67)],    // 433
+    [(0, 68), (-8, 66), (-4, 67), (-6, 68)],    // 434
+    [(-9, 92), (-8, 76), (-7, 82), (-10, 79)],  // 435
+];
+
+/// Mapping of `levelListIdx` (`0..63`) to `ctxIdxInc` for `significant_coeff_flag`
+/// in frame-coded 8x8 blocks (ITU-T Rec. H.264 Table 9-43, `ctxBlockCat == 5`).
+pub const SIG_8X8_FRAME_CTX_INC: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, // 0..15
+    4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7, // 16..31
+    7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, // 32..47
+    12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10, 12, // 48..62
+];
+
+/// Mapping of `levelListIdx` (`0..63`) to `ctxIdxInc` for `last_significant_coeff_flag`
+/// in 8x8 blocks (ITU-T Rec. H.264 Table 9-43, `ctxBlockCat == 5`).
+pub const LAST_8X8_CTX_INC: [u8; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0..15
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 16..31
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, // 32..47
+    5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, // 48..62
+];
+
 /// A single adaptive CABAC probability context (`pStateIdx`, `valMPS`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CabacContext {
@@ -412,10 +482,12 @@ pub struct CabacDecoder<'a> {
     cod_i_range: u32,
     cod_i_offset: u32,
     ctxs: [CabacContext; NUM_CABAC_CTX],
+    ctxs_8x8: [CabacContext; NUM_CABAC_CTX_8X8],
 }
 
 impl<'a> CabacDecoder<'a> {
-    /// Initializes the CABAC engine and all 276 progressive frame context models
+    /// Initializes the CABAC engine and all progressive frame context models
+    /// (`0..=275` plus High Profile 8x8 contexts `399..=435`)
     /// starting immediately after byte-aligning `start_bit_pos` in the slice RBSP.
     pub fn new(
         data: &'a [u8],
@@ -437,17 +509,29 @@ impl<'a> CabacDecoder<'a> {
             (usize::from(cabac_init_idc).min(2)) + 1
         };
 
-        let mut ctxs = [CabacContext::default(); NUM_CABAC_CTX];
-        for (idx, ctx) in ctxs.iter_mut().enumerate() {
-            let (m, n) = CTX_INIT_MN[idx][model];
+        let init_ctx = |(m, n): (i8, i8)| -> CabacContext {
             let pre = (((i32::from(m) * qp) >> 4) + i32::from(n)).clamp(1, 126);
             if pre <= 63 {
-                ctx.state = (63 - pre) as u8;
-                ctx.mps = 0;
+                CabacContext {
+                    state: (63 - pre) as u8,
+                    mps: 0,
+                }
             } else {
-                ctx.state = (pre - 64) as u8;
-                ctx.mps = 1;
+                CabacContext {
+                    state: (pre - 64) as u8,
+                    mps: 1,
+                }
             }
+        };
+
+        let mut ctxs = [CabacContext::default(); NUM_CABAC_CTX];
+        for (idx, ctx) in ctxs.iter_mut().enumerate() {
+            *ctx = init_ctx(CTX_INIT_MN[idx][model]);
+        }
+
+        let mut ctxs_8x8 = [CabacContext::default(); NUM_CABAC_CTX_8X8];
+        for (idx, ctx) in ctxs_8x8.iter_mut().enumerate() {
+            *ctx = init_ctx(CTX_INIT_MN_8X8[idx][model]);
         }
 
         let mut dec = Self {
@@ -457,6 +541,7 @@ impl<'a> CabacDecoder<'a> {
             cod_i_range: 510,
             cod_i_offset: 0,
             ctxs,
+            ctxs_8x8,
         };
         dec.load_initial_offset()?;
         Ok(dec)
@@ -501,7 +586,11 @@ impl<'a> CabacDecoder<'a> {
     #[inline]
     pub fn decode_decision(&mut self, ctx_idx: usize) -> Result<u8, i32> {
         let q_range_idx = ((self.cod_i_range >> 6) & 3) as usize;
-        let ctx = &mut self.ctxs[ctx_idx];
+        let ctx = if ctx_idx >= CTX_8X8_BASE {
+            &mut self.ctxs_8x8[ctx_idx - CTX_8X8_BASE]
+        } else {
+            &mut self.ctxs[ctx_idx]
+        };
         let state = (ctx.state & 63) as usize;
         let range_lps = u32::from(RANGE_TAB_LPS[state][q_range_idx]);
         self.cod_i_range = self.cod_i_range.saturating_sub(range_lps);
@@ -885,6 +974,106 @@ impl<'a> CabacDecoder<'a> {
         }
         let inc1 = usize::from(cond_a_eq2) + 2 * usize::from(cond_b_eq2);
         Ok(1 + self.decode_decision(81 + inc1)?)
+    }
+
+    /// `transform_size_8x8_flag` (`ctxIdxOffset = 399`, ITU-T H.264 9.3.3.1.1.10).
+    #[inline]
+    pub fn decode_transform_size_8x8_flag(
+        &mut self,
+        cond_a: bool,
+        cond_b: bool,
+    ) -> Result<bool, i32> {
+        let inc = usize::from(cond_a) + usize::from(cond_b);
+        Ok(self.decode_decision(CTX_8X8_BASE + inc)? != 0)
+    }
+
+    /// Decodes a single progressive-frame 8x8 luma residual block (`ctxBlockCat = 5`,
+    /// ITU-T H.264 7.3.5.3.3 & 9.3.3.1.3 & Table 9-43).
+    /// Note: 8x8 blocks have no `coded_block_flag`; presence is signaled by `cbp_luma`.
+    /// Returns `total_coeff` (`1..=64`).
+    pub fn decode_residual_block_8x8(&mut self, coeffs: &mut [i32; 64]) -> Result<u8, i32> {
+        let mut sig_indices = [0u8; 64];
+        let mut sig_count = 0usize;
+        let mut found_last = false;
+        for i in 0..63usize {
+            let sig_ctx = 402 + usize::from(SIG_8X8_FRAME_CTX_INC[i]);
+            if self.decode_decision(sig_ctx)? != 0 {
+                sig_indices[sig_count] = i as u8;
+                sig_count += 1;
+                let last_ctx = 417 + usize::from(LAST_8X8_CTX_INC[i]);
+                if self.decode_decision(last_ctx)? != 0 {
+                    found_last = true;
+                    break;
+                }
+            }
+        }
+        if !found_last {
+            sig_indices[sig_count] = 63;
+            sig_count += 1;
+        }
+
+        let abs_base = 426usize;
+        let mut num_eq1 = 0usize;
+        let mut num_gt1 = 0usize;
+        for k in (0..sig_count).rev() {
+            let scan_pos = usize::from(sig_indices[k]);
+            let inc0 = if num_gt1 != 0 {
+                0
+            } else {
+                (1 + num_eq1).min(4)
+            };
+            let abs_minus1 = if self.decode_decision(abs_base + inc0)? == 0 {
+                0u32
+            } else {
+                let inc_gt1 = 5 + num_gt1.min(4);
+                let mut prefix = 1u32;
+                while prefix < 14 {
+                    if self.decode_decision(abs_base + inc_gt1)? == 0 {
+                        break;
+                    }
+                    prefix += 1;
+                }
+                if prefix == 14 {
+                    let mut exp = 0u32;
+                    while self.decode_bypass()? != 0 {
+                        prefix = prefix
+                            .checked_add(1u32 << exp)
+                            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                        exp += 1;
+                        if exp > 20 {
+                            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                        }
+                    }
+                    let mut suffix = 0u32;
+                    for _ in 0..exp {
+                        suffix = (suffix << 1) | u32::from(self.decode_bypass()?);
+                    }
+                    prefix
+                        .checked_add(suffix)
+                        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
+                } else {
+                    prefix
+                }
+            };
+            let sign = self.decode_bypass()?;
+            let mag = i32::try_from(
+                abs_minus1
+                    .checked_add(1)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?,
+            )
+            .map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let level = if sign != 0 { -mag } else { mag };
+
+            if abs_minus1 == 0 {
+                num_eq1 += 1;
+            } else {
+                num_gt1 += 1;
+            }
+
+            coeffs[ZIGZAG_8X8[scan_pos]] = level;
+        }
+
+        Ok(sig_count as u8)
     }
 
     /// Decodes a single progressive-frame residual block (`residual_block_cabac`,
