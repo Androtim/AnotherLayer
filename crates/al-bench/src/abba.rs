@@ -5,12 +5,15 @@
 //! noise-aware verdict (`SignificantGain`, `SignificantRegression`, `NoisyInconclusive`), and
 //! exports sanitized `OrviaKnowledge v0.1` benchmark records.
 
-use crate::{assert_valid_orvia_knowledge_json, escape_json};
+use crate::{assert_valid_orvia_knowledge_json, escape_json, finite_or_zero};
 use al_core::AlError;
 use std::fmt::Write as _;
 
 /// Minimum number of paired `A-B-B-A` blocks required for valid statistical evaluation.
 pub const MIN_ABBA_PAIRS: usize = 3;
+
+/// Safety cap on `pairs_n` to prevent unbounded allocation in [`run_abba_benchmark`].
+pub const MAX_ABBA_PAIRS: usize = 1_000_000;
 
 /// Configuration for a paired `A-B-B-A` benchmark comparison.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,11 +51,11 @@ impl Default for AbbaConfig {
 impl AbbaConfig {
     /// Validates `N >= 3` and finite threshold parameters.
     pub fn validate(&self) -> Result<(), AlError> {
-        if self.pairs_n < MIN_ABBA_PAIRS {
+        if self.pairs_n < MIN_ABBA_PAIRS || self.pairs_n > MAX_ABBA_PAIRS {
             return Err(AlError::invalid_input(
                 "al-bench::abba",
                 format!(
-                    "paired ABBA requires pairs_n >= {MIN_ABBA_PAIRS}, got {}",
+                    "paired ABBA requires {MIN_ABBA_PAIRS} <= pairs_n <= {MAX_ABBA_PAIRS}, got {}",
                     self.pairs_n
                 ),
             ));
@@ -93,16 +96,16 @@ pub struct AbbaPairObservation {
 }
 
 impl AbbaPairObservation {
-    /// Per-pair mean of `A` runs (`(a1 + a2) / 2`).
+    /// Per-pair mean of `A` runs (`(a1 + a2) / 2`) without intermediate sum overflow.
     #[must_use]
     pub fn pair_a_mean(&self) -> f64 {
-        0.5 * (self.a1 + self.a2)
+        safe_midpoint(self.a1, self.a2)
     }
 
-    /// Per-pair mean of `B` runs (`(b1 + b2) / 2`).
+    /// Per-pair mean of `B` runs (`(b1 + b2) / 2`) without intermediate sum overflow.
     #[must_use]
     pub fn pair_b_mean(&self) -> f64 {
-        0.5 * (self.b1 + self.b2)
+        safe_midpoint(self.b1, self.b2)
     }
 
     /// Per-pair delta `B - A`.
@@ -189,12 +192,12 @@ impl AbbaReport {
             self.config.label_b,
             self.config.metric_name,
             hardware_label,
-            self.baseline_a.median,
-            self.candidate_b.median,
+            finite_or_zero(self.baseline_a.median),
+            finite_or_zero(self.candidate_b.median),
             self.config.metric_unit,
-            self.relative_delta_pct,
-            self.baseline_a.iqr,
-            self.candidate_b.iqr,
+            finite_or_zero(self.relative_delta_pct),
+            finite_or_zero(self.baseline_a.iqr),
+            finite_or_zero(self.candidate_b.iqr),
             self.verdict.as_str()
         );
 
@@ -286,9 +289,10 @@ impl AbbaReport {
         out.push_str("  \"metrics\": [\n");
         for (idx, (name, m_unit, val)) in metrics.iter().enumerate() {
             let comma = if idx + 1 < metrics.len() { "," } else { "" };
+            let clean_val = finite_or_zero(*val);
             let _ = writeln!(
                 out,
-                "    {{ \"name\": \"{name}\", \"unit\": \"{m_unit}\", \"value\": {val:.6} }}{comma}"
+                "    {{ \"name\": \"{name}\", \"unit\": \"{m_unit}\", \"value\": {clean_val:.6} }}{comma}"
             );
         }
         out.push_str("  ],\n");
@@ -382,6 +386,18 @@ pub fn evaluate_abba_pairs(
     };
 
     let (paired_diff_median, _q1, _q3, paired_diff_iqr) = exact_median_and_quartiles(&pair_diffs);
+    if !median_delta.is_finite()
+        || !relative_delta_pct.is_finite()
+        || !paired_diff_median.is_finite()
+        || !paired_diff_iqr.is_finite()
+        || !baseline_a.iqr.is_finite()
+        || !candidate_b.iqr.is_finite()
+    {
+        return Err(AlError::invalid_input(
+            "al-bench::abba",
+            "ABBA comparison derived statistics overflow f64",
+        ));
+    }
 
     let positive_diffs = pair_diffs.iter().filter(|&&d| d > 0.0).count();
     let negative_diffs = pair_diffs.iter().filter(|&&d| d < 0.0).count();
@@ -433,15 +449,14 @@ fn compute_group_stats(values: &[f64], lower_is_better: bool) -> AbbaGroupStats 
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
-    let sum: f64 = sorted.iter().sum();
-    let mean = sum / (n as f64);
+    let mean = safe_mean(&sorted);
     let (median, q1, q3, iqr) = exact_median_and_quartiles(&sorted);
 
-    let tail_count = ((n as f64) * 0.01).ceil().max(1.0) as usize;
+    let tail_count = (((n as f64) * 0.01).ceil().max(1.0) as usize).clamp(1, n);
     let one_percent_low = if lower_is_better {
-        sorted[n - tail_count..].iter().sum::<f64>() / (tail_count as f64)
+        safe_mean(&sorted[n - tail_count..])
     } else {
-        sorted[..tail_count].iter().sum::<f64>() / (tail_count as f64)
+        safe_mean(&sorted[..tail_count])
     };
 
     AbbaGroupStats {
@@ -455,6 +470,27 @@ fn compute_group_stats(values: &[f64], lower_is_better: bool) -> AbbaGroupStats 
         max: sorted[n - 1],
         one_percent_low,
     }
+}
+
+fn safe_midpoint(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if sum.is_finite() {
+        0.5 * sum
+    } else {
+        0.5 * a + 0.5 * b
+    }
+}
+
+fn safe_mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let max_abs = values.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return 0.0;
+    }
+    let scaled_sum: f64 = values.iter().map(|&x| x / max_abs).sum();
+    (scaled_sum / (values.len() as f64)) * max_abs
 }
 
 /// Computes exact `(median, q1, q3, iqr)` using Tukey hinges (median of lower/upper halves).
@@ -490,7 +526,7 @@ fn exact_median_sorted(sorted: &[f64]) -> f64 {
     if n % 2 == 1 {
         sorted[n / 2]
     } else {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+        safe_midpoint(sorted[n / 2 - 1], sorted[n / 2])
     }
 }
 

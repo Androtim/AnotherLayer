@@ -3839,4 +3839,152 @@ mod tests {
             vec!["--empty", "", "--next", "", "--flag=a b"]
         );
     }
+
+    #[test]
+    fn al_run_cli_and_guest_args_fuzz_hardening_under_one_second() {
+        let start = std::time::Instant::now();
+        let mut seed = 0x0151_A1B0_C2D3_E4F5u64;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        // 1. Fuzz split_guest_args with adversarial quotes, backslash runs, UTF-8, NULs, and whitespace.
+        let arg_frags = [
+            "\"",
+            "'",
+            "\\",
+            "\\\\",
+            "\\\"",
+            "\\'",
+            " ",
+            "\t",
+            "\r",
+            "\n",
+            "\u{00A0}",
+            "--flag=",
+            "C:\\Users\\Alice\\",
+            "🦀",
+            "\0",
+            "arg",
+        ];
+        for i in 0..2000 {
+            let count = 1 + (next_u64() as usize % 16);
+            let mut raw = String::new();
+            for _ in 0..count {
+                if (next_u64() & 3) == 0 {
+                    raw.push(((next_u64() & 0x7F) as u8) as char);
+                } else {
+                    raw.push_str(arg_frags[next_u64() as usize % arg_frags.len()]);
+                }
+            }
+            if i == 0 {
+                raw = "\\".repeat(4096);
+            }
+            let tokens = split_guest_args(&raw);
+            let total_bytes: usize = tokens.iter().map(String::len).sum();
+            assert!(total_bytes <= raw.len());
+        }
+
+        // Targeted unclosed-quote & trailing-backslash edge cases.
+        assert_eq!(split_guest_args(r#""unclosed arg"#), vec!["unclosed arg"]);
+        assert_eq!(
+            split_guest_args(r"'unclosed single"),
+            vec!["unclosed single"]
+        );
+        assert_eq!(split_guest_args(r"trailing\"), vec![r"trailing\"]);
+        assert_eq!(split_guest_args(r#"\\\""#), vec![r#"\""#]);
+        assert_eq!(split_guest_args(r"\\\'"), vec![r"\'"]);
+
+        // 2. Fuzz parse_cli_with_host_options_from across valid/invalid flag permutations.
+        let cli_tokens = [
+            "--help",
+            "-h",
+            "--doctor",
+            "--compat-report",
+            "--demo-window",
+            "--quick-test",
+            "--full-test",
+            "--self-test",
+            "--inspect",
+            "--exec",
+            "--inspect-only",
+            "--guest-args",
+            "--host-dx",
+            "--max-frames",
+            "--demo-frames",
+            "--width",
+            "--height",
+            "--present-mode",
+            "--fps",
+            "--capture",
+            "--out",
+            "--png",
+            "--json",
+            "--no-gpu",
+            "--no-save",
+            "--enable-plugins",
+            "--plugins-dir",
+            "--prewarm-manifest",
+            "--prewarm-info",
+            "0",
+            "4294967296",
+            "-1",
+            "fifo",
+            "invalid_mode",
+            "app.exe",
+            "C:\\Users\\Alice\\file.json",
+            "-badpath",
+            "",
+        ];
+        for _ in 0..1000 {
+            let argc = next_u64() as usize % 8;
+            let mut argv = Vec::with_capacity(argc);
+            for _ in 0..argc {
+                argv.push(cli_tokens[next_u64() as usize % cli_tokens.len()]);
+            }
+            let _ = parse_cli_with_host_options_from(&argv);
+        }
+
+        // 3. Fuzz extract_json_field_raw, format_soak_markdown_section, escape_json_str, and path scrubbing.
+        let json_frags = [
+            "{",
+            "}",
+            ":",
+            ",",
+            "\"",
+            "recovery_cycles_completed",
+            "small_tex_saved_alignment_bytes",
+            "1e500",
+            "NaN",
+            "🦀",
+            "\n",
+            "\\",
+        ];
+        for _ in 0..600 {
+            let count = 1 + (next_u64() as usize % 12);
+            let mut s = String::new();
+            for _ in 0..count {
+                s.push_str(json_frags[next_u64() as usize % json_frags.len()]);
+            }
+            let _ = extract_json_field_raw(&s, "recovery_cycles_completed");
+            let _ = format_soak_markdown_section(&s, Some("reports/soak.json"));
+            let esc = escape_json_str(&s);
+            assert!(!esc.contains('\n'));
+            let rel = format_report_relative_path_with_base(
+                Path::new(&s),
+                Some(Path::new("/home/tester/AnotherLayer")),
+            );
+            assert!(!rel.contains('\\'));
+        }
+
+        assert!(
+            start.elapsed().as_secs_f64() < 1.0,
+            "al_run_cli_and_guest_args_fuzz_hardening exceeded 1.0s: {:?}",
+            start.elapsed()
+        );
+    }
 }

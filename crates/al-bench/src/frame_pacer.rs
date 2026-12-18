@@ -45,10 +45,15 @@ impl FramePaceTarget {
         }
     }
 
-    /// Returns the exact target frame period in nanoseconds (`1_000_000_000 / fps`).
+    /// Returns the exact target frame period in nanoseconds (`1_000_000_000 / fps`, clamped >= 1).
     #[must_use]
     pub const fn frame_period_ns(self) -> u64 {
-        1_000_000_000u64 / (self.target_fps() as u64)
+        let period = 1_000_000_000u64 / (self.target_fps() as u64);
+        if period == 0 {
+            1
+        } else {
+            period
+        }
     }
 
     /// Returns the target frame `Duration`.

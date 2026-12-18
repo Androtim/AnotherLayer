@@ -53,20 +53,24 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
     }
 
     let n = frame_times_ms.len();
-    let sum: f64 = frame_times_ms.iter().sum();
-    let mean_frame_ms = sum / (n as f64);
+    let max_val = frame_times_ms.iter().copied().fold(0.0_f64, f64::max);
+    let mean_frame_ms = safe_positive_mean(frame_times_ms);
     let mean_fps = 1000.0 / mean_frame_ms;
 
-    let variance = frame_times_ms
+    let scaled_variance = frame_times_ms
         .iter()
         .map(|&x| {
-            let d = x - mean_frame_ms;
+            let d = (x - mean_frame_ms) / max_val;
             d * d
         })
         .sum::<f64>()
         / (n as f64);
-    let std_dev_ms = variance.sqrt();
-    let stability_score = (1.0 - (std_dev_ms / mean_frame_ms)).clamp(0.0, 1.0);
+    let std_dev_ms = scaled_variance.sqrt() * max_val;
+    let stability_score = if mean_frame_ms > 0.0 && std_dev_ms.is_finite() {
+        (1.0 - (std_dev_ms / mean_frame_ms)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     let mut sorted = frame_times_ms.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -77,13 +81,23 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
     let p95_frame_ms = percentile_nearest_rank(&sorted, 0.95);
     let p99_frame_ms = percentile_nearest_rank(&sorted, 0.99);
 
-    let one_pct_count = ((n as f64) * 0.01).ceil().max(1.0) as usize;
-    let point_one_pct_count = ((n as f64) * 0.001).ceil().max(1.0) as usize;
+    let one_pct_count = (((n as f64) * 0.01).ceil().max(1.0) as usize).clamp(1, n);
+    let point_one_pct_count = (((n as f64) * 0.001).ceil().max(1.0) as usize).clamp(1, n);
 
-    let worst_1pct_mean_ms =
-        sorted[n - one_pct_count..].iter().sum::<f64>() / (one_pct_count as f64);
-    let worst_0_1pct_mean_ms =
-        sorted[n - point_one_pct_count..].iter().sum::<f64>() / (point_one_pct_count as f64);
+    let worst_1pct_mean_ms = safe_positive_mean(&sorted[n - one_pct_count..]);
+    let worst_0_1pct_mean_ms = safe_positive_mean(&sorted[n - point_one_pct_count..]);
+    let one_percent_low_fps = 1000.0 / worst_1pct_mean_ms;
+    let point_one_percent_low_fps = 1000.0 / worst_0_1pct_mean_ms;
+
+    if !mean_fps.is_finite()
+        || !one_percent_low_fps.is_finite()
+        || !point_one_percent_low_fps.is_finite()
+    {
+        return Err(AlError::invalid_input(
+            "al-bench",
+            "frame_times_ms contains duration too small for finite FPS calculation",
+        ));
+    }
 
     Ok(FrameStats {
         sample_count: n,
@@ -92,13 +106,39 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
         p50_frame_ms,
         p95_frame_ms,
         p99_frame_ms,
-        one_percent_low_fps: 1000.0 / worst_1pct_mean_ms,
-        point_one_percent_low_fps: 1000.0 / worst_0_1pct_mean_ms,
+        one_percent_low_fps,
+        point_one_percent_low_fps,
         min_frame_ms,
         max_frame_ms,
         std_dev_ms,
         stability_score,
     })
+}
+
+fn safe_positive_mean(values: &[f64]) -> f64 {
+    let max_val = values.iter().copied().fold(0.0_f64, f64::max);
+    if max_val <= 0.0 || !max_val.is_finite() {
+        return 0.0;
+    }
+    let scaled_sum: f64 = values.iter().map(|&x| x / max_val).sum();
+    (scaled_sum / (values.len() as f64)) * max_val
+}
+
+pub(crate) fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() && value != 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn write_json_f64(out: &mut String, value: f64) {
+    let clean = finite_or_zero(value);
+    if clean == 0.0 || (clean.abs() >= 1e-4 && clean.abs() < 1e15) {
+        let _ = write!(out, "{clean:.6}");
+    } else {
+        let _ = write!(out, "{clean:e}");
+    }
 }
 
 fn percentile_nearest_rank(sorted: &[f64], quantile: f64) -> f64 {
@@ -158,6 +198,11 @@ impl BenchmarkReport {
             ));
         }
 
+        let qpc_utc_drift_ms = if qpc_utc_drift_ms == 0.0 {
+            0.0
+        } else {
+            qpc_utc_drift_ms
+        };
         let stats = compute_frame_stats(frame_times_ms)?;
         Ok(Self {
             schema_version: SCHEMA_VERSION,
@@ -186,28 +231,32 @@ impl BenchmarkReport {
         let _ = write!(out, "\"height\":{},", self.height);
         let _ = write!(out, "\"rt_enabled\":{},", self.rt_enabled);
         let _ = write!(out, "\"rows_lost\":{},", self.rows_lost);
-        let _ = write!(out, "\"qpc_utc_drift_ms\":{:.6},", self.qpc_utc_drift_ms);
-        out.push_str("\"stats\":{");
+        out.push_str("\"qpc_utc_drift_ms\":");
+        write_json_f64(&mut out, self.qpc_utc_drift_ms);
+        out.push_str(",\"stats\":{");
         let _ = write!(out, "\"sample_count\":{},", self.stats.sample_count);
-        let _ = write!(out, "\"mean_frame_ms\":{:.6},", self.stats.mean_frame_ms);
-        let _ = write!(out, "\"mean_fps\":{:.6},", self.stats.mean_fps);
-        let _ = write!(out, "\"p50_frame_ms\":{:.6},", self.stats.p50_frame_ms);
-        let _ = write!(out, "\"p95_frame_ms\":{:.6},", self.stats.p95_frame_ms);
-        let _ = write!(out, "\"p99_frame_ms\":{:.6},", self.stats.p99_frame_ms);
-        let _ = write!(
-            out,
-            "\"one_percent_low_fps\":{:.6},",
-            self.stats.one_percent_low_fps
-        );
-        let _ = write!(
-            out,
-            "\"point_one_percent_low_fps\":{:.6},",
-            self.stats.point_one_percent_low_fps
-        );
-        let _ = write!(out, "\"min_frame_ms\":{:.6},", self.stats.min_frame_ms);
-        let _ = write!(out, "\"max_frame_ms\":{:.6},", self.stats.max_frame_ms);
-        let _ = write!(out, "\"std_dev_ms\":{:.6},", self.stats.std_dev_ms);
-        let _ = write!(out, "\"stability_score\":{:.6}", self.stats.stability_score);
+        out.push_str("\"mean_frame_ms\":");
+        write_json_f64(&mut out, self.stats.mean_frame_ms);
+        out.push_str(",\"mean_fps\":");
+        write_json_f64(&mut out, self.stats.mean_fps);
+        out.push_str(",\"p50_frame_ms\":");
+        write_json_f64(&mut out, self.stats.p50_frame_ms);
+        out.push_str(",\"p95_frame_ms\":");
+        write_json_f64(&mut out, self.stats.p95_frame_ms);
+        out.push_str(",\"p99_frame_ms\":");
+        write_json_f64(&mut out, self.stats.p99_frame_ms);
+        out.push_str(",\"one_percent_low_fps\":");
+        write_json_f64(&mut out, self.stats.one_percent_low_fps);
+        out.push_str(",\"point_one_percent_low_fps\":");
+        write_json_f64(&mut out, self.stats.point_one_percent_low_fps);
+        out.push_str(",\"min_frame_ms\":");
+        write_json_f64(&mut out, self.stats.min_frame_ms);
+        out.push_str(",\"max_frame_ms\":");
+        write_json_f64(&mut out, self.stats.max_frame_ms);
+        out.push_str(",\"std_dev_ms\":");
+        write_json_f64(&mut out, self.stats.std_dev_ms);
+        out.push_str(",\"stability_score\":");
+        write_json_f64(&mut out, self.stats.stability_score);
         out.push_str("}}");
         out
     }
@@ -222,11 +271,33 @@ impl BenchmarkReport {
         }
 
         let obj = root.as_object()?;
-        let schema_version = get_u64(obj, "schema_version")? as u32;
+        let schema_version = get_u32(obj, "schema_version")?;
         if schema_version != SCHEMA_VERSION {
             return Err(AlError::parse(
                 "al-bench",
                 format!("unsupported schema_version {schema_version}, expected {SCHEMA_VERSION}"),
+            ));
+        }
+
+        let run_id = get_string(obj, "run_id")?.to_owned();
+        let rig_label = get_string(obj, "rig_label")?.to_owned();
+        let backend = get_string(obj, "backend")?.to_owned();
+        if run_id.trim().is_empty() || rig_label.trim().is_empty() || backend.trim().is_empty() {
+            return Err(AlError::parse(
+                "al-bench",
+                "run_id, rig_label, and backend must be non-empty",
+            ));
+        }
+        let width = get_u32(obj, "width")?;
+        let height = get_u32(obj, "height")?;
+        if width == 0 || height == 0 {
+            return Err(AlError::parse("al-bench", "width and height must be > 0"));
+        }
+        let qpc_utc_drift_ms = get_f64(obj, "qpc_utc_drift_ms")?;
+        if qpc_utc_drift_ms < 0.0 {
+            return Err(AlError::parse(
+                "al-bench",
+                "qpc_utc_drift_ms must be >= 0.0",
             ));
         }
 
@@ -235,31 +306,36 @@ impl BenchmarkReport {
             .ok_or_else(|| AlError::parse("al-bench", "missing stats object"))?
             .as_object()?;
 
+        let sample_count = get_usize(stats_obj, "sample_count")?;
+        if sample_count == 0 {
+            return Err(AlError::parse("al-bench", "stats.sample_count must be > 0"));
+        }
+
         let stats = FrameStats {
-            sample_count: get_u64(stats_obj, "sample_count")? as usize,
-            mean_frame_ms: get_f64(stats_obj, "mean_frame_ms")?,
-            mean_fps: get_f64(stats_obj, "mean_fps")?,
-            p50_frame_ms: get_f64(stats_obj, "p50_frame_ms")?,
-            p95_frame_ms: get_f64(stats_obj, "p95_frame_ms")?,
-            p99_frame_ms: get_f64(stats_obj, "p99_frame_ms")?,
-            one_percent_low_fps: get_f64(stats_obj, "one_percent_low_fps")?,
-            point_one_percent_low_fps: get_f64(stats_obj, "point_one_percent_low_fps")?,
-            min_frame_ms: get_f64(stats_obj, "min_frame_ms")?,
-            max_frame_ms: get_f64(stats_obj, "max_frame_ms")?,
-            std_dev_ms: get_f64(stats_obj, "std_dev_ms")?,
-            stability_score: get_f64(stats_obj, "stability_score")?,
+            sample_count,
+            mean_frame_ms: get_positive_f64(stats_obj, "mean_frame_ms")?,
+            mean_fps: get_positive_f64(stats_obj, "mean_fps")?,
+            p50_frame_ms: get_positive_f64(stats_obj, "p50_frame_ms")?,
+            p95_frame_ms: get_positive_f64(stats_obj, "p95_frame_ms")?,
+            p99_frame_ms: get_positive_f64(stats_obj, "p99_frame_ms")?,
+            one_percent_low_fps: get_positive_f64(stats_obj, "one_percent_low_fps")?,
+            point_one_percent_low_fps: get_positive_f64(stats_obj, "point_one_percent_low_fps")?,
+            min_frame_ms: get_positive_f64(stats_obj, "min_frame_ms")?,
+            max_frame_ms: get_positive_f64(stats_obj, "max_frame_ms")?,
+            std_dev_ms: get_non_negative_f64(stats_obj, "std_dev_ms")?,
+            stability_score: get_unit_interval_f64(stats_obj, "stability_score")?,
         };
 
         Ok(Self {
             schema_version,
-            run_id: get_string(obj, "run_id")?.to_owned(),
-            rig_label: get_string(obj, "rig_label")?.to_owned(),
-            backend: get_string(obj, "backend")?.to_owned(),
-            width: get_u64(obj, "width")? as u32,
-            height: get_u64(obj, "height")? as u32,
+            run_id,
+            rig_label,
+            backend,
+            width,
+            height,
             rt_enabled: get_bool(obj, "rt_enabled")?,
             rows_lost: get_u64(obj, "rows_lost")?,
-            qpc_utc_drift_ms: get_f64(obj, "qpc_utc_drift_ms")?,
+            qpc_utc_drift_ms,
             stats,
         })
     }
@@ -386,11 +462,13 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 #[derive(Debug)]
 enum JsonVal {
     Null,
     Bool(bool),
-    Number(f64),
+    Number { val: f64, exact_u64: Option<u64> },
     Str(String),
     Array(Vec<JsonVal>),
     Object(BTreeMap<String, JsonVal>),
@@ -434,7 +512,7 @@ fn get_bool(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<bool, AlError>
 
 fn get_f64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<f64, AlError> {
     match obj.get(key) {
-        Some(JsonVal::Number(n)) if n.is_finite() => Ok(*n),
+        Some(JsonVal::Number { val, .. }) if val.is_finite() => Ok(*val),
         _ => Err(AlError::parse(
             "al-bench",
             format!("missing or non-numeric field `{key}`"),
@@ -442,20 +520,83 @@ fn get_f64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<f64, AlError> {
     }
 }
 
-fn get_u64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64, AlError> {
-    let n = get_f64(obj, key)?;
-    if n < 0.0 || n.fract() != 0.0 {
+fn get_positive_f64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<f64, AlError> {
+    let val = get_f64(obj, key)?;
+    if val <= 0.0 {
         return Err(AlError::parse(
             "al-bench",
-            format!("field `{key}` must be a non-negative integer"),
+            format!("field `{key}` must be > 0.0"),
         ));
     }
-    Ok(n as u64)
+    Ok(val)
+}
+
+fn get_non_negative_f64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<f64, AlError> {
+    let val = get_f64(obj, key)?;
+    if val < 0.0 {
+        return Err(AlError::parse(
+            "al-bench",
+            format!("field `{key}` must be >= 0.0"),
+        ));
+    }
+    Ok(val)
+}
+
+fn get_unit_interval_f64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<f64, AlError> {
+    let val = get_f64(obj, key)?;
+    if !(0.0..=1.0).contains(&val) {
+        return Err(AlError::parse(
+            "al-bench",
+            format!("field `{key}` must be within [0.0, 1.0]"),
+        ));
+    }
+    Ok(val)
+}
+
+fn get_u64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64, AlError> {
+    match obj.get(key) {
+        Some(JsonVal::Number {
+            exact_u64: Some(u), ..
+        }) => Ok(*u),
+        Some(JsonVal::Number { val, .. })
+            if val.is_finite()
+                && *val >= 0.0
+                && val.fract() == 0.0
+                && *val < 18_446_744_073_709_551_616.0 =>
+        {
+            Ok(*val as u64)
+        }
+        _ => Err(AlError::parse(
+            "al-bench",
+            format!("field `{key}` must be a non-negative integer within u64 range"),
+        )),
+    }
+}
+
+fn get_u32(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<u32, AlError> {
+    let raw = get_u64(obj, key)?;
+    u32::try_from(raw).map_err(|_| {
+        AlError::parse(
+            "al-bench",
+            format!("field `{key}` value {raw} exceeds u32 range"),
+        )
+    })
+}
+
+fn get_usize(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<usize, AlError> {
+    let raw = get_u64(obj, key)?;
+    usize::try_from(raw).map_err(|_| {
+        AlError::parse(
+            "al-bench",
+            format!("field `{key}` value {raw} exceeds usize range"),
+        )
+    })
 }
 
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -463,6 +604,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -503,33 +645,49 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonVal, AlError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(AlError::parse(
+                "al-bench",
+                "JSON nesting depth exceeds maximum limit",
+            ));
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Array(items));
         }
-        loop {
-            items.push(self.parse_value()?);
+        let res = loop {
+            items.push(match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => break Err(e),
+            });
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    break;
+                    break Ok(JsonVal::Array(items));
                 }
                 _ => {
-                    return Err(AlError::parse(
+                    break Err(AlError::parse(
                         "al-bench",
                         "expected ',' or ']' in JSON array",
                     ));
                 }
             }
-        }
-        Ok(JsonVal::Array(items))
+        };
+        self.depth -= 1;
+        res
     }
 
     fn expect_literal(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, AlError> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+        if self
+            .bytes
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(lit))
+        {
             self.pos += lit.len();
             Ok(val)
         } else {
@@ -538,38 +696,66 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonVal, AlError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(AlError::parse(
+                "al-bench",
+                "JSON nesting depth exceeds maximum limit",
+            ));
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Object(map));
         }
-        loop {
+        let res = loop {
             if self.peek() != Some(b'"') {
-                return Err(AlError::parse("al-bench", "expected string key"));
+                break Err(AlError::parse("al-bench", "expected string key"));
             }
-            let key = self.parse_string()?;
+            let key = match self.parse_string() {
+                Ok(k) => k,
+                Err(e) => break Err(e),
+            };
             if self.peek() != Some(b':') {
-                return Err(AlError::parse("al-bench", "expected ':' after key"));
+                break Err(AlError::parse("al-bench", "expected ':' after key"));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => break Err(e),
+            };
             map.insert(key, val);
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    break;
+                    break Ok(JsonVal::Object(map));
                 }
                 _ => {
-                    return Err(AlError::parse(
+                    break Err(AlError::parse(
                         "al-bench",
                         "expected ',' or '}' in JSON object",
                     ));
                 }
             }
-        }
-        Ok(JsonVal::Object(map))
+        };
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, AlError> {
+        let hex_bytes = self
+            .bytes
+            .get(self.pos..)
+            .and_then(|rest| rest.get(..4))
+            .ok_or_else(|| AlError::parse("al-bench", "truncated \\uXXXX escape"))?;
+        self.pos += 4;
+        let hex_str = std::str::from_utf8(hex_bytes)
+            .map_err(|_| AlError::parse("al-bench", "invalid UTF-8 in \\uXXXX escape"))?;
+        u16::from_str_radix(hex_str, 16)
+            .map_err(|_| AlError::parse("al-bench", "invalid hex in \\uXXXX escape"))
     }
 
     fn parse_string(&mut self) -> Result<String, AlError> {
@@ -592,9 +778,51 @@ impl<'a> JsonParser<'a> {
                         b'"' => raw.push(b'"'),
                         b'\\' => raw.push(b'\\'),
                         b'/' => raw.push(b'/'),
+                        b'b' => raw.push(0x08),
+                        b'f' => raw.push(0x0C),
                         b'n' => raw.push(b'\n'),
                         b'r' => raw.push(b'\r'),
                         b't' => raw.push(b'\t'),
+                        b'u' => {
+                            let u1 = self.parse_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                                if !self
+                                    .bytes
+                                    .get(self.pos..)
+                                    .is_some_and(|rest| rest.starts_with(b"\\u"))
+                                {
+                                    return Err(AlError::parse(
+                                        "al-bench",
+                                        "unpaired high surrogate in JSON string",
+                                    ));
+                                }
+                                self.pos += 2;
+                                let u2 = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return Err(AlError::parse(
+                                        "al-bench",
+                                        "invalid low surrogate in JSON string",
+                                    ));
+                                }
+                                let code = 0x10000
+                                    + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
+                                char::from_u32(code).ok_or_else(|| {
+                                    AlError::parse("al-bench", "invalid Unicode scalar value")
+                                })?
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                return Err(AlError::parse(
+                                    "al-bench",
+                                    "unexpected low surrogate in JSON string",
+                                ));
+                            } else {
+                                char::from_u32(u32::from(u1)).ok_or_else(|| {
+                                    AlError::parse("al-bench", "invalid Unicode scalar value")
+                                })?
+                            };
+                            let mut utf8_buf = [0u8; 4];
+                            let encoded = ch.encode_utf8(&mut utf8_buf);
+                            raw.extend_from_slice(encoded.as_bytes());
+                        }
                         _ => {
                             return Err(AlError::parse(
                                 "al-bench",
@@ -602,6 +830,12 @@ impl<'a> JsonParser<'a> {
                             ));
                         }
                     }
+                }
+                c if c < 0x20 => {
+                    return Err(AlError::parse(
+                        "al-bench",
+                        "unescaped control character in JSON string",
+                    ));
                 }
                 _ => raw.push(b),
             }
@@ -611,11 +845,42 @@ impl<'a> JsonParser<'a> {
 
     fn parse_number(&mut self) -> Result<JsonVal, AlError> {
         let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos).copied() {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(AlError::parse("al-bench", "invalid JSON number"));
+            }
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(AlError::parse("al-bench", "invalid JSON fraction"));
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(AlError::parse("al-bench", "invalid JSON exponent"));
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
             }
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.pos])
@@ -623,7 +888,18 @@ impl<'a> JsonParser<'a> {
         let val = slice
             .parse::<f64>()
             .map_err(|_| AlError::parse("al-bench", format!("invalid number `{slice}`")))?;
-        Ok(JsonVal::Number(val))
+        if !val.is_finite() {
+            return Err(AlError::parse(
+                "al-bench",
+                format!("non-finite JSON number `{slice}`"),
+            ));
+        }
+        let exact_u64 = if slice.bytes().all(|b| b.is_ascii_digit()) {
+            slice.parse::<u64>().ok()
+        } else {
+            None
+        };
+        Ok(JsonVal::Number { val, exact_u64 })
     }
 }
 
