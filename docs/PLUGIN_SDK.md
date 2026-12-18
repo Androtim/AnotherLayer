@@ -49,7 +49,7 @@ plugins/
 - `sha256` (optional): 64-character hex SHA-256 digest of `entry_library`. Checked whenever present.
 - `enabled` (optional): Boolean, defaults to `true`. Set `false` to disable one plugin while `--enable-plugins` is active.
 
-## CLI Inspection
+## CLI Inspection and Strict Loading
 
 ```bash
 # Default (disabled policy; does not read plugins/ on disk):
@@ -58,7 +58,22 @@ al-run --list-plugins
 # Explicit opt-in manifest inspection (reads plugin.json without loading libraries):
 al-run --enable-plugins --list-plugins
 al-run --enable-plugins --plugins-dir ./my_plugins --list-plugins
+al-run --enable-plugins --plugins-dir ./my_plugins --plugin-info sample-telemetry
+
+# Live runtime loading during execution or diagnostics:
+al-run --enable-plugins --plugins-dir ./my_plugins --compat-report
+
+# Strict mode (fail fast if any enabled plugin fails manifest, SHA-256, ABI, or init checks):
+al-run --enable-plugins --plugins-dir ./my_plugins --plugins-strict --compat-report
 ```
+
+- Without `--enable-plugins`, `al-run` performs zero plugin filesystem access and zero per-frame hook overhead.
+- Without `--plugins-strict`, invalid manifests or SHA-256 mismatches log a warning and are skipped so the host keeps running.
+- With `--plugins-strict`, any rejected enabled plugin causes startup to fail fast after cleanly shutting down any already-loaded plugins in reverse order.
+
+## Reference C11 Telemetry Plugin
+
+See [examples/sample_telemetry_plugin/](../examples/sample_telemetry_plugin/) for a complete, self-contained C11 telemetry plugin (`sample_telemetry_plugin.c`, `plugin.json.template`, and build instructions for Windows and Linux).
 
 ## Minimal C Plugin Example
 

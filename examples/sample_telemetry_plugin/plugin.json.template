@@ -1,0 +1,11 @@
+{
+  "_instructions": "Copy to <plugins_dir>/sample-telemetry/plugin.json, set entry_library to sample_telemetry.dll (Windows) or libsample_telemetry.so (Linux), and replace <SHA256> with the 64-character hex digest of the compiled shared library.",
+  "id": "sample-telemetry",
+  "name": "Sample Telemetry Plugin",
+  "version": "1.0.0",
+  "abi_version": 1,
+  "entry_library": "libsample_telemetry.so",
+  "capabilities": ["telemetry"],
+  "sha256": "<SHA256>",
+  "enabled": true
+}

@@ -11,6 +11,9 @@
 //! - `al-run --inspect <pe64-path>`: strictly read-only inspection of PE64 sections,
 //!   imports, `.reloc`, static TLS, and `.pdata` AMD-only ISA sites without executing.
 
+use al_core::plugin_abi::{
+    AlHostServices, PluginPolicy, AL_LOG_DEBUG, AL_LOG_ERROR, AL_LOG_INFO, AL_LOG_WARN,
+};
 use al_core::{
     build_info, sanitize_crash_text, sanitize_label, CrashDiagnosticBundle, FaultContext,
     FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind,
@@ -31,6 +34,9 @@ use al_rhi::{
     run_swapchain_demo, AdaptivePipelinePlan, DeviceCapabilityProfile, GraphicsDevice, PresentMode,
     SwapchainDemoConfig, VulkanDevice,
 };
+use al_runtime::plugin_loader::{
+    discover_manifests, PluginLoadReport, PluginRegistry, DEFAULT_PLUGINS_DIR,
+};
 use al_runtime::{
     bind_and_prepare_pe64, execute_external_pe64_file, inspect_external_pe64_file,
     inspect_prewarm_manifest, run_d3d12_com_pipeline, run_dxgi_window_self_test,
@@ -44,7 +50,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const HELP_TEXT: &str = "\
 AnotherLayer Unified Runtime CLI (al-run)
@@ -68,18 +74,21 @@ Usage:
                                                Execute 68+ live OS windowed DXGI->Vulkan 1.4 swapchain frames (SM6 DXIL + placed heap + ResizeBuffers)
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
   al-run --prewarm-info <path.alpw>            Validate and inspect an ALPW pipeline warm-up manifest (read-only)
-  al-run --enable-plugins [--plugins-dir <dir>]
-                                               Scan optional plugins dir (upscalers, overlays, input, diagnostics; disabled by default)
+  al-run --enable-plugins [--plugins-dir <dir>] [--plugins-strict]
+                                               Scan and load optional plugins dir (upscalers, overlays, input, diagnostics; disabled by default)
   al-run --list-plugins [--enable-plugins] [--plugins-dir <dir>]
                                                Report opt-in plugin policy or list validated plugins/<id>/plugin.json manifests
+  al-run --plugin-info <id> --enable-plugins [--plugins-dir <dir>]
+                                               Inspect one validated plugin manifest by id (read-only)
   al-run --prewarm-manifest <path.alpw>        Load and queue cached pipeline keys from an ALPW warm-up manifest at startup
   al-run --exec <path.exe> [--inspect-only] [--guest-args \"...\"] [--trace-out <json>] [--capture <png>] [--max-frames <N>] [--no-gpu] [--host-dx]
                                                Inspect or execute a real compiled external PE64 binary
   al-run --help | -h                           Print this help message
 
 Optional Host Modifiers (standalone or combined with --exec / --self-test* / --doctor):
-  --enable-plugins                             Enable opt-in plugin directory scan (default dir: ./plugins; does not auto-execute binaries)
+  --enable-plugins                             Enable opt-in plugin discovery and loading (default dir: ./plugins; disabled by default)
   --plugins-dir <dir>                          Override plugin scan directory (requires --enable-plugins)
+  --plugins-strict                             Fail fast if any enabled plugin fails validation, SHA-256 check, or init (requires --enable-plugins)
   --prewarm-manifest <path.alpw>               Load and validate an ALPW pipeline warm-up manifest at startup";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +153,7 @@ enum CliCommand {
     Inspect(PathBuf),
     PrewarmInfo(PathBuf),
     ListPlugins,
+    PluginInfo(String),
     HostTools,
     Exec {
         path: PathBuf,
@@ -162,6 +172,7 @@ enum CliCommand {
 struct ParsedCli {
     command: CliCommand,
     host_options: RuntimeHostOptions,
+    plugins_strict: bool,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -183,6 +194,7 @@ where
         return Ok(ParsedCli {
             command: CliCommand::Help,
             host_options: RuntimeHostOptions::default(),
+            plugins_strict: false,
         });
     }
 
@@ -205,6 +217,7 @@ where
     let mut host_dx = false;
     let mut max_frames: Option<u64> = None;
     let mut enable_plugins = false;
+    let mut plugins_strict = false;
     let mut plugins_dir: Option<PathBuf> = None;
     let mut prewarm_manifest: Option<PathBuf> = None;
 
@@ -214,6 +227,7 @@ where
                 return Ok(ParsedCli {
                     command: CliCommand::Help,
                     host_options: RuntimeHostOptions::default(),
+                    plugins_strict: false,
                 });
             }
             "--doctor" => {
@@ -500,12 +514,29 @@ where
                 enable_plugins = true;
                 i += 1;
             }
+            "--plugins-strict" => {
+                plugins_strict = true;
+                i += 1;
+            }
             "--list-plugins" => {
                 if cmd.is_some() {
                     return Err("specify only one command mode".to_owned());
                 }
                 cmd = Some(CliCommand::ListPlugins);
                 i += 1;
+            }
+            "--plugin-info" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                let id = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--plugin-info requires a <plugin-id> argument".to_owned())?;
+                if id.starts_with('-') || id.trim().is_empty() {
+                    return Err(format!("--plugin-info expected a plugin id, got `{id}`"));
+                }
+                cmd = Some(CliCommand::PluginInfo(id.clone()));
+                i += 2;
             }
             "--plugins-dir" => {
                 let p = collected
@@ -553,6 +584,17 @@ where
             "--plugins-dir requires --enable-plugins (plugins are disabled by default)".to_owned(),
         );
     }
+    if !enable_plugins && plugins_strict {
+        return Err(
+            "--plugins-strict requires --enable-plugins (plugins are disabled by default)"
+                .to_owned(),
+        );
+    }
+    if matches!(cmd, Some(CliCommand::PluginInfo(_))) && !enable_plugins {
+        return Err(
+            "--plugin-info requires --enable-plugins (plugins are disabled by default)".to_owned(),
+        );
+    }
 
     let host_options = RuntimeHostOptions {
         enable_plugins,
@@ -568,7 +610,7 @@ where
     if matches!(
         cmd,
         Some(CliCommand::Inspect(_)) | Some(CliCommand::PrewarmInfo(_))
-    ) && host_options.any_active()
+    ) && (host_options.any_active() || plugins_strict)
     {
         return Err(
             "--enable-plugins and --prewarm-manifest cannot be combined with --inspect or --prewarm-info"
@@ -798,6 +840,7 @@ where
     Ok(ParsedCli {
         command: resolved_cmd,
         host_options,
+        plugins_strict,
     })
 }
 
@@ -1564,8 +1607,15 @@ fn resolve_quick_test_paths(
     }
 }
 
-fn run_compat_report(json_only: bool, out_path: Option<&Path>, no_save: bool) -> ExitCode {
+fn run_compat_report(
+    json_only: bool,
+    out_path: Option<&Path>,
+    no_save: bool,
+    plugins: Option<&PluginRegistry>,
+) -> ExitCode {
+    let started = Instant::now();
     let report = build_compat_report();
+    dispatch_completed_frames(plugins, 0, started.elapsed().as_micros() as u64);
     let formatted_text = format!(
         "{}--- COMPAT REPORT JSON ---\n{}--- END COMPAT REPORT JSON ---\n",
         report.plain_english, report.json
@@ -2214,6 +2264,7 @@ fn run_demo_window(
     capture_path: Option<PathBuf>,
     out_path: Option<PathBuf>,
     no_save: bool,
+    plugins: Option<&PluginRegistry>,
 ) -> ExitCode {
     let (summary_path, resolved_capture_path) =
         resolve_demo_window_paths(out_path.as_deref(), capture_path.as_deref(), no_save);
@@ -2226,6 +2277,11 @@ fn run_demo_window(
         resolved_capture_path,
     ) {
         Ok(outcome) => {
+            dispatch_completed_frames(
+                plugins,
+                outcome.report.frames_presented,
+                outcome.report.gpu_frame_mean_us.max(0.0) as u64,
+            );
             print!("{}", outcome.summary_text);
             if let Some(p) = summary_path {
                 match write_report_file(&p, &outcome.summary_text) {
@@ -2479,6 +2535,7 @@ fn run_quick_or_full_test(
     capture_path: Option<PathBuf>,
     out_path: Option<PathBuf>,
     no_save: bool,
+    plugins: Option<&PluginRegistry>,
 ) -> ExitCode {
     let label = if full_test {
         "--full-test"
@@ -2511,6 +2568,11 @@ fn run_quick_or_full_test(
             return ExitCode::FAILURE;
         }
     };
+    dispatch_completed_frames(
+        plugins,
+        demo.report.frames_presented,
+        demo.report.gpu_frame_mean_us.max(0.0) as u64,
+    );
     print!("{}", demo.summary_text);
     let _ = io::stdout().flush();
 
@@ -3051,6 +3113,7 @@ fn run_exec(
     out_path: Option<&Path>,
     capture_path: Option<&Path>,
     max_frames: Option<u64>,
+    plugins: Option<&PluginRegistry>,
 ) -> ExitCode {
     if inspect_only {
         match inspect_external_pe64_file(path, host_dx) {
@@ -3098,6 +3161,17 @@ fn run_exec(
         };
         match execute_external_pe64_file(path, &config) {
             Ok(report) => {
+                let completed_frames = report
+                    .swapchain_metrics
+                    .as_ref()
+                    .map_or(0, |sc| sc.frames_presented)
+                    .max(report.total_com_presents);
+                let frame_dt_us = report
+                    .wall_time_us
+                    .checked_div(completed_frames)
+                    .unwrap_or(report.wall_time_us)
+                    .max(1);
+                dispatch_completed_frames(plugins, completed_frames, frame_dt_us);
                 let i = &report.inspection;
                 println!(
                     "[exec] {} | host_dx_passthrough={} | exit_code={} ({}) | base=0x{:016x} (pref=0x{:016x}, delta={}) | relocs={} | wx_violations={}",
@@ -3237,16 +3311,15 @@ fn run_prewarm_info(path: &Path) -> ExitCode {
 
 fn format_list_plugins_output(options: &RuntimeHostOptions) -> Result<String, String> {
     let policy = if options.enable_plugins {
-        al_core::plugin_abi::PluginPolicy::opt_in_default()
+        PluginPolicy::opt_in_default()
     } else {
-        al_core::plugin_abi::PluginPolicy::disabled()
+        PluginPolicy::disabled()
     };
     let dir = options
         .plugins_dir
         .as_deref()
-        .unwrap_or_else(|| Path::new(al_runtime::plugin_loader::DEFAULT_PLUGINS_DIR));
-    let report = al_runtime::plugin_loader::discover_manifests(dir, &policy)
-        .map_err(|err| format!("{err}"))?;
+        .unwrap_or_else(|| Path::new(DEFAULT_PLUGINS_DIR));
+    let report = discover_manifests(dir, &policy).map_err(|err| format!("{err}"))?;
     Ok(report.format_listing())
 }
 
@@ -3259,6 +3332,198 @@ fn run_list_plugins(options: &RuntimeHostOptions) -> ExitCode {
         Err(err) => {
             eprintln!("al-run --list-plugins: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn format_plugin_info_output(options: &RuntimeHostOptions, id: &str) -> Result<String, String> {
+    if !options.enable_plugins {
+        return Err(
+            "plugins are disabled by default policy (pass --enable-plugins to inspect plugins/)"
+                .to_owned(),
+        );
+    }
+    let dir = options
+        .plugins_dir
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_PLUGINS_DIR));
+    let report =
+        discover_manifests(dir, &PluginPolicy::opt_in_default()).map_err(|err| format!("{err}"))?;
+
+    if let Some(item) = report.discovered.iter().find(|p| p.manifest.id == id) {
+        let mut out = String::new();
+        let _ = writeln!(out, "Plugin Info: {} [ready]", item.manifest.id);
+        let _ = writeln!(out, "  Name:         {}", item.manifest.name);
+        let _ = writeln!(out, "  Version:      {}", item.manifest.version);
+        let _ = writeln!(out, "  ABI Version:  v{}", item.manifest.abi_version);
+        let _ = writeln!(out, "  Capabilities: {}", item.manifest.capabilities);
+        let _ = writeln!(
+            out,
+            "  Library:      {} ({} B)",
+            item.manifest.entry_library, item.library_bytes
+        );
+        let _ = writeln!(
+            out,
+            "  SHA-256:      {}",
+            item.manifest.sha256.as_deref().unwrap_or("none (optional)")
+        );
+        let _ = writeln!(out, "  Enabled:      {}", item.manifest.enabled);
+        return Ok(out.trim_end().to_owned());
+    }
+
+    if let Some(skipped) = report.skipped_disabled.iter().find(|m| m.id == id) {
+        return Ok(format!(
+            "Plugin Info: {} [disabled]\n  Name:         {}\n  Version:      {}\n  ABI Version:  v{}\n  Capabilities: {}\n  Library:      {}\n  Enabled:      false",
+            skipped.id,
+            skipped.name,
+            skipped.version,
+            skipped.abi_version,
+            skipped.capabilities,
+            skipped.entry_library
+        ));
+    }
+
+    if let Some(rej) = report.rejected.iter().find(|r| r.dir_name == id) {
+        return Err(format!("plugin `{id}` was rejected: {}", rej.reason));
+    }
+
+    Err(format!("plugin `{id}` not found under {}", dir.display()))
+}
+
+fn run_plugin_info(options: &RuntimeHostOptions, id: &str) -> ExitCode {
+    match format_plugin_info_output(options, id) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("al-run --plugin-info: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn plugin_log_level_label(level: u32) -> &'static str {
+    match level {
+        AL_LOG_ERROR => "ERROR",
+        AL_LOG_WARN => "WARN",
+        AL_LOG_INFO => "INFO",
+        AL_LOG_DEBUG => "DEBUG",
+        _ => "LOG",
+    }
+}
+
+fn write_plugin_log(level: u32, message_utf8: *const std::ffi::c_char, force_stderr: bool) {
+    if message_utf8.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Plugin guarantees NUL-terminated UTF-8 pointer for duration of `log_fn`.
+        let msg = unsafe { std::ffi::CStr::from_ptr(message_utf8) }.to_string_lossy();
+        let label = plugin_log_level_label(level);
+        if force_stderr || level == AL_LOG_ERROR || level == AL_LOG_WARN {
+            let mut err = io::stderr().lock();
+            let _ = writeln!(err, "[plugin:{label}] {msg}");
+        } else {
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "[plugin:{label}] {msg}");
+        }
+    }));
+}
+
+unsafe extern "C" fn plugin_host_log_stdout(level: u32, message_utf8: *const std::ffi::c_char) {
+    write_plugin_log(level, message_utf8, false);
+}
+
+unsafe extern "C" fn plugin_host_log_stderr(level: u32, message_utf8: *const std::ffi::c_char) {
+    write_plugin_log(level, message_utf8, true);
+}
+
+const HOST_VERSION_CSTR: &std::ffi::CStr = match std::ffi::CStr::from_bytes_with_nul(
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes(),
+) {
+    Ok(s) => s,
+    Err(_) => c"0.1.0",
+};
+
+struct LivePluginSession {
+    registry: PluginRegistry,
+    report: PluginLoadReport,
+}
+
+fn start_live_plugins(
+    options: &RuntimeHostOptions,
+    strict: bool,
+    json_stdout: bool,
+) -> Result<Option<LivePluginSession>, String> {
+    if !options.enable_plugins {
+        return Ok(None);
+    }
+
+    let dir = options
+        .plugins_dir
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_PLUGINS_DIR));
+    let log_fn = if json_stdout {
+        plugin_host_log_stderr
+    } else {
+        plugin_host_log_stdout
+    };
+    let host_services = AlHostServices::new(HOST_VERSION_CSTR, Some(log_fn));
+    let policy = PluginPolicy::opt_in_default();
+
+    let (mut registry, report) =
+        match PluginRegistry::discover_and_load(dir, &policy, host_services) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if strict {
+                    return Err(format!("plugin startup failed: {err}"));
+                }
+                eprintln!("[plugins] warning: {err}");
+                return Ok(None);
+            }
+        };
+
+    let summary = report.format_summary(&registry);
+    if json_stdout {
+        eprintln!("{summary}");
+    } else {
+        println!("{summary}");
+    }
+
+    for rej in &report.rejected {
+        eprintln!(
+            "[plugins] warning: skipped `{}`: {}",
+            rej.dir_name, rej.reason
+        );
+    }
+
+    if strict && !report.rejected.is_empty() {
+        let count = report.rejected.len();
+        registry.shutdown_all();
+        return Err(format!(
+            "--plugins-strict rejected {count} failed plugin(s) under {}",
+            dir.display()
+        ));
+    }
+
+    Ok(Some(LivePluginSession { registry, report }))
+}
+
+fn dispatch_completed_frames(
+    plugins: Option<&PluginRegistry>,
+    frames_presented: u64,
+    mean_frame_us: u64,
+) {
+    let Some(registry) = plugins else {
+        return;
+    };
+    let frame_dt = mean_frame_us.max(1);
+    if frames_presented == 0 {
+        registry.dispatch_frame_end(0, frame_dt);
+    } else {
+        for frame_idx in 1..=frames_presented {
+            registry.dispatch_frame_end(frame_idx, frame_dt);
         }
     }
 }
@@ -3283,6 +3548,9 @@ fn main() -> ExitCode {
         CliCommand::ListPlugins => {
             return run_list_plugins(&parsed.host_options);
         }
+        CliCommand::PluginInfo(ref id) => {
+            return run_plugin_info(&parsed.host_options, id);
+        }
         _ => {}
     }
 
@@ -3298,14 +3566,21 @@ fn main() -> ExitCode {
         }
     );
 
-    let host_session = match RuntimeHostSession::start(&parsed.host_options) {
+    let prewarm_only_options = RuntimeHostOptions {
+        enable_plugins: false,
+        plugins_dir: None,
+        prewarm_manifest: parsed.host_options.prewarm_manifest.clone(),
+        prewarm_save_on_shutdown: parsed.host_options.prewarm_save_on_shutdown,
+    };
+
+    let host_session = match RuntimeHostSession::start(&prewarm_only_options) {
         Ok(session) => session,
         Err(err) => {
             eprintln!("al-run host startup failed: {err}");
             return ExitCode::FAILURE;
         }
     };
-    if parsed.host_options.any_active() {
+    if prewarm_only_options.any_active() {
         let banner = host_session.format_startup_banner();
         if !banner.is_empty() {
             if json_stdout {
@@ -3316,15 +3591,29 @@ fn main() -> ExitCode {
         }
     }
 
+    let mut live_plugins =
+        match start_live_plugins(&parsed.host_options, parsed.plugins_strict, json_stdout) {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("al-run {err}");
+                let _ = host_session.finish();
+                return ExitCode::FAILURE;
+            }
+        };
+    let plugins_ref = live_plugins.as_ref().map(|session| &session.registry);
+
     let exit_code = match parsed.command {
-        CliCommand::Help | CliCommand::PrewarmInfo(_) | CliCommand::ListPlugins => unreachable!(),
+        CliCommand::Help
+        | CliCommand::PrewarmInfo(_)
+        | CliCommand::ListPlugins
+        | CliCommand::PluginInfo(_) => unreachable!(),
         CliCommand::HostTools => ExitCode::SUCCESS,
         CliCommand::Doctor => run_doctor(),
         CliCommand::CompatReport {
             json_only,
             out_path,
             no_save,
-        } => run_compat_report(json_only, out_path.as_deref(), no_save),
+        } => run_compat_report(json_only, out_path.as_deref(), no_save, plugins_ref),
         CliCommand::DemoWindow {
             demo_frames,
             width,
@@ -3343,6 +3632,7 @@ fn main() -> ExitCode {
             capture_path,
             out_path,
             no_save,
+            plugins_ref,
         ),
         CliCommand::QuickTest {
             demo_frames,
@@ -3363,6 +3653,7 @@ fn main() -> ExitCode {
             capture_path,
             out_path,
             no_save,
+            plugins_ref,
         ),
         CliCommand::FullTest {
             demo_frames,
@@ -3383,6 +3674,7 @@ fn main() -> ExitCode {
             capture_path,
             out_path,
             no_save,
+            plugins_ref,
         ),
         CliCommand::SelfTest => run_self_test(),
         CliCommand::SelfTestPe64 { live_gpu, out_path } => {
@@ -3424,8 +3716,14 @@ fn main() -> ExitCode {
             out_path.as_deref(),
             capture_path.as_deref(),
             max_frames,
+            plugins_ref,
         ),
     };
+
+    if let Some(ref mut session) = live_plugins {
+        let _ = session.report.enabled;
+        session.registry.shutdown_all();
+    }
 
     match host_session.finish() {
         Ok(shutdown) => {
@@ -3729,10 +4027,46 @@ mod tests {
 
         assert!(HELP_TEXT.contains("--enable-plugins"));
         assert!(HELP_TEXT.contains("--plugins-dir"));
+        assert!(HELP_TEXT.contains("--plugins-strict"));
         assert!(HELP_TEXT.contains("--list-plugins"));
+        assert!(HELP_TEXT.contains("--plugin-info"));
         assert!(HELP_TEXT.contains("--prewarm-manifest"));
         assert!(HELP_TEXT.contains("--prewarm-info"));
         assert!(HELP_TEXT.contains("upscalers, overlays, input, diagnostics"));
+
+        assert!(parse_cli_with_host_options_from(["--plugins-strict"]).is_err());
+        assert!(parse_cli_with_host_options_from(["--plugin-info", "sample-telemetry"]).is_err());
+        assert!(parse_cli_with_host_options_from(["--enable-plugins", "--plugin-info"]).is_err());
+        assert!(parse_cli_with_host_options_from([
+            "--inspect",
+            "a.exe",
+            "--enable-plugins",
+            "--plugins-strict"
+        ])
+        .is_err());
+
+        let strict_compat = parse_cli_with_host_options_from([
+            "--compat-report",
+            "--enable-plugins",
+            "--plugins-strict",
+        ])
+        .unwrap();
+        assert!(strict_compat.host_options.enable_plugins);
+        assert!(strict_compat.plugins_strict);
+
+        let plugin_info = parse_cli_with_host_options_from([
+            "--enable-plugins",
+            "--plugins-dir",
+            "custom_plugins",
+            "--plugin-info",
+            "sample-telemetry",
+        ])
+        .unwrap();
+        assert_eq!(
+            plugin_info.command,
+            CliCommand::PluginInfo("sample-telemetry".to_owned())
+        );
+        assert!(plugin_info.host_options.enable_plugins);
 
         let list_disabled = parse_cli_with_host_options_from(["--list-plugins"]).unwrap();
         assert_eq!(list_disabled.command, CliCommand::ListPlugins);
@@ -3754,6 +4088,233 @@ mod tests {
 
         let disabled_listing = format_list_plugins_output(&RuntimeHostOptions::default()).unwrap();
         assert!(disabled_listing.contains("disabled by default"));
+    }
+
+    #[test]
+    fn disabled_by_default_performs_zero_plugin_fs_access() {
+        let traversal_opts = RuntimeHostOptions {
+            enable_plugins: false,
+            plugins_dir: Some(PathBuf::from("../should_never_be_inspected")),
+            prewarm_manifest: None,
+            prewarm_save_on_shutdown: false,
+        };
+        assert!(
+            start_live_plugins(&traversal_opts, false, false)
+                .expect("disabled mode skips FS validation")
+                .is_none(),
+            "disabled plugins must never touch filesystem or load registry"
+        );
+        assert!(start_live_plugins(&traversal_opts, true, false)
+            .expect("disabled mode ignores strict flag when plugins disabled")
+            .is_none());
+        dispatch_completed_frames(None, 300, 16_667);
+    }
+
+    #[test]
+    fn live_plugins_non_strict_warns_and_strict_fails_fast_with_reverse_shutdown() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = env::temp_dir().join(format!(
+            "al_run_live_plugins_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let ext = if cfg!(windows) { "dll" } else { "so" };
+        let marker_log = root.join("lifecycle.log");
+        let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+
+        let build_plugin = |dir_name: &str, id: &str, caps_json: &str| -> PathBuf {
+            let dir = root.join(dir_name);
+            fs::create_dir_all(&dir).unwrap();
+            let lib_name = if cfg!(windows) {
+                format!("{id}.{ext}")
+            } else {
+                format!("lib{id}.{ext}")
+            };
+            let lib_path = dir.join(&lib_name);
+            let src_path = dir.join("plug.rs");
+            let escaped_log = marker_log.to_string_lossy().replace('\\', "\\\\");
+            let src = format!(
+                r#"
+#![allow(improper_ctypes_definitions)]
+use std::ffi::c_char;
+use std::fs::OpenOptions;
+use std::io::Write;
+
+#[repr(C)]
+pub struct AlHostServices {{
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub host_version: *const c_char,
+    pub log_fn: Option<unsafe extern "C" fn(u32, *const c_char)>,
+    pub reserved: [usize; 4],
+}}
+
+#[repr(C)]
+pub struct AlPluginInfo {{
+    pub abi_version: u32,
+    pub magic: u32,
+    pub struct_size: u32,
+    pub capabilities: u32,
+    pub name: *const c_char,
+    pub version: *const c_char,
+    pub author: *const c_char,
+    pub license: *const c_char,
+}}
+
+#[repr(C)]
+pub struct AlPluginVtable {{
+    pub struct_size: u32,
+    pub init: Option<unsafe extern "C" fn(*const AlHostServices) -> i32>,
+    pub shutdown: Option<unsafe extern "C" fn()>,
+    pub on_frame_end: Option<unsafe extern "C" fn(u64, u64)>,
+    pub poll_input: Option<unsafe extern "C" fn() -> i32>,
+}}
+
+fn append_event(ev: &str) {{
+    let mut f = OpenOptions::new().create(true).append(true).open("{escaped_log}").unwrap();
+    let _ = writeln!(f, "{id}:{{ev}}");
+}}
+
+unsafe extern "C" fn p_init(_host: *const AlHostServices) -> i32 {{
+    append_event("init");
+    0
+}}
+
+unsafe extern "C" fn p_shutdown() {{
+    append_event("shutdown");
+}}
+
+unsafe extern "C" fn p_frame_end(frame: u64, _dt: u64) {{
+    append_event(&format!("frame:{{frame}}"));
+}}
+
+#[no_mangle]
+pub unsafe extern "C" fn al_plugin_describe_v1(
+    out_info: *mut AlPluginInfo,
+    out_vtable: *mut AlPluginVtable,
+) -> i32 {{
+    unsafe {{
+        *out_info = AlPluginInfo {{
+            abi_version: 1,
+            magic: 0x414C_5047,
+            struct_size: std::mem::size_of::<AlPluginInfo>() as u32,
+            capabilities: 0b1000,
+            name: b"{id}\0".as_ptr().cast(),
+            version: b"1.0.0\0".as_ptr().cast(),
+            author: b"Test\0".as_ptr().cast(),
+            license: b"MIT\0".as_ptr().cast(),
+        }};
+        *out_vtable = AlPluginVtable {{
+            struct_size: std::mem::size_of::<AlPluginVtable>() as u32,
+            init: Some(p_init),
+            shutdown: Some(p_shutdown),
+            on_frame_end: Some(p_frame_end),
+            poll_input: None,
+        }};
+    }}
+    0
+}}
+"#
+            );
+            fs::write(&src_path, src).unwrap();
+            let out = Command::new(&rustc)
+                .args(["--edition", "2021", "--crate-type", "cdylib", "-O"])
+                .arg(&src_path)
+                .arg("-o")
+                .arg(&lib_path)
+                .output()
+                .expect("compile test plugin");
+            assert!(
+                out.status.success(),
+                "rustc failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let _ = fs::remove_file(&src_path);
+            let sha = al_core::hash::sha256_hex(&fs::read(&lib_path).unwrap());
+            fs::write(
+                dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{id}","name":"{id}","version":"1.0.0","abi_version":1,"entry_library":"{lib_name}","capabilities":{caps_json},"sha256":"{sha}"}}"#
+                ),
+            )
+            .unwrap();
+            lib_path
+        };
+
+        let _lib1 = build_plugin("01-alpha", "alpha", r#"["telemetry"]"#);
+        let _lib2 = build_plugin("02-beta", "beta", r#"["telemetry"]"#);
+
+        // Add a broken third plugin (SHA-256 mismatch) to verify strict vs non-strict behavior.
+        let bad_dir = root.join("03-badsha");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let bad_lib = format!("bad.{ext}");
+        fs::write(bad_dir.join(&bad_lib), b"corrupted").unwrap();
+        fs::write(
+            bad_dir.join("plugin.json"),
+            format!(
+                r#"{{"id":"badsha","name":"Bad","version":"1.0.0","abi_version":1,"entry_library":"{bad_lib}","capabilities":["telemetry"],"sha256":"{}"}}"#,
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+
+        let opts = RuntimeHostOptions {
+            enable_plugins: true,
+            plugins_dir: Some(root.clone()),
+            prewarm_manifest: None,
+            prewarm_save_on_shutdown: false,
+        };
+
+        let info_text = format_plugin_info_output(&opts, "alpha").unwrap();
+        assert!(info_text.contains("Plugin Info: alpha [ready]"));
+        assert!(format_plugin_info_output(&opts, "03-badsha").is_err());
+
+        // Non-strict mode skips badsha cleanly, dispatches frame_end, and shuts down in reverse order.
+        let mut session = start_live_plugins(&opts, false, false)
+            .expect("non-strict startup succeeds despite rejected plugin")
+            .expect("live plugin session active");
+        assert_eq!(session.registry.len(), 2);
+        assert_eq!(session.report.rejected.len(), 1);
+        dispatch_completed_frames(Some(&session.registry), 2, 16_000);
+        session.registry.shutdown_all();
+        drop(session);
+
+        let events = fs::read_to_string(&marker_log).unwrap();
+        let lines: Vec<&str> = events.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "alpha:init",
+                "beta:init",
+                "alpha:frame:1",
+                "beta:frame:1",
+                "alpha:frame:2",
+                "beta:frame:2",
+                "beta:shutdown",
+                "alpha:shutdown",
+            ]
+        );
+
+        // Strict mode fails fast AND cleanly shuts down already-initialized plugins in reverse order.
+        let _ = fs::remove_file(&marker_log);
+        let strict_err = match start_live_plugins(&opts, true, false) {
+            Ok(_) => panic!("strict mode must reject failed plugins"),
+            Err(err) => err,
+        };
+        assert!(strict_err.contains("--plugins-strict"));
+        let strict_events = fs::read_to_string(&marker_log).unwrap();
+        let strict_lines: Vec<&str> = strict_events.lines().collect();
+        assert_eq!(
+            strict_lines,
+            vec!["alpha:init", "beta:init", "beta:shutdown", "alpha:shutdown"]
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

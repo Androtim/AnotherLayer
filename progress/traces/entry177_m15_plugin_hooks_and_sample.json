@@ -1,0 +1,44 @@
+{
+  "entry": 177,
+  "date": "2026-12-18",
+  "milestone": "M15",
+  "issue": 47,
+  "branch": "entry177-m15-plugin-hooks-and-sample",
+  "base_commit": "f06f58d",
+  "title": "M15 Live Opt-In Plugin Lifecycle Hooks, Strict Mode, and C11 Sample Telemetry Plugin (Issue #47 Part 2)",
+  "summary": "Wired opt-in PluginRegistry lifecycle and hook dispatch into al-run with zero filesystem access or per-frame overhead when --enable-plugins is omitted. Added PluginRegistry::log_summary, PluginLoadReport::format_summary, LoadedPluginInfo::effective_capabilities, panic-safe per-plugin capability filtering in dispatch_frame_end and dispatch_poll_input, --plugins-strict fail-fast mode and --plugin-info <id> inspection in al-run, and a self-contained C11 reference telemetry plugin under examples/sample_telemetry_plugin/ verified end-to-end on both Windows and Linux.",
+  "changes": [
+    {
+      "area": "crates/al-runtime/src/plugin_loader.rs",
+      "description": "Added LoadedPluginInfo::effective_capabilities (manifest-ABI intersection), PluginRegistry::log_summary, PluginLoadReport::format_summary, panic-safe capability filtering in dispatch_frame_end and dispatch_poll_input, and unit tests for capability gating and summary formatting."
+    },
+    {
+      "area": "crates/al-runtime/src/bin/al-run.rs",
+      "description": "Wired startup-once opt-in PluginRegistry::discover_and_load, panic-safe AlHostLogFn bridge, --plugins-strict fail-fast mode, --plugin-info <id> read-only inspection, on_frame_end dispatch on frame/session completion for --compat-report, --demo-window, --quick-test, --full-test, and --exec, and guaranteed reverse-order shutdown before exit."
+    },
+    {
+      "area": "examples/sample_telemetry_plugin/, docs/PLUGIN_SDK.md",
+      "description": "Added zero-dependency C11 sample telemetry plugin (sample_telemetry_plugin.c, plugin.json.template, README.md) implementing al_plugin_describe_v1, init, on_frame_end, and shutdown via AlHostServices::log_fn, and documented --plugins-strict, --plugin-info, and the sample plugin in docs/PLUGIN_SDK.md."
+    }
+  ],
+  "verification": {
+    "windows_gnu_1_98_1": {
+      "fmt_check": "pass",
+      "clippy_al_core_al_runtime": "pass (-D warnings)",
+      "al_core_unit_and_fuzz": "25/25 unit + 5/5 core_fuzz_hardening pass",
+      "al_runtime_plugin_loader": "5/5 pass",
+      "al_run_tests": "11/11 pass (includes zero-FS disabled check, non-strict warning, --plugins-strict fail-fast, and reverse shutdown order)",
+      "c11_sample_dll_e2e": "gcc -std=c11 -Wall -Wextra -Werror compiled sample_telemetry.dll cleanly; al-run --enable-plugins --plugins-strict --compat-report --no-save verified init, on_frame_end, shutdown, and SHA-256 tamper rejection",
+      "xtask_policy": "pass (447+ files)",
+      "xtask_devlog_check": "pass"
+    },
+    "wsl_ubuntu_linux": {
+      "fmt_check": "pass",
+      "clippy_al_core_al_runtime": "pass (-D warnings)",
+      "al_core_unit_and_fuzz": "25/25 unit + 5/5 core_fuzz_hardening pass",
+      "al_runtime_plugin_loader": "5/5 pass",
+      "al_run_tests": "11/11 pass",
+      "c11_sample_so_e2e": "cc -std=c11 -Wall -Wextra -Werror -shared -fPIC compiled libsample_telemetry.so cleanly; al-run --enable-plugins --plugins-strict --compat-report --no-save verified init, on_frame_end, shutdown, and SHA-256 tamper rejection"
+    }
+  }
+}

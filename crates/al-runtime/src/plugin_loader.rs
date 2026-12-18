@@ -168,6 +168,49 @@ pub struct PluginLoadReport {
     pub rejected: Vec<RejectedPlugin>,
 }
 
+impl PluginLoadReport {
+    /// Formats a combined load summary including active, disabled, and rejected plugins.
+    #[must_use]
+    pub fn format_summary(&self, registry: &PluginRegistry) -> String {
+        if !self.enabled {
+            return "Plugins: disabled by default policy (pass --enable-plugins to inspect plugins/)"
+                .to_owned();
+        }
+        let dir_note = if self.dir_exists { "" } else { ", missing" };
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Plugins: enabled (dir={}{dir_note}; {} active, {} disabled-in-manifest, {} rejected)",
+            self.plugins_dir.display(),
+            registry.len(),
+            self.skipped_disabled.len(),
+            self.rejected.len(),
+        );
+        for info in registry.iter() {
+            let _ = writeln!(
+                out,
+                "  [active] id={} name=\"{}\" version={} abi=v{} caps=[{}]",
+                info.id,
+                info.abi_info.name,
+                info.abi_info.version,
+                info.abi_info.abi_version,
+                info.effective_capabilities(),
+            );
+        }
+        for skipped in &self.skipped_disabled {
+            let _ = writeln!(
+                out,
+                "  [disabled] id={} name=\"{}\" version={} (enabled=false in plugin.json)",
+                skipped.id, skipped.name, skipped.version
+            );
+        }
+        for rej in &self.rejected {
+            let _ = writeln!(out, "  [rejected] {}: {}", rej.dir_name, rej.reason);
+        }
+        out.trim_end().to_owned()
+    }
+}
+
 /// Metadata for an actively initialized and loaded C-ABI plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedPluginInfo {
@@ -175,6 +218,19 @@ pub struct LoadedPluginInfo {
     pub manifest: PluginManifest,
     pub abi_info: ValidatedPluginInfo,
     pub library_path: PathBuf,
+}
+
+impl LoadedPluginInfo {
+    /// Returns the intersection of manifest-declared and C-ABI-declared capabilities.
+    ///
+    /// A compiled plugin binary can never escalate beyond the capabilities permitted by its
+    /// `plugin.json` manifest.
+    #[must_use]
+    pub const fn effective_capabilities(&self) -> AlPluginCapabilities {
+        self.manifest
+            .capabilities
+            .intersection(self.abi_info.capabilities)
+    }
 }
 
 /// Discovers and validates `plugins/<plugin-id>/plugin.json` entries without executing code.
@@ -623,28 +679,84 @@ impl PluginRegistry {
             .map(|p| &p.info)
     }
 
-    /// Invokes optional `on_frame_end` hooks on all loaded plugins in load order.
-    pub fn dispatch_frame_end(&self, frame_index: u64, delta_us: u64) {
+    /// Formats a concise summary of currently loaded plugins in load order.
+    #[must_use]
+    pub fn log_summary(&self) -> String {
+        if self.plugins.is_empty() {
+            return "Plugins: 0 active".to_owned();
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "Plugins: {} active", self.plugins.len());
         for plugin in &self.plugins {
+            let info = &plugin.info;
+            let _ = writeln!(
+                out,
+                "  [active] id={} name=\"{}\" version={} abi=v{} caps=[{}]",
+                info.id,
+                info.abi_info.name,
+                info.abi_info.version,
+                info.abi_info.abi_version,
+                info.effective_capabilities(),
+            );
+        }
+        out.trim_end().to_owned()
+    }
+
+    /// Invokes optional `on_frame_end` hooks on capability-eligible loaded plugins in load order.
+    ///
+    /// Only plugins declaring at least one frame-lifecycle capability (`UPSCALER`, `OVERLAY`, or
+    /// `TELEMETRY`) in both their manifest and C-ABI descriptor receive `on_frame_end`.
+    pub fn dispatch_frame_end(&self, frame_index: u64, delta_us: u64) {
+        const FRAME_END_CAPS: AlPluginCapabilities = AlPluginCapabilities::UPSCALER
+            .union(AlPluginCapabilities::OVERLAY)
+            .union(AlPluginCapabilities::TELEMETRY);
+        for plugin in &self.plugins {
+            if !plugin
+                .info
+                .effective_capabilities()
+                .intersects(FRAME_END_CAPS)
+            {
+                continue;
+            }
             if let Some(on_frame_end) = plugin.vtable.on_frame_end {
                 // SAFETY: `plugin.library` stays mapped while `&self` is borrowed.
-                unsafe { on_frame_end(frame_index, delta_us) };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    on_frame_end(frame_index, delta_us);
+                }));
             }
         }
     }
 
-    /// Invokes optional `poll_input` hooks on all loaded plugins in load order.
+    /// Invokes optional `poll_input` hooks on `INPUT`-capable loaded plugins in load order.
+    ///
+    /// Only plugins declaring `INPUT` in both their manifest and C-ABI descriptor are polled.
     #[must_use]
-    pub fn poll_inputs(&self) -> Vec<(&str, i32)> {
+    pub fn dispatch_poll_input(&self) -> Vec<(&str, i32)> {
         let mut results = Vec::new();
         for plugin in &self.plugins {
+            if !plugin
+                .info
+                .effective_capabilities()
+                .contains(AlPluginCapabilities::INPUT)
+            {
+                continue;
+            }
             if let Some(poll_input) = plugin.vtable.poll_input {
                 // SAFETY: `plugin.library` stays mapped while `&self` is borrowed.
-                let rc = unsafe { poll_input() };
-                results.push((plugin.info.id.as_str(), rc));
+                if let Ok(rc) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    poll_input()
+                })) {
+                    results.push((plugin.info.id.as_str(), rc));
+                }
             }
         }
         results
+    }
+
+    /// Alias for [`Self::dispatch_poll_input`].
+    #[must_use]
+    pub fn poll_inputs(&self) -> Vec<(&str, i32)> {
+        self.dispatch_poll_input()
     }
 
     /// Shuts down and unloads a single plugin by `id`, returning `true` if found.
@@ -690,7 +802,9 @@ impl LoadedPlugin {
             self.initialized = false;
             if let Some(shutdown_fn) = self.vtable.shutdown {
                 // SAFETY: `self.library` remains mapped until after `shutdown_fn` returns.
-                unsafe { shutdown_fn() };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    shutdown_fn();
+                }));
             }
         }
         self.library = None;
@@ -1012,7 +1126,13 @@ mod tests {
         "rustc".to_owned()
     }
 
-    fn compile_test_cdylib(out_dir: &Path, stem: &str, tag: &str, poll_rc: i32) -> PathBuf {
+    fn compile_test_cdylib(
+        out_dir: &Path,
+        stem: &str,
+        tag: &str,
+        poll_rc: i32,
+        capabilities: u32,
+    ) -> PathBuf {
         let src_path = out_dir.join(format!("{stem}_src.rs"));
         let lib_path = out_dir.join(lib_filename(stem));
         let src = format!(
@@ -1116,7 +1236,7 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
             abi_version: {AL_PLUGIN_ABI_VERSION},
             magic: {AL_PLUGIN_MAGIC},
             struct_size: std::mem::size_of::<AlPluginInfo>() as u32,
-            capabilities: 0b1111,
+            capabilities: {capabilities},
             name: b"Test Plugin {tag}\0".as_ptr().cast(),
             version: b"1.0.0\0".as_ptr().cast(),
             author: b"AnotherLayer Test\0".as_ptr().cast(),
@@ -1188,7 +1308,7 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
         let root = TempDir::new("disabled_noop");
         let plugin_dir = root.path().join("alpha");
         fs::create_dir_all(&plugin_dir).unwrap();
-        let lib_path = compile_test_cdylib(&plugin_dir, "alpha_plug", "alpha", 7);
+        let lib_path = compile_test_cdylib(&plugin_dir, "alpha_plug", "alpha", 7, 0b1111);
         let sha = sha256_hex(&fs::read(&lib_path).unwrap());
         let manifest = format!(
             r#"{{
@@ -1308,7 +1428,7 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
 
         let dir_1 = root.path().join("01-first");
         fs::create_dir_all(&dir_1).unwrap();
-        let lib_1 = compile_test_cdylib(&dir_1, "first_plug", "first", 11);
+        let lib_1 = compile_test_cdylib(&dir_1, "first_plug", "first", 11, 0b1111);
         let sha_1 = sha256_hex(&fs::read(&lib_1).unwrap());
         fs::write(
             dir_1.join(PLUGIN_MANIFEST_FILE_NAME),
@@ -1321,7 +1441,7 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
 
         let dir_2 = root.path().join("02-second");
         fs::create_dir_all(&dir_2).unwrap();
-        let lib_2 = compile_test_cdylib(&dir_2, "second_plug", "second", 22);
+        let lib_2 = compile_test_cdylib(&dir_2, "second_plug", "second", 22, 0b1111);
         let sha_2 = sha256_hex(&fs::read(&lib_2).unwrap());
         fs::write(
             dir_2.join(PLUGIN_MANIFEST_FILE_NAME),
@@ -1346,9 +1466,17 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
         assert!(registry.get("first").is_some());
         assert!(registry.get("second").is_some());
 
+        let summary = registry.log_summary();
+        assert!(summary.contains("Plugins: 2 active"));
+        assert!(summary.contains("id=first"));
+        assert!(summary.contains("id=second"));
+
         registry.dispatch_frame_end(42, 16_667);
-        let inputs = registry.poll_inputs();
-        assert_eq!(inputs, vec![("first", 11), ("second", 22)]);
+        // `second` only declares `telemetry` in plugin.json, so `dispatch_poll_input` filters it out
+        // even though its compiled binary returned `0b1111` in AlPluginInfo.capabilities.
+        let inputs = registry.dispatch_poll_input();
+        assert_eq!(inputs, vec![("first", 11)]);
+        assert_eq!(registry.poll_inputs(), vec![("first", 11)]);
 
         drop(registry);
 
@@ -1361,7 +1489,7 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
                 "frame_end:first",
                 "frame_end:second",
                 "poll_input:first",
-                "poll_input:second",
+                "poll_input:first",
                 "shutdown:second",
                 "shutdown:first",
             ]
@@ -1416,6 +1544,89 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
         assert_eq!(
             report.rejected[0].reason,
             ManifestRejectionReason::SymlinkOrReparse
+        );
+    }
+
+    #[test]
+    fn capability_filtering_gates_frame_end_and_poll_input_and_formats_log_summary() {
+        let _lock = TEST_LOG_GUARD.lock().expect("lock test logs");
+        take_logs();
+
+        let empty = PluginRegistry::empty();
+        assert_eq!(empty.log_summary(), "Plugins: 0 active");
+
+        let root = TempDir::new("cap_filtering");
+
+        // Plugin 1: input-only in both manifest and C-ABI (must receive poll_input, NOT on_frame_end).
+        let dir_in = root.path().join("01-input");
+        fs::create_dir_all(&dir_in).unwrap();
+        let lib_in = compile_test_cdylib(
+            &dir_in,
+            "in_plug",
+            "in_only",
+            99,
+            AlPluginCapabilities::INPUT.bits(),
+        );
+        let sha_in = sha256_hex(&fs::read(&lib_in).unwrap());
+        fs::write(
+            dir_in.join(PLUGIN_MANIFEST_FILE_NAME),
+            format!(
+                r#"{{"id":"in-only","name":"Input Only","version":"1.0","abi_version":1,"entry_library":"{}","capabilities":["input"],"sha256":"{sha_in}"}}"#,
+                lib_filename("in_plug")
+            ),
+        )
+        .unwrap();
+
+        // Plugin 2: telemetry-only in both manifest and C-ABI (must receive on_frame_end, NOT poll_input).
+        let dir_tel = root.path().join("02-telemetry");
+        fs::create_dir_all(&dir_tel).unwrap();
+        let lib_tel = compile_test_cdylib(
+            &dir_tel,
+            "tel_plug",
+            "tel_only",
+            77,
+            AlPluginCapabilities::TELEMETRY.bits(),
+        );
+        let sha_tel = sha256_hex(&fs::read(&lib_tel).unwrap());
+        fs::write(
+            dir_tel.join(PLUGIN_MANIFEST_FILE_NAME),
+            format!(
+                r#"{{"id":"tel-only","name":"Telemetry Only","version":"1.0","abi_version":1,"entry_library":"{}","capabilities":["telemetry"],"sha256":"{sha_tel}"}}"#,
+                lib_filename("tel_plug")
+            ),
+        )
+        .unwrap();
+
+        let host_services = AlHostServices::new(c"0.1.0", Some(capture_log));
+        let (registry, report) = PluginRegistry::discover_and_load(
+            root.path(),
+            &PluginPolicy::opt_in_default(),
+            host_services,
+        )
+        .unwrap();
+        assert!(report.rejected.is_empty());
+        assert_eq!(registry.len(), 2);
+
+        let full_summary = report.format_summary(&registry);
+        assert!(full_summary.contains("2 active, 0 disabled-in-manifest, 0 rejected"));
+        assert!(full_summary.contains("id=in-only"));
+        assert!(full_summary.contains("id=tel-only"));
+
+        registry.dispatch_frame_end(1, 16_000);
+        assert_eq!(registry.dispatch_poll_input(), vec![("in-only", 99)]);
+        drop(registry);
+
+        let logs = take_logs();
+        assert_eq!(
+            logs,
+            vec![
+                "init:in_only",
+                "init:tel_only",
+                "frame_end:tel_only",
+                "poll_input:in_only",
+                "shutdown:tel_only",
+                "shutdown:in_only",
+            ]
         );
     }
 }
