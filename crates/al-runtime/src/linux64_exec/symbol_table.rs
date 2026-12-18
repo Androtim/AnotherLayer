@@ -2695,4 +2695,12 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "_byteswap_ushort"),
     ("ucrtbase.dll", "mbstowcs_s"),
     ("ucrtbase.dll", "wcstombs_s"),
+    // Entry #165: cli_batch10_ext (pixi, mise, tldr, glow, gum, fx)
+    ("advapi32.dll", "CredEnumerateW"),
+    ("propsys.dll", "InitPropVariantFromStringAsVector"),
+    ("kernel32.dll", "GetCurrentPackageFullName"),
+    ("kernel32.dll", "Thread32First"),
+    ("kernel32.dll", "Thread32Next"),
+    ("ntdll.dll", "RtlDosPathNameToNtPathName_U_WithStatus"),
+    ("ntdll.dll", "RtlFreeUnicodeString"),
 ];

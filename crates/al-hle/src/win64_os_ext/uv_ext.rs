@@ -974,6 +974,177 @@ uv_abi_fn!(pub hle_cred_write_w(credential: *const CredentialW, flags: u32) -> i
     1
 });
 
+struct PackedCredOffsets {
+    struct_off: usize,
+    attr_array_off: usize,
+    target_off: usize,
+    comment_off: Option<usize>,
+    alias_off: Option<usize>,
+    user_off: Option<usize>,
+    blob_off: Option<usize>,
+    attr_offs: Vec<(usize, u32, u32, Option<usize>)>,
+}
+
+fn push_packed_credential(payload: &mut Vec<u8>, entry: &StoredCredential) -> PackedCredOffsets {
+    let pad = align_up(payload.len(), 8) - payload.len();
+    payload.resize(payload.len() + pad, 0);
+    let struct_off = payload.len();
+    let attr_array_off = struct_off + size_of::<CredentialW>();
+    let struct_and_attrs_end =
+        attr_array_off + entry.attributes.len() * size_of::<CredentialAttributeW>();
+    payload.resize(struct_and_attrs_end, 0);
+
+    let target_off = push_utf16_nul(payload, &entry.target_name);
+    let comment_off = entry.comment.as_deref().map(|s| push_utf16_nul(payload, s));
+    let alias_off = entry
+        .target_alias
+        .as_deref()
+        .map(|s| push_utf16_nul(payload, s));
+    let user_off = entry
+        .user_name
+        .as_deref()
+        .map(|s| push_utf16_nul(payload, s));
+
+    let blob_off = if entry.blob.is_empty() {
+        None
+    } else {
+        let off = payload.len();
+        payload.extend_from_slice(&entry.blob);
+        Some(off)
+    };
+
+    let mut attr_offs = Vec::with_capacity(entry.attributes.len());
+    for attr in &entry.attributes {
+        let pad = align_up(payload.len(), 2) - payload.len();
+        payload.resize(payload.len() + pad, 0);
+        let kw_off = push_utf16_nul(payload, &attr.keyword);
+        let val_off = if attr.value.is_empty() {
+            None
+        } else {
+            let off = payload.len();
+            payload.extend_from_slice(&attr.value);
+            Some(off)
+        };
+        attr_offs.push((kw_off, attr.flags, attr.value.len() as u32, val_off));
+    }
+
+    PackedCredOffsets {
+        struct_off,
+        attr_array_off,
+        target_off,
+        comment_off,
+        alias_off,
+        user_off,
+        blob_off,
+        attr_offs,
+    }
+}
+
+unsafe fn write_packed_credential(
+    raw: *mut u8,
+    entry: &StoredCredential,
+    offs: PackedCredOffsets,
+) -> *mut CredentialW {
+    let attrs_ptr = if entry.attributes.is_empty() {
+        ptr::null_mut()
+    } else {
+        unsafe { raw.add(offs.attr_array_off) }.cast::<CredentialAttributeW>()
+    };
+    for (idx, (kw_off, attr_flags, val_len, val_off)) in offs.attr_offs.into_iter().enumerate() {
+        unsafe {
+            ptr::write_unaligned(
+                attrs_ptr.add(idx),
+                CredentialAttributeW {
+                    keyword: raw.add(kw_off).cast::<u16>(),
+                    flags: attr_flags,
+                    value_size: val_len,
+                    value: val_off.map_or(ptr::null_mut(), |o| raw.add(o)),
+                },
+            );
+        }
+    }
+    let out = CredentialW {
+        flags: entry.flags,
+        cred_type: entry.cred_type,
+        target_name: unsafe { raw.add(offs.target_off) }.cast::<u16>(),
+        comment: offs
+            .comment_off
+            .map_or(ptr::null_mut(), |o| unsafe { raw.add(o) }.cast::<u16>()),
+        last_written: entry.last_written,
+        credential_blob_size: entry.blob.len() as u32,
+        credential_blob: offs
+            .blob_off
+            .map_or(ptr::null_mut(), |o| unsafe { raw.add(o) }),
+        persist: entry.persist,
+        attribute_count: entry.attributes.len() as u32,
+        attributes: attrs_ptr,
+        target_alias: offs
+            .alias_off
+            .map_or(ptr::null_mut(), |o| unsafe { raw.add(o) }.cast::<u16>()),
+        user_name: offs
+            .user_off
+            .map_or(ptr::null_mut(), |o| unsafe { raw.add(o) }.cast::<u16>()),
+    };
+    let cred_ptr = unsafe { raw.add(offs.struct_off) }.cast::<CredentialW>();
+    unsafe { ptr::write_unaligned(cred_ptr, out) };
+    cred_ptr
+}
+
+fn cred_target_matches(target: &str, filter: &str) -> bool {
+    let t = target.to_ascii_lowercase();
+    let f = filter.to_ascii_lowercase();
+    if let Some(prefix) = f.strip_suffix('*') {
+        t.starts_with(prefix)
+    } else {
+        t == f
+    }
+}
+
+impl UvExtState {
+    pub(super) fn enumerate_credentials_raw(
+        &self,
+        filter: Option<&str>,
+    ) -> Result<Option<(*mut *mut CredentialW, u32)>, u32> {
+        let matches: Vec<StoredCredential> = self
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|c| filter.map_or(true, |f| cred_target_matches(&c.target_name, f)))
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        let ptr_table_bytes = matches.len() * size_of::<*mut CredentialW>();
+        let mut payload = vec![0u8; ptr_table_bytes];
+        let mut all_offs = Vec::with_capacity(matches.len());
+        for entry in &matches {
+            all_offs.push(push_packed_credential(&mut payload, entry));
+        }
+        let Ok(layout) = Layout::from_size_align(payload.len(), 8) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
+        let raw = unsafe { alloc_zeroed(layout) };
+        if raw.is_null() {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(payload.as_ptr(), raw, payload.len());
+            let ptr_table = raw.cast::<*mut CredentialW>();
+            for (idx, (entry, offs)) in matches.iter().zip(all_offs).enumerate() {
+                let cred_ptr = write_packed_credential(raw, entry, offs);
+                ptr::write_unaligned(ptr_table.add(idx), cred_ptr);
+            }
+        }
+        self.cred_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(raw as usize, OwnedAlloc { ptr: raw, layout });
+        Ok(Some((raw.cast::<*mut CredentialW>(), matches.len() as u32)))
+    }
+}
+
 uv_abi_fn!(pub hle_cred_read_w(
     target_name: *const u16,
     cred_type: u32,
@@ -1011,48 +1182,8 @@ uv_abi_fn!(pub hle_cred_read_w(
         return 0;
     };
 
-    // Pack CredentialW + attributes + strings + blobs into one buffer so CredFree releases all.
-    let attr_array_off = size_of::<CredentialW>();
-    let payload_start = attr_array_off + entry.attributes.len() * size_of::<CredentialAttributeW>();
-    let mut payload = vec![0u8; payload_start];
-
-    let target_off = push_utf16_nul(&mut payload, &entry.target_name);
-    let comment_off = entry
-        .comment
-        .as_deref()
-        .map(|s| push_utf16_nul(&mut payload, s));
-    let alias_off = entry
-        .target_alias
-        .as_deref()
-        .map(|s| push_utf16_nul(&mut payload, s));
-    let user_off = entry
-        .user_name
-        .as_deref()
-        .map(|s| push_utf16_nul(&mut payload, s));
-
-    let blob_off = if entry.blob.is_empty() {
-        None
-    } else {
-        let off = payload.len();
-        payload.extend_from_slice(&entry.blob);
-        Some(off)
-    };
-
-    let mut attr_offs = Vec::with_capacity(entry.attributes.len());
-    for attr in &entry.attributes {
-        let pad = align_up(payload.len(), 2) - payload.len();
-        payload.resize(payload.len() + pad, 0);
-        let kw_off = push_utf16_nul(&mut payload, &attr.keyword);
-        let val_off = if attr.value.is_empty() {
-            None
-        } else {
-            let off = payload.len();
-            payload.extend_from_slice(&attr.value);
-            Some(off)
-        };
-        attr_offs.push((kw_off, attr.flags, attr.value.len() as u32, val_off));
-    }
-
+    let mut payload = Vec::new();
+    let offs = push_packed_credential(&mut payload, &entry);
     let Ok(layout) = Layout::from_size_align(payload.len(), 8) else {
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1065,38 +1196,8 @@ uv_abi_fn!(pub hle_cred_read_w(
 
     unsafe {
         ptr::copy_nonoverlapping(payload.as_ptr(), raw, payload.len());
-        let attrs_ptr = if entry.attributes.is_empty() {
-            ptr::null_mut()
-        } else {
-            raw.add(attr_array_off).cast::<CredentialAttributeW>()
-        };
-        for (idx, (kw_off, attr_flags, val_len, val_off)) in attr_offs.into_iter().enumerate() {
-            ptr::write_unaligned(
-                attrs_ptr.add(idx),
-                CredentialAttributeW {
-                    keyword: raw.add(kw_off).cast::<u16>(),
-                    flags: attr_flags,
-                    value_size: val_len,
-                    value: val_off.map_or(ptr::null_mut(), |o| raw.add(o)),
-                },
-            );
-        }
-        let out = CredentialW {
-            flags: entry.flags,
-            cred_type: entry.cred_type,
-            target_name: raw.add(target_off).cast::<u16>(),
-            comment: comment_off.map_or(ptr::null_mut(), |o| raw.add(o).cast::<u16>()),
-            last_written: entry.last_written,
-            credential_blob_size: entry.blob.len() as u32,
-            credential_blob: blob_off.map_or(ptr::null_mut(), |o| raw.add(o)),
-            persist: entry.persist,
-            attribute_count: entry.attributes.len() as u32,
-            attributes: attrs_ptr,
-            target_alias: alias_off.map_or(ptr::null_mut(), |o| raw.add(o).cast::<u16>()),
-            user_name: user_off.map_or(ptr::null_mut(), |o| raw.add(o).cast::<u16>()),
-        };
-        ptr::write_unaligned(raw.cast::<CredentialW>(), out);
-        ptr::write_unaligned(credential, raw.cast::<CredentialW>());
+        let cred_ptr = write_packed_credential(raw, &entry, offs);
+        ptr::write_unaligned(credential, cred_ptr);
     }
     st.cred_allocs
         .lock()

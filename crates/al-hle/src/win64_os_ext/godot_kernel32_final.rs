@@ -3920,6 +3920,7 @@ mod tests {
 
     #[test]
     fn godot_kernel32_final_named_pipes_and_device_io_control() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4135,6 +4136,7 @@ mod tests {
 
     #[test]
     fn godot_kernel32_final_file_copy_move_replace_symlink_temp_and_search() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4462,6 +4464,7 @@ mod tests {
 
     #[test]
     fn godot_kernel32_final_nls_locale_and_geo_roundtrips() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4566,6 +4569,7 @@ mod tests {
 
     #[test]
     fn godot_kernel32_final_process_thread_psapi_and_termination() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

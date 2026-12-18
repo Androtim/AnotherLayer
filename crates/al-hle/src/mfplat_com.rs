@@ -415,6 +415,62 @@ pub const MF_VIDEO_FORMAT_HEVC: Guid = Guid::new(
     [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
 );
 
+/// `MFVideoFormat_I420` (`30323449-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_I420: Guid = Guid::new(
+    0x3032_3449,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_VP90` (`30395056-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_VP90: Guid = Guid::new(
+    0x3039_5056,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_AV01` (`31305641-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_AV01: Guid = Guid::new(
+    0x3130_5641,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MF_MT_DEFAULT_STRIDE` (`644b4e48-1e02-4516-b0eb-c01ca9d49ac6`).
+pub const MF_MT_DEFAULT_STRIDE: Guid = Guid::new(
+    0x644b_4e48,
+    0x1e02,
+    0x4516,
+    [0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6],
+);
+
+/// `MF_MT_INTERLACE_MODE` (`e2724bb8-e676-4806-b4b2-a8d6efb44ccd`).
+pub const MF_MT_INTERLACE_MODE: Guid = Guid::new(
+    0xe272_4bb8,
+    0xe676,
+    0x4806,
+    [0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd],
+);
+
+/// `MF_MT_PIXEL_ASPECT_RATIO` (`c6376a1e-8d0a-4027-be45-6d9a0a0d39b6` -> `c6376a1e-8d0a-4027-be45-6d9a0ad39bb6`).
+pub const MF_MT_PIXEL_ASPECT_RATIO: Guid = Guid::new(
+    0xc637_6a1e,
+    0x8d0a,
+    0x4027,
+    [0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6],
+);
+
+/// `MFSampleExtension_CleanPoint` (`9cdf01d8-a0f0-43ba-b077-eaa06cbd728a`).
+pub const MF_SAMPLE_EXTENSION_CLEAN_POINT: Guid = Guid::new(
+    0x9cdf_01d8,
+    0xa0f0,
+    0x43ba,
+    [0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xbd, 0x72, 0x8a],
+);
+
 /// `MF_MT_AUDIO_BLOCK_ALIGNMENT` (`322de230-9eeb-43bd-ab7a-ff412251541d`).
 pub const MF_MT_AUDIO_BLOCK_ALIGNMENT: Guid = Guid::new(
     0x322d_e230,
@@ -2053,12 +2109,12 @@ impl MfPlatformState {
         if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
             return E_POINTER;
         }
-        let wav = match parse_media_source_bytes(&bytes) {
-            Ok(w) => w,
+        let source = match parse_media_source_bytes(&bytes) {
+            Ok(s) => s,
             Err(hr) => return hr,
         };
         let tracker = self.tracker_arc();
-        let reader = Arc::new(MfSourceReaderState::new(wav, Some(Arc::clone(&tracker))));
+        let reader = Arc::new(MfSourceReaderState::new(source, Some(Arc::clone(&tracker))));
         let obj = alloc_mf_com(MfComPayload::SourceReader(reader), Some(tracker));
         // SAFETY: `pp_source_reader` was verified writable above.
         unsafe { ptr::write_unaligned(pp_source_reader, obj) };
@@ -2205,9 +2261,6 @@ impl ParsedWavPcm {
 }
 
 fn is_compressed_media_signature(bytes: &[u8]) -> bool {
-    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
-        return true;
-    }
     if bytes.len() >= 4
         && (&bytes[0..4] == b"OggS"
             || &bytes[0..4] == b"fLaC"
@@ -2229,6 +2282,13 @@ fn is_compressed_media_signature(bytes: &[u8]) -> bool {
     false
 }
 
+#[derive(Debug, Clone)]
+enum ParsedMediaSource {
+    Wav(ParsedWavPcm),
+    Mp4(crate::mfplat_demux::ParsedMp4),
+    Y4m(crate::mfplat_demux::ParsedY4m),
+}
+
 fn parse_guid_le(slice: &[u8]) -> Guid {
     let data1 = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
     let data2 = u16::from_le_bytes([slice[4], slice[5]]);
@@ -2238,7 +2298,7 @@ fn parse_guid_le(slice: &[u8]) -> Guid {
     Guid::new(data1, data2, data3, data4)
 }
 
-fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedWavPcm, i32> {
+fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
     if bytes.len() > MF_MAX_BUFFER_BYTES {
         return Err(E_OUTOFMEMORY);
     }
@@ -2346,7 +2406,7 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedWavPcm, i32> {
         let aligned_bytes = total_frames * align_usize;
         let pcm_data = Arc::new(bytes[data_start..data_start + aligned_bytes].to_vec());
 
-        return Ok(ParsedWavPcm {
+        return Ok(ParsedMediaSource::Wav(ParsedWavPcm {
             format,
             channels,
             sample_rate,
@@ -2355,7 +2415,15 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedWavPcm, i32> {
             avg_bytes_per_sec,
             pcm_data,
             total_frames,
-        });
+        }));
+    }
+
+    if crate::mfplat_demux::is_mp4_bytes(bytes) {
+        return crate::mfplat_demux::parse_mp4(bytes).map(ParsedMediaSource::Mp4);
+    }
+
+    if crate::mfplat_demux::is_y4m_bytes(bytes) {
+        return crate::mfplat_demux::parse_y4m(bytes).map(ParsedMediaSource::Y4m);
     }
 
     if is_compressed_media_signature(bytes) {
@@ -2364,48 +2432,124 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedWavPcm, i32> {
     Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
 }
 
-#[derive(Debug)]
-struct SourceReaderInner {
+#[derive(Debug, Clone)]
+struct StreamCursor {
     selected: bool,
-    frame_cursor: usize,
+    cursor: usize,
     chunk_frames: usize,
 }
 
-/// Thread-safe `IMFSourceReader` state decoding uncompressed RIFF/WAVE PCM streams.
+#[derive(Debug)]
+struct SourceReaderInner {
+    streams: Vec<StreamCursor>,
+}
+
+/// Thread-safe `IMFSourceReader` state supporting WAV PCM, `YUV4MPEG2` (`.y4m`),
+/// and ISO BMFF (`.mp4`) containers.
 #[derive(Debug)]
 pub struct MfSourceReaderState {
-    wav: ParsedWavPcm,
+    source: ParsedMediaSource,
     tracker: Option<Arc<MfComTracker>>,
     inner: Mutex<SourceReaderInner>,
 }
 
 impl MfSourceReaderState {
-    fn new(wav: ParsedWavPcm, tracker: Option<Arc<MfComTracker>>) -> Self {
-        let chunk_frames = ((wav.sample_rate as usize) / 50).clamp(1, 16_384);
-        Self {
-            wav,
-            tracker,
-            inner: Mutex::new(SourceReaderInner {
+    fn new(source: ParsedMediaSource, tracker: Option<Arc<MfComTracker>>) -> Self {
+        let streams = match &source {
+            ParsedMediaSource::Wav(wav) => vec![StreamCursor {
                 selected: true,
-                frame_cursor: 0,
-                chunk_frames,
-            }),
+                cursor: 0,
+                chunk_frames: ((wav.sample_rate as usize) / 50).clamp(1, 16_384),
+            }],
+            ParsedMediaSource::Y4m(_) => vec![StreamCursor {
+                selected: true,
+                cursor: 0,
+                chunk_frames: 1,
+            }],
+            ParsedMediaSource::Mp4(mp4) => mp4
+                .streams
+                .iter()
+                .map(|_| StreamCursor {
+                    selected: true,
+                    cursor: 0,
+                    chunk_frames: 1,
+                })
+                .collect(),
+        };
+        Self {
+            source,
+            tracker,
+            inner: Mutex::new(SourceReaderInner { streams }),
         }
     }
 
-    fn normalize_stream_index(dw_stream_index: u32, allow_any: bool) -> Result<(), i32> {
-        if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
-            return Ok(());
+    fn resolve_stream_index(&self, dw_stream_index: u32) -> Result<usize, i32> {
+        match &self.source {
+            ParsedMediaSource::Wav(_) => {
+                if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
+                    Ok(0)
+                } else {
+                    Err(MF_E_INVALIDSTREAMNUMBER)
+                }
+            }
+            ParsedMediaSource::Y4m(_) => {
+                if dw_stream_index == 0 || dw_stream_index == MF_SOURCE_READER_FIRST_VIDEO_STREAM {
+                    Ok(0)
+                } else {
+                    Err(MF_E_INVALIDSTREAMNUMBER)
+                }
+            }
+            ParsedMediaSource::Mp4(mp4) => {
+                if dw_stream_index == MF_SOURCE_READER_FIRST_AUDIO_STREAM {
+                    mp4.streams
+                        .iter()
+                        .position(crate::mfplat_demux::DemuxStreamInfo::is_audio)
+                        .ok_or(MF_E_INVALIDSTREAMNUMBER)
+                } else if dw_stream_index == MF_SOURCE_READER_FIRST_VIDEO_STREAM {
+                    mp4.streams
+                        .iter()
+                        .position(crate::mfplat_demux::DemuxStreamInfo::is_video)
+                        .ok_or(MF_E_INVALIDSTREAMNUMBER)
+                } else if let Some(stream) = mp4.streams.get(dw_stream_index as usize) {
+                    let _ = stream;
+                    Ok(dw_stream_index as usize)
+                } else {
+                    Err(MF_E_INVALIDSTREAMNUMBER)
+                }
+            }
         }
-        if allow_any && dw_stream_index == MF_SOURCE_READER_ANY_STREAM {
-            return Ok(());
-        }
-        Err(MF_E_INVALIDSTREAMNUMBER)
     }
 
-    fn build_media_type(&self) -> Result<*mut MfComObject, i32> {
+    fn container_duration_100ns(&self) -> u64 {
+        match &self.source {
+            ParsedMediaSource::Wav(wav) => wav.duration_100ns(),
+            ParsedMediaSource::Y4m(y4m) => y4m.duration_100ns(),
+            ParsedMediaSource::Mp4(mp4) => mp4.movie_duration_100ns,
+        }
+    }
+
+    fn stream_duration_100ns(&self, stream_idx: usize) -> u64 {
+        match &self.source {
+            ParsedMediaSource::Wav(wav) => wav.duration_100ns(),
+            ParsedMediaSource::Y4m(y4m) => y4m.duration_100ns(),
+            ParsedMediaSource::Mp4(mp4) => {
+                let dur = mp4.streams[stream_idx].duration_100ns();
+                if dur > 0 {
+                    dur
+                } else {
+                    mp4.movie_duration_100ns
+                }
+            }
+        }
+    }
+
+    fn build_media_type(&self, stream_idx: usize) -> Result<*mut MfComObject, i32> {
         let store = Arc::new(MfAttributesStore::new());
-        let hr = self.wav.populate_media_type(&store);
+        let hr = match &self.source {
+            ParsedMediaSource::Wav(wav) => wav.populate_media_type(&store),
+            ParsedMediaSource::Y4m(y4m) => y4m.populate_media_type(&store),
+            ParsedMediaSource::Mp4(mp4) => mp4.streams[stream_idx].populate_media_type(&store),
+        };
         if hr != S_OK {
             return Err(hr);
         }
@@ -2415,39 +2559,170 @@ impl MfSourceReaderState {
         ))
     }
 
-    fn validate_set_media_type(&self, store: &MfAttributesStore) -> i32 {
-        if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
-            if major != MF_MEDIA_TYPE_AUDIO {
-                return MF_E_INVALIDMEDIATYPE;
+    fn validate_set_media_type(&self, stream_idx: usize, store: &MfAttributesStore) -> i32 {
+        match &self.source {
+            ParsedMediaSource::Wav(wav) => {
+                if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+                    if major != MF_MEDIA_TYPE_AUDIO {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                if let Ok(subtype) = store.get_guid(MF_MT_SUBTYPE) {
+                    if subtype != wav.format.subtype_guid() {
+                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                    }
+                }
+                if let Ok(ch) = store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
+                    if ch != u32::from(wav.channels) {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                if let Ok(rate) = store.get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND) {
+                    if rate != wav.sample_rate {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                if let Ok(bits) = store.get_u32(MF_MT_AUDIO_BITS_PER_SAMPLE) {
+                    if bits != u32::from(wav.bits_per_sample) {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                S_OK
+            }
+            ParsedMediaSource::Y4m(y4m) => {
+                if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+                    if major != MF_MEDIA_TYPE_VIDEO {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                if let Ok(subtype) = store.get_guid(MF_MT_SUBTYPE) {
+                    if subtype != MF_VIDEO_FORMAT_I420 {
+                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                    }
+                }
+                if let Ok(sz) = store.get_u64(MF_MT_FRAME_SIZE) {
+                    let expected = (u64::from(y4m.width) << 32) | u64::from(y4m.height);
+                    if sz != expected {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                S_OK
+            }
+            ParsedMediaSource::Mp4(mp4) => {
+                let stream = &mp4.streams[stream_idx];
+                if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+                    if major != stream.major_type() {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                if let Ok(subtype) = store.get_guid(MF_MT_SUBTYPE) {
+                    if subtype != stream.subtype() {
+                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                    }
+                }
+                match *stream {
+                    crate::mfplat_demux::DemuxStreamInfo::Video { width, height, .. } => {
+                        if let Ok(sz) = store.get_u64(MF_MT_FRAME_SIZE) {
+                            let expected = (u64::from(width) << 32) | u64::from(height);
+                            if sz != expected {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                    }
+                    crate::mfplat_demux::DemuxStreamInfo::Audio {
+                        channels,
+                        sample_rate,
+                        ..
+                    } => {
+                        if let Ok(ch) = store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
+                            if ch != u32::from(channels) {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                        if let Ok(rate) = store.get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND) {
+                            if rate != sample_rate {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                    }
+                }
+                S_OK
             }
         }
-        if let Ok(subtype) = store.get_guid(MF_MT_SUBTYPE) {
-            if subtype == MF_VIDEO_FORMAT_H264
-                || subtype == MF_VIDEO_FORMAT_HEVC
-                || subtype == MF_AUDIO_FORMAT_AAC
-            {
-                return MF_E_TOPO_CODEC_NOT_FOUND;
+    }
+
+    fn seek_to_100ns(&self, pos_100ns: i64) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &self.source {
+            ParsedMediaSource::Wav(wav) => {
+                let target_frame =
+                    ((pos_100ns as u128 * u128::from(wav.sample_rate)) / 10_000_000u128) as usize;
+                guard.streams[0].cursor = target_frame.min(wav.total_frames);
             }
-            if subtype != self.wav.format.subtype_guid() {
-                return MF_E_TOPO_CODEC_NOT_FOUND;
+            ParsedMediaSource::Y4m(y4m) => {
+                if y4m.frame_offsets.is_empty() || (pos_100ns as u64) >= y4m.duration_100ns() {
+                    guard.streams[0].cursor = y4m.frame_offsets.len();
+                } else {
+                    let count = y4m.frame_offsets.len();
+                    let mut lo = 0usize;
+                    let mut hi = count;
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if y4m.frame_timestamp_100ns(mid) <= pos_100ns {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    guard.streams[0].cursor = lo.saturating_sub(1);
+                }
+            }
+            ParsedMediaSource::Mp4(mp4) => {
+                for (idx, stream) in mp4.streams.iter().enumerate() {
+                    let samples = stream.samples();
+                    let dur = self.stream_duration_100ns(idx);
+                    let target = if samples.is_empty() || (dur > 0 && (pos_100ns as u64) >= dur) {
+                        samples.len()
+                    } else if pos_100ns == 0 {
+                        0
+                    } else {
+                        samples
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, s)| s.is_keyframe && s.timestamp_100ns <= pos_100ns)
+                            .map_or(0, |(i, _)| i)
+                    };
+                    guard.streams[idx].cursor = target;
+                }
             }
         }
-        if let Ok(ch) = store.get_u32(MF_MT_AUDIO_NUM_CHANNELS) {
-            if ch != u32::from(self.wav.channels) {
-                return MF_E_INVALIDMEDIATYPE;
+    }
+
+    fn next_sample_timestamp(&self, stream_idx: usize, cursor: usize) -> Option<i64> {
+        match &self.source {
+            ParsedMediaSource::Wav(wav) => {
+                if cursor >= wav.total_frames {
+                    None
+                } else {
+                    Some(((cursor as u128 * 10_000_000u128) / u128::from(wav.sample_rate)) as i64)
+                }
             }
-        }
-        if let Ok(rate) = store.get_u32(MF_MT_AUDIO_SAMPLES_PER_SECOND) {
-            if rate != self.wav.sample_rate {
-                return MF_E_INVALIDMEDIATYPE;
+            ParsedMediaSource::Y4m(y4m) => {
+                if cursor >= y4m.frame_offsets.len() {
+                    None
+                } else {
+                    Some(y4m.frame_timestamp_100ns(cursor))
+                }
             }
+            ParsedMediaSource::Mp4(mp4) => mp4.streams[stream_idx]
+                .samples()
+                .get(cursor)
+                .map(|s| s.timestamp_100ns),
         }
-        if let Ok(bits) = store.get_u32(MF_MT_AUDIO_BITS_PER_SAMPLE) {
-            if bits != u32::from(self.wav.bits_per_sample) {
-                return MF_E_INVALIDMEDIATYPE;
-            }
-        }
-        S_OK
     }
 }
 
@@ -4205,13 +4480,15 @@ unsafe fn mf_sr_get_stream_selection_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
-        return hr;
-    }
+    let stream_idx = match sr.resolve_stream_index(dw_stream_index) {
+        Ok(idx) => idx,
+        Err(hr) => return hr,
+    };
     let selected = sr
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .streams[stream_idx]
         .selected;
     // SAFETY: `pf_selected` was validated writable above.
     unsafe { ptr::write_unaligned(pf_selected, i32::from(selected)) };
@@ -4226,15 +4503,26 @@ unsafe fn mf_sr_set_stream_selection_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if dw_stream_index != MF_SOURCE_READER_ALL_STREAMS
-        && MfSourceReaderState::normalize_stream_index(dw_stream_index, false).is_err()
-    {
-        return MF_E_INVALIDSTREAMNUMBER;
+    let selected = f_selected != 0;
+    if dw_stream_index == MF_SOURCE_READER_ALL_STREAMS {
+        let mut guard = sr
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for st in &mut guard.streams {
+            st.selected = selected;
+        }
+        return S_OK;
     }
+    let stream_idx = match sr.resolve_stream_index(dw_stream_index) {
+        Ok(idx) => idx,
+        Err(hr) => return hr,
+    };
     sr.inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .selected = f_selected != 0;
+        .streams[stream_idx]
+        .selected = selected;
     S_OK
 }
 
@@ -4250,13 +4538,14 @@ unsafe fn mf_sr_get_native_media_type_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
-        return hr;
-    }
+    let stream_idx = match sr.resolve_stream_index(dw_stream_index) {
+        Ok(idx) => idx,
+        Err(hr) => return hr,
+    };
     if dw_media_type_index != 0 {
         return MF_E_NO_MORE_TYPES;
     }
-    match sr.build_media_type() {
+    match sr.build_media_type(stream_idx) {
         Ok(mt) => {
             // SAFETY: `pp_media_type` was validated writable above.
             unsafe { ptr::write_unaligned(pp_media_type, mt) };
@@ -4277,10 +4566,11 @@ unsafe fn mf_sr_get_current_media_type_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
-        return hr;
-    }
-    match sr.build_media_type() {
+    let stream_idx = match sr.resolve_stream_index(dw_stream_index) {
+        Ok(idx) => idx,
+        Err(hr) => return hr,
+    };
+    match sr.build_media_type(stream_idx) {
         Ok(mt) => {
             // SAFETY: `pp_media_type` was validated writable above.
             unsafe { ptr::write_unaligned(pp_media_type, mt) };
@@ -4299,16 +4589,17 @@ unsafe fn mf_sr_set_current_media_type_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, false) {
-        return hr;
-    }
+    let stream_idx = match sr.resolve_stream_index(dw_stream_index) {
+        Ok(idx) => idx,
+        Err(hr) => return hr,
+    };
     if p_media_type.is_null() {
         return E_POINTER;
     }
     let Ok(store) = (unsafe { store_of(p_media_type) }) else {
         return E_INVALIDARG;
     };
-    sr.validate_set_media_type(store)
+    sr.validate_set_media_type(stream_idx, store)
 }
 
 unsafe fn mf_sr_set_current_position_impl(
@@ -4345,13 +4636,7 @@ unsafe fn mf_sr_set_current_position_impl(
     if pos_100ns < 0 {
         return E_INVALIDARG;
     }
-    let target_frame =
-        ((pos_100ns as u128 * u128::from(sr.wav.sample_rate)) / 10_000_000u128) as usize;
-    let mut guard = sr
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.frame_cursor = target_frame.min(sr.wav.total_frames);
+    sr.seek_to_100ns(pos_100ns);
     S_OK
 }
 
@@ -4379,23 +4664,72 @@ unsafe fn mf_sr_read_sample_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if let Err(hr) = MfSourceReaderState::normalize_stream_index(dw_stream_index, true) {
-        return hr;
-    }
+    let any_stream = dw_stream_index == MF_SOURCE_READER_ANY_STREAM;
+    let fixed_stream_idx = if any_stream {
+        None
+    } else {
+        match sr.resolve_stream_index(dw_stream_index) {
+            Ok(idx) => Some(idx),
+            Err(hr) => return hr,
+        }
+    };
 
     let mut guard = sr
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !guard.selected {
-        return MF_E_INVALIDREQUEST;
-    }
-    if (dw_control_flags & MF_SOURCE_READER_CONTROLF_DRAIN) != 0
-        || guard.frame_cursor >= sr.wav.total_frames
-    {
+    let stream_idx = if let Some(idx) = fixed_stream_idx {
+        if !guard.streams[idx].selected {
+            return MF_E_INVALIDREQUEST;
+        }
+        idx
+    } else {
+        let mut first_selected: Option<usize> = None;
+        let mut best: Option<(usize, i64)> = None;
+        for (idx, st) in guard.streams.iter().enumerate() {
+            if !st.selected {
+                continue;
+            }
+            if first_selected.is_none() {
+                first_selected = Some(idx);
+            }
+            if let Some(ts) = sr.next_sample_timestamp(idx, st.cursor) {
+                if best.map_or(true, |(_, best_ts)| ts < best_ts) {
+                    best = Some((idx, ts));
+                }
+            }
+        }
+        let Some(first_sel) = first_selected else {
+            return MF_E_INVALIDREQUEST;
+        };
+        if (dw_control_flags & MF_SOURCE_READER_CONTROLF_DRAIN) != 0 {
+            first_sel
+        } else if let Some((idx, _)) = best {
+            idx
+        } else {
+            if !pdw_actual_stream_index.is_null() {
+                // SAFETY: Validated writable above.
+                unsafe { ptr::write_unaligned(pdw_actual_stream_index, first_sel as u32) };
+            }
+            if !pdw_stream_flags.is_null() {
+                // SAFETY: Validated writable above.
+                unsafe { ptr::write_unaligned(pdw_stream_flags, MF_SOURCE_READERF_ENDOFSTREAM) };
+            }
+            if !pll_timestamp.is_null() {
+                // SAFETY: Validated writable above.
+                unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+            }
+            return S_OK;
+        }
+    };
+
+    let cursor = guard.streams[stream_idx].cursor;
+    let is_eos = (dw_control_flags & MF_SOURCE_READER_CONTROLF_DRAIN) != 0
+        || sr.next_sample_timestamp(stream_idx, cursor).is_none();
+    if is_eos {
         if !pdw_actual_stream_index.is_null() {
             // SAFETY: Validated writable above.
-            unsafe { ptr::write_unaligned(pdw_actual_stream_index, 0) };
+            unsafe { ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32) };
         }
         if !pdw_stream_flags.is_null() {
             // SAFETY: Validated writable above.
@@ -4408,23 +4742,59 @@ unsafe fn mf_sr_read_sample_impl(
         return S_OK;
     }
 
-    let start_frame = guard.frame_cursor;
-    let remaining_frames = sr.wav.total_frames.saturating_sub(start_frame);
-    let chunk_frames = remaining_frames.min(guard.chunk_frames);
-    let align = sr.wav.block_align as usize;
-    let byte_start = start_frame * align;
-    let byte_len = chunk_frames * align;
-    let timestamp_100ns =
-        ((start_frame as u128 * 10_000_000u128) / u128::from(sr.wav.sample_rate)) as i64;
-    let duration_100ns =
-        ((chunk_frames as u128 * 10_000_000u128) / u128::from(sr.wav.sample_rate)) as i64;
+    let (slice, timestamp_100ns, duration_100ns, clean_point, next_cursor): (
+        &[u8],
+        i64,
+        i64,
+        Option<bool>,
+        usize,
+    ) = match &sr.source {
+        ParsedMediaSource::Wav(wav) => {
+            let remaining_frames = wav.total_frames.saturating_sub(cursor);
+            let chunk_frames = remaining_frames.min(guard.streams[stream_idx].chunk_frames);
+            let align = wav.block_align as usize;
+            let byte_start = cursor * align;
+            let byte_len = chunk_frames * align;
+            let ts = ((cursor as u128 * 10_000_000u128) / u128::from(wav.sample_rate)) as i64;
+            let dur =
+                ((chunk_frames as u128 * 10_000_000u128) / u128::from(wav.sample_rate)) as i64;
+            (
+                &wav.pcm_data[byte_start..byte_start + byte_len],
+                ts,
+                dur,
+                None,
+                cursor + chunk_frames,
+            )
+        }
+        ParsedMediaSource::Y4m(y4m) => {
+            let offset = y4m.frame_offsets[cursor];
+            let ts = y4m.frame_timestamp_100ns(cursor);
+            let dur = y4m.frame_duration_100ns();
+            (
+                &y4m.data[offset..offset + y4m.frame_bytes],
+                ts,
+                dur,
+                Some(true),
+                cursor + 1,
+            )
+        }
+        ParsedMediaSource::Mp4(mp4) => {
+            let smp = mp4.streams[stream_idx].samples()[cursor];
+            (
+                &mp4.data[smp.offset..smp.offset + smp.size],
+                smp.timestamp_100ns,
+                smp.duration_100ns,
+                Some(smp.is_keyframe),
+                cursor + 1,
+            )
+        }
+    };
 
     if !pp_sample.is_null() {
-        let buf_state = match MfMediaBufferState::new(byte_len, 16) {
+        let buf_state = match MfMediaBufferState::new(slice.len(), 16) {
             Ok(b) => b,
             Err(hr) => return hr,
         };
-        let slice = &sr.wav.pcm_data[byte_start..byte_start + byte_len];
         let write_hr = buf_state.write_bytes(slice);
         if write_hr != S_OK {
             return write_hr;
@@ -4440,6 +4810,14 @@ unsafe fn mf_sr_read_sample_impl(
         sample_state.set_sample_time(timestamp_100ns);
         sample_state.set_sample_duration(duration_100ns);
         sample_state.set_sample_flags(0);
+        if let Some(is_clean) = clean_point {
+            let attr_hr = sample_state
+                .attributes()
+                .set_u32(MF_SAMPLE_EXTENSION_CLEAN_POINT, u32::from(is_clean));
+            if attr_hr != S_OK {
+                return attr_hr;
+            }
+        }
         {
             let mut s_guard = sample_state
                 .inner
@@ -4452,12 +4830,12 @@ unsafe fn mf_sr_read_sample_impl(
         unsafe { ptr::write_unaligned(pp_sample, sample_obj) };
     }
 
-    guard.frame_cursor = start_frame + chunk_frames;
+    guard.streams[stream_idx].cursor = next_cursor;
     drop(guard);
 
     if !pdw_actual_stream_index.is_null() {
         // SAFETY: Validated writable above.
-        unsafe { ptr::write_unaligned(pdw_actual_stream_index, 0) };
+        unsafe { ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32) };
     }
     if !pdw_stream_flags.is_null() {
         // SAFETY: Validated writable above.
@@ -4471,11 +4849,11 @@ unsafe fn mf_sr_read_sample_impl(
 }
 
 unsafe fn mf_sr_flush_impl(this: *mut MfComObject, dw_stream_index: u32) -> i32 {
-    if unsafe { source_reader_of(this) }.is_err() {
+    let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
-    }
+    };
     if dw_stream_index != MF_SOURCE_READER_ALL_STREAMS
-        && MfSourceReaderState::normalize_stream_index(dw_stream_index, false).is_err()
+        && sr.resolve_stream_index(dw_stream_index).is_err()
     {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -4512,22 +4890,21 @@ unsafe fn mf_sr_get_presentation_attribute_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if dw_stream_index != 0
-        && dw_stream_index != MF_SOURCE_READER_FIRST_AUDIO_STREAM
-        && dw_stream_index != MF_SOURCE_READER_ALL_STREAMS
-    {
-        return MF_E_INVALIDSTREAMNUMBER;
-    }
+    let duration_100ns = if dw_stream_index == MF_SOURCE_READER_ALL_STREAMS {
+        sr.container_duration_100ns()
+    } else {
+        match sr.resolve_stream_index(dw_stream_index) {
+            Ok(idx) => sr.stream_duration_100ns(idx),
+            Err(hr) => return hr,
+        }
+    };
     let Ok(attr) = (unsafe { read_guid_arg(guid_attribute) }) else {
         return E_INVALIDARG;
     };
     if attr == MF_PD_DURATION {
         // SAFETY: `pvar_attribute` was validated writable above.
         unsafe {
-            ptr::write_unaligned(
-                pvar_attribute,
-                MfPropVariant::from_u64(sr.wav.duration_100ns()),
-            );
+            ptr::write_unaligned(pvar_attribute, MfPropVariant::from_u64(duration_100ns));
         }
         return S_OK;
     }
@@ -6325,11 +6702,10 @@ mod tests {
             }
         }
 
-        // Compressed codecs & containers return MF_E_TOPO_CODEC_NOT_FOUND (0xC00D5212).
+        // Raw compressed elementary streams return MF_E_TOPO_CODEC_NOT_FOUND (0xC00D5212).
         let compressed_samples: &[&[u8]] = &[
-            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom", // MP4 / H.264/HEVC container
-            b"\x00\x00\x00\x01\x67\x42\x00\x1e",                 // Annex-B H.264 SPS
-            b"\xFF\xF1\x50\x80\x02\x1F\xFC",                     // ADTS AAC
+            b"\x00\x00\x00\x01\x67\x42\x00\x1e", // Annex-B H.264 SPS
+            b"\xFF\xF1\x50\x80\x02\x1F\xFC",     // ADTS AAC
         ];
         for bytes in compressed_samples {
             unsafe {
@@ -6340,6 +6716,18 @@ mod tests {
                 );
                 assert!(sr.is_null());
             }
+        }
+        // Bare ftyp-only MP4 header without moov is malformed/incomplete.
+        unsafe {
+            let mut sr: *mut MfComObject = 1usize as *mut MfComObject;
+            assert_eq!(
+                platform.create_source_reader_from_bytes(
+                    b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec(),
+                    &mut sr
+                ),
+                MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+            );
+            assert!(sr.is_null());
         }
         // Compressed WAV wFormatTag (AAC 0x1610, MP3 0x0055).
         for bad_tag in [0x1610u16, 0x0055u16] {
@@ -6354,7 +6742,8 @@ mod tests {
             }
         }
 
-        // MFCreateSourceReaderFromURL via mounted VfsRouter reads real WAV and rejects MP4.
+        // MFCreateSourceReaderFromURL via mounted VfsRouter reads WAV, rejects bare ftyp,
+        // and opens valid moov MP4 (returning MF_E_TOPO_CODEC_NOT_FOUND on decode request).
         let tmp_dir = std::env::temp_dir().join(format!(
             "al_mf_vfs_test_{}",
             std::time::SystemTime::now()
@@ -6363,10 +6752,26 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let wav_path = tmp_dir.join("tone.wav");
-        let mp4_path = tmp_dir.join("clip.mp4");
+        let bad_mp4_path = tmp_dir.join("clip.mp4");
+        let good_mp4_path = tmp_dir.join("valid.mp4");
         let pcm = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         std::fs::write(&wav_path, build_synthetic_wav(1, 2, 48_000, 16, &pcm)).expect("write wav");
-        std::fs::write(&mp4_path, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").expect("write mp4");
+        std::fs::write(&bad_mp4_path, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00")
+            .expect("write bad mp4");
+        let valid_mp4 = build_synthetic_mp4(
+            1000,
+            1000,
+            &[Mp4TestTrack::video(
+                *b"avc1",
+                320,
+                240,
+                30,
+                1,
+                &[(b"\x00\x00\x00\x02\x65\x88", true)],
+            )],
+            false,
+        );
+        std::fs::write(&good_mp4_path, valid_mp4).expect("write valid mp4");
 
         let vfs = VfsRouter::default();
         vfs.mount_root("T:\\", &tmp_dir).expect("mount T:\\");
@@ -6388,22 +6793,723 @@ mod tests {
             let rel: FnRelease = vslot(sr, 2);
             assert_eq!(rel(sr), 0);
 
-            let mp4_url = wide_z("T:\\clip.mp4");
+            let bad_mp4_url = wide_z("T:\\clip.mp4");
             let mut bad_sr: *mut c_void = 1usize as *mut c_void;
             assert_eq!(
                 create_source_reader_from_url_with_platform(
                     &platform,
                     Some(&vfs),
-                    mp4_url.as_ptr(),
+                    bad_mp4_url.as_ptr(),
                     ptr::null_mut(),
                     &mut bad_sr,
                 ),
-                MF_E_TOPO_CODEC_NOT_FOUND
+                MF_E_UNSUPPORTED_BYTESTREAM_TYPE
             );
             assert!(bad_sr.is_null());
+
+            let good_mp4_url = wide_z("T:\\valid.mp4");
+            let mut good_sr_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_source_reader_from_url_with_platform(
+                    &platform,
+                    Some(&vfs),
+                    good_mp4_url.as_ptr(),
+                    ptr::null_mut(),
+                    &mut good_sr_raw,
+                ),
+                S_OK
+            );
+            let good_sr = good_sr_raw.cast::<MfComObject>();
+            let set_cur: FnSrSetCurMt = vslot(good_sr, 7);
+            let rel_sr: FnRelease = vslot(good_sr, 2);
+            let mut dec_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut dec_mt), S_OK);
+            let set_g: FnSetGuid = vslot(dec_mt, 24);
+            let rel_mt: FnRelease = vslot(dec_mt, 2);
+            assert_eq!(set_g(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+            assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+            assert_eq!(
+                set_cur(
+                    good_sr,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    ptr::null_mut(),
+                    dec_mt
+                ),
+                MF_E_TOPO_CODEC_NOT_FOUND
+            );
+            assert_eq!(rel_mt(dec_mt), 0);
+            assert_eq!(rel_sr(good_sr), 0);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    struct Mp4TestTrack<'a> {
+        handler: [u8; 4],
+        fourcc: [u8; 4],
+        width: u16,
+        height: u16,
+        channels: u16,
+        bits: u16,
+        sample_rate: u32,
+        timescale: u32,
+        sample_delta: u32,
+        samples: &'a [(&'a [u8], bool)],
+    }
+
+    impl<'a> Mp4TestTrack<'a> {
+        fn video(
+            fourcc: [u8; 4],
+            width: u16,
+            height: u16,
+            timescale: u32,
+            sample_delta: u32,
+            samples: &'a [(&'a [u8], bool)],
+        ) -> Self {
+            Self {
+                handler: *b"vide",
+                fourcc,
+                width,
+                height,
+                channels: 0,
+                bits: 0,
+                sample_rate: 0,
+                timescale,
+                sample_delta,
+                samples,
+            }
+        }
+
+        fn audio(
+            fourcc: [u8; 4],
+            channels: u16,
+            bits: u16,
+            sample_rate: u32,
+            sample_delta: u32,
+            samples: &'a [(&'a [u8], bool)],
+        ) -> Self {
+            Self {
+                handler: *b"soun",
+                fourcc,
+                width: 0,
+                height: 0,
+                channels,
+                bits,
+                sample_rate,
+                timescale: sample_rate,
+                sample_delta,
+                samples,
+            }
+        }
+    }
+
+    fn mp4_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_synthetic_mp4(
+        movie_timescale: u32,
+        movie_duration: u32,
+        tracks: &[Mp4TestTrack<'_>],
+        use_co64: bool,
+    ) -> Vec<u8> {
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(&0x200u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"isommp42");
+        let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+
+        let mut mdat_payload = Vec::new();
+        let mut track_chunk_offsets: Vec<u64> = Vec::with_capacity(tracks.len());
+        for trk in tracks {
+            track_chunk_offsets.push(0); // patched once moov size is known
+            for &(bytes, _) in trk.samples {
+                mdat_payload.extend_from_slice(bytes);
+            }
+        }
+        let mdat = mp4_box(b"mdat", &mdat_payload);
+
+        let build_moov = |base_mdat_data_offset: u64| -> Vec<u8> {
+            let mut moov_inner = Vec::new();
+            let mut mvhd_payload = vec![0u8; 100];
+            mvhd_payload[12..16].copy_from_slice(&movie_timescale.to_be_bytes());
+            mvhd_payload[16..20].copy_from_slice(&movie_duration.to_be_bytes());
+            moov_inner.extend_from_slice(&mp4_box(b"mvhd", &mvhd_payload));
+
+            let mut running_rel_offset = 0u64;
+            for (idx, trk) in tracks.iter().enumerate() {
+                let track_offset = base_mdat_data_offset + running_rel_offset;
+                for &(bytes, _) in trk.samples {
+                    running_rel_offset += bytes.len() as u64;
+                }
+
+                let mut tkhd_payload = vec![0u8; 84];
+                tkhd_payload[12..16].copy_from_slice(&((idx as u32) + 1).to_be_bytes());
+                tkhd_payload[76..80].copy_from_slice(&(u32::from(trk.width) << 16).to_be_bytes());
+                tkhd_payload[80..84].copy_from_slice(&(u32::from(trk.height) << 16).to_be_bytes());
+                let tkhd = mp4_box(b"tkhd", &tkhd_payload);
+
+                let total_ticks = (trk.samples.len() as u32) * trk.sample_delta;
+                let mut mdhd_payload = vec![0u8; 24];
+                mdhd_payload[12..16].copy_from_slice(&trk.timescale.to_be_bytes());
+                mdhd_payload[16..20].copy_from_slice(&total_ticks.to_be_bytes());
+                let mdhd = mp4_box(b"mdhd", &mdhd_payload);
+
+                let mut hdlr_payload = vec![0u8; 24];
+                hdlr_payload[8..12].copy_from_slice(&trk.handler);
+                let hdlr = mp4_box(b"hdlr", &hdlr_payload);
+
+                let entry = if &trk.handler == b"vide" {
+                    let mut e = [0u8; 78];
+                    e[32..34].copy_from_slice(&trk.width.to_be_bytes());
+                    e[34..36].copy_from_slice(&trk.height.to_be_bytes());
+                    mp4_box(&trk.fourcc, &e[8..])
+                } else {
+                    let mut e = [0u8; 36];
+                    e[24..26].copy_from_slice(&trk.channels.to_be_bytes());
+                    e[26..28].copy_from_slice(&trk.bits.to_be_bytes());
+                    e[32..36].copy_from_slice(&(trk.sample_rate << 16).to_be_bytes());
+                    mp4_box(&trk.fourcc, &e[8..])
+                };
+                let mut stsd_payload = vec![0u8; 8];
+                stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+                stsd_payload.extend_from_slice(&entry);
+                let stsd = mp4_box(b"stsd", &stsd_payload);
+
+                let mut stts_payload = vec![0u8; 16];
+                stts_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+                stts_payload[8..12].copy_from_slice(&(trk.samples.len() as u32).to_be_bytes());
+                stts_payload[12..16].copy_from_slice(&trk.sample_delta.to_be_bytes());
+                let stts = mp4_box(b"stts", &stts_payload);
+
+                let mut stsz_payload = vec![0u8; 12 + trk.samples.len() * 4];
+                stsz_payload[8..12].copy_from_slice(&(trk.samples.len() as u32).to_be_bytes());
+                for (si, &(bytes, _)) in trk.samples.iter().enumerate() {
+                    stsz_payload[12 + si * 4..16 + si * 4]
+                        .copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                }
+                let stsz = mp4_box(b"stsz", &stsz_payload);
+
+                let mut stsc_payload = vec![0u8; 20];
+                stsc_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+                stsc_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
+                stsc_payload[12..16].copy_from_slice(&(trk.samples.len() as u32).to_be_bytes());
+                stsc_payload[16..20].copy_from_slice(&1u32.to_be_bytes());
+                let stsc = mp4_box(b"stsc", &stsc_payload);
+
+                let chunk_box = if use_co64 {
+                    let mut p = vec![0u8; 16];
+                    p[4..8].copy_from_slice(&1u32.to_be_bytes());
+                    p[8..16].copy_from_slice(&track_offset.to_be_bytes());
+                    mp4_box(b"co64", &p)
+                } else {
+                    let mut p = vec![0u8; 12];
+                    p[4..8].copy_from_slice(&1u32.to_be_bytes());
+                    p[8..12].copy_from_slice(&(track_offset as u32).to_be_bytes());
+                    mp4_box(b"stco", &p)
+                };
+
+                let mut stbl_inner = Vec::new();
+                stbl_inner.extend_from_slice(&stsd);
+                stbl_inner.extend_from_slice(&stts);
+                stbl_inner.extend_from_slice(&stsz);
+                stbl_inner.extend_from_slice(&stsc);
+                stbl_inner.extend_from_slice(&chunk_box);
+
+                if &trk.handler == b"vide" {
+                    let sync_indices: Vec<u32> = trk
+                        .samples
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &(_, kf))| kf.then_some((i + 1) as u32))
+                        .collect();
+                    let mut stss_payload = vec![0u8; 8 + sync_indices.len() * 4];
+                    stss_payload[4..8].copy_from_slice(&(sync_indices.len() as u32).to_be_bytes());
+                    for (si, &idx1) in sync_indices.iter().enumerate() {
+                        stss_payload[8 + si * 4..12 + si * 4].copy_from_slice(&idx1.to_be_bytes());
+                    }
+                    stbl_inner.extend_from_slice(&mp4_box(b"stss", &stss_payload));
+                }
+
+                let stbl = mp4_box(b"stbl", &stbl_inner);
+                let minf = mp4_box(b"minf", &stbl);
+                let mut mdia_inner = Vec::new();
+                mdia_inner.extend_from_slice(&mdhd);
+                mdia_inner.extend_from_slice(&hdlr);
+                mdia_inner.extend_from_slice(&minf);
+                let mdia = mp4_box(b"mdia", &mdia_inner);
+
+                let mut trak_inner = Vec::new();
+                trak_inner.extend_from_slice(&tkhd);
+                trak_inner.extend_from_slice(&mdia);
+                moov_inner.extend_from_slice(&mp4_box(b"trak", &trak_inner));
+            }
+
+            mp4_box(b"moov", &moov_inner)
+        };
+
+        let probe_moov = build_moov(0);
+        let mdat_data_offset = (ftyp.len() + probe_moov.len() + 8) as u64;
+        let moov = build_moov(mdat_data_offset);
+
+        let mut file = Vec::with_capacity(ftyp.len() + moov.len() + mdat.len());
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&moov);
+        file.extend_from_slice(&mdat);
+        file
+    }
+
+    #[test]
+    fn source_reader_mp4_demux_video_audio_clean_point_and_seek() {
+        let platform = MfPlatformState::new();
+        let v0 = b"\x00\x00\x00\x04\x65\x88\x84\x21";
+        let v1 = b"\x00\x00\x00\x03\x41\x9a\x22";
+        let v2 = b"\x00\x00\x00\x04\x65\x88\x84\x99";
+        let a0 = b"\x21\x10\x04\x60";
+        let a1 = b"\x21\x10\x05\x70";
+        // Video: 30000/1001 fps (timescale 30000, delta 1001), 3 frames (~100.1 ms).
+        // Audio: 48000 Hz stereo AAC, 1024 samples/frame, 2 frames.
+        let mp4 = build_synthetic_mp4(
+            1000,
+            100,
+            &[
+                Mp4TestTrack::video(
+                    *b"avc1",
+                    1280,
+                    720,
+                    30_000,
+                    1001,
+                    &[(v0, true), (v1, false), (v2, true)],
+                ),
+                Mp4TestTrack::audio(*b"mp4a", 2, 16, 48_000, 1024, &[(a0, true), (a1, true)]),
+            ],
+            false,
+        );
+
+        unsafe {
+            let mut sr: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_source_reader_from_bytes(mp4, &mut sr), S_OK);
+            assert!(!sr.is_null());
+
+            let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let set_pos: FnSrSetCurPos = vslot(sr, 8);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let get_pres: FnSrGetPresAttr = vslot(sr, 12);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            // Presentation duration = 100 ms = 1_000_000 (100ns units).
+            let mut dur_pv = MfPropVariant::empty();
+            assert_eq!(
+                get_pres(
+                    sr,
+                    MF_SOURCE_READER_ALL_STREAMS,
+                    &MF_PD_DURATION,
+                    &mut dur_pv
+                ),
+                S_OK
+            );
+            assert_eq!(dur_pv.vt, VT_UI8);
+            assert_eq!(dur_pv.payload[0], 1_000_000);
+
+            // Native video media type: H.264, 1280x720, 30000/1001 fps.
+            let mut v_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                get_nat(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &mut v_mt),
+                S_OK
+            );
+            let mt_get_g: FnGetGuid = vslot(v_mt, 10);
+            let mt_get_u64: FnGetU64 = vslot(v_mt, 8);
+            let rel_mt: FnRelease = vslot(v_mt, 2);
+            let mut guid = ZERO_GUID;
+            assert_eq!(mt_get_g(v_mt, &MF_MT_MAJOR_TYPE, &mut guid), S_OK);
+            assert_eq!(guid, MF_MEDIA_TYPE_VIDEO);
+            assert_eq!(mt_get_g(v_mt, &MF_MT_SUBTYPE, &mut guid), S_OK);
+            assert_eq!(guid, MF_VIDEO_FORMAT_H264);
+            let mut packed = 0u64;
+            assert_eq!(mt_get_u64(v_mt, &MF_MT_FRAME_SIZE, &mut packed), S_OK);
+            assert_eq!(packed, (1280u64 << 32) | 720u64);
+            assert_eq!(mt_get_u64(v_mt, &MF_MT_FRAME_RATE, &mut packed), S_OK);
+            assert_eq!(packed, (30_000u64 << 32) | 1001u64);
+
+            // Requesting matching compressed subtype succeeds; uncompressed decode returns MF_E_TOPO_CODEC_NOT_FOUND.
+            assert_eq!(
+                set_cur(
+                    sr,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    ptr::null_mut(),
+                    v_mt
+                ),
+                S_OK
+            );
+            assert_eq!(rel_mt(v_mt), 0);
+
+            for bad_sub in [MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_RGB32] {
+                let mut dec_mt: *mut MfComObject = ptr::null_mut();
+                assert_eq!(platform.create_media_type(&mut dec_mt), S_OK);
+                let set_g: FnSetGuid = vslot(dec_mt, 24);
+                assert_eq!(set_g(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+                assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &bad_sub), S_OK);
+                assert_eq!(
+                    set_cur(
+                        sr,
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                        ptr::null_mut(),
+                        dec_mt
+                    ),
+                    MF_E_TOPO_CODEC_NOT_FOUND
+                );
+                assert_eq!(rel_mt(dec_mt), 0);
+            }
+
+            // Native audio media type: AAC, 2ch, 48kHz; PCM decode returns MF_E_TOPO_CODEC_NOT_FOUND.
+            let mut a_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                get_nat(sr, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &mut a_mt),
+                S_OK
+            );
+            let mt_get_u32: FnGetU32 = vslot(a_mt, 7);
+            assert_eq!(mt_get_g(a_mt, &MF_MT_SUBTYPE, &mut guid), S_OK);
+            assert_eq!(guid, MF_AUDIO_FORMAT_AAC);
+            let mut ch = 0u32;
+            let mut rate = 0u32;
+            assert_eq!(mt_get_u32(a_mt, &MF_MT_AUDIO_NUM_CHANNELS, &mut ch), S_OK);
+            assert_eq!(ch, 2);
+            assert_eq!(
+                mt_get_u32(a_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &mut rate),
+                S_OK
+            );
+            assert_eq!(rate, 48_000);
+            assert_eq!(
+                set_cur(
+                    sr,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    ptr::null_mut(),
+                    a_mt
+                ),
+                S_OK
+            );
+            assert_eq!(rel_mt(a_mt), 0);
+
+            let mut pcm_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut pcm_mt), S_OK);
+            let set_g: FnSetGuid = vslot(pcm_mt, 24);
+            assert_eq!(set_g(pcm_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+            assert_eq!(set_g(pcm_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_PCM), S_OK);
+            assert_eq!(
+                set_cur(
+                    sr,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    ptr::null_mut(),
+                    pcm_mt
+                ),
+                MF_E_TOPO_CODEC_NOT_FOUND
+            );
+            assert_eq!(rel_mt(pcm_mt), 0);
+
+            // Read all 3 video samples and verify bytes, timestamps, durations, CleanPoint flags.
+            let expected_v: &[(&[u8], i64, u32)] =
+                &[(v0, 0, 1), (v1, 333_666, 0), (v2, 667_333, 1)];
+            for &(exp_bytes, exp_ts, exp_clean) in expected_v {
+                let mut actual = 99u32;
+                let mut flags = 0u32;
+                let mut ts = -1i64;
+                let mut smp: *mut MfComObject = ptr::null_mut();
+                assert_eq!(
+                    read_smp(
+                        sr,
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                        0,
+                        &mut actual,
+                        &mut flags,
+                        &mut ts,
+                        &mut smp
+                    ),
+                    S_OK
+                );
+                assert_eq!(actual, 0);
+                assert_eq!(flags, 0);
+                assert_eq!(ts, exp_ts);
+                let smp_get_u32: FnGetU32 = vslot(smp, 7);
+                let smp_get_dur: FnSmpGetTime = vslot(smp, 37);
+                let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+                let rel_smp: FnRelease = vslot(smp, 2);
+                let mut clean = u32::MAX;
+                assert_eq!(
+                    smp_get_u32(smp, &MF_SAMPLE_EXTENSION_CLEAN_POINT, &mut clean),
+                    S_OK
+                );
+                assert_eq!(clean, exp_clean);
+                let mut dur = 0i64;
+                assert_eq!(smp_get_dur(smp, &mut dur), S_OK);
+                assert_eq!(dur, 333_666);
+                let mut buf: *mut MfComObject = ptr::null_mut();
+                assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+                assert_eq!((*buf).as_media_buffer().unwrap().read_bytes(), exp_bytes);
+                let rel_buf: FnRelease = vslot(buf, 2);
+                assert_eq!(rel_buf(buf), 1);
+                assert_eq!(rel_smp(smp), 0);
+            }
+            // Video EOS.
+            let mut flags = 0u32;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(
+                    sr,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    0,
+                    ptr::null_mut(),
+                    &mut flags,
+                    ptr::null_mut(),
+                    &mut smp
+                ),
+                S_OK
+            );
+            assert_eq!(flags, MF_SOURCE_READERF_ENDOFSTREAM);
+            assert!(smp.is_null());
+
+            // Seek to 500_000 (50ms -> between v1 at 33.3ms and v2 at 66.7ms): snaps back to sync sample v0 (ts=0)!
+            let seek1 = MfPropVariant::from_i64(500_000);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &seek1), S_OK);
+            let mut ts = -1i64;
+            assert_eq!(
+                read_smp(
+                    sr,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    0,
+                    ptr::null_mut(),
+                    &mut flags,
+                    &mut ts,
+                    &mut smp
+                ),
+                S_OK
+            );
+            assert_eq!(ts, 0);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            assert_eq!(rel_smp(smp), 0);
+
+            // Seek to 700_000 (70ms): lands on sync sample v2 (ts=667_333)!
+            let seek2 = MfPropVariant::from_i64(700_000);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &seek2), S_OK);
+            assert_eq!(
+                read_smp(
+                    sr,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    0,
+                    ptr::null_mut(),
+                    &mut flags,
+                    &mut ts,
+                    &mut smp
+                ),
+                S_OK
+            );
+            assert_eq!(ts, 667_333);
+            assert_eq!(rel_smp(smp), 0);
+
+            // Seek to 0 and test ANY_STREAM interleaved reading across video + audio.
+            let seek0 = MfPropVariant::from_i64(0);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &seek0), S_OK);
+            let mut actual_streams = Vec::new();
+            loop {
+                let mut actual = 99u32;
+                let mut fl = 0u32;
+                let mut s: *mut MfComObject = ptr::null_mut();
+                assert_eq!(
+                    read_smp(
+                        sr,
+                        MF_SOURCE_READER_ANY_STREAM,
+                        0,
+                        &mut actual,
+                        &mut fl,
+                        ptr::null_mut(),
+                        &mut s
+                    ),
+                    S_OK
+                );
+                if (fl & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                    assert!(s.is_null());
+                    break;
+                }
+                actual_streams.push(actual);
+                assert_eq!(rel_smp(s), 0);
+            }
+            // Audio timestamps: 0, 213_333; Video timestamps: 0, 333_666, 667_333.
+            assert_eq!(actual_streams, vec![0, 1, 1, 0, 0]);
+
+            assert_eq!(rel_sr(sr), 0);
+        }
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn source_reader_mp4_codec_variants_and_co64() {
+        let platform = MfPlatformState::new();
+        for &(fourcc, expected_subtype, use_co64) in &[
+            (*b"hvc1", MF_VIDEO_FORMAT_HEVC, true),
+            (*b"hev1", MF_VIDEO_FORMAT_HEVC, false),
+            (*b"vp09", MF_VIDEO_FORMAT_VP90, true),
+            (*b"av01", MF_VIDEO_FORMAT_AV01, false),
+        ] {
+            let mp4 = build_synthetic_mp4(
+                1000,
+                50,
+                &[Mp4TestTrack::video(
+                    fourcc,
+                    640,
+                    360,
+                    24,
+                    1,
+                    &[(b"\xAA\xBB\xCC", true)],
+                )],
+                use_co64,
+            );
+            unsafe {
+                let mut sr: *mut MfComObject = ptr::null_mut();
+                assert_eq!(platform.create_source_reader_from_bytes(mp4, &mut sr), S_OK);
+                let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+                let rel_sr: FnRelease = vslot(sr, 2);
+                let mut mt: *mut MfComObject = ptr::null_mut();
+                assert_eq!(get_nat(sr, 0, 0, &mut mt), S_OK);
+                let mt_get_g: FnGetGuid = vslot(mt, 10);
+                let rel_mt: FnRelease = vslot(mt, 2);
+                let mut sub = ZERO_GUID;
+                assert_eq!(mt_get_g(mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+                assert_eq!(sub, expected_subtype);
+                assert_eq!(rel_mt(mt), 0);
+                assert_eq!(rel_sr(sr), 0);
+            }
+        }
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn source_reader_y4m_uncompressed_i420_and_malformed_bounds() {
+        let platform = MfPlatformState::new();
+        // 4x4 I420 frame = 4*4*3/2 = 24 bytes per frame, 2 frames at 30/1 fps.
+        let frame0: Vec<u8> = (0..24u8).collect();
+        let frame1: Vec<u8> = (100..124u8).collect();
+        let mut y4m = Vec::new();
+        y4m.extend_from_slice(b"YUV4MPEG2 W4 H4 F30:1 Ip A1:1 C420\n");
+        y4m.extend_from_slice(b"FRAME\n");
+        y4m.extend_from_slice(&frame0);
+        y4m.extend_from_slice(b"FRAME\n");
+        y4m.extend_from_slice(&frame1);
+
+        unsafe {
+            let mut sr: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_source_reader_from_bytes(y4m, &mut sr), S_OK);
+            let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let set_pos: FnSrSetCurPos = vslot(sr, 8);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let get_pres: FnSrGetPresAttr = vslot(sr, 12);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            let mut mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                get_nat(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &mut mt),
+                S_OK
+            );
+            let mt_get_g: FnGetGuid = vslot(mt, 10);
+            let mt_get_u64: FnGetU64 = vslot(mt, 8);
+            let mt_get_u32: FnGetU32 = vslot(mt, 7);
+            let rel_mt: FnRelease = vslot(mt, 2);
+            let mut sub = ZERO_GUID;
+            assert_eq!(mt_get_g(mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_VIDEO_FORMAT_I420);
+            let mut sz = 0u64;
+            assert_eq!(mt_get_u64(mt, &MF_MT_FRAME_SIZE, &mut sz), S_OK);
+            assert_eq!(sz, (4u64 << 32) | 4u64);
+            let mut stride = 0u32;
+            assert_eq!(mt_get_u32(mt, &MF_MT_DEFAULT_STRIDE, &mut stride), S_OK);
+            assert_eq!(stride, 4);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), mt), S_OK);
+            assert_eq!(rel_mt(mt), 0);
+
+            let mut dur_pv = MfPropVariant::empty();
+            assert_eq!(get_pres(sr, 0, &MF_PD_DURATION, &mut dur_pv), S_OK);
+            assert_eq!(dur_pv.payload[0], 666_666);
+
+            for (expected, exp_ts) in [(&frame0, 0i64), (&frame1, 333_333i64)] {
+                let mut flags = 0u32;
+                let mut ts = -1i64;
+                let mut smp: *mut MfComObject = ptr::null_mut();
+                assert_eq!(
+                    read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                    S_OK
+                );
+                assert_eq!(flags, 0);
+                assert_eq!(ts, exp_ts);
+                let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+                let rel_smp: FnRelease = vslot(smp, 2);
+                let mut buf: *mut MfComObject = ptr::null_mut();
+                assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+                assert_eq!((*buf).as_media_buffer().unwrap().read_bytes(), *expected);
+                let rel_buf: FnRelease = vslot(buf, 2);
+                assert_eq!(rel_buf(buf), 1);
+                assert_eq!(rel_smp(smp), 0);
+            }
+            let mut flags = 0u32;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(
+                    sr,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    &mut flags,
+                    ptr::null_mut(),
+                    &mut smp
+                ),
+                S_OK
+            );
+            assert_eq!(flags, MF_SOURCE_READERF_ENDOFSTREAM);
+            assert!(smp.is_null());
+
+            // Seek to frame 1 (333_333) and verify frame1 bytes.
+            let seek_pv = MfPropVariant::from_i64(333_333);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &seek_pv), S_OK);
+            let mut ts = -1i64;
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            assert_eq!(ts, 333_333);
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            let mut buf: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+            assert_eq!((*buf).as_media_buffer().unwrap().read_bytes(), frame1);
+            let rel_buf: FnRelease = vslot(buf, 2);
+            assert_eq!(rel_buf(buf), 1);
+            assert_eq!(rel_smp(smp), 0);
+            assert_eq!(rel_sr(sr), 0);
+        }
+
+        // Malformed MP4 & Y4M bounds checks must fail cleanly without leaks or panics.
+        let malformed_containers: &[&[u8]] = &[
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00", // truncated ftyp
+            b"\x00\x00\x00\x10ftypisom\x00\x00\x02\x00\xFF\xFF\xFF\xFFmoov", // oversized moov
+            b"YUV4MPEG2 W4 H4 F30:1 C444\nFRAME\n123456", // unsupported Y4M chroma
+            b"YUV4MPEG2 W4 H4 F30:1 C420\nFRAME\nshort", // truncated Y4M frame
+            b"YUV4MPEG2 W4 H4 F0:1 C420\nFRAME\n",       // invalid Y4M fps
+        ];
+        for bad in malformed_containers {
+            unsafe {
+                let mut sr: *mut MfComObject = 1usize as *mut MfComObject;
+                assert_eq!(
+                    platform.create_source_reader_from_bytes((*bad).to_vec(), &mut sr),
+                    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+                );
+                assert!(sr.is_null());
+            }
+        }
         assert_eq!(platform.active_object_count(), 0);
     }
 }

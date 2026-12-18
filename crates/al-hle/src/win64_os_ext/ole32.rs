@@ -41,6 +41,7 @@ pub const CLSID_GLOBAL_OPTIONS: Guid =
 const VT_LPSTR: u16 = 30;
 const VT_LPWSTR: u16 = 31;
 const VT_BLOB: u16 = 65;
+const VT_VECTOR_LPWSTR: u16 = 0x101F;
 
 const TASK_MEM_ALIGN: usize = 16;
 
@@ -456,6 +457,21 @@ impl ComRuntimeState {
                 let ptr_val = unsafe { std::ptr::read_unaligned(base.add(16).cast::<usize>()) };
                 if ptr_val != 0 {
                     self.task_mem_free(ptr_val as *mut c_void, None);
+                }
+            }
+            VT_VECTOR_LPWSTR => {
+                let c_elems =
+                    unsafe { std::ptr::read_unaligned(base.add(8).cast::<u32>()) } as usize;
+                let p_elems = unsafe { std::ptr::read_unaligned(base.add(16).cast::<usize>()) };
+                if p_elems >= 0x10000 {
+                    let elem_ptrs = p_elems as *const *mut c_void;
+                    for i in 0..c_elems.min(65_536) {
+                        let s_ptr = unsafe { std::ptr::read_unaligned(elem_ptrs.add(i)) };
+                        if !s_ptr.is_null() {
+                            self.task_mem_free(s_ptr, None);
+                        }
+                    }
+                    self.task_mem_free(p_elems as *mut c_void, None);
                 }
             }
             _ => {}

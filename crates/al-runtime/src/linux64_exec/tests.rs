@@ -7504,3 +7504,39 @@ fn linux64_cli_batch8_hooks_stack_alloc_and_pipes() {
     drop(env);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry165_cli_batch10_hle_catalog_resolves_all_exports_and_thunks() {
+    let mut seen = BTreeSet::new();
+    for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+        assert!(
+            seen.insert((dll, sym)),
+            "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+        );
+    }
+
+    let symbols: &[(&str, &str)] = &[
+        ("advapi32.dll", "CredEnumerateW"),
+        ("propsys.dll", "InitPropVariantFromStringAsVector"),
+        ("kernel32.dll", "GetCurrentPackageFullName"),
+        ("kernel32.dll", "Thread32First"),
+        ("kernel32.dll", "Thread32Next"),
+        ("ntdll.dll", "RtlDosPathNameToNtPathName_U_WithStatus"),
+        ("ntdll.dll", "RtlFreeUnicodeString"),
+    ];
+    let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+    let counter = AtomicU64::new(0);
+    for &(dll, sym) in symbols {
+        assert!(
+            seen.contains(&(dll, sym)),
+            "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+        );
+        let target = hle_target_addr_for_symbol(dll, sym)
+            .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+        assert!(
+            emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+            "failed to emit counter tail jump for {dll}!{sym}"
+        );
+    }
+    arena.finalize_rx().expect("finalize RX");
+}

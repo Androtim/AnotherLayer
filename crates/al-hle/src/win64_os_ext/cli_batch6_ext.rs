@@ -1641,13 +1641,17 @@ mod tests {
         record
     }
 
-    fn empty_console() -> std::sync::MutexGuard<'static, ()> {
+    fn empty_console() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: The virtual stdin handle needs no guest pointers.
         assert_eq!(unsafe { hle_flush_console_input_buffer(STDIN) }, 1);
-        guard
+        (os_ext_guard, guard)
     }
 
     #[test]
@@ -1880,7 +1884,6 @@ mod tests {
 
     #[test]
     fn cli_batch6_functional_helpers_and_sandbox_contracts() {
-        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = empty_console();
         unsafe {
             let st = &default_os_ext().cli_batch6_ext;
