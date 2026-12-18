@@ -3049,7 +3049,593 @@ pub unsafe extern "win64" fn hle_create_audio_volume_meter(pp_apo: *mut *mut c_v
     E_NOTIMPL
 }
 
-/// Export lookup table for `xaudio2_9.dll` / `xaudio2_8.dll`.
+// ---- X3DAudio (`x3daudio.h` / `xaudio2_9.dll` / `x3daudio1_7.dll`) ----
+
+pub const X3DAUDIO_HANDLE_BYTESIZE: usize = 20;
+pub const X3DAUDIO_SPEED_OF_SOUND: f32 = 343.5;
+
+pub const X3DAUDIO_CALCULATE_MATRIX: u32 = 0x0000_0001;
+pub const X3DAUDIO_CALCULATE_DELAY: u32 = 0x0000_0002;
+pub const X3DAUDIO_CALCULATE_LPF_DIRECT: u32 = 0x0000_0004;
+pub const X3DAUDIO_CALCULATE_LPF_REVERB: u32 = 0x0000_0008;
+pub const X3DAUDIO_CALCULATE_REVERB: u32 = 0x0000_0010;
+pub const X3DAUDIO_CALCULATE_DOPPLER: u32 = 0x0000_0020;
+pub const X3DAUDIO_CALCULATE_EMITTER_ANGLE: u32 = 0x0000_0040;
+pub const X3DAUDIO_CALCULATE_ZEROCENTER: u32 = 0x0001_0000;
+pub const X3DAUDIO_CALCULATE_REDIRECT_TO_LFE: u32 = 0x0002_0000;
+
+const SPEAKER_FRONT_LEFT: u32 = 0x0000_0001;
+const SPEAKER_FRONT_RIGHT: u32 = 0x0000_0002;
+const SPEAKER_FRONT_CENTER: u32 = 0x0000_0004;
+const SPEAKER_LOW_FREQUENCY: u32 = 0x0000_0008;
+const SPEAKER_BACK_LEFT: u32 = 0x0000_0010;
+const SPEAKER_BACK_RIGHT: u32 = 0x0000_0020;
+const SPEAKER_FRONT_LEFT_OF_CENTER: u32 = 0x0000_0040;
+const SPEAKER_FRONT_RIGHT_OF_CENTER: u32 = 0x0000_0080;
+const SPEAKER_BACK_CENTER: u32 = 0x0000_0100;
+const SPEAKER_SIDE_LEFT: u32 = 0x0000_0200;
+const SPEAKER_SIDE_RIGHT: u32 = 0x0000_0400;
+
+const X3DAUDIO_HANDLE_MAGIC: u32 = 0x4433_4C41; // "AL3D"
+const X3DAUDIO_MAX_CURVE_POINTS: usize = 256;
+
+/// Packed `X3DAUDIO_VECTOR` (12 bytes).
+#[repr(C, packed(1))]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct X3DAudioVector {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+/// Packed `X3DAUDIO_DISTANCE_CURVE_POINT` (8 bytes).
+#[repr(C, packed(1))]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct X3DAudioDistanceCurvePoint {
+    pub distance: f32,
+    pub dsp_setting: f32,
+}
+
+/// Packed `X3DAUDIO_DISTANCE_CURVE` (12 bytes on x64).
+#[repr(C, packed(1))]
+#[derive(Debug, Clone, Copy)]
+pub struct X3DAudioDistanceCurve {
+    pub p_points: *const X3DAudioDistanceCurvePoint,
+    pub point_count: u32,
+}
+
+/// Packed `X3DAUDIO_CONE` (32 bytes).
+#[repr(C, packed(1))]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct X3DAudioCone {
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+    pub inner_volume: f32,
+    pub outer_volume: f32,
+    pub inner_lpf: f32,
+    pub outer_lpf: f32,
+    pub inner_reverb: f32,
+    pub outer_reverb: f32,
+}
+
+/// Packed `X3DAUDIO_LISTENER` (56 bytes on x64).
+#[repr(C, packed(1))]
+#[derive(Debug, Clone, Copy)]
+pub struct X3DAudioListener {
+    pub orient_front: X3DAudioVector,
+    pub orient_top: X3DAudioVector,
+    pub position: X3DAudioVector,
+    pub velocity: X3DAudioVector,
+    pub p_cone: *const X3DAudioCone,
+}
+
+impl Default for X3DAudioListener {
+    fn default() -> Self {
+        Self {
+            orient_front: X3DAudioVector {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            orient_top: X3DAudioVector {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            position: X3DAudioVector::default(),
+            velocity: X3DAudioVector::default(),
+            p_cone: ptr::null(),
+        }
+    }
+}
+
+/// Packed `X3DAUDIO_EMITTER` (132 bytes on x64).
+#[repr(C, packed(1))]
+#[derive(Debug, Clone, Copy)]
+pub struct X3DAudioEmitter {
+    pub p_cone: *const X3DAudioCone,
+    pub orient_front: X3DAudioVector,
+    pub orient_top: X3DAudioVector,
+    pub position: X3DAudioVector,
+    pub velocity: X3DAudioVector,
+    pub inner_radius: f32,
+    pub inner_radius_angle: f32,
+    pub channel_count: u32,
+    pub channel_radius: f32,
+    pub p_channel_azimuths: *const f32,
+    pub p_volume_curve: *const X3DAudioDistanceCurve,
+    pub p_lfe_curve: *const X3DAudioDistanceCurve,
+    pub p_lpf_direct_curve: *const X3DAudioDistanceCurve,
+    pub p_lpf_reverb_curve: *const X3DAudioDistanceCurve,
+    pub p_reverb_curve: *const X3DAudioDistanceCurve,
+    pub curve_distance_scaler: f32,
+    pub doppler_scaler: f32,
+}
+
+impl Default for X3DAudioEmitter {
+    fn default() -> Self {
+        Self {
+            p_cone: ptr::null(),
+            orient_front: X3DAudioVector {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            orient_top: X3DAudioVector {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            position: X3DAudioVector::default(),
+            velocity: X3DAudioVector::default(),
+            inner_radius: 0.0,
+            inner_radius_angle: 0.0,
+            channel_count: 1,
+            channel_radius: 0.0,
+            p_channel_azimuths: ptr::null(),
+            p_volume_curve: ptr::null(),
+            p_lfe_curve: ptr::null(),
+            p_lpf_direct_curve: ptr::null(),
+            p_lpf_reverb_curve: ptr::null(),
+            p_reverb_curve: ptr::null(),
+            curve_distance_scaler: 1.0,
+            doppler_scaler: 1.0,
+        }
+    }
+}
+
+/// Packed `X3DAUDIO_DSP_SETTINGS` (56 bytes on x64).
+#[repr(C, packed(1))]
+#[derive(Debug, Clone, Copy)]
+pub struct X3DAudioDspSettings {
+    pub p_matrix_coefficients: *mut f32,
+    pub p_delay_times: *mut f32,
+    pub src_channel_count: u32,
+    pub dst_channel_count: u32,
+    pub lpf_direct_coefficient: f32,
+    pub lpf_reverb_coefficient: f32,
+    pub reverb_level: f32,
+    pub doppler_factor: f32,
+    pub emitter_to_listener_angle: f32,
+    pub emitter_to_listener_distance: f32,
+    pub emitter_velocity_component: f32,
+    pub listener_velocity_component: f32,
+}
+
+impl Default for X3DAudioDspSettings {
+    fn default() -> Self {
+        Self {
+            p_matrix_coefficients: ptr::null_mut(),
+            p_delay_times: ptr::null_mut(),
+            src_channel_count: 0,
+            dst_channel_count: 0,
+            lpf_direct_coefficient: 0.0,
+            lpf_reverb_coefficient: 0.0,
+            reverb_level: 0.0,
+            doppler_factor: 1.0,
+            emitter_to_listener_angle: 0.0,
+            emitter_to_listener_distance: 0.0,
+            emitter_velocity_component: 0.0,
+            listener_velocity_component: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn vec3_sanitize(v: X3DAudioVector) -> [f32; 3] {
+    [
+        if v.x.is_finite() { v.x } else { 0.0 },
+        if v.y.is_finite() { v.y } else { 0.0 },
+        if v.z.is_finite() { v.z } else { 0.0 },
+    ]
+}
+
+#[inline]
+fn vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn vec3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn vec3_len(v: [f32; 3]) -> f32 {
+    let l = vec3_dot(v, v).sqrt();
+    if l.is_finite() {
+        l
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn vec3_normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l = vec3_len(v);
+    if l > 1e-6 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        fallback
+    }
+}
+
+unsafe fn eval_distance_curve(
+    curve_ptr: *const X3DAudioDistanceCurve,
+    norm_dist: f32,
+) -> Option<f32> {
+    if !is_valid_ptr(curve_ptr) {
+        return None;
+    }
+    let curve = ptr::read_unaligned(curve_ptr);
+    let count = curve.point_count as usize;
+    if count == 0 || count > X3DAUDIO_MAX_CURVE_POINTS || !is_valid_ptr(curve.p_points) {
+        return None;
+    }
+    let d = norm_dist.clamp(0.0, 1.0);
+    let p0 = ptr::read_unaligned(curve.p_points);
+    if count == 1 || !p0.distance.is_finite() || d <= p0.distance {
+        return Some(if p0.dsp_setting.is_finite() {
+            p0.dsp_setting
+        } else {
+            1.0
+        });
+    }
+    let mut prev = p0;
+    for i in 1..count {
+        let cur = ptr::read_unaligned(curve.p_points.add(i));
+        if !cur.distance.is_finite() || !cur.dsp_setting.is_finite() {
+            continue;
+        }
+        if d <= cur.distance {
+            let span = cur.distance - prev.distance;
+            let t = if span > 1e-6 {
+                ((d - prev.distance) / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let prev_val = if prev.dsp_setting.is_finite() {
+                prev.dsp_setting
+            } else {
+                1.0
+            };
+            return Some(prev_val + (cur.dsp_setting - prev_val) * t);
+        }
+        prev = cur;
+    }
+    Some(if prev.dsp_setting.is_finite() {
+        prev.dsp_setting
+    } else {
+        0.0
+    })
+}
+
+fn speaker_direction(mask_bit: u32) -> (f32, f32, bool, bool) {
+    // Returns (x_right, z_front, is_center, is_lfe)
+    match mask_bit {
+        SPEAKER_FRONT_LEFT => (-0.7071_0677, 0.7071_0677, false, false),
+        SPEAKER_FRONT_RIGHT => (0.7071_0677, 0.7071_0677, false, false),
+        SPEAKER_FRONT_CENTER => (0.0, 1.0, true, false),
+        SPEAKER_LOW_FREQUENCY => (0.0, 0.0, false, true),
+        SPEAKER_BACK_LEFT => (-0.7071_0677, -0.7071_0677, false, false),
+        SPEAKER_BACK_RIGHT => (0.7071_0677, -0.7071_0677, false, false),
+        SPEAKER_FRONT_LEFT_OF_CENTER => (-0.3826_8343, 0.9238_795, false, false),
+        SPEAKER_FRONT_RIGHT_OF_CENTER => (0.3826_8343, 0.9238_795, false, false),
+        SPEAKER_BACK_CENTER => (0.0, -1.0, false, false),
+        SPEAKER_SIDE_LEFT => (-1.0, 0.0, false, false),
+        SPEAKER_SIDE_RIGHT => (1.0, 0.0, false, false),
+        _ => (0.0, 1.0, false, false),
+    }
+}
+
+/// Initializes an `X3DAUDIO_HANDLE` instance (`X3DAudioInitialize`).
+///
+/// # Safety
+/// `instance` must point to at least `X3DAUDIO_HANDLE_BYTESIZE` (20) writable bytes.
+#[no_mangle]
+pub unsafe extern "win64" fn hle_x3daudio_initialize(
+    speaker_channel_mask: u32,
+    speed_of_sound: f32,
+    instance: *mut u8,
+) -> i32 {
+    if !is_valid_mut_ptr(instance) {
+        return E_POINTER;
+    }
+    if !speed_of_sound.is_finite() || speed_of_sound <= 0.0 {
+        return E_INVALIDARG;
+    }
+    let mask = if speaker_channel_mask == 0 {
+        SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+    } else {
+        speaker_channel_mask
+    };
+    let mut handle = [0u8; X3DAUDIO_HANDLE_BYTESIZE];
+    handle[0..4].copy_from_slice(&X3DAUDIO_HANDLE_MAGIC.to_le_bytes());
+    handle[4..8].copy_from_slice(&mask.to_le_bytes());
+    handle[8..12].copy_from_slice(&speed_of_sound.to_le_bytes());
+    handle[12..16].copy_from_slice(&mask.count_ones().to_le_bytes());
+    handle[16..20].copy_from_slice(&1u32.to_le_bytes());
+    ptr::copy_nonoverlapping(handle.as_ptr(), instance, X3DAUDIO_HANDLE_BYTESIZE);
+    S_OK
+}
+
+/// Computes 3D audio DSP settings (`X3DAudioCalculate`).
+///
+/// Computes distance, inverse-distance (or custom curve) attenuation,
+/// stereo/multichannel pan matrix coefficients, and Doppler shift factor
+/// with full null and NaN safety.
+///
+/// # Safety
+/// Non-null pointers must satisfy the Windows `x3daudio.h` struct contracts.
+#[no_mangle]
+pub unsafe extern "win64" fn hle_x3daudio_calculate(
+    instance: *const u8,
+    p_listener: *const X3DAudioListener,
+    p_emitter: *const X3DAudioEmitter,
+    flags: u32,
+    p_dsp_settings: *mut X3DAudioDspSettings,
+) {
+    if !is_valid_ptr(instance)
+        || !is_valid_ptr(p_listener)
+        || !is_valid_ptr(p_emitter)
+        || !is_valid_mut_ptr(p_dsp_settings)
+    {
+        return;
+    }
+
+    let mut handle = [0u8; X3DAUDIO_HANDLE_BYTESIZE];
+    ptr::copy_nonoverlapping(instance, handle.as_mut_ptr(), X3DAUDIO_HANDLE_BYTESIZE);
+    let magic = u32::from_le_bytes([handle[0], handle[1], handle[2], handle[3]]);
+    let (speaker_mask, speed_of_sound) = if magic == X3DAUDIO_HANDLE_MAGIC {
+        let m = u32::from_le_bytes([handle[4], handle[5], handle[6], handle[7]]);
+        let s = f32::from_le_bytes([handle[8], handle[9], handle[10], handle[11]]);
+        (
+            if m == 0 {
+                SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+            } else {
+                m
+            },
+            if s.is_finite() && s > 0.0 {
+                s
+            } else {
+                X3DAUDIO_SPEED_OF_SOUND
+            },
+        )
+    } else {
+        (
+            SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+            X3DAUDIO_SPEED_OF_SOUND,
+        )
+    };
+
+    let listener = ptr::read_unaligned(p_listener);
+    let emitter = ptr::read_unaligned(p_emitter);
+    let mut dsp = ptr::read_unaligned(p_dsp_settings);
+
+    let l_pos = vec3_sanitize(listener.position);
+    let e_pos = vec3_sanitize(emitter.position);
+    let l_vel = vec3_sanitize(listener.velocity);
+    let e_vel = vec3_sanitize(emitter.velocity);
+
+    let front = vec3_normalize_or(vec3_sanitize(listener.orient_front), [0.0, 0.0, 1.0]);
+    let up = vec3_normalize_or(vec3_sanitize(listener.orient_top), [0.0, 1.0, 0.0]);
+    // Left-handed basis (+X right, +Y up, +Z forward) matching X3DAudio specification.
+    let right = vec3_normalize_or(vec3_cross(up, front), [1.0, 0.0, 0.0]);
+
+    let to_emitter = [
+        e_pos[0] - l_pos[0],
+        e_pos[1] - l_pos[1],
+        e_pos[2] - l_pos[2],
+    ];
+    let distance = vec3_len(to_emitter);
+    let dir = if distance > 1e-6 {
+        [
+            to_emitter[0] / distance,
+            to_emitter[1] / distance,
+            to_emitter[2] / distance,
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    let inner_radius = if emitter.inner_radius.is_finite() && emitter.inner_radius > 0.0 {
+        emitter.inner_radius
+    } else {
+        0.0
+    };
+    let scaler = if emitter.curve_distance_scaler.is_finite() && emitter.curve_distance_scaler > 0.0
+    {
+        emitter.curve_distance_scaler
+    } else {
+        1.0
+    };
+
+    let effective_dist = (distance - inner_radius).max(0.0);
+    let attenuation = eval_distance_curve(emitter.p_volume_curve, distance / scaler)
+        .unwrap_or_else(|| 1.0 / (1.0 + effective_dist / scaler))
+        .clamp(0.0, 4.0);
+
+    dsp.emitter_to_listener_distance = distance;
+
+    if (flags & X3DAUDIO_CALCULATE_EMITTER_ANGLE) != 0 {
+        let e_front = vec3_normalize_or(vec3_sanitize(emitter.orient_front), [0.0, 0.0, 1.0]);
+        let cos_angle = if distance > 1e-6 {
+            vec3_dot(e_front, [-dir[0], -dir[1], -dir[2]]).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
+        dsp.emitter_to_listener_angle = cos_angle.acos();
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_DOPPLER) != 0 {
+        let e_comp = vec3_dot(e_vel, dir);
+        let l_comp = vec3_dot(l_vel, dir);
+        let doppler_scaler = if emitter.doppler_scaler.is_finite() && emitter.doppler_scaler >= 0.0
+        {
+            emitter.doppler_scaler
+        } else {
+            1.0
+        };
+        let min_speed = 0.01 * speed_of_sound;
+        let denom = (speed_of_sound + e_comp * doppler_scaler).max(min_speed);
+        let num = (speed_of_sound + l_comp * doppler_scaler).max(min_speed);
+        let factor = num / denom;
+        dsp.emitter_velocity_component = if e_comp.is_finite() { e_comp } else { 0.0 };
+        dsp.listener_velocity_component = if l_comp.is_finite() { l_comp } else { 0.0 };
+        dsp.doppler_factor = if factor.is_finite() {
+            factor.clamp(0.01, 100.0)
+        } else {
+            1.0
+        };
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_LPF_DIRECT) != 0 {
+        let lpf = (1.0 - (effective_dist / (scaler * 100.0)).min(0.5)).clamp(0.0, 1.0);
+        dsp.lpf_direct_coefficient = lpf;
+    }
+    if (flags & X3DAUDIO_CALCULATE_LPF_REVERB) != 0 {
+        dsp.lpf_reverb_coefficient = 1.0;
+    }
+    if (flags & X3DAUDIO_CALCULATE_REVERB) != 0 {
+        dsp.reverb_level = eval_distance_curve(emitter.p_reverb_curve, distance / scaler)
+            .unwrap_or(0.0)
+            .clamp(0.0, 4.0);
+    }
+
+    let src_ch = dsp.src_channel_count as usize;
+    let dst_ch = dsp.dst_channel_count as usize;
+
+    if (flags & X3DAUDIO_CALCULATE_DELAY) != 0
+        && is_valid_mut_ptr(dsp.p_delay_times)
+        && dst_ch > 0
+        && dst_ch <= XAUDIO2_MAX_AUDIO_CHANNELS as usize
+    {
+        for i in 0..dst_ch {
+            ptr::write_unaligned(dsp.p_delay_times.add(i), 0.0f32);
+        }
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_MATRIX) != 0
+        && is_valid_mut_ptr(dsp.p_matrix_coefficients)
+        && src_ch > 0
+        && dst_ch > 0
+        && src_ch <= XAUDIO2_MAX_AUDIO_CHANNELS as usize
+        && dst_ch <= XAUDIO2_MAX_AUDIO_CHANNELS as usize
+    {
+        let radius_blend = if inner_radius > 0.0 && distance < inner_radius {
+            (distance / inner_radius).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let x = (vec3_dot(dir, right) * radius_blend).clamp(-1.0, 1.0);
+        let z = (vec3_dot(dir, front) * radius_blend).clamp(-1.0, 1.0);
+
+        let mut dst_gains = vec![0.0f32; dst_ch];
+        if dst_ch == 1 {
+            dst_gains[0] = attenuation;
+        } else if dst_ch == 2 {
+            // Equal-power stereo panning across [-1 (left), +1 (right)].
+            let pan_angle = (x + 1.0) * (std::f32::consts::FRAC_PI_4);
+            let l_gain = pan_angle.cos().max(0.0) * attenuation;
+            let r_gain = pan_angle.sin().max(0.0) * attenuation;
+            dst_gains[0] = if l_gain.is_finite() { l_gain } else { 0.0 };
+            dst_gains[1] = if r_gain.is_finite() { r_gain } else { 0.0 };
+        } else {
+            let zero_center = (flags & X3DAUDIO_CALCULATE_ZEROCENTER) != 0;
+            let redirect_lfe = (flags & X3DAUDIO_CALCULATE_REDIRECT_TO_LFE) != 0;
+            let mut active_bits: Vec<u32> = Vec::with_capacity(dst_ch);
+            let mut rem = speaker_mask;
+            while rem != 0 && active_bits.len() < dst_ch {
+                let bit = rem & rem.wrapping_neg();
+                active_bits.push(bit);
+                rem &= rem - 1;
+            }
+            if active_bits.len() == dst_ch {
+                let mut energy = 0.0f32;
+                let mut is_lfe_flags = vec![false; dst_ch];
+                for (i, &bit) in active_bits.iter().enumerate() {
+                    let (sx, sz, is_center, is_lfe) = speaker_direction(bit);
+                    is_lfe_flags[i] = is_lfe;
+                    if is_lfe {
+                        dst_gains[i] = if redirect_lfe { attenuation } else { 0.0 };
+                        continue;
+                    }
+                    if is_center && zero_center {
+                        dst_gains[i] = 0.0;
+                        continue;
+                    }
+                    let align = (sx * x + sz * z) * 0.5 + 0.5;
+                    let w = (align * align).max(0.0);
+                    dst_gains[i] = w;
+                    energy += w * w;
+                }
+                let norm = energy.sqrt();
+                for i in 0..dst_ch {
+                    if !is_lfe_flags[i] {
+                        let g = if norm > 1e-6 {
+                            dst_gains[i] / norm * attenuation
+                        } else {
+                            0.0
+                        };
+                        dst_gains[i] = if g.is_finite() { g } else { 0.0 };
+                    }
+                }
+            } else {
+                // Fallback when speaker mask bit count does not match dst_ch.
+                let pan_angle = (x + 1.0) * std::f32::consts::FRAC_PI_4;
+                dst_gains[0] = pan_angle.cos().max(0.0) * attenuation;
+                dst_gains[1] = pan_angle.sin().max(0.0) * attenuation;
+            }
+        }
+
+        let inv_src = 1.0 / (src_ch as f32).sqrt();
+        for (dst, &gain) in dst_gains.iter().enumerate() {
+            let scaled = if src_ch == 1 { gain } else { gain * inv_src };
+            let out = if scaled.is_finite() { scaled } else { 0.0 };
+            for src in 0..src_ch {
+                ptr::write_unaligned(dsp.p_matrix_coefficients.add(dst * src_ch + src), out);
+            }
+        }
+    }
+
+    ptr::write_unaligned(p_dsp_settings, dsp);
+}
+
+/// Export lookup table for `x3daudio1_7.dll`.
+#[must_use]
+pub fn lookup_x3daudio_export(symbol: &str) -> Option<usize> {
+    match symbol {
+        "X3DAudioInitialize" => Some(hle_x3daudio_initialize as *const () as usize),
+        "X3DAudioCalculate" => Some(hle_x3daudio_calculate as *const () as usize),
+        _ => None,
+    }
+}
+
+/// Export lookup table for `xaudio2_9.dll` / `xaudio2_8.dll` / `xaudio2_9redist.dll`.
 #[must_use]
 pub fn lookup_export(symbol: &str) -> Option<usize> {
     match symbol {
@@ -3059,6 +3645,8 @@ pub fn lookup_export(symbol: &str) -> Option<usize> {
         }
         "CreateAudioReverb" => Some(hle_create_audio_reverb as *const () as usize),
         "CreateAudioVolumeMeter" => Some(hle_create_audio_volume_meter as *const () as usize),
+        "X3DAudioInitialize" => Some(hle_x3daudio_initialize as *const () as usize),
+        "X3DAudioCalculate" => Some(hle_x3daudio_calculate as *const () as usize),
         _ => None,
     }
 }
@@ -3351,6 +3939,11 @@ mod tests {
         assert!(lookup_export("XAudio2CreateWithVersionInfo").is_some());
         assert!(lookup_export("CreateAudioReverb").is_some());
         assert!(lookup_export("CreateAudioVolumeMeter").is_some());
+        assert!(lookup_export("X3DAudioInitialize").is_some());
+        assert!(lookup_export("X3DAudioCalculate").is_some());
+        assert!(lookup_x3daudio_export("X3DAudioInitialize").is_some());
+        assert!(lookup_x3daudio_export("X3DAudioCalculate").is_some());
+        assert!(lookup_x3daudio_export("XAudio2Create").is_none());
         assert!(lookup_export("NonExistentExport").is_none());
 
         unsafe {
@@ -4089,6 +4682,193 @@ mod tests {
             (voice_vtbl(sv).destroy_voice)(sv);
             (voice_vtbl(master).destroy_voice)(master);
             assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+        }
+    }
+
+    #[test]
+    fn x3daudio_pan_attenuation_doppler_and_safety() {
+        unsafe {
+            let mut handle = [0u8; X3DAUDIO_HANDLE_BYTESIZE];
+            let stereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+
+            // Null/invalid init arguments rejected cleanly.
+            assert_eq!(
+                hle_x3daudio_initialize(stereo, X3DAUDIO_SPEED_OF_SOUND, ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(
+                hle_x3daudio_initialize(stereo, 0.0, handle.as_mut_ptr()),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                hle_x3daudio_initialize(stereo, f32::NAN, handle.as_mut_ptr()),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                hle_x3daudio_initialize(stereo, X3DAUDIO_SPEED_OF_SOUND, handle.as_mut_ptr()),
+                S_OK
+            );
+
+            // Null calculate calls are no-ops.
+            let listener = X3DAudioListener::default();
+            let mut emitter = X3DAudioEmitter::default();
+            let mut matrix = [0.0f32; 2];
+            let mut dsp = X3DAudioDspSettings {
+                p_matrix_coefficients: matrix.as_mut_ptr(),
+                src_channel_count: 1,
+                dst_channel_count: 2,
+                ..X3DAudioDspSettings::default()
+            };
+            hle_x3daudio_calculate(
+                ptr::null(),
+                &listener,
+                &emitter,
+                X3DAUDIO_CALCULATE_MATRIX,
+                &mut dsp,
+            );
+            hle_x3daudio_calculate(
+                handle.as_ptr(),
+                ptr::null(),
+                &emitter,
+                X3DAUDIO_CALCULATE_MATRIX,
+                &mut dsp,
+            );
+            hle_x3daudio_calculate(
+                handle.as_ptr(),
+                &listener,
+                ptr::null(),
+                X3DAUDIO_CALCULATE_MATRIX,
+                &mut dsp,
+            );
+            hle_x3daudio_calculate(
+                handle.as_ptr(),
+                &listener,
+                &emitter,
+                X3DAUDIO_CALCULATE_MATRIX,
+                ptr::null_mut(),
+            );
+
+            // 1. Emitter on the right (+X) pans right > left.
+            emitter.position = X3DAudioVector {
+                x: 5.0,
+                y: 0.0,
+                z: 1.0,
+            };
+            emitter.curve_distance_scaler = 5.0;
+            let flags = X3DAUDIO_CALCULATE_MATRIX
+                | X3DAUDIO_CALCULATE_DOPPLER
+                | X3DAUDIO_CALCULATE_EMITTER_ANGLE
+                | X3DAUDIO_CALCULATE_LPF_DIRECT;
+            hle_x3daudio_calculate(handle.as_ptr(), &listener, &emitter, flags, &mut dsp);
+            let near_right = matrix[1];
+            let near_left = matrix[0];
+            assert!(
+                near_right > near_left,
+                "expected right ({near_right}) > left ({near_left})"
+            );
+            assert!(({ dsp.emitter_to_listener_distance } - 26.0f32.sqrt()).abs() < 1e-4);
+
+            // 2. Attenuation decreases with distance.
+            emitter.position = X3DAudioVector {
+                x: 25.0,
+                y: 0.0,
+                z: 5.0,
+            };
+            hle_x3daudio_calculate(handle.as_ptr(), &listener, &emitter, flags, &mut dsp);
+            let far_right = matrix[1];
+            let far_left = matrix[0];
+            assert!(
+                far_right < near_right,
+                "expected attenuation to decrease with distance: far={far_right}, near={near_right}"
+            );
+            assert!(far_right > far_left);
+
+            // 3. Approaching emitter raises Doppler factor > 1.0, receding lowers < 1.0.
+            emitter.position = X3DAudioVector {
+                x: 0.0,
+                y: 0.0,
+                z: 10.0,
+            };
+            emitter.velocity = X3DAudioVector {
+                x: 0.0,
+                y: 0.0,
+                z: -50.0,
+            };
+            hle_x3daudio_calculate(handle.as_ptr(), &listener, &emitter, flags, &mut dsp);
+            let doppler_approaching = dsp.doppler_factor;
+            assert!(
+                doppler_approaching > 1.0,
+                "approaching emitter should raise doppler > 1.0, got {doppler_approaching}"
+            );
+            // Centered emitter gives equal L/R.
+            assert!((matrix[0] - matrix[1]).abs() < 1e-4);
+
+            emitter.velocity = X3DAudioVector {
+                x: 0.0,
+                y: 0.0,
+                z: 50.0,
+            };
+            hle_x3daudio_calculate(handle.as_ptr(), &listener, &emitter, flags, &mut dsp);
+            let doppler_receding = dsp.doppler_factor;
+            assert!(
+                doppler_receding < 1.0,
+                "receding emitter should lower doppler < 1.0, got {doppler_receding}"
+            );
+
+            // 4. NaN inputs remain finite and safe.
+            emitter.position = X3DAudioVector {
+                x: f32::NAN,
+                y: f32::INFINITY,
+                z: f32::NEG_INFINITY,
+            };
+            emitter.velocity = X3DAudioVector {
+                x: f32::NAN,
+                y: 0.0,
+                z: 0.0,
+            };
+            hle_x3daudio_calculate(handle.as_ptr(), &listener, &emitter, flags, &mut dsp);
+            assert!(matrix[0].is_finite() && matrix[1].is_finite());
+            assert!({ dsp.doppler_factor }.is_finite());
+            assert!({ dsp.emitter_to_listener_distance }.is_finite());
+
+            // 5. Multichannel (5.1) panning keeps right-side speakers louder than left.
+            let mask_51 = SPEAKER_FRONT_LEFT
+                | SPEAKER_FRONT_RIGHT
+                | SPEAKER_FRONT_CENTER
+                | SPEAKER_LOW_FREQUENCY
+                | SPEAKER_BACK_LEFT
+                | SPEAKER_BACK_RIGHT;
+            let mut handle_51 = [0u8; X3DAUDIO_HANDLE_BYTESIZE];
+            assert_eq!(
+                hle_x3daudio_initialize(mask_51, X3DAUDIO_SPEED_OF_SOUND, handle_51.as_mut_ptr()),
+                S_OK
+            );
+            let mut matrix_51 = [0.0f32; 6];
+            let mut dsp_51 = X3DAudioDspSettings {
+                p_matrix_coefficients: matrix_51.as_mut_ptr(),
+                src_channel_count: 1,
+                dst_channel_count: 6,
+                ..X3DAudioDspSettings::default()
+            };
+            emitter.position = X3DAudioVector {
+                x: 8.0,
+                y: 0.0,
+                z: 2.0,
+            };
+            emitter.velocity = X3DAudioVector::default();
+            hle_x3daudio_calculate(
+                handle_51.as_ptr(),
+                &listener,
+                &emitter,
+                X3DAUDIO_CALCULATE_MATRIX | X3DAUDIO_CALCULATE_ZEROCENTER,
+                &mut dsp_51,
+            );
+            assert!(matrix_51[1] > matrix_51[0], "FR should exceed FL");
+            assert!(matrix_51[2].abs() < 1e-6, "ZEROCENTER keeps FC silent");
+            assert!(
+                matrix_51[3].abs() < 1e-6,
+                "LFE silent without REDIRECT_TO_LFE"
+            );
         }
     }
 }

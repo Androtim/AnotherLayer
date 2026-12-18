@@ -37,6 +37,7 @@ pub mod cli_batch15_ext;
 pub mod cli_batch16_ext;
 pub mod cli_batch17_ext;
 pub mod cli_batch18_ext;
+pub mod cli_batch19_ext;
 pub mod cli_batch2_ext;
 pub mod cli_batch3_ext;
 pub mod cli_batch4_ext;
@@ -179,6 +180,7 @@ pub struct Win64OsExtContext {
     pub cli_batch16_ext: cli_batch16_ext::CliBatch16State,
     pub cli_batch17_ext: cli_batch17_ext::CliBatch17State,
     pub cli_batch18_ext: cli_batch18_ext::CliBatch18State,
+    pub cli_batch19_ext: cli_batch19_ext::CliBatch19State,
     pub uv_ext: uv_ext::UvExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
@@ -245,6 +247,7 @@ impl Win64OsExtContext {
             cli_batch16_ext: cli_batch16_ext::CliBatch16State::new(),
             cli_batch17_ext: cli_batch17_ext::CliBatch17State::new(),
             cli_batch18_ext: cli_batch18_ext::CliBatch18State::new(),
+            cli_batch19_ext: cli_batch19_ext::CliBatch19State::new(),
             uv_ext: uv_ext::UvExtState::new(),
             recorder: RwLock::new(None),
         }
@@ -304,6 +307,7 @@ impl Win64OsExtContext {
         self.cli_batch16_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch17_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch18_ext.attach_recorder(Arc::clone(&recorder));
+        self.cli_batch19_ext.attach_recorder(Arc::clone(&recorder));
         self.uv_ext.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
@@ -422,6 +426,7 @@ impl Win64OsExtContext {
         self.cli_batch16_ext.attach_last_error_setter(setter);
         self.cli_batch17_ext.attach_last_error_setter(setter);
         self.cli_batch18_ext.attach_last_error_setter(setter);
+        self.cli_batch19_ext.attach_last_error_setter(setter);
         self.uv_ext.attach_last_error_setter(setter);
     }
 
@@ -473,6 +478,7 @@ impl Win64OsExtContext {
         self.cli_batch16_ext.detach_runtime_hooks();
         self.cli_batch17_ext.detach_runtime_hooks();
         self.cli_batch18_ext.detach_runtime_hooks();
+        self.cli_batch19_ext.detach_runtime_hooks();
         self.uv_ext.detach_runtime_hooks();
         *self
             .recorder
@@ -627,6 +633,20 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "D2D1IsMatrixInvertible"
             | "D2D1InvertMatrix",
         ) => Some(ImportResolution::HleImplemented),
+        (
+            "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll",
+            "XAudio2Create"
+            | "XAudio2CreateWithVersionInfo"
+            | "X3DAudioInitialize"
+            | "X3DAudioCalculate",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll",
+            "CreateAudioReverb" | "CreateAudioVolumeMeter",
+        ) => Some(ImportResolution::HleStubbed),
+        ("x3daudio1_7.dll", "X3DAudioInitialize" | "X3DAudioCalculate") => {
+            Some(ImportResolution::HleImplemented)
+        }
         ("comdlg32.dll", "GetOpenFileNameA" | "GetSaveFileNameA") => {
             Some(ImportResolution::HleStubbed)
         }
@@ -1318,6 +1338,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| cli_batch16_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch17_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch18_ext::classify_export(&canonical, name))
+            .or_else(|| cli_batch19_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1343,6 +1364,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch16_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch15_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch17_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch19_ext::lookup_export(&canonical, sym_name))
             .or_else(|| uv_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
@@ -1409,6 +1431,12 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "windowscodecs.dll" => crate::wic_com::lookup_export(sym_name),
         "dwrite.dll" => crate::dwrite_com::lookup_export(sym_name),
         "d2d1.dll" => crate::d2d1_com::lookup_export(sym_name),
+        "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll" => {
+            crate::xaudio2_com::lookup_export(sym_name).map(|addr| addr as u64)
+        }
+        "x3daudio1_7.dll" => {
+            crate::xaudio2_com::lookup_x3daudio_export(sym_name).map(|addr| addr as u64)
+        }
         "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
         }

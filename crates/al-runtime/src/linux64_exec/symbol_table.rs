@@ -954,9 +954,28 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             let _ = hle_dwrite_create_factory;
             al_hle::dwrite_com::hle_dwrite_create_factory as *const () as usize
         }
-        ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
-            hle_xaudio2_create as *const () as usize
+        ("xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
+            let _ = hle_xaudio2_create;
+            al_hle::xaudio2_com::hle_xaudio2_create as *const () as usize
         }
+        (
+            "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll",
+            "XAudio2CreateWithVersionInfo",
+        ) => al_hle::xaudio2_com::hle_xaudio2_create_with_version_info as *const () as usize,
+        ("xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll", "CreateAudioReverb") => {
+            al_hle::xaudio2_com::hle_create_audio_reverb as *const () as usize
+        }
+        ("xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll", "CreateAudioVolumeMeter") => {
+            al_hle::xaudio2_com::hle_create_audio_volume_meter as *const () as usize
+        }
+        (
+            "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll" | "x3daudio1_7.dll",
+            "X3DAudioInitialize",
+        ) => al_hle::xaudio2_com::hle_x3daudio_initialize as *const () as usize,
+        (
+            "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll" | "x3daudio1_7.dll",
+            "X3DAudioCalculate",
+        ) => al_hle::xaudio2_com::hle_x3daudio_calculate as *const () as usize,
         ("gameinput.dll", "GameInputCreate") => hle_gameinput_create as *const () as usize,
         (
             "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
@@ -1548,6 +1567,25 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("dwrite.dll", "DWriteCreateFactory"),
     ("dstorage.dll", "DStorageGetFactory"),
     ("xaudio2_9.dll", "XAudio2Create"),
+    ("xaudio2_9.dll", "XAudio2CreateWithVersionInfo"),
+    ("xaudio2_9.dll", "CreateAudioReverb"),
+    ("xaudio2_9.dll", "CreateAudioVolumeMeter"),
+    ("xaudio2_9.dll", "X3DAudioInitialize"),
+    ("xaudio2_9.dll", "X3DAudioCalculate"),
+    ("xaudio2_8.dll", "XAudio2Create"),
+    ("xaudio2_8.dll", "XAudio2CreateWithVersionInfo"),
+    ("xaudio2_8.dll", "CreateAudioReverb"),
+    ("xaudio2_8.dll", "CreateAudioVolumeMeter"),
+    ("xaudio2_8.dll", "X3DAudioInitialize"),
+    ("xaudio2_8.dll", "X3DAudioCalculate"),
+    ("xaudio2_9redist.dll", "XAudio2Create"),
+    ("xaudio2_9redist.dll", "XAudio2CreateWithVersionInfo"),
+    ("xaudio2_9redist.dll", "CreateAudioReverb"),
+    ("xaudio2_9redist.dll", "CreateAudioVolumeMeter"),
+    ("xaudio2_9redist.dll", "X3DAudioInitialize"),
+    ("xaudio2_9redist.dll", "X3DAudioCalculate"),
+    ("x3daudio1_7.dll", "X3DAudioInitialize"),
+    ("x3daudio1_7.dll", "X3DAudioCalculate"),
     ("gameinput.dll", "GameInputCreate"),
     ("kernel32.dll", "InitializeSListHead"),
     ("kernel32.dll", "InterlockedPushEntrySList"),
@@ -2849,4 +2887,6 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("psapi.dll", "EnumProcessModules"),
     ("user32.dll", "FindWindowW"),
     ("ucrtbase.dll", "__stdio_common_vfwprintf"),
+    // Entry #197: cli_batch19_ext (CLI Batch 19 -> 240+ live Linux tools)
+    ("advapi32.dll", "RegSetKeyValueW"),
 ];

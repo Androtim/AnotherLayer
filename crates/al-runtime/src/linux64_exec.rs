@@ -18774,7 +18774,9 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "xinput1_3.dll",
         "xinput9_1_0.dll",
         "xaudio2_9.dll",
+        "xaudio2_8.dll",
         "xaudio2_9redist.dll",
+        "x3daudio1_7.dll",
         "gameinput.dll",
         "mfplat.dll",
         "mfreadwrite.dll",
@@ -19286,6 +19288,7 @@ pub(super) fn run_native_linux64(
             os_ext.cli_batch16_ext.reset();
             os_ext.cli_batch17_ext.reset();
             os_ext.cli_batch18_ext.reset();
+            os_ext.cli_batch19_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -19311,6 +19314,7 @@ pub(super) fn run_native_linux64(
     os_ext.cli_batch16_ext.reset();
     os_ext.cli_batch17_ext.reset();
     os_ext.cli_batch18_ext.reset();
+    os_ext.cli_batch19_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));

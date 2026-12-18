@@ -7880,3 +7880,73 @@ fn entry195_cli_batch18_hle_catalog_resolves_all_exports_and_thunks() {
         ("ucrtbase.dll", "__stdio_common_vfwprintf"),
     ]);
 }
+
+#[test]
+fn entry197_xaudio2_and_x3daudio_hle_catalog_resolves_to_xaudio2_com() {
+    assert_hle_catalog_resolves(&[
+        ("xaudio2_9.dll", "XAudio2Create"),
+        ("xaudio2_9.dll", "XAudio2CreateWithVersionInfo"),
+        ("xaudio2_9.dll", "CreateAudioReverb"),
+        ("xaudio2_9.dll", "CreateAudioVolumeMeter"),
+        ("xaudio2_9.dll", "X3DAudioInitialize"),
+        ("xaudio2_9.dll", "X3DAudioCalculate"),
+        ("xaudio2_8.dll", "XAudio2Create"),
+        ("xaudio2_8.dll", "XAudio2CreateWithVersionInfo"),
+        ("xaudio2_8.dll", "CreateAudioReverb"),
+        ("xaudio2_8.dll", "CreateAudioVolumeMeter"),
+        ("xaudio2_8.dll", "X3DAudioInitialize"),
+        ("xaudio2_8.dll", "X3DAudioCalculate"),
+        ("xaudio2_9redist.dll", "XAudio2Create"),
+        ("xaudio2_9redist.dll", "XAudio2CreateWithVersionInfo"),
+        ("xaudio2_9redist.dll", "CreateAudioReverb"),
+        ("xaudio2_9redist.dll", "CreateAudioVolumeMeter"),
+        ("xaudio2_9redist.dll", "X3DAudioInitialize"),
+        ("xaudio2_9redist.dll", "X3DAudioCalculate"),
+        ("x3daudio1_7.dll", "X3DAudioInitialize"),
+        ("x3daudio1_7.dll", "X3DAudioCalculate"),
+    ]);
+
+    for dll in ["xaudio2_9.dll", "xaudio2_8.dll", "xaudio2_9redist.dll"] {
+        assert_eq!(
+            hle_target_addr_for_symbol(dll, "XAudio2Create"),
+            Some(al_hle::xaudio2_com::hle_xaudio2_create as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol(dll, "XAudio2CreateWithVersionInfo"),
+            Some(
+                al_hle::xaudio2_com::hle_xaudio2_create_with_version_info as *const () as usize
+                    as u64
+            )
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol(dll, "CreateAudioReverb"),
+            Some(al_hle::xaudio2_com::hle_create_audio_reverb as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol(dll, "CreateAudioVolumeMeter"),
+            Some(al_hle::xaudio2_com::hle_create_audio_volume_meter as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol(dll, "X3DAudioInitialize"),
+            Some(al_hle::xaudio2_com::hle_x3daudio_initialize as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol(dll, "X3DAudioCalculate"),
+            Some(al_hle::xaudio2_com::hle_x3daudio_calculate as *const () as usize as u64)
+        );
+    }
+
+    assert_eq!(
+        hle_target_addr_for_symbol("x3daudio1_7.dll", "X3DAudioInitialize"),
+        Some(al_hle::xaudio2_com::hle_x3daudio_initialize as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("x3daudio1_7.dll", "X3DAudioCalculate"),
+        Some(al_hle::xaudio2_com::hle_x3daudio_calculate as *const () as usize as u64)
+    );
+}
+
+#[test]
+fn entry197_cli_batch19_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[("advapi32.dll", "RegSetKeyValueW")]);
+}
