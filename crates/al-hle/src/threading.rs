@@ -2460,6 +2460,52 @@ impl ThreadingRuntime {
         Ok((handle, win_tid))
     }
 
+    /// `OpenThread` shim returning a new waitable handle for an active thread ID.
+    pub fn open_thread(&self, win_tid: u32, recorder: &FlightRecorder) -> Option<u64> {
+        recorder.record_hle_call("KERNEL32.dll", "OpenThread", HleCallDisposition::Handled);
+        if win_tid == 0 {
+            return None;
+        }
+        let existing_state = {
+            let map = self
+                .sync_objects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.values().find_map(|obj| match obj {
+                SyncObject::Thread(state) if state.win_tid == win_tid => Some(Arc::clone(state)),
+                _ => None,
+            })
+        };
+        let state = if let Some(s) = existing_state {
+            s
+        } else {
+            let known_tid = self
+                .tid_map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .any(|&tid| tid == win_tid);
+            if !known_tid {
+                return None;
+            }
+            Arc::new(ThreadState {
+                win_tid,
+                inner: Mutex::new(ThreadInner {
+                    completed: false,
+                    exit_code: 0,
+                    join_handle: None,
+                }),
+                cv: Condvar::new(),
+            })
+        };
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle, SyncObject::Thread(state));
+        Some(handle)
+    }
+
     /// Spec: Win32 `CreateMutex` / `WaitForSingleObject` — when a thread terminates while
     /// owning a mutex, the mutex becomes abandoned and wakes waiters with `WAIT_ABANDONED`.
     fn abandon_owned_mutexes(&self, exiting_tid: u32) {

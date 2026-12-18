@@ -1024,16 +1024,18 @@ cli5_abi_fn!(pub hle_debug_break() -> () {
     st.record_call(KERNEL32_DLL, "DebugBreak", HleCallDisposition::Handled);
 });
 
-cli5_abi_fn!(pub hle_get_date_format_w(
-    _locale: u32,
+/// Shared `GetDateFormatW` / `GetDateFormatEx` formatter.
+///
+/// # Safety
+/// Non-null `lp_date`, `lp_format`, and `lp_date_str` must be valid guest pointers.
+pub(super) unsafe fn format_date_common(
+    st: &CliBatch5State,
     dw_flags: u32,
     lp_date: *const SystemTime,
     lp_format: *const u16,
     lp_date_str: *mut u16,
     cch_date: i32,
 ) -> i32 {
-    let st = &default_os_ext().cli_batch5_ext;
-    st.record_call(KERNEL32_DLL, "GetDateFormatW", HleCallDisposition::Handled);
     let sys = if lp_date.is_null() {
         current_utc_system_time()
     } else if !is_valid_guest_ptr(lp_date) {
@@ -1063,18 +1065,20 @@ cli5_abi_fn!(pub hle_get_date_format_w(
     };
     let formatted = format_win32_date(&sys, &fmt);
     unsafe { write_wide_out(st, &formatted, lp_date_str, cch_date) }
-});
+}
 
-cli5_abi_fn!(pub hle_get_time_format_w(
-    _locale: u32,
+/// Shared `GetTimeFormatW` / `GetTimeFormatEx` formatter.
+///
+/// # Safety
+/// Non-null `lp_time`, `lp_format`, and `lp_time_str` must be valid guest pointers.
+pub(super) unsafe fn format_time_common(
+    st: &CliBatch5State,
     dw_flags: u32,
     lp_time: *const SystemTime,
     lp_format: *const u16,
     lp_time_str: *mut u16,
     cch_time: i32,
 ) -> i32 {
-    let st = &default_os_ext().cli_batch5_ext;
-    st.record_call(KERNEL32_DLL, "GetTimeFormatW", HleCallDisposition::Handled);
     let sys = if lp_time.is_null() {
         current_utc_system_time()
     } else if !is_valid_guest_ptr(lp_time) {
@@ -1104,6 +1108,32 @@ cli5_abi_fn!(pub hle_get_time_format_w(
     };
     let formatted = format_win32_time(&sys, &fmt, dw_flags);
     unsafe { write_wide_out(st, &formatted, lp_time_str, cch_time) }
+}
+
+cli5_abi_fn!(pub hle_get_date_format_w(
+    _locale: u32,
+    dw_flags: u32,
+    lp_date: *const SystemTime,
+    lp_format: *const u16,
+    lp_date_str: *mut u16,
+    cch_date: i32,
+) -> i32 {
+    let st = &default_os_ext().cli_batch5_ext;
+    st.record_call(KERNEL32_DLL, "GetDateFormatW", HleCallDisposition::Handled);
+    unsafe { format_date_common(st, dw_flags, lp_date, lp_format, lp_date_str, cch_date) }
+});
+
+cli5_abi_fn!(pub hle_get_time_format_w(
+    _locale: u32,
+    dw_flags: u32,
+    lp_time: *const SystemTime,
+    lp_format: *const u16,
+    lp_time_str: *mut u16,
+    cch_time: i32,
+) -> i32 {
+    let st = &default_os_ext().cli_batch5_ext;
+    st.record_call(KERNEL32_DLL, "GetTimeFormatW", HleCallDisposition::Handled);
+    unsafe { format_time_common(st, dw_flags, lp_time, lp_format, lp_time_str, cch_time) }
 });
 
 cli5_abi_fn!(pub hle_find_first_file_ex_a(
@@ -1522,6 +1552,13 @@ cli5_abi_fn!(pub hle_write_console_input_w(
     }
     // SAFETY: Validated non-null writable pointer.
     unsafe { ptr::write_unaligned(lp_number_of_events_written, n_length) };
+    if n_length > 0 {
+        // SAFETY: `lp_buffer` validated above for `n_length` 20-byte `INPUT_RECORD` items.
+        let records = unsafe { std::slice::from_raw_parts(lp_buffer, (n_length as usize) * 20) };
+        default_os_ext()
+            .cli_batch6_ext
+            .push_console_input_records(records);
+    }
     st.set_last_error(ERROR_SUCCESS);
     1
 });

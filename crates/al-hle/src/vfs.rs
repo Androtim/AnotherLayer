@@ -240,6 +240,39 @@ impl VfsRouter {
             .len()
     }
 
+    /// Translates a host sandbox path back to its mounted Win32 drive path (`C:\...`, `T:\...`),
+    /// picking the most specific drive mount whose `host_root` is a prefix of `host_path`.
+    #[must_use]
+    pub fn host_to_guest_win32_path(&self, host_path: &Path) -> Option<PathBuf> {
+        let canonical = fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+        let mounts = self
+            .mounts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut best: Option<(&VfsMount, PathBuf)> = None;
+        for m in mounts.iter().filter(|m| m.is_drive_mount) {
+            if let Ok(rel) = canonical.strip_prefix(&m.host_root) {
+                let replace = match &best {
+                    Some((prev_m, _)) => {
+                        m.host_root.as_os_str().len() > prev_m.host_root.as_os_str().len()
+                    }
+                    None => true,
+                };
+                if replace {
+                    best = Some((m, rel.to_path_buf()));
+                }
+            }
+        }
+        let (mount, rel) = best?;
+        let mut out = format!("{}\\", mount.guest_prefix);
+        let rel_str = rel.to_string_lossy().replace('/', "\\");
+        let trimmed = rel_str.trim_start_matches('\\');
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
+        }
+        Some(PathBuf::from(out))
+    }
+
     /// Number of currently open VFS file handles.
     #[must_use]
     pub fn open_handle_count(&self) -> usize {

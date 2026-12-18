@@ -121,6 +121,7 @@ pub struct UvExtRuntimeHooks {
     pub open_file_handle: fn(&str, u32, u32) -> Result<usize, u32>,
     pub open_afd_handle: fn() -> Result<usize, u32>,
     pub is_known_file_handle: fn(usize) -> bool,
+    pub file_lock_key: fn(usize) -> Option<String>,
     pub cancel_io_ex: fn(usize, *const c_void) -> Result<(), u32>,
     pub send_message_w: fn(*mut c_void, u32, u64, i64) -> isize,
     pub set_last_error: fn(u32),
@@ -266,9 +267,10 @@ struct OwnedAlloc {
 // and freed by `CredFree` or when the state resets/drops.
 unsafe impl Send for OwnedAlloc {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileLockRange {
     handle: usize,
+    file_key: Option<String>,
     start: u64,
     end: u64,
     exclusive: bool,
@@ -1153,6 +1155,92 @@ uv_abi_fn!(pub hle_cred_free(buffer: *mut c_void) -> () {
 
 // ---- 3. kernel32.dll (5 symbols) ----
 
+impl UvExtState {
+    /// Releases all byte-range file locks associated with a closed handle.
+    pub fn release_handle_locks(&self, handle: usize) {
+        self.file_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|entry| entry.handle != handle);
+    }
+
+    fn current_file_lock_key(&self, handle: usize) -> Option<String> {
+        active_hooks().and_then(|hooks| (hooks.file_lock_key)(handle))
+    }
+
+    /// Shared file-byte-range locking helper for `LockFile` and `LockFileEx`.
+    pub(super) fn lock_file_range(
+        &self,
+        h_file: *mut c_void,
+        start: u64,
+        len: u64,
+        exclusive: bool,
+    ) -> bool {
+        let h = h_file as usize;
+        if !self.is_known_handle(h) {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
+        let file_key = self.current_file_lock_key(h);
+        let end = start.saturating_add(len);
+        let mut locks = self
+            .file_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if len > 0 {
+            let conflict = locks.iter().any(|existing| {
+                let same_file = match (&existing.file_key, &file_key) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                same_file
+                    && existing.handle != h
+                    && existing.start < end
+                    && start < existing.end
+                    && (exclusive || existing.exclusive)
+            });
+            if conflict {
+                self.set_last_error(ERROR_LOCK_VIOLATION);
+                return false;
+            }
+        }
+        locks.push(FileLockRange {
+            handle: h,
+            file_key,
+            start,
+            end,
+            exclusive,
+        });
+        self.set_last_error(ERROR_SUCCESS);
+        true
+    }
+
+    fn unlock_file_range(&self, h_file: *mut c_void, start: u64, len: u64) -> i32 {
+        let h = h_file as usize;
+        if !self.is_known_handle(h) {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let end = start.saturating_add(len);
+        let mut locks = self
+            .file_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = locks
+            .iter()
+            .position(|l| l.handle == h && l.start == start && l.end == end)
+        {
+            locks.remove(pos);
+            self.set_last_error(ERROR_SUCCESS);
+            1
+        } else {
+            self.set_last_error(ERROR_NOT_LOCKED);
+            0
+        }
+    }
+}
+
 uv_abi_fn!(pub hle_lock_file_ex(
     h_file: *mut c_void,
     dw_flags: u32,
@@ -1170,46 +1258,19 @@ uv_abi_fn!(pub hle_lock_file_ex(
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let h = h_file as usize;
-    if !st.is_known_handle(h) {
-        st.set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
     let ov = unsafe { ptr::read_unaligned(lp_overlapped) };
     let start = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
     let len = (u64::from(n_bytes_high) << 32) | u64::from(n_bytes_low);
-    let end = start.saturating_add(len);
     let exclusive = (dw_flags & LOCKFILE_EXCLUSIVE_LOCK) != 0;
-
-    let mut locks = st
-        .file_locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if len > 0 {
-        let conflict = locks.iter().any(|existing| {
-            existing.handle != h
-                && existing.start < end
-                && start < existing.end
-                && (exclusive || existing.exclusive)
-        });
-        if conflict {
-            st.set_last_error(ERROR_LOCK_VIOLATION);
-            return 0;
-        }
+    if !st.lock_file_range(h_file, start, len, exclusive) {
+        return 0;
     }
-    locks.push(FileLockRange {
-        handle: h,
-        start,
-        end,
-        exclusive,
-    });
     unsafe {
         let mut updated = ov;
         updated.internal = 0;
         updated.internal_high = 0;
         ptr::write_unaligned(lp_overlapped, updated);
     }
-    st.set_last_error(ERROR_SUCCESS);
     1
 });
 
@@ -1222,29 +1283,9 @@ uv_abi_fn!(pub hle_unlock_file(
 ) -> i32 {
     let st = &default_os_ext().uv_ext;
     st.record_call(KERNEL32_DLL, "UnlockFile", HleCallDisposition::Handled);
-    let h = h_file as usize;
-    if !st.is_known_handle(h) {
-        st.set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
     let start = (u64::from(dw_offset_high) << 32) | u64::from(dw_offset_low);
     let len = (u64::from(n_bytes_high) << 32) | u64::from(n_bytes_low);
-    let end = start.saturating_add(len);
-    let mut locks = st
-        .file_locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pos) = locks
-        .iter()
-        .position(|l| l.handle == h && l.start == start && l.end == end)
-    {
-        locks.remove(pos);
-        st.set_last_error(ERROR_SUCCESS);
-        1
-    } else {
-        st.set_last_error(ERROR_NOT_LOCKED);
-        0
-    }
+    st.unlock_file_range(h_file, start, len)
 });
 
 uv_abi_fn!(pub hle_unlock_file_ex(
@@ -1260,31 +1301,11 @@ uv_abi_fn!(pub hle_unlock_file_ex(
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let h = h_file as usize;
-    if !st.is_known_handle(h) {
-        st.set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
     // SAFETY: `lp_overlapped` passed `is_valid_guest_mut_ptr`.
     let ov = unsafe { ptr::read_unaligned(lp_overlapped) };
     let start = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
     let len = (u64::from(n_bytes_high) << 32) | u64::from(n_bytes_low);
-    let end = start.saturating_add(len);
-    let mut locks = st
-        .file_locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pos) = locks
-        .iter()
-        .position(|l| l.handle == h && l.start == start && l.end == end)
-    {
-        locks.remove(pos);
-        st.set_last_error(ERROR_SUCCESS);
-        1
-    } else {
-        st.set_last_error(ERROR_NOT_LOCKED);
-        0
-    }
+    st.unlock_file_range(h_file, start, len)
 });
 
 uv_abi_fn!(pub hle_set_file_completion_notification_modes(
@@ -2206,5 +2227,49 @@ mod tests {
             assert_eq!(received, b"hello uv");
         }
         os_ext.uv_ext.detach_runtime_hooks();
+    }
+
+    #[test]
+    fn uv_ext_file_lock_key_isolation_and_close_cleanup() {
+        let _guard = UV_EXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        static HOOKS: UvExtRuntimeHooks = UvExtRuntimeHooks {
+            resolve_host_path: |_| None,
+            open_file_handle: |_, _, _| Err(5),
+            open_afd_handle: || Err(5),
+            is_known_file_handle: |h| matches!(h, 0x5101..=0x5103),
+            file_lock_key: |h| match h {
+                0x5101 | 0x5102 => Some("C:\\sandbox\\cache_a.db".to_owned()),
+                0x5103 => Some("C:\\sandbox\\cache_b.db".to_owned()),
+                _ => None,
+            },
+            cancel_io_ex: |_, _| Ok(()),
+            send_message_w: |_, _, _, _| 0,
+            set_last_error: |_| {},
+        };
+        let os_ext = default_os_ext();
+        os_ext.uv_ext.reset();
+        set_runtime_hooks(Some(&HOOKS));
+        assert!(os_ext
+            .uv_ext
+            .lock_file_range(0x5101usize as *mut c_void, 0x4000_0010, 510, true));
+        // Distinct host files never collide at the same byte range.
+        assert!(os_ext
+            .uv_ext
+            .lock_file_range(0x5103usize as *mut c_void, 0x4000_0010, 510, true));
+        // Same host file still conflicts on exclusive lock until released.
+        assert!(!os_ext.uv_ext.lock_file_range(
+            0x5102usize as *mut c_void,
+            0x4000_0010,
+            510,
+            false
+        ));
+        os_ext.uv_ext.release_handle_locks(0x5101usize);
+        assert!(os_ext
+            .uv_ext
+            .lock_file_range(0x5102usize as *mut c_void, 0x4000_0010, 510, true));
+        os_ext.uv_ext.reset();
+        set_runtime_hooks(None);
     }
 }

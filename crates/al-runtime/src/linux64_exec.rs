@@ -94,12 +94,19 @@ const STD_OUTPUT_SENTINEL: u64 = 0x0000_0000_0000_0011;
 const STD_ERROR_SENTINEL: u64 = 0x0000_0000_0000_0012;
 const INVALID_HANDLE_VAL: *mut c_void = (!0usize) as *mut c_void;
 
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+const MEM_UNMAP_WITH_PRESERVE_PLACEHOLDER: u32 = 0x0000_0001;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;
+const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 const MEM_FREE: u32 = 0x1_0000;
 const MEM_PRIVATE: u32 = 0x2_0000;
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+const MEM_RESET: u32 = 0x0008_0000;
+const MEM_RESET_UNDO: u32 = 0x0100_0000;
 const MEM_IMAGE: u32 = 0x100_0000;
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READWRITE: u32 = 0x04;
@@ -114,6 +121,7 @@ const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
@@ -228,9 +236,91 @@ struct Win64CreateStruct {
     _pad1: u32,
 }
 
+struct LinuxVmSpan {
+    base: u64,
+    size: usize,
+}
+
+impl LinuxVmSpan {
+    fn from_mapping(vm: LinuxVmMapping) -> Self {
+        let base = vm.base_addr();
+        let size = vm.size();
+        std::mem::forget(vm);
+        Self { base, size }
+    }
+
+    const fn base_addr(&self) -> u64 {
+        self.base
+    }
+
+    const fn size(&self) -> usize {
+        self.size
+    }
+
+    fn split_into_three(
+        mut self,
+        split_start: u64,
+        split_end: u64,
+    ) -> (Option<Self>, Self, Option<Self>) {
+        let base = self.base;
+        let end = base + self.size as u64;
+        self.size = 0;
+        let prefix = (split_start > base).then(|| Self {
+            base,
+            size: (split_start - base) as usize,
+        });
+        let mid = Self {
+            base: split_start,
+            size: (split_end - split_start) as usize,
+        };
+        let suffix = (split_end < end).then(|| Self {
+            base: split_end,
+            size: (end - split_end) as usize,
+        });
+        (prefix, mid, suffix)
+    }
+
+    fn merge_contiguous(mut self, mut next: Self) -> Self {
+        let base = self.base;
+        let size = self.size + next.size;
+        self.size = 0;
+        next.size = 0;
+        Self { base, size }
+    }
+}
+
+impl Drop for LinuxVmSpan {
+    fn drop(&mut self) {
+        if self.size > 0 && self.base != 0 {
+            extern "C" {
+                fn munmap(addr: *mut c_void, len: usize) -> i32;
+            }
+            // SAFETY: `[self.base, self.base + self.size)` is an exclusive sub-span
+            // transferred from an active anonymous `LinuxVmMapping`.
+            unsafe {
+                let _ = munmap(self.base as usize as *mut c_void, self.size);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct Win64MemExtendedParameter {
+    type_and_reserved: u64,
+    value: u64,
+}
+
+#[repr(C)]
+struct Win64MemAddressRequirements {
+    lowest_starting_address: u64,
+    highest_ending_address: u64,
+    alignment: usize,
+}
+
 struct LinuxVmemRegion {
-    mapping: LinuxVmMapping,
+    mapping: LinuxVmSpan,
     alloc_protect: u32,
+    is_placeholder: bool,
     per_page_committed: Vec<bool>,
     per_page_prot: Vec<LinuxVmProt>,
     per_page_guard: Vec<bool>,
@@ -243,7 +333,7 @@ struct LinuxFileMapping {
 }
 
 struct LinuxMappedView {
-    mapping: LinuxVmMapping,
+    mapping: LinuxVmSpan,
     file: Option<Arc<Mutex<LinuxOpenFile>>>,
     file_offset: u64,
     view_len: usize,
@@ -352,6 +442,45 @@ struct LinuxOpenFile {
 
 struct LinuxPipeState {
     buffer: Mutex<VecDeque<u8>>,
+    is_anon: bool,
+    write_handles: Mutex<BTreeSet<u64>>,
+    cv: Condvar,
+}
+
+impl LinuxPipeState {
+    fn new_named() -> Self {
+        Self {
+            buffer: Mutex::new(VecDeque::new()),
+            is_anon: false,
+            write_handles: Mutex::new(BTreeSet::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn new_anon(write_handle: u64) -> Self {
+        Self {
+            buffer: Mutex::new(VecDeque::new()),
+            is_anon: true,
+            write_handles: Mutex::new(BTreeSet::from([write_handle])),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn access_mask_for(&self, handle: u64) -> u32 {
+        if !self.is_anon {
+            return 0x001F_01FF;
+        }
+        let is_writer = self
+            .write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&handle);
+        if is_writer {
+            0x0012_0116
+        } else {
+            0x0012_0089
+        }
+    }
 }
 
 struct LinuxToolhelpModuleEntry {
@@ -2621,12 +2750,42 @@ fn collect_contiguous_vmem_spans(
     None
 }
 
+fn make_placeholder_region(span: LinuxVmSpan, alloc_protect: u32) -> LinuxVmemRegion {
+    let page_count = span.size() / PAGE_SIZE;
+    LinuxVmemRegion {
+        mapping: span,
+        alloc_protect,
+        is_placeholder: true,
+        per_page_committed: vec![false; page_count],
+        per_page_prot: vec![LinuxVmProt::NoAccess; page_count],
+        per_page_guard: vec![false; page_count],
+    }
+}
+
 fn vmem_alloc_impl(
     env: &LinuxExecEnv,
     lp_address: *mut c_void,
     dw_size: usize,
     fl_allocation_type: u32,
     fl_protect: u32,
+) -> *mut c_void {
+    vmem_alloc_impl_aligned(
+        env,
+        lp_address,
+        dw_size,
+        fl_allocation_type,
+        fl_protect,
+        65_536,
+    )
+}
+
+fn vmem_alloc_impl_aligned(
+    env: &LinuxExecEnv,
+    lp_address: *mut c_void,
+    dw_size: usize,
+    fl_allocation_type: u32,
+    fl_protect: u32,
+    align: usize,
 ) -> *mut c_void {
     if dw_size == 0 {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -2639,6 +2798,53 @@ fn vmem_alloc_impl(
         .vmem_regions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Replacing an exact existing placeholder (`VirtualAlloc2(..., MEM_RESERVE | MEM_REPLACE_PLACEHOLDER)`).
+    if (fl_allocation_type & MEM_REPLACE_PLACEHOLDER) != 0
+        && (fl_allocation_type & MEM_RESERVE) != 0
+    {
+        let aligned_size = dw_size.next_multiple_of(PAGE_SIZE);
+        if addr_u64 == 0 || (addr_u64 & ((PAGE_SIZE - 1) as u64)) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        }
+        let matches = regions
+            .get(&addr_u64)
+            .is_some_and(|reg| reg.is_placeholder && reg.mapping.size() == aligned_size);
+        if !matches {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        }
+        let is_commit = (fl_allocation_type & MEM_COMMIT) != 0;
+        let initial_prot = if !is_commit || has_guard {
+            LinuxVmProt::NoAccess
+        } else {
+            wx_prot
+        };
+        if linux_mprotect_range(addr_u64, aligned_size, initial_prot).is_err() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        }
+        if is_commit && has_guard && register_guard_pages(addr_u64, aligned_size, wx_prot).is_err()
+        {
+            let _ = linux_mprotect_range(addr_u64, aligned_size, LinuxVmProt::NoAccess);
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return ptr::null_mut();
+        }
+        if let Some(reg) = regions.get_mut(&addr_u64) {
+            reg.is_placeholder = false;
+            reg.alloc_protect = sanitize_vmem_protect(fl_protect);
+            reg.per_page_committed.fill(is_commit);
+            reg.per_page_prot.fill(if is_commit {
+                wx_prot
+            } else {
+                LinuxVmProt::NoAccess
+            });
+            reg.per_page_guard.fill(is_commit && has_guard);
+        }
+        set_last_error(0);
+        return addr_u64 as usize as *mut c_void;
+    }
 
     // Committing pages inside one or more contiguous existing reservations.
     if addr_u64 != 0
@@ -2685,8 +2891,29 @@ fn vmem_alloc_impl(
         return ptr::null_mut();
     }
 
+    if addr_u64 != 0
+        && (fl_allocation_type & (MEM_RESERVE | MEM_COMMIT)) == 0
+        && (fl_allocation_type & (MEM_RESET | MEM_RESET_UNDO)) != 0
+    {
+        let req_start = addr_u64 & !((PAGE_SIZE - 1) as u64);
+        let Some(req_end) = addr_u64
+            .checked_add(dw_size as u64)
+            .map(|end| end.next_multiple_of(PAGE_SIZE as u64))
+        else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        };
+        if collect_contiguous_vmem_spans(&regions, req_start, req_end).is_some() {
+            set_last_error(0);
+            return req_start as usize as *mut c_void;
+        }
+        set_last_error(487); // ERROR_INVALID_ADDRESS
+        return ptr::null_mut();
+    }
+
     let aligned_size = dw_size.next_multiple_of(PAGE_SIZE);
-    let is_commit = (fl_allocation_type & MEM_COMMIT) != 0;
+    let is_placeholder = (fl_allocation_type & MEM_RESERVE_PLACEHOLDER) != 0;
+    let is_commit = !is_placeholder && (fl_allocation_type & MEM_COMMIT) != 0;
     let initial_prot = if !is_commit || has_guard {
         LinuxVmProt::NoAccess
     } else {
@@ -2694,7 +2921,7 @@ fn vmem_alloc_impl(
     };
     let pref = (addr_u64 != 0).then_some(addr_u64);
     let Ok(mapping) =
-        LinuxVmMapping::map_with_prot_aligned(pref, aligned_size, 65_536, initial_prot)
+        LinuxVmMapping::map_with_prot_aligned(pref, aligned_size, align.max(65_536), initial_prot)
     else {
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return ptr::null_mut();
@@ -2708,8 +2935,9 @@ fn vmem_alloc_impl(
     regions.insert(
         base,
         LinuxVmemRegion {
-            mapping,
+            mapping: LinuxVmSpan::from_mapping(mapping),
             alloc_protect: sanitize_vmem_protect(fl_protect),
+            is_placeholder,
             per_page_committed: vec![is_commit; page_count],
             per_page_prot: vec![
                 if is_commit {
@@ -2746,8 +2974,8 @@ unsafe extern "win64" fn hle_virtual_alloc2(
     size: usize,
     alloc_type: u32,
     protect: u32,
-    _ext_params: *mut c_void,
-    _param_count: u32,
+    ext_params: *mut c_void,
+    param_count: u32,
 ) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
@@ -2757,7 +2985,27 @@ unsafe extern "win64" fn hle_virtual_alloc2(
         "VirtualAlloc2",
         HleCallDisposition::Handled,
     );
-    vmem_alloc_impl(&env, base_addr, size, alloc_type, protect)
+    let mut align = 65_536usize;
+    if param_count > 0 && !ext_params.is_null() {
+        let params = std::slice::from_raw_parts(
+            ext_params.cast::<Win64MemExtendedParameter>(),
+            (param_count as usize).min(16),
+        );
+        for p in params {
+            let ty = (p.type_and_reserved & 0xFF) as u32;
+            if ty == 1 && p.value != 0 {
+                let req = &*(p.value as usize as *const Win64MemAddressRequirements);
+                if req.alignment != 0 {
+                    if !req.alignment.is_power_of_two() {
+                        set_last_error(ERROR_INVALID_PARAMETER);
+                        return ptr::null_mut();
+                    }
+                    align = align.max(req.alignment);
+                }
+            }
+        }
+    }
+    vmem_alloc_impl_aligned(&env, base_addr, size, alloc_type, protect, align)
 }
 
 unsafe extern "win64" fn hle_virtual_protect(
@@ -2896,6 +3144,99 @@ unsafe extern "win64" fn hle_virtual_free(
         .vmem_regions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if (dw_free_type & MEM_RELEASE) != 0 && (dw_free_type & MEM_PRESERVE_PLACEHOLDER) != 0 {
+        if dw_size == 0 || (addr & ((PAGE_SIZE - 1) as u64)) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let split_size = dw_size.next_multiple_of(PAGE_SIZE);
+        let Some(split_end) = addr.checked_add(split_size as u64) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let parent_base = regions
+            .range(..=addr)
+            .next_back()
+            .filter(|(&base, reg)| {
+                let end = base.saturating_add(reg.mapping.size() as u64);
+                let is_split = reg.is_placeholder
+                    && base <= addr
+                    && split_end <= end
+                    && split_size < reg.mapping.size();
+                let is_free_to_placeholder =
+                    !reg.is_placeholder && base == addr && split_size == reg.mapping.size();
+                is_split || is_free_to_placeholder
+            })
+            .map(|(&base, _)| base);
+        let Some(parent_base) = parent_base else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let parent = regions.remove(&parent_base).expect("parent exists");
+        if !parent.is_placeholder {
+            unregister_guard_pages(addr, split_size);
+            let _ = linux_mprotect_range(addr, split_size, LinuxVmProt::NoAccess);
+            regions.insert(addr, make_placeholder_region(parent.mapping, PAGE_NOACCESS));
+            set_last_error(0);
+            return 1;
+        }
+        let alloc_prot = parent.alloc_protect;
+        let (prefix, mid, suffix) = parent.mapping.split_into_three(addr, split_end);
+        if let Some(p) = prefix {
+            regions.insert(p.base_addr(), make_placeholder_region(p, alloc_prot));
+        }
+        regions.insert(mid.base_addr(), make_placeholder_region(mid, alloc_prot));
+        if let Some(s) = suffix {
+            regions.insert(s.base_addr(), make_placeholder_region(s, alloc_prot));
+        }
+        set_last_error(0);
+        return 1;
+    }
+    if (dw_free_type & MEM_RELEASE) != 0 && (dw_free_type & MEM_COALESCE_PLACEHOLDERS) != 0 {
+        if dw_size == 0 || (addr & ((PAGE_SIZE - 1) as u64)) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let total_size = dw_size.next_multiple_of(PAGE_SIZE);
+        let Some(end) = addr.checked_add(total_size as u64) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let mut keys = Vec::new();
+        let mut cursor = addr;
+        for (&base, reg) in regions.range(addr..) {
+            if base != cursor || !reg.is_placeholder {
+                break;
+            }
+            let reg_end = base.saturating_add(reg.mapping.size() as u64);
+            if reg_end > end {
+                keys.clear();
+                break;
+            }
+            keys.push(base);
+            cursor = reg_end;
+            if cursor == end {
+                break;
+            }
+        }
+        if cursor != end || keys.is_empty() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut merged: Option<(LinuxVmSpan, u32)> = None;
+        for k in keys {
+            let reg = regions.remove(&k).expect("coalesced placeholder exists");
+            merged = Some(match merged {
+                None => (reg.mapping, reg.alloc_protect),
+                Some((acc, ap)) => (acc.merge_contiguous(reg.mapping), ap),
+            });
+        }
+        if let Some((span, alloc_prot)) = merged {
+            regions.insert(addr, make_placeholder_region(span, alloc_prot));
+        }
+        set_last_error(0);
+        return 1;
+    }
     if (dw_free_type & MEM_RELEASE) != 0 {
         if let Some(reg) = regions.remove(&addr) {
             unregister_guard_pages(addr, reg.mapping.size());
@@ -3216,7 +3557,7 @@ unsafe extern "win64" fn hle_map_view_of_file3(
     base_addr: *mut c_void,
     offset: u64,
     view_size: usize,
-    _alloc_type: u32,
+    alloc_type: u32,
     protect: u32,
     _ext_params: *mut c_void,
     _param_count: u32,
@@ -3249,18 +3590,48 @@ unsafe extern "win64" fn hle_map_view_of_file3(
     } else {
         protect
     });
-    let Ok(vm) = LinuxVmMapping::map_with_prot_aligned(
-        (!base_addr.is_null()).then_some(base_addr as usize as u64),
-        req_sz,
-        65_536,
-        if backing_file.is_some() {
-            LinuxVmProt::ReadWrite
-        } else {
-            wx_prot
-        },
-    ) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return ptr::null_mut();
+    let initial_prot = if backing_file.is_some() {
+        LinuxVmProt::ReadWrite
+    } else {
+        wx_prot
+    };
+    let vm = if (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0 {
+        let req_addr = base_addr as usize as u64;
+        if base_addr.is_null() || (req_addr & ((PAGE_SIZE - 1) as u64)) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        }
+        let aligned_req = req_sz.max(1).next_multiple_of(PAGE_SIZE);
+        let mut regions = env
+            .vmem_regions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = regions
+            .get(&req_addr)
+            .is_some_and(|reg| reg.is_placeholder && reg.mapping.size() == aligned_req);
+        if !matches {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        }
+        let reg = regions.remove(&req_addr).expect("placeholder exists");
+        if linux_mprotect_range(req_addr, reg.mapping.size(), initial_prot).is_err() {
+            let _ = linux_mprotect_range(req_addr, reg.mapping.size(), LinuxVmProt::NoAccess);
+            regions.insert(req_addr, reg);
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        }
+        reg.mapping
+    } else {
+        let Ok(mapped) = LinuxVmMapping::map_with_prot_aligned(
+            (!base_addr.is_null()).then_some(base_addr as usize as u64),
+            req_sz,
+            65_536,
+            initial_prot,
+        ) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return ptr::null_mut();
+        };
+        LinuxVmSpan::from_mapping(mapped)
     };
     let addr = vm.base_addr();
     if let Some(ref bf) = backing_file {
@@ -3409,9 +3780,39 @@ unsafe extern "win64" fn hle_unmap_view_of_file(base_addr: *const c_void) -> i32
 unsafe extern "win64" fn hle_unmap_view_of_file2(
     _process: *mut c_void,
     base_addr: *const c_void,
-    _unmap_flags: u32,
+    unmap_flags: u32,
 ) -> i32 {
-    hle_unmap_view_of_file(base_addr)
+    if (unmap_flags & MEM_UNMAP_WITH_PRESERVE_PLACEHOLDER) == 0 {
+        return hle_unmap_view_of_file(base_addr);
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "kernelbase.dll",
+        "UnmapViewOfFile2",
+        HleCallDisposition::Handled,
+    );
+    let view = env
+        .mapped_views
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(base_addr as usize as u64));
+    let Some(v) = view else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    flush_mapped_view_slice(&v, v.mapping.base_addr() as usize, v.view_len);
+    let span = v.mapping;
+    let base = span.base_addr();
+    unregister_guard_pages(base, span.size());
+    let _ = linux_mprotect_range(base, span.size(), LinuxVmProt::NoAccess);
+    env.vmem_regions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(base, make_placeholder_region(span, PAGE_NOACCESS));
+    set_last_error(0);
+    1
 }
 
 // ---- Heap (`GetProcessHeap`, `HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`) ----
@@ -5994,6 +6395,86 @@ unsafe extern "win64" fn hle_read_file(
         .get(&h)
         .cloned()
     {
+        if pipe.is_anon {
+            let mut pg = pipe
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if !pg.is_empty() {
+                    break;
+                }
+                let writers_empty = pipe
+                    .write_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                if writers_empty {
+                    drop(pg);
+                    if !overlapped.is_null() {
+                        complete_guest_overlapped_status(&env, h, overlapped, 0xC000_014Bu64, 0);
+                    }
+                    set_last_error(ERROR_BROKEN_PIPE);
+                    return 0;
+                }
+                if !overlapped.is_null() && bytes_to_read > 0 {
+                    drop(pg);
+                    let ov_u64 = overlapped.cast::<u64>();
+                    *ov_u64 = u64::from(STATUS_PENDING_NT as u32);
+                    *ov_u64.add(1) = 0;
+                    set_last_error(ERROR_IO_PENDING_ERR);
+                    return 0;
+                }
+                if let Some(code) = process_exit_code_if_exited(&env) {
+                    drop(pg);
+                    exit_current_guest_thread(code);
+                }
+                drop(pg);
+                let still_open = env
+                    .named_pipes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(&h);
+                if !still_open {
+                    set_last_error(ERROR_INVALID_HANDLE);
+                    return 0;
+                }
+                pg = pipe
+                    .buffer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !pg.is_empty() {
+                    break;
+                }
+                if pipe
+                    .write_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+                {
+                    continue;
+                }
+                let (next_pg, _) = pipe
+                    .cv
+                    .wait_timeout(pg, Duration::from_millis(20))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pg = next_pg;
+            }
+            let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
+            let n = pg.len().min(slice.len());
+            for slot in &mut slice[..n] {
+                *slot = pg.pop_front().unwrap_or(0);
+            }
+            drop(pg);
+            if !bytes_read.is_null() {
+                *bytes_read = n as u32;
+            }
+            if !overlapped.is_null() {
+                complete_guest_overlapped(&env, h, overlapped, n as u32);
+            }
+            set_last_error(0);
+            return 1;
+        }
         let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
         let mut pg = pipe
             .buffer
@@ -6178,6 +6659,7 @@ unsafe extern "win64" fn hle_write_file(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pg.extend(slice);
         drop(pg);
+        pipe.cv.notify_all();
         if !bytes_written.is_null() {
             *bytes_written = slice.len() as u32;
         }
@@ -6401,6 +6883,9 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h)
     {
+        al_hle::win64_os_ext::default_os_ext()
+            .uv_ext
+            .release_handle_locks(h as usize);
         if Arc::strong_count(&removed) == 1 {
             let guard = removed
                 .lock()
@@ -6412,13 +6897,19 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         set_last_error(0);
         return 1;
     }
-    if env
+    if let Some(pipe) = env
         .named_pipes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h)
-        .is_some()
     {
+        if pipe.is_anon {
+            pipe.write_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&h);
+            pipe.cv.notify_all();
+        }
         set_last_error(0);
         return 1;
     }
@@ -6808,15 +7299,13 @@ unsafe extern "win64" fn hle_create_named_pipe_w(
             .named_pipe_names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(by_name.entry(key).or_insert_with(|| {
-            Arc::new(LinuxPipeState {
-                buffer: Mutex::new(VecDeque::new()),
-            })
-        }))
+        Arc::clone(
+            by_name
+                .entry(key)
+                .or_insert_with(|| Arc::new(LinuxPipeState::new_named())),
+        )
     } else {
-        Arc::new(LinuxPipeState {
-            buffer: Mutex::new(VecDeque::new()),
-        })
+        Arc::new(LinuxPipeState::new_named())
     };
     let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
     env.named_pipes
@@ -7068,11 +7557,20 @@ unsafe extern "win64" fn hle_duplicate_handle(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             pipes.get(&h).cloned().map(|arc| {
                 let dup = env.next_handle.fetch_add(1, Ordering::Relaxed);
-                pipes.insert(dup, arc);
-                dup
+                pipes.insert(dup, Arc::clone(&arc));
+                (dup, arc)
             })
         };
-        if let Some(dup) = dup_pipe {
+        if let Some((dup, arc)) = dup_pipe {
+            if arc.is_anon {
+                let mut writers = arc
+                    .write_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if writers.contains(&h) {
+                    writers.insert(dup);
+                }
+            }
             dup
         } else if let Some(dup_sync) = env.threading.duplicate_handle(h, &env.recorder) {
             dup_sync
@@ -10021,6 +10519,67 @@ unsafe extern "win64" fn hle_rtl_delete_function_table(
         env.seh_dispatch
             .rtl_delete_function_table(function_table as usize as u64),
     )
+}
+
+unsafe extern "win64" fn hle_rtl_add_growable_function_table(
+    dynamic_table: *mut *mut c_void,
+    function_table: *mut RuntimeFunctionEntry,
+    entry_count: u32,
+    _maximum_entry_count: u32,
+    range_base: u64,
+    _range_end: u64,
+) -> i32 {
+    if dynamic_table.is_null() {
+        return STATUS_INVALID_PARAMETER_NT;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return STATUS_INVALID_PARAMETER_NT;
+    };
+    env.recorder.record_hle_call(
+        "ntdll.dll",
+        "RtlAddGrowableFunctionTable",
+        HleCallDisposition::Handled,
+    );
+    *dynamic_table = function_table.cast::<c_void>();
+    if !function_table.is_null() && entry_count > 0 {
+        let mem = LinuxExecMem::new();
+        let _ = env.seh_dispatch.rtl_add_function_table(
+            &mem,
+            function_table as usize as u64,
+            entry_count,
+            range_base,
+        );
+    }
+    STATUS_SUCCESS
+}
+
+unsafe extern "win64" fn hle_rtl_grow_function_table(
+    _dynamic_table: *mut c_void,
+    _new_entry_count: u32,
+) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "ntdll.dll",
+            "RtlGrowFunctionTable",
+            HleCallDisposition::Handled,
+        );
+    }
+}
+
+unsafe extern "win64" fn hle_rtl_delete_growable_function_table(dynamic_table: *mut c_void) {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    env.recorder.record_hle_call(
+        "ntdll.dll",
+        "RtlDeleteGrowableFunctionTable",
+        HleCallDisposition::Handled,
+    );
+    if !dynamic_table.is_null() {
+        let _ = env
+            .seh_dispatch
+            .rtl_delete_function_table(dynamic_table as usize as u64);
+    }
 }
 
 unsafe extern "win64" fn hle_rtl_lookup_function_entry(
@@ -15809,6 +16368,13 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlDeleteFunctionTable") => {
             hle_rtl_delete_function_table as *const () as usize
         }
+        ("ntdll.dll", "RtlAddGrowableFunctionTable") => {
+            hle_rtl_add_growable_function_table as *const () as usize
+        }
+        ("ntdll.dll", "RtlGrowFunctionTable") => hle_rtl_grow_function_table as *const () as usize,
+        ("ntdll.dll", "RtlDeleteGrowableFunctionTable") => {
+            hle_rtl_delete_growable_function_table as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlLookupFunctionEntry") => {
             hle_rtl_lookup_function_entry as *const () as usize
         }
@@ -17664,6 +18230,44 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ole32.dll", "GetRunningObjectTable"),
     ("user32.dll", "CharPrevExA"),
     ("oleaut32.dll", "SafeArrayDestroy"),
+    ("kernel32.dll", "OpenThread"),
+    ("kernel32.dll", "WaitNamedPipeW"),
+    ("kernel32.dll", "GetNamedPipeInfo"),
+    ("kernel32.dll", "GetNumberFormatEx"),
+    ("kernel32.dll", "GetCurrencyFormatEx"),
+    ("kernel32.dll", "SetConsoleTitleW"),
+    ("kernel32.dll", "GetTimeFormatEx"),
+    ("kernel32.dll", "PeekConsoleInputW"),
+    ("kernel32.dll", "FlushConsoleInputBuffer"),
+    ("kernel32.dll", "GetDateFormatEx"),
+    ("kernel32.dll", "ResolveLocaleName"),
+    ("kernel32.dll", "GetDiskFreeSpaceA"),
+    ("kernel32.dll", "LockFile"),
+    ("kernel32.dll", "MapViewOfFileEx"),
+    ("kernel32.dll", "GetSystemDefaultLangID"),
+    ("ws2_32.dll", "GetNameInfoW"),
+    ("ws2_32.dll", "WSASendMsg"),
+    ("ws2_32.dll", "GetHostNameW"),
+    ("crypt32.dll", "CertVerifyTimeValidity"),
+    ("crypt32.dll", "CertGetEnhancedKeyUsage"),
+    ("advapi32.dll", "EventWriteTransfer"),
+    ("advapi32.dll", "EventSetInformation"),
+    ("dbghelp.dll", "SymGetSearchPathW"),
+    ("dbghelp.dll", "SymSetSearchPathW"),
+    ("dbghelp.dll", "SymFunctionTableAccess64"),
+    ("psapi.dll", "GetModuleBaseNameW"),
+    ("ntdll.dll", "RtlAddGrowableFunctionTable"),
+    ("ntdll.dll", "RtlGrowFunctionTable"),
+    ("ntdll.dll", "RtlDeleteGrowableFunctionTable"),
+    ("ncrypt.dll", "NCryptOpenStorageProvider"),
+    ("ncrypt.dll", "NCryptFreeObject"),
+    ("ncrypt.dll", "NCryptOpenKey"),
+    ("ncrypt.dll", "NCryptGetProperty"),
+    ("ncrypt.dll", "NCryptSetProperty"),
+    ("ncrypt.dll", "NCryptCreatePersistedKey"),
+    ("ncrypt.dll", "NCryptFinalizeKey"),
+    ("ncrypt.dll", "NCryptDeleteKey"),
+    ("ncrypt.dll", "NCryptExportKey"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -17920,7 +18524,11 @@ fn gb3_hook_resolve_open_file_path(handle: u64) -> Option<PathBuf> {
     let guard = entry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Some(guard.host_path.clone())
+    Some(
+        env.vfs
+            .host_to_guest_win32_path(&guard.host_path)
+            .unwrap_or_else(|| guard.host_path.clone()),
+    )
 }
 
 fn gb3_hook_is_open_pipe_handle(handle: u64) -> bool {
@@ -17934,11 +18542,9 @@ fn gb3_hook_is_open_pipe_handle(handle: u64) -> bool {
 
 fn gb3_hook_create_pipe_handles() -> Option<(u64, u64)> {
     let env = LinuxExecEnv::get_env()?;
-    let pipe = Arc::new(LinuxPipeState {
-        buffer: Mutex::new(VecDeque::new()),
-    });
     let r = env.next_handle.fetch_add(1, Ordering::Relaxed);
     let w = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    let pipe = Arc::new(LinuxPipeState::new_anon(w));
     let mut pipes = env
         .named_pipes
         .lock()
@@ -17993,25 +18599,58 @@ fn gb4_hook_query_open_file_info(
     handle: u64,
 ) -> Option<al_hle::win64_os_ext::godot_batch4::OpenFileBasicMeta> {
     let env = LinuxExecEnv::get_env()?;
-    let entry = env
+    let file_entry = env
         .files
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&handle)
-        .cloned()?;
-    let guard = entry
+        .cloned();
+    if let Some(entry) = file_entry {
+        let guard = entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let meta = guard.file.metadata().ok()?;
+        return Some(al_hle::win64_os_ext::godot_batch4::OpenFileBasicMeta {
+            size: meta.len(),
+            cursor: guard.cursor,
+            delete_on_close: guard.delete_on_close,
+            is_dir: meta.is_dir(),
+            created_100ns: system_time_to_filetime_100ns(meta.created().ok()),
+            accessed_100ns: system_time_to_filetime_100ns(meta.accessed().ok()),
+            modified_100ns: system_time_to_filetime_100ns(meta.modified().ok()),
+            access_mask: 0x0012_019F,
+            mode_flags: 0x20,
+        });
+    }
+    let pipe_entry = env
+        .named_pipes
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let meta = guard.file.metadata().ok()?;
-    Some(al_hle::win64_os_ext::godot_batch4::OpenFileBasicMeta {
-        size: meta.len(),
-        cursor: guard.cursor,
-        delete_on_close: guard.delete_on_close,
-        is_dir: meta.is_dir(),
-        created_100ns: system_time_to_filetime_100ns(meta.created().ok()),
-        accessed_100ns: system_time_to_filetime_100ns(meta.accessed().ok()),
-        modified_100ns: system_time_to_filetime_100ns(meta.modified().ok()),
-    })
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&handle)
+        .cloned();
+    if let Some(pipe) = pipe_entry {
+        return Some(al_hle::win64_os_ext::godot_batch4::OpenFileBasicMeta {
+            access_mask: pipe.access_mask_for(handle),
+            mode_flags: 0x20,
+            ..Default::default()
+        });
+    }
+    if matches!(
+        handle,
+        STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
+    ) {
+        let access_mask = if handle == STD_INPUT_SENTINEL {
+            0x0012_0089
+        } else {
+            0x0012_0116
+        };
+        return Some(al_hle::win64_os_ext::godot_batch4::OpenFileBasicMeta {
+            access_mask,
+            mode_flags: 0x20,
+            ..Default::default()
+        });
+    }
+    None
 }
 
 static LINUX_GODOT_BATCH4_HOOKS: al_hle::win64_os_ext::godot_batch4::GodotBatch4RuntimeHooks =
@@ -18977,11 +19616,11 @@ fn al_hook_create_named_pipe(pipe_name: &str) -> Option<u64> {
             .named_pipe_names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(by_name.entry(key).or_insert_with(|| {
-            Arc::new(LinuxPipeState {
-                buffer: Mutex::new(VecDeque::new()),
-            })
-        }))
+        Arc::clone(
+            by_name
+                .entry(key)
+                .or_insert_with(|| Arc::new(LinuxPipeState::new_named())),
+        )
     };
     let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
     env.named_pipes
@@ -19170,6 +19809,21 @@ fn uv_hook_is_known_file_handle(h: usize) -> bool {
             .contains_key(&h_u64)
 }
 
+fn uv_hook_file_lock_key(h: usize) -> Option<String> {
+    let env = LinuxExecEnv::get_env()?;
+    let h_u64 = h as u64;
+    let file = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h_u64)
+        .cloned()?;
+    let guard = file
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(guard.host_path.to_string_lossy().into_owned())
+}
+
 fn uv_hook_cancel_io_ex(h: usize, overlapped: *const c_void) -> Result<(), u32> {
     let ok = unsafe { hle_cancel_io_ex(h as *mut c_void, overlapped) };
     if ok != 0 {
@@ -19189,6 +19843,7 @@ static LINUX_UV_EXT_HOOKS: al_hle::win64_os_ext::uv_ext::UvExtRuntimeHooks =
         open_file_handle: uv_hook_open_file_handle,
         open_afd_handle: uv_hook_open_afd_handle,
         is_known_file_handle: uv_hook_is_known_file_handle,
+        file_lock_key: uv_hook_file_lock_key,
         cancel_io_ex: uv_hook_cancel_io_ex,
         send_message_w: uv_hook_send_message_w,
         set_last_error,
@@ -19265,6 +19920,98 @@ struct LinuxCliBatch2ExtHooksGuard;
 impl Drop for LinuxCliBatch2ExtHooksGuard {
     fn drop(&mut self) {
         al_hle::win64_os_ext::cli_batch2_ext::set_runtime_hooks(None);
+    }
+}
+
+fn cli6_hook_wait_named_pipe(pipe_name: &str) -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    let key = canonicalize_pipe_name(pipe_name)
+        .unwrap_or_else(|| pipe_name.replace('/', "\\").to_ascii_lowercase());
+    let found = env
+        .named_pipe_names
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&key);
+    found
+}
+
+fn cli6_hook_is_named_pipe_handle(handle: u64) -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    let found = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&handle);
+    found
+}
+
+fn cli6_hook_map_view_of_file_ex(
+    mapping: *mut c_void,
+    desired_access: u32,
+    offset_high: u32,
+    offset_low: u32,
+    bytes_to_map: usize,
+    base_addr: *mut c_void,
+) -> *mut c_void {
+    let offset = (u64::from(offset_high) << 32) | u64::from(offset_low);
+    let prot = if (desired_access & 0x0002) != 0 {
+        PAGE_READWRITE
+    } else if (desired_access & 0x0020) != 0 {
+        0x20
+    } else {
+        0x02
+    };
+    unsafe {
+        hle_map_view_of_file3(
+            mapping,
+            INVALID_HANDLE_VAL,
+            base_addr,
+            offset,
+            bytes_to_map,
+            0,
+            prot,
+            ptr::null_mut(),
+            0,
+        )
+    }
+}
+
+fn cli6_hook_lookup_function_table_entry(addr_base: u64) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let mem = LinuxExecMem::new();
+    let mut image_base = 0u64;
+    env.seh_dispatch
+        .rtl_lookup_function_entry(&mem, addr_base, (&raw mut image_base) as u64)
+        .cast_mut()
+        .cast::<c_void>()
+}
+
+fn cli6_hook_get_module_base_name(module_handle: u64) -> Option<String> {
+    let env = LinuxExecEnv::get_env()?;
+    let full = module_file_name_str(&env, module_handle as usize as *mut c_void)?;
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    Some(base.to_owned())
+}
+
+static LINUX_CLI_BATCH6_HOOKS: al_hle::win64_os_ext::cli_batch6_ext::CliBatch6RuntimeHooks =
+    al_hle::win64_os_ext::cli_batch6_ext::CliBatch6RuntimeHooks {
+        wait_named_pipe: cli6_hook_wait_named_pipe,
+        is_named_pipe_handle: cli6_hook_is_named_pipe_handle,
+        map_view_of_file_ex: cli6_hook_map_view_of_file_ex,
+        lookup_function_table_entry: cli6_hook_lookup_function_table_entry,
+        get_module_base_name: cli6_hook_get_module_base_name,
+    };
+
+struct LinuxCliBatch6HooksGuard;
+impl Drop for LinuxCliBatch6HooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::cli_batch6_ext::set_runtime_hooks(None);
     }
 }
 
@@ -19390,6 +20137,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "pdh.dll",
         "powrprof.dll",
         "psapi.dll",
+        "ncrypt.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
@@ -20023,6 +20771,8 @@ pub(super) fn run_native_linux64(
     let _uv_ext_hooks_guard = LinuxUvExtHooksGuard;
     al_hle::win64_os_ext::cli_batch2_ext::set_runtime_hooks(Some(&LINUX_CLI_BATCH2_EXT_HOOKS));
     let _cli_batch2_hooks_guard = LinuxCliBatch2ExtHooksGuard;
+    al_hle::win64_os_ext::cli_batch6_ext::set_runtime_hooks(Some(&LINUX_CLI_BATCH6_HOOKS));
+    let _cli_batch6_hooks_guard = LinuxCliBatch6HooksGuard;
     let _kuser_shared_guard = map_kuser_shared_data();
     let _signal_bridge = GuestSignalBridge::install()?;
 
@@ -26539,34 +27289,10 @@ mod tests {
         arena.finalize_rx().expect("finalize RX");
     }
 
-    #[test]
-    fn entry145_directory_handle_info_nt_query_and_worker_exit_unwind() {
-        let _serial = EXEC_SERIAL_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _sig_lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _teb = GuestTeb::install().expect("install GuestTeb");
-        struct ActiveEnvGuard;
-        impl Drop for ActiveEnvGuard {
-            fn drop(&mut self) {
-                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
-                *ACTIVE_ENV
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("al_entry145_dir_unit_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        fs::write(dir.join("in.ts"), b"console.log(42);\n").unwrap();
-        fs::write(dir.join("math.ts"), b"export const x = 1;\n").unwrap();
-
+    fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
         let recorder = FlightRecorder::new(ProvenanceMetadata::new(
-            "entry145-linux64-dir-and-exit-unit",
+            "linux64-unit-harness",
             "AnotherLayer",
             build_info().crate_version,
             detect_host_cpu_features(),
@@ -26580,7 +27306,7 @@ mod tests {
             Arc::clone(&threading),
         ));
         let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
-        vfs.mount_root("T:\\", &dir).expect("mount T:");
+        vfs.mount_root("T:\\", dir).expect("mount T:");
         let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
         let caps = sim.capabilities().clone();
         let budget = sim.query_memory_budget().expect("budget");
@@ -26630,7 +27356,7 @@ mod tests {
             env_ptrs_w: &env_ptrs_w,
         });
 
-        let env = Arc::new(LinuxExecEnv {
+        Arc::new(LinuxExecEnv {
             recorder,
             live_gpu: false,
             guest_base: 0x1_4000_0000,
@@ -26723,7 +27449,35 @@ mod tests {
             guest_exited: AtomicBool::new(false),
             guest_exit_code: AtomicU32::new(0),
             exit_via: Mutex::new("EntryReturn".to_owned()),
-        });
+        })
+    }
+
+    #[test]
+    fn entry145_directory_handle_info_nt_query_and_worker_exit_unwind() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _sig_lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _teb = GuestTeb::install().expect("install GuestTeb");
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("al_entry145_dir_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("in.ts"), b"console.log(42);\n").unwrap();
+        fs::write(dir.join("math.ts"), b"export const x = 1;\n").unwrap();
+
+        let env = build_unit_test_exec_env(&dir);
         *ACTIVE_ENV
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
@@ -26970,7 +27724,7 @@ mod tests {
         assert_eq!(unsafe { hle_close_handle(h_attr_dir) }, 1);
 
         // 8. Worker thread calling ExitProcess wakes main thread blocked in WaitForSingleObject(..., INFINITE).
-        let ev_park = threading.create_event(true, false, &env.recorder);
+        let ev_park = env.threading.create_event(true, false, &env.recorder);
         let worker_env = Arc::clone(&env);
         let worker_jh = std::thread::spawn(move || {
             let _guest_thread = GuestThreadGuard::enter(&worker_env.input_runtime, false);
@@ -27347,5 +28101,252 @@ mod tests {
             );
         }
         arena.finalize_rx().expect("finalize RX");
+    }
+
+    #[test]
+    fn cli_batch6_catalog_and_anon_pipe_eof_work() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+        let symbols: &[(&str, &str)] = &[
+            ("kernel32.dll", "OpenThread"),
+            ("kernel32.dll", "WaitNamedPipeW"),
+            ("kernel32.dll", "GetNamedPipeInfo"),
+            ("kernel32.dll", "GetNumberFormatEx"),
+            ("kernel32.dll", "GetCurrencyFormatEx"),
+            ("kernel32.dll", "SetConsoleTitleW"),
+            ("kernel32.dll", "GetTimeFormatEx"),
+            ("kernel32.dll", "PeekConsoleInputW"),
+            ("kernel32.dll", "FlushConsoleInputBuffer"),
+            ("kernel32.dll", "GetDateFormatEx"),
+            ("kernel32.dll", "ResolveLocaleName"),
+            ("kernel32.dll", "GetDiskFreeSpaceA"),
+            ("kernel32.dll", "LockFile"),
+            ("kernel32.dll", "MapViewOfFileEx"),
+            ("kernel32.dll", "GetSystemDefaultLangID"),
+            ("ws2_32.dll", "GetNameInfoW"),
+            ("ws2_32.dll", "WSASendMsg"),
+            ("ws2_32.dll", "GetHostNameW"),
+            ("crypt32.dll", "CertVerifyTimeValidity"),
+            ("crypt32.dll", "CertGetEnhancedKeyUsage"),
+            ("advapi32.dll", "EventWriteTransfer"),
+            ("advapi32.dll", "EventSetInformation"),
+            ("dbghelp.dll", "SymGetSearchPathW"),
+            ("dbghelp.dll", "SymSetSearchPathW"),
+            ("dbghelp.dll", "SymFunctionTableAccess64"),
+            ("psapi.dll", "GetModuleBaseNameW"),
+        ];
+        assert_eq!(symbols.len(), 26);
+        let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+        let counter = AtomicU64::new(0);
+        for &(dll, sym) in symbols {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let target = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert!(
+                emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+                "failed to emit counter tail jump for {dll}!{sym}"
+            );
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        // Anonymous pipe EOF + FileAccessInformation/FileModeInformation semantics
+        let pipe = LinuxPipeState::new_anon(42);
+        assert_eq!(pipe.access_mask_for(42), 0x0012_0116);
+        assert_eq!(pipe.access_mask_for(41), 0x0012_0089);
+        assert!(pipe
+            .write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&42));
+        assert!(pipe
+            .write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
+    }
+
+    #[test]
+    fn virtual_alloc2_placeholder_split_replace_coalesce_and_map_view() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _sig_lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _teb = GuestTeb::install().expect("install GuestTeb");
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("al_placeholder_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = build_unit_test_exec_env(&dir);
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let _active_guard = ActiveEnvGuard;
+
+        let addr_req = Win64MemAddressRequirements {
+            lowest_starting_address: 0,
+            highest_ending_address: 0,
+            alignment: 0x2_0000,
+        };
+        let ext = Win64MemExtendedParameter {
+            type_and_reserved: 1,
+            value: (&raw const addr_req) as usize as u64,
+        };
+        let base = unsafe {
+            hle_virtual_alloc2(
+                (!0isize) as *mut c_void,
+                ptr::null_mut(),
+                0x4_0000,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                (&raw const ext).cast_mut().cast::<c_void>(),
+                1,
+            )
+        };
+        assert!(!base.is_null());
+        let base_u = base as usize as u64;
+        assert_eq!(base_u % 0x2_0000, 0);
+
+        let mid_ptr = (base_u + 0x1_0000) as usize as *mut c_void;
+        let tail_ptr = (base_u + 0x2_0000) as usize as *mut c_void;
+        assert_eq!(
+            unsafe { hle_virtual_free(mid_ptr, 0x1_0000, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) },
+            1
+        );
+
+        let mut mbi = MemoryBasicInformation {
+            base_address: 0,
+            allocation_base: 0,
+            allocation_protect: 0,
+            partition_id: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            type_: 0,
+        };
+        let mbi_sz = std::mem::size_of::<MemoryBasicInformation>();
+        assert_eq!(
+            unsafe { hle_virtual_query(mid_ptr, &raw mut mbi, mbi_sz) },
+            mbi_sz
+        );
+        assert_eq!(mbi.allocation_base, base_u + 0x1_0000);
+        assert_eq!(mbi.region_size, 0x1_0000);
+        assert_eq!(mbi.state, MEM_RESERVE);
+
+        let replaced = unsafe {
+            hle_virtual_alloc2(
+                (!0isize) as *mut c_void,
+                mid_ptr,
+                0x1_0000,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_COMMIT,
+                PAGE_READWRITE,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(replaced, mid_ptr);
+        unsafe {
+            ptr::write_volatile(replaced.cast::<u64>(), 0x5566_7788_1122_3344u64);
+            assert_eq!(
+                ptr::read_volatile(replaced.cast::<u64>()),
+                0x5566_7788_1122_3344u64
+            );
+        }
+        // Freeing a replaced allocation with MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER restores
+        // it back into a placeholder so it can be coalesced with adjacent placeholders.
+        assert_eq!(
+            unsafe { hle_virtual_free(replaced, 0x1_0000, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) },
+            1
+        );
+        assert_eq!(
+            unsafe { hle_virtual_query(replaced, &raw mut mbi, mbi_sz) },
+            mbi_sz
+        );
+        assert_eq!(mbi.state, MEM_RESERVE);
+        assert_eq!(
+            unsafe { hle_virtual_free(base, 0x2_0000, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) },
+            1
+        );
+
+        let h_map = unsafe {
+            hle_create_file_mapping_w(
+                INVALID_HANDLE_VAL,
+                ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                0x2_0000,
+                ptr::null(),
+            )
+        };
+        assert!(!h_map.is_null());
+        let view = unsafe {
+            hle_map_view_of_file3(
+                h_map,
+                (!0isize) as *mut c_void,
+                tail_ptr,
+                0,
+                0x2_0000,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view, tail_ptr);
+        unsafe {
+            ptr::write_volatile(view.cast::<u64>(), 0xCAFE_BABE_1234_5678u64);
+            assert_eq!(
+                ptr::read_volatile(view.cast::<u64>()),
+                0xCAFE_BABE_1234_5678u64
+            );
+        }
+        assert_eq!(
+            unsafe {
+                hle_unmap_view_of_file2(
+                    (!0isize) as *mut c_void,
+                    tail_ptr,
+                    MEM_UNMAP_WITH_PRESERVE_PLACEHOLDER,
+                )
+            },
+            1
+        );
+        assert_eq!(unsafe { hle_close_handle(h_map) }, 1);
+
+        assert_eq!(
+            unsafe { hle_virtual_free(tail_ptr, 0x1_0000, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                hle_virtual_free(tail_ptr, 0x2_0000, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+            },
+            1
+        );
+        assert_eq!(
+            unsafe { hle_virtual_query(tail_ptr, &raw mut mbi, mbi_sz) },
+            mbi_sz
+        );
+        assert_eq!(mbi.region_size, 0x2_0000);
+
+        assert_eq!(unsafe { hle_virtual_free(base, 0, MEM_RELEASE) }, 1);
+        assert_eq!(unsafe { hle_virtual_free(tail_ptr, 0, MEM_RELEASE) }, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

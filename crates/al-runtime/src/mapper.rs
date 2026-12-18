@@ -16,6 +16,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 const PAGE_SIZE: usize = 4096;
+const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
@@ -114,6 +115,49 @@ mod os_vm {
         Ok((p.cast::<u8>(), true))
     }
 
+    pub unsafe fn alloc_rw_at(
+        preferred_base: u64,
+        size: usize,
+    ) -> Result<(*mut u8, bool), AlError> {
+        let aligned_size = super::align_up_page(size);
+        let addr_usize = usize::try_from(preferred_base).map_err(|_| {
+            AlError::invalid_input(
+                "runtime::mapper",
+                format!("preferred_base 0x{preferred_base:016x} exceeds host address space"),
+            )
+        })?;
+        if addr_usize == 0 || (addr_usize & (super::PAGE_SIZE - 1)) != 0 {
+            return Err(AlError::invalid_input(
+                "runtime::mapper",
+                format!("preferred_base 0x{preferred_base:016x} is not page-aligned"),
+            ));
+        }
+        let p = VirtualAlloc(
+            addr_usize as *mut c_void,
+            aligned_size,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if p.is_null() {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!(
+                    "VirtualAlloc at preferred_base 0x{preferred_base:016x} ({aligned_size} bytes, RW) failed: range occupied or invalid"
+                ),
+            ));
+        }
+        if (p as usize) != addr_usize {
+            let _ = VirtualFree(p, 0, MEM_RELEASE);
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!("VirtualAlloc relocated away from preferred_base 0x{preferred_base:016x}"),
+            ));
+        }
+        Ok((p.cast::<u8>(), true))
+    }
+
     pub unsafe fn protect_range(
         base: *mut u8,
         offset: usize,
@@ -160,6 +204,7 @@ mod os_vm {
     const PROT_EXEC: i32 = 0x4;
     const MAP_PRIVATE: i32 = 0x02;
     const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_FIXED_NOREPLACE: i32 = 0x100_000;
     const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
 
     unsafe extern "C" {
@@ -224,6 +269,57 @@ mod os_vm {
         Ok((aligned_addr as *mut u8, true))
     }
 
+    pub unsafe fn alloc_rw_at(
+        preferred_base: u64,
+        size: usize,
+    ) -> Result<(*mut u8, bool), AlError> {
+        let aligned_size = super::align_up_page(size);
+        let addr_usize = usize::try_from(preferred_base).map_err(|_| {
+            AlError::invalid_input(
+                "runtime::mapper",
+                format!("preferred_base 0x{preferred_base:016x} exceeds host address space"),
+            )
+        })?;
+        if addr_usize == 0 || (addr_usize & (super::PAGE_SIZE - 1)) != 0 {
+            return Err(AlError::invalid_input(
+                "runtime::mapper",
+                format!("preferred_base 0x{preferred_base:016x} is not page-aligned"),
+            ));
+        }
+        if addr_usize.checked_add(aligned_size).is_none() {
+            return Err(AlError::invalid_input(
+                "runtime::mapper",
+                "preferred_base + SizeOfImage overflow",
+            ));
+        }
+        let raw = mmap(
+            addr_usize as *mut c_void,
+            aligned_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        );
+        if raw == MAP_FAILED || raw.is_null() {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!(
+                    "mmap at preferred_base 0x{preferred_base:016x} ({aligned_size} bytes, RW) failed: range occupied or unsupported"
+                ),
+            ));
+        }
+        if (raw as usize) != addr_usize {
+            let _ = munmap(raw, aligned_size);
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!("mmap relocated away from preferred_base 0x{preferred_base:016x}"),
+            ));
+        }
+        Ok((raw.cast::<u8>(), true))
+    }
+
     pub unsafe fn protect_range(
         base: *mut u8,
         offset: usize,
@@ -264,6 +360,17 @@ mod os_vm {
         let ptr = buf.as_mut_ptr();
         std::mem::forget(buf);
         Ok((ptr, false))
+    }
+
+    pub unsafe fn alloc_rw_at(
+        preferred_base: u64,
+        _size: usize,
+    ) -> Result<(*mut u8, bool), AlError> {
+        Err(AlError::new(
+            al_core::ErrorKind::Unsupported,
+            "runtime::mapper",
+            format!("fixed preferred_base 0x{preferred_base:016x} mapping unsupported on this OS"),
+        ))
     }
 
     pub unsafe fn protect_range(
@@ -316,7 +423,22 @@ impl MappedPe64Image {
         }
 
         let aligned_size = align_up_page(image_size);
-        let (raw_ptr, os_backed) = unsafe { os_vm::alloc_rw(aligned_size)? };
+        let relocs_stripped = (pe.coff.characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0;
+        let no_reloc_dir = pe.reloc_directory().is_none();
+        let (raw_ptr, os_backed) =
+            if (relocs_stripped || no_reloc_dir) && pe.optional.image_base != 0 {
+                match unsafe { os_vm::alloc_rw_at(pe.optional.image_base, aligned_size) } {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if relocs_stripped {
+                            return Err(err);
+                        }
+                        unsafe { os_vm::alloc_rw(aligned_size)? }
+                    }
+                }
+            } else {
+                unsafe { os_vm::alloc_rw(aligned_size)? }
+            };
         let base = NonNull::new(raw_ptr).ok_or_else(|| {
             AlError::new(
                 ErrorKind::BackendFailure,
@@ -738,5 +860,82 @@ mod tests {
         arena.finalize_rx().unwrap();
         assert!(arena.is_finalized());
         assert!(arena.emit_stub(&[0xC3]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_minimal_pe64_for_mapper(image_base: u64, characteristics: u16) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x600];
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        write_u16(&mut pe, 0, 0x5A4D); // MZ
+        write_u32(&mut pe, 0x3C, 0x80);
+        write_u32(&mut pe, 0x80, 0x0000_4550); // PE\0\0
+        let coff = 0x84;
+        write_u16(&mut pe, coff, 0x8664); // AMD64
+        write_u16(&mut pe, coff + 2, 1); // 1 section
+        write_u16(&mut pe, coff + 16, 240); // SizeOfOptionalHeader
+        write_u16(&mut pe, coff + 18, characteristics);
+        let opt = coff + 20;
+        write_u16(&mut pe, opt, 0x020B); // PE32+
+        write_u32(&mut pe, opt + 16, 0x1000); // AddressOfEntryPoint
+        write_u64(&mut pe, opt + 24, image_base);
+        write_u32(&mut pe, opt + 32, 0x1000); // SectionAlignment
+        write_u32(&mut pe, opt + 36, 0x200); // FileAlignment
+        write_u32(&mut pe, opt + 56, 0x2000); // SizeOfImage
+        write_u32(&mut pe, opt + 60, 0x400); // SizeOfHeaders
+        write_u16(&mut pe, opt + 68, 3); // Console
+        write_u32(&mut pe, opt + 108, 16); // NumberOfRvaAndSizes
+        let sec0 = opt + 240;
+        pe[sec0..sec0 + 5].copy_from_slice(b".text");
+        write_u32(&mut pe, sec0 + 8, 0x200);
+        write_u32(&mut pe, sec0 + 12, 0x1000);
+        write_u32(&mut pe, sec0 + 16, 0x200);
+        write_u32(&mut pe, sec0 + 20, 0x400);
+        write_u32(&mut pe, sec0 + 36, 0x6000_0020); // CODE | EXECUTE | READ
+        pe[0x400] = 0xC3; // ret
+        pe
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_relocatable_pe64_maps_at_preferred_base_without_clobbering() {
+        // Choose a high canonical user-space address well away from PIE/heap/stack.
+        let pref_base = 0x0000_0001_9200_0000u64;
+        let raw_stripped =
+            build_minimal_pe64_for_mapper(pref_base, 0x0022 | IMAGE_FILE_RELOCS_STRIPPED);
+        let pe_stripped = Pe64Image::parse(&raw_stripped).expect("parse stripped PE64");
+
+        let mut mapped = MappedPe64Image::map_from_pe(&raw_stripped, &pe_stripped, None)
+            .expect("map non-relocatable PE64 at preferred_base");
+        assert_eq!(mapped.base_addr(), pref_base);
+        assert_eq!(mapped.as_slice()[0x1000], 0xC3);
+        mapped.finalize_wx_protections(None).expect("finalize W^X");
+        assert!(mapped.is_wx_finalized());
+        assert_eq!(
+            mapped.section_protections()[0].protection,
+            PageProtection::ExecuteRead
+        );
+
+        // Second RELOCS_STRIPPED mapping at the same occupied address must fail cleanly
+        // without clobbering the first mapping.
+        let collision = MappedPe64Image::map_from_pe(&raw_stripped, &pe_stripped, None);
+        assert!(collision.is_err());
+        assert_eq!(mapped.as_slice()[0x1000], 0xC3);
+
+        // Without RELOCS_STRIPPED (no .reloc directory only), an occupied preferred_base
+        // falls back cleanly to a non-overlapping address.
+        let raw_no_reloc = build_minimal_pe64_for_mapper(pref_base, 0x0022);
+        let pe_no_reloc = Pe64Image::parse(&raw_no_reloc).expect("parse no-reloc PE64");
+        let fallback = MappedPe64Image::map_from_pe(&raw_no_reloc, &pe_no_reloc, None)
+            .expect("fallback mapping when preferred_base is occupied");
+        assert_ne!(fallback.base_addr(), pref_base);
+        assert_eq!(mapped.as_slice()[0x1000], 0xC3);
     }
 }

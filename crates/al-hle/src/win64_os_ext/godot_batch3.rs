@@ -1870,14 +1870,17 @@ fn format_final_path_for_win32(host_path: &std::path::Path, vol_mode: u32) -> St
         .or_else(|| raw.strip_prefix(r"\??\"))
         .unwrap_or(&raw);
     let win_slashes = stripped.replace('/', "\\");
-    let no_drive = if win_slashes.len() >= 2
+    let win_with_drive = if win_slashes.len() >= 2
         && win_slashes.as_bytes()[0].is_ascii_alphabetic()
         && win_slashes.as_bytes()[1] == b':'
     {
-        &win_slashes[2..]
+        win_slashes
+    } else if win_slashes.starts_with('\\') {
+        format!("Z:{win_slashes}")
     } else {
-        win_slashes.as_str()
+        format!("Z:\\{win_slashes}")
     };
+    let no_drive = &win_with_drive[2..];
     let rel_leading_backslash = if no_drive.starts_with('\\') {
         no_drive.to_owned()
     } else {
@@ -1890,7 +1893,7 @@ fn format_final_path_for_win32(host_path: &std::path::Path, vol_mode: u32) -> St
         }
         VOLUME_NAME_NT => format!(r"\Device\HarddiskVolume1{rel_leading_backslash}"),
         VOLUME_NAME_NONE => rel_leading_backslash,
-        _ => format!(r"\\?\{win_slashes}"),
+        _ => format!(r"\\?\{win_with_drive}"),
     }
 }
 

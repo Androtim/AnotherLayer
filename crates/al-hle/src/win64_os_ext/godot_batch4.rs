@@ -70,7 +70,9 @@ const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 
 const FILE_BASIC_INFORMATION: u32 = 4;
 const FILE_STANDARD_INFORMATION: u32 = 5;
+const FILE_ACCESS_INFORMATION: u32 = 8;
 const FILE_POSITION_INFORMATION: u32 = 14;
+const FILE_MODE_INFORMATION: u32 = 16;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -204,6 +206,8 @@ pub struct OpenFileBasicMeta {
     pub created_100ns: u64,
     pub accessed_100ns: u64,
     pub modified_100ns: u64,
+    pub access_mask: u32,
+    pub mode_flags: u32,
 }
 
 /// Runtime hooks bridging `godot_batch4` with an active `al-runtime` Linux PE64 execution.
@@ -1701,7 +1705,10 @@ batch4_abi_fn!(pub hle_gdi32_set_text_color(hdc: *mut c_void, color: u32) -> u32
 
 // ---- 3. ws2_32.dll Helpers (Pure Rust IPv4/IPv6 + Loopback-Only Sandbox) ----
 
-unsafe fn parse_guest_sockaddr(addr: *const u8, addrlen: i32) -> Result<SandboxSockAddr, i32> {
+pub(super) unsafe fn parse_guest_sockaddr(
+    addr: *const u8,
+    addrlen: i32,
+) -> Result<SandboxSockAddr, i32> {
     if !is_valid_guest_ptr(addr) {
         return Err(WSAEFAULT);
     }
@@ -1890,6 +1897,53 @@ batch4_abi_fn!(pub hle_ws2_wsa_connect(
     res
 });
 
+/// Resolves loopback `sockaddr` host/service strings for `getnameinfo` / `GetNameInfoW`.
+///
+/// # Safety
+/// Caller must pass a valid `p_sockaddr` pointer of `sockaddr_length` bytes.
+pub(super) unsafe fn resolve_sockaddr_nameinfo_strings(
+    st: &GodotBatch4State,
+    p_sockaddr: *const u8,
+    sockaddr_length: i32,
+    flags: i32,
+) -> Result<(String, String), i32> {
+    let sa = match unsafe { parse_guest_sockaddr(p_sockaddr, sockaddr_length) } {
+        Ok(sa) => sa,
+        Err(err) => {
+            st.set_wsa_error(err);
+            return Err(err);
+        }
+    };
+    if !sa.is_loopback() {
+        st.record_call(
+            WS2_32_DLL,
+            "getnameinfo_blocked_ext",
+            HleCallDisposition::Handled,
+        );
+        st.set_wsa_error(WSAEHOSTUNREACH);
+        return Err(WSAEHOSTUNREACH);
+    }
+    let host_str = if (flags & NI_NUMERICHOST) != 0 {
+        match sa {
+            SandboxSockAddr::V4 { ip, .. } => format_ipv4(ip),
+            SandboxSockAddr::V6 { ip, .. } => format_ipv6_rfc5952(ip),
+        }
+    } else {
+        "localhost".to_owned()
+    };
+    let port = sa.port();
+    let svc_str = if (flags & NI_NUMERICSERV) != 0 {
+        port.to_string()
+    } else {
+        match port {
+            80 => "http".to_owned(),
+            443 => "https".to_owned(),
+            _ => port.to_string(),
+        }
+    };
+    Ok((host_str, svc_str))
+}
+
 batch4_abi_fn!(pub hle_ws2_getnameinfo(
     p_sockaddr: *const u8,
     sockaddr_length: i32,
@@ -1901,36 +1955,17 @@ batch4_abi_fn!(pub hle_ws2_getnameinfo(
 ) -> i32 {
     let st = &default_os_ext().godot_batch4;
     st.record_call(WS2_32_DLL, "getnameinfo", HleCallDisposition::Handled);
-    let sa = match unsafe { parse_guest_sockaddr(p_sockaddr, sockaddr_length) } {
-        Ok(sa) => sa,
-        Err(err) => {
-            st.set_wsa_error(err);
-            return err;
-        }
-    };
-    if !sa.is_loopback() {
-        st.record_call(
-            WS2_32_DLL,
-            "getnameinfo_blocked_ext",
-            HleCallDisposition::Handled,
-        );
-        st.set_wsa_error(WSAEHOSTUNREACH);
-        return WSAEHOSTUNREACH;
-    }
+    let (host_str, svc_str) =
+        match unsafe { resolve_sockaddr_nameinfo_strings(st, p_sockaddr, sockaddr_length, flags) } {
+            Ok(pair) => pair,
+            Err(err) => return err,
+        };
 
     if !p_node_buffer.is_null() {
         if !is_valid_guest_mut_ptr(p_node_buffer) {
             st.set_wsa_error(WSAEFAULT);
             return WSAEFAULT;
         }
-        let host_str = if (flags & NI_NUMERICHOST) != 0 {
-            match sa {
-                SandboxSockAddr::V4 { ip, .. } => format_ipv4(ip),
-                SandboxSockAddr::V6 { ip, .. } => format_ipv6_rfc5952(ip),
-            }
-        } else {
-            "localhost".to_owned()
-        };
         let bytes = host_str.as_bytes();
         if (node_buffer_size as usize) <= bytes.len() {
             st.set_wsa_error(WSAEFAULT);
@@ -1948,16 +1983,6 @@ batch4_abi_fn!(pub hle_ws2_getnameinfo(
             st.set_wsa_error(WSAEFAULT);
             return WSAEFAULT;
         }
-        let port = sa.port();
-        let svc_str = if (flags & NI_NUMERICSERV) != 0 {
-            port.to_string()
-        } else {
-            match port {
-                80 => "http".to_owned(),
-                443 => "https".to_owned(),
-                _ => port.to_string(),
-            }
-        };
         let bytes = svc_str.as_bytes();
         if (service_buffer_size as usize) <= bytes.len() {
             st.set_wsa_error(WSAEFAULT);
@@ -2279,6 +2304,37 @@ batch4_abi_fn!(pub hle_nt_query_information_file(
             buf.copy_from_slice(&meta.size.to_le_bytes());
             // SAFETY: `io_status_block` is writable.
             unsafe { *io_status_block = [0, 8] };
+            NTSTATUS_SUCCESS
+        }
+        FILE_ACCESS_INFORMATION => {
+            if (length as usize) < 4 {
+                // SAFETY: `io_status_block` is writable.
+                unsafe { *io_status_block = [STATUS_INFO_LENGTH_MISMATCH as i64 as u64, 0] };
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: Caller supplies at least 4 writable bytes in `file_information`.
+            let buf = unsafe { std::slice::from_raw_parts_mut(file_information, 4) };
+            let access = if meta.access_mask != 0 {
+                meta.access_mask
+            } else {
+                0x0012_019F
+            };
+            buf.copy_from_slice(&access.to_le_bytes());
+            // SAFETY: `io_status_block` is writable.
+            unsafe { *io_status_block = [0, 4] };
+            NTSTATUS_SUCCESS
+        }
+        FILE_MODE_INFORMATION => {
+            if (length as usize) < 4 {
+                // SAFETY: `io_status_block` is writable.
+                unsafe { *io_status_block = [STATUS_INFO_LENGTH_MISMATCH as i64 as u64, 0] };
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: Caller supplies at least 4 writable bytes in `file_information`.
+            let buf = unsafe { std::slice::from_raw_parts_mut(file_information, 4) };
+            buf.copy_from_slice(&meta.mode_flags.to_le_bytes());
+            // SAFETY: `io_status_block` is writable.
+            unsafe { *io_status_block = [0, 4] };
             NTSTATUS_SUCCESS
         }
         _ => {
@@ -2980,6 +3036,8 @@ mod tests {
                     created_100ns: 100,
                     accessed_100ns: 200,
                     modified_100ns: 300,
+                    access_mask: 0x0012_0089,
+                    mode_flags: 0x20,
                 },
             );
             let mut iosb = [0u64; 2];
@@ -3026,6 +3084,30 @@ mod tests {
                 ),
                 NTSTATUS_SUCCESS
             );
+            let mut access_info = [0u8; 4];
+            assert_eq!(
+                hle_nt_query_information_file(
+                    test_h as usize as *mut c_void,
+                    &mut iosb,
+                    access_info.as_mut_ptr(),
+                    4,
+                    FILE_ACCESS_INFORMATION,
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(u32::from_le_bytes(access_info), 0x0012_0089);
+            let mut mode_info = [0u8; 4];
+            assert_eq!(
+                hle_nt_query_information_file(
+                    test_h as usize as *mut c_void,
+                    &mut iosb,
+                    mode_info.as_mut_ptr(),
+                    4,
+                    FILE_MODE_INFORMATION,
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(u32::from_le_bytes(mode_info), 0x20);
             assert_eq!(
                 u64::from_le_bytes(basic_info[0..8].try_into().unwrap()),
                 100

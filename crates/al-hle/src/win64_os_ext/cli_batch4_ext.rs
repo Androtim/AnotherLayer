@@ -451,19 +451,16 @@ cli4_abi_fn!(pub hle_get_volume_path_name_w(
     1
 });
 
-cli4_abi_fn!(pub hle_get_disk_free_space_w(
-    _lp_root_path_name: *const u16,
+/// Shared deterministic sandbox disk geometry writer for `GetDiskFreeSpaceW` / `GetDiskFreeSpaceA`.
+///
+/// # Safety
+/// Non-null output pointers must be valid writable guest pointers.
+pub(super) unsafe fn write_disk_free_space_defaults(
     lp_sectors_per_cluster: *mut u32,
     lp_bytes_per_sector: *mut u32,
     lp_number_of_free_clusters: *mut u32,
     lp_total_number_of_clusters: *mut u32,
-) -> i32 {
-    let st = &default_os_ext().cli_batch4_ext;
-    st.record_call(
-        KERNEL32_DLL,
-        "GetDiskFreeSpaceW",
-        HleCallDisposition::Handled,
-    );
+) {
     // 8 * 512 = 4096 B/cluster; 33_554_432 free = 128 GiB; 67_108_864 total = 256 GiB.
     if is_valid_guest_mut_ptr(lp_sectors_per_cluster) {
         // SAFETY: Validated writable output pointer.
@@ -480,6 +477,30 @@ cli4_abi_fn!(pub hle_get_disk_free_space_w(
     if is_valid_guest_mut_ptr(lp_total_number_of_clusters) {
         // SAFETY: Validated writable output pointer.
         unsafe { ptr::write_unaligned(lp_total_number_of_clusters, 67_108_864) };
+    }
+}
+
+cli4_abi_fn!(pub hle_get_disk_free_space_w(
+    _lp_root_path_name: *const u16,
+    lp_sectors_per_cluster: *mut u32,
+    lp_bytes_per_sector: *mut u32,
+    lp_number_of_free_clusters: *mut u32,
+    lp_total_number_of_clusters: *mut u32,
+) -> i32 {
+    let st = &default_os_ext().cli_batch4_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "GetDiskFreeSpaceW",
+        HleCallDisposition::Handled,
+    );
+    // SAFETY: Helper validates each non-null pointer before writing.
+    unsafe {
+        write_disk_free_space_defaults(
+            lp_sectors_per_cluster,
+            lp_bytes_per_sector,
+            lp_number_of_free_clusters,
+            lp_total_number_of_clusters,
+        );
     }
     st.set_last_error(ERROR_SUCCESS);
     1
