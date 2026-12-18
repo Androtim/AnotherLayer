@@ -2070,6 +2070,7 @@ mod tests {
 
     #[test]
     fn memory_volume_locale_restart_manager_and_winsock_poll() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
