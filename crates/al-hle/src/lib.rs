@@ -32,6 +32,7 @@ pub mod mfplat_ebml;
 pub mod mfplat_mft;
 pub mod mfplat_mp3;
 pub mod mfplat_ogg_flac;
+pub mod mfplat_vorbis;
 pub mod pso_library;
 pub mod resolver;
 pub mod runtime;

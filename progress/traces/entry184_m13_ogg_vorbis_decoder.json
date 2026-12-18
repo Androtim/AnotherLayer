@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "entry": 184,
+  "milestone": "M13",
+  "run_id": "entry184-m13-ogg-vorbis-decoder",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "branch": "entry184-m13-ogg-vorbis-decoder",
+  "base_commit": "1787236",
+  "summary": "Pure-Rust Xiph.org Vorbis I audio decoder (std-only) wired into Ogg demuxing, IMFSourceReader (passthrough/PCM16/Float32 + granule seek pre-roll), and MFTEnumEx/IMFTransform (CLSID_AL_VORBIS_DECODER_MFT).",
+  "components": {
+    "mfplat_vorbis": {
+      "file": "crates/al-hle/src/mfplat_vorbis.rs",
+      "features": [
+        "LSB-first Vorbis bitstream reader with strict bounds checks and zero panics on truncated or malformed packets",
+        "Parses all 3 Vorbis I headers (\\x01vorbis identification, \\x03vorbis comments, \\x05vorbis setup: sparse/ordered/unordered codebooks, float32_unpack, VQ lookup types 1 and 2, Floor 1 piecewise-linear setup, Residue 0/1/2 setup, channel mapping 0 with polar coupling, and mode definitions) with strict anti-OOM allocation bounds",
+        "Full audio packet decoder: Floor 1 curve synthesis with FLOOR1_fromdB_LOOKUP, Residue 0/1/2 classification and pass loops, inverse polar coupling, dot product, O(N log N) inverse MDCT (64..=8192 via N/4 radix-2 FFT), Vorbis slope windows, and short/long block overlap-add to PCM16/Float32"
+      ]
+    },
+    "ogg_source_reader": {
+      "files": [
+        "crates/al-hle/src/mfplat_ogg_flac.rs",
+        "crates/al-hle/src/mfplat_com.rs"
+      ],
+      "features": [
+        "Added OggStreamInfo::VorbisAudio parsing 3-header Ogg Vorbis streams with Xiph-laced MF_MT_USER_DATA and per-packet granule sample ranges",
+        "Wired IMFSourceReader SetCurrentMediaType switching between native MFAudioFormat_Vorbis passthrough, PCM16, and Float32, plus 100ns timestamp seeking with overlap-add pre-roll"
+      ]
+    },
+    "vorbis_decoder_mft": {
+      "file": "crates/al-hle/src/mfplat_mft.rs",
+      "clsid": "CLSID_AL_VORBIS_DECODER_MFT (414C4D46-564F-5242-8000-414C564F5201)",
+      "features": [
+        "Registered CLSID_AL_VORBIS_DECODER_MFT in MFTEnumEx / MFTEnum and IMFTransform",
+        "Supports MF_MT_USER_DATA Xiph/length-prefixed 3-header setup and in-band header delivery, decoding to I16, F32, or I32 PCM with flush reset"
+      ]
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_lib_tests": { "passed": 438, "failed": 0, "ignored": 0 },
+      "xtask_policy": "pass (470 files scanned)",
+      "xtask_devlog_check": "pass (47 progress/trace files validated)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle": "pass",
+      "al_hle_lib_tests": { "passed": 475, "failed": 0, "ignored": 0 }
+    }
+  }
+}

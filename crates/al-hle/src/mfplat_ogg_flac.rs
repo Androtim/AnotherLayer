@@ -16,7 +16,10 @@ use crate::mfplat_com::{
     MF_MT_SUBTYPE, MF_MT_USER_DATA,
 };
 use crate::mfplat_demux::DemuxedSample;
-use crate::mfplat_ebml::{MF_AUDIO_FORMAT_OPUS, MF_AUDIO_FORMAT_VORBIS};
+use crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS;
+use crate::mfplat_vorbis::{
+    pack_vorbis_xiph_headers, VorbisHeaders, VorbisOutputFormat, VorbisSampleIndex,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -295,6 +298,22 @@ pub enum OggStreamInfo {
         serial_number: u32,
         flac: ParsedFlac,
     },
+    VorbisAudio {
+        serial_number: u32,
+        headers: Arc<VorbisHeaders>,
+        user_data: Vec<u8>,
+        duration_100ns: u64,
+        total_samples: u64,
+        samples: Vec<VorbisSampleIndex>,
+    },
+}
+
+/// Output format update returned by `OggStreamInfo::validate_set_media_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OggMediaTypeUpdate {
+    None,
+    Flac(FlacOutputFormat),
+    Vorbis(VorbisOutputFormat),
 }
 
 impl OggStreamInfo {
@@ -307,7 +326,10 @@ impl OggStreamInfo {
     /// Returns `true` if this logical stream carries audio samples.
     #[must_use]
     pub const fn is_audio(&self) -> bool {
-        matches!(self, Self::CompressedAudio { .. } | Self::FlacAudio { .. })
+        matches!(
+            self,
+            Self::CompressedAudio { .. } | Self::FlacAudio { .. } | Self::VorbisAudio { .. }
+        )
     }
 
     /// Major Media Foundation type GUID (`MFMediaType_Video` or `MFMediaType_Audio`).
@@ -315,7 +337,9 @@ impl OggStreamInfo {
     pub const fn major_type(&self) -> Guid {
         match self {
             Self::CompressedVideo { .. } => MF_MEDIA_TYPE_VIDEO,
-            Self::CompressedAudio { .. } | Self::FlacAudio { .. } => MF_MEDIA_TYPE_AUDIO,
+            Self::CompressedAudio { .. } | Self::FlacAudio { .. } | Self::VorbisAudio { .. } => {
+                MF_MEDIA_TYPE_AUDIO
+            }
         }
     }
 
@@ -327,6 +351,7 @@ impl OggStreamInfo {
                 *subtype
             }
             Self::FlacAudio { .. } => MF_AUDIO_FORMAT_PCM,
+            Self::VorbisAudio { .. } => crate::mfplat_ebml::MF_AUDIO_FORMAT_VORBIS,
         }
     }
 
@@ -335,7 +360,8 @@ impl OggStreamInfo {
     pub const fn duration_100ns(&self) -> u64 {
         match self {
             Self::CompressedAudio { duration_100ns, .. }
-            | Self::CompressedVideo { duration_100ns, .. } => *duration_100ns,
+            | Self::CompressedVideo { duration_100ns, .. }
+            | Self::VorbisAudio { duration_100ns, .. } => *duration_100ns,
             Self::FlacAudio { flac, .. } => flac.duration_100ns,
         }
     }
@@ -348,6 +374,7 @@ impl OggStreamInfo {
                 samples.len()
             }
             Self::FlacAudio { flac, .. } => flac.frames.len(),
+            Self::VorbisAudio { samples, .. } => samples.len(),
         }
     }
 
@@ -359,6 +386,7 @@ impl OggStreamInfo {
                 samples.get(cursor).map(|s| s.timestamp_100ns)
             }
             Self::FlacAudio { flac, .. } => flac.frames.get(cursor).map(|f| f.timestamp_100ns),
+            Self::VorbisAudio { samples, .. } => samples.get(cursor).map(|s| s.timestamp_100ns),
         }
     }
 
@@ -367,6 +395,7 @@ impl OggStreamInfo {
         &self,
         store: &MfAttributesStore,
         flac_fmt: FlacOutputFormat,
+        vorbis_fmt: VorbisOutputFormat,
     ) -> i32 {
         match self {
             Self::CompressedAudio {
@@ -433,14 +462,17 @@ impl OggStreamInfo {
                 S_OK
             }
             Self::FlacAudio { flac, .. } => flac.populate_media_type(store, flac_fmt),
+            Self::VorbisAudio {
+                headers, user_data, ..
+            } => headers.populate_media_type(store, vorbis_fmt, user_data),
         }
     }
 
-    /// Validates `SetCurrentMediaType` against this stream and returns updated FLAC format if applicable.
+    /// Validates `SetCurrentMediaType` against this stream and returns any updated output format.
     pub fn validate_set_media_type(
         &self,
         store: &MfAttributesStore,
-    ) -> Result<Option<FlacOutputFormat>, i32> {
+    ) -> Result<OggMediaTypeUpdate, i32> {
         match self {
             Self::CompressedAudio {
                 subtype,
@@ -468,7 +500,7 @@ impl OggStreamInfo {
                         return Err(MF_E_INVALIDMEDIATYPE);
                     }
                 }
-                Ok(None)
+                Ok(OggMediaTypeUpdate::None)
             }
             Self::CompressedVideo {
                 subtype,
@@ -492,14 +524,20 @@ impl OggStreamInfo {
                         return Err(MF_E_INVALIDMEDIATYPE);
                     }
                 }
-                Ok(None)
+                Ok(OggMediaTypeUpdate::None)
             }
             Self::FlacAudio { flac, .. } => FlacOutputFormat::validate_media_type(
                 store,
                 flac.info.channels,
                 flac.info.sample_rate,
             )
-            .map(Some),
+            .map(OggMediaTypeUpdate::Flac),
+            Self::VorbisAudio { headers, .. } => VorbisOutputFormat::validate_media_type(
+                store,
+                headers.id.channels,
+                headers.id.sample_rate,
+            )
+            .map(OggMediaTypeUpdate::Vorbis),
         }
     }
 
@@ -533,6 +571,40 @@ impl OggStreamInfo {
                 }
             }
             Self::FlacAudio { flac, .. } => flac.seek_frame(pos_100ns),
+            Self::VorbisAudio {
+                headers,
+                duration_100ns,
+                total_samples,
+                samples,
+                ..
+            } => {
+                if samples.is_empty()
+                    || (*duration_100ns > 0 && (pos_100ns as u64) >= *duration_100ns)
+                {
+                    return samples.len();
+                }
+                if pos_100ns <= 0 {
+                    return 0;
+                }
+                let target_sample = ((pos_100ns as u128) * u128::from(headers.id.sample_rate)
+                    / 10_000_000u128) as u64;
+                if target_sample >= *total_samples {
+                    return samples.len();
+                }
+                let mut lo = 0usize;
+                let mut hi = samples.len();
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let smp = &samples[mid];
+                    let end = smp.start_sample.saturating_add(smp.sample_count as u64);
+                    if end <= target_sample {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.min(samples.len())
+            }
         }
     }
 }
@@ -1538,61 +1610,70 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
         }
 
         if first_pkt.starts_with(b"\x01vorbis") {
-            if first_pkt.len() < 30 || (first_pkt[29] & 1) == 0 {
+            if packets.len() < 3 {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
-            let vorbis_version =
-                u32::from_le_bytes([first_pkt[7], first_pkt[8], first_pkt[9], first_pkt[10]]);
-            let channels = u16::from(first_pkt[11]);
-            let sample_rate =
-                u32::from_le_bytes([first_pkt[12], first_pkt[13], first_pkt[14], first_pkt[15]]);
-            if vorbis_version != 0 || channels == 0 || sample_rate == 0 {
-                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
-            }
-            let header_data = first_pkt.clone();
-            let mut idx = 1usize;
-            while idx < packets.len()
-                && idx <= 2
-                && (packets[idx].0.starts_with(b"\x03vorbis")
-                    || packets[idx].0.starts_with(b"\x05vorbis"))
-            {
-                idx += 1;
-            }
-            let audio_pkts = &packets[idx..];
+            let headers = Arc::new(VorbisHeaders::parse(
+                &packets[0].0,
+                &packets[1].0,
+                &packets[2].0,
+            )?);
+            let user_data = pack_vorbis_xiph_headers(&packets[0].0, &packets[1].0, &packets[2].0)?;
+            let sample_rate = headers.id.sample_rate;
+            let audio_pkts = &packets[3..];
             let mut running_samples = 0u64;
+            let mut prev_n: Option<usize> = None;
             let mut samples = Vec::with_capacity(audio_pkts.len());
             for (pkt, gran) in audio_pkts {
-                let end_samples = gran.unwrap_or(running_samples);
-                let delta = end_samples.saturating_sub(running_samples);
+                let cur_n = headers
+                    .packet_blocksize(pkt)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                let raw_count = match prev_n {
+                    None => 0usize,
+                    Some(pn) => pn / 4 + cur_n / 4,
+                };
+                let actual_count = if raw_count > 0 {
+                    if let Some(g) = gran {
+                        if *g >= running_samples {
+                            (*g - running_samples).min(raw_count as u64) as usize
+                        } else {
+                            0
+                        }
+                    } else {
+                        raw_count
+                    }
+                } else {
+                    0
+                };
                 let ts = ((u128::from(running_samples) * 10_000_000u128) / u128::from(sample_rate))
                     as i64;
-                let dur = ((u128::from(delta) * 10_000_000u128) / u128::from(sample_rate)) as i64;
+                let dur = ((u128::from(actual_count as u64) * 10_000_000u128)
+                    / u128::from(sample_rate)) as i64;
                 let offset = packet_arena.len();
                 if offset.saturating_add(pkt.len()) > MF_MAX_BUFFER_BYTES {
                     return Err(E_OUTOFMEMORY);
                 }
                 packet_arena.extend_from_slice(pkt);
-                samples.push(DemuxedSample {
+                samples.push(VorbisSampleIndex {
                     offset,
                     size: pkt.len(),
+                    start_sample: running_samples,
+                    sample_count: actual_count,
                     timestamp_100ns: ts,
                     duration_100ns: dur,
-                    is_keyframe: true,
                 });
-                running_samples = end_samples;
+                running_samples = running_samples.saturating_add(actual_count as u64);
+                prev_n = Some(cur_n);
             }
             let duration_100ns =
                 ((u128::from(running_samples) * 10_000_000u128) / u128::from(sample_rate)) as u64;
             max_duration_100ns = max_duration_100ns.max(duration_100ns);
-            streams.push(OggStreamInfo::CompressedAudio {
+            streams.push(OggStreamInfo::VorbisAudio {
                 serial_number: accum.serial_number,
-                codec_id: "A_VORBIS",
-                subtype: MF_AUDIO_FORMAT_VORBIS,
-                channels,
-                sample_rate,
-                pre_skip: 0,
-                header_data,
+                headers,
+                user_data,
                 duration_100ns,
+                total_samples: running_samples,
                 samples,
             });
             continue;
@@ -2085,34 +2166,33 @@ mod tests {
             other => panic!("unexpected stream {other:?}"),
         }
 
-        // 2. Ogg Vorbis stream
-        let mut vorbis_id = Vec::new();
-        vorbis_id.extend_from_slice(b"\x01vorbis");
-        vorbis_id.extend_from_slice(&0u32.to_le_bytes());
-        vorbis_id.push(2);
-        vorbis_id.extend_from_slice(&44_100u32.to_le_bytes());
-        vorbis_id.extend_from_slice(&[0u8; 13]);
-        vorbis_id.push(0x01); // framing flag
-
-        let vorbis_pkt0 = b"\x00vorbis_audio_0";
+        // 2. Ogg Vorbis stream (3 valid headers + 2 audio packets)
+        let (vorbis_id, vorbis_cmt, vorbis_setup) =
+            crate::mfplat_vorbis::tests::build_test_vorbis_headers(2, 44_100, 6, 8, true);
+        let vorbis_pkt0 = crate::mfplat_vorbis::tests::build_test_vorbis_audio_packet(
+            false, false, false, 2, false,
+        );
+        let vorbis_pkt1 = crate::mfplat_vorbis::tests::build_test_vorbis_audio_packet(
+            false, false, false, 2, false,
+        );
         let mut ogg_vorbis = Vec::new();
         ogg_vorbis.extend_from_slice(&build_ogg_page(0x02, 0, 0x5566_7788, 0, &[&vorbis_id]));
-        ogg_vorbis.extend_from_slice(&build_ogg_page(0x00, 0, 0x5566_7788, 1, &[b"\x03vorbis"]));
-        ogg_vorbis.extend_from_slice(&build_ogg_page(0x00, 0, 0x5566_7788, 2, &[b"\x05vorbis"]));
-        ogg_vorbis.extend_from_slice(&build_ogg_page(0x04, 1024, 0x5566_7788, 3, &[vorbis_pkt0]));
+        ogg_vorbis.extend_from_slice(&build_ogg_page(0x00, 0, 0x5566_7788, 1, &[&vorbis_cmt]));
+        ogg_vorbis.extend_from_slice(&build_ogg_page(0x00, 0, 0x5566_7788, 2, &[&vorbis_setup]));
+        ogg_vorbis.extend_from_slice(&build_ogg_page(0x00, 0, 0x5566_7788, 3, &[&vorbis_pkt0]));
+        ogg_vorbis.extend_from_slice(&build_ogg_page(0x04, 32, 0x5566_7788, 4, &[&vorbis_pkt1]));
         let parsed_vorbis = parse_ogg(&ogg_vorbis).expect("parse Ogg Vorbis");
         match &parsed_vorbis.streams[0] {
-            OggStreamInfo::CompressedAudio {
-                codec_id,
-                subtype,
-                sample_rate,
+            OggStreamInfo::VorbisAudio {
+                headers,
+                total_samples,
                 samples,
                 ..
             } => {
-                assert_eq!(*codec_id, "A_VORBIS");
-                assert_eq!(*subtype, MF_AUDIO_FORMAT_VORBIS);
-                assert_eq!(*sample_rate, 44_100);
-                assert_eq!(samples.len(), 1);
+                assert_eq!(headers.id.channels, 2);
+                assert_eq!(headers.id.sample_rate, 44_100);
+                assert_eq!(*total_samples, 32);
+                assert_eq!(samples.len(), 2);
             }
             other => panic!("unexpected stream {other:?}"),
         }

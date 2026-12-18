@@ -2591,6 +2591,8 @@ struct StreamCursor {
     compressed_wav_fmt: Option<crate::mfplat_adpcm::CompressedWavOutputFormat>,
     mp3_fmt: Option<crate::mfplat_mp3::Mp3OutputFormat>,
     mp3_decoder: Option<(usize, crate::mfplat_mp3::Mp3Decoder)>,
+    vorbis_fmt: Option<crate::mfplat_vorbis::VorbisOutputFormat>,
+    vorbis_decoder: Option<(usize, crate::mfplat_vorbis::VorbisDecoder)>,
 }
 
 #[derive(Debug)]
@@ -2618,6 +2620,8 @@ impl MfSourceReaderState {
                 compressed_wav_fmt: None,
                 mp3_fmt: None,
                 mp3_decoder: None,
+                vorbis_fmt: None,
+                vorbis_decoder: None,
             }],
             ParsedMediaSource::CompressedWav(cw) => vec![StreamCursor {
                 selected: true,
@@ -2627,6 +2631,8 @@ impl MfSourceReaderState {
                 compressed_wav_fmt: Some(crate::mfplat_adpcm::CompressedWavOutputFormat::Pcm16),
                 mp3_fmt: None,
                 mp3_decoder: None,
+                vorbis_fmt: None,
+                vorbis_decoder: None,
             }],
             ParsedMediaSource::Y4m(_) => vec![StreamCursor {
                 selected: true,
@@ -2636,6 +2642,8 @@ impl MfSourceReaderState {
                 compressed_wav_fmt: None,
                 mp3_fmt: None,
                 mp3_decoder: None,
+                vorbis_fmt: None,
+                vorbis_decoder: None,
             }],
             ParsedMediaSource::Mp4(mp4) => mp4
                 .streams
@@ -2648,6 +2656,8 @@ impl MfSourceReaderState {
                     compressed_wav_fmt: None,
                     mp3_fmt: None,
                     mp3_decoder: None,
+                    vorbis_fmt: None,
+                    vorbis_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Ebml(ebml) => ebml
@@ -2661,6 +2671,8 @@ impl MfSourceReaderState {
                     compressed_wav_fmt: None,
                     mp3_fmt: None,
                     mp3_decoder: None,
+                    vorbis_fmt: None,
+                    vorbis_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Flac(flac) => vec![StreamCursor {
@@ -2673,6 +2685,8 @@ impl MfSourceReaderState {
                 compressed_wav_fmt: None,
                 mp3_fmt: None,
                 mp3_decoder: None,
+                vorbis_fmt: None,
+                vorbis_decoder: None,
             }],
             ParsedMediaSource::Ogg(ogg) => ogg
                 .streams
@@ -2692,6 +2706,13 @@ impl MfSourceReaderState {
                     compressed_wav_fmt: None,
                     mp3_fmt: None,
                     mp3_decoder: None,
+                    vorbis_fmt: match st {
+                        crate::mfplat_ogg_flac::OggStreamInfo::VorbisAudio { .. } => {
+                            Some(crate::mfplat_vorbis::VorbisOutputFormat::Pcm16)
+                        }
+                        _ => None,
+                    },
+                    vorbis_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Avi(avi) => avi
@@ -2712,6 +2733,8 @@ impl MfSourceReaderState {
                     },
                     mp3_fmt: None,
                     mp3_decoder: None,
+                    vorbis_fmt: None,
+                    vorbis_decoder: None,
                 })
                 .collect(),
             ParsedMediaSource::Mp3(_) => vec![StreamCursor {
@@ -2722,6 +2745,8 @@ impl MfSourceReaderState {
                 compressed_wav_fmt: None,
                 mp3_fmt: Some(crate::mfplat_mp3::Mp3OutputFormat::Pcm16),
                 mp3_decoder: None,
+                vorbis_fmt: None,
+                vorbis_decoder: None,
             }],
         };
         Self {
@@ -2896,19 +2921,21 @@ impl MfSourceReaderState {
         use_current: bool,
     ) -> Result<*mut MfComObject, i32> {
         let store = Arc::new(MfAttributesStore::new());
-        let (current_flac_fmt, current_cwav_fmt, current_mp3_fmt) = if use_current {
-            let guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                guard.streams[stream_idx].flac_fmt,
-                guard.streams[stream_idx].compressed_wav_fmt,
-                guard.streams[stream_idx].mp3_fmt,
-            )
-        } else {
-            (None, None, None)
-        };
+        let (current_flac_fmt, current_cwav_fmt, current_mp3_fmt, current_vorbis_fmt) =
+            if use_current {
+                let guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    guard.streams[stream_idx].flac_fmt,
+                    guard.streams[stream_idx].compressed_wav_fmt,
+                    guard.streams[stream_idx].mp3_fmt,
+                    guard.streams[stream_idx].vorbis_fmt,
+                )
+            } else {
+                (None, None, None, None)
+            };
         let hr = match &self.source {
             ParsedMediaSource::Wav(wav) => wav.populate_media_type(&store),
             ParsedMediaSource::CompressedWav(cw) => {
@@ -2932,7 +2959,12 @@ impl MfSourceReaderState {
             ParsedMediaSource::Ogg(ogg) => {
                 let fmt =
                     current_flac_fmt.unwrap_or(crate::mfplat_ogg_flac::FlacOutputFormat::Pcm16);
-                ogg.streams[stream_idx].populate_media_type(&store, fmt)
+                let vorbis_fmt = if use_current {
+                    current_vorbis_fmt.unwrap_or(crate::mfplat_vorbis::VorbisOutputFormat::Pcm16)
+                } else {
+                    crate::mfplat_vorbis::VorbisOutputFormat::NativeVorbis
+                };
+                ogg.streams[stream_idx].populate_media_type(&store, fmt, vorbis_fmt)
             }
             ParsedMediaSource::Avi(avi) => avi.streams[stream_idx].populate_media_type(
                 &store,
@@ -3125,14 +3157,22 @@ impl MfSourceReaderState {
             }
             ParsedMediaSource::Ogg(ogg) => {
                 match ogg.streams[stream_idx].validate_set_media_type(store) {
-                    Ok(maybe_fmt) => {
-                        if let Some(fmt) = maybe_fmt {
-                            self.inner
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .streams[stream_idx]
-                                .flac_fmt = Some(fmt);
-                        }
+                    Ok(crate::mfplat_ogg_flac::OggMediaTypeUpdate::None) => S_OK,
+                    Ok(crate::mfplat_ogg_flac::OggMediaTypeUpdate::Flac(fmt)) => {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .streams[stream_idx]
+                            .flac_fmt = Some(fmt);
+                        S_OK
+                    }
+                    Ok(crate::mfplat_ogg_flac::OggMediaTypeUpdate::Vorbis(fmt)) => {
+                        let mut g = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.streams[stream_idx].vorbis_fmt = Some(fmt);
+                        g.streams[stream_idx].vorbis_decoder = None;
                         S_OK
                     }
                     Err(hr) => hr,
@@ -3249,6 +3289,7 @@ impl MfSourceReaderState {
             ParsedMediaSource::Ogg(ogg) => {
                 for (idx, stream) in ogg.streams.iter().enumerate() {
                     guard.streams[idx].cursor = stream.seek_cursor(pos_100ns);
+                    guard.streams[idx].vorbis_decoder = None;
                 }
             }
             ParsedMediaSource::Avi(avi) => {
@@ -5510,6 +5551,53 @@ unsafe fn mf_sr_read_sample_impl(
                     Some(true),
                     cursor + 1,
                 )
+            }
+            crate::mfplat_ogg_flac::OggStreamInfo::VorbisAudio {
+                headers, samples, ..
+            } => {
+                let out_fmt = guard.streams[stream_idx]
+                    .vorbis_fmt
+                    .unwrap_or(crate::mfplat_vorbis::VorbisOutputFormat::Pcm16);
+                match crate::mfplat_vorbis::decode_ogg_vorbis_sample(
+                    headers,
+                    &ogg.packet_arena,
+                    samples,
+                    cursor,
+                    out_fmt,
+                    &mut guard.streams[stream_idx].vorbis_decoder,
+                ) {
+                    Ok((bytes, ts, dur, next_cur)) => (
+                        std::borrow::Cow::Owned(bytes),
+                        ts,
+                        dur,
+                        Some(true),
+                        next_cur,
+                    ),
+                    Err(hr) if hr == MF_E_END_OF_STREAM => {
+                        guard.streams[stream_idx].cursor = samples.len();
+                        if !pdw_actual_stream_index.is_null() {
+                            // SAFETY: Validated writable above.
+                            unsafe {
+                                ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32)
+                            };
+                        }
+                        if !pdw_stream_flags.is_null() {
+                            // SAFETY: Validated writable above.
+                            unsafe {
+                                ptr::write_unaligned(
+                                    pdw_stream_flags,
+                                    MF_SOURCE_READERF_ENDOFSTREAM,
+                                )
+                            };
+                        }
+                        if !pll_timestamp.is_null() {
+                            // SAFETY: Validated writable above.
+                            unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                        }
+                        return S_OK;
+                    }
+                    Err(hr) => return hr,
+                }
             }
         },
         ParsedMediaSource::Avi(avi) => match &avi.streams[stream_idx] {
@@ -8582,6 +8670,182 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn source_reader_decodes_ogg_vorbis_with_passthrough_pcm16_float32_and_seek_preroll() {
+        use crate::mfplat_ebml::MF_AUDIO_FORMAT_VORBIS;
+        use crate::mfplat_ogg_flac::ogg_page_crc32;
+        use crate::mfplat_vorbis::tests::{
+            build_test_vorbis_audio_packet, build_test_vorbis_headers,
+        };
+
+        let make_ogg_page = |flags: u8, gran: u64, serial: u32, seq: u32, pkt: &[u8]| -> Vec<u8> {
+            let mut p = Vec::with_capacity(28 + pkt.len());
+            p.extend_from_slice(b"OggS");
+            p.push(0);
+            p.push(flags);
+            p.extend_from_slice(&gran.to_le_bytes());
+            p.extend_from_slice(&serial.to_le_bytes());
+            p.extend_from_slice(&seq.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.push(1);
+            p.push(pkt.len() as u8);
+            p.extend_from_slice(pkt);
+            let crc = ogg_page_crc32(&p);
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
+            p
+        };
+
+        let (id, cmt, setup) = build_test_vorbis_headers(2, 44_100, 6, 8, true);
+        // 4 audio packets: p0 (short 64, primes), p1 (long 256 -> 80 frames), p2 (long 256 -> 128 frames), p3 (short 64 -> 80 frames)
+        let p0 = build_test_vorbis_audio_packet(false, false, false, 2, false);
+        let p1 = build_test_vorbis_audio_packet(true, false, true, 2, false);
+        let p2 = build_test_vorbis_audio_packet(true, true, false, 2, false);
+        let p3 = build_test_vorbis_audio_packet(false, false, false, 2, false);
+
+        let mut ogg_bytes = Vec::new();
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x02, 0, 77, 0, &id));
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x00, 0, 77, 1, &cmt));
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x00, 0, 77, 2, &setup));
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x00, 0, 77, 3, &p0));
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x00, 80, 77, 4, &p1));
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x00, 208, 77, 5, &p2));
+        ogg_bytes.extend_from_slice(&make_ogg_page(0x04, 288, 77, 6, &p3));
+
+        let platform = MfPlatformState::new();
+        platform.startup(MF_VERSION, MFSTARTUP_FULL);
+
+        unsafe {
+            let mut sr: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                platform.create_source_reader_from_bytes(ogg_bytes, &mut sr),
+                S_OK
+            );
+            let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+            let get_cur: FnSrGetCurMt = vslot(sr, 6);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let set_pos: FnSrSetCurPos = vslot(sr, 8);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            // 1. Native type is MFAudioFormat_Vorbis with MF_MT_USER_DATA
+            let mut nat_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                get_nat(sr, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &mut nat_mt),
+                S_OK
+            );
+            let mt_get_g: FnGetGuid = vslot(nat_mt, 10);
+            let mt_get_u32: FnGetU32 = vslot(nat_mt, 7);
+            let rel_mt: FnRelease = vslot(nat_mt, 2);
+            let mut sub = ZERO_GUID;
+            assert_eq!(mt_get_g(nat_mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_AUDIO_FORMAT_VORBIS);
+            let mut ch = 0u32;
+            assert_eq!(mt_get_u32(nat_mt, &MF_MT_AUDIO_NUM_CHANNELS, &mut ch), S_OK);
+            assert_eq!(ch, 2);
+            let user_data = (*nat_mt)
+                .as_attributes_store()
+                .unwrap()
+                .get_blob(MF_MT_USER_DATA)
+                .expect("vorbis user data");
+            assert!(!user_data.is_empty());
+
+            // 2. Default current type is decoded PCM16
+            let mut cur_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_cur(sr, 0, &mut cur_mt), S_OK);
+            assert_eq!(mt_get_g(cur_mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_AUDIO_FORMAT_PCM);
+            assert_eq!(rel_mt(cur_mt), 0);
+
+            // Read packet 1 (after priming packet 0) in PCM16: 80 stereo frames = 320 bytes
+            let mut flags = 0u32;
+            let mut ts = -1i64;
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            assert_eq!(flags, 0);
+            assert_eq!(ts, 0);
+            let smp_to_contig: FnSmpToContig = vslot(smp, 41);
+            let rel_smp: FnRelease = vslot(smp, 2);
+            let mut buf: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf), S_OK);
+            let pcm16_p1 = (*buf).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(pcm16_p1.len(), 80 * 2 * 2);
+            let rel_buf: FnRelease = vslot(buf, 2);
+            assert_eq!(rel_buf(buf), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // Read packet 2 sequentially in PCM16 (save for seek pre-roll verification)
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            let expected_ts_p2 = ts;
+            let mut buf2: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf2), S_OK);
+            let pcm16_p2_seq = (*buf2).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(pcm16_p2_seq.len(), 128 * 2 * 2);
+            assert_eq!(rel_buf(buf2), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // 3. Seek back to packet 2's timestamp and verify pre-roll yields identical PCM16 bytes
+            let seek_p2 = MfPropVariant::from_i64(expected_ts_p2 + 1_000);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &seek_p2), S_OK);
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            assert_eq!(ts, expected_ts_p2);
+            let mut buf_seek: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf_seek), S_OK);
+            let pcm16_p2_seek = (*buf_seek).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(pcm16_p2_seek, pcm16_p2_seq);
+            assert_eq!(rel_buf(buf_seek), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // 4. Switch to Float32 and read packet 3 (80 stereo f32 frames = 640 bytes)
+            let mut f_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_media_type(&mut f_mt), S_OK);
+            let set_g: FnSetGuid = vslot(f_mt, 24);
+            let set_u32: FnSetU32 = vslot(f_mt, 21);
+            assert_eq!(set_g(f_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+            assert_eq!(set_g(f_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_FLOAT), S_OK);
+            assert_eq!(set_u32(f_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, 32), S_OK);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), f_mt), S_OK);
+            assert_eq!(rel_mt(f_mt), 0);
+
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            let mut buf_f32: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf_f32), S_OK);
+            let f32_p3 = (*buf_f32).as_media_buffer().unwrap().read_bytes();
+            assert_eq!(f32_p3.len(), 80 * 2 * 4);
+            assert_eq!(rel_buf(buf_f32), 1);
+            assert_eq!(rel_smp(smp), 0);
+
+            // 5. Switch to native MFAudioFormat_Vorbis passthrough, seek to 0, read raw packet 0
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), nat_mt), S_OK);
+            assert_eq!(rel_mt(nat_mt), 0);
+            let seek_zero = MfPropVariant::from_i64(0);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &seek_zero), S_OK);
+            assert_eq!(
+                read_smp(sr, 0, 0, ptr::null_mut(), &mut flags, &mut ts, &mut smp),
+                S_OK
+            );
+            let mut buf_raw: *mut MfComObject = ptr::null_mut();
+            assert_eq!(smp_to_contig(smp, &mut buf_raw), S_OK);
+            assert_eq!((*buf_raw).as_media_buffer().unwrap().read_bytes(), p0);
+            assert_eq!(rel_buf(buf_raw), 1);
+            assert_eq!(rel_smp(smp), 0);
+            assert_eq!(rel_sr(sr), 0);
+        }
+
         assert_eq!(platform.active_object_count(), 0);
     }
 }
