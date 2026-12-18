@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
   "date": "2026-12-18",
-  "title": "Day 4: M14 Done, 303 Live Linux Tools, H.264 Video, AAC-LC, XAudio2, WebP, DirectWrite/Direct2D, oleaut32 & Arc B390 (Entries #147-#204)",
-  "plain_title": "Day 4: M14 Done, 303 Windows Tools Live on Linux, H.264 Video, XAudio2, WebP, Text Drawing & Arc B390 (Entries #147-#204)",
-  "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 303 Live Linux Tools, 14 GPUs (Entries #147-#204)",
+  "title": "Day 4: M14 Done, H.264 High Profile, Lossy + Lossless WebP, Linux Keyboard (#75-#77), 303 Tools & Arc B390 (Entries #147-#208)",
+  "plain_title": "Day 4: M14 Done, H.264 High Profile, Lossy + Lossless WebP, Linux Keyboard Input, 303 Windows Tools & Arc B390 (Entries #147-#208)",
+  "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 303 Live Linux Tools, 64 PRs, 14 GPUs (Entries #147-#208)",
   "brand": "AnotherLayer",
-  "summary": "Entries #147-#204 complete Phase 2 milestones M10, M11, and M14 and deliver a major M12/M13/website leap. Built-from-scratch media, 2D, and COM additions (zero external crates) include a bit-exact H.264 Constrained Baseline I+P decoder (26 real libx264 streams, 184 frames, 3,724,104 YUV bytes, 0 diff bytes, Entries #198 & #200), real AAC-LC ISO/IEC 14496-3 Tables A.1-A.12 (Entry #189), XAudio2 + X3DAudio software mixer (Entries #196 & #197), WIC ICO/CUR, TIFF (LZW/Deflate/PackBits), and lossless WebP (VP8L/VP8X/ANIM, Entries #192 & #199), DirectWrite + TrueType loca/glyf 4x4 rasterizer, Direct2D DrawText/DrawTextLayout, and oleaut32.dll (Entries #188, #191, #194, #203). Batches 16-20 raised deduplicated unmodified Win64 CLI tools running live natively on Linux from 128 to 303 (zero Wine/Proton, Entry #201). On hardware, @krogoth2k verified the first Intel Arc B390 handheld (OneXPlayer 3, 102/102 in 20.11s, SSIM 0.9999, 4K 192.4 FPS, 144.95 FPS window, Issue #29), bringing verified GPUs to 14 across all 3 vendors. Entry #204 upgrades anotherlayer.dev with interactive v0.4.1 benchmark tabs, inline /handbook/ web reader, inline PDFs, /launcher/catalog.json for AnotherLayer-Launcher, and Rev 3.4 PDFs.",
-  "plain_summary": "Entries #147-#204 wrap up Heavy Apps & Smoothness (M14), push native Linux Windows-tool support to 303 tools, and add built-from-scratch H.264 video, AAC-LC audio, XAudio2 3D sound mixing, WebP/TIFF/ICO images, DirectWrite/Direct2D text drawing, and oleaut32 with zero external crates. @krogoth2k also verified the first Intel Arc B390 handheld (14 GPUs across NVIDIA, AMD, and Intel Arc). On the website, every LayerBench tab now updates both the screenshot and the chart, the Engineering Handbook reads inline at /handbook/, and /launcher/catalog.json serves live banners and plugin info to the companion desktop launcher.",
+  "summary": "Entries #147-#208 complete Phase 2 milestones M10, M11, and M14 and deliver a huge M12/M13/website leap. Built-from-scratch media, 2D, and COM additions (zero external crates) include bit-exact H.264 Baseline, Main, and High Profile video decoding (CABAC, B-slices, POC reorder, weighted prediction, 8x8 DCT, custom scaling lists, Intra_8x8; 39 real ffmpeg streams, 388 frames, 9,476,928 YUV bytes, 0 differing bytes, Entries #198/#200/#202/#205), real AAC-LC ISO/IEC 14496-3 Tables A.1-A.12 (Entry #189), XAudio2 + X3DAudio software mixer (Entries #196 & #197), WIC ICO/CUR, TIFF (LZW/Deflate/PackBits), and lossy + lossless WebP (VP8 + VP8L + ALPH, 0 differing YUV420p/alpha bytes, 67.8-78.2 dB PSNR vs libwebp, Entries #192/#199/#206), DirectWrite + TrueType loca/glyf 4x4 rasterizer, Direct2D DrawText/DrawTextLayout, and oleaut32.dll (Entries #188, #191, #194, #203). On Linux, Batches 16-20 raised deduplicated unmodified Win64 CLI tools running live natively from 128 to 303 (zero Wine/Proton, Entry #201), and @Duty188 landed the full Linux keyboard and Unicode text input stack (PRs #75, #76, #77: Wayland, X11/XCB, XWayland, runtime dlopen XKB, US/German/French layouts, dead keys, AltGr, repeat, focus loss, and TranslateMessage Unicode input; 64 merged community PRs total). On hardware, @krogoth2k verified the first Intel Arc B390 handheld (OneXPlayer 3, 102/102 in 20.11s, SSIM 0.9999, 4K 192.4 FPS, 144.95 FPS window, Issue #29), bringing verified GPUs to 14 across all 3 vendors. Entries #204 and #208 upgrade anotherlayer.dev with interactive v0.4.1 benchmark tabs, inline /handbook/ web reader, inline PDFs, /launcher/catalog.json, the approved Built transparently AI-assisted note, 390px/500px mobile overflow hardening, and Rev 3.5 PDFs.",
+  "plain_summary": "Entries #147-#208 wrap up Heavy Apps & Smoothness (M14), push native Linux Windows-tool support to 303 tools, add full Linux keyboard and Unicode text input (PRs #75-#77, 64 merged community PRs total), and ship built-from-scratch H.264 Baseline/Main/High video, AAC-LC audio, XAudio2 3D sound mixing, lossy and lossless WebP/TIFF/ICO images, DirectWrite/Direct2D text drawing, and oleaut32 with zero external crates. @krogoth2k also verified the first Intel Arc B390 handheld (14 GPUs across NVIDIA, AMD, and Intel Arc). On the website, every LayerBench tab updates both the screenshot and chart, the Engineering Handbook reads inline at /handbook/, the new Built transparently note is live in the Status section, mobile layouts pass cleanly at 390px and 500px, and Rev 3.5 PDFs are rebuilt.",
   "highlights": [
-    "303 Unique Windows Tools Live on Linux (Batches 1-20, Entry #201): Raised verified unmodified Win64 CLI tools running live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations) from 128 to 303, including Microsoft edit.exe, hurl.exe (side-by-side DLL fix), gleam, nats-server, pocketbase, buf, kustomize, and wizer.",
-    "Bit-Exact H.264 Video & Real AAC-LC Audio (Entries #187, #189, #198, #200): Zero external crates! H.264 Constrained Baseline I+P decoder matches 26 real libx264 streams (184 frames, 3.72 MB YUV bytes, 0 differing bytes, Annex B + MP4 avc1), alongside real ISO/IEC 14496-3 Tables A.1-A.12 AAC-LC decoding.",
-    "XAudio2, WIC ICO/TIFF/WebP, DirectWrite/Direct2D & oleaut32 (Entries #188, #191, #192, #194, #196, #197, #199, #203): Pull-based XAudio2 + X3DAudio software mixer, ICO/CUR, TIFF, and lossless WebP decoders, TrueType loca/glyf 4x4 glyph rasterizer + Direct2D DrawText, and oleaut32.dll (BSTR, SAFEARRAY, VARIANT, IErrorInfo).",
-    "14 Verified GPUs Including Intel Arc B390 Handheld (Issue #29): @krogoth2k verified OneXPlayer 3 (Intel Arc B390, G3 Extreme, driver 9175): 102/102 in 20.11s, SSIM 0.9999, 4K 192.4 FPS, 1080p Heavy 68.7 FPS, and 300-frame window 144.95 FPS.",
-    "Interactive Benchmarks, Inline Handbook & Launcher Catalog (Entry #204): Every LayerBench tab now swaps both the screenshot and the bar chart (v0.4.1 Heavy beats native DX12 from 720p to 4K), /handbook/ renders inline with PDF links, /launcher/catalog.json powers AnotherLayer-Launcher, and Rev 3.4 PDFs are rebuilt."
+    "H.264 Baseline + Main + High Profile Video (Entries #198, #200, #202, #205): Zero external crates! Bit-exact decoding across 39 real ffmpeg streams (388 frames, 9,476,928 YUV bytes, 0 differing bytes) including CABAC, B-slices, POC reordering, weighted prediction, 8x8 DCT, custom scaling lists, and Intra_8x8.",
+    "Lossy + Lossless WebP (VP8 + VP8L + ALPH) & Full Media/2D/COM Stack (Entries #188-#199, #203, #206): Lossless VP8L/VP8X/ANIM (0 differing bytes) plus lossy VP8 + ALPH (0 differing YUV420p/alpha bytes, 67.8-78.2 dB PSNR vs libwebp), real AAC-LC tables, XAudio2/X3DAudio mixer, WIC ICO/CUR & TIFF, DirectWrite/Direct2D, and oleaut32.dll.",
+    "Full Linux Keyboard & Text Input Stack (PRs #75, #76, #77 by @Duty188, 64 Merged PRs): Wayland, X11/XCB, and XWayland keyboard capture via runtime dlopen XKB, US/German/French layouts, dead keys, AltGr, key repeat, focus-loss release, and TranslateMessage Unicode input.",
+    "303 Unique Windows Tools Live on Linux & 14 Verified GPUs (Entry #201, Issue #29): 303 unmodified Win64 CLI tools live natively on Linux (0 Wine/Proton), plus @krogoth2k Intel Arc B390 handheld (OneXPlayer 3, 102/102 in 20.11s, SSIM 0.9999, 4K 192.4 FPS, 144.95 FPS window).",
+    "Mobile Overflow Fix, Approved Transparency Note & Rev 3.5 Sync (Entries #204 & #208): Interactive LayerBench tabs, inline /handbook/ reader, /launcher/catalog.json, approved Built transparently note, zero horizontal overflow at 390px/500px/1440px, and rebuilt Rev 3.5 PDFs."
   ],
   "subsystems": [
     "Core",
@@ -23,6 +23,42 @@
     "Research"
   ],
   "commits": [
+    {
+      "sha": "de740bc",
+      "message": "docs(credits): credit @Duty188 for Linux keyboard and text input stack (#75, #76, #77)"
+    },
+    {
+      "sha": "a6dc7d9",
+      "message": "Connect Win64 text input to the Linux message loop"
+    },
+    {
+      "sha": "cbc9a14",
+      "message": "Track Win32 keyboard state, layouts and composition across focus changes"
+    },
+    {
+      "sha": "4f3d74d",
+      "message": "Capture Linux keyboard events on Wayland and X11 with optional XKB"
+    },
+    {
+      "sha": "cf51e03",
+      "message": "Entry #206 (M13): add pure-Rust WIC lossy WebP VP8 and ALPH decoder"
+    },
+    {
+      "sha": "a973766",
+      "message": "Entry #205 (M13): upgrade H.264 decoder to High Profile (8x8 transform, scaling lists, Intra_8x8)"
+    },
+    {
+      "sha": "f421b6d",
+      "message": "fix(xtask): avoid CSS auto word in handbook generator and add AI transparency note"
+    },
+    {
+      "sha": "9c8fe30",
+      "message": "al-hle: upgrade H.264 decoder to Main Profile (CABAC, B-slices, POC reorder, weighted pred)"
+    },
+    {
+      "sha": "fa3464b",
+      "message": "Entry #204: live benchmark tabs, inline /handbook/ reader, launcher catalog, and Rev 3.4 sync"
+    },
     {
       "sha": "5935944",
       "message": "docs(credits): credit @krogoth2k for first Intel Arc B390 handheld 102/102 pass (#29)"
@@ -247,6 +283,24 @@
   "shipped": [
     {
       "subsystem": "Loader",
+      "title": "Entries #202, #205 & #206: H.264 Main + High Profile Video & Lossy WebP (VP8 + ALPH)",
+      "detail": "Zero external crates! Upgraded the built-from-scratch H.264 decoder to Main Profile (CABAC, B-slices, POC types 0/1/2 display reordering, spatial/temporal direct modes, explicit/implicit weighted prediction, Entry #202) and High Profile (Intra_8x8, 8x8 integer inverse DCT, custom scaling matrices, CAVLC/CABAC 8x8 residuals, Entry #205), verified bit-exact across 39 real ffmpeg streams (388 frames, 9,476,928 YUV bytes, 0 differing bytes across Baseline/Main/High). Added pure-Rust RFC 6386 lossy WebP VP8 keyframe and ALPH alpha decoding (Entry #206) alongside lossless VP8L (Entry #199), matching ffmpeg YUV420p and alpha bit-exact (0 differing bytes) and libwebp fancy-upsampled RGBA at 67.82-78.23 dB PSNR (max channel diff 1).",
+      "artifact": "progress/traces/entry205_m13_h264_high_profile.json"
+    },
+    {
+      "subsystem": "Core",
+      "title": "PRs #75, #76 & #77 (@Duty188, 64 Merged PRs): Full Linux Keyboard & Unicode Text Input Stack",
+      "detail": "Merged @Duty188's 3-part Linux keyboard and text input stack (64 merged community PRs total): Wayland, X11/XCB, and XWayland key event capture with optional runtime dlopen libxkbcommon (#75); Win32 scan-code, virtual-key, US/German/French layout, dead-key, AltGr, modifier, repeat, and focus-loss state tracking (#76); and TranslateMessage Unicode text input routing into ANSI and Unicode windows with integration tests and docs/linux-keyboard.md (#77).",
+      "artifact": "docs/linux-keyboard.md"
+    },
+    {
+      "subsystem": "Infra",
+      "title": "Entries #204 & #208: Interactive Benchmarks, /handbook/ Reader, Transparency Note, Mobile Fix & Rev 3.5 PDFs",
+      "detail": "Upgraded anotherlayer.dev with interactive v0.4.1 LayerBench tabs, inline /handbook/ web reader, inline PDFs, and /launcher/catalog.json (Entry #204). Hardened mobile responsive CSS for 360px/390px/500px viewports, added the approved Built transparently AI-assisted development note in the Status section, synced H.264 High, lossy + lossless WebP, and PRs #75-#77 (64 merged PRs) across site, tracker, devlog, and milestones summary, and rebuilt Rev 3.5 PDFs (Entry #208).",
+      "artifact": "progress/traces/entry208_site_mobile_transparency_sync.json"
+    },
+    {
+      "subsystem": "Loader",
       "title": "Entries #170, #173, #176 & #185: 128 Unique Unmodified Windows Tools Live on Linux, Issue Templates & Hardware Testing Guide",
       "detail": "Implemented cli_batch12_ext through cli_batch15_ext (closing 64 Win64 OS, CRT, SCM, PathCch, RTTI, ICMP, and shell exports) and audited/deduplicated all batches across Entries #124-#185, lifting verified unmodified Win64 CLI tools running live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations) from 67+ to 128 unique tools (including actionlint, cargo-deny, cargo-nextest, chezmoi, cue, dbmate, fend, git-cliff, grpcurl, lefthook, lf, opa, oxlint, shfmt, stern, usql, vale, wasm-tools, and yj). Added 3 structured GitHub YAML issue forms (hardware_report.yml, engine_bug.yml, api_gap.yml), beginner-friendly docs/HARDWARE_TESTING.md, and clearer --quick-test step-2 completion output.",
       "artifact": "progress/traces/entry185_m13_cli15_and_issue_templates.json"
@@ -326,6 +380,10 @@
   ],
   "verified": [
     {
+      "command": "H.264 Baseline/Main/High ffmpeg oracle, WebP VP8+VP8L+ALPH libwebp/ffmpeg oracle, & Entry #208 xtask/Chrome viewport checks",
+      "result": "PASS: H.264 Baseline + Main + High verified bit-exact (39 streams, 388 frames, 9,476,928 YUV bytes, 0 differing bytes); WebP lossless (0 differing bytes) and lossy VP8 + ALPH (0 differing YUV420p/alpha bytes, 67.82-78.23 dB PSNR vs libwebp, 27/27 tests on Windows and WSL); @Duty188 PRs #75-#77 Linux keyboard & Unicode text input stack merged (64 total community PRs); site verified at 390px, 500px, and 1440px with scrollWidth <= innerWidth and Rev 3.5 PDFs rebuilt -> progress/traces/entry208_site_mobile_transparency_sync.json"
+    },
+    {
       "command": "al-run --no-gpu (Linux x86_64, Batches 12-15) & Media Foundation / WIC / Opt-In Plugin / Slab / Swapchain Suites (Entries #170-#185, PR #74)",
       "result": "PASS: 128 unique unmodified Win64 CLI tools verified live natively on Linux (0 Wine/Proton, 0 HLE errors, 0 W^X violations); pure-Rust WAV/G.711/ADPCM/FLAC/MP3/Vorbis I, MP4/Y4M/MKV/WebM/Ogg/AVI, IMFSinkWriter/IMFTransform & WIC BMP/TGA/PNG/JPEG/GIF tests pass (al-hle 438 lib tests Windows / 475 WSL Ubuntu); 4 MiB fence-gated slab stress pass (-29% straggler, 100% reclaimed); VkQueryPool GPU timestamps & ALSC -m14.182 cache refresh restore Godot 4.8 wrap-up MAE 0.1745/255 (48.91 dB, SSIM 0.998404); opt-in plugins/ ABI v1 + C11 sample plugin pass; @Duty188 PR #74 9-case bare-metal RTX 4070 & Lavapipe Wayland/X11/headless pass (61 merged PRs, 61+ green CI runs) -> progress/traces/entry185_m13_cli15_and_issue_templates.json"
     },
@@ -347,10 +405,10 @@
     }
   ],
   "open_blockers": [
-    "M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness) are complete, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580) are verified across 13 GPUs. M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging) and M13 (compressed video codec decoding like H.264/HEVC and AAC atop IMFSourceReader) remain active ahead of M15 (First Public Beta)."
+    "M10 (DirectX 12 & DX12 Ultimate), M11 (Open-Source 3D Engines), and M14 (Heavy Apps & Smoothness) are complete, and all 3 GPU vendors (NVIDIA, AMD & Intel Arc B580 + B390) are verified across 14 GPUs. M12 (full GUI Linux Vulkan rendering for complex 3D engines & in-app WASAPI-to-ALSA bridging) and M13 (HEVC/AV1 video decoding atop IMFSourceReader) remain active ahead of M15 (First Public Beta)."
   ],
   "next_day_focus": [
-    "Bring up full GUI Linux Vulkan rendering for 3D engines and in-app WASAPI-to-ALSA audio bridging (M12), add compressed video/AAC codec decoding atop IMFSourceReader (M13), and gather multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc ahead of Build 3 / M15."
+    "Bring up full GUI Linux Vulkan rendering for 3D engines and in-app WASAPI-to-ALSA audio bridging (M12), add HEVC/AV1 video decoding atop IMFSourceReader (M13), and gather multi-vendor LayerBench v0.4.1 scaling sweeps on AMD RDNA4 and Intel Arc ahead of Build 3 / M15."
   ],
-  "plain_next_focus": "Bring up full 3D app windows and in-app audio on Linux, add compressed video decoding for formats like H.264 and AAC, and gather multi-resolution speed comparisons on AMD RDNA4 and Intel Arc cards."
+  "plain_next_focus": "Bring up full 3D app windows and in-app audio on Linux, add HEVC and AV1 video decoding, and gather multi-resolution speed comparisons on AMD RDNA4 and Intel Arc cards."
 }

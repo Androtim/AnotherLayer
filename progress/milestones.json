@@ -1,5 +1,19 @@
 {
   "schema_version": 1,
+  "phase2_summary": {
+    "updated_utc": "2026-12-18",
+    "revision": "3.5",
+    "entry": 208,
+    "completed": ["M10", "M11", "M14"],
+    "in_progress": ["M12", "M13"],
+    "upcoming": ["M15"],
+    "highlights": {
+      "M12": "303 unique unmodified Windows CLI tools live on Linux (Batches 1-20), hardened Wayland/X11 swapchains, relative Wayland mouse (PR #74), and @Duty188 full Linux keyboard and text input stack (PRs #75, #76, #77: Wayland, X11/XCB, XWayland, runtime dlopen XKB, layouts, dead keys, AltGr, repeat, focus loss, TranslateMessage Unicode input; 64 merged community PRs total).",
+      "M13": "Built-from-scratch media, 2D, and COM stack (zero external crates): H.264 Baseline + Main + High Profile (CABAC, B-slices, 8x8 DCT, custom scaling lists; 39 real ffmpeg streams, 388 frames, 9,476,928 YUV bytes, 0 differing bytes, Entries #198/#200/#202/#205), real AAC-LC, Ogg Vorbis I, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio mixer, WIC lossy + lossless WebP (VP8 + VP8L + ALPH, 0 differing YUV420p/alpha bytes, 67.8-78.2 dB PSNR vs libwebp, Entries #199/#206), TIFF, ICO/CUR, PNG, JPEG, GIF, DirectWrite + Direct2D, and oleaut32.dll.",
+      "M14": "Done: LayerBench v0.4.1 Heavy beats native DX12 from 720p to 4K (74.7 vs 67.5 FPS at 4K) and at 80% VRAM load (66.1 vs 65.7 FPS median), Godot 4.8 matches native (SSIM 0.9984), 4 MiB fence-gated slabs, VkQueryPool GPU timestamps.",
+      "M15": "Upcoming: 14 verified GPUs across NVIDIA, AMD, and Intel Arc (B580 desktop + B390 handheld), opt-in plugins/ ABI v1 loader, launcher catalog, inline /handbook/ reader, Rev 3.5 PDFs."
+    }
+  },
   "milestones": [
     {
       "id": "M0",

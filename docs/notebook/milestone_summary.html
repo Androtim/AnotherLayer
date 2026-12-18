@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 Public Alpha At a Glance</h1>
-        <p class="takeaway">From Build 1 Public Alpha to M10, M11 &amp; M14 complete (Build 2): LayerBench v0.4.1 Heavy beats native DX12 from 720p to 4K, Godot 4.8 matches native (SSIM 0.9984), 303 live Linux tools, bit-exact H.264 I+P, AAC-LC, XAudio2, WebP/TIFF/ICO, DirectWrite/Direct2D, oleaut32, and 14 GPUs (incl. Intel Arc B580 &amp; B390 handheld).</p>
+        <p class="takeaway">From Build 1 Public Alpha to M10, M11 &amp; M14 complete (Build 2): LayerBench v0.4.1 Heavy beats native DX12 from 720p to 4K, Godot 4.8 matches native (SSIM 0.9984), 303 live Linux tools, H.264 Baseline/Main/High, lossy + lossless WebP, Linux keyboard &amp; Unicode input (#75-#77, 64 PRs), and 14 GPUs (incl. Arc B580 &amp; B390 handheld).</p>
       </div>
     </div>
 
@@ -604,31 +604,31 @@
               <code>spv_opt.rs</code>, <code>36x-37x</code> CPU readbacks, 4 MiB fence-gated slabs (<code>-29%</code> straggler), <code>VkQueryPool</code> timestamps, and ALSC <code>-m14.182</code> beat DX12 at 4K Heavy; Godot 4.8 shadows (<code>0.9956</code>) &amp; wrap-up (<code>0.9984</code>) match Windows.
             </li>
             <li>
-              <strong>303 Live Linux Tools, H.264, AAC-LC, XAudio2, WebP &amp; 2D/COM</strong>
-              <code>303</code> unique Win64 CLI tools live on Linux (Batches 1-20, 0 Wine), bit-exact H.264 I+P (26 streams, 0 diff bytes), real AAC-LC, XAudio2/X3DAudio, WIC ICO/TIFF/WebP, DirectWrite + TrueType 4x4, Direct2D <code>DrawText</code>, and <code>oleaut32.dll</code>.
+              <strong>303 Live Linux Tools, H.264 High, Lossy + Lossless WebP &amp; 2D/COM</strong>
+              <code>303</code> unique Win64 CLI tools live on Linux (Batches 1-20, 0 Wine), bit-exact H.264 Baseline + Main + High (39 streams, 388 frames, 0 diff bytes), real AAC-LC, XAudio2, lossy + lossless WebP (VP8 + VP8L + ALPH, 67.8-78.2 dB), DirectWrite/Direct2D, and <code>oleaut32.dll</code>.
             </li>
             <li>
               <strong>M10 &amp; M11 Done: 26 MS DX12, 26 bgfx, SDL3 &amp; wgpu-native 3D</strong>
               Unmodified <code>SDL3 v3.4.22</code> (<code>MAE=0.0</code>) and <code>wgpu-native v29.0.1.1</code> (<code>MAE=0.0</code>) textured 3D cubes, 26 MS DX12 samples, 26 <code>bgfx</code> captures, and <code>Godot 4.8</code> Editor match native Windows.
             </li>
             <li>
-              <strong>14 Verified GPUs (All 3 Vendors), Launcher &amp; 61+ CI Runs</strong>
-              Desktop Arc B580 + handheld <strong>Arc B390</strong> (<code>@krogoth2k</code>, 102/102), RX 9070 XT, RTX 3080 Ti, companion <code>AnotherLayer-Launcher</code> + <code>/launcher/catalog.json</code>, and inline <code>/handbook/</code> reader.
+              <strong>14 Verified GPUs, Linux Keyboard (#75-#77) &amp; 64 Community PRs</strong>
+              Desktop Arc B580 + handheld <strong>Arc B390</strong> (<code>@krogoth2k</code>, 102/102), RX 9070 XT, RTX 3080 Ti, Wayland/X11/XWayland XKB keyboard + Unicode text input (<code>@Duty188</code>), <code>AnotherLayer-Launcher</code> catalog, and inline <code>/handbook/</code> reader.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">303 Live Tools</div>
+            <div class="kpi-val">303 Tools · 64 PRs</div>
             <div class="kpi-lbl">Linux Win64 (0 Wine)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">H.264 · 0 Diff</div>
-            <div class="kpi-lbl">26 Streams · 184 Frames</div>
+            <div class="kpi-val">H.264 High · 0 Diff</div>
+            <div class="kpi-lbl">39 Streams · 388 Frames</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">14 GPUs / 61+ CI</div>
-            <div class="kpi-lbl">All 3 Vendors · B390</div>
+            <div class="kpi-val">14 GPUs · WebP</div>
+            <div class="kpi-lbl">VP8+VP8L · All 3 Vendors</div>
           </div>
         </div>
       </div>
@@ -640,7 +640,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.4 (Entries #147-#204 &amp; Arc B390) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.5 (Entries #147-#208 &amp; PRs #75-#77) · Updated Dec 18, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -836,7 +836,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.4 (Entries #147-#204 &amp; Arc B390) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.5 (Entries #147-#208 &amp; PRs #75-#77) · Updated Dec 18, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -888,7 +888,7 @@
             <span class="comm-name">@Duty188</span>
             <span class="comm-role">Parity &amp; Linux GPU</span>
           </div>
-          <p class="comm-desc">Delivered D3D12 parity, SM5 GS (#60), DXIL/RDNA2 (#61-#64), XInput (#65), Wayland scroll/mouse (#66-#67, #74), rumble (#68-#70), keystrokes (#71), console (#72) &amp; RTX 4070 soaks.</p>
+          <p class="comm-desc">Delivered D3D12 parity, SM5 GS (#60), DXIL/RDNA2 (#61-#64), XInput (#65), Wayland mouse (#66-#67, #74), rumble (#68-#70), console (#72), full XKB keyboard + Unicode text input (#75-#77) &amp; RTX 4070 soaks.</p>
         </div>
       </div>
 
@@ -973,7 +973,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.4 (Entries #147-#204 &amp; Arc B390) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.5 (Entries #147-#208 &amp; PRs #75-#77) · Updated Dec 18, 2026</span>
       <span>anotherlayer.dev &middot; github.com/Androtim/AnotherLayer · Dec 2026</span>
     </div>
   </section>

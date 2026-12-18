@@ -172,6 +172,10 @@ pre code {
   min-height: 70px;
 }
 
+.nav-inner > * {
+  min-width: 0;
+}
+
 .brand {
   display: inline-flex;
   align-items: center;
@@ -467,6 +471,7 @@ pre code {
   font-size: 0.94rem;
   font-weight: 600;
   line-height: 1.5;
+  width: 100%;
   max-width: 52ch;
 }
 
@@ -510,6 +515,11 @@ pre code {
   flex-wrap: wrap;
 }
 
+.showcase-toolbar > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .showcase-title {
   font-weight: 700;
   font-size: 0.92rem;
@@ -518,6 +528,8 @@ pre code {
 
 .view-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
@@ -698,6 +710,27 @@ pre code {
   line-height: 1.55;
 }
 
+.transparency-note {
+  margin-top: 20px;
+  padding: 14px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--cobalt);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+  color: var(--ink-muted);
+  font-size: 0.94rem;
+  line-height: 1.55;
+}
+
+.transparency-note p {
+  margin: 0;
+}
+
+.transparency-note strong {
+  color: var(--ink);
+}
+
 /* 4 Feature Blocks */
 .features-grid {
   display: grid;
@@ -792,6 +825,7 @@ pre code {
   border-radius: 6px;
   background: var(--cobalt-tint);
   color: var(--cobalt);
+  max-width: 100%;
   white-space: nowrap;
 }
 
@@ -1505,6 +1539,22 @@ pre code {
     white-space: nowrap;
   }
 
+  .bench-badge,
+  .status-pill,
+  .release-tag {
+    white-space: normal;
+  }
+
+  .cli-box pre,
+  .tech-details-body pre {
+    font-size: 0.78rem;
+  }
+
+  .transparency-note {
+    padding: 13px 15px;
+    font-size: 0.9rem;
+  }
+
   .showcase-caption {
     padding: 12px 14px;
     font-size: 0.85rem;
@@ -1667,5 +1717,46 @@ pre code {
   .footer-links-grid {
     gap: 24px;
     width: 100%;
+  }
+}
+
+@media (max-width: 420px) {
+  .container {
+    padding: 0 14px;
+  }
+
+  .nav-inner {
+    gap: 8px;
+  }
+
+  .nav-actions {
+    gap: 6px;
+  }
+
+  .theme-toggle {
+    padding: 6px 9px;
+    font-size: 0.8rem;
+  }
+
+  .showcase-toolbar .view-tabs {
+    width: 100%;
+  }
+
+  .showcase-toolbar .view-tab {
+    flex: 1 1 auto;
+    text-align: center;
+    padding: 6px 7px;
+    font-size: 0.74rem;
+  }
+
+  .view-tabs-lg {
+    width: 100%;
+  }
+
+  .view-tabs-lg .view-tab {
+    flex: 1 1 auto;
+    text-align: center;
+    padding: 7px 8px;
+    font-size: 0.76rem;
   }
 }

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "entry": 208,
+  "milestone": "M15",
+  "title": "Mobile Overflow Hardening, Approved AI Transparency Note, and Site/Docs Sync (Rev 3.5)",
+  "date_utc": "2026-12-18",
+  "branch": "entry208-site-mobile-transparency-sync",
+  "local_preview_only": true,
+  "changes": [
+    "site/styles.css, site/index.html: Hardened mobile responsive rules for 360px, 390px, and 500px viewports (.view-tabs wrapping, .bench-badge wrapping, .showcase-toolbar/.nav-inner min-width guards, code/pre containment) and verified scrollWidth <= innerWidth across 390px, 500px, and 1440px.",
+    "site/index.html, site/styles.css: Added the approved plain-English Built transparently note directly in the Status section explaining human-directed, AI-assisted development paired with human review, community PRs, zero third-party Rust crates, and repeatable hardware verification on 14 NVIDIA, AMD, and Intel Arc GPUs.",
+    "site/index.html, site/progress/index.html, site/progress/tracker.js, progress/config.json, progress/devlog/2026-12-18.json, progress/milestones.json: Synced H.264 Baseline + Main + High Profile (Entries #198/#200/#202/#205, 39 real ffmpeg streams, 388 frames, 9,476,928 YUV bytes, 0 differing bytes), lossy + lossless WebP VP8 + VP8L + ALPH (Entries #199/#206, 0 differing YUV420p/alpha bytes, 67.8-78.2 dB PSNR vs libwebp), and @Duty188 full Linux keyboard and text input stack (PRs #75, #76, #77, 64 merged community PRs total).",
+    "docs/ENGINEERING_NOTEBOOK.md, docs/notebook/handbook.html, docs/notebook/milestone_summary.html, xtask/src/main.rs, docs/ENGINEERING_NOTEBOOK.pdf, docs/MILESTONE_SUMMARY.pdf: Updated documentation and rebuilt Rev 3.5 PDFs and inline /handbook/ reader header."
+  ],
+  "verified_highlights": {
+    "h264_profiles": ["Constrained Baseline (66)", "Baseline (66)", "Main (77)", "Extended (88)", "High (100, 4:2:0 8-bit)"],
+    "h264_totals": {
+      "streams": 39,
+      "frames": 388,
+      "yuv_bytes": 9476928,
+      "differing_bytes": 0
+    },
+    "webp": {
+      "chunks": ["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"],
+      "lossless_differing_bytes": 0,
+      "lossy_yuv420p_differing_bytes": 0,
+      "lossy_alpha_differing_bytes": 0,
+      "lossy_psnr_db_range": "67.82-78.23"
+    },
+    "linux_keyboard_input": {
+      "contributor": "@Duty188",
+      "prs": [75, 76, 77],
+      "total_merged_community_prs": 64,
+      "scope": "Wayland, X11/XCB, XWayland, runtime dlopen XKB, US/German/French layouts, dead keys, AltGr, repeat, focus loss, TranslateMessage Unicode input"
+    }
+  }
+}

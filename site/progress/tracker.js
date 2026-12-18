@@ -488,13 +488,13 @@
     "rig3-nvidia-rtx4070-linux": {
       shortTitle: "NVIDIA RTX 4070 12 GB (@Duty188)",
       osBadge: "Nobara Linux 44 · Vulkan",
-      summaryLine: "Adaptive Budget Soaks (2/2 & 6/6 Recoveries) · 2,816 MiB Surge · +0.0000 MiB/min · PRs #19-#74 (Wayland Mouse)",
+      summaryLine: "Adaptive Budget Soaks (2/2 & 6/6 Recoveries) · 2,816 MiB Surge · +0.0000 MiB/min · PRs #19-#77 (Wayland/X11/XKB Keyboard)",
       runs: [
         {
           id: "rtx4070_30min",
           label: "30-Min Adaptive Budget Soak (6/6 Recoveries, PR #19)",
           quickLabel: "30-Min Soak (6/6)",
-          desc: "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB): adaptive live-budget external surge scaling (PR #19) verified across 6 cycles with +0.0000 MiB/min OLS drift, alongside PRs #26, #60-#74 including relative Wayland mouse input, opt-in pointer lock, and a 9-case bare-metal Wayland/X11/headless pass.",
+          desc: "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB): adaptive live-budget external surge scaling (PR #19) verified across 6 cycles with +0.0000 MiB/min OLS drift, alongside PRs #26 and #60-#77 including relative Wayland mouse input, opt-in pointer lock, and the full Wayland/X11/XWayland XKB keyboard and Unicode text input stack.",
           stats: [
             ["Adaptive Surge", "2,816 MiB", "is-blue"],
             ["Peak VRAM Used", "9,130 MiB", "is-emerald"],
@@ -2880,7 +2880,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 303 unmodified Windows tools now run live on Linux, built-from-scratch H.264 video, AAC-LC, XAudio2, WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
+      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 303 unmodified Windows tools now run live on Linux, @Duty188 landed full Wayland/X11/XWayland keyboard and Unicode text input (PRs #75-#77, 64 merged community PRs total), built-from-scratch H.264 Baseline/Main/High video, AAC-LC, XAudio2, lossy + lossless WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -3016,14 +3016,14 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "303 unique unmodified Windows command-line tools (Batches 1-20, including Microsoft edit.exe, hurl, gleam, nats-server, pocketbase, buf, kustomize, and wizer) now run live on Linux without Wine or Proton, alongside Wayland/X11 resizing, relative mouse input (PR #74), controller keystrokes, and rumble. Next up: full 3D app windows and in-app audio.",
+      desc: "303 unique unmodified Windows command-line tools (Batches 1-20, including Microsoft edit.exe, hurl, gleam, nats-server, pocketbase, buf, kustomize, and wizer) now run live on Linux without Wine or Proton, alongside Wayland/X11 resizing, relative mouse input (PR #74), full Wayland/X11/XWayland XKB keyboard and Unicode text input (PRs #75-#77 by @Duty188, 64 merged PRs), controller keystrokes, and rumble. Next up: full 3D app windows and in-app audio.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Built-from-scratch media, 2D, and COM stack (zero external crates): bit-exact H.264 Constrained Baseline video, real AAC-LC, Vorbis, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio mixer, WIC ICO/CUR, TIFF, lossless WebP, PNG, JPEG, GIF, DirectWrite + TrueType glyph rasterizer, Direct2D DrawText, and oleaut32.dll. Next up: HEVC/AV1 and H.264 Main/High profiles.",
+      desc: "Built-from-scratch media, 2D, and COM stack (zero external crates): bit-exact H.264 Baseline, Main & High Profile video (CABAC, B-slices, 8x8 DCT, custom scaling lists; 0 differing bytes), real AAC-LC, Vorbis, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio mixer, WIC ICO/CUR, TIFF, lossy + lossless WebP (VP8 + VP8L + ALPH), PNG, JPEG, GIF, DirectWrite + TrueType glyph rasterizer, Direct2D DrawText, and oleaut32.dll. Next up: HEVC and AV1 video decoding.",
     },
     {
       id: "M14",
