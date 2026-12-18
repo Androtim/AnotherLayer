@@ -1868,6 +1868,7 @@ fn forwarder_load_library_get_proc_address_and_debug_id() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -2321,6 +2322,7 @@ pub(super) fn xinput_catalog_fixture(
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -2868,6 +2870,7 @@ fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -3498,6 +3501,7 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -3903,6 +3907,7 @@ fn linux64_wininet_resolves_thunks_and_invokes_offline_lifecycle() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -4323,6 +4328,7 @@ fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -4762,6 +4768,7 @@ fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecyc
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -5211,6 +5218,7 @@ fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -6481,6 +6489,7 @@ fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(1),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -7849,4 +7858,16 @@ fn entry191_d2d1_hle_catalog_resolves_to_d2d1_com() {
         hle_target_addr_for_symbol("d2d1.dll", "D2D1InvertMatrix"),
         Some(al_hle::d2d1_com::hle_d2d1_invert_matrix as *const () as usize as u64)
     );
+}
+
+#[test]
+fn entry193_cli_batch17_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("ucrtbase.dll", "_stat64i32"),
+        ("ucrtbase.dll", "_wsopen_s"),
+        ("ucrtbase.dll", "abs"),
+        ("kernel32.dll", "WTSGetActiveConsoleSessionId"),
+        ("advapi32.dll", "CreateProcessAsUserW"),
+        ("wtsapi32.dll", "WTSQueryUserToken"),
+    ]);
 }

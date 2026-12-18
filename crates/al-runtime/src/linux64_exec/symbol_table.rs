@@ -2838,4 +2838,11 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("pdh.dll", "PdhAddCounterW"),
     ("pdh.dll", "PdhGetFormattedCounterArrayW"),
     ("ncrypt.dll", "NCryptSignHash"),
+    // Entry #193: cli_batch17_ext (side-by-side companion DLLs + Batch 17)
+    ("ucrtbase.dll", "_stat64i32"),
+    ("ucrtbase.dll", "_wsopen_s"),
+    ("ucrtbase.dll", "abs"),
+    ("kernel32.dll", "WTSGetActiveConsoleSessionId"),
+    ("advapi32.dll", "CreateProcessAsUserW"),
+    ("wtsapi32.dll", "WTSQueryUserToken"),
 ];

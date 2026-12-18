@@ -788,6 +788,7 @@ struct LinuxExecEnv {
     hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
     loaded_guest_modules: Mutex<BTreeMap<u64, LoadedGuestModule>>,
     loading_guest_dlls: Mutex<BTreeSet<String>>,
+    last_dll_load_error: Mutex<Option<String>>,
     next_dll_tls_index: AtomicU32,
     dll_tls_templates: Mutex<Vec<(GuestStaticTlsTemplate, Vec<u64>, u64)>>,
     guest_veh_handles: Mutex<Vec<usize>>,
@@ -1712,6 +1713,24 @@ fn resolve_import_address_for_linux(
     thunk_arena: &mut ExecutableThunkArena,
     allow_guest_load: bool,
 ) -> Result<(u64, bool), String> {
+    resolve_import_address_for_linux_staged(
+        env,
+        desc_dll_name,
+        sym_name,
+        thunk_arena,
+        allow_guest_load,
+        None,
+    )
+}
+
+fn resolve_import_address_for_linux_staged(
+    env: &LinuxExecEnv,
+    desc_dll_name: &str,
+    sym_name: &str,
+    thunk_arena: &mut ExecutableThunkArena,
+    allow_guest_load: bool,
+    mut staged_thunks: Option<&mut Vec<(String, String, u64)>>,
+) -> Result<(u64, bool), String> {
     let canonical = canonical_module_name(desc_dll_name);
     if is_known_crt_data_export(&canonical, sym_name) {
         if let Some(data_addr) = hle_crt_data_addr_for(env, sym_name) {
@@ -1720,6 +1739,14 @@ fn resolve_import_address_for_linux(
     }
     if let Some(hle_addr) = env.hle_thunk_for(&canonical, sym_name) {
         return Ok((hle_addr, false));
+    }
+    if let Some(ref staged) = staged_thunks {
+        if let Some((_, _, addr)) = staged
+            .iter()
+            .find(|(c, s, _)| c == &canonical && s == sym_name)
+        {
+            return Ok((*addr, false));
+        }
     }
     if let Some(target) = hle_target_addr_for(env, &canonical, sym_name) {
         if is_direct_unwind_intrinsic(sym_name) {
@@ -1732,10 +1759,14 @@ fn resolve_import_address_for_linux(
         );
         let addr = emit_counter_tail_jump(thunk_arena, ctr, target)
             .map_err(|e| format!("thunk emission failed for `{desc_dll_name}!{sym_name}`: {e}"))?;
-        env.hle_thunks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((canonical, sym_name.to_owned()), addr);
+        if let Some(ref mut staged) = staged_thunks {
+            staged.push((canonical, sym_name.to_owned(), addr));
+        } else {
+            env.hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((canonical, sym_name.to_owned()), addr);
+        }
         return Ok((addr, false));
     }
 
@@ -1765,10 +1796,20 @@ fn resolve_import_address_for_linux(
     let mut guest_records = env.snapshot_guest_export_records();
     let mut guest_rec = crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name);
     if guest_rec.is_none() && allow_guest_load {
+        *env.last_dll_load_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let loaded = load_library_common(env, desc_dll_name, false, 0);
         if !loaded.is_null() {
             guest_records = env.snapshot_guest_export_records();
             guest_rec = crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name);
+        } else if let Some(detail) = env
+            .last_dll_load_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(format!("{desc_dll_name}!{sym_name} ({detail})"));
         }
     }
     if let Some(rec) = guest_rec {
@@ -1790,6 +1831,7 @@ fn bind_guest_dll_imports(
     env: &LinuxExecEnv,
     pe: &Pe64Image,
     mapped: &mut MappedPe64Image,
+    guest_path: &str,
 ) -> Result<Option<ExecutableThunkArena>, u32> {
     if pe.imports.is_empty() {
         return Ok(None);
@@ -1800,6 +1842,9 @@ fn bind_guest_dll_imports(
     }
     let mut thunk_arena = ExecutableThunkArena::new(((total_iat + 8) * 48).max(4096))
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    // Stage newly emitted thunks until finalize_rx succeeds so a failed sidecar DLL
+    // never leaves dangling addresses in `env.hle_thunks`.
+    let mut staged_thunks: Vec<(String, String, u64)> = Vec::new();
     {
         let mapped_slice = mapped.as_mut_slice().map_err(|_| ERROR_INVALID_PARAMETER)?;
         for desc in &pe.imports {
@@ -1817,14 +1862,26 @@ fn bind_guest_dll_imports(
                 let slot_dst = mapped_slice
                     .get_mut(slot_off..slot_off + 8)
                     .ok_or(ERROR_BAD_EXE_FORMAT)?;
-                let (addr, _) = resolve_import_address_for_linux(
+                let (addr, _) = resolve_import_address_for_linux_staged(
                     env,
                     &desc.dll_name,
                     &sym_name,
                     &mut thunk_arena,
                     true,
+                    Some(&mut staged_thunks),
                 )
-                .map_err(|_| ERROR_PROC_NOT_FOUND)?;
+                .map_err(|missing| {
+                    let normalized_path = guest_path.replace('\\', "/");
+                    let dll_base = Path::new(&normalized_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(guest_path);
+                    *env.last_dll_load_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("while loading {dll_base}: missing {missing}"));
+                    ERROR_PROC_NOT_FOUND
+                })?;
                 slot_dst.copy_from_slice(&addr.to_le_bytes());
             }
         }
@@ -1832,6 +1889,15 @@ fn bind_guest_dll_imports(
     thunk_arena
         .finalize_rx()
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    if !staged_thunks.is_empty() {
+        let mut cache = env
+            .hle_thunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (canonical, sym_name, addr) in staged_thunks {
+            cache.entry((canonical, sym_name)).or_insert(addr);
+        }
+    }
     Ok(Some(thunk_arena))
 }
 
@@ -1985,7 +2051,7 @@ fn load_guest_pe64_module(
     }
 
     let thunk_arena = if !is_datafile && !dont_resolve {
-        bind_guest_dll_imports(env, &pe, &mut mapped)?
+        bind_guest_dll_imports(env, &pe, &mut mapped, guest_path)?
     } else {
         None
     };
@@ -19123,6 +19189,7 @@ pub(super) fn run_native_linux64(
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(if tls_template.is_some() { 1 } else { 0 }),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -19217,6 +19284,7 @@ pub(super) fn run_native_linux64(
             os_ext.cli_batch14_ext.reset();
             os_ext.cli_batch15_ext.reset();
             os_ext.cli_batch16_ext.reset();
+            os_ext.cli_batch17_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -19240,6 +19308,7 @@ pub(super) fn run_native_linux64(
     os_ext.cli_batch14_ext.reset();
     os_ext.cli_batch15_ext.reset();
     os_ext.cli_batch16_ext.reset();
+    os_ext.cli_batch17_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));
@@ -19409,7 +19478,8 @@ pub(super) fn run_native_linux64(
             thunk_arena.finalize_rx()?;
 
             let sidecar_arena = if !pending_guest_slots.is_empty() {
-                let mut sa = ExecutableThunkArena::new(4096)?;
+                let mut sa =
+                    ExecutableThunkArena::new(((pending_guest_slots.len() + 8) * 48).max(4096))?;
                 let mapped_slice = mapped.as_mut_slice()?;
                 for (desc_idx, sym_idx, dll_name, sym_name, slot_off) in pending_guest_slots {
                     match resolve_import_address_for_linux(

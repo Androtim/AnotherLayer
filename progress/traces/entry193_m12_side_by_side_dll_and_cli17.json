@@ -1,0 +1,411 @@
+{
+  "entry": 193,
+  "date": "2026-12-18",
+  "milestone": "M12/M13",
+  "branch": "entry193-m12-side-by-side-dll-and-cli17",
+  "title": "Side-by-Side Companion DLL Hardening (hurl.exe + 5 DLLs) & CLI Batch 17 (24 New Live Linux Tools -> 179 Unique)",
+  "summary": "Hardened side-by-side companion DLL loading in linux64_exec.rs (staging newly emitted HLE thunks until finalize_rx succeeds so failed sidecar loads never poison env.hle_thunks, surfacing nested transitive missing-symbol diagnostics instead of silently discarding them, and dynamically sizing sidecar_arena). Added cli_batch17_ext.rs closing 6 Win64 exports (_stat64i32, _wsopen_s, abs, WTSGetActiveConsoleSessionId, WTSQueryUserToken, CreateProcessAsUserW), unlocking all 5 bundled companion DLLs for hurl.exe and hurlfmt.exe (libcurl.dll, libxml2.dll, iconv-2.dll, nghttp2.dll, z.dll) plus dekit.exe. Verified 24 genuinely new, strictly permissive (MIT/Apache-2.0) unmodified Windows x86_64 CLI tools live on WSL Ubuntu (al-run --no-gpu) with exit_code=0, 0 HLE errors, and 0 W^X violations, raising the deduplicated live Linux total from 155 to 179 unique tools.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/win64_os_ext/{cli_batch17_ext.rs,mod.rs}",
+      "description": "Added cli_batch17_ext closing ucrtbase.dll/msvcrt.dll _stat64i32 (delegating to cli_batch8_ext::hle_crt_wstat64i32), _wsopen_s (delegating to cli_batch8_ext::hle_crt_wopen), and abs, kernel32.dll WTSGetActiveConsoleSessionId, advapi32.dll CreateProcessAsUserW (sandboxed refusal returning ERROR_PRIVILEGE_NOT_HELD), and wtsapi32.dll WTSQueryUserToken (sandboxed refusal returning ERROR_PRIVILEGE_NOT_HELD). Wired cli_batch17_ext across mod.rs including the new wtsapi32.dll arm."
+    },
+    {
+      "area": "crates/al-runtime/src/{linux64_exec.rs,linux64_exec/symbol_table.rs,linux64_exec/tests.rs}",
+      "description": "Hardened companion DLL loading: added resolve_import_address_for_linux_staged so sidecar DLL thunks are committed to env.hle_thunks only after bind_guest_dll_imports and finalize_rx succeed; added last_dll_load_error on LinuxExecEnv so transitive sidecar failures include the exact DLL and missing symbol; scaled sidecar_arena capacity with pending_guest_slots.len(); wired cli_batch17_ext.reset() into session setup/teardown; registered all 6 Entry #193 exports in PRE_EMIT_HLE_CATALOG; updated 9 Linux test LinuxExecEnv initializers; and added entry193_cli_batch17_hle_catalog_resolves_all_exports_and_thunks."
+    }
+  ],
+  "side_by_side_companion_dll_verification": {
+    "target": "hurl.exe & hurlfmt.exe (8.1.0, Apache-2.0)",
+    "bundled_dlls": [
+      "libcurl.dll",
+      "libxml2.dll",
+      "iconv-2.dll",
+      "nghttp2.dll",
+      "z.dll"
+    ],
+    "root_cause_found": "Companion DLL discovery, relocation, recursive IAT loading, and DllMain already worked. libxml2.dll failed on missing ucrtbase.dll!_stat64i32 and libcurl.dll failed on missing ucrtbase.dll!_wsopen_s, while bind_guest_dll_imports silently dropped the nested error message and cached unmapped thunks into env.hle_thunks on failure.",
+    "loader_hardening": [
+      "Stage newly emitted HLE thunks in bind_guest_dll_imports and commit to env.hle_thunks only after finalize_rx succeeds.",
+      "Capture nested transitive failure detail in LinuxExecEnv::last_dll_load_error and include it in the parent import error.",
+      "Scale primary EXE sidecar_arena capacity to ((pending_guest_slots.len() + 8) * 48).max(4096) instead of fixed 4096 bytes."
+    ],
+    "live_result": "Both hurl.exe --version (dyn_load=5) and hurlfmt.exe --out json T:\\sample.hurl (dyn_load=2) ran live on WSL Ubuntu with exit_code=0, hle_errors=0, and wx_violations=0."
+  },
+  "deduplication_audit": {
+    "prior_deduplicated_live_count": 155,
+    "prior_side_entries_excluded": [
+      "eza",
+      "gofmt",
+      "htmlq",
+      "layerbench",
+      "miniserve"
+    ],
+    "batch17_unique_count": 24,
+    "overlap_with_prior_155_or_side_5": 0,
+    "note": "Cross-checked every Batch 17 binary name (case-insensitive, stripping .exe) against all 155 verified tools across Entries #124-#190 and the 5 side entries (eza, gofmt, htmlq, layerbench, miniserve). Zero duplicates."
+  },
+  "notable_skipped_or_deferred": [
+    {
+      "name": "mods.exe",
+      "version": "v1.8.1",
+      "license": "MIT",
+      "note": "Timed out under headless al-run --no-gpu on both --version and -h (likely interactive/TTY probe wait)."
+    },
+    {
+      "name": "goreleaser.exe",
+      "version": "v2.20.6",
+      "license": "MIT",
+      "note": "Loaded cleanly with hle_errors=0 and wx_violations=0 but exited with code 2 on --version/-v/help."
+    },
+    {
+      "name": "tombi.exe",
+      "version": "v1.12.0",
+      "license": "MIT",
+      "note": "Passed --version (counted in Batch 17); format --check T:\\sample.toml exited 1 with hle_errors=0."
+    },
+    {
+      "name": "csvtk.exe",
+      "version": "v0.39.0",
+      "license": "MIT",
+      "note": "Passed version (counted in Batch 17); freq output printed accurately (name,frequency / alpha,1 / beta,1) with hle_errors=0 but exited -1."
+    }
+  ],
+  "cli_batch17_live_linux": {
+    "previous_deduplicated_live_count": 155,
+    "newly_verified_count": 24,
+    "overlap_with_prior_batches": 0,
+    "total_deduplicated_live_count": 179,
+    "binaries": [
+      {
+        "name": "hurl.exe",
+        "version": "8.1.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/Orange-OpenSource/hurl",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1688,
+        "dyn_load": 5,
+        "wall_ms": 155.46
+      },
+      {
+        "name": "hurlfmt.exe",
+        "version": "8.1.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/Orange-OpenSource/hurl",
+        "args": "--out json T:\\sample.hurl",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1585,
+        "dyn_load": 2,
+        "wall_ms": 81.97
+      },
+      {
+        "name": "dekit.exe",
+        "version": "v0.12.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/pvolok/mprocs",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 2386,
+        "dyn_load": 0,
+        "wall_ms": 218.0
+      },
+      {
+        "name": "ty.exe",
+        "version": "1.5.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/astral-sh/ty",
+        "args": "check T:\\sample.py",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 128911,
+        "dyn_load": 5,
+        "wall_ms": 1249.99
+      },
+      {
+        "name": "tombi.exe",
+        "version": "v1.12.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/tombi-toml/tombi",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 951,
+        "dyn_load": 2,
+        "wall_ms": 777.41
+      },
+      {
+        "name": "csvtk.exe",
+        "version": "v0.39.0",
+        "license": "MIT",
+        "repo_url": "https://github.com/shenwei356/csvtk",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 586,
+        "dyn_load": 10,
+        "wall_ms": 442.18
+      },
+      {
+        "name": "kustomize.exe",
+        "version": "kustomize/v5.8.3",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/kubernetes-sigs/kustomize",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 435,
+        "dyn_load": 8,
+        "wall_ms": 250.23
+      },
+      {
+        "name": "crane.exe",
+        "version": "v0.22.1",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/google/go-containerregistry",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 370,
+        "dyn_load": 7,
+        "wall_ms": 230.85
+      },
+      {
+        "name": "osv-scanner_windows_amd64.exe",
+        "version": "v2.8.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/google/osv-scanner",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1839,
+        "dyn_load": 21,
+        "wall_ms": 1022.64
+      },
+      {
+        "name": "filebrowser.exe",
+        "version": "v2.63.23",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/filebrowser/filebrowser",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1006,
+        "dyn_load": 8,
+        "wall_ms": 471.52
+      },
+      {
+        "name": "pocketbase.exe",
+        "version": "v0.40.6",
+        "license": "MIT",
+        "repo_url": "https://github.com/pocketbase/pocketbase",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 602,
+        "dyn_load": 11,
+        "wall_ms": 480.87
+      },
+      {
+        "name": "nats-server.exe",
+        "version": "v2.15.4",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/nats-io/nats-server",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 403,
+        "dyn_load": 12,
+        "wall_ms": 316.33
+      },
+      {
+        "name": "buf.exe",
+        "version": "v1.76.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/bufbuild/buf",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1112,
+        "dyn_load": 12,
+        "wall_ms": 753.26
+      },
+      {
+        "name": "syft.exe",
+        "version": "v1.58.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/anchore/syft",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 2813,
+        "dyn_load": 16,
+        "wall_ms": 1328.38
+      },
+      {
+        "name": "grype.exe",
+        "version": "v0.124.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/anchore/grype",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1907,
+        "dyn_load": 16,
+        "wall_ms": 1358.49
+      },
+      {
+        "name": "polaris.exe",
+        "version": "v10.2.9",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/FairwindsOps/polaris",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1450,
+        "dyn_load": 10,
+        "wall_ms": 926.98
+      },
+      {
+        "name": "gosec.exe",
+        "version": "v2.30.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/securego/gosec",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1482,
+        "dyn_load": 9,
+        "wall_ms": 907.39
+      },
+      {
+        "name": "staticcheck.exe",
+        "version": "2026.2.2",
+        "license": "MIT",
+        "repo_url": "https://github.com/dominikh/go-tools",
+        "args": "-version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 585,
+        "dyn_load": 6,
+        "wall_ms": 234.64
+      },
+      {
+        "name": "k9s.exe",
+        "version": "v0.60.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/derailed/k9s",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 2876,
+        "dyn_load": 17,
+        "wall_ms": 2009.59
+      },
+      {
+        "name": "kopia.exe",
+        "version": "v0.23.1",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/kopia/kopia",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1142,
+        "dyn_load": 12,
+        "wall_ms": 752.84
+      },
+      {
+        "name": "evans.exe",
+        "version": "v0.10.11",
+        "license": "MIT",
+        "repo_url": "https://github.com/ktr0731/evans",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 570,
+        "dyn_load": 13,
+        "wall_ms": 104.07
+      },
+      {
+        "name": "kafkactl.exe",
+        "version": "v5.22.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/deviceinsight/kafkactl",
+        "args": "version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 1210,
+        "dyn_load": 10,
+        "wall_ms": 954.41
+      },
+      {
+        "name": "kubectx.exe",
+        "version": "v0.11.0",
+        "license": "Apache-2.0",
+        "repo_url": "https://github.com/ahmetb/kubectx",
+        "args": "--help",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 503,
+        "dyn_load": 9,
+        "wall_ms": 240.08
+      },
+      {
+        "name": "csvlens.exe",
+        "version": "v0.15.1",
+        "license": "MIT",
+        "repo_url": "https://github.com/YS-L/csvlens",
+        "args": "--version",
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "hle_calls": 497,
+        "dyn_load": 4,
+        "wall_ms": 186.41
+      }
+    ]
+  },
+  "checks": {
+    "windows": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_cli_batch17": "3 passed, 0 failed",
+      "test_al_runtime_lib": "63 passed, 0 failed, 1 ignored",
+      "xtask_policy": "PASS (489 files)",
+      "xtask_devlog_check": "PASS (47 files)"
+    },
+    "wsl_ubuntu": {
+      "fmt_check": "pass",
+      "clippy_al_hle_al_runtime": "pass",
+      "test_al_hle_cli_batch17": "3 passed, 0 failed",
+      "test_al_runtime_lib": "142 passed, 0 failed, 2 ignored",
+      "live_cli17_binaries": "24/24 exit_code=0, wx_violations=0, hle_errors=0"
+    }
+  }
+}
