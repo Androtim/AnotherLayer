@@ -2845,4 +2845,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "WTSGetActiveConsoleSessionId"),
     ("advapi32.dll", "CreateProcessAsUserW"),
     ("wtsapi32.dll", "WTSQueryUserToken"),
+    // Entry #195: cli_batch18_ext (CLI Batch 18 -> 200+ live Linux tools)
+    ("psapi.dll", "EnumProcessModules"),
+    ("user32.dll", "FindWindowW"),
+    ("ucrtbase.dll", "__stdio_common_vfwprintf"),
 ];

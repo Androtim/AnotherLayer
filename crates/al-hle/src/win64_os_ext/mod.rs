@@ -36,6 +36,7 @@ pub mod cli_batch14_ext;
 pub mod cli_batch15_ext;
 pub mod cli_batch16_ext;
 pub mod cli_batch17_ext;
+pub mod cli_batch18_ext;
 pub mod cli_batch2_ext;
 pub mod cli_batch3_ext;
 pub mod cli_batch4_ext;
@@ -177,6 +178,7 @@ pub struct Win64OsExtContext {
     pub cli_batch15_ext: cli_batch15_ext::CliBatch15State,
     pub cli_batch16_ext: cli_batch16_ext::CliBatch16State,
     pub cli_batch17_ext: cli_batch17_ext::CliBatch17State,
+    pub cli_batch18_ext: cli_batch18_ext::CliBatch18State,
     pub uv_ext: uv_ext::UvExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
@@ -242,6 +244,7 @@ impl Win64OsExtContext {
             cli_batch15_ext: cli_batch15_ext::CliBatch15State::new(),
             cli_batch16_ext: cli_batch16_ext::CliBatch16State::new(),
             cli_batch17_ext: cli_batch17_ext::CliBatch17State::new(),
+            cli_batch18_ext: cli_batch18_ext::CliBatch18State::new(),
             uv_ext: uv_ext::UvExtState::new(),
             recorder: RwLock::new(None),
         }
@@ -300,6 +303,7 @@ impl Win64OsExtContext {
         self.cli_batch15_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch16_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch17_ext.attach_recorder(Arc::clone(&recorder));
+        self.cli_batch18_ext.attach_recorder(Arc::clone(&recorder));
         self.uv_ext.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
@@ -417,6 +421,7 @@ impl Win64OsExtContext {
         self.cli_batch15_ext.attach_last_error_setter(setter);
         self.cli_batch16_ext.attach_last_error_setter(setter);
         self.cli_batch17_ext.attach_last_error_setter(setter);
+        self.cli_batch18_ext.attach_last_error_setter(setter);
         self.uv_ext.attach_last_error_setter(setter);
     }
 
@@ -467,6 +472,7 @@ impl Win64OsExtContext {
         self.cli_batch15_ext.detach_runtime_hooks();
         self.cli_batch16_ext.detach_runtime_hooks();
         self.cli_batch17_ext.detach_runtime_hooks();
+        self.cli_batch18_ext.detach_runtime_hooks();
         self.uv_ext.detach_runtime_hooks();
         *self
             .recorder
@@ -1311,6 +1317,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| cli_batch15_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch16_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch17_ext::classify_export(&canonical, name))
+            .or_else(|| cli_batch18_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1372,6 +1379,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch15_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch17_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| cli_batch18_ext::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
@@ -1439,6 +1447,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch15_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch17_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| cli_batch18_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
@@ -1500,6 +1509,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| cli_batch7_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch11_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch16_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| cli_batch18_ext::lookup_export(&canonical, sym_name))
         }
         "msvcp140.dll" => cli_batch7_ext::lookup_export(&canonical, sym_name),
         "wtsapi32.dll" => cli_batch17_ext::lookup_export(&canonical, sym_name),

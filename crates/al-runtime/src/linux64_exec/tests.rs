@@ -7871,3 +7871,12 @@ fn entry193_cli_batch17_hle_catalog_resolves_all_exports_and_thunks() {
         ("wtsapi32.dll", "WTSQueryUserToken"),
     ]);
 }
+
+#[test]
+fn entry195_cli_batch18_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("psapi.dll", "EnumProcessModules"),
+        ("user32.dll", "FindWindowW"),
+        ("ucrtbase.dll", "__stdio_common_vfwprintf"),
+    ]);
+}
