@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "entry": 210,
+  "date": "2026-12-18",
+  "milestone": "M12",
+  "branch": "entry210-al-shader-spvopt-d3d12mt-fix",
+  "base_commit": "eb41917",
+  "title": "Fix DXIL CFG loop-header seed filtering bug breaking D3D12Multithreading shaders_PSMain.cso",
+  "summary": "Root-caused the Entry #209 D3D12Multithreading.exe Linux failure (shaders_PSMain.cso shrinking to 328 SPIR-V words and vkCreateGraphicsPipelines returning -13 on Mesa llvmpipe). The bug was not in spv_opt itself: RegionBuilder::collect_sub_dag in dxil_cfg.rs checked is_outside(seed) without honoring skip_header_loop, so a loop header ending in a CondBr whose targets both stay inside the loop produced an empty ForwardDag, dropped the entire loop and trailing body, and left an undefined OpBranch label ID. Fixed collect_sub_dag (and propagated skip_loop_check on the Br arm), strengthened validate_spirv to reject undefined per-function branch and merge label IDs, bumped DEFAULT_COMPILER_VERSION from m14.182 to m14.210 to invalidate stale ALSC entries, and added regression tests. D3D12Multithreading.exe now renders the full SquidRoom 3D scene on Linux Mesa llvmpipe with zero errors (non_black_px=918344).",
+  "root_cause": {
+    "affected_shader": "D3D12Multithreading/shaders_PSMain.cso (DXIL SM6.0 Fragment, 293 decoded instructions, 5-block CFG with loop {1, 2, 3} where bb[1] ends in CondBr(2, 3))",
+    "mechanism": "RegionBuilder::collect_sub_dag accepted skip_header_loop for the expansion loop but omitted `|| Some(s) == skip_header_loop` on the initial seed check. When a loop header ended in a CondBr or Switch with all targets staying inside the loop, sub_set and topo came back empty, producing an empty ForwardDag. emit_header_terminator_only_region then skipped emitting inner_hdr_lbl (ID 314) and emitted zero body instructions, leaving an undefined OpBranch 314; spv_opt then pruned the unreachable trailing block (62), shrinking the module from 1730 pre-opt words (already broken) to 328 words.",
+    "other_samples_checked": {
+      "D3D12ExecuteIndirect": "Unchanged and unaffected by this bug (shaders have 0 loops: compute.cso 1035 words, shaders_VSMain.cso 818 words, shaders_PSMain.cso 243 words; all pass upgraded validate_spirv).",
+      "D3D12MeshletRender": "Unchanged and unaffected by this bug (shaders have 0 loops: MeshletMS.cso 1811 words, MeshletPS.cso 740 words; all pass upgraded validate_spirv).",
+      "all_ms_dx12_dxil_csos": "46/46 non-library DXIL .cso files under D:\\Temp\\build_ms_dx12 pass upgraded validate_spirv (2 library CSOs skipped)."
+    }
+  },
+  "changes": [
+    {
+      "area": "crates/al-shader/src/dxil_cfg.rs",
+      "description": "Updated RegionBuilder::collect_sub_dag to accept seed blocks matching skip_header_loop while keeping !is_outside on traversed successors so back-edges are not re-entered, propagated skip_loop_check on the Br fallback arm for consistency, and added cfg_loop_header_internal_condbr_preserves_body_and_labels regression test."
+    },
+    {
+      "area": "crates/al-shader/src/spirv.rs",
+      "description": "Extended validate_spirv to track defined OpLabel IDs per function and reject OpBranch, OpBranchConditional, OpSwitch, OpSelectionMerge, and OpLoopMerge targets that are zero, out of bound, or undefined in the function. Added validate_spirv_rejects_undefined_branch_and_merge_labels regression test."
+    },
+    {
+      "area": "crates/al-shader/src/spv_opt.rs",
+      "description": "Added optimize_spirv_preserves_live_loop_and_output_store regression test confirming live loop arithmetic and output OpStore survive optimization and pass validate_spirv."
+    },
+    {
+      "area": "crates/al-shader/src/cache.rs",
+      "description": "Bumped DEFAULT_COMPILER_VERSION from m14.182 to m14.210 so stale 328-word ALSC entries are automatically invalidated and recompiled."
+    }
+  ],
+  "compiler_version_bump": {
+    "from": "m14.182",
+    "to": "m14.210"
+  },
+  "d3d12_multithreading_linux_llvmpipe": {
+    "environment": "WSL Ubuntu, llvmpipe (LLVM 21.1.8, 256 bits), Vulkan 1.4.335, Headless WSI, 1280x720, --max-frames 5, zero Wine/Proton",
+    "before": {
+      "ps_spirv_words": 328,
+      "ps_lowered_ops": 134,
+      "ps_selection_merges": 0,
+      "ps_loop_merges": 1,
+      "ps_invalid_branch_target_id": 314,
+      "hle_errors": 5,
+      "vk_create_graphics_pipelines_res": -13,
+      "pso_compiled": 1,
+      "non_black_pixels": 0,
+      "sha256": "5a14c365c59b33405911fb4c2ffa7ed80720b3146b28a14a1c26ae8fbf41397c"
+    },
+    "after": {
+      "ps_spirv_words": 2562,
+      "ps_lowered_ops": 225,
+      "ps_selection_merges": 2,
+      "ps_loop_merges": 1,
+      "ps_image_samples": 6,
+      "vs_spirv_words": 1521,
+      "alsc_hits": 1,
+      "alsc_misses": 2,
+      "exit_code": 0,
+      "wx_violations": 0,
+      "hle_errors": 0,
+      "live_com_leaked": 0,
+      "pso_compiled": 2,
+      "draws_per_batch": 1025,
+      "non_black_pixels": 918344,
+      "sha256": "a32ba9da859514bf9332bd57542434fcd5ee8b84c63ed163944e332da5664ee7",
+      "wall_ms": 3395.38,
+      "pixel_verified": true
+    }
+  },
+  "checks": {
+    "wsl_ubuntu": {
+      "fmt_all_check": "pass",
+      "clippy_al_shader_all_targets": "pass",
+      "test_al_shader_unit": "186/186",
+      "test_al_shader_fuzz": "5/5",
+      "ms_dx12_dxil_cso_scan": "46/46 pass (2 library CSOs skipped)"
+    },
+    "windows": {
+      "fmt_all_check": "pass",
+      "clippy_al_shader_all_targets": "pass",
+      "test_al_shader_unit": "186/186",
+      "test_al_shader_fuzz": "5/5"
+    }
+  }
+}

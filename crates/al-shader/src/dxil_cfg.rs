@@ -447,7 +447,9 @@ impl<'a> RegionBuilder<'a> {
         let mut sub_set = BTreeSet::new();
         let mut stack = Vec::new();
         for &s in seeds {
-            if s < self.analysis.n && !self.is_outside(s, stop_bb, active_loop) && sub_set.insert(s)
+            if s < self.analysis.n
+                && (!self.is_outside(s, stop_bb, active_loop) || Some(s) == skip_header_loop)
+                && sub_set.insert(s)
             {
                 stack.push(s);
             }
@@ -664,8 +666,12 @@ impl<'a> RegionBuilder<'a> {
                         cur_opt = Some(target);
                     } else {
                         // Non-dominated intra-region branch: route as DAG from `cur`.
-                        let (topo, sub_set) =
-                            self.collect_sub_dag(&[cur], stop_bb, active_loop, None);
+                        let (topo, sub_set) = self.collect_sub_dag(
+                            &[cur],
+                            stop_bb,
+                            active_loop,
+                            if skip_loop_check { active_loop } else { None },
+                        );
                         let (fwd, next_cur) = self.build_forward_dag(
                             cur,
                             &topo,
@@ -3485,6 +3491,94 @@ mod tests {
         ];
         let words = b.compile(blocks);
         assert!(count_op(&words, OP_LOOP_MERGE) >= 1);
+    }
+
+    #[test]
+    fn cfg_loop_header_internal_condbr_preserves_body_and_labels() {
+        let mut b = TestCfgBuilder::new();
+        let c1 = b.const_i32(1);
+        let c2 = b.const_i32(2);
+        let cond_if = b.const_i1(true);
+        let cond_exit = b.const_i1(false);
+        let acc_init = b.inst(1);
+        let acc_phi = b.inst(1);
+        let if_val = b.inst(1);
+        let merged_phi = b.inst(1);
+        let next_acc = b.inst(1);
+
+        // Mirrors D3D12Multithreading shaders_PSMain.cso:
+        // bb0 -> bb1 (header)
+        // bb1: CondBr(true -> bb2, false -> bb3)  // both targets stay inside loop {1, 2, 3}
+        // bb2: Br(bb3)
+        // bb3: CondBr(true -> bb4, false -> bb1)  // latch
+        // bb4: Ret
+        let blocks = vec![
+            vec![
+                IrInstruction::BinOp {
+                    res_id: acc_init,
+                    ty: 1,
+                    op: 0,
+                    lhs: c1,
+                    rhs: c2,
+                },
+                IrInstruction::Br { target_bb: 1 },
+            ],
+            vec![
+                IrInstruction::Phi {
+                    res_id: acc_phi,
+                    ty: 1,
+                    incoming: vec![(acc_init, 0), (next_acc, 3)],
+                },
+                IrInstruction::CondBr {
+                    cond: cond_if,
+                    true_bb: 2,
+                    false_bb: 3,
+                },
+            ],
+            vec![
+                IrInstruction::BinOp {
+                    res_id: if_val,
+                    ty: 1,
+                    op: 0,
+                    lhs: acc_phi,
+                    rhs: c1,
+                },
+                IrInstruction::Br { target_bb: 3 },
+            ],
+            vec![
+                IrInstruction::Phi {
+                    res_id: merged_phi,
+                    ty: 1,
+                    incoming: vec![(acc_phi, 1), (if_val, 2)],
+                },
+                IrInstruction::BinOp {
+                    res_id: next_acc,
+                    ty: 1,
+                    op: 0,
+                    lhs: merged_phi,
+                    rhs: c2,
+                },
+                IrInstruction::CondBr {
+                    cond: cond_exit,
+                    true_bb: 4,
+                    false_bb: 1,
+                },
+            ],
+            vec![IrInstruction::Ret { val: None }],
+        ];
+        let words = b.compile(blocks);
+        assert_eq!(count_op(&words, OP_LOOP_MERGE), 1);
+        assert!(count_op(&words, OP_SELECTION_MERGE) >= 1);
+        assert_eq!(count_op(&words, OP_SWITCH), 0);
+        let rep = crate::spirv::validate_spirv(&words)
+            .expect("pre-opt loop-header CondBr must have valid labels");
+        assert_eq!(rep.loop_merge_count, 1);
+
+        let opt = crate::spv_opt::optimize_spirv(words).expect("optimize_spirv");
+        let opt_rep = crate::spirv::validate_spirv(&opt)
+            .expect("post-opt loop-header CondBr must have valid labels");
+        assert_eq!(opt_rep.loop_merge_count, 1);
+        assert!(count_op(&opt, OP_BRANCH) >= 1);
     }
 
     #[test]

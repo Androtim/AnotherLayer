@@ -4626,4 +4626,86 @@ mod tests {
         validate_spirv(&opt).expect("post-opt f16 spirv must pass validator");
         assert_eq!(count_opcode(&opt, OP_F_NEGATE), 1);
     }
+
+    #[test]
+    fn optimize_spirv_preserves_live_loop_and_output_store() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+
+        let f_main = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(
+            OP_ENTRY_POINT,
+            &[4, f_main, u32::from_le_bytes(*b"main"), 0, v_out],
+        );
+        spv.push(OP_EXECUTION_MODE, &[f_main, 7]);
+        spv.push(OP_DECORATE, &[v_out, 30, 0]);
+
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_out_ptr = spv.alloc();
+        let t_fn_ptr = spv.alloc();
+        let t_fn = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_POINTER, &[t_out_ptr, 3, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_fn_ptr, 7, t_u32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+
+        let c0 = spv.alloc();
+        let c1 = spv.alloc();
+        let c4 = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_u32, c0, 0]);
+        spv.push(OP_CONSTANT, &[t_u32, c1, 1]);
+        spv.push(OP_CONSTANT, &[t_u32, c4, 4]);
+        spv.push(OP_VARIABLE, &[t_out_ptr, v_out, 3]);
+
+        let l_entry = spv.alloc();
+        let l_hdr = spv.alloc();
+        let l_body = spv.alloc();
+        let l_cont = spv.alloc();
+        let l_merge = spv.alloc();
+        let v_acc = spv.alloc();
+
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l_entry]);
+        spv.push(OP_VARIABLE, &[t_fn_ptr, v_acc, 7]);
+        spv.push(OP_STORE, &[v_acc, c0]);
+        spv.push(OP_BRANCH, &[l_hdr]);
+
+        spv.push(OP_LABEL, &[l_hdr]);
+        let cur = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, cur, v_acc]);
+        let cond = spv.alloc();
+        spv.push(OP_U_LESS_THAN, &[t_bool, cond, cur, c4]);
+        spv.push(OP_LOOP_MERGE, &[l_merge, l_cont, 0]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[cond, l_body, l_merge]);
+
+        spv.push(OP_LABEL, &[l_body]);
+        let next = spv.alloc();
+        spv.push(OP_I_ADD, &[t_u32, next, cur, c1]);
+        spv.push(OP_STORE, &[v_acc, next]);
+        spv.push(OP_BRANCH, &[l_cont]);
+
+        spv.push(OP_LABEL, &[l_cont]);
+        spv.push(OP_BRANCH, &[l_hdr]);
+
+        spv.push(OP_LABEL, &[l_merge]);
+        let final_val = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, final_val, v_acc]);
+        spv.push(OP_STORE, &[v_out, final_val]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt loop spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        let rep = validate_spirv(&opt).expect("post-opt loop spirv must pass validator");
+        assert_eq!(rep.loop_merge_count, 1);
+        assert_eq!(count_opcode(&opt, OP_STORE), 1);
+        assert_eq!(count_opcode(&opt, OP_I_ADD), 1);
+    }
 }

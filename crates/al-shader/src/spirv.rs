@@ -2933,6 +2933,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut expect_merge_terminator = false;
     let mut in_function = false;
     let mut in_block = false;
+    let mut fn_labels = BTreeSet::new();
+    let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
 
     while idx < words.len() {
         let word0 = words[idx];
@@ -3102,6 +3104,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "malformed OpSelectionMerge outside block or missing merge target",
                     ));
                 }
+                fn_label_refs.push(("OpSelectionMerge", ops[0]));
                 selection_merge_count += 1;
                 expect_merge_terminator = true;
             }
@@ -3112,6 +3115,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "malformed OpLoopMerge outside block or missing merge/continue targets",
                     ));
                 }
+                fn_label_refs.push(("OpLoopMerge", ops[0]));
+                fn_label_refs.push(("OpLoopMerge continue", ops[1]));
                 loop_merge_count += 1;
                 expect_merge_terminator = true;
             }
@@ -3297,10 +3302,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     return Err(AlError::parse("shader::spirv", "nested OpFunction"));
                 }
                 in_function = true;
+                fn_labels.clear();
+                fn_label_refs.clear();
             }
             OP_LABEL => {
                 if !in_function || in_block {
                     return Err(AlError::parse("shader::spirv", "malformed OpLabel block"));
+                }
+                if let Some(&lbl) = ops.first() {
+                    fn_labels.insert(lbl);
                 }
                 in_block = true;
             }
@@ -3313,6 +3323,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 if !in_block {
                     return Err(AlError::parse("shader::spirv", "terminator outside block"));
                 }
+                match op {
+                    OP_BRANCH => {
+                        if let Some(&t) = ops.first() {
+                            fn_label_refs.push(("OpBranch", t));
+                        }
+                    }
+                    OP_BRANCH_CONDITIONAL => {
+                        if ops.len() >= 3 {
+                            fn_label_refs.push(("OpBranchConditional true", ops[1]));
+                            fn_label_refs.push(("OpBranchConditional false", ops[2]));
+                        }
+                    }
+                    OP_SWITCH if ops.len() >= 2 => {
+                        fn_label_refs.push(("OpSwitch default", ops[1]));
+                        let mut i = 3usize;
+                        while i < ops.len() {
+                            fn_label_refs.push(("OpSwitch case", ops[i]));
+                            i += 2;
+                        }
+                    }
+                    _ => {}
+                }
                 in_block = false;
             }
             OP_FUNCTION_END => {
@@ -3321,6 +3353,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "shader::spirv",
                         "unterminated block at OpFunctionEnd",
                     ));
+                }
+                for (kind, target) in fn_label_refs.drain(..) {
+                    if target == 0 || target >= bound || !fn_labels.contains(&target) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{kind} references undefined label ID {target} (bound={bound})"
+                            ),
+                        ));
+                    }
                 }
                 in_function = false;
             }
@@ -7707,5 +7749,49 @@ mod tests {
             })
             .collect();
         assert_eq!(rewritten, vec![0, 1]);
+    }
+
+    #[test]
+    fn validate_spirv_rejects_undefined_branch_and_merge_labels() {
+        let build_with_bad_target = |emit_body: &dyn Fn(&mut SpirvWriter, u32)| {
+            let mut sw = SpirvWriter::new();
+            sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let fn_id = sw.alloc_id();
+            sw.emit(OP_ENTRY_POINT, &{
+                let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+                ops.extend(encode_spirv_string("main"));
+                ops
+            });
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+            let void_t = sw.alloc_id();
+            let fn_t = sw.alloc_id();
+            let entry_lbl = sw.alloc_id();
+            let ghost_lbl = sw.alloc_id();
+            sw.emit(OP_TYPE_VOID, &[void_t]);
+            sw.emit(OP_TYPE_FUNCTION, &[fn_t, void_t]);
+            sw.emit(OP_FUNCTION, &[void_t, fn_id, 0, fn_t]);
+            sw.emit(OP_LABEL, &[entry_lbl]);
+            emit_body(&mut sw, ghost_lbl);
+            sw.emit(OP_FUNCTION_END, &[]);
+            sw.finish_with_header()
+        };
+
+        let bad_br = build_with_bad_target(&|sw, ghost| {
+            sw.emit(OP_BRANCH, &[ghost]);
+        });
+        assert!(validate_spirv(&bad_br).is_err());
+
+        let bad_loop = build_with_bad_target(&|sw, ghost| {
+            sw.emit(OP_LOOP_MERGE, &[ghost, ghost, 0]);
+            sw.emit(OP_BRANCH, &[ghost]);
+        });
+        assert!(validate_spirv(&bad_loop).is_err());
+
+        let bad_sel = build_with_bad_target(&|sw, ghost| {
+            sw.emit(OP_SELECTION_MERGE, &[ghost, 0]);
+            sw.emit(OP_BRANCH, &[ghost]);
+        });
+        assert!(validate_spirv(&bad_sel).is_err());
     }
 }
