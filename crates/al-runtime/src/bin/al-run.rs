@@ -70,6 +70,8 @@ Usage:
   al-run --prewarm-info <path.alpw>            Validate and inspect an ALPW pipeline warm-up manifest (read-only)
   al-run --enable-plugins [--plugins-dir <dir>]
                                                Scan optional plugins dir (upscalers, overlays, input, diagnostics; disabled by default)
+  al-run --list-plugins [--enable-plugins] [--plugins-dir <dir>]
+                                               Report opt-in plugin policy or list validated plugins/<id>/plugin.json manifests
   al-run --prewarm-manifest <path.alpw>        Load and queue cached pipeline keys from an ALPW warm-up manifest at startup
   al-run --exec <path.exe> [--inspect-only] [--guest-args \"...\"] [--trace-out <json>] [--capture <png>] [--max-frames <N>] [--no-gpu] [--host-dx]
                                                Inspect or execute a real compiled external PE64 binary
@@ -141,6 +143,7 @@ enum CliCommand {
     },
     Inspect(PathBuf),
     PrewarmInfo(PathBuf),
+    ListPlugins,
     HostTools,
     Exec {
         path: PathBuf,
@@ -495,6 +498,13 @@ where
             }
             "--enable-plugins" => {
                 enable_plugins = true;
+                i += 1;
+            }
+            "--list-plugins" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::ListPlugins);
                 i += 1;
             }
             "--plugins-dir" => {
@@ -3225,6 +3235,34 @@ fn run_prewarm_info(path: &Path) -> ExitCode {
     }
 }
 
+fn format_list_plugins_output(options: &RuntimeHostOptions) -> Result<String, String> {
+    let policy = if options.enable_plugins {
+        al_core::plugin_abi::PluginPolicy::opt_in_default()
+    } else {
+        al_core::plugin_abi::PluginPolicy::disabled()
+    };
+    let dir = options
+        .plugins_dir
+        .as_deref()
+        .unwrap_or_else(|| Path::new(al_runtime::plugin_loader::DEFAULT_PLUGINS_DIR));
+    let report = al_runtime::plugin_loader::discover_manifests(dir, &policy)
+        .map_err(|err| format!("{err}"))?;
+    Ok(report.format_listing())
+}
+
+fn run_list_plugins(options: &RuntimeHostOptions) -> ExitCode {
+    match format_list_plugins_output(options) {
+        Ok(listing) => {
+            println!("{listing}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("al-run --list-plugins: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let parsed = match parse_cli_with_host_options_from(env::args().skip(1)) {
         Ok(parsed) => parsed,
@@ -3241,6 +3279,9 @@ fn main() -> ExitCode {
         }
         CliCommand::PrewarmInfo(ref path) => {
             return run_prewarm_info(path);
+        }
+        CliCommand::ListPlugins => {
+            return run_list_plugins(&parsed.host_options);
         }
         _ => {}
     }
@@ -3276,7 +3317,7 @@ fn main() -> ExitCode {
     }
 
     let exit_code = match parsed.command {
-        CliCommand::Help | CliCommand::PrewarmInfo(_) => unreachable!(),
+        CliCommand::Help | CliCommand::PrewarmInfo(_) | CliCommand::ListPlugins => unreachable!(),
         CliCommand::HostTools => ExitCode::SUCCESS,
         CliCommand::Doctor => run_doctor(),
         CliCommand::CompatReport {
@@ -3688,9 +3729,31 @@ mod tests {
 
         assert!(HELP_TEXT.contains("--enable-plugins"));
         assert!(HELP_TEXT.contains("--plugins-dir"));
+        assert!(HELP_TEXT.contains("--list-plugins"));
         assert!(HELP_TEXT.contains("--prewarm-manifest"));
         assert!(HELP_TEXT.contains("--prewarm-info"));
         assert!(HELP_TEXT.contains("upscalers, overlays, input, diagnostics"));
+
+        let list_disabled = parse_cli_with_host_options_from(["--list-plugins"]).unwrap();
+        assert_eq!(list_disabled.command, CliCommand::ListPlugins);
+        assert!(!list_disabled.host_options.enable_plugins);
+
+        let list_enabled = parse_cli_with_host_options_from([
+            "--enable-plugins",
+            "--plugins-dir",
+            "custom_plugins",
+            "--list-plugins",
+        ])
+        .unwrap();
+        assert_eq!(list_enabled.command, CliCommand::ListPlugins);
+        assert!(list_enabled.host_options.enable_plugins);
+        assert_eq!(
+            list_enabled.host_options.plugins_dir,
+            Some(PathBuf::from("custom_plugins"))
+        );
+
+        let disabled_listing = format_list_plugins_output(&RuntimeHostOptions::default()).unwrap();
+        assert!(disabled_listing.contains("disabled by default"));
     }
 
     #[test]
@@ -3969,6 +4032,7 @@ mod tests {
             "--no-save",
             "--enable-plugins",
             "--plugins-dir",
+            "--list-plugins",
             "--prewarm-manifest",
             "--prewarm-info",
             "0",

@@ -2,6 +2,7 @@
 
 pub mod crash_report;
 pub mod hash;
+pub mod plugin_abi;
 pub mod plugins;
 pub mod telemetry;
 

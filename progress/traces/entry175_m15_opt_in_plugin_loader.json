@@ -1,0 +1,42 @@
+{
+  "entry": 175,
+  "date": "2026-12-18",
+  "milestone": "M15",
+  "issue": 47,
+  "branch": "entry175-m15-opt-in-plugin-loader",
+  "base_commit": "fb7a2f5",
+  "title": "M15 Generic Opt-In plugins/ Loader, Manifest Validator, and Versioned C-ABI Contract (Issue #47)",
+  "summary": "Implemented the generic, strictly disabled-by-default opt-in plugins/ ABI and dynamic loader in pure Rust std (zero external crates). Added crates/al-core/src/plugin_abi.rs (AL_PLUGIN_ABI_VERSION=1, AL_PLUGIN_MAGIC=0x414C5047, #[repr(C)] AlPluginInfo/AlHostServices/AlPluginVtable, strict plugin.json manifest parser/validator rejecting path traversal, duplicate IDs, unknown capabilities, and ABI mismatches, plus SHA-256 verification via al_core::hash::sha256_hex), crates/al-runtime/src/plugin_loader.rs (plugins/<plugin-id>/ discovery, canonical containment and symlink/junction rejection, LoadLibraryW/dlopen dynamic loading, al_plugin_describe_v1 handshake, init/on_frame_end/poll_input hooks, and reverse-order shutdown+unload on Drop), --list-plugins CLI wiring in al-run, and SDK docs/header in docs/PLUGIN_SDK.md and include/al_plugin_api.h.",
+  "changes": [
+    {
+      "area": "crates/al-core/src/plugin_abi.rs, crates/al-core/src/lib.rs",
+      "description": "Added versioned C-ABI descriptors (AlPluginInfo, AlHostServices, AlPluginVtable, AlPluginCapabilities), strict pure-std JSON PluginManifest parser/validator, PluginPolicy (disabled by default), and SHA-256 verification helpers."
+    },
+    {
+      "area": "crates/al-runtime/src/plugin_loader.rs, crates/al-runtime/src/lib.rs, crates/al-runtime/src/bin/al-run.rs",
+      "description": "Added opt-in manifest discovery and dynamic loader using pure-std Windows LoadLibraryW/GetProcAddress/FreeLibrary and Linux dlopen/dlsym/dlclose FFI, canonical directory containment, reverse-order shutdown on Drop, and --list-plugins CLI inspection in al-run."
+    },
+    {
+      "area": "include/al_plugin_api.h, docs/PLUGIN_SDK.md",
+      "description": "Added standalone C11 plugin ABI header and plain-English SDK specification covering generic upscaler, overlay, input, and telemetry capabilities and the opt-in security boundary."
+    }
+  ],
+  "verification": {
+    "windows_gnu_1_98_1": {
+      "fmt_check": "pass",
+      "clippy_al_core_al_runtime": "pass (-D warnings)",
+      "al_core_unit_and_fuzz": "25/25 unit + 5/5 core_fuzz_hardening pass",
+      "al_runtime_plugin_loader": "4/4 pass (including live compiled cdylib LoadLibraryW + init + on_frame_end + poll_input + reverse shutdown + FreeLibrary and Windows junction escape rejection)",
+      "al_run_tests": "9/9 pass",
+      "xtask_policy": "pass",
+      "xtask_devlog_check": "pass"
+    },
+    "wsl_ubuntu_linux": {
+      "fmt_check": "pass",
+      "clippy_al_core_al_runtime": "pass (-D warnings)",
+      "al_core_unit_and_fuzz": "25/25 unit + 5/5 core_fuzz_hardening pass",
+      "al_runtime_plugin_loader": "4/4 pass (including live compiled cdylib dlopen + init + on_frame_end + poll_input + reverse shutdown + dlclose and Unix symlink escape rejection)",
+      "al_run_tests": "9/9 pass"
+    }
+  }
+}
