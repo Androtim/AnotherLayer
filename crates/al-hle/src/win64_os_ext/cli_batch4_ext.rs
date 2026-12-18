@@ -35,18 +35,18 @@ const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
 const ERROR_MORE_DATA: u32 = 234;
 const ERROR_INVALID_SID: u32 = 1337;
-const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
+pub(super) const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
 const ERROR_INVALID_ACL: u32 = 1336;
 const ERROR_ALLOTTED_SPACE_EXCEEDED: u32 = 1344;
 const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 
 const SE_OWNER_DEFAULTED: u16 = 0x0001;
 const SE_GROUP_DEFAULTED: u16 = 0x0002;
-const SE_DACL_PRESENT: u16 = 0x0004;
+pub(super) const SE_DACL_PRESENT: u16 = 0x0004;
 const SE_DACL_DEFAULTED: u16 = 0x0008;
-const SE_SACL_PRESENT: u16 = 0x0010;
+pub(super) const SE_SACL_PRESENT: u16 = 0x0010;
 const SE_SACL_DEFAULTED: u16 = 0x0020;
-const SE_SELF_RELATIVE: u16 = 0x8000;
+pub(super) const SE_SELF_RELATIVE: u16 = 0x8000;
 const SD_REVISION: u8 = 1;
 const SD_ABS_LEN: usize = 40;
 const ACL_HEADER_LEN: usize = 8;
@@ -705,7 +705,7 @@ cli4_abi_fn!(pub hle_get_tcp_table2(
 // ---- 3. advapi32.dll Security Descriptor / ACL / SID (17 symbols) ----
 
 #[inline]
-unsafe fn read_sd_control(p_sd: *const u8) -> Option<u16> {
+pub(super) unsafe fn read_sd_control(p_sd: *const u8) -> Option<u16> {
     if !is_valid_guest_ptr(p_sd) {
         return None;
     }
@@ -719,7 +719,7 @@ unsafe fn read_sd_control(p_sd: *const u8) -> Option<u16> {
 }
 
 #[inline]
-unsafe fn read_sd_ptr_field(
+pub(super) unsafe fn read_sd_ptr_field(
     p_sd: *const u8,
     ctrl: u16,
     rel_offset_u32: usize,
@@ -755,7 +755,7 @@ unsafe fn update_sd_flag(p_sd: *mut u8, ctrl: u16, mask: u16, set: bool) {
 }
 
 #[inline]
-unsafe fn walk_acl_header(p_acl: *const u8) -> Option<(u8, u16, u16, usize)> {
+pub(super) unsafe fn walk_acl_header(p_acl: *const u8) -> Option<(u8, u16, u16, usize)> {
     if !is_valid_guest_ptr(p_acl) {
         return None;
     }

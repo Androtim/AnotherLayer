@@ -7592,3 +7592,139 @@ fn entry173_cli_batch13_and_mft_hle_catalog_resolves_all_exports_and_thunks() {
         ("mfreadwrite.dll", "MFCreateSinkWriterFromMediaSink"),
     ]);
 }
+
+#[test]
+fn entry176_cli_batch14_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("advapi32.dll", "GetSecurityDescriptorLength"),
+        ("kernel32.dll", "FindFirstStreamW"),
+        ("kernel32.dll", "FindNextStreamW"),
+        ("kernel32.dll", "GetProcessWorkingSetSizeEx"),
+        ("kernel32.dll", "SetProcessWorkingSetSizeEx"),
+        ("propsys.dll", "PropVariantToBSTR"),
+        ("shell32.dll", "SHCreateItemFromRelativeName"),
+        ("shell32.dll", "SHEmptyRecycleBinW"),
+        ("shell32.dll", "SHQueryRecycleBinW"),
+        ("crypt32.dll", "CryptAcquireCertificatePrivateKey"),
+        ("vcruntime140.dll", "__std_terminate"),
+        ("vcruntime140.dll", "__intrinsic_setjmp"),
+        ("vcruntime140.dll", "longjmp"),
+        ("ucrtbase.dll", "isgraph"),
+        ("ucrtbase.dll", "_popen"),
+        ("ucrtbase.dll", "_pclose"),
+        ("ucrtbase.dll", "system"),
+        ("ucrtbase.dll", "freopen"),
+        ("ucrtbase.dll", "getenv_s"),
+        ("ucrtbase.dll", "tmpfile"),
+        ("ucrtbase.dll", "tmpnam"),
+        ("ucrtbase.dll", "rename"),
+    ]);
+}
+
+#[test]
+fn entry176_cli_batch14_linux_crt_contracts() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _sig_lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("al_cli14_crt_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    unsafe {
+        // 1. getenv_s against missing & sandboxed env vars
+        let mut req = 99usize;
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            hle_crt_getenv_s(
+                &mut req,
+                buf.as_mut_ptr(),
+                buf.len(),
+                c"NONEXISTENT_AL_KEY".as_ptr().cast()
+            ),
+            0
+        );
+        assert_eq!(req, 0);
+
+        assert_eq!(cli8_hook_crt_wputenv("AL_TEST_CLI14", Some("val14")), 0);
+        assert_eq!(
+            hle_crt_getenv_s(
+                &mut req,
+                ptr::null_mut(),
+                0,
+                c"AL_TEST_CLI14".as_ptr().cast()
+            ),
+            0
+        );
+        assert_eq!(req, 6);
+        assert_eq!(
+            hle_crt_getenv_s(
+                &mut req,
+                buf.as_mut_ptr(),
+                3,
+                c"AL_TEST_CLI14".as_ptr().cast()
+            ),
+            34
+        );
+        assert_eq!(
+            hle_crt_getenv_s(
+                &mut req,
+                buf.as_mut_ptr(),
+                buf.len(),
+                c"AL_TEST_CLI14".as_ptr().cast()
+            ),
+            0
+        );
+        assert_eq!(&buf[..5], b"val14");
+
+        // 2. tmpnam & tmpfile
+        let mut tname = [0u8; 260];
+        let p_tname = hle_crt_tmpnam(tname.as_mut_ptr());
+        assert_eq!(p_tname, tname.as_mut_ptr());
+        assert!(tname[0] != 0);
+
+        let tf = hle_crt_tmpfile();
+        assert!(!tf.is_null());
+        assert_eq!(hle_crt_fwrite(b"abc".as_ptr(), 1, 3, tf), 3);
+        assert_eq!(hle_crt_fclose(tf), 0);
+
+        // 3. rename & freopen inside sandboxed dir
+        let src_host = dir.join("cli14_src.txt");
+        let dst_host = dir.join("cli14_dst.txt");
+        fs::write(&src_host, b"hello14").unwrap();
+        let src_c = format!("{}\0", src_host.display());
+        let dst_c = format!("{}\0", dst_host.display());
+        assert_eq!(hle_crt_rename(src_c.as_ptr(), dst_c.as_ptr()), 0);
+        assert!(!src_host.exists() && dst_host.exists());
+
+        let f1 = hle_crt_fopen(dst_c.as_ptr(), c"rb".as_ptr().cast());
+        assert!(!f1.is_null());
+        let f2 = hle_crt_freopen(dst_c.as_ptr(), c"rb".as_ptr().cast(), f1);
+        assert!(!f2.is_null());
+        let mut read_buf = [0u8; 16];
+        assert_eq!(hle_crt_fread(read_buf.as_mut_ptr(), 1, 7, f2), 7);
+        assert_eq!(&read_buf[..7], b"hello14");
+        assert_eq!(hle_crt_fclose(f2), 0);
+    }
+
+    drop(_active_guard);
+    drop(env);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -16,6 +16,7 @@ use super::{
 use crate::d3d12_com::{Guid, IID_IUNKNOWN};
 use crate::resolver::ImportResolution;
 use al_core::{FlightRecorder, HleCallDisposition};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -286,11 +287,11 @@ impl CliBatch12State {
 // ---- `IShellItem` COM Object for `SHGetKnownFolderItem` ----
 
 #[repr(C)]
-struct ShellItemComObject {
+pub(super) struct ShellItemComObject {
     lp_vtbl: *const *const c_void,
     magic: u64,
     ref_count: AtomicU32,
-    path: &'static str,
+    path: Cow<'static, str>,
 }
 
 impl Drop for ShellItemComObject {
@@ -321,7 +322,20 @@ static VTBL_ISHELL_ITEM: ShellItemVtable = ShellItemVtable([
     shell_item_compare as *const c_void,
 ]);
 
-unsafe fn valid_shell_item<'a>(this: *mut ShellItemComObject) -> Option<&'a ShellItemComObject> {
+pub(super) unsafe fn valid_shell_item<'a>(this: *mut ShellItemComObject) -> Option<&'a str> {
+    if !is_valid_guest_mut_ptr(this)
+        || (this as usize) % std::mem::align_of::<ShellItemComObject>() != 0
+    {
+        return None;
+    }
+    // SAFETY: Caller verified non-null aligned address above minimum guard page.
+    let obj = unsafe { &*this };
+    (obj.magic == SHELL_ITEM_MAGIC).then_some(obj.path.as_ref())
+}
+
+unsafe fn valid_shell_item_obj<'a>(
+    this: *mut ShellItemComObject,
+) -> Option<&'a ShellItemComObject> {
     if !is_valid_guest_mut_ptr(this)
         || (this as usize) % std::mem::align_of::<ShellItemComObject>() != 0
     {
@@ -342,7 +356,7 @@ cli12_abi_fn!(shell_item_qi(
     }
     // SAFETY: `ppv` validated writable.
     unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
-    let Some(obj) = (unsafe { valid_shell_item(this) }) else {
+    let Some(obj) = (unsafe { valid_shell_item_obj(this) }) else {
         return E_INVALIDARG;
     };
     let Some(iid) = (unsafe { read_guid_unaligned(riid) }) else {
@@ -358,14 +372,14 @@ cli12_abi_fn!(shell_item_qi(
 });
 
 cli12_abi_fn!(shell_item_add_ref(this: *mut ShellItemComObject) -> u32 {
-    let Some(obj) = (unsafe { valid_shell_item(this) }) else {
+    let Some(obj) = (unsafe { valid_shell_item_obj(this) }) else {
         return 0;
     };
     obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 });
 
 cli12_abi_fn!(shell_item_release(this: *mut ShellItemComObject) -> u32 {
-    let Some(obj) = (unsafe { valid_shell_item(this) }) else {
+    let Some(obj) = (unsafe { valid_shell_item_obj(this) }) else {
         return 0;
     };
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
@@ -413,10 +427,12 @@ cli12_abi_fn!(shell_item_get_display_name(
     }
     // SAFETY: `ppsz_name` validated writable.
     unsafe { ptr::write_unaligned(ppsz_name, ptr::null_mut()) };
-    let Some(obj) = (unsafe { valid_shell_item(this) }) else {
+    let Some(obj) = (unsafe { valid_shell_item_obj(this) }) else {
         return E_INVALIDARG;
     };
-    let wide = default_os_ext().com.alloc_wide_string(obj.path, None);
+    let wide = default_os_ext()
+        .com
+        .alloc_wide_string(obj.path.as_ref(), None);
     if wide.is_null() {
         return E_FAIL;
     }
@@ -496,6 +512,36 @@ cli12_abi_fn!(pub hle_set_console_screen_buffer_size(
 
 // ---- 2. shell32.dll Known Folder Item ----
 
+pub(super) unsafe fn alloc_shell_item_com(
+    path: Cow<'static, str>,
+    req_iid: &Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(ppv) {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` validated writable above.
+    unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
+    if *req_iid != IID_IUNKNOWN && *req_iid != IID_ISHELL_ITEM {
+        return E_NOINTERFACE;
+    }
+    let raw = Box::into_raw(Box::new(ShellItemComObject {
+        lp_vtbl: VTBL_ISHELL_ITEM.0.as_ptr(),
+        magic: SHELL_ITEM_MAGIC,
+        ref_count: AtomicU32::new(1),
+        path,
+    }));
+    default_os_ext()
+        .cli_batch12_ext
+        .live_shell_items
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(raw as usize);
+    // SAFETY: `ppv` validated writable above.
+    unsafe { ptr::write_unaligned(ppv, raw.cast()) };
+    S_OK
+}
+
 cli12_abi_fn!(pub hle_sh_get_known_folder_item(
     rfid: *const Guid,
     _dw_flags: u32,
@@ -526,19 +572,7 @@ cli12_abi_fn!(pub hle_sh_get_known_folder_item(
     let Some(path) = ShellSandboxState::resolve_known_folder_guid(&folder_guid) else {
         return HRESULT_FILE_NOT_FOUND;
     };
-    let raw = Box::into_raw(Box::new(ShellItemComObject {
-        lp_vtbl: VTBL_ISHELL_ITEM.0.as_ptr(),
-        magic: SHELL_ITEM_MAGIC,
-        ref_count: AtomicU32::new(1),
-        path,
-    }));
-    st.live_shell_items
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(raw as usize);
-    // SAFETY: `ppv` validated writable above.
-    unsafe { ptr::write_unaligned(ppv, raw.cast()) };
-    S_OK
+    unsafe { alloc_shell_item_com(Cow::Borrowed(path), &req_iid, ppv) }
 });
 
 // ---- 3. iphlpapi.dll Sandboxed ICMP Exports ----

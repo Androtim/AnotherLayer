@@ -8827,7 +8827,10 @@ unsafe extern "win64" fn hle_find_close(h_find: *mut c_void) -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&(h_find as usize as u64))
         .is_some();
-    i32::from(removed)
+    if removed {
+        return 1;
+    }
+    i32::from(al_hle::win64_os_ext::cli_batch14_ext::close_stream_find_handle(h_find))
 }
 
 unsafe extern "win64" fn hle_get_current_directory_w(len: u32, buf: *mut u16) -> u32 {
@@ -14642,6 +14645,110 @@ unsafe extern "win64" fn hle_crt_freopen_s(
     }
 }
 
+unsafe extern "win64" fn hle_crt_freopen(
+    filename: *const u8,
+    mode: *const u8,
+    old_stream: *mut c_void,
+) -> *mut c_void {
+    let mut new_stream: *mut c_void = ptr::null_mut();
+    let rc = hle_crt_freopen_s(&mut new_stream, filename, mode, old_stream);
+    if rc == 0 {
+        new_stream
+    } else {
+        ptr::null_mut()
+    }
+}
+
+static TMPNAM_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static TMPNAM_STATIC_BUF: Mutex<[u8; 260]> = Mutex::new([0u8; 260]);
+
+fn sandbox_temp_file_paths(env: Option<&LinuxExecEnv>) -> (String, PathBuf) {
+    let seq = TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = format!("al_tmp_{}_{}.tmp", std::process::id(), seq);
+    let temp_dir = guest_temp_dir_str(env);
+    let guest_path = format!("{}\\{fname}", temp_dir.trim_end_matches(['\\', '/']));
+    if let Some(e) = env {
+        let host = resolve_linux_path(e, &guest_path);
+        if host != std::path::Path::new(INVALID_GUEST_HOST_PATH) {
+            return (guest_path, host);
+        }
+    }
+    let fallback = std::env::temp_dir().join(&fname);
+    (fallback.to_string_lossy().into_owned(), fallback)
+}
+
+unsafe extern "win64" fn hle_crt_tmpfile() -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let (guest_path, host_path) = sandbox_temp_file_paths(Some(&env));
+    if let Some(parent) = host_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match open_crt_fd_by_path(&env, &guest_path, "w+bx") {
+        Ok(fd) => {
+            let _ = std::fs::remove_file(&host_path);
+            set_crt_errno(&env, 0);
+            alloc_crt_stream_for_fd(&env, fd)
+        }
+        Err(e) => {
+            set_crt_errno(&env, e);
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_crt_tmpnam(buf: *mut u8) -> *mut u8 {
+    let env = LinuxExecEnv::get_env();
+    let (candidate, _) = sandbox_temp_file_paths(env.as_deref());
+    let bytes = candidate.as_bytes();
+    if bytes.len() >= 260 {
+        if let Some(e) = env {
+            set_crt_errno(&e, 22);
+        }
+        return ptr::null_mut();
+    }
+    if !buf.is_null() && (buf as usize) >= 0x10000 {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        *buf.add(bytes.len()) = 0;
+        return buf;
+    }
+    let mut static_buf = TMPNAM_STATIC_BUF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    static_buf[..bytes.len()].copy_from_slice(bytes);
+    static_buf[bytes.len()] = 0;
+    static_buf.as_mut_ptr()
+}
+
+unsafe extern "win64" fn hle_crt_rename(oldname: *const u8, newname: *const u8) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    let (Some(old_s), Some(new_s)) = (read_cstr(oldname), read_cstr(newname)) else {
+        set_crt_errno(&env, 22);
+        return -1;
+    };
+    let old_host = resolve_linux_path(&env, &old_s);
+    let new_host = resolve_linux_path(&env, &new_s);
+    match std::fs::rename(&old_host, &new_host) {
+        Ok(()) => {
+            set_crt_errno(&env, 0);
+            0
+        }
+        Err(err) => {
+            let code = match err.kind() {
+                std::io::ErrorKind::NotFound => 2,
+                std::io::ErrorKind::PermissionDenied => 13,
+                std::io::ErrorKind::AlreadyExists => 17,
+                _ => 22,
+            };
+            set_crt_errno(&env, code);
+            -1
+        }
+    }
+}
+
 unsafe extern "win64" fn hle_crt_fdopen(fd: i32, _mode: *const u8) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
@@ -15773,6 +15880,57 @@ unsafe extern "win64" fn hle_crt_getenv(name: *const u8) -> *const u8 {
         Pin::new(bytes.into_boxed_slice())
     });
     entry.as_ptr()
+}
+
+unsafe extern "win64" fn hle_crt_getenv_s(
+    required_count: *mut usize,
+    buffer: *mut u8,
+    number_of_elements: usize,
+    varname: *const u8,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 22;
+    };
+    if !required_count.is_null() && (required_count as usize) >= 0x10000 {
+        *required_count = 0;
+    }
+    let Some(key) = read_cstr(varname) else {
+        if !buffer.is_null() && (buffer as usize) >= 0x10000 && number_of_elements > 0 {
+            *buffer = 0;
+        }
+        set_crt_errno(&env, 22);
+        return 22;
+    };
+    let val = env
+        .sys_services
+        .get_environment_variable(&key, false, &env.recorder)
+        .or_else(|| std::env::var(&key).ok());
+    let Some(v) = val else {
+        if !buffer.is_null() && (buffer as usize) >= 0x10000 && number_of_elements > 0 {
+            *buffer = 0;
+        }
+        set_crt_errno(&env, 0);
+        return 0;
+    };
+    let needed = v.len() + 1;
+    if !required_count.is_null() && (required_count as usize) >= 0x10000 {
+        *required_count = needed;
+    }
+    if buffer.is_null() && number_of_elements == 0 {
+        set_crt_errno(&env, 0);
+        return 0;
+    }
+    if buffer.is_null() || (buffer as usize) < 0x10000 || number_of_elements < needed {
+        if !buffer.is_null() && (buffer as usize) >= 0x10000 && number_of_elements > 0 {
+            *buffer = 0;
+        }
+        set_crt_errno(&env, 34); // ERANGE
+        return 34;
+    }
+    ptr::copy_nonoverlapping(v.as_bytes().as_ptr(), buffer, v.len());
+    *buffer.add(v.len()) = 0;
+    set_crt_errno(&env, 0);
+    0
 }
 
 unsafe extern "win64" fn hle_crt_beginthreadex(
@@ -18930,6 +19088,7 @@ pub(super) fn run_native_linux64(
             os_ext.cli_batch10_ext.reset();
             os_ext.cli_batch11_ext.reset();
             os_ext.cli_batch12_ext.reset();
+            os_ext.cli_batch14_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -18950,6 +19109,7 @@ pub(super) fn run_native_linux64(
     os_ext.cli_batch10_ext.reset();
     os_ext.cli_batch11_ext.reset();
     os_ext.cli_batch12_ext.reset();
+    os_ext.cli_batch14_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));

@@ -1172,6 +1172,10 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "ucrtbase.dll", "fopen") => hle_crt_fopen as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_wfopen") => hle_crt_wfopen as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "freopen_s") => hle_crt_freopen_s as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "freopen") => hle_crt_freopen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tmpfile") => hle_crt_tmpfile as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tmpnam") => hle_crt_tmpnam as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "rename") => hle_crt_rename as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_fdopen") => hle_crt_fdopen as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fclose") => hle_crt_fclose as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_fileno") => hle_crt_fileno as *const () as usize,
@@ -1217,16 +1221,23 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "ucrtbase.dll", "strtoul") => hle_crt_strtoul as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "strerror") => hle_crt_strerror as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "getenv") => hle_crt_getenv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "getenv_s") => hle_crt_getenv_s as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_beginthreadex") => {
             hle_crt_beginthreadex as *const () as usize
         }
         ("msvcrt.dll" | "ucrtbase.dll", "_endthreadex") => {
             hle_crt_endthreadex as *const () as usize
         }
-        ("msvcrt.dll" | "ucrtbase.dll", "_setjmp" | "__intrinsic_setjmp") => {
-            hle_crt_setjmp as *const () as usize
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
+            "_setjmp" | "__intrinsic_setjmp",
+        ) => hle_crt_setjmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "longjmp") => {
+            hle_crt_longjmp as *const () as usize
         }
-        ("msvcrt.dll" | "ucrtbase.dll", "longjmp") => hle_crt_longjmp as *const () as usize,
+        ("vcruntime140.dll" | "vcruntime140_1.dll", "__std_terminate") => {
+            hle_crt_abort as *const () as usize
+        }
         ("vcruntime140.dll" | "vcruntime140_1.dll", "__current_exception") => {
             hle_vcrt_current_exception as *const () as usize
         }
@@ -2738,4 +2749,27 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ntdll.dll", "strlen"),
     ("ntdll.dll", "wcslen"),
     ("ntdll.dll", "log"),
+    // Entry #176: cli_batch14_ext (croc, jql, fselect, websocat, minisign, yazi, bombardier, dive, ffuf, gobuster, hl, step, task, vegeta, vhs, viddy, xan, xq)
+    ("advapi32.dll", "GetSecurityDescriptorLength"),
+    ("kernel32.dll", "FindFirstStreamW"),
+    ("kernel32.dll", "FindNextStreamW"),
+    ("kernel32.dll", "GetProcessWorkingSetSizeEx"),
+    ("kernel32.dll", "SetProcessWorkingSetSizeEx"),
+    ("propsys.dll", "PropVariantToBSTR"),
+    ("shell32.dll", "SHCreateItemFromRelativeName"),
+    ("shell32.dll", "SHEmptyRecycleBinW"),
+    ("shell32.dll", "SHQueryRecycleBinW"),
+    ("crypt32.dll", "CryptAcquireCertificatePrivateKey"),
+    ("vcruntime140.dll", "__std_terminate"),
+    ("vcruntime140.dll", "__intrinsic_setjmp"),
+    ("vcruntime140.dll", "longjmp"),
+    ("ucrtbase.dll", "isgraph"),
+    ("ucrtbase.dll", "_popen"),
+    ("ucrtbase.dll", "_pclose"),
+    ("ucrtbase.dll", "system"),
+    ("ucrtbase.dll", "freopen"),
+    ("ucrtbase.dll", "getenv_s"),
+    ("ucrtbase.dll", "tmpfile"),
+    ("ucrtbase.dll", "tmpnam"),
+    ("ucrtbase.dll", "rename"),
 ];
