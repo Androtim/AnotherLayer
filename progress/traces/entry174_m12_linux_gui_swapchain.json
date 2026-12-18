@@ -1,0 +1,93 @@
+{
+  "entry": 174,
+  "date": "2026-12-18",
+  "milestone": "M12",
+  "issue": 30,
+  "branch": "entry174-m12-linux-gui-swapchain",
+  "base_commit": "ee8fbd2",
+  "title": "Native Linux Win64 GUI Vulkan 1.4 Swapchain Hardening & WSI Fallback",
+  "summary": "Audited and hardened the native Linux Win64 CreateWindowExW -> IDXGIFactory::CreateSwapChainForHwnd -> al-rhi Wayland/X11/headless Vulkan 1.4 swapchain path. Wired AL_HEADLESS=1 enforcement, secondary WSI backend fallback (Wayland <-> XCB -> Headless) on surface or initial swapchain failure, VK_SUBOPTIMAL_KHR acquire/present recreation handling, SetWindowTextW dynamic title sync, guest SW_MINIMIZE 0x0 extent propagation, WM_CLOSE dedup to avoid message-queue flooding, clean Wayland proxy teardown (including wl_compositor, wl_registry, and pre-v3/v5 wl_seat fallback), AL_SAVE_REF_PNG capture support in d3d12_com.rs, and POSTED_QUIT/WM_DESTROY precedence fixes so guest PostQuitMessage(exit_code) propagates cleanly to PeekMessageW/GetMessageW.",
+  "changes": [
+    {
+      "area": "crates/al-rhi/src/wsi.rs",
+      "description": "Added is_headless_env_forced() for AL_HEADLESS (1/true/yes/on) and wired it into detect_host_session_hint() via testable detect_host_session_hint_with()."
+    },
+    {
+      "area": "crates/al-rhi/src/wsi_presenter.rs",
+      "description": "Enforced AL_HEADLESS=1 across WaylandWindow, XcbWindow, and try_open_with_escape_policy; added try_open_fallback_window so failed primary surface/swapchain setup falls back across Wayland <-> XCB before clean headless fallback; deduplicated VirtualHwndBridgeWindow CloseRequested forwarding; propagated guest SW_MINIMIZE 0x0 extents and dynamic SetWindowTextW titles; fixed VK_SUBOPTIMAL_KHR acquire/present swapchain recreation; added wl_proxy_destroy teardown for wl_compositor, wl_registry, and older wl_seat interfaces; dropped native_win only after vkDestroySurfaceKHR."
+    },
+    {
+      "area": "crates/al-hle/src/d3d12_com.rs",
+      "description": "Added AL_SAVE_REF_PNG path parsing (ignoring boolean toggles) and RGBA8 PNG capture/flush on first present, DxgiSwapChain3 release, and D3D12ComBridge drop."
+    },
+    {
+      "area": "crates/al-runtime/src/linux64_exec.rs, crates/al-runtime/src/linux64_exec/wsi_swapchain_tests.rs",
+      "description": "Cleared thread-local POSTED_QUIT on guest entry/exit, prevented synthetic WM_DESTROY/WM_QUIT(0) from shadowing guest PostQuitMessage(exit_code) in hle_destroy_window when wndproc != 0, and added linux_create_window_dxgi_swapchain_resize_minimize_and_wm_quit_lifecycle unit test."
+    }
+  ],
+  "wsl_ubuntu_verification": {
+    "environment": "WSLg (WAYLAND_DISPLAY=wayland-0, DISPLAY=:0), llvmpipe (LLVM 21.1.8, Vulkan 1.4.335), libwayland-client.so.0 + libxcb.so.1 via dlopen",
+    "link_time_deps_check": "ldd al-run: 0 link-time libwayland/libxcb/libX11 dependencies",
+    "al_gpu_probe_wsi_probe": {
+      "passed": true,
+      "rows_lost": 0,
+      "platform": "wayland",
+      "headless_fallback_ok": true
+    },
+    "workloads": {
+      "d3d12_dynamic_indexing_wayland": {
+        "wsi_platform": "LinuxWayland",
+        "is_headless_fallback": false,
+        "resolution": "1280x720",
+        "present_mode": "Mailbox",
+        "presented": 3,
+        "blits": 3,
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "live_com_leaked": 0,
+        "non_black_pixels": 921583,
+        "sha256": "220c462e00888ef516022ce5ee9fde19113cc6883e3022a0cf4569a0641cdfd2"
+      },
+      "d3d12_fullscreen_x11_fallback": {
+        "env": "WAYLAND_DISPLAY=",
+        "wsi_platform": "LinuxXcb",
+        "is_headless_fallback": false,
+        "resolution": "1280x720",
+        "present_mode": "Mailbox",
+        "presented": 3,
+        "blits": 3,
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "live_com_leaked": 0,
+        "non_black_pixels": 921600,
+        "sha256": "469667f0d41125f152b55f796fb3ea31c181aea009c8320e4b6601bd5b7c714c"
+      },
+      "d3d12_nbody_gravity_al_headless": {
+        "env": "AL_HEADLESS=1",
+        "wsi_platform": "Headless",
+        "is_headless_fallback": true,
+        "resolution": "1280x720",
+        "present_mode": "Fifo",
+        "presented": 3,
+        "blits": 3,
+        "exit_code": 0,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "live_com_leaked": 0,
+        "non_black_pixels": 921600,
+        "sha256": "032621d3860f3d19d4fec45b6ef89906a2f4b19def1363571395edcf17964533"
+      },
+      "d3d12_dynamic_indexing_al_save_ref_png": {
+        "env": "AL_SAVE_REF_PNG",
+        "wsi_platform": "LinuxWayland",
+        "exit_code": 0,
+        "live_com_leaked": 0,
+        "png_bytes": 611364,
+        "matches_capture_sha256": true
+      }
+    },
+    "note_bare_metal_linux_desktop": "WSL uses WSLg Wayland/XWayland + llvmpipe; bare-metal AMD RADV / NVIDIA Linux desktop Wayland/X11 interactive validation can be requested from @arthurvanl or @Duty188 on Issue #30."
+  }
+}

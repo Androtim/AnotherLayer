@@ -24,7 +24,7 @@ use al_rhi::d3d12_vk_exec::{
 };
 use al_rhi::d3d12_vk_exec::{D3d12ExecRtAabbGeomSpec, D3d12ExecRtGeomSpec};
 use al_rhi::{
-    build_m4_3d_texture_rgba8, compile_shader_container_to_spirv,
+    build_m4_3d_texture_rgba8, compile_shader_container_to_spirv, encode_png_rgba8,
     execute_d3d12_translated_command_list, query_external_hwnd_client_extent,
     reference_3d_scene_with_clear_and_mesh_rgba8, validate_and_lower_command_list,
     AdaptiveBudgetConfig, AdaptiveVramController, CapturedSwapchainRgba8, D3d12ExecBoundSlot,
@@ -52,6 +52,7 @@ use al_shader::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1681,6 +1682,9 @@ impl Drop for GuestComObject {
                 _ => {}
             }
         }
+        if dropped_vk_sc_id.is_some() {
+            self.bridge.flush_ref_png_capture();
+        }
         if dropped_vk_sc_id.is_some()
             || !dropped_vk_res_ids.is_empty()
             || dropped_vk_heap_id.is_some()
@@ -2368,6 +2372,7 @@ pub struct D3D12ComBridge {
     capture_from_present: Mutex<Option<u64>>,
     auto_close_after_presents: Mutex<Option<u64>>,
     last_present_capture: Mutex<Option<CapturedSwapchainRgba8>>,
+    ref_png_capture: Mutex<Option<(PathBuf, CapturedSwapchainRgba8)>>,
     last_swapchain_metrics: Mutex<Option<LiveSwapchainMetrics>>,
     pub(crate) recorder: FlightRecorder,
     live_com_objects: AtomicU64,
@@ -2393,6 +2398,12 @@ impl std::fmt::Debug for D3D12ComBridge {
                 &self.total_com_released.load(Ordering::Relaxed),
             )
             .finish()
+    }
+}
+
+impl Drop for D3D12ComBridge {
+    fn drop(&mut self) {
+        self.flush_ref_png_capture();
     }
 }
 
@@ -2424,6 +2435,7 @@ impl D3D12ComBridge {
             capture_from_present: Mutex::new(None),
             auto_close_after_presents: Mutex::new(None),
             last_present_capture: Mutex::new(None),
+            ref_png_capture: Mutex::new(None),
             last_swapchain_metrics: Mutex::new(None),
             recorder,
             live_com_objects: AtomicU64::new(0),
@@ -2938,6 +2950,23 @@ impl D3D12ComBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    fn flush_ref_png_capture(&self) {
+        let pending = self
+            .ref_png_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((path, (rgba, w, h))) = pending {
+            if let Err(err) = write_rgba8_png_file(&path, &rgba, w, h) {
+                self.recorder.record_runtime_error(
+                    false,
+                    "hle::d3d12_com",
+                    &format!("AL_SAVE_REF_PNG write failed: {err}"),
+                );
+            }
+        }
     }
 
     /// Latest live Vulkan swapchain metrics updated during `CreateSwapChain`/`Present`/`ResizeBuffers`.
@@ -9287,7 +9316,9 @@ unsafe fn dxgi_swapchain_present_impl(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some_and(|min_p| global_present_idx == 1 || global_present_idx >= min_p);
-    let want_capture = want_next || want_from;
+    let env_save_png = save_ref_png_path_from_env();
+    let want_explicit_capture = want_next || want_from;
+    let want_capture = want_explicit_capture || env_save_png.is_some();
 
     // Wait for prior Direct queue submissions outside `vk_exec.lock()` so a concurrent
     // async-compute thread calling `CommandQueue::Signal` cannot deadlock on `vk_exec.lock()`.
@@ -9310,10 +9341,41 @@ unsafe fn dxgi_swapchain_present_impl(
     match live_res {
         Some(Ok((outcome, cap, metrics))) => {
             if let Some(pixels) = cap {
-                *obj.bridge
-                    .last_present_capture
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pixels);
+                if let Some(ref_path) = env_save_png {
+                    if want_explicit_capture {
+                        *obj.bridge
+                            .last_present_capture
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(pixels.clone());
+                    }
+                    if global_present_idx == 1 {
+                        if let Err(err) =
+                            write_rgba8_png_file(&ref_path, &pixels.0, pixels.1, pixels.2)
+                        {
+                            obj.bridge.recorder.record_runtime_error(
+                                false,
+                                "hle::d3d12_com",
+                                &format!("AL_SAVE_REF_PNG write failed: {err}"),
+                            );
+                        }
+                        *obj.bridge
+                            .ref_png_capture
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    } else {
+                        *obj.bridge
+                            .ref_png_capture
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some((ref_path, pixels));
+                    }
+                } else if want_explicit_capture {
+                    *obj.bridge
+                        .last_present_capture
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pixels);
+                }
             }
             if metrics.is_minimized || outcome == SwapchainPresentOutcome::Minimized {
                 let mut st = obj
@@ -9966,6 +10028,42 @@ unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
     {
         stored as usize as *mut c_void
     }
+}
+
+fn parse_save_ref_png_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn save_ref_png_path_from_env() -> Option<PathBuf> {
+    std::env::var("AL_SAVE_REF_PNG")
+        .ok()
+        .as_deref()
+        .and_then(parse_save_ref_png_path)
+}
+
+fn write_rgba8_png_file(path: &Path, rgba: &[u8], w: u32, h: u32) -> std::io::Result<()> {
+    let mut opaque = rgba.to_vec();
+    for px in opaque.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let png = encode_png_rgba8(&opaque, w, h);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, png)
 }
 
 fn post_wm_close_to_hwnd(hwnd_u64: u64) {
@@ -25906,5 +26004,32 @@ mod tests {
             assert_eq!(f_rel(dev), 0);
         }
         assert_eq!(bridge.stats().live_com_objects, 0);
+    }
+
+    #[test]
+    fn save_ref_png_path_parser_accepts_paths_and_ignores_booleans() {
+        assert_eq!(parse_save_ref_png_path(""), None);
+        assert_eq!(parse_save_ref_png_path("   "), None);
+        assert_eq!(parse_save_ref_png_path("0"), None);
+        assert_eq!(parse_save_ref_png_path("1"), None);
+        assert_eq!(parse_save_ref_png_path("true"), None);
+        assert_eq!(parse_save_ref_png_path("FALSE"), None);
+        assert_eq!(
+            parse_save_ref_png_path("/tmp/entry174_ref.png"),
+            Some(PathBuf::from("/tmp/entry174_ref.png"))
+        );
+    }
+
+    #[test]
+    fn write_rgba8_png_file_forces_opaque_alpha_and_writes_png_header() {
+        let out = std::env::temp_dir().join(format!(
+            "al_entry174_ref_png_test_{}.png",
+            std::process::id()
+        ));
+        let pixels = [255u8, 64, 32, 0, 16, 128, 240, 12];
+        write_rgba8_png_file(&out, &pixels, 2, 1).expect("write png");
+        let bytes = std::fs::read(&out).expect("read png");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let _ = std::fs::remove_file(out);
     }
 }

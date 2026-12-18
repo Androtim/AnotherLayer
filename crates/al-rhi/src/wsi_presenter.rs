@@ -767,6 +767,8 @@ trait NativeOsWindow {
     fn client_extent(&self) -> (u32, u32);
     fn poll_events(&mut self) -> WindowEventSnapshot;
     #[cfg(target_os = "linux")]
+    fn set_title(&mut self, _title: &str) {}
+    #[cfg(target_os = "linux")]
     fn take_key_events(&mut self) -> Vec<KeyUpdate> {
         Vec::new()
     }
@@ -1318,6 +1320,16 @@ mod os_window {
         ExternalWin32Window::try_attach(hwnd_u64).map(|w| w.client_extent())
     }
 
+    pub(super) fn try_open_fallback_window(
+        _vk_dev: &VulkanDevice,
+        _target: &SwapchainSurfaceTarget,
+        _width: u32,
+        _height: u32,
+        _failed_platform: WsiPlatform,
+    ) -> Option<Box<dyn NativeOsWindow>> {
+        None
+    }
+
     pub(super) fn try_open_native_window(
         vk_dev: &VulkanDevice,
         title: &str,
@@ -1568,6 +1580,7 @@ mod os_window {
 
     struct LinuxVirtualHwndEntry {
         title: String,
+        title_dirty: bool,
         width: u32,
         height: u32,
         allow_live_window: bool,
@@ -1597,6 +1610,7 @@ mod os_window {
             hwnd,
             LinuxVirtualHwndEntry {
                 title: title.to_owned(),
+                title_dirty: false,
                 width: width.max(1),
                 height: height.max(1),
                 allow_live_window,
@@ -1619,7 +1633,23 @@ mod os_window {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&hwnd) {
-            entry.title = title.to_owned();
+            if entry.title != title {
+                entry.title = title.to_owned();
+                entry.title_dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn take_virtual_hwnd_title_if_dirty(hwnd: u64) -> Option<String> {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.get_mut(&hwnd)?;
+        if entry.title_dirty {
+            entry.title_dirty = false;
+            Some(entry.title.clone())
+        } else {
+            None
         }
     }
 
@@ -1906,6 +1936,9 @@ mod os_window {
             height: u32,
             close_on_escape: bool,
         ) -> Option<Self> {
+            if crate::wsi::is_headless_env_forced() {
+                return None;
+            }
             let display_set = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
             if !display_set {
                 return None;
@@ -2075,6 +2108,26 @@ mod os_window {
                 should_close: self.should_close,
                 resized_to,
                 minimized: self.width == 0 || self.height == 0,
+            }
+        }
+
+        fn set_title(&mut self, title: &str) {
+            if !self.conn.is_null() {
+                if let Ok(title_cs) = CString::new(title) {
+                    unsafe {
+                        let _ = (self.fns.change_property)(
+                            self.conn,
+                            XCB_PROP_MODE_REPLACE,
+                            self.window,
+                            XCB_ATOM_WM_NAME,
+                            XCB_ATOM_STRING,
+                            8,
+                            title.len() as u32,
+                            title_cs.as_ptr().cast(),
+                        );
+                        let _ = (self.fns.flush)(self.conn);
+                    }
+                }
             }
         }
 
@@ -2253,6 +2306,7 @@ mod os_window {
     type FnWlDisplayCancelRead = unsafe extern "C" fn(*mut c_void);
     type FnWlProxyAddListener =
         unsafe extern "C" fn(*mut c_void, *const *const c_void, *mut c_void) -> i32;
+    type FnWlProxyDestroy = unsafe extern "C" fn(*mut c_void);
     type FnWlProxyMarshalArrayFlags = unsafe extern "C" fn(
         *mut c_void,
         u32,
@@ -2274,6 +2328,7 @@ mod os_window {
         display_read_events: FnWlDisplayReadEvents,
         display_cancel_read: FnWlDisplayCancelRead,
         proxy_add_listener: FnWlProxyAddListener,
+        proxy_destroy: FnWlProxyDestroy,
         proxy_marshal_array_flags: FnWlProxyMarshalArrayFlags,
         wl_registry_interface: *const WlInterface,
         wl_compositor_interface: *const WlInterface,
@@ -2307,6 +2362,7 @@ mod os_window {
                         display_read_events: dl_sym(lib, c"wl_display_read_events")?,
                         display_cancel_read: dl_sym(lib, c"wl_display_cancel_read")?,
                         proxy_add_listener: dl_sym(lib, c"wl_proxy_add_listener")?,
+                        proxy_destroy: dl_sym(lib, c"wl_proxy_destroy")?,
                         proxy_marshal_array_flags: dl_sym(lib, c"wl_proxy_marshal_array_flags")?,
                         wl_registry_interface: iface_ptr(c"wl_registry_interface")?,
                         wl_compositor_interface: iface_ptr(c"wl_compositor_interface")?,
@@ -3091,6 +3147,9 @@ mod os_window {
             height: u32,
             close_on_escape: bool,
         ) -> Option<Self> {
+            if crate::wsi::is_headless_env_forced() {
+                return None;
+            }
             let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
             if !has_wayland {
                 return None;
@@ -3291,19 +3350,42 @@ mod os_window {
                 destroy(&mut self.xdg_toplevel, 0, self.state.xdg_wm_base_ver);
                 destroy(&mut self.xdg_surface, 0, self.state.xdg_wm_base_ver);
                 destroy(&mut self.surface, 0, 4);
-                if !self.state.pointer.is_null() && self.state.seat_ver >= 3 {
-                    // wl_pointer.release is opcode 1; opcode 0 is set_cursor.
-                    destroy(&mut self.state.pointer, 1, self.state.seat_ver);
+                if !self.state.pointer.is_null() {
+                    if self.state.seat_ver >= 3 {
+                        // wl_pointer.release is opcode 1; opcode 0 is set_cursor.
+                        destroy(&mut self.state.pointer, 1, self.state.seat_ver);
+                    } else {
+                        (self.state.fns.proxy_destroy)(self.state.pointer);
+                        self.state.pointer = ptr::null_mut();
+                    }
                 }
-                if !self.state.keyboard.is_null() && self.state.seat_ver >= 3 {
-                    destroy(&mut self.state.keyboard, 0, self.state.seat_ver);
+                if !self.state.keyboard.is_null() {
+                    if self.state.seat_ver >= 3 {
+                        destroy(&mut self.state.keyboard, 0, self.state.seat_ver);
+                    } else {
+                        (self.state.fns.proxy_destroy)(self.state.keyboard);
+                        self.state.keyboard = ptr::null_mut();
+                    }
                 }
-                if !self.state.seat.is_null() && self.state.seat_ver >= 5 {
-                    // wl_seat.release is opcode 3; opcode 0 is get_pointer.
-                    // Spec: https://wayland.app/protocols/wayland#wl_seat:request:release
-                    destroy(&mut self.state.seat, 3, self.state.seat_ver);
+                if !self.state.seat.is_null() {
+                    if self.state.seat_ver >= 5 {
+                        // wl_seat.release is opcode 3; opcode 0 is get_pointer.
+                        // Spec: https://wayland.app/protocols/wayland#wl_seat:request:release
+                        destroy(&mut self.state.seat, 3, self.state.seat_ver);
+                    } else {
+                        (self.state.fns.proxy_destroy)(self.state.seat);
+                        self.state.seat = ptr::null_mut();
+                    }
                 }
                 destroy(&mut self.state.xdg_wm_base, 0, self.state.xdg_wm_base_ver);
+                if !self.state.compositor.is_null() {
+                    (self.state.fns.proxy_destroy)(self.state.compositor);
+                    self.state.compositor = ptr::null_mut();
+                }
+                if !self.state.registry.is_null() {
+                    (self.state.fns.proxy_destroy)(self.state.registry);
+                    self.state.registry = ptr::null_mut();
+                }
                 if !self.display.is_null() {
                     let _ = (self.state.fns.display_flush)(self.display);
                     (self.state.fns.display_disconnect)(self.display);
@@ -3351,6 +3433,27 @@ mod os_window {
                 should_close: self.state.should_close || self.state.keys.should_close,
                 resized_to,
                 minimized: self.state.width == 0 || self.state.height == 0,
+            }
+        }
+
+        fn set_title(&mut self, title: &str) {
+            if !self.xdg_toplevel.is_null() && !self.display.is_null() {
+                if let Ok(title_cs) = CString::new(title) {
+                    unsafe {
+                        let mut t_args = [WlArgument {
+                            s: title_cs.as_ptr().cast(),
+                        }];
+                        let _ = (self.state.fns.proxy_marshal_array_flags)(
+                            self.xdg_toplevel,
+                            2,
+                            ptr::null(),
+                            self.state.xdg_wm_base_ver,
+                            0,
+                            t_args.as_mut_ptr(),
+                        );
+                        let _ = (self.state.fns.display_flush)(self.display);
+                    }
+                }
             }
         }
 
@@ -3408,6 +3511,7 @@ mod os_window {
     struct VirtualHwndBridgeWindow {
         hwnd: u64,
         inner: Box<dyn NativeOsWindow>,
+        close_forwarded: bool,
     }
 
     impl NativeOsWindow for VirtualHwndBridgeWindow {
@@ -3416,10 +3520,16 @@ mod os_window {
         }
 
         fn client_extent(&self) -> (u32, u32) {
+            if query_win32_client_extent(self.hwnd) == Some((0, 0)) {
+                return (0, 0);
+            }
             self.inner.client_extent()
         }
 
         fn poll_events(&mut self) -> WindowEventSnapshot {
+            if let Some(new_title) = take_virtual_hwnd_title_if_dirty(self.hwnd) {
+                self.inner.set_title(&new_title);
+            }
             let ev = self.inner.poll_events();
             let keys = self.inner.take_key_events();
             let mouse = self.inner.take_mouse_events();
@@ -3433,8 +3543,12 @@ mod os_window {
                         push_virtual_hwnd_events(self.hwnd, keys, None, false);
                     }
                 });
-            if ev.resized_to.is_some() || ev.should_close {
-                push_virtual_hwnd_events(self.hwnd, &[], ev.resized_to, ev.should_close);
+            let new_close = ev.should_close && !self.close_forwarded;
+            if new_close {
+                self.close_forwarded = true;
+            }
+            if ev.resized_to.is_some() || new_close {
+                push_virtual_hwnd_events(self.hwnd, &[], ev.resized_to, new_close);
             }
             ev
         }
@@ -3455,7 +3569,7 @@ mod os_window {
         height: u32,
         close_on_escape: bool,
     ) -> Option<Box<dyn NativeOsWindow>> {
-        if !vk_dev.swapchain_extension_enabled() {
+        if crate::wsi::is_headless_env_forced() || !vk_dev.swapchain_extension_enabled() {
             return None;
         }
         let exts = vk_dev.enabled_instance_extensions();
@@ -3488,6 +3602,31 @@ mod os_window {
         None
     }
 
+    fn try_open_secondary_backend(
+        vk_dev: &VulkanDevice,
+        title: &str,
+        width: u32,
+        height: u32,
+        close_on_escape: bool,
+        failed_platform: WsiPlatform,
+    ) -> Option<Box<dyn NativeOsWindow>> {
+        if crate::wsi::is_headless_env_forced() || !vk_dev.swapchain_extension_enabled() {
+            return None;
+        }
+        let exts = vk_dev.enabled_instance_extensions();
+        match failed_platform {
+            WsiPlatform::LinuxWayland if exts.iter().any(|e| e == "VK_KHR_xcb_surface") => {
+                XcbWindow::try_open(title, width, height, close_on_escape)
+                    .map(|w| Box::new(w) as Box<dyn NativeOsWindow>)
+            }
+            WsiPlatform::LinuxXcb if exts.iter().any(|e| e == "VK_KHR_wayland_surface") => {
+                WaylandWindow::try_open(title, width, height, close_on_escape)
+                    .map(|w| Box::new(w) as Box<dyn NativeOsWindow>)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn attach_external_hwnd(
         vk_dev: &VulkanDevice,
         hwnd_u64: u64,
@@ -3511,7 +3650,52 @@ mod os_window {
         Some(Box::new(VirtualHwndBridgeWindow {
             hwnd: hwnd_u64,
             inner,
+            close_forwarded: false,
         }))
+    }
+
+    pub(super) fn try_open_fallback_window(
+        vk_dev: &VulkanDevice,
+        target: &SwapchainSurfaceTarget,
+        width: u32,
+        height: u32,
+        failed_platform: WsiPlatform,
+    ) -> Option<Box<dyn NativeOsWindow>> {
+        match target {
+            SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd_u64) => {
+                let (title, w, h, allow_live_window) = {
+                    let map = virtual_hwnds()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let entry = map.get(hwnd_u64)?;
+                    (
+                        entry.title.clone(),
+                        entry.width,
+                        entry.height,
+                        entry.allow_live_window,
+                    )
+                };
+                if !allow_live_window {
+                    return None;
+                }
+                let inner =
+                    try_open_secondary_backend(vk_dev, &title, w, h, false, failed_platform)?;
+                Some(Box::new(VirtualHwndBridgeWindow {
+                    hwnd: *hwnd_u64,
+                    inner,
+                    close_forwarded: false,
+                }))
+            }
+            SwapchainSurfaceTarget::ManagedOsOrHeadless {
+                title,
+                force_headless,
+            } => {
+                if *force_headless {
+                    return None;
+                }
+                try_open_secondary_backend(vk_dev, title, width, height, true, failed_platform)
+            }
+        }
     }
 
     pub(super) fn query_win32_client_extent(hwnd_u64: u64) -> Option<(u32, u32)> {
@@ -3545,6 +3729,16 @@ mod os_window {
     }
 
     pub(super) fn query_win32_client_extent(_hwnd_u64: u64) -> Option<(u32, u32)> {
+        None
+    }
+
+    pub(super) fn try_open_fallback_window(
+        _vk_dev: &VulkanDevice,
+        _target: &SwapchainSurfaceTarget,
+        _width: u32,
+        _height: u32,
+        _failed_platform: WsiPlatform,
+    ) -> Option<Box<dyn NativeOsWindow>> {
         None
     }
 
@@ -6707,11 +6901,16 @@ impl LiveVkSwapchain {
         let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
         let mut surface_fns: Option<WsiSurfaceFns> = None;
         let mut sc_fns: Option<SwapchainFns> = None;
+        let mut active_sc: Option<ActiveSwapchain> = None;
 
-        if let Some(ref win) = native_win {
-            match win.create_vk_surface(vk_dev) {
-                Ok(surf) => {
-                    let sfns = unsafe { WsiSurfaceFns::load(vk_dev) }?;
+        for _ in 0..2 {
+            let Some(ref win) = native_win else {
+                break;
+            };
+            let failed_platform = win.platform();
+            let mut created_ok = false;
+            if let Ok(surf) = win.create_vk_surface(vk_dev) {
+                if let Ok(sfns) = unsafe { WsiSurfaceFns::load(vk_dev) } {
                     let mut supported: u32 = VK_FALSE;
                     let sup_res = unsafe {
                         (sfns.get_surface_support)(
@@ -6721,22 +6920,56 @@ impl LiveVkSwapchain {
                             &mut supported,
                         )
                     };
+                    let mut sc_ok = false;
                     if sup_res == VK_SUCCESS && supported == VK_TRUE {
-                        surface = surf;
+                        if let Ok(sc_api) = unsafe { SwapchainFns::load(vk_dev) } {
+                            let (cand_w, cand_h) = win.client_extent();
+                            let (cand_w, cand_h) = if cand_w > 0 && cand_h > 0 {
+                                (cand_w, cand_h)
+                            } else {
+                                (init_w, init_h)
+                            };
+                            if let Ok(sc) = create_or_recreate_swapchain(
+                                vk_dev,
+                                &sfns,
+                                &sc_api,
+                                surf,
+                                cand_w,
+                                cand_h,
+                                cfg.preferred_present_mode,
+                                None,
+                            ) {
+                                surface = surf;
+                                sc_fns = Some(sc_api);
+                                active_sc = Some(sc);
+                                sc_ok = true;
+                            }
+                        }
+                    }
+                    if sc_ok {
                         surface_fns = Some(sfns);
-                        sc_fns = Some(unsafe { SwapchainFns::load(vk_dev) }?);
+                        created_ok = true;
                     } else {
                         unsafe { (sfns.destroy_surface)(vk_dev.vk_instance(), surf, ptr::null()) };
-                        native_win = None;
                     }
                 }
-                Err(_) => {
-                    native_win = None;
-                }
             }
+            if created_ok {
+                break;
+            }
+            native_win = os_window::try_open_fallback_window(
+                vk_dev,
+                &cfg.target,
+                init_w,
+                init_h,
+                failed_platform,
+            );
         }
 
-        let is_headless_fallback = native_win.is_none();
+        let is_headless_fallback = active_sc.is_none();
+        if is_headless_fallback {
+            native_win = None;
+        }
         let wsi_platform = native_win
             .as_ref()
             .map_or(WsiPlatform::Headless, |w| w.platform());
@@ -6746,23 +6979,6 @@ impl LiveVkSwapchain {
             .map(|w| w.client_extent())
             .filter(|&(w, h)| w > 0 && h > 0)
             .unwrap_or((init_w, init_h));
-
-        let active_sc = if !is_headless_fallback {
-            let sfns = surface_fns.as_ref().expect("surface fns");
-            let sc_api = sc_fns.as_ref().expect("swapchain fns");
-            Some(create_or_recreate_swapchain(
-                vk_dev,
-                sfns,
-                sc_api,
-                surface,
-                eff_w,
-                eff_h,
-                cfg.preferred_present_mode,
-                None,
-            )?)
-        } else {
-            None
-        };
 
         let (headless_image, headless_mem, headless_view, headless_extent) = if is_headless_fallback
         {
@@ -7808,9 +8024,9 @@ impl LiveVkSwapchain {
                 recreated = true;
                 continue;
             }
-            if acq_res == VK_SUBOPTIMAL_KHR {
+            let acq_suboptimal = acq_res == VK_SUBOPTIMAL_KHR;
+            if acq_suboptimal {
                 self.out_of_date_or_suboptimal_count += 1;
-                recreated = true;
             } else if acq_res != VK_SUCCESS {
                 return Err(AlError::new(
                     ErrorKind::BackendFailure,
@@ -7947,8 +8163,11 @@ impl LiveVkSwapchain {
                 p_results: ptr::null_mut(),
             };
             let pres = unsafe { present_fn(vk_dev.graphics_queue(), &present_info) };
-            if matches!(pres, VK_ERROR_OUT_OF_DATE_KHR | VK_SUBOPTIMAL_KHR) {
+            let pres_needs_recreate = matches!(pres, VK_ERROR_OUT_OF_DATE_KHR | VK_SUBOPTIMAL_KHR);
+            if pres_needs_recreate {
                 self.out_of_date_or_suboptimal_count += 1;
+            }
+            if pres_needs_recreate || acq_suboptimal {
                 let (cw, ch) = self
                     .native_win
                     .as_ref()
@@ -8076,6 +8295,8 @@ impl LiveVkSwapchain {
             }
             self.surface = VK_NULL_HANDLE;
         }
+        // Destroy native display/window handles only after vkDestroySurfaceKHR completes.
+        self.native_win = None;
     }
 
     pub fn destroy(&mut self) {
@@ -8396,6 +8617,80 @@ mod tests {
         assert_eq!(m.zero_extent_resize_survivals, 1);
         assert_eq!(m.frames_presented, 2);
         assert_eq!(m.swapchain_recreate_count, 1);
+        live.destroy();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_virtual_hwnd_lifecycle_minimizes_syncs_title_and_dedups_close() {
+        let hwnd = 0xff00_574c_9001;
+        register_linux_virtual_hwnd(hwnd, "Initial Title", 640, 360, true);
+        assert_eq!(query_external_hwnd_client_extent(hwnd), Some((640, 360)));
+
+        update_linux_virtual_hwnd_title(hwnd, "Updated Title");
+        assert_eq!(
+            os_window::take_virtual_hwnd_title_if_dirty(hwnd),
+            Some("Updated Title".to_owned())
+        );
+        assert_eq!(os_window::take_virtual_hwnd_title_if_dirty(hwnd), None);
+
+        update_linux_virtual_hwnd_extent(hwnd, 0, 0);
+        assert_eq!(query_external_hwnd_client_extent(hwnd), Some((0, 0)));
+
+        post_close_to_linux_virtual_hwnd(hwnd);
+        let evs = drain_linux_virtual_hwnd_events(hwnd);
+        assert_eq!(evs, vec![VirtualWindowEvent::CloseRequested]);
+        assert!(drain_linux_virtual_hwnd_events(hwnd).is_empty());
+
+        unregister_linux_virtual_hwnd(hwnd);
+        assert_eq!(query_external_hwnd_client_extent(hwnd), None);
+    }
+
+    #[test]
+    fn live_vk_swapchain_external_hwnd_falls_back_cleanly_to_headless() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let synthetic_hwnd = 0xDEAD_BEEF_1740;
+        let mut live = LiveVkSwapchain::create(
+            &vk_dev,
+            &LiveSwapchainConfig {
+                target: SwapchainSurfaceTarget::ExternalWin32Hwnd(synthetic_hwnd),
+                width: 192,
+                height: 108,
+                buffer_count: 3,
+                preferred_present_mode: PresentMode::Fifo,
+            },
+        )
+        .expect("external synthetic hwnd falls back cleanly to headless");
+        let m0 = live.metrics();
+        assert_eq!(m0.wsi_platform, WsiPlatform::Headless);
+        assert!(m0.is_headless_fallback);
+        assert_eq!((m0.width, m0.height), (192, 108));
+
+        let (out0, cap0) = live
+            .present_vk_image(&vk_dev, None, true)
+            .expect("present headless external hwnd");
+        assert_eq!(out0, SwapchainPresentOutcome::Presented);
+        assert_eq!(cap0.as_ref().map(|c| (c.1, c.2)), Some((192, 108)));
+
+        assert!(!live.resize(&vk_dev, 0, 0).expect("0x0 minimize"));
+        assert_eq!(
+            live.present_vk_image(&vk_dev, None, false)
+                .expect("present while minimized")
+                .0,
+            SwapchainPresentOutcome::Minimized
+        );
+        assert!(live.resize(&vk_dev, 320, 180).expect("restore 320x180"));
+        assert_eq!(
+            live.present_vk_image(&vk_dev, None, true)
+                .expect("present after restore")
+                .1
+                .as_ref()
+                .map(|c| (c.1, c.2)),
+            Some((320, 180))
+        );
         live.destroy();
     }
 }

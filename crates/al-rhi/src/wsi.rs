@@ -144,26 +144,57 @@ pub fn negotiate_wsi_extensions(
     }
 }
 
-/// Detects the active OS desktop session hint from environment variables (`WAYLAND_DISPLAY`,
-/// `DISPLAY`, `XDG_SESSION_TYPE` on Linux, or `WindowsDesktop` on Windows).
+/// Returns `true` when `AL_HEADLESS` explicitly requests offscreen headless mode (`1`, `true`, `yes`, `on`).
 #[must_use]
-pub fn detect_host_session_hint() -> WsiSessionHint {
+pub fn is_headless_env_forced() -> bool {
+    std::env::var("AL_HEADLESS").is_ok_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
+    })
+}
+
+#[must_use]
+fn detect_host_session_hint_with(
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+    session_type: Option<&str>,
+    force_headless: bool,
+) -> WsiSessionHint {
+    if force_headless {
+        return WsiSessionHint::Headless;
+    }
     if cfg!(windows) {
         return WsiSessionHint::WindowsDesktop;
     }
-    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-    let session_type = std::env::var("XDG_SESSION_TYPE")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
+    let has_x11 = display.is_some_and(|v| !v.is_empty());
+    let session = session_type.unwrap_or_default().to_ascii_lowercase();
 
-    if session_type == "wayland" || has_wayland {
+    if session == "wayland" || has_wayland {
         WsiSessionHint::LinuxWaylandPreferred
-    } else if session_type == "x11" || has_x11 {
+    } else if session == "x11" || has_x11 {
         WsiSessionHint::LinuxXcbPreferred
     } else {
         WsiSessionHint::Headless
     }
+}
+
+/// Detects the active OS desktop session hint from environment variables (`AL_HEADLESS`,
+/// `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_SESSION_TYPE` on Linux, or `WindowsDesktop` on Windows).
+#[must_use]
+pub fn detect_host_session_hint() -> WsiSessionHint {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    detect_host_session_hint_with(
+        wayland.as_deref(),
+        display.as_deref(),
+        session_type.as_deref(),
+        is_headless_env_forced(),
+    )
 }
 
 /// Vendor / driver classification for alignment and budget-reporting quirks on Linux & Windows.
@@ -769,5 +800,27 @@ mod tests {
         let set = negotiate_wsi_extensions(&[], false, false, WsiSessionHint::Headless);
         assert_eq!(set.platform, WsiPlatform::Headless);
         assert!(set.instance_extensions.is_empty());
+    }
+
+    #[test]
+    fn al_headless_forces_headless_session_hint() {
+        assert_eq!(
+            detect_host_session_hint_with(Some("wayland-0"), Some(":0"), Some("wayland"), true),
+            WsiSessionHint::Headless
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                detect_host_session_hint_with(Some("wayland-0"), Some(":0"), None, false),
+                WsiSessionHint::LinuxWaylandPreferred
+            );
+            assert_eq!(
+                detect_host_session_hint_with(None, Some(":0"), None, false),
+                WsiSessionHint::LinuxXcbPreferred
+            );
+            assert_eq!(
+                detect_host_session_hint_with(None, None, None, false),
+                WsiSessionHint::Headless
+            );
+        }
     }
 }

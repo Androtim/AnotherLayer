@@ -178,6 +178,7 @@ struct ActiveGuestGuard(Arc<InputRuntime>);
 
 impl Drop for ActiveGuestGuard {
     fn drop(&mut self) {
+        POSTED_QUIT.with(|c| c.set(None));
         self.0.shutdown_output();
         let old = ACTIVE_ENV
             .lock()
@@ -11484,7 +11485,20 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
     al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
         .note_window_destroyed(h);
-    i32::from(env.windows.destroy_window(h, &env.recorder))
+    let destroyed = i32::from(env.windows.destroy_window(h, &env.recorder));
+    if wndproc != 0 {
+        // Avoid duplicate WM_DESTROY after synchronous delivery above, and let guest
+        // PostQuitMessage(code) take precedence over synthetic WM_QUIT(0).
+        let _ = env
+            .windows
+            .peek_message_a(h, WM_DESTROY, WM_DESTROY, PM_REMOVE, &env.recorder);
+        if POSTED_QUIT.with(Cell::get).is_some() {
+            let _ = env
+                .windows
+                .peek_message_a(h, WM_QUIT, WM_QUIT, PM_REMOVE, &env.recorder);
+        }
+    }
+    destroyed
 }
 
 unsafe extern "win64" fn hle_is_window(hwnd: *mut c_void) -> i32 {
@@ -18963,6 +18977,7 @@ pub(super) fn run_native_linux64(
         *active = Some(Arc::clone(&env));
     }
     let active_guest = ActiveGuestGuard(Arc::clone(&env.input_runtime));
+    POSTED_QUIT.with(|c| c.set(None));
     al_hle::win64_os_ext::crt_gdi_ext::set_runtime_crt_hooks(Some(&LINUX_CRT_HOOKS));
     let _crt_hooks_guard = LinuxCrtHooksGuard;
     al_hle::win64_os_ext::godot_batch3::set_runtime_hooks(Some(&LINUX_GODOT_BATCH3_HOOKS));
@@ -19383,6 +19398,10 @@ pub(super) fn run_native_linux64(
 #[cfg(test)]
 #[path = "linux64_exec/xinput_tests.rs"]
 mod xinput_tests;
+
+#[cfg(test)]
+#[path = "linux64_exec/wsi_swapchain_tests.rs"]
+mod wsi_swapchain_tests;
 
 #[cfg(test)]
 #[path = "linux64_exec/tests.rs"]
