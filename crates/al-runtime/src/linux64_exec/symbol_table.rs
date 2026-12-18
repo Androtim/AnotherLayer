@@ -2889,4 +2889,14 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "__stdio_common_vfwprintf"),
     // Entry #197: cli_batch19_ext (CLI Batch 19 -> 240+ live Linux tools)
     ("advapi32.dll", "RegSetKeyValueW"),
+    // Entry #201: cli_batch20_ext (CLI Batch 20 -> 275+ live Linux tools)
+    ("kernel32.dll", "lstrcmpA"),
+    ("kernel32.dll", "GetConsoleScreenBufferInfoEx"),
+    ("kernel32.dll", "OpenJobObjectW"),
+    ("ntdll.dll", "NtOpenProcess"),
+    ("netapi32.dll", "NetLocalGroupEnum"),
+    ("iphlpapi.dll", "GetIpForwardTable2"),
+    ("iphlpapi.dll", "GetExtendedTcpTable"),
+    ("iphlpapi.dll", "GetExtendedUdpTable"),
+    ("advapi32.dll", "CryptImportKey"),
 ];

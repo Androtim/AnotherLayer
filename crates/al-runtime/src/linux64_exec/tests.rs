@@ -7950,3 +7950,18 @@ fn entry197_xaudio2_and_x3daudio_hle_catalog_resolves_to_xaudio2_com() {
 fn entry197_cli_batch19_hle_catalog_resolves_all_exports_and_thunks() {
     assert_hle_catalog_resolves(&[("advapi32.dll", "RegSetKeyValueW")]);
 }
+
+#[test]
+fn entry201_cli_batch20_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("kernel32.dll", "lstrcmpA"),
+        ("kernel32.dll", "GetConsoleScreenBufferInfoEx"),
+        ("kernel32.dll", "OpenJobObjectW"),
+        ("ntdll.dll", "NtOpenProcess"),
+        ("netapi32.dll", "NetLocalGroupEnum"),
+        ("iphlpapi.dll", "GetIpForwardTable2"),
+        ("iphlpapi.dll", "GetExtendedTcpTable"),
+        ("iphlpapi.dll", "GetExtendedUdpTable"),
+        ("advapi32.dll", "CryptImportKey"),
+    ]);
+}

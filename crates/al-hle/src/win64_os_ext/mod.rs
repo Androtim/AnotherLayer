@@ -38,6 +38,7 @@ pub mod cli_batch16_ext;
 pub mod cli_batch17_ext;
 pub mod cli_batch18_ext;
 pub mod cli_batch19_ext;
+pub mod cli_batch20_ext;
 pub mod cli_batch2_ext;
 pub mod cli_batch3_ext;
 pub mod cli_batch4_ext;
@@ -181,6 +182,7 @@ pub struct Win64OsExtContext {
     pub cli_batch17_ext: cli_batch17_ext::CliBatch17State,
     pub cli_batch18_ext: cli_batch18_ext::CliBatch18State,
     pub cli_batch19_ext: cli_batch19_ext::CliBatch19State,
+    pub cli_batch20_ext: cli_batch20_ext::CliBatch20State,
     pub uv_ext: uv_ext::UvExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
@@ -248,6 +250,7 @@ impl Win64OsExtContext {
             cli_batch17_ext: cli_batch17_ext::CliBatch17State::new(),
             cli_batch18_ext: cli_batch18_ext::CliBatch18State::new(),
             cli_batch19_ext: cli_batch19_ext::CliBatch19State::new(),
+            cli_batch20_ext: cli_batch20_ext::CliBatch20State::new(),
             uv_ext: uv_ext::UvExtState::new(),
             recorder: RwLock::new(None),
         }
@@ -308,6 +311,7 @@ impl Win64OsExtContext {
         self.cli_batch17_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch18_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch19_ext.attach_recorder(Arc::clone(&recorder));
+        self.cli_batch20_ext.attach_recorder(Arc::clone(&recorder));
         self.uv_ext.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
@@ -427,6 +431,7 @@ impl Win64OsExtContext {
         self.cli_batch17_ext.attach_last_error_setter(setter);
         self.cli_batch18_ext.attach_last_error_setter(setter);
         self.cli_batch19_ext.attach_last_error_setter(setter);
+        self.cli_batch20_ext.attach_last_error_setter(setter);
         self.uv_ext.attach_last_error_setter(setter);
     }
 
@@ -479,6 +484,7 @@ impl Win64OsExtContext {
         self.cli_batch17_ext.detach_runtime_hooks();
         self.cli_batch18_ext.detach_runtime_hooks();
         self.cli_batch19_ext.detach_runtime_hooks();
+        self.cli_batch20_ext.detach_runtime_hooks();
         self.uv_ext.detach_runtime_hooks();
         *self
             .recorder
@@ -1339,6 +1345,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| cli_batch17_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch18_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch19_ext::classify_export(&canonical, name))
+            .or_else(|| cli_batch20_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1365,6 +1372,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch15_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch17_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch19_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
             .or_else(|| uv_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
@@ -1425,7 +1433,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch8_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch10_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch11_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch13_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch13_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
         "windowscodecs.dll" => crate::wic_com::lookup_export(sym_name),
@@ -1476,6 +1485,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| cli_batch15_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch17_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch18_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
@@ -1501,7 +1511,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch7_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch8_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch12_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch12_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name)),
         "crypt32.dll" => godot_batch2::lookup_export(&canonical, sym_name)
             .or_else(|| crypt32_ext::lookup_export(sym_name))
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
@@ -1529,6 +1540,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name)),
         "userenv.dll" | "netapi32.dll" | "dnsapi.dll" => {
             userenv_net_ext::lookup_export(&canonical, sym_name)
+                .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
         }
         "wintrust.dll" | "imagehlp.dll" => wintrust_ext::lookup_export(&canonical, sym_name),
         "pdh.dll" | "powrprof.dll" | "psapi.dll" | "ncrypt.dll" => {
