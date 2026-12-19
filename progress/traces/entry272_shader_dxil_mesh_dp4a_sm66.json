@@ -1,0 +1,130 @@
+{
+  "entry": 272,
+  "title": "Shader Compiler DXIL SM 6.5 Mesh/Amplification Shaders & SM 6.4/6.6 Packed DP4a / WaveMultiPrefix Parity",
+  "branch": "entry272-shader-dxil-mesh-dp4a-sm66",
+  "scope": [
+    "crates/al-shader/src/dxil.rs",
+    "crates/al-shader/src/dxil_mesh_sm66_tests.rs",
+    "crates/al-shader/src/spirv.rs",
+    "progress/traces/entry272_shader_dxil_mesh_dp4a_sm66.json"
+  ],
+  "external_crates_added": 0,
+  "spec_sources": [
+    "Microsoft DirectX-Specs / DirectXShaderCompiler DxilConstants.h and DXIL.rst (SM 6.4/6.5/6.6 Mesh Shaders, Packed Dot Product, Pack/Unpack, Wave Operations)",
+    "Khronos SPIR-V 1.5 Core Specification, GLSL.std.450, and SPV_EXT_mesh_shader"
+  ],
+  "wired_opcodes": [
+    {
+      "category": "SM 6.5 Mesh & Amplification Shaders (SPV_EXT_mesh_shader)",
+      "dxil_opcodes": [
+        "SetMeshOutputCounts (168)",
+        "EmitIndices (169)",
+        "GetMeshPayload (170)",
+        "StoreVertexOutput (171)",
+        "StorePrimitiveOutput (172)",
+        "DispatchMesh (173)"
+      ],
+      "spirv_opcodes": [
+        "OpCapability MeshShadingEXT (5283)",
+        "OpExtension \"SPV_EXT_mesh_shader\"",
+        "ExecutionModel TaskEXT (5364) / MeshEXT (5365)",
+        "ExecutionMode OutputVertices (26) / OutputPrimitivesEXT (5270) / OutputTrianglesEXT (5298) / OutputLinesEXT (5269) / OutputPoints (27)",
+        "StorageClass TaskPayloadWorkgroupEXT (5402)",
+        "Decoration PerPrimitiveEXT (5271)",
+        "BuiltIn PrimitivePointIndicesEXT (5294) / PrimitiveLineIndicesEXT (5295) / PrimitiveTriangleIndicesEXT (5296) / CullPrimitiveEXT (5299)",
+        "OpEmitMeshTasksEXT (5294)",
+        "OpSetMeshOutputsEXT (5295)"
+      ],
+      "fixes": [
+        "Audited existing SetMeshOutputCounts, EmitIndices (triangle/line/point), GetMeshPayload, StoreVertexOutput, StorePrimitiveOutput (including SV_CullPrimitive), and DispatchMesh lowering paths.",
+        "Added local alloca payload promotion to TaskPayloadWorkgroupEXT for Amplification shaders passing a non-groupshared payload struct to DispatchMesh (single TaskPayloadWorkgroupEXT variable limit enforced).",
+        "Guarded against promoting multiple addrspace(3) globals into TaskPayloadWorkgroupEXT inside a single TaskEXT entry point.",
+        "Added OpSetMeshOutputsEXT and OpEmitMeshTasksEXT flush barriers to coalesce_mesh_vec4_stores to preserve store ordering.",
+        "Added DxilInterfaceSetup struct to keep setup_interface_and_resources cleanly typed under clippy -D warnings."
+      ]
+    },
+    {
+      "category": "SM 6.4/6.6 Packed Dot Product & 4x8 Pack/Unpack (Pure SPIR-V 1.5)",
+      "dxil_opcodes": [
+        "Dot2AddHalf (162)",
+        "Dot4AddI8Packed (163)",
+        "Dot4AddU8Packed (164)",
+        "Unpack4x8 (219)",
+        "Pack4x8 (220)"
+      ],
+      "spirv_opcodes": [
+        "OpBitFieldSExtract (202)",
+        "OpBitFieldUExtract (203)",
+        "OpIMul (132)",
+        "OpIAdd (128)",
+        "OpFMul (133)",
+        "OpFAdd (129)",
+        "OpBitwiseAnd (199)",
+        "OpBitwiseOr (197)",
+        "OpShiftLeftLogical (196)",
+        "OpCompositeConstruct (80)",
+        "GLSL.std.450 UClamp (44) / SClamp (45)"
+      ],
+      "notes": [
+        "Pure SPIR-V 1.5 bitwise unpack plus multiply-accumulate with zero mandatory extra extensions, working uniformly across NVIDIA, AMD, Intel, and Lavapipe Vulkan 1.3/1.4 devices.",
+        "Pack4x8 handles PackMode::Trunc (0), PackMode::UClamp (1, [0, 255]), and PackMode::SClamp (2, [-128, 127]).",
+        "Unpack4x8 handles UnpackMode::U8 (0) and UnpackMode::S8 (1), returning either Struct (dx.types.fouri32) or Vector (<4 x i32>) matching the DXIL return type."
+      ]
+    },
+    {
+      "category": "SM 6.5 WaveMatch & WaveMultiPrefix Operations (Wave32 & Wave64)",
+      "dxil_opcodes": [
+        "WaveMatch (165)",
+        "WaveMultiPrefixOp (166)",
+        "WaveMultiPrefixBitCount (167)"
+      ],
+      "spirv_opcodes": [
+        "OpGroupNonUniformBroadcastFirst (338)",
+        "OpGroupNonUniformBallot (339)",
+        "OpGroupNonUniformBallotBitCount (342, ExclusiveScan)",
+        "OpGroupNonUniformAny (335)",
+        "OpGroupNonUniformShuffle (345)",
+        "GLSL.std.450 FindILsb (73)",
+        "OpLoopMerge (246)",
+        "OpSelectionMerge (247)",
+        "OpIEqual (170)",
+        "OpINotEqual (171)",
+        "OpULessThan (176)",
+        "OpUGreaterThanEqual (174)",
+        "OpSelect (169)",
+        "OpIAdd (128) / OpISub (130) / OpIMul (132) / OpFAdd (129) / OpFMul (133)",
+        "OpBitwiseAnd (199) / OpBitwiseOr (197) / OpBitwiseXor (198)"
+      ],
+      "notes": [
+        "WaveMatch (165) uses a structured OpLoopMerge partition loop with OpGroupNonUniformBroadcastFirst, bitwise OpIEqual (NaN-safe, guaranteed termination), and OpGroupNonUniformBallot.",
+        "WaveMultiPrefixBitCount (167) uses branchless OpGroupNonUniformBallot + mask OpBitwiseAnd + OpGroupNonUniformBallotBitCount(Subgroup, ExclusiveScan), exact for Wave32, Wave64, and Wave128.",
+        "WaveMultiPrefixOp (166) implements exact DXIL WaveMultiPrefixOpKind ordinals (0=Sum, 1=And, 2=Or, 3=Xor, 4=Product) using convergent OpGroupNonUniformShuffle loops across word 0 (lanes 0..31) and word 1 (lanes 32..63) with zero vendor extensions.",
+        "Updated setup_interface_and_resources scan to emit SubgroupLocalInvocationId automatically for WaveMultiPrefixOp and WaveMultiPrefixBitCount."
+      ]
+    },
+    {
+      "category": "SPIR-V 1.5 Validator Hardening (SPV_EXT_mesh_shader)",
+      "spirv_checks": [
+        "Require SPIR-V 1.4 or newer for TaskEXT/MeshEXT modules and mesh shading ops.",
+        "Require OpCapability MeshShadingEXT and SPV_EXT_mesh_shader.",
+        "Restrict OpEmitMeshTasksEXT (5294) to TaskEXT execution model with arity 3 or 4 and in-bounds optional payload ID.",
+        "Restrict OpSetMeshOutputsEXT (5295) to MeshEXT execution model with arity 2.",
+        "Require positive count operands on OpExecutionMode OutputVertices and OutputPrimitivesEXT.",
+        "Require OutputTrianglesEXT, OutputLinesEXT, or OutputPoints execution mode on MeshEXT entry points."
+      ]
+    }
+  ],
+  "tests_added": [
+    "spirv::tests::entry272_validate_spirv_mesh_shader_ext_checks",
+    "dxil::tests::mesh_sm66_tests::entry272_mesh_shader_triangles_lines_points_and_payload_trace",
+    "dxil::tests::mesh_sm66_tests::entry272_amplification_shader_alloca_and_no_payload_dispatch_mesh",
+    "dxil::tests::mesh_sm66_tests::entry272_dot4_packed_dot2_half_and_pack_unpack_operand_trace",
+    "dxil::tests::mesh_sm66_tests::entry272_wave_match_and_multi_prefix_wave32_and_wave64_trace"
+  ],
+  "test_counts": {
+    "windows_gnu_unit_tests": 210,
+    "windows_gnu_integration_tests": 7,
+    "wsl_linux_unit_tests": 210,
+    "wsl_linux_integration_tests": 7
+  }
+}

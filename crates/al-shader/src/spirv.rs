@@ -238,7 +238,10 @@ pub const EXEC_MODEL_MESH_EXT: u32 = 5365;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
+const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
+const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
 const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
+const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -2953,8 +2956,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_local_size = false;
     let mut has_output_vertices = false;
     let mut has_output_primitives_ext = false;
+    let mut has_mesh_output_topology = false;
     let mut uses_geometry_ops = false;
     let mut uses_mesh_shader_ops = false;
+    let mut uses_emit_mesh_tasks = false;
+    let mut uses_set_mesh_outputs = false;
     let mut uses_ray_query = false;
     let mut uses_ray_tracing = false;
     let mut uses_accel_type = false;
@@ -3084,16 +3090,70 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 } else if ops.get(1).copied() == Some(EXEC_MODE_LOCAL_SIZE) {
                     has_local_size = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_VERTICES) {
+                    if ops.len() < 3 || ops[2] == 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpExecutionMode OutputVertices requires a positive vertex count operand",
+                        ));
+                    }
                     has_output_vertices = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_PRIMITIVES_EXT) {
+                    if ops.len() < 3 || ops[2] == 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpExecutionMode OutputPrimitivesEXT requires a positive primitive count operand",
+                        ));
+                    }
                     has_output_primitives_ext = true;
+                } else if matches!(
+                    ops.get(1).copied(),
+                    Some(
+                        EXEC_MODE_OUTPUT_POINTS
+                            | EXEC_MODE_OUTPUT_LINES_EXT
+                            | EXEC_MODE_OUTPUT_TRIANGLES_EXT
+                    )
+                ) {
+                    has_mesh_output_topology = true;
                 }
             }
             OP_EMIT_VERTEX | OP_END_PRIMITIVE => {
                 uses_geometry_ops = true;
             }
-            OP_EMIT_MESH_TASKS_EXT | OP_SET_MESH_OUTPUTS_EXT => {
+            OP_EMIT_MESH_TASKS_EXT => {
                 uses_mesh_shader_ops = true;
+                uses_emit_mesh_tasks = true;
+                if ops.len() != 3 && ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpEmitMeshTasksEXT requires 3 or 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                if let Some(&payload_id) = ops.get(3) {
+                    if payload_id == 0 || payload_id >= bound {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpEmitMeshTasksEXT payload id {payload_id} out of bounds (bound {bound})"
+                            ),
+                        ));
+                    }
+                }
+            }
+            OP_SET_MESH_OUTPUTS_EXT => {
+                uses_mesh_shader_ops = true;
+                uses_set_mesh_outputs = true;
+                if ops.len() != 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpSetMeshOutputsEXT requires 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
             }
             OP_TYPE_RAY_QUERY_KHR => {
                 uses_ray_query = true;
@@ -3703,12 +3763,30 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         ));
     }
     let is_mesh_model = matches!(execution_model, EXEC_MODEL_TASK_EXT | EXEC_MODEL_MESH_EXT);
+    if (uses_mesh_shader_ops || (has_entry_point && is_mesh_model)) && version < 0x0001_0400 {
+        return Err(AlError::parse(
+            "shader::spirv",
+            format!("SPV_EXT_mesh_shader requires SPIR-V 1.4 or newer (got 0x{version:08x})"),
+        ));
+    }
     if (uses_mesh_shader_ops || (has_entry_point && is_mesh_model))
         && (!has_mesh_shading_cap || !has_mesh_shader_ext)
     {
         return Err(AlError::parse(
             "shader::spirv",
             "MeshShadingEXT shaders require OpCapability MeshShadingEXT and SPV_EXT_mesh_shader",
+        ));
+    }
+    if has_entry_point && uses_emit_mesh_tasks && execution_model != EXEC_MODEL_TASK_EXT {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpEmitMeshTasksEXT is only valid in TaskEXT execution model",
+        ));
+    }
+    if has_entry_point && uses_set_mesh_outputs && execution_model != EXEC_MODEL_MESH_EXT {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpSetMeshOutputsEXT is only valid in MeshEXT execution model",
         ));
     }
     if has_entry_point && is_mesh_model && !has_local_size {
@@ -3724,6 +3802,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "MeshEXT OpEntryPoint requires OpExecutionMode OutputVertices and OutputPrimitivesEXT",
+        ));
+    }
+    if has_entry_point && execution_model == EXEC_MODEL_MESH_EXT && !has_mesh_output_topology {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "MeshEXT OpEntryPoint requires OpExecutionMode OutputTrianglesEXT, OutputLinesEXT, or OutputPoints",
         ));
     }
 
@@ -8424,5 +8508,225 @@ mod tests {
             .unwrap_err()
             .message()
             .contains("4 operands"));
+    }
+
+    #[test]
+    fn entry272_validate_spirv_mesh_shader_ext_checks() {
+        let build_mesh_spv = |version: u32,
+                              caps: &[u32],
+                              exts: &[&str],
+                              exec_model: u32,
+                              exec_modes: &[(u32, &[u32])],
+                              body_fn: &dyn Fn(&mut SpirvWriter, u32, u32)|
+         -> Vec<u32> {
+            let mut sw = SpirvWriter::new();
+            for &c in caps {
+                sw.emit(OP_CAPABILITY, &[c]);
+            }
+            for &e in exts {
+                let ops = encode_spirv_string(e);
+                sw.emit(OP_EXTENSION, &ops);
+            }
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let main_id = sw.alloc_id();
+            let mut ep_ops = vec![exec_model, main_id];
+            ep_ops.extend_from_slice(&encode_spirv_string("main"));
+            sw.emit(OP_ENTRY_POINT, &ep_ops);
+            for &(mode, extra) in exec_modes {
+                let mut mops = vec![main_id, mode];
+                mops.extend_from_slice(extra);
+                sw.emit(OP_EXECUTION_MODE, &mops);
+            }
+            let t_void = sw.alloc_id();
+            let t_fn = sw.alloc_id();
+            let t_u32 = sw.alloc_id();
+            let c1 = sw.alloc_id();
+            let lbl = sw.alloc_id();
+            sw.emit(OP_TYPE_VOID, &[t_void]);
+            sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+            sw.emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+            sw.emit(OP_CONSTANT, &[t_u32, c1, 1]);
+            sw.emit(OP_FUNCTION, &[t_void, main_id, 0, t_fn]);
+            sw.emit(OP_LABEL, &[lbl]);
+            body_fn(&mut sw, t_u32, c1);
+            sw.emit(OP_FUNCTION_END, &[]);
+            let mut words = sw.finish_with_header();
+            words[1] = version;
+            words
+        };
+
+        // Valid TaskEXT module with OpEmitMeshTasksEXT (3 args).
+        let valid_task = build_mesh_spv(
+            0x0001_0500,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_TASK_EXT,
+            &[(EXEC_MODE_LOCAL_SIZE, &[32, 1, 1])],
+            &|sw, _, c1| {
+                sw.emit(OP_EMIT_MESH_TASKS_EXT, &[c1, c1, c1]);
+            },
+        );
+        let rep_task = validate_spirv(&valid_task).expect("valid TaskEXT validates");
+        assert_eq!(rep_task.execution_model, EXEC_MODEL_TASK_EXT);
+
+        // Valid MeshEXT modules for triangles, lines, and points.
+        for topo in [
+            EXEC_MODE_OUTPUT_TRIANGLES_EXT,
+            EXEC_MODE_OUTPUT_LINES_EXT,
+            EXEC_MODE_OUTPUT_POINTS,
+        ] {
+            let valid_mesh = build_mesh_spv(
+                0x0001_0500,
+                &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+                &["SPV_EXT_mesh_shader"],
+                EXEC_MODEL_MESH_EXT,
+                &[
+                    (EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]),
+                    (EXEC_MODE_OUTPUT_VERTICES, &[64]),
+                    (EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[32]),
+                    (topo, &[]),
+                ],
+                &|sw, _, c1| {
+                    sw.emit(OP_SET_MESH_OUTPUTS_EXT, &[c1, c1]);
+                    sw.emit(OP_RETURN, &[]);
+                },
+            );
+            let rep = validate_spirv(&valid_mesh).expect("valid MeshEXT validates");
+            assert_eq!(rep.execution_model, EXEC_MODEL_MESH_EXT);
+        }
+
+        // Reject MeshEXT missing output topology mode.
+        let missing_topo = build_mesh_spv(
+            0x0001_0500,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_MESH_EXT,
+            &[
+                (EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]),
+                (EXEC_MODE_OUTPUT_VERTICES, &[64]),
+                (EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[32]),
+            ],
+            &|sw, _, c1| {
+                sw.emit(OP_SET_MESH_OUTPUTS_EXT, &[c1, c1]);
+                sw.emit(OP_RETURN, &[]);
+            },
+        );
+        assert!(validate_spirv(&missing_topo)
+            .unwrap_err()
+            .message()
+            .contains("OutputTrianglesEXT"));
+
+        // Reject OpEmitMeshTasksEXT inside MeshEXT.
+        let emit_in_mesh = build_mesh_spv(
+            0x0001_0500,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_MESH_EXT,
+            &[
+                (EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]),
+                (EXEC_MODE_OUTPUT_VERTICES, &[64]),
+                (EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[32]),
+                (EXEC_MODE_OUTPUT_TRIANGLES_EXT, &[]),
+            ],
+            &|sw, _, c1| {
+                sw.emit(OP_EMIT_MESH_TASKS_EXT, &[c1, c1, c1]);
+            },
+        );
+        assert!(validate_spirv(&emit_in_mesh)
+            .unwrap_err()
+            .message()
+            .contains("OpEmitMeshTasksEXT"));
+
+        // Reject OpSetMeshOutputsEXT inside TaskEXT.
+        let set_in_task = build_mesh_spv(
+            0x0001_0500,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_TASK_EXT,
+            &[(EXEC_MODE_LOCAL_SIZE, &[32, 1, 1])],
+            &|sw, _, c1| {
+                sw.emit(OP_SET_MESH_OUTPUTS_EXT, &[c1, c1]);
+                sw.emit(OP_EMIT_MESH_TASKS_EXT, &[c1, c1, c1]);
+            },
+        );
+        assert!(validate_spirv(&set_in_task)
+            .unwrap_err()
+            .message()
+            .contains("OpSetMeshOutputsEXT"));
+
+        // Reject wrong arity on OpSetMeshOutputsEXT and OpEmitMeshTasksEXT.
+        let bad_set_arity = build_mesh_spv(
+            0x0001_0500,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_MESH_EXT,
+            &[
+                (EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]),
+                (EXEC_MODE_OUTPUT_VERTICES, &[64]),
+                (EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[32]),
+                (EXEC_MODE_OUTPUT_TRIANGLES_EXT, &[]),
+            ],
+            &|sw, _, c1| {
+                sw.emit(OP_SET_MESH_OUTPUTS_EXT, &[c1]);
+                sw.emit(OP_RETURN, &[]);
+            },
+        );
+        assert!(validate_spirv(&bad_set_arity)
+            .unwrap_err()
+            .message()
+            .contains("2 operands"));
+
+        let bad_emit_arity = build_mesh_spv(
+            0x0001_0500,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_TASK_EXT,
+            &[(EXEC_MODE_LOCAL_SIZE, &[32, 1, 1])],
+            &|sw, _, c1| {
+                sw.emit(OP_EMIT_MESH_TASKS_EXT, &[c1, c1]);
+            },
+        );
+        assert!(validate_spirv(&bad_emit_arity)
+            .unwrap_err()
+            .message()
+            .contains("3 or 4 operands"));
+
+        // Reject zero OutputVertices or OutputPrimitivesEXT count.
+        let zero_verts = build_mesh_spv(
+            0x0001_0500,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_MESH_EXT,
+            &[
+                (EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]),
+                (EXEC_MODE_OUTPUT_VERTICES, &[0]),
+                (EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[32]),
+                (EXEC_MODE_OUTPUT_TRIANGLES_EXT, &[]),
+            ],
+            &|sw, _, c1| {
+                sw.emit(OP_SET_MESH_OUTPUTS_EXT, &[c1, c1]);
+                sw.emit(OP_RETURN, &[]);
+            },
+        );
+        assert!(validate_spirv(&zero_verts)
+            .unwrap_err()
+            .message()
+            .contains("OutputVertices"));
+
+        // Reject SPIR-V 1.3 for SPV_EXT_mesh_shader (requires >= 1.4).
+        let old_ver = build_mesh_spv(
+            0x0001_0300,
+            &[CAP_SHADER, CAP_MESH_SHADING_EXT],
+            &["SPV_EXT_mesh_shader"],
+            EXEC_MODEL_TASK_EXT,
+            &[(EXEC_MODE_LOCAL_SIZE, &[32, 1, 1])],
+            &|sw, _, c1| {
+                sw.emit(OP_EMIT_MESH_TASKS_EXT, &[c1, c1, c1]);
+            },
+        );
+        assert!(validate_spirv(&old_ver)
+            .unwrap_err()
+            .message()
+            .contains("SPIR-V 1.4"));
     }
 }
