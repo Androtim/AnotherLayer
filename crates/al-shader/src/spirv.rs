@@ -51,6 +51,7 @@ const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_CONSTANT_NULL: u16 = 46;
+const OP_SPEC_CONSTANT: u16 = 50;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -123,6 +124,8 @@ const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformAny (opcode 335)
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformAllEqual (opcode 336)
+const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBroadcastFirst (opcode 338)
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallot (opcode 339)
@@ -167,13 +170,30 @@ const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 const OP_TRACE_RAY_KHR: u16 = 4445;
 const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
+const OP_RAY_QUERY_GENERATE_INTERSECTION_KHR: u16 = 4475;
+const OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
 const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
 const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
 const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+const OP_RAY_QUERY_GET_RAY_TMIN_KHR: u16 = 6016;
+const OP_RAY_QUERY_GET_RAY_FLAGS_KHR: u16 = 6017;
 const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR: u16 = 6020;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR: u16 = 6021;
+const OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR: u16 = 6022;
+const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
 const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
 const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
+const OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR: u16 = 6026;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR: u16 = 6027;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR: u16 = 6028;
+const OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR: u16 = 6029;
+const OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR: u16 = 6030;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR: u16 = 6031;
+const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
 
 // Capabilities & Storage Classes & Execution Models
 const CAP_SHADER: u32 = 1;
@@ -3106,12 +3126,79 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
             }
-            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
-            | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
-            | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
-            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR => {
+            OP_RAY_QUERY_TERMINATE_KHR | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR => {
                 uses_ray_query = true;
                 uses_ray_query_runtime_op = true;
+                if ops.is_empty() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "RayQuery terminate/confirm requires 1 operand",
+                    ));
+                }
+            }
+            OP_RAY_QUERY_GENERATE_INTERSECTION_KHR => {
+                uses_ray_query = true;
+                uses_ray_query_runtime_op = true;
+                if ops.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpRayQueryGenerateIntersectionKHR requires 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+            }
+            OP_RAY_QUERY_GET_RAY_TMIN_KHR
+            | OP_RAY_QUERY_GET_RAY_FLAGS_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR => {
+                uses_ray_query = true;
+                uses_ray_query_runtime_op = true;
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("RayQuery state query requires 3 operands (got {})", ops.len()),
+                    ));
+                }
+            }
+            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR => {
+                uses_ray_query = true;
+                uses_ray_query_runtime_op = true;
+                if ops.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "RayQuery intersection query requires 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+            }
+            OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR => {
+                uses_ray_query = true;
+                uses_ray_query_runtime_op = true;
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpRayQueryGetIntersectionCandidateAABBOpaqueKHR requires 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
             }
             OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
                 uses_accel_type = true;
@@ -3123,7 +3210,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 uses_subgroup_ops = true;
                 uses_sg_elect = true;
             }
-            OP_GROUP_NON_UNIFORM_ALL | OP_GROUP_NON_UNIFORM_ANY => {
+            OP_GROUP_NON_UNIFORM_ALL
+            | OP_GROUP_NON_UNIFORM_ANY
+            | OP_GROUP_NON_UNIFORM_ALL_EQUAL => {
                 uses_subgroup_ops = true;
                 uses_sg_vote = true;
             }
@@ -3225,6 +3314,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_CONSTANT
             | OP_CONSTANT_COMPOSITE
             | OP_CONSTANT_NULL
+            | OP_SPEC_CONSTANT
             | OP_FUNCTION
             | OP_VARIABLE
             | 60 // OpImageTexelPointer
@@ -3333,6 +3423,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_ELECT
             | OP_GROUP_NON_UNIFORM_ALL
             | OP_GROUP_NON_UNIFORM_ANY
+            | OP_GROUP_NON_UNIFORM_ALL_EQUAL
             | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
             | OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
@@ -3354,9 +3445,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP
             | OP_RAY_QUERY_PROCEED_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+            | OP_RAY_QUERY_GET_RAY_TMIN_KHR
+            | OP_RAY_QUERY_GET_RAY_FLAGS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR
             | OP_REPORT_INTERSECTION_KHR => ops.get(1).copied(),
             _ => None,
         };
@@ -3516,7 +3621,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     if uses_sg_vote && !has_group_non_uniform_vote_cap {
         return Err(AlError::parse(
             "shader::spirv",
-            "OpGroupNonUniformAll/Any require OpCapability GroupNonUniformVote",
+            "OpGroupNonUniformAll/Any/AllEqual require OpCapability GroupNonUniformVote",
         ));
     }
     if uses_sg_arithmetic && !has_group_non_uniform_arithmetic_cap {
@@ -8281,5 +8386,43 @@ mod tests {
         let mut old_sg_ver = valid_sg.clone();
         old_sg_ver[1] = 0x0001_0200;
         assert!(validate_spirv(&old_sg_ver).is_err());
+    }
+
+    #[test]
+    fn entry271_validate_spirv_all_equal_and_ray_query_extended_ops() {
+        let missing_vote_eq = build_minimal_compute_spv(
+            &[CAP_GROUP_NON_UNIFORM],
+            &[],
+            false,
+            false,
+            |sw, bool_t, _, _, scope| {
+                let b_val = sw.alloc_id();
+                let res = sw.alloc_id();
+                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
+                sw.emit(OP_GROUP_NON_UNIFORM_ALL_EQUAL, &[bool_t, res, scope, b_val]);
+            },
+        );
+        assert!(validate_spirv(&missing_vote_eq)
+            .unwrap_err()
+            .message()
+            .contains("GroupNonUniformVote"));
+
+        let trunc_rq_mat = build_minimal_compute_spv(
+            &[CAP_RAY_QUERY_KHR],
+            &["SPV_KHR_ray_query"],
+            true,
+            false,
+            |sw, _, u32_t, rq_var, _| {
+                let res = sw.alloc_id();
+                sw.emit(
+                    OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
+                    &[u32_t, res, rq_var],
+                );
+            },
+        );
+        assert!(validate_spirv(&trunc_rq_mat)
+            .unwrap_err()
+            .message()
+            .contains("4 operands"));
     }
 }

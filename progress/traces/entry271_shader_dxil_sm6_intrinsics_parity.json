@@ -1,0 +1,190 @@
+{
+  "entry": 271,
+  "title": "Shader Compiler DXIL SM 6.0-6.6 Resource, Wave & RayQuery Intrinsics Parity Audit",
+  "branch": "entry271-shader-dxil-sm6-intrinsics-parity",
+  "scope": [
+    "crates/al-shader/src/dxil.rs",
+    "crates/al-shader/src/spirv.rs",
+    "progress/traces/entry271_shader_dxil_sm6_intrinsics_parity.json"
+  ],
+  "external_crates_added": 0,
+  "spec_sources": [
+    "Microsoft DirectX-Specs / DirectXShaderCompiler DxilConstants.h and DXIL.rst (SM 6.0-6.6)",
+    "Khronos SPIR-V 1.5 Core Specification and SPV_KHR_ray_query"
+  ],
+  "audited_and_fixed_intrinsics": [
+    {
+      "category": "Texture, Gather, LOD & Sample Position Queries",
+      "dxil_opcodes": [
+        "SampleGrad (63)",
+        "SampleCmpLevelZero (65)",
+        "TextureLoad (66, offsets & MSAA sample index)",
+        "GetDimensions (72, Texture2DArray/Texture3D/TextureCube/Texture2DMS/Texture2DMSArray/RWTexture2D/Bindless buffers)",
+        "TextureGather (73, const & dynamic offsets)",
+        "TextureGatherCmp (74, const & dynamic offsets)",
+        "Texture2DMSGetSamplePosition (75)",
+        "RenderTargetGetSamplePosition (76)",
+        "RenderTargetGetSampleCount (77)",
+        "CalculateLOD (81, clamped/unclamped/dynamic)"
+      ],
+      "spirv_opcodes": [
+        "OpImageSampleExplicitLod (88)",
+        "OpImageSampleDrefExplicitLod (90)",
+        "OpImageFetch (95)",
+        "OpImageGather (96)",
+        "OpImageDrefGather (97)",
+        "OpImageQuerySizeLod (103)",
+        "OpImageQuerySize (104)",
+        "OpImageQueryLod (105)",
+        "OpImageQueryLevels (106)",
+        "OpImageQuerySamples (107)",
+        "OpArrayLength (68)",
+        "OpSpecConstant (50)"
+      ],
+      "fixes": [
+        "Fixed GetDimensions (72) on Texture2DMS/Texture2DMSArray to emit OpImageQuerySamples (107) instead of hardcoded 1.",
+        "Added GetDimensions (72) lowering for bindless buffer heaps via OpAccessChain + OpArrayLength.",
+        "Added dynamic Offset (0x10) support for TextureGather (73) and TextureGatherCmp (74) with OpCapability ImageGatherExtended (25).",
+        "Implemented Texture2DMSGetSamplePosition (75) using OpImageQuerySamples + D3D11/12 standard multisample pattern lookup.",
+        "Implemented RenderTargetGetSamplePosition (76) and RenderTargetGetSampleCount (77) using OpSpecConstant (SpecId 0, default 1) + standard multisample pattern lookup.",
+        "Implemented CalculateLOD (81) using OpImageQueryLod (105) with clamped/unclamped extraction and OpSelect for dynamic flags."
+      ]
+    },
+    {
+      "category": "Atomics & Bindless Resource Tracking",
+      "dxil_opcodes": [
+        "AtomicBinOp (78)",
+        "AtomicCompareExchange (79)"
+      ],
+      "spirv_opcodes": [
+        "OpAtomicExchange (229)",
+        "OpAtomicCompareExchange (230)",
+        "OpAtomicIAdd (234)",
+        "OpAtomicSMin (236)",
+        "OpAtomicUMin (237)",
+        "OpAtomicSMax (238)",
+        "OpAtomicUMax (239)",
+        "OpAtomicAnd (240)",
+        "OpAtomicOr (241)",
+        "OpAtomicXor (242)",
+        "OpImageTexelPointer (60)"
+      ],
+      "fixes": [
+        "Implemented AtomicCompareExchange (79) on raw buffers, structured buffers, typed UAV images, and bindless buffer heaps with exact SPIR-V operand order (value=newValue, comparator=compareValue).",
+        "Updated atomic_uav_imgs scan to track AtomicCompareExchange (79) and propagate DXOP_ANNOTATE_HANDLE aliases so atomic RWTexture* images receive explicit R32i/R32ui formats.",
+        "Updated detect_bindless_usage_in_func to inspect the lowered function directly (fixing library entries) and include TextureLoad, GetDimensions, CalculateLOD, Texture2DMSGetSamplePosition, AtomicBinOp, and AtomicCompareExchange."
+      ]
+    },
+    {
+      "category": "Wave & Quad Intrinsics (SM 6.0/6.5, Wave32 & Wave64)",
+      "dxil_opcodes": [
+        "WaveGetLaneIndex (111)",
+        "WaveGetLaneCount (112)",
+        "WaveActiveAllEqual (115)",
+        "WaveActiveBallot (116)",
+        "WaveReadLaneAt (117)",
+        "WaveReadLaneFirst (118)",
+        "WaveActiveOp (119)",
+        "WaveActiveBit (120)",
+        "WavePrefixOp (121)",
+        "QuadReadLaneAt (122)",
+        "QuadOp (123)"
+      ],
+      "spirv_opcodes": [
+        "OpGroupNonUniformAllEqual (336)",
+        "OpGroupNonUniformBroadcastFirst (338)",
+        "OpGroupNonUniformBallot (339)",
+        "OpGroupNonUniformShuffle (345)",
+        "OpGroupNonUniformIAdd/FAdd/IMul/FMul/SMin/UMin/FMin/SMax/UMax/FMax/BitwiseAnd/Or/Xor (349-361)",
+        "OpGroupNonUniformQuadBroadcast (365)",
+        "OpGroupNonUniformQuadSwap (366)"
+      ],
+      "fixes": [
+        "Implemented WaveActiveAllEqual (115) via OpGroupNonUniformAllEqual (336) with Subgroup scope and GroupNonUniform + GroupNonUniformVote capabilities.",
+        "Extended validate_spirv in spirv.rs to enforce GroupNonUniformVote for OpGroupNonUniformAllEqual and validate its result ID."
+      ]
+    },
+    {
+      "category": "DXR 1.1 Inline RayQuery Intrinsics",
+      "dxil_opcodes": [
+        "AllocateRayQuery (178)",
+        "RayQuery_TraceRayInline (179)",
+        "RayQuery_Proceed (180)",
+        "RayQuery_Abort (181)",
+        "RayQuery_CommitNonOpaqueTriangleHit (182)",
+        "RayQuery_CommitProceduralPrimitiveHit (183)",
+        "RayQuery_CommittedStatus (184)",
+        "RayQuery_CandidateType (185)",
+        "RayQuery_CandidateObjectToWorld3x4 (186)",
+        "RayQuery_CandidateWorldToObject3x4 (187)",
+        "RayQuery_CommittedObjectToWorld3x4 (188)",
+        "RayQuery_CommittedWorldToObject3x4 (189)",
+        "RayQuery_CandidateProceduralPrimitiveNonOpaque (190)",
+        "RayQuery_CandidateTriangleFrontFace (191)",
+        "RayQuery_CommittedTriangleFrontFace (192)",
+        "RayQuery_CandidateTriangleBarycentrics (193)",
+        "RayQuery_CommittedTriangleBarycentrics (194)",
+        "RayQuery_RayFlags (195)",
+        "RayQuery_WorldRayOrigin (196)",
+        "RayQuery_WorldRayDirection (197)",
+        "RayQuery_RayTMin (198)",
+        "RayQuery_CandidateTriangleRayT (199)",
+        "RayQuery_CommittedRayT (200)",
+        "RayQuery_CandidateInstanceIndex (201)",
+        "RayQuery_CandidateInstanceID (202)",
+        "RayQuery_CandidateGeometryIndex (203)",
+        "RayQuery_CandidatePrimitiveIndex (204)",
+        "RayQuery_CandidateObjectRayOrigin (205)",
+        "RayQuery_CandidateObjectRayDirection (206)",
+        "RayQuery_CommittedInstanceIndex (207)",
+        "RayQuery_CommittedInstanceID (208)",
+        "RayQuery_CommittedGeometryIndex (209)",
+        "RayQuery_CommittedPrimitiveIndex (210)",
+        "RayQuery_CommittedObjectRayOrigin (211)",
+        "RayQuery_CommittedObjectRayDirection (212)",
+        "RayQuery_CandidateInstanceContributionToHitGroupIndex (214)",
+        "RayQuery_CommittedInstanceContributionToHitGroupIndex (215)"
+      ],
+      "spirv_opcodes": [
+        "OpTypeRayQueryKHR (4472)",
+        "OpRayQueryInitializeKHR (4473)",
+        "OpRayQueryTerminateKHR (4474)",
+        "OpRayQueryGenerateIntersectionKHR (4475)",
+        "OpRayQueryConfirmIntersectionKHR (4476)",
+        "OpRayQueryProceedKHR (4477)",
+        "OpRayQueryGetIntersectionTypeKHR (4479)",
+        "OpRayQueryGetRayTMinKHR (6016)",
+        "OpRayQueryGetRayFlagsKHR (6017)",
+        "OpRayQueryGetIntersectionT_KHR (6018)",
+        "OpRayQueryGetIntersectionInstanceCustomIndexKHR (6019)",
+        "OpRayQueryGetIntersectionInstanceIdKHR (6020)",
+        "OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR (6021)",
+        "OpRayQueryGetIntersectionGeometryIndexKHR (6022)",
+        "OpRayQueryGetIntersectionPrimitiveIndexKHR (6023)",
+        "OpRayQueryGetIntersectionBarycentricsKHR (6024)",
+        "OpRayQueryGetIntersectionFrontFaceKHR (6025)",
+        "OpRayQueryGetIntersectionCandidateAABBOpaqueKHR (6026)",
+        "OpRayQueryGetIntersectionObjectRayDirectionKHR (6027)",
+        "OpRayQueryGetIntersectionObjectRayOriginKHR (6028)",
+        "OpRayQueryGetWorldRayDirectionKHR (6029)",
+        "OpRayQueryGetWorldRayOriginKHR (6030)",
+        "OpRayQueryGetIntersectionObjectToWorldKHR (6031)",
+        "OpRayQueryGetIntersectionWorldToObjectKHR (6032)",
+        "OpLogicalNot (168)"
+      ],
+      "fixes": [
+        "Implemented full DXR 1.1 RayQuery lowering with OpCapability RayQueryKHR, SPV_KHR_ray_query, and OpTypeRayQueryKHR without emitting RayTracingKHR.",
+        "Preserved RayQuery handles across basic-block branches and Proceed loops without spilling them as scalars.",
+        "Inverted OpRayQueryGetIntersectionCandidateAABBOpaqueKHR with OpLogicalNot to match DXIL CandidateProceduralPrimitiveNonOpaque polarity.",
+        "Added matrix row/col bounds checks (0..3, 0..4) and barycentric/vector component bounds checks, returning ParseError on malformed operands.",
+        "Extended validate_spirv in spirv.rs to validate arity, capability, extension, and result IDs for all SPV_KHR_ray_query instructions."
+      ]
+    }
+  ],
+  "tests": {
+    "unit_tests_passed": 205,
+    "integration_fuzz_tests_passed": 7,
+    "doc_tests_passed": 0,
+    "entry271_new_tests": 7
+  }
+}

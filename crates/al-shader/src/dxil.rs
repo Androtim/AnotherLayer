@@ -200,8 +200,13 @@ const DXOP_BUFFER_UPDATE_COUNTER: u32 = 70;
 const DXOP_GET_DIMENSIONS: u32 = 72;
 const DXOP_TEXTURE_GATHER: u32 = 73;
 const DXOP_TEXTURE_GATHER_CMP: u32 = 74;
+const DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION: u32 = 75;
+const DXOP_RENDER_TARGET_GET_SAMPLE_POSITION: u32 = 76;
+const DXOP_RENDER_TARGET_GET_SAMPLE_COUNT: u32 = 77;
 const DXOP_ATOMIC_BINOP: u32 = 78;
+const DXOP_ATOMIC_CMP_XCHG: u32 = 79;
 const DXOP_BARRIER: u32 = 80;
+const DXOP_CALCULATE_LOD: u32 = 81;
 const DXOP_DISCARD: u32 = 82;
 const DXOP_DERIV_COARSE_X: u32 = 83;
 const DXOP_DERIV_COARSE_Y: u32 = 84;
@@ -220,6 +225,7 @@ const DXOP_WAVE_GET_LANE_INDEX: u32 = 111;
 const DXOP_WAVE_GET_LANE_COUNT: u32 = 112;
 const DXOP_WAVE_ANY_TRUE: u32 = 113;
 const DXOP_WAVE_ALL_TRUE: u32 = 114;
+const DXOP_WAVE_ACTIVE_ALL_EQUAL: u32 = 115;
 const DXOP_WAVE_ACTIVE_BALLOT: u32 = 116;
 const DXOP_WAVE_READ_LANE_AT: u32 = 117;
 const DXOP_WAVE_READ_LANE_FIRST: u32 = 118;
@@ -258,6 +264,44 @@ const DXOP_GET_MESH_PAYLOAD: u32 = 170;
 const DXOP_STORE_VERTEX_OUTPUT: u32 = 171;
 const DXOP_STORE_PRIMITIVE_OUTPUT: u32 = 172;
 const DXOP_DISPATCH_MESH: u32 = 173;
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h (DXR 1.1 RayQuery)
+const DXOP_ALLOCATE_RAY_QUERY: u32 = 178;
+const DXOP_RAY_QUERY_TRACE_RAY_INLINE: u32 = 179;
+const DXOP_RAY_QUERY_PROCEED: u32 = 180;
+const DXOP_RAY_QUERY_ABORT: u32 = 181;
+const DXOP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT: u32 = 182;
+const DXOP_RAY_QUERY_COMMIT_PROCEDURAL_PRIMITIVE_HIT: u32 = 183;
+const DXOP_RAY_QUERY_COMMITTED_STATUS: u32 = 184;
+const DXOP_RAY_QUERY_CANDIDATE_TYPE: u32 = 185;
+const DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4: u32 = 186;
+const DXOP_RAY_QUERY_CANDIDATE_WORLD_TO_OBJECT_3X4: u32 = 187;
+const DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4: u32 = 188;
+const DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4: u32 = 189;
+const DXOP_RAY_QUERY_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE: u32 = 190;
+const DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
+const DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
+const DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
+const DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
+const DXOP_RAY_QUERY_RAY_FLAGS: u32 = 195;
+const DXOP_RAY_QUERY_WORLD_RAY_ORIGIN: u32 = 196;
+const DXOP_RAY_QUERY_WORLD_RAY_DIRECTION: u32 = 197;
+const DXOP_RAY_QUERY_RAY_TMIN: u32 = 198;
+const DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
+const DXOP_RAY_QUERY_COMMITTED_RAY_T: u32 = 200;
+const DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX: u32 = 201;
+const DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID: u32 = 202;
+const DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX: u32 = 203;
+const DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
+const DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN: u32 = 205;
+const DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_DIRECTION: u32 = 206;
+const DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX: u32 = 207;
+const DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID: u32 = 208;
+const DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX: u32 = 209;
+const DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+const DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
+const DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION: u32 = 212;
+const DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX: u32 = 214;
+const DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX: u32 = 215;
 const DXOP_ANNOTATE_HANDLE: u32 = 216;
 const DXOP_CREATE_HANDLE_FROM_BINDING: u32 = 217;
 const DXOP_CREATE_HANDLE_FROM_HEAP: u32 = 218;
@@ -289,6 +333,7 @@ const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_CONSTANT_NULL: u16 = 46;
+const OP_SPEC_CONSTANT: u16 = 50;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -313,7 +358,9 @@ const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
 const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
 const OP_IMAGE_QUERY_SIZE: u16 = 104;
+const OP_IMAGE_QUERY_LOD: u16 = 105;
 const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_IMAGE_QUERY_SAMPLES: u16 = 107;
 const OP_DPDX: u16 = 207;
 const OP_DPDY: u16 = 208;
 const OP_CONVERT_F_TO_U: u16 = 109;
@@ -340,7 +387,6 @@ const OP_LOGICAL_EQUAL: u16 = 164;
 const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const OP_LOGICAL_OR: u16 = 166;
 const OP_LOGICAL_AND: u16 = 167;
-#[allow(dead_code)]
 const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
@@ -380,6 +426,7 @@ const OP_EMIT_VERTEX: u16 = 218;
 const OP_END_PRIMITIVE: u16 = 219;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 const OP_ATOMIC_I_ADD: u16 = 234;
 const OP_ATOMIC_I_SUB: u16 = 235;
 const OP_ATOMIC_S_MIN: u16 = 236;
@@ -400,6 +447,7 @@ const OP_RETURN: u16 = 253;
 const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
 const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
@@ -420,10 +468,34 @@ const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
 const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 const OP_TRACE_RAY_KHR: u16 = 4445;
+const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
+const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
+const OP_RAY_QUERY_GENERATE_INTERSECTION_KHR: u16 = 4475;
+const OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
+const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
+const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
 const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+const OP_RAY_QUERY_GET_RAY_TMIN_KHR: u16 = 6016;
+const OP_RAY_QUERY_GET_RAY_FLAGS_KHR: u16 = 6017;
+const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR: u16 = 6020;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR: u16 = 6021;
+const OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR: u16 = 6022;
+const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
+const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
+const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
+const OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR: u16 = 6026;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR: u16 = 6027;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR: u16 = 6028;
+const OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR: u16 = 6029;
+const OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR: u16 = 6030;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR: u16 = 6031;
+const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
 
 const GLSL_ROUND_EVEN: u32 = 2;
 const GLSL_TRUNC: u32 = 3;
@@ -462,6 +534,7 @@ const GLSL_N_CLAMP: u32 = 81;
 
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
+const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_SAMPLED_1D: u32 = 43;
@@ -477,6 +550,7 @@ const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -527,6 +601,7 @@ const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
 const SC_SHADER_RECORD_BUFFER_KHR: u32 = 5343;
 const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
 
+const DEC_SPEC_ID: u32 = 1;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
@@ -581,7 +656,10 @@ const IMAGE_OPERAND_BIAS: u32 = 0x01;
 const IMAGE_OPERAND_LOD: u32 = 0x02;
 const IMAGE_OPERAND_GRAD: u32 = 0x04;
 const IMAGE_OPERAND_CONST_OFFSET: u32 = 0x08;
+const IMAGE_OPERAND_OFFSET: u32 = 0x10;
 const IMAGE_OPERAND_SAMPLE: u32 = 0x40;
+const RAY_QUERY_INTERSECTION_CANDIDATE: u32 = 0;
+const RAY_QUERY_INTERSECTION_COMMITTED: u32 = 1;
 
 // ---- Bitcode Bitstream Reader ----
 
@@ -4128,7 +4206,11 @@ fn decode_dxil_res_bind(
 /// Scans DXIL entry function calls for SM 6.6 `createHandleFromHeap` and `annotateHandle`
 /// instructions, tracking heap kind, `ResourceProperties`, and `NonUniformResourceIndex`.
 fn detect_module_bindless_usage(module: &ParsedDxilModule) -> BindlessUsageInfo {
-    let Some(entry) = module.entry_function.as_ref() else {
+    detect_bindless_usage_in_func(module.entry_function.as_ref())
+}
+
+fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsageInfo {
+    let Some(entry) = entry else {
         return BindlessUsageInfo::default();
     };
     // res_id -> (is_sampler_heap, non_uniform, annotated_kind)
@@ -4238,7 +4320,8 @@ fn detect_module_bindless_usage(module: &ParsedDxilModule) -> BindlessUsageInfo 
                     | DXOP_SAMPLE_CMP
                     | DXOP_SAMPLE_CMP_LZ
                     | DXOP_TEXTURE_GATHER
-                    | DXOP_TEXTURE_GATHER_CMP => {
+                    | DXOP_TEXTURE_GATHER_CMP
+                    | DXOP_CALCULATE_LOD => {
                         if let Some(&tex_arg) = args.get(1) {
                             if let Some(&(false, nu, _)) = heap_handles.get(&tex_arg) {
                                 info.uses_tex = true;
@@ -4256,10 +4339,39 @@ fn detect_module_bindless_usage(module: &ParsedDxilModule) -> BindlessUsageInfo 
                             }
                         }
                     }
+                    DXOP_TEXTURE_LOAD | DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION => {
+                        if let Some(&tex_arg) = args.get(1) {
+                            if let Some(&(false, nu, _)) = heap_handles.get(&tex_arg) {
+                                info.uses_tex = true;
+                                if nu {
+                                    info.non_uniform_tex_or_smp = true;
+                                }
+                            }
+                        }
+                    }
+                    DXOP_GET_DIMENSIONS => {
+                        if let Some(&res_arg) = args.get(1) {
+                            if let Some(&(false, nu, kind)) = heap_handles.get(&res_arg) {
+                                if kind == BindlessHeapResKind::Buffer {
+                                    info.uses_buf = true;
+                                    if nu {
+                                        info.non_uniform_buf = true;
+                                    }
+                                } else {
+                                    info.uses_tex = true;
+                                    if nu {
+                                        info.non_uniform_tex_or_smp = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     DXOP_BUFFER_LOAD
                     | DXOP_RAW_BUFFER_LOAD
                     | DXOP_BUFFER_STORE
                     | DXOP_RAW_BUFFER_STORE
+                    | DXOP_ATOMIC_BINOP
+                    | DXOP_ATOMIC_CMP_XCHG
                     | DXOP_CBUFFER_LOAD
                     | DXOP_CBUFFER_LOAD_LEGACY => {
                         if let Some(&buf_arg) = args.get(1) {
@@ -4448,6 +4560,7 @@ enum DxilLoweredVal {
         elem_spv_ty: u32,
         storage_class: u32,
     },
+    RayQuery,
 }
 
 type PhiEdgeMap = BTreeMap<(usize, usize), Vec<(u32, u32, usize)>>;
@@ -4628,7 +4741,8 @@ fn build_cross_block_spill_plan(
                     args,
                     ..
                 } if callee_name.starts_with("dx.op.createHandle")
-                    || callee_name.starts_with("dx.op.annotateHandle") =>
+                    || callee_name.starts_with("dx.op.annotateHandle")
+                    || callee_name.starts_with("dx.op.allocateRayQuery") =>
                 {
                     handle_deps.insert(*rid, args.clone());
                 }
@@ -4718,7 +4832,11 @@ struct DxilSpirvCtx<'a> {
     t_img2d: u32,
     t_sampler: u32,
     t_accel: Option<u32>,
+    t_ray_query: Option<u32>,
+    t_ssbo: Option<u32>,
     t_mat4x3f32: Option<u32>,
+    rt_sample_count_spec_id: Option<u32>,
+    ray_query_vars: BTreeMap<usize, u32>,
     u32_consts: BTreeMap<u32, u32>,
     i32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
@@ -4885,7 +5003,11 @@ impl<'a> DxilSpirvCtx<'a> {
             t_img2d,
             t_sampler,
             t_accel: None,
+            t_ray_query: None,
+            t_ssbo: None,
             t_mat4x3f32: None,
+            rt_sample_count_spec_id: None,
+            ray_query_vars: BTreeMap::new(),
             u32_consts: BTreeMap::new(),
             i32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
@@ -5528,7 +5650,7 @@ impl<'a> DxilSpirvCtx<'a> {
             self.is_library_entry,
             &self.local_cbv_byte_offsets,
         )?;
-        let bindless = detect_module_bindless_usage(self.module);
+        let bindless = detect_bindless_usage_in_func(Some(func));
         let plan = build_dxil_binding_plan(&slots, &bindless);
         let local_cbv_slots = std::mem::take(&mut slots.local_cbv_slots);
         let cb_slots = std::mem::take(&mut slots.cb_slots);
@@ -5566,6 +5688,7 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_hit_kind = false;
         let mut uses_instance_id_custom = false;
         let mut uses_trace_ray = false;
+        let mut uses_ray_query = false;
         let mut uses_tex_store = false;
         let mut payload_alloca_ids: BTreeSet<usize> = BTreeSet::new();
         let mut hit_attr_pointee: Option<usize> = None;
@@ -5620,12 +5743,27 @@ impl<'a> DxilSpirvCtx<'a> {
                                 scan_handles.insert(*rid, (class, space, reg));
                             }
                         }
-                    } else if op_scan == DXOP_ATOMIC_BINOP {
+                    } else if op_scan == DXOP_ANNOTATE_HANDLE {
+                        if let (Some(rid), Some(&src)) = (res_id, args.get(1)) {
+                            if let Some(&h) = scan_handles.get(&src) {
+                                scan_handles.insert(*rid, h);
+                            }
+                        }
+                    } else if matches!(op_scan, DXOP_ATOMIC_BINOP | DXOP_ATOMIC_CMP_XCHG) {
                         if let Some(&(DxilResClass::Uav, space, reg)) =
                             args.get(1).and_then(|id| scan_handles.get(id))
                         {
                             atomic_uav_imgs.insert((space, reg));
                         }
+                    }
+                    if matches!(
+                        op_scan,
+                        DXOP_ALLOCATE_RAY_QUERY
+                            ..=DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION
+                                | DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX
+                                | DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX
+                    ) {
+                        uses_ray_query = true;
                     }
                     if op_scan == DXOP_WAVE_GET_LANE_INDEX {
                         uses_wave_lane_idx = true;
@@ -5736,6 +5874,13 @@ impl<'a> DxilSpirvCtx<'a> {
         if is_rt_stage || uses_trace_ray {
             self.spv.cap(CAP_RAY_TRACING_KHR);
             self.spv.ext("SPV_KHR_ray_tracing");
+        }
+        if uses_ray_query {
+            self.spv.cap(CAP_RAY_QUERY_KHR);
+            self.spv.ext("SPV_KHR_ray_query");
+            let t_rq = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_RAY_QUERY_KHR, &[t_rq]);
+            self.t_ray_query = Some(t_rq);
         }
         if matches!(
             self.module.stage,
@@ -6034,6 +6179,7 @@ impl<'a> DxilSpirvCtx<'a> {
             );
             self.spv.dec(t_ssbo, DEC_BLOCK, &[]);
             self.spv.member_dec(t_ssbo, 0, DEC_OFFSET, &[0]);
+            self.t_ssbo = Some(t_ssbo);
             let ptr_ssbo = self.ptr_type(SC_STORAGE_BUFFER, t_ssbo);
 
             for (key, (stride, shape)) in srv_buf_slots {
@@ -6213,13 +6359,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 iface_vars.push(v);
             }
             if uses_object_to_world || uses_world_to_object {
-                let t_mat = self.spv.alloc();
-                SpvEmitter::inst(
-                    &mut self.spv.types_globals,
-                    OP_TYPE_MATRIX,
-                    &[t_mat, self.t_v3f32, 4],
-                );
-                self.t_mat4x3f32 = Some(t_mat);
+                let t_mat = self.ensure_mat4x3f32();
                 let ptr_in_mat = self.ptr_type(SC_INPUT, t_mat);
                 if uses_object_to_world {
                     let v = self.spv.alloc();
@@ -7663,7 +7803,8 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DxilLoweredVal::Handle { .. }
             | DxilLoweredVal::TextureArrayHandle { .. }
-            | DxilLoweredVal::BindlessHandle { .. } => DxilSpillSlot::None,
+            | DxilLoweredVal::BindlessHandle { .. }
+            | DxilLoweredVal::RayQuery => DxilSpillSlot::None,
         }
     }
 
@@ -8615,6 +8756,259 @@ impl<'a> DxilSpirvCtx<'a> {
             SpvEmitter::inst(&mut self.spv.body, OP_I_ADD, &[self.t_u32, sum, mul, off_w]);
             sum
         }
+    }
+
+    fn ensure_mat4x3f32(&mut self) -> u32 {
+        if let Some(t) = self.t_mat4x3f32 {
+            return t;
+        }
+        let t_mat = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.types_globals,
+            OP_TYPE_MATRIX,
+            &[t_mat, self.t_v3f32, 4],
+        );
+        self.t_mat4x3f32 = Some(t_mat);
+        t_mat
+    }
+
+    fn get_or_alloc_rt_sample_count_spec_const(&mut self) -> u32 {
+        if let Some(id) = self.rt_sample_count_spec_id {
+            return id;
+        }
+        let id = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.types_globals,
+            OP_SPEC_CONSTANT,
+            &[self.t_u32, id, 1],
+        );
+        self.spv.dec(id, DEC_SPEC_ID, &[0]);
+        self.rt_sample_count_spec_id = Some(id);
+        id
+    }
+
+    // Spec: D3D11/D3D12 Standard Multisample Pattern (integer grid coordinates in [-8, 7] / 16.0).
+    fn emit_standard_msaa_sample_pos(
+        &mut self,
+        sample_count_u: u32,
+        sample_idx_u: u32,
+    ) -> (u32, u32) {
+        const P2: &[(i32, i32)] = &[(4, 4), (-4, -4)];
+        const P4: &[(i32, i32)] = &[(-2, -6), (6, -2), (-6, 2), (2, 6)];
+        const P8: &[(i32, i32)] = &[
+            (1, -3),
+            (-1, 3),
+            (5, 1),
+            (-3, -5),
+            (-5, 5),
+            (-7, -1),
+            (3, 7),
+            (7, -7),
+        ];
+        const P16: &[(i32, i32)] = &[
+            (1, 1),
+            (-1, -3),
+            (-3, 2),
+            (4, -1),
+            (-5, -2),
+            (2, 5),
+            (5, 3),
+            (3, -5),
+            (-2, 6),
+            (0, -7),
+            (-4, -6),
+            (-6, 4),
+            (-8, 0),
+            (7, -4),
+            (6, 7),
+            (-7, -8),
+        ];
+        let emit_table_lookup = |this: &mut Self, table: &[(i32, i32)]| -> (u32, u32) {
+            let mut cur_x = this.const_f32_global((table[0].0 as f32 / 16.0).to_bits());
+            let mut cur_y = this.const_f32_global((table[0].1 as f32 / 16.0).to_bits());
+            for (i, &(ix, iy)) in table.iter().enumerate().skip(1) {
+                let idx_c = this.const_u32(i as u32);
+                let eq = this.spv.alloc();
+                SpvEmitter::inst(
+                    &mut this.spv.body,
+                    OP_I_EQUAL,
+                    &[this.t_bool, eq, sample_idx_u, idx_c],
+                );
+                let tx = this.const_f32_global((ix as f32 / 16.0).to_bits());
+                let ty = this.const_f32_global((iy as f32 / 16.0).to_bits());
+                let nx = this.spv.alloc();
+                SpvEmitter::inst(
+                    &mut this.spv.body,
+                    OP_SELECT,
+                    &[this.t_f32, nx, eq, tx, cur_x],
+                );
+                let ny = this.spv.alloc();
+                SpvEmitter::inst(
+                    &mut this.spv.body,
+                    OP_SELECT,
+                    &[this.t_f32, ny, eq, ty, cur_y],
+                );
+                cur_x = nx;
+                cur_y = ny;
+            }
+            (cur_x, cur_y)
+        };
+        let mut out_x = self.const_f32_global(0.0f32.to_bits());
+        let mut out_y = self.const_f32_global(0.0f32.to_bits());
+        for (cnt, table) in [(2u32, P2), (4, P4), (8, P8), (16, P16)] {
+            let (tx, ty) = emit_table_lookup(self, table);
+            let cnt_c = self.const_u32(cnt);
+            let is_cnt = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_I_EQUAL,
+                &[self.t_bool, is_cnt, sample_count_u, cnt_c],
+            );
+            let nx = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_SELECT,
+                &[self.t_f32, nx, is_cnt, tx, out_x],
+            );
+            let ny = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_SELECT,
+                &[self.t_f32, ny, is_cnt, ty, out_y],
+            );
+            out_x = nx;
+            out_y = ny;
+        }
+        (out_x, out_y)
+    }
+
+    fn resolve_ray_query_var(&self, rq_arg: usize) -> Result<u32, AlError> {
+        self.ray_query_vars.get(&rq_arg).copied().ok_or_else(|| {
+            AlError::parse(
+                "shader::dxil",
+                format!("unresolved RayQuery handle %{rq_arg}"),
+            )
+        })
+    }
+
+    fn emit_vec_comp_extract(
+        &mut self,
+        vec_id: u32,
+        vec_len: u32,
+        comp_arg: usize,
+        func_values: &[LlvmValue],
+    ) -> Result<u32, AlError> {
+        if let Some(c) = self.resolve_const_u32(comp_arg, func_values) {
+            if c >= vec_len {
+                return Err(AlError::parse(
+                    "shader::dxil",
+                    format!("RayQuery vector component {c} out of range for length {vec_len}"),
+                ));
+            }
+            let sc = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_f32, sc, vec_id, c],
+            );
+            return Ok(sc);
+        }
+        let (comp_u, _) = self.resolve_val_scalar(comp_arg, func_values, Some(self.t_u32));
+        let mut cur = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.t_f32, cur, vec_id, 0],
+        );
+        for c in 1..vec_len {
+            let elem = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_f32, elem, vec_id, c],
+            );
+            let idx_c = self.const_u32(c);
+            let eq = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_I_EQUAL,
+                &[self.t_bool, eq, comp_u, idx_c],
+            );
+            let next = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_SELECT,
+                &[self.t_f32, next, eq, elem, cur],
+            );
+            cur = next;
+        }
+        Ok(cur)
+    }
+
+    fn emit_mat3x4_elem(
+        &mut self,
+        mat_id: u32,
+        row_arg: usize,
+        col_arg: usize,
+        func_values: &[LlvmValue],
+    ) -> Result<u32, AlError> {
+        let row_c = self.resolve_const_u32(row_arg, func_values);
+        let col_c = self.resolve_const_u32(col_arg, func_values);
+        if let Some(r) = row_c {
+            if r >= 3 {
+                return Err(AlError::parse(
+                    "shader::dxil",
+                    format!("RayQuery 3x4 matrix row {r} out of range (expected 0..3)"),
+                ));
+            }
+        }
+        if let Some(c) = col_c {
+            if c >= 4 {
+                return Err(AlError::parse(
+                    "shader::dxil",
+                    format!("RayQuery 3x4 matrix col {c} out of range (expected 0..4)"),
+                ));
+            }
+        }
+        if let (Some(r), Some(c)) = (row_c, col_c) {
+            let sc = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_f32, sc, mat_id, c, r],
+            );
+            return Ok(sc);
+        }
+        let (col_u, _) = self.resolve_val_scalar(col_arg, func_values, Some(self.t_u32));
+        let mut col_vec = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.t_v3f32, col_vec, mat_id, 0],
+        );
+        for c in 1..4u32 {
+            let cv = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_v3f32, cv, mat_id, c],
+            );
+            let idx_c = self.const_u32(c);
+            let eq = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_I_EQUAL,
+                &[self.t_bool, eq, col_u, idx_c],
+            );
+            let next = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_SELECT,
+                &[self.t_v3f32, next, eq, cv, col_vec],
+            );
+            col_vec = next;
+        }
+        self.emit_vec_comp_extract(col_vec, 3, row_arg, func_values)
     }
 
     fn emit_dxil_call(
@@ -9575,9 +9969,12 @@ impl<'a> DxilSpirvCtx<'a> {
                             args.get(3..).unwrap_or(&[]),
                             func_values,
                         );
-                        let const_off = if spatial_dims > 0 {
+                        let mut const_off = None;
+                        let mut dyn_off = None;
+                        if spatial_dims > 0 {
                             let mut offs = [0i32; 3];
                             let mut any_nz = false;
+                            let mut is_dyn = false;
                             for (i, slot) in offs.iter_mut().enumerate().take(spatial_dims) {
                                 if let Some(&oid) = args.get(7 + i) {
                                     if !self.is_undef_val(oid, func_values) {
@@ -9586,14 +9983,46 @@ impl<'a> DxilSpirvCtx<'a> {
                                             if *slot != 0 {
                                                 any_nz = true;
                                             }
+                                        } else {
+                                            is_dyn = true;
                                         }
                                     }
                                 }
                             }
-                            any_nz.then(|| self.const_ivec(&offs[..spatial_dims]))
-                        } else {
-                            None
-                        };
+                            if is_dyn
+                                && matches!(opcode, DXOP_TEXTURE_GATHER | DXOP_TEXTURE_GATHER_CMP)
+                            {
+                                let mut ids = Vec::with_capacity(spatial_dims);
+                                for i in 0..spatial_dims {
+                                    let oid = args.get(7 + i).copied().unwrap_or(0);
+                                    let id = if self.is_undef_val(oid, func_values) {
+                                        self.const_i32_global(0)
+                                    } else {
+                                        self.resolve_val_scalar(oid, func_values, Some(self.t_i32))
+                                            .0
+                                    };
+                                    ids.push(id);
+                                }
+                                let off_id = if ids.len() == 1 {
+                                    ids[0]
+                                } else {
+                                    let vty = self.vector_type(self.t_i32, ids.len() as u32);
+                                    let vid = self.spv.alloc();
+                                    let mut ops = vec![vty, vid];
+                                    ops.extend_from_slice(&ids);
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_CONSTRUCT,
+                                        &ops,
+                                    );
+                                    vid
+                                };
+                                self.spv.cap(CAP_IMAGE_GATHER_EXTENDED);
+                                dyn_off = Some(off_id);
+                            } else if any_nz {
+                                const_off = Some(self.const_ivec(&offs[..spatial_dims]));
+                            }
+                        }
                         let t_img = self.get_image_type(elem_type, shape, false, 0);
                         let t_sampled_img = self.get_sampled_image_type(t_img);
                         let si = self.spv.alloc();
@@ -9733,6 +10162,9 @@ impl<'a> DxilSpirvCtx<'a> {
                                 if let Some(co) = const_off {
                                     ops.push(IMAGE_OPERAND_CONST_OFFSET);
                                     ops.push(co);
+                                } else if let Some(doff) = dyn_off {
+                                    ops.push(IMAGE_OPERAND_OFFSET);
+                                    ops.push(doff);
                                 }
                                 SpvEmitter::inst(&mut self.spv.body, OP_IMAGE_GATHER, &ops);
                                 (out, img_comp_ty)
@@ -9748,6 +10180,9 @@ impl<'a> DxilSpirvCtx<'a> {
                                 if let Some(co) = const_off {
                                     ops.push(IMAGE_OPERAND_CONST_OFFSET);
                                     ops.push(co);
+                                } else if let Some(doff) = dyn_off {
+                                    ops.push(IMAGE_OPERAND_OFFSET);
+                                    ops.push(doff);
                                 }
                                 SpvEmitter::inst(&mut self.spv.body, OP_IMAGE_DREF_GATHER, &ops);
                                 (out, self.t_f32)
@@ -9883,7 +10318,18 @@ impl<'a> DxilSpirvCtx<'a> {
                                 OP_IMAGE_QUERY_SIZE,
                                 &[q_ty, sz_id, img],
                             );
-                            dims_out[3] = self.const_i32_global(1);
+                            if matches!(shape, 3 | 8) {
+                                // Spec: DXIL GetDimensions returns sampleCount in lane 3 for Texture2DMS/2DMSArray.
+                                let samples_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_QUERY_SAMPLES,
+                                    &[self.t_u32, samples_u, img],
+                                );
+                                dims_out[3] = self.bitcast_to(self.t_i32, samples_u, self.t_u32);
+                            } else {
+                                dims_out[3] = self.const_i32_global(1);
+                            }
                         } else {
                             let mip = if self.is_undef_val(mip_arg, func_values) {
                                 self.const_i32_global(0)
@@ -9915,6 +10361,68 @@ impl<'a> DxilSpirvCtx<'a> {
                                     &[self.t_u32, c_u, sz_id, i as u32],
                                 );
                                 *slot = self.bitcast_to(self.t_i32, c_u, self.t_u32);
+                            }
+                        }
+                    } else if let Some(DxilLoweredVal::BindlessHandle {
+                        is_sampler_heap: false,
+                        index_val_id,
+                        non_uniform,
+                        res_kind,
+                        struct_stride_bytes,
+                    }) = self.lookup_val(handle_arg, func_values)
+                    {
+                        if let (Some(buf_var), Some(t_ssbo)) = (self.bindless_buf_var, self.t_ssbo)
+                        {
+                            let (h_u, _) = self.resolve_val_scalar(
+                                index_val_id,
+                                func_values,
+                                Some(self.t_u32),
+                            );
+                            let ptr_ssbo = self.ptr_type(SC_STORAGE_BUFFER, t_ssbo);
+                            let elem_ptr = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ssbo, elem_ptr, buf_var, h_u],
+                            );
+                            if non_uniform {
+                                self.spv.dec(elem_ptr, DEC_NON_UNIFORM, &[]);
+                            }
+                            let word_cnt = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ARRAY_LENGTH,
+                                &[self.t_u32, word_cnt, elem_ptr, 0],
+                            );
+                            let is_raw = struct_stride_bytes == 0;
+                            if is_raw {
+                                let c4 = self.const_u32(4);
+                                let bytes = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_MUL,
+                                    &[self.t_u32, bytes, word_cnt, c4],
+                                );
+                                dims_out[0] = self.bitcast_to(self.t_i32, bytes, self.t_u32);
+                            } else {
+                                let stride_words = (struct_stride_bytes / 4).max(1);
+                                let cnt_u = if stride_words > 1 {
+                                    let sw = self.const_u32(stride_words);
+                                    let q = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_U_DIV,
+                                        &[self.t_u32, q, word_cnt, sw],
+                                    );
+                                    q
+                                } else {
+                                    word_cnt
+                                };
+                                dims_out[0] = self.bitcast_to(self.t_i32, cnt_u, self.t_u32);
+                                if res_kind == BindlessHeapResKind::Buffer {
+                                    dims_out[1] =
+                                        self.const_i32_global(stride_words.saturating_mul(4));
+                                }
                             }
                         }
                     } else if let Some(DxilLoweredVal::Handle { class, space, reg }) =
@@ -9972,6 +10480,352 @@ impl<'a> DxilSpirvCtx<'a> {
                         .collect();
                     self.body_ops += 1;
                     self.val_map.insert(rid, DxilLoweredVal::Struct(comps));
+                }
+            }
+            DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "texture2DMSGetSamplePosition requires 3 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let tex_arg = args[1];
+                let sample_arg = args[2];
+                let (img, _, shape, _, _) = self
+                    .load_image_handle(tex_arg, func_values)
+                    .ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxil",
+                            "texture2DMSGetSamplePosition: unresolved MSAA texture handle",
+                        )
+                    })?;
+                if !matches!(shape, 3 | 8) {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "texture2DMSGetSamplePosition: expected Texture2DMS/2DMSArray shape (3/8), got {shape}"
+                        ),
+                    ));
+                }
+                self.spv.cap(CAP_IMAGE_QUERY);
+                let sample_count_u = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_IMAGE_QUERY_SAMPLES,
+                    &[self.t_u32, sample_count_u, img],
+                );
+                let (sample_idx_u, _) =
+                    self.resolve_val_scalar(sample_arg, func_values, Some(self.t_u32));
+                let (px, py) = self.emit_standard_msaa_sample_pos(sample_count_u, sample_idx_u);
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Struct(vec![
+                            DxilLoweredVal::Scalar {
+                                spv_id: px,
+                                spv_ty: self.t_f32,
+                            },
+                            DxilLoweredVal::Scalar {
+                                spv_id: py,
+                                spv_ty: self.t_f32,
+                            },
+                        ]),
+                    );
+                }
+            }
+            DXOP_RENDER_TARGET_GET_SAMPLE_POSITION => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "renderTargetGetSamplePosition requires 2 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rt_sc = self.get_or_alloc_rt_sample_count_spec_const();
+                let (sample_idx_u, _) =
+                    self.resolve_val_scalar(args[1], func_values, Some(self.t_u32));
+                let (px, py) = self.emit_standard_msaa_sample_pos(rt_sc, sample_idx_u);
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Struct(vec![
+                            DxilLoweredVal::Scalar {
+                                spv_id: px,
+                                spv_ty: self.t_f32,
+                            },
+                            DxilLoweredVal::Scalar {
+                                spv_id: py,
+                                spv_ty: self.t_f32,
+                            },
+                        ]),
+                    );
+                }
+            }
+            DXOP_RENDER_TARGET_GET_SAMPLE_COUNT => {
+                if let Some(rid) = res_id {
+                    let rt_sc = self.get_or_alloc_rt_sample_count_spec_const();
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, rt_sc, self.t_u32);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_CALCULATE_LOD => {
+                if args.len() < 7 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("calculateLOD requires 7 args (got {})", args.len()),
+                    ));
+                }
+                let (img, img_nu, shape, elem_type, _) = self
+                    .load_image_handle(args[1], func_values)
+                    .ok_or_else(|| {
+                        AlError::parse("shader::dxil", "calculateLOD: unresolved texture handle")
+                    })?;
+                let (smp, smp_nu) =
+                    self.load_sampler_handle(args[2], func_values)
+                        .ok_or_else(|| {
+                            AlError::parse(
+                                "shader::dxil",
+                                "calculateLOD: unresolved sampler handle",
+                            )
+                        })?;
+                self.spv.cap(CAP_IMAGE_QUERY);
+                // Spec: OpImageQueryLod takes non-array coordinate components (1D/1DArray=1, 2D/2DArray=2, 3D/Cube/CubeArray=3).
+                let coord_dims = match shape {
+                    1 | 6 => 1usize,
+                    2 | 7 => 2usize,
+                    _ => 3usize,
+                };
+                let uv = self.build_tex_float_vec(coord_dims, &args[3..6], func_values);
+                let t_img = self.get_image_type(elem_type, shape, false, 0);
+                let t_sampled_img = self.get_sampled_image_type(t_img);
+                let si = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_SAMPLED_IMAGE,
+                    &[t_sampled_img, si, img, smp],
+                );
+                if img_nu || smp_nu {
+                    self.spv.dec(si, DEC_NON_UNIFORM, &[]);
+                }
+                let lod2 = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_IMAGE_QUERY_LOD,
+                    &[self.t_v2f32, lod2, si, uv],
+                );
+                let out_f32 = if let Some(clamped_c) = self.resolve_const_u32(args[6], func_values)
+                {
+                    let comp_idx = if clamped_c != 0 { 0 } else { 1 };
+                    let sc = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[self.t_f32, sc, lod2, comp_idx],
+                    );
+                    sc
+                } else {
+                    let (clamped_b, _) =
+                        self.resolve_val_scalar(args[6], func_values, Some(self.t_bool));
+                    let clamped_v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[self.t_f32, clamped_v, lod2, 0],
+                    );
+                    let unclamped_v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[self.t_f32, unclamped_v, lod2, 1],
+                    );
+                    let sel = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_SELECT,
+                        &[self.t_f32, sel, clamped_b, clamped_v, unclamped_v],
+                    );
+                    sel
+                };
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, out_f32, self.t_f32);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_ATOMIC_CMP_XCHG => {
+                if args.len() < 7 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("atomicCompareExchange requires 7 args (got {})", args.len()),
+                    ));
+                }
+                let handle_val = args[1];
+                let cmp_val_arg = args[5];
+                let new_val_arg = args[6];
+                let scope = self.const_u32(SCOPE_DEVICE);
+                let sem = self.const_u32(0);
+                // Spec: OpAtomicCompareExchange operand order is (pointer, scope, equalSem, unequalSem, value, comparator).
+                let res_pair: Option<(u32, u32)> = match self.lookup_val(handle_val, func_values) {
+                    Some(DxilLoweredVal::BindlessHandle {
+                        is_sampler_heap: false,
+                        index_val_id,
+                        non_uniform,
+                        struct_stride_bytes,
+                        ..
+                    }) => {
+                        let buf_var = self.bindless_buf_var.ok_or_else(|| {
+                            AlError::parse(
+                                "shader::dxil",
+                                "atomicCompareExchange: missing bindless buffer heap",
+                            )
+                        })?;
+                        let is_raw = struct_stride_bytes == 0;
+                        let stride_words = (struct_stride_bytes / 4).max(1);
+                        let (c0_u, _) =
+                            self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
+                        let (c1_u, _) =
+                            self.resolve_val_scalar(args[3], func_values, Some(self.t_u32));
+                        let word_idx = self.buffer_base_word_idx(is_raw, stride_words, c0_u, c1_u);
+                        let (h_u, _) =
+                            self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
+                        let c0 = self.const_u32(0);
+                        let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
+                        let ptr = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_u32, ptr, buf_var, h_u, c0, word_idx],
+                        );
+                        if non_uniform {
+                            self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                        }
+                        let (cmp_v, _) =
+                            self.resolve_val_scalar(cmp_val_arg, func_values, Some(self.t_u32));
+                        let (new_v, _) =
+                            self.resolve_val_scalar(new_val_arg, func_values, Some(self.t_u32));
+                        let out = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ATOMIC_COMPARE_EXCHANGE,
+                            &[self.t_u32, out, ptr, scope, sem, sem, new_v, cmp_v],
+                        );
+                        Some((out, self.t_u32))
+                    }
+                    Some(DxilLoweredVal::Handle {
+                        class: DxilResClass::Uav,
+                        space,
+                        reg,
+                    }) => {
+                        if let Some(&(buf_var, stride_words, shape)) =
+                            self.uav_buf_vars.get(&(space, reg))
+                        {
+                            let (c0_u, _) =
+                                self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
+                            let (c1_u, _) =
+                                self.resolve_val_scalar(args[3], func_values, Some(self.t_u32));
+                            let shape = shape.unwrap_or(11);
+                            let word_idx = if shape == 10 {
+                                c0_u
+                            } else {
+                                self.buffer_base_word_idx(shape == 11, stride_words, c0_u, c1_u)
+                            };
+                            let c0 = self.const_u32(0);
+                            let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
+                            let ptr = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_u32, ptr, buf_var, c0, word_idx],
+                            );
+                            let (cmp_v, _) =
+                                self.resolve_val_scalar(cmp_val_arg, func_values, Some(self.t_u32));
+                            let (new_v, _) =
+                                self.resolve_val_scalar(new_val_arg, func_values, Some(self.t_u32));
+                            let out = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[self.t_u32, out, ptr, scope, sem, sem, new_v, cmp_v],
+                            );
+                            Some((out, self.t_u32))
+                        } else if let Some(&(img_var, shape, elem_type, _)) =
+                            self.uav_img_vars.get(&(space, reg))
+                        {
+                            let (_, img_comp_ty) = self.elem_comp_ty(elem_type);
+                            let ptr_ty = self.ptr_type(SC_IMAGE, img_comp_ty);
+                            let coord =
+                                self.build_tex_coord_int(shape, &args[2..5], None, func_values);
+                            let samp = self.const_u32(0);
+                            let t_ptr = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_IMAGE_TEXEL_POINTER,
+                                &[ptr_ty, t_ptr, img_var, coord, samp],
+                            );
+                            let (cmp_v, _) = self.resolve_val_scalar(
+                                cmp_val_arg,
+                                func_values,
+                                Some(img_comp_ty),
+                            );
+                            let (new_v, _) = self.resolve_val_scalar(
+                                new_val_arg,
+                                func_values,
+                                Some(img_comp_ty),
+                            );
+                            let out = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[img_comp_ty, out, t_ptr, scope, sem, sem, new_v, cmp_v],
+                            );
+                            Some((out, img_comp_ty))
+                        } else {
+                            return Err(AlError::parse(
+                                "shader::dxil",
+                                format!("atomicCompareExchange: missing UAV binding space {space} u{reg}"),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "atomicCompareExchange: unresolved UAV handle",
+                        ));
+                    }
+                };
+                self.body_ops += 1;
+                if let (Some(rid), Some((id, id_ty))) = (res_id, res_pair) {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, id, id_ty);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
                 }
             }
             DXOP_ATOMIC_BINOP => {
@@ -10656,6 +11510,40 @@ impl<'a> DxilSpirvCtx<'a> {
                         &[self.t_bool, vote, scope, cond],
                     );
                     let out = self.bitcast_to(spv_ty, vote, self.t_bool);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_WAVE_ACTIVE_ALL_EQUAL => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("waveActiveAllEqual requires 2 args (got {})", args.len()),
+                    ));
+                }
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_VOTE);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let val_ty = func_values
+                        .get(args[1])
+                        .map(|v| self.llvm_ty_to_spv(v.ty))
+                        .unwrap_or(self.t_i32);
+                    let (val, _) = self.resolve_val_scalar(args[1], func_values, Some(val_ty));
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let eq = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_ALL_EQUAL,
+                        &[self.t_bool, eq, scope, val],
+                    );
+                    let out = self.bitcast_to(spv_ty, eq, self.t_bool);
                     self.body_ops += 1;
                     self.val_map.insert(
                         rid,
@@ -11508,6 +12396,572 @@ impl<'a> DxilSpirvCtx<'a> {
                 );
                 self.body_ops += 1;
             }
+            DXOP_ALLOCATE_RAY_QUERY => {
+                if let Some(rid) = res_id {
+                    let t_rq = self.t_ray_query.ok_or_else(|| {
+                        AlError::parse("shader::dxil", "allocateRayQuery: missing RayQuery type")
+                    })?;
+                    let ptr_rq = self.ptr_type(SC_FUNCTION, t_rq);
+                    let var_id = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.func_vars_buf,
+                        OP_VARIABLE,
+                        &[ptr_rq, var_id, SC_FUNCTION],
+                    );
+                    self.ray_query_vars.insert(rid, var_id);
+                    self.val_map.insert(rid, DxilLoweredVal::RayQuery);
+                    self.body_ops += 1;
+                }
+            }
+            DXOP_RAY_QUERY_TRACE_RAY_INLINE => {
+                if args.len() < 13 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery_TraceRayInline requires 13 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let (Some(DxilLoweredVal::Handle { space, reg, .. }), Some(t_accel)) =
+                    (self.lookup_val(args[2], func_values), self.t_accel)
+                else {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        "rayQuery_TraceRayInline: unresolved acceleration structure handle",
+                    ));
+                };
+                let &as_var = self.accel_vars.get(&(space, reg)).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxil",
+                        format!("rayQuery_TraceRayInline: missing AS binding space {space} t{reg}"),
+                    )
+                })?;
+                let as_id = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_accel, as_id, as_var]);
+                let (ray_flags, _) =
+                    self.resolve_val_scalar(args[3], func_values, Some(self.t_u32));
+                let (raw_mask, _) = self.resolve_val_scalar(args[4], func_values, Some(self.t_u32));
+                let c_ff = self.const_u32(0xFF);
+                let cull_mask = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_BITWISE_AND,
+                    &[self.t_u32, cull_mask, raw_mask, c_ff],
+                );
+                let (ox, _) = self.resolve_val_scalar(args[5], func_values, Some(self.t_f32));
+                let (oy, _) = self.resolve_val_scalar(args[6], func_values, Some(self.t_f32));
+                let (oz, _) = self.resolve_val_scalar(args[7], func_values, Some(self.t_f32));
+                let orig = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[self.t_v3f32, orig, ox, oy, oz],
+                );
+                let (tmin, _) = self.resolve_val_scalar(args[8], func_values, Some(self.t_f32));
+                let (dx, _) = self.resolve_val_scalar(args[9], func_values, Some(self.t_f32));
+                let (dy, _) = self.resolve_val_scalar(args[10], func_values, Some(self.t_f32));
+                let (dz, _) = self.resolve_val_scalar(args[11], func_values, Some(self.t_f32));
+                let dir = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[self.t_v3f32, dir, dx, dy, dz],
+                );
+                let (tmax, _) = self.resolve_val_scalar(args[12], func_values, Some(self.t_f32));
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_INITIALIZE_KHR,
+                    &[rq_var, as_id, ray_flags, cull_mask, orig, tmin, dir, tmax],
+                );
+                self.body_ops += 1;
+            }
+            DXOP_RAY_QUERY_PROCEED => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("rayQuery_Proceed requires 2 args (got {})", args.len()),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let proceeded = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_PROCEED_KHR,
+                    &[self.t_bool, proceeded, rq_var],
+                );
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, proceeded, self.t_bool);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_ABORT => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("rayQuery_Abort requires 2 args (got {})", args.len()),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                SpvEmitter::inst(&mut self.spv.body, OP_RAY_QUERY_TERMINATE_KHR, &[rq_var]);
+                self.body_ops += 1;
+            }
+            DXOP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery_CommitNonOpaqueTriangleHit requires 2 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR,
+                    &[rq_var],
+                );
+                self.body_ops += 1;
+            }
+            DXOP_RAY_QUERY_COMMIT_PROCEDURAL_PRIMITIVE_HIT => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery_CommitProceduralPrimitiveHit requires 3 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let (t_hit, _) = self.resolve_val_scalar(args[2], func_values, Some(self.t_f32));
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_GENERATE_INTERSECTION_KHR,
+                    &[rq_var, t_hit],
+                );
+                self.body_ops += 1;
+            }
+            DXOP_RAY_QUERY_COMMITTED_STATUS | DXOP_RAY_QUERY_CANDIDATE_TYPE => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("rayQuery status query requires 2 args (got {})", args.len()),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let isec = self.const_u32(if opcode == DXOP_RAY_QUERY_COMMITTED_STATUS {
+                    RAY_QUERY_INTERSECTION_COMMITTED
+                } else {
+                    RAY_QUERY_INTERSECTION_CANDIDATE
+                });
+                let kind_u = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
+                    &[self.t_u32, kind_u, rq_var, isec],
+                );
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, kind_u, self.t_u32);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4
+            | DXOP_RAY_QUERY_CANDIDATE_WORLD_TO_OBJECT_3X4
+            | DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4
+            | DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4 => {
+                if args.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("rayQuery matrix query requires 4 args (got {})", args.len()),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let is_committed = matches!(
+                    opcode,
+                    DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4
+                        | DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4
+                );
+                let is_o2w = matches!(
+                    opcode,
+                    DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4
+                        | DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4
+                );
+                let t_mat = self.ensure_mat4x3f32();
+                let isec = self.const_u32(if is_committed {
+                    RAY_QUERY_INTERSECTION_COMMITTED
+                } else {
+                    RAY_QUERY_INTERSECTION_CANDIDATE
+                });
+                let spv_op = if is_o2w {
+                    OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR
+                } else {
+                    OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR
+                };
+                let mat_id = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, spv_op, &[t_mat, mat_id, rq_var, isec]);
+                let sc = self.emit_mat3x4_elem(mat_id, args[2], args[3], func_values)?;
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, sc, self.t_f32);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery_CandidateProceduralPrimitiveNonOpaque requires 2 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let is_opaque = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR,
+                    &[self.t_bool, is_opaque, rq_var],
+                );
+                // Spec: SPIR-V returns true when AABB is opaque; DXIL returns true when NON-opaque.
+                let is_non_opaque = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_LOGICAL_NOT,
+                    &[self.t_bool, is_non_opaque, is_opaque],
+                );
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, is_non_opaque, self.t_bool);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_FRONT_FACE
+            | DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery frontFace query requires 2 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let isec =
+                    self.const_u32(if opcode == DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE {
+                        RAY_QUERY_INTERSECTION_COMMITTED
+                    } else {
+                        RAY_QUERY_INTERSECTION_CANDIDATE
+                    });
+                let ff = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+                    &[self.t_bool, ff, rq_var, isec],
+                );
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, ff, self.t_bool);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_BARYCENTRICS
+            | DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery barycentrics query requires 3 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let isec = self.const_u32(
+                    if opcode == DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS {
+                        RAY_QUERY_INTERSECTION_COMMITTED
+                    } else {
+                        RAY_QUERY_INTERSECTION_CANDIDATE
+                    },
+                );
+                let bary2 = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
+                    &[self.t_v2f32, bary2, rq_var, isec],
+                );
+                let sc = self.emit_vec_comp_extract(bary2, 2, args[2], func_values)?;
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, sc, self.t_f32);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_RAY_FLAGS | DXOP_RAY_QUERY_RAY_TMIN => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery ray state query requires 2 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let (spv_op, raw_ty) = if opcode == DXOP_RAY_QUERY_RAY_FLAGS {
+                    (OP_RAY_QUERY_GET_RAY_FLAGS_KHR, self.t_u32)
+                } else {
+                    (OP_RAY_QUERY_GET_RAY_TMIN_KHR, self.t_f32)
+                };
+                let val = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, spv_op, &[raw_ty, val, rq_var]);
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, val, raw_ty);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_WORLD_RAY_ORIGIN | DXOP_RAY_QUERY_WORLD_RAY_DIRECTION => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery world ray query requires 3 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let spv_op = if opcode == DXOP_RAY_QUERY_WORLD_RAY_ORIGIN {
+                    OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR
+                } else {
+                    OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR
+                };
+                let v3 = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, spv_op, &[self.t_v3f32, v3, rq_var]);
+                let sc = self.emit_vec_comp_extract(v3, 3, args[2], func_values)?;
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, sc, self.t_f32);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN
+            | DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_DIRECTION
+            | DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN
+            | DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery object ray query requires 3 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let is_committed = matches!(
+                    opcode,
+                    DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN
+                        | DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION
+                );
+                let is_origin = matches!(
+                    opcode,
+                    DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN
+                        | DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN
+                );
+                let isec = self.const_u32(if is_committed {
+                    RAY_QUERY_INTERSECTION_COMMITTED
+                } else {
+                    RAY_QUERY_INTERSECTION_CANDIDATE
+                });
+                let spv_op = if is_origin {
+                    OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR
+                } else {
+                    OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR
+                };
+                let v3 = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    spv_op,
+                    &[self.t_v3f32, v3, rq_var, isec],
+                );
+                let sc = self.emit_vec_comp_extract(v3, 3, args[2], func_values)?;
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, sc, self.t_f32);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T
+            | DXOP_RAY_QUERY_COMMITTED_RAY_T
+            | DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX
+            | DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID
+            | DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX
+            | DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX
+            | DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX
+            | DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID
+            | DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX
+            | DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX
+            | DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX
+            | DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "rayQuery intersection scalar query requires 2 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
+                let rq_var = self.resolve_ray_query_var(args[1])?;
+                let (spv_op, raw_ty, is_committed) = match opcode {
+                    DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T => {
+                        (OP_RAY_QUERY_GET_INTERSECTION_T_KHR, self.t_f32, false)
+                    }
+                    DXOP_RAY_QUERY_COMMITTED_RAY_T => {
+                        (OP_RAY_QUERY_GET_INTERSECTION_T_KHR, self.t_f32, true)
+                    }
+                    DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX => (
+                        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+                        self.t_u32,
+                        false,
+                    ),
+                    DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX => (
+                        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+                        self.t_u32,
+                        true,
+                    ),
+                    DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID => (
+                        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+                        self.t_u32,
+                        false,
+                    ),
+                    DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID => (
+                        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+                        self.t_u32,
+                        true,
+                    ),
+                    DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX => (
+                        OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+                        self.t_u32,
+                        false,
+                    ),
+                    DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX => (
+                        OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+                        self.t_u32,
+                        true,
+                    ),
+                    DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX => (
+                        OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+                        self.t_u32,
+                        false,
+                    ),
+                    DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX => (
+                        OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+                        self.t_u32,
+                        true,
+                    ),
+                    DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX => (
+                        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR,
+                        self.t_u32,
+                        false,
+                    ),
+                    _ => (
+                        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR,
+                        self.t_u32,
+                        true,
+                    ),
+                };
+                let isec = self.const_u32(if is_committed {
+                    RAY_QUERY_INTERSECTION_COMMITTED
+                } else {
+                    RAY_QUERY_INTERSECTION_CANDIDATE
+                });
+                let val = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, spv_op, &[raw_ty, val, rq_var, isec]);
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, val, raw_ty);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
             DXOP_DISPATCH_MESH => {
                 let (gx, _) = self.resolve_val_scalar(
                     args.get(1).copied().unwrap_or(0),
@@ -11710,6 +13164,16 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_TEXTURE_STORE
     } else if name.starts_with("dx.op.getDimensions") {
         DXOP_GET_DIMENSIONS
+    } else if name.starts_with("dx.op.texture2DMSGetSamplePosition") {
+        DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION
+    } else if name.starts_with("dx.op.renderTargetGetSamplePosition") {
+        DXOP_RENDER_TARGET_GET_SAMPLE_POSITION
+    } else if name.starts_with("dx.op.renderTargetGetSampleCount") {
+        DXOP_RENDER_TARGET_GET_SAMPLE_COUNT
+    } else if name.starts_with("dx.op.calculateLOD") {
+        DXOP_CALCULATE_LOD
+    } else if name.starts_with("dx.op.atomicCompareExchange") {
+        DXOP_ATOMIC_CMP_XCHG
     } else if name.starts_with("dx.op.atomicBinOp") {
         DXOP_ATOMIC_BINOP
     } else if name.starts_with("dx.op.viewID") || name.starts_with("dx.op.viewId") {
@@ -11732,6 +13196,8 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_WAVE_ANY_TRUE
     } else if name.starts_with("dx.op.waveAllTrue") {
         DXOP_WAVE_ALL_TRUE
+    } else if name.starts_with("dx.op.waveActiveAllEqual") {
+        DXOP_WAVE_ACTIVE_ALL_EQUAL
     } else if name.starts_with("dx.op.waveActiveBallot") {
         DXOP_WAVE_ACTIVE_BALLOT
     } else if name.starts_with("dx.op.waveReadLaneAt") {
@@ -11778,6 +13244,80 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_STORE_PRIMITIVE_OUTPUT
     } else if name.starts_with("dx.op.dispatchMesh") {
         DXOP_DISPATCH_MESH
+    } else if name.starts_with("dx.op.allocateRayQuery") {
+        DXOP_ALLOCATE_RAY_QUERY
+    } else if name.starts_with("dx.op.rayQuery_TraceRayInline") {
+        DXOP_RAY_QUERY_TRACE_RAY_INLINE
+    } else if name.starts_with("dx.op.rayQuery_Proceed") {
+        DXOP_RAY_QUERY_PROCEED
+    } else if name.starts_with("dx.op.rayQuery_Abort") {
+        DXOP_RAY_QUERY_ABORT
+    } else if name.starts_with("dx.op.rayQuery_CommitNonOpaqueTriangleHit") {
+        DXOP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT
+    } else if name.starts_with("dx.op.rayQuery_CommitProceduralPrimitiveHit") {
+        DXOP_RAY_QUERY_COMMIT_PROCEDURAL_PRIMITIVE_HIT
+    } else if name.starts_with("dx.op.rayQuery_CommittedStatus") {
+        DXOP_RAY_QUERY_COMMITTED_STATUS
+    } else if name.starts_with("dx.op.rayQuery_CandidateType") {
+        DXOP_RAY_QUERY_CANDIDATE_TYPE
+    } else if name.starts_with("dx.op.rayQuery_CandidateObjectToWorld3x4") {
+        DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4
+    } else if name.starts_with("dx.op.rayQuery_CandidateWorldToObject3x4") {
+        DXOP_RAY_QUERY_CANDIDATE_WORLD_TO_OBJECT_3X4
+    } else if name.starts_with("dx.op.rayQuery_CommittedObjectToWorld3x4") {
+        DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4
+    } else if name.starts_with("dx.op.rayQuery_CommittedWorldToObject3x4") {
+        DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4
+    } else if name.starts_with("dx.op.rayQuery_CandidateProceduralPrimitiveNonOpaque") {
+        DXOP_RAY_QUERY_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE
+    } else if name.starts_with("dx.op.rayQuery_CandidateTriangleFrontFace") {
+        DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_FRONT_FACE
+    } else if name.starts_with("dx.op.rayQuery_CommittedTriangleFrontFace") {
+        DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE
+    } else if name.starts_with("dx.op.rayQuery_CandidateTriangleBarycentrics") {
+        DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_BARYCENTRICS
+    } else if name.starts_with("dx.op.rayQuery_CommittedTriangleBarycentrics") {
+        DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS
+    } else if name.starts_with("dx.op.rayQuery_RayFlags") {
+        DXOP_RAY_QUERY_RAY_FLAGS
+    } else if name.starts_with("dx.op.rayQuery_WorldRayOrigin") {
+        DXOP_RAY_QUERY_WORLD_RAY_ORIGIN
+    } else if name.starts_with("dx.op.rayQuery_WorldRayDirection") {
+        DXOP_RAY_QUERY_WORLD_RAY_DIRECTION
+    } else if name.starts_with("dx.op.rayQuery_RayTMin") {
+        DXOP_RAY_QUERY_RAY_TMIN
+    } else if name.starts_with("dx.op.rayQuery_CandidateTriangleRayT") {
+        DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T
+    } else if name.starts_with("dx.op.rayQuery_CommittedRayT") {
+        DXOP_RAY_QUERY_COMMITTED_RAY_T
+    } else if name.starts_with("dx.op.rayQuery_CandidateInstanceIndex") {
+        DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX
+    } else if name.starts_with("dx.op.rayQuery_CandidateInstanceID") {
+        DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID
+    } else if name.starts_with("dx.op.rayQuery_CandidateGeometryIndex") {
+        DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX
+    } else if name.starts_with("dx.op.rayQuery_CandidatePrimitiveIndex") {
+        DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX
+    } else if name.starts_with("dx.op.rayQuery_CandidateObjectRayOrigin") {
+        DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN
+    } else if name.starts_with("dx.op.rayQuery_CandidateObjectRayDirection") {
+        DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_DIRECTION
+    } else if name.starts_with("dx.op.rayQuery_CommittedInstanceIndex") {
+        DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX
+    } else if name.starts_with("dx.op.rayQuery_CommittedInstanceID") {
+        DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID
+    } else if name.starts_with("dx.op.rayQuery_CommittedGeometryIndex") {
+        DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX
+    } else if name.starts_with("dx.op.rayQuery_CommittedPrimitiveIndex") {
+        DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX
+    } else if name.starts_with("dx.op.rayQuery_CommittedObjectRayOrigin") {
+        DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN
+    } else if name.starts_with("dx.op.rayQuery_CommittedObjectRayDirection") {
+        DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION
+    } else if name.starts_with("dx.op.rayQuery_CandidateInstanceContributionToHitGroupIndex") {
+        DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX
+    } else if name.starts_with("dx.op.rayQuery_CommittedInstanceContributionToHitGroupIndex") {
+        DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX
     } else if name.starts_with("dx.op.discard") {
         DXOP_DISCARD
     } else {
@@ -20359,5 +21899,2088 @@ mod tests {
                 && ops.get(1..) == Some(&[DEC_BUILTIN, BUILTIN_FRONT_FACING])),
             "expected OpDecorate BuiltIn FrontFacing (17)"
         );
+    }
+
+    fn spv_const_u32_map(insts: &[(u16, Vec<u32>)]) -> BTreeMap<u32, u32> {
+        insts
+            .iter()
+            .filter(|(op, ops)| *op == OP_CONSTANT && ops.len() >= 3)
+            .map(|(_, ops)| (ops[1], ops[2]))
+            .collect()
+    }
+
+    fn spv_caps(insts: &[(u16, Vec<u32>)]) -> BTreeSet<u32> {
+        insts
+            .iter()
+            .filter_map(|(op, ops)| {
+                (*op == OP_CAPABILITY)
+                    .then(|| ops.first().copied())
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn spv_def_map(insts: &[(u16, Vec<u32>)]) -> BTreeMap<u32, (u16, Vec<u32>)> {
+        let mut map = BTreeMap::new();
+        for (op, ops) in insts {
+            let rid = match *op {
+                OP_TYPE_VOID
+                | OP_TYPE_BOOL
+                | OP_TYPE_INT
+                | OP_TYPE_FLOAT
+                | OP_TYPE_VECTOR
+                | OP_TYPE_MATRIX
+                | OP_TYPE_IMAGE
+                | OP_TYPE_SAMPLER
+                | OP_TYPE_SAMPLED_IMAGE
+                | OP_TYPE_ARRAY
+                | OP_TYPE_RUNTIME_ARRAY
+                | OP_TYPE_STRUCT
+                | OP_TYPE_POINTER
+                | OP_TYPE_FUNCTION
+                | OP_TYPE_RAY_QUERY_KHR
+                | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+                | OP_LABEL => ops.first().copied(),
+                OP_CONSTANT
+                | OP_CONSTANT_COMPOSITE
+                | OP_SPEC_CONSTANT
+                | OP_VARIABLE
+                | OP_LOAD
+                | OP_ACCESS_CHAIN
+                | OP_ARRAY_LENGTH
+                | OP_COMPOSITE_CONSTRUCT
+                | OP_COMPOSITE_EXTRACT
+                | OP_SAMPLED_IMAGE
+                | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                | OP_IMAGE_FETCH
+                | OP_IMAGE_GATHER
+                | OP_IMAGE_DREF_GATHER
+                | OP_IMAGE_READ
+                | OP_IMAGE_QUERY_SIZE_LOD
+                | OP_IMAGE_QUERY_SIZE
+                | OP_IMAGE_QUERY_LOD
+                | OP_IMAGE_QUERY_LEVELS
+                | OP_IMAGE_QUERY_SAMPLES
+                | OP_IMAGE_TEXEL_POINTER
+                | OP_BITCAST
+                | OP_I_ADD
+                | OP_F_ADD
+                | OP_I_SUB
+                | OP_F_SUB
+                | OP_I_MUL
+                | OP_F_MUL
+                | OP_U_DIV
+                | OP_SELECT
+                | OP_I_EQUAL
+                | OP_I_NOT_EQUAL
+                | OP_LOGICAL_NOT
+                | OP_SHIFT_RIGHT_LOGICAL
+                | OP_BITWISE_AND
+                | OP_ATOMIC_EXCHANGE
+                | OP_ATOMIC_COMPARE_EXCHANGE
+                | OP_ATOMIC_I_ADD
+                | OP_ATOMIC_S_MIN
+                | OP_ATOMIC_U_MIN
+                | OP_ATOMIC_S_MAX
+                | OP_ATOMIC_U_MAX
+                | OP_ATOMIC_AND
+                | OP_ATOMIC_OR
+                | OP_ATOMIC_XOR
+                | OP_GROUP_NON_UNIFORM_ELECT
+                | OP_GROUP_NON_UNIFORM_ALL
+                | OP_GROUP_NON_UNIFORM_ANY
+                | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+                | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+                | OP_GROUP_NON_UNIFORM_BALLOT
+                | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                | OP_GROUP_NON_UNIFORM_SHUFFLE
+                | OP_GROUP_NON_UNIFORM_I_ADD
+                | OP_GROUP_NON_UNIFORM_F_ADD
+                | OP_GROUP_NON_UNIFORM_I_MUL
+                | OP_GROUP_NON_UNIFORM_F_MUL
+                | OP_GROUP_NON_UNIFORM_S_MIN
+                | OP_GROUP_NON_UNIFORM_U_MIN
+                | OP_GROUP_NON_UNIFORM_F_MIN
+                | OP_GROUP_NON_UNIFORM_S_MAX
+                | OP_GROUP_NON_UNIFORM_U_MAX
+                | OP_GROUP_NON_UNIFORM_F_MAX
+                | OP_GROUP_NON_UNIFORM_BITWISE_AND
+                | OP_GROUP_NON_UNIFORM_BITWISE_OR
+                | OP_GROUP_NON_UNIFORM_BITWISE_XOR
+                | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+                | OP_RAY_QUERY_PROCEED_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+                | OP_RAY_QUERY_GET_RAY_TMIN_KHR
+                | OP_RAY_QUERY_GET_RAY_FLAGS_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR
+                | OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR
+                | OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR => ops.get(1).copied(),
+                _ => None,
+            };
+            if let Some(id) = rid {
+                map.insert(id, (*op, ops.clone()));
+            }
+        }
+        map
+    }
+
+    fn entry271_base_types() -> Vec<LlvmType> {
+        vec![
+            LlvmType::Void,        // 0
+            LlvmType::Integer(32), // 1: i32
+            LlvmType::Integer(1),  // 2: i1
+            LlvmType::Float,       // 3: f32
+            LlvmType::Struct {
+                name: Some("dx.types.Handle".to_owned()),
+                fields: vec![1],
+                is_packed: false,
+            }, // 4: Handle
+            LlvmType::Struct {
+                name: Some("dx.types.ResRet.f32".to_owned()),
+                fields: vec![3, 3, 3, 3, 1],
+                is_packed: false,
+            }, // 5: ResRet.f32
+            LlvmType::Struct {
+                name: Some("dx.types.Dimensions".to_owned()),
+                fields: vec![1, 1, 1, 1],
+                is_packed: false,
+            }, // 6: Dimensions
+            LlvmType::Struct {
+                name: Some("dx.types.SamplePos".to_owned()),
+                fields: vec![3, 3],
+                is_packed: false,
+            }, // 7: SamplePos
+            LlvmType::Struct {
+                name: Some("dx.types.fouri32".to_owned()),
+                fields: vec![1, 1, 1, 1],
+                is_packed: false,
+            }, // 8: fouri32
+            LlvmType::Struct {
+                name: Some("dx.types.ResourceProperties".to_owned()),
+                fields: vec![1, 1],
+                is_packed: false,
+            }, // 9: ResourceProperties
+        ]
+    }
+
+    fn push_c_u32(values: &mut Vec<LlvmValue>, v: u32) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty: 1,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 1,
+                val: LlvmConstant::Int(u64::from(v)),
+            },
+        });
+        id
+    }
+
+    fn push_c_i1(values: &mut Vec<LlvmValue>, v: bool) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty: 2,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 2,
+                val: LlvmConstant::Int(u64::from(v)),
+            },
+        });
+        id
+    }
+
+    fn push_c_f32(values: &mut Vec<LlvmValue>, v: f32) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty: 3,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 3,
+                val: LlvmConstant::FloatBits(v.to_bits()),
+            },
+        });
+        id
+    }
+
+    fn push_undef(values: &mut Vec<LlvmValue>, ty: usize) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty,
+                val: LlvmConstant::Undef,
+            },
+        });
+        id
+    }
+
+    fn push_inst_val(values: &mut Vec<LlvmValue>, ty: usize) -> usize {
+        let id = values.len();
+        values.push(LlvmValue {
+            ty,
+            name: None,
+            kind: LlvmValueKind::Inst { ty },
+        });
+        id
+    }
+
+    fn mk_call(
+        res_id: Option<usize>,
+        ret_ty: usize,
+        callee: &str,
+        args: Vec<usize>,
+    ) -> IrInstruction {
+        IrInstruction::Call {
+            res_id,
+            ret_ty,
+            callee_id: 0,
+            callee_name: callee.to_owned(),
+            args,
+        }
+    }
+
+    fn mk_test_module(
+        stage: ShaderStage,
+        resources: Vec<DxilResDesc>,
+        values: Vec<LlvmValue>,
+        blocks: Vec<Vec<IrInstruction>>,
+    ) -> ParsedDxilModule {
+        ParsedDxilModule {
+            stage,
+            sm_major: 6,
+            sm_minor: 6,
+            workgroup_size: [64, 1, 1],
+            gs_state: None,
+            ms_state: None,
+            as_state: None,
+            types: entry271_base_types(),
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prim_outputs: Vec::new(),
+            resources,
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 0,
+                values,
+                blocks,
+            }),
+        }
+    }
+
+    #[test]
+    fn entry271_texture_gather_dyn_offset_calc_lod_and_msaa_queries() {
+        let mut values = Vec::new();
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c2 = push_c_u32(&mut values, 2);
+        let c3 = push_c_u32(&mut values, 3);
+        let c4 = push_c_u32(&mut values, 4);
+        let c_neg1 = push_c_u32(&mut values, (-1i32) as u32);
+        let cf0 = push_c_f32(&mut values, 0.25);
+        let cf1 = push_c_f32(&mut values, 0.75);
+        let cf_cmp = push_c_f32(&mut values, 0.5);
+        let cb_true = push_c_i1(&mut values, true);
+        let cb_false = push_c_i1(&mut values, false);
+        let undef_f = push_undef(&mut values, 3);
+        let undef_i = push_undef(&mut values, 1);
+
+        let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+        let op_tid = push_c_u32(&mut values, DXOP_THREAD_ID);
+        let op_gather = push_c_u32(&mut values, DXOP_TEXTURE_GATHER);
+        let op_gather_cmp = push_c_u32(&mut values, DXOP_TEXTURE_GATHER_CMP);
+        let op_load = push_c_u32(&mut values, DXOP_TEXTURE_LOAD);
+        let op_dims = push_c_u32(&mut values, DXOP_GET_DIMENSIONS);
+        let op_sample_grad = push_c_u32(&mut values, DXOP_SAMPLE_GRAD);
+        let op_sample_cmp_lz = push_c_u32(&mut values, DXOP_SAMPLE_CMP_LZ);
+        let op_calc_lod = push_c_u32(&mut values, DXOP_CALCULATE_LOD);
+        let op_tex2dms_sp = push_c_u32(&mut values, DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION);
+        let op_rt_sp = push_c_u32(&mut values, DXOP_RENDER_TARGET_GET_SAMPLE_POSITION);
+        let op_rt_sc = push_c_u32(&mut values, DXOP_RENDER_TARGET_GET_SAMPLE_COUNT);
+        let op_tex_store = push_c_u32(&mut values, DXOP_TEXTURE_STORE);
+
+        let h_tex2d = push_inst_val(&mut values, 4); // t0
+        let h_texms = push_inst_val(&mut values, 4); // t1
+        let h_texarr = push_inst_val(&mut values, 4); // t2
+        let h_tex3d = push_inst_val(&mut values, 4); // t3
+        let h_texcube = push_inst_val(&mut values, 4); // t4
+        let h_smp = push_inst_val(&mut values, 4); // s0
+        let h_uav = push_inst_val(&mut values, 4); // u0
+
+        let dyn_x = push_inst_val(&mut values, 1);
+        let dyn_bool = push_inst_val(&mut values, 2);
+        let r_g_const = push_inst_val(&mut values, 5);
+        let r_g_dyn = push_inst_val(&mut values, 5);
+        let r_g_cmp_dyn = push_inst_val(&mut values, 5);
+        let r_ld_ms = push_inst_val(&mut values, 5);
+        let r_ld_off = push_inst_val(&mut values, 5);
+        let r_dim_ms = push_inst_val(&mut values, 6);
+        let r_dim_arr = push_inst_val(&mut values, 6);
+        let r_dim_3d = push_inst_val(&mut values, 6);
+        let r_dim_cube = push_inst_val(&mut values, 6);
+        let r_dim_uav = push_inst_val(&mut values, 6);
+        let r_grad = push_inst_val(&mut values, 5);
+        let r_cmp_lz = push_inst_val(&mut values, 5);
+        let r_lod_c = push_inst_val(&mut values, 3);
+        let r_lod_u = push_inst_val(&mut values, 3);
+        let r_lod_dyn = push_inst_val(&mut values, 3);
+        let r_ms_sp = push_inst_val(&mut values, 7);
+        let r_rt_sp = push_inst_val(&mut values, 7);
+        let r_rt_sc = push_inst_val(&mut values, 1);
+        let r_ms_sp_x = push_inst_val(&mut values, 3);
+        let r_rt_sp_y = push_inst_val(&mut values, 3);
+        let r_ms_cnt = push_inst_val(&mut values, 1);
+        let r_sum_lod = push_inst_val(&mut values, 3);
+
+        let resources = vec![
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 2,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // Texture2D
+            DxilResDesc {
+                range_id: 1,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 1,
+                range_size: 1,
+                shape: 3,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // Texture2DMS
+            DxilResDesc {
+                range_id: 2,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 2,
+                range_size: 1,
+                shape: 7,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // Texture2DArray
+            DxilResDesc {
+                range_id: 3,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 3,
+                range_size: 1,
+                shape: 4,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // Texture3D
+            DxilResDesc {
+                range_id: 4,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 4,
+                range_size: 1,
+                shape: 5,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // TextureCube
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Sampler,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 14,
+                elem_type: 0,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 2,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // RWTexture2D
+        ];
+
+        let blk = vec![
+            mk_call(
+                Some(h_tex2d),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_texms),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c1, c1, cb_false],
+            ),
+            mk_call(
+                Some(h_texarr),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c2, c2, cb_false],
+            ),
+            mk_call(
+                Some(h_tex3d),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c3, c3, cb_false],
+            ),
+            mk_call(
+                Some(h_texcube),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c4, c4, cb_false],
+            ),
+            mk_call(
+                Some(h_smp),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c3, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_uav),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c0, c0, cb_false],
+            ),
+            mk_call(Some(dyn_x), 1, "dx.op.threadId.i32", vec![op_tid, c0]),
+            IrInstruction::Cmp {
+                res_id: dyn_bool,
+                ty: 2,
+                lhs: dyn_x,
+                rhs: c0,
+                pred: 32,
+            },
+            // Gather const offset & dynamic offset
+            mk_call(
+                Some(r_g_const),
+                5,
+                "dx.op.textureGather.f32",
+                vec![
+                    op_gather, h_tex2d, h_smp, cf0, cf1, undef_f, undef_f, c1, c_neg1, c2,
+                ],
+            ),
+            mk_call(
+                Some(r_g_dyn),
+                5,
+                "dx.op.textureGather.f32",
+                vec![
+                    op_gather, h_tex2d, h_smp, cf0, cf1, undef_f, undef_f, dyn_x, c1, c0,
+                ],
+            ),
+            mk_call(
+                Some(r_g_cmp_dyn),
+                5,
+                "dx.op.textureGatherCmp.f32",
+                vec![
+                    op_gather_cmp,
+                    h_tex2d,
+                    h_smp,
+                    cf0,
+                    cf1,
+                    undef_f,
+                    undef_f,
+                    dyn_x,
+                    c0,
+                    c0,
+                    cf_cmp,
+                ],
+            ),
+            // TextureLoad MSAA sample index & offset
+            mk_call(
+                Some(r_ld_ms),
+                5,
+                "dx.op.textureLoad.f32",
+                vec![
+                    op_load, h_texms, c2, dyn_x, c1, undef_i, c1, c_neg1, undef_i,
+                ],
+            ),
+            mk_call(
+                Some(r_ld_off),
+                5,
+                "dx.op.textureLoad.f32",
+                vec![op_load, h_tex2d, c0, dyn_x, c1, undef_i, c1, c2, undef_i],
+            ),
+            // GetDimensions across shapes
+            mk_call(
+                Some(r_dim_ms),
+                6,
+                "dx.op.getDimensions",
+                vec![op_dims, h_texms, undef_i],
+            ),
+            mk_call(
+                Some(r_dim_arr),
+                6,
+                "dx.op.getDimensions",
+                vec![op_dims, h_texarr, c0],
+            ),
+            mk_call(
+                Some(r_dim_3d),
+                6,
+                "dx.op.getDimensions",
+                vec![op_dims, h_tex3d, c0],
+            ),
+            mk_call(
+                Some(r_dim_cube),
+                6,
+                "dx.op.getDimensions",
+                vec![op_dims, h_texcube, c0],
+            ),
+            mk_call(
+                Some(r_dim_uav),
+                6,
+                "dx.op.getDimensions",
+                vec![op_dims, h_uav, undef_i],
+            ),
+            // SampleGrad & SampleCmpLevelZero
+            mk_call(
+                Some(r_grad),
+                5,
+                "dx.op.sampleGrad.f32",
+                vec![
+                    op_sample_grad,
+                    h_tex2d,
+                    h_smp,
+                    cf0,
+                    cf1,
+                    undef_f,
+                    undef_f,
+                    c0,
+                    c0,
+                    undef_i,
+                    cf0,
+                    cf1,
+                    undef_f,
+                    cf1,
+                    cf0,
+                    undef_f,
+                ],
+            ),
+            mk_call(
+                Some(r_cmp_lz),
+                5,
+                "dx.op.sampleCmpLevelZero.f32",
+                vec![
+                    op_sample_cmp_lz,
+                    h_tex2d,
+                    h_smp,
+                    cf0,
+                    cf1,
+                    undef_f,
+                    undef_f,
+                    c1,
+                    c0,
+                    undef_i,
+                    cf_cmp,
+                ],
+            ),
+            // CalculateLOD (clamped, unclamped, dynamic)
+            mk_call(
+                Some(r_lod_c),
+                3,
+                "dx.op.calculateLOD.f32",
+                vec![op_calc_lod, h_tex2d, h_smp, cf0, cf1, undef_f, cb_true],
+            ),
+            mk_call(
+                Some(r_lod_u),
+                3,
+                "dx.op.calculateLOD.f32",
+                vec![op_calc_lod, h_tex2d, h_smp, cf0, cf1, undef_f, cb_false],
+            ),
+            mk_call(
+                Some(r_lod_dyn),
+                3,
+                "dx.op.calculateLOD.f32",
+                vec![op_calc_lod, h_tex2d, h_smp, cf0, cf1, undef_f, dyn_bool],
+            ),
+            // Sample positions & count
+            mk_call(
+                Some(r_ms_sp),
+                7,
+                "dx.op.texture2DMSGetSamplePosition",
+                vec![op_tex2dms_sp, h_texms, dyn_x],
+            ),
+            mk_call(
+                Some(r_rt_sp),
+                7,
+                "dx.op.renderTargetGetSamplePosition",
+                vec![op_rt_sp, dyn_x],
+            ),
+            mk_call(
+                Some(r_rt_sc),
+                1,
+                "dx.op.renderTargetGetSampleCount",
+                vec![op_rt_sc],
+            ),
+            IrInstruction::ExtractVal {
+                res_id: r_ms_sp_x,
+                ty: 3,
+                agg: r_ms_sp,
+                indices: vec![0],
+            },
+            IrInstruction::ExtractVal {
+                res_id: r_rt_sp_y,
+                ty: 3,
+                agg: r_rt_sp,
+                indices: vec![1],
+            },
+            IrInstruction::ExtractVal {
+                res_id: r_ms_cnt,
+                ty: 1,
+                agg: r_dim_ms,
+                indices: vec![3],
+            },
+            IrInstruction::BinOp {
+                res_id: r_sum_lod,
+                ty: 3,
+                op: 0,
+                lhs: r_lod_c,
+                rhs: r_lod_u,
+            },
+            mk_call(
+                None,
+                0,
+                "dx.op.textureStore.f32",
+                vec![
+                    op_tex_store,
+                    h_uav,
+                    c0,
+                    c0,
+                    undef_i,
+                    r_sum_lod,
+                    r_ms_sp_x,
+                    r_rt_sp_y,
+                    r_lod_dyn,
+                    r_rt_sc,
+                ],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.textureStore.f32",
+                vec![
+                    op_tex_store,
+                    h_uav,
+                    c1,
+                    c0,
+                    undef_i,
+                    r_g_const,
+                    r_g_dyn,
+                    r_g_cmp_dyn,
+                    r_ms_cnt,
+                    c0,
+                ],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+
+        let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower SM6 texture/LOD/MSAA shader");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for SM6 texture/LOD/MSAA shader");
+
+        let insts = decode_spv_insts(&words);
+        let caps = spv_caps(&insts);
+        assert!(caps.contains(&CAP_IMAGE_QUERY), "missing ImageQuery cap");
+        assert!(
+            caps.contains(&CAP_IMAGE_GATHER_EXTENDED),
+            "missing ImageGatherExtended cap"
+        );
+
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_IMAGE_GATHER
+                && ops.get(5) == Some(&IMAGE_OPERAND_CONST_OFFSET)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_IMAGE_GATHER && ops.get(5) == Some(&IMAGE_OPERAND_OFFSET)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_IMAGE_DREF_GATHER
+                && ops.get(5) == Some(&IMAGE_OPERAND_OFFSET)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_IMAGE_FETCH && ops.get(4) == Some(&IMAGE_OPERAND_SAMPLE)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                && (ops.get(4).copied().unwrap_or(0) & IMAGE_OPERAND_GRAD) != 0));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                && (ops.get(5).copied().unwrap_or(0) & IMAGE_OPERAND_LOD) != 0));
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|(op, _)| *op == OP_IMAGE_QUERY_LOD)
+                .count(),
+            3
+        );
+        assert!(insts.iter().filter(|(op, _)| *op == OP_IMAGE_QUERY_SAMPLES).count() >= 2, "expected OpImageQuerySamples for both GetDimensions(Texture2DMS) and Texture2DMSGetSamplePosition");
+        assert!(insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_SIZE));
+        assert!(insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_SIZE_LOD));
+        assert!(insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_LEVELS));
+        assert!(insts.iter().any(|(op, _)| *op == OP_SPEC_CONSTANT));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_DECORATE && ops.get(1) == Some(&DEC_SPEC_ID)));
+
+        // Trace ImageWrite operand back to real OpImageQueryLod, OpImageQuerySamples, and OpSpecConstant.
+        let defs = spv_def_map(&insts);
+        let img_writes: Vec<&Vec<u32>> = insts
+            .iter()
+            .filter_map(|(op, ops)| (*op == OP_IMAGE_WRITE).then_some(ops))
+            .collect();
+        assert_eq!(img_writes.len(), 2);
+        let w0_texel = defs
+            .get(&img_writes[0][2])
+            .expect("texel composite construct");
+        assert_eq!(w0_texel.0, OP_COMPOSITE_CONSTRUCT);
+        let ch0 = defs
+            .get(&w0_texel.1[2])
+            .expect("sum of clamped and unclamped lod");
+        assert_eq!(ch0.0, OP_F_ADD);
+        let lod0_def = defs.get(&ch0.1[2]).expect("clamped lod extract");
+        assert_eq!(lod0_def.0, OP_COMPOSITE_EXTRACT);
+        assert_eq!(lod0_def.1[3], 0, "clamped LOD must extract component 0");
+        let lod1_def = defs.get(&ch0.1[3]).expect("unclamped lod extract");
+        assert_eq!(lod1_def.0, OP_COMPOSITE_EXTRACT);
+        assert_eq!(lod1_def.1[3], 1, "unclamped LOD must extract component 1");
+        assert_eq!(
+            defs.get(&lod0_def.1[2]).map(|d| d.0),
+            Some(OP_IMAGE_QUERY_LOD)
+        );
+        assert_eq!(
+            defs.get(&lod1_def.1[2]).map(|d| d.0),
+            Some(OP_IMAGE_QUERY_LOD)
+        );
+    }
+
+    #[test]
+    fn entry271_wave_all_equal_and_sm6_wave_intrinsics_wave32_wave64() {
+        let mut values = Vec::new();
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c2 = push_c_u32(&mut values, 2);
+        let c3 = push_c_u32(&mut values, 3);
+        let cf1 = push_c_f32(&mut values, 1.5);
+        let undef_i = push_undef(&mut values, 1);
+
+        let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+        let op_tid = push_c_u32(&mut values, DXOP_THREAD_ID);
+        let op_lane_idx = push_c_u32(&mut values, DXOP_WAVE_GET_LANE_INDEX);
+        let op_lane_cnt = push_c_u32(&mut values, DXOP_WAVE_GET_LANE_COUNT);
+        let op_all_eq = push_c_u32(&mut values, DXOP_WAVE_ACTIVE_ALL_EQUAL);
+        let op_ballot = push_c_u32(&mut values, DXOP_WAVE_ACTIVE_BALLOT);
+        let op_read_at = push_c_u32(&mut values, DXOP_WAVE_READ_LANE_AT);
+        let op_read_first = push_c_u32(&mut values, DXOP_WAVE_READ_LANE_FIRST);
+        let op_active_op = push_c_u32(&mut values, DXOP_WAVE_ACTIVE_OP);
+        let op_active_bit = push_c_u32(&mut values, DXOP_WAVE_ACTIVE_BIT);
+        let op_prefix_op = push_c_u32(&mut values, DXOP_WAVE_PREFIX_OP);
+        let op_quad_at = push_c_u32(&mut values, DXOP_QUAD_READ_LANE_AT);
+        let op_quad_op = push_c_u32(&mut values, DXOP_QUAD_OP);
+        let op_buf_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+        let h_uav = push_inst_val(&mut values, 4);
+        let tid = push_inst_val(&mut values, 1);
+        let b_pred = push_inst_val(&mut values, 2);
+        let lane_idx = push_inst_val(&mut values, 1);
+        let lane_cnt = push_inst_val(&mut values, 1);
+        let eq_i = push_inst_val(&mut values, 2);
+        let eq_f = push_inst_val(&mut values, 2);
+        let eq_b = push_inst_val(&mut values, 2);
+        let ballot = push_inst_val(&mut values, 8);
+        let ballot_hi = push_inst_val(&mut values, 1); // upper 32 bits for Wave64
+        let rl_at = push_inst_val(&mut values, 1);
+        let rl_first = push_inst_val(&mut values, 1);
+        let w_sum = push_inst_val(&mut values, 1);
+        let w_umin = push_inst_val(&mut values, 1);
+        let w_and = push_inst_val(&mut values, 1);
+        let w_or = push_inst_val(&mut values, 1);
+        let w_xor = push_inst_val(&mut values, 1);
+        let p_sum = push_inst_val(&mut values, 1);
+        let p_prod = push_inst_val(&mut values, 3);
+        let q_at = push_inst_val(&mut values, 1);
+        let q_swap_x = push_inst_val(&mut values, 1);
+        let q_swap_y = push_inst_val(&mut values, 1);
+        let q_swap_d = push_inst_val(&mut values, 1);
+
+        let resources = vec![DxilResDesc {
+            range_id: 0,
+            class: DxilResClass::Uav,
+            space: 0,
+            reg: 0,
+            range_size: 1,
+            shape: 11,
+            elem_type: 5,
+            stride_bytes: 0,
+            global_val_id: None,
+        }];
+        let cb_false = push_c_i1(&mut values, false);
+        let blk = vec![
+            mk_call(
+                Some(h_uav),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c0, c0, cb_false],
+            ),
+            mk_call(Some(tid), 1, "dx.op.threadId.i32", vec![op_tid, c0]),
+            IrInstruction::Cmp {
+                res_id: b_pred,
+                ty: 2,
+                lhs: tid,
+                rhs: c0,
+                pred: 32,
+            },
+            mk_call(
+                Some(lane_idx),
+                1,
+                "dx.op.waveGetLaneIndex",
+                vec![op_lane_idx],
+            ),
+            mk_call(
+                Some(lane_cnt),
+                1,
+                "dx.op.waveGetLaneCount",
+                vec![op_lane_cnt],
+            ),
+            mk_call(
+                Some(eq_i),
+                2,
+                "dx.op.waveActiveAllEqual.i32",
+                vec![op_all_eq, tid],
+            ),
+            mk_call(
+                Some(eq_f),
+                2,
+                "dx.op.waveActiveAllEqual.f32",
+                vec![op_all_eq, cf1],
+            ),
+            mk_call(
+                Some(eq_b),
+                2,
+                "dx.op.waveActiveAllEqual.i1",
+                vec![op_all_eq, b_pred],
+            ),
+            mk_call(
+                Some(ballot),
+                8,
+                "dx.op.waveActiveBallot",
+                vec![op_ballot, b_pred],
+            ),
+            IrInstruction::ExtractVal {
+                res_id: ballot_hi,
+                ty: 1,
+                agg: ballot,
+                indices: vec![1],
+            },
+            mk_call(
+                Some(rl_at),
+                1,
+                "dx.op.waveReadLaneAt.i32",
+                vec![op_read_at, tid, c1],
+            ),
+            mk_call(
+                Some(rl_first),
+                1,
+                "dx.op.waveReadLaneFirst.i32",
+                vec![op_read_first, tid],
+            ),
+            mk_call(
+                Some(w_sum),
+                1,
+                "dx.op.waveActiveOp.i32",
+                vec![op_active_op, tid, c0, c0],
+            ),
+            mk_call(
+                Some(w_umin),
+                1,
+                "dx.op.waveActiveOp.i32",
+                vec![op_active_op, tid, c2, c1],
+            ),
+            mk_call(
+                Some(w_and),
+                1,
+                "dx.op.waveActiveBit.i32",
+                vec![op_active_bit, tid, c0],
+            ),
+            mk_call(
+                Some(w_or),
+                1,
+                "dx.op.waveActiveBit.i32",
+                vec![op_active_bit, tid, c1],
+            ),
+            mk_call(
+                Some(w_xor),
+                1,
+                "dx.op.waveActiveBit.i32",
+                vec![op_active_bit, tid, c2],
+            ),
+            mk_call(
+                Some(p_sum),
+                1,
+                "dx.op.wavePrefixOp.i32",
+                vec![op_prefix_op, tid, c0, c0],
+            ),
+            mk_call(
+                Some(p_prod),
+                3,
+                "dx.op.wavePrefixOp.f32",
+                vec![op_prefix_op, cf1, c1, c0],
+            ),
+            mk_call(
+                Some(q_at),
+                1,
+                "dx.op.quadReadLaneAt.i32",
+                vec![op_quad_at, tid, c2],
+            ),
+            mk_call(
+                Some(q_swap_x),
+                1,
+                "dx.op.quadOp.i32",
+                vec![op_quad_op, tid, c0],
+            ),
+            mk_call(
+                Some(q_swap_y),
+                1,
+                "dx.op.quadOp.i32",
+                vec![op_quad_op, tid, c1],
+            ),
+            mk_call(
+                Some(q_swap_d),
+                1,
+                "dx.op.quadOp.i32",
+                vec![op_quad_op, tid, c2],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.i32",
+                vec![
+                    op_buf_store,
+                    h_uav,
+                    c0,
+                    undef_i,
+                    lane_idx,
+                    lane_cnt,
+                    ballot_hi,
+                    eq_i,
+                    c3,
+                ],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.i32",
+                vec![
+                    op_buf_store,
+                    h_uav,
+                    c1,
+                    undef_i,
+                    rl_at,
+                    rl_first,
+                    w_sum,
+                    w_umin,
+                    c3,
+                ],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.i32",
+                vec![
+                    op_buf_store,
+                    h_uav,
+                    c2,
+                    undef_i,
+                    w_and,
+                    w_or,
+                    w_xor,
+                    p_sum,
+                    c3,
+                ],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.i32",
+                vec![
+                    op_buf_store,
+                    h_uav,
+                    c3,
+                    undef_i,
+                    q_at,
+                    q_swap_x,
+                    q_swap_y,
+                    q_swap_d,
+                    c3,
+                ],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.f32",
+                vec![op_buf_store, h_uav, c0, undef_i, p_prod, eq_f, eq_b, c0, c1],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+
+        let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower SM6 wave/quad shader");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for SM6 wave/quad shader");
+
+        let insts = decode_spv_insts(&words);
+        let caps = spv_caps(&insts);
+        for cap in [
+            CAP_GROUP_NON_UNIFORM,
+            CAP_GROUP_NON_UNIFORM_VOTE,
+            CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+            CAP_GROUP_NON_UNIFORM_BALLOT,
+            CAP_GROUP_NON_UNIFORM_SHUFFLE,
+            CAP_GROUP_NON_UNIFORM_QUAD,
+        ] {
+            assert!(
+                caps.contains(&cap),
+                "missing GroupNonUniform capability {cap}"
+            );
+        }
+        let consts = spv_const_u32_map(&insts);
+        let all_eq_ops: Vec<&Vec<u32>> = insts
+            .iter()
+            .filter_map(|(op, ops)| (*op == OP_GROUP_NON_UNIFORM_ALL_EQUAL).then_some(ops))
+            .collect();
+        assert_eq!(
+            all_eq_ops.len(),
+            3,
+            "expected 3 OpGroupNonUniformAllEqual instructions"
+        );
+        for ops in all_eq_ops {
+            assert_eq!(consts.get(&ops[2]), Some(&SCOPE_SUBGROUP));
+        }
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_GROUP_NON_UNIFORM_I_ADD
+                && consts.get(&ops[2]) == Some(&SCOPE_SUBGROUP)
+                && ops[3] == GROUP_OP_EXCLUSIVE_SCAN));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_GROUP_NON_UNIFORM_F_MUL
+                && consts.get(&ops[2]) == Some(&SCOPE_SUBGROUP)
+                && ops[3] == GROUP_OP_EXCLUSIVE_SCAN));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                && consts.get(&ops[2]) == Some(&SCOPE_SUBGROUP)));
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|(op, ops)| *op == OP_GROUP_NON_UNIFORM_QUAD_SWAP
+                    && consts.get(&ops[2]) == Some(&SCOPE_SUBGROUP))
+                .count(),
+            3
+        );
+        assert!(insts
+            .iter()
+            .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BITWISE_AND));
+        assert!(insts
+            .iter()
+            .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BITWISE_OR));
+        assert!(insts
+            .iter()
+            .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BITWISE_XOR));
+        assert!(insts
+            .iter()
+            .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_SHUFFLE));
+        assert!(insts
+            .iter()
+            .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BROADCAST_FIRST));
+        assert!(insts
+            .iter()
+            .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_U_MIN));
+        // Wave64 ballot lane extraction reads component 1 from v4u32 ballot.
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_COMPOSITE_EXTRACT && ops.get(3) == Some(&1)));
+        assert!(insts.iter().any(|(op, ops)| *op == OP_DECORATE
+            && ops.get(1..) == Some(&[DEC_BUILTIN, BUILTIN_SUBGROUP_SIZE])));
+        assert!(insts.iter().any(|(op, ops)| *op == OP_DECORATE
+            && ops.get(1..) == Some(&[DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID])));
+    }
+
+    #[test]
+    fn entry271_dxr11_ray_query_full_intrinsics_and_operand_tracing() {
+        let mut values = Vec::new();
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c2 = push_c_u32(&mut values, 2);
+        let c3 = push_c_u32(&mut values, 3);
+        let c_mask = push_c_u32(&mut values, 0x1FF);
+        let cf0 = push_c_f32(&mut values, 0.0);
+        let cf1 = push_c_f32(&mut values, 1.0);
+        let cf_tmin = push_c_f32(&mut values, 0.01);
+        let cf_tmax = push_c_f32(&mut values, 100.0);
+        let cb_false = push_c_i1(&mut values, false);
+        let undef_i = push_undef(&mut values, 1);
+
+        let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+        let op_alloc_rq = push_c_u32(&mut values, DXOP_ALLOCATE_RAY_QUERY);
+        let op_trace = push_c_u32(&mut values, DXOP_RAY_QUERY_TRACE_RAY_INLINE);
+        let op_proceed = push_c_u32(&mut values, DXOP_RAY_QUERY_PROCEED);
+        let op_abort = push_c_u32(&mut values, DXOP_RAY_QUERY_ABORT);
+        let op_commit_tri = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT);
+        let op_commit_proc =
+            push_c_u32(&mut values, DXOP_RAY_QUERY_COMMIT_PROCEDURAL_PRIMITIVE_HIT);
+        let op_c_stat = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_STATUS);
+        let op_cand_ty = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_TYPE);
+        let op_cand_o2w = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4);
+        let op_cand_w2o = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_WORLD_TO_OBJECT_3X4);
+        let op_comm_o2w = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4);
+        let op_comm_w2o = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4);
+        let op_non_op = push_c_u32(
+            &mut values,
+            DXOP_RAY_QUERY_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE,
+        );
+        let op_cand_ff = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_FRONT_FACE);
+        let op_comm_ff = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE);
+        let op_cand_bary = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_BARYCENTRICS);
+        let op_comm_bary = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS);
+        let op_rflags = push_c_u32(&mut values, DXOP_RAY_QUERY_RAY_FLAGS);
+        let op_worig = push_c_u32(&mut values, DXOP_RAY_QUERY_WORLD_RAY_ORIGIN);
+        let op_wdir = push_c_u32(&mut values, DXOP_RAY_QUERY_WORLD_RAY_DIRECTION);
+        let op_tmin = push_c_u32(&mut values, DXOP_RAY_QUERY_RAY_TMIN);
+        let op_cand_t = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T);
+        let op_comm_t = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_RAY_T);
+        let op_cand_iidx = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX);
+        let op_cand_iid = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID);
+        let op_cand_geo = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX);
+        let op_cand_prim = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX);
+        let op_cand_oorig = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN);
+        let op_cand_odir = push_c_u32(&mut values, DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_DIRECTION);
+        let op_comm_iidx = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX);
+        let op_comm_iid = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID);
+        let op_comm_geo = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX);
+        let op_comm_prim = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX);
+        let op_comm_oorig = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN);
+        let op_comm_odir = push_c_u32(&mut values, DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION);
+        let op_cand_sbt = push_c_u32(
+            &mut values,
+            DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX,
+        );
+        let op_comm_sbt = push_c_u32(
+            &mut values,
+            DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX,
+        );
+        let op_buf_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+        let h_as = push_inst_val(&mut values, 4);
+        let h_uav = push_inst_val(&mut values, 4);
+        let rq = push_inst_val(&mut values, 1);
+        let proceeded = push_inst_val(&mut values, 2);
+        let v_ids: Vec<usize> = (0..31).map(|_| push_inst_val(&mut values, 3)).collect();
+
+        let resources = vec![
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 16,
+                elem_type: 0,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // AccelerationStructure
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 11,
+                elem_type: 5,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+        ];
+
+        // Put Proceed() loop across basic blocks to confirm RayQuery handle survives CFG lowering.
+        let bb0 = vec![
+            mk_call(
+                Some(h_as),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_uav),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c0, c0, cb_false],
+            ),
+            mk_call(Some(rq), 1, "dx.op.allocateRayQuery", vec![op_alloc_rq, c0]),
+            mk_call(
+                None,
+                0,
+                "dx.op.rayQuery_TraceRayInline",
+                vec![
+                    op_trace, rq, h_as, c0, c_mask, cf0, cf0, cf0, cf_tmin, cf0, cf0, cf1, cf_tmax,
+                ],
+            ),
+            mk_call(
+                Some(proceeded),
+                2,
+                "dx.op.rayQuery_Proceed",
+                vec![op_proceed, rq],
+            ),
+            IrInstruction::CondBr {
+                cond: proceeded,
+                true_bb: 1,
+                false_bb: 2,
+            },
+        ];
+        let bb1 = vec![
+            mk_call(
+                Some(v_ids[0]),
+                1,
+                "dx.op.rayQuery_CandidateType",
+                vec![op_cand_ty, rq],
+            ),
+            mk_call(
+                Some(v_ids[1]),
+                2,
+                "dx.op.rayQuery_CandidateProceduralPrimitiveNonOpaque",
+                vec![op_non_op, rq],
+            ),
+            mk_call(
+                Some(v_ids[2]),
+                2,
+                "dx.op.rayQuery_CandidateTriangleFrontFace",
+                vec![op_cand_ff, rq],
+            ),
+            mk_call(
+                Some(v_ids[3]),
+                3,
+                "dx.op.rayQuery_CandidateTriangleBarycentrics",
+                vec![op_cand_bary, rq, c1],
+            ),
+            mk_call(
+                Some(v_ids[4]),
+                3,
+                "dx.op.rayQuery_CandidateObjectToWorld3x4",
+                vec![op_cand_o2w, rq, c1, c3],
+            ),
+            mk_call(
+                Some(v_ids[5]),
+                3,
+                "dx.op.rayQuery_CandidateWorldToObject3x4",
+                vec![op_cand_w2o, rq, c2, c0],
+            ),
+            mk_call(
+                Some(v_ids[6]),
+                3,
+                "dx.op.rayQuery_CandidateTriangleRayT",
+                vec![op_cand_t, rq],
+            ),
+            mk_call(
+                Some(v_ids[7]),
+                1,
+                "dx.op.rayQuery_CandidateInstanceIndex",
+                vec![op_cand_iidx, rq],
+            ),
+            mk_call(
+                Some(v_ids[8]),
+                1,
+                "dx.op.rayQuery_CandidateInstanceID",
+                vec![op_cand_iid, rq],
+            ),
+            mk_call(
+                Some(v_ids[9]),
+                1,
+                "dx.op.rayQuery_CandidateGeometryIndex",
+                vec![op_cand_geo, rq],
+            ),
+            mk_call(
+                Some(v_ids[10]),
+                1,
+                "dx.op.rayQuery_CandidatePrimitiveIndex",
+                vec![op_cand_prim, rq],
+            ),
+            mk_call(
+                Some(v_ids[11]),
+                3,
+                "dx.op.rayQuery_CandidateObjectRayOrigin",
+                vec![op_cand_oorig, rq, c0],
+            ),
+            mk_call(
+                Some(v_ids[12]),
+                3,
+                "dx.op.rayQuery_CandidateObjectRayDirection",
+                vec![op_cand_odir, rq, c2],
+            ),
+            mk_call(
+                Some(v_ids[13]),
+                1,
+                "dx.op.rayQuery_CandidateInstanceContributionToHitGroupIndex",
+                vec![op_cand_sbt, rq],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rayQuery_CommitNonOpaqueTriangleHit",
+                vec![op_commit_tri, rq],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rayQuery_CommitProceduralPrimitiveHit",
+                vec![op_commit_proc, rq, v_ids[6]],
+            ),
+            mk_call(None, 0, "dx.op.rayQuery_Abort", vec![op_abort, rq]),
+            IrInstruction::Br { target_bb: 2 },
+        ];
+        let bb2 = vec![
+            mk_call(
+                Some(v_ids[14]),
+                1,
+                "dx.op.rayQuery_CommittedStatus",
+                vec![op_c_stat, rq],
+            ),
+            mk_call(
+                Some(v_ids[15]),
+                2,
+                "dx.op.rayQuery_CommittedTriangleFrontFace",
+                vec![op_comm_ff, rq],
+            ),
+            mk_call(
+                Some(v_ids[16]),
+                3,
+                "dx.op.rayQuery_CommittedTriangleBarycentrics",
+                vec![op_comm_bary, rq, c0],
+            ),
+            mk_call(
+                Some(v_ids[17]),
+                3,
+                "dx.op.rayQuery_CommittedObjectToWorld3x4",
+                vec![op_comm_o2w, rq, c0, c3],
+            ),
+            mk_call(
+                Some(v_ids[18]),
+                3,
+                "dx.op.rayQuery_CommittedWorldToObject3x4",
+                vec![op_comm_w2o, rq, c2, c1],
+            ),
+            mk_call(
+                Some(v_ids[19]),
+                1,
+                "dx.op.rayQuery_RayFlags",
+                vec![op_rflags, rq],
+            ),
+            mk_call(
+                Some(v_ids[20]),
+                3,
+                "dx.op.rayQuery_WorldRayOrigin",
+                vec![op_worig, rq, c1],
+            ),
+            mk_call(
+                Some(v_ids[21]),
+                3,
+                "dx.op.rayQuery_WorldRayDirection",
+                vec![op_wdir, rq, c2],
+            ),
+            mk_call(
+                Some(v_ids[22]),
+                3,
+                "dx.op.rayQuery_RayTMin",
+                vec![op_tmin, rq],
+            ),
+            mk_call(
+                Some(v_ids[23]),
+                3,
+                "dx.op.rayQuery_CommittedRayT",
+                vec![op_comm_t, rq],
+            ),
+            mk_call(
+                Some(v_ids[24]),
+                1,
+                "dx.op.rayQuery_CommittedInstanceIndex",
+                vec![op_comm_iidx, rq],
+            ),
+            mk_call(
+                Some(v_ids[25]),
+                1,
+                "dx.op.rayQuery_CommittedInstanceID",
+                vec![op_comm_iid, rq],
+            ),
+            mk_call(
+                Some(v_ids[26]),
+                1,
+                "dx.op.rayQuery_CommittedGeometryIndex",
+                vec![op_comm_geo, rq],
+            ),
+            mk_call(
+                Some(v_ids[27]),
+                1,
+                "dx.op.rayQuery_CommittedPrimitiveIndex",
+                vec![op_comm_prim, rq],
+            ),
+            mk_call(
+                Some(v_ids[28]),
+                3,
+                "dx.op.rayQuery_CommittedObjectRayOrigin",
+                vec![op_comm_oorig, rq, c1],
+            ),
+            mk_call(
+                Some(v_ids[29]),
+                3,
+                "dx.op.rayQuery_CommittedObjectRayDirection",
+                vec![op_comm_odir, rq, c0],
+            ),
+            mk_call(
+                Some(v_ids[30]),
+                1,
+                "dx.op.rayQuery_CommittedInstanceContributionToHitGroupIndex",
+                vec![op_comm_sbt, rq],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.f32",
+                vec![
+                    op_buf_store,
+                    h_uav,
+                    c0,
+                    undef_i,
+                    v_ids[16],
+                    v_ids[17],
+                    v_ids[18],
+                    v_ids[23],
+                    c3,
+                ],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+
+        let mut module =
+            mk_test_module(ShaderStage::Compute, resources, values, vec![bb0, bb1, bb2]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower DXR 1.1 RayQuery shader");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for DXR 1.1 RayQuery shader");
+
+        let insts = decode_spv_insts(&words);
+        let caps = spv_caps(&insts);
+        assert!(caps.contains(&CAP_RAY_QUERY_KHR));
+        assert!(!caps.contains(&CAP_RAY_TRACING_KHR));
+        for req_op in [
+            OP_TYPE_RAY_QUERY_KHR,
+            OP_RAY_QUERY_INITIALIZE_KHR,
+            OP_RAY_QUERY_PROCEED_KHR,
+            OP_RAY_QUERY_TERMINATE_KHR,
+            OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR,
+            OP_RAY_QUERY_GENERATE_INTERSECTION_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
+            OP_RAY_QUERY_GET_RAY_FLAGS_KHR,
+            OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR,
+            OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR,
+            OP_RAY_QUERY_GET_RAY_TMIN_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR,
+            OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR,
+            OP_LOGICAL_NOT,
+        ] {
+            assert!(
+                insts.iter().any(|(op, _)| *op == req_op),
+                "missing RayQuery SPIR-V opcode {req_op}"
+            );
+        }
+        // Verify AABB non-opaque inversion consumes CandidateAABBOpaqueKHR directly.
+        let defs = spv_def_map(&insts);
+        assert!(insts.iter().any(|(op, ops)| {
+            *op == OP_LOGICAL_NOT
+                && defs.get(&ops[2]).map(|d| d.0)
+                    == Some(OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR)
+        }));
+        // Verify committed ObjectToWorld3x4(row=0, col=3) extracts [col=3, row=0].
+        assert!(insts.iter().any(|(op, ops)| {
+            *op == OP_COMPOSITE_EXTRACT
+                && ops.len() == 5
+                && ops[3] == 3
+                && ops[4] == 0
+                && defs.get(&ops[2]).map(|d| d.0)
+                    == Some(OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR)
+        }));
+    }
+
+    #[test]
+    fn entry271_atomic_binop_and_cmp_xchg_buffers_and_typed_uav() {
+        let mut values = Vec::new();
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c2 = push_c_u32(&mut values, 2);
+        let c4 = push_c_u32(&mut values, 4);
+        let c8 = push_c_u32(&mut values, 8);
+        let c_cmp = push_c_u32(&mut values, 0x1111);
+        let c_new = push_c_u32(&mut values, 0x2222);
+        let cb_false = push_c_i1(&mut values, false);
+        let undef_i = push_undef(&mut values, 1);
+
+        let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+        let op_heap = push_c_u32(&mut values, DXOP_CREATE_HANDLE_FROM_HEAP);
+        let op_ann = push_c_u32(&mut values, DXOP_ANNOTATE_HANDLE);
+        let op_bin = push_c_u32(&mut values, DXOP_ATOMIC_BINOP);
+        let op_cas = push_c_u32(&mut values, DXOP_ATOMIC_CMP_XCHG);
+        let op_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+        // ResourceProperties for RWByteAddressBuffer (kind 11 = 11, stride 0)
+        let rp_raw = values.len();
+        values.push(LlvmValue {
+            ty: 9,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 9,
+                val: LlvmConstant::Aggregate(vec![c0, c0]),
+            },
+        });
+        let c_rp_w0 = push_c_u32(&mut values, 11 | (1 << 12)); // raw buffer + UAV flag
+        let rp_raw_uav = values.len();
+        values.push(LlvmValue {
+            ty: 9,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 9,
+                val: LlvmConstant::Aggregate(vec![c_rp_w0, c0]),
+            },
+        });
+        let _ = rp_raw;
+
+        let h_raw = push_inst_val(&mut values, 4);
+        let h_struct = push_inst_val(&mut values, 4);
+        let h_img = push_inst_val(&mut values, 4);
+        let h_heap = push_inst_val(&mut values, 4);
+        let h_heap_ann = push_inst_val(&mut values, 4);
+        let r0 = push_inst_val(&mut values, 1);
+        let r1 = push_inst_val(&mut values, 1);
+        let r2 = push_inst_val(&mut values, 1);
+        let r3 = push_inst_val(&mut values, 1);
+        let r4 = push_inst_val(&mut values, 1);
+
+        let resources = vec![
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 11,
+                elem_type: 5,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // RWByteAddressBuffer
+            DxilResDesc {
+                range_id: 1,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 1,
+                range_size: 1,
+                shape: 12,
+                elem_type: 5,
+                stride_bytes: 16,
+                global_val_id: None,
+            }, // RWStructuredBuffer
+            DxilResDesc {
+                range_id: 2,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 2,
+                range_size: 1,
+                shape: 2,
+                elem_type: 5,
+                stride_bytes: 0,
+                global_val_id: None,
+            }, // RWTexture2D<uint>
+        ];
+        let blk = vec![
+            mk_call(
+                Some(h_raw),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_struct),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c1, c1, cb_false],
+            ),
+            mk_call(
+                Some(h_img),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c2, c2, cb_false],
+            ),
+            mk_call(
+                Some(h_heap),
+                4,
+                "dx.op.createHandleFromHeap",
+                vec![op_heap, c0, cb_false, cb_false],
+            ),
+            mk_call(
+                Some(h_heap_ann),
+                4,
+                "dx.op.annotateHandle",
+                vec![op_ann, h_heap, rp_raw_uav],
+            ),
+            mk_call(
+                Some(r0),
+                1,
+                "dx.op.atomicCompareExchange.i32",
+                vec![op_cas, h_raw, c8, undef_i, undef_i, c_cmp, c_new],
+            ),
+            mk_call(
+                Some(r1),
+                1,
+                "dx.op.atomicCompareExchange.i32",
+                vec![op_cas, h_struct, c1, c4, undef_i, c_cmp, c_new],
+            ),
+            mk_call(
+                Some(r2),
+                1,
+                "dx.op.atomicCompareExchange.i32",
+                vec![op_cas, h_img, c1, c2, undef_i, c_cmp, c_new],
+            ),
+            mk_call(
+                Some(r3),
+                1,
+                "dx.op.atomicCompareExchange.i32",
+                vec![op_cas, h_heap_ann, c4, undef_i, undef_i, c_cmp, c_new],
+            ),
+            mk_call(
+                Some(r4),
+                1,
+                "dx.op.atomicBinOp.i32",
+                vec![op_bin, h_raw, c0, c0, undef_i, undef_i, c1],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.i32",
+                vec![op_store, h_raw, c0, undef_i, r0, r1, r2, r3, c_cmp],
+            ),
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.i32",
+                vec![op_store, h_raw, c4, undef_i, r4, c0, c0, c0, c1],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower atomic CAS + BinOp shader");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for atomic CAS + BinOp shader");
+
+        let insts = decode_spv_insts(&words);
+        let consts = spv_const_u32_map(&insts);
+        let cas_ops: Vec<&Vec<u32>> = insts
+            .iter()
+            .filter_map(|(op, ops)| (*op == OP_ATOMIC_COMPARE_EXCHANGE).then_some(ops))
+            .collect();
+        assert_eq!(
+            cas_ops.len(),
+            4,
+            "expected 4 OpAtomicCompareExchange ops (raw, struct, img, bindless)"
+        );
+        for ops in cas_ops {
+            // SPIR-V operand order: value (new = 0x2222) at index 6, comparator (cmp = 0x1111) at index 7.
+            assert_eq!(
+                consts.get(&ops[6]),
+                Some(&0x2222),
+                "value operand must be newValue"
+            );
+            assert_eq!(
+                consts.get(&ops[7]),
+                Some(&0x1111),
+                "comparator operand must be compareValue"
+            );
+        }
+        assert!(insts.iter().any(|(op, _)| *op == OP_IMAGE_TEXEL_POINTER));
+        assert!(
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_TYPE_IMAGE && ops.get(7) == Some(&33)),
+            "atomic RWTexture2D<uint> must use R32ui image format (33)"
+        );
+    }
+
+    #[test]
+    fn entry271_bindless_buffer_get_dimensions() {
+        let mut values = Vec::new();
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c_stride = push_c_u32(&mut values, 16);
+        let c_rp_struct = push_c_u32(&mut values, 12 | (1 << 12)); // StructuredBuffer UAV
+        let c_rp_raw = push_c_u32(&mut values, 11 | (1 << 12)); // RawBuffer UAV
+        let cb_false = push_c_i1(&mut values, false);
+        let cb_true = push_c_i1(&mut values, true);
+        let undef_i = push_undef(&mut values, 1);
+
+        let rp_struct = values.len();
+        values.push(LlvmValue {
+            ty: 9,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 9,
+                val: LlvmConstant::Aggregate(vec![c_rp_struct, c_stride]),
+            },
+        });
+        let rp_raw = values.len();
+        values.push(LlvmValue {
+            ty: 9,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 9,
+                val: LlvmConstant::Aggregate(vec![c_rp_raw, c0]),
+            },
+        });
+
+        let op_heap = push_c_u32(&mut values, DXOP_CREATE_HANDLE_FROM_HEAP);
+        let op_ann = push_c_u32(&mut values, DXOP_ANNOTATE_HANDLE);
+        let op_dims = push_c_u32(&mut values, DXOP_GET_DIMENSIONS);
+        let op_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+        let h0 = push_inst_val(&mut values, 4);
+        let h_struct = push_inst_val(&mut values, 4);
+        let h1 = push_inst_val(&mut values, 4);
+        let h_raw = push_inst_val(&mut values, 4);
+        let d_struct = push_inst_val(&mut values, 6);
+        let d_raw = push_inst_val(&mut values, 6);
+        let n_structs = push_inst_val(&mut values, 1);
+        let stride_out = push_inst_val(&mut values, 1);
+        let raw_bytes = push_inst_val(&mut values, 1);
+
+        let blk = vec![
+            mk_call(
+                Some(h0),
+                4,
+                "dx.op.createHandleFromHeap",
+                vec![op_heap, c0, cb_false, cb_true],
+            ),
+            mk_call(
+                Some(h_struct),
+                4,
+                "dx.op.annotateHandle",
+                vec![op_ann, h0, rp_struct],
+            ),
+            mk_call(
+                Some(h1),
+                4,
+                "dx.op.createHandleFromHeap",
+                vec![op_heap, c1, cb_false, cb_false],
+            ),
+            mk_call(
+                Some(h_raw),
+                4,
+                "dx.op.annotateHandle",
+                vec![op_ann, h1, rp_raw],
+            ),
+            mk_call(
+                Some(d_struct),
+                6,
+                "dx.op.getDimensions",
+                vec![op_dims, h_struct, undef_i],
+            ),
+            mk_call(
+                Some(d_raw),
+                6,
+                "dx.op.getDimensions",
+                vec![op_dims, h_raw, undef_i],
+            ),
+            IrInstruction::ExtractVal {
+                res_id: n_structs,
+                ty: 1,
+                agg: d_struct,
+                indices: vec![0],
+            },
+            IrInstruction::ExtractVal {
+                res_id: stride_out,
+                ty: 1,
+                agg: d_struct,
+                indices: vec![1],
+            },
+            IrInstruction::ExtractVal {
+                res_id: raw_bytes,
+                ty: 1,
+                agg: d_raw,
+                indices: vec![0],
+            },
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.i32",
+                vec![
+                    op_store, h_raw, c0, undef_i, n_structs, stride_out, raw_bytes, c0, c1,
+                ],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = mk_test_module(ShaderStage::Compute, Vec::new(), values, vec![blk]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower bindless buffer GetDimensions");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for bindless buffer GetDimensions");
+
+        let insts = decode_spv_insts(&words);
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|(op, _)| *op == OP_ARRAY_LENGTH)
+                .count(),
+            2
+        );
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_DECORATE && ops.get(1) == Some(&DEC_NON_UNIFORM)));
+    }
+
+    #[test]
+    fn entry271_malformed_operands_rejected() {
+        let lower_one =
+            |resources: Vec<DxilResDesc>, values: Vec<LlvmValue>, blk: Vec<IrInstruction>| {
+                let mut m = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+                let f = m.entry_function.take().unwrap();
+                let mut ctx = DxilSpirvCtx::new(&m);
+                ctx.lower_function(&f)
+            };
+
+        // Missing arg for texture2DMSGetSamplePosition
+        {
+            let mut v = Vec::new();
+            let op = push_c_u32(&mut v, DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION);
+            let res = push_inst_val(&mut v, 7);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(Some(res), 7, "dx.op.texture2DMSGetSamplePosition", vec![op]),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Non-MSAA texture passed to texture2DMSGetSamplePosition
+        {
+            let mut v = Vec::new();
+            let c0 = push_c_u32(&mut v, 0);
+            let cb = push_c_i1(&mut v, false);
+            let op_c = push_c_u32(&mut v, DXOP_CREATE_HANDLE);
+            let op_sp = push_c_u32(&mut v, DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION);
+            let h = push_inst_val(&mut v, 4);
+            let res = push_inst_val(&mut v, 7);
+            let r = vec![DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 2,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            }];
+            assert!(lower_one(
+                r,
+                v,
+                vec![
+                    mk_call(Some(h), 4, "dx.op.createHandle", vec![op_c, c0, c0, c0, cb]),
+                    mk_call(
+                        Some(res),
+                        7,
+                        "dx.op.texture2DMSGetSamplePosition",
+                        vec![op_sp, h, c0]
+                    ),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Missing arg for calculateLOD
+        {
+            let mut v = Vec::new();
+            let op = push_c_u32(&mut v, DXOP_CALCULATE_LOD);
+            let res = push_inst_val(&mut v, 3);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(Some(res), 3, "dx.op.calculateLOD.f32", vec![op]),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Missing arg for atomicCompareExchange
+        {
+            let mut v = Vec::new();
+            let op = push_c_u32(&mut v, DXOP_ATOMIC_CMP_XCHG);
+            let res = push_inst_val(&mut v, 1);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(Some(res), 1, "dx.op.atomicCompareExchange.i32", vec![op]),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Missing arg for waveActiveAllEqual
+        {
+            let mut v = Vec::new();
+            let op = push_c_u32(&mut v, DXOP_WAVE_ACTIVE_ALL_EQUAL);
+            let res = push_inst_val(&mut v, 2);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(Some(res), 2, "dx.op.waveActiveAllEqual.i32", vec![op]),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Unresolved RayQuery handle
+        {
+            let mut v = Vec::new();
+            let op = push_c_u32(&mut v, DXOP_RAY_QUERY_PROCEED);
+            let bogus = push_c_u32(&mut v, 99);
+            let res = push_inst_val(&mut v, 2);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(Some(res), 2, "dx.op.rayQuery_Proceed", vec![op, bogus]),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Out-of-range matrix row=3 on rayQuery_CommittedObjectToWorld3x4
+        {
+            let mut v = Vec::new();
+            let c0 = push_c_u32(&mut v, 0);
+            let c3 = push_c_u32(&mut v, 3);
+            let op_a = push_c_u32(&mut v, DXOP_ALLOCATE_RAY_QUERY);
+            let op_m = push_c_u32(&mut v, DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4);
+            let rq = push_inst_val(&mut v, 1);
+            let res = push_inst_val(&mut v, 3);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(Some(rq), 1, "dx.op.allocateRayQuery", vec![op_a, c0]),
+                    mk_call(
+                        Some(res),
+                        3,
+                        "dx.op.rayQuery_CommittedObjectToWorld3x4",
+                        vec![op_m, rq, c3, c0]
+                    ),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Out-of-range barycentric component=2 on rayQuery_CommittedTriangleBarycentrics
+        {
+            let mut v = Vec::new();
+            let c0 = push_c_u32(&mut v, 0);
+            let c2 = push_c_u32(&mut v, 2);
+            let op_a = push_c_u32(&mut v, DXOP_ALLOCATE_RAY_QUERY);
+            let op_b = push_c_u32(&mut v, DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS);
+            let rq = push_inst_val(&mut v, 1);
+            let res = push_inst_val(&mut v, 3);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(Some(rq), 1, "dx.op.allocateRayQuery", vec![op_a, c0]),
+                    mk_call(
+                        Some(res),
+                        3,
+                        "dx.op.rayQuery_CommittedTriangleBarycentrics",
+                        vec![op_b, rq, c2]
+                    ),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
+        // Missing args for rayQuery_TraceRayInline
+        {
+            let mut v = Vec::new();
+            let op = push_c_u32(&mut v, DXOP_RAY_QUERY_TRACE_RAY_INLINE);
+            assert!(lower_one(
+                Vec::new(),
+                v,
+                vec![
+                    mk_call(None, 0, "dx.op.rayQuery_TraceRayInline", vec![op]),
+                    IrInstruction::Ret { val: None }
+                ]
+            )
+            .is_err());
+        }
     }
 }
