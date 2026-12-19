@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "entry": 270,
+  "date": "2026-12-19",
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "branch": "entry270-m13-dwrite-factory5-gpui",
+  "title": "M13: DirectWrite IDWriteFactory2..5, IDWriteFontFallback, IDWriteFontSet, IDWriteFontFace3, and In-Memory Font Loading",
+  "files_changed": [
+    "crates/al-hle/src/dwrite_com.rs",
+    "progress/traces/entry270_m13_dwrite_factory5_gpui.json"
+  ],
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "interfaces_implemented": {
+    "IDWriteFactory": "b859ee5a-d838-4b5b-a2e8-1adc7d93db48 (slots 0..23)",
+    "IDWriteFactory1": "30572f99-dac6-41db-a16e-0486307e606a (slots 24..25; CreateCustomRenderingParams implemented)",
+    "IDWriteFactory2": "0439fc60-ca44-4994-8dee-3a9af7b732ec (slots 26..30; GetSystemFontFallback, CreateFontFallbackBuilder, TranslateColorGlyphRun returning DWRITE_E_NOCOLOR, CreateCustomRenderingParams, CreateGlyphRunAnalysis)",
+    "IDWriteFactory3": "9a1b41c3-d3bb-466a-87fc-fe67556a3b65 (slots 31..39; CreateGlyphRunAnalysis, CreateCustomRenderingParams, CreateFontFaceReference overloads, GetSystemFontSet, CreateFontSetBuilder, CreateFontCollectionFromFontSet, GetSystemFontCollection, GetFontDownloadQueue)",
+    "IDWriteFactory4": "4b0b5bd3-0797-4549-8ac5-fe915cc53856 (slots 40..42; TranslateColorGlyphRun returning DWRITE_E_NOCOLOR, ComputeGlyphOrigins overloads)",
+    "IDWriteFactory5": "958db99a-be2a-4f09-af7d-65189803d1d3 (slots 43..47; CreateFontSetBuilder v1, CreateInMemoryFontFileLoader, CreateHttpFontFileLoader returning E_NOTIMPL, AnalyzeContainerType, UnpackFontFile)",
+    "IDWriteFontFallback": "efa008f9-f7a1-48bf-b05c-f224713cc0ff (4 slots; MapCharacters with custom mappings and live host OS catalog fallback)",
+    "IDWriteFontFallbackBuilder": "fd882d06-8aba-4fb8-b849-8be8b73e14de (6 slots; AddMapping, AddMappings, CreateFontFallback)",
+    "IDWriteFontSet": "53585141-d9f8-4095-8321-d73cf6bd116b (13 slots; GetFontCount, GetFontFaceReference, FindFontFaceReference, FindFontFace, GetPropertyValues x3, GetPropertyOccurrenceCount, GetMatchingFonts x2)",
+    "IDWriteFontSetBuilder": "2f642afe-9c68-4f40-b8be-457401afcb3d (7 slots; AddFontFaceReference x2, AddFontSet, CreateFontSet)",
+    "IDWriteFontSetBuilder1": "3ff7715f-3cdc-4dc6-9b72-ec5621dccafd (8 slots; adds AddFontFile)",
+    "IDWriteFontCollection1": "53585141-d9f8-4095-8321-d73cf6bd116c (9 slots; GetFontSet, GetFontFamily)",
+    "IDWriteFontFamily1": "da20d8ef-812a-4c43-9802-62ec4abd7adf (12 slots; GetFontLocality, GetFont, GetFontFaceReference)",
+    "IDWriteFontFace1": "a71efdb4-9fdb-4838-ad90-cfc3be8c3daf (slots 18..29; GetMetrics, GetGdiCompatibleMetrics, GetCaretMetrics, GetUnicodeRanges, IsMonospacedFont, GetDesignGlyphAdvances, GetGdiCompatibleGlyphAdvances, GetKerningPairAdjustments, HasKerningPairs, GetRecommendedRenderingMode, GetVerticalGlyphVariants, HasVerticalGlyphVariants)",
+    "IDWriteFontFace2": "d8b768ff-64bc-4e66-982b-ec8e87f693f7 (slots 30..34; IsColorFont, GetColorPaletteCount, GetPaletteEntryCount, GetPaletteEntries, GetRecommendedRenderingMode)",
+    "IDWriteFontFace3": "d37d7598-09be-4222-a236-2081341cc1f2 (slots 35..48; GetFontFaceReference, GetPanose, GetWeight, GetStretch, GetStyle, GetFamilyNames, GetFaceNames, GetInformationalStrings, HasCharacter, GetRecommendedRenderingMode, IsCharacterLocal, IsGlyphLocal, AreCharactersLocal, AreGlyphsLocal)",
+    "IDWriteFontFaceReference": "5e7fa7ca-dde3-424c-89f0-9fcd6fed58cd (17 slots)",
+    "IDWriteInMemoryFontFileLoader": "dc102f47-a12d-4b1c-822d-9e117e33043f (6 slots; CreateStreamFromKey, CreateInMemoryFontFileReference, GetFileCount)",
+    "IDWriteStringList": "cfee3140-1157-47ca-8b85-31bfcf3f2d0e (8 slots)",
+    "IDWriteFontDownloadQueue": "b71e6052-5aea-4fa3-832e-f60d431f7e91 (9 slots)",
+    "IDWriteRenderingParams1_3": "94413cf4-a6fc-4248-8b50-6674348fcad3 / f9d711c3-9777-40ae-87e8-3e5af9bf0948 / b7924baa-391b-412a-8c5c-e44cc2d867dc (11 slots)"
+  },
+  "vtable_slot_verification": {
+    "source": "Public Windows 10 SDK headers (dwrite_1.h, dwrite_2.h, dwrite_3.h, winerror.h)",
+    "msvc_overload_reversals_verified": [
+      "IDWriteFactory3::CreateFontFaceReference: slot 33 = IDWriteFontFile* overload, slot 34 = WCHAR const* path overload",
+      "IDWriteFactory4::ComputeGlyphOrigins: slot 41 = 3-arg simple overload, slot 42 = 5-arg full overload",
+      "IDWriteFontSet::GetPropertyValues: slot 7 = (id, IDWriteStringList**), slot 8 = (id, locales, IDWriteStringList**), slot 9 = (index, id, exists, IDWriteLocalizedStrings**)",
+      "IDWriteFontSet::GetMatchingFonts: slot 11 = (family, weight, stretch, style, IDWriteFontSet**), slot 12 = (properties, count, IDWriteFontSet**)",
+      "IDWriteFontSetBuilder::AddFontFaceReference: slot 3 = (ref, properties, count), slot 4 = (ref)"
+    ],
+    "hresult_constants_verified": [
+      "DWRITE_E_NOCOLOR = 0x8898500C"
+    ],
+    "unblocks": "Zed GPUI DirectWriteTextSystem E_NOINTERFACE (0x80004002) discovered in Entry #268"
+  },
+  "tests_added": [
+    "entry270_factory_chain_qi_and_vtable_slots",
+    "entry270_system_font_fallback_and_builder_map_characters",
+    "entry270_in_memory_font_loader_font_set_builder1_and_font_face3",
+    "entry270_system_font_set_and_null_malformed_safety"
+  ],
+  "verification": {
+    "wsl_linux_clippy_al_hle_all_targets": "pass",
+    "wsl_linux_test_dwrite": "19 passed, 0 failed",
+    "wsl_linux_test_d2d1": "16 passed, 0 failed",
+    "windows_gnu_fmt_check": "pass",
+    "windows_gnu_clippy_al_hle_all_targets": "pass",
+    "windows_gnu_test_dwrite": "19 passed, 0 failed"
+  }
+}
