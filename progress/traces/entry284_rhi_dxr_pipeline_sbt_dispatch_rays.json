@@ -1,0 +1,95 @@
+{
+  "entry": 284,
+  "title": "M10/M11 Hardware DXR 1.0 Raytracing Pipeline: VK_KHR_ray_tracing_pipeline Audit, SBT Alignment & Packing, RT Barriers, and Live Lavapipe E2E Verification",
+  "branch": "entry284-rhi-dxr-pipeline-sbt-dispatch-rays",
+  "base_commit": "c7001e9",
+  "scope": [
+    "crates/al-rhi/src/d3d12_vk_exec/rt.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/tests/rt_pipeline_lavapipe_e2e.rs",
+    "progress/traces/entry284_rhi_dxr_pipeline_sbt_dispatch_rays.json"
+  ],
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "device": {
+    "name": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "vulkan_api_version": "1.4.335",
+    "extensions": [
+      "VK_KHR_acceleration_structure",
+      "VK_KHR_ray_query",
+      "VK_KHR_ray_tracing_pipeline",
+      "VK_KHR_pipeline_library",
+      "VK_KHR_deferred_host_operations",
+      "VK_KHR_buffer_device_address",
+      "VK_KHR_spirv_1_4"
+    ],
+    "rt_pipeline_features": {
+      "rayTracingPipeline": 1,
+      "rayTracingPipelineShaderGroupHandleCaptureReplay": 0,
+      "rayTracingPipelineTraceRaysIndirect": 1,
+      "rayTraversalPrimitiveCulling": 1
+    },
+    "rt_pipeline_properties": {
+      "shaderGroupHandleSize": 32,
+      "shaderGroupHandleAlignment": 16,
+      "shaderGroupBaseAlignment": 32,
+      "maxShaderGroupStride": 16384,
+      "maxRayRecursionDepth": 31,
+      "maxRayHitAttributeSize": 32
+    }
+  },
+  "audit_findings_and_fixes": [
+    "Fixed VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR from 1000150002 (which collided with VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR) to the spec value 1000150003.",
+    "Added pure-Rust SBT alignment and packing helpers (align_up_u64, SbtAlignment, SbtRecord, SbtRegionLayout, SbtBufferLayout, pack_sbt_buffer, map_sbt_region_to_vk_aligned) honoring shaderGroupHandleSize, shaderGroupHandleAlignment, and shaderGroupBaseAlignment from VkPhysicalDeviceRayTracingPipelinePropertiesKHR.",
+    "Extracted and hardened build_rt_shader_group_descs to validate RayGeneration, Miss, Callable, TrianglesHitGroup, and ProceduralHitGroup entries, rejecting empty specs, missing exports, stage mismatches, intersection shaders on triangle hit groups, and procedural hit groups missing intersection shaders.",
+    "Replaced non-RT global barriers around vkCmdTraceRaysKHR with explicit pre- and post-TraceRays memory barriers including VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR and VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR / VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR / VK_ACCESS_SHADER_WRITE_BIT.",
+    "Added zero-dimension TraceRays no-op handling, non-empty raygen SBT enforcement, live SBT base/stride alignment validation, and buffer-bounds checking inside record_trace_rays."
+  ],
+  "unit_tests_added": [
+    "d3d12_vk_exec::rt::tests::sbt_alignment_and_packing_honors_driver_properties_and_payloads",
+    "d3d12_vk_exec::rt::tests::sbt_packing_and_mapping_reject_invalid_alignment_and_handles",
+    "d3d12_vk_exec::rt::tests::rt_shader_group_builder_validates_all_stages_and_rejects_mismatches"
+  ],
+  "live_lavapipe_e2e": {
+    "test": "e2e_vk_ray_tracing_pipeline_blas_tlas_sbt_output_buffer_live",
+    "file": "crates/al-rhi/tests/rt_pipeline_lavapipe_e2e.rs",
+    "status": "PASS",
+    "shaders": "Minimal pure-Rust SPIR-V 1.4 RayGenerationKHR, MissKHR, and ClosestHitKHR modules (zero al-shader dependency)",
+    "geometry": "1-triangle BLAS + TLAS at z = 1.0: (0,0,1), (2,0,1), (0,2,1)",
+    "dispatch_dimensions": [2, 2, 1],
+    "zero_dim_noop_verified": true,
+    "sbt_total_bytes": 96,
+    "expected_pixels_rgba_u32": [
+      "0xff20e040",
+      "0xff20e040",
+      "0xff20e040",
+      "0xffcc4411"
+    ],
+    "readback_pixels_rgba_u32": [
+      "0xff20e040",
+      "0xff20e040",
+      "0xff20e040",
+      "0xffcc4411"
+    ]
+  },
+  "verification": {
+    "wsl_clippy_al_rhi": "PASS (0 warnings)",
+    "wsl_test_al_rhi_total_passed": 332,
+    "wsl_test_al_rhi_failed": 0,
+    "wsl_test_breakdown": {
+      "lib": 289,
+      "al_gpu_probe": 18,
+      "d3d12_vk_bindless_sync_stress": 3,
+      "frame_arena_zero_alloc": 1,
+      "rhi_cpu_fuzz_hardening": 4,
+      "rhi_fuzz_hardening": 3,
+      "rt_pipeline_lavapipe_e2e": 1,
+      "sm5_dxil_lavapipe_e2e": 10,
+      "sm66_dxil_bindless_wave_gpu": 3
+    },
+    "windows_gnu_fmt_check": "PASS",
+    "windows_gnu_clippy_al_rhi": "PASS (0 code warnings)",
+    "xtask_policy": "PASS (644 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

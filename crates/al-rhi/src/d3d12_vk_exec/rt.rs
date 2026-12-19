@@ -2,7 +2,7 @@
 //! for D3D12 DXR guests (`BuildRaytracingAccelerationStructure`, `ID3D12StateObject`,
 //! `GetShaderIdentifier`, `DispatchRays`).
 
-use super::barriers::transition_image_layout_for_queue;
+use super::barriers::{direct_global_rw_stage_mask, transition_image_layout_for_queue};
 use super::descriptors::for_each_storage_image_id;
 use super::descriptors::CompiledPsoSetLayout;
 use super::ffi::{
@@ -43,7 +43,7 @@ pub(super) type VkDeviceAddress = u64;
 
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: u32 = 1_000_150_000;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR: u32 = 1_000_150_002;
+const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR: u32 = 1_000_150_003;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: u32 = 1_000_150_004;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: u32 = 1_000_150_005;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR: u32 = 1_000_150_006;
@@ -66,6 +66,10 @@ const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: u32 = 1;
 const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: u32 = 0;
 const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkFlags = 0x0200_0000;
 const VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR: VkFlags = 0x0020_0000;
+const VK_ACCESS_UNIFORM_READ_BIT: VkFlags = 0x0000_0008;
+const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
+const VK_ACCESS_MEMORY_READ_BIT: VkFlags = 0x0000_8000;
+const VK_ACCESS_MEMORY_WRITE_BIT: VkFlags = 0x0001_0000;
 const VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR: VkFlags = 0x0020_0000;
 const VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR: VkFlags = 0x0040_0000;
 
@@ -252,8 +256,8 @@ struct VkRayTracingPipelineCreateInfoKHR {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(super) struct VkStridedDeviceAddressRegionKHR {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VkStridedDeviceAddressRegionKHR {
     pub device_address: VkDeviceAddress,
     pub stride: VkDeviceSize,
     pub size: VkDeviceSize,
@@ -423,6 +427,336 @@ fn dxgi_to_vk_rt_index_type(dxgi_format: u32) -> u32 {
     }
 }
 
+/// Rounds `value` up to the next multiple of `alignment` (treating `0` as `1`).
+#[inline]
+#[must_use]
+pub const fn align_up_u64(value: u64, alignment: u64) -> u64 {
+    let a = if alignment == 0 { 1 } else { alignment };
+    let rem = value % a;
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(a - rem)
+    }
+}
+
+/// Hardware Shader Binding Table (SBT) alignment rules sourced from
+/// `VkPhysicalDeviceRayTracingPipelinePropertiesKHR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbtAlignment {
+    pub handle_size: u32,
+    pub handle_alignment: u32,
+    pub base_alignment: u32,
+}
+
+impl SbtAlignment {
+    /// Builds normalized SBT alignment rules from physical device properties.
+    ///
+    /// Zero values fall back safely to spec defaults (`32` for handle size,
+    /// `handle_size` for handle alignment, `handle_alignment` for base alignment).
+    #[must_use]
+    pub const fn from_adapter_props(
+        handle_size: u32,
+        handle_alignment: u32,
+        base_alignment: u32,
+    ) -> Self {
+        let hs = if handle_size == 0 { 32 } else { handle_size };
+        let ha = if handle_alignment == 0 {
+            hs
+        } else {
+            handle_alignment
+        };
+        let ba = if base_alignment == 0 {
+            ha
+        } else {
+            base_alignment
+        };
+        Self {
+            handle_size: hs,
+            handle_alignment: ha,
+            base_alignment: ba,
+        }
+    }
+
+    #[must_use]
+    pub const fn effective_handle_size(self) -> u64 {
+        if self.handle_size == 0 {
+            32
+        } else {
+            self.handle_size as u64
+        }
+    }
+
+    #[must_use]
+    pub const fn effective_handle_alignment(self) -> u64 {
+        if self.handle_alignment == 0 {
+            self.effective_handle_size()
+        } else {
+            self.handle_alignment as u64
+        }
+    }
+
+    #[must_use]
+    pub const fn effective_base_alignment(self) -> u64 {
+        if self.base_alignment == 0 {
+            self.effective_handle_alignment()
+        } else {
+            self.base_alignment as u64
+        }
+    }
+
+    /// Computes the aligned byte stride for an SBT record carrying `payload_bytes`
+    /// immediately after the opaque shader group handle.
+    #[must_use]
+    pub const fn aligned_record_stride(self, payload_bytes: u64) -> u64 {
+        align_up_u64(
+            self.effective_handle_size().saturating_add(payload_bytes),
+            self.effective_handle_alignment(),
+        )
+    }
+}
+
+/// One SBT record: an opaque driver shader group handle plus optional inline record data.
+#[derive(Debug, Clone, Copy)]
+pub struct SbtRecord<'a> {
+    pub handle: &'a [u8],
+    pub data: &'a [u8],
+}
+
+impl<'a> SbtRecord<'a> {
+    #[must_use]
+    pub const fn handle_only(handle: &'a [u8]) -> Self {
+        Self { handle, data: &[] }
+    }
+}
+
+/// Byte layout of a single SBT table section (raygen, miss, hit group, or callable).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SbtRegionLayout {
+    pub offset: u64,
+    pub stride: u64,
+    pub size: u64,
+    pub count: usize,
+}
+
+impl SbtRegionLayout {
+    /// Converts this section layout into a `VkStridedDeviceAddressRegionKHR` rooted at
+    /// `buffer_base_bda` (which must already be aligned to `shaderGroupBaseAlignment`).
+    #[must_use]
+    pub const fn to_vk_region(self, buffer_base_bda: u64) -> VkStridedDeviceAddressRegionKHR {
+        if self.count == 0 || self.size == 0 || buffer_base_bda == 0 {
+            return VkStridedDeviceAddressRegionKHR {
+                device_address: 0,
+                stride: 0,
+                size: 0,
+            };
+        }
+        VkStridedDeviceAddressRegionKHR {
+            device_address: buffer_base_bda.wrapping_add(self.offset),
+            stride: self.stride,
+            size: self.size,
+        }
+    }
+
+    /// Converts this section layout into a `D3d12ExecRtDispatchTableRegion` referencing `res_id`.
+    #[must_use]
+    pub const fn to_dispatch_region(self, res_id: u64) -> D3d12ExecRtDispatchTableRegion {
+        if self.count == 0 || self.size == 0 || res_id == 0 {
+            return D3d12ExecRtDispatchTableRegion {
+                res_id: 0,
+                offset: 0,
+                size: 0,
+                stride: 0,
+            };
+        }
+        D3d12ExecRtDispatchTableRegion {
+            res_id,
+            offset: self.offset,
+            size: self.size,
+            stride: self.stride,
+        }
+    }
+}
+
+/// Contiguous single-buffer SBT layout honoring `shaderGroupHandleSize`,
+/// `shaderGroupHandleAlignment`, and `shaderGroupBaseAlignment`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbtBufferLayout {
+    pub alignment: SbtAlignment,
+    pub raygen: SbtRegionLayout,
+    pub miss: SbtRegionLayout,
+    pub hit_group: SbtRegionLayout,
+    pub callable: SbtRegionLayout,
+    pub total_bytes: u64,
+}
+
+fn validate_sbt_records(
+    label: &str,
+    records: &[SbtRecord<'_>],
+    handle_size: usize,
+) -> Result<u64, AlError> {
+    let mut max_payload: u64 = 0;
+    for (idx, rec) in records.iter().enumerate() {
+        if rec.handle.len() != handle_size {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "SBT {label}[{idx}] handle length {} != expected {handle_size}",
+                    rec.handle.len()
+                ),
+            ));
+        }
+        max_payload = max_payload.max(rec.data.len() as u64);
+    }
+    Ok(max_payload)
+}
+
+fn pack_region(out: &mut [u8], layout: SbtRegionLayout, records: &[SbtRecord<'_>]) {
+    if layout.count == 0 {
+        return;
+    }
+    for (idx, rec) in records.iter().enumerate() {
+        let base = (layout.offset + (idx as u64) * layout.stride) as usize;
+        out[base..base + rec.handle.len()].copy_from_slice(rec.handle);
+        if !rec.data.is_empty() {
+            let data_off = base + rec.handle.len();
+            out[data_off..data_off + rec.data.len()].copy_from_slice(rec.data);
+        }
+    }
+}
+
+/// Packs raygen, miss, hit-group, and callable shader group handles (plus optional inline
+/// SBT payloads) into a single spec-compliant, zero-padded byte buffer aligned to the
+/// physical device's `VkPhysicalDeviceRayTracingPipelinePropertiesKHR`.
+pub fn pack_sbt_buffer(
+    alignment: SbtAlignment,
+    raygen: SbtRecord<'_>,
+    miss: &[SbtRecord<'_>],
+    hit_groups: &[SbtRecord<'_>],
+    callable: &[SbtRecord<'_>],
+) -> Result<(Vec<u8>, SbtBufferLayout), AlError> {
+    let handle_size = alignment.effective_handle_size() as usize;
+    let base_align = alignment.effective_base_alignment();
+
+    let rg_payload = validate_sbt_records("raygen", &[raygen], handle_size)?;
+    let ms_payload = validate_sbt_records("miss", miss, handle_size)?;
+    let hg_payload = validate_sbt_records("hit_group", hit_groups, handle_size)?;
+    let cb_payload = validate_sbt_records("callable", callable, handle_size)?;
+
+    let mut cursor: u64 = 0;
+
+    // Vulkan spec VUID-vkCmdTraceRaysKHR-size-04023: raygen size must equal stride.
+    let rg_stride = alignment.aligned_record_stride(rg_payload);
+    let raygen_layout = SbtRegionLayout {
+        offset: cursor,
+        stride: rg_stride,
+        size: rg_stride,
+        count: 1,
+    };
+    cursor = cursor.saturating_add(raygen_layout.size);
+
+    let place_region = |cursor: &mut u64, count: usize, max_payload: u64| -> SbtRegionLayout {
+        if count == 0 {
+            return SbtRegionLayout::default();
+        }
+        *cursor = align_up_u64(*cursor, base_align);
+        let stride = alignment.aligned_record_stride(max_payload);
+        let size = stride.saturating_mul(count as u64);
+        let reg = SbtRegionLayout {
+            offset: *cursor,
+            stride,
+            size,
+            count,
+        };
+        *cursor = cursor.saturating_add(size);
+        reg
+    };
+
+    let miss_layout = place_region(&mut cursor, miss.len(), ms_payload);
+    let hit_group_layout = place_region(&mut cursor, hit_groups.len(), hg_payload);
+    let callable_layout = place_region(&mut cursor, callable.len(), cb_payload);
+    let total_bytes = align_up_u64(cursor, base_align);
+
+    let mut out = vec![0u8; total_bytes as usize];
+    pack_region(&mut out, raygen_layout, &[raygen]);
+    pack_region(&mut out, miss_layout, miss);
+    pack_region(&mut out, hit_group_layout, hit_groups);
+    pack_region(&mut out, callable_layout, callable);
+
+    let layout = SbtBufferLayout {
+        alignment,
+        raygen: raygen_layout,
+        miss: miss_layout,
+        hit_group: hit_group_layout,
+        callable: callable_layout,
+        total_bytes,
+    };
+    Ok((out, layout))
+}
+
+/// Validates and maps an SBT buffer slice to `VkStridedDeviceAddressRegionKHR` using the
+/// device's exact `shaderGroupHandleSize`, `shaderGroupHandleAlignment`, and
+/// `shaderGroupBaseAlignment`.
+pub fn map_sbt_region_to_vk_aligned(
+    buffer_base_bda: u64,
+    offset: u64,
+    size: u64,
+    stride: u64,
+    alignment: SbtAlignment,
+    is_raygen: bool,
+) -> Result<VkStridedDeviceAddressRegionKHR, AlError> {
+    if buffer_base_bda == 0 || size == 0 {
+        return Ok(VkStridedDeviceAddressRegionKHR::default());
+    }
+    let handle_size = alignment.effective_handle_size();
+    let handle_align = alignment.effective_handle_alignment();
+    let base_align = alignment.effective_base_alignment();
+    let device_address = buffer_base_bda.wrapping_add(offset);
+    if device_address % base_align != 0 {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            format!(
+                "SBT device address {device_address:#x} is not aligned to shaderGroupBaseAlignment ({base_align})"
+            ),
+        ));
+    }
+    let min_stride = align_up_u64(handle_size, handle_align);
+    if is_raygen {
+        let aligned_sz = align_up_u64(size.max(min_stride), handle_align);
+        return Ok(VkStridedDeviceAddressRegionKHR {
+            device_address,
+            stride: aligned_sz,
+            size: aligned_sz,
+        });
+    }
+    let eff_stride = if stride == 0 {
+        min_stride
+    } else {
+        if stride < handle_size {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "SBT stride {stride} is smaller than shaderGroupHandleSize ({handle_size})"
+                ),
+            ));
+        }
+        if stride % handle_align != 0 {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "SBT stride {stride} is not aligned to shaderGroupHandleAlignment ({handle_align})"
+                ),
+            ));
+        }
+        stride
+    };
+    Ok(VkStridedDeviceAddressRegionKHR {
+        device_address,
+        stride: eff_stride,
+        size: size.max(eff_stride),
+    })
+}
+
 /// Maps a D3D12 `D3D12_GPU_VIRTUAL_ADDRESS_RANGE(_AND_STRIDE)` to a Vulkan
 /// `VkStridedDeviceAddressRegionKHR` using exact driver alignment rules.
 #[must_use]
@@ -453,6 +787,146 @@ pub fn map_sbt_region_to_vk(
             size: size.max(eff_stride),
         }
     }
+}
+
+/// Pure-Rust validated descriptor corresponding to `VkRayTracingShaderGroupCreateInfoKHR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RtShaderGroupDesc {
+    pub name: String,
+    pub group_type: u32,
+    pub general_shader: u32,
+    pub closest_hit_shader: u32,
+    pub any_hit_shader: u32,
+    pub intersection_shader: u32,
+}
+
+/// Validates and builds Vulkan raytracing shader group descriptors from a `D3d12ExecRtPsoSpec`.
+pub(super) fn build_rt_shader_group_descs(
+    spec: &D3d12ExecRtPsoSpec,
+) -> Result<Vec<RtShaderGroupDesc>, AlError> {
+    if spec.shaders.is_empty() {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            "RT PSO spec contains no shader stages",
+        ));
+    }
+    let mut export_stage_map: BTreeMap<&str, (u32, D3d12ExecRtShaderStage)> = BTreeMap::new();
+    for (idx, s) in spec.shaders.iter().enumerate() {
+        export_stage_map.insert(s.export_name.as_str(), (idx as u32, s.stage));
+    }
+
+    let mut groups: Vec<RtShaderGroupDesc> = Vec::new();
+    for (idx, s) in spec.shaders.iter().enumerate() {
+        if matches!(
+            s.stage,
+            D3d12ExecRtShaderStage::RayGeneration
+                | D3d12ExecRtShaderStage::Miss
+                | D3d12ExecRtShaderStage::Callable
+        ) {
+            groups.push(RtShaderGroupDesc {
+                name: s.export_name.clone(),
+                group_type: VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+                general_shader: idx as u32,
+                closest_hit_shader: VK_SHADER_UNUSED_KHR,
+                any_hit_shader: VK_SHADER_UNUSED_KHR,
+                intersection_shader: VK_SHADER_UNUSED_KHR,
+            });
+        }
+    }
+
+    let resolve_stage = |hg_name: &str,
+                         role: &str,
+                         export_opt: &Option<String>,
+                         expected: D3d12ExecRtShaderStage|
+     -> Result<u32, AlError> {
+        let Some(name) = export_opt.as_deref() else {
+            return Ok(VK_SHADER_UNUSED_KHR);
+        };
+        let Some(&(idx, actual)) = export_stage_map.get(name) else {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("RT hit group `{hg_name}` references unknown {role} export `{name}`"),
+            ));
+        };
+        if actual != expected {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "RT hit group `{hg_name}` {role} export `{name}` has stage {actual:?}, expected {expected:?}"
+                ),
+            ));
+        }
+        Ok(idx)
+    };
+
+    for hg in &spec.hit_groups {
+        let vk_group_type = match hg.group_type {
+            0 => VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+            1 => VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR,
+            other => {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("RT hit group `{}` has invalid group_type {other}", hg.name),
+                ));
+            }
+        };
+        if vk_group_type == VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR
+            && hg.intersection_export.is_some()
+        {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "RT triangles hit group `{}` must not specify an intersection shader",
+                    hg.name
+                ),
+            ));
+        }
+        if vk_group_type == VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR
+            && hg.intersection_export.is_none()
+        {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "RT procedural hit group `{}` requires an intersection shader",
+                    hg.name
+                ),
+            ));
+        }
+        let closest_hit_shader = resolve_stage(
+            &hg.name,
+            "closest_hit",
+            &hg.closest_hit_export,
+            D3d12ExecRtShaderStage::ClosestHit,
+        )?;
+        let any_hit_shader = resolve_stage(
+            &hg.name,
+            "any_hit",
+            &hg.any_hit_export,
+            D3d12ExecRtShaderStage::AnyHit,
+        )?;
+        let intersection_shader = resolve_stage(
+            &hg.name,
+            "intersection",
+            &hg.intersection_export,
+            D3d12ExecRtShaderStage::Intersection,
+        )?;
+        groups.push(RtShaderGroupDesc {
+            name: hg.name.clone(),
+            group_type: vk_group_type,
+            general_shader: VK_SHADER_UNUSED_KHR,
+            closest_hit_shader,
+            any_hit_shader,
+            intersection_shader,
+        });
+    }
+
+    if groups.is_empty() {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            "RT PSO spec produced zero shader groups",
+        ));
+    }
+    Ok(groups)
 }
 
 impl D3d12VkExecutor {
@@ -748,6 +1222,7 @@ impl D3d12VkExecutor {
             )
         })?;
 
+        let group_descs = build_rt_shader_group_descs(spec)?;
         let mut merged_bindings: Vec<D3d12ExecShaderBindingSpec> = Vec::new();
         for s in &spec.shaders {
             merged_bindings.extend_from_slice(&s.bindings);
@@ -763,7 +1238,6 @@ impl D3d12VkExecutor {
         let mut shader_modules: Vec<VkShaderModule> = Vec::with_capacity(spec.shaders.len());
         let mut stages: Vec<VkPipelineShaderStageCreateInfo> =
             Vec::with_capacity(spec.shaders.len());
-        let mut export_stage_idx: BTreeMap<String, u32> = BTreeMap::new();
 
         for s in &spec.shaders {
             let remapped = layout.remap_spirv(&s.spirv);
@@ -793,9 +1267,7 @@ impl D3d12VkExecutor {
                     ),
                 ));
             }
-            let st_idx = shader_modules.len() as u32;
             shader_modules.push(sm);
-            export_stage_idx.insert(s.export_name.clone(), st_idx);
             stages.push(VkPipelineShaderStageCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
                 p_next: ptr::null(),
@@ -807,50 +1279,21 @@ impl D3d12VkExecutor {
             });
         }
 
-        let mut groups: Vec<VkRayTracingShaderGroupCreateInfoKHR> = Vec::new();
-        let mut group_names: Vec<String> = Vec::new();
-
-        for (idx, s) in spec.shaders.iter().enumerate() {
-            if matches!(
-                s.stage,
-                D3d12ExecRtShaderStage::RayGeneration
-                    | D3d12ExecRtShaderStage::Miss
-                    | D3d12ExecRtShaderStage::Callable
-            ) {
-                groups.push(VkRayTracingShaderGroupCreateInfoKHR {
-                    s_type: VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
-                    p_next: ptr::null(),
-                    group_type: VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
-                    general_shader: idx as u32,
-                    closest_hit_shader: VK_SHADER_UNUSED_KHR,
-                    any_hit_shader: VK_SHADER_UNUSED_KHR,
-                    intersection_shader: VK_SHADER_UNUSED_KHR,
-                    p_shader_group_capture_replay_handle: ptr::null(),
-                });
-                group_names.push(s.export_name.clone());
-            }
-        }
-        for hg in &spec.hit_groups {
-            let resolve = |opt: &Option<String>| {
-                opt.as_deref()
-                    .and_then(|n| export_stage_idx.get(n).copied())
-                    .unwrap_or(VK_SHADER_UNUSED_KHR)
-            };
+        let mut groups: Vec<VkRayTracingShaderGroupCreateInfoKHR> =
+            Vec::with_capacity(group_descs.len());
+        let mut group_names: Vec<String> = Vec::with_capacity(group_descs.len());
+        for g in group_descs {
             groups.push(VkRayTracingShaderGroupCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
                 p_next: ptr::null(),
-                group_type: if hg.group_type == 1 {
-                    VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR
-                } else {
-                    VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR
-                },
-                general_shader: VK_SHADER_UNUSED_KHR,
-                closest_hit_shader: resolve(&hg.closest_hit_export),
-                any_hit_shader: resolve(&hg.any_hit_export),
-                intersection_shader: resolve(&hg.intersection_export),
+                group_type: g.group_type,
+                general_shader: g.general_shader,
+                closest_hit_shader: g.closest_hit_shader,
+                any_hit_shader: g.any_hit_shader,
+                intersection_shader: g.intersection_shader,
                 p_shader_group_capture_replay_handle: ptr::null(),
             });
-            group_names.push(hg.name.clone());
+            group_names.push(g.name);
         }
 
         let max_depth = self.vk_dev.adapter_info().rt_max_ray_recursion_depth.max(1);
@@ -897,11 +1340,12 @@ impl D3d12VkExecutor {
             ));
         }
 
-        let handle_size = self
-            .vk_dev
-            .adapter_info()
-            .rt_shader_group_handle_size
-            .max(32) as usize;
+        let handle_size = SbtAlignment::from_adapter_props(
+            self.vk_dev.adapter_info().rt_shader_group_handle_size,
+            self.vk_dev.adapter_info().rt_shader_group_handle_alignment,
+            self.vk_dev.adapter_info().rt_shader_group_base_alignment,
+        )
+        .effective_handle_size() as usize;
         let total_bytes = group_names.len() * handle_size;
         let mut raw_handles = vec![0u8; total_bytes];
         if !group_names.is_empty() {
@@ -1383,6 +1827,16 @@ impl D3d12VkExecutor {
             )
         })?;
 
+        if width == 0 || height == 0 || depth == 0 {
+            return Ok(());
+        }
+        if raygen.res_id == 0 || raygen.size == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "TraceRays requires a non-empty raygen SBT region",
+            ));
+        }
+
         let mut uav_img_ids = Vec::new();
         for_each_storage_image_id(bindings, |id| uav_img_ids.push(id));
         for &rid in &uav_img_ids {
@@ -1397,7 +1851,61 @@ impl D3d12VkExecutor {
                 );
             }
         }
-        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        // Order prior AS builds, transfers, compute dispatches, and graphics writes before
+        // VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR reads/writes (TLAS, SBT, storage views).
+        let (prior_stage, prior_access, follow_stage) = match queue_kind {
+            D3d12ExecQueueKind::Compute => (
+                crate::vulkan::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                    | crate::vulkan::VK_PIPELINE_STAGE_TRANSFER_BIT
+                    | crate::vulkan::VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+                    | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                    | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                VK_ACCESS_MEMORY_WRITE_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT
+                    | crate::vulkan::VK_ACCESS_TRANSFER_WRITE_BIT
+                    | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                crate::vulkan::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                    | crate::vulkan::VK_PIPELINE_STAGE_TRANSFER_BIT
+                    | crate::vulkan::VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+                    | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            ),
+            D3d12ExecQueueKind::Direct | D3d12ExecQueueKind::Copy => (
+                direct_global_rw_stage_mask()
+                    | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                    | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                VK_ACCESS_MEMORY_WRITE_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT
+                    | crate::vulkan::VK_ACCESS_TRANSFER_WRITE_BIT
+                    | crate::vulkan::VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                    | crate::vulkan::VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                    | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                direct_global_rw_stage_mask() | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            ),
+        };
+        let pre_mb = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: prior_access,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT
+                | VK_ACCESS_UNIFORM_READ_BIT
+                | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+        };
+        unsafe {
+            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                vk_cmd,
+                prior_stage,
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                0,
+                1,
+                (&raw const pre_mb).cast(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        *vk_barriers += 1;
 
         let (pipe, pipe_layout, set_layout, binding_defs) = {
             let rp = self.rt_pipelines.get(&pso_id).ok_or_else(|| {
@@ -1417,16 +1925,23 @@ impl D3d12VkExecutor {
             bindings,
         )?;
 
-        let resolve_region = |reg: &D3d12ExecRtDispatchTableRegion,
+        let info = self.vk_dev.adapter_info();
+        let sbt_align = SbtAlignment::from_adapter_props(
+            info.rt_shader_group_handle_size,
+            info.rt_shader_group_handle_alignment,
+            info.rt_shader_group_base_alignment,
+        );
+        let resolve_region = |label: &str,
+                              reg: &D3d12ExecRtDispatchTableRegion,
                               is_rg: bool|
          -> Result<VkStridedDeviceAddressRegionKHR, AlError> {
             if reg.res_id == 0 || reg.size == 0 {
                 return Ok(VkStridedDeviceAddressRegionKHR::default());
             }
-            let buf = self
+            let (buf, buf_size) = self
                 .buffers
                 .get(&reg.res_id)
-                .map(|b| b.buffer)
+                .map(|b| (b.buffer, b.size_bytes))
                 .ok_or_else(|| {
                     AlError::invalid_input(
                         "rhi::d3d12_vk_exec",
@@ -1434,20 +1949,31 @@ impl D3d12VkExecutor {
                     )
                 })?;
             let base_bda = self.buffer_device_address(buf)?;
-            let hsz = self
-                .vk_dev
-                .adapter_info()
-                .rt_shader_group_handle_size
-                .max(32);
-            Ok(map_sbt_region_to_vk(
-                base_bda, reg.offset, reg.size, reg.stride, hsz, is_rg,
-            ))
+            let vk_reg = map_sbt_region_to_vk_aligned(
+                base_bda, reg.offset, reg.size, reg.stride, sbt_align, is_rg,
+            )?;
+            let end = reg.offset.checked_add(vk_reg.size).ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("SBT {label} region overflows u64"),
+                )
+            })?;
+            if end > buf_size {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "SBT {label} region [{}..{end}) exceeds buffer {} size ({buf_size} B)",
+                        reg.offset, reg.res_id
+                    ),
+                ));
+            }
+            Ok(vk_reg)
         };
 
-        let rg_tbl = resolve_region(raygen, true)?;
-        let ms_tbl = resolve_region(miss, false)?;
-        let hg_tbl = resolve_region(hit_group, false)?;
-        let cb_tbl = resolve_region(callable, false)?;
+        let rg_tbl = resolve_region("raygen", raygen, true)?;
+        let ms_tbl = resolve_region("miss", miss, false)?;
+        let hg_tbl = resolve_region("hit_group", hit_group, false)?;
+        let cb_tbl = resolve_region("callable", callable, false)?;
 
         unsafe {
             (self.vk_dev.device_fns().cmd_bind_pipeline)(
@@ -1468,17 +1994,38 @@ impl D3d12VkExecutor {
                 );
             }
             cmd_trace(
-                vk_cmd,
-                &rg_tbl,
-                &ms_tbl,
-                &hg_tbl,
-                &cb_tbl,
-                width.max(1),
-                height.max(1),
-                depth.max(1),
+                vk_cmd, &rg_tbl, &ms_tbl, &hg_tbl, &cb_tbl, width, height, depth,
             );
         }
-        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        // Make RT shader writes to storage images and output buffers visible to downstream
+        // transfers, compute shaders, graphics stages, and subsequent TraceRays calls.
+        let post_mb = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_MEMORY_READ_BIT
+                | VK_ACCESS_MEMORY_WRITE_BIT
+                | VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT
+                | VK_ACCESS_UNIFORM_READ_BIT
+                | crate::vulkan::VK_ACCESS_TRANSFER_READ_BIT
+                | crate::vulkan::VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        unsafe {
+            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                vk_cmd,
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                follow_stage,
+                0,
+                1,
+                (&raw const post_mb).cast(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        *vk_barriers += 1;
         Ok(())
     }
 }
@@ -1508,6 +2055,251 @@ mod tests {
         assert_eq!(empty.device_address, 0);
         assert_eq!(empty.stride, 0);
         assert_eq!(empty.size, 0);
+    }
+
+    #[test]
+    fn sbt_alignment_and_packing_honors_driver_properties_and_payloads() {
+        // Lavapipe-like properties: handleSize=32, handleAlign=16, baseAlign=32.
+        let lvp = SbtAlignment::from_adapter_props(32, 16, 32);
+        let h_rg = [0x11u8; 32];
+        let h_m0 = [0x22u8; 32];
+        let h_m1 = [0x33u8; 32];
+        let h_hg = [0x44u8; 32];
+        let h_cb = [0x55u8; 32];
+        let payload_rg = [0xAAu8; 8];
+        let payload_hg = [0xBBu8; 20];
+
+        let (bytes, layout) = pack_sbt_buffer(
+            lvp,
+            SbtRecord {
+                handle: &h_rg,
+                data: &payload_rg,
+            },
+            &[SbtRecord::handle_only(&h_m0), SbtRecord::handle_only(&h_m1)],
+            &[SbtRecord {
+                handle: &h_hg,
+                data: &payload_hg,
+            }],
+            &[SbtRecord::handle_only(&h_cb)],
+        )
+        .expect("pack lavapipe SBT");
+
+        assert_eq!(layout.raygen.offset, 0);
+        assert_eq!(layout.raygen.stride, 48); // align_up(32 + 8, 16)
+        assert_eq!(layout.raygen.size, 48);
+        assert_eq!(layout.miss.offset, 64); // align_up(48, 32)
+        assert_eq!(layout.miss.stride, 32);
+        assert_eq!(layout.miss.size, 64);
+        assert_eq!(layout.hit_group.offset, 128); // align_up(128, 32)
+        assert_eq!(layout.hit_group.stride, 64); // align_up(32 + 20, 16)
+        assert_eq!(layout.hit_group.size, 64);
+        assert_eq!(layout.callable.offset, 192);
+        assert_eq!(layout.callable.stride, 32);
+        assert_eq!(layout.callable.size, 32);
+        assert_eq!(layout.total_bytes, 224);
+        assert_eq!(bytes.len(), 224);
+
+        assert_eq!(&bytes[0..32], &h_rg);
+        assert_eq!(&bytes[32..40], &payload_rg);
+        assert_eq!(&bytes[40..48], &[0u8; 8]);
+        assert_eq!(&bytes[64..96], &h_m0);
+        assert_eq!(&bytes[96..128], &h_m1);
+        assert_eq!(&bytes[128..160], &h_hg);
+        assert_eq!(&bytes[160..180], &payload_hg);
+        assert_eq!(&bytes[180..192], &[0u8; 12]);
+        assert_eq!(&bytes[192..224], &h_cb);
+
+        // Discrete GPU-like properties: handleSize=32, handleAlign=32, baseAlign=64.
+        let dgpu = SbtAlignment::from_adapter_props(32, 32, 64);
+        let (_, dlayout) = pack_sbt_buffer(
+            dgpu,
+            SbtRecord::handle_only(&h_rg),
+            &[SbtRecord::handle_only(&h_m0)],
+            &[SbtRecord {
+                handle: &h_hg,
+                data: &payload_hg,
+            }],
+            &[],
+        )
+        .expect("pack dGPU SBT");
+        assert_eq!(dlayout.raygen.offset % 64, 0);
+        assert_eq!(dlayout.miss.offset, 64);
+        assert_eq!(dlayout.miss.stride, 32);
+        assert_eq!(dlayout.hit_group.offset, 128);
+        assert_eq!(dlayout.hit_group.stride, 64);
+        assert_eq!(dlayout.callable.count, 0);
+        assert_eq!(dlayout.callable.size, 0);
+        assert_eq!(dlayout.total_bytes % 64, 0);
+
+        let base_bda = 0x1000_0000u64;
+        let vk_rg = dlayout.raygen.to_vk_region(base_bda);
+        assert_eq!(vk_rg.device_address, base_bda);
+        assert_eq!(vk_rg.stride, 32);
+        assert_eq!(vk_rg.size, 32);
+        assert_eq!(dlayout.callable.to_vk_region(base_bda).device_address, 0);
+    }
+
+    #[test]
+    fn sbt_packing_and_mapping_reject_invalid_alignment_and_handles() {
+        let align = SbtAlignment::from_adapter_props(32, 32, 64);
+        let bad_handle = [0u8; 16];
+        let err = pack_sbt_buffer(align, SbtRecord::handle_only(&bad_handle), &[], &[], &[])
+            .expect_err("must reject 16-byte handle when handleSize is 32");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // Unaligned base address.
+        let err = map_sbt_region_to_vk_aligned(0x1000_0020, 0, 32, 32, align, true)
+            .expect_err("must reject 32-byte aligned raygen address when baseAlign=64");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // Unaligned stride.
+        let err = map_sbt_region_to_vk_aligned(0x1000_0000, 0, 96, 48, align, false)
+            .expect_err("must reject 48-byte stride when handleAlign=32");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // Stride smaller than handleSize.
+        let err = map_sbt_region_to_vk_aligned(0x1000_0000, 0, 64, 16, align, false)
+            .expect_err("must reject stride smaller than handleSize");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // Valid raygen with size equal to handle size succeeds with size == stride.
+        let ok_rg = map_sbt_region_to_vk_aligned(0x1000_0000, 0x40, 32, 0, align, true)
+            .expect("valid aligned raygen");
+        assert_eq!(ok_rg.device_address, 0x1000_0040);
+        assert_eq!(ok_rg.stride, 32);
+        assert_eq!(ok_rg.size, 32);
+
+        // Valid zero-stride miss table defaults to align_up(handle_size, handle_align).
+        let ok_ms = map_sbt_region_to_vk_aligned(0x1000_0000, 0x80, 32, 0, align, false)
+            .expect("valid aligned miss");
+        assert_eq!(ok_ms.stride, 32);
+        assert_eq!(ok_ms.size, 32);
+    }
+
+    #[test]
+    fn rt_shader_group_builder_validates_all_stages_and_rejects_mismatches() {
+        let dummy = |name: &str, stage: D3d12ExecRtShaderStage| D3d12ExecRtShaderSpec {
+            export_name: name.to_owned(),
+            stage,
+            spirv: Vec::new(),
+            bindings: Vec::new(),
+        };
+        let spec = D3d12ExecRtPsoSpec {
+            id: 1,
+            shaders: vec![
+                dummy("rg", D3d12ExecRtShaderStage::RayGeneration),
+                dummy("ms", D3d12ExecRtShaderStage::Miss),
+                dummy("cb", D3d12ExecRtShaderStage::Callable),
+                dummy("ch", D3d12ExecRtShaderStage::ClosestHit),
+                dummy("ah", D3d12ExecRtShaderStage::AnyHit),
+                dummy("is", D3d12ExecRtShaderStage::Intersection),
+            ],
+            hit_groups: vec![
+                D3d12ExecRtHitGroupSpec {
+                    name: "tri_hg".to_owned(),
+                    group_type: 0,
+                    closest_hit_export: Some("ch".to_owned()),
+                    any_hit_export: Some("ah".to_owned()),
+                    intersection_export: None,
+                },
+                D3d12ExecRtHitGroupSpec {
+                    name: "proc_hg".to_owned(),
+                    group_type: 1,
+                    closest_hit_export: Some("ch".to_owned()),
+                    any_hit_export: None,
+                    intersection_export: Some("is".to_owned()),
+                },
+            ],
+            max_recursion_depth: 2,
+        };
+        let groups = build_rt_shader_group_descs(&spec).expect("valid RT groups");
+        assert_eq!(groups.len(), 5);
+        assert_eq!(
+            groups[0].group_type,
+            VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+        );
+        assert_eq!(groups[0].general_shader, 0);
+        assert_eq!(groups[1].name, "ms");
+        assert_eq!(groups[2].name, "cb");
+        assert_eq!(
+            groups[3].group_type,
+            VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR
+        );
+        assert_eq!(groups[3].closest_hit_shader, 3);
+        assert_eq!(groups[3].any_hit_shader, 4);
+        assert_eq!(groups[3].intersection_shader, VK_SHADER_UNUSED_KHR);
+        assert_eq!(
+            groups[4].group_type,
+            VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR
+        );
+        assert_eq!(groups[4].intersection_shader, 5);
+        assert_eq!(groups[4].closest_hit_shader, 3);
+
+        // Empty shaders rejected.
+        let empty_spec = D3d12ExecRtPsoSpec {
+            id: 2,
+            shaders: vec![],
+            hit_groups: vec![],
+            max_recursion_depth: 1,
+        };
+        assert_eq!(
+            build_rt_shader_group_descs(&empty_spec).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Triangles hit group with intersection shader rejected.
+        let bad_tri = D3d12ExecRtPsoSpec {
+            id: 3,
+            shaders: spec.shaders.clone(),
+            hit_groups: vec![D3d12ExecRtHitGroupSpec {
+                name: "bad_tri".to_owned(),
+                group_type: 0,
+                closest_hit_export: Some("ch".to_owned()),
+                any_hit_export: None,
+                intersection_export: Some("is".to_owned()),
+            }],
+            max_recursion_depth: 1,
+        };
+        assert_eq!(
+            build_rt_shader_group_descs(&bad_tri).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Procedural hit group missing intersection shader rejected.
+        let bad_proc = D3d12ExecRtPsoSpec {
+            id: 4,
+            shaders: spec.shaders.clone(),
+            hit_groups: vec![D3d12ExecRtHitGroupSpec {
+                name: "bad_proc".to_owned(),
+                group_type: 1,
+                closest_hit_export: Some("ch".to_owned()),
+                any_hit_export: None,
+                intersection_export: None,
+            }],
+            max_recursion_depth: 1,
+        };
+        assert_eq!(
+            build_rt_shader_group_descs(&bad_proc).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Stage mismatch (Miss assigned as ClosestHit) rejected.
+        let bad_stage = D3d12ExecRtPsoSpec {
+            id: 5,
+            shaders: spec.shaders.clone(),
+            hit_groups: vec![D3d12ExecRtHitGroupSpec {
+                name: "bad_stage".to_owned(),
+                group_type: 0,
+                closest_hit_export: Some("ms".to_owned()),
+                any_hit_export: None,
+                intersection_export: None,
+            }],
+            max_recursion_depth: 1,
+        };
+        assert_eq!(
+            build_rt_shader_group_descs(&bad_stage).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
     }
 
     #[test]

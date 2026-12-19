@@ -29,6 +29,10 @@ pub use descriptors::{
     extract_storage_image_kinds_into, validate_spirv_declared_bindings, StorageImageScalarKind,
 };
 pub use memory::enumerate_region_tile_indices;
+pub use rt::{
+    align_up_u64, map_sbt_region_to_vk, map_sbt_region_to_vk_aligned, pack_sbt_buffer,
+    SbtAlignment, SbtBufferLayout, SbtRecord, SbtRegionLayout, VkStridedDeviceAddressRegionKHR,
+};
 pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{
     ticks_to_ms, ticks_to_ns, ticks_to_seconds, timestamp_delta_ticks, timestamp_frequency_hz,
