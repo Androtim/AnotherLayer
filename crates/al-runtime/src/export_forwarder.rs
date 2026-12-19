@@ -1301,6 +1301,12 @@ mod tests {
             "comdlg32.dll",
             "imm32.dll",
             "user32.dll",
+            "dcomp.dll",
+            "ntdll.dll",
+            "gdi32.dll",
+            "msvcrt.dll",
+            "setupapi.dll",
+            "winmm.dll",
         ] {
             hle.synthetic_dlls.insert(dll.to_owned());
         }
@@ -1371,6 +1377,18 @@ mod tests {
             ("user32.dll", "CountClipboardFormats"),
             ("user32.dll", "GetPriorityClipboardFormat"),
             ("user32.dll", "AddClipboardFormatListener"),
+            ("ntdll.dll", "RtlVerifyVersionInfo"),
+            ("user32.dll", "CreateIcon"),
+            ("user32.dll", "InvalidateRect"),
+            ("user32.dll", "AdjustWindowRectExForDpi"),
+            ("user32.dll", "EnableNonClientDpiScaling"),
+            ("dwmapi.dll", "DwmGetCompositionTimingInfo"),
+            ("dcomp.dll", "DCompositionCreateDevice2"),
+            ("gdi32.dll", "CreateFontW"),
+            ("msvcrt.dll", "_itoa"),
+            ("msvcrt.dll", "_wstat"),
+            ("winmm.dll", "waveOutOpen"),
+            ("setupapi.dll", "SetupDiGetDeviceInterfaceDetailA"),
         ];
 
         for (dll, sym) in cases {

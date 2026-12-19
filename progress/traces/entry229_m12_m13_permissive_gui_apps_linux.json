@@ -1,0 +1,311 @@
+{
+  "schema_version": 1,
+  "entry": 229,
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "component": "gui_apps_ext (Win32 GUI/GDI/User32/DWM/DComp/SetupAPI/WinMM/CRT) + real-world permissive Win64 desktop GUI app bring-up on Linux",
+  "summary": "Verified SPDX permissive licenses (MIT, Apache-2.0, Zlib) via the GitHub API for 8 unmodified open-source Win64 desktop GUI applications (skipping wezterm, love2d, and Notepad3 because the API returned NOASSERTION or None), tested them natively under al-run --exec on Linux with AL_HEADLESS=1 and --no-gpu (zero Wine, zero Proton), and closed 52 missing pure-Rust std-only Win32 exports in crates/al-hle/src/win64_os_ext/gui_apps_ext.rs wired into mod.rs, symbol_table.rs, and export_forwarder.rs. All temporary binaries in /tmp/al_gui229 were removed before commit.",
+  "external_crates_added": 0,
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "Zlib",
+      "ISC",
+      "Unlicense"
+    ],
+    "skipped_candidates": [
+      {
+        "repo": "wezterm/wezterm",
+        "api_spdx": "NOASSERTION",
+        "reason": "GitHub API SPDX license was not strictly allowlisted"
+      },
+      {
+        "repo": "love2d/love",
+        "api_spdx": "NOASSERTION",
+        "reason": "GitHub API SPDX license was not strictly allowlisted"
+      },
+      {
+        "repo": "rizonesoft/Notepad3",
+        "api_spdx": null,
+        "reason": "GitHub API SPDX license was not strictly allowlisted"
+      }
+    ]
+  },
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-runtime/src/export_forwarder.rs"
+  ],
+  "new_exports_count": 52,
+  "new_exports_by_dll": {
+    "ntdll.dll": [
+      "RtlVerifyVersionInfo"
+    ],
+    "kernel32.dll": [
+      "PeekConsoleInputA",
+      "DebugBreakProcess",
+      "WinExec",
+      "lstrcatW"
+    ],
+    "user32.dll": [
+      "CreateIcon",
+      "InvalidateRect",
+      "IsRectEmpty",
+      "AdjustWindowRectExForDpi",
+      "EnableNonClientDpiScaling"
+    ],
+    "dwmapi.dll": [
+      "DwmGetCompositionTimingInfo"
+    ],
+    "dcomp.dll": [
+      "DCompositionCreateDevice2"
+    ],
+    "gdi32.dll": [
+      "CreateFontW",
+      "CreatePen",
+      "Rectangle",
+      "ExtTextOutW"
+    ],
+    "msvcrt.dll": [
+      "_itoa",
+      "_ltoa",
+      "_i64toa",
+      "_ultoa",
+      "_ui64toa",
+      "_strrev",
+      "difftime",
+      "wcsstr",
+      "_wfullpath",
+      "_wstat",
+      "_chdir",
+      "_findfirst64",
+      "_findnext64",
+      "sprintf",
+      "_snwprintf",
+      "fscanf"
+    ],
+    "setupapi.dll": [
+      "SetupDiGetDeviceInterfaceDetailA",
+      "SetupDiGetDeviceRegistryPropertyA"
+    ],
+    "winmm.dll": [
+      "waveOutGetNumDevs",
+      "waveInGetNumDevs",
+      "waveOutGetDevCapsW",
+      "waveInGetDevCapsW",
+      "waveOutGetErrorTextW",
+      "waveOutOpen",
+      "waveInOpen",
+      "waveOutClose",
+      "waveOutPrepareHeader",
+      "waveOutUnprepareHeader",
+      "waveOutReset",
+      "waveOutWrite",
+      "waveInClose",
+      "waveInPrepareHeader",
+      "waveInUnprepareHeader",
+      "waveInReset",
+      "waveInStart",
+      "waveInAddBuffer"
+    ]
+  },
+  "tested_permissive_gui_apps": [
+    {
+      "name": "Alacritty-v0.17.0-portable.exe",
+      "repo": "https://github.com/alacritty/alacritty",
+      "spdx_license": "Apache-2.0",
+      "version": "v0.17.0",
+      "launch_modes": [
+        "--guest-args --version",
+        "--guest-args --help",
+        "--guest-args \"migrate --help\"",
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "281/281 (0 unresolved)",
+      "cli_exit_code": 0,
+      "cli_output_sample": "alacritty 0.17.0 (94e7c88)",
+      "cli_hle_calls": 460,
+      "cli_hle_errors": 0,
+      "cli_wall_ms": 21.32,
+      "gui_hle_calls": 1268,
+      "gui_hle_errors": 0,
+      "gui_diagnostics": "Creates two Win32 windows via CreateWindowExW, calls DwmEnableBlurBehindWindow, DwmSetWindowAttribute, SetProcessDpiAwarenessContext, ole32 (7 calls), SHELL32 (2 calls), and GDI32 (1 call); catches glutin-0.32.3/src/api/wgl/display.rs:73:42 panic (WGL OpenGL context not yet bridged to Mesa) and invokes MessageBoxW cleanly."
+    },
+    {
+      "name": "neovide.exe",
+      "repo": "https://github.com/neovide/neovide",
+      "spdx_license": "MIT",
+      "version": "0.17.7",
+      "launch_modes": [
+        "--guest-args --version",
+        "--guest-args --help",
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "338/338 (0 unresolved; up from 335/338)",
+      "cli_exit_code": 0,
+      "cli_output_sample": "neovide 0.17.7",
+      "cli_hle_calls": 943,
+      "cli_hle_errors": 0,
+      "cli_wall_ms": 57.46,
+      "gui_hle_calls": 4375,
+      "gui_hle_errors": 0,
+      "gui_diagnostics": "Executes 4375 HLE calls with 0 errors (dyn_load=6, dyn_proc=30, ntdll=157, combase=6, shell32=6, dbghelp=2, user32=11) and writes its panic backtrace to sandboxed VFS C:\\Users\\AnotherLayer\\AppData\\Local\\neovide\\neovide_backtraces.log; stops at skia-safe-0.158.0/src/core/font_mgr.rs:161:67 (DirectWrite system font manager).",
+      "closed_exports": [
+        "user32.dll!CreateIcon",
+        "dcomp.dll!DCompositionCreateDevice2",
+        "dwmapi.dll!DwmGetCompositionTimingInfo"
+      ]
+    },
+    {
+      "name": "lite-xl.exe",
+      "repo": "https://github.com/lite-xl/lite-xl",
+      "spdx_license": "MIT",
+      "version": "v2.1.8",
+      "launch_modes": [
+        "--inspect-only",
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "438/442 static inspect (0 runtime unresolved; up from 425/442)",
+      "cli_exit_code": null,
+      "gui_hle_errors": 0,
+      "gui_diagnostics": "Passes PE64 load, DLL import binding, SDL2 and Lua startup, and stays alive in its main loop (al-linux-pe64-m sleeping in hrtimer_nanosleep, zero crashes or panics) until external timeout.",
+      "closed_exports": [
+        "kernel32.dll!DebugBreakProcess",
+        "kernel32.dll!WinExec",
+        "user32.dll!InvalidateRect",
+        "msvcrt.dll!_itoa",
+        "msvcrt.dll!_ltoa",
+        "msvcrt.dll!_i64toa",
+        "msvcrt.dll!_ultoa",
+        "msvcrt.dll!_ui64toa",
+        "msvcrt.dll!_strrev",
+        "msvcrt.dll!difftime",
+        "msvcrt.dll!wcsstr",
+        "msvcrt.dll!_wfullpath",
+        "msvcrt.dll!_wstat"
+      ]
+    },
+    {
+      "name": "lite.exe + SDL2.dll",
+      "repo": "https://github.com/rxi/lite",
+      "spdx_license": "MIT",
+      "sidecar_dll_spdx_license": "Zlib",
+      "version": "v1.11",
+      "launch_modes": [
+        "--inspect-only (lite.exe and sidecar SDL2.dll)",
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "SDL2.dll 289/289 (0 unresolved; up from 262/289), lite.exe 0 runtime unresolved",
+      "cli_exit_code": null,
+      "gui_hle_errors": 0,
+      "gui_diagnostics": "Loads sidecar SDL2.dll cleanly with all 289 imports resolved, finishes SDL2 and Lua initialization, and stays alive in its event loop (al-linux-pe64-m sleeping in futex_do_wait, zero crashes or panics) until external timeout.",
+      "closed_exports": [
+        "kernel32.dll!WinExec",
+        "kernel32.dll!lstrcatW",
+        "user32.dll!InvalidateRect",
+        "user32.dll!IsRectEmpty",
+        "gdi32.dll!CreateFontW",
+        "gdi32.dll!CreatePen",
+        "gdi32.dll!Rectangle",
+        "gdi32.dll!ExtTextOutW",
+        "msvcrt.dll!_chdir",
+        "msvcrt.dll!_findfirst64",
+        "msvcrt.dll!_findnext64",
+        "msvcrt.dll!sprintf",
+        "msvcrt.dll!_snwprintf",
+        "msvcrt.dll!fscanf",
+        "setupapi.dll!SetupDiGetDeviceInterfaceDetailA",
+        "setupapi.dll!SetupDiGetDeviceRegistryPropertyA",
+        "winmm.dll!waveOut* (9 exports)",
+        "winmm.dll!waveIn* (9 exports)"
+      ]
+    },
+    {
+      "name": "rfxgen.exe",
+      "repo": "https://github.com/raysan5/rfxgen",
+      "spdx_license": "Zlib",
+      "version": "5.0",
+      "launch_modes": [
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "225/225 (0 unresolved; up from 222/225)",
+      "gui_hle_calls": 596,
+      "gui_hle_errors": 0,
+      "gui_wall_ms": 8.84,
+      "gui_diagnostics": "Completes InitWindow (RtlVerifyVersionInfo x6, AdjustWindowRectExForDpi x2, DragAcceptFiles, Dwm*, XInput, CreateDCW, ChoosePixelFormat, SetPixelFormat, wglCreateContext, wglMakeCurrent, wglGetProcAddress) and InitAudioDevice (ole32 COM init/PropVariantClear/StringFromGUID2) with 0 HLE errors; faults inside rlgl.h calling NULL glGenFramebuffers because WGL OpenGL is not yet bridged to Mesa.",
+      "closed_exports": [
+        "kernel32.dll!PeekConsoleInputA",
+        "ntdll.dll!RtlVerifyVersionInfo",
+        "user32.dll!AdjustWindowRectExForDpi",
+        "user32.dll!EnableNonClientDpiScaling"
+      ]
+    },
+    {
+      "name": "riconpacker.exe",
+      "repo": "https://github.com/raysan5/riconpacker",
+      "spdx_license": "Zlib",
+      "version": "3.0",
+      "launch_modes": [
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "212/212 (0 unresolved; up from 210/212)",
+      "gui_hle_calls": 404,
+      "gui_hle_errors": 0,
+      "gui_wall_ms": 7.15,
+      "gui_diagnostics": "Advances from 297 -> 369 -> 404 HLE calls through GLFW InitWindow (RtlVerifyVersionInfo x6, AdjustWindowRectExForDpi x2, DragAcceptFiles, Dwm*, XInput, WGL setup) with 0 HLE errors; faults at rlgl.h NULL glGenFramebuffers (WGL OpenGL not yet bridged to Mesa).",
+      "closed_exports": [
+        "ntdll.dll!RtlVerifyVersionInfo",
+        "user32.dll!AdjustWindowRectExForDpi",
+        "user32.dll!EnableNonClientDpiScaling"
+      ]
+    },
+    {
+      "name": "rguilayout.exe",
+      "repo": "https://github.com/raysan5/rguilayout",
+      "spdx_license": "Zlib",
+      "version": "4.0",
+      "launch_modes": [
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "219/219 (0 unresolved; up from 217/219)",
+      "gui_hle_calls": 407,
+      "gui_hle_errors": 0,
+      "gui_wall_ms": 8.70,
+      "gui_diagnostics": "Advances from 296 -> 368 -> 407 HLE calls through GLFW InitWindow with 0 HLE errors; faults at rlgl.h NULL glGenFramebuffers (WGL OpenGL not yet bridged to Mesa).",
+      "closed_exports": [
+        "ntdll.dll!RtlVerifyVersionInfo",
+        "user32.dll!AdjustWindowRectExForDpi",
+        "user32.dll!EnableNonClientDpiScaling"
+      ]
+    },
+    {
+      "name": "rguistyler.exe",
+      "repo": "https://github.com/raysan5/rguistyler",
+      "spdx_license": "Zlib",
+      "version": "6.0",
+      "launch_modes": [
+        "live GUI boot (AL_HEADLESS=1 --no-gpu --max-frames 5)"
+      ],
+      "linux_import_coverage": "214/214 (0 unresolved; up from 212/214)",
+      "gui_hle_calls": 412,
+      "gui_hle_errors": 0,
+      "gui_wall_ms": 6.99,
+      "gui_diagnostics": "Advances from 300 -> 374 -> 412 HLE calls through GLFW InitWindow with 0 HLE errors; faults at rlgl.h NULL glGenFramebuffers (WGL OpenGL not yet bridged to Mesa).",
+      "closed_exports": [
+        "ntdll.dll!RtlVerifyVersionInfo",
+        "user32.dll!AdjustWindowRectExForDpi",
+        "user32.dll!EnableNonClientDpiScaling"
+      ]
+    }
+  ],
+  "cleanup_verified": {
+    "wsl_tmp_removed": "/tmp/al_gui229",
+    "windows_tmp_checked": "D:\\Temp\\al_gui229 (not created)"
+  }
+}

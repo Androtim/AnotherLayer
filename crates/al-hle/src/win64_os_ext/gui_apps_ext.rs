@@ -1,0 +1,2245 @@
+//! Sandboxed pure-Rust Win64 HLE extensions (`gui_apps_ext`) closing real Win32 GUI,
+//! GDI, User32, DWM, DirectComposition, SetupAPI, WinMM, and CRT gaps surfaced while
+//! bringing up unmodified permissive open-source Win64 desktop GUI applications on Linux:
+//! - `riconpacker.exe`, `rguilayout.exe`, `rguistyler.exe`, `rfxgen.exe` (Zlib, raylib/raygui)
+//! - `neovide.exe` (MIT, Rust GUI editor)
+//! - `lite-xl.exe` (MIT, SDL2/C+Lua desktop code editor)
+//! - `lite.exe` + sidecar `SDL2.dll` (MIT / Zlib, C+Lua desktop code editor)
+//!
+//! Zero external crates, zero host registry/device escapes, zero GPU dependencies, and
+//! pure Rust `std` only. Authored from public Microsoft Win32 SDK documentation.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/
+
+use super::{
+    default_os_ext, lookup_win64_os_export, read_cstr_bounded, read_wstr_bounded,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
+    E_INVALIDARG, E_NOTIMPL, E_POINTER, NTSTATUS_INVALID_PARAMETER, NTSTATUS_SUCCESS, S_OK,
+};
+use crate::resolver::ImportResolution;
+use crate::vfs::VfsRouter;
+use al_core::{FlightRecorder, HleCallDisposition};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::path::{Component, Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DCOMP_DLL: &str = "dcomp.dll";
+const DWMAPI_DLL: &str = "dwmapi.dll";
+const GDI32_DLL: &str = "gdi32.dll";
+const KERNEL32_DLL: &str = "kernel32.dll";
+const KERNELBASE_DLL: &str = "kernelbase.dll";
+const MSVCRT_DLL: &str = "msvcrt.dll";
+const NTDLL_DLL: &str = "ntdll.dll";
+const SETUPAPI_DLL: &str = "setupapi.dll";
+const UCRTBASE_DLL: &str = "ucrtbase.dll";
+const USER32_DLL: &str = "user32.dll";
+const WINMM_DLL: &str = "winmm.dll";
+
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+const MAX_CSTR_LEN: usize = 32_768;
+const MAX_WSTR_UNITS: usize = 16_384;
+const ERROR_FILE_NOT_FOUND_UINT: u32 = 2;
+const ERROR_OLD_WIN_VERSION: u32 = 1150;
+const NTSTATUS_REVISION_MISMATCH: i32 = 0xC000_0059u32 as i32;
+
+const MMSYSERR_NOERROR: u32 = 0;
+const MMSYSERR_BADDEVICEID: u32 = 2;
+const MMSYSERR_INVALHANDLE: u32 = 5;
+const MMSYSERR_INVALPARAM: u32 = 11;
+
+const DWM_TIMING_INFO_SIZE: usize = 292;
+const _S_IFDIR: u16 = 0x4000;
+const _S_IFREG: u16 = 0x8000;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const EOF_VAL: i32 = -1;
+
+const ICON_HANDLE_BASE: usize = 0x4943_0001;
+const FONT_HANDLE_BASE: usize = 0x464E_0001;
+const PEN_HANDLE_BASE: usize = 0x504E_0001;
+const FIND64_HANDLE_BASE: usize = 0x4636_0001;
+
+thread_local! {
+    static THREAD_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
+    static THREAD_ERRNO: Cell<i32> = const { Cell::new(0) };
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! gui_abi_fn {
+    (pub $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented Microsoft Win32 SDK signature.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! gui_abi_fn {
+    (pub $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented Microsoft Win32 SDK signature.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "system" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+type VerifyVersionInfoWFn = unsafe extern "win64" fn(*mut c_void, u32, u64) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type VerifyVersionInfoWFn = unsafe extern "system" fn(*mut c_void, u32, u64) -> i32;
+
+/// Win32 `RECT` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuiRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<GuiRect>() == 16);
+
+/// MSVC `_stat` / `_stat32` layout (36 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CrtStat32 {
+    pub st_dev: u32,
+    pub st_ino: u16,
+    pub st_mode: u16,
+    pub st_nlink: i16,
+    pub st_uid: i16,
+    pub st_gid: i16,
+    pub _pad0: i16,
+    pub st_rdev: u32,
+    pub st_size: i32,
+    pub st_atime: i32,
+    pub st_mtime: i32,
+    pub st_ctime: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<CrtStat32>() == 36);
+
+/// MSVC `_finddata64_t` layout (320 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FindData64 {
+    pub attrib: u32,
+    pub _pad0: u32,
+    pub time_create: i64,
+    pub time_access: i64,
+    pub time_write: i64,
+    pub size: i64,
+    pub name: [u8; 260],
+    pub _pad1: [u8; 20],
+}
+
+const _: () = assert!(std::mem::size_of::<FindData64>() == 320);
+
+impl Default for FindData64 {
+    fn default() -> Self {
+        Self {
+            attrib: 0,
+            _pad0: 0,
+            time_create: 0,
+            time_access: 0,
+            time_write: 0,
+            size: 0,
+            name: [0; 260],
+            _pad1: [0; 20],
+        }
+    }
+}
+
+/// Tracked logical icon allocated by `CreateIcon`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiIconRecord {
+    pub width: i32,
+    pub height: i32,
+    pub planes: u8,
+    pub bits_pixel: u8,
+    pub and_len: usize,
+    pub xor_len: usize,
+}
+
+/// Tracked logical font allocated by `CreateFontW`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiFontRecord {
+    pub height: i32,
+    pub width: i32,
+    pub weight: i32,
+    pub italic: bool,
+    pub face_name: String,
+}
+
+/// Tracked logical pen allocated by `CreatePen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuiPenRecord {
+    pub style: i32,
+    pub width: i32,
+    pub color: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Find64Cursor {
+    entries: Vec<FindData64>,
+    next_index: usize,
+}
+
+/// Thread-safe state backing `gui_apps_ext`.
+#[derive(Debug)]
+pub struct GuiAppsExtState {
+    next_icon: AtomicUsize,
+    next_font: AtomicUsize,
+    next_pen: AtomicUsize,
+    next_find64: AtomicUsize,
+    icons: Mutex<BTreeMap<usize, GuiIconRecord>>,
+    fonts: Mutex<BTreeMap<usize, GuiFontRecord>>,
+    pens: Mutex<BTreeMap<usize, GuiPenRecord>>,
+    invalidated_hwnds: Mutex<BTreeMap<usize, Option<GuiRect>>>,
+    dirty_all_hwnds: Mutex<BTreeSet<usize>>,
+    find64_handles: Mutex<BTreeMap<usize, Find64Cursor>>,
+    draw_rect_calls: AtomicU64,
+    ext_text_out_calls: AtomicU64,
+    vfs: RwLock<Option<Arc<VfsRouter>>>,
+    recorder: RwLock<Option<Arc<FlightRecorder>>>,
+    call_counts: Mutex<BTreeMap<(String, String), (u64, HleCallDisposition)>>,
+}
+
+impl Default for GuiAppsExtState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuiAppsExtState {
+    /// Creates a fresh sandboxed [`GuiAppsExtState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_icon: AtomicUsize::new(ICON_HANDLE_BASE),
+            next_font: AtomicUsize::new(FONT_HANDLE_BASE),
+            next_pen: AtomicUsize::new(PEN_HANDLE_BASE),
+            next_find64: AtomicUsize::new(FIND64_HANDLE_BASE),
+            icons: Mutex::new(BTreeMap::new()),
+            fonts: Mutex::new(BTreeMap::new()),
+            pens: Mutex::new(BTreeMap::new()),
+            invalidated_hwnds: Mutex::new(BTreeMap::new()),
+            dirty_all_hwnds: Mutex::new(BTreeSet::new()),
+            find64_handles: Mutex::new(BTreeMap::new()),
+            draw_rect_calls: AtomicU64::new(0),
+            ext_text_out_calls: AtomicU64::new(0),
+            vfs: RwLock::new(None),
+            recorder: RwLock::new(None),
+            call_counts: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Attaches an optional sandboxed [`VfsRouter`] for `_wfullpath`, `_wstat`, `_chdir`, and `_findfirst64`.
+    pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
+        *self
+            .vfs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vfs);
+    }
+
+    /// Attaches an optional [`FlightRecorder`] for HLE call diagnostics.
+    pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
+        *self
+            .recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
+    }
+
+    /// Detaches runtime hooks (used by teardown and parallel test isolation guards).
+    pub fn detach_runtime_hooks(&self) {
+        *self
+            .vfs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Clears tracked handles and counters (for test isolation).
+    pub fn reset_tracked_state(&self) {
+        self.icons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.fonts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.pens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.invalidated_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.dirty_all_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.find64_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.draw_rect_calls.store(0, Ordering::Relaxed);
+        self.ext_text_out_calls.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns the last error recorded by `gui_apps_ext` on this thread.
+    #[must_use]
+    pub fn last_error(&self) -> u32 {
+        THREAD_LAST_ERROR.with(Cell::get)
+    }
+
+    fn set_last_error(&self, err: u32) {
+        THREAD_LAST_ERROR.with(|c| c.set(err));
+    }
+
+    fn set_errno(&self, err: i32) {
+        THREAD_ERRNO.with(|c| c.set(err));
+    }
+
+    fn vfs(&self) -> Option<Arc<VfsRouter>> {
+        self.vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_call(&self, dll: &str, sym: &str, disp: HleCallDisposition) {
+        let mut counts = self
+            .call_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = counts
+            .entry((dll.to_owned(), sym.to_owned()))
+            .or_insert((0, disp));
+        entry.0 = entry.0.saturating_add(1);
+        drop(counts);
+        if let Some(rec) = self
+            .recorder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            rec.record_hle_call(dll, sym, disp);
+        }
+    }
+
+    /// Returns the count of tracked logical fonts.
+    #[must_use]
+    pub fn font_count(&self) -> usize {
+        self.fonts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns the count of tracked logical pens.
+    #[must_use]
+    pub fn pen_count(&self) -> usize {
+        self.pens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns the count of tracked logical icons.
+    #[must_use]
+    pub fn icon_count(&self) -> usize {
+        self.icons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns whether `hwnd` currently has a pending invalidated region.
+    #[must_use]
+    pub fn is_hwnd_invalidated(&self, hwnd: usize) -> bool {
+        self.invalidated_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&hwnd)
+    }
+
+    /// Returns total `gdi32.dll!Rectangle` calls handled.
+    #[must_use]
+    pub fn draw_rect_call_count(&self) -> u64 {
+        self.draw_rect_calls.load(Ordering::Relaxed)
+    }
+
+    /// Returns total `gdi32.dll!ExtTextOutW` calls handled.
+    #[must_use]
+    pub fn ext_text_out_call_count(&self) -> u64 {
+        self.ext_text_out_calls.load(Ordering::Relaxed)
+    }
+}
+
+#[inline]
+fn is_valid_ptr<T>(p: *const T) -> bool {
+    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
+    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+}
+
+fn system_time_to_unix_i64(t: Result<SystemTime, std::io::Error>) -> i64 {
+    t.ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn normalize_lexical_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn glob_match(pattern: &str, name: &str) -> bool {
+    let pat = pattern.as_bytes();
+    let txt = name.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi].eq_ignore_ascii_case(&txt[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn format_unsigned_radix(mut val: u64, radix: i32) -> Option<String> {
+    if !(2..=36).contains(&radix) {
+        return None;
+    }
+    let r = radix as u64;
+    if val == 0 {
+        return Some("0".to_owned());
+    }
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = [0u8; 65];
+    let mut i = buf.len();
+    while val > 0 {
+        i -= 1;
+        buf[i] = digits[(val % r) as usize];
+        val /= r;
+    }
+    Some(String::from_utf8_lossy(&buf[i..]).into_owned())
+}
+
+fn format_signed_radix(val: i64, radix: i32) -> Option<String> {
+    if !(2..=36).contains(&radix) {
+        return None;
+    }
+    if val < 0 && radix == 10 {
+        let abs = val.unsigned_abs();
+        let mut s = String::from("-");
+        s.push_str(&format_unsigned_radix(abs, 10)?);
+        Some(s)
+    } else {
+        format_unsigned_radix(val as u64, radix)
+    }
+}
+
+unsafe fn write_cstr_out(dst: *mut u8, s: &str) -> *mut u8 {
+    if !is_valid_mut_ptr(dst) {
+        return ptr::null_mut();
+    }
+    let bytes = s.as_bytes();
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        ptr::write_unaligned(dst.add(bytes.len()), 0);
+    }
+    dst
+}
+
+fn format_printf_simple(fmt: &str, args: &[u64]) -> String {
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        // Flags
+        let mut left_align = false;
+        let mut zero_pad = false;
+        let mut plus_sign = false;
+        let mut space_sign = false;
+        while i < chars.len() {
+            match chars[i] {
+                '-' => left_align = true,
+                '0' => zero_pad = true,
+                '+' => plus_sign = true,
+                ' ' => space_sign = true,
+                '#' => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        // Width
+        let mut width: usize = 0;
+        if i < chars.len() && chars[i] == '*' {
+            width = args.get(arg_idx).copied().unwrap_or(0) as usize;
+            arg_idx += 1;
+            i += 1;
+        } else {
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add((chars[i] as u8 - b'0') as usize);
+                i += 1;
+            }
+        }
+        // Precision
+        let mut prec: Option<usize> = None;
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            if i < chars.len() && chars[i] == '*' {
+                prec = Some(args.get(arg_idx).copied().unwrap_or(0) as usize);
+                arg_idx += 1;
+                i += 1;
+            } else {
+                let mut p = 0usize;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add((chars[i] as u8 - b'0') as usize);
+                    i += 1;
+                }
+                prec = Some(p);
+            }
+        }
+        // Length modifier
+        let mut is_64 = false;
+        while i < chars.len() {
+            match chars[i] {
+                'l' | 'z' | 't' | 'j' => {
+                    is_64 = true;
+                    i += 1;
+                }
+                'h' => i += 1,
+                'I' => {
+                    if chars.get(i + 1) == Some(&'6') && chars.get(i + 2) == Some(&'4') {
+                        is_64 = true;
+                        i += 3;
+                    } else if chars.get(i + 1) == Some(&'3') && chars.get(i + 2) == Some(&'2') {
+                        i += 3;
+                    } else {
+                        is_64 = true;
+                        i += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let spec = chars[i];
+        i += 1;
+        let raw = args.get(arg_idx).copied().unwrap_or(0);
+        arg_idx += 1;
+        let piece = match spec {
+            'd' | 'i' => {
+                let v = if is_64 { raw as i64 } else { raw as i32 as i64 };
+                let sign = if v < 0 {
+                    "-"
+                } else if plus_sign {
+                    "+"
+                } else if space_sign {
+                    " "
+                } else {
+                    ""
+                };
+                format!("{sign}{}", v.unsigned_abs())
+            }
+            'u' => {
+                let v = if is_64 { raw } else { u64::from(raw as u32) };
+                format!("{v}")
+            }
+            'x' => {
+                let v = if is_64 { raw } else { u64::from(raw as u32) };
+                format!("{v:x}")
+            }
+            'X' => {
+                let v = if is_64 { raw } else { u64::from(raw as u32) };
+                format!("{v:X}")
+            }
+            'o' => {
+                let v = if is_64 { raw } else { u64::from(raw as u32) };
+                format!("{v:o}")
+            }
+            'p' => format!("0x{raw:016x}"),
+            'c' => {
+                let ch = (raw as u8) as char;
+                ch.to_string()
+            }
+            's' => {
+                let s = unsafe { read_cstr_bounded(raw as usize as *const u8, MAX_CSTR_LEN) }
+                    .unwrap_or_else(|| "(null)".to_owned());
+                if let Some(p) = prec {
+                    s.chars().take(p).collect()
+                } else {
+                    s
+                }
+            }
+            'S' => {
+                let s = unsafe { read_wstr_bounded(raw as usize as *const u16, MAX_WSTR_UNITS) }
+                    .unwrap_or_else(|| "(null)".to_owned());
+                if let Some(p) = prec {
+                    s.chars().take(p).collect()
+                } else {
+                    s
+                }
+            }
+            'f' | 'F' | 'g' | 'G' | 'e' | 'E' => {
+                let f = f64::from_bits(raw);
+                let p = prec.unwrap_or(6).min(12);
+                format!("{f:.p$}")
+            }
+            other => format!("%{other}"),
+        };
+        if width > piece.len() {
+            let pad = width - piece.len();
+            if left_align {
+                out.push_str(&piece);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            } else {
+                let ch = if zero_pad && !matches!(spec, 's' | 'S' | 'c') {
+                    '0'
+                } else {
+                    ' '
+                };
+                for _ in 0..pad {
+                    out.push(ch);
+                }
+                out.push_str(&piece);
+            }
+        } else {
+            out.push_str(&piece);
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 1. ntdll.dll
+// ============================================================================
+
+gui_abi_fn!(pub hle_rtl_verify_version_info(
+    lp_version_info: *mut c_void,
+    dw_type_mask: u32,
+    dwl_condition_mask: u64,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(NTDLL_DLL, "RtlVerifyVersionInfo", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(lp_version_info) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let Some(addr) = lookup_win64_os_export(KERNEL32_DLL, "VerifyVersionInfoW") else {
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: `VerifyVersionInfoW` matches `(ptr, u32, u64) -> i32` ABI.
+    let f: VerifyVersionInfoWFn = unsafe { std::mem::transmute(addr as usize) };
+    let ok = unsafe { f(lp_version_info, dw_type_mask, dwl_condition_mask) };
+    if ok != 0 {
+        NTSTATUS_SUCCESS
+    } else if default_os_ext().engine_ui.last_error() == ERROR_OLD_WIN_VERSION {
+        NTSTATUS_REVISION_MISMATCH
+    } else {
+        NTSTATUS_INVALID_PARAMETER
+    }
+});
+
+// ============================================================================
+// 2. kernel32.dll / kernelbase.dll
+// ============================================================================
+
+gui_abi_fn!(pub hle_peek_console_input_a(
+    _h_console_input: *mut c_void,
+    lp_buffer: *mut c_void,
+    n_length: u32,
+    lp_number_of_events_read: *mut u32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "PeekConsoleInputA", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(lp_number_of_events_read) || (n_length > 0 && !is_valid_mut_ptr(lp_buffer))
+    {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { ptr::write_unaligned(lp_number_of_events_read, 0) };
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+gui_abi_fn!(pub hle_debug_break_process(h_process: *mut c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "DebugBreakProcess", HleCallDisposition::Handled);
+    if h_process.is_null() {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    // Sandboxed: refuse to signal external or host debugger traps.
+    st.set_last_error(ERROR_ACCESS_DENIED);
+    0
+});
+
+gui_abi_fn!(pub hle_win_exec(lp_cmd_line: *const u8, _u_cmd_show: u32) -> u32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "WinExec", HleCallDisposition::Handled);
+    let _ = unsafe { read_cstr_bounded(lp_cmd_line, MAX_CSTR_LEN) };
+    // Sandboxed: never launch arbitrary host shells from guest GUI apps.
+    st.set_last_error(ERROR_FILE_NOT_FOUND_UINT);
+    ERROR_FILE_NOT_FOUND_UINT
+});
+
+gui_abi_fn!(pub hle_lstrcat_w(lp_string1: *mut u16, lp_string2: *const u16) -> *mut u16 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "lstrcatW", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(lp_string1) || !is_valid_ptr(lp_string2) {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let mut len1 = 0usize;
+        while len1 < MAX_WSTR_UNITS && ptr::read_unaligned(lp_string1.add(len1)) != 0 {
+            len1 += 1;
+        }
+        let mut len2 = 0usize;
+        while len1 + len2 + 1 < MAX_WSTR_UNITS {
+            let u = ptr::read_unaligned(lp_string2.add(len2));
+            ptr::write_unaligned(lp_string1.add(len1 + len2), u);
+            if u == 0 {
+                break;
+            }
+            len2 += 1;
+        }
+        ptr::write_unaligned(lp_string1.add(len1 + len2), 0);
+    }
+    lp_string1
+});
+
+// ============================================================================
+// 3. user32.dll
+// ============================================================================
+
+gui_abi_fn!(pub hle_create_icon(
+    _h_instance: *mut c_void,
+    n_width: i32,
+    n_height: i32,
+    c_planes: u8,
+    c_bits_pixel: u8,
+    lpb_and_bits: *const u8,
+    lpb_xor_bits: *const u8,
+) -> *mut c_void {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "CreateIcon", HleCallDisposition::Handled);
+    if n_width <= 0 || n_height <= 0 || !is_valid_ptr(lpb_and_bits) || !is_valid_ptr(lpb_xor_bits) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let and_row = (n_width as usize).div_ceil(16) * 2;
+    let xor_row = ((n_width as usize) * usize::from(c_bits_pixel.max(1))).div_ceil(16) * 2;
+    let rec = GuiIconRecord {
+        width: n_width,
+        height: n_height,
+        planes: c_planes,
+        bits_pixel: c_bits_pixel,
+        and_len: and_row.saturating_mul(n_height as usize),
+        xor_len: xor_row.saturating_mul(n_height as usize),
+    };
+    let h = st.next_icon.fetch_add(1, Ordering::Relaxed);
+    st.icons
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, rec);
+    st.set_last_error(ERROR_SUCCESS);
+    h as *mut c_void
+});
+
+gui_abi_fn!(pub hle_invalidate_rect(
+    hwnd: *mut c_void,
+    lp_rect: *const GuiRect,
+    _b_erase: i32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "InvalidateRect", HleCallDisposition::Handled);
+    if hwnd.is_null() {
+        st.dirty_all_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(0);
+        st.set_last_error(ERROR_SUCCESS);
+        return 1;
+    }
+    let rect = if is_valid_ptr(lp_rect) {
+        Some(unsafe { ptr::read_unaligned(lp_rect) })
+    } else {
+        None
+    };
+    let mut map = st
+        .invalidated_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = map.entry(hwnd as usize).or_insert(rect);
+    match (entry, rect) {
+        (Some(cur), Some(r)) => {
+            cur.left = cur.left.min(r.left);
+            cur.top = cur.top.min(r.top);
+            cur.right = cur.right.max(r.right);
+            cur.bottom = cur.bottom.max(r.bottom);
+        }
+        (e, None) => *e = None,
+        (None, Some(_)) => {}
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+gui_abi_fn!(pub hle_is_rect_empty(lprc: *const GuiRect) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "IsRectEmpty", HleCallDisposition::Handled);
+    if !is_valid_ptr(lprc) {
+        return 1;
+    }
+    let rc = unsafe { ptr::read_unaligned(lprc) };
+    i32::from(rc.right <= rc.left || rc.bottom <= rc.top)
+});
+
+gui_abi_fn!(pub hle_adjust_window_rect_ex_for_dpi(
+    lp_rect: *mut GuiRect,
+    dw_style: u32,
+    b_menu: i32,
+    dw_ex_style: u32,
+    dpi: u32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        USER32_DLL,
+        "AdjustWindowRectExForDpi",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_mut_ptr(lp_rect) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let has_caption = (dw_style & 0x00C0_0000) == 0x00C0_0000;
+    let has_thick = (dw_style & 0x0004_0000) != 0;
+    let has_border = (dw_style & 0x0080_0000) != 0;
+    let has_client_edge = (dw_ex_style & 0x0000_0200) != 0;
+    let frame_x = if has_thick {
+        (8.0 * scale).round() as i32
+    } else if has_border {
+        (1.0 * scale).round() as i32
+    } else {
+        0
+    } + if has_client_edge {
+        (2.0 * scale).round() as i32
+    } else {
+        0
+    };
+    let frame_y = if has_thick {
+        (8.0 * scale).round() as i32
+    } else if has_border {
+        (1.0 * scale).round() as i32
+    } else {
+        0
+    } + if has_client_edge {
+        (2.0 * scale).round() as i32
+    } else {
+        0
+    };
+    let caption = if has_caption {
+        (23.0 * scale).round() as i32
+    } else {
+        0
+    };
+    let menu = if b_menu != 0 {
+        (20.0 * scale).round() as i32
+    } else {
+        0
+    };
+    unsafe {
+        let mut rc = ptr::read_unaligned(lp_rect);
+        rc.left = rc.left.saturating_sub(frame_x);
+        rc.right = rc.right.saturating_add(frame_x);
+        rc.top = rc.top.saturating_sub(frame_y + caption + menu);
+        rc.bottom = rc.bottom.saturating_add(frame_y);
+        ptr::write_unaligned(lp_rect, rc);
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+gui_abi_fn!(pub hle_enable_non_client_dpi_scaling(_hwnd: *mut c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        USER32_DLL,
+        "EnableNonClientDpiScaling",
+        HleCallDisposition::Handled,
+    );
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+// ============================================================================
+// 4. dwmapi.dll & dcomp.dll
+// ============================================================================
+
+gui_abi_fn!(pub hle_dwm_get_composition_timing_info(
+    _hwnd: *mut c_void,
+    p_timing_info: *mut u8,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        DWMAPI_DLL,
+        "DwmGetCompositionTimingInfo",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_mut_ptr(p_timing_info) {
+        return E_POINTER;
+    }
+    let cb_size = unsafe { ptr::read_unaligned(p_timing_info.cast::<u32>()) } as usize;
+    if cb_size != DWM_TIMING_INFO_SIZE {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        ptr::write_bytes(p_timing_info, 0, DWM_TIMING_INFO_SIZE);
+        ptr::write_unaligned(p_timing_info.cast::<u32>(), DWM_TIMING_INFO_SIZE as u32);
+        // rateRefresh (offset 4): UNSIGNED_RATIO { uiNumerator = 60, uiDenominator = 1 }
+        ptr::write_unaligned(p_timing_info.add(4).cast::<u32>(), 60);
+        ptr::write_unaligned(p_timing_info.add(8).cast::<u32>(), 1);
+        // qpcRefreshPeriod (offset 12): ~16.666 ms at 10 MHz QPC
+        ptr::write_unaligned(p_timing_info.add(12).cast::<u64>(), 166_667);
+        // rateCompose (offset 20): 60 / 1
+        ptr::write_unaligned(p_timing_info.add(20).cast::<u32>(), 60);
+        ptr::write_unaligned(p_timing_info.add(24).cast::<u32>(), 1);
+    }
+    S_OK
+});
+
+gui_abi_fn!(pub hle_dcomposition_create_device2(
+    _rendering_device: *mut c_void,
+    _iid: *const c_void,
+    dcomposition_device: *mut *mut c_void,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        DCOMP_DLL,
+        "DCompositionCreateDevice2",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_mut_ptr(dcomposition_device) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(dcomposition_device, ptr::null_mut()) };
+    // Headless/non-Windows presentation uses direct swapchain fallback.
+    E_NOTIMPL
+});
+
+// ============================================================================
+// 5. gdi32.dll
+// ============================================================================
+
+gui_abi_fn!(pub hle_create_font_w(
+    c_height: i32,
+    c_width: i32,
+    _c_escapement: i32,
+    _c_orientation: i32,
+    c_weight: i32,
+    b_italic: u32,
+    _b_underline: u32,
+    _b_strike_out: u32,
+    _i_char_set: u32,
+    _i_out_precision: u32,
+    _i_clip_precision: u32,
+    _i_quality: u32,
+    _i_pitch_and_family: u32,
+    psz_face_name: *const u16,
+) -> *mut c_void {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(GDI32_DLL, "CreateFontW", HleCallDisposition::Handled);
+    let face_name = unsafe { read_wstr_bounded(psz_face_name, 64) }.unwrap_or_default();
+    let h = st.next_font.fetch_add(1, Ordering::Relaxed);
+    st.fonts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h,
+            GuiFontRecord {
+                height: c_height,
+                width: c_width,
+                weight: c_weight,
+                italic: b_italic != 0,
+                face_name,
+            },
+        );
+    h as *mut c_void
+});
+
+gui_abi_fn!(pub hle_create_pen(i_style: i32, c_width: i32, color: u32) -> *mut c_void {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(GDI32_DLL, "CreatePen", HleCallDisposition::Handled);
+    let h = st.next_pen.fetch_add(1, Ordering::Relaxed);
+    st.pens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h,
+            GuiPenRecord {
+                style: i_style,
+                width: c_width,
+                color,
+            },
+        );
+    h as *mut c_void
+});
+
+gui_abi_fn!(pub hle_rectangle(
+    hdc: *mut c_void,
+    _left: i32,
+    _top: i32,
+    _right: i32,
+    _bottom: i32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(GDI32_DLL, "Rectangle", HleCallDisposition::Handled);
+    if hdc.is_null() {
+        return 0;
+    }
+    st.draw_rect_calls.fetch_add(1, Ordering::Relaxed);
+    1
+});
+
+gui_abi_fn!(pub hle_ext_text_out_w(
+    hdc: *mut c_void,
+    _x: i32,
+    _y: i32,
+    _options: u32,
+    _lprect: *const GuiRect,
+    lp_string: *const u16,
+    c: u32,
+    _lp_dx: *const i32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(GDI32_DLL, "ExtTextOutW", HleCallDisposition::Handled);
+    if hdc.is_null() || (c > 0 && !is_valid_ptr(lp_string)) {
+        return 0;
+    }
+    st.ext_text_out_calls.fetch_add(1, Ordering::Relaxed);
+    1
+});
+
+// ============================================================================
+// 6. msvcrt.dll / ucrtbase.dll
+// ============================================================================
+
+gui_abi_fn!(pub hle_itoa(value: i32, buffer: *mut u8, radix: i32) -> *mut u8 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_itoa", HleCallDisposition::Handled);
+    let Some(s) = format_signed_radix(i64::from(value), radix) else {
+        st.set_errno(22);
+        return ptr::null_mut();
+    };
+    unsafe { write_cstr_out(buffer, &s) }
+});
+
+gui_abi_fn!(pub hle_ltoa(value: i32, buffer: *mut u8, radix: i32) -> *mut u8 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_ltoa", HleCallDisposition::Handled);
+    let Some(s) = format_signed_radix(i64::from(value), radix) else {
+        st.set_errno(22);
+        return ptr::null_mut();
+    };
+    unsafe { write_cstr_out(buffer, &s) }
+});
+
+gui_abi_fn!(pub hle_i64toa(value: i64, buffer: *mut u8, radix: i32) -> *mut u8 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_i64toa", HleCallDisposition::Handled);
+    let Some(s) = format_signed_radix(value, radix) else {
+        st.set_errno(22);
+        return ptr::null_mut();
+    };
+    unsafe { write_cstr_out(buffer, &s) }
+});
+
+gui_abi_fn!(pub hle_ultoa(value: u32, buffer: *mut u8, radix: i32) -> *mut u8 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_ultoa", HleCallDisposition::Handled);
+    let Some(s) = format_unsigned_radix(u64::from(value), radix) else {
+        st.set_errno(22);
+        return ptr::null_mut();
+    };
+    unsafe { write_cstr_out(buffer, &s) }
+});
+
+gui_abi_fn!(pub hle_ui64toa(value: u64, buffer: *mut u8, radix: i32) -> *mut u8 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_ui64toa", HleCallDisposition::Handled);
+    let Some(s) = format_unsigned_radix(value, radix) else {
+        st.set_errno(22);
+        return ptr::null_mut();
+    };
+    unsafe { write_cstr_out(buffer, &s) }
+});
+
+gui_abi_fn!(pub hle_strrev(s: *mut u8) -> *mut u8 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_strrev", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(s) {
+        return s;
+    }
+    unsafe {
+        let mut len = 0usize;
+        while len < MAX_CSTR_LEN && ptr::read_unaligned(s.add(len)) != 0 {
+            len += 1;
+        }
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo + 1 < hi {
+            hi -= 1;
+            let a = ptr::read_unaligned(s.add(lo));
+            let b = ptr::read_unaligned(s.add(hi));
+            ptr::write_unaligned(s.add(lo), b);
+            ptr::write_unaligned(s.add(hi), a);
+            lo += 1;
+        }
+    }
+    s
+});
+
+gui_abi_fn!(pub hle_difftime(time1: i64, time0: i64) -> f64 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "difftime", HleCallDisposition::Handled);
+    time1.wrapping_sub(time0) as f64
+});
+
+gui_abi_fn!(pub hle_wcsstr(haystack: *const u16, needle: *const u16) -> *const u16 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "wcsstr", HleCallDisposition::Handled);
+    if !is_valid_ptr(haystack) || !is_valid_ptr(needle) {
+        return ptr::null();
+    }
+    unsafe {
+        if ptr::read_unaligned(needle) == 0 {
+            return haystack;
+        }
+        let mut nlen = 0usize;
+        while nlen < MAX_WSTR_UNITS && ptr::read_unaligned(needle.add(nlen)) != 0 {
+            nlen += 1;
+        }
+        let mut i = 0usize;
+        while i < MAX_WSTR_UNITS {
+            let h = ptr::read_unaligned(haystack.add(i));
+            if h == 0 {
+                break;
+            }
+            let mut matched = true;
+            for j in 0..nlen {
+                let hc = ptr::read_unaligned(haystack.add(i + j));
+                let nc = ptr::read_unaligned(needle.add(j));
+                if hc != nc {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return haystack.add(i);
+            }
+            i += 1;
+        }
+    }
+    ptr::null()
+});
+
+gui_abi_fn!(pub hle_wfullpath(
+    abs_path: *mut u16,
+    rel_path: *const u16,
+    max_length: usize,
+) -> *mut u16 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_wfullpath", HleCallDisposition::Handled);
+    let Some(rel) = (unsafe { read_wstr_bounded(rel_path, MAX_WSTR_UNITS) }) else {
+        st.set_errno(22);
+        return ptr::null_mut();
+    };
+    let resolved = if let Some(vfs) = st.vfs() {
+        match vfs.resolve_guest_path(&rel) {
+            Ok((guest, _)) => guest.to_string_lossy().into_owned(),
+            Err(_) => normalize_lexical_path(Path::new(&rel))
+                .to_string_lossy()
+                .into_owned(),
+        }
+    } else if Path::new(&rel).is_absolute() {
+        normalize_lexical_path(Path::new(&rel))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| normalize_lexical_path(&cwd.join(&rel)))
+            .unwrap_or_else(|_| normalize_lexical_path(Path::new(&rel)))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let units: Vec<u16> = resolved.encode_utf16().collect();
+    if abs_path.is_null() {
+        let mut boxed = units;
+        boxed.push(0);
+        let ptr_out = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        return ptr_out;
+    }
+    if !is_valid_mut_ptr(abs_path) || units.len() + 1 > max_length {
+        st.set_errno(34);
+        return ptr::null_mut();
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(units.as_ptr(), abs_path, units.len());
+        ptr::write_unaligned(abs_path.add(units.len()), 0);
+    }
+    abs_path
+});
+
+gui_abi_fn!(pub hle_wstat(path: *const u16, buffer: *mut CrtStat32) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_wstat", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(buffer) {
+        st.set_errno(22);
+        return -1;
+    }
+    let Some(p_str) = (unsafe { read_wstr_bounded(path, MAX_WSTR_UNITS) }) else {
+        st.set_errno(2);
+        return -1;
+    };
+    let host_path = if let Some(vfs) = st.vfs() {
+        let Ok((_, hp)) = vfs.resolve_guest_path(&p_str) else {
+            st.set_errno(2);
+            return -1;
+        };
+        hp
+    } else {
+        PathBuf::from(p_str)
+    };
+    let Ok(meta) = std::fs::metadata(&host_path) else {
+        st.set_errno(2);
+        return -1;
+    };
+    let mode = if meta.is_dir() {
+        _S_IFDIR | 0o755
+    } else {
+        _S_IFREG | 0o644
+    };
+    let out = CrtStat32 {
+        st_dev: 0,
+        st_ino: 0,
+        st_mode: mode,
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        _pad0: 0,
+        st_rdev: 0,
+        st_size: meta.len().min(i32::MAX as u64) as i32,
+        st_atime: system_time_to_unix_i64(meta.accessed()) as i32,
+        st_mtime: system_time_to_unix_i64(meta.modified()) as i32,
+        st_ctime: system_time_to_unix_i64(meta.created()) as i32,
+    };
+    unsafe { ptr::write_unaligned(buffer, out) };
+    0
+});
+
+gui_abi_fn!(pub hle_chdir(dirname: *const u8) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_chdir", HleCallDisposition::Handled);
+    let Some(dir) = (unsafe { read_cstr_bounded(dirname, MAX_CSTR_LEN) }) else {
+        st.set_errno(2);
+        return -1;
+    };
+    let target = if let Some(vfs) = st.vfs() {
+        match vfs.resolve_guest_path(&dir) {
+            Ok((_, hp)) => hp,
+            Err(_) => {
+                st.set_errno(2);
+                return -1;
+            }
+        }
+    } else {
+        PathBuf::from(dir)
+    };
+    if !target.is_dir() {
+        st.set_errno(2);
+        return -1;
+    }
+    if std::env::set_current_dir(&target).is_ok() {
+        0
+    } else {
+        st.set_errno(2);
+        -1
+    }
+});
+
+gui_abi_fn!(pub hle_findfirst64(filespec: *const u8, fileinfo: *mut FindData64) -> isize {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_findfirst64", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(fileinfo) {
+        st.set_errno(22);
+        return -1;
+    }
+    let Some(spec) = (unsafe { read_cstr_bounded(filespec, MAX_CSTR_LEN) }) else {
+        st.set_errno(2);
+        return -1;
+    };
+    let norm = spec.replace('\\', "/");
+    let (dir_str, pat) = match norm.rsplit_once('/') {
+        Some((d, f)) => (if d.is_empty() { "/" } else { d }, f),
+        None => (".", norm.as_str()),
+    };
+    let host_dir = if let Some(vfs) = st.vfs() {
+        let Ok((_, hp)) = vfs.resolve_guest_path(dir_str) else {
+            st.set_errno(2);
+            return -1;
+        };
+        hp
+    } else {
+        PathBuf::from(dir_str)
+    };
+    let Ok(rd) = std::fs::read_dir(&host_dir) else {
+        st.set_errno(2);
+        return -1;
+    };
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !glob_match(pat, &name) {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        let mut fd = FindData64 {
+            attrib: if meta.is_dir() {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            },
+            time_create: system_time_to_unix_i64(meta.created()),
+            time_access: system_time_to_unix_i64(meta.accessed()),
+            time_write: system_time_to_unix_i64(meta.modified()),
+            size: meta.len() as i64,
+            ..FindData64::default()
+        };
+        let nb = name.as_bytes();
+        let copy_n = nb.len().min(fd.name.len() - 1);
+        fd.name[..copy_n].copy_from_slice(&nb[..copy_n]);
+        entries.push(fd);
+    }
+    let Some(first) = entries.first().copied() else {
+        st.set_errno(2);
+        return -1;
+    };
+    unsafe { ptr::write_unaligned(fileinfo, first) };
+    let h = st.next_find64.fetch_add(1, Ordering::Relaxed);
+    st.find64_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h,
+            Find64Cursor {
+                entries,
+                next_index: 1,
+            },
+        );
+    h as isize
+});
+
+gui_abi_fn!(pub hle_findnext64(handle: isize, fileinfo: *mut FindData64) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_findnext64", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(fileinfo) || handle <= 0 {
+        st.set_errno(22);
+        return -1;
+    }
+    let mut map = st
+        .find64_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(cursor) = map.get_mut(&(handle as usize)) else {
+        st.set_errno(22);
+        return -1;
+    };
+    let Some(item) = cursor.entries.get(cursor.next_index).copied() else {
+        st.set_errno(2);
+        return -1;
+    };
+    cursor.next_index += 1;
+    unsafe { ptr::write_unaligned(fileinfo, item) };
+    0
+});
+
+gui_abi_fn!(pub hle_sprintf(
+    buf: *mut u8,
+    fmt: *const u8,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "sprintf", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(buf) {
+        return -1;
+    }
+    let Some(fmt_str) = (unsafe { read_cstr_bounded(fmt, MAX_CSTR_LEN) }) else {
+        return -1;
+    };
+    let formatted = format_printf_simple(&fmt_str, &[a1, a2, a3, a4, a5, a6]);
+    let bytes = formatted.as_bytes();
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        ptr::write_unaligned(buf.add(bytes.len()), 0);
+    }
+    bytes.len() as i32
+});
+
+gui_abi_fn!(pub hle_snwprintf(
+    buf: *mut u16,
+    count: usize,
+    fmt: *const u16,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_snwprintf", HleCallDisposition::Handled);
+    if count > 0 && !is_valid_mut_ptr(buf) {
+        return -1;
+    }
+    let Some(fmt_str) = (unsafe { read_wstr_bounded(fmt, MAX_WSTR_UNITS) }) else {
+        return -1;
+    };
+    let formatted = format_printf_simple(&fmt_str, &[a1, a2, a3, a4, a5]);
+    let units: Vec<u16> = formatted.encode_utf16().collect();
+    if count > 0 {
+        let copy_n = units.len().min(count);
+        unsafe {
+            ptr::copy_nonoverlapping(units.as_ptr(), buf, copy_n);
+            if copy_n < count {
+                ptr::write_unaligned(buf.add(copy_n), 0);
+            }
+        }
+    }
+    if units.len() <= count {
+        units.len() as i32
+    } else {
+        -1
+    }
+});
+
+gui_abi_fn!(pub hle_fscanf(
+    stream: *mut c_void,
+    fmt: *const u8,
+    _a1: u64,
+    _a2: u64,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "fscanf", HleCallDisposition::Handled);
+    if stream.is_null() || !is_valid_ptr(fmt) {
+        return EOF_VAL;
+    }
+    // Headless safe fallback: signal end-of-input without blocking on stdin.
+    EOF_VAL
+});
+
+// ============================================================================
+// 7. setupapi.dll
+// ============================================================================
+
+gui_abi_fn!(pub hle_setup_di_get_device_interface_detail_a(
+    device_info_set: *mut c_void,
+    device_interface_data: *mut c_void,
+    _detail_data: *mut c_void,
+    _detail_size: u32,
+    required_size: *mut u32,
+    _device_info_data: *mut c_void,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        SETUPAPI_DLL,
+        "SetupDiGetDeviceInterfaceDetailA",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_mut_ptr(required_size) {
+        unsafe { ptr::write_unaligned(required_size, 0) };
+    }
+    if device_info_set.is_null() || device_interface_data.is_null() {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+    } else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+    }
+    0
+});
+
+gui_abi_fn!(pub hle_setup_di_get_device_registry_property_a(
+    device_info_set: *mut c_void,
+    device_info_data: *mut c_void,
+    _property: u32,
+    _property_reg_data_type: *mut u32,
+    _property_buffer: *mut u8,
+    _property_buffer_size: u32,
+    required_size: *mut u32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        SETUPAPI_DLL,
+        "SetupDiGetDeviceRegistryPropertyA",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_mut_ptr(required_size) {
+        unsafe { ptr::write_unaligned(required_size, 0) };
+    }
+    if device_info_set.is_null() || device_info_data.is_null() {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+    } else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+    }
+    0
+});
+
+// ============================================================================
+// 8. winmm.dll waveOut* / waveIn*
+// ============================================================================
+
+gui_abi_fn!(pub hle_wave_out_get_num_devs() -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutGetNumDevs", HleCallDisposition::Handled);
+    0
+});
+
+gui_abi_fn!(pub hle_wave_in_get_num_devs() -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveInGetNumDevs", HleCallDisposition::Handled);
+    0
+});
+
+gui_abi_fn!(pub hle_wave_out_get_dev_caps_w(_id: usize, _pwoc: *mut c_void, _cb: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutGetDevCapsW", HleCallDisposition::Handled);
+    MMSYSERR_BADDEVICEID
+});
+
+gui_abi_fn!(pub hle_wave_in_get_dev_caps_w(_id: usize, _pwic: *mut c_void, _cb: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveInGetDevCapsW", HleCallDisposition::Handled);
+    MMSYSERR_BADDEVICEID
+});
+
+gui_abi_fn!(pub hle_wave_out_get_error_text_w(mmr_error: u32, psz_text: *mut u16, cch_text: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutGetErrorTextW", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(psz_text) || cch_text == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    let msg = match mmr_error {
+        MMSYSERR_NOERROR => "No error",
+        MMSYSERR_BADDEVICEID => "Specified device identifier is out of range",
+        MMSYSERR_INVALHANDLE => "Specified device handle is invalid",
+        _ => "Wave audio error",
+    };
+    let units: Vec<u16> = msg.encode_utf16().collect();
+    let copy_n = units.len().min((cch_text as usize) - 1);
+    unsafe {
+        ptr::copy_nonoverlapping(units.as_ptr(), psz_text, copy_n);
+        ptr::write_unaligned(psz_text.add(copy_n), 0);
+    }
+    MMSYSERR_NOERROR
+});
+
+gui_abi_fn!(pub hle_wave_out_open(
+    phwo: *mut *mut c_void,
+    _u_device_id: u32,
+    _pwfx: *const c_void,
+    _dw_callback: usize,
+    _dw_instance: usize,
+    _fdw_open: u32,
+) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutOpen", HleCallDisposition::Handled);
+    if is_valid_mut_ptr(phwo) {
+        unsafe { ptr::write_unaligned(phwo, ptr::null_mut()) };
+    }
+    MMSYSERR_BADDEVICEID
+});
+
+gui_abi_fn!(pub hle_wave_in_open(
+    phwi: *mut *mut c_void,
+    _u_device_id: u32,
+    _pwfx: *const c_void,
+    _dw_callback: usize,
+    _dw_instance: usize,
+    _fdw_open: u32,
+) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveInOpen", HleCallDisposition::Handled);
+    if is_valid_mut_ptr(phwi) {
+        unsafe { ptr::write_unaligned(phwi, ptr::null_mut()) };
+    }
+    MMSYSERR_BADDEVICEID
+});
+
+macro_rules! wave_handle_fn {
+    ($fn_name:ident, $sym:literal, ($($arg:ident : $ty:ty),*)) => {
+        gui_abi_fn!(pub $fn_name(handle: *mut c_void $(, $arg: $ty)*) -> u32 {
+            default_os_ext()
+                .gui_apps_ext
+                .record_call(WINMM_DLL, $sym, HleCallDisposition::Handled);
+            if handle.is_null() {
+                MMSYSERR_INVALHANDLE
+            } else {
+                MMSYSERR_INVALHANDLE
+            }
+        });
+    };
+}
+
+wave_handle_fn!(hle_wave_out_close, "waveOutClose", ());
+wave_handle_fn!(
+    hle_wave_out_prepare_header,
+    "waveOutPrepareHeader",
+    (_pwh: *mut c_void, _cbwh: u32)
+);
+wave_handle_fn!(
+    hle_wave_out_unprepare_header,
+    "waveOutUnprepareHeader",
+    (_pwh: *mut c_void, _cbwh: u32)
+);
+wave_handle_fn!(hle_wave_out_reset, "waveOutReset", ());
+wave_handle_fn!(
+    hle_wave_out_write,
+    "waveOutWrite",
+    (_pwh: *mut c_void, _cbwh: u32)
+);
+
+wave_handle_fn!(hle_wave_in_close, "waveInClose", ());
+wave_handle_fn!(
+    hle_wave_in_prepare_header,
+    "waveInPrepareHeader",
+    (_pwh: *mut c_void, _cbwh: u32)
+);
+wave_handle_fn!(
+    hle_wave_in_unprepare_header,
+    "waveInUnprepareHeader",
+    (_pwh: *mut c_void, _cbwh: u32)
+);
+wave_handle_fn!(hle_wave_in_reset, "waveInReset", ());
+wave_handle_fn!(hle_wave_in_start, "waveInStart", ());
+wave_handle_fn!(
+    hle_wave_in_add_buffer,
+    "waveInAddBuffer",
+    (_pwh: *mut c_void, _cbwh: u32)
+);
+
+// ============================================================================
+// Classification & Export Lookup
+// ============================================================================
+
+/// Returns the [`ImportResolution`] classification for exports handled by `gui_apps_ext`.
+#[must_use]
+pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportResolution> {
+    match (canonical_dll, sym_name) {
+        (NTDLL_DLL, "RtlVerifyVersionInfo")
+        | (
+            KERNEL32_DLL | KERNELBASE_DLL,
+            "PeekConsoleInputA" | "DebugBreakProcess" | "WinExec" | "lstrcatW",
+        )
+        | (
+            USER32_DLL,
+            "CreateIcon"
+            | "InvalidateRect"
+            | "IsRectEmpty"
+            | "AdjustWindowRectExForDpi"
+            | "EnableNonClientDpiScaling",
+        )
+        | (DWMAPI_DLL, "DwmGetCompositionTimingInfo")
+        | (DCOMP_DLL, "DCompositionCreateDevice2")
+        | (GDI32_DLL, "CreateFontW" | "CreatePen" | "Rectangle" | "ExtTextOutW")
+        | (
+            MSVCRT_DLL | UCRTBASE_DLL,
+            "_itoa" | "_ltoa" | "_i64toa" | "_ultoa" | "_ui64toa" | "_strrev" | "difftime"
+            | "wcsstr" | "_wfullpath" | "_wstat" | "_chdir" | "_findfirst64" | "_findnext64"
+            | "sprintf" | "_snwprintf" | "fscanf",
+        )
+        | (
+            SETUPAPI_DLL,
+            "SetupDiGetDeviceInterfaceDetailA" | "SetupDiGetDeviceRegistryPropertyA",
+        )
+        | (
+            WINMM_DLL,
+            "waveOutGetNumDevs"
+            | "waveInGetNumDevs"
+            | "waveOutGetDevCapsW"
+            | "waveInGetDevCapsW"
+            | "waveOutGetErrorTextW"
+            | "waveOutOpen"
+            | "waveInOpen"
+            | "waveOutClose"
+            | "waveOutPrepareHeader"
+            | "waveOutUnprepareHeader"
+            | "waveOutReset"
+            | "waveOutWrite"
+            | "waveInClose"
+            | "waveInPrepareHeader"
+            | "waveInUnprepareHeader"
+            | "waveInReset"
+            | "waveInStart"
+            | "waveInAddBuffer",
+        ) => Some(ImportResolution::HleImplemented),
+        _ => None,
+    }
+}
+
+/// Resolves an `extern "win64"` export pointer (`u64`) for exports handled by `gui_apps_ext`.
+#[must_use]
+pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    let addr = match (canonical_dll, sym_name) {
+        (NTDLL_DLL, "RtlVerifyVersionInfo") => hle_rtl_verify_version_info as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "PeekConsoleInputA") => {
+            hle_peek_console_input_a as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "DebugBreakProcess") => {
+            hle_debug_break_process as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "WinExec") => hle_win_exec as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "lstrcatW") => hle_lstrcat_w as *const () as usize,
+        (USER32_DLL, "CreateIcon") => hle_create_icon as *const () as usize,
+        (USER32_DLL, "InvalidateRect") => hle_invalidate_rect as *const () as usize,
+        (USER32_DLL, "IsRectEmpty") => hle_is_rect_empty as *const () as usize,
+        (USER32_DLL, "AdjustWindowRectExForDpi") => {
+            hle_adjust_window_rect_ex_for_dpi as *const () as usize
+        }
+        (USER32_DLL, "EnableNonClientDpiScaling") => {
+            hle_enable_non_client_dpi_scaling as *const () as usize
+        }
+        (DWMAPI_DLL, "DwmGetCompositionTimingInfo") => {
+            hle_dwm_get_composition_timing_info as *const () as usize
+        }
+        (DCOMP_DLL, "DCompositionCreateDevice2") => {
+            hle_dcomposition_create_device2 as *const () as usize
+        }
+        (GDI32_DLL, "CreateFontW") => hle_create_font_w as *const () as usize,
+        (GDI32_DLL, "CreatePen") => hle_create_pen as *const () as usize,
+        (GDI32_DLL, "Rectangle") => hle_rectangle as *const () as usize,
+        (GDI32_DLL, "ExtTextOutW") => hle_ext_text_out_w as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_itoa") => hle_itoa as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_ltoa") => hle_ltoa as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_i64toa") => hle_i64toa as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_ultoa") => hle_ultoa as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_ui64toa") => hle_ui64toa as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_strrev") => hle_strrev as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "difftime") => hle_difftime as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "wcsstr") => hle_wcsstr as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_wfullpath") => hle_wfullpath as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_wstat") => hle_wstat as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_chdir") => hle_chdir as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_findfirst64") => hle_findfirst64 as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_findnext64") => hle_findnext64 as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "sprintf") => hle_sprintf as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_snwprintf") => hle_snwprintf as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "fscanf") => hle_fscanf as *const () as usize,
+        (SETUPAPI_DLL, "SetupDiGetDeviceInterfaceDetailA") => {
+            hle_setup_di_get_device_interface_detail_a as *const () as usize
+        }
+        (SETUPAPI_DLL, "SetupDiGetDeviceRegistryPropertyA") => {
+            hle_setup_di_get_device_registry_property_a as *const () as usize
+        }
+        (WINMM_DLL, "waveOutGetNumDevs") => hle_wave_out_get_num_devs as *const () as usize,
+        (WINMM_DLL, "waveInGetNumDevs") => hle_wave_in_get_num_devs as *const () as usize,
+        (WINMM_DLL, "waveOutGetDevCapsW") => hle_wave_out_get_dev_caps_w as *const () as usize,
+        (WINMM_DLL, "waveInGetDevCapsW") => hle_wave_in_get_dev_caps_w as *const () as usize,
+        (WINMM_DLL, "waveOutGetErrorTextW") => hle_wave_out_get_error_text_w as *const () as usize,
+        (WINMM_DLL, "waveOutOpen") => hle_wave_out_open as *const () as usize,
+        (WINMM_DLL, "waveInOpen") => hle_wave_in_open as *const () as usize,
+        (WINMM_DLL, "waveOutClose") => hle_wave_out_close as *const () as usize,
+        (WINMM_DLL, "waveOutPrepareHeader") => hle_wave_out_prepare_header as *const () as usize,
+        (WINMM_DLL, "waveOutUnprepareHeader") => {
+            hle_wave_out_unprepare_header as *const () as usize
+        }
+        (WINMM_DLL, "waveOutReset") => hle_wave_out_reset as *const () as usize,
+        (WINMM_DLL, "waveOutWrite") => hle_wave_out_write as *const () as usize,
+        (WINMM_DLL, "waveInClose") => hle_wave_in_close as *const () as usize,
+        (WINMM_DLL, "waveInPrepareHeader") => hle_wave_in_prepare_header as *const () as usize,
+        (WINMM_DLL, "waveInUnprepareHeader") => hle_wave_in_unprepare_header as *const () as usize,
+        (WINMM_DLL, "waveInReset") => hle_wave_in_reset as *const () as usize,
+        (WINMM_DLL, "waveInStart") => hle_wave_in_start as *const () as usize,
+        (WINMM_DLL, "waveInAddBuffer") => hle_wave_in_add_buffer as *const () as usize,
+        _ => return None,
+    };
+    Some(addr as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    struct DetachGuard;
+    impl Drop for DetachGuard {
+        fn drop(&mut self) {
+            let st = &default_os_ext().gui_apps_ext;
+            st.detach_runtime_hooks();
+            st.reset_tracked_state();
+        }
+    }
+
+    #[test]
+    fn rtl_verify_version_info_checks_win10_15063_and_rejects_invalid() {
+        let _guard = DetachGuard;
+        let mut osvi = [0u8; 284];
+        osvi[0..4].copy_from_slice(&284u32.to_le_bytes());
+        osvi[4..8].copy_from_slice(&10u32.to_le_bytes());
+        osvi[8..12].copy_from_slice(&0u32.to_le_bytes());
+        osvi[12..16].copy_from_slice(&15063u32.to_le_bytes());
+        // VER_GREATER_EQUAL (3) for major (bit 0), minor (bit 3), build (bit 6).
+        let cond_mask = (3u64) | (3u64 << 3) | (3u64 << 6);
+        let status = unsafe { hle_rtl_verify_version_info(osvi.as_mut_ptr().cast(), 7, cond_mask) };
+        assert_eq!(status, NTSTATUS_SUCCESS);
+
+        // Require build 99999 -> NTSTATUS_REVISION_MISMATCH
+        osvi[12..16].copy_from_slice(&99999u32.to_le_bytes());
+        let status_hi =
+            unsafe { hle_rtl_verify_version_info(osvi.as_mut_ptr().cast(), 7, cond_mask) };
+        assert_eq!(status_hi, NTSTATUS_REVISION_MISMATCH);
+
+        let status_null = unsafe { hle_rtl_verify_version_info(ptr::null_mut(), 7, cond_mask) };
+        assert_eq!(status_null, NTSTATUS_INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn kernel32_and_user32_gui_helpers_work_safely() {
+        let _guard = DetachGuard;
+        let mut read = 77u32;
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            unsafe {
+                hle_peek_console_input_a(
+                    0x1234 as *mut c_void,
+                    buf.as_mut_ptr().cast(),
+                    1,
+                    &mut read,
+                )
+            },
+            1
+        );
+        assert_eq!(read, 0);
+        assert_eq!(unsafe { hle_debug_break_process(ptr::null_mut()) }, 0);
+        assert_eq!(unsafe { hle_debug_break_process(0x1 as *mut c_void) }, 0);
+        assert_eq!(
+            unsafe { hle_win_exec(c"cmd.exe".as_ptr().cast(), 1) },
+            ERROR_FILE_NOT_FOUND_UINT
+        );
+
+        let mut wide = [0u16; 32];
+        for (i, u) in "hi ".encode_utf16().enumerate() {
+            wide[i] = u;
+        }
+        let suf: Vec<u16> = "gui\0".encode_utf16().collect();
+        let ret = unsafe { hle_lstrcat_w(wide.as_mut_ptr(), suf.as_ptr()) };
+        assert_eq!(ret, wide.as_mut_ptr());
+        let got = unsafe { read_wstr_bounded(wide.as_ptr(), 32) }.unwrap();
+        assert_eq!(got, "hi gui");
+
+        let and_bits = [0u8; 64];
+        let xor_bits = [0u8; 1024];
+        let icon = unsafe {
+            hle_create_icon(
+                ptr::null_mut(),
+                16,
+                16,
+                1,
+                32,
+                and_bits.as_ptr(),
+                xor_bits.as_ptr(),
+            )
+        };
+        assert!(!icon.is_null());
+        assert_eq!(default_os_ext().gui_apps_ext.icon_count(), 1);
+
+        let rc = GuiRect {
+            left: 10,
+            top: 20,
+            right: 100,
+            bottom: 80,
+        };
+        assert_eq!(unsafe { hle_is_rect_empty(&rc) }, 0);
+        let empty = GuiRect {
+            left: 10,
+            top: 20,
+            right: 10,
+            bottom: 80,
+        };
+        assert_eq!(unsafe { hle_is_rect_empty(&empty) }, 1);
+        assert_eq!(unsafe { hle_is_rect_empty(ptr::null()) }, 1);
+
+        assert_eq!(
+            unsafe { hle_invalidate_rect(0x9001 as *mut c_void, &rc, 1) },
+            1
+        );
+        assert!(default_os_ext().gui_apps_ext.is_hwnd_invalidated(0x9001));
+
+        let mut win_rc = GuiRect {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        assert_eq!(
+            unsafe {
+                hle_adjust_window_rect_ex_for_dpi(&mut win_rc, 0x00CF_0000, 0, 0x0004_0000, 96)
+            },
+            1
+        );
+        assert!(win_rc.left < 100 && win_rc.top < 100 && win_rc.right > 900 && win_rc.bottom > 700);
+        assert_eq!(
+            unsafe { hle_enable_non_client_dpi_scaling(0x9001 as *mut c_void) },
+            1
+        );
+    }
+
+    #[test]
+    fn dwm_dcomp_and_gdi32_helpers_validate_and_track() {
+        let _guard = DetachGuard;
+        let mut timing = [0u8; DWM_TIMING_INFO_SIZE];
+        timing[0..4].copy_from_slice(&(DWM_TIMING_INFO_SIZE as u32).to_le_bytes());
+        assert_eq!(
+            unsafe { hle_dwm_get_composition_timing_info(ptr::null_mut(), timing.as_mut_ptr()) },
+            S_OK
+        );
+        assert_eq!(u32::from_le_bytes(timing[4..8].try_into().unwrap()), 60);
+        assert_eq!(u32::from_le_bytes(timing[8..12].try_into().unwrap()), 1);
+
+        let mut bad_timing = [0u8; 64];
+        bad_timing[0..4].copy_from_slice(&64u32.to_le_bytes());
+        assert_eq!(
+            unsafe {
+                hle_dwm_get_composition_timing_info(ptr::null_mut(), bad_timing.as_mut_ptr())
+            },
+            E_INVALIDARG
+        );
+
+        let mut out_dev: *mut c_void = 0x1234 as *mut c_void;
+        assert_eq!(
+            unsafe { hle_dcomposition_create_device2(ptr::null_mut(), ptr::null(), &mut out_dev) },
+            E_NOTIMPL
+        );
+        assert!(out_dev.is_null());
+
+        let face: Vec<u16> = "Consolas\0".encode_utf16().collect();
+        let font =
+            unsafe { hle_create_font_w(16, 8, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr()) };
+        assert!(!font.is_null());
+        assert_eq!(default_os_ext().gui_apps_ext.font_count(), 1);
+
+        let pen = unsafe { hle_create_pen(0, 2, 0x00FF_00AA) };
+        assert!(!pen.is_null());
+        assert_eq!(default_os_ext().gui_apps_ext.pen_count(), 1);
+
+        assert_eq!(
+            unsafe { hle_rectangle(0x42 as *mut c_void, 0, 0, 10, 10) },
+            1
+        );
+        assert_eq!(default_os_ext().gui_apps_ext.draw_rect_call_count(), 1);
+        let text: Vec<u16> = "Hello".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                hle_ext_text_out_w(
+                    0x42 as *mut c_void,
+                    0,
+                    0,
+                    0,
+                    ptr::null(),
+                    text.as_ptr(),
+                    text.len() as u32,
+                    ptr::null(),
+                )
+            },
+            1
+        );
+        assert_eq!(default_os_ext().gui_apps_ext.ext_text_out_call_count(), 1);
+    }
+
+    #[test]
+    fn crt_conversions_format_stat_and_findfirst64_work() {
+        let _guard = DetachGuard;
+        let mut buf = [0u8; 128];
+        unsafe {
+            assert!(!hle_itoa(-42, buf.as_mut_ptr(), 10).is_null());
+            assert_eq!(CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap(), "-42");
+            assert!(!hle_ltoa(255, buf.as_mut_ptr(), 16).is_null());
+            assert_eq!(CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap(), "ff");
+            assert!(!hle_i64toa(-1234567890123, buf.as_mut_ptr(), 10).is_null());
+            assert_eq!(
+                CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap(),
+                "-1234567890123"
+            );
+            assert!(!hle_ultoa(15, buf.as_mut_ptr(), 2).is_null());
+            assert_eq!(
+                CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap(),
+                "1111"
+            );
+            assert!(!hle_ui64toa(u64::MAX, buf.as_mut_ptr(), 16).is_null());
+            assert_eq!(
+                CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap(),
+                "ffffffffffffffff"
+            );
+
+            let mut rev = *b"abcd\0";
+            hle_strrev(rev.as_mut_ptr());
+            assert_eq!(&rev, b"dcba\0");
+
+            assert!((hle_difftime(100, 40) - 60.0).abs() < f64::EPSILON);
+
+            let hay: Vec<u16> = "alpha beta\0".encode_utf16().collect();
+            let nee: Vec<u16> = "beta\0".encode_utf16().collect();
+            let found = hle_wcsstr(hay.as_ptr(), nee.as_ptr());
+            assert_eq!(found, hay.as_ptr().add(6));
+
+            let s_fmt = c"id=%d hex=%04x name=%s";
+            let name = c"lite";
+            let n = hle_sprintf(
+                buf.as_mut_ptr(),
+                s_fmt.as_ptr().cast(),
+                7,
+                0x2a,
+                name.as_ptr() as usize as u64,
+                0,
+                0,
+                0,
+            );
+            let out = std::str::from_utf8(&buf[..n as usize]).unwrap();
+            assert_eq!(out, "id=7 hex=002a name=lite");
+
+            let mut wbuf = [0u16; 64];
+            let wfmt: Vec<u16> = "n=%d\0".encode_utf16().collect();
+            let wn = hle_snwprintf(wbuf.as_mut_ptr(), wbuf.len(), wfmt.as_ptr(), 9, 0, 0, 0, 0);
+            assert_eq!(wn, 3);
+            assert_eq!(read_wstr_bounded(wbuf.as_ptr(), 64).unwrap(), "n=9");
+
+            assert_eq!(
+                hle_fscanf(0x1 as *mut c_void, c"%d".as_ptr().cast(), 0, 0),
+                EOF_VAL
+            );
+        }
+
+        // _wstat + _findfirst64/_findnext64 against a temp dir.
+        let dir = std::env::temp_dir().join(format!("al_gui_ext_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.txt");
+        let f2 = dir.join("b.txt");
+        std::fs::write(&f1, b"hello").unwrap();
+        std::fs::write(&f2, b"world!").unwrap();
+
+        let mut st_buf = CrtStat32::default();
+        let f1_w: Vec<u16> = f1.to_string_lossy().encode_utf16().chain([0]).collect();
+        assert_eq!(unsafe { hle_wstat(f1_w.as_ptr(), &mut st_buf) }, 0);
+        assert_eq!(st_buf.st_size, 5);
+        assert_ne!(st_buf.st_mode & _S_IFREG, 0);
+
+        let pat = format!("{}/*.txt\0", dir.to_string_lossy());
+        let mut fd = FindData64::default();
+        let h = unsafe { hle_findfirst64(pat.as_ptr(), &mut fd) };
+        assert!(h > 0);
+        let mut seen = vec![unsafe {
+            CStr::from_ptr(fd.name.as_ptr().cast())
+                .to_string_lossy()
+                .into_owned()
+        }];
+        while unsafe { hle_findnext64(h, &mut fd) } == 0 {
+            seen.push(unsafe {
+                CStr::from_ptr(fd.name.as_ptr().cast())
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        }
+        seen.sort();
+        assert_eq!(seen, vec!["a.txt", "b.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn winmm_setupapi_and_lookup_table_cover_all_exports() {
+        let _guard = DetachGuard;
+        assert_eq!(unsafe { hle_wave_out_get_num_devs() }, 0);
+        assert_eq!(unsafe { hle_wave_in_get_num_devs() }, 0);
+        assert_eq!(
+            unsafe { hle_wave_out_get_dev_caps_w(0, ptr::null_mut(), 0) },
+            MMSYSERR_BADDEVICEID
+        );
+        assert_eq!(
+            unsafe { hle_wave_in_get_dev_caps_w(0, ptr::null_mut(), 0) },
+            MMSYSERR_BADDEVICEID
+        );
+        let mut err_buf = [0u16; 64];
+        assert_eq!(
+            unsafe {
+                hle_wave_out_get_error_text_w(MMSYSERR_BADDEVICEID, err_buf.as_mut_ptr(), 64)
+            },
+            MMSYSERR_NOERROR
+        );
+        assert!(unsafe { read_wstr_bounded(err_buf.as_ptr(), 64) }
+            .unwrap()
+            .contains("device"));
+
+        let mut h_out: *mut c_void = 0x1 as *mut c_void;
+        assert_eq!(
+            unsafe { hle_wave_out_open(&mut h_out, 0, ptr::null(), 0, 0, 0) },
+            MMSYSERR_BADDEVICEID
+        );
+        assert!(h_out.is_null());
+
+        let mut req = 99u32;
+        assert_eq!(
+            unsafe {
+                hle_setup_di_get_device_interface_detail_a(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    &mut req,
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert_eq!(req, 0);
+
+        let all = [
+            ("ntdll.dll", "RtlVerifyVersionInfo"),
+            ("kernel32.dll", "PeekConsoleInputA"),
+            ("kernel32.dll", "DebugBreakProcess"),
+            ("kernel32.dll", "WinExec"),
+            ("kernel32.dll", "lstrcatW"),
+            ("user32.dll", "CreateIcon"),
+            ("user32.dll", "InvalidateRect"),
+            ("user32.dll", "IsRectEmpty"),
+            ("user32.dll", "AdjustWindowRectExForDpi"),
+            ("user32.dll", "EnableNonClientDpiScaling"),
+            ("dwmapi.dll", "DwmGetCompositionTimingInfo"),
+            ("dcomp.dll", "DCompositionCreateDevice2"),
+            ("gdi32.dll", "CreateFontW"),
+            ("gdi32.dll", "CreatePen"),
+            ("gdi32.dll", "Rectangle"),
+            ("gdi32.dll", "ExtTextOutW"),
+            ("msvcrt.dll", "_itoa"),
+            ("msvcrt.dll", "_ltoa"),
+            ("msvcrt.dll", "_i64toa"),
+            ("msvcrt.dll", "_ultoa"),
+            ("msvcrt.dll", "_ui64toa"),
+            ("msvcrt.dll", "_strrev"),
+            ("msvcrt.dll", "difftime"),
+            ("msvcrt.dll", "wcsstr"),
+            ("msvcrt.dll", "_wfullpath"),
+            ("msvcrt.dll", "_wstat"),
+            ("msvcrt.dll", "_chdir"),
+            ("msvcrt.dll", "_findfirst64"),
+            ("msvcrt.dll", "_findnext64"),
+            ("msvcrt.dll", "sprintf"),
+            ("msvcrt.dll", "_snwprintf"),
+            ("msvcrt.dll", "fscanf"),
+            ("setupapi.dll", "SetupDiGetDeviceInterfaceDetailA"),
+            ("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA"),
+            ("winmm.dll", "waveOutGetNumDevs"),
+            ("winmm.dll", "waveInGetNumDevs"),
+            ("winmm.dll", "waveOutGetDevCapsW"),
+            ("winmm.dll", "waveInGetDevCapsW"),
+            ("winmm.dll", "waveOutGetErrorTextW"),
+            ("winmm.dll", "waveOutOpen"),
+            ("winmm.dll", "waveInOpen"),
+            ("winmm.dll", "waveOutClose"),
+            ("winmm.dll", "waveOutPrepareHeader"),
+            ("winmm.dll", "waveOutUnprepareHeader"),
+            ("winmm.dll", "waveOutReset"),
+            ("winmm.dll", "waveOutWrite"),
+            ("winmm.dll", "waveInClose"),
+            ("winmm.dll", "waveInPrepareHeader"),
+            ("winmm.dll", "waveInUnprepareHeader"),
+            ("winmm.dll", "waveInReset"),
+            ("winmm.dll", "waveInStart"),
+            ("winmm.dll", "waveInAddBuffer"),
+        ];
+        assert_eq!(all.len(), 52);
+        for (dll, sym) in all {
+            assert_eq!(
+                classify_export(dll, sym),
+                Some(ImportResolution::HleImplemented),
+                "{dll}!{sym}"
+            );
+            assert!(lookup_export(dll, sym).is_some(), "{dll}!{sym}");
+        }
+    }
+}
