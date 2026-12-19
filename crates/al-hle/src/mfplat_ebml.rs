@@ -44,6 +44,7 @@ const ID_TRACK_TYPE: u32 = 0x83;
 const ID_DEFAULT_DURATION: u32 = 0x0023_E383;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_CODEC_DELAY: u32 = 0x56AA;
 
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
@@ -62,6 +63,7 @@ const ID_BLOCK_GROUP: u32 = 0xA0;
 const ID_BLOCK: u32 = 0xA1;
 const ID_BLOCK_DURATION: u32 = 0x9B;
 const ID_REFERENCE_BLOCK: u32 = 0xFB;
+const ID_DISCARD_PADDING: u32 = 0x75A2;
 
 const ID_CUES: u32 = 0x1C53_BB6B;
 const ID_CHAPTERS: u32 = 0x1043_A770;
@@ -131,6 +133,8 @@ pub enum EbmlStreamInfo {
         block_align: u16,
         avg_bytes_per_sec: u32,
         duration_100ns: u64,
+        codec_delay_ns: u64,
+        sample_discard_padding_ns: Vec<i64>,
         samples: Vec<DemuxedSample>,
     },
 }
@@ -381,6 +385,23 @@ fn read_ebml_uint(slice: &[u8]) -> Result<u64, i32> {
     Ok(val)
 }
 
+fn read_ebml_sint(slice: &[u8]) -> Result<i64, i32> {
+    if slice.is_empty() {
+        return Ok(0);
+    }
+    if slice.len() > 8 {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
+    let fill = if (slice[0] & 0x80) != 0 {
+        0xFFu8
+    } else {
+        0x00u8
+    };
+    let mut buf = [fill; 8];
+    buf[8 - slice.len()..].copy_from_slice(slice);
+    Ok(i64::from_be_bytes(buf))
+}
+
 fn read_ebml_float(slice: &[u8]) -> Result<f64, i32> {
     match slice.len() {
         0 => Ok(0.0),
@@ -455,6 +476,8 @@ struct RawTrackBuilder {
     sample_rate_hz: f64,
     channels: u16,
     bit_depth: u16,
+    codec_delay_ns: u64,
+    sample_discard_padding_ns: Vec<i64>,
     samples: Vec<DemuxedSample>,
 }
 
@@ -471,6 +494,8 @@ impl Default for RawTrackBuilder {
             sample_rate_hz: 8000.0,
             channels: 1,
             bit_depth: 0,
+            codec_delay_ns: 0,
+            sample_discard_padding_ns: Vec::new(),
             samples: Vec::new(),
         }
     }
@@ -619,6 +644,9 @@ fn parse_track_entry(bytes: &[u8], start: usize, end: usize) -> Result<RawTrackB
             }
             ID_CODEC_PRIVATE => {
                 track.codec_private = bytes[p_start..p_end].to_vec();
+            }
+            ID_CODEC_DELAY => {
+                track.codec_delay_ns = read_ebml_uint(&bytes[p_start..p_end])?;
             }
             ID_VIDEO => {
                 parse_video_settings(bytes, p_start, p_end, &mut track)?;
@@ -773,6 +801,7 @@ fn emit_block_samples(
     timestamp_scale_ns: u64,
     override_duration_100ns: Option<i64>,
     force_keyframe: Option<bool>,
+    discard_padding_ns: i64,
     tracks: &mut [RawTrackBuilder],
 ) -> Result<(), i32> {
     let (track_opt, tn_len) = read_ebml_size(bytes, block_start)?;
@@ -809,6 +838,7 @@ fn emit_block_samples(
         i128::from(track.default_duration_ns)
     };
 
+    let frame_count = frames.len();
     for (idx, (offset, size)) in frames.into_iter().enumerate() {
         if track.samples.len() >= MAX_EBML_SAMPLES_PER_TRACK {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
@@ -820,6 +850,21 @@ fn emit_block_samples(
         } else {
             0
         };
+        let dp = if (discard_padding_ns > 0 && idx + 1 == frame_count)
+            || (discard_padding_ns < 0 && idx == 0)
+        {
+            discard_padding_ns
+        } else {
+            0
+        };
+        if dp != 0 || !track.sample_discard_padding_ns.is_empty() {
+            if track.sample_discard_padding_ns.is_empty() {
+                track
+                    .sample_discard_padding_ns
+                    .resize(track.samples.len(), 0);
+            }
+            track.sample_discard_padding_ns.push(dp);
+        }
         track.samples.push(DemuxedSample {
             offset,
             size,
@@ -842,6 +887,7 @@ fn parse_block_group(
     let mut block_range: Option<(usize, usize)> = None;
     let mut block_duration_ticks: Option<u64> = None;
     let mut has_reference_block = false;
+    let mut discard_padding_ns = 0i64;
     let mut pos = start;
     while pos < end {
         let (id, p_start, p_end) = next_known_element(bytes, pos, end)?;
@@ -854,6 +900,9 @@ fn parse_block_group(
             }
             ID_REFERENCE_BLOCK => {
                 has_reference_block = true;
+            }
+            ID_DISCARD_PADDING => {
+                discard_padding_ns = read_ebml_sint(&bytes[p_start..p_end])?;
             }
             _ => {}
         }
@@ -872,6 +921,7 @@ fn parse_block_group(
             timestamp_scale_ns,
             dur_100ns,
             Some(!has_reference_block),
+            discard_padding_ns,
             tracks,
         )?;
     }
@@ -933,6 +983,7 @@ fn parse_cluster(
                     timestamp_scale_ns,
                     None,
                     None,
+                    0,
                     tracks,
                 )?;
             }
@@ -1173,6 +1224,8 @@ fn finalize_track(
                 block_align,
                 avg_bytes_per_sec,
                 duration_100ns,
+                codec_delay_ns: raw.codec_delay_ns,
+                sample_discard_padding_ns: raw.sample_discard_padding_ns,
                 samples: raw.samples,
             })
         }
@@ -2060,5 +2113,75 @@ mod tests {
         }
         os_ext.mfplat.detach_runtime_hooks();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ebml_codec_delay_and_discard_padding_parsing() {
+        let mut ebml_hdr = ebml_elem(0x4286, &[1]);
+        ebml_hdr.extend_from_slice(&ebml_elem(0x4282, b"webm"));
+        let mut out = ebml_elem(ID_EBML, &ebml_hdr);
+
+        let info = ebml_uint(ID_TIMESTAMP_SCALE, 1_000_000);
+        let opus_head = b"OpusHead\x01\x02\x00\x00\x80\xBB\x00\x00\x00\x00\x00";
+        let mut a_settings = ebml_f64(ID_SAMPLING_FREQUENCY, 48_000.0);
+        a_settings.extend_from_slice(&ebml_uint(ID_CHANNELS, 2));
+        let mut t1 = ebml_uint(ID_TRACK_NUMBER, 1);
+        t1.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, TRACK_TYPE_AUDIO));
+        t1.extend_from_slice(&ebml_uint(ID_DEFAULT_DURATION, 20_000_000));
+        t1.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"A_OPUS"));
+        t1.extend_from_slice(&ebml_elem(ID_CODEC_PRIVATE, opus_head));
+        t1.extend_from_slice(&ebml_uint(ID_CODEC_DELAY, 6_500_000));
+        t1.extend_from_slice(&ebml_elem(ID_AUDIO, &a_settings));
+        let tracks = ebml_elem(ID_TRACK_ENTRY, &t1);
+
+        let mut c1 = ebml_uint(ID_CLUSTER_TIMESTAMP, 0);
+        // BlockGroup 0: negative DiscardPadding (-2_500_000 ns) on a 2-frame fixed-lace block.
+        let mut b0 = ebml_vint_size(1);
+        b0.extend_from_slice(&0i16.to_be_bytes());
+        b0.push(0x84);
+        b0.push(1); // 2 frames
+        b0.extend_from_slice(b"AABB");
+        let mut bg0 = ebml_elem(ID_BLOCK, &b0);
+        bg0.extend_from_slice(&ebml_elem(
+            ID_DISCARD_PADDING,
+            &(-2_500_000i32).to_be_bytes(),
+        ));
+        c1.extend_from_slice(&ebml_elem(ID_BLOCK_GROUP, &bg0));
+
+        // BlockGroup 1: positive DiscardPadding (+13_500_000 ns) on a 2-frame fixed-lace block.
+        let mut b1 = ebml_vint_size(1);
+        b1.extend_from_slice(&40i16.to_be_bytes());
+        b1.push(0x84);
+        b1.push(1); // 2 frames
+        b1.extend_from_slice(b"CCDD");
+        let mut bg1 = ebml_elem(ID_BLOCK, &b1);
+        bg1.extend_from_slice(&ebml_elem(ID_DISCARD_PADDING, &13_500_000i32.to_be_bytes()));
+        c1.extend_from_slice(&ebml_elem(ID_BLOCK_GROUP, &bg1));
+
+        // SimpleBlock (zero discard padding).
+        c1.extend_from_slice(&simple_block(1, 80, true, b"EE"));
+
+        let mut seg = ebml_elem(ID_INFO, &info);
+        seg.extend_from_slice(&ebml_elem(ID_TRACKS, &tracks));
+        seg.extend_from_slice(&ebml_elem(ID_CLUSTER, &c1));
+        out.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg));
+
+        let parsed = parse_ebml(&out).expect("parse WebM with DiscardPadding");
+        match &parsed.streams[0] {
+            EbmlStreamInfo::Audio {
+                codec_delay_ns,
+                sample_discard_padding_ns,
+                samples,
+                ..
+            } => {
+                assert_eq!(*codec_delay_ns, 6_500_000);
+                assert_eq!(samples.len(), 5);
+                assert_eq!(
+                    sample_discard_padding_ns,
+                    &vec![-2_500_000, 0, 0, 13_500_000, 0]
+                );
+            }
+            _ => panic!("expected audio stream"),
+        }
     }
 }

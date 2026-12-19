@@ -1093,6 +1093,42 @@ pub const fn ogg_duration_100ns_to_samples_48k(duration_100ns: u64) -> u64 {
     }
 }
 
+/// Converts a Matroska `DiscardPadding` value (signed nanoseconds) to signed 48 kHz
+/// sample count, rounding half away from zero.
+#[must_use]
+pub const fn discard_padding_ns_to_samples_48k(discard_ns: i64) -> i64 {
+    if discard_ns == 0 {
+        return 0;
+    }
+    let mag = (discard_ns as i128).unsigned_abs();
+    let samples = (mag * (OPUS_SAMPLE_RATE as u128) + 500_000_000u128) / 1_000_000_000u128;
+    let clamped = if samples > i64::MAX as u128 {
+        i64::MAX
+    } else {
+        samples as i64
+    };
+    if discard_ns < 0 {
+        -clamped
+    } else {
+        clamped
+    }
+}
+
+/// Converts a Matroska `CodecDelay` value (unsigned nanoseconds) to 48 kHz `pre_skip` samples.
+#[must_use]
+pub const fn codec_delay_ns_to_pre_skip_u16(delay_ns: u64) -> u16 {
+    if delay_ns == 0 {
+        return 0;
+    }
+    let samples =
+        (delay_ns as u128 * (OPUS_SAMPLE_RATE as u128) + 500_000_000u128) / 1_000_000_000u128;
+    if samples > u16::MAX as u128 {
+        u16::MAX
+    } else {
+        samples as u16
+    }
+}
+
 /// Cursor-tracking decoder wrapper used by `IMFSourceReader` for Ogg Opus and WebM `A_OPUS`.
 #[derive(Debug, Clone)]
 pub struct OpusDecoderState {
@@ -1107,8 +1143,11 @@ impl OpusDecoderState {
     /// Creates a new cursor-tracking state from an `OpusHead` blob or fallback channel count.
     #[must_use]
     pub fn from_header_or_channels(header_data: &[u8], channels: u16, pre_skip_hint: u16) -> Self {
-        let decoder = OpusDecoder::from_opus_head(header_data)
+        let mut decoder = OpusDecoder::from_opus_head(header_data)
             .unwrap_or_else(|_| OpusDecoder::new(channels, pre_skip_hint, 0));
+        if decoder.pre_skip == 0 && pre_skip_hint > 0 {
+            decoder.pre_skip = pre_skip_hint;
+        }
         let pre_skip_remaining = usize::from(decoder.pre_skip);
         Self {
             decoder,
@@ -1135,10 +1174,23 @@ impl OpusDecoderState {
 
     /// Decodes a packet and trims any remaining RFC 7845 `pre_skip` samples and
     /// trailing samples beyond `max_output_frames` cleanly.
+    #[allow(dead_code)]
     pub fn decode_next_packet(
         &mut self,
         cursor: usize,
         packet: &[u8],
+        out_fmt: OpusOutputFormat,
+    ) -> Result<(Vec<u8>, usize), i32> {
+        self.decode_next_packet_with_discard(cursor, packet, 0, out_fmt)
+    }
+
+    /// Decodes a packet, applying `pre_skip`, optional Matroska `DiscardPadding`
+    /// (positive trims from end, negative trims from start), and `max_output_frames`.
+    pub fn decode_next_packet_with_discard(
+        &mut self,
+        cursor: usize,
+        packet: &[u8],
+        discard_padding_ns: i64,
         out_fmt: OpusOutputFormat,
     ) -> Result<(Vec<u8>, usize), i32> {
         if out_fmt == OpusOutputFormat::NativeOpus {
@@ -1160,6 +1212,17 @@ impl OpusDecoderState {
         let skip = self.pre_skip_remaining.min(total_frames);
         self.pre_skip_remaining -= skip;
         let mut sliced = &pcm[skip * ch..];
+
+        let discard_frames = discard_padding_ns_to_samples_48k(discard_padding_ns);
+        let avail_frames = sliced.len() / ch;
+        if discard_frames > 0 {
+            let trim = (discard_frames as usize).min(avail_frames);
+            sliced = &sliced[..(avail_frames - trim) * ch];
+        } else if discard_frames < 0 {
+            let trim = (discard_frames.unsigned_abs() as usize).min(avail_frames);
+            sliced = &sliced[trim * ch..];
+        }
+
         if let Some(limit) = self.max_output_frames {
             let remaining = limit.saturating_sub(self.emitted_frames) as usize;
             let keep = (sliced.len() / ch).min(remaining);
@@ -1180,6 +1243,35 @@ impl OpusDecoderState {
 pub fn decode_demuxed_opus_sample(
     packet_source: &[u8],
     samples: &[DemuxedSample],
+    cursor: usize,
+    header_data: &[u8],
+    channels: u16,
+    pre_skip_hint: u16,
+    max_output_frames: Option<u64>,
+    out_fmt: OpusOutputFormat,
+    state: &mut Option<OpusDecoderState>,
+) -> Result<(Vec<u8>, i64, i64, usize), i32> {
+    decode_demuxed_opus_sample_with_discard(
+        packet_source,
+        samples,
+        &[],
+        cursor,
+        header_data,
+        channels,
+        pre_skip_hint,
+        max_output_frames,
+        out_fmt,
+        state,
+    )
+}
+
+/// Convenience helper for `IMFSourceReader` decoding a demuxed Opus sample with optional
+/// per-sample Matroska `DiscardPadding` values (signed nanoseconds).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_demuxed_opus_sample_with_discard(
+    packet_source: &[u8],
+    samples: &[DemuxedSample],
+    sample_discard_padding_ns: &[i64],
     mut cursor: usize,
     header_data: &[u8],
     channels: u16,
@@ -1216,7 +1308,9 @@ pub fn decode_demuxed_opus_sample(
                 ogg_duration_100ns_to_samples_48k(smp.timestamp_100ns.max(0) as u64);
         }
         let pkt = &packet_source[smp.offset..smp.offset + smp.size];
-        let (bytes, skipped) = st.decode_next_packet(cursor, pkt, out_fmt)?;
+        let discard_ns = sample_discard_padding_ns.get(cursor).copied().unwrap_or(0);
+        let (bytes, skipped) =
+            st.decode_next_packet_with_discard(cursor, pkt, discard_ns, out_fmt)?;
         if !bytes.is_empty() {
             let emitted_frames = bytes.len() / frame_bytes;
             let dur =
@@ -1675,6 +1769,289 @@ pub(crate) mod tests {
                 }
                 _ => panic!("expected Opus Ogg audio stream"),
             }
+        }
+    }
+
+    #[test]
+    fn webm_discard_padding_and_codec_delay_exact() {
+        // Exact nanosecond -> 48 kHz sample conversions (Matroska CodecDelay & DiscardPadding).
+        assert_eq!(codec_delay_ns_to_pre_skip_u16(0), 0);
+        assert_eq!(codec_delay_ns_to_pre_skip_u16(2_500_000), 120);
+        assert_eq!(codec_delay_ns_to_pre_skip_u16(6_500_000), 312);
+        assert_eq!(discard_padding_ns_to_samples_48k(0), 0);
+        assert_eq!(discard_padding_ns_to_samples_48k(17_500_000), 840);
+        assert_eq!(discard_padding_ns_to_samples_48k(-2_500_000), -120);
+        assert_eq!(discard_padding_ns_to_samples_48k(13_500_000), 648);
+
+        // Verify positive DiscardPadding trims trailing samples and negative trims leading samples.
+        let parsed = crate::mfplat_ebml::parse_ebml(WEBM_A_OPUS).unwrap();
+        match &parsed.streams[0] {
+            crate::mfplat_ebml::EbmlStreamInfo::Audio {
+                channels,
+                codec_private,
+                samples,
+                ..
+            } => {
+                let s0 = samples[0];
+                let pkt0 = &parsed.data[s0.offset..s0.offset + s0.size];
+                let mut dec_full =
+                    OpusDecoderState::from_header_or_channels(codec_private, *channels, 0);
+                let (full_bytes, _) = dec_full
+                    .decode_next_packet_with_discard(0, pkt0, 0, OpusOutputFormat::Float32)
+                    .unwrap();
+                let bps = (*channels as usize) * 4;
+                let full_frames = full_bytes.len() / bps;
+                assert!(
+                    full_frames >= 240,
+                    "expected >= 240 frames, got {full_frames}"
+                );
+
+                // Positive DiscardPadding trims from end (120 frames = 2.5 ms).
+                let mut dec_pos =
+                    OpusDecoderState::from_header_or_channels(codec_private, *channels, 0);
+                let (pos_bytes, _) = dec_pos
+                    .decode_next_packet_with_discard(0, pkt0, 2_500_000, OpusOutputFormat::Float32)
+                    .unwrap();
+                assert_eq!(pos_bytes.len() / bps, full_frames - 120);
+                assert_eq!(&pos_bytes[..], &full_bytes[..(full_frames - 120) * bps]);
+
+                // Negative DiscardPadding trims from start (120 frames = 2.5 ms).
+                let mut dec_neg =
+                    OpusDecoderState::from_header_or_channels(codec_private, *channels, 0);
+                let (neg_bytes, _) = dec_neg
+                    .decode_next_packet_with_discard(0, pkt0, -2_500_000, OpusOutputFormat::Float32)
+                    .unwrap();
+                assert_eq!(neg_bytes.len() / bps, full_frames - 120);
+                assert_eq!(&neg_bytes[..], &full_bytes[120 * bps..]);
+
+                // pre_skip_hint applies when OpusHead.pre_skip is zero (no double-skip).
+                let mut zero_head = codec_private.clone();
+                if zero_head.len() >= 12 {
+                    zero_head[10] = 0;
+                    zero_head[11] = 0;
+                }
+                let mut dec_raw =
+                    OpusDecoderState::from_header_or_channels(&zero_head, *channels, 0);
+                let (raw_bytes, raw_skipped) = dec_raw
+                    .decode_next_packet_with_discard(0, pkt0, 0, OpusOutputFormat::Float32)
+                    .unwrap();
+                assert_eq!(raw_skipped, 0);
+                let raw_frames = raw_bytes.len() / bps;
+                let mut dec_hint =
+                    OpusDecoderState::from_header_or_channels(&zero_head, *channels, 120);
+                let (hint_bytes, skipped) = dec_hint
+                    .decode_next_packet_with_discard(0, pkt0, 0, OpusOutputFormat::Float32)
+                    .unwrap();
+                assert_eq!(skipped, 120);
+                assert_eq!(hint_bytes.len() / bps, raw_frames - 120);
+                assert_eq!(&hint_bytes[..], &raw_bytes[120 * bps..]);
+            }
+            _ => panic!("expected WebM A_OPUS audio stream"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires OPUS_ORACLE_DIR black-box ffmpeg fixtures"]
+    fn opus_oracle_sweep() {
+        let Ok(dir) = std::env::var("OPUS_ORACLE_DIR") else {
+            return;
+        };
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("opus" | "webm")
+                )
+            })
+            .collect();
+        entries.sort();
+
+        let filter = std::env::var("OPUS_FILTER").ok();
+        for path in entries {
+            if let Some(ref f) = filter {
+                if !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(f.as_str())
+                {
+                    continue;
+                }
+            }
+            let ref_path = format!("{}.ref.f32", path.display());
+            let Ok(ref_bytes) = std::fs::read(&ref_path) else {
+                continue;
+            };
+            let ref_pcm: Vec<f32> = ref_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let raw = std::fs::read(&path).unwrap();
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap();
+            let mut got_pcm = Vec::<f32>::new();
+            let mut mode_summary = String::new();
+            let channels;
+
+            if ext == "opus" {
+                let parsed = crate::mfplat_ogg_flac::parse_ogg(&raw).unwrap();
+                match &parsed.streams[0] {
+                    crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
+                        channels: ch,
+                        pre_skip,
+                        header_data,
+                        samples,
+                        duration_100ns,
+                        ..
+                    } => {
+                        channels = *ch as usize;
+                        if let Some(s0) = samples.first() {
+                            let pkt0 = &parsed.packet_arena[s0.offset..s0.offset + s0.size];
+                            if let Ok((toc, frames)) = parse_packet_frames(pkt0) {
+                                mode_summary = format!(
+                                    "{:?}/{:?}/{}ms/{}ch/f={}",
+                                    toc.mode,
+                                    toc.bandwidth,
+                                    toc.frame_samples_48k / 48,
+                                    toc.encoded_channels(),
+                                    frames.len()
+                                );
+                            }
+                        }
+                        let max_frames = (*duration_100ns > 0)
+                            .then(|| ogg_duration_100ns_to_samples_48k(*duration_100ns));
+                        let mut state = None;
+                        let mut i = 0usize;
+                        while i < samples.len() {
+                            match decode_demuxed_opus_sample(
+                                &parsed.packet_arena,
+                                samples,
+                                i,
+                                header_data,
+                                *ch,
+                                *pre_skip,
+                                max_frames,
+                                OpusOutputFormat::Float32,
+                                &mut state,
+                            ) {
+                                Ok((bytes, _ts, _dur, next)) => {
+                                    for c in bytes.chunks_exact(4) {
+                                        got_pcm.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                                    }
+                                    i = next;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    _ => continue,
+                }
+            } else {
+                let parsed = crate::mfplat_ebml::parse_ebml(&raw).unwrap();
+                match &parsed.streams[0] {
+                    crate::mfplat_ebml::EbmlStreamInfo::Audio {
+                        channels: ch,
+                        codec_private,
+                        codec_delay_ns,
+                        sample_discard_padding_ns,
+                        samples,
+                        ..
+                    } => {
+                        channels = *ch as usize;
+                        mode_summary = format!("webm/{}ch", ch);
+                        let pre_skip_hint = codec_delay_ns_to_pre_skip_u16(*codec_delay_ns);
+                        let mut state = None;
+                        let mut i = 0usize;
+                        while i < samples.len() {
+                            match decode_demuxed_opus_sample_with_discard(
+                                &parsed.data,
+                                samples,
+                                sample_discard_padding_ns,
+                                i,
+                                codec_private,
+                                *ch,
+                                pre_skip_hint,
+                                None,
+                                OpusOutputFormat::Float32,
+                                &mut state,
+                            ) {
+                                Ok((bytes, _ts, _dur, next)) => {
+                                    for c in bytes.chunks_exact(4) {
+                                        got_pcm.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                                    }
+                                    i = next;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+
+            let metrics = |lag_frames: isize| -> (f64, f64) {
+                let n_f = (got_pcm.len() / channels).min(ref_pcm.len() / channels) as isize;
+                let mut sg = 0.0f64;
+                let mut sr = 0.0f64;
+                let mut sgr = 0.0f64;
+                let mut se = 0.0f64;
+                let mut cnt = 0usize;
+                for f in 0..n_f {
+                    let rf = f + lag_frames;
+                    if rf < 0 || rf >= n_f {
+                        continue;
+                    }
+                    for c in 0..channels {
+                        let g = f64::from(got_pcm[f as usize * channels + c]);
+                        let r = f64::from(ref_pcm[rf as usize * channels + c]);
+                        sg += g * g;
+                        sr += r * r;
+                        sgr += g * r;
+                        let e = g - r;
+                        se += e * e;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 || sg < 1e-18 || sr < 1e-18 {
+                    return (0.0, -99.0);
+                }
+                let corr = sgr / (sg * sr).sqrt();
+                let snr = 10.0 * (sr / se.max(1e-18)).log10();
+                (corr, snr)
+            };
+
+            let rms_g = (got_pcm
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / got_pcm.len().max(1) as f64)
+                .sqrt();
+            let rms_r = (ref_pcm
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / ref_pcm.len().max(1) as f64)
+                .sqrt();
+            let (r0, snr0) = metrics(0);
+            let mut best_lag = 0isize;
+            let mut best_r = r0;
+            let mut best_snr = snr0;
+            for lag in -240..=240 {
+                let (rr, ss) = metrics(lag);
+                if rr > best_r {
+                    best_r = rr;
+                    best_snr = ss;
+                    best_lag = lag;
+                }
+            }
+            let name = path.file_name().unwrap().to_string_lossy();
+            println!(
+                "{name:<28} [{mode_summary:<26}] got={:>5} want={:>5} rms={rms_g:.4}/{rms_r:.4} lag0(r={r0:+.4}, snr={snr0:+6.2}dB) best(lag={best_lag:+4}, r={best_r:+.4}, snr={best_snr:+6.2}dB)",
+                got_pcm.len(),
+                ref_pcm.len()
+            );
         }
     }
 }

@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "entry": 218,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "mfplat.dll",
+  "summary": "Opus RFC 6716/7845 and WebM precision upgrades: implemented Matroska CodecDelay (0x56AA) and BlockGroup DiscardPadding (0x75A2) exact trimming (WebM sample counts now match ffmpeg exactly: 38400/38400 and 24000/24000), replaced SILK Hann resampler with Kaiser-windowed sinc polyphase FIR aligned to RFC 6716 Table 54 delays (pure SILK NB/MB/WB mono and stereo hit best r=0.9969-0.9999 and SNR +21.5 to +37.6 dB), and fixed multiple CELT bugs (removed SQRT_2 denorm overshoot, exact RFC 6716 Section 4.3.3 ebits/fine_priority/FINE_OFFSET/interp_lo thresh, stereo uniform itheta, stereo N==2 orthogonal side with 1 raw sign bit, non-transient TF transform and haar1 n/stride fix, recursive transient short_blocks halving, leftover-bit rebalancing, M/S renormalization, LOGN_TABLE[19]=33). Expanded IMDCT unit test to cover all four CELT frame sizes (120, 240, 480, 960) and added automated unit tests for EBML DiscardPadding/CodecDelay parsing and trimming.",
+  "external_crates_added": 0,
+  "modules_modified": [
+    "crates/al-hle/src/mfplat_ebml.rs",
+    "crates/al-hle/src/mfplat_opus.rs",
+    "crates/al-hle/src/mfplat_opus_celt.rs",
+    "crates/al-hle/src/mfplat_opus_silk.rs",
+    "crates/al-hle/src/mfplat_com.rs"
+  ],
+  "fixes_applied": [
+    "ebml_parse_codec_delay_0x56aa_and_blockgroup_discard_padding_0x75a2_signed_be_ns",
+    "ebml_attach_negative_discard_padding_to_first_laced_frame_and_positive_to_last",
+    "opus_decode_next_packet_with_discard_and_pre_skip_hint_fallback_without_double_skip",
+    "mfplat_com_wire_codec_delay_and_discard_padding_into_webm_a_opus_source_reader",
+    "silk_kaiser_sinc_polyphase_fir_resampler_aligned_to_rfc6716_table54_delays",
+    "celt_remove_sqrt2_denorm_overshoot_scale_2_over_32768",
+    "celt_compute_allocation_exact_rfc6716_4_3_3_ebits_fine_offset_21_stereo_dof_and_n1_rule",
+    "celt_compute_allocation_interp_lo_thresh_filter_and_zero_below_thresh_before_alloc_sum",
+    "celt_logn_table_19_corrected_from_34_to_33",
+    "celt_apply_tf_transform_on_non_transient_frames_and_fix_haar1_stride_n_div_stride",
+    "celt_quant_band_recursive_split_halves_short_blocks_and_rebalances_b2",
+    "celt_decode_stereo_itheta_always_uniform_pdf_and_stereo_n2_orthogonal_side_sign_bit",
+    "celt_dual_stereo_and_joint_ms_leftover_bit_rebalancing_and_lr_unit_renormalization",
+    "celt_mdct_backward_unit_test_expanded_to_120_240_480_960",
+    "ebml_and_opus_unit_tests_for_codec_delay_and_discard_padding_positive_negative_zero"
+  ],
+  "black_box_oracle_verified": {
+    "oracle_tool": "ffmpeg 8.0.1 libopus",
+    "fixture_count": 47,
+    "exact_sample_counts": "47/47 (including WebM celt_stereo_chord.webm 38400/38400 and silk_wb_mono.webm 24000/24000)",
+    "webm_containers": {
+      "celt_stereo_chord.webm": "before got=40080 want=38400 -> after got=38400 want=38400 rms=0.1506/0.2551 lag0(r=-0.0061, snr=-1.32dB) best(lag=+163, r=+0.2226, snr=-0.35dB)",
+      "silk_wb_mono.webm": "before got=24648 want=24000 -> after got=24000 want=24000 rms=0.2624/0.2616 lag0(r=+0.6211, snr=+1.19dB) best(lag=+2, r=+0.6679, snr=+1.76dB)"
+    },
+    "pure_silk_vectors": {
+      "pure_silk_nb_mono.opus": "got=19200 want=19200 rms=0.0409/0.0430 lag0(r=+0.9712, snr=+12.42dB) best(lag=-105, r=+0.9991, snr=+23.63dB)",
+      "pure_silk_nb_stereo.opus": "got=38400 want=38400 rms=0.1694/0.1753 lag0(r=+0.9539, snr=+10.44dB) best(lag=+4, r=+0.9969, snr=+21.48dB)",
+      "pure_silk_nb_asym_2ch.opus": "got=38400 want=38400 rms=0.1452/0.1475 lag0(r=+0.9457, snr=+9.70dB) best(lag=+4, r=+0.9979, snr=+23.56dB)",
+      "pure_silk_mb_mono.opus": "got=19200 want=19200 rms=0.0412/0.0434 lag0(r=+0.9820, snr=+14.36dB) best(lag=+3, r=+0.9987, snr=+23.16dB)",
+      "pure_silk_mb_stereo.opus": "got=38400 want=38400 rms=0.1701/0.1727 lag0(r=+0.9780, snr=+13.60dB) best(lag=+3, r=+0.9998, snr=+31.67dB)",
+      "pure_silk_mb_asym_2ch.opus": "got=38400 want=38400 rms=0.1453/0.1470 lag0(r=+0.9763, snr=+13.28dB) best(lag=+3, r=+0.9998, snr=+32.06dB)",
+      "pure_silk_wb_10ms_mono.opus": "got=19200 want=19200 rms=0.0429/0.0438 lag0(r=+0.9936, snr=+18.86dB) best(lag=+2, r=+0.9996, snr=+29.19dB)",
+      "pure_silk_wb_mono.opus": "got=19200 want=19200 rms=0.0438/0.0441 lag0(r=+0.9901, snr=+17.05dB) best(lag=+2, r=+0.9996, snr=+31.14dB)",
+      "pure_silk_wb_40ms_mono.opus": "got=19200 want=19200 rms=0.0438/0.0440 lag0(r=+0.9897, snr=+16.87dB) best(lag=+2, r=+0.9995, snr=+30.31dB)",
+      "pure_silk_wb_stereo.opus": "got=38400 want=38400 rms=0.2099/0.2102 lag0(r=+0.9982, snr=+24.41dB) best(lag=-1, r=+0.9999, snr=+37.59dB)",
+      "pure_silk_wb_2ch_check.opus": "got=38400 want=38400 rms=0.2319/0.2344 lag0(r=+0.9887, snr=+16.47dB) best(lag=-1, r=+0.9902, snr=+17.10dB)",
+      "pure_silk_wb_440_2ch.opus": "got=38400 want=38400 rms=0.0306/0.0313 lag0(r=+0.9543, snr=+10.47dB) best(lag=+218, r=+0.9608, snr=+11.11dB)",
+      "pure_silk_wb_asym_2ch.opus": "got=38400 want=38400 rms=0.1958/0.2087 lag0(r=+0.9378, snr=+9.19dB) best(lag=+217, r=+0.9445, snr=+9.67dB)",
+      "pure_silk_wb_chirp_mono.opus": "got=24000 want=24000 rms=0.6123/0.6273 lag0(r=+0.3433, snr=-1.08dB) best(lag=-22, r=+0.6304, snr=+1.41dB)",
+      "pure_silk_wb_chirp_stereo.opus": "got=48000 want=48000 rms=0.3649/0.1967 lag0(r=+0.4310, snr=-4.53dB) best(lag=+0, r=+0.4310, snr=-4.53dB)"
+    },
+    "mixed_silk_and_hybrid_vectors": {
+      "silk_nb_mono.opus": "got=24000 want=24000 rms=0.2487/0.2439 lag0(r=+0.7111, snr=+2.30dB) best(lag=+6, r=+0.8325, snr=+4.66dB)",
+      "silk_nb_stereo.opus": "got=48000 want=48000 rms=0.1555/0.1521 lag0(r=+0.8707, snr=+5.77dB) best(lag=+2, r=+0.9178, snr=+7.73dB)",
+      "silk_mb_mono.opus": "got=24000 want=24000 rms=0.2595/0.2560 lag0(r=+0.8812, snr=+6.18dB) best(lag=+2, r=+0.9417, snr=+9.26dB)",
+      "silk_mb_stereo.opus": "got=48000 want=48000 rms=0.1609/0.1591 lag0(r=+0.8758, snr=+6.00dB) best(lag=-1, r=+0.8829, snr=+6.25dB)",
+      "silk_wb_mono_voip.opus": "got=24000 want=24000 rms=0.2624/0.2616 lag0(r=+0.6211, snr=+1.19dB) best(lag=+2, r=+0.6679, snr=+1.76dB)",
+      "silk_wb_stereo_voip.opus": "got=48000 want=48000 rms=0.2146/0.2146 lag0(r=+0.6884, snr=+2.05dB) best(lag=-1, r=+0.6907, snr=+2.08dB)",
+      "hybrid_swb_mono_voip.opus": "got=24000 want=24000 rms=0.2640/0.2614 lag0(r=+0.6324, snr=+1.29dB) best(lag=+2, r=+0.6808, snr=+1.91dB)",
+      "hybrid_fb_mono_voip.opus": "got=24000 want=24000 rms=0.3368/0.2637 lag0(r=-0.0050, snr=-4.22dB) best(lag=+14, r=+0.0825, snr=-3.84dB)",
+      "hybrid_swb_stereo_voip.opus": "got=48000 want=48000 rms=0.2368/0.2255 lag0(r=-0.0213, snr=-3.32dB) best(lag=-124, r=+0.0648, snr=-2.94dB)",
+      "hybrid_fb_stereo_voip.opus": "got=48000 want=48000 rms=0.2645/0.2256 lag0(r=-0.0542, snr=-3.98dB) best(lag=+124, r=+0.0825, snr=-3.40dB)"
+    },
+    "celt_vectors": {
+      "celt_2p5ms_mono.opus": "before lag0 r=-0.0612 (-0.95dB) -> after got=19200 want=19200 rms=0.0218/0.0442 lag0(r=+0.7081, snr=+2.63dB) best(lag=-225, r=+0.8280, snr=+3.58dB)",
+      "celt_5ms_mono.opus": "before lag0 r=+0.9249 (+8.29dB) -> after got=19200 want=19200 rms=0.0334/0.0442 lag0(r=+0.9474, snr=+8.57dB) best(lag=-217, r=+0.9567, snr=+9.06dB)",
+      "celt_10ms_mono.opus": "before lag0 r=+0.1615 (-0.97dB) -> after got=19200 want=19200 rms=0.0275/0.0442 lag0(r=+0.3752, snr=+0.36dB) best(lag=-205, r=+0.5388, snr=+1.45dB)",
+      "celt_20ms_mono.opus": "before lag0 r=-0.3965 (-3.22dB) -> after got=19200 want=19200 rms=0.0241/0.0442 lag0(r=+0.1453, snr=-0.57dB) best(lag=+16, r=+0.2381, snr=-0.16dB)",
+      "celt_20ms_mono_32k.opus": "got=24000 want=24000 rms=0.2667/0.2635 lag0(r=+0.1109, snr=-2.55dB) best(lag=-173, r=+0.1450, snr=-2.39dB)",
+      "celt_2p5ms_stereo.opus": "got=38400 want=38400 rms=0.2326/0.2554 lag0(r=+0.0312, snr=-2.49dB) best(lag=-154, r=+0.0880, snr=-2.22dB)",
+      "celt_5ms_stereo.opus": "before lag0 r=+0.1788 -> after got=38400 want=38400 rms=0.1310/0.2550 lag0(r=+0.2987, snr=+0.19dB) best(lag=+3, r=+0.3014, snr=+0.20dB)",
+      "celt_10ms_stereo.opus": "got=38400 want=38400 rms=0.1270/0.2549 lag0(r=-0.0025, snr=-0.97dB) best(lag=+62, r=+0.1448, snr=-0.43dB)",
+      "celt_20ms_stereo.opus": "got=38400 want=38400 rms=0.1506/0.2551 lag0(r=-0.0061, snr=-1.32dB) best(lag=+163, r=+0.2226, snr=-0.35dB)",
+      "celt_20ms_stereo_32k.opus": "got=38400 want=38400 rms=0.1367/0.2540 lag0(r=+0.0155, snr=-1.05dB) best(lag=-201, r=+0.0560, snr=-0.89dB)",
+      "celt_20ms_stereo_64k.opus": "got=38400 want=38400 rms=0.1526/0.2550 lag0(r=+0.0911, snr=-0.97dB) best(lag=-151, r=+0.1259, snr=-0.81dB)",
+      "celt_chirp_20ms_mono.opus": "got=24000 want=24000 rms=0.2778/0.2828 lag0(r=+0.0686, snr=-2.62dB) best(lag=-185, r=+0.1723, snr=-2.12dB)",
+      "celt_chirp_20ms_stereo.opus": "got=48000 want=48000 rms=0.2421/0.2476 lag0(r=+0.0240, snr=-2.81dB) best(lag=-181, r=+0.1044, snr=-2.44dB)",
+      "celt_rich_10ms_mono.opus": "got=24000 want=24000 rms=0.3752/0.2632 lag0(r=-0.0076, snr=-4.85dB) best(lag=-222, r=+0.1120, snr=-4.35dB)",
+      "celt_rich_20ms_mono.opus": "got=24000 want=24000 rms=0.3131/0.2633 lag0(r=+0.0699, snr=-3.52dB) best(lag=+12, r=+0.0826, snr=-3.46dB)",
+      "celt_rich_20ms_stereo.opus": "got=48000 want=48000 rms=0.2521/0.2255 lag0(r=-0.0017, snr=-3.53dB) best(lag=+229, r=+0.0672, snr=-3.24dB)",
+      "celt_trans_10ms_mono.opus": "got=19200 want=19200 rms=0.0983/0.1600 lag0(r=-0.3426, snr=-2.55dB) best(lag=+73, r=+0.3848, snr=+0.40dB)",
+      "celt_trans_20ms_mono.opus": "got=19200 want=19200 rms=0.0848/0.1598 lag0(r=+0.2256, snr=-0.18dB) best(lag=+101, r=+0.3389, snr=+0.32dB)",
+      "celt_trans_20ms_stereo.opus": "got=38400 want=38400 rms=0.1075/0.1432 lag0(r=+0.1522, snr=-1.25dB) best(lag=+97, r=+0.1651, snr=-1.23dB)"
+    }
+  },
+  "embedded_unit_tests": [
+    "mfplat_ebml::tests::ebml_codec_delay_and_discard_padding_parsing",
+    "mfplat_com::mfplat_opus::tests::webm_discard_padding_and_codec_delay_exact",
+    "mfplat_com::mfplat_opus::tests::ogg_granule_position_end_trim_exact",
+    "mfplat_com::mfplat_opus::celt::tests::mdct_backward_matches_direct_formula",
+    "mfplat_com::mfplat_opus::celt::tests::pvq_volume_matches_known_values",
+    "mfplat_com::mfplat_opus::tests::opus_head_tags_and_toc_parsing",
+    "mfplat_com::mfplat_opus::tests::opus_packet_framing_codes_0_1_2_3",
+    "mfplat_com::mfplat_opus::tests::embedded_silk_hybrid_celt_and_webm_decode_cleanly",
+    "mfplat_mft::tests::opus_decoder_mft_and_source_reader_end_to_end"
+  ],
+  "remaining_gaps_documented": [
+    "CELT residual backward raw-bit stream shift (1 bit on some frames, verified by RAW_SKIP=1 lifting celt_2p5ms_mono from r=0.7081 to 0.8013 and celt_10ms_mono from r=0.3652 to 0.6332) still prevents hitting r>=0.95 across all CELT 2.5ms/10ms/20ms and stereo fixtures; celt_5ms_mono is closest at lag0 r=+0.9474 (+8.57dB) and best r=+0.9567 (+9.06dB).",
+    "CELT broadband/rich 10ms mono (rms=0.3752/0.2632) and hybrid_fb_mono_voip (rms=0.3368/0.2637) still show energy drift when fine_quant diverges on wide high bands.",
+    "SILK mono outputs sit 1 internal sample early relative to SILK stereo (NB +4, MB +3, WB mono +2 vs WB stereo -1 samples at 48 kHz) despite exact RFC 6716 Table 54 resampler delays and Section 4.2.8 1-sample mono delay; pure SILK chirp fixtures also show high-frequency LPC resonance drift on frames 13-16."
+  ],
+  "windows_mfplat_suite_passed": 84,
+  "windows_mfplat_suite_ignored": 1
+}

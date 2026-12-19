@@ -981,16 +981,32 @@ fn reconstruct_channel(
     state.prev_nlsf_q15 = idx.nlsf_q15;
 }
 
-/// Linear-phase windowed-sinc polyphase FIR upsampler (`factor` in `{3, 4, 6}`).
-/// Uses a symmetric window aligned closely to RFC 6716 Table 54 resampler delays
-/// (NB: 26 samples / 0.538 ms, MB: 33 samples / 0.692 ms, WB: 34 samples / 0.706 ms)
-/// with seamless frame-to-frame history.
+/// Zeroth-order modified Bessel function of the first kind `I0(x)` for Kaiser window design.
+fn bessel_i0(x: f64) -> f64 {
+    let ax = x.abs();
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let half_x_sq = 0.25 * ax * ax;
+    for k in 1..=25 {
+        term *= half_x_sq / ((k * k) as f64);
+        sum += term;
+        if term < 1e-12 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// Linear-phase Kaiser-windowed sinc polyphase FIR upsampler (`factor` in `{3, 4, 6}`).
+/// Aligns group delay to exact RFC 6716 Section 4.2.9 Table 54 decoder resampler delays
+/// (NB: 0.538 ms = 25.824 samp, MB: 0.692 ms = 33.216 samp, WB: 0.706 ms = 33.888 samp @ 48 kHz)
+/// with seamless frame-to-frame history and unit DC gain per phase.
 fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &mut [f32]) {
     let taps_per_phase = RESAMPLER_HALF_TAPS * 2;
     let target_delay_48k = match factor {
-        6 => 28.0f64, // NB: align group delay to reference (~26 + 2 samp residual)
-        4 => 34.0f64, // MB: align group delay to reference (~33 + 1 samp residual)
-        _ => 36.0f64, // WB: align group delay to reference (~34 + 2 samp residual)
+        6 => 0.538 * 48.0, // RFC 6716 Table 54 NB: 25.824 samples @ 48 kHz
+        4 => 0.692 * 48.0, // RFC 6716 Table 54 MB: 33.216 samples @ 48 kHz
+        _ => 0.706 * 48.0, // RFC 6716 Table 54 WB: 33.888 samples @ 48 kHz
     };
     // work[n + t] is input sample x[n + t - taps_per_phase], so peak at
     // t = (taps_per_phase - 1 - center) + frac gives delay (1 + center) input samples.
@@ -1000,42 +1016,62 @@ fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &m
         hist.resize(taps_per_phase, 0.0);
     }
 
+    // Precompute normalized polyphase FIR coefficients for each phase `p in 0..factor`.
+    let beta = 5.5f64;
+    let inv_i0_beta = 1.0 / bessel_i0(beta);
+    let cutoff = match factor {
+        6 => 0.92f64,
+        4 => 0.93f64,
+        _ => 0.94f64,
+    };
+    let inv_factor = 1.0 / (factor as f64);
+    let mut coeffs = [[0.0f64; RESAMPLER_HALF_TAPS * 2]; 6];
+    for p in 0..factor.min(6) {
+        let frac = (p as f64) * inv_factor;
+        let mut w_sum = 0.0f64;
+        for t in 0..taps_per_phase {
+            let d = (t as f64) - (taps_per_phase as f64 - 1.0 - center) - frac;
+            let u = d / half_win;
+            if u.abs() >= 1.0 {
+                continue;
+            }
+            let sinc = if d.abs() < 1e-9 {
+                cutoff
+            } else {
+                (PI * cutoff * d).sin() / (PI * d)
+            };
+            let w = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) * inv_i0_beta;
+            let c = sinc * w;
+            coeffs[p][t] = c;
+            w_sum += c;
+        }
+        if w_sum.abs() > 1e-9 {
+            let inv_w = 1.0 / w_sum;
+            for t in 0..taps_per_phase {
+                coeffs[p][t] *= inv_w;
+            }
+        }
+    }
+
     let mut work = Vec::with_capacity(taps_per_phase + input.len());
     work.extend_from_slice(&hist[..taps_per_phase]);
     work.extend_from_slice(input);
 
-    let inv_factor = 1.0 / (factor as f64);
-    // `d` is measured in input-sample units (8/12/16 kHz), so Nyquist is 1.0.
-    let cutoff = 0.90f64;
     for n in 0..input.len() {
         for p in 0..factor {
             let out_idx = n * factor + p;
             if out_idx >= output.len() {
                 break;
             }
-            let frac = (p as f64) * inv_factor;
+            let phase_c = &coeffs[p];
             let mut acc = 0.0f64;
-            let mut w_sum = 0.0f64;
             for t in 0..taps_per_phase {
-                let d = (t as f64) - (taps_per_phase as f64 - 1.0 - center) - frac;
-                if d.abs() >= half_win {
-                    continue;
+                let c = phase_c[t];
+                if c != 0.0 {
+                    acc += f64::from(work[n + t]) * c;
                 }
-                let sinc = if d.abs() < 1e-9 {
-                    cutoff
-                } else {
-                    (PI * cutoff * d).sin() / (PI * d)
-                };
-                let w = 0.5 * (1.0 + (PI * d / half_win).cos());
-                let coeff = sinc * w;
-                acc += f64::from(work[n + t]) * coeff;
-                w_sum += coeff;
             }
-            output[out_idx] = if w_sum.abs() > 1e-9 {
-                (acc / w_sum) as f32
-            } else {
-                0.0
-            };
+            output[out_idx] = acc as f32;
         }
     }
 

@@ -20,7 +20,7 @@ const CELT_SPREAD_ICDF: [u8; 4] = [25, 23, 2, 0]; // PDF {7, 2, 21, 2}/32
 const CELT_TAPSET_ICDF: [u8; 3] = [2, 1, 0]; // PDF {2, 1, 1}/4
 /// `round(8 * log2(EBAND5MS[i+1] - EBAND5MS[i]))` (RFC 6716 Section 4.3.3).
 const LOGN_TABLE: [i32; CELT_NUM_BANDS] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 21, 21, 24, 29, 34, 36,
+    0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 21, 21, 24, 29, 33, 36,
 ];
 const EXP2_TABLE8: [u16; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
 const QTHETA_OFFSET: i32 = 4;
@@ -948,7 +948,7 @@ impl CeltDecoder {
                 let g = (band_e[ch][i] + E_MEANS[i] * (1.0 / 16.0)).exp2();
                 // CELT band energy is scaled relative to 16-bit full scale (32768),
                 // independent of frame size N; mdct_backward applies 1/2 (RMS = scale/sqrt(8)).
-                let scale = g * (2.0 * std::f32::consts::SQRT_2 / 32_768.0);
+                let scale = g * (2.0 / 32_768.0);
                 for j in b0..b1 {
                     freq[ch][j] = norm_x[ch][j] * scale;
                 }
@@ -1180,7 +1180,7 @@ impl CeltDecoder {
             bits2[j] = (b2 + offsets[j]).clamp(0, caps[j]);
         }
 
-        // Interpolate with 1/64 step
+        // Interpolate with 1/64 step (RFC 6716 Section 4.3.3).
         let mut interp_lo = 0i32;
         let mut interp_hi = 64i32;
         let mut pulses = [0i32; CELT_NUM_BANDS];
@@ -1188,8 +1188,10 @@ impl CeltDecoder {
             let mid = (interp_lo + interp_hi + 1) >> 1;
             let mut s = 0i32;
             for j in start..end {
-                let p = bits1[j] + (((bits2[j] - bits1[j]) * mid) >> 6);
-                s += p.clamp(0, caps[j]);
+                let p = (bits1[j] + (((bits2[j] - bits1[j]) * mid) >> 6)).clamp(0, caps[j]);
+                if p >= thresh[j] {
+                    s += p;
+                }
             }
             if s > total {
                 interp_hi = mid - 1;
@@ -1201,9 +1203,13 @@ impl CeltDecoder {
         let mut coded_bands = end;
         let mut alloc_sum = 0i32;
         for j in start..end {
-            let p = bits1[j] + (((bits2[j] - bits1[j]) * interp_lo) >> 6);
-            pulses[j] = p.clamp(0, caps[j]);
-            alloc_sum += pulses[j];
+            let p = (bits1[j] + (((bits2[j] - bits1[j]) * interp_lo) >> 6)).clamp(0, caps[j]);
+            if p >= thresh[j] {
+                pulses[j] = p;
+                alloc_sum += p;
+            } else {
+                pulses[j] = 0;
+            }
         }
 
         // Band skipping (RFC 6716 Section 4.3.3):
@@ -1269,38 +1275,29 @@ impl CeltDecoder {
         let mut fine_priority = [0u8; CELT_NUM_BANDS];
         for j in start..coded_bands {
             let n_bins = (EBAND5MS[j + 1] - EBAND5MS[j]) << lm;
+            let n_i32 = n_bins as i32;
             let log_n = LOGN_TABLE[j] + ((lm as i32) << BITRES);
             let frac = pulses[j];
-            let eb = if n_bins == 1 {
-                // Single-bin bands use only 1 sign bit per channel for shape;
-                // assign remaining whole bits directly to fine energy.
-                let min_shape = c_i32 << BITRES;
-                if frac > min_shape {
-                    ((frac - min_shape) / min_shape).clamp(0, MAX_FINE_BITS)
-                } else {
-                    0
-                }
-            } else {
-                let mut e = 0i32;
-                if n_bins > 0 {
-                    // RFC 6716 Section 4.3.3: balance energy vs shape quantization bits.
-                    let den = (c_i32 * (n_bins as i32 + 1)) << BITRES;
-                    let round = (c_i32 * (n_bins as i32)) << (BITRES - 1);
-                    let log_adj =
-                        (c_i32 * (n_bins as i32) * (FINE_OFFSET - log_n).min(0)) >> BITRES;
-                    e = ((frac + round + log_adj) / den.max(1)).clamp(0, MAX_FINE_BITS);
-                    while e > 0 && ((e * c_i32) << BITRES) > frac {
-                        e -= 1;
-                    }
-                }
-                e
-            };
-            // Priority 0 if the band is rounded down and can benefit first from an extra fine bit.
-            let shape_rem = frac - ((eb * c_i32) << BITRES);
-            let thresh_prio = ((n_bins as i32) << BITRES) * c_i32;
+            let d = (c_i32 * n_i32 + i32::from(channels == 2 && n_bins > 2)) << BITRES;
+            let mut offset = frac - (FINE_OFFSET - log_n) * n_i32 * c_i32;
+            if channels == 2 {
+                offset -= 1 << BITRES;
+            }
+            if offset < 0 {
+                offset = 0;
+            }
+            let mut eb = if d > 0 { (2 * offset + d) / (2 * d) } else { 0 };
+            let prio = u8::from(eb * d >= offset);
+            if n_bins == 1 {
+                eb = ((frac / c_i32) >> BITRES) - 1;
+            }
+            eb = eb.clamp(0, MAX_FINE_BITS);
+            while eb > 0 && ((eb * c_i32) << BITRES) > frac {
+                eb -= 1;
+            }
             fine_quant[j] = eb;
-            pulses[j] = shape_rem.max(0);
-            fine_priority[j] = u8::from(n_bins > 1 && shape_rem >= thresh_prio);
+            pulses[j] = (frac - ((eb * c_i32) << BITRES)).max(0);
+            fine_priority[j] = prio;
             let _ = FINE_ENERGY_ROUNDING;
         }
 
@@ -1385,10 +1382,9 @@ impl CeltDecoder {
             let tf_change = tf_res[i];
             if channels == 2 {
                 if dual_stereo && i < intensity {
-                    // Independent L/R decoding
+                    // Independent L/R decoding with exact leftover-bit rebalancing
                     let bl = b / 2;
-                    let br = b - bl;
-                    let _ = self.quant_band(
+                    let used_l = self.quant_band(
                         ec,
                         &mut norm_x[0][b0..b1],
                         n,
@@ -1399,7 +1395,10 @@ impl CeltDecoder {
                         spread,
                         tf_change,
                         &mut collapse_masks[0][i],
+                        false,
                     );
+                    let rem_after_l = (max_bits - ec.tell_frac()).max(0);
+                    let br = (b - used_l).clamp(0, rem_after_l);
                     let _ = self.quant_band(
                         ec,
                         &mut norm_x[1][b0..b1],
@@ -1411,25 +1410,71 @@ impl CeltDecoder {
                         spread,
                         tf_change,
                         &mut collapse_masks[1][i],
+                        false,
                     );
+                    if tf_change != 0 {
+                        apply_tf_transform(&mut norm_x[0][b0..b1], n, short_blocks, tf_change);
+                        apply_tf_transform(&mut norm_x[1][b0..b1], n, short_blocks, tf_change);
+                    }
                     balance += pulses[i] - (ec.tell_frac() - tell);
                 } else if i < intensity {
                     // Joint mid-side stereo with quantized itheta angle
-                    let (mid_g, side_g, bm, bs, inv) =
+                    let (mid_g, side_g, bm, bs_init, inv, b_after_theta) =
                         decode_stereo_itheta(ec, b, i, n, lm, &mut balance);
-                    let _ = self.quant_band(
-                        ec,
-                        &mut norm_x[0][b0..b1],
-                        n,
-                        i,
-                        lm as isize,
-                        bm,
-                        short_blocks,
-                        spread,
-                        tf_change,
-                        &mut collapse_masks[0][i],
-                    );
-                    let _ = if bs > 0 {
+                    let mut side_ortho = false;
+                    let bm_eff;
+                    let bs_eff;
+                    if n == 2 && bm > 0 && bs_init > 0 {
+                        // RFC 6716 Section 4.3.4.4: for stereo N == 2, side is orthogonal to mid
+                        // and coded with 1 raw sign bit.
+                        side_ortho = true;
+                        bm_eff = (b_after_theta - (1 << BITRES)).max(0);
+                        bs_eff = 1 << BITRES;
+                    } else {
+                        bm_eff = bm;
+                        bs_eff = bs_init;
+                    }
+                    let tell_m = ec.tell_frac();
+                    let _ = if bm_eff > 0 {
+                        self.quant_band(
+                            ec,
+                            &mut norm_x[0][b0..b1],
+                            n,
+                            i,
+                            lm as isize,
+                            bm_eff,
+                            short_blocks,
+                            spread,
+                            tf_change,
+                            &mut collapse_masks[0][i],
+                            false,
+                        )
+                    } else {
+                        for v in &mut norm_x[0][b0..b1] {
+                            *v = 0.0;
+                        }
+                        0
+                    };
+                    let used_m = ec.tell_frac() - tell_m;
+                    let rem_after_m = (max_bits - ec.tell_frac()).max(0);
+                    let bs = if side_ortho {
+                        bs_eff
+                    } else if bs_eff > 0 {
+                        (b_after_theta - used_m).clamp(0, rem_after_m)
+                    } else {
+                        0
+                    };
+                    let _ = if side_ortho {
+                        let sgn = if bs > 0 && ec.dec_bits(1) != 0 {
+                            -1.0f32
+                        } else {
+                            1.0f32
+                        };
+                        norm_x[1][b0] = -sgn * norm_x[0][b0 + 1];
+                        norm_x[1][b0 + 1] = sgn * norm_x[0][b0];
+                        collapse_masks[1][i] = collapse_masks[0][i];
+                        bs
+                    } else if bs > 0 {
                         self.quant_band(
                             ec,
                             &mut norm_x[1][b0..b1],
@@ -1441,6 +1486,7 @@ impl CeltDecoder {
                             spread,
                             tf_change,
                             &mut collapse_masks[1][i],
+                            false,
                         )
                     } else {
                         for v in &mut norm_x[1][b0..b1] {
@@ -1448,14 +1494,35 @@ impl CeltDecoder {
                         }
                         0
                     };
-                    // Mix M/S -> L/R
+                    // Mix M/S -> L/R and renormalize each channel to unit L2 norm (RFC 6716 Section 4.3.4.4).
                     let gm = mid_g;
                     let gs = if inv { -side_g } else { side_g };
-                    for j in b0..b1 {
-                        let m = norm_x[0][j] * gm;
-                        let s = norm_x[1][j] * gs;
-                        norm_x[0][j] = m + s;
-                        norm_x[1][j] = m - s;
+                    if !side_ortho && bs == 0 {
+                        for j in b0..b1 {
+                            norm_x[1][j] = norm_x[0][j];
+                        }
+                        collapse_masks[1][i] = collapse_masks[0][i];
+                    } else if !side_ortho && bm_eff == 0 {
+                        let sgn = if inv { -1.0f32 } else { 1.0f32 };
+                        for j in b0..b1 {
+                            let s = norm_x[1][j] * sgn;
+                            norm_x[0][j] = s;
+                            norm_x[1][j] = -s;
+                        }
+                        collapse_masks[0][i] = collapse_masks[1][i];
+                    } else {
+                        for j in b0..b1 {
+                            let m = norm_x[0][j] * gm;
+                            let s = norm_x[1][j] * gs;
+                            norm_x[0][j] = m + s;
+                            norm_x[1][j] = m - s;
+                        }
+                        renormalise_vector(&mut norm_x[0][b0..b1], 1.0);
+                        renormalise_vector(&mut norm_x[1][b0..b1], 1.0);
+                    }
+                    if tf_change != 0 {
+                        apply_tf_transform(&mut norm_x[0][b0..b1], n, short_blocks, tf_change);
+                        apply_tf_transform(&mut norm_x[1][b0..b1], n, short_blocks, tf_change);
                     }
                     balance += pulses[i] - (ec.tell_frac() - tell);
                 } else {
@@ -1477,7 +1544,11 @@ impl CeltDecoder {
                         spread,
                         tf_change,
                         &mut collapse_masks[0][i],
+                        false,
                     );
+                    if tf_change != 0 {
+                        apply_tf_transform(&mut norm_x[0][b0..b1], n, short_blocks, tf_change);
+                    }
                     let sgn = if inv { -1.0f32 } else { 1.0f32 };
                     for j in b0..b1 {
                         norm_x[1][j] = norm_x[0][j] * sgn;
@@ -1497,7 +1568,11 @@ impl CeltDecoder {
                     spread,
                     tf_change,
                     &mut collapse_masks[0][i],
+                    false,
                 );
+                if tf_change != 0 {
+                    apply_tf_transform(&mut norm_x[0][b0..b1], n, short_blocks, tf_change);
+                }
                 balance += pulses[i] - (ec.tell_frac() - tell);
             }
             let _ = fine_quant[i];
@@ -1518,6 +1593,7 @@ impl CeltDecoder {
         spread: usize,
         tf_change: i8,
         collapse_mask: &mut u8,
+        _is_split: bool,
     ) -> i32 {
         let tell_entry = ec.tell_frac();
         let b_effective = b.max(0);
@@ -1572,31 +1648,35 @@ impl CeltDecoder {
         let pulse_cap = LOGN_TABLE[band] + ((lm.max(0) as i32) << BITRES);
         let offset = (pulse_cap >> 1) - QTHETA_OFFSET;
         let qn = compute_qn(n_half, b_effective, offset, pulse_cap, false);
-        let itheta = if qn > 1 {
-            decode_itheta_triangular(ec, qn)
-        } else {
+        let itheta = if qn <= 1 {
             0
+        } else if short_blocks > 1 {
+            ec.dec_uint((qn + 1) as u32)
+        } else {
+            decode_itheta_triangular(ec, qn)
         };
         let theta = (itheta as f32) * (std::f32::consts::FRAC_PI_2 / (qn.max(1) as f32));
         let g1 = theta.cos();
         let g2 = theta.sin();
 
-        let b_rem = (b_effective - (ec.tell_frac() - tell0)).max(0);
-        let (b1, b2) = if itheta == 0 {
-            (b_rem, 0)
+        let tell_after_theta = ec.tell_frac();
+        let b_rem = (b_effective - (tell_after_theta - tell0)).max(0);
+        let b1 = if itheta == 0 {
+            b_rem
         } else if itheta as usize == qn {
-            (0, b_rem)
+            0
         } else {
             let iside = (g2 * 32_768.0).round() as i32;
             let imid = (g1 * 32_768.0).round() as i32;
             // bitexact_log2tan returns Q11; shift by 8 to Q3 (BITRES=3).
             let delta = ((n_half as i32 - 1) * bitexact_log2tan(iside, imid)) >> 8;
-            let left = ((b_rem - delta) / 2).clamp(0, b_rem);
-            (left, b_rem - left)
+            ((b_rem - delta) / 2).clamp(0, b_rem)
         };
 
+        let sub_sb = (short_blocks >> 1).max(1);
         let mut cm1 = 0u8;
         let mut cm2 = 0u8;
+        let tell1 = ec.tell_frac();
         if b1 > 0 {
             self.quant_band(
                 ec,
@@ -1605,10 +1685,11 @@ impl CeltDecoder {
                 band,
                 lm - 1,
                 b1,
-                short_blocks,
+                sub_sb,
                 spread,
                 tf_change,
                 &mut cm1,
+                true,
             );
         } else {
             for v in &mut x[..n_half] {
@@ -1617,6 +1698,12 @@ impl CeltDecoder {
             }
             renormalise_vector(&mut x[..n_half], 1.0);
         }
+        let used1 = ec.tell_frac() - tell1;
+        let b2 = if itheta == 0 {
+            0
+        } else {
+            (b_rem - used1).max(0)
+        };
         if b2 > 0 {
             self.quant_band(
                 ec,
@@ -1625,10 +1712,11 @@ impl CeltDecoder {
                 band,
                 lm - 1,
                 b2,
-                short_blocks,
+                sub_sb,
                 spread,
                 tf_change,
                 &mut cm2,
+                true,
             );
         } else {
             for v in &mut x[n_half..n] {
@@ -1645,15 +1733,6 @@ impl CeltDecoder {
             *v *= g2;
         }
 
-        // Apply TF Hadamard transform if requested (RFC 6716 Section 4.3.4.5)
-        if tf_change > 0 && short_blocks > 1 {
-            let stride = short_blocks;
-            if n >= stride * 2 {
-                interleave_hadamard(&mut x[..n], n, stride, true);
-                haar1(&mut x[..n], n, stride);
-                deinterleave_hadamard(&mut x[..n], n, stride, true);
-            }
-        }
         *collapse_mask = cm1 | cm2;
         let _ = celt_udiv(1, 1);
         ec.tell_frac() - tell_entry
@@ -1795,7 +1874,37 @@ impl CeltDecoder {
     }
 }
 
-/// Decodes the stereo `itheta` angle and returns `(mid_gain, side_gain, bm, bs, inv)`.
+/// Applies RFC 6716 Section 4.3.4.5 TF Haar/Hadamard resolution transform for a band.
+fn apply_tf_transform(x: &mut [f32], n: usize, short_blocks: usize, tf_change: i8) {
+    if tf_change == 0 || n < 2 {
+        return;
+    }
+    let b = short_blocks.max(1);
+    if tf_change > 0 {
+        let mut stride = b;
+        for _ in 0..tf_change {
+            if stride < 2 || n < stride {
+                break;
+            }
+            let half = stride >> 1;
+            interleave_hadamard(x, n, stride, true);
+            haar1(x, n, n / stride);
+            deinterleave_hadamard(x, n, stride, true);
+            stride = half;
+        }
+    } else {
+        let mut stride = 1usize;
+        for _ in 0..(-tf_change) {
+            if n < stride * 2 {
+                break;
+            }
+            haar1(x, n, stride);
+            stride <<= 1;
+        }
+    }
+}
+
+/// Decodes the stereo `itheta` angle and returns `(mid_gain, side_gain, bm, bs, inv, b_after)`.
 fn decode_stereo_itheta(
     ec: &mut EcDec<'_>,
     b: i32,
@@ -1803,10 +1912,10 @@ fn decode_stereo_itheta(
     n: usize,
     lm: usize,
     balance: &mut i32,
-) -> (f32, f32, i32, i32, bool) {
+) -> (f32, f32, i32, i32, bool, i32) {
     let _ = balance;
     if b < (2 << BITRES) {
-        return (1.0, 0.0, b, 0, false);
+        return (1.0, 0.0, b, 0, false, b);
     }
     let tell0 = ec.tell_frac();
     let pulse_cap = LOGN_TABLE[band] + ((lm as i32) << BITRES);
@@ -1819,10 +1928,9 @@ fn decode_stereo_itheta(
     let qn = compute_qn(n, b, offset, pulse_cap, true);
     let itheta = if qn <= 1 {
         0
-    } else if n == 2 {
-        ec.dec_uint((qn + 1) as u32)
     } else {
-        decode_itheta_triangular(ec, qn)
+        // RFC 6716 Section 4.3.4.4: stereo itheta uses uniform PDF.
+        ec.dec_uint((qn + 1) as u32)
     };
     let theta = (itheta as f32) * (std::f32::consts::FRAC_PI_2 / (qn.max(1) as f32));
     let mid_g = theta.cos();
@@ -1845,7 +1953,7 @@ fn decode_stereo_itheta(
         let left = ((b_after - delta) / 2).clamp(0, b_after);
         (left, b_after - left)
     };
-    (mid_g, side_g, bm, bs, inv)
+    (mid_g, side_g, bm, bs, inv, b_after)
 }
 
 #[cfg(test)]
@@ -1854,28 +1962,35 @@ mod tests {
 
     #[test]
     fn mdct_backward_matches_direct_formula() {
-        let n = 120usize;
-        let mut spec = vec![0.0f32; n];
-        spec[3] = 1.0;
-        spec[17] = -0.4;
-        spec[41] = 0.25;
-        let mut fast = vec![0.0f32; 2 * n];
-        mdct_backward(&spec, &mut fast, 1, OVERLAP);
+        for n in [120usize, 240, 480, 960] {
+            let mut spec = vec![0.0f32; n];
+            spec[3] = 1.0;
+            spec[17] = -0.4;
+            spec[41] = 0.25;
+            if n >= 240 {
+                spec[n / 2 + 7] = -0.15;
+            }
+            let mut fast = vec![0.0f32; 2 * n];
+            mdct_backward(&spec, &mut fast, 1, OVERLAP);
 
-        let n_f = n as f64;
-        let mut max_err = 0.0f64;
-        for t in 0..2 * n {
-            let mut ref_v = 0.0f64;
-            for (k, &xk) in spec.iter().enumerate() {
-                let ang = PI / n_f * (t as f64 + 0.5 + 0.5 * n_f) * (k as f64 + 0.5);
-                ref_v += f64::from(xk) * ang.cos();
+            let n_f = n as f64;
+            let mut max_err = 0.0f64;
+            for t in (0..2 * n).step_by((n / 120).max(1)) {
+                let mut ref_v = 0.0f64;
+                for (k, &xk) in spec.iter().enumerate() {
+                    if xk == 0.0 {
+                        continue;
+                    }
+                    let ang = PI / n_f * (t as f64 + 0.5 + 0.5 * n_f) * (k as f64 + 0.5);
+                    ref_v += f64::from(xk) * ang.cos();
+                }
+                let err = (f64::from(fast[t]) - ref_v).abs();
+                if err > max_err {
+                    max_err = err;
+                }
             }
-            let err = (f64::from(fast[t]) - ref_v).abs();
-            if err > max_err {
-                max_err = err;
-            }
+            assert!(max_err < 1e-4, "IMDCT n={n} max_err too high: {max_err}");
         }
-        assert!(max_err < 1e-4, "IMDCT max_err too high: {max_err}");
     }
 
     #[test]

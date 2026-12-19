@@ -6093,6 +6093,8 @@ unsafe fn mf_sr_read_sample_impl(
                 subtype,
                 channels,
                 codec_private,
+                codec_delay_ns,
+                sample_discard_padding_ns,
                 samples,
                 ..
             } if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS => {
@@ -6109,13 +6111,16 @@ unsafe fn mf_sr_read_sample_impl(
                         cursor + 1,
                     )
                 } else {
-                    match mfplat_opus::decode_demuxed_opus_sample(
+                    let pre_skip_hint =
+                        mfplat_opus::codec_delay_ns_to_pre_skip_u16(*codec_delay_ns);
+                    match mfplat_opus::decode_demuxed_opus_sample_with_discard(
                         &ebml.data,
                         samples,
+                        sample_discard_padding_ns,
                         cursor,
                         codec_private,
                         *channels,
-                        0,
+                        pre_skip_hint,
                         None,
                         out_fmt,
                         &mut guard.streams[stream_idx].opus_decoder,
