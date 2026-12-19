@@ -99,8 +99,10 @@ impl ApiSetResolver {
 // Spec: Microsoft API Set Schema v6 (`api-` and `ext-` virtual DLL prefixes).
 #[must_use]
 pub fn is_api_set_name(dll_name: &str) -> bool {
-    let lower = dll_name.trim().to_ascii_lowercase();
-    lower.starts_with("api-") || lower.starts_with("ext-")
+    let trimmed = dll_name.trim().as_bytes();
+    trimmed.get(..4).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case(b"api-") || prefix.eq_ignore_ascii_case(b"ext-")
+    })
 }
 
 /// Resolves a DLL import name through the built-in Windows API-Set schema table.

@@ -655,6 +655,8 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, AlError> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+const MAX_DXBC_C_STRING_BYTES: usize = 4096;
+
 fn read_c_str(bytes: &[u8], off: usize) -> Result<String, AlError> {
     if off >= bytes.len() {
         return Err(AlError::parse(
@@ -666,11 +668,25 @@ fn read_c_str(bytes: &[u8], off: usize) -> Result<String, AlError> {
         ));
     }
     let tail = &bytes[off..];
-    let nul = tail
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| AlError::parse("shader::dxbc", "unterminated string in DXBC chunk"))?;
-    Ok(String::from_utf8_lossy(&tail[..nul]).into_owned())
+    let search_cap = tail.len().min(MAX_DXBC_C_STRING_BYTES + 1);
+    let window = &tail[..search_cap];
+    let nul = window.iter().position(|&b| b == 0).ok_or_else(|| {
+        if tail.len() > MAX_DXBC_C_STRING_BYTES {
+            AlError::parse(
+                "shader::dxbc",
+                format!("DXBC string exceeds maximum length of {MAX_DXBC_C_STRING_BYTES} bytes"),
+            )
+        } else {
+            AlError::parse("shader::dxbc", "unterminated string in DXBC chunk")
+        }
+    })?;
+    if nul > MAX_DXBC_C_STRING_BYTES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("DXBC string exceeds maximum length of {MAX_DXBC_C_STRING_BYTES} bytes"),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&window[..nul]).into_owned())
 }
 
 fn non_empty_c_str(bytes: &[u8], off: usize) -> Result<Option<String>, AlError> {

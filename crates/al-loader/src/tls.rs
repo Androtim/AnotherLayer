@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const TLS_DIRECTORY64_SIZE: usize = 40;
 const MAX_TLS_TEMPLATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TLS_TOTAL_SLOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TLS_CALLBACKS: usize = 1024;
 
 /// Parsed `IMAGE_TLS_DIRECTORY64` structure from PE32+ `DataDirectory[9]`.
@@ -159,7 +160,10 @@ pub fn parse_static_tls(
         )
     })?;
 
-    if off.saturating_add(TLS_DIRECTORY64_SIZE) > bytes.len() {
+    let dir_end = off
+        .checked_add(TLS_DIRECTORY64_SIZE)
+        .ok_or_else(|| AlError::parse("pe64::tls", "TLS directory offset overflow"))?;
+    if dir_end > bytes.len() {
         return Err(AlError::parse(
             "pe64::tls",
             "IMAGE_TLS_DIRECTORY64 extends past end of buffer",
@@ -281,8 +285,21 @@ pub fn parse_static_tls(
             let cb_rva = va_to_rva(cb_va, image_base, image_size)?;
             callback_vas.push(cb_va);
             callback_rvas.push(cb_rva);
-            cb_off += 8;
+            cb_off = cb_off
+                .checked_add(8)
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS callback table offset overflow"))?;
         }
+    }
+
+    let total_slot_bytes = template_data
+        .len()
+        .checked_add(directory.size_of_zero_fill as usize)
+        .ok_or_else(|| AlError::parse("pe64::tls", "TLS total slot size overflow"))?;
+    if total_slot_bytes > MAX_TLS_TOTAL_SLOT_BYTES {
+        return Err(AlError::parse(
+            "pe64::tls",
+            format!("TLS total slot size {total_slot_bytes} exceeds 64 MiB safety cap"),
+        ));
     }
 
     let plan = StaticTlsPlan {
@@ -407,8 +424,21 @@ pub fn parse_static_tls_from_mapped(
             let cb_rva = va_to_mapped_rva(cb_va)?;
             callback_vas.push(actual_base.wrapping_add(u64::from(cb_rva)));
             callback_rvas.push(cb_rva);
-            cb_off += 8;
+            cb_off = cb_off
+                .checked_add(8)
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS callback table offset overflow"))?;
         }
+    }
+
+    let total_slot_bytes = template_data
+        .len()
+        .checked_add(directory.size_of_zero_fill as usize)
+        .ok_or_else(|| AlError::parse("pe64::tls", "TLS total slot size overflow"))?;
+    if total_slot_bytes > MAX_TLS_TOTAL_SLOT_BYTES {
+        return Err(AlError::parse(
+            "pe64::tls",
+            format!("TLS total slot size {total_slot_bytes} exceeds 64 MiB safety cap"),
+        ));
     }
 
     let plan = StaticTlsPlan {

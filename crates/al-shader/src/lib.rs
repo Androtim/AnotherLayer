@@ -26,7 +26,8 @@ pub use async_pool::{
 pub use cache::{
     compress_lz_bytes, crc32_ieee, decompress_lz_bytes, CachedShaderArtifact, LocalShaderCache,
     ShaderCacheBytesKeyInput, ShaderCacheKeyInput, ShaderCacheStats, ALSC_CODEC_LZ, ALSC_CODEC_RAW,
-    DEFAULT_COMPILER_VERSION, SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION,
+    DEFAULT_COMPILER_VERSION, MAX_ALSC_FILE_BYTES, MAX_ALZ1_DECOMPRESSED_BYTES, SHADER_CACHE_MAGIC,
+    SHADER_CACHE_VERSION,
 };
 pub use dxbc::{
     build_dxbc_container, build_m8_3d_pixel_dxbc, build_m8_3d_vertex_dxbc,

@@ -381,9 +381,12 @@ pub(super) enum RegionEdge {
     },
 }
 
+const MAX_CFG_REGION_DEPTH: usize = 128;
+
 struct RegionBuilder<'a> {
     analysis: &'a CfgAnalysis,
     blocks: &'a [Vec<IrInstruction>],
+    depth_exceeded: std::cell::Cell<bool>,
 }
 
 impl<'a> RegionBuilder<'a> {
@@ -608,11 +611,29 @@ impl<'a> RegionBuilder<'a> {
         active_loop: Option<usize>,
         enter_loop_header_body: bool,
     ) -> CfgRegion {
+        self.build_region_depth(entry, stop_bb, active_loop, enter_loop_header_body, 0)
+    }
+
+    fn build_region_depth(
+        &self,
+        entry: usize,
+        stop_bb: Option<usize>,
+        active_loop: Option<usize>,
+        enter_loop_header_body: bool,
+        depth: usize,
+    ) -> CfgRegion {
+        if depth >= MAX_CFG_REGION_DEPTH {
+            self.depth_exceeded.set(true);
+            return CfgRegion { nodes: Vec::new() };
+        }
         let mut nodes = Vec::new();
         let mut cur_opt = Some(entry);
         let mut first_iter = true;
 
         while let Some(cur) = cur_opt {
+            if self.depth_exceeded.get() {
+                break;
+            }
             if self.is_outside(cur, stop_bb, active_loop)
                 && !(first_iter && enter_loop_header_body && Some(cur) == active_loop)
             {
@@ -625,7 +646,8 @@ impl<'a> RegionBuilder<'a> {
                 && self.analysis.loops.contains_key(&cur)
                 && Some(cur) != active_loop
             {
-                let (loop_node, next_cur) = self.build_loop_node(cur, stop_bb, active_loop);
+                let (loop_node, next_cur) =
+                    self.build_loop_node(cur, stop_bb, active_loop, depth + 1);
                 nodes.push(loop_node);
                 cur_opt = next_cur;
                 continue;
@@ -679,6 +701,7 @@ impl<'a> RegionBuilder<'a> {
                             None,
                             stop_bb,
                             active_loop,
+                            depth + 1,
                         );
                         nodes.push(fwd);
                         cur_opt = next_cur;
@@ -734,10 +757,19 @@ impl<'a> RegionBuilder<'a> {
 
                             if !t_reaches_stop && f_in_region {
                                 let exit_arm = if t_in_region {
-                                    self.build_region(t, stop_bb, active_loop, false)
+                                    self.build_region_depth(
+                                        t,
+                                        stop_bb,
+                                        active_loop,
+                                        false,
+                                        depth + 1,
+                                    )
                                 } else {
-                                    let e =
-                                        self.classify_edge(cur, t, stop_bb, active_loop).unwrap();
+                                    let Some(e) = self.classify_edge(cur, t, stop_bb, active_loop)
+                                    else {
+                                        self.depth_exceeded.set(true);
+                                        break;
+                                    };
                                     CfgRegion {
                                         nodes: vec![CfgNode::Block {
                                             bb: usize::MAX,
@@ -760,10 +792,19 @@ impl<'a> RegionBuilder<'a> {
                             }
                             if !f_reaches_stop && t_in_region {
                                 let exit_arm = if f_in_region {
-                                    self.build_region(f, stop_bb, active_loop, false)
+                                    self.build_region_depth(
+                                        f,
+                                        stop_bb,
+                                        active_loop,
+                                        false,
+                                        depth + 1,
+                                    )
                                 } else {
-                                    let e =
-                                        self.classify_edge(cur, f, stop_bb, active_loop).unwrap();
+                                    let Some(e) = self.classify_edge(cur, f, stop_bb, active_loop)
+                                    else {
+                                        self.depth_exceeded.set(true);
+                                        break;
+                                    };
                                     CfgRegion {
                                         nodes: vec![CfgNode::Block {
                                             bb: usize::MAX,
@@ -808,8 +849,13 @@ impl<'a> RegionBuilder<'a> {
                                     direct_exit: Some(edge),
                                 }
                             } else {
-                                let reg =
-                                    self.build_region(target_bb, arm_stop, active_loop, false);
+                                let reg = self.build_region_depth(
+                                    target_bb,
+                                    arm_stop,
+                                    active_loop,
+                                    false,
+                                    depth + 1,
+                                );
                                 SelectionArm {
                                     from_bb: cur,
                                     entry_bb: target_bb,
@@ -837,6 +883,7 @@ impl<'a> RegionBuilder<'a> {
                             merge_bb,
                             stop_bb,
                             active_loop,
+                            depth + 1,
                         );
                         nodes.push(fwd);
                         cur_opt = next_cur;
@@ -919,8 +966,13 @@ impl<'a> RegionBuilder<'a> {
                                         direct_exit: Some(edge),
                                     }
                                 } else {
-                                    let reg =
-                                        self.build_region(target_bb, arm_stop, active_loop, false);
+                                    let reg = self.build_region_depth(
+                                        target_bb,
+                                        arm_stop,
+                                        active_loop,
+                                        false,
+                                        depth + 1,
+                                    );
                                     SelectionArm {
                                         from_bb: cur,
                                         entry_bb: target_bb,
@@ -955,6 +1007,7 @@ impl<'a> RegionBuilder<'a> {
                             merge_bb,
                             stop_bb,
                             active_loop,
+                            depth + 1,
                         );
                         nodes.push(fwd);
                         cur_opt = next_cur;
@@ -973,7 +1026,11 @@ impl<'a> RegionBuilder<'a> {
         CfgRegion { nodes }
     }
 
-    fn build_loop_core(&self, header: usize) -> (Option<HeaderLoopCond>, CfgRegion, Vec<usize>) {
+    fn build_loop_core(
+        &self,
+        header: usize,
+        depth: usize,
+    ) -> (Option<HeaderLoopCond>, CfgRegion, Vec<usize>) {
         let lp = &self.analysis.loops[&header];
         let header_exit_cond = match self.blocks[header].last() {
             Some(IrInstruction::CondBr {
@@ -1016,10 +1073,10 @@ impl<'a> RegionBuilder<'a> {
                     }],
                 }
             } else {
-                self.build_region(hcond.body_target, None, Some(header), false)
+                self.build_region_depth(hcond.body_target, None, Some(header), false, depth + 1)
             }
         } else {
-            self.build_region(header, None, Some(header), true)
+            self.build_region_depth(header, None, Some(header), true, depth + 1)
         };
 
         (header_exit_cond, body, lp.exits.clone())
@@ -1030,8 +1087,9 @@ impl<'a> RegionBuilder<'a> {
         header: usize,
         stop_bb: Option<usize>,
         active_loop: Option<usize>,
+        depth: usize,
     ) -> (CfgNode, Option<usize>) {
-        let (header_exit_cond, body, exits) = self.build_loop_core(header);
+        let (header_exit_cond, body, exits) = self.build_loop_core(header, depth);
 
         let (post_exit, next_cur) = if exits.is_empty() {
             (LoopPostExit::Return, None)
@@ -1055,11 +1113,9 @@ impl<'a> RegionBuilder<'a> {
             if all_outside {
                 let edges = exits
                     .iter()
-                    .map(|&e| {
-                        let edge = self
-                            .classify_edge(usize::MAX, e, stop_bb, active_loop)
-                            .unwrap();
-                        (e, edge)
+                    .filter_map(|&e| {
+                        let edge = self.classify_edge(usize::MAX, e, stop_bb, active_loop)?;
+                        Some((e, edge))
                     })
                     .collect();
                 (LoopPostExit::MultiToExits(edges), None)
@@ -1071,7 +1127,8 @@ impl<'a> RegionBuilder<'a> {
                     .collect();
                 let (topo, sub_set) = self.collect_sub_dag(&in_seeds, stop_bb, active_loop, None);
                 let merge_bb = self.find_common_post_dom(&in_seeds, &topo, &sub_set, active_loop);
-                let dag_items = self.collect_forward_items(&topo, merge_bb, stop_bb, active_loop);
+                let dag_items =
+                    self.collect_forward_items(&topo, merge_bb, stop_bb, active_loop, depth + 1);
                 let after_end = if let Some(m) = merge_bb {
                     RegionEdge::FallthroughToNext {
                         from_bb: usize::MAX,
@@ -1189,7 +1246,12 @@ impl<'a> RegionBuilder<'a> {
         merge_bb: Option<usize>,
         stop_bb: Option<usize>,
         active_loop: Option<usize>,
+        depth: usize,
     ) -> Vec<ForwardItem> {
+        if depth >= MAX_CFG_REGION_DEPTH {
+            self.depth_exceeded.set(true);
+            return Vec::new();
+        }
         // Keep only blocks in `topo` that appear before `merge_bb` (cannot be dominated by `merge_bb`).
         let mut item_bbs: Vec<usize> = Vec::new();
         for &bb in topo {
@@ -1226,7 +1288,7 @@ impl<'a> RegionBuilder<'a> {
         let mut items = Vec::with_capacity(item_bbs.len());
         for &bb in &item_bbs {
             if self.analysis.loops.contains_key(&bb) && Some(bb) != active_loop {
-                let (hcond, body, exits) = self.build_loop_core(bb);
+                let (hcond, body, exits) = self.build_loop_core(bb, depth + 1);
                 let exit_targets = exits
                     .iter()
                     .map(|&e| (e, map_target(usize::MAX, e)))
@@ -1274,6 +1336,7 @@ impl<'a> RegionBuilder<'a> {
         items
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_forward_dag(
         &self,
         entry: usize,
@@ -1282,9 +1345,10 @@ impl<'a> RegionBuilder<'a> {
         merge_bb: Option<usize>,
         stop_bb: Option<usize>,
         active_loop: Option<usize>,
+        depth: usize,
     ) -> (CfgNode, Option<usize>) {
         let _ = sub_set;
-        let items = self.collect_forward_items(topo, merge_bb, stop_bb, active_loop);
+        let items = self.collect_forward_items(topo, merge_bb, stop_bb, active_loop, depth);
         let after_end = if let Some(m) = merge_bb {
             RegionEdge::FallthroughToNext {
                 from_bb: entry,
@@ -1637,8 +1701,12 @@ impl<'a> DxilSpirvCtx<'a> {
         let builder = RegionBuilder {
             analysis: &analysis,
             blocks,
+            depth_exceeded: std::cell::Cell::new(false),
         };
         let root = builder.build_region(0, None, None, false);
+        if builder.depth_exceeded.get() {
+            return Ok(false);
+        }
 
         let mut collector = SpillCollector::new(blocks, phi_stores);
         let mut init_dom = BTreeSet::new();

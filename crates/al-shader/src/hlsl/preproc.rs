@@ -132,15 +132,46 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
+const MAX_MACRO_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PP_EXPR_DEPTH: usize = 64;
+
 fn expand_macros(
     text: &str,
     macros: &BTreeMap<String, MacroDef>,
     disabled: &BTreeSet<String>,
     handle_defined: bool,
-) -> String {
+) -> Result<String, &'static str> {
+    let mut budget = MAX_MACRO_OUTPUT_BYTES;
+    expand_macros_inner(text, macros, disabled, handle_defined, 0, &mut budget)
+}
+
+fn expand_macros_inner(
+    text: &str,
+    macros: &BTreeMap<String, MacroDef>,
+    disabled: &BTreeSet<String>,
+    handle_defined: bool,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<String, &'static str> {
+    if depth > MAX_MACRO_EXPANSION_DEPTH {
+        return Err("macro expansion nesting depth exceeded safety limit");
+    }
+    if text.len() > *budget {
+        return Err("macro expansion output exceeded safety limit");
+    }
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(MAX_MACRO_OUTPUT_BYTES));
     let mut i = 0usize;
+    let push_str_checked =
+        |out: &mut String, s: &str, budget: &mut usize| -> Result<(), &'static str> {
+            if s.len() > *budget {
+                return Err("macro expansion output exceeded safety limit");
+            }
+            *budget -= s.len();
+            out.push_str(s);
+            Ok(())
+        };
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' {
@@ -157,7 +188,7 @@ fn expand_macros(
                 }
                 i += 1;
             }
-            out.push_str(&text[start..i]);
+            push_str_checked(&mut out, &text[start..i], budget)?;
             continue;
         }
         if is_ident_start(b) {
@@ -210,9 +241,15 @@ fn expand_macros(
                         MacroDef::Object(body) => {
                             let mut next_disabled = disabled.clone();
                             next_disabled.insert(ident.to_owned());
-                            let expanded =
-                                expand_macros(body, macros, &next_disabled, handle_defined);
-                            out.push_str(&expanded);
+                            let expanded = expand_macros_inner(
+                                body,
+                                macros,
+                                &next_disabled,
+                                handle_defined,
+                                depth + 1,
+                                budget,
+                            )?;
+                            push_str_checked(&mut out, &expanded, budget)?;
                             continue;
                         }
                         MacroDef::Function { params, body } => {
@@ -227,21 +264,30 @@ fn expand_macros(
                                     // Spec: C99 §6.10.3.1 / HLSL — macro-expand each argument
                                     // before substitution without disabling the outer macro, so
                                     // nested calls like `MAX(a, MAX(b, c))` expand cleanly.
-                                    let expanded_args: Vec<String> = args
-                                        .iter()
-                                        .map(|a| expand_macros(a, macros, disabled, handle_defined))
-                                        .collect();
+                                    let mut expanded_args = Vec::with_capacity(args.len());
+                                    for a in &args {
+                                        expanded_args.push(expand_macros_inner(
+                                            a,
+                                            macros,
+                                            disabled,
+                                            handle_defined,
+                                            depth + 1,
+                                            budget,
+                                        )?);
+                                    }
                                     let substituted =
-                                        substitute_fn_macro(params, body, &expanded_args);
+                                        substitute_fn_macro(params, body, &expanded_args, *budget)?;
                                     let mut next_disabled = disabled.clone();
                                     next_disabled.insert(ident.to_owned());
-                                    let expanded = expand_macros(
+                                    let expanded = expand_macros_inner(
                                         &substituted,
                                         macros,
                                         &next_disabled,
                                         handle_defined,
-                                    );
-                                    out.push_str(&expanded);
+                                        depth + 1,
+                                        budget,
+                                    )?;
+                                    push_str_checked(&mut out, &expanded, budget)?;
                                     i = after_paren;
                                     continue;
                                 }
@@ -250,13 +296,17 @@ fn expand_macros(
                     }
                 }
             }
-            out.push_str(ident);
+            push_str_checked(&mut out, ident, budget)?;
             continue;
         }
+        if *budget == 0 {
+            return Err("macro expansion output exceeded safety limit");
+        }
+        *budget -= 1;
         out.push(b as char);
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 fn parse_macro_call_args(text: &str, start: usize) -> Option<(Vec<String>, usize)> {
@@ -304,14 +354,19 @@ fn parse_macro_call_args(text: &str, start: usize) -> Option<(Vec<String>, usize
     None
 }
 
-fn substitute_fn_macro(params: &[String], body: &str, args: &[String]) -> String {
+fn substitute_fn_macro(
+    params: &[String],
+    body: &str,
+    args: &[String],
+    max_bytes: usize,
+) -> Result<String, &'static str> {
     let mut param_map = BTreeMap::new();
     for (idx, name) in params.iter().enumerate() {
         let val = args.get(idx).map(String::as_str).unwrap_or("");
         param_map.insert(name.as_str(), val);
     }
     let bytes = body.as_bytes();
-    let mut out = String::with_capacity(body.len());
+    let mut out = String::with_capacity(body.len().min(max_bytes));
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'"' {
@@ -328,6 +383,9 @@ fn substitute_fn_macro(params: &[String], body: &str, args: &[String]) -> String
                 }
                 i += 1;
             }
+            if out.len().saturating_add(i - start) > max_bytes {
+                return Err("macro expansion output exceeded safety limit");
+            }
             out.push_str(&body[start..i]);
             continue;
         }
@@ -338,17 +396,20 @@ fn substitute_fn_macro(params: &[String], body: &str, args: &[String]) -> String
                 i += 1;
             }
             let ident = &body[start..i];
-            if let Some(&arg_val) = param_map.get(ident) {
-                out.push_str(arg_val);
-            } else {
-                out.push_str(ident);
+            let chunk = param_map.get(ident).copied().unwrap_or(ident);
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err("macro expansion output exceeded safety limit");
             }
+            out.push_str(chunk);
             continue;
+        }
+        if out.len() >= max_bytes {
+            return Err("macro expansion output exceeded safety limit");
         }
         out.push(bytes[i] as char);
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +508,7 @@ fn tokenize_pp_expr(s: &str) -> Vec<PpTok> {
 struct PpExprParser<'a> {
     toks: &'a [PpTok],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> PpExprParser<'a> {
@@ -455,8 +517,12 @@ impl<'a> PpExprParser<'a> {
     }
 
     fn eval_ternary(&mut self) -> i64 {
+        if self.depth >= MAX_PP_EXPR_DEPTH {
+            return 0;
+        }
+        self.depth += 1;
         let cond = self.eval_or();
-        if self.peek() == Some(&PpTok::Question) {
+        let res = if self.peek() == Some(&PpTok::Question) {
             self.pos += 1;
             let t = self.eval_ternary();
             if self.peek() == Some(&PpTok::Colon) {
@@ -470,7 +536,9 @@ impl<'a> PpExprParser<'a> {
             }
         } else {
             cond
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn eval_or(&mut self) -> i64 {
@@ -627,7 +695,11 @@ impl<'a> PpExprParser<'a> {
     }
 
     fn eval_unary(&mut self) -> i64 {
-        match self.peek() {
+        if self.depth >= MAX_PP_EXPR_DEPTH {
+            return 0;
+        }
+        self.depth += 1;
+        let res = match self.peek() {
             Some(&PpTok::Op("!")) => {
                 self.pos += 1;
                 i64::from(self.eval_unary() == 0)
@@ -645,7 +717,9 @@ impl<'a> PpExprParser<'a> {
                 self.eval_unary()
             }
             _ => self.eval_primary(),
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn eval_primary(&mut self) -> i64 {
@@ -675,14 +749,15 @@ impl<'a> PpExprParser<'a> {
     }
 }
 
-fn eval_pp_if_expr(expr: &str, macros: &BTreeMap<String, MacroDef>) -> bool {
-    let expanded = expand_macros(expr, macros, &BTreeSet::new(), true);
+fn eval_pp_if_expr(expr: &str, macros: &BTreeMap<String, MacroDef>) -> Result<bool, &'static str> {
+    let expanded = expand_macros(expr, macros, &BTreeSet::new(), true)?;
     let toks = tokenize_pp_expr(&expanded);
     let mut p = PpExprParser {
         toks: &toks,
         pos: 0,
+        depth: 0,
     };
-    p.eval_ternary() != 0
+    Ok(p.eval_ternary() != 0)
 }
 
 fn parse_define_directive(rest: &str) -> Option<(String, MacroDef)> {
@@ -783,7 +858,13 @@ pub(crate) fn preprocess(
                     });
                 }
                 "if" => {
-                    let cond = parent_active && eval_pp_if_expr(rest, &macros);
+                    let cond = if parent_active {
+                        eval_pp_if_expr(rest, &macros).map_err(|msg| {
+                            HlslCompileError::new(source_name, line_no, 1, "X3000", msg)
+                        })?
+                    } else {
+                        false
+                    };
                     cond_stack.push(CondFrame {
                         parent_active,
                         active: cond,
@@ -810,8 +891,13 @@ pub(crate) fn preprocess(
                             "#elif after #else",
                         ));
                     }
-                    let take =
-                        top.parent_active && !top.any_taken && eval_pp_if_expr(rest, &macros);
+                    let take = if top.parent_active && !top.any_taken {
+                        eval_pp_if_expr(rest, &macros).map_err(|msg| {
+                            HlslCompileError::new(source_name, line_no, 1, "X3000", msg)
+                        })?
+                    } else {
+                        false
+                    };
                     top.active = take;
                     top.any_taken |= take;
                 }
@@ -892,7 +978,8 @@ pub(crate) fn preprocess(
         }
 
         if parent_active {
-            let expanded = expand_macros(line_str, &macros, &BTreeSet::new(), false);
+            let expanded = expand_macros(line_str, &macros, &BTreeSet::new(), false)
+                .map_err(|msg| HlslCompileError::new(source_name, line_no, 1, "X3000", msg))?;
             out.push_str(&expanded);
         }
         out.push('\n');

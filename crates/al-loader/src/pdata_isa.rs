@@ -744,6 +744,9 @@ fn align_up_16_checked(v: u32) -> Option<u32> {
 }
 
 fn find_nearby_slack_7b(mapped: &[u8], site_rva: u32, site_len: u8) -> Option<u32> {
+    if mapped.len() < 7 {
+        return None;
+    }
     let site_next = i64::from(site_rva) + 2;
     let site_end = i64::from(site_rva) + i64::from(site_len);
     let min_cand = (site_next - 128).max(0) as usize;
@@ -1051,6 +1054,9 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
             };
             match modrm {
                 0xFA => {
+                    if pos + 1 > 15 {
+                        return fallback_1(bytes);
+                    }
                     return DecodedInsn {
                         len: (pos + 1) as u8,
                         amd_isa: Some(AmdIsaDetail::Monitorx {
@@ -1060,6 +1066,9 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
                     };
                 }
                 0xFB => {
+                    if pos + 1 > 15 {
+                        return fallback_1(bytes);
+                    }
                     return DecodedInsn {
                         len: (pos + 1) as u8,
                         amd_isa: Some(AmdIsaDetail::Mwaitx),
@@ -1067,6 +1076,9 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
                     };
                 }
                 0xFC => {
+                    if pos + 1 > 15 {
+                        return fallback_1(bytes);
+                    }
                     return DecodedInsn {
                         len: (pos + 1) as u8,
                         amd_isa: Some(AmdIsaDetail::Clzero {
@@ -1089,6 +1101,9 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
             let rm_field = modrm & 7;
             if mod_bits == 0b11 && !has_f2 && has_66 && reg_field == 0 {
                 // 66 [REX] 0F 78 /0 ib ib -> EXTRQ xmm1, imm8, imm8
+                if pos + 3 > 15 {
+                    return fallback_1(bytes);
+                }
                 if let (Some(&ib_len), Some(&ib_idx)) = (bytes.get(pos + 1), bytes.get(pos + 2)) {
                     let xmm_dst = rm_field | if rex_b { 8 } else { 0 };
                     return DecodedInsn {
@@ -1105,6 +1120,9 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
             }
             if mod_bits == 0b11 && has_f2 {
                 // F2 [REX] 0F 78 /r ib ib -> INSERTQ xmm1, xmm2, imm8, imm8
+                if pos + 3 > 15 {
+                    return fallback_1(bytes);
+                }
                 if let (Some(&ib_len), Some(&ib_idx)) = (bytes.get(pos + 1), bytes.get(pos + 2)) {
                     let xmm_dst = reg_field | if rex_r { 8 } else { 0 };
                     let xmm_src = rm_field | if rex_b { 8 } else { 0 };
@@ -1132,6 +1150,9 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
             let reg_field = (modrm >> 3) & 7;
             let rm_field = modrm & 7;
             if mod_bits == 0b11 && !has_f2 && has_66 {
+                if pos + 1 > 15 {
+                    return fallback_1(bytes);
+                }
                 let xmm_dst = reg_field | if rex_r { 8 } else { 0 };
                 let xmm_ctrl = rm_field | if rex_b { 8 } else { 0 };
                 return DecodedInsn {
@@ -1141,6 +1162,9 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
                 };
             }
             if mod_bits == 0b11 && has_f2 {
+                if pos + 1 > 15 {
+                    return fallback_1(bytes);
+                }
                 let xmm_dst = reg_field | if rex_r { 8 } else { 0 };
                 let xmm_src_ctrl = rm_field | if rex_b { 8 } else { 0 };
                 return DecodedInsn {

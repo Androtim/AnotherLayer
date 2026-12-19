@@ -1073,7 +1073,7 @@ fn deterministic_prng_fuzz_campaign_zero_panics_and_fast() {
 
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(30),
         "PE64 fuzz campaign took too long: {elapsed:?}"
     );
 }

@@ -363,6 +363,12 @@ fn parse_delay_imports_with_backing(
                     "delay-import descriptor byte offset overflow",
                 )
             })?;
+        if (byte_off as usize) >= dir_size {
+            return Err(AlError::parse(
+                "pe64::delay_imports",
+                "delay-import descriptor table reached directory size without terminator",
+            ));
+        }
         let desc_rva = dir.virtual_address.checked_add(byte_off).ok_or_else(|| {
             AlError::parse(
                 "pe64::delay_imports",

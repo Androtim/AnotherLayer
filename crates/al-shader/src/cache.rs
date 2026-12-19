@@ -105,6 +105,11 @@ pub struct LocalShaderCache {
     write_lock: Mutex<()>,
 }
 
+/// Maximum on-disk `ALSC` cache entry size accepted before loading into memory (64 MiB).
+pub const MAX_ALSC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum decompressed `ALZ1` / `ALSC` SPIR-V payload size accepted (64 MiB).
+pub const MAX_ALZ1_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
 impl LocalShaderCache {
     /// Opens or creates a local on-disk shader cache rooted at `cache_dir`.
     pub fn new(cache_dir: impl AsRef<Path>) -> Result<Self, AlError> {
@@ -608,6 +613,14 @@ impl LocalShaderCache {
         entry_path: &Path,
         expected_key: &[u8; 32],
     ) -> Result<VerifiedAlscEntry, String> {
+        let meta = fs::metadata(entry_path).map_err(|e| format!("metadata error: {e}"))?;
+        if meta.len() > MAX_ALSC_FILE_BYTES {
+            return Err(format!(
+                "cache entry size {} exceeds {} byte safety cap",
+                meta.len(),
+                MAX_ALSC_FILE_BYTES
+            ));
+        }
         let bytes = fs::read(entry_path).map_err(|e| format!("read error: {e}"))?;
         if bytes.len() < HEADER_BYTES + TRAILER_BYTES + 1 {
             return Err(format!("truncated cache entry ({} bytes)", bytes.len()));
@@ -638,6 +651,11 @@ impl LocalShaderCache {
             .ok_or_else(|| "cache word_count overflow".to_owned())?;
         if raw_spirv_bytes < 20 {
             return Err("cached SPIR-V header shorter than 5 words".to_owned());
+        }
+        if raw_spirv_bytes > MAX_ALZ1_DECOMPRESSED_BYTES {
+            return Err(format!(
+                "cached SPIR-V size {raw_spirv_bytes} exceeds {MAX_ALZ1_DECOMPRESSED_BYTES} byte safety cap"
+            ));
         }
 
         let expected_len = HEADER_BYTES
@@ -993,6 +1011,11 @@ pub fn compress_lz_bytes(input: &[u8]) -> Vec<u8> {
 /// Decompresses an `ALZ1` byte stream produced by [`compress_lz_bytes`], strictly validating
 /// offsets, bounds, and exact `expected_len`.
 pub fn decompress_lz_bytes(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    if expected_len > MAX_ALZ1_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "ALZ1 expected length {expected_len} exceeds {MAX_ALZ1_DECOMPRESSED_BYTES} byte safety cap"
+        ));
+    }
     // Each 3-byte match token expands to at most 131 bytes, so cap pre-allocation
     // against malformed or huge `expected_len` values.
     let initial_cap = expected_len
@@ -1005,21 +1028,27 @@ pub fn decompress_lz_bytes(compressed: &[u8], expected_len: usize) -> Result<Vec
         i += 1;
         if tag < 0x80 {
             let lit_len = usize::from(tag) + 1;
-            if i + lit_len > compressed.len() {
+            let lit_end = i
+                .checked_add(lit_len)
+                .ok_or_else(|| "ALZ1 literal offset overflow".to_owned())?;
+            if lit_end > compressed.len() {
                 return Err("ALZ1 truncated literal run".to_owned());
             }
             if lit_len > expected_len - out.len() {
                 return Err("ALZ1 decompressed literal exceeds expected length".to_owned());
             }
-            out.extend_from_slice(&compressed[i..i + lit_len]);
-            i += lit_len;
+            out.extend_from_slice(&compressed[i..lit_end]);
+            i = lit_end;
         } else {
-            if i + 2 > compressed.len() {
+            let off_end = i
+                .checked_add(2)
+                .ok_or_else(|| "ALZ1 match offset overflow".to_owned())?;
+            if off_end > compressed.len() {
                 return Err("ALZ1 truncated match offset".to_owned());
             }
             let match_len = usize::from(tag & 0x7F) + 4;
             let offset = usize::from(u16::from_le_bytes([compressed[i], compressed[i + 1]]));
-            i += 2;
+            i = off_end;
             if offset == 0 || offset > out.len() {
                 return Err(format!(
                     "ALZ1 invalid match offset {offset} at out_len={}",

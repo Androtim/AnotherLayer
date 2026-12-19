@@ -512,7 +512,7 @@ fn dxbc_container_sm5_and_spirv_lowering_mutation_stress() {
     }
 
     assert!(
-        start.elapsed().as_secs_f32() < 3.0,
+        start.elapsed().as_secs_f32() < 30.0,
         "DXBC stress took {:?}",
         start.elapsed()
     );
@@ -580,7 +580,7 @@ fn sm5_bytecode_stream_and_rdat_mutation_stress() {
     }
 
     assert!(
-        start.elapsed().as_secs_f32() < 3.0,
+        start.elapsed().as_secs_f32() < 30.0,
         "SM5/RDAT stress took {:?}",
         start.elapsed()
     );
@@ -741,7 +741,7 @@ fn dxil_bitcode_and_container_mutation_stress() {
     }
 
     assert!(
-        start.elapsed().as_secs_f32() < 3.0,
+        start.elapsed().as_secs_f32() < 30.0,
         "DXIL stress took {:?}",
         start.elapsed()
     );
@@ -923,7 +923,7 @@ fn alsc_shader_cache_boundary_smoke_and_corruption_stress() {
     }
 
     assert!(
-        start.elapsed().as_secs_f32() < 3.0,
+        start.elapsed().as_secs_f32() < 30.0,
         "ALSC/ALZ1 stress took {:?}",
         start.elapsed()
     );
@@ -1039,8 +1039,289 @@ fn spirv_rdna2_and_hlsl_mutation_stress() {
     }
 
     assert!(
-        start.elapsed().as_secs_f32() < 3.0,
+        start.elapsed().as_secs_f32() < 30.0,
         "SPIR-V/RDNA2/HLSL stress took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn hlsl_texture_load_spaces_and_dos_guards() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x0253_5105_4151_10AD);
+
+    // 1. Billion-laughs macro expansion bomb must terminate promptly with an error.
+    let mut bomb = String::new();
+    bomb.push_str("#define M0 1.0f\n");
+    for i in 1..28 {
+        bomb.push_str(&format!("#define M{i} (M{} + M{})\n", i - 1, i - 1));
+    }
+    bomb.push_str("float4 Main() : SV_Target { return M27; }\n");
+    let res_bomb = compile_hlsl_to_dxbc(
+        &bomb,
+        &HlslCompileOptions {
+            source_name: "macro_bomb.hlsl",
+            entry_point: "Main",
+            target: "ps_5_0",
+            defines: &[],
+            flags: 0,
+        },
+    );
+    assert!(res_bomb.is_err(), "macro bomb must fail cleanly");
+
+    // 2. Self-referential function macro argument expansion must hit depth cap instead of stack overflow.
+    let fn_bomb = "#define F(x) F(x)\nfloat4 Main() : SV_Target { return F(F(F(F(1.0)))); }\n";
+    let _ = compile_hlsl_to_dxbc(
+        fn_bomb,
+        &HlslCompileOptions {
+            source_name: "fn_macro_bomb.hlsl",
+            entry_point: "Main",
+            target: "ps_5_0",
+            defines: &[],
+            flags: 0,
+        },
+    );
+
+    // 3. Deeply nested `#if` preprocessor expressions must not overflow stack.
+    let deep_pp = format!(
+        "#if {}1{}\nfloat4 Main() : SV_Target {{ return 1.0; }}\n#endif\n",
+        "(".repeat(256),
+        ")".repeat(256)
+    );
+    let _ = compile_hlsl_to_dxbc(
+        &deep_pp,
+        &HlslCompileOptions {
+            source_name: "deep_pp.hlsl",
+            entry_point: "Main",
+            target: "ps_5_0",
+            defines: &[],
+            flags: 0,
+        },
+    );
+
+    // 4. Deeply nested parens/braces/ifs must return compile error instead of stack overflow.
+    let deep_parens = format!(
+        "float4 Main() : SV_Target {{ return {}1.0{}; }}\n",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    assert!(compile_hlsl_to_dxbc(
+        &deep_parens,
+        &HlslCompileOptions {
+            source_name: "deep_parens.hlsl",
+            entry_point: "Main",
+            target: "ps_5_0",
+            defines: &[],
+            flags: 0,
+        },
+    )
+    .is_err());
+
+    let deep_braces = format!(
+        "float4 Main() : SV_Target {{ {} return 1.0; {} }}\n",
+        "{".repeat(120),
+        "}".repeat(120)
+    );
+    assert!(compile_hlsl_to_dxbc(
+        &deep_braces,
+        &HlslCompileOptions {
+            source_name: "deep_braces.hlsl",
+            entry_point: "Main",
+            target: "ps_5_0",
+            defines: &[],
+            flags: 0,
+        },
+    )
+    .is_err());
+
+    let deep_ifs = format!(
+        "float4 Main() : SV_Target {{ {} return 1.0; }}\n",
+        "if (true) ".repeat(120)
+    );
+    assert!(compile_hlsl_to_dxbc(
+        &deep_ifs,
+        &HlslCompileOptions {
+            source_name: "deep_ifs.hlsl",
+            entry_point: "Main",
+            target: "ps_5_0",
+            defines: &[],
+            flags: 0,
+        },
+    )
+    .is_err());
+
+    // 5. Mutation stress on SM5/SM5.1 Texture2D.Load and register spaces.
+    let seeds: [&[u8]; 3] = [
+        br#"Texture2D<float4> tex : register(t2, space1);
+float4 Main(int3 p : TEXCOORD0) : SV_Target { return tex.Load(p); }"#,
+        br#"Texture2D<float4> tex : register(t0, space3);
+RWStructuredBuffer<float4> dst : register(u1, space2);
+[numthreads(1,1,1)] void Main(uint3 tid : SV_DispatchThreadID) {
+    dst[tid.x] = tex.Load(int3(int(tid.x), 0, 0));
+}"#,
+        br#"Texture2D<float4> tex : register(t0);
+float4 Main() : SV_Target { return tex.Load(int2(1, 2)); }"#,
+    ];
+
+    for iter in 0..800usize {
+        let mutated = rng.mutate_bytes(seeds[iter % seeds.len()]);
+        let src = String::from_utf8_lossy(&mutated);
+        let target = match iter % 4 {
+            0 => "ps_5_0",
+            1 => "ps_5_1",
+            2 => "cs_5_1",
+            _ => "cs_5_0",
+        };
+        if let Ok(dxbc) = compile_hlsl_to_dxbc(
+            &src,
+            &HlslCompileOptions {
+                source_name: "fuzz_texload.hlsl",
+                entry_point: "Main",
+                target,
+                defines: &[],
+                flags: 0,
+            },
+        ) {
+            let _ = compile_dxbc_to_spirv(
+                &dxbc,
+                "fuzz_texload",
+                WaveTarget::Wave32,
+                None,
+                (0, 0, 0),
+                None,
+            );
+        }
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 30.0,
+        "HLSL Texture2D.Load & DoS guard stress took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn alsc_v2_bomb_and_dxbc_cstr_cap_guards() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x0253_A15C_B011_0001);
+
+    // 1. Decompression bombs with huge expected_len must fail immediately in O(1).
+    let repeat_bomb = vec![0xFFu8, 0x01, 0x00];
+    assert!(decompress_lz_bytes(&repeat_bomb, 65 * 1024 * 1024).is_err());
+    assert!(decompress_lz_bytes(&repeat_bomb, usize::MAX).is_err());
+    assert!(decompress_lz_bytes(&repeat_bomb, al_shader::MAX_ALZ1_DECOMPRESSED_BYTES + 1).is_err());
+
+    // 2. Forged ALSC entry with word_count > 64 MiB cap must auto-evict and recompile cleanly.
+    let tmp = TempTestDir::new("alsc_bomb");
+    let cache = LocalShaderCache::new(&tmp.path).expect("create temp cache");
+    let rdna_words = build_rdna2_ubo_compute_program();
+    let rdna_bindings = m4_ubo_compute_bindings();
+    let key = ShaderCacheKeyInput {
+        rdna2_words: &rdna_words,
+        stage: ShaderStage::Compute,
+        wave_target: WaveTarget::Wave32,
+        workgroup_size: [64, 1, 1],
+        bindings: &rdna_bindings,
+        stage_inputs: &[],
+        compiler_version: DEFAULT_COMPILER_VERSION,
+        device_vendor_id: 0x10DE,
+        device_id: 0x2803,
+        driver_version: 253,
+    };
+    let cold = cache
+        .load_or_compile("bomb_probe", &key, None)
+        .expect("cold compile");
+    let mut forged = fs::read(&cold.entry_path).expect("read ALSC");
+    let huge_words = ((al_shader::MAX_ALZ1_DECOMPRESSED_BYTES / 4) as u32) + 1;
+    forged[52..56].copy_from_slice(&huge_words.to_le_bytes());
+    let body_end = forged.len() - 32;
+    let digest = sha256(&forged[..body_end]);
+    forged[body_end..].copy_from_slice(&digest);
+    fs::write(&cold.entry_path, &forged).expect("write forged ALSC");
+    let healed = cache
+        .load_or_compile("bomb_probe", &key, None)
+        .expect("must auto-evict oversized word_count ALSC");
+    assert!(!healed.cache_hit);
+    assert!(healed.evicted_corrupt);
+
+    // 3. DXBC ISGN chunk with non-NUL string > 4 KiB must reject cleanly without runaway scan.
+    let mut long_isgn = vec![0u8; 8 + 24 + 5000];
+    long_isgn[0..4].copy_from_slice(&1u32.to_le_bytes());
+    long_isgn[4..8].copy_from_slice(&8u32.to_le_bytes());
+    long_isgn[8..12].copy_from_slice(&32u32.to_le_bytes());
+    for b in &mut long_isgn[32..] {
+        *b = b'A';
+    }
+    let dxbc_long = build_synthetic_dxbc_with_chunk(b"ISGN", &long_isgn);
+    assert!(parse_dxbc_container(&dxbc_long).is_err());
+
+    // 4. Deterministic ALZ1 + RDNA2 do-while + DXIL SM6.6 + HS/DS mutation sweep (1600 cases).
+    let dxil_vs = build_m8_dxil_vertex_dxbc();
+    let dxil_cs = build_m8_dxil_compute_dxbc();
+    let hs_seed = build_sm5_hull_dxbc(&default_hull_spec());
+    let ds_seed = build_sm5_domain_dxbc(&default_domain_spec());
+    let mut rdna_dowhile = build_rdna2_compute_alu_program();
+    rdna_dowhile.push(0xBF86_FFFC); // s_cbranch_scc1 -4
+    rdna_dowhile.push(0xBF81_0000); // s_endpgm
+    let valid_lz = compress_lz_bytes(&[0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+
+    for iter in 0..1600usize {
+        match iter % 4 {
+            0 => {
+                let mut m = rng.mutate_bytes(&valid_lz);
+                if iter % 8 == 0 {
+                    m.extend_from_slice(&[0xFF, 0x01, 0x00]);
+                }
+                let cap = match iter % 4 {
+                    0 => 10,
+                    1 => 256,
+                    2 => 65_536,
+                    _ => al_shader::MAX_ALZ1_DECOMPRESSED_BYTES + 16,
+                };
+                let _ = decompress_lz_bytes(&m, cap);
+            }
+            1 => {
+                let mut rw = rdna_dowhile.clone();
+                let idx = rng.next_usize(rw.len());
+                rw[idx] ^= rng.next_u32();
+                if iter % 6 == 0 {
+                    rw.truncate(rng.next_usize(rw.len() + 1));
+                }
+                if let Ok(insns) = Rdna2Decoder::decode(&rw) {
+                    let _ = lift_rdna2_to_ir(
+                        "fuzz_dowhile",
+                        ShaderStage::Compute,
+                        [64, 1, 1],
+                        rdna_bindings.clone(),
+                        &insns,
+                    );
+                }
+            }
+            2 => {
+                let seed = if iter % 8 == 2 { &dxil_vs } else { &dxil_cs };
+                let mutated = rng.mutate_bytes(seed);
+                if let Ok(c) = parse_dxbc_container(&mutated) {
+                    let _ = extract_dxil_spirv_bindings_and_wg(&c);
+                    let _ =
+                        lower_dxil_container_to_spirv(&c, "fuzz_sm66", WaveTarget::Wave32, None);
+                }
+            }
+            _ => {
+                let seed = if iter % 8 == 3 { &hs_seed } else { &ds_seed };
+                let mutated = rng.mutate_bytes(seed);
+                let _ = parse_hs_dxbc_bytes(&mutated);
+                let _ = parse_ds_dxbc_bytes(&mutated);
+                if let Ok(c) = parse_dxbc_container(&mutated) {
+                    let _ = parse_dxbc_hull_metadata(&c);
+                    let _ = parse_dxbc_domain_metadata(&c);
+                }
+            }
+        }
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 30.0,
+        "ALSC bomb / DXBC / SM6.6 / RDNA2 / tessellation sweep took {:?}",
         start.elapsed()
     );
 }

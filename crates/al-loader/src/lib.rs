@@ -75,6 +75,11 @@ pub const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
 pub const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
 pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
 
+/// Section header characteristic: section is executable (`IMAGE_SCN_MEM_EXECUTE`).
+pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+/// Section header characteristic: section is writable (`IMAGE_SCN_MEM_WRITE`).
+pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
 /// OptionalHeader `DllCharacteristics`: image can be relocated at load time (ASLR).
 pub const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
 /// OptionalHeader `DllCharacteristics`: image is compatible with NX / Data Execution Prevention.
@@ -157,6 +162,13 @@ impl SectionHeader {
     #[must_use]
     pub fn mapped_span(&self) -> u32 {
         self.virtual_size.max(self.size_of_raw_data)
+    }
+
+    /// Returns `true` when the section requests both writable and executable memory (W^X violation).
+    #[must_use]
+    pub const fn is_writable_and_executable(&self) -> bool {
+        (self.characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE))
+            == (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)
     }
 
     /// Translates an RVA within this section to a raw file offset if backed by file bytes.
@@ -422,6 +434,41 @@ impl Pe64Image {
         (self.optional.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0
     }
 
+    /// Returns all section headers marked both writable and executable (W^X violation).
+    #[must_use]
+    pub fn writable_executable_sections(&self) -> Vec<&SectionHeader> {
+        self.sections
+            .iter()
+            .filter(|s| s.is_writable_and_executable())
+            .collect()
+    }
+
+    /// Returns pairs of sections whose non-empty virtual spans overlap.
+    #[must_use]
+    pub fn overlapping_sections(&self) -> Vec<(&SectionHeader, &SectionHeader)> {
+        let mut overlaps = Vec::new();
+        for (i, a) in self.sections.iter().enumerate() {
+            let a_span = u64::from(a.mapped_span());
+            if a_span == 0 {
+                continue;
+            }
+            let a_start = u64::from(a.virtual_address);
+            let a_end = a_start.saturating_add(a_span);
+            for b in &self.sections[i + 1..] {
+                let b_span = u64::from(b.mapped_span());
+                if b_span == 0 {
+                    continue;
+                }
+                let b_start = u64::from(b.virtual_address);
+                let b_end = b_start.saturating_add(b_span);
+                if a_start < b_end && b_start < a_end {
+                    overlaps.push((a, b));
+                }
+            }
+        }
+        overlaps
+    }
+
     /// Resolves every eager and delay-loaded import DLL name through the API-Set schema.
     #[must_use]
     pub fn canonical_import_modules(&self) -> Vec<(String, String, bool)> {
@@ -509,6 +556,25 @@ impl Pe64Image {
                 ));
             }
             copy_plans.push((raw_start..raw_end, va_start..va_end));
+        }
+
+        // Reject overlapping virtual destination ranges (matches Windows MmCreateSection behavior).
+        let mut sorted_va_ranges: Vec<(usize, usize)> = copy_plans
+            .iter()
+            .map(|(_, dst)| (dst.start, dst.end))
+            .filter(|(start, end)| start < end)
+            .collect();
+        sorted_va_ranges.sort_unstable();
+        for pair in sorted_va_ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(AlError::parse(
+                    "pe64",
+                    format!(
+                        "overlapping mapped section ranges [0x{:x}..0x{:x}) and [0x{:x}..0x{:x})",
+                        pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                    ),
+                ));
+            }
         }
 
         let mut mapped = vec![0u8; image_len];
@@ -693,7 +759,15 @@ pub(crate) fn parse_thunk_table64(
             let ordinal = (entry & 0xFFFF) as u16;
             symbols.push(ImportSymbol::ByOrdinal(ordinal));
         } else {
-            let hint_name_rva = u32::try_from(entry & 0x7FFF_FFFF)
+            // Spec: PE32+ Import Lookup Table entries without bit 63 set store a 31-bit RVA
+            // in bits [30:0]; bits [62:31] must be zero.
+            if (entry & !0x7FFF_FFFF) != 0 {
+                return Err(AlError::parse(
+                    "pe64",
+                    format!("import hint/name entry 0x{entry:016x} has non-zero reserved bits"),
+                ));
+            }
+            let hint_name_rva = u32::try_from(entry)
                 .map_err(|_| AlError::parse("pe64", "import hint/name RVA exceeds 32-bit range"))?;
             let hint_name_off = rva_to_offset(sections, hint_name_rva).ok_or_else(|| {
                 AlError::parse(

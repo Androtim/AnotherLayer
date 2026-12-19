@@ -360,6 +360,8 @@ fn split_semantic(raw: &str) -> Semantic {
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+
 struct Parser<'a> {
     source_name: &'a str,
     toks: Vec<Token>,
@@ -367,9 +369,25 @@ struct Parser<'a> {
     struct_names: BTreeSet<String>,
     typedefs: BTreeMap<String, Ty>,
     default_row_major: bool,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn enter_depth(&mut self, span: Span) -> Result<(), HlslCompileError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(self.err(
+                span,
+                "X3000",
+                format!("HLSL nesting depth exceeds maximum limit ({MAX_PARSE_DEPTH})"),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn cur(&self) -> &Token {
         self.toks
             .get(self.pos)
@@ -875,12 +893,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_stmts(&mut self) -> Result<Vec<Stmt>, HlslCompileError> {
-        let mut stmts = Vec::new();
-        while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
-            stmts.push(self.parse_stmt()?);
-        }
-        self.expect(&TokKind::RBrace, "`}`")?;
-        Ok(stmts)
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        let res = (|| {
+            let mut stmts = Vec::new();
+            while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
+                stmts.push(self.parse_stmt()?);
+            }
+            self.expect(&TokKind::RBrace, "`}`")?;
+            Ok(stmts)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn looks_like_var_decl(&self) -> bool {
@@ -946,22 +970,35 @@ impl<'a> Parser<'a> {
     fn parse_var_init_expr(&mut self) -> Result<Expr, HlslCompileError> {
         if matches!(self.cur().kind, TokKind::LBrace) {
             let span = self.cur().span;
+            self.enter_depth(span)?;
             self.pos += 1;
-            let mut elems = Vec::new();
-            while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
-                elems.push(self.parse_var_init_expr()?);
-                if !self.eat(&TokKind::Comma) {
-                    break;
+            let res = (|| {
+                let mut elems = Vec::new();
+                while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
+                    elems.push(self.parse_var_init_expr()?);
+                    if !self.eat(&TokKind::Comma) {
+                        break;
+                    }
                 }
-            }
-            self.expect(&TokKind::RBrace, "`}`")?;
-            Ok(Expr::new(ExprKind::InitList(elems), span))
+                self.expect(&TokKind::RBrace, "`}`")?;
+                Ok(Expr::new(ExprKind::InitList(elems), span))
+            })();
+            self.leave_depth();
+            res
         } else {
             self.parse_expr()
         }
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, HlslCompileError> {
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        let res = self.parse_stmt_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, HlslCompileError> {
         if self.eat(&TokKind::Semi) {
             return Ok(Stmt::Empty);
         }
@@ -1148,7 +1185,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, HlslCompileError> {
-        self.parse_assign()
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        let res = self.parse_assign();
+        self.leave_depth();
+        res
     }
 
     fn parse_assign(&mut self) -> Result<Expr, HlslCompileError> {
@@ -1388,8 +1429,11 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if let Some(op) = op {
+            self.enter_depth(span)?;
             self.pos += 1;
-            let inner = self.parse_unary()?;
+            let res = self.parse_unary();
+            self.leave_depth();
+            let inner = res?;
             return Ok(Expr::new(ExprKind::Unary(op, Box::new(inner)), span));
         }
         self.parse_postfix()
@@ -1529,6 +1573,7 @@ pub(crate) fn parse_hlsl(
         struct_names: BTreeSet::new(),
         typedefs: BTreeMap::new(),
         default_row_major,
+        depth: 0,
     };
     p.parse_translation_unit()
 }

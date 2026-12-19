@@ -7,6 +7,7 @@ use std::time::Instant;
 
 const RELOC_BLOCK_HEADER_SIZE: usize = 8;
 const MAX_RELOC_BLOCKS: usize = 65_536;
+const MAX_RELOC_ENTRIES: usize = 1_048_576;
 
 /// Base relocation type codes defined in Microsoft PE/COFF `.reloc` blocks.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#base-relocation-types
@@ -121,7 +122,10 @@ pub fn parse_base_relocations(
         if cursor >= dir_end {
             break;
         }
-        if cursor + RELOC_BLOCK_HEADER_SIZE > dir_end {
+        let hdr_end = cursor
+            .checked_add(RELOC_BLOCK_HEADER_SIZE)
+            .ok_or_else(|| AlError::parse("pe64::reloc", "relocation block header overflow"))?;
+        if hdr_end > dir_end {
             return Err(AlError::parse(
                 "pe64::reloc",
                 "truncated IMAGE_BASE_RELOCATION block header",
@@ -151,6 +155,12 @@ pub fn parse_base_relocations(
         }
 
         let entry_count = (block_bytes - RELOC_BLOCK_HEADER_SIZE) / 2;
+        if total_entries.saturating_add(entry_count) > MAX_RELOC_ENTRIES {
+            return Err(AlError::parse(
+                "pe64::reloc",
+                format!("base relocation table exceeded {MAX_RELOC_ENTRIES} entry safety limit"),
+            ));
+        }
         let mut entries = Vec::with_capacity(entry_count);
         let mut idx = 0usize;
         while idx < entry_count {

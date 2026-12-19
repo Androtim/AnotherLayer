@@ -771,6 +771,12 @@ pub fn parse_forwarder_string(raw: &str) -> Result<(String, ForwardedSymbol), Al
     if raw.is_empty() {
         return Err(AlError::parse("pe64::exports", "empty forwarder string"));
     }
+    if raw.len() > MAX_EXPORT_NAME_BYTES {
+        return Err(AlError::parse(
+            "pe64::exports",
+            format!("forwarder string exceeds maximum length of {MAX_EXPORT_NAME_BYTES} bytes"),
+        ));
+    }
     let Some((dll, sym)) = raw.rsplit_once('.') else {
         return Err(AlError::parse(
             "pe64::exports",
@@ -1014,7 +1020,10 @@ fn parse_export_directory_with_backing(
             ExportTarget::LocalRva(func_rva)
         };
 
-        let mut names = std::mem::take(&mut slot_names[eat_idx]);
+        let mut names = slot_names
+            .get_mut(eat_idx)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let primary_name = if names.is_empty() {
             None
         } else {

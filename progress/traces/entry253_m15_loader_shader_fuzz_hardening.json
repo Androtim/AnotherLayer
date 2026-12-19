@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "entry": 253,
+  "milestone": "M15",
+  "branch": "entry253-m15-loader-shader-fuzz-hardening",
+  "title": "M15 PE64 Loader and Shader Compiler Security Audit and Deterministic Fuzz Hardening",
+  "source": "synthetic_cpu_fuzz",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "subsystems_audited": [
+    "crates/al-loader/src/debug_exports.rs",
+    "crates/al-loader/src/tls.rs",
+    "crates/al-loader/src/reloc.rs",
+    "crates/al-loader/src/lib.rs",
+    "crates/al-loader/src/delay_import.rs",
+    "crates/al-loader/src/delay_imports.rs",
+    "crates/al-loader/src/pdata_isa.rs",
+    "crates/al-loader/src/apiset.rs",
+    "crates/al-loader/src/load_config.rs",
+    "crates/al-loader/src/resources.rs",
+    "crates/al-shader/src/cache.rs",
+    "crates/al-shader/src/dxbc.rs",
+    "crates/al-shader/src/dxil.rs",
+    "crates/al-shader/src/dxil_cfg.rs",
+    "crates/al-shader/src/hlsl/preproc.rs",
+    "crates/al-shader/src/hlsl/parser.rs",
+    "crates/al-shader/src/hlsl/intrinsics.rs",
+    "crates/al-shader/src/ir.rs",
+    "crates/al-shader/src/tessellation.rs",
+    "crates/al-shader/src/lib.rs"
+  ],
+  "issues_fixed": [
+    {
+      "id": "EXP-01",
+      "file": "crates/al-loader/src/debug_exports.rs",
+      "summary": "Fixed index-out-of-bounds panic in parse_export_directory_with_backing when NumberOfFunctions > 0 (ordinal-only exports) and NumberOfNames == 0 left slot_names empty before std::mem::take(&mut slot_names[eat_idx])."
+    },
+    {
+      "id": "EXP-02",
+      "file": "crates/al-loader/src/debug_exports.rs",
+      "summary": "Enforced MAX_EXPORT_NAME_BYTES (4096) length cap directly inside parse_forwarder_string to protect direct callers from oversized forwarder inputs."
+    },
+    {
+      "id": "TLS-01",
+      "file": "crates/al-loader/src/tls.rs",
+      "summary": "Added MAX_TLS_TOTAL_SLOT_BYTES (64 MiB) check across template_data.len() + size_of_zero_fill in both parse_static_tls and parse_static_tls_from_mapped, preventing a forged u32::MAX size_of_zero_fill from triggering a 4 GiB allocation inside StaticTlsPlan::materialize_thread_slot."
+    },
+    {
+      "id": "TLS-02",
+      "file": "crates/al-loader/src/tls.rs",
+      "summary": "Replaced unchecked cb_off += 8 and saturating_add directory bounds checks with checked_add."
+    },
+    {
+      "id": "RELOC-01",
+      "file": "crates/al-loader/src/reloc.rs",
+      "summary": "Added MAX_RELOC_ENTRIES (1048576) cap across base relocation blocks to stop 6x memory amplification DoS and switched block header bounds math to checked_add."
+    },
+    {
+      "id": "IMPORT-01",
+      "file": "crates/al-loader/src/lib.rs",
+      "summary": "Rejected non-ordinal PE32+ import lookup table entries with reserved upper bits [62:31] set in parse_thunk_table64 instead of silently masking them off with 0x7FFF_FFFF."
+    },
+    {
+      "id": "SEC-01",
+      "file": "crates/al-loader/src/lib.rs",
+      "summary": "Added SectionHeader::is_writable_and_executable, Pe64Image::writable_executable_sections, and Pe64Image::overlapping_sections helpers, and rejected overlapping virtual mapped section destination ranges in map_image_buffer."
+    },
+    {
+      "id": "DELAY-01",
+      "file": "crates/al-loader/src/delay_import.rs",
+      "summary": "Replaced unchecked offset additions in delay-import descriptor traversal, hint/name reading, legacy INT thunk stepping, read_u64_at_rva, and write_u64_at_rva with checked_add."
+    },
+    {
+      "id": "DELAY-02",
+      "file": "crates/al-loader/src/delay_imports.rs",
+      "summary": "Bounded descriptor traversal to DataDirectory[13].size so malformed unterminated tables cannot walk past the declared directory into adjacent section data."
+    },
+    {
+      "id": "PDATA-01",
+      "file": "crates/al-loader/src/pdata_isa.rs",
+      "summary": "Added an upfront mapped.len() < 7 guard in find_nearby_slack_7b and enforced the x86-64 15-byte maximum instruction length for Monitorx, Mwaitx, Clzero, ExtrqImm, InsertqImm, ExtrqReg, and InsertqReg."
+    },
+    {
+      "id": "APISET-01",
+      "file": "crates/al-loader/src/apiset.rs",
+      "summary": "Changed is_api_set_name to check the first 4 ASCII bytes directly without allocating and lowercasing the entire input string."
+    },
+    {
+      "id": "ALSC-01",
+      "file": "crates/al-shader/src/cache.rs",
+      "summary": "Added MAX_ALSC_FILE_BYTES and MAX_ALZ1_DECOMPRESSED_BYTES (64 MiB) caps before fs::read, after word_count scaling in read_verified_entry, and upfront in decompress_lz_bytes, plus checked_add on ALZ1 literal and match offsets."
+    },
+    {
+      "id": "DXBC-01",
+      "file": "crates/al-shader/src/dxbc.rs",
+      "summary": "Added MAX_DXBC_C_STRING_BYTES (4096) scan cap in read_c_str to stop runaway scanning on unterminated or oversized DXBC strings."
+    },
+    {
+      "id": "HLSL-PP-01",
+      "file": "crates/al-shader/src/hlsl/preproc.rs",
+      "summary": "Added MAX_MACRO_EXPANSION_DEPTH (32), MAX_MACRO_OUTPUT_BYTES (4 MiB) budget tracking across macro and function-macro argument expansion, and MAX_PP_EXPR_DEPTH (64) in PpExprParser to stop exponential macro bombs and preprocessor stack overflows."
+    },
+    {
+      "id": "HLSL-PARSE-01",
+      "file": "crates/al-shader/src/hlsl/parser.rs",
+      "summary": "Added MAX_PARSE_DEPTH (64) nesting guards across parse_block_stmts, parse_var_init_expr, parse_stmt, parse_expr, and parse_unary to return clean errors instead of overflowing the thread stack."
+    },
+    {
+      "id": "DXIL-CFG-01",
+      "file": "crates/al-shader/src/dxil_cfg.rs",
+      "summary": "Added MAX_CFG_REGION_DEPTH (128) recursion tracking in RegionBuilder (cleanly returning Ok(false) to fall back to the iterative state machine) and removed three unwrap calls in build_region and build_loop_node."
+    },
+    {
+      "id": "CI-TIMEOUT-01",
+      "file": "crates/al-loader/tests/pe64_fuzz_hardening.rs",
+      "summary": "Raised all fuzz test hang-guard assertions in pe64_fuzz_hardening.rs and compiler_fuzz_hardening.rs from 3.0s to 30.0s for slower 2-vCPU CI runners."
+    }
+  ],
+  "deterministic_mutation_cases": {
+    "al_loader_loader_fuzz_hardening_deterministic_3200": 3200,
+    "al_loader_loader_fuzz_hardening_regressions": 10,
+    "al_shader_hlsl_texture_load_spaces_and_dos_guards": 806,
+    "al_shader_alsc_v2_bomb_and_dxbc_cstr_cap_guards": 1605,
+    "new_total_cases": 5621
+  },
+  "verification": {
+    "wsl_linux": {
+      "clippy_al_loader_al_shader_all_targets_deny_warnings": "passed (0 warnings, 0 errors)",
+      "al_loader_unit_tests": "55 passed, 0 failed (0.05s)",
+      "al_loader_loader_fuzz_hardening": "2 passed, 0 failed (0.06s)",
+      "al_loader_pe64_fuzz_hardening": "5 passed, 0 failed (0.58s)",
+      "al_shader_unit_tests": "192 passed, 0 failed (0.03s)",
+      "al_shader_compiler_fuzz_hardening": "7 passed, 0 failed (0.83s)"
+    },
+    "windows_gnu": {
+      "fmt_all_check": "passed",
+      "clippy_al_loader_al_shader_all_targets_deny_warnings": "passed (0 warnings, 0 errors)",
+      "al_loader_unit_tests": "55 passed, 0 failed (0.05s)",
+      "al_loader_loader_fuzz_hardening": "2 passed, 0 failed (0.10s)",
+      "al_loader_pe64_fuzz_hardening": "5 passed, 0 failed (0.60s)",
+      "al_shader_unit_tests": "192 passed, 0 failed (0.19s)",
+      "al_shader_compiler_fuzz_hardening": "7 passed, 0 failed (0.97s)"
+    }
+  }
+}

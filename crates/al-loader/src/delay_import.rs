@@ -164,7 +164,14 @@ pub fn parse_delay_imports(
             symbols,
         });
 
-        desc_off += DELAY_IMPORT_DESCRIPTOR_SIZE;
+        desc_off = desc_off
+            .checked_add(DELAY_IMPORT_DESCRIPTOR_SIZE)
+            .ok_or_else(|| {
+                AlError::parse(
+                    "pe64.delay_import",
+                    "delay-import descriptor offset overflow",
+                )
+            })?;
     }
 
     if !terminated {
@@ -224,10 +231,18 @@ fn parse_delay_int_table64(
                 )
             })?;
             let hint = crate::read_u16(bytes, hint_name_off)?;
-            let name = read_c_string(bytes, hint_name_off + 2)?;
+            let name_off = hint_name_off.checked_add(2).ok_or_else(|| {
+                AlError::parse(
+                    "pe64.delay_import",
+                    "delay-import hint/name offset overflow",
+                )
+            })?;
+            let name = read_c_string(bytes, name_off)?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
-        thunk_off += 8;
+        thunk_off = thunk_off.checked_add(8).ok_or_else(|| {
+            AlError::parse("pe64.delay_import", "delay-import thunk offset overflow")
+        })?;
     }
     if !terminated {
         return Err(AlError::parse(
@@ -365,7 +380,10 @@ fn field_to_rva(uses_rva: bool, raw_field: u32, preferred_image_base: u64) -> Re
 
 fn read_u64_at_rva(mapped_image: &[u8], rva: u32) -> Result<u64, AlError> {
     let off = rva as usize;
-    let slice = mapped_image.get(off..off + 8).ok_or_else(|| {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| AlError::parse("pe64.delay_import", "delay-import read RVA overflow"))?;
+    let slice = mapped_image.get(off..end).ok_or_else(|| {
         AlError::parse(
             "pe64.delay_import",
             format!("delay-import read RVA 0x{rva:08x} out of mapped image bounds"),
@@ -378,7 +396,10 @@ fn read_u64_at_rva(mapped_image: &[u8], rva: u32) -> Result<u64, AlError> {
 
 fn write_u64_at_rva(mapped_image: &mut [u8], rva: u32, value: u64) -> Result<(), AlError> {
     let off = rva as usize;
-    let slice = mapped_image.get_mut(off..off + 8).ok_or_else(|| {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| AlError::parse("pe64.delay_import", "delay-import write RVA overflow"))?;
+    let slice = mapped_image.get_mut(off..end).ok_or_else(|| {
         AlError::parse(
             "pe64.delay_import",
             format!("delay-import write RVA 0x{rva:08x} out of mapped image bounds"),
