@@ -1634,6 +1634,7 @@ mod tests {
 
     #[test]
     fn mutex_recursive_and_condvar_signal_roundtrip() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _g = ResetGuard;
         let mut mtx_buf = [0u8; 80];
         let mut cnd_buf = [0u8; 72];
@@ -1686,6 +1687,7 @@ mod tests {
 
     #[test]
     fn chrono_error_maps_and_locale_exports_work() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _g = ResetGuard;
         unsafe {
             assert!(hle_thrd_hardware_concurrency() >= 1);
