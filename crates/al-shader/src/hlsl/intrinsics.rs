@@ -3280,8 +3280,14 @@ pub(crate) fn eval_method_call(
                     ));
                 }
                 let location = l.eval_expr(&args[0])?;
-                let coord = l.cast_val(&location, &Ty::Vec(ScalarTy::Int, 3), span)?;
-                l.free_val(&location);
+                let int3 = Ty::Vec(ScalarTy::Int, 3);
+                let coord = if location.ty == int3 {
+                    location
+                } else {
+                    let converted = l.cast_val(&location, &int3, span)?;
+                    l.free_val(&location);
+                    converted
+                };
                 let dst = l.alloc_temp();
                 // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-load
                 // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld--sm4---asm-

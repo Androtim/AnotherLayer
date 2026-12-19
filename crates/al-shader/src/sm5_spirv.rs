@@ -6190,6 +6190,10 @@ mod tests {
                 "float4 main() : SV_Target { return tex.Load(int3(2, 0, 1)); }",
             ),
             (
+                "ps_5_0",
+                "float4 main() : SV_Target { return tex.Load(uint3(2u, 0u, 1u)); }",
+            ),
+            (
                 "cs_5_0",
                 "RWStructuredBuffer<uint> dst : register(u0);
                 [numthreads(1,1,1)] void main() { dst[0] = asuint(tex.Load(int3(2, 0, 1)).z); }",
