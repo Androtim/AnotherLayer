@@ -3026,4 +3026,12 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("oleaut32.dll", "DosDateTimeToVariantTime"),
     ("oleaut32.dll", "VariantTimeToDosDateTime"),
     ("oleaut32.dll", "CreateErrorInfo"),
+    // Entry #215: cli_batch21_ext (CLI Batch 21 -> 350+ live Linux tools)
+    ("ntdll.dll", "LdrFindEntryForAddress"),
+    ("ntdll.dll", "LdrRegisterDllNotification"),
+    ("kernel32.dll", "QueryFullProcessImageNameA"),
+    ("kernel32.dll", "ProcessIdToSessionId"),
+    ("ucrtbase.dll", "_wunlink"),
+    ("ucrtbase.dll", "wcschr"),
+    ("ucrtbase.dll", "_wutime64"),
 ];
