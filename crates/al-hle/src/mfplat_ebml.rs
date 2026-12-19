@@ -56,6 +56,27 @@ const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
 
+// Matroska / WebM Video Colour & HDR Metadata Elements (Matroska Spec §10.3.3.1).
+const ID_COLOUR: u32 = 0x55B0;
+const ID_COLOUR_MATRIX_COEFFICIENTS: u32 = 0x55B1;
+const ID_COLOUR_RANGE: u32 = 0x55B9;
+const ID_COLOUR_TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
+const ID_COLOUR_PRIMARIES: u32 = 0x55BB;
+const ID_COLOUR_MAX_CLL: u32 = 0x55BC;
+const ID_COLOUR_MAX_FALL: u32 = 0x55BD;
+
+const ID_MASTERING_METADATA: u32 = 0x55D0;
+const ID_MASTERING_PRIMARY_R_X: u32 = 0x55D1;
+const ID_MASTERING_PRIMARY_R_Y: u32 = 0x55D2;
+const ID_MASTERING_PRIMARY_G_X: u32 = 0x55D3;
+const ID_MASTERING_PRIMARY_G_Y: u32 = 0x55D4;
+const ID_MASTERING_PRIMARY_B_X: u32 = 0x55D5;
+const ID_MASTERING_PRIMARY_B_Y: u32 = 0x55D6;
+const ID_MASTERING_WHITE_POINT_X: u32 = 0x55D7;
+const ID_MASTERING_WHITE_POINT_Y: u32 = 0x55D8;
+const ID_MASTERING_LUMINANCE_MAX: u32 = 0x55D9;
+const ID_MASTERING_LUMINANCE_MIN: u32 = 0x55DA;
+
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 const ID_OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
@@ -125,6 +146,7 @@ pub enum EbmlStreamInfo {
         fps_num: u32,
         fps_den: u32,
         duration_100ns: u64,
+        colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
         samples: Vec<DemuxedSample>,
     },
     Audio {
@@ -212,6 +234,7 @@ impl EbmlStreamInfo {
                 height,
                 fps_num,
                 fps_den,
+                colorimetry,
                 ..
             } => {
                 let frame_size = (u64::from(*width) << 32) | u64::from(*height);
@@ -240,6 +263,12 @@ impl EbmlStreamInfo {
                 }
                 if !codec_private.is_empty() {
                     let hr = store.set_blob(MF_MT_USER_DATA, codec_private);
+                    if hr != S_OK {
+                        return hr;
+                    }
+                }
+                if let Some(c) = colorimetry {
+                    let hr = c.populate_media_type(store);
                     if hr != S_OK {
                         return hr;
                     }
@@ -479,6 +508,7 @@ struct RawTrackBuilder {
     codec_private: Vec<u8>,
     pixel_width: u32,
     pixel_height: u32,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
     sample_rate_hz: f64,
     channels: u16,
     bit_depth: u16,
@@ -497,6 +527,7 @@ impl Default for RawTrackBuilder {
             codec_private: Vec::new(),
             pixel_width: 0,
             pixel_height: 0,
+            colorimetry: None,
             sample_rate_hz: 8000.0,
             channels: 1,
             bit_depth: 0,
@@ -559,6 +590,207 @@ fn parse_segment_info(bytes: &[u8], start: usize, end: usize) -> Result<(u64, u6
     Ok((timestamp_scale, duration_100ns))
 }
 
+fn float_to_chroma_u16(val: f64) -> Option<u16> {
+    if !val.is_finite() || val < 0.0 || val > 1.31 {
+        return None;
+    }
+    Some((val * 50_000.0).round().clamp(0.0, f64::from(u16::MAX)) as u16)
+}
+
+fn float_to_lum_10000th(val: f64) -> Option<u32> {
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let scaled = (val * 10_000.0).round();
+    if !scaled.is_finite() {
+        return None;
+    }
+    Some(scaled.clamp(0.0, f64::from(u32::MAX)) as u32)
+}
+
+fn parse_mastering_metadata(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<crate::mfplat_h264::MasteringDisplayMetadata> {
+    let mut meta = crate::mfplat_h264::MasteringDisplayMetadata::default();
+    let mut found = false;
+    let mut pos = start;
+    while pos < end {
+        let Ok((id, p_start, p_end)) = next_known_element(bytes, pos, end) else {
+            break;
+        };
+        let slice = &bytes[p_start..p_end];
+        match id {
+            ID_MASTERING_PRIMARY_R_X => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.primary_r_x = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_PRIMARY_R_Y => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.primary_r_y = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_PRIMARY_G_X => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.primary_g_x = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_PRIMARY_G_Y => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.primary_g_y = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_PRIMARY_B_X => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.primary_b_x = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_PRIMARY_B_Y => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.primary_b_y = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_WHITE_POINT_X => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.white_point_x = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_WHITE_POINT_Y => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(c) = float_to_chroma_u16(v) {
+                        meta.white_point_y = c;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_LUMINANCE_MAX => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(l) = float_to_lum_10000th(v) {
+                        meta.max_luminance_10000th_nits = l;
+                        found = true;
+                    }
+                }
+            }
+            ID_MASTERING_LUMINANCE_MIN => {
+                if let Ok(v) = read_ebml_float(slice) {
+                    if let Some(l) = float_to_lum_10000th(v) {
+                        meta.min_luminance_10000th_nits = l;
+                        found = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = p_end;
+    }
+    if found {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+fn parse_video_colour(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<crate::mfplat_h264::VideoColorimetry> {
+    let mut color = crate::mfplat_h264::VideoColorimetry::default();
+    let mut found = false;
+    let mut pos = start;
+    while pos < end {
+        let Ok((id, p_start, p_end)) = next_known_element(bytes, pos, end) else {
+            break;
+        };
+        let slice = &bytes[p_start..p_end];
+        match id {
+            ID_COLOUR_MATRIX_COEFFICIENTS => {
+                if let Ok(v) = read_ebml_uint(slice) {
+                    color.matrix = v.min(255) as u8;
+                    found = true;
+                }
+            }
+            ID_COLOUR_RANGE => {
+                if let Ok(v) = read_ebml_uint(slice) {
+                    match v {
+                        1 => {
+                            color.full_range = false;
+                            color.range_specified = true;
+                            found = true;
+                        }
+                        2 => {
+                            color.full_range = true;
+                            color.range_specified = true;
+                            found = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ID_COLOUR_TRANSFER_CHARACTERISTICS => {
+                if let Ok(v) = read_ebml_uint(slice) {
+                    color.transfer = v.min(255) as u8;
+                    found = true;
+                }
+            }
+            ID_COLOUR_PRIMARIES => {
+                if let Ok(v) = read_ebml_uint(slice) {
+                    color.primaries = v.min(255) as u8;
+                    found = true;
+                }
+            }
+            ID_COLOUR_MAX_CLL => {
+                if let Ok(v) = read_ebml_uint(slice) {
+                    color.max_cll = v.min(u64::from(u16::MAX)) as u16;
+                    found = true;
+                }
+            }
+            ID_COLOUR_MAX_FALL => {
+                if let Ok(v) = read_ebml_uint(slice) {
+                    color.max_fall = v.min(u64::from(u16::MAX)) as u16;
+                    found = true;
+                }
+            }
+            ID_MASTERING_METADATA => {
+                if let Some(m) = parse_mastering_metadata(bytes, p_start, p_end) {
+                    color.mastering = Some(m);
+                    found = true;
+                }
+            }
+            _ => {}
+        }
+        pos = p_end;
+    }
+    if found {
+        Some(color)
+    } else {
+        None
+    }
+}
+
 fn parse_video_settings(
     bytes: &[u8],
     start: usize,
@@ -578,6 +810,14 @@ fn parse_video_settings(
                 let h = read_ebml_uint(&bytes[p_start..p_end])?;
                 track.pixel_height =
                     u32::try_from(h).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            }
+            ID_COLOUR => {
+                if let Some(c) = parse_video_colour(bytes, p_start, p_end) {
+                    track.colorimetry = Some(match track.colorimetry {
+                        Some(prev) => c.merge_fallback(prev),
+                        None => c,
+                    });
+                }
             }
             _ => {}
         }
@@ -1154,6 +1394,7 @@ fn finalize_track(
                 fps_num,
                 fps_den,
                 duration_100ns,
+                colorimetry: raw.colorimetry,
                 samples: raw.samples,
             })
         }
@@ -2201,5 +2442,147 @@ mod tests {
             }
             _ => panic!("expected audio stream"),
         }
+    }
+
+    #[test]
+    fn ebml_video_colour_and_mastering_metadata_and_fuzz_safety() {
+        let mut mastering = Vec::new();
+        mastering.extend_from_slice(&ebml_elem(ID_MASTERING_PRIMARY_R_X, &0.68f32.to_be_bytes()));
+        mastering.extend_from_slice(&ebml_elem(ID_MASTERING_PRIMARY_R_Y, &0.32f32.to_be_bytes()));
+        mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_PRIMARY_G_X,
+            &0.265f32.to_be_bytes(),
+        ));
+        mastering.extend_from_slice(&ebml_elem(ID_MASTERING_PRIMARY_G_Y, &0.69f32.to_be_bytes()));
+        mastering.extend_from_slice(&ebml_elem(ID_MASTERING_PRIMARY_B_X, &0.15f32.to_be_bytes()));
+        mastering.extend_from_slice(&ebml_elem(ID_MASTERING_PRIMARY_B_Y, &0.06f32.to_be_bytes()));
+        mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_WHITE_POINT_X,
+            &0.3127f32.to_be_bytes(),
+        ));
+        mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_WHITE_POINT_Y,
+            &0.329f32.to_be_bytes(),
+        ));
+        mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_LUMINANCE_MAX,
+            &1000.0f32.to_be_bytes(),
+        ));
+        mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_LUMINANCE_MIN,
+            &0.005f32.to_be_bytes(),
+        ));
+
+        let mut colour = Vec::new();
+        colour.extend_from_slice(&ebml_elem(ID_COLOUR_MATRIX_COEFFICIENTS, &[9]));
+        colour.extend_from_slice(&ebml_elem(ID_COLOUR_RANGE, &[1])); // broadcast / limited
+        colour.extend_from_slice(&ebml_elem(ID_COLOUR_TRANSFER_CHARACTERISTICS, &[16])); // PQ
+        colour.extend_from_slice(&ebml_elem(ID_COLOUR_PRIMARIES, &[9])); // BT.2020
+        colour.extend_from_slice(&ebml_elem(ID_COLOUR_MAX_CLL, &1000u16.to_be_bytes()));
+        colour.extend_from_slice(&ebml_elem(ID_COLOUR_MAX_FALL, &400u16.to_be_bytes()));
+        colour.extend_from_slice(&ebml_elem(ID_MASTERING_METADATA, &mastering));
+
+        let mut video = ebml_elem(ID_PIXEL_WIDTH, &[64]);
+        video.extend_from_slice(&ebml_elem(ID_PIXEL_HEIGHT, &[64]));
+        video.extend_from_slice(&ebml_elem(ID_COLOUR, &colour));
+
+        let mut entry = ebml_elem(ID_TRACK_NUMBER, &[1]);
+        entry.extend_from_slice(&ebml_elem(ID_TRACK_TYPE, &[1]));
+        entry.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"V_VP9"));
+        entry.extend_from_slice(&ebml_elem(ID_VIDEO, &video));
+
+        let mut ebml_hdr = ebml_uint(0x4286, 1);
+        ebml_hdr.extend_from_slice(&ebml_elem(0x4282, b"webm"));
+        let mut out = ebml_elem(ID_EBML, &ebml_hdr);
+        let info = ebml_elem(ID_TIMESTAMP_SCALE, &1_000_000u32.to_be_bytes());
+        let tracks = ebml_elem(ID_TRACK_ENTRY, &entry);
+        let mut c1 = ebml_elem(ID_CLUSTER_TIMESTAMP, &[0]);
+        c1.extend_from_slice(&simple_block(1, 0, true, b"\x82\x49\x83\x42"));
+        let mut seg = ebml_elem(ID_INFO, &info);
+        seg.extend_from_slice(&ebml_elem(ID_TRACKS, &tracks));
+        seg.extend_from_slice(&ebml_elem(ID_CLUSTER, &c1));
+        out.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg));
+
+        let parsed = parse_ebml(&out).expect("parse WebM with HDR Colour + MasteringMetadata");
+        let store = MfAttributesStore::new();
+        assert_eq!(parsed.streams[0].populate_media_type(&store), S_OK);
+        assert_eq!(
+            store
+                .get_u32(crate::mfplat_h264::MF_MT_VIDEO_PRIMARIES)
+                .unwrap(),
+            crate::mfplat_h264::MF_VIDEO_PRIMARIES_BT2020
+        );
+        assert_eq!(
+            store
+                .get_u32(crate::mfplat_h264::MF_MT_TRANSFER_FUNCTION)
+                .unwrap(),
+            crate::mfplat_h264::MF_VIDEO_TRANS_FUNC_2084
+        );
+        assert_eq!(
+            store.get_u32(crate::mfplat_h264::MF_MT_YUV_MATRIX).unwrap(),
+            crate::mfplat_h264::MF_VIDEO_TRANSFER_MATRIX_BT2020_10
+        );
+        assert_eq!(
+            store
+                .get_u32(crate::mfplat_h264::MF_MT_VIDEO_NOMINAL_RANGE)
+                .unwrap(),
+            crate::mfplat_h264::MF_NOMINAL_RANGE_WIDE
+        );
+        assert_eq!(
+            store
+                .get_u32(crate::mfplat_h264::MF_MT_MAX_LUMINANCE_LEVEL)
+                .unwrap(),
+            1000
+        );
+        assert_eq!(
+            store
+                .get_u32(crate::mfplat_h264::MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL)
+                .unwrap(),
+            400
+        );
+        assert_eq!(
+            store
+                .get_u32(crate::mfplat_h264::MF_MT_MAX_MASTERING_LUMINANCE)
+                .unwrap(),
+            1000
+        );
+        assert_eq!(
+            store
+                .get_u32(crate::mfplat_h264::MF_MT_MIN_MASTERING_LUMINANCE)
+                .unwrap(),
+            50
+        );
+        match &parsed.streams[0] {
+            EbmlStreamInfo::Video { colorimetry, .. } => {
+                let c = colorimetry.expect("colorimetry present");
+                let m = c.mastering.expect("mastering present");
+                assert_eq!(m.primary_r_x, 34000);
+                assert_eq!(m.primary_g_x, 13250);
+                assert_eq!(m.primary_b_x, 7500);
+                assert_eq!(m.white_point_x, 15635);
+            }
+            _ => panic!("expected video stream"),
+        }
+
+        // Malformed / NaN / Inf / truncated MasteringMetadata and Colour fuzz safety.
+        let mut bad_mastering = Vec::new();
+        bad_mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_PRIMARY_R_X,
+            &f32::NAN.to_be_bytes(),
+        ));
+        bad_mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_LUMINANCE_MAX,
+            &f32::INFINITY.to_be_bytes(),
+        ));
+        bad_mastering.extend_from_slice(&ebml_elem(
+            ID_MASTERING_LUMINANCE_MIN,
+            &(-5.0f32).to_be_bytes(),
+        ));
+        bad_mastering.push(0x55);
+        assert!(parse_mastering_metadata(&bad_mastering, 0, bad_mastering.len()).is_none());
+        let mut bad_colour = ebml_elem(ID_COLOUR_PRIMARIES, &[9, 9, 9, 9, 9, 9, 9, 9, 9]);
+        bad_colour.extend_from_slice(&ebml_elem(ID_MASTERING_METADATA, &bad_mastering));
+        bad_colour.extend_from_slice(&[0x55, 0xBA, 0x84, 0x01]); // truncated uint
+        let _ = parse_video_colour(&bad_colour, 0, bad_colour.len());
     }
 }

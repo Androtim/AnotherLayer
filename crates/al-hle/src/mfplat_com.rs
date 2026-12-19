@@ -2719,6 +2719,7 @@ struct HevcStreamState {
     native_subtype: Guid,
     config: Option<Result<crate::mfplat_h264::mfplat_hevc::HvccConfig, i32>>,
     raw_hvcc: Option<Vec<u8>>,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
     decoder: Option<crate::mfplat_h264::mfplat_hevc::HevcDecoder>,
     pending: std::collections::VecDeque<(Vec<u8>, i64, i64, bool)>,
     pts_pool: Vec<(i64, i64, bool)>,
@@ -2769,7 +2770,7 @@ impl HevcStreamState {
         fallback_dur: i64,
     ) -> Result<(), i32> {
         for frame in frames {
-            let encoded = frame.encode_as(fmt)?;
+            let encoded = frame.encode_as_with_colorimetry(fmt, self.colorimetry)?;
             let (pts, dur, is_key) = self.pop_min_pts(fallback_ts, fallback_dur);
             self.pending.push_back((encoded, pts, dur, is_key));
         }
@@ -2781,6 +2782,7 @@ impl HevcStreamState {
 struct Vp9StreamState {
     decoded_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
     raw_vpcc: Option<Vec<u8>>,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
     decoder: Option<crate::mfplat_ebml::mfplat_vp9::Vp9Decoder>,
     pending: std::collections::VecDeque<(Vec<u8>, i64, i64, bool)>,
 }
@@ -2808,7 +2810,7 @@ impl Vp9StreamState {
         is_key: bool,
     ) -> Result<(), i32> {
         for (i, frame) in frames.into_iter().enumerate() {
-            let encoded = frame.encode_as(fmt)?;
+            let encoded = frame.encode_as_with_colorimetry(fmt, self.colorimetry)?;
             self.pending.push_back((
                 encoded,
                 ts.saturating_add(dur.saturating_mul(i as i64)),
@@ -2824,6 +2826,7 @@ impl Vp9StreamState {
 struct Av1StreamState {
     decoded_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
     raw_av1c: Option<Vec<u8>>,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
     decoder: Option<crate::mfplat_ebml::mfplat_av1::Av1Decoder>,
     pending: std::collections::VecDeque<(Vec<u8>, i64, i64, bool)>,
 }
@@ -2851,7 +2854,7 @@ impl Av1StreamState {
         is_key: bool,
     ) -> Result<(), i32> {
         for (i, frame) in frames.into_iter().enumerate() {
-            let encoded = frame.encode_as(fmt)?;
+            let encoded = frame.encode_as_with_colorimetry(fmt, self.colorimetry)?;
             self.pending.push_back((
                 encoded,
                 ts.saturating_add(dur.saturating_mul(i as i64)),
@@ -2866,6 +2869,7 @@ impl Av1StreamState {
 #[derive(Debug)]
 struct H264StreamState {
     decoder: crate::mfplat_h264::H264Decoder,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
     pending: std::collections::VecDeque<(Vec<u8>, i64, i64, bool)>,
     pts_pool: Vec<(i64, i64, bool)>,
     flushed: bool,
@@ -2875,6 +2879,7 @@ impl H264StreamState {
     fn new(decoder: crate::mfplat_h264::H264Decoder) -> Self {
         Self {
             decoder,
+            colorimetry: None,
             pending: std::collections::VecDeque::new(),
             pts_pool: Vec::new(),
             flushed: false,
@@ -2915,7 +2920,7 @@ impl H264StreamState {
         fallback_ts: i64,
         fallback_dur: i64,
     ) -> Result<(), i32> {
-        let encoded = frame.encode_as(fmt)?;
+        let encoded = frame.encode_as_with_colorimetry(fmt, self.colorimetry)?;
         let (pts, dur, is_key) = self.pop_min_pts(fallback_ts, fallback_dur);
         self.pending.push_back((encoded, pts, dur, is_key));
         Ok(())
@@ -3435,10 +3440,12 @@ impl MfSourceReaderState {
             ParsedMediaSource::Mp4(mp4) => {
                 let mp4_aac_configs = crate::mfplat_aac::extract_mp4_aac_configs(&mp4.data);
                 let mp4_avcc_configs = crate::mfplat_h264::extract_mp4_avcc_configs(&mp4.data);
+                let mp4_colorimetry = crate::mfplat_h264::extract_mp4_video_colorimetry(&mp4.data);
                 mp4.streams
                     .iter()
                     .enumerate()
                     .map(|(idx, st)| {
+                        let stream_color = mp4_colorimetry.get(idx).copied().flatten();
                         let (aac_fmt, aac_config) = match *st {
                             crate::mfplat_demux::DemuxStreamInfo::Audio {
                                 subtype,
@@ -3484,6 +3491,7 @@ impl MfSourceReaderState {
                                     native_subtype: MF_VIDEO_FORMAT_HEVC,
                                     config,
                                     raw_hvcc: hvcc.clone(),
+                                    colorimetry: stream_color,
                                     decoder: None,
                                     pending: std::collections::VecDeque::new(),
                                     pts_pool: Vec::new(),
@@ -3499,6 +3507,7 @@ impl MfSourceReaderState {
                                 Some(Box::new(Av1StreamState {
                                     decoded_fmt: None,
                                     raw_av1c: av1c.clone(),
+                                    colorimetry: stream_color,
                                     decoder: None,
                                     pending: std::collections::VecDeque::new(),
                                 }))
@@ -3509,9 +3518,31 @@ impl MfSourceReaderState {
                             crate::mfplat_demux::DemuxStreamInfo::Video {
                                 subtype, vpcc, ..
                             } if *subtype == MF_VIDEO_FORMAT_VP90 => {
+                                let vpcc_color = vpcc
+                                    .as_deref()
+                                    .and_then(|raw| {
+                                        crate::mfplat_ebml::mfplat_vp9::parse_vpcc_config(raw).ok()
+                                    })
+                                    .map(|cfg| crate::mfplat_h264::VideoColorimetry {
+                                        primaries: cfg.color_primaries,
+                                        transfer: cfg.transfer_characteristics,
+                                        matrix: cfg.matrix_coefficients,
+                                        full_range: cfg.full_range,
+                                        range_specified: true,
+                                        max_cll: 0,
+                                        max_fall: 0,
+                                        mastering: None,
+                                    });
+                                let colorimetry = match (stream_color, vpcc_color) {
+                                    (Some(c), Some(v)) => Some(c.merge_fallback(v)),
+                                    (Some(c), None) => Some(c),
+                                    (None, Some(v)) if v.has_metadata() => Some(v),
+                                    _ => None,
+                                };
                                 Some(Box::new(Vp9StreamState {
                                     decoded_fmt: None,
                                     raw_vpcc: vpcc.clone(),
+                                    colorimetry,
                                     decoder: None,
                                     pending: std::collections::VecDeque::new(),
                                 }))
@@ -3567,6 +3598,7 @@ impl MfSourceReaderState {
                         crate::mfplat_ebml::EbmlStreamInfo::Video {
                             subtype,
                             codec_private,
+                            colorimetry,
                             ..
                         } if *subtype == MF_VIDEO_FORMAT_AV01 => Some(Box::new(Av1StreamState {
                             decoded_fmt: None,
@@ -3575,6 +3607,7 @@ impl MfSourceReaderState {
                             } else {
                                 Some(codec_private.clone())
                             },
+                            colorimetry: *colorimetry,
                             decoder: None,
                             pending: std::collections::VecDeque::new(),
                         })),
@@ -3584,17 +3617,43 @@ impl MfSourceReaderState {
                         crate::mfplat_ebml::EbmlStreamInfo::Video {
                             subtype,
                             codec_private,
+                            colorimetry,
                             ..
-                        } if *subtype == MF_VIDEO_FORMAT_VP90 => Some(Box::new(Vp9StreamState {
-                            decoded_fmt: None,
-                            raw_vpcc: if codec_private.is_empty() {
+                        } if *subtype == MF_VIDEO_FORMAT_VP90 => {
+                            let vpcc_color = if codec_private.is_empty() {
                                 None
                             } else {
-                                Some(codec_private.clone())
-                            },
-                            decoder: None,
-                            pending: std::collections::VecDeque::new(),
-                        })),
+                                crate::mfplat_ebml::mfplat_vp9::parse_vpcc_config(codec_private)
+                                    .ok()
+                                    .map(|cfg| crate::mfplat_h264::VideoColorimetry {
+                                        primaries: cfg.color_primaries,
+                                        transfer: cfg.transfer_characteristics,
+                                        matrix: cfg.matrix_coefficients,
+                                        full_range: cfg.full_range,
+                                        range_specified: true,
+                                        max_cll: 0,
+                                        max_fall: 0,
+                                        mastering: None,
+                                    })
+                            };
+                            let merged = match (*colorimetry, vpcc_color) {
+                                (Some(c), Some(v)) => Some(c.merge_fallback(v)),
+                                (Some(c), None) => Some(c),
+                                (None, Some(v)) if v.has_metadata() => Some(v),
+                                _ => None,
+                            };
+                            Some(Box::new(Vp9StreamState {
+                                decoded_fmt: None,
+                                raw_vpcc: if codec_private.is_empty() {
+                                    None
+                                } else {
+                                    Some(codec_private.clone())
+                                },
+                                colorimetry: merged,
+                                decoder: None,
+                                pending: std::collections::VecDeque::new(),
+                            }))
+                        }
                         _ => None,
                     },
                     opus_fmt: if st.subtype() == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS {
@@ -3988,23 +4047,33 @@ impl MfSourceReaderState {
                 .map(|c| c.raw.clone());
             let hevc_info = guard.streams[stream_idx].hevc.as_ref().map(|h| {
                 if use_current {
-                    (h.decoded_fmt, h.native_subtype, h.raw_hvcc.clone())
+                    (
+                        h.decoded_fmt,
+                        h.native_subtype,
+                        h.raw_hvcc.clone(),
+                        h.colorimetry,
+                    )
                 } else {
-                    (None, MF_VIDEO_FORMAT_HEVC, h.raw_hvcc.clone())
+                    (
+                        None,
+                        MF_VIDEO_FORMAT_HEVC,
+                        h.raw_hvcc.clone(),
+                        h.colorimetry,
+                    )
                 }
             });
             let av1_info = guard.streams[stream_idx].av1.as_ref().map(|a| {
                 if use_current {
-                    (a.decoded_fmt, a.raw_av1c.clone())
+                    (a.decoded_fmt, a.raw_av1c.clone(), a.colorimetry)
                 } else {
-                    (None, a.raw_av1c.clone())
+                    (None, a.raw_av1c.clone(), a.colorimetry)
                 }
             });
             let vp9_info = guard.streams[stream_idx].vp9.as_ref().map(|v| {
                 if use_current {
-                    (v.decoded_fmt, v.raw_vpcc.clone())
+                    (v.decoded_fmt, v.raw_vpcc.clone(), v.colorimetry)
                 } else {
-                    (None, v.raw_vpcc.clone())
+                    (None, v.raw_vpcc.clone(), v.colorimetry)
                 }
             });
             if use_current {
@@ -4088,7 +4157,7 @@ impl MfSourceReaderState {
                         } else {
                             crate::mfplat_h264::H264OutputFormat::NativeH264
                         };
-                        crate::mfplat_h264::populate_h264_output_media_type(
+                        let mut hr = crate::mfplat_h264::populate_h264_output_media_type(
                             &store,
                             width,
                             height,
@@ -4100,7 +4169,30 @@ impl MfSourceReaderState {
                             } else {
                                 None
                             },
-                        )
+                        );
+                        if hr == S_OK {
+                            if let Some(c) =
+                                crate::mfplat_h264::extract_mp4_video_colorimetry(&mp4.data)
+                                    .get(stream_idx)
+                                    .copied()
+                                    .flatten()
+                            {
+                                let out_c = if matches!(
+                                    fmt,
+                                    crate::mfplat_h264::H264OutputFormat::Rgb32
+                                        | crate::mfplat_h264::H264OutputFormat::Argb32
+                                ) && (c.is_hdr()
+                                    || c.is_bt2020_matrix()
+                                    || c.is_bt2020_primaries())
+                                {
+                                    crate::mfplat_h264::VideoColorimetry::sdr_bt709_full_range()
+                                } else {
+                                    c
+                                };
+                                hr = out_c.populate_media_type(&store);
+                            }
+                        }
+                        hr
                     }
                     crate::mfplat_demux::DemuxStreamInfo::Video {
                         subtype,
@@ -4110,12 +4202,30 @@ impl MfSourceReaderState {
                         fps_den,
                         ..
                     } if subtype == MF_VIDEO_FORMAT_HEVC => {
-                        let (decoded_fmt, native_sub, raw_hvcc) =
-                            hevc_media_info.unwrap_or((None, MF_VIDEO_FORMAT_HEVC, None));
+                        let (decoded_fmt, native_sub, raw_hvcc, colorimetry) =
+                            hevc_media_info.unwrap_or((None, MF_VIDEO_FORMAT_HEVC, None, None));
                         if let Some(fmt) = decoded_fmt {
-                            crate::mfplat_h264::populate_h264_output_media_type(
+                            let mut hr = crate::mfplat_h264::populate_h264_output_media_type(
                                 &store, width, height, fps_num, fps_den, fmt, None,
-                            )
+                            );
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    let out_c = if matches!(
+                                        fmt,
+                                        crate::mfplat_h264::H264OutputFormat::Rgb32
+                                            | crate::mfplat_h264::H264OutputFormat::Argb32
+                                    ) && (c.is_hdr()
+                                        || c.is_bt2020_matrix()
+                                        || c.is_bt2020_primaries())
+                                    {
+                                        crate::mfplat_h264::VideoColorimetry::sdr_bt709_full_range()
+                                    } else {
+                                        c
+                                    };
+                                    hr = out_c.populate_media_type(&store);
+                                }
+                            }
+                            hr
                         } else {
                             let mut hr = st.populate_media_type(&store);
                             if hr == S_OK && native_sub != MF_VIDEO_FORMAT_HEVC {
@@ -4126,6 +4236,11 @@ impl MfSourceReaderState {
                                     if !blob.is_empty() {
                                         hr = store.set_blob(MF_MT_USER_DATA, blob);
                                     }
+                                }
+                            }
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    hr = c.populate_media_type(&store);
                                 }
                             }
                             hr
@@ -4139,11 +4254,30 @@ impl MfSourceReaderState {
                         fps_den,
                         ..
                     } if subtype == MF_VIDEO_FORMAT_AV01 => {
-                        let (decoded_fmt, raw_av1c) = av1_media_info.unwrap_or((None, None));
+                        let (decoded_fmt, raw_av1c, colorimetry) =
+                            av1_media_info.unwrap_or((None, None, None));
                         if let Some(fmt) = decoded_fmt {
-                            crate::mfplat_h264::populate_h264_output_media_type(
+                            let mut hr = crate::mfplat_h264::populate_h264_output_media_type(
                                 &store, width, height, fps_num, fps_den, fmt, None,
-                            )
+                            );
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    let out_c = if matches!(
+                                        fmt,
+                                        crate::mfplat_h264::H264OutputFormat::Rgb32
+                                            | crate::mfplat_h264::H264OutputFormat::Argb32
+                                    ) && (c.is_hdr()
+                                        || c.is_bt2020_matrix()
+                                        || c.is_bt2020_primaries())
+                                    {
+                                        crate::mfplat_h264::VideoColorimetry::sdr_bt709_full_range()
+                                    } else {
+                                        c
+                                    };
+                                    hr = out_c.populate_media_type(&store);
+                                }
+                            }
+                            hr
                         } else {
                             let mut hr = st.populate_media_type(&store);
                             if hr == S_OK {
@@ -4151,6 +4285,11 @@ impl MfSourceReaderState {
                                     if !blob.is_empty() {
                                         hr = store.set_blob(MF_MT_USER_DATA, blob);
                                     }
+                                }
+                            }
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    hr = c.populate_media_type(&store);
                                 }
                             }
                             hr
@@ -4164,11 +4303,30 @@ impl MfSourceReaderState {
                         fps_den,
                         ..
                     } if subtype == MF_VIDEO_FORMAT_VP90 => {
-                        let (decoded_fmt, raw_vpcc) = vp9_media_info.unwrap_or((None, None));
+                        let (decoded_fmt, raw_vpcc, colorimetry) =
+                            vp9_media_info.unwrap_or((None, None, None));
                         if let Some(fmt) = decoded_fmt {
-                            crate::mfplat_h264::populate_h264_output_media_type(
+                            let mut hr = crate::mfplat_h264::populate_h264_output_media_type(
                                 &store, width, height, fps_num, fps_den, fmt, None,
-                            )
+                            );
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    let out_c = if matches!(
+                                        fmt,
+                                        crate::mfplat_h264::H264OutputFormat::Rgb32
+                                            | crate::mfplat_h264::H264OutputFormat::Argb32
+                                    ) && (c.is_hdr()
+                                        || c.is_bt2020_matrix()
+                                        || c.is_bt2020_primaries())
+                                    {
+                                        crate::mfplat_h264::VideoColorimetry::sdr_bt709_full_range()
+                                    } else {
+                                        c
+                                    };
+                                    hr = out_c.populate_media_type(&store);
+                                }
+                            }
+                            hr
                         } else {
                             let mut hr = st.populate_media_type(&store);
                             if hr == S_OK {
@@ -4176,6 +4334,11 @@ impl MfSourceReaderState {
                                     if !blob.is_empty() {
                                         hr = store.set_blob(MF_MT_USER_DATA, blob);
                                     }
+                                }
+                            }
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    hr = c.populate_media_type(&store);
                                 }
                             }
                             hr
@@ -4208,11 +4371,30 @@ impl MfSourceReaderState {
                         fps_den,
                         ..
                     } if *subtype == MF_VIDEO_FORMAT_AV01 => {
-                        let (decoded_fmt, raw_av1c) = av1_media_info.unwrap_or((None, None));
+                        let (decoded_fmt, raw_av1c, colorimetry) =
+                            av1_media_info.unwrap_or((None, None, None));
                         if let Some(fmt) = decoded_fmt {
-                            crate::mfplat_h264::populate_h264_output_media_type(
+                            let mut hr = crate::mfplat_h264::populate_h264_output_media_type(
                                 &store, *width, *height, *fps_num, *fps_den, fmt, None,
-                            )
+                            );
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    let out_c = if matches!(
+                                        fmt,
+                                        crate::mfplat_h264::H264OutputFormat::Rgb32
+                                            | crate::mfplat_h264::H264OutputFormat::Argb32
+                                    ) && (c.is_hdr()
+                                        || c.is_bt2020_matrix()
+                                        || c.is_bt2020_primaries())
+                                    {
+                                        crate::mfplat_h264::VideoColorimetry::sdr_bt709_full_range()
+                                    } else {
+                                        c
+                                    };
+                                    hr = out_c.populate_media_type(&store);
+                                }
+                            }
+                            hr
                         } else {
                             let mut hr = st.populate_media_type(&store);
                             if hr == S_OK {
@@ -4220,6 +4402,11 @@ impl MfSourceReaderState {
                                     if !blob.is_empty() {
                                         hr = store.set_blob(MF_MT_USER_DATA, blob);
                                     }
+                                }
+                            }
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    hr = c.populate_media_type(&store);
                                 }
                             }
                             hr
@@ -4233,11 +4420,30 @@ impl MfSourceReaderState {
                         fps_den,
                         ..
                     } if *subtype == MF_VIDEO_FORMAT_VP90 => {
-                        let (decoded_fmt, raw_vpcc) = vp9_media_info.unwrap_or((None, None));
+                        let (decoded_fmt, raw_vpcc, colorimetry) =
+                            vp9_media_info.unwrap_or((None, None, None));
                         if let Some(fmt) = decoded_fmt {
-                            crate::mfplat_h264::populate_h264_output_media_type(
+                            let mut hr = crate::mfplat_h264::populate_h264_output_media_type(
                                 &store, *width, *height, *fps_num, *fps_den, fmt, None,
-                            )
+                            );
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    let out_c = if matches!(
+                                        fmt,
+                                        crate::mfplat_h264::H264OutputFormat::Rgb32
+                                            | crate::mfplat_h264::H264OutputFormat::Argb32
+                                    ) && (c.is_hdr()
+                                        || c.is_bt2020_matrix()
+                                        || c.is_bt2020_primaries())
+                                    {
+                                        crate::mfplat_h264::VideoColorimetry::sdr_bt709_full_range()
+                                    } else {
+                                        c
+                                    };
+                                    hr = out_c.populate_media_type(&store);
+                                }
+                            }
+                            hr
                         } else {
                             let mut hr = st.populate_media_type(&store);
                             if hr == S_OK {
@@ -4245,6 +4451,11 @@ impl MfSourceReaderState {
                                     if !blob.is_empty() {
                                         hr = store.set_blob(MF_MT_USER_DATA, blob);
                                     }
+                                }
+                            }
+                            if hr == S_OK {
+                                if let Some(c) = colorimetry {
+                                    hr = c.populate_media_type(&store);
                                 }
                             }
                             hr
@@ -7600,7 +7811,13 @@ unsafe fn mf_sr_read_sample_impl(
                                         Ok(d) => d,
                                         Err(hr) => return hr,
                                     };
-                                *h264_slot = Some(H264StreamState::new(dec));
+                                let mut state = H264StreamState::new(dec);
+                                state.colorimetry =
+                                    crate::mfplat_h264::extract_mp4_video_colorimetry(&mp4.data)
+                                        .get(stream_idx)
+                                        .copied()
+                                        .flatten();
+                                *h264_slot = Some(state);
                             }
                             let st = h264_slot.as_mut().expect("initialized above");
                             st.pts_pool
@@ -14197,6 +14414,316 @@ mod tests {
             mf_release_impl(meta_unk);
             mf_release_impl(fake_dev2);
             mf_release_impl(fake_dev);
+        }
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn hdr10_hevc_av1_vp9_source_reader_p010_and_rgb32_tonemap() {
+        const HDR10_HEVC_MP4_HEX: &str = "0000001c6674797069736f6d0000020069736f6d69736f326d7034310000000866726565000000546d646174000000094e01900403e80190800000001e4e01891833c286c41d4c0bb884d03e803d13404200989680000003003280000000192801af1d80f7205e77d8f48eed76bac39383599ecef5c661bc000003a36d6f6f760000006c6d766864000000000000000000000000000003e8000000320001000001000000000000000000000000010000000000000000000000000000000100000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000002ce7472616b0000005c746b686400000003000000000000000000000001000000000000003200000000000000000000000000000000000100000000000000000000000000000001000000000000000000000000000040000000004000000040000000000024656474730000001c656c73740000000000000001000000320000000000010000000002466d646961000000206d646864000000000000000000000000000028000000020055c400000000002d68646c72000000000000000076696465000000000000000000000000566964656f48616e646c657200000001f16d696e6600000014766d68640000000100000000000000000000002464696e660000001c6472656600000000000000010000000c75726c2000000001000001b17374626c0000014d7374736400000000000000010000013d68766331000000000000000100000000000000000000000000000000004000400048000000480000000000000001154c61766336322e31312e313030206c696278323635000000000000000000000018ffff000000a6687663430102200000009000000000001ef000fcfdfafa00000f04a00001001840010c01ffff02200000030090000003000003001e928090a10001002b42010102200000030090000003000003001ea0208104d964a924caf016a122012080000003008000000a04a2000100074401c172b4224027000200094e01900403e8019080001e4e01891833c286c41d4c0bb884d03e803d134042009896800000030032800000000a6669656c010000000013636f6c726e636c78000900100009000000001070617370000000010000000100000014627472740000000000002f80000000000000001873747473000000000000000100000001000002000000001c737473630000000000000001000000010000000100000001000000147374737a000000000000004c00000001000000147374636f00000000000000010000002c0000006175647461000000596d657461000000000000002168646c7200000000000000006d6469726170706c0000000000000000000000002c696c737400000024a9746f6f0000001c6461746100000001000000004c61766636322e332e313030";
+        const HDR10_AV1_MP4_HEX: &str = "000000206674797069736f6d0000020069736f6d6176303169736f326d7034310000000866726565000000326d6461740a0d00000002afff9b5f2a1220120832191000b8000002400000248134ad4aa8fdb367f9132e1080df38000003186d6f6f760000006c6d766864000000000000000000000000000003e8000000320001000001000000000000000000000000010000000000000000000000000000000100000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000002437472616b0000005c746b686400000003000000000000000000000001000000000000003200000000000000000000000000000000000100000000000000000000000000000001000000000000000000000000000040000000004000000040000000000024656474730000001c656c73740000000000000001000000320000000000010000000001bb6d646961000000206d646864000000000000000000000000000028000000020055c400000000002d68646c72000000000000000076696465000000000000000000000000566964656f48616e646c657200000001666d696e6600000014766d68640000000100000000000000000000002464696e660000001c6472656600000000000000010000000c75726c2000000001000001267374626c000000c2737473640000000000000001000000b261763031000000000000000100000000000000000000000000000000004000400048000000480000000000000001184c61766336322e31312e313030206c6962616f6d2d617631000000000000000018ffff0000001b6176314381004c000a0d00000002afff9b5f2a122012080000000a6669656c010000000013636f6c726e636c78000900100009000000001070617370000000010000000100000014627472740000000000001a40000000000000001873747473000000000000000100000001000002000000001c737473630000000000000001000000010000000100000001000000147374737a000000000000002a00000001000000147374636f0000000000000001000000300000006175647461000000596d657461000000000000002168646c7200000000000000006d6469726170706c0000000000000000000000002c696c737400000024a9746f6f0000001c6461746100000001000000004c61766636322e332e313030";
+        const HDR10_VP9_WEBM_HEX: &str = "1a45dfa39f4286810142f7810142f2810442f381084282847765626d428781024285810218538067010000000000022b114d9b74ba4dbb8b53ab841549a96653ac81a14dbb8b53ab841654ae6b53ac81d64dbb8c53ab841254c36753ac82012f4dbb8c53ab841c53bb6b53ac820215ec010000000000005900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001549a966b02ad7b1830f42404d808c4c61766636322e332e31303057418c4c61766636322e332e31303044898840490000000000001654ae6bd4ae010000000000004bd7810173c588ea7ba045b344adb29c810022b59c83756e648881008685565f56503983810123e3838402faf080e09cb08140ba81409a810255b09055ba811055b1810955bb810955b981011254c367407f73739f63c08067c89945a387454e434f44455244878c4c61766636322e332e3130307373da63c08b63c588ea7ba045b344adb267c8a545a387454e434f4445524487984c61766336322e31312e313030206c69627670782d76703967c8a145a3884455524154494f4e44879330303a30303a30302e303530303030303030001f43b675dce78100a3d781000080924983425001f801fb041c120e0c2300001860000028a7ffff5c6b9f7008891ffedd80cbffb557bc9031254193ec275e2a56bfffde40bfb804448fff6ec065ffdaabde481892a0c9f613af152ac02800036f801c53bb6b91bb8fb38100b78af78101f18201b4f08103";
+
+        let decode_hex = |hex: &str| -> Vec<u8> {
+            let b = hex.as_bytes();
+            (0..b.len())
+                .step_by(2)
+                .map(|i| {
+                    u8::from_str_radix(std::str::from_utf8(&b[i..i + 2]).unwrap(), 16).unwrap()
+                })
+                .collect()
+        };
+
+        let platform = Arc::new(MfPlatformState::new());
+        let clips = [
+            ("hevc_mp4", HDR10_HEVC_MP4_HEX),
+            ("av1_mp4", HDR10_AV1_MP4_HEX),
+            ("vp9_webm", HDR10_VP9_WEBM_HEX),
+        ];
+
+        for (label, hex) in clips {
+            let raw = decode_hex(hex);
+            // SAFETY: Valid COM objects created in-process for test verification.
+            unsafe {
+                let mut bs: *mut MfComObject = ptr::null_mut();
+                assert_eq!(
+                    platform.create_memory_byte_stream(raw, &mut bs),
+                    S_OK,
+                    "{label}"
+                );
+                let mut sr_raw: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    create_source_reader_from_byte_stream_with_platform(
+                        &platform,
+                        bs.cast(),
+                        ptr::null_mut(),
+                        &mut sr_raw
+                    ),
+                    S_OK,
+                    "{label}: create source reader"
+                );
+                let sr = sr_raw.cast::<MfComObject>();
+                let get_nat: extern "win64" fn(
+                    *mut MfComObject,
+                    u32,
+                    u32,
+                    *mut *mut MfComObject,
+                ) -> i32 = vslot(sr, 5);
+                let get_cur: extern "win64" fn(
+                    *mut MfComObject,
+                    u32,
+                    *mut *mut MfComObject,
+                ) -> i32 = vslot(sr, 6);
+                let set_cur: extern "win64" fn(
+                    *mut MfComObject,
+                    u32,
+                    *mut u32,
+                    *mut MfComObject,
+                ) -> i32 = vslot(sr, 7);
+                let read_smp: extern "win64" fn(
+                    *mut MfComObject,
+                    u32,
+                    u32,
+                    *mut u32,
+                    *mut u32,
+                    *mut i64,
+                    *mut *mut MfComObject,
+                ) -> i32 = vslot(sr, 9);
+                let set_pos: extern "win64" fn(
+                    *mut MfComObject,
+                    *const Guid,
+                    *const MfPropVariant,
+                ) -> i32 = vslot(sr, 8);
+
+                // 1. Native media type exposes HDR10 BT.2020 / PQ ST.2084 / limited range.
+                let mut nat_mt: *mut MfComObject = ptr::null_mut();
+                assert_eq!(
+                    get_nat(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &mut nat_mt),
+                    S_OK,
+                    "{label}"
+                );
+                let get_u32: extern "win64" fn(*mut MfComObject, *const Guid, *mut u32) -> i32 =
+                    vslot(nat_mt, 7);
+                let mut prim = 0u32;
+                let mut tf = 0u32;
+                let mut mat = 0u32;
+                let mut range = 0u32;
+                assert_eq!(
+                    get_u32(
+                        nat_mt,
+                        &crate::mfplat_h264::MF_MT_VIDEO_PRIMARIES,
+                        &mut prim
+                    ),
+                    S_OK,
+                    "{label}"
+                );
+                assert_eq!(
+                    get_u32(
+                        nat_mt,
+                        &crate::mfplat_h264::MF_MT_TRANSFER_FUNCTION,
+                        &mut tf
+                    ),
+                    S_OK,
+                    "{label}"
+                );
+                assert_eq!(
+                    get_u32(nat_mt, &crate::mfplat_h264::MF_MT_YUV_MATRIX, &mut mat),
+                    S_OK,
+                    "{label}"
+                );
+                assert_eq!(
+                    get_u32(
+                        nat_mt,
+                        &crate::mfplat_h264::MF_MT_VIDEO_NOMINAL_RANGE,
+                        &mut range
+                    ),
+                    S_OK,
+                    "{label}"
+                );
+                assert_eq!(
+                    prim,
+                    crate::mfplat_h264::MF_VIDEO_PRIMARIES_BT2020,
+                    "{label}"
+                );
+                assert_eq!(tf, crate::mfplat_h264::MF_VIDEO_TRANS_FUNC_2084, "{label}");
+                assert_eq!(
+                    mat,
+                    crate::mfplat_h264::MF_VIDEO_TRANSFER_MATRIX_BT2020_10,
+                    "{label}"
+                );
+                assert_eq!(range, crate::mfplat_h264::MF_NOMINAL_RANGE_WIDE, "{label}");
+                mf_release_impl(nat_mt);
+
+                // Helper to read one decoded frame in requested subtype.
+                let read_one = |subtype: Guid| -> (Vec<u8>, u32, u32, u32, u32) {
+                    let mut req_mt: *mut MfComObject = ptr::null_mut();
+                    assert_eq!(platform.create_media_type(&mut req_mt), S_OK);
+                    let set_g: extern "win64" fn(
+                        *mut MfComObject,
+                        *const Guid,
+                        *const Guid,
+                    ) -> i32 = vslot(req_mt, 24);
+                    assert_eq!(set_g(req_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+                    assert_eq!(set_g(req_mt, &MF_MT_SUBTYPE, &subtype), S_OK);
+                    let seek0 = MfPropVariant::from_i64(0);
+                    assert_eq!(set_pos(sr, &ZERO_GUID, &seek0), S_OK);
+                    assert_eq!(
+                        set_cur(
+                            sr,
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                            ptr::null_mut(),
+                            req_mt
+                        ),
+                        S_OK,
+                        "{label}"
+                    );
+                    mf_release_impl(req_mt);
+
+                    let mut cur_mt: *mut MfComObject = ptr::null_mut();
+                    assert_eq!(
+                        get_cur(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &mut cur_mt),
+                        S_OK
+                    );
+                    let cur_u32: extern "win64" fn(*mut MfComObject, *const Guid, *mut u32) -> i32 =
+                        vslot(cur_mt, 7);
+                    let (mut cp, mut ct, mut cm, mut cr) = (0u32, 0u32, 0u32, 0u32);
+                    assert_eq!(
+                        cur_u32(cur_mt, &crate::mfplat_h264::MF_MT_VIDEO_PRIMARIES, &mut cp),
+                        S_OK
+                    );
+                    assert_eq!(
+                        cur_u32(
+                            cur_mt,
+                            &crate::mfplat_h264::MF_MT_TRANSFER_FUNCTION,
+                            &mut ct
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(
+                        cur_u32(cur_mt, &crate::mfplat_h264::MF_MT_YUV_MATRIX, &mut cm),
+                        S_OK
+                    );
+                    assert_eq!(
+                        cur_u32(
+                            cur_mt,
+                            &crate::mfplat_h264::MF_MT_VIDEO_NOMINAL_RANGE,
+                            &mut cr
+                        ),
+                        S_OK
+                    );
+                    mf_release_impl(cur_mt);
+
+                    let mut flags = 0u32;
+                    let mut smp: *mut MfComObject = ptr::null_mut();
+                    assert_eq!(
+                        read_smp(
+                            sr,
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                            0,
+                            ptr::null_mut(),
+                            &mut flags,
+                            ptr::null_mut(),
+                            &mut smp
+                        ),
+                        S_OK,
+                        "{label}"
+                    );
+                    assert!(!smp.is_null(), "{label}: expected decoded sample");
+                    let convert: extern "win64" fn(*mut MfComObject, *mut *mut MfComObject) -> i32 =
+                        vslot(smp, 41);
+                    let mut buf: *mut MfComObject = ptr::null_mut();
+                    assert_eq!(convert(smp, &mut buf), S_OK);
+                    let lock: extern "win64" fn(
+                        *mut MfComObject,
+                        *mut *mut u8,
+                        *mut u32,
+                        *mut u32,
+                    ) -> i32 = vslot(buf, 3);
+                    let unlock: extern "win64" fn(*mut MfComObject) -> i32 = vslot(buf, 4);
+                    let mut p: *mut u8 = ptr::null_mut();
+                    let mut cur_len = 0u32;
+                    assert_eq!(lock(buf, &mut p, ptr::null_mut(), &mut cur_len), S_OK);
+                    let bytes = std::slice::from_raw_parts(p, cur_len as usize).to_vec();
+                    assert_eq!(unlock(buf), S_OK);
+                    mf_release_impl(buf);
+                    mf_release_impl(smp);
+                    (bytes, cp, ct, cm, cr)
+                };
+
+                // 2. P010 passthrough stays untouched (10-bit shifted left by 6, low 6 bits zero) with HDR10 attrs.
+                let (p010, p_prim, p_tf, p_mat, p_rng) = read_one(MF_VIDEO_FORMAT_P010);
+                assert_eq!(
+                    p_prim,
+                    crate::mfplat_h264::MF_VIDEO_PRIMARIES_BT2020,
+                    "{label}"
+                );
+                assert_eq!(
+                    p_tf,
+                    crate::mfplat_h264::MF_VIDEO_TRANS_FUNC_2084,
+                    "{label}"
+                );
+                assert_eq!(
+                    p_mat,
+                    crate::mfplat_h264::MF_VIDEO_TRANSFER_MATRIX_BT2020_10,
+                    "{label}"
+                );
+                assert_eq!(p_rng, crate::mfplat_h264::MF_NOMINAL_RANGE_WIDE, "{label}");
+                assert_eq!(p010.len(), 64 * 64 * 3, "{label}");
+                for i in 0..(64 * 64) {
+                    let word = u16::from_le_bytes([p010[i * 2], p010[i * 2 + 1]]);
+                    assert_eq!(word & 0x3F, 0, "{label}: P010 low 6 bits must be 0");
+                }
+                let y_left = u16::from_le_bytes([p010[0], p010[1]]) >> 6;
+                let y_right = u16::from_le_bytes([p010[63 * 2], p010[63 * 2 + 1]]) >> 6;
+                assert!(
+                    y_right > y_left + 500,
+                    "{label}: P010 ramp missing ({y_left} -> {y_right})"
+                );
+
+                // 3. RGB32 tone-mapped SDR exposes BT.709/sRGB full-range attrs, non-washed-out monotonic ramp.
+                let (bgra, r_prim, r_tf, r_mat, r_rng) = read_one(MF_VIDEO_FORMAT_RGB32);
+                assert_eq!(
+                    r_prim,
+                    crate::mfplat_h264::MF_VIDEO_PRIMARIES_BT709,
+                    "{label}"
+                );
+                assert_eq!(
+                    r_tf,
+                    crate::mfplat_h264::MF_VIDEO_TRANS_FUNC_SRGB,
+                    "{label}"
+                );
+                assert_eq!(
+                    r_mat,
+                    crate::mfplat_h264::MF_VIDEO_TRANSFER_MATRIX_BT709,
+                    "{label}"
+                );
+                assert_eq!(
+                    r_rng,
+                    crate::mfplat_h264::MF_NOMINAL_RANGE_NORMAL,
+                    "{label}"
+                );
+                assert_eq!(bgra.len(), 64 * 64 * 4, "{label}");
+                let row_off = 32 * 64 * 4;
+                let dark = bgra[row_off + 2];
+                let mid = bgra[row_off + 32 * 4 + 2];
+                let bright = bgra[row_off + 63 * 4 + 2];
+                assert_eq!(bgra[row_off + 3], 0xFF);
+                assert!(
+                    dark < 20,
+                    "{label}: dark end should not be washed out, got {dark}"
+                );
+                assert!(
+                    bright > 200,
+                    "{label}: bright end should reach strong SDR white, got {bright}"
+                );
+                assert!(
+                    dark < mid && mid < bright,
+                    "{label}: tone-mapped luminance not monotonic: {dark}, {mid}, {bright}"
+                );
+
+                mf_release_impl(sr);
+                mf_release_impl(bs);
+            }
         }
         assert_eq!(platform.active_object_count(), 0);
     }

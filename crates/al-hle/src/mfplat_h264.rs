@@ -256,6 +256,570 @@ pub fn populate_h264_output_media_type(
     S_OK
 }
 
+// ---- Media Foundation HDR & Colorimetry Attributes ----
+
+/// `MF_MT_VIDEO_PRIMARIES` (`dbfbe4d7-0740-4ee0-8192-850ab0e21935`).
+pub const MF_MT_VIDEO_PRIMARIES: Guid = Guid::new(
+    0xdbfb_e4d7,
+    0x0740,
+    0x4ee0,
+    [0x81, 0x92, 0x85, 0x0a, 0xb0, 0xe2, 0x19, 0x35],
+);
+
+/// `MF_MT_TRANSFER_FUNCTION` (`5fb0fce9-be5c-4935-a811-ec838f8eed93`).
+pub const MF_MT_TRANSFER_FUNCTION: Guid = Guid::new(
+    0x5fb0_fce9,
+    0xbe5c,
+    0x4935,
+    [0xa8, 0x11, 0xec, 0x83, 0x8f, 0x8e, 0xed, 0x93],
+);
+
+/// `MF_MT_YUV_MATRIX` (`3e23d450-2c75-4d25-a00e-b91670d12327`).
+pub const MF_MT_YUV_MATRIX: Guid = Guid::new(
+    0x3e23_d450,
+    0x2c75,
+    0x4d25,
+    [0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27],
+);
+
+/// `MF_MT_VIDEO_NOMINAL_RANGE` (`c21b8ee5-b956-4071-8daf-325edf5cab11`).
+pub const MF_MT_VIDEO_NOMINAL_RANGE: Guid = Guid::new(
+    0xc21b_8ee5,
+    0xb956,
+    0x4071,
+    [0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11],
+);
+
+/// `MF_MT_MAX_LUMINANCE_LEVEL` (`50253128-c110-4de4-98ae-46a324fae6da`, CTA-861.3 MaxCLL in nits).
+pub const MF_MT_MAX_LUMINANCE_LEVEL: Guid = Guid::new(
+    0x5025_3128,
+    0xc110,
+    0x4de4,
+    [0x98, 0xae, 0x46, 0xa3, 0x24, 0xfa, 0xe6, 0xda],
+);
+
+/// `MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL` (`58d4bf57-6f52-4733-a195-a9e29ecf9e27`, CTA-861.3 MaxFALL in nits).
+pub const MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL: Guid = Guid::new(
+    0x58d4_bf57,
+    0x6f52,
+    0x4733,
+    [0xa1, 0x95, 0xa9, 0xe2, 0x9e, 0xcf, 0x9e, 0x27],
+);
+
+/// `MF_MT_MAX_MASTERING_LUMINANCE` (`d6c6b997-272f-4ca1-8d00-8042111a0ff6`, SMPTE ST 2086 max luminance in nits).
+pub const MF_MT_MAX_MASTERING_LUMINANCE: Guid = Guid::new(
+    0xd6c6_b997,
+    0x272f,
+    0x4ca1,
+    [0x8d, 0x00, 0x80, 0x42, 0x11, 0x1a, 0x0f, 0xf6],
+);
+
+/// `MF_MT_MIN_MASTERING_LUMINANCE` (`839a4460-4e7e-4b4f-ae79-cc08905c7b27`, SMPTE ST 2086 min luminance in 1/10000 nits).
+pub const MF_MT_MIN_MASTERING_LUMINANCE: Guid = Guid::new(
+    0x839a_4460,
+    0x4e7e,
+    0x4b4f,
+    [0xae, 0x79, 0xcc, 0x08, 0x90, 0x5c, 0x7b, 0x27],
+);
+
+/// `MF_MT_CUSTOM_VIDEO_PRIMARIES` (`47537213-8cfb-4722-aa34-fbc9e24d77b8`, `MT_CUSTOM_VIDEO_PRIMARIES` 32-byte blob).
+pub const MF_MT_CUSTOM_VIDEO_PRIMARIES: Guid = Guid::new(
+    0x4753_7213,
+    0x8cfb,
+    0x4722,
+    [0xaa, 0x34, 0xfb, 0xc9, 0xe2, 0x4d, 0x77, 0xb8],
+);
+
+// `MFVideoPrimaries` values (`mfobjects.h`).
+pub const MF_VIDEO_PRIMARIES_UNKNOWN: u32 = 0;
+pub const MF_VIDEO_PRIMARIES_BT709: u32 = 2;
+pub const MF_VIDEO_PRIMARIES_BT470_2_SYSM: u32 = 3;
+pub const MF_VIDEO_PRIMARIES_BT470_2_SYSBG: u32 = 4;
+pub const MF_VIDEO_PRIMARIES_SMPTE170M: u32 = 5;
+pub const MF_VIDEO_PRIMARIES_SMPTE240M: u32 = 6;
+pub const MF_VIDEO_PRIMARIES_BT2020: u32 = 9;
+pub const MF_VIDEO_PRIMARIES_DCI_P3: u32 = 11;
+pub const MF_VIDEO_PRIMARIES_DISPLAY_P3: u32 = 12;
+
+// `MFVideoTransferFunction` values (`mfobjects.h`).
+pub const MF_VIDEO_TRANS_FUNC_UNKNOWN: u32 = 0;
+pub const MF_VIDEO_TRANS_FUNC_10: u32 = 1;
+pub const MF_VIDEO_TRANS_FUNC_22: u32 = 4;
+pub const MF_VIDEO_TRANS_FUNC_709: u32 = 5;
+pub const MF_VIDEO_TRANS_FUNC_240M: u32 = 6;
+pub const MF_VIDEO_TRANS_FUNC_SRGB: u32 = 7;
+pub const MF_VIDEO_TRANS_FUNC_28: u32 = 8;
+pub const MF_VIDEO_TRANS_FUNC_2020_CONST: u32 = 12;
+pub const MF_VIDEO_TRANS_FUNC_2020: u32 = 13;
+pub const MF_VIDEO_TRANS_FUNC_2084: u32 = 15;
+pub const MF_VIDEO_TRANS_FUNC_HLG: u32 = 16;
+
+// `MFVideoTransferMatrix` values (`mfobjects.h`).
+pub const MF_VIDEO_TRANSFER_MATRIX_UNKNOWN: u32 = 0;
+pub const MF_VIDEO_TRANSFER_MATRIX_BT709: u32 = 1;
+pub const MF_VIDEO_TRANSFER_MATRIX_BT601: u32 = 2;
+pub const MF_VIDEO_TRANSFER_MATRIX_SMPTE240M: u32 = 3;
+pub const MF_VIDEO_TRANSFER_MATRIX_BT2020_10: u32 = 4;
+pub const MF_VIDEO_TRANSFER_MATRIX_BT2020_12: u32 = 5;
+
+// `MFNominalRange` values (`mfobjects.h`).
+pub const MF_NOMINAL_RANGE_UNKNOWN: u32 = 0;
+pub const MF_NOMINAL_RANGE_NORMAL: u32 = 1; // Full range [0..255] / [0..1023]
+pub const MF_NOMINAL_RANGE_WIDE: u32 = 2; // Studio / limited range [16..235] / [64..940]
+
+/// ITU-R BT.2408 standard SDR diffuse white reference luminance in nits.
+pub const SDR_REFERENCE_WHITE_NITS: f64 = 203.0;
+
+/// Nominal peak luminance used when HDR metadata omits `MaxCLL` and mastering peak.
+pub const HDR_DEFAULT_PEAK_NITS: f64 = 1000.0;
+
+/// SMPTE ST 2086 mastering display metadata (`mDCv` / Matroska `MasteringMetadata`).
+///
+/// Chromaticity coordinates use CIE 1931 `(x, y)` scaled by `50_000`
+/// (matching ISO/IEC 14496-12 `mDCv` and HEVC SEI payload 137). Luminances use
+/// `1 / 10_000` nit (`cd/m^2`) units (matching `mDCv` and `MF_MT_MIN_MASTERING_LUMINANCE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MasteringDisplayMetadata {
+    pub primary_r_x: u16,
+    pub primary_r_y: u16,
+    pub primary_g_x: u16,
+    pub primary_g_y: u16,
+    pub primary_b_x: u16,
+    pub primary_b_y: u16,
+    pub white_point_x: u16,
+    pub white_point_y: u16,
+    pub max_luminance_10000th_nits: u32,
+    pub min_luminance_10000th_nits: u32,
+}
+
+impl MasteringDisplayMetadata {
+    /// Returns the maximum mastering display luminance rounded to whole nits.
+    #[must_use]
+    pub const fn max_luminance_nits(self) -> u32 {
+        self.max_luminance_10000th_nits.saturating_add(5_000) / 10_000
+    }
+
+    /// Packs CIE 1931 chromaticities into a 32-byte `MT_CUSTOM_VIDEO_PRIMARIES` blob
+    /// (`fRx, fRy, fGx, fGy, fBx, fBy, fWx, fWy` as little-endian `f32`).
+    #[must_use]
+    pub fn to_mf_custom_video_primaries_blob(self) -> [u8; 32] {
+        let coords = [
+            f32::from(self.primary_r_x) / 50_000.0,
+            f32::from(self.primary_r_y) / 50_000.0,
+            f32::from(self.primary_g_x) / 50_000.0,
+            f32::from(self.primary_g_y) / 50_000.0,
+            f32::from(self.primary_b_x) / 50_000.0,
+            f32::from(self.primary_b_y) / 50_000.0,
+            f32::from(self.white_point_x) / 50_000.0,
+            f32::from(self.white_point_y) / 50_000.0,
+        ];
+        let mut out = [0u8; 32];
+        for (i, val) in coords.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decodes a 32-byte `MT_CUSTOM_VIDEO_PRIMARIES` blob into chromaticity units.
+    #[must_use]
+    pub fn from_mf_custom_video_primaries_blob(blob: &[u8]) -> Option<Self> {
+        if blob.len() < 32 {
+            return None;
+        }
+        let read_coord = |idx: usize| -> Option<u16> {
+            let off = idx * 4;
+            let f = f32::from_le_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]]);
+            if !f.is_finite() || f < 0.0 || f > 1.31 {
+                return None;
+            }
+            Some((f * 50_000.0).round().clamp(0.0, f32::from(u16::MAX)) as u16)
+        };
+        Some(Self {
+            primary_r_x: read_coord(0)?,
+            primary_r_y: read_coord(1)?,
+            primary_g_x: read_coord(2)?,
+            primary_g_y: read_coord(3)?,
+            primary_b_x: read_coord(4)?,
+            primary_b_y: read_coord(5)?,
+            white_point_x: read_coord(6)?,
+            white_point_y: read_coord(7)?,
+            max_luminance_10000th_nits: 0,
+            min_luminance_10000th_nits: 0,
+        })
+    }
+}
+
+/// Container and stream colorimetry plus static HDR10/HLG metadata
+/// (ITU-T H.273 / CICP codes, CTA-861.3 `MaxCLL`/`MaxFALL`, and SMPTE ST 2086 mastering info).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoColorimetry {
+    /// CICP color primaries (`1` = BT.709, `6` = SMPTE 170M, `9` = BT.2020, `12` = Display P3).
+    pub primaries: u8,
+    /// CICP transfer characteristics (`1` = BT.709, `13` = sRGB, `16` = PQ ST.2084, `18` = HLG).
+    pub transfer: u8,
+    /// CICP matrix coefficients (`1` = BT.709, `5`/`6` = BT.601, `9` = BT.2020 NCL, `10` = BT.2020 CL).
+    pub matrix: u8,
+    /// `true` for full-range (`0..255` / `0..1023`), `false` for studio/limited range (`16..235` / `64..940`).
+    pub full_range: bool,
+    /// Tracks whether `full_range` was explicitly provided by container or bitstream metadata.
+    pub range_specified: bool,
+    /// CTA-861.3 Maximum Content Light Level (`MaxCLL`) in nits (`0` if unspecified).
+    pub max_cll: u16,
+    /// CTA-861.3 Maximum Frame-Average Light Level (`MaxFALL`) in nits (`0` if unspecified).
+    pub max_fall: u16,
+    /// Optional SMPTE ST 2086 mastering display metadata (`mDCv` / `MasteringMetadata`).
+    pub mastering: Option<MasteringDisplayMetadata>,
+}
+
+impl VideoColorimetry {
+    /// Standard SDR BT.709/sRGB full-range colorimetry (used for tone-mapped `RGB32`/`ARGB32` output).
+    #[must_use]
+    pub const fn sdr_bt709_full_range() -> Self {
+        Self {
+            primaries: 1,
+            transfer: 13,
+            matrix: 1,
+            full_range: true,
+            range_specified: true,
+            max_cll: 0,
+            max_fall: 0,
+            mastering: None,
+        }
+    }
+
+    /// Returns `true` when any field carries explicit colorimetry or HDR metadata.
+    #[must_use]
+    pub const fn has_metadata(self) -> bool {
+        self.primaries != 0
+            || self.transfer != 0
+            || self.matrix != 0
+            || self.range_specified
+            || self.max_cll != 0
+            || self.max_fall != 0
+            || self.mastering.is_some()
+    }
+
+    /// Returns `true` for SMPTE ST.2084 PQ (`transfer == 16`).
+    #[must_use]
+    pub const fn is_pq(self) -> bool {
+        self.transfer == 16
+    }
+
+    /// Returns `true` for ITU-R BT.2100 HLG (`transfer == 18`).
+    #[must_use]
+    pub const fn is_hlg(self) -> bool {
+        self.transfer == 18
+    }
+
+    /// Returns `true` for HDR transfer curves (PQ or HLG).
+    #[must_use]
+    pub const fn is_hdr(self) -> bool {
+        self.is_pq() || self.is_hlg()
+    }
+
+    /// Returns `true` for BT.2020 matrix coefficients (NCL `9` or CL `10`).
+    #[must_use]
+    pub const fn is_bt2020_matrix(self) -> bool {
+        self.matrix == 9 || self.matrix == 10
+    }
+
+    /// Returns `true` for BT.2020 color primaries (`primaries == 9`).
+    #[must_use]
+    pub const fn is_bt2020_primaries(self) -> bool {
+        self.primaries == 9
+    }
+
+    /// Peak luminance in nits used by tone-mapping (`MaxCLL`, mastering peak, or `1000` nit fallback).
+    #[must_use]
+    pub fn peak_nits(self) -> f64 {
+        let raw = if self.max_cll > 0 {
+            f64::from(self.max_cll)
+        } else if let Some(m) = self.mastering {
+            let max_m = m.max_luminance_nits();
+            if max_m > 0 {
+                f64::from(max_m)
+            } else {
+                HDR_DEFAULT_PEAK_NITS
+            }
+        } else {
+            HDR_DEFAULT_PEAK_NITS
+        };
+        raw.clamp(SDR_REFERENCE_WHITE_NITS, 10_000.0)
+    }
+
+    /// Fills unspecified (`0` / `None`) fields from `fallback` without overwriting explicit values.
+    #[must_use]
+    pub const fn merge_fallback(self, fallback: Self) -> Self {
+        Self {
+            primaries: if self.primaries != 0 {
+                self.primaries
+            } else {
+                fallback.primaries
+            },
+            transfer: if self.transfer != 0 {
+                self.transfer
+            } else {
+                fallback.transfer
+            },
+            matrix: if self.matrix != 0 {
+                self.matrix
+            } else {
+                fallback.matrix
+            },
+            full_range: if self.range_specified {
+                self.full_range
+            } else {
+                fallback.full_range
+            },
+            range_specified: self.range_specified || fallback.range_specified,
+            max_cll: if self.max_cll != 0 {
+                self.max_cll
+            } else {
+                fallback.max_cll
+            },
+            max_fall: if self.max_fall != 0 {
+                self.max_fall
+            } else {
+                fallback.max_fall
+            },
+            mastering: if self.mastering.is_some() {
+                self.mastering
+            } else {
+                fallback.mastering
+            },
+        }
+    }
+
+    /// Maps CICP color primaries to `MFVideoPrimaries`.
+    #[must_use]
+    pub const fn mf_primaries(self) -> u32 {
+        match self.primaries {
+            1 => MF_VIDEO_PRIMARIES_BT709,
+            4 => MF_VIDEO_PRIMARIES_BT470_2_SYSM,
+            5 => MF_VIDEO_PRIMARIES_BT470_2_SYSBG,
+            6 => MF_VIDEO_PRIMARIES_SMPTE170M,
+            7 => MF_VIDEO_PRIMARIES_SMPTE240M,
+            9 => MF_VIDEO_PRIMARIES_BT2020,
+            11 => MF_VIDEO_PRIMARIES_DCI_P3,
+            12 => MF_VIDEO_PRIMARIES_DISPLAY_P3,
+            _ => MF_VIDEO_PRIMARIES_UNKNOWN,
+        }
+    }
+
+    /// Maps CICP transfer characteristics to `MFVideoTransferFunction`.
+    #[must_use]
+    pub const fn mf_transfer_function(self) -> u32 {
+        match self.transfer {
+            1 | 6 | 14 | 15 => MF_VIDEO_TRANS_FUNC_709,
+            4 => MF_VIDEO_TRANS_FUNC_22,
+            5 => MF_VIDEO_TRANS_FUNC_28,
+            7 => MF_VIDEO_TRANS_FUNC_240M,
+            8 => MF_VIDEO_TRANS_FUNC_10,
+            13 => MF_VIDEO_TRANS_FUNC_SRGB,
+            16 => MF_VIDEO_TRANS_FUNC_2084,
+            18 => MF_VIDEO_TRANS_FUNC_HLG,
+            _ => MF_VIDEO_TRANS_FUNC_UNKNOWN,
+        }
+    }
+
+    /// Maps CICP matrix coefficients to `MFVideoTransferMatrix`.
+    #[must_use]
+    pub const fn mf_yuv_matrix(self) -> u32 {
+        match self.matrix {
+            1 => MF_VIDEO_TRANSFER_MATRIX_BT709,
+            5 | 6 => MF_VIDEO_TRANSFER_MATRIX_BT601,
+            7 => MF_VIDEO_TRANSFER_MATRIX_SMPTE240M,
+            9 | 10 => MF_VIDEO_TRANSFER_MATRIX_BT2020_10,
+            _ => MF_VIDEO_TRANSFER_MATRIX_UNKNOWN,
+        }
+    }
+
+    /// Populates standard `MF_MT_*` colorimetry and HDR attributes on an `IMFMediaType` store.
+    pub fn populate_media_type(self, store: &MfAttributesStore) -> i32 {
+        let prim = self.mf_primaries();
+        if prim != MF_VIDEO_PRIMARIES_UNKNOWN {
+            let hr = store.set_u32(MF_MT_VIDEO_PRIMARIES, prim);
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        let tf = self.mf_transfer_function();
+        if tf != MF_VIDEO_TRANS_FUNC_UNKNOWN {
+            let hr = store.set_u32(MF_MT_TRANSFER_FUNCTION, tf);
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        let mat = self.mf_yuv_matrix();
+        if mat != MF_VIDEO_TRANSFER_MATRIX_UNKNOWN {
+            let hr = store.set_u32(MF_MT_YUV_MATRIX, mat);
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        if self.range_specified || self.has_metadata() {
+            let range = if self.full_range {
+                MF_NOMINAL_RANGE_NORMAL
+            } else {
+                MF_NOMINAL_RANGE_WIDE
+            };
+            let hr = store.set_u32(MF_MT_VIDEO_NOMINAL_RANGE, range);
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        if self.max_cll > 0 {
+            let hr = store.set_u32(MF_MT_MAX_LUMINANCE_LEVEL, u32::from(self.max_cll));
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        if self.max_fall > 0 {
+            let hr = store.set_u32(
+                MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL,
+                u32::from(self.max_fall),
+            );
+            if hr != S_OK {
+                return hr;
+            }
+        }
+        if let Some(m) = self.mastering {
+            let max_nits = m.max_luminance_nits();
+            if max_nits > 0 {
+                let hr = store.set_u32(MF_MT_MAX_MASTERING_LUMINANCE, max_nits);
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+            if m.min_luminance_10000th_nits > 0 {
+                let hr = store.set_u32(MF_MT_MIN_MASTERING_LUMINANCE, m.min_luminance_10000th_nits);
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+            if m.primary_r_x != 0
+                || m.primary_r_y != 0
+                || m.primary_g_x != 0
+                || m.primary_g_y != 0
+                || m.primary_b_x != 0
+                || m.primary_b_y != 0
+                || m.white_point_x != 0
+                || m.white_point_y != 0
+            {
+                let blob = m.to_mf_custom_video_primaries_blob();
+                let hr = store.set_blob(MF_MT_CUSTOM_VIDEO_PRIMARIES, &blob);
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
+        S_OK
+    }
+
+    /// Reads `MF_MT_*` colorimetry and HDR attributes back from an `IMFMediaType` store.
+    #[must_use]
+    pub fn from_media_type(store: &MfAttributesStore) -> Option<Self> {
+        let mut c = Self::default();
+        let mut any = false;
+        if let Ok(v) = store.get_u32(MF_MT_VIDEO_PRIMARIES) {
+            let cicp = match v {
+                MF_VIDEO_PRIMARIES_BT709 => 1,
+                MF_VIDEO_PRIMARIES_BT470_2_SYSM => 4,
+                MF_VIDEO_PRIMARIES_BT470_2_SYSBG => 5,
+                MF_VIDEO_PRIMARIES_SMPTE170M => 6,
+                MF_VIDEO_PRIMARIES_SMPTE240M => 7,
+                MF_VIDEO_PRIMARIES_BT2020 => 9,
+                MF_VIDEO_PRIMARIES_DCI_P3 => 11,
+                MF_VIDEO_PRIMARIES_DISPLAY_P3 => 12,
+                _ => 0,
+            };
+            if cicp != 0 {
+                c.primaries = cicp;
+                any = true;
+            }
+        }
+        if let Ok(v) = store.get_u32(MF_MT_TRANSFER_FUNCTION) {
+            let cicp = match v {
+                MF_VIDEO_TRANS_FUNC_10 => 8,
+                MF_VIDEO_TRANS_FUNC_22 => 4,
+                MF_VIDEO_TRANS_FUNC_709 => 1,
+                MF_VIDEO_TRANS_FUNC_240M => 7,
+                MF_VIDEO_TRANS_FUNC_SRGB => 13,
+                MF_VIDEO_TRANS_FUNC_28 => 5,
+                MF_VIDEO_TRANS_FUNC_2084 => 16,
+                MF_VIDEO_TRANS_FUNC_HLG => 18,
+                _ => 0,
+            };
+            if cicp != 0 {
+                c.transfer = cicp;
+                any = true;
+            }
+        }
+        if let Ok(v) = store.get_u32(MF_MT_YUV_MATRIX) {
+            let cicp = match v {
+                MF_VIDEO_TRANSFER_MATRIX_BT709 => 1,
+                MF_VIDEO_TRANSFER_MATRIX_BT601 => 6,
+                MF_VIDEO_TRANSFER_MATRIX_SMPTE240M => 7,
+                MF_VIDEO_TRANSFER_MATRIX_BT2020_10 | MF_VIDEO_TRANSFER_MATRIX_BT2020_12 => 9,
+                _ => 0,
+            };
+            if cicp != 0 {
+                c.matrix = cicp;
+                any = true;
+            }
+        }
+        if let Ok(v) = store.get_u32(MF_MT_VIDEO_NOMINAL_RANGE) {
+            match v {
+                MF_NOMINAL_RANGE_NORMAL => {
+                    c.full_range = true;
+                    c.range_specified = true;
+                    any = true;
+                }
+                MF_NOMINAL_RANGE_WIDE => {
+                    c.full_range = false;
+                    c.range_specified = true;
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        if let Ok(v) = store.get_u32(MF_MT_MAX_LUMINANCE_LEVEL) {
+            if v > 0 {
+                c.max_cll = v.min(u32::from(u16::MAX)) as u16;
+                any = true;
+            }
+        }
+        if let Ok(v) = store.get_u32(MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL) {
+            if v > 0 {
+                c.max_fall = v.min(u32::from(u16::MAX)) as u16;
+                any = true;
+            }
+        }
+        let max_m = store.get_u32(MF_MT_MAX_MASTERING_LUMINANCE).ok();
+        let min_m = store.get_u32(MF_MT_MIN_MASTERING_LUMINANCE).ok();
+        let custom_p = store
+            .get_blob(MF_MT_CUSTOM_VIDEO_PRIMARIES)
+            .ok()
+            .and_then(|b| MasteringDisplayMetadata::from_mf_custom_video_primaries_blob(&b));
+        if max_m.is_some() || min_m.is_some() || custom_p.is_some() {
+            let mut m = custom_p.unwrap_or_default();
+            if let Some(mx) = max_m {
+                m.max_luminance_10000th_nits = mx.saturating_mul(10_000);
+            }
+            if let Some(mn) = min_m {
+                m.min_luminance_10000th_nits = mn;
+            }
+            c.mastering = Some(m);
+            any = true;
+        }
+        if any {
+            Some(c)
+        } else {
+            None
+        }
+    }
+}
+
 // ---- Decoded Frame & Pixel Format Conversions ----
 
 /// Decoded planar 4:2:0 video frame with SPS `frame_cropping` already applied.
@@ -388,23 +952,90 @@ impl DecodedVideoFrame {
         out
     }
 
+    /// Returns inferred colorimetry from this frame's `matrix_coefficients`,
+    /// `full_range`, and `bit_depth` (used when container metadata is absent).
+    #[must_use]
+    pub const fn colorimetry(&self) -> VideoColorimetry {
+        if self.matrix_coefficients == 9 || self.matrix_coefficients == 10 {
+            VideoColorimetry {
+                primaries: 9,
+                transfer: if self.bit_depth >= 10 { 16 } else { 1 },
+                matrix: self.matrix_coefficients,
+                full_range: self.full_range,
+                range_specified: true,
+                max_cll: 0,
+                max_fall: 0,
+                mastering: None,
+            }
+        } else if self.matrix_coefficients == 1 {
+            VideoColorimetry {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                full_range: self.full_range,
+                range_specified: true,
+                max_cll: 0,
+                max_fall: 0,
+                mastering: None,
+            }
+        } else {
+            VideoColorimetry {
+                primaries: 6,
+                transfer: 6,
+                matrix: self.matrix_coefficients,
+                full_range: self.full_range,
+                range_specified: true,
+                max_cll: 0,
+                max_fall: 0,
+                mastering: None,
+            }
+        }
+    }
+
     /// Converts the planar 4:2:0 frame into top-down `BGRA32` / `RGB32` (`alpha = 0xFF`).
+    ///
+    /// BT.2020 10-bit frames are tone-mapped to SDR BT.709/sRGB using PQ ST.2084
+    /// with a 1000-nit fallback peak unless container metadata is supplied via
+    /// [`Self::to_bgra32_with_colorimetry`].
     #[must_use]
     pub fn to_bgra32(&self) -> Vec<u8> {
+        let inferred = self.colorimetry();
+        if inferred.is_bt2020_matrix() || inferred.is_hdr() {
+            return self.to_bgra32_with_colorimetry(inferred);
+        }
+        self.to_bgra32_sdr(self.full_range, self.matrix_coefficients == 1)
+    }
+
+    /// Converts the planar 4:2:0 frame into top-down `BGRA32` / `RGB32` (`alpha = 0xFF`),
+    /// applying explicit HDR10 (PQ ST.2084) / HLG and BT.2020 -> BT.709 tone-mapping
+    /// when indicated by `colorimetry`.
+    #[must_use]
+    pub fn to_bgra32_with_colorimetry(&self, colorimetry: VideoColorimetry) -> Vec<u8> {
+        let eff = colorimetry.merge_fallback(self.colorimetry());
+        if !eff.is_hdr() && !eff.is_bt2020_matrix() && !eff.is_bt2020_primaries() {
+            let full_range = if eff.range_specified {
+                eff.full_range
+            } else {
+                self.full_range
+            };
+            let is_bt709 = eff.matrix == 1;
+            return self.to_bgra32_sdr(full_range, is_bt709);
+        }
         let w = self.width as usize;
         let h = self.height as usize;
         let cw = w.div_ceil(2);
+        let max_cy = self.height.div_ceil(2).saturating_sub(1) as usize;
+        let max_cx = cw.saturating_sub(1);
         let mut out = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
-        let is_bt709 = self.matrix_coefficients == 1;
         if let (Some(y16), Some(u16), Some(v16)) = (&self.y16, &self.u16, &self.v16) {
             for row in 0..h {
-                let cy = (row / 2).min(self.height.div_ceil(2).saturating_sub(1) as usize);
+                let cy = (row / 2).min(max_cy);
                 for col in 0..w {
-                    let cx = (col / 2).min(cw.saturating_sub(1));
+                    let cx = (col / 2).min(max_cx);
                     let y_val = i32::from(y16[row * w + col]);
-                    let cb_val = i32::from(u16[cy * cw + cx]) - 512;
-                    let cr_val = i32::from(v16[cy * cw + cx]) - 512;
-                    let (r, g, b) = yuv10_to_rgb(y_val, cb_val, cr_val, self.full_range, is_bt709);
+                    let cb_val = i32::from(u16[cy * cw + cx]);
+                    let cr_val = i32::from(v16[cy * cw + cx]);
+                    let (r, g, b) = hdr_yuv10_to_sdr_rgb8(y_val, cb_val, cr_val, eff);
                     let dst = (row * w + col) * 4;
                     out[dst] = b;
                     out[dst + 1] = g;
@@ -415,13 +1046,56 @@ impl DecodedVideoFrame {
             return out;
         }
         for row in 0..h {
-            let cy = (row / 2).min(self.height.div_ceil(2).saturating_sub(1) as usize);
+            let cy = (row / 2).min(max_cy);
             for col in 0..w {
-                let cx = (col / 2).min(cw.saturating_sub(1));
+                let cx = (col / 2).min(max_cx);
+                let y_val = i32::from(self.y[row * w + col]);
+                let cb_val = i32::from(self.u[cy * cw + cx]);
+                let cr_val = i32::from(self.v[cy * cw + cx]);
+                let (r, g, b) = hdr_yuv8_to_sdr_rgb8(y_val, cb_val, cr_val, eff);
+                let dst = (row * w + col) * 4;
+                out[dst] = b;
+                out[dst + 1] = g;
+                out[dst + 2] = r;
+                out[dst + 3] = 0xFF;
+            }
+        }
+        out
+    }
+
+    fn to_bgra32_sdr(&self, full_range: bool, is_bt709: bool) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let cw = w.div_ceil(2);
+        let max_cy = self.height.div_ceil(2).saturating_sub(1) as usize;
+        let max_cx = cw.saturating_sub(1);
+        let mut out = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+        if let (Some(y16), Some(u16), Some(v16)) = (&self.y16, &self.u16, &self.v16) {
+            for row in 0..h {
+                let cy = (row / 2).min(max_cy);
+                for col in 0..w {
+                    let cx = (col / 2).min(max_cx);
+                    let y_val = i32::from(y16[row * w + col]);
+                    let cb_val = i32::from(u16[cy * cw + cx]) - 512;
+                    let cr_val = i32::from(v16[cy * cw + cx]) - 512;
+                    let (r, g, b) = yuv10_to_rgb(y_val, cb_val, cr_val, full_range, is_bt709);
+                    let dst = (row * w + col) * 4;
+                    out[dst] = b;
+                    out[dst + 1] = g;
+                    out[dst + 2] = r;
+                    out[dst + 3] = 0xFF;
+                }
+            }
+            return out;
+        }
+        for row in 0..h {
+            let cy = (row / 2).min(max_cy);
+            for col in 0..w {
+                let cx = (col / 2).min(max_cx);
                 let y_val = i32::from(self.y[row * w + col]);
                 let cb_val = i32::from(self.u[cy * cw + cx]) - 128;
                 let cr_val = i32::from(self.v[cy * cw + cx]) - 128;
-                let (r, g, b) = yuv_to_rgb(y_val, cb_val, cr_val, self.full_range, is_bt709);
+                let (r, g, b) = yuv_to_rgb(y_val, cb_val, cr_val, full_range, is_bt709);
                 let dst = (row * w + col) * 4;
                 out[dst] = b;
                 out[dst + 1] = g;
@@ -434,11 +1108,25 @@ impl DecodedVideoFrame {
 
     /// Encodes this frame into the requested uncompressed Media Foundation format.
     pub fn encode_as(&self, fmt: H264OutputFormat) -> Result<Vec<u8>, i32> {
+        self.encode_as_with_colorimetry(fmt, None)
+    }
+
+    /// Encodes this frame into the requested uncompressed Media Foundation format,
+    /// preserving bit-exact `P010` / `NV12` / `I420` output and applying HDR-to-SDR
+    /// tone-mapping only for `RGB32` / `ARGB32`.
+    pub fn encode_as_with_colorimetry(
+        &self,
+        fmt: H264OutputFormat,
+        colorimetry: Option<VideoColorimetry>,
+    ) -> Result<Vec<u8>, i32> {
         match fmt {
             H264OutputFormat::Nv12 => Ok(self.to_nv12()),
             H264OutputFormat::I420 => Ok(self.to_i420()),
             H264OutputFormat::P010 => Ok(self.to_p010()),
-            H264OutputFormat::Rgb32 | H264OutputFormat::Argb32 => Ok(self.to_bgra32()),
+            H264OutputFormat::Rgb32 | H264OutputFormat::Argb32 => Ok(match colorimetry {
+                Some(c) => self.to_bgra32_with_colorimetry(c),
+                None => self.to_bgra32(),
+            }),
             H264OutputFormat::NativeH264 => Err(MF_E_INVALIDMEDIATYPE),
         }
     }
@@ -527,6 +1215,299 @@ fn yuv_to_rgb(y: i32, cb: i32, cr: i32, full_range: bool, bt709: bool) -> (u8, u
         g.clamp(0, 255) as u8,
         b.clamp(0, 255) as u8,
     )
+}
+
+// ---- ITU-R BT.2020 / BT.2100 (PQ ST.2084 & HLG) -> SDR BT.709 / sRGB Tone-Mapping ----
+
+// SMPTE ST.2084 / ITU-R BT.2100 Table 4 constants.
+const PQ_M1: f64 = 2610.0 / 16_384.0;
+const PQ_M2: f64 = (2523.0 / 4096.0) * 128.0;
+const PQ_C1: f64 = 3424.0 / 4096.0;
+const PQ_C2: f64 = (2413.0 / 4096.0) * 32.0;
+const PQ_C3: f64 = (2392.0 / 4096.0) * 32.0;
+
+// ITU-R BT.2100 Table 5 HLG constants.
+const HLG_A: f64 = 0.178_832_77;
+const HLG_B: f64 = 1.0 - 4.0 * HLG_A;
+const HLG_C: f64 = 0.559_910_729_529_562; // 0.5 - a * ln(4 * a)
+
+/// SMPTE ST.2084 PQ EOTF converting normalized non-linear signal `[0, 1]`
+/// to absolute linear luminance in nits (`cd/m^2`, `[0, 10_000]`).
+#[must_use]
+pub fn pq_eotf_nits(e_prime: f64) -> f64 {
+    if !e_prime.is_finite() || e_prime <= 0.0 {
+        return 0.0;
+    }
+    let e = e_prime.min(1.0);
+    let p = e.powf(1.0 / PQ_M2);
+    let num = (p - PQ_C1).max(0.0);
+    let den = PQ_C2 - PQ_C3 * p;
+    if den <= 0.0 {
+        return 10_000.0;
+    }
+    let l_norm = (num / den).powf(1.0 / PQ_M1);
+    (l_norm * 10_000.0).clamp(0.0, 10_000.0)
+}
+
+/// ITU-R BT.2100 HLG inverse OETF converting normalized non-linear signal `[0, 1]`
+/// to normalized linear scene light `[0, 1]`.
+#[must_use]
+pub fn hlg_inverse_oetf(e_prime: f64) -> f64 {
+    if !e_prime.is_finite() || e_prime <= 0.0 {
+        return 0.0;
+    }
+    let e = e_prime.min(1.0);
+    if e <= 0.5 {
+        (e * e) / 3.0
+    } else {
+        (((e - HLG_C) / HLG_A).exp() + HLG_B) / 12.0
+    }
+}
+
+/// ITU-R BT.2100 HLG OOTF mapping scene-linear RGB `[0, 1]` to display-linear
+/// luminance in nits for a nominal peak display (`gamma = 1.2` at `1000` nits).
+#[must_use]
+pub fn hlg_ootf_nits(
+    r_s: f64,
+    g_s: f64,
+    b_s: f64,
+    peak_nits: f64,
+    bt2020: bool,
+) -> (f64, f64, f64) {
+    let lw = peak_nits.clamp(SDR_REFERENCE_WHITE_NITS, 10_000.0);
+    let gamma = 1.2 + 0.42 * (lw / 1000.0).log10();
+    let ys = if bt2020 {
+        0.2627 * r_s + 0.6780 * g_s + 0.0593 * b_s
+    } else {
+        0.2126 * r_s + 0.7152 * g_s + 0.0722 * b_s
+    };
+    if ys <= 0.0 || !ys.is_finite() {
+        return (0.0, 0.0, 0.0);
+    }
+    let scale = lw * ys.powf(gamma - 1.0);
+    (
+        (r_s * scale).max(0.0),
+        (g_s * scale).max(0.0),
+        (b_s * scale).max(0.0),
+    )
+}
+
+/// Exact ITU-R BT.2020 non-constant luminance `Y'CbCr -> R'G'B'` conversion
+/// for normalized `y in [0, 1]`, `cb, cr in [-0.5, 0.5]`.
+#[must_use]
+pub fn bt2020_ycbcr_to_rgb(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
+    let r = y + 1.4746 * cr;
+    let g = y - 0.164_553_126_843_657_83 * cb - 0.571_353_126_843_657_8 * cr;
+    let b = y + 1.8814 * cb;
+    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+}
+
+/// Standard BT.709 `Y'CbCr -> R'G'B'` conversion for normalized `y in [0, 1]`, `cb, cr in [-0.5, 0.5]`.
+#[inline]
+fn bt709_ycbcr_to_rgb_norm(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
+    let r = y + 1.5748 * cr;
+    let g = y - 0.187_324_272_930_648_8 * cb - 0.468_124_272_930_648_8 * cr;
+    let b = y + 1.8556 * cb;
+    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+}
+
+/// Standard BT.601 `Y'CbCr -> R'G'B'` conversion for normalized `y in [0, 1]`, `cb, cr in [-0.5, 0.5]`.
+#[inline]
+fn bt601_ycbcr_to_rgb_norm(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
+    let r = y + 1.402 * cr;
+    let g = y - 0.344_136_286_201_022_14 * cb - 0.714_136_286_201_022_1 * cr;
+    let b = y + 1.772 * cb;
+    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+}
+
+/// Exact ITU-R BT.2020 -> BT.709 linear gamut conversion matrix (D65 white preserved).
+#[must_use]
+pub fn bt2020_to_bt709_linear(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let r709 = 1.660_491_0 * r - 0.587_641_1 * g - 0.072_849_9 * b;
+    let g709 = -0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b;
+    let b709 = -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b;
+    (r709.max(0.0), g709.max(0.0), b709.max(0.0))
+}
+
+/// Peak-aware extended Reinhard luminance tone-mapping from linear HDR nits
+/// into linear SDR `[0, 1]` using `SDR_REFERENCE_WHITE_NITS` (`203` nits).
+///
+/// Maps `0 -> 0.0`, keeps midtones natural, maps `peak_nits -> 1.0`, and is
+/// strictly monotonic across `[0, peak_nits]`.
+#[must_use]
+pub fn tonemap_hdr_nits_to_sdr_linear(
+    r_nits: f64,
+    g_nits: f64,
+    b_nits: f64,
+    peak_nits: f64,
+) -> (f64, f64, f64) {
+    let peak = peak_nits.clamp(SDR_REFERENCE_WHITE_NITS, 10_000.0);
+    let r_w = r_nits.max(0.0) / SDR_REFERENCE_WHITE_NITS;
+    let g_w = g_nits.max(0.0) / SDR_REFERENCE_WHITE_NITS;
+    let b_w = b_nits.max(0.0) / SDR_REFERENCE_WHITE_NITS;
+    let lum = 0.2126 * r_w + 0.7152 * g_w + 0.0722 * b_w;
+    if lum <= 1e-9 || !lum.is_finite() {
+        return (0.0, 0.0, 0.0);
+    }
+    let white_pt = peak / SDR_REFERENCE_WHITE_NITS;
+    let mapped_lum = lum * (1.0 + lum / (white_pt * white_pt)) / (1.0 + lum);
+    let scale = mapped_lum / lum;
+    (
+        (r_w * scale).clamp(0.0, 1.0),
+        (g_w * scale).clamp(0.0, 1.0),
+        (b_w * scale).clamp(0.0, 1.0),
+    )
+}
+
+/// Standard sRGB opto-electronic transfer function (linear `[0, 1]` -> encoded `[0, 1]`).
+#[must_use]
+pub fn linear_to_srgb(c: f64) -> f64 {
+    if !c.is_finite() || c <= 0.0 {
+        return 0.0;
+    }
+    let x = c.min(1.0);
+    if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Standard ITU-R BT.709 OETF (linear `[0, 1]` -> encoded `[0, 1]`).
+#[must_use]
+pub fn linear_to_bt709(c: f64) -> f64 {
+    if !c.is_finite() || c <= 0.0 {
+        return 0.0;
+    }
+    let x = c.min(1.0);
+    if x < 0.018 {
+        4.5 * x
+    } else {
+        1.099 * x.powf(0.45) - 0.099
+    }
+}
+
+#[inline]
+fn sdr_eotf_approx(e_prime: f64) -> f64 {
+    if !e_prime.is_finite() || e_prime <= 0.0 {
+        return 0.0;
+    }
+    let x = e_prime.min(1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn colorimetry_rgb_prime_to_sdr_rgb8(
+    r_p: f64,
+    g_p: f64,
+    b_p: f64,
+    colorimetry: VideoColorimetry,
+) -> (u8, u8, u8) {
+    let peak = colorimetry.peak_nits();
+    let (r_out, g_out, b_out) = if colorimetry.is_pq() {
+        let r_n = pq_eotf_nits(r_p);
+        let g_n = pq_eotf_nits(g_p);
+        let b_n = pq_eotf_nits(b_p);
+        let (r7, g7, b7) = if colorimetry.is_bt2020_primaries() {
+            bt2020_to_bt709_linear(r_n, g_n, b_n)
+        } else {
+            (r_n, g_n, b_n)
+        };
+        let (rs, gs, bs) = tonemap_hdr_nits_to_sdr_linear(r7, g7, b7, peak);
+        (linear_to_srgb(rs), linear_to_srgb(gs), linear_to_srgb(bs))
+    } else if colorimetry.is_hlg() {
+        let r_s = hlg_inverse_oetf(r_p);
+        let g_s = hlg_inverse_oetf(g_p);
+        let b_s = hlg_inverse_oetf(b_p);
+        let (r_n, g_n, b_n) = hlg_ootf_nits(r_s, g_s, b_s, peak, colorimetry.is_bt2020_primaries());
+        let (r7, g7, b7) = if colorimetry.is_bt2020_primaries() {
+            bt2020_to_bt709_linear(r_n, g_n, b_n)
+        } else {
+            (r_n, g_n, b_n)
+        };
+        let (rs, gs, bs) = tonemap_hdr_nits_to_sdr_linear(r7, g7, b7, peak);
+        (linear_to_srgb(rs), linear_to_srgb(gs), linear_to_srgb(bs))
+    } else if colorimetry.is_bt2020_primaries() {
+        let rl = sdr_eotf_approx(r_p);
+        let gl = sdr_eotf_approx(g_p);
+        let bl = sdr_eotf_approx(b_p);
+        let (r7, g7, b7) = bt2020_to_bt709_linear(rl, gl, bl);
+        (linear_to_srgb(r7), linear_to_srgb(g7), linear_to_srgb(b7))
+    } else {
+        (r_p, g_p, b_p)
+    };
+    (
+        (r_out * 255.0).round().clamp(0.0, 255.0) as u8,
+        (g_out * 255.0).round().clamp(0.0, 255.0) as u8,
+        (b_out * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Converts a 10-bit `YCbCr` sample (`y, cb, cr` in `0..=1023`) to tone-mapped SDR 8-bit RGB
+/// using the supplied `VideoColorimetry`.
+#[must_use]
+pub fn hdr_yuv10_to_sdr_rgb8(
+    y: i32,
+    cb: i32,
+    cr: i32,
+    colorimetry: VideoColorimetry,
+) -> (u8, u8, u8) {
+    let (yn, cbn, crn) = if colorimetry.full_range {
+        (
+            (f64::from(y) / 1023.0).clamp(0.0, 1.0),
+            (f64::from(cb - 512) / 1023.0).clamp(-0.5, 0.5),
+            (f64::from(cr - 512) / 1023.0).clamp(-0.5, 0.5),
+        )
+    } else {
+        (
+            (f64::from(y - 64) / 876.0).clamp(0.0, 1.0),
+            (f64::from(cb - 512) / 896.0).clamp(-0.5, 0.5),
+            (f64::from(cr - 512) / 896.0).clamp(-0.5, 0.5),
+        )
+    };
+    let (rp, gp, bp) = if colorimetry.is_bt2020_matrix() {
+        bt2020_ycbcr_to_rgb(yn, cbn, crn)
+    } else if colorimetry.matrix == 1 {
+        bt709_ycbcr_to_rgb_norm(yn, cbn, crn)
+    } else {
+        bt601_ycbcr_to_rgb_norm(yn, cbn, crn)
+    };
+    colorimetry_rgb_prime_to_sdr_rgb8(rp, gp, bp, colorimetry)
+}
+
+/// Converts an 8-bit `YCbCr` sample (`y, cb, cr` in `0..=255`) to tone-mapped SDR 8-bit RGB
+/// using the supplied `VideoColorimetry`.
+#[must_use]
+pub fn hdr_yuv8_to_sdr_rgb8(
+    y: i32,
+    cb: i32,
+    cr: i32,
+    colorimetry: VideoColorimetry,
+) -> (u8, u8, u8) {
+    let (yn, cbn, crn) = if colorimetry.full_range {
+        (
+            (f64::from(y) / 255.0).clamp(0.0, 1.0),
+            (f64::from(cb - 128) / 255.0).clamp(-0.5, 0.5),
+            (f64::from(cr - 128) / 255.0).clamp(-0.5, 0.5),
+        )
+    } else {
+        (
+            (f64::from(y - 16) / 219.0).clamp(0.0, 1.0),
+            (f64::from(cb - 128) / 224.0).clamp(-0.5, 0.5),
+            (f64::from(cr - 128) / 224.0).clamp(-0.5, 0.5),
+        )
+    };
+    let (rp, gp, bp) = if colorimetry.is_bt2020_matrix() {
+        bt2020_ycbcr_to_rgb(yn, cbn, crn)
+    } else if colorimetry.matrix == 1 {
+        bt709_ycbcr_to_rgb_norm(yn, cbn, crn)
+    } else {
+        bt601_ycbcr_to_rgb_norm(yn, cbn, crn)
+    };
+    colorimetry_rgb_prime_to_sdr_rgb8(rp, gp, bp, colorimetry)
 }
 
 // ---- Annex B, `avcC`, and RBSP Unescaping ----
@@ -808,6 +1789,174 @@ fn find_avcc_in_trak(trak: &[u8], depth: usize) -> Option<Vec<u8>> {
                                 return Some(cpayload.to_vec());
                             }
                             cpos = cnext;
+                        }
+                    }
+                    epos = enext;
+                }
+            }
+            _ => {}
+        }
+        pos = next;
+    }
+    None
+}
+
+// ---- MP4 HDR & Colorimetry Box Extraction (`colr`, `cLLI`/`clli`, `mDCv`/`mdcv`) ----
+
+/// Parses an ISO/IEC 14496-12 `colr` box payload (`nclx` or `nclc`).
+/// Returns `(primaries, transfer, matrix, full_range)` when valid.
+#[must_use]
+pub fn parse_mp4_colr_box(payload: &[u8]) -> Option<(u8, u8, u8, bool)> {
+    if payload.len() < 10 {
+        return None;
+    }
+    let colour_type = &payload[0..4];
+    let is_nclx = colour_type == b"nclx";
+    let is_nclc = colour_type == b"nclc";
+    if !is_nclx && !is_nclc {
+        return None;
+    }
+    if is_nclx && payload.len() < 11 {
+        return None;
+    }
+    let primaries = u16::from_be_bytes([payload[4], payload[5]]).min(255) as u8;
+    let transfer = u16::from_be_bytes([payload[6], payload[7]]).min(255) as u8;
+    let matrix = u16::from_be_bytes([payload[8], payload[9]]).min(255) as u8;
+    let full_range = if is_nclx {
+        (payload[10] & 0x80) != 0
+    } else {
+        false
+    };
+    Some((primaries, transfer, matrix, full_range))
+}
+
+/// Parses an ISOBMFF `cLLI` / `clli` box payload (`MaxCLL`, `MaxFALL` in nits).
+#[must_use]
+pub fn parse_mp4_clli_box(payload: &[u8]) -> Option<(u16, u16)> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let max_cll = u16::from_be_bytes([payload[0], payload[1]]);
+    let max_fall = u16::from_be_bytes([payload[2], payload[3]]);
+    Some((max_cll, max_fall))
+}
+
+/// Parses an ISOBMFF `mDCv` / `mdcv` box payload (SMPTE ST 2086 mastering display metadata).
+/// Per ISO/IEC 23008-2 and ISOBMFF, primaries are stored in **G, B, R** order.
+#[must_use]
+pub fn parse_mp4_mdcv_box(payload: &[u8]) -> Option<MasteringDisplayMetadata> {
+    if payload.len() < 24 {
+        return None;
+    }
+    let read_u16 = |off: usize| u16::from_be_bytes([payload[off], payload[off + 1]]);
+    let read_u32 = |off: usize| {
+        u32::from_be_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ])
+    };
+    Some(MasteringDisplayMetadata {
+        primary_g_x: read_u16(0),
+        primary_g_y: read_u16(2),
+        primary_b_x: read_u16(4),
+        primary_b_y: read_u16(6),
+        primary_r_x: read_u16(8),
+        primary_r_y: read_u16(10),
+        white_point_x: read_u16(12),
+        white_point_y: read_u16(14),
+        max_luminance_10000th_nits: read_u32(16),
+        min_luminance_10000th_nits: read_u32(20),
+    })
+}
+
+/// Extracts per-track `VideoColorimetry` from MP4 `colr`, `cLLI`/`clli`, and `mDCv`/`mdcv`
+/// child boxes inside `stsd` video sample entries (in the same `trak` order as `extract_mp4_avcc_configs`).
+#[must_use]
+pub fn extract_mp4_video_colorimetry(mp4_data: &[u8]) -> Vec<Option<VideoColorimetry>> {
+    let mut out = Vec::new();
+    scan_mp4_for_colorimetry(mp4_data, 0, &mut out);
+    out
+}
+
+fn scan_mp4_for_colorimetry(data: &[u8], depth: usize, out: &mut Vec<Option<VideoColorimetry>>) {
+    if depth >= MAX_MP4_BOX_DEPTH {
+        return;
+    }
+    let mut pos = 0usize;
+    while let Some((box_type, payload, next)) = next_mp4_box(data, pos) {
+        match &box_type {
+            b"moov" => scan_mp4_for_colorimetry(payload, depth + 1, out),
+            b"trak" => {
+                out.push(find_colorimetry_in_trak(payload, depth + 1));
+            }
+            _ => {}
+        }
+        pos = next;
+    }
+}
+
+fn find_colorimetry_in_trak(trak: &[u8], depth: usize) -> Option<VideoColorimetry> {
+    if depth >= MAX_MP4_BOX_DEPTH {
+        return None;
+    }
+    let mut pos = 0usize;
+    while let Some((box_type, payload, next)) = next_mp4_box(trak, pos) {
+        match &box_type {
+            b"mdia" | b"minf" | b"stbl" => {
+                if let Some(c) = find_colorimetry_in_trak(payload, depth + 1) {
+                    return Some(c);
+                }
+            }
+            b"stsd" if payload.len() >= 8 => {
+                let entry_count =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let mut epos = 8usize;
+                for _ in 0..entry_count.min(16) {
+                    let Some((etype, epayload, enext)) = next_mp4_box(payload, epos) else {
+                        break;
+                    };
+                    let is_video_entry = matches!(
+                        &etype,
+                        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"vp09" | b"av01"
+                    );
+                    if is_video_entry && epayload.len() > 78 {
+                        let mut color = VideoColorimetry::default();
+                        let mut found = false;
+                        let mut cpos = 78usize;
+                        while let Some((ctype, cpayload, cnext)) = next_mp4_box(epayload, cpos) {
+                            match &ctype {
+                                b"colr" => {
+                                    if let Some((p, t, m, fr)) = parse_mp4_colr_box(cpayload) {
+                                        color.primaries = p;
+                                        color.transfer = t;
+                                        color.matrix = m;
+                                        color.full_range = fr;
+                                        color.range_specified = true;
+                                        found = true;
+                                    }
+                                }
+                                b"cLLI" | b"clli" => {
+                                    if let Some((max_cll, max_fall)) = parse_mp4_clli_box(cpayload)
+                                    {
+                                        color.max_cll = max_cll;
+                                        color.max_fall = max_fall;
+                                        found = true;
+                                    }
+                                }
+                                b"mDCv" | b"mdcv" => {
+                                    if let Some(mdcv) = parse_mp4_mdcv_box(cpayload) {
+                                        color.mastering = Some(mdcv);
+                                        found = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            cpos = cnext;
+                        }
+                        if found {
+                            return Some(color);
                         }
                     }
                     epos = enext;
@@ -12986,5 +14135,290 @@ mod tests {
             all_diff += total_diff;
         }
         assert_eq!(all_diff, 0);
+    }
+
+    #[test]
+    fn pq_st2084_and_hlg_reference_points_and_gamut_mapping() {
+        // SMPTE ST.2084 (PQ) EOTF exact reference points.
+        assert_eq!(pq_eotf_nits(0.0), 0.0);
+        assert_eq!(pq_eotf_nits(-0.5), 0.0);
+        assert_eq!(pq_eotf_nits(f64::NAN), 0.0);
+        let nit_100 = pq_eotf_nits(0.5081);
+        assert!(
+            (nit_100 - 100.0).abs() < 0.5,
+            "expected ~100 nits, got {nit_100}"
+        );
+        let nit_1000 = pq_eotf_nits(0.7518);
+        assert!(
+            (nit_1000 - 1000.0).abs() < 2.0,
+            "expected ~1000 nits, got {nit_1000}"
+        );
+        let nit_10000 = pq_eotf_nits(1.0);
+        assert!(
+            (nit_10000 - 10_000.0).abs() < 1e-6,
+            "expected 10000 nits, got {nit_10000}"
+        );
+        // Strictly monotonic PQ curve.
+        let mut prev = 0.0;
+        for step in 1..=100 {
+            let v = pq_eotf_nits(f64::from(step) / 100.0);
+            assert!(
+                v > prev,
+                "PQ must be strictly increasing at step {step}: {v} <= {prev}"
+            );
+            prev = v;
+        }
+
+        // ITU-R BT.2100 HLG inverse OETF reference points.
+        assert_eq!(hlg_inverse_oetf(0.0), 0.0);
+        assert_eq!(hlg_inverse_oetf(f64::NAN), 0.0);
+        let hlg_half = hlg_inverse_oetf(0.5);
+        assert!(
+            (hlg_half - (1.0 / 12.0)).abs() < 1e-6,
+            "expected 1/12, got {hlg_half}"
+        );
+        let hlg_75 = hlg_inverse_oetf(0.75);
+        assert!(
+            (hlg_75 - 0.26496).abs() < 0.001,
+            "expected ~0.26496, got {hlg_75}"
+        );
+        assert!((hlg_inverse_oetf(1.0) - 1.0).abs() < 1e-6);
+
+        // HLG OOTF peak scaling check (1000 nit nominal peak).
+        let (r_h, g_h, b_h) = hlg_ootf_nits(1.0, 1.0, 1.0, 1000.0, true);
+        assert!(
+            (r_h - 1000.0).abs() < 1e-3
+                && (g_h - 1000.0).abs() < 1e-3
+                && (b_h - 1000.0).abs() < 1e-3
+        );
+        let (r_0, g_0, b_0) = hlg_ootf_nits(0.0, 0.0, 0.0, 1000.0, true);
+        assert_eq!((r_0, g_0, b_0), (0.0, 0.0, 0.0));
+
+        // BT.2020 -> BT.709 matrix preserves neutral gray/white and clamps out-of-gamut channels.
+        let (wr, wg, wb) = bt2020_to_bt709_linear(1.0, 1.0, 1.0);
+        assert!((wr - 1.0).abs() < 1e-6 && (wg - 1.0).abs() < 1e-6 && (wb - 1.0).abs() < 1e-6);
+        let (rr, rg, rb) = bt2020_to_bt709_linear(1.0, 0.0, 0.0);
+        assert!(rr > 1.6 && rg == 0.0 && rb == 0.0);
+
+        // Extended Reinhard tone-mapping: 0 -> 0, peak -> 1.0, strictly monotonic, natural midtones.
+        assert_eq!(
+            tonemap_hdr_nits_to_sdr_linear(0.0, 0.0, 0.0, 1000.0),
+            (0.0, 0.0, 0.0)
+        );
+        let (mr, mg, mb) = tonemap_hdr_nits_to_sdr_linear(203.0, 203.0, 203.0, 1000.0);
+        assert!((mr - 0.5206).abs() < 0.01 && (mg - mr).abs() < 1e-6 && (mb - mr).abs() < 1e-6);
+        let (pr, pg, pb) = tonemap_hdr_nits_to_sdr_linear(1000.0, 1000.0, 1000.0, 1000.0);
+        assert!((pr - 1.0).abs() < 1e-6 && (pg - 1.0).abs() < 1e-6 && (pb - 1.0).abs() < 1e-6);
+        let mut prev_l = -1.0;
+        for nit in (0..=1000).step_by(25) {
+            let (l, _, _) = tonemap_hdr_nits_to_sdr_linear(
+                f64::from(nit),
+                f64::from(nit),
+                f64::from(nit),
+                1000.0,
+            );
+            assert!(l >= prev_l && (0.0..=1.0).contains(&l));
+            prev_l = l;
+        }
+    }
+
+    #[test]
+    fn mp4_hdr_boxes_parsing_roundtrip_and_fuzz_safety() {
+        let mp4_box = |tag: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(8 + payload.len());
+            b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            b.extend_from_slice(tag);
+            b.extend_from_slice(payload);
+            b
+        };
+
+        // colr (nclx): BT.2020 primaries (9), PQ (16), BT.2020 NCL (9), full_range=false.
+        let colr = mp4_box(b"colr", b"nclx\x00\x09\x00\x10\x00\x09\x00");
+        // cLLI: MaxCLL = 1000, MaxFALL = 400.
+        let clli = mp4_box(b"cLLI", &[0x03, 0xE8, 0x01, 0x90]);
+        // mDCv: Display P3 in G, B, R order + D65 + 1000 nits max / 0.0050 nits min.
+        let mut mdcv_payload = Vec::new();
+        for v in [13250u16, 34500, 7500, 3000, 34000, 16000, 15635, 16450] {
+            mdcv_payload.extend_from_slice(&v.to_be_bytes());
+        }
+        mdcv_payload.extend_from_slice(&10_000_000u32.to_be_bytes());
+        mdcv_payload.extend_from_slice(&50u32.to_be_bytes());
+        let mdcv = mp4_box(b"mDCv", &mdcv_payload);
+
+        let mut hvc1 = vec![0u8; 78];
+        hvc1.extend_from_slice(&colr);
+        hvc1.extend_from_slice(&clli);
+        hvc1.extend_from_slice(&mdcv);
+        let hvc1_box = mp4_box(b"hvc1", &hvc1);
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&hvc1_box);
+        let stbl = mp4_box(b"stbl", &mp4_box(b"stsd", &stsd_payload));
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(b"mdia", &minf);
+        let trak = mp4_box(b"trak", &mdia);
+        let moov = mp4_box(b"moov", &trak);
+
+        let extracted = extract_mp4_video_colorimetry(&moov);
+        assert_eq!(extracted.len(), 1);
+        let c = extracted[0].expect("colorimetry extracted");
+        assert_eq!(c.primaries, 9);
+        assert_eq!(c.transfer, 16);
+        assert_eq!(c.matrix, 9);
+        assert!(!c.full_range);
+        assert!(c.range_specified);
+        assert_eq!(c.max_cll, 1000);
+        assert_eq!(c.max_fall, 400);
+        let m = c.mastering.expect("mastering metadata extracted");
+        assert_eq!((m.primary_g_x, m.primary_g_y), (13250, 34500));
+        assert_eq!((m.primary_b_x, m.primary_b_y), (7500, 3000));
+        assert_eq!((m.primary_r_x, m.primary_r_y), (34000, 16000));
+        assert_eq!((m.white_point_x, m.white_point_y), (15635, 16450));
+        assert_eq!(m.max_luminance_nits(), 1000);
+        assert_eq!(m.min_luminance_10000th_nits, 50);
+
+        // Verify round-trip through IMFMediaType / MfAttributesStore.
+        let store = MfAttributesStore::new();
+        assert_eq!(c.populate_media_type(&store), S_OK);
+        assert_eq!(
+            store.get_u32(MF_MT_VIDEO_PRIMARIES).unwrap(),
+            MF_VIDEO_PRIMARIES_BT2020
+        );
+        assert_eq!(
+            store.get_u32(MF_MT_TRANSFER_FUNCTION).unwrap(),
+            MF_VIDEO_TRANS_FUNC_2084
+        );
+        assert_eq!(
+            store.get_u32(MF_MT_YUV_MATRIX).unwrap(),
+            MF_VIDEO_TRANSFER_MATRIX_BT2020_10
+        );
+        assert_eq!(
+            store.get_u32(MF_MT_VIDEO_NOMINAL_RANGE).unwrap(),
+            MF_NOMINAL_RANGE_WIDE
+        );
+        assert_eq!(store.get_u32(MF_MT_MAX_LUMINANCE_LEVEL).unwrap(), 1000);
+        assert_eq!(
+            store
+                .get_u32(MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL)
+                .unwrap(),
+            400
+        );
+        assert_eq!(store.get_u32(MF_MT_MAX_MASTERING_LUMINANCE).unwrap(), 1000);
+        assert_eq!(store.get_u32(MF_MT_MIN_MASTERING_LUMINANCE).unwrap(), 50);
+        let round = VideoColorimetry::from_media_type(&store).expect("round-trip colorimetry");
+        assert_eq!(round.primaries, 9);
+        assert_eq!(round.transfer, 16);
+        assert_eq!(round.matrix, 9);
+        assert_eq!(round.max_cll, 1000);
+        assert_eq!(round.max_fall, 400);
+        let rm = round.mastering.expect("round-trip mastering");
+        assert_eq!(rm.primary_r_x, 34000);
+        assert_eq!(rm.primary_g_x, 13250);
+        assert_eq!(rm.primary_b_x, 7500);
+        assert_eq!(rm.white_point_x, 15635);
+        assert_eq!(rm.max_luminance_nits(), 1000);
+        assert_eq!(rm.min_luminance_10000th_nits, 50);
+
+        // colr (nclc) 10-byte variant and lowercase clli/mdcv tags.
+        assert_eq!(
+            parse_mp4_colr_box(b"nclc\x00\x01\x00\x01\x00\x01"),
+            Some((1, 1, 1, false))
+        );
+        assert_eq!(
+            parse_mp4_colr_box(b"nclx\x00\x09\x00\x12\x00\x09\x80"),
+            Some((9, 18, 9, true))
+        );
+
+        // Malformed / truncated / fuzz safety: zero panics.
+        assert_eq!(parse_mp4_colr_box(b""), None);
+        assert_eq!(parse_mp4_colr_box(b"nclx\x00\x09\x00\x10\x00\x09"), None);
+        assert_eq!(
+            parse_mp4_colr_box(b"rICC\x01\x02\x03\x04\x05\x06\x07"),
+            None
+        );
+        assert_eq!(parse_mp4_clli_box(&[1, 2, 3]), None);
+        assert_eq!(parse_mp4_mdcv_box(&[0u8; 23]), None);
+        assert!(
+            MasteringDisplayMetadata::from_mf_custom_video_primaries_blob(&[0xFFu8; 32]).is_none()
+        );
+        let mut seed = 0x5EED_1234_u64;
+        for len in [0usize, 4, 8, 16, 48, 96] {
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 33) as u8;
+            }
+            let _ = extract_mp4_video_colorimetry(&buf);
+        }
+    }
+
+    #[test]
+    fn decoded_video_frame_hdr10_p010_untouched_and_rgb32_monotonic() {
+        // Build a synthetic 64x2 10-bit PQ BT.2020 ramp (Y from 64..=940, neutral chroma 512).
+        let w = 64u32;
+        let h = 2u32;
+        let mut y16 = Vec::with_capacity((w * h) as usize);
+        for _row in 0..h {
+            for col in 0..w {
+                let y = 64u16 + ((col * 876) / (w - 1)) as u16;
+                y16.push(y);
+            }
+        }
+        let u16p = vec![512u16; ((w / 2) * (h / 2)) as usize];
+        let v16p = vec![512u16; ((w / 2) * (h / 2)) as usize];
+        let frame = DecodedVideoFrame::from_10bit(w, h, y16.clone(), u16p, v16p, false, 9);
+        let hdr = VideoColorimetry {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            full_range: false,
+            range_specified: true,
+            max_cll: 1000,
+            max_fall: 400,
+            mastering: None,
+        };
+
+        // P010 passthrough must stay bit-exact untouched.
+        let p010_plain = frame.to_p010();
+        let p010_hdr = frame
+            .encode_as_with_colorimetry(H264OutputFormat::P010, Some(hdr))
+            .unwrap();
+        assert_eq!(p010_plain, p010_hdr);
+        for (idx, &sample) in y16.iter().enumerate() {
+            let word = u16::from_le_bytes([p010_hdr[idx * 2], p010_hdr[idx * 2 + 1]]);
+            assert_eq!(word & 0x3F, 0);
+            assert_eq!(word >> 6, sample);
+        }
+
+        // RGB32 output must be tone-mapped SDR, neutral gray, non-washed-out, and monotonic.
+        let bgra = frame
+            .encode_as_with_colorimetry(H264OutputFormat::Rgb32, Some(hdr))
+            .unwrap();
+        assert_eq!(bgra.len(), (w * h * 4) as usize);
+        let mut prev_luma = 0u8;
+        for col in 0..(w as usize) {
+            let off = col * 4;
+            let (b, g, r, a) = (bgra[off], bgra[off + 1], bgra[off + 2], bgra[off + 3]);
+            assert_eq!(a, 0xFF);
+            assert!(
+                r.abs_diff(g) <= 2 && g.abs_diff(b) <= 2,
+                "neutral ramp shifted at col {col}: RGB=({r},{g},{b})"
+            );
+            assert!(
+                r >= prev_luma,
+                "RGB32 luminance must be monotonic at col {col}: {r} < {prev_luma}"
+            );
+            prev_luma = r;
+        }
+        assert!(
+            bgra[2] <= 5,
+            "black pixel should stay dark, got {}",
+            bgra[2]
+        );
+        assert!(
+            bgra[(w as usize - 1) * 4 + 2] >= 245,
+            "peak pixel should stay bright, got {}",
+            bgra[(w as usize - 1) * 4 + 2]
+        );
     }
 }

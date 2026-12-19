@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "entry": 258,
+  "milestone": "M13",
+  "title": "HDR10 / HLG / BT.2020 to BT.709 tone-mapping and MP4/WebM container HDR metadata parsing",
+  "branch": "entry258-m13-hdr10-bt2020-tonemap-and-metadata",
+  "date": "2026-12-19",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "modified_files": [
+    "crates/al-hle/src/mfplat_h264.rs",
+    "crates/al-hle/src/mfplat_com.rs",
+    "crates/al-hle/src/mfplat_ebml.rs",
+    "crates/al-hle/src/mfplat_mft.rs",
+    "progress/traces/entry258_m13_hdr10_tonemap_metadata.json"
+  ],
+  "container_hdr_metadata": {
+    "spec_basis": "ISO/IEC 14496-12 (colr nclx/nclc, cLLI/clli, mDCv/mdcv), Matroska/WebM Colour (0x55B0) and MasteringMetadata (0x55D0), CTA-861.3, SMPTE ST 2086, and Microsoft Media Foundation mfapi.h/mfobjects.h",
+    "mp4_boxes": [
+      "colr (nclx 11-byte with full_range_flag and nclc 10-byte legacy variant)",
+      "cLLI / clli (MaxCLL and MaxFALL in nits)",
+      "mDCv / mdcv (G, B, R primary chromaticity pairs scaled by 50000, white point, max/min luminance scaled by 10000)"
+    ],
+    "ebml_elements": [
+      "Colour (0x55B0): MatrixCoefficients (0x55B1), Range (0x55B9), TransferCharacteristics (0x55BA), Primaries (0x55BB), MaxCLL (0x55BC), MaxFALL (0x55BD)",
+      "MasteringMetadata (0x55D0): Primary R/G/B chromaticity X/Y (0x55D1..0x55D6), WhitePoint X/Y (0x55D7..0x55D8), LuminanceMax (0x55D9), LuminanceMin (0x55DA)"
+    ],
+    "media_type_attributes": [
+      "MF_MT_VIDEO_PRIMARIES (dbfbe4d7-0740-4ee0-8192-850ab0e21935)",
+      "MF_MT_TRANSFER_FUNCTION (5fb0fce9-be5c-4935-a811-ec838f8eed93)",
+      "MF_MT_YUV_MATRIX (3e23d450-2c75-4d25-a00e-b91670d12327)",
+      "MF_MT_VIDEO_NOMINAL_RANGE (c21b8ee5-b956-4071-8daf-325edf5cab11)",
+      "MF_MT_MAX_LUMINANCE_LEVEL (50253128-c110-4de4-98ae-46a324fae6da)",
+      "MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL (58d4bf57-6f52-4733-a195-a9e29ecf9e27)",
+      "MF_MT_MAX_MASTERING_LUMINANCE (d6c6b997-272f-4ca1-8d00-8042111a0ff6)",
+      "MF_MT_MIN_MASTERING_LUMINANCE (839a4460-4e7e-4b4f-ae79-cc08905c7b27)",
+      "MF_MT_CUSTOM_VIDEO_PRIMARIES (47537213-8cfb-4722-aa34-fbc9e24d77b8, 32-byte f32 R/G/B/W blob)"
+    ],
+    "attribute_notes": "Uses standard Windows mfapi.h mastering luminance pair (MF_MT_MAX_MASTERING_LUMINANCE in nits and MF_MT_MIN_MASTERING_LUMINANCE in 1/10000 nits) and MF_MT_CUSTOM_VIDEO_PRIMARIES for mastering primaries. Native compressed and P010 media types preserve source HDR10/HLG metadata; RGB32/ARGB32 tone-mapped SDR output reports BT.709/sRGB full-range metadata."
+  },
+  "hdr_tonemapping": {
+    "spec_basis": "ITU-R BT.2020 Table 4, ITU-R BT.2100 Table 4 (PQ SMPTE ST.2084) and Table 5 (HLG), ITU-R BT.2408 (203 nit SDR diffuse white), and sRGB / BT.709 OETF",
+    "colorimetry_design": "Defined VideoColorimetry and MasteringDisplayMetadata alongside DecodedVideoFrame in mfplat_h264.rs (keeping DecodedVideoFrame struct layout compatible with untouched mfplat_hevc.rs, mfplat_av1.rs, and mfplat_vp9.rs modules), wired via DecodedVideoFrame::colorimetry(), to_bgra32_with_colorimetry(), and encode_as_with_colorimetry() across IMFSourceReader and all four video decoder MFTs.",
+    "pipeline": [
+      "BT.2020 non-constant luminance YCbCr to R'G'B' (limited and full range, 8-bit and 10-bit)",
+      "PQ ST.2084 EOTF to linear nits (0..10000) or HLG inverse OETF + OOTF (gamma 1.2 at 1000 nit nominal peak)",
+      "BT.2020 to BT.709 3x3 linear gamut matrix (row sums equal 1.0, D65 neutral preserved, negative out-of-gamut values clamped to 0.0)",
+      "Peak-aware luminance-preserving extended Reinhard tone-mapping using MaxCLL, mastering peak, or 1000 nit fallback mapped against 203 nit SDR reference white",
+      "sRGB OETF encoding for BGRA32/RGB32 output (preserving bit-exact P010/NV12/I420 passthrough untouched)"
+    ],
+    "reference_points_verified": {
+      "pq_0_0": "0.0 nits",
+      "pq_0_5081": "~100.0 nits",
+      "pq_0_7518": "~1000.0 nits",
+      "pq_1_0": "10000.0 nits",
+      "hlg_0_0": "0.0",
+      "hlg_0_5": "0.083333 (1/12)",
+      "hlg_0_75": "~0.26496",
+      "hlg_1_0": "1.0",
+      "reinhard_203_at_1000_peak": "~0.5206 linear SDR",
+      "reinhard_1000_at_1000_peak": "1.0 linear SDR"
+    },
+    "embedded_end_to_end_clips": [
+      {
+        "name": "hdr10_hevc_mp4",
+        "bytes": 1051,
+        "codec": "HEVC Main 10 (hvc1)",
+        "resolution": "64x64",
+        "color": "bt2020 / smpte2084 / bt2020nc / tv",
+        "encoder": "ffmpeg 8.0.1 libx265"
+      },
+      {
+        "name": "hdr10_av1_mp4",
+        "bytes": 882,
+        "codec": "AV1 Main 10-bit (av01)",
+        "resolution": "64x64",
+        "color": "bt2020 / smpte2084 / bt2020nc / tv",
+        "encoder": "ffmpeg 8.0.1 libaom-av1"
+      },
+      {
+        "name": "hdr10_vp9_webm",
+        "bytes": 603,
+        "codec": "VP9 Profile 2 10-bit (V_VP9)",
+        "resolution": "64x64",
+        "color": "bt2020 / smpte2084 / bt2020nc / tv",
+        "encoder": "ffmpeg 8.0.1 libvpx-vp9"
+      }
+    ],
+    "safety": "Malformed or truncated colr, cLLI, mDCv boxes and EBML Colour/MasteringMetadata elements (including NaN, infinity, negative floats, and truncated uints) fail cleanly with zero panics and bounded clamping. End-to-end IMFSourceReader test confirms 0 leaked COM objects."
+  },
+  "new_unit_tests": [
+    "mfplat_h264::tests::pq_st2084_and_hlg_reference_points_and_gamut_mapping",
+    "mfplat_h264::tests::mp4_hdr_boxes_parsing_roundtrip_and_fuzz_safety",
+    "mfplat_h264::tests::decoded_video_frame_hdr10_p010_untouched_and_rgb32_monotonic",
+    "mfplat_ebml::tests::ebml_video_colour_and_mastering_metadata_and_fuzz_safety",
+    "mfplat_com::tests::hdr10_hevc_av1_vp9_source_reader_p010_and_rgb32_tonemap"
+  ],
+  "verification": {
+    "wsl_linux": {
+      "target_dir": "/home/androtim/.cache/al-wsl-shared",
+      "rustc": "1.100.1",
+      "clippy_al_hle_all_targets_deny_warnings": "PASS (0 warnings, 0 errors)",
+      "al_hle_mfplat": "132 passed, 0 failed, 1 ignored (1.73s)"
+    },
+    "windows_gnu": {
+      "target_dir": "D:\\AnotherLayer-cache\\target-cpu",
+      "toolchain": "+1.98.1-x86_64-pc-windows-gnu",
+      "fmt_all_check": "PASS",
+      "clippy_al_hle_all_targets_deny_warnings": "PASS (0 warnings, 0 errors)",
+      "al_hle_mfplat": "132 passed, 0 failed, 1 ignored (1.66s)"
+    }
+  }
+}

@@ -1102,6 +1102,7 @@ struct H264MftInputFormat {
     fps_den: u32,
     avcc: Option<AvccConfig>,
     user_data: Option<Vec<u8>>,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
 }
 
 #[derive(Debug, Clone)]
@@ -1113,6 +1114,7 @@ struct HevcMftInputFormat {
     fps_den: u32,
     hvcc: Option<HvccConfig>,
     user_data: Option<Vec<u8>>,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
 }
 
 #[derive(Debug, Clone)]
@@ -1124,6 +1126,7 @@ struct Av1MftInputFormat {
     fps_den: u32,
     av1c: Option<Av1Av1CConfig>,
     user_data: Option<Vec<u8>>,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
 }
 
 #[derive(Debug, Clone)]
@@ -1135,6 +1138,7 @@ struct Vp9MftInputFormat {
     fps_den: u32,
     vpcc: Option<Vp9VpcCConfig>,
     user_data: Option<Vec<u8>>,
+    colorimetry: Option<crate::mfplat_h264::VideoColorimetry>,
 }
 
 #[derive(Debug, Clone)]
@@ -1340,6 +1344,7 @@ fn parse_h264_input_media_type(
     } else {
         (None, Some(H264Decoder::new()))
     };
+    let colorimetry = crate::mfplat_h264::VideoColorimetry::from_media_type(store);
     Ok((
         H264MftInputFormat {
             width,
@@ -1348,6 +1353,7 @@ fn parse_h264_input_media_type(
             fps_den,
             avcc,
             user_data,
+            colorimetry,
         },
         dec,
     ))
@@ -1373,7 +1379,7 @@ fn decode_h264_mft_packet(
         dec.decode_annex_b_au(bytes)?
     };
     let out = match frame {
-        Some(f) => Some(f.encode_as(out_fmt)?),
+        Some(f) => Some(f.encode_as_with_colorimetry(out_fmt, in_fmt.colorimetry)?),
         None => None,
     };
     let dur = ((u128::from(in_fmt.fps_den.max(1)) * 10_000_000u128)
@@ -1427,6 +1433,7 @@ fn parse_hevc_input_media_type(
     } else {
         (None, Some(HevcDecoder::new()))
     };
+    let colorimetry = crate::mfplat_h264::VideoColorimetry::from_media_type(store);
     Ok((
         HevcMftInputFormat {
             subtype,
@@ -1436,6 +1443,7 @@ fn parse_hevc_input_media_type(
             fps_den,
             hvcc,
             user_data,
+            colorimetry,
         },
         dec,
     ))
@@ -1474,7 +1482,7 @@ fn decode_hevc_mft_packet(
     };
     let mut out = Vec::with_capacity(frames.len());
     for (idx, frame) in frames.into_iter().enumerate() {
-        let encoded = frame.encode_as(out_fmt)?;
+        let encoded = frame.encode_as_with_colorimetry(out_fmt, in_fmt.colorimetry)?;
         out.push((
             encoded,
             ts.saturating_add(dur.saturating_mul(idx as i64)),
@@ -1521,6 +1529,25 @@ fn parse_vp9_input_media_type(
     } else {
         None
     };
+    let vpcc_color = vpcc
+        .as_ref()
+        .map(|cfg| crate::mfplat_h264::VideoColorimetry {
+            primaries: cfg.color_primaries,
+            transfer: cfg.transfer_characteristics,
+            matrix: cfg.matrix_coefficients,
+            full_range: cfg.full_range,
+            range_specified: true,
+            max_cll: 0,
+            max_fall: 0,
+            mastering: None,
+        });
+    let mt_color = crate::mfplat_h264::VideoColorimetry::from_media_type(store);
+    let colorimetry = match (mt_color, vpcc_color) {
+        (Some(m), Some(v)) => Some(m.merge_fallback(v)),
+        (Some(m), None) => Some(m),
+        (None, Some(v)) if v.has_metadata() => Some(v),
+        _ => None,
+    };
     Ok((
         Vp9MftInputFormat {
             subtype,
@@ -1530,6 +1557,7 @@ fn parse_vp9_input_media_type(
             fps_den,
             vpcc,
             user_data,
+            colorimetry,
         },
         Some(dec),
     ))
@@ -1564,7 +1592,7 @@ fn decode_vp9_mft_packet(
     };
     let mut out = Vec::with_capacity(frames.len());
     for (idx, frame) in frames.into_iter().enumerate() {
-        let encoded = frame.encode_as(out_fmt)?;
+        let encoded = frame.encode_as_with_colorimetry(out_fmt, in_fmt.colorimetry)?;
         out.push((
             encoded,
             ts.saturating_add(dur.saturating_mul(idx as i64)),
@@ -1624,6 +1652,7 @@ fn parse_av1_input_media_type(
     } else {
         (None, Some(Av1Decoder::new()))
     };
+    let colorimetry = crate::mfplat_h264::VideoColorimetry::from_media_type(store);
     Ok((
         Av1MftInputFormat {
             subtype,
@@ -1633,6 +1662,7 @@ fn parse_av1_input_media_type(
             fps_den,
             av1c,
             user_data,
+            colorimetry,
         },
         dec,
     ))
@@ -1669,7 +1699,7 @@ fn decode_av1_mft_packet(
     };
     let mut out = Vec::with_capacity(frames.len());
     for (idx, frame) in frames.into_iter().enumerate() {
-        let encoded = frame.encode_as(out_fmt)?;
+        let encoded = frame.encode_as_with_colorimetry(out_fmt, in_fmt.colorimetry)?;
         out.push((
             encoded,
             ts.saturating_add(dur.saturating_mul(idx as i64)),
@@ -3992,7 +4022,9 @@ unsafe fn mf_mft_process_message_impl(
                         let remaining = dec.drain_output();
                         let mut ts = guard.h264_last_ts;
                         for frame in remaining {
-                            let encoded = match frame.encode_as(out_fmt) {
+                            let encoded = match frame
+                                .encode_as_with_colorimetry(out_fmt, in_fmt.colorimetry)
+                            {
                                 Ok(b) => b,
                                 Err(hr) => return hr,
                             };
@@ -4034,7 +4066,9 @@ unsafe fn mf_mft_process_message_impl(
                         let dur = hevc_default_dur(&in_fmt);
                         let mut ts = guard.hevc_last_ts;
                         for frame in remaining {
-                            let encoded = match frame.encode_as(out_fmt) {
+                            let encoded = match frame
+                                .encode_as_with_colorimetry(out_fmt, in_fmt.colorimetry)
+                            {
                                 Ok(b) => b,
                                 Err(hr) => return hr,
                             };
