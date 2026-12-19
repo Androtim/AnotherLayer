@@ -132,7 +132,7 @@ pub struct SilkDecoder {
     stereo_pred_prev_q13: [i32; 2],
     stereo_s_prev: [f32; 2],
     stereo_side_prev: f32,
-    mono_prev: f32,
+    mono_prev: [f32; 2],
     stereo_mid_only: bool,
 }
 
@@ -146,7 +146,7 @@ impl SilkDecoder {
             stereo_pred_prev_q13: [0, 0],
             stereo_s_prev: [0.0, 0.0],
             stereo_side_prev: 0.0,
-            mono_prev: 0.0,
+            mono_prev: [0.0, 0.0],
             stereo_mid_only: false,
         }
     }
@@ -158,7 +158,7 @@ impl SilkDecoder {
         self.stereo_pred_prev_q13 = [0, 0];
         self.stereo_s_prev = [0.0, 0.0];
         self.stereo_side_prev = 0.0;
-        self.mono_prev = 0.0;
+        self.mono_prev = [0.0, 0.0];
         self.stereo_mid_only = false;
     }
 
@@ -374,16 +374,20 @@ impl SilkDecoder {
                 self.stereo_pred_prev_q13 = pred_q13;
                 let _ = (&mut w0_prev, &mut w1_prev);
             } else {
-                // RFC 6716 Section 4.2.8: mono imposes the same 1-sample delay as stereo unmixing.
+                // RFC 6716 Section 4.2.8: align mono internal delay with libopus stereo delay
+                // (mono sits 2 internal samples delayed relative to raw synthesis, matching
+                // stereo unmixing across NB/MB/WB without 1-internal-sample lag offset).
                 for i in 0..silk_frame_len {
-                    pcm_internal[0][dst_base + i] = if i >= 1 {
-                        mid_pcm[i - 1]
+                    pcm_internal[0][dst_base + i] = if i >= 2 {
+                        mid_pcm[i - 2]
                     } else {
-                        self.mono_prev
+                        self.mono_prev[i]
                     };
                 }
-                if silk_frame_len >= 1 {
-                    self.mono_prev = mid_pcm[silk_frame_len - 1];
+                if silk_frame_len >= 2 {
+                    self.mono_prev = [mid_pcm[silk_frame_len - 2], mid_pcm[silk_frame_len - 1]];
+                } else if silk_frame_len == 1 {
+                    self.mono_prev = [self.mono_prev[1], mid_pcm[0]];
                 }
             }
         }
@@ -1004,9 +1008,9 @@ fn bessel_i0(x: f64) -> f64 {
 fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &mut [f32]) {
     let taps_per_phase = RESAMPLER_HALF_TAPS * 2;
     let target_delay_48k = match factor {
-        6 => 0.538 * 48.0, // RFC 6716 Table 54 NB: 25.824 samples @ 48 kHz
-        4 => 0.692 * 48.0, // RFC 6716 Table 54 MB: 33.216 samples @ 48 kHz
-        _ => 0.706 * 48.0, // RFC 6716 Table 54 WB: 33.888 samples @ 48 kHz
+        6 => 0.538 * 48.0 - 1.0, // RFC 6716 Table 54 NB aligned to 0-sample lag @ 48 kHz
+        4 => 0.692 * 48.0 - 1.0, // RFC 6716 Table 54 MB aligned to 0-sample lag @ 48 kHz
+        _ => 0.706 * 48.0 - 1.0, // RFC 6716 Table 54 WB aligned to 0-sample lag @ 48 kHz
     };
     // work[n + t] is input sample x[n + t - taps_per_phase], so peak at
     // t = (taps_per_phase - 1 - center) + frac gives delay (1 + center) input samples.

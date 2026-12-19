@@ -45,6 +45,8 @@ pub enum DemuxStreamInfo {
         fps_den: u32,
         duration_100ns: u64,
         samples: Vec<DemuxedSample>,
+        hvcc: Option<Vec<u8>>,
+        ctts_offsets_100ns: Vec<i64>,
     },
     Audio {
         codec_fourcc: [u8; 4],
@@ -102,6 +104,28 @@ impl DemuxStreamInfo {
     pub fn samples(&self) -> &[DemuxedSample] {
         match self {
             Self::Video { samples, .. } | Self::Audio { samples, .. } => samples,
+        }
+    }
+
+    /// Returns the presentation timestamp (PTS = DTS + `ctts` offset) in 100ns units for `idx`.
+    #[must_use]
+    pub fn sample_pts_100ns(&self, idx: usize) -> Option<i64> {
+        let smp = self.samples().get(idx)?;
+        let ctts_off = match self {
+            Self::Video {
+                ctts_offsets_100ns, ..
+            } => ctts_offsets_100ns.get(idx).copied().unwrap_or(0),
+            Self::Audio { .. } => 0,
+        };
+        Some(smp.timestamp_100ns.saturating_add(ctts_off))
+    }
+
+    /// Returns the raw `hvcC` configuration payload if this is an MP4 HEVC video stream.
+    #[must_use]
+    pub fn hvcc_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Video { hvcc, .. } => hvcc.as_deref(),
+            Self::Audio { .. } => None,
         }
     }
 
@@ -251,6 +275,14 @@ fn ticks_to_100ns(ticks: u64, timescale: u64) -> u64 {
         return 0;
     }
     ((u128::from(ticks) * 10_000_000u128) / u128::from(timescale)) as u64
+}
+
+#[inline]
+fn signed_ticks_to_100ns(ticks: i64, timescale: u64) -> i64 {
+    if timescale == 0 {
+        return 0;
+    }
+    ((i128::from(ticks) * 10_000_000i128) / i128::from(timescale)) as i64
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -437,6 +469,7 @@ enum SampleEntryMeta {
         fourcc: [u8; 4],
         width: u32,
         height: u32,
+        hvcc: Option<Vec<u8>>,
     },
     Audio {
         fourcc: [u8; 4],
@@ -444,6 +477,52 @@ enum SampleEntryMeta {
         bits_per_sample: u16,
         sample_rate: u32,
     },
+}
+
+fn find_child_box_payload<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        let box_type = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+        let (hdr, total) = if size32 == 1 {
+            if pos + 16 > data.len() {
+                break;
+            }
+            let s64 = u64::from_be_bytes([
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
+            let Ok(sz) = usize::try_from(s64) else {
+                break;
+            };
+            (16usize, sz)
+        } else if size32 == 0 {
+            (8usize, data.len() - pos)
+        } else {
+            (8usize, size32 as usize)
+        };
+        if total < hdr {
+            break;
+        }
+        let Some(end) = pos.checked_add(total) else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        let payload = &data[pos + hdr..end];
+        if &box_type == tag {
+            return Some(payload);
+        }
+        pos = end;
+    }
+    None
 }
 
 fn parse_stsd(payload: &[u8], handler: [u8; 4]) -> Result<SampleEntryMeta, i32> {
@@ -471,10 +550,17 @@ fn parse_stsd(payload: &[u8], handler: [u8; 4]) -> Result<SampleEntryMeta, i32> 
             }
             let width = u32::from(read_u16_be(entry, 32)?);
             let height = u32::from(read_u16_be(entry, 34)?);
+            // ISO/IEC 14496-15: VisualSampleEntry has 8-byte box header + 78 fixed bytes.
+            let hvcc = if matches!(&fourcc, b"hvc1" | b"hev1") && entry.len() > 86 {
+                find_child_box_payload(&entry[86..], b"hvcC").map(<[u8]>::to_vec)
+            } else {
+                None
+            };
             Ok(SampleEntryMeta::Video {
                 fourcc,
                 width,
                 height,
+                hvcc,
             })
         }
         b"soun" => {
@@ -516,6 +602,33 @@ fn parse_stts(payload: &[u8]) -> Result<Vec<(u32, u32)>, i32> {
         let sample_count = read_u32_be(payload, base)?;
         let sample_delta = read_u32_be(payload, base + 4)?;
         entries.push((sample_count, sample_delta));
+    }
+    Ok(entries)
+}
+
+fn parse_ctts(payload: &[u8]) -> Result<Vec<(u32, i64)>, i32> {
+    if payload.len() < 8 {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
+    let version = payload[0];
+    let count = read_u32_be(payload, 4)? as usize;
+    let needed = count
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(8))
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    if needed > payload.len() {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 8 + i * 8;
+        let sample_count = read_u32_be(payload, base)?;
+        let sample_offset = match version {
+            0 => i64::from(read_u32_be(payload, base + 4)?),
+            1 => i64::from(read_u32_be(payload, base + 4)? as i32),
+            _ => return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE),
+        };
+        entries.push((sample_count, sample_offset));
     }
     Ok(entries)
 }
@@ -713,6 +826,10 @@ fn parse_trak(
         Some(p) => Some(parse_stss(p)?),
         None => None,
     };
+    let ctts_runs = match find_box(&stbl_boxes, b"ctts") {
+        Some(p) => Some(parse_ctts(p)?),
+        None => None,
+    };
 
     let total_samples = sample_sizes.len();
     let stts_total: usize = stts
@@ -796,6 +913,7 @@ fn parse_trak(
             fourcc,
             width,
             height,
+            hvcc,
         } => {
             let final_w = if width > 0 { width } else { tkhd_w };
             let final_h = if height > 0 { height } else { tkhd_h };
@@ -804,6 +922,18 @@ fn parse_trak(
             }
             let (fps_num, fps_den) =
                 compute_fps_ratio(&stts, mdhd_timescale, dts_ticks, samples.len());
+            let mut ctts_offsets_100ns = Vec::new();
+            if let Some(runs) = ctts_runs {
+                ctts_offsets_100ns.reserve(samples.len());
+                for (cnt, off_ticks) in runs {
+                    let off_100ns = signed_ticks_to_100ns(off_ticks, u64::from(mdhd_timescale));
+                    let take = (cnt as usize).min(samples.len() - ctts_offsets_100ns.len());
+                    ctts_offsets_100ns.extend(std::iter::repeat(off_100ns).take(take));
+                    if ctts_offsets_100ns.len() >= samples.len() {
+                        break;
+                    }
+                }
+            }
             DemuxStreamInfo::Video {
                 codec_fourcc: fourcc,
                 subtype: map_video_subtype(fourcc),
@@ -813,6 +943,8 @@ fn parse_trak(
                 fps_den,
                 duration_100ns,
                 samples,
+                hvcc,
+                ctts_offsets_100ns,
             }
         }
         SampleEntryMeta::Audio {

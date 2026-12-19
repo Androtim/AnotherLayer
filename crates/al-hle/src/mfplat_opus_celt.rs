@@ -1000,6 +1000,9 @@ impl CeltDecoder {
                 hybrid,
             );
         }
+        self.postfilter_period = postfilter_period;
+        self.postfilter_gain = postfilter_gain;
+        self.postfilter_tapset = postfilter_tapset;
 
         // 17. Output interleaving (mono -> stereo duplication if needed)
         for i in 0..n {
@@ -1527,9 +1530,9 @@ impl CeltDecoder {
                     balance += pulses[i] - (ec.tell_frac() - tell);
                 } else {
                     // Intensity stereo: decode mid once, mirror to R (with optional sign flip)
-                    let inv = if b > (1 << BITRES) {
+                    let inv = if b > (2 << BITRES) {
                         b -= 1 << BITRES;
-                        ec.dec_bit_logp(1) != 0
+                        ec.dec_bit_logp(2) != 0
                     } else {
                         false
                     };
@@ -1615,7 +1618,7 @@ impl CeltDecoder {
         }
 
         let max_b = cache_max_bits(band, lm);
-        let q = bits2pulses(band, lm, b_effective);
+        let mut q = bits2pulses(band, lm, b_effective);
         if q == 0 || b_effective < (1 << BITRES) {
             // Noise fill via deterministic LCG (RFC 6716 Section 4.3.4)
             for v in x.iter_mut().take(n) {
@@ -1627,8 +1630,22 @@ impl CeltDecoder {
             return 0;
         }
 
+        // RFC 6716 Section 4.3.4.1: decrement q if cached bit cost exceeds remaining budget.
+        let mut curr_bits = pulses2bits(band, lm, q);
+        while q > 0 && curr_bits > b_effective {
+            q -= 1;
+            curr_bits = pulses2bits(band, lm, q);
+        }
+        if q == 0 {
+            for v in x.iter_mut().take(n) {
+                let r = celt_lcg_rand(&mut self.rng);
+                *v = (((r >> 16) as i32) - 32_768) as f32;
+            }
+            renormalise_vector(&mut x[..n], 1.0);
+            *collapse_mask = 0;
+            return 0;
+        }
         let k = get_pulses(q) as usize;
-        let _ = pulses2bits(band, lm, q);
 
         // RFC 6716 Section 4.3.4.4: split when the budget exceeds the 32-bit PVQ codebook cache.
         let need_split = lm >= 0 && n > 2 && max_b > 0 && b_effective > max_b;
@@ -1852,9 +1869,6 @@ impl CeltDecoder {
                 pcm[i] = y;
             }
         }
-        self.postfilter_period = period;
-        self.postfilter_gain = gain;
-        self.postfilter_tapset = tapset;
 
         // De-emphasis filter: y[n] = x[n] + alpha_p * y[n-1] (RFC 6716 Section 4.3.7.2)
         // Skip full-band de-emphasis on Hybrid high-band? No, RFC 6716 applies de-emphasis

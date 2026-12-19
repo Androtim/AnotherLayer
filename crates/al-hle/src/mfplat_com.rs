@@ -2595,7 +2595,71 @@ fn parse_media_source_bytes(bytes: &[u8]) -> Result<ParsedMediaSource, i32> {
     Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct HevcStreamState {
+    decoded_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
+    native_subtype: Guid,
+    config: Option<Result<crate::mfplat_h264::mfplat_hevc::HvccConfig, i32>>,
+    raw_hvcc: Option<Vec<u8>>,
+    decoder: Option<crate::mfplat_h264::mfplat_hevc::HevcDecoder>,
+    pending: std::collections::VecDeque<(Vec<u8>, i64, i64, bool)>,
+    pts_pool: Vec<(i64, i64, bool)>,
+    flushed: bool,
+}
+
+impl HevcStreamState {
+    fn reset_decoder(&mut self) {
+        self.decoder = None;
+        self.pending.clear();
+        self.pts_pool.clear();
+        self.flushed = false;
+    }
+
+    fn has_pending_output(&self) -> bool {
+        self.decoded_fmt.is_some()
+            && (!self.pending.is_empty() || (self.decoder.is_some() && !self.flushed))
+    }
+
+    fn next_pending_timestamp(&self) -> Option<i64> {
+        if let Some(front) = self.pending.front() {
+            return Some(front.1);
+        }
+        if self.decoder.is_some() && !self.flushed {
+            return self.pts_pool.iter().map(|entry| entry.0).min();
+        }
+        None
+    }
+
+    fn pop_min_pts(&mut self, fallback_ts: i64, fallback_dur: i64) -> (i64, i64, bool) {
+        if let Some((min_idx, _)) = self
+            .pts_pool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.0)
+        {
+            self.pts_pool.swap_remove(min_idx)
+        } else {
+            (fallback_ts, fallback_dur, false)
+        }
+    }
+
+    fn push_decoded_frames(
+        &mut self,
+        frames: Vec<crate::mfplat_h264::mfplat_hevc::DecodedVideoFrame>,
+        fmt: crate::mfplat_h264::H264OutputFormat,
+        fallback_ts: i64,
+        fallback_dur: i64,
+    ) -> Result<(), i32> {
+        for frame in frames {
+            let encoded = frame.encode_as(fmt)?;
+            let (pts, dur, is_key) = self.pop_min_pts(fallback_ts, fallback_dur);
+            self.pending.push_back((encoded, pts, dur, is_key));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 struct StreamCursor {
     selected: bool,
     cursor: usize,
@@ -2612,6 +2676,7 @@ struct StreamCursor {
     h264_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
     h264_config: Option<Result<crate::mfplat_h264::AvccConfig, i32>>,
     h264_decoder: Option<crate::mfplat_h264::H264Decoder>,
+    hevc: Option<Box<HevcStreamState>>,
     opus_fmt: Option<mfplat_opus::OpusOutputFormat>,
     opus_decoder: Option<mfplat_opus::OpusDecoderState>,
 }
@@ -2649,6 +2714,7 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                hevc: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2668,6 +2734,7 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                hevc: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2687,6 +2754,7 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                hevc: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2730,6 +2798,26 @@ impl MfSourceReaderState {
                             }
                             _ => (None, None),
                         };
+                        let hevc = match st {
+                            crate::mfplat_demux::DemuxStreamInfo::Video {
+                                subtype, hvcc, ..
+                            } if *subtype == MF_VIDEO_FORMAT_HEVC => {
+                                let config = hvcc
+                                    .as_deref()
+                                    .map(crate::mfplat_h264::mfplat_hevc::HvccConfig::parse);
+                                Some(Box::new(HevcStreamState {
+                                    decoded_fmt: None,
+                                    native_subtype: MF_VIDEO_FORMAT_HEVC,
+                                    config,
+                                    raw_hvcc: hvcc.clone(),
+                                    decoder: None,
+                                    pending: std::collections::VecDeque::new(),
+                                    pts_pool: Vec::new(),
+                                    flushed: false,
+                                }))
+                            }
+                            _ => None,
+                        };
                         StreamCursor {
                             selected: true,
                             cursor: 0,
@@ -2746,6 +2834,7 @@ impl MfSourceReaderState {
                             h264_fmt,
                             h264_config,
                             h264_decoder: None,
+                            hevc,
                             opus_fmt: None,
                             opus_decoder: None,
                         }
@@ -2771,6 +2860,7 @@ impl MfSourceReaderState {
                     h264_fmt: None,
                     h264_config: None,
                     h264_decoder: None,
+                    hevc: None,
                     opus_fmt: if st.subtype() == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS {
                         Some(mfplat_opus::OpusOutputFormat::NativeOpus)
                     } else {
@@ -2797,6 +2887,7 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                hevc: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2831,6 +2922,7 @@ impl MfSourceReaderState {
                     h264_fmt: None,
                     h264_config: None,
                     h264_decoder: None,
+                    hevc: None,
                     opus_fmt: match st {
                         crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
                             subtype, ..
@@ -2868,6 +2960,7 @@ impl MfSourceReaderState {
                     h264_fmt: None,
                     h264_config: None,
                     h264_decoder: None,
+                    hevc: None,
                     opus_fmt: None,
                     opus_decoder: None,
                 })
@@ -2888,6 +2981,7 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                hevc: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2907,6 +3001,7 @@ impl MfSourceReaderState {
                 h264_fmt: None,
                 h264_config: None,
                 h264_decoder: None,
+                hevc: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2926,6 +3021,7 @@ impl MfSourceReaderState {
                 h264_fmt: Some(crate::mfplat_h264::H264OutputFormat::NativeH264),
                 h264_config: None,
                 h264_decoder: None,
+                hevc: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -3122,6 +3218,7 @@ impl MfSourceReaderState {
             aac_user_data,
             current_h264_fmt,
             h264_user_data,
+            hevc_media_info,
             current_opus_fmt,
         ) = {
             let guard = self
@@ -3138,6 +3235,13 @@ impl MfSourceReaderState {
                 .as_ref()
                 .and_then(|res| res.as_ref().ok())
                 .map(|c| c.raw.clone());
+            let hevc_info = guard.streams[stream_idx].hevc.as_ref().map(|h| {
+                if use_current {
+                    (h.decoded_fmt, h.native_subtype, h.raw_hvcc.clone())
+                } else {
+                    (None, MF_VIDEO_FORMAT_HEVC, h.raw_hvcc.clone())
+                }
+            });
             if use_current {
                 (
                     guard.streams[stream_idx].flac_fmt,
@@ -3148,11 +3252,12 @@ impl MfSourceReaderState {
                     asc_bytes,
                     guard.streams[stream_idx].h264_fmt,
                     avcc_bytes,
+                    hevc_info,
                     guard.streams[stream_idx].opus_fmt,
                 )
             } else {
                 (
-                    None, None, None, None, None, asc_bytes, None, avcc_bytes, None,
+                    None, None, None, None, None, asc_bytes, None, avcc_bytes, hevc_info, None,
                 )
             }
         };
@@ -3228,6 +3333,35 @@ impl MfSourceReaderState {
                                 None
                             },
                         )
+                    }
+                    crate::mfplat_demux::DemuxStreamInfo::Video {
+                        subtype,
+                        width,
+                        height,
+                        fps_num,
+                        fps_den,
+                        ..
+                    } if subtype == MF_VIDEO_FORMAT_HEVC => {
+                        let (decoded_fmt, native_sub, raw_hvcc) =
+                            hevc_media_info.unwrap_or((None, MF_VIDEO_FORMAT_HEVC, None));
+                        if let Some(fmt) = decoded_fmt {
+                            crate::mfplat_h264::populate_h264_output_media_type(
+                                &store, width, height, fps_num, fps_den, fmt, None,
+                            )
+                        } else {
+                            let mut hr = st.populate_media_type(&store);
+                            if hr == S_OK && native_sub != MF_VIDEO_FORMAT_HEVC {
+                                hr = store.set_guid(MF_MT_SUBTYPE, native_sub);
+                            }
+                            if hr == S_OK {
+                                if let Some(blob) = raw_hvcc.as_deref() {
+                                    if !blob.is_empty() {
+                                        hr = store.set_blob(MF_MT_USER_DATA, blob);
+                                    }
+                                }
+                            }
+                            hr
+                        }
                     }
                     _ => st.populate_media_type(&store),
                 }
@@ -3437,6 +3571,57 @@ impl MfSourceReaderState {
                     ..
                 } = *stream
                 {
+                    if subtype == MF_VIDEO_FORMAT_HEVC {
+                        if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+                            if major != MF_MEDIA_TYPE_VIDEO {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                        if width > 0 && height > 0 {
+                            if let Ok(sz) = store.get_u64(MF_MT_FRAME_SIZE) {
+                                let expected = (u64::from(width) << 32) | u64::from(height);
+                                if sz != expected {
+                                    return MF_E_INVALIDMEDIATYPE;
+                                }
+                            }
+                        }
+                        let req_sub = store
+                            .get_guid(MF_MT_SUBTYPE)
+                            .unwrap_or(MF_VIDEO_FORMAT_NV12);
+                        let (decoded_fmt, native_sub) = if req_sub == MF_VIDEO_FORMAT_HEVC
+                            || req_sub == crate::mfplat_mft::MF_VIDEO_FORMAT_HVC1
+                        {
+                            (None, req_sub)
+                        } else if let Some(f) =
+                            crate::mfplat_h264::H264OutputFormat::from_subtype(req_sub)
+                        {
+                            if f == crate::mfplat_h264::H264OutputFormat::NativeH264 {
+                                return MF_E_TOPO_CODEC_NOT_FOUND;
+                            }
+                            (Some(f), MF_VIDEO_FORMAT_HEVC)
+                        } else {
+                            return MF_E_TOPO_CODEC_NOT_FOUND;
+                        };
+                        let mut g = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(hevc) = g.streams[stream_idx].hevc.as_deref_mut() else {
+                            return MF_E_TOPO_CODEC_NOT_FOUND;
+                        };
+                        if decoded_fmt.is_some() {
+                            if let Some(Err(hr)) = hevc.config {
+                                return hr;
+                            }
+                            if hevc.config.is_none() {
+                                return MF_E_TOPO_CODEC_NOT_FOUND;
+                            }
+                        }
+                        hevc.decoded_fmt = decoded_fmt;
+                        hevc.native_subtype = native_sub;
+                        hevc.reset_decoder();
+                        return S_OK;
+                    }
                     if subtype == MF_VIDEO_FORMAT_H264 {
                         let fmt = crate::mfplat_h264::H264OutputFormat::validate_media_type(
                             store, width, height,
@@ -3755,6 +3940,9 @@ impl MfSourceReaderState {
                     guard.streams[idx].cursor = target;
                     guard.streams[idx].aac_decoder = None;
                     guard.streams[idx].h264_decoder = None;
+                    if let Some(hevc) = guard.streams[idx].hevc.as_deref_mut() {
+                        hevc.reset_decoder();
+                    }
                 }
             }
             ParsedMediaSource::Ebml(ebml) => {
@@ -5897,7 +6085,11 @@ unsafe fn mf_sr_read_sample_impl(
             if first_selected.is_none() {
                 first_selected = Some(idx);
             }
-            if let Some(ts) = sr.next_sample_timestamp(idx, st.cursor) {
+            if let Some(ts) = sr.next_sample_timestamp(idx, st.cursor).or_else(|| {
+                st.hevc
+                    .as_deref()
+                    .and_then(HevcStreamState::next_pending_timestamp)
+            }) {
                 if best.map_or(true, |(_, best_ts)| ts < best_ts) {
                     best = Some((idx, ts));
                 }
@@ -5928,8 +6120,16 @@ unsafe fn mf_sr_read_sample_impl(
     };
 
     let cursor = guard.streams[stream_idx].cursor;
-    let is_eos = (dw_control_flags & MF_SOURCE_READER_CONTROLF_DRAIN) != 0
-        || sr.next_sample_timestamp(stream_idx, cursor).is_none();
+    let is_drain = (dw_control_flags & MF_SOURCE_READER_CONTROLF_DRAIN) != 0;
+    let hevc_has_pending = guard.streams[stream_idx]
+        .hevc
+        .as_deref()
+        .is_some_and(HevcStreamState::has_pending_output);
+    let is_eos = if hevc_has_pending {
+        false
+    } else {
+        is_drain || sr.next_sample_timestamp(stream_idx, cursor).is_none()
+    };
     if is_eos {
         if !pdw_actual_stream_index.is_null() {
             // SAFETY: Validated writable above.
@@ -6000,92 +6200,199 @@ unsafe fn mf_sr_read_sample_impl(
         }
         ParsedMediaSource::Mp4(mp4) => {
             let stream = &mp4.streams[stream_idx];
-            let smp = stream.samples()[cursor];
-            let out_fmt = guard.streams[stream_idx].aac_fmt;
-            if let (crate::mfplat_demux::DemuxStreamInfo::Audio { subtype, .. }, Some(fmt)) =
-                (stream, out_fmt)
+            if let Some(hevc_fmt) = guard.streams[stream_idx]
+                .hevc
+                .as_deref()
+                .and_then(|h| h.decoded_fmt)
             {
-                if *subtype == MF_AUDIO_FORMAT_AAC
-                    && fmt != crate::mfplat_aac::AacOutputFormat::NativeAac
-                {
-                    let asc = match &guard.streams[stream_idx].aac_config {
-                        Some(Ok(cfg)) => cfg.clone(),
-                        Some(Err(hr)) => return *hr,
-                        None => return MF_E_TOPO_CODEC_NOT_FOUND,
-                    };
-                    let pcm_bytes = match crate::mfplat_aac::decode_mp4_aac_sample(
-                        &mp4.data,
-                        stream.samples(),
-                        cursor,
-                        &asc,
-                        fmt,
-                        &mut guard.streams[stream_idx].aac_decoder,
-                    ) {
-                        Ok(b) => b,
-                        Err(hr) => return hr,
-                    };
-                    (
-                        std::borrow::Cow::Owned(pcm_bytes),
-                        smp.timestamp_100ns,
-                        smp.duration_100ns,
-                        Some(true),
-                        cursor + 1,
-                    )
+                let samples = stream.samples();
+                let mut cur = cursor;
+                let popped = {
+                    let hevc = guard.streams[stream_idx]
+                        .hevc
+                        .as_deref_mut()
+                        .expect("hevc state initialized");
+                    loop {
+                        if let Some(ready) = hevc.pending.pop_front() {
+                            break Some(ready);
+                        }
+                        if cur < samples.len() && !is_drain {
+                            let s = samples[cur];
+                            let pts_100ns =
+                                stream.sample_pts_100ns(cur).unwrap_or(s.timestamp_100ns);
+                            if hevc.decoder.is_none() {
+                                let cfg = match &hevc.config {
+                                    Some(Ok(c)) => c,
+                                    Some(Err(hr)) => return *hr,
+                                    None => return MF_E_TOPO_CODEC_NOT_FOUND,
+                                };
+                                let mut dec = crate::mfplat_h264::mfplat_hevc::HevcDecoder::new();
+                                if let Err(hr) = dec.configure_hvcc(cfg) {
+                                    return hr;
+                                }
+                                hevc.decoder = Some(dec);
+                                hevc.flushed = false;
+                            }
+                            hevc.pts_pool
+                                .push((pts_100ns, s.duration_100ns, s.is_keyframe));
+                            let dec = hevc.decoder.as_mut().expect("initialized above");
+                            let frames = match dec
+                                .decode_mp4_sample(&mp4.data[s.offset..s.offset + s.size])
+                            {
+                                Ok(f) => f,
+                                Err(hr) => return hr,
+                            };
+                            cur += 1;
+                            if let Err(hr) = hevc.push_decoded_frames(
+                                frames,
+                                hevc_fmt,
+                                pts_100ns,
+                                s.duration_100ns,
+                            ) {
+                                return hr;
+                            }
+                        } else if !hevc.flushed {
+                            hevc.flushed = true;
+                            if let Some(dec) = hevc.decoder.as_mut() {
+                                dec.flush();
+                                let frames = dec.take_frames();
+                                if let Err(hr) = hevc.push_decoded_frames(frames, hevc_fmt, 0, 0) {
+                                    return hr;
+                                }
+                            }
+                        } else {
+                            break None;
+                        }
+                    }
+                };
+                if let Some((bytes, ts, dur, is_key)) = popped {
+                    (std::borrow::Cow::Owned(bytes), ts, dur, Some(is_key), cur)
                 } else {
-                    (
-                        std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
-                        smp.timestamp_100ns,
-                        smp.duration_100ns,
-                        Some(smp.is_keyframe),
-                        cursor + 1,
-                    )
-                }
-            } else if let (
-                crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. },
-                Some(h264_fmt),
-            ) = (stream, guard.streams[stream_idx].h264_fmt)
-            {
-                if *subtype == MF_VIDEO_FORMAT_H264
-                    && h264_fmt != crate::mfplat_h264::H264OutputFormat::NativeH264
-                {
-                    let avcc = match &guard.streams[stream_idx].h264_config {
-                        Some(Ok(cfg)) => cfg.clone(),
-                        Some(Err(hr)) => return *hr,
-                        None => return MF_E_TOPO_CODEC_NOT_FOUND,
-                    };
-                    let decoded_bytes = match crate::mfplat_h264::decode_mp4_h264_sample(
-                        &mp4.data[smp.offset..smp.offset + smp.size],
-                        &avcc,
-                        h264_fmt,
-                        &mut guard.streams[stream_idx].h264_decoder,
-                    ) {
-                        Ok(b) => b,
-                        Err(hr) => return hr,
-                    };
-                    (
-                        std::borrow::Cow::Owned(decoded_bytes),
-                        smp.timestamp_100ns,
-                        smp.duration_100ns,
-                        Some(smp.is_keyframe),
-                        cursor + 1,
-                    )
-                } else {
-                    (
-                        std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
-                        smp.timestamp_100ns,
-                        smp.duration_100ns,
-                        Some(smp.is_keyframe),
-                        cursor + 1,
-                    )
+                    guard.streams[stream_idx].cursor = cur;
+                    drop(guard);
+                    if !pdw_actual_stream_index.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32) };
+                    }
+                    if !pdw_stream_flags.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe {
+                            ptr::write_unaligned(pdw_stream_flags, MF_SOURCE_READERF_ENDOFSTREAM)
+                        };
+                    }
+                    if !pll_timestamp.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                    }
+                    return S_OK;
                 }
             } else {
-                (
-                    std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
-                    smp.timestamp_100ns,
-                    smp.duration_100ns,
-                    Some(smp.is_keyframe),
-                    cursor + 1,
-                )
+                let smp = stream.samples()[cursor];
+                let out_fmt = guard.streams[stream_idx].aac_fmt;
+                if let (crate::mfplat_demux::DemuxStreamInfo::Audio { subtype, .. }, Some(fmt)) =
+                    (stream, out_fmt)
+                {
+                    if *subtype == MF_AUDIO_FORMAT_AAC
+                        && fmt != crate::mfplat_aac::AacOutputFormat::NativeAac
+                    {
+                        let asc = match &guard.streams[stream_idx].aac_config {
+                            Some(Ok(cfg)) => cfg.clone(),
+                            Some(Err(hr)) => return *hr,
+                            None => return MF_E_TOPO_CODEC_NOT_FOUND,
+                        };
+                        let pcm_bytes = match crate::mfplat_aac::decode_mp4_aac_sample(
+                            &mp4.data,
+                            stream.samples(),
+                            cursor,
+                            &asc,
+                            fmt,
+                            &mut guard.streams[stream_idx].aac_decoder,
+                        ) {
+                            Ok(b) => b,
+                            Err(hr) => return hr,
+                        };
+                        (
+                            std::borrow::Cow::Owned(pcm_bytes),
+                            smp.timestamp_100ns,
+                            smp.duration_100ns,
+                            Some(true),
+                            cursor + 1,
+                        )
+                    } else {
+                        (
+                            std::borrow::Cow::Borrowed(
+                                &mp4.data[smp.offset..smp.offset + smp.size],
+                            ),
+                            smp.timestamp_100ns,
+                            smp.duration_100ns,
+                            Some(smp.is_keyframe),
+                            cursor + 1,
+                        )
+                    }
+                } else if let (
+                    crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. },
+                    Some(h264_fmt),
+                ) = (stream, guard.streams[stream_idx].h264_fmt)
+                {
+                    if *subtype == MF_VIDEO_FORMAT_H264
+                        && h264_fmt != crate::mfplat_h264::H264OutputFormat::NativeH264
+                    {
+                        let avcc = match &guard.streams[stream_idx].h264_config {
+                            Some(Ok(cfg)) => cfg.clone(),
+                            Some(Err(hr)) => return *hr,
+                            None => return MF_E_TOPO_CODEC_NOT_FOUND,
+                        };
+                        let decoded_bytes = match crate::mfplat_h264::decode_mp4_h264_sample(
+                            &mp4.data[smp.offset..smp.offset + smp.size],
+                            &avcc,
+                            h264_fmt,
+                            &mut guard.streams[stream_idx].h264_decoder,
+                        ) {
+                            Ok(b) => b,
+                            Err(hr) => return hr,
+                        };
+                        (
+                            std::borrow::Cow::Owned(decoded_bytes),
+                            smp.timestamp_100ns,
+                            smp.duration_100ns,
+                            Some(smp.is_keyframe),
+                            cursor + 1,
+                        )
+                    } else {
+                        (
+                            std::borrow::Cow::Borrowed(
+                                &mp4.data[smp.offset..smp.offset + smp.size],
+                            ),
+                            smp.timestamp_100ns,
+                            smp.duration_100ns,
+                            Some(smp.is_keyframe),
+                            cursor + 1,
+                        )
+                    }
+                } else if let crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. } = stream {
+                    let ts = if *subtype == MF_VIDEO_FORMAT_HEVC {
+                        stream
+                            .sample_pts_100ns(cursor)
+                            .unwrap_or(smp.timestamp_100ns)
+                    } else {
+                        smp.timestamp_100ns
+                    };
+                    (
+                        std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
+                        ts,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
+                } else {
+                    (
+                        std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
+                        smp.timestamp_100ns,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
+                }
             }
         }
         ParsedMediaSource::Ebml(ebml) => match &ebml.streams[stream_idx] {
@@ -6496,10 +6803,23 @@ unsafe fn mf_sr_flush_impl(this: *mut MfComObject, dw_stream_index: u32) -> i32 
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    if dw_stream_index != MF_SOURCE_READER_ALL_STREAMS
-        && sr.resolve_stream_index(dw_stream_index).is_err()
-    {
+    let mut guard = sr
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if dw_stream_index == MF_SOURCE_READER_ALL_STREAMS {
+        for st in &mut guard.streams {
+            if let Some(hevc) = st.hevc.as_deref_mut() {
+                hevc.reset_decoder();
+            }
+        }
+        return S_OK;
+    }
+    let Ok(idx) = sr.resolve_stream_index(dw_stream_index) else {
         return MF_E_INVALIDSTREAMNUMBER;
+    };
+    if let Some(hevc) = guard.streams[idx].hevc.as_deref_mut() {
+        hevc.reset_decoder();
     }
     S_OK
 }
@@ -9095,6 +9415,217 @@ mod tests {
                 assert_eq!(rel_sr(sr), 0);
             }
         }
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn source_reader_mp4_hevc_hvc1_dpb_reorder_and_seek() {
+        use crate::mfplat_h264::mfplat_hevc::tests::{MP4_PB_160X128, MP4_PB_160X128_HASHES};
+        use crate::mfplat_mft::MF_VIDEO_FORMAT_HVC1;
+
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "al_hevc_sr_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let mp4_path = tmp_dir.join("pb_160x128.mp4");
+        std::fs::write(&mp4_path, MP4_PB_160X128).expect("write hevc mp4");
+
+        let vfs = VfsRouter::default();
+        vfs.mount_root("H:\\", &tmp_dir).expect("mount H:\\");
+
+        let platform = MfPlatformState::new();
+        unsafe {
+            let url = wide_z("file:///H:/pb_160x128.mp4");
+            let mut sr_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_source_reader_from_url_with_platform(
+                    &platform,
+                    Some(&vfs),
+                    url.as_ptr(),
+                    ptr::null_mut(),
+                    &mut sr_raw,
+                ),
+                S_OK
+            );
+            let sr = sr_raw.cast::<MfComObject>();
+            let get_nat: FnSrGetNativeMt = vslot(sr, 5);
+            let get_cur: FnSrGetCurMt = vslot(sr, 6);
+            let set_cur: FnSrSetCurMt = vslot(sr, 7);
+            let set_pos: FnSrSetCurPos = vslot(sr, 8);
+            let read_smp: FnSrReadSample = vslot(sr, 9);
+            let flush: FnSrFlush = vslot(sr, 10);
+            let rel_sr: FnRelease = vslot(sr, 2);
+
+            let read_buf = |sample: *mut MfComObject| -> Vec<u8> {
+                let get_buf: abi_fn!(fn(*mut MfComObject, *mut *mut MfComObject) -> i32) =
+                    vslot(sample, 41);
+                let mut buf: *mut MfComObject = ptr::null_mut();
+                assert_eq!(get_buf(sample, &mut buf), S_OK);
+                let lock: abi_fn!(fn(*mut MfComObject, *mut *mut u8, *mut u32, *mut u32) -> i32) =
+                    vslot(buf, 3);
+                let unlock: abi_fn!(fn(*mut MfComObject) -> i32) = vslot(buf, 4);
+                let rel: FnRelease = vslot(buf, 2);
+                let mut p = ptr::null_mut();
+                let mut max_len = 0u32;
+                let mut cur_len = 0u32;
+                assert_eq!(lock(buf, &mut p, &mut max_len, &mut cur_len), S_OK);
+                let out = std::slice::from_raw_parts(p, cur_len as usize).to_vec();
+                assert_eq!(unlock(buf), S_OK);
+                // Sample still holds one reference to `buf`; it drops to 0 when `sample` is released.
+                assert_eq!(rel(buf), 1);
+                out
+            };
+
+            let drain_all = |sr: *mut MfComObject| -> (Vec<Vec<u8>>, Vec<i64>) {
+                let mut frames = Vec::new();
+                let mut timestamps = Vec::new();
+                loop {
+                    let mut actual = 0u32;
+                    let mut flags = 0u32;
+                    let mut ts = 0i64;
+                    let mut sample: *mut MfComObject = ptr::null_mut();
+                    assert_eq!(
+                        read_smp(
+                            sr,
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                            0,
+                            &mut actual,
+                            &mut flags,
+                            &mut ts,
+                            &mut sample,
+                        ),
+                        S_OK
+                    );
+                    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                        assert!(sample.is_null());
+                        break;
+                    }
+                    assert_eq!(actual, 0);
+                    assert!(!sample.is_null());
+                    frames.push(read_buf(sample));
+                    timestamps.push(ts);
+                    let rel_s: FnRelease = vslot(sample, 2);
+                    assert_eq!(rel_s(sample), 0);
+                }
+                (frames, timestamps)
+            };
+
+            let make_mt = |subtype: &Guid| -> *mut MfComObject {
+                let mut mt: *mut MfComObject = ptr::null_mut();
+                assert_eq!(platform.create_media_type(&mut mt), S_OK);
+                let set_g: FnSetGuid = vslot(mt, 24);
+                assert_eq!(set_g(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+                assert_eq!(set_g(mt, &MF_MT_SUBTYPE, subtype), S_OK);
+                mt
+            };
+
+            // 1. Native media type reports MFVideoFormat_HEVC with hvcC user data and 160x128 dims.
+            let mut nat_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_nat(sr, 0, 0, &mut nat_mt), S_OK);
+            let mt_get_g: FnGetGuid = vslot(nat_mt, 10);
+            let mt_get_u64: FnGetU64 = vslot(nat_mt, 8);
+            let mt_get_blob_sz: FnGetBlobSz = vslot(nat_mt, 14);
+            let rel_mt: FnRelease = vslot(nat_mt, 2);
+            let mut sub = ZERO_GUID;
+            assert_eq!(mt_get_g(nat_mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_VIDEO_FORMAT_HEVC);
+            let mut frame_sz = 0u64;
+            assert_eq!(mt_get_u64(nat_mt, &MF_MT_FRAME_SIZE, &mut frame_sz), S_OK);
+            assert_eq!(frame_sz, (160u64 << 32) | 128u64);
+            let mut ud_len = 0u32;
+            assert_eq!(mt_get_blob_sz(nat_mt, &MF_MT_USER_DATA, &mut ud_len), S_OK);
+            assert!(
+                ud_len >= 23,
+                "expected hvcC in MF_MT_USER_DATA, got {ud_len}"
+            );
+            assert_eq!(rel_mt(nat_mt), 0);
+
+            // 2. Native HVC1 subtype round-trip via SetCurrentMediaType / GetCurrentMediaType.
+            let hvc1_mt = make_mt(&MF_VIDEO_FORMAT_HVC1);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), hvc1_mt), S_OK);
+            assert_eq!(rel_mt(hvc1_mt), 0);
+            let mut cur_mt: *mut MfComObject = ptr::null_mut();
+            assert_eq!(get_cur(sr, 0, &mut cur_mt), S_OK);
+            assert_eq!(mt_get_g(cur_mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+            assert_eq!(sub, MF_VIDEO_FORMAT_HVC1);
+            assert_eq!(rel_mt(cur_mt), 0);
+
+            // 3. Decoded I420: exact DPB reordering + EOF drain matches ffmpeg hashes bit-exact.
+            let i420_mt = make_mt(&MF_VIDEO_FORMAT_I420);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), i420_mt), S_OK);
+            assert_eq!(rel_mt(i420_mt), 0);
+            let (i420_frames, i420_ts) = drain_all(sr);
+            assert_eq!(i420_frames.len(), MP4_PB_160X128_HASHES.len());
+            for (i, (frame, &exp_hash)) in i420_frames
+                .iter()
+                .zip(MP4_PB_160X128_HASHES.iter())
+                .enumerate()
+            {
+                assert_eq!(frame.len(), 160 * 128 * 3 / 2);
+                assert_eq!(fnv1a64(frame), exp_hash, "I420 frame {i} hash mismatch");
+                if i > 0 {
+                    assert!(
+                        i420_ts[i] >= i420_ts[i - 1],
+                        "PTS out of order at {i}: {:?}",
+                        i420_ts
+                    );
+                }
+            }
+
+            // 4. Seek back to 0 + decoded NV12: exact chroma interleaving of bit-exact I420.
+            let nv12_mt = make_mt(&MF_VIDEO_FORMAT_NV12);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), nv12_mt), S_OK);
+            assert_eq!(rel_mt(nv12_mt), 0);
+            let pos0 = MfPropVariant::from_i64(0);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &pos0), S_OK);
+            let (nv12_frames, nv12_ts) = drain_all(sr);
+            assert_eq!(nv12_frames.len(), MP4_PB_160X128_HASHES.len());
+            assert_eq!(nv12_ts, i420_ts);
+            let y_len = 160 * 128;
+            let uv_len = (160 / 2) * (128 / 2);
+            for (i, (nv12, i420)) in nv12_frames.iter().zip(i420_frames.iter()).enumerate() {
+                assert_eq!(nv12.len(), y_len + uv_len * 2);
+                assert_eq!(&nv12[..y_len], &i420[..y_len], "NV12 Y mismatch frame {i}");
+                for j in 0..uv_len {
+                    assert_eq!(nv12[y_len + j * 2], i420[y_len + j], "NV12 U mismatch");
+                    assert_eq!(
+                        nv12[y_len + j * 2 + 1],
+                        i420[y_len + uv_len + j],
+                        "NV12 V mismatch"
+                    );
+                }
+            }
+
+            // 5. Flush + seek + decoded RGB32 & ARGB32 frame counts and dimensions.
+            assert_eq!(flush(sr, 0), S_OK);
+            let rgb32_mt = make_mt(&MF_VIDEO_FORMAT_RGB32);
+            assert_eq!(set_cur(sr, 0, ptr::null_mut(), rgb32_mt), S_OK);
+            assert_eq!(rel_mt(rgb32_mt), 0);
+            assert_eq!(set_pos(sr, &ZERO_GUID, &pos0), S_OK);
+            let (rgb_frames, rgb_ts) = drain_all(sr);
+            assert_eq!(rgb_frames.len(), MP4_PB_160X128_HASHES.len());
+            assert_eq!(rgb_ts, i420_ts);
+            for f in &rgb_frames {
+                assert_eq!(f.len(), 160 * 128 * 4);
+            }
+
+            assert_eq!(rel_sr(sr), 0);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         assert_eq!(platform.active_object_count(), 0);
     }
 
