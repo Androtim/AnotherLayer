@@ -1266,13 +1266,18 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
     };
 
     // Scale-invariant proportional targets (zero hardcoded VRAM capacity cliffs).
+    // Account for live pre-existing system/compositor VRAM usage so the nominal
+    // phase targets ~60% total utilization and leaves clean headroom (>25%) for
+    // deterministic hysteresis recovery.
     let slab_bytes: u64 = 64 * 1024 * 1024;
+    let desired_total_nominal = ((base_budget.budget_bytes as f64) * 0.60) as u64;
     let base_streaming_target =
-        (((base_budget.budget_bytes as f64) * 0.60) as u64 / slab_bytes).max(4) * slab_bytes;
+        (desired_total_nominal.saturating_sub(base_budget.used_bytes) / slab_bytes).max(4)
+            * slab_bytes;
     let external_target_bytes =
-        (((base_budget.budget_bytes as f64) * 0.27) as u64 / slab_bytes).max(2) * slab_bytes;
+        (((base_budget.budget_bytes as f64) * 0.28) as u64 / slab_bytes).max(2) * slab_bytes;
     let external_step_bytes: u64 = 256 * 1024 * 1024;
-    let min_safe_headroom_bytes: u64 = 800 * 1024 * 1024;
+    let min_safe_headroom_bytes: u64 = ((base_budget.budget_bytes as f64) * 0.10) as u64;
     let max_safe_total_util = 0.885f64;
 
     let upload_chunk = vec![0x5Au8; 64 * 1024];
@@ -1348,7 +1353,8 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
         vk_dev.has_distinct_async_transfer_queue()
     );
 
-    for tick in 0..60usize {
+    let max_ticks = 80usize;
+    for tick in 0..max_ticks {
         let tick_start = Instant::now();
         engine.begin_frame();
 
@@ -1591,6 +1597,17 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
             reuse_evictions: stats.reuse_pool_evictions,
             tier: pressure_label(actuators.pressure_level),
         });
+
+        // Finish at the standard 60 ticks once pressure escalation, recovery, and
+        // reuse-pool restoration have completed; otherwise allow bounded extra ticks
+        // (up to max_ticks) to absorb driver deferred-free or two-stage hysteresis dwell.
+        if tick >= 59
+            && (!entered_pressure
+                || (recovery_tick.is_some()
+                    && stats.reuse_pool_cap_bytes == DEFAULT_REUSE_CACHE_CEILING_BYTES))
+        {
+            break;
+        }
     }
 
     // Snapshot final streaming stats before freeing test working set
@@ -1647,7 +1664,7 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
     full_json.push_str(without_brace);
     full_json.push_str(",\n");
     full_json.push_str("  \"trace_id\": \"m3-live-vram-pressure\",\n");
-    full_json.push_str("  \"ticks\": 60,\n");
+    let _ = writeln!(full_json, "  \"ticks\": {},", samples.len());
     full_json.push_str("  \"summary\": {\n");
     let _ = writeln!(
         full_json,

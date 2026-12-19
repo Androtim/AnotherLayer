@@ -2697,12 +2697,19 @@ impl EnhancedBarrierTranslator {
                             self.diagnostics.paired_split_barriers += 1;
                             let merged_sync_before =
                                 begin_sync | sync_before.difference(D3d12BarrierSync::SPLIT);
-                            let eff_access_before = if access_before == D3d12BarrierAccess::COMMON {
+                            let eff_access_before = if access_before == D3d12BarrierAccess::COMMON
+                                || access_before.contains(D3d12BarrierAccess::NO_ACCESS)
+                            {
                                 begin_access_before
                             } else {
                                 access_before
                             };
-                            let eff_access_after = if access_after == D3d12BarrierAccess::COMMON {
+                            let eff_access_after = if access_after
+                                .contains(D3d12BarrierAccess::NO_ACCESS)
+                                || (access_after == D3d12BarrierAccess::COMMON
+                                    && !begin_access_after.contains(D3d12BarrierAccess::NO_ACCESS)
+                                    && begin_access_after != D3d12BarrierAccess::COMMON)
+                            {
                                 begin_access_after
                             } else {
                                 access_after
@@ -2819,12 +2826,19 @@ impl EnhancedBarrierTranslator {
                             } else {
                                 layout_after
                             };
-                            let eff_access_before = if access_before == D3d12BarrierAccess::COMMON {
+                            let eff_access_before = if access_before == D3d12BarrierAccess::COMMON
+                                || access_before.contains(D3d12BarrierAccess::NO_ACCESS)
+                            {
                                 begin_access_before
                             } else {
                                 access_before
                             };
-                            let eff_access_after = if access_after == D3d12BarrierAccess::COMMON {
+                            let eff_access_after = if access_after
+                                .contains(D3d12BarrierAccess::NO_ACCESS)
+                                || (access_after == D3d12BarrierAccess::COMMON
+                                    && !begin_access_after.contains(D3d12BarrierAccess::NO_ACCESS)
+                                    && begin_access_after != D3d12BarrierAccess::COMMON)
+                            {
                                 begin_access_after
                             } else {
                                 access_after
@@ -2996,8 +3010,11 @@ const fn is_noop_buffer_barrier(bb: &VkBufferMemoryBarrier2) -> bool {
     if bb.src_queue_family_index != bb.dst_queue_family_index {
         return false;
     }
-    if bb.src_stage_mask.0 == 0 || bb.dst_stage_mask.0 == 0 {
+    if bb.src_stage_mask.0 == 0 {
         return true;
+    }
+    if bb.dst_stage_mask.0 == 0 {
+        return !bb.src_access_mask.has_write();
     }
     !bb.src_access_mask.has_write() && !bb.dst_access_mask.has_write()
 }
@@ -3012,8 +3029,11 @@ const fn is_noop_image_barrier(ib: &VkImageMemoryBarrier2) -> bool {
     if ib.old_layout.0 != ib.new_layout.0 || ib.old_layout.0 == VkImageLayout::UNDEFINED.0 {
         return false;
     }
-    if ib.src_stage_mask.0 == 0 || ib.dst_stage_mask.0 == 0 {
+    if ib.src_stage_mask.0 == 0 {
         return true;
+    }
+    if ib.dst_stage_mask.0 == 0 {
+        return !ib.src_access_mask.has_write();
     }
     !ib.src_access_mask.has_write() && !ib.dst_access_mask.has_write()
 }
@@ -4349,5 +4369,144 @@ mod tests {
         assert_eq!(stats.dropped_empty_stage, 1);
         assert_eq!(stats.merged_global_barriers, 0);
         assert_eq!(kept.len(), 4);
+    }
+
+    #[test]
+    fn split_barrier_begin_end_preserves_producer_access_with_no_access_and_intervening_work() {
+        let mut translator = EnhancedBarrierTranslator::default();
+        let rt_tex = TextureBarrierResourceInfo {
+            vk_image: 0x6202,
+            mip_levels: 1,
+            array_layers: 1,
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            is_swapchain: false,
+            tracked_layout: Some(VkImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        };
+        let other_tex = TextureBarrierResourceInfo {
+            vk_image: 0x9999,
+            mip_levels: 1,
+            array_layers: 1,
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            is_swapchain: false,
+            tracked_layout: Some(VkImageLayout::UNDEFINED),
+        };
+        let subres = D3d12BarrierSubresourceRange::range(0, 1, 0, 1, 0, 1);
+
+        // Spec-compliant split Begin: SyncAfter = SPLIT, AccessAfter = NO_ACCESS.
+        let begin_batch = translator.translate_descs(&[EnhancedBarrierDesc::Texture {
+            sync_before: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            sync_after: D3D12_BARRIER_SYNC_SPLIT,
+            access_before: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            access_after: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            layout_after: D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+            resource: rt_tex,
+            subresources: subres,
+            flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }]);
+        assert!(begin_batch.is_empty());
+        assert_eq!(translator.pending_split_count(), 1);
+
+        // Intervening unrelated texture barrier between Begin and End.
+        let mid_batch = translator.translate_descs(&[EnhancedBarrierDesc::Texture {
+            sync_before: D3D12_BARRIER_SYNC_NONE,
+            sync_after: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            layout_before: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            resource: other_tex,
+            subresources: subres,
+            flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }]);
+        assert_eq!(mid_batch.image_barriers.len(), 1);
+        assert_eq!(translator.pending_split_count(), 1);
+
+        // Spec-compliant split End: SyncBefore = SPLIT, AccessBefore = NO_ACCESS.
+        let mut end_batch = translator.translate_descs(&[EnhancedBarrierDesc::Texture {
+            sync_before: D3D12_BARRIER_SYNC_SPLIT,
+            sync_after: D3D12_BARRIER_SYNC_COPY,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            layout_after: D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+            resource: rt_tex,
+            subresources: subres,
+            flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }]);
+        assert_eq!(translator.pending_split_count(), 0);
+        assert_eq!(translator.diagnostics.paired_split_barriers, 1);
+        end_batch.coalesce();
+        assert_eq!(end_batch.image_barriers.len(), 1);
+        let ib = end_batch.image_barriers[0];
+        assert_eq!(ib.old_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(ib.new_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        assert_eq!(
+            ib.src_stage_mask,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+        );
+        assert_eq!(
+            ib.src_access_mask,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+        );
+        assert_eq!(ib.dst_stage_mask, VK_PIPELINE_STAGE_2_COPY_BIT);
+        assert_eq!(ib.dst_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+        // Buffer split Begin + End with NO_ACCESS and COMMON consumer access.
+        let buf_res = BufferBarrierResourceInfo { vk_buffer: 0x6203 };
+        let b_begin = translator.translate_descs(&[EnhancedBarrierDesc::Buffer {
+            sync_before: D3D12_BARRIER_SYNC_COPY,
+            sync_after: D3D12_BARRIER_SYNC_SPLIT,
+            access_before: D3D12_BARRIER_ACCESS_COPY_DEST,
+            access_after: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            resource: buf_res,
+            offset: 0,
+            size: 1024,
+        }]);
+        assert!(b_begin.is_empty());
+        let mut b_end = translator.translate_descs(&[EnhancedBarrierDesc::Buffer {
+            sync_before: D3D12_BARRIER_SYNC_SPLIT,
+            sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_COMMON,
+            resource: buf_res,
+            offset: 0,
+            size: 1024,
+        }]);
+        b_end.coalesce();
+        assert_eq!(b_end.buffer_barriers.len(), 1);
+        let bb = b_end.buffer_barriers[0];
+        assert_eq!(bb.src_stage_mask, VK_PIPELINE_STAGE_2_COPY_BIT);
+        assert_eq!(bb.src_access_mask, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        assert_eq!(bb.dst_stage_mask, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(
+            bb.dst_access_mask,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT
+        );
+
+        // Unmatched split Begin with write access must survive coalesce() as an availability flush.
+        let _ = translator.translate_descs(&[EnhancedBarrierDesc::Buffer {
+            sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            sync_after: D3D12_BARRIER_SYNC_SPLIT,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            resource: BufferBarrierResourceInfo { vk_buffer: 0x6204 },
+            offset: 0,
+            size: 512,
+        }]);
+        let mut flushed = translator.flush_pending_splits();
+        flushed.coalesce();
+        assert_eq!(flushed.buffer_barriers.len(), 1);
+        assert_eq!(
+            flushed.buffer_barriers[0].src_stage_mask,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        );
+        assert!(flushed.buffer_barriers[0]
+            .src_access_mask
+            .contains(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT));
+        assert_eq!(
+            flushed.buffer_barriers[0].dst_stage_mask,
+            VK_PIPELINE_STAGE_2_NONE
+        );
     }
 }

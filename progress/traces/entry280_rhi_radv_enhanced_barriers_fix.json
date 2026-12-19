@@ -1,0 +1,67 @@
+{
+  "entry": 280,
+  "title": "AMD Mesa RADV Vulkan 1.4 Enhanced Barriers & M3 Probe Root-Cause Fix",
+  "branch": "entry280-rhi-radv-enhanced-barriers-fix",
+  "base_commit": "89368e4",
+  "target_hardware_report": "AMD Radeon RX 6600 (Linux Mesa RADV, PR #80 report by @arthurvanl)",
+  "root_causes": [
+    {
+      "id": "radv_enhanced_barrier_rt_to_copy_sync2_bug",
+      "symptom": "d3d12_vk_exec::tests::live_enhanced_barriers_and_pso_prewarm_manifest_roundtrip fails 100% on RX 6600 RADV with left: [0, 0, 0, 0], right: [255, 0, 255, 255]",
+      "causes": [
+        "live_enhanced_barriers_and_pso_prewarm_manifest_roundtrip passed wrong raw D3D12_BARRIER_SYNC bit values: 4 (D3D12_BARRIER_SYNC_INDEX_INPUT) instead of 0x40 (D3D12_BARRIER_SYNC_RENDER_TARGET), 0x0001_0000 (unknown bit) instead of 0x200 (D3D12_BARRIER_SYNC_COPY), and 0x2000 (RESOLVE_SOURCE) instead of 0x800 (COPY_SOURCE). Because sync_before=4 translated to VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, sanitize_access_for_stages stripped VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT to VK_ACCESS_2_NONE.",
+        "EnhancedBarrierTranslator split-barrier pairing (Begin + End) for both Buffer and Texture barriers only inherited begin_access_before when End access_before == COMMON (0), not when End passed spec-compliant D3D12_BARRIER_ACCESS_NO_ACCESS (0x8000_0000). Any spec-compliant D3D12 split barrier End therefore wiped src_access_mask to VK_ACCESS_2_NONE, dropping the producer cache flush.",
+        "D3d12VkExecutor draw recording (submit.rs) did not record pending_write_stage2 = COLOR_ATTACHMENT_OUTPUT_BIT and pending_write_access2 = COLOR_ATTACHMENT_WRITE_BIT on active RTVs, so fixup_enhanced_image_barrier and same-layout transitions did not inject a CB/DCC write flush after dynamic rendering draws.",
+        "TranslatedBarrierBatch::coalesce dropped write-availability barriers with dst_stage_mask == NONE (such as unmatched split Begin flushes at command-list end)."
+      ],
+      "emitted_sync2_before_fix": {
+        "old_layout": "VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL (2)",
+        "new_layout": "VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL (6)",
+        "src_stage_mask": "VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT (0x0010_0000_0000)",
+        "src_access_mask": "VK_ACCESS_2_NONE (0x0)",
+        "dst_stage_mask": "VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT (0x0001_0000)",
+        "dst_access_mask": "VK_ACCESS_2_TRANSFER_READ_BIT (0x0800)",
+        "radv_effect": "No COLOR_ATTACHMENT_OUTPUT execution wait and no COLOR_ATTACHMENT_WRITE CB/DCC flush before vkCmdCopyImageToBuffer; RADV reads stale zeroed memory."
+      },
+      "emitted_sync2_after_fix": {
+        "old_layout": "VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL (2)",
+        "new_layout": "VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL (6)",
+        "src_stage_mask": "VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT (0x0400)",
+        "src_access_mask": "VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT (0x0180)",
+        "dst_stage_mask": "VK_PIPELINE_STAGE_2_COPY_BIT (0x0001_0000_0000)",
+        "dst_access_mask": "VK_ACCESS_2_TRANSFER_READ_BIT (0x0800)",
+        "radv_effect": "Full COLOR_ATTACHMENT_OUTPUT execution wait and CB/DCC flush + decompress before vkCmdCopyImageToBuffer."
+      }
+    },
+    {
+      "id": "radv_m3_pressure_intermittent_failure",
+      "symptom": "al-gpu-probe --m3-pressure and --m3-vram-stress fail intermittently on RX 6600 Mesa RADV",
+      "causes": [
+        "ExternalVulkanPressure::step_toward_safe used an all-or-nothing 256 MiB chunk check against a hardcoded 800 MiB headroom floor; when remaining safe headroom was under 256 MiB, pressure stalled below enter_elevated_ratio (0.82).",
+        "run_m3_pressure_soak allocated base_streaming_target as 60% of budget_bytes on top of pre-existing desktop/compositor VRAM usage, pushing steady-state utilization above exit_elevated_ratio (0.74) or above 75% (headroom_ratio < 0.25), preventing hysteresis recovery or full reuse_pool_cap_bytes restoration.",
+        "Fixed 60-tick loop left only 19 ticks after tick 40 for EMA decay, hysteresis dwell (8 frames, or 16 frames across Critical -> Elevated -> Nominal), and driver deferred-free accounting."
+      ],
+      "fixes": [
+        "ExternalVulkanPressure::step_toward_safe scales step size down to fit remaining safe headroom in 16 MiB increments instead of stalling.",
+        "run_m3_pressure_soak accounts for live pre-existing base_budget.used_bytes when computing base_streaming_target (~60% total utilization) and derives min_safe_headroom_bytes proportionally (10% of live budget, zero hardcoded VRAM cliffs).",
+        "run_m3_pressure_soak allows bounded recovery extension (up to 80 ticks max, exiting at tick 60 when already recovered) to absorb driver deferred-free timing or two-stage dwell."
+      ]
+    }
+  ],
+  "files_changed": [
+    "crates/al-rhi/src/enhanced_barriers.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/barriers.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/vulkan_streaming.rs",
+    "crates/al-rhi/src/bin/al-gpu-probe.rs"
+  ],
+  "verification": {
+    "wsl_clippy_al_rhi": "PASS (0 warnings)",
+    "wsl_test_al_rhi": "PASS (328 passed: 286 lib + 18 bin + 3 bindless_sync_stress + 1 frame_arena + 4 rhi_cpu_fuzz + 3 rhi_fuzz + 10 sm5_dxil_lavapipe_e2e + 3 sm66_dxil_bindless_wave_gpu)",
+    "new_unit_tests": [
+      "enhanced_barriers::tests::split_barrier_begin_end_preserves_producer_access_with_no_access_and_intervening_work",
+      "d3d12_vk_exec::barriers::tests::split_enhanced_barrier_rt_to_copy_source_emits_exact_sync2_fields"
+    ]
+  }
+}

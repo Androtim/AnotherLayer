@@ -1517,4 +1517,114 @@ mod tests {
         assert_ne!(mask & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
         assert_ne!(mask & VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
     }
+
+    #[test]
+    fn split_enhanced_barrier_rt_to_copy_source_emits_exact_sync2_fields() {
+        use crate::enhanced_barriers::{
+            BarrierQueueKind, D3d12BarrierSubresourceRange, EnhancedBarrierDesc,
+            EnhancedBarrierTranslator, TextureBarrierResourceInfo,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_SPLIT,
+            D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+
+        let caps = Sync2DeviceCaps::core_1_3();
+        let mut translator = EnhancedBarrierTranslator::new(BarrierQueueKind::Direct, caps);
+        let tex = TextureBarrierResourceInfo {
+            vk_image: 0x6202,
+            mip_levels: 1,
+            array_layers: 1,
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            is_swapchain: false,
+            tracked_layout: Some(VkImageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)),
+        };
+        let subres = D3d12BarrierSubresourceRange::range(0, 1, 0, 1, 0, 1);
+
+        let begin = translator.translate_descs(&[EnhancedBarrierDesc::Texture {
+            sync_before: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            sync_after: D3D12_BARRIER_SYNC_SPLIT,
+            access_before: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            access_after: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            layout_after: D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+            resource: tex,
+            subresources: subres,
+            flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }]);
+        assert!(begin.is_empty());
+
+        let mut end = translator.translate_descs(&[EnhancedBarrierDesc::Texture {
+            sync_before: D3D12_BARRIER_SYNC_SPLIT,
+            sync_after: D3D12_BARRIER_SYNC_COPY,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            layout_after: D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+            resource: tex,
+            subresources: subres,
+            flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }]);
+        assert_eq!(end.image_barriers.len(), 1);
+        fixup_enhanced_image_barrier(
+            &mut end.image_barriers[0],
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT.0,
+            VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT.0,
+            D3d12ExecQueueKind::Direct,
+            caps,
+        );
+        end.coalesce();
+        assert_eq!(end.image_barriers.len(), 1);
+        let ib = end.image_barriers[0];
+        assert_eq!(ib.old_layout.0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(ib.new_layout.0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        assert_eq!(
+            ib.src_stage_mask,
+            VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT
+        );
+        assert!(ib
+            .src_access_mask
+            .contains(VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT));
+        assert_eq!(ib.dst_stage_mask, VkPipelineStageFlags2::COPY_BIT);
+        assert_eq!(ib.dst_access_mask, VkAccessFlags2::TRANSFER_READ_BIT);
+
+        // Even if a guest passes an overly narrow src_stage on a barrier after an RT draw,
+        // pending_write_stage2/access2 guarantees CB/DCC flush before TRANSFER_READ.
+        let mut narrow_ib = VkImageMemoryBarrier2 {
+            s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            p_next: ptr::null(),
+            src_stage_mask: VkPipelineStageFlags2::INDEX_INPUT_BIT,
+            src_access_mask: VkAccessFlags2::NONE,
+            dst_stage_mask: VkPipelineStageFlags2::COPY_BIT,
+            dst_access_mask: VkAccessFlags2::TRANSFER_READ_BIT,
+            old_layout: VkImageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+            new_layout: VkImageLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: 0x6202,
+            subresource_range: Sync2SubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        };
+        fixup_enhanced_image_barrier(
+            &mut narrow_ib,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT.0,
+            VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT.0,
+            D3d12ExecQueueKind::Direct,
+            caps,
+        );
+        assert!(narrow_ib
+            .src_stage_mask
+            .contains(VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT));
+        assert!(narrow_ib
+            .src_access_mask
+            .contains(VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT));
+    }
 }

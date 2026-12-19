@@ -4122,6 +4122,14 @@ impl D3d12VkExecutor {
                     if let Some(end_cr) = pred_active {
                         unsafe { end_cr(vk_cmd) };
                     }
+                    for rtv in &cur_rtvs {
+                        if let Some(img) = self.images.get_mut(&rtv.resource_id) {
+                            img.pending_write_stage2 |=
+                                VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT.0;
+                            img.pending_write_access2 |=
+                                VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT.0;
+                        }
+                    }
                     if let Some(prof) = self.profiler.as_mut() {
                         prof.counters.draws += 1;
                     }

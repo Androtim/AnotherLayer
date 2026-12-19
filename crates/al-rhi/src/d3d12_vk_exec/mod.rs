@@ -4374,31 +4374,40 @@ float4 PSMain() : SV_TARGET { return tint; }
                     placed_heap: None,
                 },
             ];
+            use crate::enhanced_barriers::{
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                D3D12_BARRIER_ACCESS_INDEX_BUFFER, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
+                D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_SYNC_SPLIT, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            };
             let rt = D3d12ExecRenderTarget::mip(6202, 0);
             let cmds = vec![
                 D3d12ExecCommand::EnhancedBarriers(vec![
                     D3d12ExecEnhancedBarrier::Global(D3d12ExecEnhancedGlobalBarrier {
-                        sync_before: 1,
-                        sync_after: 4,
-                        access_before: 4,
-                        access_after: 8,
+                        sync_before: D3D12_BARRIER_SYNC_ALL.0,
+                        sync_after: D3D12_BARRIER_SYNC_RENDER_TARGET.0,
+                        access_before: D3D12_BARRIER_ACCESS_INDEX_BUFFER.0,
+                        access_after: D3D12_BARRIER_ACCESS_RENDER_TARGET.0,
                     }),
                     D3d12ExecEnhancedBarrier::Buffer(D3d12ExecEnhancedBufferBarrier {
-                        sync_before: 1,
-                        sync_after: 4,
-                        access_before: 0,
-                        access_after: 1,
+                        sync_before: D3D12_BARRIER_SYNC_ALL.0,
+                        sync_after: D3D12_BARRIER_SYNC_VERTEX_SHADING.0,
+                        access_before: D3D12_BARRIER_ACCESS_COMMON.0,
+                        access_after: D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0,
                         resource_id: 6201,
                         offset: 0,
                         size: u64::MAX,
                     }),
                     D3d12ExecEnhancedBarrier::Texture(D3d12ExecEnhancedTextureBarrier {
-                        sync_before: 0,
-                        sync_after: 4,
-                        access_before: 0,
-                        access_after: 8,
-                        layout_before: 0xffff_ffff, // UNDEFINED
-                        layout_after: 2,            // RENDER_TARGET
+                        sync_before: D3D12_BARRIER_SYNC_NONE.0,
+                        sync_after: D3D12_BARRIER_SYNC_RENDER_TARGET.0,
+                        access_before: D3D12_BARRIER_ACCESS_NO_ACCESS.0,
+                        access_after: D3D12_BARRIER_ACCESS_RENDER_TARGET.0,
+                        layout_before: D3D12_BARRIER_LAYOUT_UNDEFINED.0,
+                        layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0,
                         resource_id: 6202,
                         subresources: [0, 1, 0, 1, 0, 1],
                         flags: 0,
@@ -4423,15 +4432,15 @@ float4 PSMain() : SV_TARGET { return tint; }
                     first_vertex: 0,
                     first_instance: 0,
                 },
-                // Split barrier Begin -> End sequence before CopyTextureToBuffer.
+                // Spec-compliant split barrier Begin -> End sequence before CopyTextureToBuffer.
                 D3d12ExecCommand::EnhancedBarriers(vec![D3d12ExecEnhancedBarrier::Texture(
                     D3d12ExecEnhancedTextureBarrier {
-                        sync_before: 4,
-                        sync_after: 0x8000_0000, // SPLIT
-                        access_before: 8,
-                        access_after: 0,
-                        layout_before: 2, // RENDER_TARGET
-                        layout_after: 7,  // COPY_SOURCE
+                        sync_before: D3D12_BARRIER_SYNC_RENDER_TARGET.0,
+                        sync_after: D3D12_BARRIER_SYNC_SPLIT.0,
+                        access_before: D3D12_BARRIER_ACCESS_RENDER_TARGET.0,
+                        access_after: D3D12_BARRIER_ACCESS_NO_ACCESS.0,
+                        layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0,
+                        layout_after: D3D12_BARRIER_LAYOUT_COPY_SOURCE.0,
                         resource_id: 6202,
                         subresources: [0, 1, 0, 1, 0, 1],
                         flags: 0,
@@ -4439,12 +4448,12 @@ float4 PSMain() : SV_TARGET { return tint; }
                 )]),
                 D3d12ExecCommand::EnhancedBarriers(vec![D3d12ExecEnhancedBarrier::Texture(
                     D3d12ExecEnhancedTextureBarrier {
-                        sync_before: 0x8000_0000, // SPLIT
-                        sync_after: 0x0001_0000,  // COPY
-                        access_before: 0,
-                        access_after: 0x2000, // COPY_SOURCE
-                        layout_before: 2,
-                        layout_after: 7,
+                        sync_before: D3D12_BARRIER_SYNC_SPLIT.0,
+                        sync_after: D3D12_BARRIER_SYNC_COPY.0,
+                        access_before: D3D12_BARRIER_ACCESS_NO_ACCESS.0,
+                        access_after: D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+                        layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0,
+                        layout_after: D3D12_BARRIER_LAYOUT_COPY_SOURCE.0,
                         resource_id: 6202,
                         subresources: [0, 1, 0, 1, 0, 1],
                         flags: 0,

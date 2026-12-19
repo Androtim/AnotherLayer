@@ -1890,6 +1890,9 @@ impl ExternalVulkanPressure {
     /// Steps allocated `DEVICE_LOCAL` VRAM toward `target_bytes`, strictly enforcing that
     /// live `VK_EXT_memory_budget` utilization stays below `max_total_util` (never > 0.90)
     /// and retains at least `min_headroom_bytes`.
+    ///
+    /// Scales the allocation step down to fit remaining safe headroom (16 MiB granularity)
+    /// rather than stalling when a full `chunk_bytes` step would exceed the ceiling.
     pub fn step_toward_safe(
         &mut self,
         target_bytes: u64,
@@ -1901,15 +1904,18 @@ impl ExternalVulkanPressure {
         let safe_max_util = max_total_util.min(0.89);
         if self.allocated_bytes < target_bytes {
             let snap = budget_probe()?;
-            let step = chunk_bytes.min(target_bytes - self.allocated_bytes);
-            let projected_used = snap.used_bytes.saturating_add(step);
-            let projected_util = if snap.budget_bytes == 0 {
-                1.0
-            } else {
-                projected_used as f64 / snap.budget_bytes as f64
-            };
-            let projected_headroom = snap.budget_bytes.saturating_sub(projected_used);
-            if projected_util <= safe_max_util && projected_headroom >= min_headroom_bytes {
+            if snap.budget_bytes == 0 {
+                return Ok(self.allocated_bytes);
+            }
+            let max_used_by_util = ((snap.budget_bytes as f64) * safe_max_util) as u64;
+            let max_used_by_headroom = snap.budget_bytes.saturating_sub(min_headroom_bytes);
+            let max_allowed_used = max_used_by_util.min(max_used_by_headroom);
+            let available_step = max_allowed_used.saturating_sub(snap.used_bytes);
+            let remaining_target = target_bytes.saturating_sub(self.allocated_bytes);
+            let min_granularity = (16 * 1024 * 1024u64).min(chunk_bytes).max(1);
+            let raw_step = chunk_bytes.min(remaining_target).min(available_step);
+            let step = (raw_step / min_granularity) * min_granularity;
+            if step >= min_granularity {
                 let alloc_info = VkMemoryAllocateInfo {
                     s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                     p_next: ptr::null(),
