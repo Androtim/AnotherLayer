@@ -1,0 +1,866 @@
+//! Live Mesa Lavapipe Vulkan 1.4 E2E integration tests for the pure-Rust `d3d11.dll` COM layer.
+//!
+//! Verifies real COM vtable dispatch, `IDXGIDevice::GetAdapter`, `D3D11CreateDevice` &
+//! `D3D11CreateDeviceAndSwapChain`, `IDXGISwapChain::GetBuffer(IID_ID3D11Texture2D)`,
+//! real DXBC shader compilation via `al-shader`, `ClearRenderTargetView`, `Draw` of a colored
+//! triangle, `CopyResource` to a staging texture, `Map`/`Unmap` pixel readback, and
+//! `UpdateSubresource` / `Map` buffer roundtrips on live Mesa Lavapipe.
+
+use al_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+use al_hle::d3d11_com::{
+    hle_d3d11_create_device, hle_d3d11_create_device_and_swap_chain, D3d11Box, D3d11BufferDesc,
+    D3d11ComObject, D3d11InputElementDesc, D3d11MappedSubresource, D3d11RasterizerDesc,
+    D3d11SubresourceData, D3d11Texture2dDesc, D3d11Viewport, D3D11_APPEND_ALIGNED_ELEMENT,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+    D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, IID_ID3D11_DEVICE1,
+};
+use al_hle::d3d11on12_d2d::{
+    IID_ID3D11_TEXTURE2D, IID_IDXGI_DEVICE, IID_IDXGI_DEVICE1, IID_IDXGI_DEVICE2, IID_IDXGI_DEVICE3,
+};
+use al_hle::d3d12_com::{
+    D3D12ComBridge, DxgiAdapterDesc1, DxgiModeDesc, DxgiSampleDesc, DxgiSwapChainDesc,
+    GuestComObject, Guid, DXGI_FORMAT_R8G8B8A8_UNORM, IID_IDXGI_ADAPTER1, S_OK,
+};
+use al_rhi::{GraphicsDevice, VulkanDevice};
+use al_shader::{compile_hlsl_to_dxbc, HlslCompileOptions};
+use std::ffi::c_void;
+use std::ptr;
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn vslot<T: Copy>(obj: *mut D3d11ComObject, idx: usize) -> T {
+    let p = *(*obj).lp_vtbl.add(idx);
+    std::mem::transmute_copy(&p)
+}
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn vslot<T: Copy>(obj: *mut D3d11ComObject, idx: usize) -> T {
+    let p = *(*obj).lp_vtbl.add(idx);
+    std::mem::transmute_copy(&p)
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn vslot12<T: Copy>(obj: *mut GuestComObject, idx: usize) -> T {
+    let p = *(*obj).lp_vtbl.add(idx);
+    std::mem::transmute_copy(&p)
+}
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn vslot12<T: Copy>(obj: *mut GuestComObject, idx: usize) -> T {
+    let p = *(*obj).lp_vtbl.add(idx);
+    std::mem::transmute_copy(&p)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod abi {
+    use super::*;
+    pub type Qi =
+        unsafe extern "win64" fn(*mut D3d11ComObject, *const Guid, *mut *mut c_void) -> i32;
+    pub type Rel = unsafe extern "win64" fn(*mut D3d11ComObject) -> u32;
+    pub type Rel12 = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+    pub type EnumAdapters =
+        unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+    pub type GetDesc1 = unsafe extern "win64" fn(*mut GuestComObject, *mut DxgiAdapterDesc1) -> i32;
+    pub type GetAdapter =
+        unsafe extern "win64" fn(*mut D3d11ComObject, *mut *mut GuestComObject) -> i32;
+    pub type GetParent =
+        unsafe extern "win64" fn(*mut D3d11ComObject, *const Guid, *mut *mut GuestComObject) -> i32;
+    pub type Trim = unsafe extern "win64" fn(*mut D3d11ComObject);
+    pub type GetBuffer = unsafe extern "win64" fn(
+        *mut GuestComObject,
+        u32,
+        *const Guid,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type Present = unsafe extern "win64" fn(*mut GuestComObject, u32, u32) -> i32;
+    pub type CreateBuffer = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *const D3d11BufferDesc,
+        *const D3d11SubresourceData,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateTex2d = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *const D3d11Texture2dDesc,
+        *const D3d11SubresourceData,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateRtv = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *mut D3d11ComObject,
+        *const c_void,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateIl = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *const D3d11InputElementDesc,
+        u32,
+        *const c_void,
+        usize,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateShader = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *const c_void,
+        usize,
+        *mut c_void,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateRs = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *const D3d11RasterizerDesc,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type GetFeatureLevel = unsafe extern "win64" fn(*mut D3d11ComObject) -> u32;
+    pub type CheckFeatureSupport =
+        unsafe extern "win64" fn(*mut D3d11ComObject, u32, *mut c_void, u32) -> i32;
+    pub type ClearRtv =
+        unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject, *const f32);
+    pub type OmSetRt = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        u32,
+        *const *mut D3d11ComObject,
+        *mut D3d11ComObject,
+    );
+    pub type RsSetVp = unsafe extern "win64" fn(*mut D3d11ComObject, u32, *const D3d11Viewport);
+    pub type RsSetSt = unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject);
+    pub type IaSetIl = unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject);
+    pub type IaSetVb = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        u32,
+        u32,
+        *const *mut D3d11ComObject,
+        *const u32,
+        *const u32,
+    );
+    pub type IaSetTop = unsafe extern "win64" fn(*mut D3d11ComObject, u32);
+    pub type SetShader =
+        unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject, *const *mut c_void, u32);
+    pub type Draw = unsafe extern "win64" fn(*mut D3d11ComObject, u32, u32);
+    pub type CopyResource =
+        unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject, *mut D3d11ComObject);
+    pub type UpdateSubresource = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *mut D3d11ComObject,
+        u32,
+        *const D3d11Box,
+        *const c_void,
+        u32,
+        u32,
+    );
+    pub type Map = unsafe extern "win64" fn(
+        *mut D3d11ComObject,
+        *mut D3d11ComObject,
+        u32,
+        u32,
+        u32,
+        *mut D3d11MappedSubresource,
+    ) -> i32;
+    pub type Unmap = unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject, u32);
+    pub type Flush = unsafe extern "win64" fn(*mut D3d11ComObject);
+    pub type GetTex2dDesc = unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11Texture2dDesc);
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+mod abi {
+    use super::*;
+    pub type Qi =
+        unsafe extern "system" fn(*mut D3d11ComObject, *const Guid, *mut *mut c_void) -> i32;
+    pub type Rel = unsafe extern "system" fn(*mut D3d11ComObject) -> u32;
+    pub type Rel12 = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+    pub type EnumAdapters =
+        unsafe extern "system" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+    pub type GetDesc1 =
+        unsafe extern "system" fn(*mut GuestComObject, *mut DxgiAdapterDesc1) -> i32;
+    pub type GetAdapter =
+        unsafe extern "system" fn(*mut D3d11ComObject, *mut *mut GuestComObject) -> i32;
+    pub type GetParent = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *const Guid,
+        *mut *mut GuestComObject,
+    ) -> i32;
+    pub type Trim = unsafe extern "system" fn(*mut D3d11ComObject);
+    pub type GetBuffer = unsafe extern "system" fn(
+        *mut GuestComObject,
+        u32,
+        *const Guid,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type Present = unsafe extern "system" fn(*mut GuestComObject, u32, u32) -> i32;
+    pub type CreateBuffer = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *const D3d11BufferDesc,
+        *const D3d11SubresourceData,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateTex2d = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *const D3d11Texture2dDesc,
+        *const D3d11SubresourceData,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateRtv = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *mut D3d11ComObject,
+        *const c_void,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateIl = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *const D3d11InputElementDesc,
+        u32,
+        *const c_void,
+        usize,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateShader = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *const c_void,
+        usize,
+        *mut c_void,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type CreateRs = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *const D3d11RasterizerDesc,
+        *mut *mut D3d11ComObject,
+    ) -> i32;
+    pub type GetFeatureLevel = unsafe extern "system" fn(*mut D3d11ComObject) -> u32;
+    pub type CheckFeatureSupport =
+        unsafe extern "system" fn(*mut D3d11ComObject, u32, *mut c_void, u32) -> i32;
+    pub type ClearRtv =
+        unsafe extern "system" fn(*mut D3d11ComObject, *mut D3d11ComObject, *const f32);
+    pub type OmSetRt = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        u32,
+        *const *mut D3d11ComObject,
+        *mut D3d11ComObject,
+    );
+    pub type RsSetVp = unsafe extern "system" fn(*mut D3d11ComObject, u32, *const D3d11Viewport);
+    pub type RsSetSt = unsafe extern "system" fn(*mut D3d11ComObject, *mut D3d11ComObject);
+    pub type IaSetIl = unsafe extern "system" fn(*mut D3d11ComObject, *mut D3d11ComObject);
+    pub type IaSetVb = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        u32,
+        u32,
+        *const *mut D3d11ComObject,
+        *const u32,
+        *const u32,
+    );
+    pub type IaSetTop = unsafe extern "system" fn(*mut D3d11ComObject, u32);
+    pub type SetShader = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *mut D3d11ComObject,
+        *const *mut c_void,
+        u32,
+    );
+    pub type Draw = unsafe extern "system" fn(*mut D3d11ComObject, u32, u32);
+    pub type CopyResource =
+        unsafe extern "system" fn(*mut D3d11ComObject, *mut D3d11ComObject, *mut D3d11ComObject);
+    pub type UpdateSubresource = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *mut D3d11ComObject,
+        u32,
+        *const D3d11Box,
+        *const c_void,
+        u32,
+        u32,
+    );
+    pub type Map = unsafe extern "system" fn(
+        *mut D3d11ComObject,
+        *mut D3d11ComObject,
+        u32,
+        u32,
+        u32,
+        *mut D3d11MappedSubresource,
+    ) -> i32;
+    pub type Unmap = unsafe extern "system" fn(*mut D3d11ComObject, *mut D3d11ComObject, u32);
+    pub type Flush = unsafe extern "system" fn(*mut D3d11ComObject);
+    pub type GetTex2dDesc = unsafe extern "system" fn(*mut D3d11ComObject, *mut D3d11Texture2dDesc);
+}
+
+fn new_live_bridge(tag: &str) -> std::sync::Arc<D3D12ComBridge> {
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        tag,
+        "AnotherLayer",
+        "dev",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let vk_dev = VulkanDevice::new_best_hardware(Some(&rec)).expect("live Vulkan device required");
+    let caps = vk_dev.capabilities().clone();
+    let budget = vk_dev.query_memory_budget().expect("VRAM budget query");
+    D3D12ComBridge::new(caps, budget, Some(vk_dev), None, rec).expect("D3D12ComBridge")
+}
+
+#[test]
+fn d3d11_lavapipe_clear_draw_triangle_and_staging_readback() {
+    let bridge = new_live_bridge("entry278-d3d11-draw-e2e");
+    let factory = bridge.create_dxgi_factory4();
+    let mut adapter: *mut GuestComObject = ptr::null_mut();
+    unsafe {
+        let enum_adapters: abi::EnumAdapters = vslot12(factory, 7);
+        assert_eq!(enum_adapters(factory, 0, &mut adapter), S_OK);
+        assert!(!adapter.is_null());
+
+        let req_fls = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut ctx_raw: *mut c_void = ptr::null_mut();
+        let mut actual_fl = 0u32;
+        assert_eq!(
+            hle_d3d11_create_device(
+                adapter.cast(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                ptr::null_mut(),
+                0,
+                req_fls.as_ptr(),
+                req_fls.len() as u32,
+                7,
+                &mut dev_raw,
+                &mut actual_fl,
+                &mut ctx_raw,
+            ),
+            S_OK
+        );
+        assert_eq!(actual_fl, D3D_FEATURE_LEVEL_11_1);
+        let dev = dev_raw.cast::<D3d11ComObject>();
+        let ctx = ctx_raw.cast::<D3d11ComObject>();
+
+        // Verify ID3D11Device1 & IDXGIDevice..3 QI + GetAdapter / GetParent.
+        let qi: abi::Qi = vslot(dev, 0);
+        let mut dev1_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(qi(dev, &IID_ID3D11_DEVICE1, &mut dev1_raw), S_OK);
+        let dev1 = dev1_raw.cast::<D3d11ComObject>();
+        let get_fl: abi::GetFeatureLevel = vslot(dev1, 37);
+        assert_eq!(get_fl(dev1), D3D_FEATURE_LEVEL_11_1);
+        let check_feat: abi::CheckFeatureSupport = vslot(dev, 33);
+        let mut d10_hw_opts = 0u32;
+        assert_eq!(
+            check_feat(dev, 4, (&mut d10_hw_opts as *mut u32).cast(), 4),
+            S_OK
+        );
+        assert_eq!(d10_hw_opts, 1);
+
+        let mut dxgi_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(qi(dev, &IID_IDXGI_DEVICE, &mut dxgi_raw), S_OK);
+        let dxgi_dev = dxgi_raw.cast::<D3d11ComObject>();
+        for iid in [IID_IDXGI_DEVICE1, IID_IDXGI_DEVICE2, IID_IDXGI_DEVICE3] {
+            let mut out: *mut c_void = ptr::null_mut();
+            let qi_d: abi::Qi = vslot(dxgi_dev, 0);
+            assert_eq!(qi_d(dxgi_dev, &iid, &mut out), S_OK);
+            let rel: abi::Rel = vslot(out.cast(), 2);
+            rel(out.cast());
+        }
+        let get_adapter: abi::GetAdapter = vslot(dxgi_dev, 7);
+        let mut ad_out: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(get_adapter(dxgi_dev, &mut ad_out), S_OK);
+        assert!(!ad_out.is_null());
+        let get_desc1: abi::GetDesc1 = vslot12(ad_out, 10);
+        let mut desc1 = std::mem::zeroed::<DxgiAdapterDesc1>();
+        assert_eq!(get_desc1(ad_out, &mut desc1), S_OK);
+        assert!(desc1.dedicated_video_memory > 0);
+        let get_parent: abi::GetParent = vslot(dxgi_dev, 6);
+        let mut parent_ad: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(
+            get_parent(dxgi_dev, &IID_IDXGI_ADAPTER1, &mut parent_ad),
+            S_OK
+        );
+        assert!(!parent_ad.is_null());
+        let trim: abi::Trim = vslot(dxgi_dev, 17);
+        trim(dxgi_dev);
+
+        // Compile real HLSL SM5 VS & PS through al-shader into DXBC.
+        let vs_hlsl = r#"
+struct VSIn {
+    float4 pos : POSITION;
+    float4 col : COLOR;
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float4 col : COLOR;
+};
+VSOut main(VSIn v) {
+    VSOut o;
+    o.pos = v.pos;
+    o.col = v.col;
+    return o;
+}
+"#;
+        let ps_hlsl = r#"
+struct PSIn {
+    float4 pos : SV_Position;
+    float4 col : COLOR;
+};
+float4 main(PSIn i) : SV_Target {
+    return i.col;
+}
+"#;
+        let vs_dxbc = compile_hlsl_to_dxbc(
+            vs_hlsl,
+            &HlslCompileOptions {
+                source_name: "tri_vs.hlsl",
+                entry_point: "main",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile VS HLSL to DXBC");
+        let ps_dxbc = compile_hlsl_to_dxbc(
+            ps_hlsl,
+            &HlslCompileOptions {
+                source_name: "tri_ps.hlsl",
+                entry_point: "main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile PS HLSL to DXBC");
+
+        let create_vs: abi::CreateShader = vslot(dev, 12);
+        let create_ps: abi::CreateShader = vslot(dev, 15);
+        let create_il: abi::CreateIl = vslot(dev, 11);
+        let create_rs: abi::CreateRs = vslot(dev, 22);
+        let create_buf: abi::CreateBuffer = vslot(dev, 3);
+        let create_t2d: abi::CreateTex2d = vslot(dev, 5);
+        let create_rtv: abi::CreateRtv = vslot(dev, 9);
+
+        let mut vs: *mut D3d11ComObject = ptr::null_mut();
+        let mut ps: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(
+            create_vs(
+                dev,
+                vs_dxbc.as_ptr().cast(),
+                vs_dxbc.len(),
+                ptr::null_mut(),
+                &mut vs
+            ),
+            S_OK
+        );
+        assert_eq!(
+            create_ps(
+                dev,
+                ps_dxbc.as_ptr().cast(),
+                ps_dxbc.len(),
+                ptr::null_mut(),
+                &mut ps
+            ),
+            S_OK
+        );
+
+        let elems = [
+            D3d11InputElementDesc {
+                semantic_name: c"POSITION".as_ptr().cast(),
+                semantic_index: 0,
+                format: 2, // DXGI_FORMAT_R32G32B32A32_FLOAT
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3d11InputElementDesc {
+                semantic_name: c"COLOR".as_ptr().cast(),
+                semantic_index: 0,
+                format: 2, // DXGI_FORMAT_R32G32B32A32_FLOAT
+                input_slot: 0,
+                aligned_byte_offset: D3D11_APPEND_ALIGNED_ELEMENT,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let mut il: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(
+            create_il(
+                dev,
+                elems.as_ptr(),
+                elems.len() as u32,
+                vs_dxbc.as_ptr().cast(),
+                vs_dxbc.len(),
+                &mut il
+            ),
+            S_OK
+        );
+
+        // Solid red triangle centered inside the 64x64 viewport, leaving corners blue.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Vert {
+            pos: [f32; 4],
+            col: [f32; 4],
+        }
+        let verts = [
+            Vert {
+                pos: [0.0, 0.75, 0.0, 1.0],
+                col: [1.0, 0.0, 0.0, 1.0],
+            },
+            Vert {
+                pos: [0.75, -0.75, 0.0, 1.0],
+                col: [1.0, 0.0, 0.0, 1.0],
+            },
+            Vert {
+                pos: [-0.75, -0.75, 0.0, 1.0],
+                col: [1.0, 0.0, 0.0, 1.0],
+            },
+        ];
+        let vb_bytes =
+            std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), std::mem::size_of_val(&verts));
+        let vb_desc = D3d11BufferDesc {
+            byte_width: vb_bytes.len() as u32,
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_VERTEX_BUFFER,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+            structure_byte_stride: std::mem::size_of::<Vert>() as u32,
+        };
+        let vb_init = D3d11SubresourceData {
+            p_sys_mem: vb_bytes.as_ptr().cast(),
+            sys_mem_pitch: vb_bytes.len() as u32,
+            sys_mem_slice_pitch: 0,
+        };
+        let mut vb: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_buf(dev, &vb_desc, &vb_init, &mut vb), S_OK);
+
+        let rs_desc = D3d11RasterizerDesc {
+            cull_mode: 1, // D3D11_CULL_NONE
+            ..D3d11RasterizerDesc::default()
+        };
+        let mut rs: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_rs(dev, &rs_desc, &mut rs), S_OK);
+
+        const W: u32 = 64;
+        const H: u32 = 64;
+        let rt_desc = D3d11Texture2dDesc {
+            width: W,
+            height: H,
+            mip_levels: 1,
+            array_size: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_RENDER_TARGET,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let staging_desc = D3d11Texture2dDesc {
+            usage: D3D11_USAGE_STAGING,
+            bind_flags: 0,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ,
+            ..rt_desc
+        };
+        let mut rt_tex: *mut D3d11ComObject = ptr::null_mut();
+        let mut staging_tex: *mut D3d11ComObject = ptr::null_mut();
+        let mut rtv: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_t2d(dev, &rt_desc, ptr::null(), &mut rt_tex), S_OK);
+        assert_eq!(
+            create_t2d(dev, &staging_desc, ptr::null(), &mut staging_tex),
+            S_OK
+        );
+        assert_eq!(create_rtv(dev, rt_tex, ptr::null(), &mut rtv), S_OK);
+
+        let clear_rtv: abi::ClearRtv = vslot(ctx, 50);
+        let om_set_rt: abi::OmSetRt = vslot(ctx, 33);
+        let rs_set_vp: abi::RsSetVp = vslot(ctx, 44);
+        let rs_set_st: abi::RsSetSt = vslot(ctx, 43);
+        let ia_set_il: abi::IaSetIl = vslot(ctx, 17);
+        let ia_set_vb: abi::IaSetVb = vslot(ctx, 18);
+        let ia_set_top: abi::IaSetTop = vslot(ctx, 24);
+        let vs_set: abi::SetShader = vslot(ctx, 11);
+        let ps_set: abi::SetShader = vslot(ctx, 9);
+        let draw: abi::Draw = vslot(ctx, 13);
+        let copy_res: abi::CopyResource = vslot(ctx, 47);
+        let map: abi::Map = vslot(ctx, 14);
+        let unmap: abi::Unmap = vslot(ctx, 15);
+        let flush: abi::Flush = vslot(ctx, 111);
+
+        let clear_blue = [0.0f32, 0.0, 1.0, 1.0];
+        clear_rtv(ctx, rtv, clear_blue.as_ptr());
+        let vp = D3d11Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        rs_set_vp(ctx, 1, &vp);
+        rs_set_st(ctx, rs);
+        let rtvs = [rtv];
+        om_set_rt(ctx, 1, rtvs.as_ptr(), ptr::null_mut());
+        ia_set_il(ctx, il);
+        let vbs = [vb];
+        let strides = [std::mem::size_of::<Vert>() as u32];
+        let offsets = [0u32];
+        ia_set_vb(ctx, 0, 1, vbs.as_ptr(), strides.as_ptr(), offsets.as_ptr());
+        ia_set_top(ctx, 4); // TRIANGLELIST
+        vs_set(ctx, vs, ptr::null(), 0);
+        ps_set(ctx, ps, ptr::null(), 0);
+        draw(ctx, 3, 0);
+        copy_res(ctx, staging_tex, rt_tex);
+        flush(ctx);
+
+        let mut mapped = D3d11MappedSubresource {
+            p_data: ptr::null_mut(),
+            row_pitch: 0,
+            depth_pitch: 0,
+        };
+        assert_eq!(
+            map(ctx, staging_tex, 0, D3D11_MAP_READ, 0, &mut mapped),
+            S_OK
+        );
+        assert!(!mapped.p_data.is_null());
+        let pitch = mapped.row_pitch as usize;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let p = mapped.p_data.cast::<u8>().add(y * pitch + x * 4);
+            [*p, *p.add(1), *p.add(2), *p.add(3)]
+        };
+        let corner = px(2, 2);
+        let center = px(32, 32);
+        unmap(ctx, staging_tex, 0);
+
+        assert_eq!(
+            corner,
+            [0, 0, 255, 255],
+            "corner pixel must be cleared blue"
+        );
+        assert_eq!(
+            center,
+            [255, 0, 0, 255],
+            "center pixel must be drawn red triangle"
+        );
+
+        // Verify Cleanup.
+        for obj in [
+            rtv,
+            staging_tex,
+            rt_tex,
+            rs,
+            vb,
+            il,
+            ps,
+            vs,
+            dxgi_dev,
+            dev1,
+            ctx,
+            dev,
+        ] {
+            let rel: abi::Rel = vslot(obj, 2);
+            rel(obj);
+        }
+        for obj in [parent_ad, ad_out, adapter, factory] {
+            let rel: abi::Rel12 = vslot12(obj, 2);
+            rel(obj);
+        }
+    }
+}
+
+#[test]
+fn d3d11_lavapipe_swapchain_get_buffer_and_buffer_map_update_roundtrip() {
+    let sc_desc = DxgiSwapChainDesc {
+        buffer_desc: DxgiModeDesc {
+            width: 64,
+            height: 64,
+            refresh_rate_num: 60,
+            refresh_rate_den: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            scanline_ordering: 0,
+            scaling: 0,
+        },
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        buffer_usage: 0x20,
+        buffer_count: 2,
+        output_window: 0,
+        windowed: 1,
+        swap_effect: 4,
+        flags: 0,
+    };
+
+    unsafe {
+        // Test D3D_DRIVER_TYPE_WARP + D3D11CreateDeviceAndSwapChain.
+        let mut sc_warp_raw: *mut c_void = ptr::null_mut();
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut ctx_raw: *mut c_void = ptr::null_mut();
+        let mut fl = 0u32;
+        assert_eq!(
+            hle_d3d11_create_device_and_swap_chain(
+                ptr::null_mut(),
+                D3D_DRIVER_TYPE_WARP,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                0,
+                7,
+                &sc_desc,
+                &mut sc_warp_raw,
+                &mut dev_raw,
+                &mut fl,
+                &mut ctx_raw,
+            ),
+            S_OK
+        );
+        assert!(!sc_warp_raw.is_null());
+        let sc0 = sc_warp_raw.cast::<GuestComObject>();
+        let dev0 = dev_raw.cast::<D3d11ComObject>();
+        let ctx0 = ctx_raw.cast::<D3d11ComObject>();
+        let rel0: abi::Rel = vslot(dev0, 2);
+        let relc0: abi::Rel = vslot(ctx0, 2);
+        let rels0: abi::Rel12 = vslot12(sc0, 2);
+        relc0(ctx0);
+        rel0(dev0);
+        rels0(sc0);
+
+        // Clean call capturing real swapchain pointer.
+        let mut sc_raw: *mut c_void = ptr::null_mut();
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut ctx_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            hle_d3d11_create_device_and_swap_chain(
+                ptr::null_mut(),
+                D3D_DRIVER_TYPE_HARDWARE,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                0,
+                7,
+                &sc_desc,
+                &mut sc_raw,
+                &mut dev_raw,
+                &mut fl,
+                &mut ctx_raw,
+            ),
+            S_OK
+        );
+        assert!(!sc_raw.is_null());
+        let sc = sc_raw.cast::<GuestComObject>();
+        let dev = dev_raw.cast::<D3d11ComObject>();
+        let ctx = ctx_raw.cast::<D3d11ComObject>();
+
+        // GetBuffer(0, IID_ID3D11Texture2D) returns real ID3D11Texture2D backbuffer.
+        let get_buf: abi::GetBuffer = vslot12(sc, 9);
+        let mut bb_tex: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(get_buf(sc, 0, &IID_ID3D11_TEXTURE2D, &mut bb_tex), S_OK);
+        assert!(!bb_tex.is_null());
+        let get_desc: abi::GetTex2dDesc = vslot(bb_tex, 10);
+        let mut bb_desc = D3d11Texture2dDesc::default();
+        get_desc(bb_tex, &mut bb_desc);
+        assert_eq!(bb_desc.width, 64);
+        assert_eq!(bb_desc.height, 64);
+
+        let create_rtv: abi::CreateRtv = vslot(dev, 9);
+        let mut bb_rtv: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_rtv(dev, bb_tex, ptr::null(), &mut bb_rtv), S_OK);
+        let clear_rtv: abi::ClearRtv = vslot(ctx, 50);
+        let magenta = [1.0f32, 0.0, 1.0, 1.0];
+        clear_rtv(ctx, bb_rtv, magenta.as_ptr());
+
+        let present: abi::Present = vslot12(sc, 8);
+        assert_eq!(present(sc, 0, 0), S_OK);
+
+        // Buffer Map(WRITE_DISCARD) + UpdateSubresource + CopyResource + Map(READ) roundtrip.
+        let create_buf: abi::CreateBuffer = vslot(dev, 3);
+        let map: abi::Map = vslot(ctx, 14);
+        let unmap: abi::Unmap = vslot(ctx, 15);
+        let update: abi::UpdateSubresource = vslot(ctx, 48);
+        let copy_res: abi::CopyResource = vslot(ctx, 47);
+
+        let dyn_desc = D3d11BufferDesc {
+            byte_width: 64,
+            usage: D3D11_USAGE_DYNAMIC,
+            bind_flags: D3D11_BIND_VERTEX_BUFFER,
+            cpu_access_flags: D3D11_CPU_ACCESS_WRITE,
+            misc_flags: 0,
+            structure_byte_stride: 4,
+        };
+        let def_desc = D3d11BufferDesc {
+            byte_width: 64,
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_VERTEX_BUFFER,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+            structure_byte_stride: 4,
+        };
+        let stg_desc = D3d11BufferDesc {
+            byte_width: 64,
+            usage: D3D11_USAGE_STAGING,
+            bind_flags: 0,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ,
+            misc_flags: 0,
+            structure_byte_stride: 4,
+        };
+        let mut dyn_buf: *mut D3d11ComObject = ptr::null_mut();
+        let mut def_buf: *mut D3d11ComObject = ptr::null_mut();
+        let mut stg_buf: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_buf(dev, &dyn_desc, ptr::null(), &mut dyn_buf), S_OK);
+        assert_eq!(create_buf(dev, &def_desc, ptr::null(), &mut def_buf), S_OK);
+        assert_eq!(create_buf(dev, &stg_desc, ptr::null(), &mut stg_buf), S_OK);
+
+        let mut mapped = D3d11MappedSubresource {
+            p_data: ptr::null_mut(),
+            row_pitch: 0,
+            depth_pitch: 0,
+        };
+        assert_eq!(
+            map(ctx, dyn_buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut mapped),
+            S_OK
+        );
+        let pattern_a: [u32; 16] = std::array::from_fn(|i| 0xA000_0000 + i as u32);
+        ptr::copy_nonoverlapping(
+            pattern_a.as_ptr().cast::<u8>(),
+            mapped.p_data.cast::<u8>(),
+            64,
+        );
+        unmap(ctx, dyn_buf, 0);
+        copy_res(ctx, stg_buf, dyn_buf);
+
+        assert_eq!(map(ctx, stg_buf, 0, D3D11_MAP_READ, 0, &mut mapped), S_OK);
+        let mut out_a = [0u32; 16];
+        ptr::copy_nonoverlapping(
+            mapped.p_data.cast::<u8>(),
+            out_a.as_mut_ptr().cast::<u8>(),
+            64,
+        );
+        unmap(ctx, stg_buf, 0);
+        assert_eq!(
+            out_a, pattern_a,
+            "Map(WRITE_DISCARD) -> CopyResource -> Map(READ) mismatch"
+        );
+
+        let pattern_b: [u32; 16] = std::array::from_fn(|i| 0xB100_0000 + i as u32);
+        update(
+            ctx,
+            def_buf,
+            0,
+            ptr::null(),
+            pattern_b.as_ptr().cast(),
+            64,
+            0,
+        );
+        copy_res(ctx, stg_buf, def_buf);
+
+        assert_eq!(map(ctx, stg_buf, 0, D3D11_MAP_READ, 0, &mut mapped), S_OK);
+        let mut out_b = [0u32; 16];
+        ptr::copy_nonoverlapping(
+            mapped.p_data.cast::<u8>(),
+            out_b.as_mut_ptr().cast::<u8>(),
+            64,
+        );
+        unmap(ctx, stg_buf, 0);
+        assert_eq!(
+            out_b, pattern_b,
+            "UpdateSubresource -> CopyResource -> Map(READ) mismatch"
+        );
+
+        for obj in [stg_buf, def_buf, dyn_buf, bb_rtv, bb_tex, ctx, dev] {
+            let rel: abi::Rel = vslot(obj, 2);
+            rel(obj);
+        }
+        let rel_sc: abi::Rel12 = vslot12(sc, 2);
+        rel_sc(sc);
+    }
+}

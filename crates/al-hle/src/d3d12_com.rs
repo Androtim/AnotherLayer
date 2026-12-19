@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub const S_OK: i32 = 0;
 pub const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -2165,6 +2165,7 @@ struct SwapChainEntry {
     present_count: u64,
     waitable_event: Option<u64>,
     color_space: u32,
+    d3d11_device: Option<Weak<crate::d3d11_com::D3d11DeviceState>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2432,7 +2433,165 @@ impl Drop for D3D12ComBridge {
 /// Color clear tuple (`(resource_id, clear_rgba, sub_rects)`) queued for `D3D11On12` flush.
 pub(crate) type D2dFlushClearOp = (u64, [f32; 4], Vec<[i32; 4]>);
 
+static LAST_ACTIVE_BRIDGE: OnceLock<Mutex<Option<Weak<D3D12ComBridge>>>> = OnceLock::new();
+
 impl D3D12ComBridge {
+    /// Returns the most recently initialized live [`D3D12ComBridge`], if still alive.
+    pub(crate) fn last_active_bridge() -> Option<Arc<Self>> {
+        let slot = LAST_ACTIVE_BRIDGE.get()?;
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    /// Returns `true` when this bridge holds a live Vulkan 1.4 executor.
+    pub(crate) fn vk_device_available(&self) -> bool {
+        self.vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Allocates a globally unique resource/object ID within this bridge's ID space.
+    pub(crate) fn alloc_next_id(&self) -> u64 {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = st.next_id;
+        st.next_id += 1;
+        id
+    }
+
+    /// Allocates a live `IDXGIAdapter3` COM pointer bound to this bridge.
+    pub(crate) fn alloc_dxgi_adapter(self: &Arc<Self>, id: u64) -> *mut GuestComObject {
+        self.alloc_com(ComObjectKind::DxgiAdapter3, id)
+    }
+
+    /// Compiles a DXBC/DXIL shader container to validated SPIR-V 1.5 using this bridge's
+    /// active wave target and optional `ALSC v2` shader cache.
+    pub(crate) fn compile_d3d11_shader(
+        &self,
+        bytes: &[u8],
+        name: &str,
+    ) -> Result<al_shader::CompiledDxbcShader, AlError> {
+        let cache_guard = self
+            .shader_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache_ref = cache_guard.as_deref();
+        let vk_ids = self.vk_exec.lock().ok().and_then(|g| {
+            g.as_ref().map(|e| {
+                let info = e.0.vulkan_device().adapter_info();
+                (info.vendor_id, info.device_id, info.driver_version)
+            })
+        });
+        let dev_ids = vk_ids.unwrap_or_else(|| {
+            let luid = self.caps.adapter_luid;
+            let v = u32::from_le_bytes([luid[0], luid[1], luid[2], luid[3]]);
+            let d = u32::from_le_bytes([luid[4], luid[5], luid[6], luid[7]]);
+            let dv = self.caps.vulkan.as_ref().map_or(1, |vk| {
+                (u32::from(vk.api_version_major) << 16) | u32::from(vk.api_version_minor)
+            });
+            (v, d, dv)
+        });
+        let (_kind, compiled, _cached) = compile_shader_container_to_spirv(
+            bytes,
+            name,
+            self.wave_target(),
+            cache_ref,
+            dev_ids,
+            Some(&self.recorder),
+        )?;
+        Ok(compiled)
+    }
+
+    /// Executes a lowered D3D11 batch directly on the shared `D3d12VkExecutor` DIRECT queue.
+    pub(crate) fn execute_d3d11_batch(
+        &self,
+        resources: &[D3d12ExecResourceSpec],
+        upload_data: &[(u64, &[u8])],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        commands: &[D3d12ExecCommand],
+    ) -> Result<al_rhi::D3d12ExecBatchResult, AlError> {
+        let mut vk_guard = self
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(exec) = vk_guard.as_mut() else {
+            return Err(AlError::invalid_input(
+                "hle::d3d12_com",
+                "no live Vulkan executor attached to bridge",
+            ));
+        };
+        exec.0.execute_batch(
+            resources,
+            upload_data,
+            readback_targets,
+            gfx_psos,
+            cmp_psos,
+            commands,
+            Some(&self.recorder),
+        )
+    }
+
+    /// Releases a temporary resource from the shared `D3d12VkExecutor`.
+    pub(crate) fn destroy_exec_resource(&self, res_id: u64) {
+        let mut vk_guard = self
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = vk_guard.as_mut() {
+            exec.0.destroy_resource(res_id);
+        }
+    }
+
+    /// Creates a real `IDXGISwapChain3` owned by a pure-Rust D3D11 device so
+    /// `GetBuffer(IID_ID3D11Texture2D)` returns the backbuffer `ID3D11Texture2D`
+    /// and `Present` flushes pending D3D11 immediate-context work before presenting.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_swapchain_for_d3d11(
+        self: &Arc<Self>,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+        format: u32,
+        buffer_count: u32,
+        fullscreen: bool,
+        flags: u32,
+        d3d11_device: Weak<crate::d3d11_com::D3d11DeviceState>,
+    ) -> *mut GuestComObject {
+        let factory = self.alloc_com(ComObjectKind::DxgiFactory4, self.alloc_next_id());
+        let mut sc: *mut GuestComObject = ptr::null_mut();
+        let hr = unsafe {
+            create_swapchain_common(
+                &*factory,
+                DxgiSwapChainCreateSpec {
+                    hwnd,
+                    width,
+                    height,
+                    format,
+                    buffer_count,
+                    fullscreen,
+                    flags,
+                    d3d11_device: Some(d3d11_device),
+                },
+                &mut sc,
+            )
+        };
+        unsafe {
+            let _ = iunknown_release_impl(factory);
+        }
+        if hr == S_OK {
+            sc
+        } else {
+            ptr::null_mut()
+        }
+    }
+
     /// Creates a new isolated [`D3D12ComBridge`] bound to optional live [`VulkanDevice`]
     /// and [`ThreadingRuntime`] handles.
     pub fn new(
@@ -2451,7 +2610,8 @@ impl D3D12ComBridge {
             let fp = capture_ref_png_file_fingerprint(&path);
             (path, fp)
         });
-        Ok(Arc::new(Self {
+        let has_vk = vk_exec.is_some();
+        let bridge = Arc::new(Self {
             caps,
             vk_exec: Mutex::new(vk_exec),
             threading: Mutex::new(threading),
@@ -2518,7 +2678,14 @@ impl D3D12ComBridge {
                 dxbc_cache_hits: 0,
                 dxbc_cache_misses: 0,
             }),
-        }))
+        });
+        if has_vk {
+            let slot = LAST_ACTIVE_BRIDGE.get_or_init(|| Mutex::new(None));
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&bridge));
+        }
+        Ok(bridge)
     }
 
     fn alloc_com(self: &Arc<Self>, kind: ComObjectKind, id: u64) -> *mut GuestComObject {
@@ -8620,6 +8787,7 @@ struct DxgiSwapChainCreateSpec {
     buffer_count: u32,
     fullscreen: bool,
     flags: u32,
+    d3d11_device: Option<Weak<crate::d3d11_com::D3d11DeviceState>>,
 }
 
 unsafe fn create_swapchain_common(
@@ -8639,6 +8807,7 @@ unsafe fn create_swapchain_common(
         buffer_count,
         fullscreen,
         flags,
+        d3d11_device,
     } = spec;
     let w = width.max(64);
     let h = height.max(64);
@@ -8737,6 +8906,7 @@ unsafe fn create_swapchain_common(
             present_count: 0,
             waitable_event: None,
             color_space: 0,
+            d3d11_device,
         },
     );
     drop(st);
@@ -8816,7 +8986,7 @@ unsafe fn create_swapchain_common(
 
 unsafe fn dxgi_factory_create_swapchain_impl(
     this: *mut GuestComObject,
-    _p_device: *mut GuestComObject,
+    p_device: *mut GuestComObject,
     p_desc: *const DxgiSwapChainDesc,
     pp_swapchain: *mut *mut GuestComObject,
 ) -> i32 {
@@ -8827,6 +8997,7 @@ unsafe fn dxgi_factory_create_swapchain_impl(
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
+    let d3d11_device = crate::d3d11_com::weak_state_from_com_ptr(p_device.cast());
     create_swapchain_common(
         obj,
         DxgiSwapChainCreateSpec {
@@ -8837,6 +9008,7 @@ unsafe fn dxgi_factory_create_swapchain_impl(
             buffer_count: desc.buffer_count,
             fullscreen: desc.windowed == 0,
             flags: desc.flags,
+            d3d11_device,
         },
         pp_swapchain,
     )
@@ -8844,7 +9016,7 @@ unsafe fn dxgi_factory_create_swapchain_impl(
 
 unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
     this: *mut GuestComObject,
-    _p_device: *mut GuestComObject,
+    p_device: *mut GuestComObject,
     hwnd: u64,
     p_desc: *const DxgiSwapChainDesc1,
     p_fs_desc: *const c_void,
@@ -8863,6 +9035,7 @@ unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
     } else {
         false
     };
+    let d3d11_device = crate::d3d11_com::weak_state_from_com_ptr(p_device.cast());
     create_swapchain_common(
         obj,
         DxgiSwapChainCreateSpec {
@@ -8873,6 +9046,7 @@ unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
             buffer_count: desc.buffer_count,
             fullscreen,
             flags: desc.flags,
+            d3d11_device,
         },
         pp_swapchain,
     )
@@ -8880,7 +9054,7 @@ unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
 
 unsafe fn dxgi_factory_create_swapchain_for_core_window_impl(
     this: *mut GuestComObject,
-    _p_device: *mut GuestComObject,
+    p_device: *mut GuestComObject,
     p_window: *mut c_void,
     p_desc: *const DxgiSwapChainDesc1,
     _p_output: *mut c_void,
@@ -8893,6 +9067,7 @@ unsafe fn dxgi_factory_create_swapchain_for_core_window_impl(
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
+    let d3d11_device = crate::d3d11_com::weak_state_from_com_ptr(p_device.cast());
     create_swapchain_common(
         obj,
         DxgiSwapChainCreateSpec {
@@ -8903,6 +9078,7 @@ unsafe fn dxgi_factory_create_swapchain_for_core_window_impl(
             buffer_count: desc.buffer_count,
             fullscreen: false,
             flags: desc.flags,
+            d3d11_device,
         },
         pp_swapchain,
     )
@@ -9455,6 +9631,7 @@ unsafe fn dxgi_swapchain_present_impl(
         height,
         hwnd,
         is_managed_os_window,
+        d3d11_state_opt,
     ) = {
         let mut st = obj
             .bridge
@@ -9476,6 +9653,7 @@ unsafe fn dxgi_swapchain_present_impl(
             .unwrap_or(0);
         sc.present_count += 1;
         sc.current_backbuffer = (sc.current_backbuffer + 1) % sc.buffer_count.max(1);
+        let d11_opt = sc.d3d11_device.as_ref().and_then(Weak::upgrade);
         (
             global_idx,
             sc.present_count,
@@ -9485,8 +9663,13 @@ unsafe fn dxgi_swapchain_present_impl(
             sc.height,
             sc.hwnd,
             sc.is_managed_os_window,
+            d11_opt,
         )
     };
+
+    if let Some(d11_state) = d3d11_state_opt {
+        d11_state.flush_immediate_context();
+    }
 
     let want_next = {
         let mut cap_flag = obj
@@ -9678,13 +9861,8 @@ unsafe fn dxgi_swapchain_get_buffer_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if !riid.is_null() {
-        let iid = ptr::read_unaligned(riid);
-        if !supports_iid(ComObjectKind::D3d12Resource, &iid) {
-            return E_NOINTERFACE;
-        }
-    }
-    let res_id = {
+    let requested_iid = (!riid.is_null()).then(|| ptr::read_unaligned(riid));
+    let (res_id, width, height, format, d3d11_state_opt) = {
         let st = obj
             .bridge
             .state
@@ -9696,8 +9874,40 @@ unsafe fn dxgi_swapchain_get_buffer_impl(
         let Some(&rid) = sc.backbuffer_resource_ids.get(buffer as usize) else {
             return E_INVALIDARG;
         };
-        rid
+        (
+            rid,
+            sc.width,
+            sc.height,
+            sc.format,
+            sc.d3d11_device.as_ref().and_then(Weak::upgrade),
+        )
     };
+
+    let wants_d3d11_or_surface = requested_iid.is_some_and(|iid| {
+        iid == crate::d3d11on12_d2d::IID_ID3D11_TEXTURE2D
+            || iid == crate::d3d11on12_d2d::IID_ID3D11_RESOURCE
+            || iid == crate::d3d11_com::IID_ID3D11_TEXTURE2D1
+            || iid == crate::d3d11on12_d2d::IID_IDXGI_SURFACE
+            || iid == crate::d3d11on12_d2d::IID_IDXGI_SURFACE1
+            || iid == crate::d3d11on12_d2d::IID_IDXGI_SURFACE2
+    });
+    if let Some(d11_state) = d3d11_state_opt {
+        let iid = requested_iid.unwrap_or(crate::d3d11on12_d2d::IID_ID3D11_TEXTURE2D);
+        if iid == IID_IUNKNOWN
+            || wants_d3d11_or_surface
+            || iid == crate::d3d11_com::IID_ID3D11_DEVICE_CHILD
+        {
+            *pp_surface = d11_state
+                .get_or_create_swapchain_texture2d(res_id, width, height, format, &iid)
+                .cast();
+            return S_OK;
+        }
+    }
+    if let Some(iid) = requested_iid {
+        if !supports_iid(ComObjectKind::D3d12Resource, &iid) {
+            return E_NOINTERFACE;
+        }
+    }
     *pp_surface = obj.bridge.alloc_com(ComObjectKind::D3d12Resource, res_id);
     S_OK
 }
@@ -9910,7 +10120,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
 
     let mut dropped_bb_ids = Vec::<u64>::new();
     let mut resized_bb_ids = Vec::<u64>::new();
-    let (sc_w, sc_h) = {
+    let (sc_w, sc_h, sc_fmt, d11_resize_state) = {
         let mut st = obj
             .bridge
             .state
@@ -9990,11 +10200,19 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
                 res.current_state = D3D12_RESOURCE_STATE_PRESENT;
             }
         }
-        let res_dims = (sc.width, sc.height);
+        let res_dims = (
+            sc.width,
+            sc.height,
+            sc.format,
+            sc.d3d11_device.as_ref().and_then(Weak::upgrade),
+        );
         resized_bb_ids.extend(sc.backbuffer_resource_ids.iter().copied());
         st.swapchains.insert(obj.id, sc);
         res_dims
     };
+    if let Some(d11_state) = d11_resize_state {
+        d11_state.on_swapchain_resize(&resized_bb_ids, sc_w, sc_h, sc_fmt);
+    }
 
     let vk_dims = if is_zero_minimized {
         (0, 0)

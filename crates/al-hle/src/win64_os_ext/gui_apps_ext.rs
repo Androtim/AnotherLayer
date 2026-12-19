@@ -2648,18 +2648,14 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     struct DetachGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
     impl DetachGuard {
         fn lock() -> Self {
-            Self {
-                _lock: TEST_LOCK
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            }
+            let _lock = crate::win64_os_ext::lock_global_os_ext_for_test();
+            default_os_ext().gui_apps_ext.reset_tracked_state();
+            Self { _lock }
         }
     }
     impl Drop for DetachGuard {

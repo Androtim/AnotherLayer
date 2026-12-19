@@ -10,6 +10,7 @@ pub mod audio_wasapi;
 pub mod bcrypt_crypt32;
 pub mod bvh_builder;
 pub mod d2d1_com;
+pub mod d3d11_com;
 pub mod d3d11on12_d2d;
 pub mod d3d12_agility;
 pub mod d3d12_com;

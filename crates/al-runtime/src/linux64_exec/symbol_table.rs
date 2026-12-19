@@ -3600,6 +3600,7 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msimg32.dll", "AlphaBlend"),
     ("mmdevapi.dll", "ActivateAudioInterfaceAsync"),
     ("d3d11.dll", "D3D11CreateDevice"),
+    ("d3d11.dll", "D3D11CreateDeviceAndSwapChain"),
     ("wintrust.dll", "CryptCATAdminCalcHashFromFileHandle2"),
     ("winspool.drv.dll", "OpenPrinterW"),
     ("winspool.drv.dll", "ClosePrinter"),

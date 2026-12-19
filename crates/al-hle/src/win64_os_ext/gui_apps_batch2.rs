@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(test)]
 const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004u32 as i32;
 const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -488,7 +489,7 @@ b2_abi_fn!(pub hle_d3d11_create_device(
     out_feature_level: *mut u32,
     out_immediate_context: *mut *mut c_void,
 ) -> i32 {
-    let _ = (
+    crate::d3d11_com::hle_d3d11_create_device(
         adapter,
         driver_type,
         software,
@@ -496,18 +497,40 @@ b2_abi_fn!(pub hle_d3d11_create_device(
         feature_levels,
         feature_level_count,
         sdk_version,
-    );
-    if is_valid_mut_ptr(out_device) {
-        ptr::write_unaligned(out_device, ptr::null_mut());
-    }
-    if is_valid_mut_ptr(out_feature_level) {
-        ptr::write_unaligned(out_feature_level, 0);
-    }
-    if is_valid_mut_ptr(out_immediate_context) {
-        ptr::write_unaligned(out_immediate_context, ptr::null_mut());
-    }
-    // Honest unsupported result lets dual-backend apps (wgpu, egui, etc.) select OpenGL/Vulkan.
-    DXGI_ERROR_UNSUPPORTED
+        out_device,
+        out_feature_level,
+        out_immediate_context,
+    )
+});
+
+b2_abi_fn!(pub hle_d3d11_create_device_and_swap_chain(
+    adapter: *mut c_void,
+    driver_type: u32,
+    software: *mut c_void,
+    flags: u32,
+    feature_levels: *const u32,
+    feature_level_count: u32,
+    sdk_version: u32,
+    p_swap_chain_desc: *const crate::d3d12_com::DxgiSwapChainDesc,
+    pp_swap_chain: *mut *mut c_void,
+    out_device: *mut *mut c_void,
+    out_feature_level: *mut u32,
+    out_immediate_context: *mut *mut c_void,
+) -> i32 {
+    crate::d3d11_com::hle_d3d11_create_device_and_swap_chain(
+        adapter,
+        driver_type,
+        software,
+        flags,
+        feature_levels,
+        feature_level_count,
+        sdk_version,
+        p_swap_chain_desc,
+        pp_swap_chain,
+        out_device,
+        out_feature_level,
+        out_immediate_context,
+    )
 });
 
 // ---- wintrust.dll ----
@@ -833,6 +856,9 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
             hle_activate_audio_interface_async as *const () as usize
         }
         ("d3d11.dll", "D3D11CreateDevice") => hle_d3d11_create_device as *const () as usize,
+        ("d3d11.dll", "D3D11CreateDeviceAndSwapChain") => {
+            hle_d3d11_create_device_and_swap_chain as *const () as usize
+        }
         ("wintrust.dll", "CryptCATAdminCalcHashFromFileHandle2") => {
             hle_crypt_cat_admin_calc_hash_from_file_handle2 as *const () as usize
         }
@@ -921,6 +947,7 @@ mod tests {
             ("msimg32.dll", "AlphaBlend"),
             ("mmdevapi.dll", "ActivateAudioInterfaceAsync"),
             ("d3d11.dll", "D3D11CreateDevice"),
+            ("d3d11.dll", "D3D11CreateDeviceAndSwapChain"),
             ("wintrust.dll", "CryptCATAdminCalcHashFromFileHandle2"),
             ("winspool.drv", "OpenPrinterW"),
             ("winspool.drv", "ClosePrinter"),
@@ -975,10 +1002,27 @@ mod tests {
             hle_co_task_mem_free(out.cast());
 
             assert_eq!(hle_get_sys_color(5), 0x00FF_FFFF);
+            // Passing non-null adapter with D3D_DRIVER_TYPE_UNKNOWN(0) omitted returns E_INVALIDARG.
             assert_eq!(
                 hle_d3d11_create_device(
                     ptr::null_mut(),
                     0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    0,
+                    7,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                super::super::E_INVALIDARG
+            );
+            // Unsupported driver type (REFERENCE = 2) returns DXGI_ERROR_UNSUPPORTED.
+            assert_eq!(
+                hle_d3d11_create_device(
+                    ptr::null_mut(),
+                    2,
                     ptr::null_mut(),
                     0,
                     ptr::null(),

@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "entry": 278,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry278-m12-d3d11-on-rhi-phase1",
+  "title": "M12: Pure-Rust D3D11-on-RHI Phase 1 Foundation (d3d11_com.rs) and Live Zed GPUI Progress (885 -> 3039 HLE calls)",
+  "summary": "Implemented Phase 1 of a pure-Rust, zero-crate Win64 d3d11.dll COM implementation in crates/al-hle/src/d3d11_com.rs backed by AnotherLayer's existing al-rhi Vulkan 1.4 executor (D3d12VkExecutor) and al-shader DXBC-to-SPIR-V compiler without modifying crates/al-rhi/**, crates/al-shader/**, or Cargo.lock. Covered D3D11CreateDevice and D3D11CreateDeviceAndSwapChain (HARDWARE, UNKNOWN with explicit IDXGIAdapter, WARP, feature levels 11_0/11_1), ID3D11Device/ID3D11Device1 with QueryInterface to IDXGIDevice..IDXGIDevice3 (GetAdapter/GetParent returning live IDXGIAdapter), ID3D11DeviceContext/ID3D11DeviceContext1 immediate context methods, buffers/textures/views/shaders/input layout/sampler/rasterizer/blend/depth-stencil/query COM objects, and shared IDXGISwapChain backbuffer interop (GetBuffer(IID_ID3D11Texture2D), ResizeBuffers, and Present flushing pending D3D11 work). Verified live Mesa Lavapipe triangle rendering, staging texture readback, Map/UpdateSubresource buffer roundtrip, and swapchain backbuffer clear/present in crates/al-hle/tests/d3d11_lavapipe_e2e.rs. Also fixed the parallel test race in gui_apps_ext::tests::DetachGuard by locking lock_global_os_ext_for_test() and resetting tracked state. Re-running Zed GPUI (GitHalo.exe v0.10.8, Apache-2.0) live on Linux WSL advanced past D3D11CreateDevice, CheckFeatureSupport(D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS), IDXGIDevice, CreateSamplerState, CreateBlendState, and real DXBC vertex/pixel shader compilation via al-shader (885 -> 3,039 HLE calls, +2,154), reaching Creating DirectX resources before hitting E_NOTIMPL (0x80004001).",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/d3d11_com.rs",
+    "crates/al-hle/tests/d3d11_lavapipe_e2e.rs",
+    "progress/traces/entry278_m12_d3d11_on_rhi_phase1.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/lib.rs",
+    "crates/al-hle/src/d3d12_com.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "d3d11_com_phase1": {
+    "exports": [
+      "d3d11.dll!D3D11CreateDevice",
+      "d3d11.dll!D3D11CreateDeviceAndSwapChain"
+    ],
+    "driver_types_supported": [
+      "D3D_DRIVER_TYPE_UNKNOWN (with explicit IDXGIAdapter)",
+      "D3D_DRIVER_TYPE_HARDWARE",
+      "D3D_DRIVER_TYPE_WARP"
+    ],
+    "feature_levels_supported": [
+      "D3D_FEATURE_LEVEL_11_1 (0xB100)",
+      "D3D_FEATURE_LEVEL_11_0 (0xB000)"
+    ],
+    "interfaces": [
+      "ID3D11Device / ID3D11Device1 (50 vtable slots)",
+      "IDXGIDevice / IDXGIDevice1 / IDXGIDevice2 / IDXGIDevice3 (18 vtable slots)",
+      "ID3D11DeviceContext / ID3D11DeviceContext1 (134 vtable slots)",
+      "ID3D11Buffer / ID3D11Texture2D / ID3D11Texture2D1 / IDXGISurface",
+      "ID3D11RenderTargetView / ID3D11ShaderResourceView / ID3D11DepthStencilView / ID3D11UnorderedAccessView",
+      "ID3D11VertexShader / ID3D11PixelShader / ID3D11ComputeShader",
+      "ID3D11InputLayout / ID3D11SamplerState / ID3D11RasterizerState / ID3D11BlendState / ID3D11DepthStencilState / ID3D11Query"
+    ],
+    "check_feature_support_fix": "Added D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS (feature 4) reporting ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x = 1 (TRUE), which Zed GPUI checks immediately after D3D11CreateDevice.",
+    "swapchain_interop": "SwapChainEntry stores Option<Weak<D3d11DeviceState>>. CreateSwapChain* detects D3D11 devices; GetBuffer returns ID3D11Texture2D/IDXGISurface sharing the swapchain backbuffer resource ID; Present flushes pending D3D11 commands before presenting; ResizeBuffers updates cached backbuffer Texture2D descriptors."
+  },
+  "lavapipe_e2e_tests": {
+    "file": "crates/al-hle/tests/d3d11_lavapipe_e2e.rs",
+    "device": "llvmpipe (LLVM 21.1.8, 256 bits) (Vulkan 1.4.335)",
+    "cases": [
+      {
+        "test": "d3d11_lavapipe_clear_draw_triangle_and_staging_readback",
+        "checks": [
+          "CreateDXGIFactory4 -> EnumAdapters(0) -> D3D11CreateDevice(UNKNOWN, fl=11_1)",
+          "QI(ID3D11Device1), CheckFeatureSupport(D3D10_X_HARDWARE_OPTIONS == 1)",
+          "QI(IDXGIDevice..3), GetAdapter + GetDesc1, GetParent(IID_IDXGIAdapter1), Trim",
+          "Compile real HLSL SM5 VS/PS to DXBC via al-shader::compile_hlsl_to_dxbc",
+          "ClearRenderTargetView blue [0,0,1,1] + Draw red triangle + CopyResource to staging + Map(READ)",
+          "Exact pixel assertions: corner (2,2) == [0,0,255,255], center (32,32) == [255,0,0,255]"
+        ],
+        "status": "PASS"
+      },
+      {
+        "test": "d3d11_lavapipe_swapchain_get_buffer_and_buffer_map_update_roundtrip",
+        "checks": [
+          "D3D11CreateDeviceAndSwapChain for WARP and HARDWARE drivers",
+          "IDXGISwapChain::GetBuffer(0, IID_ID3D11Texture2D) returns 64x64 ID3D11Texture2D backbuffer",
+          "ClearRenderTargetView + Present on backbuffer RTV returns S_OK",
+          "DYNAMIC buffer Map(WRITE_DISCARD) -> Unmap -> CopyResource -> Map(READ) exact 64-byte match",
+          "DEFAULT buffer UpdateSubresource -> CopyResource -> Map(READ) exact 64-byte match"
+        ],
+        "status": "PASS"
+      }
+    ]
+  },
+  "gpui_live_retest": {
+    "app": "GitHalo.exe",
+    "repo": "https://github.com/chobitsX/githalo",
+    "version": "v0.10.8",
+    "spdx_license": "Apache-2.0",
+    "license_header_verified": true,
+    "temp_dir_cleaned": "/tmp/al_entry278",
+    "prior_entry276_hle_calls": 885,
+    "entry278_hle_calls": 3039,
+    "hle_calls_delta": 2154,
+    "wall_time_ms": 608.03,
+    "exit_via": "ExitProcess (exit_code=1, MessageBoxW error dialog, no panic)",
+    "live_com_objects_leaked": 2,
+    "observed_dx_calls": {
+      "dxgi.dll!CreateDXGIFactory2": 1,
+      "dxgi.dll!IDXGIFactory::EnumAdapters": 1,
+      "dxgi.dll!IDXGIAdapter3::GetDesc1": 1,
+      "d3d11.dll!D3D11CreateDevice": 1,
+      "d3d11.dll!ID3D11Device::CheckFeatureSupport(feature=4, size=4)": 1,
+      "d3d11.dll!ID3D11Device::QueryInterface(IID_IDXGIDevice)": 1,
+      "d3d11.dll!ID3D11Device::QueryInterface(b2daad8b-03d4-4dbf-95eb-32ab4b63d0ab)": 1,
+      "d3d11.dll!ID3D11Device::CreateSamplerState": 1,
+      "d3d11.dll!ID3D11Device::CreateBlendState": 1,
+      "d3d11.dll!ID3D11Device::CreateVertexShader": 1,
+      "d3d11.dll!ID3D11Device::CreatePixelShader": 1,
+      "dwmapi.dll!DwmGetCompositionTimingInfo": 1,
+      "dwrite.dll": 1
+    },
+    "next_blocker": "Failed to open GitHalo window: Creating DirectX renderer: Creating DirectX resources: Win32 error 0x80004001 (E_NOTIMPL). Both dcomp.dll!DCompositionCreateDevice2 (gui_apps_ext.rs) and IDXGIFactory2::CreateSwapChainForComposition (d3d12_com.rs slot 24) currently return E_NOTIMPL; implementing DirectComposition + composition swapchain + queried interface b2daad8b-03d4-4dbf-95eb-32ab4b63d0ab is the next milestone step."
+  }
+}
