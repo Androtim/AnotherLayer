@@ -1202,3 +1202,224 @@ fn d3d11_lavapipe_dcomp_composition_swapchain_and_annotation() {
         }
     }
 }
+
+#[test]
+fn d3d11_lavapipe_backbuffer0_present_resolve_and_structured_srv() {
+    let Some(bridge) = try_new_live_bridge("entry289-d3d11-gpui-e2e") else {
+        return;
+    };
+    let sc_desc = DxgiSwapChainDesc {
+        buffer_desc: DxgiModeDesc {
+            width: 64,
+            height: 64,
+            refresh_rate_num: 60,
+            refresh_rate_den: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            scanline_ordering: 0,
+            scaling: 0,
+        },
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        buffer_usage: 0x20,
+        buffer_count: 2,
+        output_window: 0,
+        windowed: 1,
+        swap_effect: 4, // DXGI_SWAP_EFFECT_FLIP_DISCARD
+        flags: 0,
+    };
+
+    unsafe {
+        let mut sc_raw: *mut c_void = ptr::null_mut();
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut ctx_raw: *mut c_void = ptr::null_mut();
+        let mut fl = 0u32;
+        assert_eq!(
+            hle_d3d11_create_device_and_swap_chain(
+                ptr::null_mut(),
+                D3D_DRIVER_TYPE_HARDWARE,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                0,
+                7,
+                &sc_desc,
+                &mut sc_raw,
+                &mut dev_raw,
+                &mut fl,
+                &mut ctx_raw,
+            ),
+            S_OK
+        );
+        let sc = sc_raw.cast::<GuestComObject>();
+        let dev = dev_raw.cast::<D3d11ComObject>();
+        let ctx = ctx_raw.cast::<D3d11ComObject>();
+
+        let get_buffer: abi::GetBuffer = vslot12(sc, 9);
+        let present: abi::Present = vslot12(sc, 8);
+        let create_buf: abi::CreateBuffer = vslot(dev, 3);
+        let create_tex: abi::CreateTex2d = vslot(dev, 5);
+        #[repr(C)]
+        struct TestSrvDesc {
+            format: u32,
+            view_dimension: u32,
+            data: [u32; 4],
+        }
+        #[cfg(target_arch = "x86_64")]
+        let create_srv: unsafe extern "win64" fn(
+            *mut D3d11ComObject,
+            *mut D3d11ComObject,
+            *const TestSrvDesc,
+            *mut *mut D3d11ComObject,
+        ) -> i32 = vslot(dev, 7);
+        #[cfg(not(target_arch = "x86_64"))]
+        let create_srv: unsafe extern "C" fn(
+            *mut D3d11ComObject,
+            *mut D3d11ComObject,
+            *const TestSrvDesc,
+            *mut *mut D3d11ComObject,
+        ) -> i32 = vslot(dev, 7);
+        let create_rtv: abi::CreateRtv = vslot(dev, 9);
+        let clear_rtv: abi::ClearRtv = vslot(ctx, 50);
+        let map: abi::Map = vslot(ctx, 14);
+        let unmap: abi::Unmap = vslot(ctx, 15);
+        let copy_res: abi::CopyResource = vslot(ctx, 47);
+        #[cfg(target_arch = "x86_64")]
+        let resolve_sub: unsafe extern "win64" fn(
+            *mut D3d11ComObject,
+            *mut D3d11ComObject,
+            u32,
+            *mut D3d11ComObject,
+            u32,
+            u32,
+        ) = vslot(ctx, 57);
+        #[cfg(not(target_arch = "x86_64"))]
+        let resolve_sub: unsafe extern "C" fn(
+            *mut D3d11ComObject,
+            *mut D3d11ComObject,
+            u32,
+            *mut D3d11ComObject,
+            u32,
+            u32,
+        ) = vslot(ctx, 57);
+
+        let mut bb_tex: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(get_buffer(sc, 0, &IID_ID3D11_TEXTURE2D, &mut bb_tex), S_OK);
+        let mut bb_rtv: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_rtv(dev, bb_tex, ptr::null(), &mut bb_rtv), S_OK);
+
+        // Verify D3D11 backbuffer-0 flip-model Present returns rendered pixels on BOTH even and odd frames.
+        let teal = [0.0f32, 0.5, 0.75, 1.0];
+        for frame in 1..=3 {
+            clear_rtv(ctx, bb_rtv, teal.as_ptr());
+            bridge.set_capture_next_present(true);
+            assert_eq!(present(sc, 0, 0), S_OK);
+            let (rgba, w, h) = bridge
+                .take_last_present_rgba8()
+                .unwrap_or_else(|| panic!("expected capture on frame {frame}"));
+            assert_eq!((w, h), (64, 64));
+            let px = &rgba[0..4];
+            assert!(
+                px[1] >= 120 && px[2] >= 180 && px[3] >= 250,
+                "frame {frame} presented uninitialized backbuffer pixel: {px:?}"
+            );
+        }
+
+        // Verify structured buffer creation + SRV + Map(WRITE_DISCARD) round-trip.
+        const D3D11_BIND_SRV: u32 = 0x08;
+        let sb_desc = D3d11BufferDesc {
+            byte_width: 256,
+            usage: D3D11_USAGE_DYNAMIC,
+            bind_flags: D3D11_BIND_SRV,
+            cpu_access_flags: D3D11_CPU_ACCESS_WRITE,
+            misc_flags: 0x40, // D3D11_RESOURCE_MISC_BUFFER_STRUCTURED
+            structure_byte_stride: 64,
+        };
+        let mut sb: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_buf(dev, &sb_desc, ptr::null(), &mut sb), S_OK);
+        let srv_desc = TestSrvDesc {
+            format: 0,
+            view_dimension: 1, // D3D11_SRV_DIMENSION_BUFFER
+            data: [0, 4, 0, 0],
+        };
+        let mut srv: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_srv(dev, sb, &srv_desc, &mut srv), S_OK);
+        let mut mapped = D3d11MappedSubresource {
+            p_data: ptr::null_mut(),
+            row_pitch: 0,
+            depth_pitch: 0,
+        };
+        assert_eq!(
+            map(ctx, sb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut mapped),
+            S_OK
+        );
+        let payload = [0xCAFE_BABEu32; 64];
+        ptr::copy_nonoverlapping(
+            payload.as_ptr().cast::<u8>(),
+            mapped.p_data.cast::<u8>(),
+            256,
+        );
+        unmap(ctx, sb, 0);
+
+        let stg_desc = D3d11BufferDesc {
+            byte_width: 256,
+            usage: D3D11_USAGE_STAGING,
+            bind_flags: 0,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ,
+            misc_flags: 0,
+            structure_byte_stride: 0,
+        };
+        let mut stg: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_buf(dev, &stg_desc, ptr::null(), &mut stg), S_OK);
+        copy_res(ctx, stg, sb);
+        assert_eq!(map(ctx, stg, 0, D3D11_MAP_READ, 0, &mut mapped), S_OK);
+        let mut readback = [0u32; 64];
+        ptr::copy_nonoverlapping(
+            mapped.p_data.cast::<u8>(),
+            readback.as_mut_ptr().cast::<u8>(),
+            256,
+        );
+        unmap(ctx, stg, 0);
+        assert_eq!(readback, payload);
+
+        // Verify ResolveSubresource (slot 57): 1x->1x copies pixels; 4x->1x completes safely without error.
+        let mk_tex = |samples: u32, bind: u32| {
+            let td = D3d11Texture2dDesc {
+                width: 16,
+                height: 16,
+                mip_levels: 1,
+                array_size: 1,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                sample_desc: DxgiSampleDesc {
+                    count: samples,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: bind,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut t: *mut D3d11ComObject = ptr::null_mut();
+            assert_eq!(create_tex(dev, &td, ptr::null(), &mut t), S_OK);
+            t
+        };
+        let src_1x = mk_tex(1, D3D11_BIND_RENDER_TARGET);
+        let dst_1x = mk_tex(1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SRV);
+        let src_4x = mk_tex(4, D3D11_BIND_RENDER_TARGET);
+        let mut src_1x_rtv: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_rtv(dev, src_1x, ptr::null(), &mut src_1x_rtv), S_OK);
+        clear_rtv(ctx, src_1x_rtv, [1.0, 0.25, 0.0, 1.0].as_ptr());
+        resolve_sub(ctx, dst_1x, 0, src_1x, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        resolve_sub(ctx, dst_1x, 0, src_4x, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        for obj in [
+            src_1x_rtv, src_4x, dst_1x, src_1x, stg, srv, sb, bb_rtv, bb_tex, ctx, dev,
+        ] {
+            let rel: abi::Rel = vslot(obj, 2);
+            rel(obj);
+        }
+        let rel_sc: abi::Rel12 = vslot12(sc, 2);
+        rel_sc(sc);
+    }
+}

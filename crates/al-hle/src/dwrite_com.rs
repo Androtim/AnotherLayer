@@ -12441,9 +12441,18 @@ mod tests {
         );
     }
 
+    static DWRITE_TRACKER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_dwrite_tracker_for_test() -> std::sync::MutexGuard<'static, ()> {
+        DWRITE_TRACKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn dwrite_com_font_file_face_collection_and_text_layout() {
         let _os_ext_guard = lock_global_os_ext_for_test();
+        let _tracker_guard = lock_dwrite_tracker_for_test();
 
         assert!(lookup_win64_os_export("dwrite.dll", "DWriteCreateFactory").is_some());
 
@@ -12988,6 +12997,7 @@ mod tests {
     #[test]
     fn dwrite_ttc_collection_and_text_layout_draw_and_clusters() {
         let _os_ext_guard = lock_global_os_ext_for_test();
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let _ = active_dwrite_object_count();
 
         // Build a 2-face TrueType Collection (`ttcf`) with file-relative table offsets.
@@ -13525,6 +13535,7 @@ mod tests {
 
     #[test]
     fn truetype_glyph_parser_rasterizer_and_analysis() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         // Test both short (`indexToLocFormat = 0`) and long (`indexToLocFormat = 1`) loca tables.
         for loc_fmt in [0i16, 1i16] {
             let bytes = build_glyf_test_ttf(loc_fmt);
@@ -13798,6 +13809,7 @@ mod tests {
     #[test]
     fn dwrite_desktop_ui_wrapping_alignment_ranges_and_hit_testing() {
         let _os_ext_guard = lock_global_os_ext_for_test();
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let _ = active_dwrite_object_count();
 
         #[cfg(target_arch = "x86_64")]
@@ -14267,6 +14279,7 @@ mod tests {
 
     #[test]
     fn entry233_real_system_font_discovery_and_rasterization() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         // Check every COM object returned to this test releases to refcount 0 (parallel-safe).
         let dirs = default_system_font_dirs();
         let mut files = Vec::new();
@@ -14472,6 +14485,7 @@ mod tests {
 
     #[test]
     fn entry233_ttc_multiface_aliases_and_matching() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let tmp_dir =
             std::env::temp_dir().join(format!("al_dwrite_entry233_ttc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -14661,6 +14675,7 @@ mod tests {
 
     #[test]
     fn entry233_al_font_dirs_split_and_fallback_map_characters() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         assert_eq!(
             split_font_dirs("/usr/share/fonts:/usr/local/share/fonts"),
             vec![
@@ -14893,6 +14908,7 @@ mod tests {
 
     #[test]
     fn entry233_text_layout_auto_resolves_system_font() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         unsafe {
             let mut factory: *mut c_void = ptr::null_mut();
             assert_eq!(
@@ -15024,6 +15040,7 @@ mod tests {
     #[test]
     fn dwrite_custom_loaders_and_font_file_stream_round_trip() {
         let _os_ext_guard = lock_global_os_ext_for_test();
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         #[cfg(target_arch = "x86_64")]
         macro_rules! abi_fn {
             (fn($($arg:ty),* $(,)?) -> $ret:ty) => { unsafe extern "win64" fn($($arg),*) -> $ret };
@@ -15367,6 +15384,7 @@ mod tests {
 
     #[test]
     fn trimming_character_word_delimiter_and_ellipsis_sign_draw() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let base_live = global_tracker().count();
         #[cfg(target_arch = "x86_64")]
         type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
@@ -15763,6 +15781,7 @@ mod tests {
 
     #[test]
     fn line_spacing_uniform_and_proportional_drive_metrics_and_hit_testing() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let base_live = global_tracker().count();
         #[cfg(target_arch = "x86_64")]
         type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
@@ -15975,6 +15994,7 @@ mod tests {
 
     #[test]
     fn inline_object_metrics_wrapping_hit_testing_and_draw_callback() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let base_live = global_tracker().count();
 
         #[repr(C)]
@@ -16455,6 +16475,7 @@ mod tests {
 
     #[test]
     fn entry270_factory_chain_qi_and_vtable_slots() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -16785,6 +16806,7 @@ mod tests {
 
     #[test]
     fn entry270_system_font_fallback_and_builder_map_characters() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         #[repr(C)]
         struct TestTextSrc {
             vtbl: *const *const c_void,
@@ -17003,6 +17025,7 @@ mod tests {
 
     #[test]
     fn entry270_in_memory_font_loader_font_set_builder1_and_font_face3() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -17348,6 +17371,7 @@ mod tests {
 
     #[test]
     fn entry270_system_font_set_and_null_malformed_safety() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {

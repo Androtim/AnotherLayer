@@ -1430,7 +1430,8 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             hle_ole_co_task_mem_free as *const () as usize
         }
         ("ole32.dll" | "combase.dll", "CoCreateInstance") => {
-            hle_ole_co_create_instance as *const () as usize
+            let _ = hle_ole_co_create_instance;
+            al_hle::win64_os_ext::ole32::hle_co_create_instance as *const () as usize
         }
         ("shell32.dll", "CommandLineToArgvW") => {
             hle_shell_command_line_to_argv_w as *const () as usize
@@ -1481,6 +1482,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("kernel32.dll" | "kernelbase.dll", "CloseThreadpoolWork") => {
             hle_close_threadpool_work as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "TrySubmitThreadpoolCallback") => {
+            hle_try_submit_threadpool_callback_with_teb as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "FreeLibraryWhenCallbackReturns") => {
             hle_free_library_when_callback_returns as *const () as usize
         }
@@ -1488,6 +1492,62 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
     };
     Some(addr as u64)
+}
+
+unsafe extern "win64" fn hle_try_submit_threadpool_callback_with_teb(
+    pfns: usize,
+    pv: usize,
+    _pcbe: usize,
+) -> i32 {
+    if pfns < 0x10000 {
+        GuestTeb::set_current_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    type TpSimpleCb = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+    let env_opt = LinuxExecEnv::get_env();
+    let spawned = std::thread::Builder::new()
+        .name("al-tp-simple".into())
+        .spawn(move || unsafe {
+            let _teb = if let Some(ref env) = env_opt {
+                GuestTeb::install_with_context(
+                    Some(Arc::clone(&env.peb)),
+                    env.tls_template.as_ref(),
+                )
+                .ok()
+            } else {
+                None
+            };
+            let _guest_thread = env_opt
+                .as_ref()
+                .map(|env| GuestThreadGuard::enter(&env.input_runtime, false));
+            if let Some(ref env) = env_opt {
+                if env.guest_exited.load(Ordering::Acquire) {
+                    return;
+                }
+                let dll_tls: Vec<(GuestStaticTlsTemplate, Vec<u64>, u64)> = env
+                    .dll_tls_templates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                for (tmpl, _, _) in &dll_tls {
+                    install_dll_tls_slot_for_current_thread(tmpl);
+                }
+            }
+            let cb: TpSimpleCb = std::mem::transmute(pfns);
+            cb(ptr::null_mut(), pv as *mut c_void);
+            // Run FLS/TLS destructors while this thread's own GuestTeb/gs_base is still active!
+            // Otherwise pthread-inherited gs_base causes ThreadExitRegistry::drop to corrupt the
+            // spawning thread's static TLS block after `_teb` restores `previous_gs`.
+            if let Some(ref env) = env_opt {
+                env.threading.notify_current_thread_exit();
+            }
+        });
+    if spawned.is_ok() {
+        1
+    } else {
+        GuestTeb::set_current_last_error(50); // ERROR_NOT_SUPPORTED
+        0
+    }
 }
 
 pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[

@@ -5500,12 +5500,63 @@ d11p_abi_fn!(cx_copy_sub(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32
 d11p_abi_fn!(cx_copy_res(t: *mut D3d11ComObject, d: *mut D3d11ComObject, s: *mut D3d11ComObject) => ctx_copy_resource_impl);
 d11p_abi_fn!(cx_upd(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32, b: *const D3d11Box, p: *const c_void, rp: u32, dp: u32) => ctx_update_subresource_impl);
 d11p_abi_fn!(cx_clr_rtv(t: *mut D3d11ComObject, rtv: *mut D3d11ComObject, c: *const f32) => ctx_clear_rtv_impl);
+d11p_abi_fn!(cx_resolve(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32, s: *mut D3d11ComObject, ss: u32, fmt: u32) => ctx_resolve_subresource_impl);
 d11p_abi_fn!(cx_clr_dsv(t: *mut D3d11ComObject, dsv: *mut D3d11ComObject, f: u32, d: f32, st: u8) => ctx_clear_dsv_impl);
 d11p_abi_fn!(cx_cs_srv(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_cs_set_srvs_impl);
 d11p_abi_fn!(cx_cs_uav(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject, ic: *const u32) => ctx_cs_set_uavs_impl);
 d11p_abi_fn!(cx_cs_sh(t: *mut D3d11ComObject, p: *mut D3d11ComObject, ci: *const *mut c_void, n: u32) => ctx_cs_set_shader_impl);
 d11p_abi_fn!(cx_cs_sm(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_cs_set_samps_impl);
 d11p_abi_fn!(cx_cs_cb(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_cs_set_cbvs_impl);
+unsafe fn ctx_resolve_subresource_impl(
+    this: *mut D3d11ComObject,
+    p_dst: *mut D3d11ComObject,
+    dst_sub: u32,
+    p_src: *mut D3d11ComObject,
+    src_sub: u32,
+    _format: u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let Some(dst_obj) = valid_obj(p_dst) else {
+        return;
+    };
+    let Some(src_obj) = valid_obj(p_src) else {
+        return;
+    };
+    let (Some(dst_id), Some(src_id)) =
+        (dst_obj.payload.resource_id(), src_obj.payload.resource_id())
+    else {
+        return;
+    };
+    let s = obj.payload.state();
+    let samples_match = {
+        let inner = s
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sample_count = |id: u64| match inner.resources.get(&id).map(|r| &r.meta) {
+            Some(D3d11ResourceMeta::Texture2D { desc }) => desc.sample_desc.count.max(1),
+            _ => 1,
+        };
+        sample_count(src_id) == sample_count(dst_id)
+    };
+    if samples_match {
+        ctx_copy_subresource_region_impl(
+            this,
+            p_dst,
+            dst_sub,
+            0,
+            0,
+            0,
+            p_src,
+            src_sub,
+            ptr::null(),
+        );
+    }
+    s.record_call("ID3D11DeviceContext::ResolveSubresource");
+}
+
 d11p_abi_fn!(cx_clr_st(t: *mut D3d11ComObject) => ctx_clear_state_impl);
 d11p_abi_fn!(cx_flush(t: *mut D3d11ComObject) => ctx_flush_impl);
 d11p_abi_fn!(cx_type(t: *mut D3d11ComObject) -> u32 => ctx_get_type_impl);
@@ -5673,6 +5724,7 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[48] = cx_upd as *const () as *const c_void;
     t[50] = cx_clr_rtv as *const () as *const c_void;
     t[53] = cx_clr_dsv as *const () as *const c_void;
+    t[57] = cx_resolve as *const () as *const c_void;
     t[67] = cx_cs_srv as *const () as *const c_void;
     t[68] = cx_cs_uav as *const () as *const c_void;
     t[69] = cx_cs_sh as *const () as *const c_void;

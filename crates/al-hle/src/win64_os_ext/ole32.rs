@@ -744,6 +744,11 @@ win64_abi_fn!(hle_co_create_instance(
     } {
         return hr;
     }
+    if let Some(hr) = unsafe {
+        super::dmanip_com::try_co_create_direct_manipulation(&clsid, p_unk_outer, &iid, ppv)
+    } {
+        return hr;
+    }
     let ctx = default_os_ext();
     ctx.com
         .co_create_instance(&clsid, p_unk_outer, &iid, ctx.recorder())

@@ -9786,8 +9786,14 @@ unsafe fn dxgi_swapchain_present_impl(
             Some(s) => s,
             None => return E_INVALIDARG,
         };
-        let cur_idx = (sc.current_backbuffer as usize)
-            .min(sc.backbuffer_resource_ids.len().saturating_sub(1));
+        let d11_opt = sc.d3d11_device.as_ref().and_then(Weak::upgrade);
+        let cur_idx = if d11_opt.is_some() {
+            // In D3D11, apps obtain backbuffer 0 via GetBuffer(0) and keep rendering into it across
+            // Present() calls; always present slot 0 so every frame displays the rendered surface.
+            0
+        } else {
+            (sc.current_backbuffer as usize).min(sc.backbuffer_resource_ids.len().saturating_sub(1))
+        };
         let bb_res_id = sc
             .backbuffer_resource_ids
             .get(cur_idx)
@@ -9795,7 +9801,6 @@ unsafe fn dxgi_swapchain_present_impl(
             .unwrap_or(0);
         sc.present_count += 1;
         sc.current_backbuffer = (sc.current_backbuffer + 1) % sc.buffer_count.max(1);
-        let d11_opt = sc.d3d11_device.as_ref().and_then(Weak::upgrade);
         (
             global_idx,
             sc.present_count,

@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "entry": 289,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry289-m12-zed-gpui-live-render-and-dwrite-lock",
+  "title": "M12: Zed GPUI Live Linux D3D11+DirectComposition+DirectManipulation Rendering (76 -> 77), Threadpool TEB/FLS Fix, D3D11 Flip-Model Backbuffer-0 Present Fix, and dwrite_com Parallel Tracker Lock",
+  "summary": "Fixed the parallel heap-address-reuse flake in crates/al-hle/src/dwrite_com.rs by serializing COM-allocating dwrite_com tests with DWRITE_TRACKER_TEST_LOCK. Re-ran unmodified Zed GPUI (GitHalo.exe v0.10.8, Apache-2.0) live on Linux WSL Lavapipe after Entry #285 cleared SM5 switch/case/default/endswitch: all 18 real GPUI DXBC shaders (including ps_26) compiled and cached cleanly with zero AL_TRACE_D3D11 shader errors, advancing to 3,103 HLE calls at DirectManipulation initialization (0x80040154). Implemented pure-Rust DirectManipulation COM interfaces in crates/al-hle/src/win64_os_ext/dmanip_com.rs and routed symbol_table.rs CoCreateInstance through al_hle::win64_os_ext::ole32::hle_co_create_instance. Diagnosed and fixed two Linux threading bugs surfaced by live execution: (1) TrySubmitThreadpoolCallback spawned al-tp-simple without a GuestTeb (causing __chkstk SIGSEGV on gs:[0x10]), and (2) pthread_create inherited the caller's gs_base so ThreadExitRegistry::drop ran FLS destructors against the main thread's static TLS block after _teb dropped (overwriting std::thread::current() CURRENT slot with 2). Fixed both by adding hle_try_submit_threadpool_callback_with_teb in symbol_table.rs and calling env.threading.notify_current_thread_exit() before _teb drops. Fixed D3D11 flip-model Present() in crates/al-hle/src/d3d12_com.rs to always present slot 0 (matching D3D11 GetBuffer(0) semantics) and wired ID3D11DeviceContext::ResolveSubresource (slot 57) in crates/al-hle/src/d3d11_com.rs. GitHalo.exe now renders live frames on Linux Wayland + Vulkan Lavapipe (1320x810, 4 PSOs compiled, 26,384 HLE calls, 0 errors, 0 live COM leaked, exit_code=0 via crt_exit), growing live Linux Win64 desktop GUI apps from 76 to 77.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/dmanip_com.rs",
+    "progress/traces/entry289_m12_zed_gpui_live_render_and_dwrite_lock.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/dwrite_com.rs",
+    "crates/al-hle/src/d3d11_com.rs",
+    "crates/al-hle/src/d3d12_com.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/ole32.rs",
+    "crates/al-hle/tests/d3d11_lavapipe_e2e.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "dwrite_tracker_flake_fix": {
+    "file": "crates/al-hle/src/dwrite_com.rs",
+    "cause": "On windows-latest CI (205f9e2), parallel dwrite_com tests reused freed heap addresses in global_tracker().live between Release and assert_none_tracked.",
+    "fix": "Added static DWRITE_TRACKER_TEST_LOCK: Mutex<()> with PoisonError::into_inner recovery and guarded all 16 COM-allocating / tracker-asserting dwrite_com tests (including all entry270_* tests) strictly after lock_global_os_ext_for_test()."
+  },
+  "dmanip_com": {
+    "file": "crates/al-hle/src/win64_os_ext/dmanip_com.rs",
+    "clsids": [
+      "CLSID_DirectManipulationManager (54E211B6-3650-4F75-8334-FA359598E1C5)",
+      "CLSID_DirectManipulationSharedManager (99793286-77CC-4B57-96DB-3B354F6F9FB5)"
+    ],
+    "interfaces": [
+      "IDirectManipulationManager / Manager2 / Manager3 (12 slots)",
+      "IDirectManipulationUpdateManager (6 slots)",
+      "IDirectManipulationViewport / Viewport2 (34 slots)",
+      "IDirectManipulationContent (11 slots)",
+      "IDirectManipulationPrimaryContent (12 slots)"
+    ],
+    "wiring": "Wired into ole32.rs::hle_co_create_instance and symbol_table.rs (CoCreateInstance)."
+  },
+  "threadpool_teb_and_fls_fix": {
+    "file": "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "handler": "hle_try_submit_threadpool_callback_with_teb",
+    "bugs_fixed": [
+      "al-tp-simple previously ran without a GuestTeb, causing SIGSEGV in __chkstk reading gs:[0x10] (StackLimit).",
+      "pthread_create inherited the main thread's gs_base; dropping _teb before ThreadExitRegistry::drop ran FLS destructors against the main thread's static TLS block and overwrote std::thread::current()'s CURRENT slot with 2 (DESTROYED). Calling env.threading.notify_current_thread_exit() before _teb drops drains FLS/TLS entries on the worker's own TEB."
+    ]
+  },
+  "d3d11_and_dxgi_fixes": [
+    "d3d12_com.rs dxgi_swapchain_present_impl: always present backbuffer slot 0 for D3D11 swapchains (matching D3D11 GetBuffer(0) rotation semantics) so odd frames no longer present an uninitialized dark buffer (RGBA(10, 15, 28)).",
+    "d3d11_com.rs ID3D11DeviceContext::ResolveSubresource (slot 57): copies matching single-sample textures via CopySubresourceRegion and handles MSAA 4x->1x cleanly pending al-rhi vkCmdResolveImage."
+  ],
+  "gpui_live_render": {
+    "app": "GitHalo.exe",
+    "repo": "https://github.com/chobitsX/githalo",
+    "version": "v0.10.8",
+    "spdx_license": "Apache-2.0",
+    "license_header_verified": true,
+    "temp_dir_cleaned": "/tmp/al_entry289",
+    "live_rendered_gui_apps_prior_count": 76,
+    "live_rendered_gui_apps_count": 77,
+    "entry281_hle_calls": 3063,
+    "entry289_hle_calls": 26384,
+    "hle_calls_delta_vs_entry281": 23321,
+    "hle_errors": 0,
+    "unresolved_imports": 0,
+    "wx_violations": 0,
+    "rows_lost": 0,
+    "live_com_objects_leaked": 0,
+    "pso_compiled": 4,
+    "presented_frames": 3,
+    "wsi_platform": "LinuxWayland",
+    "headless_fallback": false,
+    "capture_size": "1320x810",
+    "capture_bytes": 42709,
+    "capture_non_black_pixels": 1069200,
+    "capture_sha256": "2ff1e06ae7e74e492f603c4ae6dc4748098d5adefb57e9f83c1e7b976c9a47b2",
+    "visual_inspection": "Shows real Zed GPUI light window shell (#eaeef3 top titlebar, #ffffff body, #eaeef3 bottom status bar) across all 3 presented frames after the D3D11 backbuffer-0 fix (no more alternating dark frame 3).",
+    "exit_code": 0,
+    "exit_via": "crt_exit",
+    "wall_time_ms": 1049.03,
+    "dxbc_shaders_compiled_ok": 18,
+    "follow_up_items_outside_scope": [
+      "Add vkCmdResolveImage support in crates/al-rhi for D3D11 MSAA 4x->1x ResolveSubresource so GPUI path/SVG layer (pso=67/68, id=72 -> id=70) composites onto the swapchain.",
+      "Inspect why GPUI inner quads (pso=64) and 2 sprites sampling 1024x1024 atlas id=74 (pso=76, 2.65 MB nonzero) do not yet visibly appear on top of the titlebar/statusbar/body (likely al-shader SM5 detail in ps_26/ps_56 or b1 instance-offset CBV)."
+    ]
+  },
+  "tests_added": [
+    "win64_os_ext::dmanip_com::tests::direct_manipulation_manager_viewport_content_lifecycle",
+    "d3d11_lavapipe_e2e::d3d11_lavapipe_backbuffer0_present_resolve_and_structured_srv"
+  ]
+}

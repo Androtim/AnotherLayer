@@ -57,6 +57,7 @@ pub mod conpty_linux;
 pub mod crt_gdi_ext;
 pub mod crypt32_ext;
 pub mod d3dcompiler_ext;
+pub mod dmanip_com;
 pub mod dwm_uxtheme_ext;
 pub mod engine_ui_sys;
 pub mod gdi_framebuffer;
