@@ -469,7 +469,7 @@ pub(super) fn extract_vk_pipeline_cache_data(
     Ok(data)
 }
 
-fn infer_shader_stage_tag(bytes: &[u8], fallback_name: &str) -> &'static str {
+pub(super) fn infer_shader_stage_tag(bytes: &[u8], fallback_name: &str) -> &'static str {
     if bytes.starts_with(b"DXBC") && bytes.len() >= 36 {
         let chunk_count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
         let offsets_end = 32usize.saturating_add(chunk_count.saturating_mul(4));
@@ -517,6 +517,8 @@ fn infer_shader_stage_tag(bytes: &[u8], fallback_name: &str) -> &'static str {
                             3 => "hs",
                             4 => "ds",
                             5 => "cs",
+                            13 => "ms",
+                            14 => "as",
                             _ => "dxil",
                         };
                     }
@@ -531,6 +533,10 @@ fn infer_shader_stage_tag(bytes: &[u8], fallback_name: &str) -> &'static str {
         "ps"
     } else if lower.contains("cs") || lower.contains("comp") {
         "cs"
+    } else if lower.contains("mesh") || lower.ends_with("_ms") {
+        "ms"
+    } else if lower.contains("amp") || lower.contains("task") || lower.ends_with("_as") {
+        "as"
     } else {
         "shader"
     }

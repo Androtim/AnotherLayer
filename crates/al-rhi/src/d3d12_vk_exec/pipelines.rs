@@ -28,7 +28,8 @@ use crate::vulkan::{
     VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout, VkPipelineMultisampleStateCreateInfo,
     VkPipelineRasterizationStateCreateInfo, VkPipelineRenderingCreateInfo,
     VkPipelineShaderStageCreateInfo, VkPipelineVertexInputStateCreateInfo,
-    VkPipelineViewportStateCreateInfo, VkShaderModule, VkShaderModuleCreateInfo, VkStencilOpState,
+    VkPipelineViewportStateCreateInfo, VkShaderModule, VkShaderModuleCreateInfo,
+    VkSpecializationInfo, VkSpecializationMapEntry, VkStencilOpState,
     VkVertexInputAttributeDescription, VkVertexInputBindingDescription,
     VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
     VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, VK_DYNAMIC_STATE_SCISSOR,
@@ -150,63 +151,113 @@ impl PsoCompiler for ExecGfxPsoCompiler {
     }
 }
 
-pub(super) fn gfx_pipeline_prewarm_key(
-    key: &GfxPipelineKey,
-    spec: &D3d12ExecGraphicsPsoSpec,
-) -> PipelineKey {
-    let mut data = Vec::with_capacity(64 + key.strides.len() * 8 + key.rt_formats.len() * 4);
-    data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V1");
-    data.extend_from_slice(&key.pso_id.to_le_bytes());
-    data.extend_from_slice(&(key.strides.len() as u32).to_le_bytes());
-    for &(slot, stride) in &key.strides {
-        data.extend_from_slice(&slot.to_le_bytes());
-        data.extend_from_slice(&stride.to_le_bytes());
+/// SPIR-V `SpecId` used by `al-shader` for `RenderTargetGetSampleCount` and
+/// `RenderTargetGetSamplePosition` (`OpSpecConstant` of 32-bit `u32`, default `1`).
+pub(super) const MSAA_SAMPLE_COUNT_SPEC_ID: u32 = 0;
+
+/// Normalizes a D3D12/Vulkan sample count to a supported `VkSampleCountFlagBits` value.
+#[inline]
+#[must_use]
+pub(super) const fn normalize_raster_samples(sample_count: u32) -> u32 {
+    match sample_count {
+        2 | 4 | 8 | 16 => sample_count,
+        _ => VK_SAMPLE_COUNT_1_BIT,
     }
-    data.extend_from_slice(&key.topology.to_le_bytes());
-    data.extend_from_slice(&(key.rt_formats.len() as u32).to_le_bytes());
-    for &f in &key.rt_formats {
-        data.extend_from_slice(&f.to_le_bytes());
-    }
-    data.extend_from_slice(&key.depth_format.to_le_bytes());
-    data.extend_from_slice(&key.sample_count.to_le_bytes());
-    data.extend_from_slice(&(spec.vs_spirv.len() as u32).to_le_bytes());
-    for &w in spec.vs_spirv.iter().take(16) {
-        data.extend_from_slice(&w.to_le_bytes());
-    }
-    if let Some(ps) = &spec.ps_spirv {
-        data.extend_from_slice(&(ps.len() as u32).to_le_bytes());
-        for &w in ps.iter().take(16) {
-            data.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-    let digest = sha256(&data);
-    let mut raw = [0u8; 16];
-    raw.copy_from_slice(&digest[..16]);
-    PipelineKey::from_le_bytes(raw)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_graphics_pipeline_raw(
-    vk_device: VkDevice,
-    create_graphics_pipelines: FnCreateGraphicsPipelines,
-    pipeline_cache: VkPipelineCache,
-    depth_bounds_supported: bool,
-    fragment_shading_rate_supported: bool,
-    spec: &D3d12ExecGraphicsPsoSpec,
-    pipe_layout: VkPipelineLayout,
+/// Returns `true` when `words` is a well-formed SPIR-V module declaring a 32-bit integer
+/// `OpSpecConstant` decorated with `SpecId == spec_id`.
+#[must_use]
+pub(super) fn spirv_declares_u32_spec_const(words: &[u32], spec_id: u32) -> bool {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut int32_types = BTreeSet::new();
+    let mut spec_id_targets = BTreeSet::new();
+    let mut spec_consts = Vec::new();
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > words.len() - idx {
+            break;
+        }
+        match op {
+            21 if wc >= 4 => {
+                // OpTypeInt: result_id, width, signedness
+                if words[idx + 2] == 32 {
+                    int32_types.insert(words[idx + 1]);
+                }
+            }
+            71 if wc >= 4 => {
+                // OpDecorate: target, decoration(SpecId=1), spec_id
+                if words[idx + 2] == 1 && words[idx + 3] == spec_id {
+                    spec_id_targets.insert(words[idx + 1]);
+                }
+            }
+            50 if wc >= 4 => {
+                // OpSpecConstant: result_type, result_id, value...
+                spec_consts.push((words[idx + 1], words[idx + 2]));
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+    spec_consts
+        .into_iter()
+        .any(|(ty_id, res_id)| int32_types.contains(&ty_id) && spec_id_targets.contains(&res_id))
+}
+
+/// Stack-owned Vulkan specialization constant payload for `SpecId 0` (active MSAA sample count).
+pub(super) struct MsaaSpecConstant {
+    pub(super) entry: VkSpecializationMapEntry,
+    pub(super) sample_count: u32,
+}
+
+impl MsaaSpecConstant {
+    /// Builds a `SpecId 0` payload if and only if `ps_spirv` declares a 32-bit `OpSpecConstant`
+    /// with `SpecId == 0`, leaving non-specialized shaders completely untouched.
+    #[must_use]
+    pub(super) fn for_shader(ps_spirv: Option<&[u32]>, sample_count: u32) -> Option<Self> {
+        let words = ps_spirv?;
+        if !spirv_declares_u32_spec_const(words, MSAA_SAMPLE_COUNT_SPEC_ID) {
+            return None;
+        }
+        Some(Self {
+            entry: VkSpecializationMapEntry {
+                constant_id: MSAA_SAMPLE_COUNT_SPEC_ID,
+                offset: 0,
+                size: std::mem::size_of::<u32>(),
+            },
+            sample_count: normalize_raster_samples(sample_count),
+        })
+    }
+
+    #[must_use]
+    pub(super) fn as_vk_info(&self) -> VkSpecializationInfo {
+        VkSpecializationInfo {
+            map_entry_count: 1,
+            p_map_entries: &self.entry,
+            data_size: std::mem::size_of::<u32>(),
+            p_data: (&self.sample_count as *const u32).cast::<c_void>(),
+        }
+    }
+}
+
+/// Constructs `VkPipelineShaderStageCreateInfo` entries for either Mesh (`[Task] + Mesh + [Frag]`)
+/// or traditional (`Vert + [Geom] + [Frag]`) graphics pipelines. Returns `(stages, is_mesh)`.
+#[must_use]
+pub(super) fn build_graphics_pipeline_stages(
+    entry: &[u8],
     vs_mod: Option<VkShaderModule>,
     gs_mod: Option<VkShaderModule>,
     as_mod: Option<VkShaderModule>,
     ms_mod: Option<VkShaderModule>,
     ps_mod: Option<VkShaderModule>,
-    vb_strides: &BTreeMap<u32, u32>,
-    d3d_topology: u32,
-    rt_formats: &[u32],
-    depth_format: u32,
-    eff_samples: u32,
-) -> Result<VkPipeline, AlError> {
+    ps_spec_info: *const c_void,
+) -> (Vec<VkPipelineShaderStageCreateInfo>, bool) {
     let is_mesh = ms_mod.is_some();
-    let entry = b"main\0";
     let mut stages = Vec::with_capacity(4);
     if let Some(ms) = ms_mod {
         mesh::append_mesh_shader_stages(&mut stages, entry, as_mod, ms);
@@ -242,9 +293,97 @@ fn compile_graphics_pipeline_raw(
             stage: VK_SHADER_STAGE_FRAGMENT_BIT,
             module: ps,
             p_name: entry.as_ptr(),
-            p_specialization_info: ptr::null(),
+            p_specialization_info: ps_spec_info,
         });
     }
+    (stages, is_mesh)
+}
+
+pub(super) fn gfx_pipeline_prewarm_key(
+    key: &GfxPipelineKey,
+    spec: &D3d12ExecGraphicsPsoSpec,
+) -> PipelineKey {
+    let mut data = Vec::with_capacity(64 + key.strides.len() * 8 + key.rt_formats.len() * 4);
+    data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V1");
+    data.extend_from_slice(&key.pso_id.to_le_bytes());
+    data.extend_from_slice(&(key.strides.len() as u32).to_le_bytes());
+    for &(slot, stride) in &key.strides {
+        data.extend_from_slice(&slot.to_le_bytes());
+        data.extend_from_slice(&stride.to_le_bytes());
+    }
+    data.extend_from_slice(&key.topology.to_le_bytes());
+    data.extend_from_slice(&(key.rt_formats.len() as u32).to_le_bytes());
+    for &f in &key.rt_formats {
+        data.extend_from_slice(&f.to_le_bytes());
+    }
+    data.extend_from_slice(&key.depth_format.to_le_bytes());
+    data.extend_from_slice(&key.sample_count.to_le_bytes());
+    data.extend_from_slice(&(spec.vs_spirv.len() as u32).to_le_bytes());
+    for &w in spec.vs_spirv.iter().take(16) {
+        data.extend_from_slice(&w.to_le_bytes());
+    }
+    if let Some(gs) = &spec.gs_spirv {
+        data.extend_from_slice(b"GS");
+        data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
+        for &w in gs.iter().take(16) {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    if let Some(as_words) = &spec.as_spirv {
+        data.extend_from_slice(b"AS");
+        data.extend_from_slice(&(as_words.len() as u32).to_le_bytes());
+        for &w in as_words.iter().take(16) {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    if let Some(ms_words) = &spec.ms_spirv {
+        data.extend_from_slice(b"MS");
+        data.extend_from_slice(&(ms_words.len() as u32).to_le_bytes());
+        for &w in ms_words.iter().take(16) {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    if let Some(ps) = &spec.ps_spirv {
+        data.extend_from_slice(&(ps.len() as u32).to_le_bytes());
+        for &w in ps.iter().take(16) {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let digest = sha256(&data);
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&digest[..16]);
+    PipelineKey::from_le_bytes(raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_graphics_pipeline_raw(
+    vk_device: VkDevice,
+    create_graphics_pipelines: FnCreateGraphicsPipelines,
+    pipeline_cache: VkPipelineCache,
+    depth_bounds_supported: bool,
+    fragment_shading_rate_supported: bool,
+    spec: &D3d12ExecGraphicsPsoSpec,
+    pipe_layout: VkPipelineLayout,
+    vs_mod: Option<VkShaderModule>,
+    gs_mod: Option<VkShaderModule>,
+    as_mod: Option<VkShaderModule>,
+    ms_mod: Option<VkShaderModule>,
+    ps_mod: Option<VkShaderModule>,
+    vb_strides: &BTreeMap<u32, u32>,
+    d3d_topology: u32,
+    rt_formats: &[u32],
+    depth_format: u32,
+    eff_samples: u32,
+) -> Result<VkPipeline, AlError> {
+    let raster_samples = normalize_raster_samples(eff_samples);
+    let msaa_spec = MsaaSpecConstant::for_shader(spec.ps_spirv.as_deref(), raster_samples);
+    let ps_spec_info_val = msaa_spec.as_ref().map(MsaaSpecConstant::as_vk_info);
+    let ps_spec_ptr = ps_spec_info_val.as_ref().map_or(ptr::null(), |info| {
+        (info as *const VkSpecializationInfo).cast::<c_void>()
+    });
+    let entry = b"main\0";
+    let (stages, is_mesh) =
+        build_graphics_pipeline_stages(entry, vs_mod, gs_mod, as_mod, ms_mod, ps_mod, ps_spec_ptr);
 
     let (binding_descs, attr_descs) =
         build_vertex_input_descs(&spec.input_elements, &spec.vs_inputs, vb_strides);
@@ -309,13 +448,6 @@ fn compile_graphics_pipeline_raw(
         depth_bias_clamp: 0.0,
         depth_bias_slope_factor: spec.slope_scaled_depth_bias,
         line_width: 1.0,
-    };
-    let raster_samples = match eff_samples {
-        2 => 2,
-        4 => 4,
-        8 => 8,
-        16 => 16,
-        _ => VK_SAMPLE_COUNT_1_BIT,
     };
     let ms = VkPipelineMultisampleStateCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
@@ -661,6 +793,15 @@ impl D3d12VkExecutor {
         if self.gfx_pso_data.contains_key(&spec.id) {
             return Ok(());
         }
+        if spec.as_spirv.is_some() && spec.ms_spirv.is_none() {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "PSO {} provides an amplification/task shader without a mesh shader stage",
+                    spec.id
+                ),
+            ));
+        }
         if let Some(ms_words) = &spec.ms_spirv {
             validate_spirv_declared_bindings("ms", spec.id, ms_words, &spec.bindings)?;
         } else {
@@ -702,15 +843,68 @@ impl D3d12VkExecutor {
         }
         layout.storage_image_kinds = Arc::new(storage_kinds);
         let (vs_mod, gs_mod, as_mod, ms_mod) = if let Some(ms_words) = &spec.ms_spirv {
-            let (as_m, ms_m) = mesh::create_mesh_modules(self, spec, ms_words, &layout)?;
-            (None, None, as_m, Some(ms_m))
+            match mesh::create_mesh_modules(self, spec, ms_words, &layout) {
+                Ok((as_m, ms_m)) => (None, None, as_m, Some(ms_m)),
+                Err(err) => {
+                    unsafe {
+                        (self.vk_dev.device_fns().destroy_pipeline_layout)(
+                            self.vk_dev.vk_device(),
+                            layout.pipe_layout,
+                            ptr::null(),
+                        );
+                        (self.fns.destroy_descriptor_set_layout)(
+                            self.vk_dev.vk_device(),
+                            layout.set_layout,
+                            ptr::null(),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             let vs_words = layout.remap_spirv(&spec.vs_spirv);
-            let vs = self.create_shader_module(&vs_words)?;
+            let vs = match self.create_shader_module(&vs_words) {
+                Ok(m) => m,
+                Err(err) => {
+                    unsafe {
+                        (self.vk_dev.device_fns().destroy_pipeline_layout)(
+                            self.vk_dev.vk_device(),
+                            layout.pipe_layout,
+                            ptr::null(),
+                        );
+                        (self.fns.destroy_descriptor_set_layout)(
+                            self.vk_dev.vk_device(),
+                            layout.set_layout,
+                            ptr::null(),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             let gs = match &spec.gs_spirv {
                 Some(words) => {
                     let gs_words = layout.remap_spirv(words);
-                    Some(self.create_shader_module(&gs_words)?)
+                    match self.create_shader_module(&gs_words) {
+                        Ok(m) => Some(m),
+                        Err(err) => {
+                            unsafe {
+                                let dfns = self.vk_dev.device_fns();
+                                let dev = self.vk_dev.vk_device();
+                                (dfns.destroy_shader_module)(dev, vs, ptr::null());
+                                (dfns.destroy_pipeline_layout)(
+                                    dev,
+                                    layout.pipe_layout,
+                                    ptr::null(),
+                                );
+                                (self.fns.destroy_descriptor_set_layout)(
+                                    dev,
+                                    layout.set_layout,
+                                    ptr::null(),
+                                );
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
                 None => None,
             };
@@ -719,7 +913,25 @@ impl D3d12VkExecutor {
         let ps_mod = match &spec.ps_spirv {
             Some(words) => {
                 let ps_words = layout.remap_spirv(words);
-                Some(self.create_shader_module(&ps_words)?)
+                match self.create_shader_module(&ps_words) {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        unsafe {
+                            let dfns = self.vk_dev.device_fns();
+                            let dev = self.vk_dev.vk_device();
+                            for m in [vs_mod, gs_mod, as_mod, ms_mod].into_iter().flatten() {
+                                (dfns.destroy_shader_module)(dev, m, ptr::null());
+                            }
+                            (dfns.destroy_pipeline_layout)(dev, layout.pipe_layout, ptr::null());
+                            (self.fns.destroy_descriptor_set_layout)(
+                                dev,
+                                layout.set_layout,
+                                ptr::null(),
+                            );
+                        }
+                        return Err(err);
+                    }
+                }
             }
             None => None,
         };

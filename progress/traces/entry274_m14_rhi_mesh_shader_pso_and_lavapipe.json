@@ -1,0 +1,71 @@
+{
+  "entry": 274,
+  "title": "M14 al-rhi VK_EXT_mesh_shader Task/Mesh PSO Pipeline, Dynamic MSAA SpecConstant & Lavapipe Conformance",
+  "branch": "entry274-m14-rhi-mesh-shader-pso-and-lavapipe",
+  "scope": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/cache.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mesh.rs",
+    "progress/traces/entry274_m14_rhi_mesh_shader_pso_and_lavapipe.json"
+  ],
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "spec_sources": [
+    "Khronos Vulkan VK_EXT_mesh_shader specification (stage flags, VUID vertex-input omission, vkCmdDrawMeshTasksEXT, vkCmdDrawMeshTasksIndirectEXT)",
+    "Khronos Vulkan Specialization Constants specification (VkSpecializationMapEntry, VkSpecializationInfo, SpecId 0)",
+    "Entry #271 (RenderTargetGetSampleCount / RenderTargetGetSamplePosition OpSpecConstant SpecId 0, u32, default 1)",
+    "Entry #272 (SPV_EXT_mesh_shader TaskEXT / MeshEXT SPIR-V 1.5 output and validator rules)"
+  ],
+  "changes": [
+    {
+      "file": "crates/al-rhi/src/vulkan.rs",
+      "summary": "Added #[repr(C)] VkSpecializationMapEntry (16 bytes, align 8) and VkSpecializationInfo (32 bytes, align 8) FFI structs."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+      "summary": "Added FnCmdDrawMeshTasksIndirectEXT and loaded vkCmdDrawMeshTasksIndirectEXT in D3d12VkFns when VK_EXT_mesh_shader is enabled on the host device."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/cache.rs",
+      "summary": "Updated infer_shader_stage_tag to recognize DXIL shader model stage codes 13 (ms) and 14 (as) plus mesh/task/amp fallback names for ALSP cache filenames, and marked it pub(super) for unit testing."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+      "summary": "Added spirv_declares_u32_spec_const, MsaaSpecConstant (SpecId 0 u32 active sample count for 1, 2, 4, 8, 16), normalize_raster_samples, and build_graphics_pipeline_stages returning (stages, is_mesh). Updated compile_graphics_pipeline_raw to bind VkSpecializationInfo on the Fragment stage only when SpecId 0 is declared as a 32-bit OpSpecConstant and keep p_vertex_input_state and p_input_assembly_state null for mesh pipelines. Updated gfx_pipeline_prewarm_key to hash gs_spirv, as_spirv, and ms_spirv. Rejected amplification/task shaders without a mesh shader with ErrorKind::InvalidInput and cleaned up created shader modules and layouts on shader module creation errors."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/mesh.rs",
+      "summary": "Added record_draw_mesh_tasks_indirect with alignment, minimum stride (12 bytes), overflow, bounds, and capability checks. Added Entry #274 unit and live Mesa Lavapipe conformance tests covering Task+Mesh+Fragment binding validation and vertex-input omission, SpecId 0 MSAA specialization constant detection and ABI layout, prewarm key and ALPC/ALSP round-trip for TaskEXT/MeshEXT, live TaskPayloadWorkgroupEXT -> MeshEXT -> Fragment draw, and live 1x/4x MSAA SpecId 0 specialization draw and resolve."
+    }
+  ],
+  "tests_added": [
+    "d3d12_vk_exec::mesh::tests::entry274_task_mesh_fragment_binding_validation_and_vuid_omission",
+    "d3d12_vk_exec::mesh::tests::entry274_msaa_spec_constant_detection_and_vk_info_layout",
+    "d3d12_vk_exec::mesh::tests::entry274_mesh_prewarm_key_and_alpc_cache_roundtrip",
+    "d3d12_vk_exec::mesh::tests::entry274_live_lavapipe_task_mesh_and_msaa_spec_const_conformance"
+  ],
+  "verification": {
+    "wsl_mesa_version": "mesa-vulkan-drivers 26.0.8-1ubuntu0.3 (VK_EXT_mesh_shader present in libvulkan_lvp.so)",
+    "wsl_clippy_al_rhi": "passed (0 warnings, -D warnings)",
+    "wsl_lavapipe_test_counts": {
+      "lib_unit_tests": 282,
+      "al_gpu_probe_bin_tests": 18,
+      "d3d12_vk_bindless_sync_stress": 3,
+      "frame_arena_zero_alloc": 1,
+      "rhi_cpu_fuzz_hardening": 4,
+      "rhi_fuzz_hardening": 3,
+      "sm66_dxil_bindless_wave_gpu": 3,
+      "doc_tests": 0,
+      "total_passed": 314,
+      "failed": 0,
+      "ignored": 0,
+      "sigsegvs": 0
+    },
+    "windows_gnu_fmt_check": "passed",
+    "windows_gnu_clippy_al_rhi": "passed (0 code warnings, -D warnings)",
+    "windows_gnu_rhi_fuzz_hardening": 3,
+    "windows_gnu_rhi_cpu_fuzz_hardening": 4
+  }
+}

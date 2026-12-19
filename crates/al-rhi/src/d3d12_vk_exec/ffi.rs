@@ -596,6 +596,8 @@ pub(super) type FnCmdDrawIndirectCount = unsafe extern "system" fn(
 pub(super) type FnCmdDispatchIndirect =
     unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize);
 pub(super) type FnCmdDrawMeshTasksEXT = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+pub(super) type FnCmdDrawMeshTasksIndirectEXT =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
 pub(super) type FnCmdClearAttachments = unsafe extern "system" fn(
     VkCommandBuffer,
     u32,
@@ -662,6 +664,8 @@ pub(super) struct D3d12VkFns {
     pub cmd_draw_indirect_count: Option<FnCmdDrawIndirectCount>,
     pub cmd_draw_indexed_indirect_count: Option<FnCmdDrawIndirectCount>,
     pub cmd_draw_mesh_tasks_ext: Option<FnCmdDrawMeshTasksEXT>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub cmd_draw_mesh_tasks_indirect_ext: Option<FnCmdDrawMeshTasksIndirectEXT>,
     pub cmd_clear_attachments: FnCmdClearAttachments,
     pub cmd_set_fragment_shading_rate_khr: Option<FnCmdSetFragmentShadingRateKHR>,
     pub cmd_set_blend_constants: FnCmdSetBlendConstants,
@@ -746,6 +750,11 @@ impl D3d12VkFns {
             },
             cmd_draw_mesh_tasks_ext: if allow_mesh {
                 device_proc(gdpa, dev, b"vkCmdDrawMeshTasksEXT\0").ok()
+            } else {
+                None
+            },
+            cmd_draw_mesh_tasks_indirect_ext: if allow_mesh {
+                device_proc(gdpa, dev, b"vkCmdDrawMeshTasksIndirectEXT\0").ok()
             } else {
                 None
             },
