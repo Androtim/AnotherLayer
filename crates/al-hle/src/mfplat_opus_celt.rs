@@ -266,7 +266,7 @@ fn decode_pulses(ec: &mut EcDec<'_>, x: &mut [f32], n: usize, k: usize) {
         let rem_n = n - j;
         let v_prev = table[(rem_n - 1) * stride + k_rem];
         let v_curr = table[rem_n * stride + k_rem];
-        let mut p = (v_prev.wrapping_add(v_curr)) >> 1;
+        let mut p = ((u64::from(v_prev) + u64::from(v_curr)) >> 1) as u32;
         let sgn = if idx < p {
             1.0f32
         } else {
@@ -1693,30 +1693,49 @@ impl CeltDecoder {
         let sub_sb = (short_blocks >> 1).max(1);
         let mut cm1 = 0u8;
         let mut cm2 = 0u8;
+        // RFC 6716 Section 4.3.4.4: decode the higher-energy half first with the larger budget.
+        let swap_order = itheta as usize == qn || (itheta > 0 && itheta as usize > qn / 2);
+        let (first_range, second_range) = if swap_order {
+            (n_half..n, 0..n_half)
+        } else {
+            (0..n_half, n_half..n)
+        };
+        let b_first_eff = if itheta == 0 || itheta as usize == qn {
+            b_rem
+        } else if swap_order {
+            b_rem - b1
+        } else {
+            b1
+        };
+        let (cm_first, cm_second) = if swap_order {
+            (&mut cm2, &mut cm1)
+        } else {
+            (&mut cm1, &mut cm2)
+        };
         let tell1 = ec.tell_frac();
-        if b1 > 0 {
+        if b_first_eff > 0 {
             self.quant_band(
                 ec,
-                &mut x[..n_half],
-                n_half,
+                &mut x[first_range.clone()],
+                first_range.len(),
                 band,
                 lm - 1,
-                b1,
+                b_first_eff,
                 sub_sb,
                 spread,
                 _tf_change,
-                &mut cm1,
+                cm_first,
                 true,
             );
         } else {
-            for v in &mut x[..n_half] {
+            for v in &mut x[first_range.clone()] {
                 let r = celt_lcg_rand(&mut self.rng);
                 *v = (((r >> 16) as i32) - 32_768) as f32;
             }
-            renormalise_vector(&mut x[..n_half], 1.0);
+            renormalise_vector(&mut x[first_range], 1.0);
         }
         let used1 = ec.tell_frac() - tell1;
-        let b2 = if itheta == 0 {
+        let b2 = if itheta == 0 || itheta as usize == qn {
             0
         } else {
             (b_rem - used1).max(0)
@@ -1724,23 +1743,23 @@ impl CeltDecoder {
         if b2 > 0 {
             self.quant_band(
                 ec,
-                &mut x[n_half..n],
-                n - n_half,
+                &mut x[second_range.clone()],
+                second_range.len(),
                 band,
                 lm - 1,
                 b2,
                 sub_sb,
                 spread,
                 _tf_change,
-                &mut cm2,
+                cm_second,
                 true,
             );
         } else {
-            for v in &mut x[n_half..n] {
+            for v in &mut x[second_range.clone()] {
                 let r = celt_lcg_rand(&mut self.rng);
                 *v = (((r >> 16) as i32) - 32_768) as f32;
             }
-            renormalise_vector(&mut x[n_half..n], 1.0);
+            renormalise_vector(&mut x[second_range], 1.0);
         }
 
         for v in &mut x[..n_half] {
@@ -2016,5 +2035,112 @@ mod tests {
         assert_eq!(pvq_v(3, 2), 18);
         assert_eq!(pvq_v(4, 2), 32);
         assert_eq!(pvq_v(4, 3), 88);
+    }
+
+    #[test]
+    fn decode_pulses_large_k_avoids_u32_midpoint_overflow() {
+        // For (n=16, k=12), V(15, 12)=1_732_242_690 and V(16, 12)=3_575_055_360,
+        // so their sum exceeds u32::MAX (5_307_298_050).
+        let n = 16usize;
+        let k = 12usize;
+        let mut x = [0.0f32; 16];
+        let payload = [0x00u8; 8];
+        let mut ec = EcDec::new(&payload);
+        decode_pulses(&mut ec, &mut x, n, k);
+        let l1: f32 = x.iter().map(|v| v.abs()).sum();
+        assert!(
+            (l1 - k as f32).abs() < 1e-4,
+            "expected exact L1 norm {k}, got {l1} (x={x:?})"
+        );
+        // idx=0 lies strictly in the positive half (< (V(15,12)+V(16,12))/2).
+        // With the old u32 wrapping_add bug, p wrapped to 506_165_377 instead of 2_653_649_025,
+        // flipping signs or mis-allocating pulses for idx in 506M..2.65B.
+        assert!(
+            x[0] >= 0.0,
+            "expected non-negative x[0] for idx=0, got {}",
+            x[0]
+        );
+
+        // Also test a payload whose decoded idx sits between the wrapped midpoint and true midpoint.
+        let payload_mid = [0x40u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let mut ec_mid = EcDec::new(&payload_mid);
+        let mut x_mid = [0.0f32; 16];
+        decode_pulses(&mut ec_mid, &mut x_mid, n, k);
+        let l1_mid: f32 = x_mid.iter().map(|v| v.abs()).sum();
+        assert!(
+            (l1_mid - k as f32).abs() < 1e-4,
+            "expected exact L1 norm {k}, got {l1_mid} (x_mid={x_mid:?})"
+        );
+        assert!(
+            x_mid[0] >= 0.0,
+            "mid-range idx must stay in the non-negative half, got x_mid={x_mid:?}"
+        );
+    }
+
+    #[test]
+    fn quant_band_split_itheta_qn_decodes_right_half_with_full_budget() {
+        // Choose band=2, lm=2, n=8, short_blocks=2 (uniform itheta) and budget > max_b
+        // so recursive splitting triggers.
+        let band = 2usize;
+        let lm = 2isize;
+        let n = (EBAND5MS[band + 1] - EBAND5MS[band]) << lm;
+        assert!(n >= 4);
+        let max_b = cache_max_bits(band, lm);
+        assert!(max_b > 0);
+        let b = max_b + (4 << BITRES);
+
+        // First probe payload=0xFF.. to guarantee itheta hits qn (right-half dominance).
+        let payload = [0xFFu8; 64];
+        let mut ec = EcDec::new(&payload);
+        let mut dec = CeltDecoder::new(1);
+        let mut x = vec![0.0f32; n];
+        let mut cm = 0u8;
+        let tell0 = ec.tell_frac();
+        let used = dec.quant_band(&mut ec, &mut x, n, band, lm, b, 2, 0, 0, &mut cm, false);
+        assert!(used > 0, "expected recursive split to consume bits");
+        assert_eq!(used, ec.tell_frac() - tell0);
+        let norm_l: f32 = x[..n / 2].iter().map(|v| v * v).sum();
+        let norm_r: f32 = x[n / 2..n].iter().map(|v| v * v).sum();
+        assert!(
+            norm_r > 0.99 && norm_l < 1e-6,
+            "itheta==qn must decode right half with full budget and zero left half: norm_l={norm_l} norm_r={norm_r}"
+        );
+
+        // With payload=0x00.. itheta==0 (left-half dominance).
+        let payload_zero = [0x00u8; 64];
+        let mut ec_z = EcDec::new(&payload_zero);
+        let mut dec_z = CeltDecoder::new(1);
+        let mut x_z = vec![0.0f32; n];
+        let mut cm_z = 0u8;
+        let used_z = dec_z.quant_band(
+            &mut ec_z, &mut x_z, n, band, lm, b, 2, 0, 0, &mut cm_z, false,
+        );
+        assert!(used_z > 0);
+        let norm_lz: f32 = x_z[..n / 2].iter().map(|v| v * v).sum();
+        let norm_rz: f32 = x_z[n / 2..n].iter().map(|v| v * v).sum();
+        assert!(
+            norm_lz > 0.99 && norm_rz < 1e-6,
+            "itheta==0 must decode left half with full budget and zero right half: norm_lz={norm_lz} norm_rz={norm_rz}"
+        );
+    }
+
+    #[test]
+    fn celt_decoder_handles_2p5_5_10_20ms_mono_stereo_finite() {
+        for frame_size in [120usize, 240, 480, 960] {
+            for channels in [1usize, 2] {
+                let mut dec = CeltDecoder::new(channels);
+                let payload = [0xA5u8; 48];
+                let mut ec = EcDec::new(&payload);
+                let mut out = vec![0.0f32; frame_size * channels];
+                dec.decode_frame(
+                    &mut ec, frame_size, 0, 21, channels, channels, false, &mut out,
+                );
+                assert_eq!(out.len(), frame_size * channels);
+                assert!(
+                    out.iter().all(|s| s.is_finite()),
+                    "non-finite sample for frame_size={frame_size} ch={channels}"
+                );
+            }
+        }
     }
 }
