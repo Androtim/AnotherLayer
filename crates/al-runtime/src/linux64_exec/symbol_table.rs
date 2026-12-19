@@ -3176,7 +3176,6 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "iswdigit"),
     ("ucrtbase.dll", "iswlower"),
     ("ucrtbase.dll", "iswpunct"),
-    ("ucrtbase.dll", "iswspace"),
     ("ucrtbase.dll", "iswupper"),
     ("ucrtbase.dll", "iswxdigit"),
     ("ucrtbase.dll", "_isctype"),
