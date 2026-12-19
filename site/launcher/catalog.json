@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-18T21:00:00Z",
+  "updated_at": "2026-12-19T01:10:00Z",
   "latest": {
     "core": {
-      "version": "Build 2",
-      "tag": "build-2",
-      "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-2",
-      "notes": "Public Alpha Build 2 with LayerBench v0.4.1 support."
+      "version": "Build 3",
+      "tag": "build-3",
+      "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
+      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity."
     },
     "launcher": {
-      "version": "0.1.1-alpha.1",
-      "tag": "v0.1.1-alpha.1",
-      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases",
-      "notes": "Adds live remote banners and plugin catalog sync."
+      "version": "0.1.2-alpha.1",
+      "tag": "v0.1.2-alpha.1",
+      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.2-alpha.1",
+      "notes": "Fixes Windows TLS banners, launches maximized with 1080p/1440p/4K scaling, and adds 1-click SHA-256 installs."
     },
     "layerbench": {
       "version": "0.4.1",
@@ -22,13 +22,13 @@
   },
   "banners": [
     {
-      "id": "alpha-welcome-2026-12",
+      "id": "build3-launch-2026-12",
       "enabled": true,
       "severity": "info",
-      "title": "Public Alpha Testing Open",
-      "message": "14 GPUs across NVIDIA, AMD, and Intel Arc are now verified (including Intel Arc B580 and B390 handheld). Run Quick Check to add your rig!",
-      "cta_label": "Hardware Testing Guide",
-      "cta_url": "https://github.com/Androtim/AnotherLayer/blob/main/docs/HARDWARE_TESTING.md",
+      "title": "Build 3 & Launcher v0.1.2 Out Now",
+      "message": "AnotherLayer Build 3 adds H.264 High, Opus, lossy WebP, Linux keyboard + 3D parity, and 397 live Linux tools. Click Install Latest to upgrade!",
+      "cta_label": "Build 3 Release Notes",
+      "cta_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
       "dismissible": true,
       "min_launcher_version": null,
       "max_launcher_version": null,

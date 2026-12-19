@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-19",
+  "title": "Day 5: Build 3 & Launcher v0.1.2, 397 Live Linux Tools, Opus Audio & Native Linux 3D Parity (Entries #207-#216)",
+  "plain_title": "Day 5: Build 3 & Launcher v0.1.2, 397 Windows Tools on Linux, Opus Audio & Linux 3D Parity (Entries #207-#216)",
+  "stage": "Build 3 Public Alpha: M10, M11 & M14 Done, 397 Live Linux Tools, Linux 3D Parity, Opus, 64 PRs, 14 GPUs (Entries #207-#216)",
+  "brand": "AnotherLayer",
+  "summary": "Entries #207-#216 mark the AnotherLayer Build 3 (Public Alpha) and AnotherLayer Launcher v0.1.2 releases! CLI Batch 21 (Entry #215) closed 7 Win64 OS/CRT exports and added 94 genuinely new permissive Windows CLI tools running live natively on Linux (303 -> 397 unique, zero Wine or Proton, 0 HLE errors, 0 W^X violations). Entries #207 and #212 built a pure-Rust Opus audio decoder (RFC 6716 / Ogg + WebM) wired into IMFSourceReader and CLSID_AL_OPUS_DECODER_MFT with SILK/Hybrid/CELT precision upgrades (SILK lag-0 r=0.947-0.993, Hybrid mono r=0.960-0.987, exact Ogg granule end-trimming on 25/25 .opus files, 82/82 mfplat tests green on Windows and WSL). Entries #209-#213 delivered native Linux 3D verification on Mesa llvmpipe (26/26 bgfx 3D demos, LayerBench v0.4.0 102/102 at SSIM 0.9993, D3D12Multithreading SquidRoom after fixing dxil_cfg loop-header filtering and bumping ALSC to m14.210, D3D12ExecuteIndirect, D3D12MeshletRender via VK_EXT_mesh_shader at MAE 0.0256/255 / 60.94 dB vs RTX 4060 Ti, and unmodified Godot 4.8 Forward+ 3D on Linux). Entry #216 syncs anotherlayer.dev, /launcher/catalog.json, progress data, merged RogueAnubis (@ftgwgames) hardware labels, and Handbook/Summary PDFs to Rev 3.6.",
+  "plain_summary": "AnotherLayer Build 3 (Public Alpha) and AnotherLayer Launcher v0.1.2 are now live on GitHub! Since Build 2, native Linux support jumped from 303 to 397 unmodified Windows command-line tools, a built-from-scratch Opus audio decoder landed for Ogg and WebM files, and native Linux 3D passed 26/26 bgfx demos, LayerBench 102/102, D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (with mesh shaders), and Godot 4.8 Forward+ 3D on Linux llvmpipe. Entry #216 updates the website, launcher catalog, and Rev 3.6 PDFs to match.",
+  "highlights": [
+    "Build 3 & Launcher v0.1.2 Live: Pre-built Windows and Linux archives plus Launcher v0.1.2 (fixes Windows TLS banners, launches maximized with 1080p/1440p/4K scaling, 1-click SHA-256 installs) synced to /launcher/catalog.json.",
+    "397 Unique Windows Tools Live on Linux (Entry #215, Batch 21): Added 94 new strictly permissive Win64 CLI tools (303 -> 397, zero Wine/Proton, 0 HLE errors, 0 W^X violations), unlocking crlfuzz.exe and gzip.exe alongside xurls, minijinja-cli, resvg, and gocloc.",
+    "Pure-Rust Opus Audio Decoder (RFC 6716 / Ogg + WebM, Entries #207 & #212): SILK/Hybrid/CELT decoding wired into IMFSourceReader with exact Ogg granule end-trimming on 25/25 files (SILK lag-0 r=0.947-0.993, Hybrid mono r=0.960-0.987, 82/82 mfplat tests green).",
+    "Native Linux 3D Parity & Mesh Shaders (Entries #209-#213): Verified 26/26 bgfx 3D demos, LayerBench 102/102 (SSIM 0.9993), D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader, 60.94 dB vs RTX 4060 Ti), and unmodified Godot 4.8 Forward+ 3D on Linux llvmpipe."
+  ],
+  "subsystems": [
+    "Core",
+    "Loader",
+    "RHI",
+    "Bench",
+    "Infra",
+    "Research"
+  ],
+  "commits": [
+    {
+      "sha": "8896c09",
+      "message": "entry215(m12/m13): add cli_batch21_ext and CLI Batch 21 (303 -> 397 live Linux tools)"
+    },
+    {
+      "sha": "8f90c4a",
+      "message": "Entry #212: M13 Opus SILK/Hybrid/CELT precision, Ogg end-trimming, and mfplat_ebml test fix"
+    },
+    {
+      "sha": "40b4c87",
+      "message": "entry213(m12): fix Linux MeshEXT PSOs, Godot 4.8 dcomp init, and cli_batch14 VFS leak"
+    },
+    {
+      "sha": "882aa96",
+      "message": "Entry #211 (M12): verify D3D12ExecuteIndirect, 26/26 bgfx 3D demos, and LayerBench on Linux llvmpipe"
+    },
+    {
+      "sha": "6ef8e9b",
+      "message": "docs(credits): merge @ftgwgames and RogueAnubis into one combined tester entry"
+    },
+    {
+      "sha": "075322e",
+      "message": "entry 207 (M13): pure-Rust Opus audio decoder (RFC 6716) + Ogg/WebM MF wiring"
+    },
+    {
+      "sha": "527cb87",
+      "message": "Entry #210: fix DXIL loop-header seed filtering bug on D3D12Multithreading"
+    },
+    {
+      "sha": "eb41917",
+      "message": "Entry #209 (M12): Linux Win64 3D bring-up fixes (SDL3, D2D1/D3D11On12, time/_wtoi)"
+    }
+  ],
+  "shipped": [
+    {
+      "subsystem": "Loader",
+      "title": "Entry #215: CLI Batch 21 (303 -> 397 Unique Live Windows Tools on Linux)",
+      "detail": "Added cli_batch21_ext closing 7 Win64 exports across ntdll.dll, kernel32.dll, and ucrtbase.dll / api-ms-win-crt-*, unlocking crlfuzz.exe and gzip.exe directly and verifying 94 genuinely new strictly permissive CLI tools running live natively on Linux (0 overlaps, 0 Wine/Proton, 0 HLE errors, 0 W^X violations, 0 unresolved imports).",
+      "artifact": "progress/traces/entry215_m12_cli_batch21.json"
+    },
+    {
+      "subsystem": "Core",
+      "title": "Entries #207 & #212: Built-From-Scratch Opus Audio Decoder (RFC 6716 / Ogg + WebM)",
+      "detail": "Implemented pure-Rust Opus range decoding, SILK/Hybrid/CELT synthesis, Ogg OpusHead/OpusTags, and WebM A_OPUS wired into IMFSourceReader and CLSID_AL_OPUS_DECODER_MFT. Precision fixes brought SILK lag-0 correlation to r=0.947-0.993, Hybrid mono to r=0.960-0.987, exact Ogg granule end-trimming on 25/25 files, and 82/82 passing mfplat tests on Windows and WSL.",
+      "artifact": "progress/traces/entry212_m13_opus_celt_silk_precision.json"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entries #209-#213: Native Linux 3D Verification & Mesh Shader PSO Fix",
+      "detail": "Resolved SDL3 continuable RaiseException handling, ID2D1Factory2/3 routing, dxil_cfg.rs loop-header seed filtering (D3D12Multithreading SquidRoom fixed, ALSC bumped to m14.210), Mesa llvmpipe MeshEXT scalar output store coalescing (D3D12MeshletRender MAE 0.0256/255, 60.94 dB vs RTX 4060 Ti), and Godot 4.8 dcomp.dll init on Linux. Verified 26/26 bgfx 3D demos, D3D12ExecuteIndirect, and LayerBench v0.4.0 (102/102, SSIM 0.9993) on Linux llvmpipe.",
+      "artifact": "progress/traces/entry213_m12_linux_meshlet_godot3d.json"
+    },
+    {
+      "subsystem": "Infra",
+      "title": "Entry #216: Sync Website, Launcher Catalog & Rev 3.6 PDFs to Build 3 + Launcher v0.1.2",
+      "detail": "Updated /launcher/catalog.json to Build 3 and Launcher v0.1.2-alpha.1 (active banner build3-launch-2026-12), synced site/index.html, site/progress/, progress/config.json, progress/milestones.json, devlog, docs/ENGINEERING_NOTEBOOK.md, xtask handbook reader header, and regenerated Rev 3.6 PDFs. Merged RogueAnubis (@ftgwgames) tester label across both RTX 2060 Laptop and RTX 3080 Ti entries.",
+      "artifact": "progress/traces/entry216_site_build3_catalog_sync.json"
+    }
+  ],
+  "verified": [
+    {
+      "command": "al-run --no-gpu (WSL Ubuntu, CLI Batch 21, Entry #215)",
+      "result": "PASS: 397 unique unmodified Win64 CLI tools live natively on Linux (94 new in Batch 21, 0 overlap, 0 Wine/Proton, 0 HLE errors, 0 W^X violations, 0 unresolved imports) -> progress/traces/entry215_m12_cli_batch21.json"
+    },
+    {
+      "command": "al-hle mfplat Opus suite vs ffmpeg 8.0.1 libopus oracle (Entries #207 & #212)",
+      "result": "PASS: 82/82 mfplat tests green on Windows and WSL; 25/25 .opus files exact sample counts; SILK lag-0 r=0.947-0.993; Hybrid mono lag-0 r=0.960-0.987 -> progress/traces/entry212_m13_opus_celt_silk_precision.json"
+    },
+    {
+      "command": "al-run --exec Win64 3D suites on Linux llvmpipe (Entries #209-#213)",
+      "result": "PASS: 26/26 bgfx 3D demos, LayerBench v0.4.0 102/102 (SSIM 0.9993), D3D12Multithreading (918,344 non-black px), D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader, MAE 0.0256/255, 60.94 dB vs RTX 4060 Ti), and unmodified Godot 4.8 Forward+ 3D on Linux -> progress/traces/entry213_m12_linux_meshlet_godot3d.json"
+    },
+    {
+      "command": "Entry #216 xtask policy/devlog-check/test/build-site, PDF rebuild & Chrome 1440px/390px preview verification",
+      "result": "PASS: Rev 3.6 PDFs rebuilt, xtask build-site clean, /launcher/catalog.json synced to Build 3 + Launcher v0.1.2-alpha.1, zero horizontal overflow at 390px and 1440px -> progress/traces/entry216_site_build3_catalog_sync.json"
+    }
+  ],
+  "open_blockers": [
+    "M10, M11, and M14 are complete, Build 3 and Launcher v0.1.2 are live, and 14 GPUs across all 3 vendors are verified. Remaining Phase 2 work covers broader Linux 3D GPU driver coverage and in-app WASAPI-to-ALSA audio bridging (M12), HEVC/AV1 video decoding and remaining Opus CELT/WebM trimming precision (M13), and multi-vendor scaling sweeps ahead of M15 (First Public Beta)."
+  ],
+  "next_day_focus": [
+    "Test native Linux 3D windows on physical NVIDIA/AMD/Intel GPUs and wire in-app Linux audio bridging (M12), add HEVC/AV1 decoding and tighten Opus CELT/stereo correlation (M13), and gather community Build 3 + Launcher v0.1.2 hardware reports."
+  ],
+  "plain_next_focus": "Test Linux 3D apps on real NVIDIA, AMD, and Intel graphics cards, finish in-app Linux audio, add HEVC and AV1 video decoding, and collect Build 3 reports from Launcher v0.1.2 testers."
+}

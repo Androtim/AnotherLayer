@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "entry": 216,
+  "milestone": "M15",
+  "title": "Sync anotherlayer.dev, /launcher/catalog.json, & Handbook Rev 3.6 to Build 3 + Launcher v0.1.2 + 397 Live Linux Tools",
+  "date_utc": "2026-12-19",
+  "branch": "entry216-site-build3-catalog-sync",
+  "local_preview_only": true,
+  "changes": [
+    "site/launcher/catalog.json: Updated updated_at to 2026-12-19T01:10:00Z, latest.core to Build 3 (tag build-3), latest.launcher to 0.1.2-alpha.1 (tag v0.1.2-alpha.1), and active banner build3-launch-2026-12.",
+    "site/index.html: Updated Build 2 badges/hero CTA/Download section to Build 3 and highlighted AnotherLayer Launcher v0.1.2, updated 303 -> 397 unique unmodified Windows tools on Linux (Batches 1-21, Entry #215), added Opus (RFC 6716 / Ogg + WebM, Entries #207/#212) and native Linux 3D verification (Entries #209-#213), and updated both RogueAnubis / @ftgwgames hardware table cells to RogueAnubis (@ftgwgames).",
+    "site/progress/index.html, site/progress/tracker.js, progress/config.json, progress/milestones.json, progress/devlog/2026-12-19.json, progress/devlog/index.json: Synced Build 3, Launcher v0.1.2, 397 live Linux tools, Opus, native Linux 3D verification, Rev 3.6, and RogueAnubis (@ftgwgames) tester attribution.",
+    "docs/ENGINEERING_NOTEBOOK.md, docs/notebook/handbook.html, docs/notebook/milestone_summary.html, xtask/src/main.rs, docs/ENGINEERING_NOTEBOOK.pdf, docs/MILESTONE_SUMMARY.pdf: Updated documentation and regenerated Rev 3.6 PDFs."
+  ],
+  "releases_linked": {
+    "core": {
+      "version": "Build 3",
+      "tag": "build-3",
+      "url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3"
+    },
+    "launcher": {
+      "version": "0.1.2-alpha.1",
+      "tag": "v0.1.2-alpha.1",
+      "url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.2-alpha.1"
+    }
+  },
+  "highlights_synced": {
+    "live_linux_tools": 397,
+    "cli_batches": "1-21",
+    "opus_decoder": "RFC 6716 / Ogg + WebM (Entries #207 & #212)",
+    "linux_3d_verified": [
+      "26/26 bgfx 3D demos",
+      "LayerBench v0.4.0 102/102 (SSIM 0.9993)",
+      "D3D12Multithreading (SquidRoom)",
+      "D3D12ExecuteIndirect",
+      "D3D12MeshletRender (VK_EXT_mesh_shader, MAE 0.0256/255, 60.94 dB vs RTX 4060 Ti)",
+      "Godot 4.8 Forward+ 3D on Linux llvmpipe"
+    ],
+    "merged_tester_label": "RogueAnubis (@ftgwgames)"
+  }
+}

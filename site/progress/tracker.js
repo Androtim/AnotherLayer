@@ -1168,7 +1168,7 @@
       ],
     },
     "rig10-nvidia-rtx2060-laptop-rogueanubis": {
-      shortTitle: "NVIDIA RTX 2060 Laptop 6 GB (RogueAnubis)",
+      shortTitle: "NVIDIA RTX 2060 Laptop 6 GB (RogueAnubis / @ftgwgames)",
       osBadge: "Windows 11 · 6 GB Turing (5.19 GB VRAM budget)",
       summaryLine: "First 6 GB Turing Pass · LayerBench v0.3 86/86 & v0.4 102/102 · Heavy 40.8 FPS · 60.00 FPS Window",
       runs: [
@@ -1176,7 +1176,7 @@
           id: "rogueanubis_rtx2060_laptop_heavy",
           label: "First 6 GB Turing Verification (LayerBench v0.3 86/86 & v0.4 102/102)",
           quickLabel: "v0.4 102/102 & Heavy",
-          desc: "First 6 GB Turing verification by RogueAnubis on Windows 11 + NVIDIA GeForce RTX 2060 Laptop 6 GB (5.19 GB VRAM budget): passed LayerBench v0.3.0 (86/86 checks), LayerBench v0.4.0 (102/102 checks), LayerBench v0.4.0 --torture (102/102 PASS, SSIM 0.9996), AnotherLayer Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter), and LayerBench v0.4.0 --heavy --auto (9/9 suites, 102/102 checks PASS, 80.5% adaptive VRAM 4.0/5.0 GB, 40.8 FPS 1080p Heavy).",
+          desc: "First 6 GB Turing verification by RogueAnubis (@ftgwgames) on Windows 11 + NVIDIA GeForce RTX 2060 Laptop 6 GB (5.19 GB VRAM budget): passed LayerBench v0.3.0 (86/86 checks), LayerBench v0.4.0 (102/102 checks), LayerBench v0.4.0 --torture (102/102 PASS, SSIM 0.9996), AnotherLayer Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter), and LayerBench v0.4.0 --heavy --auto (9/9 suites, 102/102 checks PASS, 80.5% adaptive VRAM 4.0/5.0 GB, 40.8 FPS 1080p Heavy).",
           stats: [
             ["v0.3 / v0.4 Checks", "86/86 & 102/102", "is-emerald"],
             ["1080p Heavy", "40.8 FPS", "is-blue"],
@@ -1184,7 +1184,7 @@
             ["Live Window", "60.00 FPS · 0.373%", "is-violet"],
           ],
           chartTitle: "NVIDIA RTX 2060 Laptop 6 GB: LayerBench v0.3.0 & v0.4.0 Verification (Windows 11)",
-          chartSubtitle: "Verified by RogueAnubis · First 6 GB Turing Pass · 5.19 GB VRAM Budget",
+          chartSubtitle: "Verified by RogueAnubis (@ftgwgames) · First 6 GB Turing Pass · 5.19 GB VRAM Budget",
           bars: [
             { label: "LayerBench v0.3.0 Baseline Suite", pct: 100, valueText: "86 / 86 checks PASS", tone: "var(--chart-clamp)" },
             { label: "LayerBench v0.4.0 & --torture Suite", pct: 100, valueText: "102 / 102 checks PASS · SSIM 0.9996", tone: "var(--chart-workload)" },
@@ -1194,7 +1194,7 @@
           chartFooter: "Windows 11 · RTX 2060 Laptop 6 GB · v0.3 86/86 + v0.4 102/102 + Heavy 40.8 FPS + 60.00 FPS window",
           readout: [
             ["GPU", "NVIDIA GeForce RTX 2060 Laptop 6 GB (Turing)", null],
-            ["OS / Tester", "Windows 11 · RogueAnubis", null],
+            ["OS / Tester", "Windows 11 · RogueAnubis (@ftgwgames)", null],
             ["VRAM Budget", "5.19 GB live budget", null],
             ["LayerBench v0.3.0", "86 / 86 checks PASS", "pill-pass"],
             ["LayerBench v0.4.0", "102 / 102 checks + --torture SSIM 0.9996", "pill-pass"],
@@ -1219,7 +1219,7 @@
           ],
           rawRows: [
             ["GPU & Architecture", "NVIDIA GeForce RTX 2060 Laptop 6 GB", "First 6 GB Turing pass (5.19 GB VRAM budget)"],
-            ["OS & Tester", "Windows 11 (64-bit)", "Tester: RogueAnubis"],
+            ["OS & Tester", "Windows 11 (64-bit)", "Tester: RogueAnubis (@ftgwgames)"],
             ["LayerBench v0.3.0", "86 / 86 checks PASS", "Baseline suite verified"],
             ["LayerBench v0.4.0", "102 / 102 checks PASS", "--torture SSIM 0.9996 · 9/9 Heavy suites (40.8 FPS, 80.5% VRAM)"],
             ["Build 1 --quick-test", "READY", "60.00 FPS live Win32 window · 0.373% jitter"],
@@ -1288,7 +1288,7 @@
       ],
     },
     "rig12-nvidia-rtx3080ti-ftgwgames": {
-      shortTitle: "NVIDIA RTX 3080 Ti (@ftgwgames)",
+      shortTitle: "NVIDIA RTX 3080 Ti (RogueAnubis / @ftgwgames)",
       osBadge: "Windows x86_64 · Driver 621.47",
       summaryLine: "LayerBench 9/9 Suites 102/102 Checks PASS (12,269.54 ms) + 30-Min Soak Report",
       runs: [
@@ -1296,7 +1296,7 @@
           id: "ftgwgames_rtx3080ti_lb",
           label: "LayerBench 102/102 Checks (12,269.54 ms) & 30-Min Soak",
           quickLabel: "102/102 & Soak",
-          desc: "Verified by @ftgwgames on Windows x86_64 + NVIDIA GeForce RTX 3080 Ti (driver 621.47): passed all 9/9 LayerBench suites and 102/102 checks in 12,269.54 ms, plus a 30-minute soak report on GitHub Issue #4 / #30.",
+          desc: "Verified by RogueAnubis (@ftgwgames) on Windows x86_64 + NVIDIA GeForce RTX 3080 Ti (driver 621.47): passed all 9/9 LayerBench suites and 102/102 checks in 12,269.54 ms, plus a 30-minute soak report on GitHub Issue #4 / #30.",
           stats: [
             ["LayerBench Suites", "9 / 9 PASS", "is-emerald"],
             ["Automated Checks", "102 / 102 PASS", "is-blue"],
@@ -1304,18 +1304,18 @@
             ["30-Min Soak", "Reported (#4/#30)", "is-violet"],
           ],
           chartTitle: "NVIDIA GeForce RTX 3080 Ti: LayerBench & Soak Verification (Windows x86_64)",
-          chartSubtitle: "Verified by @ftgwgames · Driver 621.47 · Issues #4 & #30",
+          chartSubtitle: "Verified by RogueAnubis (@ftgwgames) · Driver 621.47 · Issues #4 & #30",
           bars: [
             { label: "LayerBench Suite Pass Rate", pct: 100, valueText: "9 / 9 suites PASS", tone: "var(--chart-workload)" },
             { label: "LayerBench Automated Checks", pct: 100, valueText: "102 / 102 checks PASS", tone: "var(--chart-used)" },
             { label: "Full Run Wall Time", pct: 100, valueText: "12,269.54 ms", tone: "var(--chart-clamp)" },
             { label: "30-Minute Soak Report", pct: 100, valueText: "Verified on Issues #4 & #30", tone: "var(--chart-ext)" },
           ],
-          chartFooter: "Windows x86_64 · NVIDIA GeForce RTX 3080 Ti · Driver 621.47 · Verified by @ftgwgames",
+          chartFooter: "Windows x86_64 · NVIDIA GeForce RTX 3080 Ti · Driver 621.47 · Verified by RogueAnubis (@ftgwgames)",
           readout: [
             ["GPU", "NVIDIA GeForce RTX 3080 Ti", null],
             ["OS / Driver", "Windows x86_64 · Driver 621.47", null],
-            ["Tester / Issues", "@ftgwgames · Issues #4 & #30", null],
+            ["Tester / Issues", "RogueAnubis (@ftgwgames) · Issues #4 & #30", null],
             ["LayerBench Suites", "9 / 9 PASS", "pill-pass"],
             ["LayerBench Checks", "102 / 102 PASS", "pill-pass"],
             ["Total Duration", "12,269.54 ms", null],
@@ -1340,7 +1340,7 @@
           rawRows: [
             ["GPU & Driver", "NVIDIA GeForce RTX 3080 Ti", "Windows x86_64 · Driver 621.47"],
             ["LayerBench Run", "9 / 9 suites · 102 / 102 checks PASS", "Total time: 12,269.54 ms"],
-            ["30-Min Soak", "Reported", "GitHub Issues #4 & #30 (@ftgwgames)"],
+            ["30-Min Soak", "Reported", "GitHub Issues #4 & #30 (RogueAnubis / @ftgwgames)"],
           ],
         },
       ],
@@ -2876,11 +2876,11 @@
 
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
-    eyebrow.textContent = "Public Alpha \u00B7 Build 2";
+    eyebrow.textContent = "Public Alpha \u00B7 Build 3";
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 303 unmodified Windows tools now run live on Linux, @Duty188 landed full Wayland/X11/XWayland keyboard and Unicode text input (PRs #75-#77, 64 merged community PRs total), built-from-scratch H.264 Baseline/Main/High video, AAC-LC, XAudio2, lossy + lossless WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified. Everyday Windows desktop apps still crash on missing features while M12 and M13 finish.";
+      "Build 3 & Launcher v0.1.2 are out now! Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 397 unmodified Windows tools now run live on Linux (Batches 1-21), native Linux 3D passes 26/26 bgfx demos, LayerBench 102/102, D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader), and Godot 4.8 D3D12 on llvmpipe, @Duty188 landed full Wayland/X11/XWayland keyboard and Unicode text input (PRs #75-#77, 64 merged community PRs total), built-from-scratch H.264 Baseline/Main/High video, Opus (RFC 6716 / Ogg + WebM), AAC-LC, XAudio2, lossy + lossless WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -3016,14 +3016,14 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "303 unique unmodified Windows command-line tools (Batches 1-20, including Microsoft edit.exe, hurl, gleam, nats-server, pocketbase, buf, kustomize, and wizer) now run live on Linux without Wine or Proton, alongside Wayland/X11 resizing, relative mouse input (PR #74), full Wayland/X11/XWayland XKB keyboard and Unicode text input (PRs #75-#77 by @Duty188, 64 merged PRs), controller keystrokes, and rumble. Next up: full 3D app windows and in-app audio.",
+      desc: "397 unique unmodified Windows command-line tools (Batches 1-21, including Microsoft edit.exe, hurl, gleam, nats-server, pocketbase, buf, kustomize, wizer, xurls, minijinja-cli, resvg, gocloc, gzip, and crlfuzz) run live on Linux without Wine or Proton. Native Linux 3D now passes 26/26 bgfx demos, LayerBench 102/102, D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader), and Godot 4.8 D3D12 on llvmpipe, alongside Wayland/X11 resizing, relative mouse input (PR #74), full Wayland/X11/XWayland XKB keyboard and Unicode text input (PRs #75-#77 by @Duty188, 64 merged PRs), controller keystrokes, and rumble.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Built-from-scratch media, 2D, and COM stack (zero external crates): bit-exact H.264 Baseline, Main & High Profile video (CABAC, B-slices, 8x8 DCT, custom scaling lists; 0 differing bytes), real AAC-LC, Vorbis, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio mixer, WIC ICO/CUR, TIFF, lossy + lossless WebP (VP8 + VP8L + ALPH), PNG, JPEG, GIF, DirectWrite + TrueType glyph rasterizer, Direct2D DrawText, and oleaut32.dll. Next up: HEVC and AV1 video decoding.",
+      desc: "Built-from-scratch media, 2D, and COM stack (zero external crates): bit-exact H.264 Baseline, Main & High Profile video (CABAC, B-slices, 8x8 DCT, custom scaling lists; 0 differing bytes), Opus (RFC 6716 / Ogg + WebM, SILK/Hybrid/CELT + exact Ogg end-trimming), real AAC-LC, Vorbis, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio mixer, WIC ICO/CUR, TIFF, lossy + lossless WebP (VP8 + VP8L + ALPH), PNG, JPEG, GIF, DirectWrite + TrueType glyph rasterizer, Direct2D DrawText, and oleaut32.dll. Next up: HEVC and AV1 video decoding.",
     },
     {
       id: "M14",
@@ -3037,7 +3037,7 @@
       title: "First Public Beta",
       status: "pending",
       badgeText: "Upcoming",
-      desc: "Our first broadly usable beta release, now backed by an opt-in plugin system, live companion launcher catalog (/launcher/catalog.json), inline Engineering Handbook (/handbook/), beginner hardware testing guide, and 14 verified GPUs (including Intel Arc B580 and B390 handheld).",
+      desc: "Our first broadly usable beta release, now backed by AnotherLayer Launcher v0.1.2 (1-click SHA-256 installs, maximized launch, fixed Windows TLS banners), an opt-in plugin system, live catalog (/launcher/catalog.json), inline Engineering Handbook (/handbook/), beginner hardware testing guide, and 14 verified GPUs (including Intel Arc B580 and B390 handheld).",
     },
   ];
 

@@ -547,8 +547,8 @@
       </div>
 
       <div class="title-block">
-        <h1>Build 1 &amp; Build 2 Public Alpha At a Glance</h1>
-        <p class="takeaway">From Build 1 Public Alpha to M10, M11 &amp; M14 complete (Build 2): LayerBench v0.4.1 Heavy beats native DX12 from 720p to 4K, Godot 4.8 matches native (SSIM 0.9984), 303 live Linux tools, H.264 Baseline/Main/High, lossy + lossless WebP, Linux keyboard &amp; Unicode input (#75-#77, 64 PRs), and 14 GPUs (incl. Arc B580 &amp; B390 handheld).</p>
+        <h1>Build 1 to Build 3 Public Alpha At a Glance</h1>
+        <p class="takeaway">Build 3 &amp; Launcher v0.1.2 (M10, M11 &amp; M14 complete): LayerBench v0.4.1 Heavy beats native DX12 from 720p to 4K, 397 live Linux tools, native Linux 3D parity (26 bgfx, LayerBench 102/102, Meshlet via VK_EXT_mesh_shader, Godot 4.8), H.264 High, Opus, lossy WebP, Linux keyboard (#75-#77, 64 PRs), and 14 GPUs.</p>
       </div>
     </div>
 
@@ -591,44 +591,44 @@
         </div>
       </div>
 
-      <!-- Build 2 Column -->
+      <!-- Build 3 Column -->
       <div class="ms-card build2">
         <div>
           <div class="ms-head">
-            <h2>Build 2: Public Alpha (M10, M11 &amp; M14 Done)</h2>
+            <h2>Build 3: Public Alpha (M10, M11 &amp; M14 Done)</h2>
             <span class="status-pill blue">Public Alpha</span>
           </div>
           <ul class="ms-list">
             <li>
               <strong>M14 Complete: 4K Heavy Beats DX12, 4 MiB Slabs &amp; GPU Timestamps</strong>
-              <code>spv_opt.rs</code>, <code>36x-37x</code> CPU readbacks, 4 MiB fence-gated slabs (<code>-29%</code> straggler), <code>VkQueryPool</code> timestamps, and ALSC <code>-m14.182</code> beat DX12 at 4K Heavy; Godot 4.8 shadows (<code>0.9956</code>) &amp; wrap-up (<code>0.9984</code>) match Windows.
+              <code>spv_opt.rs</code>, <code>36x-37x</code> CPU readbacks, 4 MiB fence-gated slabs (<code>-29%</code> straggler), <code>VkQueryPool</code> timestamps, and ALSC <code>-m14.210</code> beat DX12 at 4K Heavy; Godot 4.8 shadows (<code>0.9956</code>) &amp; wrap-up (<code>0.9984</code>) match Windows.
             </li>
             <li>
-              <strong>303 Live Linux Tools, H.264 High, Lossy + Lossless WebP &amp; 2D/COM</strong>
-              <code>303</code> unique Win64 CLI tools live on Linux (Batches 1-20, 0 Wine), bit-exact H.264 Baseline + Main + High (39 streams, 388 frames, 0 diff bytes), real AAC-LC, XAudio2, lossy + lossless WebP (VP8 + VP8L + ALPH, 67.8-78.2 dB), DirectWrite/Direct2D, and <code>oleaut32.dll</code>.
+              <strong>397 Live Linux Tools, Opus, H.264 High, WebP &amp; 2D/COM</strong>
+              <code>397</code> unique Win64 CLI tools live on Linux (Batches 1-21, 0 Wine), bit-exact H.264 Baseline + Main + High (39 streams, 0 diff), <strong>Opus (RFC 6716 / Ogg + WebM)</strong>, real AAC-LC, XAudio2, lossy + lossless WebP (VP8 + VP8L + ALPH), DirectWrite/Direct2D, and <code>oleaut32.dll</code>.
             </li>
             <li>
-              <strong>M10 &amp; M11 Done: 26 MS DX12, 26 bgfx, SDL3 &amp; wgpu-native 3D</strong>
-              Unmodified <code>SDL3 v3.4.22</code> (<code>MAE=0.0</code>) and <code>wgpu-native v29.0.1.1</code> (<code>MAE=0.0</code>) textured 3D cubes, 26 MS DX12 samples, 26 <code>bgfx</code> captures, and <code>Godot 4.8</code> Editor match native Windows.
+              <strong>Native Linux 3D Parity &amp; Open-Source 3D Engines</strong>
+              <code>26/26</code> <code>bgfx</code> 3D demos, <code>LayerBench 102/102</code> (<code>SSIM 0.9993</code>), <code>D3D12Multithreading</code>, <code>D3D12ExecuteIndirect</code>, <code>D3D12MeshletRender</code> (<code>VK_EXT_mesh_shader</code>), and <code>Godot 4.8</code> Forward+ 3D on Linux llvmpipe, plus Windows <code>SDL3</code> &amp; <code>wgpu-native</code> (<code>MAE=0.0</code>).
             </li>
             <li>
-              <strong>14 Verified GPUs, Linux Keyboard (#75-#77) &amp; 64 Community PRs</strong>
-              Desktop Arc B580 + handheld <strong>Arc B390</strong> (<code>@krogoth2k</code>, 102/102), RX 9070 XT, RTX 3080 Ti, Wayland/X11/XWayland XKB keyboard + Unicode text input (<code>@Duty188</code>), <code>AnotherLayer-Launcher</code> catalog, and inline <code>/handbook/</code> reader.
+              <strong>Launcher v0.1.2, 14 Verified GPUs &amp; 64 Community PRs</strong>
+              <code>AnotherLayer-Launcher v0.1.2</code> (1-click SHA-256 installs, maximized launch, fixed Windows TLS banners), desktop Arc B580 + handheld <strong>Arc B390</strong> (<code>@krogoth2k</code>), Linux keyboard (#75-#77, <code>@Duty188</code>), and inline <code>/handbook/</code> reader.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">303 Tools · 64 PRs</div>
+            <div class="kpi-val">397 Tools · 64 PRs</div>
             <div class="kpi-lbl">Linux Win64 (0 Wine)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">H.264 High · 0 Diff</div>
-            <div class="kpi-lbl">39 Streams · 388 Frames</div>
+            <div class="kpi-val">H.264 · Opus · WebP</div>
+            <div class="kpi-lbl">0 External Crates</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">14 GPUs · WebP</div>
-            <div class="kpi-lbl">VP8+VP8L · All 3 Vendors</div>
+            <div class="kpi-val">26 bgfx · 14 GPUs</div>
+            <div class="kpi-lbl">Linux 3D · All 3 Vendors</div>
           </div>
         </div>
       </div>
@@ -640,7 +640,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.5 (Entries #147-#208 &amp; PRs #75-#77) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.6 (Build 3 · Entries #147-#216 &amp; PRs #75-#77) · Updated Dec 19, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -703,7 +703,7 @@
             <tr>
               <td><strong>NVIDIA RTX 3080 Ti</strong></td>
               <td>Windows x86_64</td>
-              <td>@ftgwgames</td>
+              <td>RogueAnubis (@ftgwgames)</td>
               <td><span class="tag-pass">PASS</span>LayerBench 9/9 suites 102/102 (12,269.54 ms) + 30-min soak</td>
             </tr>
             <tr>
@@ -733,7 +733,7 @@
             <tr>
               <td><strong>NVIDIA RTX 2060 Laptop 6 GB</strong></td>
               <td>Windows 11 (x64)</td>
-              <td>RogueAnubis</td>
+              <td>RogueAnubis (@ftgwgames)</td>
               <td><span class="tag-pass">PASS</span>v0.4 102/102, Heavy 40.8 FPS, 60.00 FPS live window</td>
             </tr>
             <tr>
@@ -836,7 +836,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.5 (Entries #147-#208 &amp; PRs #75-#77) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.6 (Build 3 · Entries #147-#216 &amp; PRs #75-#77) · Updated Dec 19, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -925,10 +925,10 @@
       <div class="comm-card">
         <div>
           <div class="comm-top">
-            <span class="comm-name">NERO, smkog &amp; RogueAnubis</span>
-            <span class="comm-role">RTX 3070, 5090 &amp; 2060</span>
+            <span class="comm-name">NERO, smkog &amp; RogueAnubis (@ftgwgames)</span>
+            <span class="comm-role">RTX 3070, 5090, 3080 Ti &amp; 2060L</span>
           </div>
-          <p class="comm-desc">Verified 60.00 FPS windows, 30-min soaks, Heavy Build 2 RTX 3070 runs (204/204), and 6 GB RTX 2060 Laptop 102/102 stress on Windows 11.</p>
+          <p class="comm-desc">Verified 60.00 FPS windows, 30-min soaks, Heavy Build 2 RTX 3070 runs (204/204), RTX 3080 Ti 102/102, and 6 GB RTX 2060 Laptop 102/102 stress on Windows 11.</p>
         </div>
       </div>
 
@@ -945,10 +945,10 @@
       <div class="comm-card emerald">
         <div>
           <div class="comm-top">
-            <span class="comm-name">@groknt, @ftgwgames, @rafal52, @OneRadRedDad &amp; @krogoth2k</span>
-            <span class="comm-role">RDNA4, 3080 Ti &amp; Intel Arc</span>
+            <span class="comm-name">@groknt, @rafal52, @OneRadRedDad &amp; @krogoth2k</span>
+            <span class="comm-role">RDNA4 &amp; Intel Arc</span>
           </div>
-          <p class="comm-desc">RDNA4 RX 9070 XT (@groknt), RTX 3080 Ti (@ftgwgames), Intel Arc B580 dual 102/102 (#73), Arc B390 handheld OneXPlayer 3 (@krogoth2k, #29), Traktool &amp; brat48.</p>
+          <p class="comm-desc">RDNA4 RX 9070 XT (@groknt), Intel Arc B580 dual 102/102 (#73), Arc B390 handheld OneXPlayer 3 (@krogoth2k, #29), Traktool &amp; brat48.</p>
         </div>
       </div>
     </div>
@@ -973,7 +973,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.5 (Entries #147-#208 &amp; PRs #75-#77) · Updated Dec 18, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.6 (Build 3 · Entries #147-#216 &amp; PRs #75-#77) · Updated Dec 19, 2026</span>
       <span>anotherlayer.dev &middot; github.com/Androtim/AnotherLayer · Dec 2026</span>
     </div>
   </section>

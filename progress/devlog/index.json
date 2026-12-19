@@ -2,10 +2,17 @@
   "schema_version": 1,
   "entries": [
     {
+      "date": "2026-12-19",
+      "file": "2026-12-19.json",
+      "title": "Day 5: Build 3 & Launcher v0.1.2, 397 Live Linux Tools, Opus Audio & Native Linux 3D Parity (Entries #207-#216)",
+      "stage": "Build 3 Public Alpha: M10, M11 & M14 Done, 397 Live Linux Tools, Linux 3D Parity, Opus, 14 GPUs (Entries #207-#216)",
+      "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
+    },
+    {
       "date": "2026-12-18",
       "file": "2026-12-18.json",
-      "title": "Day 4: M14 Done, 303 Live Linux Tools, H.264 Video, AAC-LC, XAudio2, WebP, DirectWrite/Direct2D, oleaut32 & Arc B390 (Entries #147-#204)",
-      "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 303 Live Linux Tools, 14 GPUs (Entries #147-#204)",
+      "title": "Day 4: M14 Done, H.264 High Profile, Lossy + Lossless WebP, Linux Keyboard (#75-#77), 303 Tools & Arc B390 (Entries #147-#208)",
+      "stage": "Build 2 Public Alpha: M10, M11 & M14 Done, 303 Live Linux Tools, 64 PRs, 14 GPUs (Entries #147-#208)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

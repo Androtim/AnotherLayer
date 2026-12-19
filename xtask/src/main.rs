@@ -239,7 +239,7 @@ html, body { overflow-x: hidden; background: #EFEBE1; }
 <nav class="al-reader-bar" aria-label="Engineering Handbook navigation">
   <div class="al-reader-left">
     <a class="al-reader-btn" href="../">&larr; Back to anotherlayer.dev</a>
-    <span class="al-reader-title">Engineering Handbook &middot; Rev 3.5</span>
+    <span class="al-reader-title">Engineering Handbook &middot; Rev 3.6</span>
   </div>
   <div class="al-reader-actions">
     <a class="al-reader-btn" href="../progress/">Progress</a>
