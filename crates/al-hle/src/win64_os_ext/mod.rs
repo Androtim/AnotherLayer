@@ -1747,7 +1747,9 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" => {
             xinput_ext::lookup_export(&canonical, sym_name)
         }
-        "winhttp.dll" => winhttp_ext::lookup_export(sym_name),
+        "winhttp.dll" => winhttp_ext::lookup_export(sym_name)
+            .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name)),
+        "rpcrt4.dll" => gui_apps_ext::lookup_export(&canonical, sym_name),
         "wininet.dll" => wininet_ext::lookup_export(sym_name),
         "secur32.dll" | "sspicli.dll" => secur32_ext::lookup_export(sym_name)
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))

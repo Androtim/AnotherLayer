@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "entry": 237,
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "component": "wgl_linux_bridge (457 Khronos gl.xml-verified OpenGL 4.x Core/DSA/ARB/EXT/KHR thunks + AL_WGL_CAPTURE_PATH atomic PNG capture + per-thread eglBindAPI fix) + gui_apps_ext (13 WezTerm/permissive Win64 GUI exports + DetachGuard test mutex)",
+  "summary": "Expanded crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs with 457 statically typed Win64-to-SysV OpenGL 4.x Core, Direct State Access, separate shader object, program pipeline, double-precision uniform, ARB/EXT/KHR/NV/OES trampolines (verified 1-to-1 against Khronos gl.xml; zero raw host dlsym pointers handed to guest, zero W^X mappings, zero external crates). Added atomic pure-std PNG/PPM capture via AL_WGL_CAPTURE_PATH (reusing gdi_framebuffer::write_capture_atomic alongside AL_WGL_CAPTURE_PPM), and fixed a real multi-threading EGL bug by storing eglBindAPI and calling it per-thread inside create_context_with_surface and make_current. Unmodified neovide.exe 0.17.7 (MIT, Skia + OpenGL + DirectWrite) passed DirectContext::new_gl with 704 resolved GL procs and rendered a live 1280x720 pixel-verified frame directly on Linux with zero Wine or Proton. Re-verified live pixel captures for lite-xl.exe v2.1.8 (MIT, GDI32), rguilayout.exe v4.0 (Zlib, WGL), rguistyler.exe v6.0 (Zlib, WGL), riconpacker.exe v3.0 (Zlib, WGL), rfxgen.exe v5.0 (Zlib, WGL), and Alacritty-v0.17.0-portable.exe (Apache-2.0, WGL, now 414 resolved procs with 0 unresolved gl* procs). Added 13 sandboxed Win32/CRT/theme exports in gui_apps_ext.rs (registered in mod.rs, linux64_exec.rs synthetic hmods for rpcrt4.dll, and symbol_table.rs), closing all 13 remaining unresolved Linux PE64 imports on unmodified wezterm-gui.exe (MIT, 475/475 resolved, --help and -V exit cleanly with code 0) and cutting lapce.exe (Apache-2.0) unresolved imports from 23 to 19. Serialized gui_apps_ext::tests global-state cleanup with a test-only DetachGuard mutex.",
+  "external_crates_added": 0,
+  "modules_added": [],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "Zlib"
+    ],
+    "test_binaries_location": "/tmp/al_entry237 (WSL only, removed before commit)"
+  },
+  "gl4_thunk_expansion": {
+    "neovide_unresolved_gl_procs_before": 450,
+    "extra_gl46_core_procs_added": 4,
+    "alacritty_khr_procs_added": 3,
+    "total_new_gl_thunks": 457,
+    "total_gl_thunks_registered": 998,
+    "signature_source": "Khronos OpenGL Registry gl.xml (450/450 + 4 GL 4.6 Core + 3 KHR exact match)",
+    "egl_multithread_fix": "Stored eglBindAPI on EglBackend and invoke eglBindAPI(EGL_OPENGL_API) per-thread in create_context_with_surface and make_current"
+  },
+  "tested_permissive_gui_apps": [
+    {
+      "name": "neovide.exe",
+      "repo": "https://github.com/neovide/neovide",
+      "spdx_license": "MIT",
+      "version": "0.17.7",
+      "status": "live_rendered_frame",
+      "resolved_gl_procs": 704,
+      "unresolved_gl_procs": 0,
+      "captured_frame": {
+        "resolution": "1280x720",
+        "format": "PNG (24-bit RGB, AL_WGL_CAPTURE_PATH)",
+        "nonzero": true,
+        "non_uniform": true,
+        "swap_index": 1,
+        "visual_check": "crisp anti-aliased DirectWrite/Skia monospace text rendering Neovide runtime error message ('Failed to launch neovim runtime: Could not establish Neovim session / program not found') and bottom white status bar ('quit (q), copy (y)')"
+      }
+    },
+    {
+      "name": "lite-xl.exe",
+      "repo": "https://github.com/lite-xl/lite-xl",
+      "spdx_license": "MIT",
+      "version": "v2.1.8",
+      "status": "regression_check_pass_live_rendered_frame",
+      "captured_frame": {
+        "resolution": "1536x864",
+        "format": "PNG (AL_GDI_CAPTURE_PATH, frame #3)",
+        "visual_check": "crisp dark-theme editor UI, file tree sidebar, 6 bottom-left toolbar icons, centered Lite XL version 2.1.8 logo, and 4 shortcut hints"
+      }
+    },
+    {
+      "name": "rguilayout.exe",
+      "repo": "https://github.com/raysan5/rguilayout",
+      "spdx_license": "Zlib",
+      "version": "v4.0",
+      "status": "regression_check_pass_live_rendered_frame",
+      "resolved_gl_procs": 698,
+      "swaps_observed": "900+",
+      "captured_frame": {
+        "resolution": "1280x720",
+        "format": "PNG (AL_WGL_CAPTURE_PATH, swap #3)",
+        "visual_check": "crisp raygui grid canvas, right controls panel, and bottom status bar"
+      }
+    },
+    {
+      "name": "rguistyler.exe",
+      "repo": "https://github.com/raysan5/rguistyler",
+      "spdx_license": "Zlib",
+      "version": "v6.0",
+      "status": "regression_check_pass_live_rendered_frame",
+      "resolved_gl_procs": 698,
+      "swaps_observed": "660+",
+      "captured_frame": {
+        "resolution": "1280x720",
+        "format": "PNG (AL_WGL_CAPTURE_PATH, swap #3)",
+        "visual_check": "color picker gradient, palette swatches, font atlas preview, and full control state matrix"
+      }
+    },
+    {
+      "name": "riconpacker.exe",
+      "repo": "https://github.com/raysan5/riconpacker",
+      "spdx_license": "Zlib",
+      "version": "v3.0",
+      "status": "regression_check_pass_live_rendered_frame",
+      "resolved_gl_procs": 698,
+      "swaps_observed": "660+",
+      "captured_frame": {
+        "resolution": "1280x720",
+        "format": "PNG (AL_WGL_CAPTURE_PATH, swap #3)",
+        "visual_check": "nested icon size frames (256x256 to 16x16), toolbar, Windows dropdown, and counters"
+      }
+    },
+    {
+      "name": "rfxgen.exe",
+      "repo": "https://github.com/raysan5/rfxgen",
+      "spdx_license": "Zlib",
+      "version": "v5.0",
+      "status": "regression_check_pass_live_rendered_frame",
+      "resolved_gl_procs": 698,
+      "swaps_observed": "720+",
+      "captured_frame": {
+        "resolution": "1280x720",
+        "format": "PNG (AL_WGL_CAPTURE_PATH, swap #3)",
+        "visual_check": "Genesis dark-theme audio synth UI with waveform presets and red parameter sliders"
+      }
+    },
+    {
+      "name": "Alacritty-v0.17.0-portable.exe",
+      "repo": "https://github.com/alacritty/alacritty",
+      "spdx_license": "Apache-2.0",
+      "version": "v0.17.0",
+      "status": "regression_check_pass_live_swap",
+      "resolved_gl_procs": 414,
+      "unresolved_gl_procs": 0,
+      "captured_frame": {
+        "resolution": "1280x720",
+        "format": "PNG (AL_WGL_CAPTURE_PATH, swap #1)",
+        "nonzero": true,
+        "non_uniform": false,
+        "visual_check": "uniform #181818 terminal background before headless ConPTY returns Access is denied"
+      }
+    },
+    {
+      "name": "wezterm-gui.exe",
+      "repo": "https://github.com/wezterm/wezterm",
+      "spdx_license": "MIT",
+      "version": "20240203-110809-5046fc22",
+      "status": "imports_resolved_cli_pass_post_thread_fault",
+      "imports": "475/475 (hle=52, host=407, unresolved=0)",
+      "cli_check": "--help (exit 0, 930 hle_calls) and -V (exit 0, 470 hle_calls) pass with 0 errors and 0 W^X violations",
+      "gui_blocker": "start and show-keys reach 1,239 hle_calls (bcrypt=1, ole32=2, shell32=3, CreateThread) then hit SignalFault (3221225477)"
+    },
+    {
+      "name": "lapce.exe",
+      "repo": "https://github.com/lapce/lapce",
+      "spdx_license": "Apache-2.0",
+      "version": "v0.4.6",
+      "status": "audit_only",
+      "unresolved_imports_before": 23,
+      "unresolved_imports_after_winhttp_rpcrt4": 19
+    },
+    {
+      "name": "rio.exe",
+      "repo": "https://github.com/raphamorim/rio",
+      "spdx_license": "MIT",
+      "version": "v0.5.32",
+      "status": "audit_only",
+      "unresolved_imports": 55,
+      "main_blocker": "MSVCP140.dll C++ iostreams and locale facets"
+    },
+    {
+      "name": "putty.exe",
+      "repo": "https://www.chiark.greenend.org.uk/~sgtatham/putty/",
+      "spdx_license": "MIT",
+      "version": "latest-w64",
+      "status": "audit_only",
+      "linux_inspect_coverage": "276/348 (unresolved=72)",
+      "main_blocker": "ANSI GDI32 font and text APIs (CreateFontA, ExtTextOutA, GetCharWidth*)"
+    }
+  ],
+  "gui_apps_ext_added": [
+    "winhttp.dll!WinHttpSetCredentials",
+    "winhttp.dll!WinHttpQueryAuthSchemes",
+    "winhttp.dll!WinHttpSetStatusCallback",
+    "rpcrt4.dll!UuidCreate",
+    "kernel32.dll!GetCommModemStatus",
+    "kernel32.dll!SetCommTimeouts",
+    "kernel32.dll!SetCommState",
+    "kernel32.dll!GetCommState",
+    "kernel32.dll!SetDefaultDllDirectories",
+    "user32.dll!SetKeyboardState",
+    "gdi32.dll!GetFontData",
+    "uxtheme.dll!GetThemeFont",
+    "uxtheme.dll!GetThemeSysFont"
+  ],
+  "verification": {
+    "windows_target_dir": "D:\\AnotherLayer-cache\\target-cpu-wt237 (isolated after shared target-cpu al_hle fingerprint collision)",
+    "windows_fmt_check": "pass",
+    "windows_clippy_workspace_all_targets_deny_warnings": "pass",
+    "windows_test_al_hle_wgl": "8 passed, 0 failed",
+    "windows_test_al_hle_gui_apps_ext": "6 passed, 0 failed",
+    "windows_test_al_runtime_export_forwarder": "4 passed, 0 failed",
+    "wsl_fmt_check": "pass",
+    "wsl_clippy_workspace_all_targets_deny_warnings": "pass",
+    "wsl_test_al_hle_wgl": "11 passed, 0 failed",
+    "wsl_test_al_hle_gui_apps_ext": "6 passed, 0 failed",
+    "wsl_test_al_runtime_export_forwarder": "4 passed, 0 failed",
+    "xtask_policy": "pass",
+    "xtask_devlog_check": "pass"
+  }
+}

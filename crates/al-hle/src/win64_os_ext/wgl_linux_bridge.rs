@@ -201,7 +201,9 @@ fn wgl_trace_enabled() -> bool {
 }
 
 fn wgl_trace_capture_enabled() -> Option<std::path::PathBuf> {
-    std::env::var_os("AL_WGL_CAPTURE_PPM").map(std::path::PathBuf::from)
+    std::env::var_os("AL_WGL_CAPTURE_PATH")
+        .or_else(|| std::env::var_os("AL_WGL_CAPTURE_PPM"))
+        .map(std::path::PathBuf::from)
 }
 
 fn wgl_trace_capture_swap_index() -> u64 {
@@ -289,6 +291,7 @@ mod linux_egl {
         egl_destroy_surface: EglDestroySurfaceFn,
         egl_create_context: EglCreateContextFn,
         egl_destroy_context: EglDestroyContextFn,
+        egl_bind_api: EglBindApiFn,
         egl_make_current: EglMakeCurrentFn,
         egl_swap_buffers: EglSwapBuffersFn,
         egl_swap_interval: Option<EglSwapIntervalFn>,
@@ -557,6 +560,7 @@ mod linux_egl {
                 egl_destroy_surface,
                 egl_create_context,
                 egl_destroy_context,
+                egl_bind_api,
                 egl_make_current,
                 egl_swap_buffers,
                 egl_swap_interval,
@@ -623,6 +627,9 @@ mod linux_egl {
                 } else {
                     self.create_pbuffer_surface_fallback()?
                 };
+
+            // EGL's bound rendering API is per-thread (defaulting to OpenGL ES).
+            let _ = unsafe { (self.egl_bind_api)(EGL_OPENGL_API) };
 
             let share = share_egl_ctx as *mut c_void;
             let mut candidates: Vec<Vec<i32>> = Vec::new();
@@ -764,6 +771,7 @@ mod linux_egl {
         }
 
         pub fn make_current(&self, surface: usize, context: usize) -> bool {
+            let _ = unsafe { (self.egl_bind_api)(EGL_OPENGL_API) };
             unsafe {
                 (self.egl_make_current)(
                     self.display as *mut c_void,
@@ -2107,7 +2115,7 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
             );
         }
         if swaps == wgl_trace_capture_swap_index() {
-            if let Some(ppm_path) = wgl_trace_capture_enabled() {
+            if let Some(cap_path) = wgl_trace_capture_enabled() {
                 let dims = st
                     .contexts
                     .lock()
@@ -2122,27 +2130,32 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
                             let first = &rgba[0..4];
                             non_uniform = rgba.chunks_exact(4).any(|px| px != first);
                         }
-                        if let Ok(mut f) = std::fs::File::create(&ppm_path) {
-                            use std::io::Write;
-                            let _ = write!(f, "P6\n{w} {h}\n255\n");
-                            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-                            for y in (0..(h as usize)).rev() {
-                                let row = &rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-                                for px in row.chunks_exact(4) {
-                                    rgb.push(px[0]);
-                                    rgb.push(px[1]);
-                                    rgb.push(px[2]);
-                                }
+                        let (wu, hu) = (w as usize, h as usize);
+                        let mut xrgb = Vec::with_capacity(wu * hu);
+                        for y in (0..hu).rev() {
+                            let row = &rgba[y * wu * 4..(y + 1) * wu * 4];
+                            for px in row.chunks_exact(4) {
+                                xrgb.push(
+                                    (u32::from(px[0]) << 16)
+                                        | (u32::from(px[1]) << 8)
+                                        | u32::from(px[2]),
+                                );
                             }
-                            let _ = f.write_all(&rgb);
                         }
+                        let res = super::gdi_framebuffer::write_capture_atomic(
+                            &cap_path, w as u32, h as u32, &xrgb,
+                        );
                         if wgl_trace_enabled() {
-                            eprintln!(
-                                "[wgl] captured frame #3 {}x{} non_zero={non_zero} non_uniform={non_uniform} -> {}",
-                                w,
-                                h,
-                                ppm_path.display()
-                            );
+                            match res {
+                                Ok(()) => eprintln!(
+                                    "[wgl] captured frame #{swaps} {w}x{h} non_zero={non_zero} non_uniform={non_uniform} -> {}",
+                                    cap_path.display()
+                                ),
+                                Err(err) => eprintln!(
+                                    "[wgl] capture failed ({}): {err}",
+                                    cap_path.display()
+                                ),
+                            }
                         }
                     }
                 }
@@ -2813,6 +2826,8 @@ define_gl_thunks! {
     glDrawTransformFeedbackInstanced = "glDrawTransformFeedbackInstanced"(mode: u32, id: u32, instancecount: i32) -> ();
     glGenTransformFeedbacks = "glGenTransformFeedbacks"(n: i32, ids: *mut u32) -> ();
     glGetDebugMessageLog = "glGetDebugMessageLog"(count: u32, buf_size: i32, sources: *mut u32, types: *mut u32, ids: *mut u32, severities: *mut u32, lengths: *mut i32, message_log: *mut u8) -> u32;
+    glGetDebugMessageLogKHR = "glGetDebugMessageLogKHR"(count: u32, buf_size: i32, sources: *mut u32, types: *mut u32, ids: *mut u32, severities: *mut u32, lengths: *mut i32, message_log: *mut u8) -> u32;
+    glGetPointervKHR = "glGetPointervKHR"(pname: u32, params: *mut *mut c_void) -> ();
     glGetGraphicsResetStatus = "glGetGraphicsResetStatus"() -> u32;
     glGetGraphicsResetStatusARB = "glGetGraphicsResetStatusARB"() -> u32;
     glGetGraphicsResetStatusKHR = "glGetGraphicsResetStatusKHR"() -> u32;
@@ -2843,6 +2858,7 @@ define_gl_thunks! {
     glPushDebugGroup = "glPushDebugGroup"(source: u32, id: u32, length: i32, message: *const u8) -> ();
     glPushDebugGroupKHR = "glPushDebugGroupKHR"(source: u32, id: u32, length: i32, message: *const u8) -> ();
     glReadnPixels = "glReadnPixels"(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, buf_size: i32, data: *mut c_void) -> ();
+    glReadnPixelsKHR = "glReadnPixelsKHR"(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, buf_size: i32, data: *mut c_void) -> ();
     glReleaseShaderCompiler = "glReleaseShaderCompiler"() -> ();
     glScissorArrayv = "glScissorArrayv"(first: u32, count: i32, v: *const i32) -> ();
     glScissorIndexed = "glScissorIndexed"(index: u32, left: i32, bottom: i32, w: i32, h: i32) -> ();
@@ -2866,6 +2882,462 @@ define_gl_thunks! {
     glViewportArrayv = "glViewportArrayv"(first: u32, count: i32, v: *const f32) -> ();
     glViewportIndexedf = "glViewportIndexedf"(index: u32, x: f32, y: f32, w: f32, h: f32) -> ();
     glViewportIndexedfv = "glViewportIndexedfv"(index: u32, v: *const f32) -> ();
+
+    // ---- OpenGL 4.x Core / DSA / Separate Shaders / ARB / EXT / KHR / NV / OES (Skia & modern toolkits) ----
+    glActiveShaderProgram = "glActiveShaderProgram"(pipeline: u32, program: u32) -> ();
+    glBeginQueryIndexed = "glBeginQueryIndexed"(target: u32, index: u32, id: u32) -> ();
+    glBindBuffersBase = "glBindBuffersBase"(target: u32, first: u32, count: i32, buffers: *const u32) -> ();
+    glBindBuffersRange = "glBindBuffersRange"(target: u32, first: u32, count: i32, buffers: *const u32, offsets: *const isize, sizes: *const isize) -> ();
+    glBindImageTextures = "glBindImageTextures"(first: u32, count: i32, textures: *const u32) -> ();
+    glBindSamplers = "glBindSamplers"(first: u32, count: i32, samplers: *const u32) -> ();
+    glBindTextures = "glBindTextures"(first: u32, count: i32, textures: *const u32) -> ();
+    glBindVertexBuffers = "glBindVertexBuffers"(first: u32, count: i32, buffers: *const u32, offsets: *const isize, strides: *const i32) -> ();
+    glBlendBarrierKHR = "glBlendBarrierKHR"() -> ();
+    glBlitNamedFramebuffer = "glBlitNamedFramebuffer"(readFramebuffer: u32, drawFramebuffer: u32, srcX0: i32, srcY0: i32, srcX1: i32, srcY1: i32, dstX0: i32, dstY0: i32, dstX1: i32, dstY1: i32, mask: u32, filter: u32) -> ();
+    glCheckNamedFramebufferStatus = "glCheckNamedFramebufferStatus"(framebuffer: u32, target: u32) -> u32;
+    glClearNamedBufferData = "glClearNamedBufferData"(buffer: u32, internalformat: u32, format: u32, type_: u32, data: *const c_void) -> ();
+    glClearNamedBufferSubData = "glClearNamedBufferSubData"(buffer: u32, internalformat: u32, offset: isize, size: isize, format: u32, type_: u32, data: *const c_void) -> ();
+    glClearNamedFramebufferfi = "glClearNamedFramebufferfi"(framebuffer: u32, buffer: u32, drawbuffer: i32, depth: f32, stencil: i32) -> ();
+    glClearNamedFramebufferfv = "glClearNamedFramebufferfv"(framebuffer: u32, buffer: u32, drawbuffer: i32, value: *const f32) -> ();
+    glClearNamedFramebufferiv = "glClearNamedFramebufferiv"(framebuffer: u32, buffer: u32, drawbuffer: i32, value: *const i32) -> ();
+    glClearNamedFramebufferuiv = "glClearNamedFramebufferuiv"(framebuffer: u32, buffer: u32, drawbuffer: i32, value: *const u32) -> ();
+    glColorP3ui = "glColorP3ui"(type_: u32, color: u32) -> ();
+    glColorP3uiv = "glColorP3uiv"(type_: u32, color: *const u32) -> ();
+    glColorP4ui = "glColorP4ui"(type_: u32, color: u32) -> ();
+    glColorP4uiv = "glColorP4uiv"(type_: u32, color: *const u32) -> ();
+    glCompressedTextureSubImage1D = "glCompressedTextureSubImage1D"(texture: u32, level: i32, xoffset: i32, width: i32, format: u32, imageSize: i32, data: *const c_void) -> ();
+    glCompressedTextureSubImage2D = "glCompressedTextureSubImage2D"(texture: u32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: u32, imageSize: i32, data: *const c_void) -> ();
+    glCompressedTextureSubImage3D = "glCompressedTextureSubImage3D"(texture: u32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, format: u32, imageSize: i32, data: *const c_void) -> ();
+    glCopyNamedBufferSubData = "glCopyNamedBufferSubData"(readBuffer: u32, writeBuffer: u32, readOffset: isize, writeOffset: isize, size: isize) -> ();
+    glCopyTextureSubImage1D = "glCopyTextureSubImage1D"(texture: u32, level: i32, xoffset: i32, x: i32, y: i32, width: i32) -> ();
+    glCopyTextureSubImage2D = "glCopyTextureSubImage2D"(texture: u32, level: i32, xoffset: i32, yoffset: i32, x: i32, y: i32, width: i32, height: i32) -> ();
+    glCopyTextureSubImage3D = "glCopyTextureSubImage3D"(texture: u32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, x: i32, y: i32, width: i32, height: i32) -> ();
+    glCreateQueries = "glCreateQueries"(target: u32, n: i32, ids: *mut u32) -> ();
+    glCreateShaderProgramv = "glCreateShaderProgramv"(type_: u32, count: i32, strings: *const *const u8) -> u32;
+    glCreateTransformFeedbacks = "glCreateTransformFeedbacks"(n: i32, ids: *mut u32) -> ();
+    glDeleteProgramPipelines = "glDeleteProgramPipelines"(n: i32, pipelines: *const u32) -> ();
+    glDisableVertexArrayAttrib = "glDisableVertexArrayAttrib"(vaobj: u32, index: u32) -> ();
+    glDrawRangeElementsBaseVertex = "glDrawRangeElementsBaseVertex"(mode: u32, start: u32, end: u32, count: i32, type_: u32, indices: *const c_void, basevertex: i32) -> ();
+    glDrawRangeElementsBaseVertexEXT = "glDrawRangeElementsBaseVertexEXT"(mode: u32, start: u32, end: u32, count: i32, type_: u32, indices: *const c_void, basevertex: i32) -> ();
+    glDrawRangeElementsBaseVertexOES = "glDrawRangeElementsBaseVertexOES"(mode: u32, start: u32, end: u32, count: i32, type_: u32, indices: *const c_void, basevertex: i32) -> ();
+    glDrawTransformFeedbackStream = "glDrawTransformFeedbackStream"(mode: u32, id: u32, stream: u32) -> ();
+    glDrawTransformFeedbackStreamInstanced = "glDrawTransformFeedbackStreamInstanced"(mode: u32, id: u32, stream: u32, instancecount: i32) -> ();
+    glEnableVertexArrayAttrib = "glEnableVertexArrayAttrib"(vaobj: u32, index: u32) -> ();
+    glEndQueryIndexed = "glEndQueryIndexed"(target: u32, index: u32) -> ();
+    glFlushMappedNamedBufferRange = "glFlushMappedNamedBufferRange"(buffer: u32, offset: isize, length: isize) -> ();
+    glFramebufferParameteri = "glFramebufferParameteri"(target: u32, pname: u32, param: i32) -> ();
+    glGenProgramPipelines = "glGenProgramPipelines"(n: i32, pipelines: *mut u32) -> ();
+    glGenerateTextureMipmap = "glGenerateTextureMipmap"(texture: u32) -> ();
+    glGetActiveAtomicCounterBufferiv = "glGetActiveAtomicCounterBufferiv"(program: u32, bufferIndex: u32, pname: u32, params: *mut i32) -> ();
+    glGetActiveSubroutineName = "glGetActiveSubroutineName"(program: u32, shadertype: u32, index: u32, bufSize: i32, length: *mut i32, name: *mut u8) -> ();
+    glGetActiveSubroutineUniformName = "glGetActiveSubroutineUniformName"(program: u32, shadertype: u32, index: u32, bufSize: i32, length: *mut i32, name: *mut u8) -> ();
+    glGetActiveSubroutineUniformiv = "glGetActiveSubroutineUniformiv"(program: u32, shadertype: u32, index: u32, pname: u32, values: *mut i32) -> ();
+    glGetCompressedTextureImage = "glGetCompressedTextureImage"(texture: u32, level: i32, bufSize: i32, pixels: *mut c_void) -> ();
+    glGetCompressedTextureSubImage = "glGetCompressedTextureSubImage"(texture: u32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, bufSize: i32, pixels: *mut c_void) -> ();
+    glGetDoubleIndexedvEXT = "glGetDoubleIndexedvEXT"(target: u32, index: u32, data: *mut f64) -> ();
+    glGetDoublei_v = "glGetDoublei_v"(target: u32, index: u32, data: *mut f64) -> ();
+    glGetDoublei_vEXT = "glGetDoublei_vEXT"(pname: u32, index: u32, params: *mut f64) -> ();
+    glGetFloatIndexedvEXT = "glGetFloatIndexedvEXT"(target: u32, index: u32, data: *mut f32) -> ();
+    glGetFloati_v = "glGetFloati_v"(target: u32, index: u32, data: *mut f32) -> ();
+    glGetFloati_vEXT = "glGetFloati_vEXT"(pname: u32, index: u32, params: *mut f32) -> ();
+    glGetFloati_vNV = "glGetFloati_vNV"(target: u32, index: u32, data: *mut f32) -> ();
+    glGetFloati_vOES = "glGetFloati_vOES"(target: u32, index: u32, data: *mut f32) -> ();
+    glGetFramebufferParameteriv = "glGetFramebufferParameteriv"(target: u32, pname: u32, params: *mut i32) -> ();
+    glGetInternalformati64v = "glGetInternalformati64v"(target: u32, internalformat: u32, pname: u32, count: i32, params: *mut i64) -> ();
+    glGetNamedBufferParameteri64v = "glGetNamedBufferParameteri64v"(buffer: u32, pname: u32, params: *mut i64) -> ();
+    glGetNamedBufferParameteriv = "glGetNamedBufferParameteriv"(buffer: u32, pname: u32, params: *mut i32) -> ();
+    glGetNamedBufferPointerv = "glGetNamedBufferPointerv"(buffer: u32, pname: u32, params: *mut *mut c_void) -> ();
+    glGetNamedBufferSubData = "glGetNamedBufferSubData"(buffer: u32, offset: isize, size: isize, data: *mut c_void) -> ();
+    glGetNamedFramebufferAttachmentParameteriv = "glGetNamedFramebufferAttachmentParameteriv"(framebuffer: u32, attachment: u32, pname: u32, params: *mut i32) -> ();
+    glGetNamedFramebufferParameteriv = "glGetNamedFramebufferParameteriv"(framebuffer: u32, pname: u32, param: *mut i32) -> ();
+    glGetNamedRenderbufferParameteriv = "glGetNamedRenderbufferParameteriv"(renderbuffer: u32, pname: u32, params: *mut i32) -> ();
+    glGetObjectLabel = "glGetObjectLabel"(identifier: u32, name: u32, bufSize: i32, length: *mut i32, label: *mut u8) -> ();
+    glGetObjectLabelKHR = "glGetObjectLabelKHR"(identifier: u32, name: u32, bufSize: i32, length: *mut i32, label: *mut u8) -> ();
+    glGetObjectPtrLabel = "glGetObjectPtrLabel"(ptr: *const c_void, bufSize: i32, length: *mut i32, label: *mut u8) -> ();
+    glGetObjectPtrLabelKHR = "glGetObjectPtrLabelKHR"(ptr: *const c_void, bufSize: i32, length: *mut i32, label: *mut u8) -> ();
+    glGetProgramPipelineInfoLog = "glGetProgramPipelineInfoLog"(pipeline: u32, bufSize: i32, length: *mut i32, infoLog: *mut u8) -> ();
+    glGetProgramPipelineiv = "glGetProgramPipelineiv"(pipeline: u32, pname: u32, params: *mut i32) -> ();
+    glGetProgramResourceLocation = "glGetProgramResourceLocation"(program: u32, programInterface: u32, name: *const u8) -> i32;
+    glGetProgramResourceLocationIndex = "glGetProgramResourceLocationIndex"(program: u32, programInterface: u32, name: *const u8) -> i32;
+    glGetProgramStageiv = "glGetProgramStageiv"(program: u32, shadertype: u32, pname: u32, values: *mut i32) -> ();
+    glGetQueryBufferObjecti64v = "glGetQueryBufferObjecti64v"(id: u32, buffer: u32, pname: u32, offset: isize) -> ();
+    glGetQueryBufferObjectiv = "glGetQueryBufferObjectiv"(id: u32, buffer: u32, pname: u32, offset: isize) -> ();
+    glGetQueryBufferObjectui64v = "glGetQueryBufferObjectui64v"(id: u32, buffer: u32, pname: u32, offset: isize) -> ();
+    glGetQueryBufferObjectuiv = "glGetQueryBufferObjectuiv"(id: u32, buffer: u32, pname: u32, offset: isize) -> ();
+    glGetQueryIndexediv = "glGetQueryIndexediv"(target: u32, index: u32, pname: u32, params: *mut i32) -> ();
+    glGetSubroutineIndex = "glGetSubroutineIndex"(program: u32, shadertype: u32, name: *const u8) -> u32;
+    glGetSubroutineUniformLocation = "glGetSubroutineUniformLocation"(program: u32, shadertype: u32, name: *const u8) -> i32;
+    glGetTextureImage = "glGetTextureImage"(texture: u32, level: i32, format: u32, type_: u32, bufSize: i32, pixels: *mut c_void) -> ();
+    glGetTextureLevelParameterfv = "glGetTextureLevelParameterfv"(texture: u32, level: i32, pname: u32, params: *mut f32) -> ();
+    glGetTextureLevelParameteriv = "glGetTextureLevelParameteriv"(texture: u32, level: i32, pname: u32, params: *mut i32) -> ();
+    glGetTextureParameterIiv = "glGetTextureParameterIiv"(texture: u32, pname: u32, params: *mut i32) -> ();
+    glGetTextureParameterIuiv = "glGetTextureParameterIuiv"(texture: u32, pname: u32, params: *mut u32) -> ();
+    glGetTextureParameterfv = "glGetTextureParameterfv"(texture: u32, pname: u32, params: *mut f32) -> ();
+    glGetTextureParameteriv = "glGetTextureParameteriv"(texture: u32, pname: u32, params: *mut i32) -> ();
+    glGetTextureSubImage = "glGetTextureSubImage"(texture: u32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, format: u32, type_: u32, bufSize: i32, pixels: *mut c_void) -> ();
+    glGetTransformFeedbacki64_v = "glGetTransformFeedbacki64_v"(xfb: u32, pname: u32, index: u32, param: *mut i64) -> ();
+    glGetTransformFeedbacki_v = "glGetTransformFeedbacki_v"(xfb: u32, pname: u32, index: u32, param: *mut i32) -> ();
+    glGetTransformFeedbackiv = "glGetTransformFeedbackiv"(xfb: u32, pname: u32, param: *mut i32) -> ();
+    glGetUniformSubroutineuiv = "glGetUniformSubroutineuiv"(shadertype: u32, location: i32, params: *mut u32) -> ();
+    glGetUniformdv = "glGetUniformdv"(program: u32, location: i32, params: *mut f64) -> ();
+    glGetVertexArrayIndexed64iv = "glGetVertexArrayIndexed64iv"(vaobj: u32, index: u32, pname: u32, param: *mut i64) -> ();
+    glGetVertexArrayIndexediv = "glGetVertexArrayIndexediv"(vaobj: u32, index: u32, pname: u32, param: *mut i32) -> ();
+    glGetVertexArrayiv = "glGetVertexArrayiv"(vaobj: u32, pname: u32, param: *mut i32) -> ();
+    glGetVertexAttribLdv = "glGetVertexAttribLdv"(index: u32, pname: u32, params: *mut f64) -> ();
+    glGetVertexAttribLdvEXT = "glGetVertexAttribLdvEXT"(index: u32, pname: u32, params: *mut f64) -> ();
+    glGetnColorTable = "glGetnColorTable"(target: u32, format: u32, type_: u32, bufSize: i32, table: *mut c_void) -> ();
+    glGetnCompressedTexImage = "glGetnCompressedTexImage"(target: u32, lod: i32, bufSize: i32, pixels: *mut c_void) -> ();
+    glGetnConvolutionFilter = "glGetnConvolutionFilter"(target: u32, format: u32, type_: u32, bufSize: i32, image: *mut c_void) -> ();
+    glGetnHistogram = "glGetnHistogram"(target: u32, reset: u8, format: u32, type_: u32, bufSize: i32, values: *mut c_void) -> ();
+    glGetnMapdv = "glGetnMapdv"(target: u32, query: u32, bufSize: i32, v: *mut f64) -> ();
+    glGetnMapfv = "glGetnMapfv"(target: u32, query: u32, bufSize: i32, v: *mut f32) -> ();
+    glGetnMapiv = "glGetnMapiv"(target: u32, query: u32, bufSize: i32, v: *mut i32) -> ();
+    glGetnMinmax = "glGetnMinmax"(target: u32, reset: u8, format: u32, type_: u32, bufSize: i32, values: *mut c_void) -> ();
+    glGetnPixelMapfv = "glGetnPixelMapfv"(map: u32, bufSize: i32, values: *mut f32) -> ();
+    glGetnPixelMapuiv = "glGetnPixelMapuiv"(map: u32, bufSize: i32, values: *mut u32) -> ();
+    glGetnPixelMapusv = "glGetnPixelMapusv"(map: u32, bufSize: i32, values: *mut u16) -> ();
+    glGetnPolygonStipple = "glGetnPolygonStipple"(bufSize: i32, pattern: *mut u8) -> ();
+    glGetnSeparableFilter = "glGetnSeparableFilter"(target: u32, format: u32, type_: u32, rowBufSize: i32, row: *mut c_void, columnBufSize: i32, column: *mut c_void, span: *mut c_void) -> ();
+    glGetnTexImage = "glGetnTexImage"(target: u32, level: i32, format: u32, type_: u32, bufSize: i32, pixels: *mut c_void) -> ();
+    glGetnUniformdv = "glGetnUniformdv"(program: u32, location: i32, bufSize: i32, params: *mut f64) -> ();
+    glGetnUniformfv = "glGetnUniformfv"(program: u32, location: i32, bufSize: i32, params: *mut f32) -> ();
+    glGetnUniformfvEXT = "glGetnUniformfvEXT"(program: u32, location: i32, bufSize: i32, params: *mut f32) -> ();
+    glGetnUniformfvKHR = "glGetnUniformfvKHR"(program: u32, location: i32, bufSize: i32, params: *mut f32) -> ();
+    glGetnUniformiv = "glGetnUniformiv"(program: u32, location: i32, bufSize: i32, params: *mut i32) -> ();
+    glGetnUniformivEXT = "glGetnUniformivEXT"(program: u32, location: i32, bufSize: i32, params: *mut i32) -> ();
+    glGetnUniformivKHR = "glGetnUniformivKHR"(program: u32, location: i32, bufSize: i32, params: *mut i32) -> ();
+    glGetnUniformuiv = "glGetnUniformuiv"(program: u32, location: i32, bufSize: i32, params: *mut u32) -> ();
+    glGetnUniformuivKHR = "glGetnUniformuivKHR"(program: u32, location: i32, bufSize: i32, params: *mut u32) -> ();
+    glInvalidateBufferData = "glInvalidateBufferData"(buffer: u32) -> ();
+    glInvalidateBufferSubData = "glInvalidateBufferSubData"(buffer: u32, offset: isize, length: isize) -> ();
+    glInvalidateNamedFramebufferData = "glInvalidateNamedFramebufferData"(framebuffer: u32, numAttachments: i32, attachments: *const u32) -> ();
+    glInvalidateNamedFramebufferSubData = "glInvalidateNamedFramebufferSubData"(framebuffer: u32, numAttachments: i32, attachments: *const u32, x: i32, y: i32, width: i32, height: i32) -> ();
+    glInvalidateTexImage = "glInvalidateTexImage"(texture: u32, level: i32) -> ();
+    glInvalidateTexSubImage = "glInvalidateTexSubImage"(texture: u32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32) -> ();
+    glIsProgramPipeline = "glIsProgramPipeline"(pipeline: u32) -> u8;
+    glIsTransformFeedback = "glIsTransformFeedback"(id: u32) -> u8;
+    glIsTransformFeedbackNV = "glIsTransformFeedbackNV"(id: u32) -> u8;
+    glMapNamedBuffer = "glMapNamedBuffer"(buffer: u32, access: u32) -> *mut c_void;
+    glMapNamedBufferRange = "glMapNamedBufferRange"(buffer: u32, offset: isize, length: isize, access: u32) -> *mut c_void;
+    glMemoryBarrierByRegion = "glMemoryBarrierByRegion"(barriers: u32) -> ();
+    glMultiDrawArraysIndirectCount = "glMultiDrawArraysIndirectCount"(mode: u32, indirect: *const c_void, drawcount: isize, maxdrawcount: i32, stride: i32) -> ();
+    glMultiDrawElementsIndirectCount = "glMultiDrawElementsIndirectCount"(mode: u32, type_: u32, indirect: *const c_void, drawcount: isize, maxdrawcount: i32, stride: i32) -> ();
+    glMultiTexCoordP1ui = "glMultiTexCoordP1ui"(texture: u32, type_: u32, coords: u32) -> ();
+    glMultiTexCoordP1uiv = "glMultiTexCoordP1uiv"(texture: u32, type_: u32, coords: *const u32) -> ();
+    glMultiTexCoordP2ui = "glMultiTexCoordP2ui"(texture: u32, type_: u32, coords: u32) -> ();
+    glMultiTexCoordP2uiv = "glMultiTexCoordP2uiv"(texture: u32, type_: u32, coords: *const u32) -> ();
+    glMultiTexCoordP3ui = "glMultiTexCoordP3ui"(texture: u32, type_: u32, coords: u32) -> ();
+    glMultiTexCoordP3uiv = "glMultiTexCoordP3uiv"(texture: u32, type_: u32, coords: *const u32) -> ();
+    glMultiTexCoordP4ui = "glMultiTexCoordP4ui"(texture: u32, type_: u32, coords: u32) -> ();
+    glMultiTexCoordP4uiv = "glMultiTexCoordP4uiv"(texture: u32, type_: u32, coords: *const u32) -> ();
+    glNamedFramebufferDrawBuffer = "glNamedFramebufferDrawBuffer"(framebuffer: u32, buf: u32) -> ();
+    glNamedFramebufferDrawBuffers = "glNamedFramebufferDrawBuffers"(framebuffer: u32, n: i32, bufs: *const u32) -> ();
+    glNamedFramebufferParameteri = "glNamedFramebufferParameteri"(framebuffer: u32, pname: u32, param: i32) -> ();
+    glNamedFramebufferReadBuffer = "glNamedFramebufferReadBuffer"(framebuffer: u32, src: u32) -> ();
+    glNamedFramebufferRenderbuffer = "glNamedFramebufferRenderbuffer"(framebuffer: u32, attachment: u32, renderbuffertarget: u32, renderbuffer: u32) -> ();
+    glNamedFramebufferTexture = "glNamedFramebufferTexture"(framebuffer: u32, attachment: u32, texture: u32, level: i32) -> ();
+    glNamedFramebufferTextureLayer = "glNamedFramebufferTextureLayer"(framebuffer: u32, attachment: u32, texture: u32, level: i32, layer: i32) -> ();
+    glNamedRenderbufferStorage = "glNamedRenderbufferStorage"(renderbuffer: u32, internalformat: u32, width: i32, height: i32) -> ();
+    glNamedRenderbufferStorageMultisample = "glNamedRenderbufferStorageMultisample"(renderbuffer: u32, samples: i32, internalformat: u32, width: i32, height: i32) -> ();
+    glNormalP3ui = "glNormalP3ui"(type_: u32, coords: u32) -> ();
+    glNormalP3uiv = "glNormalP3uiv"(type_: u32, coords: *const u32) -> ();
+    glObjectPtrLabel = "glObjectPtrLabel"(ptr: *const c_void, length: i32, label: *const u8) -> ();
+    glObjectPtrLabelKHR = "glObjectPtrLabelKHR"(ptr: *const c_void, length: i32, label: *const u8) -> ();
+    glPauseTransformFeedback = "glPauseTransformFeedback"() -> ();
+    glPauseTransformFeedbackNV = "glPauseTransformFeedbackNV"() -> ();
+    glPolygonOffsetClamp = "glPolygonOffsetClamp"(factor: f32, units: f32, clamp: f32) -> ();
+    glProgramUniform1d = "glProgramUniform1d"(program: u32, location: i32, v0: f64) -> ();
+    glProgramUniform1dv = "glProgramUniform1dv"(program: u32, location: i32, count: i32, value: *const f64) -> ();
+    glProgramUniform1f = "glProgramUniform1f"(program: u32, location: i32, v0: f32) -> ();
+    glProgramUniform1fEXT = "glProgramUniform1fEXT"(program: u32, location: i32, v0: f32) -> ();
+    glProgramUniform1fv = "glProgramUniform1fv"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform1fvEXT = "glProgramUniform1fvEXT"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform1i = "glProgramUniform1i"(program: u32, location: i32, v0: i32) -> ();
+    glProgramUniform1iEXT = "glProgramUniform1iEXT"(program: u32, location: i32, v0: i32) -> ();
+    glProgramUniform1iv = "glProgramUniform1iv"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform1ivEXT = "glProgramUniform1ivEXT"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform1ui = "glProgramUniform1ui"(program: u32, location: i32, v0: u32) -> ();
+    glProgramUniform1uiEXT = "glProgramUniform1uiEXT"(program: u32, location: i32, v0: u32) -> ();
+    glProgramUniform1uiv = "glProgramUniform1uiv"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniform1uivEXT = "glProgramUniform1uivEXT"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniform2d = "glProgramUniform2d"(program: u32, location: i32, v0: f64, v1: f64) -> ();
+    glProgramUniform2dv = "glProgramUniform2dv"(program: u32, location: i32, count: i32, value: *const f64) -> ();
+    glProgramUniform2f = "glProgramUniform2f"(program: u32, location: i32, v0: f32, v1: f32) -> ();
+    glProgramUniform2fEXT = "glProgramUniform2fEXT"(program: u32, location: i32, v0: f32, v1: f32) -> ();
+    glProgramUniform2fv = "glProgramUniform2fv"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform2fvEXT = "glProgramUniform2fvEXT"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform2i = "glProgramUniform2i"(program: u32, location: i32, v0: i32, v1: i32) -> ();
+    glProgramUniform2iEXT = "glProgramUniform2iEXT"(program: u32, location: i32, v0: i32, v1: i32) -> ();
+    glProgramUniform2iv = "glProgramUniform2iv"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform2ivEXT = "glProgramUniform2ivEXT"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform2ui = "glProgramUniform2ui"(program: u32, location: i32, v0: u32, v1: u32) -> ();
+    glProgramUniform2uiEXT = "glProgramUniform2uiEXT"(program: u32, location: i32, v0: u32, v1: u32) -> ();
+    glProgramUniform2uiv = "glProgramUniform2uiv"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniform2uivEXT = "glProgramUniform2uivEXT"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniform3d = "glProgramUniform3d"(program: u32, location: i32, v0: f64, v1: f64, v2: f64) -> ();
+    glProgramUniform3dv = "glProgramUniform3dv"(program: u32, location: i32, count: i32, value: *const f64) -> ();
+    glProgramUniform3f = "glProgramUniform3f"(program: u32, location: i32, v0: f32, v1: f32, v2: f32) -> ();
+    glProgramUniform3fEXT = "glProgramUniform3fEXT"(program: u32, location: i32, v0: f32, v1: f32, v2: f32) -> ();
+    glProgramUniform3fv = "glProgramUniform3fv"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform3fvEXT = "glProgramUniform3fvEXT"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform3i = "glProgramUniform3i"(program: u32, location: i32, v0: i32, v1: i32, v2: i32) -> ();
+    glProgramUniform3iEXT = "glProgramUniform3iEXT"(program: u32, location: i32, v0: i32, v1: i32, v2: i32) -> ();
+    glProgramUniform3iv = "glProgramUniform3iv"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform3ivEXT = "glProgramUniform3ivEXT"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform3ui = "glProgramUniform3ui"(program: u32, location: i32, v0: u32, v1: u32, v2: u32) -> ();
+    glProgramUniform3uiEXT = "glProgramUniform3uiEXT"(program: u32, location: i32, v0: u32, v1: u32, v2: u32) -> ();
+    glProgramUniform3uiv = "glProgramUniform3uiv"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniform3uivEXT = "glProgramUniform3uivEXT"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniform4d = "glProgramUniform4d"(program: u32, location: i32, v0: f64, v1: f64, v2: f64, v3: f64) -> ();
+    glProgramUniform4dv = "glProgramUniform4dv"(program: u32, location: i32, count: i32, value: *const f64) -> ();
+    glProgramUniform4f = "glProgramUniform4f"(program: u32, location: i32, v0: f32, v1: f32, v2: f32, v3: f32) -> ();
+    glProgramUniform4fEXT = "glProgramUniform4fEXT"(program: u32, location: i32, v0: f32, v1: f32, v2: f32, v3: f32) -> ();
+    glProgramUniform4fv = "glProgramUniform4fv"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform4fvEXT = "glProgramUniform4fvEXT"(program: u32, location: i32, count: i32, value: *const f32) -> ();
+    glProgramUniform4i = "glProgramUniform4i"(program: u32, location: i32, v0: i32, v1: i32, v2: i32, v3: i32) -> ();
+    glProgramUniform4iEXT = "glProgramUniform4iEXT"(program: u32, location: i32, v0: i32, v1: i32, v2: i32, v3: i32) -> ();
+    glProgramUniform4iv = "glProgramUniform4iv"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform4ivEXT = "glProgramUniform4ivEXT"(program: u32, location: i32, count: i32, value: *const i32) -> ();
+    glProgramUniform4ui = "glProgramUniform4ui"(program: u32, location: i32, v0: u32, v1: u32, v2: u32, v3: u32) -> ();
+    glProgramUniform4uiEXT = "glProgramUniform4uiEXT"(program: u32, location: i32, v0: u32, v1: u32, v2: u32, v3: u32) -> ();
+    glProgramUniform4uiv = "glProgramUniform4uiv"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniform4uivEXT = "glProgramUniform4uivEXT"(program: u32, location: i32, count: i32, value: *const u32) -> ();
+    glProgramUniformMatrix2dv = "glProgramUniformMatrix2dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix2fv = "glProgramUniformMatrix2fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix2fvEXT = "glProgramUniformMatrix2fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix2x3dv = "glProgramUniformMatrix2x3dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix2x3fv = "glProgramUniformMatrix2x3fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix2x3fvEXT = "glProgramUniformMatrix2x3fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix2x4dv = "glProgramUniformMatrix2x4dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix2x4fv = "glProgramUniformMatrix2x4fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix2x4fvEXT = "glProgramUniformMatrix2x4fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix3dv = "glProgramUniformMatrix3dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix3fv = "glProgramUniformMatrix3fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix3fvEXT = "glProgramUniformMatrix3fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix3x2dv = "glProgramUniformMatrix3x2dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix3x2fv = "glProgramUniformMatrix3x2fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix3x2fvEXT = "glProgramUniformMatrix3x2fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix3x4dv = "glProgramUniformMatrix3x4dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix3x4fv = "glProgramUniformMatrix3x4fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix3x4fvEXT = "glProgramUniformMatrix3x4fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix4dv = "glProgramUniformMatrix4dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix4fv = "glProgramUniformMatrix4fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix4fvEXT = "glProgramUniformMatrix4fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix4x2dv = "glProgramUniformMatrix4x2dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix4x2fv = "glProgramUniformMatrix4x2fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix4x2fvEXT = "glProgramUniformMatrix4x2fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix4x3dv = "glProgramUniformMatrix4x3dv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glProgramUniformMatrix4x3fv = "glProgramUniformMatrix4x3fv"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glProgramUniformMatrix4x3fvEXT = "glProgramUniformMatrix4x3fvEXT"(program: u32, location: i32, count: i32, transpose: u8, value: *const f32) -> ();
+    glResumeTransformFeedback = "glResumeTransformFeedback"() -> ();
+    glResumeTransformFeedbackNV = "glResumeTransformFeedbackNV"() -> ();
+    glSecondaryColorP3ui = "glSecondaryColorP3ui"(type_: u32, color: u32) -> ();
+    glSecondaryColorP3uiv = "glSecondaryColorP3uiv"(type_: u32, color: *const u32) -> ();
+    glSpecializeShader = "glSpecializeShader"(shader: u32, pEntryPoint: *const u8, numSpecializationConstants: u32, pConstantIndex: *const u32, pConstantValue: *const u32) -> ();
+    glTexBufferRange = "glTexBufferRange"(target: u32, internalformat: u32, buffer: u32, offset: isize, size: isize) -> ();
+    glTexBufferRangeEXT = "glTexBufferRangeEXT"(target: u32, internalformat: u32, buffer: u32, offset: isize, size: isize) -> ();
+    glTexBufferRangeOES = "glTexBufferRangeOES"(target: u32, internalformat: u32, buffer: u32, offset: isize, size: isize) -> ();
+    glTexCoordP1ui = "glTexCoordP1ui"(type_: u32, coords: u32) -> ();
+    glTexCoordP1uiv = "glTexCoordP1uiv"(type_: u32, coords: *const u32) -> ();
+    glTexCoordP2ui = "glTexCoordP2ui"(type_: u32, coords: u32) -> ();
+    glTexCoordP2uiv = "glTexCoordP2uiv"(type_: u32, coords: *const u32) -> ();
+    glTexCoordP3ui = "glTexCoordP3ui"(type_: u32, coords: u32) -> ();
+    glTexCoordP3uiv = "glTexCoordP3uiv"(type_: u32, coords: *const u32) -> ();
+    glTexCoordP4ui = "glTexCoordP4ui"(type_: u32, coords: u32) -> ();
+    glTexCoordP4uiv = "glTexCoordP4uiv"(type_: u32, coords: *const u32) -> ();
+    glTextureBuffer = "glTextureBuffer"(texture: u32, internalformat: u32, buffer: u32) -> ();
+    glTextureBufferRange = "glTextureBufferRange"(texture: u32, internalformat: u32, buffer: u32, offset: isize, size: isize) -> ();
+    glTextureParameterIiv = "glTextureParameterIiv"(texture: u32, pname: u32, params: *const i32) -> ();
+    glTextureParameterIuiv = "glTextureParameterIuiv"(texture: u32, pname: u32, params: *const u32) -> ();
+    glTextureParameterfv = "glTextureParameterfv"(texture: u32, pname: u32, param: *const f32) -> ();
+    glTextureParameteriv = "glTextureParameteriv"(texture: u32, pname: u32, param: *const i32) -> ();
+    glTextureStorage1D = "glTextureStorage1D"(texture: u32, levels: i32, internalformat: u32, width: i32) -> ();
+    glTextureStorage2DMultisample = "glTextureStorage2DMultisample"(texture: u32, samples: i32, internalformat: u32, width: i32, height: i32, fixedsamplelocations: u8) -> ();
+    glTextureStorage3D = "glTextureStorage3D"(texture: u32, levels: i32, internalformat: u32, width: i32, height: i32, depth: i32) -> ();
+    glTextureStorage3DMultisample = "glTextureStorage3DMultisample"(texture: u32, samples: i32, internalformat: u32, width: i32, height: i32, depth: i32, fixedsamplelocations: u8) -> ();
+    glTextureSubImage1D = "glTextureSubImage1D"(texture: u32, level: i32, xoffset: i32, width: i32, format: u32, type_: u32, pixels: *const c_void) -> ();
+    glTextureSubImage3D = "glTextureSubImage3D"(texture: u32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, format: u32, type_: u32, pixels: *const c_void) -> ();
+    glTextureView = "glTextureView"(texture: u32, target: u32, origtexture: u32, internalformat: u32, minlevel: u32, numlevels: u32, minlayer: u32, numlayers: u32) -> ();
+    glTextureViewEXT = "glTextureViewEXT"(texture: u32, target: u32, origtexture: u32, internalformat: u32, minlevel: u32, numlevels: u32, minlayer: u32, numlayers: u32) -> ();
+    glTextureViewOES = "glTextureViewOES"(texture: u32, target: u32, origtexture: u32, internalformat: u32, minlevel: u32, numlevels: u32, minlayer: u32, numlayers: u32) -> ();
+    glTransformFeedbackBufferBase = "glTransformFeedbackBufferBase"(xfb: u32, index: u32, buffer: u32) -> ();
+    glTransformFeedbackBufferRange = "glTransformFeedbackBufferRange"(xfb: u32, index: u32, buffer: u32, offset: isize, size: isize) -> ();
+    glUniform1d = "glUniform1d"(location: i32, x: f64) -> ();
+    glUniform1dv = "glUniform1dv"(location: i32, count: i32, value: *const f64) -> ();
+    glUniform2d = "glUniform2d"(location: i32, x: f64, y: f64) -> ();
+    glUniform2dv = "glUniform2dv"(location: i32, count: i32, value: *const f64) -> ();
+    glUniform3d = "glUniform3d"(location: i32, x: f64, y: f64, z: f64) -> ();
+    glUniform3dv = "glUniform3dv"(location: i32, count: i32, value: *const f64) -> ();
+    glUniform4d = "glUniform4d"(location: i32, x: f64, y: f64, z: f64, w: f64) -> ();
+    glUniform4dv = "glUniform4dv"(location: i32, count: i32, value: *const f64) -> ();
+    glUniformMatrix2dv = "glUniformMatrix2dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix2x3dv = "glUniformMatrix2x3dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix2x4dv = "glUniformMatrix2x4dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix3dv = "glUniformMatrix3dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix3x2dv = "glUniformMatrix3x2dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix3x4dv = "glUniformMatrix3x4dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix4dv = "glUniformMatrix4dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix4x2dv = "glUniformMatrix4x2dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformMatrix4x3dv = "glUniformMatrix4x3dv"(location: i32, count: i32, transpose: u8, value: *const f64) -> ();
+    glUniformSubroutinesuiv = "glUniformSubroutinesuiv"(shadertype: u32, count: i32, indices: *const u32) -> ();
+    glUnmapNamedBuffer = "glUnmapNamedBuffer"(buffer: u32) -> u8;
+    glUseProgramStages = "glUseProgramStages"(pipeline: u32, stages: u32, program: u32) -> ();
+    glValidateProgramPipeline = "glValidateProgramPipeline"(pipeline: u32) -> ();
+    glVertexArrayAttribBinding = "glVertexArrayAttribBinding"(vaobj: u32, attribindex: u32, bindingindex: u32) -> ();
+    glVertexArrayAttribFormat = "glVertexArrayAttribFormat"(vaobj: u32, attribindex: u32, size: i32, type_: u32, normalized: u8, relativeoffset: u32) -> ();
+    glVertexArrayAttribIFormat = "glVertexArrayAttribIFormat"(vaobj: u32, attribindex: u32, size: i32, type_: u32, relativeoffset: u32) -> ();
+    glVertexArrayAttribLFormat = "glVertexArrayAttribLFormat"(vaobj: u32, attribindex: u32, size: i32, type_: u32, relativeoffset: u32) -> ();
+    glVertexArrayBindingDivisor = "glVertexArrayBindingDivisor"(vaobj: u32, bindingindex: u32, divisor: u32) -> ();
+    glVertexArrayElementBuffer = "glVertexArrayElementBuffer"(vaobj: u32, buffer: u32) -> ();
+    glVertexArrayVertexBuffer = "glVertexArrayVertexBuffer"(vaobj: u32, bindingindex: u32, buffer: u32, offset: isize, stride: i32) -> ();
+    glVertexArrayVertexBuffers = "glVertexArrayVertexBuffers"(vaobj: u32, first: u32, count: i32, buffers: *const u32, offsets: *const isize, strides: *const i32) -> ();
+    glVertexAttrib1d = "glVertexAttrib1d"(index: u32, x: f64) -> ();
+    glVertexAttrib1dARB = "glVertexAttrib1dARB"(index: u32, x: f64) -> ();
+    glVertexAttrib1dNV = "glVertexAttrib1dNV"(index: u32, x: f64) -> ();
+    glVertexAttrib1dv = "glVertexAttrib1dv"(index: u32, v: *const f64) -> ();
+    glVertexAttrib1dvARB = "glVertexAttrib1dvARB"(index: u32, v: *const f64) -> ();
+    glVertexAttrib1dvNV = "glVertexAttrib1dvNV"(index: u32, v: *const f64) -> ();
+    glVertexAttrib1s = "glVertexAttrib1s"(index: u32, x: i16) -> ();
+    glVertexAttrib1sARB = "glVertexAttrib1sARB"(index: u32, x: i16) -> ();
+    glVertexAttrib1sNV = "glVertexAttrib1sNV"(index: u32, x: i16) -> ();
+    glVertexAttrib1sv = "glVertexAttrib1sv"(index: u32, v: *const i16) -> ();
+    glVertexAttrib1svARB = "glVertexAttrib1svARB"(index: u32, v: *const i16) -> ();
+    glVertexAttrib1svNV = "glVertexAttrib1svNV"(index: u32, v: *const i16) -> ();
+    glVertexAttrib2d = "glVertexAttrib2d"(index: u32, x: f64, y: f64) -> ();
+    glVertexAttrib2dARB = "glVertexAttrib2dARB"(index: u32, x: f64, y: f64) -> ();
+    glVertexAttrib2dNV = "glVertexAttrib2dNV"(index: u32, x: f64, y: f64) -> ();
+    glVertexAttrib2dv = "glVertexAttrib2dv"(index: u32, v: *const f64) -> ();
+    glVertexAttrib2dvARB = "glVertexAttrib2dvARB"(index: u32, v: *const f64) -> ();
+    glVertexAttrib2dvNV = "glVertexAttrib2dvNV"(index: u32, v: *const f64) -> ();
+    glVertexAttrib2s = "glVertexAttrib2s"(index: u32, x: i16, y: i16) -> ();
+    glVertexAttrib2sARB = "glVertexAttrib2sARB"(index: u32, x: i16, y: i16) -> ();
+    glVertexAttrib2sNV = "glVertexAttrib2sNV"(index: u32, x: i16, y: i16) -> ();
+    glVertexAttrib2sv = "glVertexAttrib2sv"(index: u32, v: *const i16) -> ();
+    glVertexAttrib2svARB = "glVertexAttrib2svARB"(index: u32, v: *const i16) -> ();
+    glVertexAttrib2svNV = "glVertexAttrib2svNV"(index: u32, v: *const i16) -> ();
+    glVertexAttrib3d = "glVertexAttrib3d"(index: u32, x: f64, y: f64, z: f64) -> ();
+    glVertexAttrib3dARB = "glVertexAttrib3dARB"(index: u32, x: f64, y: f64, z: f64) -> ();
+    glVertexAttrib3dNV = "glVertexAttrib3dNV"(index: u32, x: f64, y: f64, z: f64) -> ();
+    glVertexAttrib3dv = "glVertexAttrib3dv"(index: u32, v: *const f64) -> ();
+    glVertexAttrib3dvARB = "glVertexAttrib3dvARB"(index: u32, v: *const f64) -> ();
+    glVertexAttrib3dvNV = "glVertexAttrib3dvNV"(index: u32, v: *const f64) -> ();
+    glVertexAttrib3s = "glVertexAttrib3s"(index: u32, x: i16, y: i16, z: i16) -> ();
+    glVertexAttrib3sARB = "glVertexAttrib3sARB"(index: u32, x: i16, y: i16, z: i16) -> ();
+    glVertexAttrib3sNV = "glVertexAttrib3sNV"(index: u32, x: i16, y: i16, z: i16) -> ();
+    glVertexAttrib3sv = "glVertexAttrib3sv"(index: u32, v: *const i16) -> ();
+    glVertexAttrib3svARB = "glVertexAttrib3svARB"(index: u32, v: *const i16) -> ();
+    glVertexAttrib3svNV = "glVertexAttrib3svNV"(index: u32, v: *const i16) -> ();
+    glVertexAttrib4Nbv = "glVertexAttrib4Nbv"(index: u32, v: *const i8) -> ();
+    glVertexAttrib4NbvARB = "glVertexAttrib4NbvARB"(index: u32, v: *const i8) -> ();
+    glVertexAttrib4Niv = "glVertexAttrib4Niv"(index: u32, v: *const i32) -> ();
+    glVertexAttrib4NivARB = "glVertexAttrib4NivARB"(index: u32, v: *const i32) -> ();
+    glVertexAttrib4Nsv = "glVertexAttrib4Nsv"(index: u32, v: *const i16) -> ();
+    glVertexAttrib4NsvARB = "glVertexAttrib4NsvARB"(index: u32, v: *const i16) -> ();
+    glVertexAttrib4Nub = "glVertexAttrib4Nub"(index: u32, x: u8, y: u8, z: u8, w: u8) -> ();
+    glVertexAttrib4NubARB = "glVertexAttrib4NubARB"(index: u32, x: u8, y: u8, z: u8, w: u8) -> ();
+    glVertexAttrib4Nubv = "glVertexAttrib4Nubv"(index: u32, v: *const u8) -> ();
+    glVertexAttrib4NubvARB = "glVertexAttrib4NubvARB"(index: u32, v: *const u8) -> ();
+    glVertexAttrib4Nuiv = "glVertexAttrib4Nuiv"(index: u32, v: *const u32) -> ();
+    glVertexAttrib4NuivARB = "glVertexAttrib4NuivARB"(index: u32, v: *const u32) -> ();
+    glVertexAttrib4Nusv = "glVertexAttrib4Nusv"(index: u32, v: *const u16) -> ();
+    glVertexAttrib4NusvARB = "glVertexAttrib4NusvARB"(index: u32, v: *const u16) -> ();
+    glVertexAttrib4bv = "glVertexAttrib4bv"(index: u32, v: *const i8) -> ();
+    glVertexAttrib4bvARB = "glVertexAttrib4bvARB"(index: u32, v: *const i8) -> ();
+    glVertexAttrib4d = "glVertexAttrib4d"(index: u32, x: f64, y: f64, z: f64, w: f64) -> ();
+    glVertexAttrib4dARB = "glVertexAttrib4dARB"(index: u32, x: f64, y: f64, z: f64, w: f64) -> ();
+    glVertexAttrib4dNV = "glVertexAttrib4dNV"(index: u32, x: f64, y: f64, z: f64, w: f64) -> ();
+    glVertexAttrib4dv = "glVertexAttrib4dv"(index: u32, v: *const f64) -> ();
+    glVertexAttrib4dvARB = "glVertexAttrib4dvARB"(index: u32, v: *const f64) -> ();
+    glVertexAttrib4dvNV = "glVertexAttrib4dvNV"(index: u32, v: *const f64) -> ();
+    glVertexAttrib4iv = "glVertexAttrib4iv"(index: u32, v: *const i32) -> ();
+    glVertexAttrib4ivARB = "glVertexAttrib4ivARB"(index: u32, v: *const i32) -> ();
+    glVertexAttrib4s = "glVertexAttrib4s"(index: u32, x: i16, y: i16, z: i16, w: i16) -> ();
+    glVertexAttrib4sARB = "glVertexAttrib4sARB"(index: u32, x: i16, y: i16, z: i16, w: i16) -> ();
+    glVertexAttrib4sNV = "glVertexAttrib4sNV"(index: u32, x: i16, y: i16, z: i16, w: i16) -> ();
+    glVertexAttrib4sv = "glVertexAttrib4sv"(index: u32, v: *const i16) -> ();
+    glVertexAttrib4svARB = "glVertexAttrib4svARB"(index: u32, v: *const i16) -> ();
+    glVertexAttrib4svNV = "glVertexAttrib4svNV"(index: u32, v: *const i16) -> ();
+    glVertexAttrib4ubNV = "glVertexAttrib4ubNV"(index: u32, x: u8, y: u8, z: u8, w: u8) -> ();
+    glVertexAttrib4ubv = "glVertexAttrib4ubv"(index: u32, v: *const u8) -> ();
+    glVertexAttrib4ubvARB = "glVertexAttrib4ubvARB"(index: u32, v: *const u8) -> ();
+    glVertexAttrib4ubvNV = "glVertexAttrib4ubvNV"(index: u32, v: *const u8) -> ();
+    glVertexAttrib4uiv = "glVertexAttrib4uiv"(index: u32, v: *const u32) -> ();
+    glVertexAttrib4uivARB = "glVertexAttrib4uivARB"(index: u32, v: *const u32) -> ();
+    glVertexAttrib4usv = "glVertexAttrib4usv"(index: u32, v: *const u16) -> ();
+    glVertexAttrib4usvARB = "glVertexAttrib4usvARB"(index: u32, v: *const u16) -> ();
+    glVertexAttribI1i = "glVertexAttribI1i"(index: u32, x: i32) -> ();
+    glVertexAttribI1iEXT = "glVertexAttribI1iEXT"(index: u32, x: i32) -> ();
+    glVertexAttribI1iv = "glVertexAttribI1iv"(index: u32, v: *const i32) -> ();
+    glVertexAttribI1ivEXT = "glVertexAttribI1ivEXT"(index: u32, v: *const i32) -> ();
+    glVertexAttribI1ui = "glVertexAttribI1ui"(index: u32, x: u32) -> ();
+    glVertexAttribI1uiEXT = "glVertexAttribI1uiEXT"(index: u32, x: u32) -> ();
+    glVertexAttribI1uiv = "glVertexAttribI1uiv"(index: u32, v: *const u32) -> ();
+    glVertexAttribI1uivEXT = "glVertexAttribI1uivEXT"(index: u32, v: *const u32) -> ();
+    glVertexAttribI2i = "glVertexAttribI2i"(index: u32, x: i32, y: i32) -> ();
+    glVertexAttribI2iEXT = "glVertexAttribI2iEXT"(index: u32, x: i32, y: i32) -> ();
+    glVertexAttribI2iv = "glVertexAttribI2iv"(index: u32, v: *const i32) -> ();
+    glVertexAttribI2ivEXT = "glVertexAttribI2ivEXT"(index: u32, v: *const i32) -> ();
+    glVertexAttribI2ui = "glVertexAttribI2ui"(index: u32, x: u32, y: u32) -> ();
+    glVertexAttribI2uiEXT = "glVertexAttribI2uiEXT"(index: u32, x: u32, y: u32) -> ();
+    glVertexAttribI2uiv = "glVertexAttribI2uiv"(index: u32, v: *const u32) -> ();
+    glVertexAttribI2uivEXT = "glVertexAttribI2uivEXT"(index: u32, v: *const u32) -> ();
+    glVertexAttribI3i = "glVertexAttribI3i"(index: u32, x: i32, y: i32, z: i32) -> ();
+    glVertexAttribI3iEXT = "glVertexAttribI3iEXT"(index: u32, x: i32, y: i32, z: i32) -> ();
+    glVertexAttribI3iv = "glVertexAttribI3iv"(index: u32, v: *const i32) -> ();
+    glVertexAttribI3ivEXT = "glVertexAttribI3ivEXT"(index: u32, v: *const i32) -> ();
+    glVertexAttribI3ui = "glVertexAttribI3ui"(index: u32, x: u32, y: u32, z: u32) -> ();
+    glVertexAttribI3uiEXT = "glVertexAttribI3uiEXT"(index: u32, x: u32, y: u32, z: u32) -> ();
+    glVertexAttribI3uiv = "glVertexAttribI3uiv"(index: u32, v: *const u32) -> ();
+    glVertexAttribI3uivEXT = "glVertexAttribI3uivEXT"(index: u32, v: *const u32) -> ();
+    glVertexAttribI4bv = "glVertexAttribI4bv"(index: u32, v: *const i8) -> ();
+    glVertexAttribI4bvEXT = "glVertexAttribI4bvEXT"(index: u32, v: *const i8) -> ();
+    glVertexAttribI4i = "glVertexAttribI4i"(index: u32, x: i32, y: i32, z: i32, w: i32) -> ();
+    glVertexAttribI4iEXT = "glVertexAttribI4iEXT"(index: u32, x: i32, y: i32, z: i32, w: i32) -> ();
+    glVertexAttribI4iv = "glVertexAttribI4iv"(index: u32, v: *const i32) -> ();
+    glVertexAttribI4ivEXT = "glVertexAttribI4ivEXT"(index: u32, v: *const i32) -> ();
+    glVertexAttribI4sv = "glVertexAttribI4sv"(index: u32, v: *const i16) -> ();
+    glVertexAttribI4svEXT = "glVertexAttribI4svEXT"(index: u32, v: *const i16) -> ();
+    glVertexAttribI4ubv = "glVertexAttribI4ubv"(index: u32, v: *const u8) -> ();
+    glVertexAttribI4ubvEXT = "glVertexAttribI4ubvEXT"(index: u32, v: *const u8) -> ();
+    glVertexAttribI4ui = "glVertexAttribI4ui"(index: u32, x: u32, y: u32, z: u32, w: u32) -> ();
+    glVertexAttribI4uiEXT = "glVertexAttribI4uiEXT"(index: u32, x: u32, y: u32, z: u32, w: u32) -> ();
+    glVertexAttribI4uiv = "glVertexAttribI4uiv"(index: u32, v: *const u32) -> ();
+    glVertexAttribI4uivEXT = "glVertexAttribI4uivEXT"(index: u32, v: *const u32) -> ();
+    glVertexAttribI4usv = "glVertexAttribI4usv"(index: u32, v: *const u16) -> ();
+    glVertexAttribI4usvEXT = "glVertexAttribI4usvEXT"(index: u32, v: *const u16) -> ();
+    glVertexAttribL1d = "glVertexAttribL1d"(index: u32, x: f64) -> ();
+    glVertexAttribL1dEXT = "glVertexAttribL1dEXT"(index: u32, x: f64) -> ();
+    glVertexAttribL1dv = "glVertexAttribL1dv"(index: u32, v: *const f64) -> ();
+    glVertexAttribL1dvEXT = "glVertexAttribL1dvEXT"(index: u32, v: *const f64) -> ();
+    glVertexAttribL2d = "glVertexAttribL2d"(index: u32, x: f64, y: f64) -> ();
+    glVertexAttribL2dEXT = "glVertexAttribL2dEXT"(index: u32, x: f64, y: f64) -> ();
+    glVertexAttribL2dv = "glVertexAttribL2dv"(index: u32, v: *const f64) -> ();
+    glVertexAttribL2dvEXT = "glVertexAttribL2dvEXT"(index: u32, v: *const f64) -> ();
+    glVertexAttribL3d = "glVertexAttribL3d"(index: u32, x: f64, y: f64, z: f64) -> ();
+    glVertexAttribL3dEXT = "glVertexAttribL3dEXT"(index: u32, x: f64, y: f64, z: f64) -> ();
+    glVertexAttribL3dv = "glVertexAttribL3dv"(index: u32, v: *const f64) -> ();
+    glVertexAttribL3dvEXT = "glVertexAttribL3dvEXT"(index: u32, v: *const f64) -> ();
+    glVertexAttribL4d = "glVertexAttribL4d"(index: u32, x: f64, y: f64, z: f64, w: f64) -> ();
+    glVertexAttribL4dEXT = "glVertexAttribL4dEXT"(index: u32, x: f64, y: f64, z: f64, w: f64) -> ();
+    glVertexAttribL4dv = "glVertexAttribL4dv"(index: u32, v: *const f64) -> ();
+    glVertexAttribL4dvEXT = "glVertexAttribL4dvEXT"(index: u32, v: *const f64) -> ();
+    glVertexAttribLFormat = "glVertexAttribLFormat"(attribindex: u32, size: i32, type_: u32, relativeoffset: u32) -> ();
+    glVertexAttribLPointer = "glVertexAttribLPointer"(index: u32, size: i32, type_: u32, stride: i32, pointer: *const c_void) -> ();
+    glVertexAttribLPointerEXT = "glVertexAttribLPointerEXT"(index: u32, size: i32, type_: u32, stride: i32, pointer: *const c_void) -> ();
+    glVertexAttribP1ui = "glVertexAttribP1ui"(index: u32, type_: u32, normalized: u8, value: u32) -> ();
+    glVertexAttribP1uiv = "glVertexAttribP1uiv"(index: u32, type_: u32, normalized: u8, value: *const u32) -> ();
+    glVertexAttribP2ui = "glVertexAttribP2ui"(index: u32, type_: u32, normalized: u8, value: u32) -> ();
+    glVertexAttribP2uiv = "glVertexAttribP2uiv"(index: u32, type_: u32, normalized: u8, value: *const u32) -> ();
+    glVertexAttribP3ui = "glVertexAttribP3ui"(index: u32, type_: u32, normalized: u8, value: u32) -> ();
+    glVertexAttribP3uiv = "glVertexAttribP3uiv"(index: u32, type_: u32, normalized: u8, value: *const u32) -> ();
+    glVertexAttribP4ui = "glVertexAttribP4ui"(index: u32, type_: u32, normalized: u8, value: u32) -> ();
+    glVertexAttribP4uiv = "glVertexAttribP4uiv"(index: u32, type_: u32, normalized: u8, value: *const u32) -> ();
+    glVertexP2ui = "glVertexP2ui"(type_: u32, value: u32) -> ();
+    glVertexP2uiv = "glVertexP2uiv"(type_: u32, value: *const u32) -> ();
+    glVertexP3ui = "glVertexP3ui"(type_: u32, value: u32) -> ();
+    glVertexP3uiv = "glVertexP3uiv"(type_: u32, value: *const u32) -> ();
+    glVertexP4ui = "glVertexP4ui"(type_: u32, value: u32) -> ();
+    glVertexP4uiv = "glVertexP4uiv"(type_: u32, value: *const u32) -> ();
 }
 
 fn resolve_gl_thunk(name: &str) -> Option<usize> {
@@ -3083,8 +3555,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    static EGL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn wgl_linux_egl_real_context_shader_uniform4f_fbo_and_cleanup() {
+        let _egl_guard = EGL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(_egl) = linux_egl::EglBackend::get() else {
             eprintln!("skipping live EGL test: libEGL.so.1 unavailable");
             return;
@@ -3366,6 +3844,199 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&hdc));
+        }
+    }
+
+    #[test]
+    fn skia_gl4_core_dsa_and_ext_thunks_are_registered() {
+        let skia_gl4_procs = [
+            // Separate shader objects / program pipelines (GL 4.1)
+            "glActiveShaderProgram",
+            "glCreateShaderProgramv",
+            "glDeleteProgramPipelines",
+            "glGenProgramPipelines",
+            "glIsProgramPipeline",
+            "glUseProgramStages",
+            "glValidateProgramPipeline",
+            "glGetProgramPipelineiv",
+            "glGetProgramPipelineInfoLog",
+            // Program uniforms (GL 4.1) including doubles and matrices
+            "glProgramUniform1d",
+            "glProgramUniform4f",
+            "glProgramUniform4fv",
+            "glProgramUniformMatrix4fv",
+            "glProgramUniformMatrix4dv",
+            "glUniform1d",
+            "glUniform4d",
+            "glUniformMatrix4dv",
+            // DSA (GL 4.5)
+            "glBindBuffersBase",
+            "glBindBuffersRange",
+            "glBindImageTextures",
+            "glBindSamplers",
+            "glBindTextures",
+            "glBindVertexBuffers",
+            "glBlitNamedFramebuffer",
+            "glCheckNamedFramebufferStatus",
+            "glClearNamedBufferData",
+            "glClearNamedBufferSubData",
+            "glClearNamedFramebufferfi",
+            "glClearNamedFramebufferfv",
+            "glClearNamedFramebufferiv",
+            "glClearNamedFramebufferuiv",
+            "glCopyNamedBufferSubData",
+            "glCreateQueries",
+            "glCreateTransformFeedbacks",
+            "glEnableVertexArrayAttrib",
+            "glDisableVertexArrayAttrib",
+            "glFlushMappedNamedBufferRange",
+            "glGenerateTextureMipmap",
+            "glGetNamedBufferParameteriv",
+            "glGetNamedFramebufferAttachmentParameteriv",
+            "glGetNamedRenderbufferParameteriv",
+            "glGetTextureImage",
+            "glGetTextureSubImage",
+            "glInvalidateBufferData",
+            "glInvalidateNamedFramebufferData",
+            "glInvalidateNamedFramebufferSubData",
+            "glMapNamedBuffer",
+            "glMapNamedBufferRange",
+            "glUnmapNamedBuffer",
+            "glNamedFramebufferDrawBuffer",
+            "glNamedFramebufferDrawBuffers",
+            "glNamedFramebufferParameteri",
+            "glNamedFramebufferReadBuffer",
+            "glNamedFramebufferRenderbuffer",
+            "glNamedFramebufferTexture",
+            "glNamedFramebufferTextureLayer",
+            "glNamedRenderbufferStorage",
+            "glNamedRenderbufferStorageMultisample",
+            "glTextureBuffer",
+            "glTextureBufferRange",
+            "glTextureParameterfv",
+            "glTextureParameteriv",
+            "glTextureStorage1D",
+            "glTextureStorage2DMultisample",
+            "glTextureStorage3D",
+            "glTextureStorage3DMultisample",
+            "glTextureSubImage1D",
+            "glTextureSubImage3D",
+            "glVertexArrayAttribBinding",
+            "glVertexArrayAttribFormat",
+            "glVertexArrayAttribIFormat",
+            "glVertexArrayAttribLFormat",
+            "glVertexArrayBindingDivisor",
+            "glVertexArrayElementBuffer",
+            "glVertexArrayVertexBuffer",
+            "glVertexArrayVertexBuffers",
+            // GL 4.3-4.6 Core + KHR/EXT/ARB
+            "glGetDebugMessageLogKHR",
+            "glGetPointervKHR",
+            "glReadnPixelsKHR",
+            "glBlendBarrierKHR",
+            "glDrawRangeElementsBaseVertex",
+            "glFramebufferParameteri",
+            "glGetFramebufferParameteriv",
+            "glGetInternalformati64v",
+            "glGetObjectLabel",
+            "glGetObjectPtrLabel",
+            "glObjectPtrLabel",
+            "glGetnUniformfv",
+            "glGetnUniformiv",
+            "glGetnUniformuiv",
+            "glMemoryBarrierByRegion",
+            "glMultiDrawArraysIndirectCount",
+            "glMultiDrawElementsIndirectCount",
+            "glPolygonOffsetClamp",
+            "glSpecializeShader",
+            "glTexBufferRange",
+            "glTextureView",
+            "glVertexAttribI1i",
+            "glVertexAttribI4ui",
+            "glVertexAttribL1d",
+            "glVertexAttribLFormat",
+            "glVertexAttribLPointer",
+            "glVertexAttribP4ui",
+        ];
+        for sym in skia_gl4_procs {
+            assert!(
+                gl_thunks::has_symbol(sym),
+                "missing GL 4.x thunk registration for {sym}"
+            );
+            assert!(
+                gl_thunks::static_thunk(sym).is_some(),
+                "missing static thunk ptr for {sym}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn skia_gl4_live_mesa_proc_resolution_and_sanity() {
+        let _egl_guard = EGL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(_egl) = linux_egl::EglBackend::get() else {
+            eprintln!("skipping live GL 4.x Mesa test: libEGL.so.1 unavailable");
+            return;
+        };
+        let hdc = 0x0001_0200usize as *mut c_void;
+        let attribs = [
+            WGL_CONTEXT_MAJOR_VERSION_ARB,
+            3,
+            WGL_CONTEXT_MINOR_VERSION_ARB,
+            3,
+            WGL_CONTEXT_PROFILE_MASK_ARB,
+            WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+            0,
+        ];
+        let ctx =
+            unsafe { hle_wgl_create_context_attribs_arb(hdc, ptr::null_mut(), attribs.as_ptr()) };
+        assert!(!ctx.is_null());
+        assert_eq!(unsafe { hle_wgl_make_current(hdc, ctx) }, 1);
+
+        let must_resolve = [
+            "glGetDebugMessageLogKHR",
+            "glGetPointervKHR",
+            "glReadnPixelsKHR",
+            "glBlendBarrierKHR",
+            "glTextureView",
+            "glTexBufferRange",
+            "glMemoryBarrierByRegion",
+            "glFramebufferParameteri",
+            "glGetFramebufferParameteriv",
+            "glGenProgramPipelines",
+            "glDeleteProgramPipelines",
+            "glIsProgramPipeline",
+            "glCheckNamedFramebufferStatus",
+            "glCreateShaderProgramv",
+            "glGetInternalformati64v",
+            "glDrawRangeElementsBaseVertex",
+            "glVertexAttribLFormat",
+            "glVertexAttribLPointer",
+        ];
+        for sym in must_resolve {
+            let c_name = std::ffi::CString::new(sym).unwrap();
+            let p = unsafe { hle_wgl_get_proc_address(c_name.as_ptr().cast()) };
+            assert!(!p.is_null(), "expected live Mesa thunk for {sym}");
+        }
+
+        // Exercise glGenProgramPipelines / glIsProgramPipeline / glDeleteProgramPipelines
+        let gen_p = unsafe { hle_wgl_get_proc_address(c"glGenProgramPipelines".as_ptr().cast()) };
+        let is_p = unsafe { hle_wgl_get_proc_address(c"glIsProgramPipeline".as_ptr().cast()) };
+        let del_p =
+            unsafe { hle_wgl_get_proc_address(c"glDeleteProgramPipelines".as_ptr().cast()) };
+        #[allow(clippy::missing_transmute_annotations)]
+        unsafe {
+            let gen_fn: unsafe extern "win64" fn(i32, *mut u32) = std::mem::transmute(gen_p);
+            let is_fn: unsafe extern "win64" fn(u32) -> u8 = std::mem::transmute(is_p);
+            let del_fn: unsafe extern "win64" fn(i32, *const u32) = std::mem::transmute(del_p);
+            let mut pipe = 0u32;
+            gen_fn(1, &mut pipe);
+            assert_ne!(pipe, 0, "expected non-zero program pipeline id");
+            let _ = is_fn(pipe);
+            del_fn(1, &pipe);
+            assert_eq!(hle_wgl_delete_context(ctx), 1);
         }
     }
 }

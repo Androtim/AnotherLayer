@@ -3256,4 +3256,18 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("winmm.dll", "waveInReset"),
     ("winmm.dll", "waveInStart"),
     ("winmm.dll", "waveInAddBuffer"),
+    // Entry #237: permissive Win64 terminal/GUI imports (WezTerm MIT)
+    ("winhttp.dll", "WinHttpSetCredentials"),
+    ("winhttp.dll", "WinHttpQueryAuthSchemes"),
+    ("winhttp.dll", "WinHttpSetStatusCallback"),
+    ("rpcrt4.dll", "UuidCreate"),
+    ("kernel32.dll", "GetCommModemStatus"),
+    ("kernel32.dll", "SetCommTimeouts"),
+    ("kernel32.dll", "SetCommState"),
+    ("kernel32.dll", "GetCommState"),
+    ("kernel32.dll", "SetDefaultDllDirectories"),
+    ("user32.dll", "SetKeyboardState"),
+    ("gdi32.dll", "GetFontData"),
+    ("uxtheme.dll", "GetThemeFont"),
+    ("uxtheme.dll", "GetThemeSysFont"),
 ];

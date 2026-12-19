@@ -19127,6 +19127,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "wintrust.dll",
         "imagehlp.dll",
         "rstrtmgr.dll",
+        "rpcrt4.dll",
         "pdh.dll",
         "powrprof.dll",
         "psapi.dll",

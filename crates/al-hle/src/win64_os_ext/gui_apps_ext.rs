@@ -34,9 +34,12 @@ const KERNEL32_DLL: &str = "kernel32.dll";
 const KERNELBASE_DLL: &str = "kernelbase.dll";
 const MSVCRT_DLL: &str = "msvcrt.dll";
 const NTDLL_DLL: &str = "ntdll.dll";
+const RPCRT4_DLL: &str = "rpcrt4.dll";
 const SETUPAPI_DLL: &str = "setupapi.dll";
 const UCRTBASE_DLL: &str = "ucrtbase.dll";
 const USER32_DLL: &str = "user32.dll";
+const UXTHEME_DLL: &str = "uxtheme.dll";
+const WINHTTP_DLL: &str = "winhttp.dll";
 const WINMM_DLL: &str = "winmm.dll";
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -1705,6 +1708,196 @@ wave_handle_fn!(
 );
 
 // ============================================================================
+// Entry #237: Additional permissive desktop GUI / terminal exports
+// (winhttp.dll, rpcrt4.dll, kernel32.dll comm/dll, user32.dll, gdi32.dll, uxtheme.dll)
+// ============================================================================
+
+const GDI_ERROR: u32 = 0xFFFF_FFFF;
+const ERROR_NOT_FOUND_HR: i32 = 0x8007_0490u32 as i32;
+const RPC_S_OK: i32 = 0;
+const RPC_S_INVALID_ARG: i32 = 87;
+const LOGFONTW_SIZE: usize = 92;
+
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+win64_abi_fn!(hle_winhttp_set_credentials(
+    _h_request: *mut c_void,
+    _auth_targets: u32,
+    _auth_scheme: u32,
+    _user_name: *const u16,
+    _password: *const u16,
+    _auth_params: *mut c_void,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(WINHTTP_DLL, "WinHttpSetCredentials", HleCallDisposition::Handled);
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+win64_abi_fn!(hle_winhttp_query_auth_schemes(
+    _h_request: *mut c_void,
+    supported_schemes: *mut u32,
+    first_scheme: *mut u32,
+    auth_target: *mut u32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(WINHTTP_DLL, "WinHttpQueryAuthSchemes", HleCallDisposition::Handled);
+    if is_valid_mut_ptr(supported_schemes) {
+        unsafe { ptr::write_unaligned(supported_schemes, 0) };
+    }
+    if is_valid_mut_ptr(first_scheme) {
+        unsafe { ptr::write_unaligned(first_scheme, 0) };
+    }
+    if is_valid_mut_ptr(auth_target) {
+        unsafe { ptr::write_unaligned(auth_target, 0) };
+    }
+    st.set_last_error(ERROR_INVALID_PARAMETER);
+    0
+});
+
+win64_abi_fn!(hle_winhttp_set_status_callback(
+    _h_internet: *mut c_void,
+    _callback: *mut c_void,
+    _notification_flags: u32,
+    _reserved: usize,
+) -> *mut c_void {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(WINHTTP_DLL, "WinHttpSetStatusCallback", HleCallDisposition::Handled);
+    st.set_last_error(ERROR_SUCCESS);
+    ptr::null_mut()
+});
+
+win64_abi_fn!(hle_uuid_create(uuid: *mut u8) -> i32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(RPCRT4_DLL, "UuidCreate", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(uuid) {
+        return RPC_S_INVALID_ARG;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos()) as u64;
+    let seq = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut a = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(seq);
+    a ^= a >> 30;
+    a = a.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    a ^= a >> 27;
+    let mut b = seq.wrapping_mul(0x94D0_49BB_1331_11EB) ^ nanos.rotate_left(17);
+    b ^= b >> 31;
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&a.to_le_bytes());
+    bytes[8..16].copy_from_slice(&b.to_le_bytes());
+    // Stamp RFC 4122 version 4 and variant 1 bits.
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), uuid, 16) };
+    RPC_S_OK
+});
+
+win64_abi_fn!(hle_get_comm_modem_status(_h_file: *mut c_void, _modem_stat: *mut u32) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "GetCommModemStatus", HleCallDisposition::Handled);
+    st.set_last_error(ERROR_INVALID_HANDLE);
+    0
+});
+
+win64_abi_fn!(hle_set_comm_timeouts(_h_file: *mut c_void, _timeouts: *const c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "SetCommTimeouts", HleCallDisposition::Handled);
+    st.set_last_error(ERROR_INVALID_HANDLE);
+    0
+});
+
+win64_abi_fn!(hle_set_comm_state(_h_file: *mut c_void, _dcb: *const c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "SetCommState", HleCallDisposition::Handled);
+    st.set_last_error(ERROR_INVALID_HANDLE);
+    0
+});
+
+win64_abi_fn!(hle_get_comm_state(_h_file: *mut c_void, _dcb: *mut c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(KERNEL32_DLL, "GetCommState", HleCallDisposition::Handled);
+    st.set_last_error(ERROR_INVALID_HANDLE);
+    0
+});
+
+win64_abi_fn!(hle_set_default_dll_directories(_flags: u32) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "SetDefaultDllDirectories",
+        HleCallDisposition::Handled,
+    );
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+win64_abi_fn!(hle_set_keyboard_state(lp_key_state: *const u8) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "SetKeyboardState", HleCallDisposition::Handled);
+    if !is_valid_ptr(lp_key_state) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+win64_abi_fn!(hle_get_font_data(
+    _hdc: *mut c_void,
+    _dw_table: u32,
+    _dw_offset: u32,
+    _pv_buffer: *mut c_void,
+    _cj_buffer: u32,
+) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(GDI32_DLL, "GetFontData", HleCallDisposition::Handled);
+    GDI_ERROR
+});
+
+win64_abi_fn!(hle_get_theme_font(
+    _h_theme: *mut c_void,
+    _hdc: *mut c_void,
+    _i_part_id: i32,
+    _i_state_id: i32,
+    _i_prop_id: i32,
+    p_font: *mut u8,
+) -> i32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(UXTHEME_DLL, "GetThemeFont", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(p_font) {
+        return E_POINTER;
+    }
+    ERROR_NOT_FOUND_HR
+});
+
+win64_abi_fn!(hle_get_theme_sys_font(
+    _h_theme: *mut c_void,
+    _i_font_id: i32,
+    p_lf: *mut u8,
+) -> i32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(UXTHEME_DLL, "GetThemeSysFont", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(p_lf) {
+        return E_POINTER;
+    }
+    let mut lf = [0u8; LOGFONTW_SIZE];
+    lf[0..4].copy_from_slice(&(-16i32).to_le_bytes()); // lfHeight
+    lf[16..20].copy_from_slice(&400i32.to_le_bytes()); // lfWeight = FW_NORMAL
+    // lfFaceName starts at offset 28 (32 UTF-16 code units).
+    for (i, ch) in "Segoe UI".encode_utf16().enumerate() {
+        let off = 28 + i * 2;
+        lf[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+    unsafe { ptr::copy_nonoverlapping(lf.as_ptr(), p_lf, LOGFONTW_SIZE) };
+    S_OK
+});
+
+// ============================================================================
 // Classification & Export Lookup
 // ============================================================================
 
@@ -1758,7 +1951,25 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             | "waveInReset"
             | "waveInStart"
             | "waveInAddBuffer",
-        ) => Some(ImportResolution::HleImplemented),
+        )
+        | (
+            WINHTTP_DLL,
+            "WinHttpSetCredentials" | "WinHttpQueryAuthSchemes" | "WinHttpSetStatusCallback",
+        )
+        | (RPCRT4_DLL, "UuidCreate")
+        | (
+            KERNEL32_DLL | KERNELBASE_DLL,
+            "GetCommModemStatus"
+            | "SetCommTimeouts"
+            | "SetCommState"
+            | "GetCommState"
+            | "SetDefaultDllDirectories",
+        )
+        | (USER32_DLL, "SetKeyboardState")
+        | (GDI32_DLL, "GetFontData")
+        | (UXTHEME_DLL, "GetThemeFont" | "GetThemeSysFont") => {
+            Some(ImportResolution::HleImplemented)
+        }
         _ => None,
     }
 }
@@ -1837,6 +2048,29 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (WINMM_DLL, "waveInReset") => hle_wave_in_reset as *const () as usize,
         (WINMM_DLL, "waveInStart") => hle_wave_in_start as *const () as usize,
         (WINMM_DLL, "waveInAddBuffer") => hle_wave_in_add_buffer as *const () as usize,
+        (WINHTTP_DLL, "WinHttpSetCredentials") => hle_winhttp_set_credentials as *const () as usize,
+        (WINHTTP_DLL, "WinHttpQueryAuthSchemes") => {
+            hle_winhttp_query_auth_schemes as *const () as usize
+        }
+        (WINHTTP_DLL, "WinHttpSetStatusCallback") => {
+            hle_winhttp_set_status_callback as *const () as usize
+        }
+        (RPCRT4_DLL, "UuidCreate") => hle_uuid_create as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetCommModemStatus") => {
+            hle_get_comm_modem_status as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "SetCommTimeouts") => {
+            hle_set_comm_timeouts as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "SetCommState") => hle_set_comm_state as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetCommState") => hle_get_comm_state as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "SetDefaultDllDirectories") => {
+            hle_set_default_dll_directories as *const () as usize
+        }
+        (USER32_DLL, "SetKeyboardState") => hle_set_keyboard_state as *const () as usize,
+        (GDI32_DLL, "GetFontData") => hle_get_font_data as *const () as usize,
+        (UXTHEME_DLL, "GetThemeFont") => hle_get_theme_font as *const () as usize,
+        (UXTHEME_DLL, "GetThemeSysFont") => hle_get_theme_sys_font as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
@@ -1847,7 +2081,20 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
 
-    struct DetachGuard;
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DetachGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl DetachGuard {
+        fn lock() -> Self {
+            Self {
+                _lock: TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            }
+        }
+    }
     impl Drop for DetachGuard {
         fn drop(&mut self) {
             let st = &default_os_ext().gui_apps_ext;
@@ -1858,7 +2105,7 @@ mod tests {
 
     #[test]
     fn rtl_verify_version_info_checks_win10_15063_and_rejects_invalid() {
-        let _guard = DetachGuard;
+        let _guard = DetachGuard::lock();
         let mut osvi = [0u8; 284];
         osvi[0..4].copy_from_slice(&284u32.to_le_bytes());
         osvi[4..8].copy_from_slice(&10u32.to_le_bytes());
@@ -1881,7 +2128,7 @@ mod tests {
 
     #[test]
     fn kernel32_and_user32_gui_helpers_work_safely() {
-        let _guard = DetachGuard;
+        let _guard = DetachGuard::lock();
         let mut read = 77u32;
         let mut buf = [0u8; 32];
         assert_eq!(
@@ -1972,7 +2219,7 @@ mod tests {
 
     #[test]
     fn dwm_dcomp_and_gdi32_helpers_validate_and_track() {
-        let _guard = DetachGuard;
+        let _guard = DetachGuard::lock();
         let mut timing = [0u8; DWM_TIMING_INFO_SIZE];
         timing[0..4].copy_from_slice(&(DWM_TIMING_INFO_SIZE as u32).to_le_bytes());
         assert_eq!(
@@ -2034,7 +2281,7 @@ mod tests {
 
     #[test]
     fn crt_conversions_format_stat_and_findfirst64_work() {
-        let _guard = DetachGuard;
+        let _guard = DetachGuard::lock();
         let mut buf = [0u8; 128];
         unsafe {
             assert!(!hle_itoa(-42, buf.as_mut_ptr(), 10).is_null());
@@ -2133,7 +2380,7 @@ mod tests {
 
     #[test]
     fn winmm_setupapi_and_lookup_table_cover_all_exports() {
-        let _guard = DetachGuard;
+        let _guard = DetachGuard::lock();
         assert_eq!(unsafe { hle_wave_out_get_num_devs() }, 0);
         assert_eq!(unsafe { hle_wave_in_get_num_devs() }, 0);
         assert_eq!(
@@ -2231,8 +2478,21 @@ mod tests {
             ("winmm.dll", "waveInReset"),
             ("winmm.dll", "waveInStart"),
             ("winmm.dll", "waveInAddBuffer"),
+            ("winhttp.dll", "WinHttpSetCredentials"),
+            ("winhttp.dll", "WinHttpQueryAuthSchemes"),
+            ("winhttp.dll", "WinHttpSetStatusCallback"),
+            ("rpcrt4.dll", "UuidCreate"),
+            ("kernel32.dll", "GetCommModemStatus"),
+            ("kernel32.dll", "SetCommTimeouts"),
+            ("kernel32.dll", "SetCommState"),
+            ("kernel32.dll", "GetCommState"),
+            ("kernel32.dll", "SetDefaultDllDirectories"),
+            ("user32.dll", "SetKeyboardState"),
+            ("gdi32.dll", "GetFontData"),
+            ("uxtheme.dll", "GetThemeFont"),
+            ("uxtheme.dll", "GetThemeSysFont"),
         ];
-        assert_eq!(all.len(), 52);
+        assert_eq!(all.len(), 65);
         for (dll, sym) in all {
             assert_eq!(
                 classify_export(dll, sym),
@@ -2240,6 +2500,84 @@ mod tests {
                 "{dll}!{sym}"
             );
             assert!(lookup_export(dll, sym).is_some(), "{dll}!{sym}");
+        }
+    }
+
+    #[test]
+    fn wezterm_support_exports_behave_safely() {
+        let _guard = DetachGuard::lock();
+        let mut u1 = [0u8; 16];
+        let mut u2 = [0u8; 16];
+        unsafe {
+            assert_eq!(hle_uuid_create(ptr::null_mut()), RPC_S_INVALID_ARG);
+            assert_eq!(hle_uuid_create(u1.as_mut_ptr()), RPC_S_OK);
+            assert_eq!(hle_uuid_create(u2.as_mut_ptr()), RPC_S_OK);
+            assert_ne!(u1, u2);
+            assert_eq!(u1[6] >> 4, 4);
+            assert_eq!(u1[8] >> 6, 2);
+
+            assert_eq!(
+                hle_winhttp_set_credentials(
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                1
+            );
+            let mut sch = 9u32;
+            assert_eq!(
+                hle_winhttp_query_auth_schemes(
+                    ptr::null_mut(),
+                    &mut sch,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                0
+            );
+            assert_eq!(sch, 0);
+            assert!(
+                hle_winhttp_set_status_callback(ptr::null_mut(), ptr::null_mut(), 0, 0).is_null()
+            );
+
+            assert_eq!(
+                hle_get_comm_modem_status(ptr::null_mut(), ptr::null_mut()),
+                0
+            );
+            assert_eq!(hle_set_comm_timeouts(ptr::null_mut(), ptr::null()), 0);
+            assert_eq!(hle_set_comm_state(ptr::null_mut(), ptr::null()), 0);
+            assert_eq!(hle_get_comm_state(ptr::null_mut(), ptr::null_mut()), 0);
+            assert_eq!(hle_set_default_dll_directories(0x800), 1);
+
+            let ks = [0u8; 256];
+            assert_eq!(hle_set_keyboard_state(ptr::null()), 0);
+            assert_eq!(hle_set_keyboard_state(ks.as_ptr()), 1);
+            assert_eq!(
+                hle_get_font_data(ptr::null_mut(), 0, 0, ptr::null_mut(), 0),
+                GDI_ERROR
+            );
+
+            let mut lf = [0u8; LOGFONTW_SIZE];
+            assert_eq!(
+                hle_get_theme_font(ptr::null_mut(), ptr::null_mut(), 0, 0, 0, ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(
+                hle_get_theme_font(ptr::null_mut(), ptr::null_mut(), 0, 0, 0, lf.as_mut_ptr()),
+                ERROR_NOT_FOUND_HR
+            );
+            assert_eq!(
+                hle_get_theme_sys_font(ptr::null_mut(), 801, ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(
+                hle_get_theme_sys_font(ptr::null_mut(), 801, lf.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(i32::from_le_bytes(lf[0..4].try_into().unwrap()), -16);
+            assert_eq!(i32::from_le_bytes(lf[16..20].try_into().unwrap()), 400);
         }
     }
 }
