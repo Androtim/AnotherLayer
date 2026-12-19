@@ -20,6 +20,9 @@ const XAUDIO2_ENGINE_MAGIC: u64 = 0x414C_5841_5544_494F; // "ALXAUDIO"
 const XAUDIO2_VOICE_MAGIC: u64 = 0x414C_5841_564F_4943; // "ALXAVOIC"
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 
+mod live;
+pub use live::{set_live_pump_host, LivePump, LivePumpHost};
+
 /// Maximum single source buffer payload accepted by `SubmitSourceBuffer` (64 MiB).
 pub const XAUDIO2_MAX_OWNED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum queued buffers allowed per source voice.
@@ -3006,7 +3009,8 @@ pub unsafe extern "win64" fn hle_xaudio2_create(
     if raw.is_null() {
         return E_OUTOFMEMORY;
     }
-    register_engine(raw as usize, inner);
+    register_engine(raw as usize, Arc::clone(&inner));
+    live::start(&inner, raw as usize);
     *pp_xaudio2 = raw;
     S_OK
 }
