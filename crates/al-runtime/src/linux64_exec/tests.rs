@@ -822,6 +822,14 @@ fn seh_unwind_ex_thunks_catalog_lookup_capture_and_synthetic_frame() {
         .expect("arm guard page");
     let trunc_ctx_ptr = (guard_map.base_addr() + PAGE_SIZE as u64 - 512) as usize as *mut u8;
 
+    // RtlCaptureContext records the call before it validates the destination.
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        LinuxExecEnv::get_env().is_none(),
+        "RtlCaptureContext must not record calls in another test's guest"
+    );
     unsafe {
         f_capture(ptr::null_mut());
         f_capture(0x1000usize as *mut u8);
@@ -882,10 +890,7 @@ fn seh_unwind_ex_thunks_catalog_lookup_capture_and_synthetic_frame() {
     assert_eq!(captured.seg_ss, 0x002B);
     assert!(ctx_buf.0[..0x30].iter().all(|&b| b == 0));
 
-    // 3. Serialize dispatcher tests and test null/invalid pointer safety + valid synthetic frame.
-    let _serial = EXEC_SERIAL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 3. Test null/invalid pointer safety and a valid synthetic frame.
     struct TestDispGuard;
     impl Drop for TestDispGuard {
         fn drop(&mut self) {
