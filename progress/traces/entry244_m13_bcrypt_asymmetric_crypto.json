@@ -1,0 +1,115 @@
+{
+  "entry": 244,
+  "date": "2026-12-19",
+  "milestone": "M13",
+  "branch": "entry244-m13-bcrypt-asymmetric-ecdsa-ecdh-rsa",
+  "title": "M13: Pure-Rust bcrypt.dll CNG Asymmetric Cryptography (ECDSA/ECDH P-256, RSA PKCS#1/PSS, Key Pairs, and KDFs)",
+  "summary": "Implemented 100% pure-Rust std-only (0 external crates) asymmetric Windows CNG cryptography in bcrypt.dll built strictly from public mathematical standards (FIPS 186-4 / SEC 2 P-256, RFC 6979 HMAC-SHA256 deterministic nonces, NIST SP 800-56A / RFC 5903 ECDH, RFC 8017 RSA PKCS#1 v1.5 and RSASSA-PSS with MGF1, RFC 5869 HKDF, NIST SP 800-108 counter-mode HMAC, TLS PRF, CryptoAPI KDF, and Microsoft bcrypt.h ABI blob specs).",
+  "external_crates_added": 0,
+  "exports_added": [
+    "bcrypt.dll!BCryptGenerateKeyPair",
+    "bcrypt.dll!BCryptFinalizeKeyPair",
+    "bcrypt.dll!BCryptImportKeyPair",
+    "bcrypt.dll!BCryptSignHash",
+    "bcrypt.dll!BCryptVerifySignature",
+    "bcrypt.dll!BCryptSecretAgreement",
+    "bcrypt.dll!BCryptDeriveKey",
+    "bcrypt.dll!BCryptDestroySecret",
+    "bcrypt.dll!BCryptKeyDerivation",
+    "bcrypt.dll!BCryptDeriveKeyCapi"
+  ],
+  "exports_extended": [
+    "bcrypt.dll!BCryptOpenAlgorithmProvider (ECDSA_P256, ECDH_P256, ECDSA, ECDH, RSA, HKDF, SP800_108_CTR_HMAC)",
+    "bcrypt.dll!BCryptExportKey (ECCPUBLICBLOB, ECCPRIVATEBLOB, RSAPUBLICBLOB, RSAPRIVATEBLOB, RSAFULLPRIVATEBLOB, PUBLICBLOB, PRIVATEBLOB)",
+    "bcrypt.dll!BCryptDestroyKey (supports asymmetric and KDF key handles)",
+    "bcrypt.dll!BCryptGetProperty (ECCCurveName, SignatureLength, KeyStrength, HashAlgorithm, updated KeyLength/KeyLengths/ObjectLength)",
+    "bcrypt.dll!BCryptSetProperty (ECCCurveName, HashAlgorithm, HkdfSaltAndFinalize, HkdfPrkAndFinalize)"
+  ],
+  "key_blob_formats": [
+    "BCRYPT_ECDSA_PUBLIC_P256_MAGIC (0x31534345 / ECS1)",
+    "BCRYPT_ECDSA_PRIVATE_P256_MAGIC (0x32534345 / ECS2)",
+    "BCRYPT_ECDH_PUBLIC_P256_MAGIC (0x314B4345 / ECK1)",
+    "BCRYPT_ECDH_PRIVATE_P256_MAGIC (0x324B4345 / ECK2)",
+    "BCRYPT_RSAPUBLIC_MAGIC (0x31415352 / RSA1)",
+    "BCRYPT_RSAPRIVATE_MAGIC (0x32415352 / RSA2)",
+    "BCRYPT_RSAFULLPRIVATE_MAGIC (0x33415352 / RSA3)"
+  ],
+  "standard_test_vectors_verified": {
+    "rfc6979_a2_5_ecdsa_p256_sample": {
+      "status": "PASS",
+      "r": "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
+      "s": "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+      "pub_key_derived_match": true,
+      "edge_cases_rejected": [
+        "tampered_hash",
+        "r_equals_zero",
+        "s_gte_n",
+        "export_private_from_public_only",
+        "sign_before_finalize",
+        "unsupported_curve_name"
+      ]
+    },
+    "rfc6979_a2_5_ecdsa_p256_test": {
+      "status": "PASS",
+      "r": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367",
+      "s": "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"
+    },
+    "rfc5903_sec8_1_ecdh_p256": {
+      "status": "PASS",
+      "shared_x_be": "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de",
+      "kdf_raw_secret_le_symmetric": true,
+      "kdf_hash_sha256_match": true,
+      "off_curve_point_rejected": true
+    },
+    "rfc8017_rsa_2048_pkcs1_and_pss": {
+      "status": "PASS",
+      "keypair_generation_2048_bit": true,
+      "blob_round_trips": [
+        "RSA1",
+        "RSA2",
+        "RSA3"
+      ],
+      "pkcs1_v1_5_sha256_round_trip": true,
+      "pss_sha256_salt32_round_trip": true,
+      "tampered_signature_rejected": true,
+      "wrong_padding_rejected": true
+    },
+    "rfc5869_tc1_hkdf_sha256": {
+      "status": "PASS",
+      "prk": "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+      "okm_42_bytes": "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    },
+    "sp800_108_ctr_hmac": {
+      "status": "PASS",
+      "output_len_bytes": 48
+    },
+    "bcrypt_derive_key_capi": {
+      "status": "PASS",
+      "hash_alg": "SHA1",
+      "expanded_len_bytes": 32
+    }
+  },
+  "verification": {
+    "windows_gnu_1_98_1": {
+      "fmt_check": "PASS",
+      "clippy_workspace_all_targets_deny_warnings": "PASS",
+      "al_hle_bcrypt_tests": "16 passed, 0 failed (1.62s)",
+      "al_runtime_export_forwarder_tests": "4 passed, 0 failed (0.00s)"
+    },
+    "wsl_linux_1_100_1": {
+      "fmt_check": "PASS",
+      "clippy_workspace_all_targets_deny_warnings": "PASS",
+      "al_hle_bcrypt_tests": "16 passed, 0 failed (2.65s)",
+      "al_runtime_export_forwarder_tests": "4 passed, 0 failed (0.00s)"
+    }
+  },
+  "files_changed": [
+    "crates/al-hle/src/win64_os_ext/bcrypt_asym.rs",
+    "crates/al-hle/src/win64_os_ext/bcrypt.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-runtime/src/linux64_exec/tests.rs",
+    "crates/al-runtime/src/export_forwarder.rs",
+    "progress/traces/entry244_m13_bcrypt_asymmetric_crypto.json"
+  ]
+}

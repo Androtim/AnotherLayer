@@ -3,6 +3,8 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/
 // Spec: https://csrc.nist.gov/pubs/fips/180-4/upd1/final
 
+#[path = "bcrypt_asym.rs"]
+pub mod bcrypt_asym;
 #[path = "bcrypt_crypto.rs"]
 pub mod bcrypt_crypto;
 
@@ -17,6 +19,13 @@ use crate::bcrypt_crypt32::{
 };
 use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
+};
+use bcrypt_asym::{
+    decode_ecc_blob, derive_key_capi, ecdh_p256_shared_secret, ecdsa_p256_sign_hash,
+    ecdsa_p256_verify_hash, encode_ecc_private_blob, encode_ecc_public_blob, hkdf, hkdf_expand,
+    hkdf_extract, p256_generate_keypair, sp800_108_ctr_hmac, tls_p_hash, AsymError, HashAlg,
+    RsaKey, BCRYPT_ECDH_PRIVATE_P256_MAGIC, BCRYPT_ECDH_PUBLIC_P256_MAGIC,
+    BCRYPT_ECDSA_PRIVATE_P256_MAGIC, BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
 };
 use bcrypt_crypto::{
     aes_cbc_decrypt, aes_cbc_encrypt, aes_ecb_decrypt, aes_ecb_encrypt, aes_gcm_decrypt,
@@ -47,6 +56,76 @@ pub const BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION: u32 = 1;
 pub const NTSTATUS_DATA_ERROR: i32 = 0xC000_003Eu32 as i32;
 /// NTSTATUS code returned when AEAD (AES-GCM) authentication tag verification fails.
 pub const NTSTATUS_AUTH_TAG_MISMATCH: i32 = 0xC000_A002u32 as i32;
+/// NTSTATUS code returned when cryptographic signature verification fails.
+pub const NTSTATUS_INVALID_SIGNATURE: i32 = 0xC000_A000u32 as i32;
+
+/// Padding flag for `BCryptSignHash` / `BCryptVerifySignature`: no padding.
+pub const BCRYPT_PAD_NONE: u32 = 0x0000_0001;
+/// Padding flag for `BCryptSignHash` / `BCryptVerifySignature`: PKCS#1 v1.5.
+pub const BCRYPT_PAD_PKCS1: u32 = 0x0000_0002;
+/// Padding flag for `BCryptSignHash` / `BCryptVerifySignature`: RSASSA-PSS.
+pub const BCRYPT_PAD_PSS: u32 = 0x0000_0008;
+
+/// `BCryptBufferDesc` version constant (`BCRYPTBUFFER_VERSION`).
+pub const BCRYPTBUFFER_VERSION: u32 = 0;
+
+/// CNG `BCryptBuffer` type IDs used by `BCryptDeriveKey` and `BCryptKeyDerivation`.
+pub const KDF_HASH_ALGORITHM: u32 = 0x00;
+pub const KDF_SECRET_PREPEND: u32 = 0x01;
+pub const KDF_SECRET_APPEND: u32 = 0x02;
+pub const KDF_HMAC_KEY: u32 = 0x03;
+pub const KDF_TLS_PRF_LABEL: u32 = 0x04;
+pub const KDF_TLS_PRF_SEED: u32 = 0x05;
+pub const KDF_TLS_PRF_PROTOCOL: u32 = 0x07;
+pub const KDF_LABEL: u32 = 0x0D;
+pub const KDF_CONTEXT: u32 = 0x0E;
+pub const KDF_SALT: u32 = 0x0F;
+pub const KDF_ITERATION_COUNT: u32 = 0x10;
+pub const KDF_GENERIC_PARAMETER: u32 = 0x11;
+pub const KDF_HKDF_SALT: u32 = 0x13;
+pub const KDF_HKDF_INFO: u32 = 0x14;
+
+/// Win64 `BCryptBuffer` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BcryptBuffer {
+    pub cb_buffer: u32,
+    pub buffer_type: u32,
+    pub pv_buffer: *mut c_void,
+}
+
+const _: () = assert!(std::mem::size_of::<BcryptBuffer>() == 16);
+
+/// Win64 `BCryptBufferDesc` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BcryptBufferDesc {
+    pub ul_version: u32,
+    pub c_buffers: u32,
+    pub p_buffers: *mut BcryptBuffer,
+}
+
+const _: () = assert!(std::mem::size_of::<BcryptBufferDesc>() == 16);
+
+/// Win64 `BCRYPT_PKCS1_PADDING_INFO` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BcryptPkcs1PaddingInfo {
+    pub psz_alg_id: *const u16,
+}
+
+const _: () = assert!(std::mem::size_of::<BcryptPkcs1PaddingInfo>() == 8);
+
+/// Win64 `BCRYPT_PSS_PADDING_INFO` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BcryptPssPaddingInfo {
+    pub psz_alg_id: *const u16,
+    pub cb_salt: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<BcryptPssPaddingInfo>() == 16);
 
 const MAX_BCRYPT_RANDOM_BYTES: usize = 64 * 1024 * 1024;
 const SHA256_DIGEST_LEN: usize = 32;
@@ -122,6 +201,13 @@ pub enum BcryptAlgKind {
     Md5,
     Rng,
     Aes,
+    EcdsaP256,
+    EcdhP256,
+    Ecdsa,
+    Ecdh,
+    Rsa,
+    Hkdf,
+    Sp800108CtrHmac,
 }
 
 impl BcryptAlgKind {
@@ -135,6 +221,13 @@ impl BcryptAlgKind {
             "MD5" => Some(Self::Md5),
             "RNG" => Some(Self::Rng),
             "AES" => Some(Self::Aes),
+            "ECDSA_P256" => Some(Self::EcdsaP256),
+            "ECDH_P256" => Some(Self::EcdhP256),
+            "ECDSA" => Some(Self::Ecdsa),
+            "ECDH" => Some(Self::Ecdh),
+            "RSA" => Some(Self::Rsa),
+            "HKDF" => Some(Self::Hkdf),
+            "SP800_108_CTR_HMAC" => Some(Self::Sp800108CtrHmac),
             _ => None,
         }
     }
@@ -149,6 +242,13 @@ impl BcryptAlgKind {
             Self::Md5 => "MD5",
             Self::Rng => "RNG",
             Self::Aes => "AES",
+            Self::EcdsaP256 => "ECDSA_P256",
+            Self::EcdhP256 => "ECDH_P256",
+            Self::Ecdsa => "ECDSA",
+            Self::Ecdh => "ECDH",
+            Self::Rsa => "RSA",
+            Self::Hkdf => "HKDF",
+            Self::Sp800108CtrHmac => "SP800_108_CTR_HMAC",
         }
     }
 
@@ -161,6 +261,16 @@ impl BcryptAlgKind {
     }
 
     #[must_use]
+    pub const fn is_ecdsa(self) -> bool {
+        matches!(self, Self::EcdsaP256 | Self::Ecdsa)
+    }
+
+    #[must_use]
+    pub const fn is_ecdh(self) -> bool {
+        matches!(self, Self::EcdhP256 | Self::Ecdh)
+    }
+
+    #[must_use]
     pub const fn digest_len(self) -> Option<u32> {
         match self {
             Self::Sha256 => Some(SHA256_DIGEST_LEN as u32),
@@ -168,7 +278,7 @@ impl BcryptAlgKind {
             Self::Sha512 => Some(SHA512_DIGEST_LEN as u32),
             Self::Sha1 => Some(SHA1_DIGEST_LEN as u32),
             Self::Md5 => Some(MD5_DIGEST_LEN as u32),
-            Self::Rng | Self::Aes => None,
+            _ => None,
         }
     }
 
@@ -177,7 +287,7 @@ impl BcryptAlgKind {
         match self {
             Self::Sha256 | Self::Sha1 | Self::Md5 => Some(HASH_BLOCK_LEN as u32),
             Self::Sha384 | Self::Sha512 => Some(SHA512_BLOCK_LEN as u32),
-            Self::Rng | Self::Aes => None,
+            _ => None,
         }
     }
 }
@@ -515,6 +625,7 @@ struct AlgEntry {
     reusable: bool,
     chaining_mode: AesChainingMode,
     cfb_block_len: u32,
+    ecc_curve_p256: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -546,7 +657,7 @@ impl HashEngine {
             (BcryptAlgKind::Sha512, true) => Some(Self::HmacSha512(HmacSha512::new(key))),
             (BcryptAlgKind::Sha1, true) => Some(Self::HmacSha1(HmacSha1::new(key))),
             (BcryptAlgKind::Md5, true) => Some(Self::HmacMd5(HmacMd5::new(key))),
-            (BcryptAlgKind::Rng | BcryptAlgKind::Aes, _) => None,
+            _ => None,
         }
     }
 
@@ -673,6 +784,72 @@ impl Drop for KeyEntry {
     }
 }
 
+#[derive(Debug, Clone)]
+enum AsymKeyData {
+    EccP256 {
+        is_ecdh: bool,
+        x: [u8; 32],
+        y: [u8; 32],
+        d: Option<[u8; 32]>,
+    },
+    Rsa(RsaKey),
+    Hkdf {
+        hash_alg: HashAlg,
+        secret: Vec<u8>,
+        prk: Option<Vec<u8>>,
+        finalized: bool,
+    },
+    Sp800108 {
+        hash_alg: HashAlg,
+        secret: Vec<u8>,
+    },
+}
+
+impl Drop for AsymKeyData {
+    fn drop(&mut self) {
+        match self {
+            Self::EccP256 {
+                d: Some(ref mut d), ..
+            } => {
+                d.fill(0);
+                std::hint::black_box(d);
+            }
+            Self::Hkdf { secret, prk, .. } => {
+                secret.fill(0);
+                std::hint::black_box(secret);
+                if let Some(ref mut p) = prk {
+                    p.fill(0);
+                    std::hint::black_box(p);
+                }
+            }
+            Self::Sp800108 { secret, .. } => {
+                secret.fill(0);
+                std::hint::black_box(secret);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AsymKeyEntry {
+    alg_kind: BcryptAlgKind,
+    data: AsymKeyData,
+    finalized: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SecretEntry {
+    shared_x_be: [u8; 32],
+}
+
+impl Drop for SecretEntry {
+    fn drop(&mut self) {
+        self.shared_x_be.fill(0);
+        std::hint::black_box(&self.shared_x_be);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PropertyTarget {
     Algorithm(AlgEntry),
@@ -681,6 +858,12 @@ enum PropertyTarget {
         chaining_mode: AesChainingMode,
         key_bits: u32,
         cfb_block_len: u32,
+    },
+    AsymKey {
+        alg_kind: BcryptAlgKind,
+        key_bits: u32,
+        sig_len: Option<u32>,
+        hash_alg: Option<HashAlg>,
     },
 }
 
@@ -712,6 +895,42 @@ fn map_crypto_err(err: CryptoError) -> i32 {
     }
 }
 
+fn map_asym_err(err: AsymError) -> i32 {
+    match err {
+        AsymError::InvalidParameter => NTSTATUS_INVALID_PARAMETER,
+        AsymError::InvalidSignature => NTSTATUS_INVALID_SIGNATURE,
+        AsymError::InvalidKey => NTSTATUS_INVALID_PARAMETER,
+        AsymError::BufferTooSmall => NTSTATUS_BUFFER_TOO_SMALL,
+        AsymError::NotSupported => NTSTATUS_NOT_SUPPORTED,
+        AsymError::RngFailed => NTSTATUS_UNSUCCESSFUL,
+    }
+}
+
+/// Parsed RSA padding configuration for `BCryptSignHash` / `BCryptVerifySignature`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RsaPadding {
+    Pkcs1(Option<HashAlg>),
+    Pss { hash_alg: HashAlg, salt_len: usize },
+}
+
+/// Owned parsed parameter list from a Win64 `BCryptBufferDesc`.
+#[derive(Debug, Clone, Default)]
+pub struct KdfParams {
+    pub hash_alg: Option<HashAlg>,
+    pub secret_prepend: Option<Vec<u8>>,
+    pub secret_append: Option<Vec<u8>>,
+    pub hmac_key: Option<Vec<u8>>,
+    pub tls_label: Option<Vec<u8>>,
+    pub tls_seed: Option<Vec<u8>>,
+    pub tls_protocol: Option<u32>,
+    pub label: Option<Vec<u8>>,
+    pub context: Option<Vec<u8>>,
+    pub salt: Option<Vec<u8>>,
+    pub generic: Option<Vec<u8>>,
+    pub hkdf_salt: Option<Vec<u8>>,
+    pub hkdf_info: Option<Vec<u8>>,
+}
+
 /// Parameters for [`BcryptStore::cipher_gcm`].
 #[derive(Debug, Clone, Copy)]
 pub struct GcmCipherRequest<'a> {
@@ -732,13 +951,15 @@ pub struct Pbkdf2Params<'a> {
     pub flags: u32,
 }
 
-/// Thread-safe per-instance CNG (`bcrypt.dll`) provider, hash, and symmetric key state.
+/// Thread-safe per-instance CNG (`bcrypt.dll`) provider, hash, key, and secret state.
 #[derive(Debug)]
 pub struct BcryptStore {
     next_handle: AtomicU64,
     algorithms: Mutex<BTreeMap<u64, AlgEntry>>,
     hashes: Mutex<BTreeMap<u64, HashEntry>>,
     keys: Mutex<BTreeMap<u64, KeyEntry>>,
+    asym_keys: Mutex<BTreeMap<u64, AsymKeyEntry>>,
+    secrets: Mutex<BTreeMap<u64, SecretEntry>>,
 }
 
 impl Default for BcryptStore {
@@ -748,7 +969,7 @@ impl Default for BcryptStore {
 }
 
 impl BcryptStore {
-    /// Creates an isolated CNG algorithm, hash, and symmetric key handle store.
+    /// Creates an isolated CNG algorithm, hash, key, and secret handle store.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -756,6 +977,8 @@ impl BcryptStore {
             algorithms: Mutex::new(BTreeMap::new()),
             hashes: Mutex::new(BTreeMap::new()),
             keys: Mutex::new(BTreeMap::new()),
+            asym_keys: Mutex::new(BTreeMap::new()),
+            secrets: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -775,10 +998,26 @@ impl BcryptStore {
         (algs, hashes)
     }
 
-    /// Returns count of currently open symmetric key handles for leak checks.
+    /// Returns count of currently open symmetric and asymmetric key handles for leak checks.
     #[must_use]
     pub fn open_key_count(&self) -> usize {
-        self.keys
+        let sym = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let asym = self
+            .asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        sym + asym
+    }
+
+    /// Returns count of currently open ECDH secret agreement handles for leak checks.
+    #[must_use]
+    pub fn open_secret_count(&self) -> usize {
+        self.secrets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
@@ -820,6 +1059,7 @@ impl BcryptStore {
                     reusable,
                     chaining_mode: AesChainingMode::Cbc,
                     cfb_block_len: 1,
+                    ecc_curve_p256: true,
                 },
             );
         if let Some(rec) = recorder {
@@ -872,14 +1112,39 @@ impl BcryptStore {
         {
             return Some(PropertyTarget::Hash(kind));
         }
-        self.keys
+        if let Some(k) = self
+            .keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&handle)
-            .map(|k| PropertyTarget::Key {
+        {
+            return Some(PropertyTarget::Key {
                 chaining_mode: k.chaining_mode,
                 key_bits: k.key.key_bits(),
                 cfb_block_len: k.cfb_block_len,
+            });
+        }
+        self.asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .map(|ak| {
+                let (key_bits, sig_len, hash_alg) = match &ak.data {
+                    AsymKeyData::EccP256 { is_ecdh, .. } => (256, (!*is_ecdh).then_some(64), None),
+                    AsymKeyData::Rsa(r) => (r.bit_len, Some(r.modulus_len() as u32), None),
+                    AsymKeyData::Hkdf {
+                        hash_alg, secret, ..
+                    } => ((secret.len() * 8) as u32, None, Some(*hash_alg)),
+                    AsymKeyData::Sp800108 { hash_alg, secret } => {
+                        ((secret.len() * 8) as u32, None, Some(*hash_alg))
+                    }
+                };
+                PropertyTarget::AsymKey {
+                    alg_kind: ak.alg_kind,
+                    key_bits,
+                    sig_len,
+                    hash_alg,
+                }
             })
     }
 
@@ -903,6 +1168,7 @@ impl BcryptStore {
             PropertyTarget::Algorithm(a) => a.kind,
             PropertyTarget::Hash(k) => k,
             PropertyTarget::Key { .. } => BcryptAlgKind::Aes,
+            PropertyTarget::AsymKey { alg_kind, .. } => alg_kind,
         };
 
         match property_name {
@@ -911,10 +1177,24 @@ impl BcryptStore {
                     Ok(HASH_OBJECT_LEN.to_le_bytes().to_vec())
                 }
                 PropertyTarget::Hash(_) => Ok(HASH_OBJECT_LEN.to_le_bytes().to_vec()),
-                PropertyTarget::Algorithm(a) if a.kind == BcryptAlgKind::Aes => {
+                PropertyTarget::Algorithm(a)
+                    if matches!(
+                        a.kind,
+                        BcryptAlgKind::Aes
+                            | BcryptAlgKind::EcdsaP256
+                            | BcryptAlgKind::EcdhP256
+                            | BcryptAlgKind::Ecdsa
+                            | BcryptAlgKind::Ecdh
+                            | BcryptAlgKind::Rsa
+                            | BcryptAlgKind::Hkdf
+                            | BcryptAlgKind::Sp800108CtrHmac
+                    ) =>
+                {
                     Ok(KEY_OBJECT_LEN.to_le_bytes().to_vec())
                 }
-                PropertyTarget::Key { .. } => Ok(KEY_OBJECT_LEN.to_le_bytes().to_vec()),
+                PropertyTarget::Key { .. } | PropertyTarget::AsymKey { .. } => {
+                    Ok(KEY_OBJECT_LEN.to_le_bytes().to_vec())
+                }
                 _ => Err(NTSTATUS_NOT_SUPPORTED),
             },
             "HashDigestLength" => match target {
@@ -927,7 +1207,9 @@ impl BcryptStore {
                     .digest_len()
                     .map(|len| len.to_le_bytes().to_vec())
                     .ok_or(NTSTATUS_NOT_SUPPORTED),
-                PropertyTarget::Key { .. } => Err(NTSTATUS_NOT_SUPPORTED),
+                PropertyTarget::Key { .. } | PropertyTarget::AsymKey { .. } => {
+                    Err(NTSTATUS_NOT_SUPPORTED)
+                }
             },
             "HashBlockLength" => match target {
                 PropertyTarget::Algorithm(a) => a
@@ -939,7 +1221,9 @@ impl BcryptStore {
                     .hash_block_len()
                     .map(|len| len.to_le_bytes().to_vec())
                     .ok_or(NTSTATUS_NOT_SUPPORTED),
-                PropertyTarget::Key { .. } => Err(NTSTATUS_NOT_SUPPORTED),
+                PropertyTarget::Key { .. } | PropertyTarget::AsymKey { .. } => {
+                    Err(NTSTATUS_NOT_SUPPORTED)
+                }
             },
             "BlockLength" => match target {
                 PropertyTarget::Algorithm(a) if a.kind == BcryptAlgKind::Aes => {
@@ -971,10 +1255,17 @@ impl BcryptStore {
                 }
                 _ => Err(NTSTATUS_NOT_SUPPORTED),
             },
-            "KeyLength" => match target {
+            "KeyLength" | "KeyStrength" => match target {
                 PropertyTarget::Key { key_bits, .. } => Ok(key_bits.to_le_bytes().to_vec()),
+                PropertyTarget::AsymKey { key_bits, .. } => Ok(key_bits.to_le_bytes().to_vec()),
                 PropertyTarget::Algorithm(a) if a.kind == BcryptAlgKind::Aes => {
                     Ok(128u32.to_le_bytes().to_vec())
+                }
+                PropertyTarget::Algorithm(a) if a.kind.is_ecdsa() || a.kind.is_ecdh() => {
+                    Ok(256u32.to_le_bytes().to_vec())
+                }
+                PropertyTarget::Algorithm(a) if a.kind == BcryptAlgKind::Rsa => {
+                    Ok(2048u32.to_le_bytes().to_vec())
                 }
                 _ => Err(NTSTATUS_NOT_SUPPORTED),
             },
@@ -983,6 +1274,47 @@ impl BcryptStore {
                     Ok(encode_u32_triple(128, 256, 64))
                 }
                 PropertyTarget::Key { .. } => Ok(encode_u32_triple(128, 256, 64)),
+                PropertyTarget::Algorithm(a) if a.kind.is_ecdsa() || a.kind.is_ecdh() => {
+                    Ok(encode_u32_triple(256, 256, 0))
+                }
+                PropertyTarget::Algorithm(a) if a.kind == BcryptAlgKind::Rsa => {
+                    Ok(encode_u32_triple(512, 4096, 64))
+                }
+                PropertyTarget::AsymKey {
+                    alg_kind: BcryptAlgKind::Rsa,
+                    ..
+                } => Ok(encode_u32_triple(512, 4096, 64)),
+                PropertyTarget::AsymKey { alg_kind, .. }
+                    if alg_kind.is_ecdsa() || alg_kind.is_ecdh() =>
+                {
+                    Ok(encode_u32_triple(256, 256, 0))
+                }
+                _ => Err(NTSTATUS_NOT_SUPPORTED),
+            },
+            "SignatureLength" => match target {
+                PropertyTarget::AsymKey {
+                    sig_len: Some(len), ..
+                } => Ok(len.to_le_bytes().to_vec()),
+                PropertyTarget::Algorithm(a) if a.kind.is_ecdsa() => {
+                    Ok(64u32.to_le_bytes().to_vec())
+                }
+                _ => Err(NTSTATUS_NOT_SUPPORTED),
+            },
+            "ECCCurveName" => match target {
+                PropertyTarget::Algorithm(a) if a.kind.is_ecdsa() || a.kind.is_ecdh() => {
+                    Ok(encode_utf16_z("nistP256"))
+                }
+                PropertyTarget::AsymKey { alg_kind, .. }
+                    if alg_kind.is_ecdsa() || alg_kind.is_ecdh() =>
+                {
+                    Ok(encode_utf16_z("nistP256"))
+                }
+                _ => Err(NTSTATUS_NOT_SUPPORTED),
+            },
+            "HashAlgorithm" => match target {
+                PropertyTarget::AsymKey {
+                    hash_alg: Some(h), ..
+                } => Ok(encode_utf16_z(h.as_str())),
                 _ => Err(NTSTATUS_NOT_SUPPORTED),
             },
             "AuthTagLength" => match target {
@@ -1066,6 +1398,161 @@ impl BcryptStore {
                 }
             }
             return NTSTATUS_INVALID_HANDLE;
+        }
+        if property_name == "ECCCurveName" {
+            if value.is_empty() || value.len() % 2 != 0 {
+                return NTSTATUS_INVALID_PARAMETER;
+            }
+            let units: Vec<u16> = value
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let curve = String::from_utf16_lossy(&units);
+            let trimmed = curve.trim_end_matches('\0').trim();
+            if !trimmed.eq_ignore_ascii_case("nistP256")
+                && !trimmed.eq_ignore_ascii_case("secP256r1")
+            {
+                return NTSTATUS_NOT_SUPPORTED;
+            }
+            let mut algs = self
+                .algorithms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = algs.get_mut(&handle) {
+                if !entry.kind.is_ecdsa() && !entry.kind.is_ecdh() {
+                    return NTSTATUS_NOT_SUPPORTED;
+                }
+                entry.ecc_curve_p256 = true;
+                if let Some(rec) = recorder {
+                    rec.record_hle_call(
+                        BCRYPT_DLL,
+                        "BCryptSetProperty",
+                        HleCallDisposition::Handled,
+                    );
+                }
+                return NTSTATUS_SUCCESS;
+            }
+            return NTSTATUS_INVALID_HANDLE;
+        }
+        if property_name == "HashAlgorithm" {
+            if value.is_empty() || value.len() % 2 != 0 {
+                return NTSTATUS_INVALID_PARAMETER;
+            }
+            let units: Vec<u16> = value
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let alg_str = String::from_utf16_lossy(&units);
+            let Some(h) = HashAlg::from_name(&alg_str) else {
+                return NTSTATUS_NOT_SUPPORTED;
+            };
+            let mut asym = self
+                .asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = asym.get_mut(&handle) {
+                match &mut entry.data {
+                    AsymKeyData::Hkdf {
+                        hash_alg,
+                        finalized,
+                        ..
+                    } => {
+                        if *finalized {
+                            return NTSTATUS_INVALID_PARAMETER;
+                        }
+                        *hash_alg = h;
+                    }
+                    AsymKeyData::Sp800108 { hash_alg, .. } => {
+                        *hash_alg = h;
+                    }
+                    _ => return NTSTATUS_NOT_SUPPORTED,
+                }
+                if let Some(rec) = recorder {
+                    rec.record_hle_call(
+                        BCRYPT_DLL,
+                        "BCryptSetProperty",
+                        HleCallDisposition::Handled,
+                    );
+                }
+                return NTSTATUS_SUCCESS;
+            }
+            return if self.lookup_property_target(handle).is_some() {
+                NTSTATUS_NOT_SUPPORTED
+            } else {
+                NTSTATUS_INVALID_HANDLE
+            };
+        }
+        if property_name == "HkdfSaltAndFinalize" {
+            let mut asym = self
+                .asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = asym.get_mut(&handle) {
+                if let AsymKeyData::Hkdf {
+                    hash_alg,
+                    secret,
+                    prk,
+                    finalized,
+                } = &mut entry.data
+                {
+                    if *finalized {
+                        return NTSTATUS_INVALID_PARAMETER;
+                    }
+                    *prk = Some(hkdf_extract(*hash_alg, value, secret));
+                    *finalized = true;
+                    entry.finalized = true;
+                    if let Some(rec) = recorder {
+                        rec.record_hle_call(
+                            BCRYPT_DLL,
+                            "BCryptSetProperty",
+                            HleCallDisposition::Handled,
+                        );
+                    }
+                    return NTSTATUS_SUCCESS;
+                }
+                return NTSTATUS_NOT_SUPPORTED;
+            }
+            return if self.lookup_property_target(handle).is_some() {
+                NTSTATUS_NOT_SUPPORTED
+            } else {
+                NTSTATUS_INVALID_HANDLE
+            };
+        }
+        if property_name == "HkdfPrkAndFinalize" {
+            let mut asym = self
+                .asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = asym.get_mut(&handle) {
+                if let AsymKeyData::Hkdf {
+                    secret,
+                    prk,
+                    finalized,
+                    ..
+                } = &mut entry.data
+                {
+                    if *finalized {
+                        return NTSTATUS_INVALID_PARAMETER;
+                    }
+                    *prk = Some(secret.clone());
+                    *finalized = true;
+                    entry.finalized = true;
+                    if let Some(rec) = recorder {
+                        rec.record_hle_call(
+                            BCRYPT_DLL,
+                            "BCryptSetProperty",
+                            HleCallDisposition::Handled,
+                        );
+                    }
+                    return NTSTATUS_SUCCESS;
+                }
+                return NTSTATUS_NOT_SUPPORTED;
+            }
+            return if self.lookup_property_target(handle).is_some() {
+                NTSTATUS_NOT_SUPPORTED
+            } else {
+                NTSTATUS_INVALID_HANDLE
+            };
         }
         if property_name != "ChainingMode" {
             let exists = self.lookup_property_target(handle).is_some();
@@ -1318,6 +1805,41 @@ impl BcryptStore {
             .get(&alg_handle)
             .copied()
             .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        if alg.kind == BcryptAlgKind::Hkdf || alg.kind == BcryptAlgKind::Sp800108CtrHmac {
+            let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+            let data = if alg.kind == BcryptAlgKind::Hkdf {
+                AsymKeyData::Hkdf {
+                    hash_alg: HashAlg::Sha256,
+                    secret: secret.to_vec(),
+                    prk: None,
+                    finalized: false,
+                }
+            } else {
+                AsymKeyData::Sp800108 {
+                    hash_alg: HashAlg::Sha256,
+                    secret: secret.to_vec(),
+                }
+            };
+            self.asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    handle,
+                    AsymKeyEntry {
+                        alg_kind: alg.kind,
+                        data,
+                        finalized: alg.kind == BcryptAlgKind::Sp800108CtrHmac,
+                    },
+                );
+            if let Some(rec) = recorder {
+                rec.record_hle_call(
+                    BCRYPT_DLL,
+                    "BCryptGenerateSymmetricKey",
+                    HleCallDisposition::Handled,
+                );
+            }
+            return Ok(handle);
+        }
         if alg.kind != BcryptAlgKind::Aes {
             return Err(NTSTATUS_NOT_SUPPORTED);
         }
@@ -1345,19 +1867,74 @@ impl BcryptStore {
         Ok(handle)
     }
 
-    /// Exports a symmetric AES key as a Win32 CNG `BCRYPT_KEY_DATA_BLOB`.
-    pub fn export_key_data_blob(
+    /// Exports a symmetric or asymmetric key handle into the requested CNG blob format.
+    pub fn export_key(
         &self,
         key_handle: u64,
+        blob_type: &str,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Vec<u8>, i32> {
-        let blob = {
+        let bt = blob_type.trim_end_matches('\0').trim();
+        let blob = if bt.eq_ignore_ascii_case("KeyDataBlob") {
             let guard = self
                 .keys
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = guard.get(&key_handle).ok_or(NTSTATUS_INVALID_HANDLE)?;
             encode_key_data_blob(&entry.raw_key)
+        } else {
+            let guard = self
+                .asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard.get(&key_handle).ok_or(NTSTATUS_INVALID_HANDLE)?;
+            if !entry.finalized {
+                return Err(NTSTATUS_INVALID_PARAMETER);
+            }
+            match &entry.data {
+                AsymKeyData::EccP256 { is_ecdh, x, y, d } => {
+                    if bt.eq_ignore_ascii_case("ECCPUBLICBLOB")
+                        || bt.eq_ignore_ascii_case("PUBLICBLOB")
+                    {
+                        let magic = if *is_ecdh {
+                            BCRYPT_ECDH_PUBLIC_P256_MAGIC
+                        } else {
+                            BCRYPT_ECDSA_PUBLIC_P256_MAGIC
+                        };
+                        encode_ecc_public_blob(magic, x, y)
+                    } else if bt.eq_ignore_ascii_case("ECCPRIVATEBLOB")
+                        || bt.eq_ignore_ascii_case("PRIVATEBLOB")
+                    {
+                        let Some(d) = d else {
+                            return Err(NTSTATUS_INVALID_PARAMETER);
+                        };
+                        let magic = if *is_ecdh {
+                            BCRYPT_ECDH_PRIVATE_P256_MAGIC
+                        } else {
+                            BCRYPT_ECDSA_PRIVATE_P256_MAGIC
+                        };
+                        encode_ecc_private_blob(magic, x, y, d)
+                    } else {
+                        return Err(NTSTATUS_NOT_SUPPORTED);
+                    }
+                }
+                AsymKeyData::Rsa(rsa) => {
+                    if bt.eq_ignore_ascii_case("RSAPUBLICBLOB")
+                        || bt.eq_ignore_ascii_case("PUBLICBLOB")
+                    {
+                        rsa.export_public_blob().map_err(map_asym_err)?
+                    } else if bt.eq_ignore_ascii_case("RSAPRIVATEBLOB")
+                        || bt.eq_ignore_ascii_case("PRIVATEBLOB")
+                    {
+                        rsa.export_private_blob().map_err(map_asym_err)?
+                    } else if bt.eq_ignore_ascii_case("RSAFULLPRIVATEBLOB") {
+                        rsa.export_full_private_blob().map_err(map_asym_err)?
+                    } else {
+                        return Err(NTSTATUS_NOT_SUPPORTED);
+                    }
+                }
+                _ => return Err(NTSTATUS_NOT_SUPPORTED),
+            }
         };
         if let Some(rec) = recorder {
             rec.record_hle_call(BCRYPT_DLL, "BCryptExportKey", HleCallDisposition::Handled);
@@ -1384,22 +1961,598 @@ impl BcryptStore {
         Ok(handle)
     }
 
-    /// Destroys a symmetric key handle.
+    /// Destroys a symmetric, asymmetric, or KDF key handle.
     pub fn destroy_key(&self, key_handle: u64, recorder: Option<&FlightRecorder>) -> i32 {
-        let removed = self
+        let removed_sym = self
             .keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key_handle)
             .is_some();
+        let removed_asym = if removed_sym {
+            false
+        } else {
+            self.asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key_handle)
+                .is_some()
+        };
         if let Some(rec) = recorder {
             rec.record_hle_call(BCRYPT_DLL, "BCryptDestroyKey", HleCallDisposition::Handled);
+        }
+        if removed_sym || removed_asym {
+            NTSTATUS_SUCCESS
+        } else {
+            NTSTATUS_INVALID_HANDLE
+        }
+    }
+
+    /// Generates an unfinalized asymmetric key pair handle (`BCryptGenerateKeyPair`).
+    pub fn generate_key_pair(
+        &self,
+        alg_handle: u64,
+        key_bits: u32,
+        flags: u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<u64, i32> {
+        if flags != 0 {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let alg = self
+            .algorithms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&alg_handle)
+            .copied()
+            .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        let data = if alg.kind.is_ecdsa() || alg.kind.is_ecdh() {
+            if !alg.ecc_curve_p256 {
+                return Err(NTSTATUS_NOT_SUPPORTED);
+            }
+            if key_bits != 0 && key_bits != 256 {
+                return Err(NTSTATUS_NOT_SUPPORTED);
+            }
+            let (x, y, d) = p256_generate_keypair().map_err(map_asym_err)?;
+            AsymKeyData::EccP256 {
+                is_ecdh: alg.kind.is_ecdh(),
+                x,
+                y,
+                d: Some(d),
+            }
+        } else if alg.kind == BcryptAlgKind::Rsa {
+            let bits = if key_bits == 0 { 2048 } else { key_bits };
+            let rsa = RsaKey::generate(bits).map_err(map_asym_err)?;
+            AsymKeyData::Rsa(rsa)
+        } else {
+            return Err(NTSTATUS_NOT_SUPPORTED);
+        };
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                handle,
+                AsymKeyEntry {
+                    alg_kind: alg.kind,
+                    data,
+                    finalized: false,
+                },
+            );
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptGenerateKeyPair",
+                HleCallDisposition::Handled,
+            );
+        }
+        Ok(handle)
+    }
+
+    /// Finalizes a generated asymmetric key pair handle (`BCryptFinalizeKeyPair`).
+    pub fn finalize_key_pair(
+        &self,
+        key_handle: u64,
+        flags: u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        if flags != 0 {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        let mut guard = self
+            .asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.get_mut(&key_handle) else {
+            return NTSTATUS_INVALID_HANDLE;
+        };
+        if entry.finalized {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        entry.finalized = true;
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptFinalizeKeyPair",
+                HleCallDisposition::Handled,
+            );
+        }
+        NTSTATUS_SUCCESS
+    }
+
+    /// Imports an ECC or RSA public/private key blob (`BCryptImportKeyPair`).
+    pub fn import_key_pair(
+        &self,
+        alg_handle: u64,
+        blob_type: &str,
+        blob: &[u8],
+        flags: u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<u64, i32> {
+        // CNG allows BCRYPT_NO_KEY_VALIDATION (0x8) flag; ignore safely.
+        if (flags & !0x0000_0008) != 0 {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let alg = self
+            .algorithms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&alg_handle)
+            .copied()
+            .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        let bt = blob_type.trim_end_matches('\0').trim();
+        let data = if alg.kind.is_ecdsa() || alg.kind.is_ecdh() {
+            if !alg.ecc_curve_p256 {
+                return Err(NTSTATUS_NOT_SUPPORTED);
+            }
+            let expect_private = if bt.eq_ignore_ascii_case("ECCPRIVATEBLOB")
+                || bt.eq_ignore_ascii_case("PRIVATEBLOB")
+            {
+                true
+            } else if bt.eq_ignore_ascii_case("ECCPUBLICBLOB")
+                || bt.eq_ignore_ascii_case("PUBLICBLOB")
+            {
+                false
+            } else {
+                return Err(NTSTATUS_NOT_SUPPORTED);
+            };
+            let decoded = decode_ecc_blob(blob, expect_private).map_err(map_asym_err)?;
+            let magic_is_ecdh = decoded.magic == BCRYPT_ECDH_PUBLIC_P256_MAGIC
+                || decoded.magic == BCRYPT_ECDH_PRIVATE_P256_MAGIC;
+            if alg.kind.is_ecdh() != magic_is_ecdh {
+                return Err(NTSTATUS_INVALID_PARAMETER);
+            }
+            AsymKeyData::EccP256 {
+                is_ecdh: magic_is_ecdh,
+                x: decoded.x,
+                y: decoded.y,
+                d: decoded.d,
+            }
+        } else if alg.kind == BcryptAlgKind::Rsa {
+            if !bt.eq_ignore_ascii_case("RSAPUBLICBLOB")
+                && !bt.eq_ignore_ascii_case("RSAPRIVATEBLOB")
+                && !bt.eq_ignore_ascii_case("RSAFULLPRIVATEBLOB")
+                && !bt.eq_ignore_ascii_case("PUBLICBLOB")
+                && !bt.eq_ignore_ascii_case("PRIVATEBLOB")
+            {
+                return Err(NTSTATUS_NOT_SUPPORTED);
+            }
+            let rsa = RsaKey::import_blob(blob).map_err(map_asym_err)?;
+            AsymKeyData::Rsa(rsa)
+        } else {
+            return Err(NTSTATUS_NOT_SUPPORTED);
+        };
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                handle,
+                AsymKeyEntry {
+                    alg_kind: alg.kind,
+                    data,
+                    finalized: true,
+                },
+            );
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptImportKeyPair",
+                HleCallDisposition::Handled,
+            );
+        }
+        Ok(handle)
+    }
+
+    /// Queries the required signature byte length for an asymmetric signing key.
+    fn signature_len_for_key(&self, key_handle: u64) -> Result<usize, i32> {
+        let guard = self
+            .asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get(&key_handle).ok_or(NTSTATUS_INVALID_HANDLE)?;
+        if !entry.finalized {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        match &entry.data {
+            AsymKeyData::EccP256 { is_ecdh: false, .. } => Ok(64),
+            AsymKeyData::Rsa(rsa) => Ok(rsa.modulus_len()),
+            _ => Err(NTSTATUS_NOT_SUPPORTED),
+        }
+    }
+
+    /// Signs a pre-hashed digest (`BCryptSignHash`) using ECDSA P-256 or RSA PKCS#1/PSS.
+    pub fn sign_hash(
+        &self,
+        key_handle: u64,
+        hash: &[u8],
+        padding: Option<RsaPadding>,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, i32> {
+        let entry = self
+            .asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key_handle)
+            .cloned()
+            .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        if !entry.finalized {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let sig = match &entry.data {
+            AsymKeyData::EccP256 {
+                is_ecdh: false,
+                d: Some(d),
+                ..
+            } => ecdsa_p256_sign_hash(d, hash)
+                .map(|s| s.to_vec())
+                .map_err(map_asym_err)?,
+            AsymKeyData::Rsa(rsa) => {
+                if !rsa.has_private() {
+                    return Err(NTSTATUS_INVALID_PARAMETER);
+                }
+                match padding {
+                    Some(RsaPadding::Pkcs1(hash_alg)) => {
+                        rsa.sign_pkcs1(hash_alg, hash).map_err(map_asym_err)?
+                    }
+                    Some(RsaPadding::Pss { hash_alg, salt_len }) => rsa
+                        .sign_pss(hash_alg, hash, salt_len)
+                        .map_err(map_asym_err)?,
+                    None => return Err(NTSTATUS_INVALID_PARAMETER),
+                }
+            }
+            _ => return Err(NTSTATUS_INVALID_PARAMETER),
+        };
+        if let Some(rec) = recorder {
+            rec.record_hle_call(BCRYPT_DLL, "BCryptSignHash", HleCallDisposition::Handled);
+        }
+        Ok(sig)
+    }
+
+    /// Verifies a signature over a pre-hashed digest (`BCryptVerifySignature`).
+    pub fn verify_signature(
+        &self,
+        key_handle: u64,
+        hash: &[u8],
+        signature: &[u8],
+        padding: Option<RsaPadding>,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        let entry = {
+            let guard = self
+                .asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(e) = guard.get(&key_handle) else {
+                return NTSTATUS_INVALID_HANDLE;
+            };
+            e.clone()
+        };
+        if !entry.finalized {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        let ok = match &entry.data {
+            AsymKeyData::EccP256 {
+                is_ecdh: false,
+                x,
+                y,
+                ..
+            } => ecdsa_p256_verify_hash(x, y, hash, signature),
+            AsymKeyData::Rsa(rsa) => match padding {
+                Some(RsaPadding::Pkcs1(hash_alg)) => rsa.verify_pkcs1(hash_alg, hash, signature),
+                Some(RsaPadding::Pss { hash_alg, salt_len }) => {
+                    rsa.verify_pss(hash_alg, hash, salt_len, signature)
+                }
+                None => return NTSTATUS_INVALID_PARAMETER,
+            },
+            _ => return NTSTATUS_INVALID_PARAMETER,
+        };
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptVerifySignature",
+                HleCallDisposition::Handled,
+            );
+        }
+        if ok {
+            NTSTATUS_SUCCESS
+        } else {
+            NTSTATUS_INVALID_SIGNATURE
+        }
+    }
+
+    /// Computes an ECDH P-256 shared secret handle (`BCryptSecretAgreement`).
+    pub fn secret_agreement(
+        &self,
+        priv_key_handle: u64,
+        pub_key_handle: u64,
+        flags: u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<u64, i32> {
+        if flags != 0 {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let (priv_entry, pub_entry) = {
+            let guard = self
+                .asym_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let p1 = guard
+                .get(&priv_key_handle)
+                .cloned()
+                .ok_or(NTSTATUS_INVALID_HANDLE)?;
+            let p2 = guard
+                .get(&pub_key_handle)
+                .cloned()
+                .ok_or(NTSTATUS_INVALID_HANDLE)?;
+            (p1, p2)
+        };
+        if !priv_entry.finalized || !pub_entry.finalized {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let shared_x_be = match (&priv_entry.data, &pub_entry.data) {
+            (
+                AsymKeyData::EccP256 {
+                    is_ecdh: true,
+                    d: Some(d),
+                    ..
+                },
+                AsymKeyData::EccP256 {
+                    is_ecdh: true,
+                    x,
+                    y,
+                    ..
+                },
+            ) => ecdh_p256_shared_secret(d, x, y).map_err(map_asym_err)?,
+            _ => return Err(NTSTATUS_INVALID_PARAMETER),
+        };
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle, SecretEntry { shared_x_be });
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptSecretAgreement",
+                HleCallDisposition::Handled,
+            );
+        }
+        Ok(handle)
+    }
+
+    /// Destroys an ECDH secret agreement handle (`BCryptDestroySecret`).
+    pub fn destroy_secret(&self, secret_handle: u64, recorder: Option<&FlightRecorder>) -> i32 {
+        let removed = self
+            .secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&secret_handle)
+            .is_some();
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptDestroySecret",
+                HleCallDisposition::Handled,
+            );
         }
         if removed {
             NTSTATUS_SUCCESS
         } else {
             NTSTATUS_INVALID_HANDLE
         }
+    }
+
+    /// Derives key bytes from an ECDH shared secret handle (`BCryptDeriveKey`).
+    pub fn derive_key(
+        &self,
+        secret_handle: u64,
+        kdf_name: &str,
+        params: &KdfParams,
+        out_len: Option<usize>,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, i32> {
+        let shared = self
+            .secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&secret_handle)
+            .map(|s| s.shared_x_be)
+            .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        let kdf = kdf_name.trim_end_matches('\0').trim();
+        let derived = if kdf.eq_ignore_ascii_case("TRUNCATE") {
+            // Windows CNG BCRYPT_KDF_RAW_SECRET returns little-endian x-coordinate.
+            let mut le = shared;
+            le.reverse();
+            le.to_vec()
+        } else if kdf.eq_ignore_ascii_case("HASH") {
+            let hash_alg = params.hash_alg.unwrap_or(HashAlg::Sha256);
+            let mut msg = Vec::new();
+            if let Some(ref pre) = params.secret_prepend {
+                msg.extend_from_slice(pre);
+            }
+            msg.extend_from_slice(&shared);
+            if let Some(ref app) = params.secret_append {
+                msg.extend_from_slice(app);
+            }
+            hash_alg.digest(&msg)
+        } else if kdf.eq_ignore_ascii_case("HMAC") {
+            let hash_alg = params.hash_alg.unwrap_or(HashAlg::Sha256);
+            let key = params.hmac_key.as_deref().unwrap_or(&shared);
+            let mut msg = Vec::new();
+            if let Some(ref pre) = params.secret_prepend {
+                msg.extend_from_slice(pre);
+            }
+            msg.extend_from_slice(&shared);
+            if let Some(ref app) = params.secret_append {
+                msg.extend_from_slice(app);
+            }
+            hash_alg.hmac(key, &msg)
+        } else if kdf.eq_ignore_ascii_case("TLS_PRF") {
+            let Some(ref label) = params.tls_label else {
+                return Err(NTSTATUS_INVALID_PARAMETER);
+            };
+            let Some(ref seed) = params.tls_seed else {
+                return Err(NTSTATUS_INVALID_PARAMETER);
+            };
+            let mut label_seed = Vec::with_capacity(label.len() + seed.len());
+            label_seed.extend_from_slice(label);
+            label_seed.extend_from_slice(seed);
+            let req_len = out_len.unwrap_or(48);
+            if let Some(hash_alg) = params.hash_alg {
+                tls_p_hash(hash_alg, &shared, &label_seed, req_len)
+            } else {
+                // TLS 1.0/1.1 PRF: P_MD5(S1, label+seed) XOR P_SHA1(S2, label+seed)
+                let half = shared.len().div_ceil(2);
+                let s1 = &shared[..half];
+                let s2 = &shared[shared.len() - half..];
+                let p_md5 = tls_p_hash(HashAlg::Md5, s1, &label_seed, req_len);
+                let p_sha1 = tls_p_hash(HashAlg::Sha1, s2, &label_seed, req_len);
+                p_md5
+                    .iter()
+                    .zip(p_sha1.iter())
+                    .map(|(a, b)| a ^ b)
+                    .collect()
+            }
+        } else if kdf.eq_ignore_ascii_case("HKDF") {
+            let hash_alg = params.hash_alg.unwrap_or(HashAlg::Sha256);
+            let salt = params.hkdf_salt.as_deref().unwrap_or(&[]);
+            let info = params.hkdf_info.as_deref().unwrap_or(&[]);
+            let req_len = out_len.unwrap_or(hash_alg.digest_len());
+            hkdf(hash_alg, salt, &shared, info, req_len).map_err(map_crypto_err)?
+        } else {
+            return Err(NTSTATUS_NOT_SUPPORTED);
+        };
+        if let Some(rec) = recorder {
+            rec.record_hle_call(BCRYPT_DLL, "BCryptDeriveKey", HleCallDisposition::Handled);
+        }
+        Ok(derived)
+    }
+
+    /// Derives key bytes from a KDF key handle (`BCryptKeyDerivation`: HKDF / SP 800-108).
+    pub fn key_derivation(
+        &self,
+        key_handle: u64,
+        params: &KdfParams,
+        out_len: usize,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, i32> {
+        let entry = self
+            .asym_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key_handle)
+            .cloned()
+            .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        let derived = match &entry.data {
+            AsymKeyData::Hkdf {
+                hash_alg,
+                secret,
+                prk,
+                ..
+            } => {
+                let effective_hash = params.hash_alg.unwrap_or(*hash_alg);
+                let info = params.hkdf_info.as_deref().unwrap_or(&[]);
+                let derived_prk = if let Some(existing_prk) = prk {
+                    existing_prk.clone()
+                } else {
+                    let salt = params
+                        .hkdf_salt
+                        .as_deref()
+                        .or(params.salt.as_deref())
+                        .unwrap_or(&[]);
+                    hkdf_extract(effective_hash, salt, secret)
+                };
+                hkdf_expand(effective_hash, &derived_prk, info, out_len).map_err(map_crypto_err)?
+            }
+            AsymKeyData::Sp800108 { hash_alg, secret } => {
+                let effective_hash = params.hash_alg.unwrap_or(*hash_alg);
+                sp800_108_ctr_hmac(
+                    effective_hash,
+                    secret,
+                    params.label.as_deref(),
+                    params.context.as_deref(),
+                    params.generic.as_deref(),
+                    out_len,
+                )
+                .map_err(map_crypto_err)?
+            }
+            _ => return Err(NTSTATUS_NOT_SUPPORTED),
+        };
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptKeyDerivation",
+                HleCallDisposition::Handled,
+            );
+        }
+        Ok(derived)
+    }
+
+    /// Derives a key from a hash handle using the legacy CryptoAPI formula (`BCryptDeriveKeyCapi`).
+    pub fn derive_key_capi(
+        &self,
+        hash_handle: u64,
+        out_len: usize,
+        flags: u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, i32> {
+        if flags != 0 || out_len == 0 {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let (alg_kind, digest) = {
+            let mut guard = self
+                .hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard.get_mut(&hash_handle).ok_or(NTSTATUS_INVALID_HANDLE)?;
+            if entry.finished {
+                return Err(NTSTATUS_INVALID_PARAMETER);
+            }
+            let kind = entry.engine.alg_kind();
+            let d = entry.engine.finish(entry.reusable);
+            if !entry.reusable {
+                entry.finished = true;
+            }
+            (kind, d)
+        };
+        let hash_alg = match alg_kind {
+            BcryptAlgKind::Md5 => HashAlg::Md5,
+            BcryptAlgKind::Sha1 => HashAlg::Sha1,
+            BcryptAlgKind::Sha256 => HashAlg::Sha256,
+            BcryptAlgKind::Sha384 => HashAlg::Sha384,
+            BcryptAlgKind::Sha512 => HashAlg::Sha512,
+            _ => return Err(NTSTATUS_NOT_SUPPORTED),
+        };
+        let derived = derive_key_capi(hash_alg, &digest, out_len).map_err(map_crypto_err)?;
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptDeriveKeyCapi",
+                HleCallDisposition::Handled,
+            );
+        }
+        Ok(derived)
     }
 
     fn key_chaining_mode(&self, key_handle: u64) -> Result<AesChainingMode, i32> {
@@ -1554,7 +2707,7 @@ impl BcryptStore {
             BcryptAlgKind::Md5 => {
                 pbkdf2_hmac::<Md5>(params.password, params.salt, params.iterations, &mut out)
             }
-            BcryptAlgKind::Rng | BcryptAlgKind::Aes => return Err(NTSTATUS_NOT_SUPPORTED),
+            _ => return Err(NTSTATUS_NOT_SUPPORTED),
         };
         status.map_err(map_crypto_err)?;
         if let Some(rec) = recorder {
@@ -2458,13 +3611,10 @@ win64_abi_fn!(hle_bcrypt_export_key(
     let Some(blob_type) = (unsafe { read_wstr_bounded(psz_blob_type, 128) }) else {
         return NTSTATUS_INVALID_PARAMETER;
     };
-    if !blob_type.eq_ignore_ascii_case("KeyDataBlob") {
-        return NTSTATUS_NOT_SUPPORTED;
-    }
     let ctx = default_os_ext();
     let blob = match ctx
         .bcrypt
-        .export_key_data_blob(h_key as usize as u64, ctx.recorder())
+        .export_key(h_key as usize as u64, &blob_type, ctx.recorder())
     {
         Ok(b) => b,
         Err(e) => return e,
@@ -2560,6 +3710,425 @@ win64_abi_fn!(hle_process_prng(pb_data: *mut u8, cb_data: usize) -> i32 {
     i32::from(ok)
 });
 
+unsafe fn parse_kdf_params(p_desc: *const BcryptBufferDesc) -> Result<KdfParams, i32> {
+    let mut params = KdfParams::default();
+    if p_desc.is_null() {
+        return Ok(params);
+    }
+    if !is_valid_guest_ptr(p_desc) {
+        return Err(NTSTATUS_INVALID_PARAMETER);
+    }
+    let desc = unsafe { std::ptr::read_unaligned(p_desc) };
+    if desc.ul_version != BCRYPTBUFFER_VERSION {
+        return Err(NTSTATUS_INVALID_PARAMETER);
+    }
+    if desc.c_buffers == 0 {
+        return Ok(params);
+    }
+    if desc.c_buffers > 64 || !is_valid_guest_ptr(desc.p_buffers) {
+        return Err(NTSTATUS_INVALID_PARAMETER);
+    }
+    for i in 0..desc.c_buffers as usize {
+        let buf = unsafe { std::ptr::read_unaligned(desc.p_buffers.add(i)) };
+        let bytes = unsafe { read_guest_bytes(buf.pv_buffer.cast::<u8>(), buf.cb_buffer)? };
+        match buf.buffer_type {
+            KDF_HASH_ALGORITHM => {
+                if bytes.len() % 2 != 0 {
+                    return Err(NTSTATUS_INVALID_PARAMETER);
+                }
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let name = String::from_utf16_lossy(&units);
+                params.hash_alg = Some(HashAlg::from_name(&name).ok_or(NTSTATUS_NOT_SUPPORTED)?);
+            }
+            KDF_SECRET_PREPEND => params.secret_prepend = Some(bytes),
+            KDF_SECRET_APPEND => params.secret_append = Some(bytes),
+            KDF_HMAC_KEY => params.hmac_key = Some(bytes),
+            KDF_TLS_PRF_LABEL => params.tls_label = Some(bytes),
+            KDF_TLS_PRF_SEED => params.tls_seed = Some(bytes),
+            KDF_TLS_PRF_PROTOCOL => {
+                if bytes.len() == 4 {
+                    params.tls_protocol =
+                        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                }
+            }
+            KDF_LABEL => params.label = Some(bytes),
+            KDF_CONTEXT => params.context = Some(bytes),
+            KDF_SALT => params.salt = Some(bytes),
+            KDF_GENERIC_PARAMETER => params.generic = Some(bytes),
+            KDF_HKDF_SALT => params.hkdf_salt = Some(bytes),
+            KDF_HKDF_INFO => params.hkdf_info = Some(bytes),
+            _ => {}
+        }
+    }
+    Ok(params)
+}
+
+unsafe fn parse_padding_info(
+    p_padding_info: *const c_void,
+    dw_flags: u32,
+) -> Result<Option<RsaPadding>, i32> {
+    if dw_flags == 0 || dw_flags == BCRYPT_PAD_NONE {
+        return Ok(None);
+    }
+    if dw_flags == BCRYPT_PAD_PKCS1 {
+        if !is_valid_guest_ptr(p_padding_info) {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let info =
+            unsafe { std::ptr::read_unaligned(p_padding_info.cast::<BcryptPkcs1PaddingInfo>()) };
+        let hash_alg = if info.psz_alg_id.is_null() {
+            None
+        } else {
+            let name = unsafe { read_wstr_bounded(info.psz_alg_id, 64) }
+                .ok_or(NTSTATUS_INVALID_PARAMETER)?;
+            Some(HashAlg::from_name(&name).ok_or(NTSTATUS_NOT_SUPPORTED)?)
+        };
+        return Ok(Some(RsaPadding::Pkcs1(hash_alg)));
+    }
+    if dw_flags == BCRYPT_PAD_PSS {
+        if !is_valid_guest_ptr(p_padding_info) {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let info =
+            unsafe { std::ptr::read_unaligned(p_padding_info.cast::<BcryptPssPaddingInfo>()) };
+        let name =
+            unsafe { read_wstr_bounded(info.psz_alg_id, 64) }.ok_or(NTSTATUS_INVALID_PARAMETER)?;
+        let hash_alg = HashAlg::from_name(&name).ok_or(NTSTATUS_NOT_SUPPORTED)?;
+        return Ok(Some(RsaPadding::Pss {
+            hash_alg,
+            salt_len: info.cb_salt as usize,
+        }));
+    }
+    Err(NTSTATUS_INVALID_PARAMETER)
+}
+
+win64_abi_fn!(hle_bcrypt_generate_key_pair(
+    h_algorithm: *mut c_void,
+    ph_key: *mut *mut c_void,
+    dw_length: u32,
+    dw_flags: u32,
+) -> i32 {
+    if !is_valid_guest_ptr(ph_key) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    unsafe { *ph_key = std::ptr::null_mut() };
+    if h_algorithm.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    let ctx = default_os_ext();
+    match ctx.bcrypt.generate_key_pair(
+        h_algorithm as usize as u64,
+        dw_length,
+        dw_flags,
+        ctx.recorder(),
+    ) {
+        Ok(h) => {
+            unsafe { *ph_key = h as usize as *mut c_void };
+            NTSTATUS_SUCCESS
+        }
+        Err(e) => e,
+    }
+});
+
+win64_abi_fn!(hle_bcrypt_finalize_key_pair(h_key: *mut c_void, dw_flags: u32) -> i32 {
+    if h_key.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    let ctx = default_os_ext();
+    ctx.bcrypt
+        .finalize_key_pair(h_key as usize as u64, dw_flags, ctx.recorder())
+});
+
+win64_abi_fn!(hle_bcrypt_import_key_pair(
+    h_algorithm: *mut c_void,
+    _h_import_key: *mut c_void,
+    psz_blob_type: *const u16,
+    ph_key: *mut *mut c_void,
+    pb_input: *const u8,
+    cb_input: u32,
+    dw_flags: u32,
+) -> i32 {
+    if !is_valid_guest_ptr(ph_key) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    unsafe { *ph_key = std::ptr::null_mut() };
+    if h_algorithm.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    let Some(blob_type) = (unsafe { read_wstr_bounded(psz_blob_type, 128) }) else {
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    let blob = match unsafe { read_guest_bytes(pb_input, cb_input) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let ctx = default_os_ext();
+    match ctx.bcrypt.import_key_pair(
+        h_algorithm as usize as u64,
+        &blob_type,
+        &blob,
+        dw_flags,
+        ctx.recorder(),
+    ) {
+        Ok(h) => {
+            unsafe { *ph_key = h as usize as *mut c_void };
+            NTSTATUS_SUCCESS
+        }
+        Err(e) => e,
+    }
+});
+
+win64_abi_fn!(hle_bcrypt_sign_hash(
+    h_key: *mut c_void,
+    p_padding_info: *const c_void,
+    pb_input: *const u8,
+    cb_input: u32,
+    pb_output: *mut u8,
+    cb_output: u32,
+    pcb_result: *mut u32,
+    dw_flags: u32,
+) -> i32 {
+    if h_key.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if !is_valid_guest_ptr(pcb_result) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let ctx = default_os_ext();
+    let key_id = h_key as usize as u64;
+    if pb_output.is_null() {
+        match ctx.bcrypt.signature_len_for_key(key_id) {
+            Ok(len) => {
+                unsafe { *pcb_result = len as u32 };
+                return NTSTATUS_SUCCESS;
+            }
+            Err(e) => return e,
+        }
+    }
+    if !is_valid_guest_ptr(pb_output) || cb_input == 0 || !is_valid_guest_ptr(pb_input) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let padding = match unsafe { parse_padding_info(p_padding_info, dw_flags) } {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let hash = match unsafe { read_guest_bytes(pb_input, cb_input) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let sig = match ctx.bcrypt.sign_hash(key_id, &hash, padding, ctx.recorder()) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let needed = sig.len() as u32;
+    unsafe { *pcb_result = needed };
+    if cb_output < needed {
+        return NTSTATUS_BUFFER_TOO_SMALL;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(sig.as_ptr(), pb_output, sig.len());
+    }
+    NTSTATUS_SUCCESS
+});
+
+win64_abi_fn!(hle_bcrypt_verify_signature(
+    h_key: *mut c_void,
+    p_padding_info: *const c_void,
+    pb_hash: *const u8,
+    cb_hash: u32,
+    pb_signature: *const u8,
+    cb_signature: u32,
+    dw_flags: u32,
+) -> i32 {
+    if h_key.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if cb_hash == 0
+        || !is_valid_guest_ptr(pb_hash)
+        || cb_signature == 0
+        || !is_valid_guest_ptr(pb_signature)
+    {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let padding = match unsafe { parse_padding_info(p_padding_info, dw_flags) } {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let hash = match unsafe { read_guest_bytes(pb_hash, cb_hash) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let sig = match unsafe { read_guest_bytes(pb_signature, cb_signature) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let ctx = default_os_ext();
+    ctx.bcrypt
+        .verify_signature(h_key as usize as u64, &hash, &sig, padding, ctx.recorder())
+});
+
+win64_abi_fn!(hle_bcrypt_secret_agreement(
+    h_priv_key: *mut c_void,
+    h_pub_key: *mut c_void,
+    ph_agreed_secret: *mut *mut c_void,
+    dw_flags: u32,
+) -> i32 {
+    if !is_valid_guest_ptr(ph_agreed_secret) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    unsafe { *ph_agreed_secret = std::ptr::null_mut() };
+    if h_priv_key.is_null() || h_pub_key.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    let ctx = default_os_ext();
+    match ctx.bcrypt.secret_agreement(
+        h_priv_key as usize as u64,
+        h_pub_key as usize as u64,
+        dw_flags,
+        ctx.recorder(),
+    ) {
+        Ok(h) => {
+            unsafe { *ph_agreed_secret = h as usize as *mut c_void };
+            NTSTATUS_SUCCESS
+        }
+        Err(e) => e,
+    }
+});
+
+win64_abi_fn!(hle_bcrypt_destroy_secret(h_secret: *mut c_void) -> i32 {
+    if h_secret.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    let ctx = default_os_ext();
+    ctx.bcrypt
+        .destroy_secret(h_secret as usize as u64, ctx.recorder())
+});
+
+win64_abi_fn!(hle_bcrypt_derive_key(
+    h_shared_secret: *mut c_void,
+    pwsz_kdf: *const u16,
+    p_parameter_list: *const BcryptBufferDesc,
+    pb_derived_key: *mut u8,
+    cb_derived_key: u32,
+    pcb_result: *mut u32,
+    dw_flags: u32,
+) -> i32 {
+    if h_shared_secret.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if dw_flags != 0 || !is_valid_guest_ptr(pcb_result) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let Some(kdf_name) = (unsafe { read_wstr_bounded(pwsz_kdf, 128) }) else {
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    let params = match unsafe { parse_kdf_params(p_parameter_list) } {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let req_len = if pb_derived_key.is_null() || cb_derived_key == 0 {
+        None
+    } else {
+        Some(cb_derived_key as usize)
+    };
+    let ctx = default_os_ext();
+    let derived = match ctx.bcrypt.derive_key(
+        h_shared_secret as usize as u64,
+        &kdf_name,
+        &params,
+        req_len,
+        ctx.recorder(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    let needed = derived.len() as u32;
+    unsafe { *pcb_result = needed };
+    if pb_derived_key.is_null() {
+        return NTSTATUS_SUCCESS;
+    }
+    if !is_valid_guest_ptr(pb_derived_key) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    if cb_derived_key < needed {
+        return NTSTATUS_BUFFER_TOO_SMALL;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(derived.as_ptr(), pb_derived_key, derived.len());
+    }
+    NTSTATUS_SUCCESS
+});
+
+win64_abi_fn!(hle_bcrypt_key_derivation(
+    h_key: *mut c_void,
+    p_parameter_list: *const BcryptBufferDesc,
+    pb_derived_key: *mut u8,
+    cb_derived_key: u32,
+    pcb_result: *mut u32,
+    dw_flags: u32,
+) -> i32 {
+    if h_key.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if dw_flags != 0 || !is_valid_guest_ptr(pcb_result) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    if cb_derived_key == 0 || !is_valid_guest_ptr(pb_derived_key) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let params = match unsafe { parse_kdf_params(p_parameter_list) } {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let ctx = default_os_ext();
+    let derived = match ctx.bcrypt.key_derivation(
+        h_key as usize as u64,
+        &params,
+        cb_derived_key as usize,
+        ctx.recorder(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(derived.as_ptr(), pb_derived_key, derived.len());
+        *pcb_result = derived.len() as u32;
+    }
+    NTSTATUS_SUCCESS
+});
+
+win64_abi_fn!(hle_bcrypt_derive_key_capi(
+    h_hash: *mut c_void,
+    _h_target_alg: *mut c_void,
+    pb_derived_key: *mut u8,
+    cb_derived_key: u32,
+    dw_flags: u32,
+) -> i32 {
+    if h_hash.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if cb_derived_key == 0 || !is_valid_guest_ptr(pb_derived_key) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let ctx = default_os_ext();
+    let derived = match ctx.bcrypt.derive_key_capi(
+        h_hash as usize as u64,
+        cb_derived_key as usize,
+        dw_flags,
+        ctx.recorder(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(derived.as_ptr(), pb_derived_key, derived.len());
+    }
+    NTSTATUS_SUCCESS
+});
+
 pub(super) fn lookup_bcryptprimitives_export(sym: &str) -> Option<u64> {
     match sym {
         "ProcessPrng" => Some(hle_process_prng as *const () as usize as u64),
@@ -2587,6 +4156,16 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "BCryptEncrypt" => hle_bcrypt_encrypt as *const () as usize,
         "BCryptDecrypt" => hle_bcrypt_decrypt as *const () as usize,
         "BCryptDeriveKeyPBKDF2" => hle_bcrypt_derive_key_pbkdf2 as *const () as usize,
+        "BCryptGenerateKeyPair" => hle_bcrypt_generate_key_pair as *const () as usize,
+        "BCryptFinalizeKeyPair" => hle_bcrypt_finalize_key_pair as *const () as usize,
+        "BCryptImportKeyPair" => hle_bcrypt_import_key_pair as *const () as usize,
+        "BCryptSignHash" => hle_bcrypt_sign_hash as *const () as usize,
+        "BCryptVerifySignature" => hle_bcrypt_verify_signature as *const () as usize,
+        "BCryptSecretAgreement" => hle_bcrypt_secret_agreement as *const () as usize,
+        "BCryptDeriveKey" => hle_bcrypt_derive_key as *const () as usize,
+        "BCryptDestroySecret" => hle_bcrypt_destroy_secret as *const () as usize,
+        "BCryptKeyDerivation" => hle_bcrypt_key_derivation as *const () as usize,
+        "BCryptDeriveKeyCapi" => hle_bcrypt_derive_key_capi as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
@@ -3575,6 +5154,1078 @@ mod tests {
             assert_ne!(r1, [0u8; 32]);
             assert_ne!(r1, r2);
             assert_eq!(process_prng(std::ptr::null_mut(), 16), 0);
+        }
+    }
+
+    #[test]
+    fn cng_abi_ecdsa_p256_rfc6979_and_edge_cases() {
+        let open_alg: abi_fn!(fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptOpenAlgorithmProvider").unwrap() as usize)
+        };
+        let close_alg: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptCloseAlgorithmProvider").unwrap() as usize)
+        };
+        let set_prop: abi_fn!(fn(*mut c_void, *const u16, *const u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptSetProperty").unwrap() as usize) };
+        let get_prop: abi_fn!(fn(*mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptGetProperty").unwrap() as usize) };
+        let gen_pair: abi_fn!(fn(*mut c_void, *mut *mut c_void, u32, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptGenerateKeyPair").unwrap() as usize)
+        };
+        let fin_pair: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptFinalizeKeyPair").unwrap() as usize)
+        };
+        let import_pair: abi_fn!(
+            fn(*mut c_void, *mut c_void, *const u16, *mut *mut c_void, *const u8, u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptImportKeyPair").unwrap() as usize) };
+        let export_key: abi_fn!(
+            fn(*mut c_void, *mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptExportKey").unwrap() as usize) };
+        let destroy_key: abi_fn!(fn(*mut c_void) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDestroyKey").unwrap() as usize) };
+        let sign_hash: abi_fn!(
+            fn(*mut c_void, *const c_void, *const u8, u32, *mut u8, u32, *mut u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptSignHash").unwrap() as usize) };
+        let verify_sig: abi_fn!(
+            fn(*mut c_void, *const c_void, *const u8, u32, *const u8, u32, u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(lookup_export("BCryptVerifySignature").unwrap() as usize)
+        };
+
+        // RFC 6979 Appendix A.2.5 (NIST P-256, SHA-256)
+        let d_vec = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+        let qx_vec = from_hex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6");
+        let qy_vec = from_hex("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+        let d_arr: [u8; 32] = d_vec.try_into().unwrap();
+        let qx_arr: [u8; 32] = qx_vec.try_into().unwrap();
+        let qy_arr: [u8; 32] = qy_vec.try_into().unwrap();
+
+        // Derive public key from private key and confirm exact match with RFC 6979
+        let (calc_x, calc_y) = bcrypt_asym::p256_public_from_private(&d_arr).unwrap();
+        assert_eq!(calc_x, qx_arr);
+        assert_eq!(calc_y, qy_arr);
+
+        let w_ecdsa = wide_z("ECDSA_P256");
+        let w_priv_blob = wide_z("ECCPRIVATEBLOB");
+        let w_pub_blob = wide_z("ECCPUBLICBLOB");
+        let priv_blob = bcrypt_asym::encode_ecc_private_blob(
+            BCRYPT_ECDSA_PRIVATE_P256_MAGIC,
+            &qx_arr,
+            &qy_arr,
+            &d_arr,
+        );
+        let pub_blob =
+            bcrypt_asym::encode_ecc_public_blob(BCRYPT_ECDSA_PUBLIC_P256_MAGIC, &qx_arr, &qy_arr);
+
+        unsafe {
+            let mut h_alg = std::ptr::null_mut();
+            assert_eq!(
+                open_alg(&mut h_alg, w_ecdsa.as_ptr(), std::ptr::null(), 0),
+                0
+            );
+
+            let mut h_priv = std::ptr::null_mut();
+            assert_eq!(
+                import_pair(
+                    h_alg,
+                    std::ptr::null_mut(),
+                    w_priv_blob.as_ptr(),
+                    &mut h_priv,
+                    priv_blob.as_ptr(),
+                    priv_blob.len() as u32,
+                    0
+                ),
+                0
+            );
+            let mut h_pub = std::ptr::null_mut();
+            assert_eq!(
+                import_pair(
+                    h_alg,
+                    std::ptr::null_mut(),
+                    w_pub_blob.as_ptr(),
+                    &mut h_pub,
+                    pub_blob.as_ptr(),
+                    pub_blob.len() as u32,
+                    0
+                ),
+                0
+            );
+
+            // Check SignatureLength property == 64
+            let w_siglen = wide_z("SignatureLength");
+            let mut siglen = 0u32;
+            let mut res = 0u32;
+            assert_eq!(
+                get_prop(
+                    h_priv,
+                    w_siglen.as_ptr(),
+                    (&raw mut siglen).cast(),
+                    4,
+                    &mut res,
+                    0
+                ),
+                0
+            );
+            assert_eq!(siglen, 64);
+
+            // RFC 6979 A.2.5 message "sample"
+            let mut sha = Sha256::new();
+            sha.update(b"sample");
+            let h_sample = sha.finalize();
+            let mut query_len = 0u32;
+            assert_eq!(
+                sign_hash(
+                    h_priv,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut query_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(query_len, 64);
+            let mut sig_sample = [0u8; 64];
+            assert_eq!(
+                sign_hash(
+                    h_priv,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    sig_sample.as_mut_ptr(),
+                    64,
+                    &mut query_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                to_hex(&sig_sample[..32]),
+                "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+            );
+            assert_eq!(
+                to_hex(&sig_sample[32..]),
+                "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+            );
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    sig_sample.as_ptr(),
+                    64,
+                    0
+                ),
+                0
+            );
+
+            // RFC 6979 A.2.5 message "test"
+            let mut sha2 = Sha256::new();
+            sha2.update(b"test");
+            let h_test = sha2.finalize();
+            let mut sig_test = [0u8; 64];
+            assert_eq!(
+                sign_hash(
+                    h_priv,
+                    std::ptr::null(),
+                    h_test.as_ptr(),
+                    32,
+                    sig_test.as_mut_ptr(),
+                    64,
+                    &mut query_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                to_hex(&sig_test[..32]),
+                "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"
+            );
+            assert_eq!(
+                to_hex(&sig_test[32..]),
+                "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"
+            );
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    std::ptr::null(),
+                    h_test.as_ptr(),
+                    32,
+                    sig_test.as_ptr(),
+                    64,
+                    0
+                ),
+                0
+            );
+
+            // Tampered hash rejection
+            let mut bad_hash = h_sample;
+            bad_hash[0] ^= 0x01;
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    std::ptr::null(),
+                    bad_hash.as_ptr(),
+                    32,
+                    sig_sample.as_ptr(),
+                    64,
+                    0
+                ),
+                NTSTATUS_INVALID_SIGNATURE
+            );
+
+            // r = 0 rejection
+            let mut r_zero = sig_sample;
+            r_zero[..32].fill(0);
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    r_zero.as_ptr(),
+                    64,
+                    0
+                ),
+                NTSTATUS_INVALID_SIGNATURE
+            );
+
+            // s >= n rejection (all 0xFF)
+            let mut s_overflow = sig_sample;
+            s_overflow[32..].fill(0xFF);
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    s_overflow.as_ptr(),
+                    64,
+                    0
+                ),
+                NTSTATUS_INVALID_SIGNATURE
+            );
+
+            // Export round-trip (public and private)
+            let mut exp_len = 0u32;
+            assert_eq!(
+                export_key(
+                    h_priv,
+                    std::ptr::null_mut(),
+                    w_priv_blob.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut exp_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(exp_len, 104);
+            let mut exp_priv = vec![0u8; 104];
+            assert_eq!(
+                export_key(
+                    h_priv,
+                    std::ptr::null_mut(),
+                    w_priv_blob.as_ptr(),
+                    exp_priv.as_mut_ptr(),
+                    104,
+                    &mut exp_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(exp_priv, priv_blob);
+
+            // Reject exporting private blob from public-only key
+            assert_ne!(
+                export_key(
+                    h_pub,
+                    std::ptr::null_mut(),
+                    w_priv_blob.as_ptr(),
+                    exp_priv.as_mut_ptr(),
+                    104,
+                    &mut exp_len,
+                    0
+                ),
+                0
+            );
+
+            assert_eq!(destroy_key(h_priv), 0);
+            assert_eq!(destroy_key(h_pub), 0);
+            assert_eq!(close_alg(h_alg, 0), 0);
+
+            // Generic ECDSA + ECCCurveName = nistP256 + GenerateKeyPair + FinalizeKeyPair + sign/verify
+            let w_ecdsa_gen = wide_z("ECDSA");
+            let w_curve = wide_z("ECCCurveName");
+            let w_p256 = wide_z("nistP256");
+            let p256_bytes: Vec<u8> = w_p256.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let mut h_gen = std::ptr::null_mut();
+            assert_eq!(
+                open_alg(&mut h_gen, w_ecdsa_gen.as_ptr(), std::ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                set_prop(
+                    h_gen,
+                    w_curve.as_ptr(),
+                    p256_bytes.as_ptr(),
+                    p256_bytes.len() as u32,
+                    0
+                ),
+                0
+            );
+            let w_bad_curve = wide_z("nistP999");
+            let bad_bytes: Vec<u8> = w_bad_curve.iter().flat_map(|u| u.to_le_bytes()).collect();
+            assert_eq!(
+                set_prop(
+                    h_gen,
+                    w_curve.as_ptr(),
+                    bad_bytes.as_ptr(),
+                    bad_bytes.len() as u32,
+                    0
+                ),
+                NTSTATUS_NOT_SUPPORTED
+            );
+            let mut h_kp = std::ptr::null_mut();
+            assert_eq!(gen_pair(h_gen, &mut h_kp, 256, 0), 0);
+            // Signing before FinalizeKeyPair must fail
+            let mut s_tmp = [0u8; 64];
+            assert_ne!(
+                sign_hash(
+                    h_kp,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    s_tmp.as_mut_ptr(),
+                    64,
+                    &mut query_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(fin_pair(h_kp, 0), 0);
+            assert_eq!(
+                sign_hash(
+                    h_kp,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    s_tmp.as_mut_ptr(),
+                    64,
+                    &mut query_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                verify_sig(
+                    h_kp,
+                    std::ptr::null(),
+                    h_sample.as_ptr(),
+                    32,
+                    s_tmp.as_ptr(),
+                    64,
+                    0
+                ),
+                0
+            );
+            assert_eq!(destroy_key(h_kp), 0);
+            assert_eq!(close_alg(h_gen, 0), 0);
+        }
+    }
+
+    #[test]
+    fn cng_abi_ecdh_p256_rfc5903_hkdf_rfc5869_sp800108_and_capi() {
+        let open_alg: abi_fn!(fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptOpenAlgorithmProvider").unwrap() as usize)
+        };
+        let close_alg: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptCloseAlgorithmProvider").unwrap() as usize)
+        };
+        let set_prop: abi_fn!(fn(*mut c_void, *const u16, *const u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptSetProperty").unwrap() as usize) };
+        let gen_sym: abi_fn!(
+            fn(*mut c_void, *mut *mut c_void, *mut u8, u32, *const u8, u32, u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(lookup_export("BCryptGenerateSymmetricKey").unwrap() as usize)
+        };
+        let import_pair: abi_fn!(
+            fn(*mut c_void, *mut c_void, *const u16, *mut *mut c_void, *const u8, u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptImportKeyPair").unwrap() as usize) };
+        let destroy_key: abi_fn!(fn(*mut c_void) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDestroyKey").unwrap() as usize) };
+        let secret_agree: abi_fn!(fn(*mut c_void, *mut c_void, *mut *mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptSecretAgreement").unwrap() as usize)
+        };
+        let derive_key: abi_fn!(
+            fn(
+                *mut c_void,
+                *const u16,
+                *const BcryptBufferDesc,
+                *mut u8,
+                u32,
+                *mut u32,
+                u32,
+            ) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptDeriveKey").unwrap() as usize) };
+        let destroy_secret: abi_fn!(fn(*mut c_void) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDestroySecret").unwrap() as usize) };
+        let key_deriv: abi_fn!(
+            fn(*mut c_void, *const BcryptBufferDesc, *mut u8, u32, *mut u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptKeyDerivation").unwrap() as usize) };
+        let create_hash: abi_fn!(
+            fn(*mut c_void, *mut *mut c_void, *mut u8, u32, *const u8, u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptCreateHash").unwrap() as usize) };
+        let hash_data: abi_fn!(fn(*mut c_void, *const u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptHashData").unwrap() as usize) };
+        let destroy_hash: abi_fn!(fn(*mut c_void) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDestroyHash").unwrap() as usize) };
+        let derive_capi: abi_fn!(fn(*mut c_void, *mut c_void, *mut u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDeriveKeyCapi").unwrap() as usize) };
+
+        // 1. RFC 5903 Section 8.1 (ECDH P-256)
+        let priv_i: [u8; 32] =
+            from_hex("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+                .try_into()
+                .unwrap();
+        let priv_r: [u8; 32] =
+            from_hex("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53")
+                .try_into()
+                .unwrap();
+        let (gix, giy) = bcrypt_asym::p256_public_from_private(&priv_i).unwrap();
+        let (grx, gry) = bcrypt_asym::p256_public_from_private(&priv_r).unwrap();
+        assert!(to_hex(&gix).starts_with("dad0b653"));
+        assert!(to_hex(&giy).starts_with("5271a046"));
+        assert!(to_hex(&grx).starts_with("d12dfb52"));
+        let expected_secret_hex =
+            "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de";
+
+        let w_ecdh = wide_z("ECDH_P256");
+        let w_priv = wide_z("ECCPRIVATEBLOB");
+        let w_pub = wide_z("ECCPUBLICBLOB");
+        let w_raw = wide_z("TRUNCATE");
+        let w_hash = wide_z("HASH");
+        let w_sha256 = wide_z("SHA256");
+        let sha256_bytes: Vec<u8> = w_sha256.iter().flat_map(|u| u.to_le_bytes()).collect();
+
+        let blob_i = bcrypt_asym::encode_ecc_private_blob(
+            BCRYPT_ECDH_PRIVATE_P256_MAGIC,
+            &gix,
+            &giy,
+            &priv_i,
+        );
+        let blob_pub_r =
+            bcrypt_asym::encode_ecc_public_blob(BCRYPT_ECDH_PUBLIC_P256_MAGIC, &grx, &gry);
+        let blob_r = bcrypt_asym::encode_ecc_private_blob(
+            BCRYPT_ECDH_PRIVATE_P256_MAGIC,
+            &grx,
+            &gry,
+            &priv_r,
+        );
+        let blob_pub_i =
+            bcrypt_asym::encode_ecc_public_blob(BCRYPT_ECDH_PUBLIC_P256_MAGIC, &gix, &giy);
+
+        // Off-curve point must be rejected on import
+        let mut bad_pub_r = blob_pub_r.clone();
+        bad_pub_r[40] ^= 0x01;
+
+        unsafe {
+            let mut h_ecdh = std::ptr::null_mut();
+            assert_eq!(
+                open_alg(&mut h_ecdh, w_ecdh.as_ptr(), std::ptr::null(), 0),
+                0
+            );
+
+            let mut h_bad = std::ptr::null_mut();
+            assert_ne!(
+                import_pair(
+                    h_ecdh,
+                    std::ptr::null_mut(),
+                    w_pub.as_ptr(),
+                    &mut h_bad,
+                    bad_pub_r.as_ptr(),
+                    bad_pub_r.len() as u32,
+                    0
+                ),
+                0
+            );
+
+            let mut h_i = std::ptr::null_mut();
+            let mut h_pr = std::ptr::null_mut();
+            let mut h_r = std::ptr::null_mut();
+            let mut h_pi = std::ptr::null_mut();
+            assert_eq!(
+                import_pair(
+                    h_ecdh,
+                    std::ptr::null_mut(),
+                    w_priv.as_ptr(),
+                    &mut h_i,
+                    blob_i.as_ptr(),
+                    blob_i.len() as u32,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                import_pair(
+                    h_ecdh,
+                    std::ptr::null_mut(),
+                    w_pub.as_ptr(),
+                    &mut h_pr,
+                    blob_pub_r.as_ptr(),
+                    blob_pub_r.len() as u32,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                import_pair(
+                    h_ecdh,
+                    std::ptr::null_mut(),
+                    w_priv.as_ptr(),
+                    &mut h_r,
+                    blob_r.as_ptr(),
+                    blob_r.len() as u32,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                import_pair(
+                    h_ecdh,
+                    std::ptr::null_mut(),
+                    w_pub.as_ptr(),
+                    &mut h_pi,
+                    blob_pub_i.as_ptr(),
+                    blob_pub_i.len() as u32,
+                    0
+                ),
+                0
+            );
+
+            let mut h_sec1 = std::ptr::null_mut();
+            let mut h_sec2 = std::ptr::null_mut();
+            assert_eq!(secret_agree(h_i, h_pr, &mut h_sec1, 0), 0);
+            assert_eq!(secret_agree(h_r, h_pi, &mut h_sec2, 0), 0);
+
+            // TRUNCATE returns little-endian shared x-coordinate
+            let mut raw1 = [0u8; 32];
+            let mut raw2 = [0u8; 32];
+            let mut out_len = 0u32;
+            assert_eq!(
+                derive_key(
+                    h_sec1,
+                    w_raw.as_ptr(),
+                    std::ptr::null(),
+                    raw1.as_mut_ptr(),
+                    32,
+                    &mut out_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                derive_key(
+                    h_sec2,
+                    w_raw.as_ptr(),
+                    std::ptr::null(),
+                    raw2.as_mut_ptr(),
+                    32,
+                    &mut out_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(raw1, raw2);
+            raw1.reverse();
+            assert_eq!(to_hex(&raw1), expected_secret_hex);
+
+            // HASH derivation matches SHA-256(shared_x_be)
+            let mut hash_buf = BcryptBuffer {
+                cb_buffer: sha256_bytes.len() as u32,
+                buffer_type: KDF_HASH_ALGORITHM,
+                pv_buffer: sha256_bytes.as_ptr().cast_mut().cast(),
+            };
+            let desc = BcryptBufferDesc {
+                ul_version: BCRYPTBUFFER_VERSION,
+                c_buffers: 1,
+                p_buffers: &mut hash_buf,
+            };
+            let mut dk_hash = [0u8; 32];
+            assert_eq!(
+                derive_key(
+                    h_sec1,
+                    w_hash.as_ptr(),
+                    &desc,
+                    dk_hash.as_mut_ptr(),
+                    32,
+                    &mut out_len,
+                    0
+                ),
+                0
+            );
+            let mut s = Sha256::new();
+            s.update(&from_hex(expected_secret_hex));
+            assert_eq!(dk_hash, s.finalize());
+
+            assert_eq!(destroy_secret(h_sec1), 0);
+            assert_eq!(destroy_secret(h_sec2), 0);
+            assert_eq!(destroy_key(h_i), 0);
+            assert_eq!(destroy_key(h_pr), 0);
+            assert_eq!(destroy_key(h_r), 0);
+            assert_eq!(destroy_key(h_pi), 0);
+            assert_eq!(close_alg(h_ecdh, 0), 0);
+
+            // 2. RFC 5869 Test Case 1 (HKDF-SHA256 via BCryptKeyDerivation)
+            let ikm = [0x0Bu8; 22];
+            let salt = from_hex("000102030405060708090a0b0c");
+            let info = from_hex("f0f1f2f3f4f5f6f7f8f9");
+            let w_hkdf = wide_z("HKDF");
+            let w_hash_prop = wide_z("HashAlgorithm");
+            let w_salt_fin = wide_z("HkdfSaltAndFinalize");
+            let mut h_hkdf = std::ptr::null_mut();
+            let mut h_k = std::ptr::null_mut();
+            assert_eq!(
+                open_alg(&mut h_hkdf, w_hkdf.as_ptr(), std::ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                gen_sym(
+                    h_hkdf,
+                    &mut h_k,
+                    std::ptr::null_mut(),
+                    0,
+                    ikm.as_ptr(),
+                    ikm.len() as u32,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                set_prop(
+                    h_k,
+                    w_hash_prop.as_ptr(),
+                    sha256_bytes.as_ptr(),
+                    sha256_bytes.len() as u32,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                set_prop(
+                    h_k,
+                    w_salt_fin.as_ptr(),
+                    salt.as_ptr(),
+                    salt.len() as u32,
+                    0
+                ),
+                0
+            );
+            let mut info_buf = BcryptBuffer {
+                cb_buffer: info.len() as u32,
+                buffer_type: KDF_HKDF_INFO,
+                pv_buffer: info.as_ptr().cast_mut().cast(),
+            };
+            let hkdf_desc = BcryptBufferDesc {
+                ul_version: BCRYPTBUFFER_VERSION,
+                c_buffers: 1,
+                p_buffers: &mut info_buf,
+            };
+            let mut okm = [0u8; 42];
+            let mut hkdf_len = 0u32;
+            assert_eq!(
+                key_deriv(h_k, &hkdf_desc, okm.as_mut_ptr(), 42, &mut hkdf_len, 0),
+                0
+            );
+            assert_eq!(hkdf_len, 42);
+            assert_eq!(
+                to_hex(&okm),
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+            );
+            assert_eq!(destroy_key(h_k), 0);
+            assert_eq!(close_alg(h_hkdf, 0), 0);
+
+            // Also verify PRK directly against RFC 5869 TC1
+            assert_eq!(
+                to_hex(&bcrypt_asym::hkdf_extract(HashAlg::Sha256, &salt, &ikm)),
+                "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+            );
+
+            // 3. SP 800-108 Counter Mode HMAC via BCryptKeyDerivation
+            let w_sp = wide_z("SP800_108_CTR_HMAC");
+            let mut h_sp = std::ptr::null_mut();
+            let mut h_sk = std::ptr::null_mut();
+            assert_eq!(open_alg(&mut h_sp, w_sp.as_ptr(), std::ptr::null(), 0), 0);
+            assert_eq!(
+                gen_sym(
+                    h_sp,
+                    &mut h_sk,
+                    std::ptr::null_mut(),
+                    0,
+                    b"master-secret".as_ptr(),
+                    13,
+                    0
+                ),
+                0
+            );
+            let mut sp_bufs = [
+                BcryptBuffer {
+                    cb_buffer: 5,
+                    buffer_type: KDF_LABEL,
+                    pv_buffer: b"label".as_ptr().cast_mut().cast(),
+                },
+                BcryptBuffer {
+                    cb_buffer: 7,
+                    buffer_type: KDF_CONTEXT,
+                    pv_buffer: b"context".as_ptr().cast_mut().cast(),
+                },
+            ];
+            let sp_desc = BcryptBufferDesc {
+                ul_version: BCRYPTBUFFER_VERSION,
+                c_buffers: 2,
+                p_buffers: sp_bufs.as_mut_ptr(),
+            };
+            let mut sp_out = [0u8; 48];
+            let mut sp_len = 0u32;
+            assert_eq!(
+                key_deriv(h_sk, &sp_desc, sp_out.as_mut_ptr(), 48, &mut sp_len, 0),
+                0
+            );
+            assert_eq!(sp_len, 48);
+            assert_ne!(sp_out, [0u8; 48]);
+            assert_eq!(destroy_key(h_sk), 0);
+            assert_eq!(close_alg(h_sp, 0), 0);
+
+            // 4. BCryptDeriveKeyCapi (SHA-1 20B -> 32B AES-256 expansion via ipad/opad)
+            let w_sha1 = wide_z("SHA1");
+            let mut h_s1 = std::ptr::null_mut();
+            let mut h_h = std::ptr::null_mut();
+            assert_eq!(open_alg(&mut h_s1, w_sha1.as_ptr(), std::ptr::null(), 0), 0);
+            assert_eq!(
+                create_hash(
+                    h_s1,
+                    &mut h_h,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0
+                ),
+                0
+            );
+            assert_eq!(hash_data(h_h, b"passphrase".as_ptr(), 10, 0), 0);
+            let mut capi_dk = [0u8; 32];
+            assert_eq!(
+                derive_capi(h_h, std::ptr::null_mut(), capi_dk.as_mut_ptr(), 32, 0),
+                0
+            );
+            let mut s1 = Sha1::new();
+            s1.update(b"passphrase");
+            let expected_capi =
+                bcrypt_asym::derive_key_capi(HashAlg::Sha1, &s1.finalize(), 32).unwrap();
+            assert_eq!(&capi_dk[..], expected_capi.as_slice());
+            assert_eq!(destroy_hash(h_h), 0);
+            assert_eq!(close_alg(h_s1, 0), 0);
+        }
+    }
+
+    #[test]
+    fn cng_abi_rsa_2048_pkcs1_pss_and_blob_round_trips() {
+        let open_alg: abi_fn!(fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptOpenAlgorithmProvider").unwrap() as usize)
+        };
+        let close_alg: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptCloseAlgorithmProvider").unwrap() as usize)
+        };
+        let gen_pair: abi_fn!(fn(*mut c_void, *mut *mut c_void, u32, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptGenerateKeyPair").unwrap() as usize)
+        };
+        let fin_pair: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptFinalizeKeyPair").unwrap() as usize)
+        };
+        let export_key: abi_fn!(
+            fn(*mut c_void, *mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptExportKey").unwrap() as usize) };
+        let import_pair: abi_fn!(
+            fn(*mut c_void, *mut c_void, *const u16, *mut *mut c_void, *const u8, u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptImportKeyPair").unwrap() as usize) };
+        let destroy_key: abi_fn!(fn(*mut c_void) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDestroyKey").unwrap() as usize) };
+        let sign_hash: abi_fn!(
+            fn(*mut c_void, *const c_void, *const u8, u32, *mut u8, u32, *mut u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptSignHash").unwrap() as usize) };
+        let verify_sig: abi_fn!(
+            fn(*mut c_void, *const c_void, *const u8, u32, *const u8, u32, u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(lookup_export("BCryptVerifySignature").unwrap() as usize)
+        };
+
+        let w_rsa = wide_z("RSA");
+        let w_rsa1 = wide_z("RSAPUBLICBLOB");
+        let w_rsa2 = wide_z("RSAPRIVATEBLOB");
+        let w_rsa3 = wide_z("RSAFULLPRIVATEBLOB");
+        let w_sha256 = wide_z("SHA256");
+
+        let mut sha = Sha256::new();
+        sha.update(b"AnotherLayer RSA-2048 RFC 8017 verification payload");
+        let digest = sha.finalize();
+
+        unsafe {
+            let mut h_rsa = std::ptr::null_mut();
+            assert_eq!(open_alg(&mut h_rsa, w_rsa.as_ptr(), std::ptr::null(), 0), 0);
+
+            // Generate real 2048-bit RSA key pair
+            let mut h_key = std::ptr::null_mut();
+            assert_eq!(gen_pair(h_rsa, &mut h_key, 2048, 0), 0);
+            assert_eq!(fin_pair(h_key, 0), 0);
+
+            // Export RSA1, RSA2, RSA3 blobs
+            let export_blob = |h: *mut c_void, bt: &[u16]| -> Vec<u8> {
+                let mut len = 0u32;
+                assert_eq!(
+                    export_key(
+                        h,
+                        std::ptr::null_mut(),
+                        bt.as_ptr(),
+                        std::ptr::null_mut(),
+                        0,
+                        &mut len,
+                        0
+                    ),
+                    0
+                );
+                let mut buf = vec![0u8; len as usize];
+                assert_eq!(
+                    export_key(
+                        h,
+                        std::ptr::null_mut(),
+                        bt.as_ptr(),
+                        buf.as_mut_ptr(),
+                        len,
+                        &mut len,
+                        0
+                    ),
+                    0
+                );
+                buf
+            };
+            let b_pub = export_blob(h_key, &w_rsa1);
+            let b_priv = export_blob(h_key, &w_rsa2);
+            let b_full = export_blob(h_key, &w_rsa3);
+            assert_eq!(
+                u32::from_le_bytes(b_pub[0..4].try_into().unwrap()),
+                0x3141_5352
+            );
+            assert_eq!(
+                u32::from_le_bytes(b_priv[0..4].try_into().unwrap()),
+                0x3241_5352
+            );
+            assert_eq!(
+                u32::from_le_bytes(b_full[0..4].try_into().unwrap()),
+                0x3341_5352
+            );
+
+            // Re-import all three blobs
+            let mut h_pub = std::ptr::null_mut();
+            let mut h_priv = std::ptr::null_mut();
+            let mut h_full = std::ptr::null_mut();
+            assert_eq!(
+                import_pair(
+                    h_rsa,
+                    std::ptr::null_mut(),
+                    w_rsa1.as_ptr(),
+                    &mut h_pub,
+                    b_pub.as_ptr(),
+                    b_pub.len() as u32,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                import_pair(
+                    h_rsa,
+                    std::ptr::null_mut(),
+                    w_rsa2.as_ptr(),
+                    &mut h_priv,
+                    b_priv.as_ptr(),
+                    b_priv.len() as u32,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                import_pair(
+                    h_rsa,
+                    std::ptr::null_mut(),
+                    w_rsa3.as_ptr(),
+                    &mut h_full,
+                    b_full.as_ptr(),
+                    b_full.len() as u32,
+                    0
+                ),
+                0
+            );
+
+            // RSASSA-PKCS1-v1_5 sign & verify + tamper rejection
+            let pkcs1_info = BcryptPkcs1PaddingInfo {
+                psz_alg_id: w_sha256.as_ptr(),
+            };
+            let mut sig_len = 0u32;
+            assert_eq!(
+                sign_hash(
+                    h_key,
+                    (&raw const pkcs1_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut sig_len,
+                    BCRYPT_PAD_PKCS1
+                ),
+                0
+            );
+            assert_eq!(sig_len, 256);
+            let mut sig_pkcs1 = vec![0u8; 256];
+            assert_eq!(
+                sign_hash(
+                    h_priv,
+                    (&raw const pkcs1_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    sig_pkcs1.as_mut_ptr(),
+                    256,
+                    &mut sig_len,
+                    BCRYPT_PAD_PKCS1
+                ),
+                0
+            );
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    (&raw const pkcs1_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    sig_pkcs1.as_ptr(),
+                    256,
+                    BCRYPT_PAD_PKCS1
+                ),
+                0
+            );
+            let mut bad_sig = sig_pkcs1.clone();
+            bad_sig[128] ^= 0x01;
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    (&raw const pkcs1_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    bad_sig.as_ptr(),
+                    256,
+                    BCRYPT_PAD_PKCS1
+                ),
+                NTSTATUS_INVALID_SIGNATURE
+            );
+
+            // RSASSA-PSS (SHA-256, 32-byte salt) sign with RSA3 & verify with RSA1 + tamper rejection
+            let pss_info = BcryptPssPaddingInfo {
+                psz_alg_id: w_sha256.as_ptr(),
+                cb_salt: 32,
+                _pad: 0,
+            };
+            let mut sig_pss = vec![0u8; 256];
+            assert_eq!(
+                sign_hash(
+                    h_full,
+                    (&raw const pss_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    sig_pss.as_mut_ptr(),
+                    256,
+                    &mut sig_len,
+                    BCRYPT_PAD_PSS
+                ),
+                0
+            );
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    (&raw const pss_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    sig_pss.as_ptr(),
+                    256,
+                    BCRYPT_PAD_PSS
+                ),
+                0
+            );
+            let mut bad_pss = sig_pss.clone();
+            bad_pss[255] ^= 0x01;
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    (&raw const pss_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    bad_pss.as_ptr(),
+                    256,
+                    BCRYPT_PAD_PSS
+                ),
+                NTSTATUS_INVALID_SIGNATURE
+            );
+
+            // Re-signing with wrong padding fails verification
+            assert_eq!(
+                verify_sig(
+                    h_pub,
+                    (&raw const pss_info).cast(),
+                    digest.as_ptr(),
+                    32,
+                    sig_pkcs1.as_ptr(),
+                    256,
+                    BCRYPT_PAD_PSS
+                ),
+                NTSTATUS_INVALID_SIGNATURE
+            );
+
+            // Leak & classification checks
+            assert_eq!(destroy_key(h_key), 0);
+            assert_eq!(destroy_key(h_pub), 0);
+            assert_eq!(destroy_key(h_priv), 0);
+            assert_eq!(destroy_key(h_full), 0);
+            assert_eq!(close_alg(h_rsa, 0), 0);
+        }
+
+        // Verify isolated store has zero leaked handles
+        let store = BcryptStore::new();
+        let a = store.open_algorithm_provider("ECDSA_P256", None).unwrap();
+        let k = store.generate_key_pair(a, 256, 0, None).unwrap();
+        assert_eq!(store.finalize_key_pair(k, 0, None), NTSTATUS_SUCCESS);
+        assert_eq!(store.open_key_count(), 1);
+        assert_eq!(store.destroy_key(k, None), NTSTATUS_SUCCESS);
+        assert_eq!(store.close_algorithm_provider(a, None), NTSTATUS_SUCCESS);
+        assert_eq!(store.open_counts(), (0, 0));
+        assert_eq!(store.open_key_count(), 0);
+        assert_eq!(store.open_secret_count(), 0);
+
+        for sym in [
+            "BCryptGenerateKeyPair",
+            "BCryptFinalizeKeyPair",
+            "BCryptImportKeyPair",
+            "BCryptSignHash",
+            "BCryptVerifySignature",
+            "BCryptSecretAgreement",
+            "BCryptDeriveKey",
+            "BCryptDestroySecret",
+            "BCryptKeyDerivation",
+            "BCryptDeriveKeyCapi",
+        ] {
+            assert_eq!(
+                crate::win64_os_ext::classify_win64_os_symbol("bcrypt.dll", sym),
+                Some(crate::resolver::ImportResolution::HleImplemented)
+            );
         }
     }
 }

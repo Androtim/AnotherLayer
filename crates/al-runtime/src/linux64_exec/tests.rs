@@ -2196,6 +2196,16 @@ fn pre_emit_hle_catalog_has_no_duplicates_and_wires_os_ext_groups() {
         "BCryptEncrypt",
         "BCryptDecrypt",
         "BCryptDeriveKeyPBKDF2",
+        "BCryptGenerateKeyPair",
+        "BCryptFinalizeKeyPair",
+        "BCryptImportKeyPair",
+        "BCryptSignHash",
+        "BCryptVerifySignature",
+        "BCryptSecretAgreement",
+        "BCryptDeriveKey",
+        "BCryptDestroySecret",
+        "BCryptKeyDerivation",
+        "BCryptDeriveKeyCapi",
     ] {
         assert!(
             seen.contains(&("bcrypt.dll", sym)),

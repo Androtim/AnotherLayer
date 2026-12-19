@@ -610,7 +610,17 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "BCryptImportKey"
             | "BCryptEncrypt"
             | "BCryptDecrypt"
-            | "BCryptDeriveKeyPBKDF2",
+            | "BCryptDeriveKeyPBKDF2"
+            | "BCryptGenerateKeyPair"
+            | "BCryptFinalizeKeyPair"
+            | "BCryptImportKeyPair"
+            | "BCryptSignHash"
+            | "BCryptVerifySignature"
+            | "BCryptSecretAgreement"
+            | "BCryptDeriveKey"
+            | "BCryptDestroySecret"
+            | "BCryptKeyDerivation"
+            | "BCryptDeriveKeyCapi",
         ) => Some(ImportResolution::HleImplemented),
         ("bcryptprimitives.dll", "ProcessPrng") => Some(ImportResolution::HleImplemented),
         (
