@@ -14,6 +14,10 @@ use al_rhi::d3d12_vk_exec::{
     D3d12VkExecutor,
 };
 use al_rhi::vulkan::VulkanDevice;
+use al_shader::{
+    build_dxbc_container, compile_dxbc_to_spirv, compile_dxil_to_spirv, wrap_bitcode_as_dxil_chunk,
+    BitcodeWriter, DxbcProgramStage, ShaderStage, WaveTarget,
+};
 
 const SPV_MAGIC: u32 = 0x0723_0203;
 const SPV_VERSION_1_5: u32 = 0x0001_0500;
@@ -937,4 +941,1420 @@ fn tessellation_validation_rejects_incomplete_stages_and_vrs_plus_conservative_r
         .expect("readback");
     // Center pixel is covered by the fullscreen triangle and shaded solid green.
     assert_eq!(px(img, w, 8, 8), [0, 255, 0, 255]);
+}
+
+// ============================================================================
+// End-to-End SM5 DXBC & DXIL SM 6.0 Live Mesa Lavapipe Tessellation Tests
+// ============================================================================
+
+fn encode_dxbc_sig_chunk(elems: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+    let header_len = 8 + elems.len() * 24;
+    let mut strs = Vec::new();
+    let mut offsets = Vec::with_capacity(elems.len());
+    for &(name, ..) in elems {
+        offsets.push((header_len + strs.len()) as u32);
+        strs.extend_from_slice(name.as_bytes());
+        strs.push(0);
+    }
+    let mut out = Vec::with_capacity(header_len + strs.len());
+    out.extend_from_slice(&(elems.len() as u32).to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    for (i, &(_, sem_idx, sys_val, comp_ty, reg, mask)) in elems.iter().enumerate() {
+        out.extend_from_slice(&offsets[i].to_le_bytes());
+        out.extend_from_slice(&sem_idx.to_le_bytes());
+        out.extend_from_slice(&sys_val.to_le_bytes());
+        out.extend_from_slice(&comp_ty.to_le_bytes());
+        out.extend_from_slice(&reg.to_le_bytes());
+        out.extend_from_slice(&[mask, mask, 0, 0]);
+    }
+    out.extend_from_slice(&strs);
+    out
+}
+
+fn pack_shex_words(version_token: u32, body: &[u32]) -> Vec<u8> {
+    let total_dwords = (2 + body.len()) as u32;
+    let mut out = Vec::with_capacity((total_dwords as usize) * 4);
+    out.extend_from_slice(&version_token.to_le_bytes());
+    out.extend_from_slice(&total_dwords.to_le_bytes());
+    for &w in body {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn build_sm5_vs_pos_passthrough() -> Vec<u8> {
+    let isgn = encode_dxbc_sig_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
+    let osgn = encode_dxbc_sig_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
+    let body = [
+        0x0300_005F,
+        0x0010_10F2,
+        0, // dcl_input v0.xyzw
+        0x0300_0065,
+        0x0010_20F2,
+        0, // dcl_output o0.xyzw
+        0x0500_0036,
+        0x0010_20F2,
+        0,
+        0x0010_1E46,
+        0,           // mov o0.xyzw, v0.xyzw
+        0x0100_003E, // ret
+    ];
+    let shex = pack_shex_words(0x0001_0050, &body);
+    build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)])
+}
+
+fn build_sm5_hs_tri_level2() -> Vec<u8> {
+    let isgn = encode_dxbc_sig_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
+    let osgn = encode_dxbc_sig_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
+    let pcsg = encode_dxbc_sig_chunk(&[
+        ("SV_TessFactor", 0, 13, 3, 0, 0x1),
+        ("SV_TessFactor", 1, 13, 3, 1, 0x1),
+        ("SV_TessFactor", 2, 13, 3, 2, 0x1),
+        ("SV_InsideTessFactor", 0, 14, 3, 3, 0x1),
+    ]);
+    // vOutputControlPointID: reg_type 22 (0x16), 0D scalar (ncomp = 1)
+    let op_vcp_id = (22u32 << 12) | 0x0000_0001;
+    let body = [
+        // hs_decls
+        0x0100_0071,             // hs_decls
+        0x0100_0093 | (3 << 11), // dcl_input_control_point_count 3
+        0x0100_0094 | (3 << 11), // dcl_output_control_point_count 3
+        0x0100_0095 | (2 << 11), // dcl_tessellator_domain tri
+        0x0100_0096 | (1 << 11), // dcl_tessellator_partitioning integer
+        0x0100_0097 | (4 << 11), // dcl_tessellator_output_primitive triangle_ccw
+        0x0200_0098,
+        16.0f32.to_bits(), // dcl_hs_max_tessfactor 16.0
+        // hs_control_point_phase
+        0x0100_0072,
+        0x0200_0068,
+        2, // dcl_temps 2
+        0x0200_005F,
+        0x0001_6001, // dcl_input vOutputControlPointID
+        0x0400_005F,
+        0x0021_90F2,
+        3,
+        0, // dcl_input vicp[3][0].xyzw
+        0x0300_0065,
+        0x0010_20F2,
+        0, // dcl_output o0.xyzw
+        // ieq r0.x, vOutputControlPointID, l(1)
+        0x0600_0020,
+        0x0010_0012,
+        0,
+        op_vcp_id,
+        0x0000_4001,
+        1,
+        // ieq r0.y, vOutputControlPointID, l(2)
+        0x0600_0020,
+        0x0010_0022,
+        0,
+        op_vcp_id,
+        0x0000_4001,
+        2,
+        // movc r1.xyzw, r0.xxxx, vicp[1][0].xyzw, vicp[0][0].xyzw (1+2+2+3+3 = 11 dwords)
+        0x0B00_0037,
+        0x0010_00F2,
+        1,
+        0x0010_0006,
+        0,
+        0x0021_9E46,
+        1,
+        0,
+        0x0021_9E46,
+        0,
+        0,
+        // movc o0.xyzw, r0.yyyy, vicp[2][0].xyzw, r1.xyzw (1+2+2+3+2 = 10 dwords)
+        0x0A00_0037,
+        0x0010_20F2,
+        0,
+        0x0010_0556,
+        0,
+        0x0021_9E46,
+        2,
+        0,
+        0x0010_0E46,
+        1,
+        0x0100_003E, // ret
+        // hs_fork_phase
+        0x0100_0073,
+        0x0200_0099,
+        1, // dcl_hs_fork_phase_instance_count 1
+        0x0400_0067,
+        0x0010_2012,
+        0,
+        13, // dcl_output_siv o0.x, finalTriEdgeTessFactor
+        0x0400_0067,
+        0x0010_2012,
+        1,
+        13, // dcl_output_siv o1.x, finalTriEdgeTessFactor
+        0x0400_0067,
+        0x0010_2012,
+        2,
+        13, // dcl_output_siv o2.x, finalTriEdgeTessFactor
+        0x0400_0067,
+        0x0010_2012,
+        3,
+        14, // dcl_output_siv o3.x, finalTriInsideTessFactor
+        0x0500_0036,
+        0x0010_2012,
+        0,
+        0x0000_4001,
+        2.0f32.to_bits(), // mov o0.x, l(2.0)
+        0x0500_0036,
+        0x0010_2012,
+        1,
+        0x0000_4001,
+        2.0f32.to_bits(), // mov o1.x, l(2.0)
+        0x0500_0036,
+        0x0010_2012,
+        2,
+        0x0000_4001,
+        2.0f32.to_bits(), // mov o2.x, l(2.0)
+        0x0500_0036,
+        0x0010_2012,
+        3,
+        0x0000_4001,
+        2.0f32.to_bits(), // mov o3.x, l(2.0)
+        0x0100_003E,      // ret
+    ];
+    let shex = pack_shex_words(0x0003_0050, &body);
+    build_dxbc_container(&[
+        (b"ISGN", &isgn),
+        (b"OSGN", &osgn),
+        (b"PCSG", &pcsg),
+        (b"SHEX", &shex),
+    ])
+}
+
+fn build_sm5_ds_tri_barycentric() -> Vec<u8> {
+    let isgn = encode_dxbc_sig_chunk(&[("POSITION", 0, 0, 3, 0, 0xF)]);
+    let osgn =
+        encode_dxbc_sig_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let vdom_x = (28u32 << 12) | 0x0000_0006; // vDomain.xxxx
+    let vdom_y = (28u32 << 12) | 0x0000_0556; // vDomain.yyyy
+    let vdom_z = (28u32 << 12) | 0x0000_0AA6; // vDomain.zzzz
+    let vdom_xyzx = (28u32 << 12) | 0x0000_0246; // vDomain.xyzx
+    let body = [
+        0x0100_0095 | (2 << 11), // dcl_tessellator_domain tri
+        0x0100_0096 | (1 << 11), // dcl_tessellator_partitioning integer
+        0x0100_0097 | (4 << 11), // dcl_tessellator_output_primitive triangle_ccw
+        0x0100_0093 | (3 << 11), // dcl_input_control_point_count 3
+        0x0200_0068,
+        2, // dcl_temps 2
+        0x0400_005F,
+        0x0021_90F2,
+        3,
+        0, // dcl_input vicp[3][0].xyzw
+        0x0200_005F,
+        0x0001_C072, // dcl_input vDomain.xyz
+        0x0400_0067,
+        0x0010_20F2,
+        0,
+        1, // dcl_output_siv o0.xyzw, position
+        0x0300_0065,
+        0x0010_20F2,
+        1, // dcl_output o1.xyzw (COLOR)
+        // mul r0.xyzw, vicp[0][0].xyzw, vDomain.xxxx
+        0x0700_0038,
+        0x0010_00F2,
+        0,
+        0x0021_9E46,
+        0,
+        0,
+        vdom_x,
+        // mad r0.xyzw, vicp[1][0].xyzw, vDomain.yyyy, r0.xyzw
+        0x0900_0032,
+        0x0010_00F2,
+        0,
+        0x0021_9E46,
+        1,
+        0,
+        vdom_y,
+        0x0010_0E46,
+        0,
+        // mad o0.xyzw, vicp[2][0].xyzw, vDomain.zzzz, r0.xyzw
+        0x0900_0032,
+        0x0010_20F2,
+        0,
+        0x0021_9E46,
+        2,
+        0,
+        vdom_z,
+        0x0010_0E46,
+        0,
+        // mov o1.xyz, vDomain.xyzx
+        0x0400_0036,
+        0x0010_2072,
+        1,
+        vdom_xyzx,
+        // mov o1.w, l(1.0)
+        0x0500_0036,
+        0x0010_2082,
+        1,
+        0x0000_4001,
+        1.0f32.to_bits(),
+        0x0100_003E, // ret
+    ];
+    let shex = pack_shex_words(0x0004_0050, &body);
+    build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)])
+}
+
+fn build_sm5_ps_color_loc1() -> Vec<u8> {
+    let isgn = encode_dxbc_sig_chunk(&[("COLOR", 0, 0, 3, 1, 0xF)]);
+    let osgn = encode_dxbc_sig_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let body = [
+        0x0300_0062 | (2 << 11),
+        0x0010_10F2,
+        1, // dcl_input_ps linear v1.xyzw
+        0x0300_0065,
+        0x0010_20F2,
+        0, // dcl_output o0.xyzw
+        0x0500_0036,
+        0x0010_20F2,
+        0,
+        0x0010_1E46,
+        1,           // mov o0.xyzw, v1.xyzw
+        0x0100_003E, // ret
+    ];
+    let shex = pack_shex_words(0x0000_0050, &body);
+    build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)])
+}
+
+#[test]
+fn sm5_dxbc_tessellation_end_to_end_on_lavapipe() {
+    let Ok(vk_dev) = VulkanDevice::new_best_hardware(None) else {
+        eprintln!("skipping SM5 DXBC tessellation E2E: no Vulkan ICD available");
+        return;
+    };
+    if !vk_dev.supports_tessellation_shader() {
+        eprintln!("skipping SM5 DXBC tessellation E2E: device lacks tessellationShader");
+        return;
+    }
+
+    let dev_ids = (
+        vk_dev.adapter_info().vendor_id,
+        vk_dev.adapter_info().device_id,
+        vk_dev.adapter_info().driver_version,
+    );
+    let (vs_compiled, _) = compile_dxbc_to_spirv(
+        &build_sm5_vs_pos_passthrough(),
+        "sm5_vs_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile sm5 vs_5_0");
+    let (hs_compiled, _) = compile_dxbc_to_spirv(
+        &build_sm5_hs_tri_level2(),
+        "sm5_hs_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile sm5 hs_5_0");
+    let (ds_compiled, _) = compile_dxbc_to_spirv(
+        &build_sm5_ds_tri_barycentric(),
+        "sm5_ds_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile sm5 ds_5_0");
+    let (ps_compiled, _) = compile_dxbc_to_spirv(
+        &build_sm5_ps_color_loc1(),
+        "sm5_ps_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile sm5 ps_5_0");
+
+    assert_eq!(vs_compiled.stage, ShaderStage::Vertex);
+    assert_eq!(hs_compiled.stage, ShaderStage::Hull);
+    assert_eq!(ds_compiled.stage, ShaderStage::Domain);
+    assert_eq!(ps_compiled.stage, ShaderStage::Fragment);
+
+    let mut exec = D3d12VkExecutor::new(vk_dev).expect("D3d12VkExecutor");
+    let w = 64usize;
+    let h = 64usize;
+    let rt_bytes = (w * h * 4) as u64;
+
+    let verts: [[f32; 4]; 3] = [
+        [-0.8, -0.8, 0.0, 1.0],
+        [0.8, -0.8, 0.0, 1.0],
+        [0.0, 0.8, 0.0, 1.0],
+    ];
+    let vb_bytes: Vec<u8> = verts
+        .iter()
+        .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+        .collect();
+
+    let resources = vec![
+        D3d12ExecResourceSpec {
+            id: 9301,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: vb_bytes.len() as u64,
+                is_upload: true,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 9302,
+            kind: D3d12ExecResourceKind::Texture2D {
+                width: w as u32,
+                height: h as u32,
+                mip_levels: 1,
+                dxgi_format: 28,
+                is_depth: false,
+                is_rtv: true,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 9303,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: rt_bytes,
+                is_upload: false,
+                is_readback: true,
+            },
+            placed_heap: None,
+        },
+    ];
+
+    let pso_id = 93_001u64;
+    let spec = make_gfx_spec(pso_id, vs_compiled.spirv.words, ps_compiled.spirv.words);
+    exec.set_graphics_pso_tessellation(pso_id, hs_compiled.spirv.words, ds_compiled.spirv.words, 3);
+
+    let cmds = vec![
+        D3d12ExecCommand::ClearRtv {
+            resource_id: 9302,
+            mip_slice: 0,
+            first_array_slice: 0,
+            array_size: 1,
+            color: [0.0, 0.0, 0.0, 1.0],
+            rects: Vec::new(),
+        },
+        D3d12ExecCommand::SetRenderTargets {
+            rtvs: vec![D3d12ExecRenderTarget::mip(9302, 0)],
+            dsv: None,
+        },
+        D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, w as f32, h as f32, 0.0, 1.0]]),
+        D3d12ExecCommand::SetScissors(vec![[0, 0, w as i32, h as i32]]),
+        D3d12ExecCommand::SetTopology(35), // 3_CONTROL_POINT_PATCHLIST
+        D3d12ExecCommand::SetVertexBuffers {
+            start_slot: 0,
+            views: vec![(9301, 0, 16)],
+        },
+        D3d12ExecCommand::DrawInstanced {
+            pso_id,
+            bindings: Vec::new(),
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        },
+        D3d12ExecCommand::CopyTextureToBuffer {
+            dst_buf_id: 9303,
+            dst_offset: 0,
+            row_pitch: (w * 4) as u32,
+            width: w as u32,
+            height: h as u32,
+            src_tex_id: 9302,
+            src_mip: 0,
+            src_array_slice: 0,
+        },
+    ];
+
+    let batch = exec
+        .execute_batch(
+            &resources,
+            &[(9301, vb_bytes.as_slice())],
+            &[(9303, rt_bytes as usize)],
+            &[spec],
+            &[],
+            &cmds,
+            None,
+        )
+        .expect("SM5 DXBC tessellation batch must succeed");
+    assert_eq!(batch.draw_calls, 1);
+
+    let img = batch
+        .readback_buffers
+        .iter()
+        .find(|(id, _)| *id == 9303)
+        .map(|(_, b)| b.as_slice())
+        .expect("readback buffer");
+
+    assert_eq!(px(img, w, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(px(img, w, w - 1, 0), [0, 0, 0, 255]);
+    assert_eq!(px(img, w, 0, h - 1), [0, 0, 0, 255]);
+
+    let center = px(img, w, 32, 40);
+    assert_eq!(center[3], 255, "centroid alpha must be 255: {center:?}");
+    let rgb_sum = u32::from(center[0]) + u32::from(center[1]) + u32::from(center[2]);
+    assert!(
+        (240..=270).contains(&rgb_sum),
+        "SM5 barycentric (u+v+w) must sum to ~255 at centroid, got {center:?} (sum={rgb_sum})"
+    );
+    for (ch, name) in [(center[0], "u/R"), (center[1], "v/G"), (center[2], "w/B")] {
+        assert!(
+            (55..=125).contains(&ch),
+            "SM5 centroid barycentric {name} expected near 85, got {center:?}"
+        );
+    }
+    let apex = px(img, w, 32, 10);
+    assert!(
+        apex[2] > apex[0] && apex[2] > apex[1] && apex[2] > 180,
+        "SM5 apex must be blue-dominant (w~1.0), got {apex:?}"
+    );
+    let bl = px(img, w, 10, 55);
+    assert!(
+        bl[0] > bl[1] && bl[0] > bl[2] && bl[0] > 150,
+        "SM5 bottom-left must be red-dominant (u~1.0), got {bl:?}"
+    );
+    let br = px(img, w, 54, 55);
+    assert!(
+        br[1] > br[0] && br[1] > br[2] && br[1] > 150,
+        "SM5 bottom-right must be green-dominant (v~1.0), got {br:?}"
+    );
+}
+
+// Minimal LLVM 3.7 bitcode writer helpers matching `sm5_dxil_lavapipe_e2e.rs`.
+const BC_BLOCKINFO_ID: u32 = 0;
+const BC_MODULE_ID: u32 = 8;
+const BC_CONSTANTS_ID: u32 = 11;
+const BC_FUNCTION_ID: u32 = 12;
+const BC_VST_ID: u32 = 14;
+const BC_METADATA_ID: u32 = 15;
+const BC_TYPE_ID: u32 = 17;
+
+fn bc_write_str(w: &mut BitcodeWriter, abw: u32, code: u32, s: &str) {
+    let ops: Vec<u64> = s.as_bytes().iter().map(|&b| u64::from(b)).collect();
+    w.write_unabbrev(abw, code, &ops);
+}
+
+fn bc_write_md_blockinfo(w: &mut BitcodeWriter) {
+    let bi = w.enter_subblock(2, BC_BLOCKINFO_ID, 3);
+    w.write_unabbrev(3, 1, &[u64::from(BC_METADATA_ID)]);
+    w.write_abbrev_string_def(3, 1); // METADATA_STRING
+    w.end_subblock(3, bi);
+}
+
+fn bc_write_vst(w: &mut BitcodeWriter, entries: &[(u64, &str)]) {
+    let vst = w.enter_subblock(4, BC_VST_ID, 4);
+    for &(vid, name) in entries {
+        let mut ops = vec![vid];
+        ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+        w.write_unabbrev(4, 1, &ops);
+    }
+    w.end_subblock(4, vst);
+}
+
+struct BcMd {
+    next_id: u64,
+}
+
+impl BcMd {
+    fn new() -> Self {
+        Self { next_id: 1 }
+    }
+    fn str(&mut self, w: &mut BitcodeWriter, s: &str) -> u64 {
+        bc_write_str(w, 4, 1, s); // METADATA_STRING
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+    fn val(&mut self, w: &mut BitcodeWriter, ty: u64, vid: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        w.write_unabbrev(4, 2, &[ty, vid]); // METADATA_VALUE
+        id
+    }
+    fn node(&mut self, w: &mut BitcodeWriter, items: &[u64]) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        w.write_unabbrev(4, 3, items); // METADATA_NODE
+        id
+    }
+    fn named(&mut self, w: &mut BitcodeWriter, name: &str, items: &[u64]) {
+        bc_write_str(w, 4, 4, name); // METADATA_NAME
+        let ops: Vec<u64> = items.iter().map(|&x| x.saturating_sub(1)).collect();
+        w.write_unabbrev(4, 10, &ops); // METADATA_NAMED_NODE
+    }
+}
+
+struct BcFn {
+    cur: usize,
+}
+
+impl BcFn {
+    fn new(start: usize) -> Self {
+        Self { cur: start }
+    }
+    fn rel(&self, target: usize) -> u64 {
+        (self.cur - target) as u64
+    }
+    fn call_ret(&mut self, w: &mut BitcodeWriter, fn_id: usize, args: &[usize]) -> usize {
+        let mut ops = vec![0u64, 0, self.rel(fn_id)];
+        for &a in args {
+            ops.push(self.rel(a));
+        }
+        w.write_unabbrev(4, 34, &ops); // FUNC_CODE_INST_CALL
+        let id = self.cur;
+        self.cur += 1;
+        id
+    }
+    fn call_void(&self, w: &mut BitcodeWriter, fn_id: usize, args: &[usize]) {
+        let mut ops = vec![0u64, 0, self.rel(fn_id)];
+        for &a in args {
+            ops.push(self.rel(a));
+        }
+        w.write_unabbrev(4, 34, &ops);
+    }
+    fn binop(&mut self, w: &mut BitcodeWriter, lhs: usize, rhs: usize, op: u64) -> usize {
+        w.write_unabbrev(4, 2, &[self.rel(lhs), self.rel(rhs), op]);
+        let id = self.cur;
+        self.cur += 1;
+        id
+    }
+    fn ret_void(w: &mut BitcodeWriter) {
+        w.write_unabbrev(4, 10, &[]);
+    }
+}
+
+struct DxilSigDesc<'a> {
+    id: u32,
+    semantic: &'a str,
+    sys_val_kind: u32,
+    comp_type: u32,
+    rows: u32,
+    cols: u32,
+    start_row: u32,
+    start_col: u32,
+}
+
+fn write_sig_elem_md(
+    w: &mut BitcodeWriter,
+    md: &mut BcMd,
+    ty_i32: u64,
+    c_u32_id: impl Fn(u32) -> u64,
+    e: &DxilSigDesc<'_>,
+) -> u64 {
+    let m_id = md.val(w, ty_i32, c_u32_id(e.id));
+    let m_sem = md.str(w, e.semantic);
+    let m_comp = md.val(w, ty_i32, c_u32_id(e.comp_type));
+    let m_sv = md.val(w, ty_i32, c_u32_id(e.sys_val_kind));
+    let m_idx_val = md.val(w, ty_i32, c_u32_id(0));
+    let m_idx = md.node(w, &[m_idx_val]);
+    let m_interp = md.val(w, ty_i32, c_u32_id(2));
+    let m_rows = md.val(w, ty_i32, c_u32_id(e.rows));
+    let m_cols = md.val(w, ty_i32, c_u32_id(e.cols));
+    let m_srow = md.val(w, ty_i32, c_u32_id(e.start_row));
+    let m_scol = md.val(w, ty_i32, c_u32_id(e.start_col));
+    md.node(
+        w,
+        &[
+            m_id, m_sem, m_comp, m_sv, m_idx, m_interp, m_rows, m_cols, m_srow, m_scol, 0,
+        ],
+    )
+}
+
+fn wrap_dxil_container(bitcode: &[u8], stage: DxbcProgramStage) -> Vec<u8> {
+    let dxil_chunk = wrap_bitcode_as_dxil_chunk(stage, 6, 0, bitcode);
+    build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+}
+
+/// Builds a `vs_6_0` DXIL container forwarding `POSITION` (`Location 0`) to `POSITION` (`Location 0`).
+fn build_dxil_vs_pos_passthrough() -> Vec<u8> {
+    // Types: 0=void, 1=i32, 2=f32, 3=void(), 4=f32(i32,i32,i32,i8,i32), 5=void(i32,i32,i32,i8,f32), 6=i8
+    let mut w = BitcodeWriter::new();
+    bc_write_md_blockinfo(&mut w);
+    let m = w.enter_subblock(2, BC_MODULE_ID, 4);
+    w.write_unabbrev(4, 1, &[1]); // MODULE_CODE_VERSION
+
+    let tb = w.enter_subblock(4, BC_TYPE_ID, 4);
+    w.write_unabbrev(4, 1, &[8]);
+    w.write_unabbrev(4, 2, &[]); // 0: void
+    w.write_unabbrev(4, 7, &[32]); // 1: i32
+    w.write_unabbrev(4, 3, &[]); // 2: float
+    w.write_unabbrev(4, 21, &[0, 0]); // 3: void()
+    w.write_unabbrev(4, 21, &[0, 2, 1, 1, 1, 6, 1]); // 4: loadInput.f32
+    w.write_unabbrev(4, 21, &[0, 0, 1, 1, 1, 6, 2]); // 5: storeOutput.f32
+    w.write_unabbrev(4, 7, &[8]); // 6: i8
+    w.write_unabbrev(4, 8, &[3, 0]); // 7: void()*
+    w.end_subblock(4, tb);
+
+    // Module values: 0=loadInput, 1=storeOutput, 2=main
+    w.write_unabbrev(4, 8, &[4, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[5, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[3, 0, 0, 0]);
+
+    // Constants: 3=i32 0, 4=i32 1, 5=i32 2, 6=i32 3, 7=i32 4 (loadInput), 8=i32 5 (storeOutput), 9=i32 6, 10=i8 0
+    let cb = w.enter_subblock(4, BC_CONSTANTS_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    for v in [0u64, 1, 2, 3, 4, 5, 6] {
+        w.write_unabbrev(4, 4, &[v << 1]);
+    }
+    w.write_unabbrev(4, 1, &[6]);
+    w.write_unabbrev(4, 4, &[0]);
+    w.end_subblock(4, cb);
+
+    bc_write_vst(
+        &mut w,
+        &[
+            (0, "dx.op.loadInput.f32"),
+            (1, "dx.op.storeOutput.f32"),
+            (2, "main"),
+        ],
+    );
+
+    let fb = w.enter_subblock(4, BC_FUNCTION_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    let mut f = BcFn::new(11);
+    for col in 0..4usize {
+        let v = f.call_ret(&mut w, 0, &[7, 3, 3, 3 + col, 10]);
+        f.call_void(&mut w, 1, &[8, 3, 3, 3 + col, v]);
+    }
+    BcFn::ret_void(&mut w);
+    w.end_subblock(4, fb);
+
+    let mb = w.enter_subblock(4, BC_METADATA_ID, 4);
+    let mut md = BcMd::new();
+    let m_vs = md.str(&mut w, "vs");
+    let m_maj = md.val(&mut w, 1, 9);
+    let m_min = md.val(&mut w, 1, 3);
+    let m_sm = md.node(&mut w, &[m_vs, m_maj, m_min]);
+    md.named(&mut w, "dx.shaderModel", &[m_sm]);
+    let c_map = |v: u32| 3u64 + u64::from(v);
+    let pos_in = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "POSITION",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let pos_out = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "POSITION",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let m_ins = md.node(&mut w, &[pos_in]);
+    let m_outs = md.node(&mut w, &[pos_out]);
+    let m_sigs = md.node(&mut w, &[m_ins, m_outs, 0]);
+    let m_fn = md.val(&mut w, 7, 2);
+    let m_name = md.str(&mut w, "main");
+    let m_ep = md.node(&mut w, &[m_fn, m_name, m_sigs, 0, 0]);
+    md.named(&mut w, "dx.entryPoints", &[m_ep]);
+    w.end_subblock(4, mb);
+
+    w.end_subblock(4, m);
+    let bc = w.finish();
+    wrap_dxil_container(&bc, DxbcProgramStage::Vertex)
+}
+
+/// Builds a `hs_6_0` DXIL container for a 4-control-point quad patch (outer=2.0, inner=2.0).
+fn build_dxil_hs_quad_level2() -> Vec<u8> {
+    // Types:
+    // 0=void, 1=i32, 2=f32, 3=i8, 4=void(),
+    // 5=i32(i32) [outputControlPointID],
+    // 6=f32(i32,i32,i32,i8,i32) [loadInput],
+    // 7=void(i32,i32,i32,i8,f32) [storeOutput],
+    // 8=void(i32,i32,i32,i8,f32) [storePatchConstant]
+    let mut w = BitcodeWriter::new();
+    bc_write_md_blockinfo(&mut w);
+    let m = w.enter_subblock(2, BC_MODULE_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+
+    let tb = w.enter_subblock(4, BC_TYPE_ID, 4);
+    w.write_unabbrev(4, 1, &[10]);
+    w.write_unabbrev(4, 2, &[]); // 0: void
+    w.write_unabbrev(4, 7, &[32]); // 1: i32
+    w.write_unabbrev(4, 3, &[]); // 2: float
+    w.write_unabbrev(4, 7, &[8]); // 3: i8
+    w.write_unabbrev(4, 21, &[0, 0]); // 4: void()
+    w.write_unabbrev(4, 21, &[0, 1, 1]); // 5: i32(i32)
+    w.write_unabbrev(4, 21, &[0, 2, 1, 1, 1, 3, 1]); // 6: loadInput.f32
+    w.write_unabbrev(4, 21, &[0, 0, 1, 1, 1, 3, 2]); // 7: storeOutput.f32
+    w.write_unabbrev(4, 21, &[0, 0, 1, 1, 1, 3, 2]); // 8: storePatchConstant.f32
+    w.write_unabbrev(4, 8, &[4, 0]); // 9: void()*
+    w.end_subblock(4, tb);
+
+    // Module funcs: 0=cpId, 1=loadIn, 2=storeOut, 3=storePC, 4=hs_main, 5=patch_const
+    w.write_unabbrev(4, 8, &[5, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[6, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[7, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[8, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[4, 0, 0, 0]);
+    w.write_unabbrev(4, 8, &[4, 0, 0, 0]);
+
+    // Constants:
+    // 6=i32 0, 7=i32 1, 8=i32 2, 9=i32 3, 10=i32 4, 11=i32 5, 12=i32 6,
+    // 13=i32 107 (cpID), 14=i32 4 (loadIn), 15=i32 5 (storeOut), 16=i32 106 (storePC),
+    // 17=i8 0, 18=f32 2.0, 19=f32 16.0
+    let cb = w.enter_subblock(4, BC_CONSTANTS_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    for v in [0u64, 1, 2, 3, 4, 5, 6, 107, 4, 5, 106] {
+        w.write_unabbrev(4, 4, &[v << 1]);
+    }
+    w.write_unabbrev(4, 1, &[3]);
+    w.write_unabbrev(4, 4, &[0]);
+    w.write_unabbrev(4, 1, &[2]);
+    w.write_unabbrev(4, 6, &[u64::from(2.0f32.to_bits())]);
+    w.write_unabbrev(4, 6, &[u64::from(16.0f32.to_bits())]);
+    w.end_subblock(4, cb);
+
+    bc_write_vst(
+        &mut w,
+        &[
+            (0, "dx.op.outputControlPointID"),
+            (1, "dx.op.loadInput.f32"),
+            (2, "dx.op.storeOutput.f32"),
+            (3, "dx.op.storePatchConstant.f32"),
+            (4, "main"),
+            (5, "patch_const"),
+        ],
+    );
+
+    // Function 4: main (control point phase)
+    let fb1 = w.enter_subblock(4, BC_FUNCTION_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    let mut f = BcFn::new(20);
+    let cp_id = f.call_ret(&mut w, 0, &[13]);
+    for col in 0..4usize {
+        let v = f.call_ret(&mut w, 1, &[14, 6, 6, 6 + col, cp_id]);
+        f.call_void(&mut w, 2, &[15, 6, 6, 6 + col, v]);
+    }
+    BcFn::ret_void(&mut w);
+    w.end_subblock(4, fb1);
+
+    // Function 5: patch_const
+    let fb2 = w.enter_subblock(4, BC_FUNCTION_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    let f2 = BcFn::new(20);
+    for edge in 0..4usize {
+        f2.call_void(&mut w, 3, &[16, 6, 6 + edge, 17, 18]); // SV_TessFactor[edge] = 2.0
+    }
+    for inner in 0..2usize {
+        f2.call_void(&mut w, 3, &[16, 7, 6 + inner, 17, 18]); // SV_InsideTessFactor[inner] = 2.0
+    }
+    BcFn::ret_void(&mut w);
+    w.end_subblock(4, fb2);
+
+    let mb = w.enter_subblock(4, BC_METADATA_ID, 4);
+    let mut md = BcMd::new();
+    let m_hs = md.str(&mut w, "hs");
+    let m_maj = md.val(&mut w, 1, 12);
+    let m_min = md.val(&mut w, 1, 6);
+    let m_sm = md.node(&mut w, &[m_hs, m_maj, m_min]);
+    md.named(&mut w, "dx.shaderModel", &[m_sm]);
+
+    let c_map = |v: u32| 6u64 + u64::from(v);
+    let pos_in = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "POSITION",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let pos_out = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "POSITION",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let tf_out = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "SV_TessFactor",
+            sys_val_kind: 13,
+            comp_type: 3,
+            rows: 4,
+            cols: 1,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let itf_out = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 1,
+            semantic: "SV_InsideTessFactor",
+            sys_val_kind: 14,
+            comp_type: 3,
+            rows: 2,
+            cols: 1,
+            start_row: 4,
+            start_col: 0,
+        },
+    );
+    let m_ins = md.node(&mut w, &[pos_in]);
+    let m_outs = md.node(&mut w, &[pos_out]);
+    let m_prims = md.node(&mut w, &[tf_out, itf_out]);
+    let m_sigs = md.node(&mut w, &[m_ins, m_outs, m_prims]);
+
+    // kDxilHSStateTag = 3: !{pcfFn, inCP=4, outCP=4, domain=3(quad), part=1(int), outPrim=3(cw), maxTess=16.0}
+    let m_tag3 = md.val(&mut w, 1, 9);
+    let m_pcf = md.val(&mut w, 9, 5);
+    let m_cp4 = md.val(&mut w, 1, 10);
+    let m_dom = md.val(&mut w, 1, 9);
+    let m_part = md.val(&mut w, 1, 7);
+    let m_oprim = md.val(&mut w, 1, 9);
+    let m_max = md.val(&mut w, 2, 19);
+    let m_hs_state = md.node(
+        &mut w,
+        &[m_pcf, m_cp4, m_cp4, m_dom, m_part, m_oprim, m_max],
+    );
+    let m_props = md.node(&mut w, &[m_tag3, m_hs_state]);
+
+    let m_fn = md.val(&mut w, 9, 4);
+    let m_name = md.str(&mut w, "main");
+    let m_ep = md.node(&mut w, &[m_fn, m_name, m_sigs, 0, m_props]);
+    md.named(&mut w, "dx.entryPoints", &[m_ep]);
+    w.end_subblock(4, mb);
+
+    w.end_subblock(4, m);
+    let bc = w.finish();
+    wrap_dxil_container(&bc, DxbcProgramStage::Hull)
+}
+
+/// Builds a `ds_6_0` DXIL container for a 4-control-point quad patch with bilinear interpolation.
+/// Control point layout: cp0=(-0.8,-0.8), cp1=(0.8,-0.8), cp2=(-0.8,0.8), cp3=(0.8,0.8).
+/// Outputs `SV_Position` and `COLOR` (`Location 0`) = `(u, v, 0.5, 1.0)`.
+fn build_dxil_ds_quad_bilinear() -> Vec<u8> {
+    // Types:
+    // 0=void, 1=i32, 2=f32, 3=i8, 4=void(),
+    // 5=f32(i32,i8) [domainLocation],
+    // 6=f32(i32,i32,i32,i8,i32) [loadOutputControlPoint],
+    // 7=void(i32,i32,i32,i8,f32) [storeOutput]
+    let mut w = BitcodeWriter::new();
+    bc_write_md_blockinfo(&mut w);
+    let m = w.enter_subblock(2, BC_MODULE_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+
+    let tb = w.enter_subblock(4, BC_TYPE_ID, 4);
+    w.write_unabbrev(4, 1, &[9]);
+    w.write_unabbrev(4, 2, &[]); // 0: void
+    w.write_unabbrev(4, 7, &[32]); // 1: i32
+    w.write_unabbrev(4, 3, &[]); // 2: float
+    w.write_unabbrev(4, 7, &[8]); // 3: i8
+    w.write_unabbrev(4, 21, &[0, 0]); // 4: void()
+    w.write_unabbrev(4, 21, &[0, 2, 1, 3]); // 5: domainLocation.f32
+    w.write_unabbrev(4, 21, &[0, 2, 1, 1, 1, 3, 1]); // 6: loadOutputControlPoint.f32
+    w.write_unabbrev(4, 21, &[0, 0, 1, 1, 1, 3, 2]); // 7: storeOutput.f32
+    w.write_unabbrev(4, 8, &[4, 0]); // 8: void()*
+    w.end_subblock(4, tb);
+
+    // Module funcs: 0=domainLoc, 1=loadOcp, 2=storeOut, 3=main
+    w.write_unabbrev(4, 8, &[5, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[6, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[7, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[4, 0, 0, 0]);
+
+    // Constants:
+    // 4=i32 0, 5=i32 1, 6=i32 2, 7=i32 3, 8=i32 4, 9=i32 6,
+    // 10=i32 105 (domainLoc), 11=i32 103 (loadOcp), 12=i32 5 (storeOut),
+    // 13=i8 0, 14=i8 1, 15=i8 2, 16=i8 3,
+    // 17=f32 1.0, 18=f32 0.5
+    let cb = w.enter_subblock(4, BC_CONSTANTS_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    for v in [0u64, 1, 2, 3, 4, 6, 105, 103, 5] {
+        w.write_unabbrev(4, 4, &[v << 1]);
+    }
+    w.write_unabbrev(4, 1, &[3]);
+    for v in [0u64, 1, 2, 3] {
+        w.write_unabbrev(4, 4, &[v << 1]);
+    }
+    w.write_unabbrev(4, 1, &[2]);
+    w.write_unabbrev(4, 6, &[u64::from(1.0f32.to_bits())]);
+    w.write_unabbrev(4, 6, &[u64::from(0.5f32.to_bits())]);
+    w.end_subblock(4, cb);
+
+    bc_write_vst(
+        &mut w,
+        &[
+            (0, "dx.op.domainLocation.f32"),
+            (1, "dx.op.loadOutputControlPoint.f32"),
+            (2, "dx.op.storeOutput.f32"),
+            (3, "main"),
+        ],
+    );
+
+    let fb = w.enter_subblock(4, BC_FUNCTION_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    let mut f = BcFn::new(19);
+    let u = f.call_ret(&mut w, 0, &[10, 13]);
+    let v = f.call_ret(&mut w, 0, &[10, 14]);
+    // LLVM binop opcodes: fadd=0, fsub=1, fmul=2
+    let om_u = f.binop(&mut w, 17, u, 1);
+    let om_v = f.binop(&mut w, 17, v, 1);
+    for col in 0..4usize {
+        let p00 = f.call_ret(&mut w, 1, &[11, 4, 4, 13 + col, 4]);
+        let p10 = f.call_ret(&mut w, 1, &[11, 4, 4, 13 + col, 5]);
+        let p01 = f.call_ret(&mut w, 1, &[11, 4, 4, 13 + col, 6]);
+        let p11 = f.call_ret(&mut w, 1, &[11, 4, 4, 13 + col, 7]);
+        let b0 = f.binop(&mut w, p00, om_u, 2);
+        let b1 = f.binop(&mut w, p10, u, 2);
+        let bot = f.binop(&mut w, b0, b1, 0);
+        let t0 = f.binop(&mut w, p01, om_u, 2);
+        let t1 = f.binop(&mut w, p11, u, 2);
+        let top = f.binop(&mut w, t0, t1, 0);
+        let r0 = f.binop(&mut w, bot, om_v, 2);
+        let r1 = f.binop(&mut w, top, v, 2);
+        let pos = f.binop(&mut w, r0, r1, 0);
+        f.call_void(&mut w, 2, &[12, 4, 4, 13 + col, pos]);
+    }
+    // COLOR (sig_id=1, start_row=0 -> Location 0) = (u, v, 0.5, 1.0)
+    f.call_void(&mut w, 2, &[12, 5, 4, 13, u]);
+    f.call_void(&mut w, 2, &[12, 5, 4, 14, v]);
+    f.call_void(&mut w, 2, &[12, 5, 4, 15, 18]);
+    f.call_void(&mut w, 2, &[12, 5, 4, 16, 17]);
+    BcFn::ret_void(&mut w);
+    w.end_subblock(4, fb);
+
+    let mb = w.enter_subblock(4, BC_METADATA_ID, 4);
+    let mut md = BcMd::new();
+    let m_ds = md.str(&mut w, "ds");
+    let m_maj = md.val(&mut w, 1, 9);
+    let m_min = md.val(&mut w, 1, 4);
+    let m_sm = md.node(&mut w, &[m_ds, m_maj, m_min]);
+    md.named(&mut w, "dx.shaderModel", &[m_sm]);
+
+    let c_map = |v: u32| 4u64 + u64::from(v);
+    let pos_in = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "POSITION",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let pos_out = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "SV_Position",
+            sys_val_kind: 1,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let col_out = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 1,
+            semantic: "COLOR",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let m_ins = md.node(&mut w, &[pos_in]);
+    let m_outs = md.node(&mut w, &[pos_out, col_out]);
+    let m_sigs = md.node(&mut w, &[m_ins, m_outs, 0]);
+
+    // kDxilDSStateTag = 2: !{domain=3(quad), inputControlPoints=4}
+    let m_tag2 = md.val(&mut w, 1, 6);
+    let m_dom = md.val(&mut w, 1, 7);
+    let m_cp4 = md.val(&mut w, 1, 8);
+    let m_ds_state = md.node(&mut w, &[m_dom, m_cp4]);
+    let m_props = md.node(&mut w, &[m_tag2, m_ds_state]);
+
+    let m_fn = md.val(&mut w, 8, 3);
+    let m_name = md.str(&mut w, "main");
+    let m_ep = md.node(&mut w, &[m_fn, m_name, m_sigs, 0, m_props]);
+    md.named(&mut w, "dx.entryPoints", &[m_ep]);
+    w.end_subblock(4, mb);
+
+    w.end_subblock(4, m);
+    let bc = w.finish();
+    wrap_dxil_container(&bc, DxbcProgramStage::Domain)
+}
+
+/// Builds a `ps_6_0` DXIL container forwarding `COLOR` (`Location 0`) to `SV_Target0`.
+fn build_dxil_ps_color_loc0() -> Vec<u8> {
+    let mut w = BitcodeWriter::new();
+    bc_write_md_blockinfo(&mut w);
+    let m = w.enter_subblock(2, BC_MODULE_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+
+    let tb = w.enter_subblock(4, BC_TYPE_ID, 4);
+    w.write_unabbrev(4, 1, &[8]);
+    w.write_unabbrev(4, 2, &[]); // 0: void
+    w.write_unabbrev(4, 7, &[32]); // 1: i32
+    w.write_unabbrev(4, 3, &[]); // 2: float
+    w.write_unabbrev(4, 21, &[0, 0]); // 3: void()
+    w.write_unabbrev(4, 21, &[0, 2, 1, 1, 1, 6, 1]); // 4: loadInput.f32
+    w.write_unabbrev(4, 21, &[0, 0, 1, 1, 1, 6, 2]); // 5: storeOutput.f32
+    w.write_unabbrev(4, 7, &[8]); // 6: i8
+    w.write_unabbrev(4, 8, &[3, 0]); // 7: void()*
+    w.end_subblock(4, tb);
+
+    w.write_unabbrev(4, 8, &[4, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[5, 0, 1, 0]);
+    w.write_unabbrev(4, 8, &[3, 0, 0, 0]);
+
+    // Constants: 3=i32 0, 4=i32 1, 5=i32 2, 6=i32 3, 7=i32 4, 8=i32 5, 9=i32 6, 10=i8 0
+    let cb = w.enter_subblock(4, BC_CONSTANTS_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    for v in [0u64, 1, 2, 3, 4, 5, 6] {
+        w.write_unabbrev(4, 4, &[v << 1]);
+    }
+    w.write_unabbrev(4, 1, &[6]);
+    w.write_unabbrev(4, 4, &[0]);
+    w.end_subblock(4, cb);
+
+    bc_write_vst(
+        &mut w,
+        &[
+            (0, "dx.op.loadInput.f32"),
+            (1, "dx.op.storeOutput.f32"),
+            (2, "main"),
+        ],
+    );
+
+    let fb = w.enter_subblock(4, BC_FUNCTION_ID, 4);
+    w.write_unabbrev(4, 1, &[1]);
+    let mut f = BcFn::new(11);
+    for col in 0..4usize {
+        let v = f.call_ret(&mut w, 0, &[7, 3, 3, 3 + col, 10]);
+        f.call_void(&mut w, 1, &[8, 3, 3, 3 + col, v]);
+    }
+    BcFn::ret_void(&mut w);
+    w.end_subblock(4, fb);
+
+    let mb = w.enter_subblock(4, BC_METADATA_ID, 4);
+    let mut md = BcMd::new();
+    let m_ps = md.str(&mut w, "ps");
+    let m_maj = md.val(&mut w, 1, 9);
+    let m_min = md.val(&mut w, 1, 3);
+    let m_sm = md.node(&mut w, &[m_ps, m_maj, m_min]);
+    md.named(&mut w, "dx.shaderModel", &[m_sm]);
+
+    let c_map = |v: u32| 3u64 + u64::from(v);
+    let col_in = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "COLOR",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let rt_out = write_sig_elem_md(
+        &mut w,
+        &mut md,
+        1,
+        c_map,
+        &DxilSigDesc {
+            id: 0,
+            semantic: "SV_Target",
+            sys_val_kind: 0,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        },
+    );
+    let m_ins = md.node(&mut w, &[col_in]);
+    let m_outs = md.node(&mut w, &[rt_out]);
+    let m_sigs = md.node(&mut w, &[m_ins, m_outs, 0]);
+    let m_fn = md.val(&mut w, 7, 2);
+    let m_name = md.str(&mut w, "main");
+    let m_ep = md.node(&mut w, &[m_fn, m_name, m_sigs, 0, 0]);
+    md.named(&mut w, "dx.entryPoints", &[m_ep]);
+    w.end_subblock(4, mb);
+
+    w.end_subblock(4, m);
+    let bc = w.finish();
+    wrap_dxil_container(&bc, DxbcProgramStage::Pixel)
+}
+
+#[test]
+fn dxil_sm60_quad_tessellation_end_to_end_on_lavapipe() {
+    let Ok(vk_dev) = VulkanDevice::new_best_hardware(None) else {
+        eprintln!("skipping DXIL SM 6.0 tessellation E2E: no Vulkan ICD available");
+        return;
+    };
+    if !vk_dev.supports_tessellation_shader() {
+        eprintln!("skipping DXIL SM 6.0 tessellation E2E: device lacks tessellationShader");
+        return;
+    }
+
+    let dev_ids = (
+        vk_dev.adapter_info().vendor_id,
+        vk_dev.adapter_info().device_id,
+        vk_dev.adapter_info().driver_version,
+    );
+    let (vs_compiled, _) = compile_dxil_to_spirv(
+        &build_dxil_vs_pos_passthrough(),
+        "dxil_vs_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile dxil vs_6_0");
+    let (hs_compiled, _) = compile_dxil_to_spirv(
+        &build_dxil_hs_quad_level2(),
+        "dxil_hs_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile dxil hs_6_0");
+    let (ds_compiled, _) = compile_dxil_to_spirv(
+        &build_dxil_ds_quad_bilinear(),
+        "dxil_ds_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile dxil ds_6_0");
+    let (ps_compiled, _) = compile_dxil_to_spirv(
+        &build_dxil_ps_color_loc0(),
+        "dxil_ps_tess",
+        WaveTarget::Wave32,
+        None,
+        dev_ids,
+        None,
+    )
+    .expect("compile dxil ps_6_0");
+
+    assert_eq!(vs_compiled.stage, ShaderStage::Vertex);
+    assert_eq!(hs_compiled.stage, ShaderStage::Hull);
+    assert_eq!(ds_compiled.stage, ShaderStage::Domain);
+    assert_eq!(ps_compiled.stage, ShaderStage::Fragment);
+
+    let mut exec = D3d12VkExecutor::new(vk_dev).expect("D3d12VkExecutor");
+    let w = 64usize;
+    let h = 64usize;
+    let rt_bytes = (w * h * 4) as u64;
+
+    // 4 control points forming a centered quad in clip space.
+    let verts: [[f32; 4]; 4] = [
+        [-0.8, -0.8, 0.0, 1.0],
+        [0.8, -0.8, 0.0, 1.0],
+        [-0.8, 0.8, 0.0, 1.0],
+        [0.8, 0.8, 0.0, 1.0],
+    ];
+    let vb_bytes: Vec<u8> = verts
+        .iter()
+        .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+        .collect();
+
+    let resources = vec![
+        D3d12ExecResourceSpec {
+            id: 9401,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: vb_bytes.len() as u64,
+                is_upload: true,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 9402,
+            kind: D3d12ExecResourceKind::Texture2D {
+                width: w as u32,
+                height: h as u32,
+                mip_levels: 1,
+                dxgi_format: 28,
+                is_depth: false,
+                is_rtv: true,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 9403,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: rt_bytes,
+                is_upload: false,
+                is_readback: true,
+            },
+            placed_heap: None,
+        },
+    ];
+
+    let pso_id = 94_001u64;
+    let spec = make_gfx_spec(pso_id, vs_compiled.spirv.words, ps_compiled.spirv.words);
+    exec.set_graphics_pso_tessellation(pso_id, hs_compiled.spirv.words, ds_compiled.spirv.words, 4);
+
+    let cmds = vec![
+        D3d12ExecCommand::ClearRtv {
+            resource_id: 9402,
+            mip_slice: 0,
+            first_array_slice: 0,
+            array_size: 1,
+            color: [0.0, 0.0, 0.0, 1.0],
+            rects: Vec::new(),
+        },
+        D3d12ExecCommand::SetRenderTargets {
+            rtvs: vec![D3d12ExecRenderTarget::mip(9402, 0)],
+            dsv: None,
+        },
+        D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, w as f32, h as f32, 0.0, 1.0]]),
+        D3d12ExecCommand::SetScissors(vec![[0, 0, w as i32, h as i32]]),
+        D3d12ExecCommand::SetTopology(36), // 4_CONTROL_POINT_PATCHLIST
+        D3d12ExecCommand::SetVertexBuffers {
+            start_slot: 0,
+            views: vec![(9401, 0, 16)],
+        },
+        D3d12ExecCommand::DrawInstanced {
+            pso_id,
+            bindings: Vec::new(),
+            vertex_count: 4,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        },
+        D3d12ExecCommand::CopyTextureToBuffer {
+            dst_buf_id: 9403,
+            dst_offset: 0,
+            row_pitch: (w * 4) as u32,
+            width: w as u32,
+            height: h as u32,
+            src_tex_id: 9402,
+            src_mip: 0,
+            src_array_slice: 0,
+        },
+    ];
+
+    let batch = exec
+        .execute_batch(
+            &resources,
+            &[(9401, vb_bytes.as_slice())],
+            &[(9403, rt_bytes as usize)],
+            &[spec],
+            &[],
+            &cmds,
+            None,
+        )
+        .expect("DXIL SM 6.0 quad tessellation batch must succeed");
+    assert_eq!(batch.draw_calls, 1);
+
+    let img = batch
+        .readback_buffers
+        .iter()
+        .find(|(id, _)| *id == 9403)
+        .map(|(_, b)| b.as_slice())
+        .expect("readback buffer");
+
+    // Outside quad stays cleared black.
+    assert_eq!(px(img, w, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(px(img, w, w - 1, 0), [0, 0, 0, 255]);
+    assert_eq!(px(img, w, 0, h - 1), [0, 0, 0, 255]);
+    assert_eq!(px(img, w, w - 1, h - 1), [0, 0, 0, 255]);
+
+    // Center of quad: (u, v) ~ (0.5, 0.5), B=0.5, A=1.0 -> ~(128, 128, 128, 255).
+    let center = px(img, w, 32, 32);
+    assert_eq!(center[3], 255, "quad center alpha must be 255: {center:?}");
+    for (ch, name) in [(center[0], "u/R"), (center[1], "v/G"), (center[2], "B=0.5")] {
+        assert!(
+            (105..=150).contains(&ch),
+            "DXIL quad center {name} expected near 128, got {center:?}"
+        );
+    }
+
+    // With negative viewport height flip: clip y=-0.8 -> screen y~57 (v~0), clip y=+0.8 -> screen y~7 (v~1).
+    let tl = px(img, w, 10, 10); // u low, v high
+    assert!(
+        tl[1] > tl[0] + 100 && tl[1] > 180,
+        "DXIL quad top-left expected high G / low R, got {tl:?}"
+    );
+    let br = px(img, w, 54, 54); // u high, v low
+    assert!(
+        br[0] > br[1] + 100 && br[0] > 180,
+        "DXIL quad bottom-right expected high R / low G, got {br:?}"
+    );
+    let tr = px(img, w, 54, 10); // u high, v high
+    assert!(
+        tr[0] > 180 && tr[1] > 180,
+        "DXIL quad top-right expected high R and G, got {tr:?}"
+    );
+    let bl = px(img, w, 10, 54); // u low, v low
+    assert!(
+        bl[0] < 60 && bl[1] < 60 && (110..=145).contains(&bl[2]),
+        "DXIL quad bottom-left expected low R/G and B~128, got {bl:?}"
+    );
 }

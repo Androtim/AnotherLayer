@@ -16,6 +16,15 @@ use al_rhi::cmd_translate::{
     GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestImageDesc, GuestImageId, GuestImageRole,
     GuestPipelineDesc, GuestPipelineId, GuestPipelineKind, GuestResourceState,
 };
+use al_rhi::d3d12_vk_exec::{
+    build_rt_shader_group_descs, d3d12_patch_topology_control_points,
+    d3d12_shading_rate_combiner_to_vk, d3d12_shading_rate_enum_to_size,
+    d3d12_shading_rate_to_vk_extent, map_sbt_region_to_vk_aligned, pack_sbt_buffer,
+    resolve_tessellation_patch_control_points, validate_vk_pipeline_cache_header, D3d12ExecCommand,
+    D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
+    PipelineCacheDeviceKey, SbtAlignment, SbtRecord, VK_PIPELINE_CACHE_HEADER_MIN_BYTES,
+    VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
+};
 use al_rhi::enhanced_barriers::{
     coalesce_barriers_with_stats, translate_barrier_access, translate_barrier_layout,
     translate_barrier_layout_for_resource, translate_barrier_sync,
@@ -1083,6 +1092,553 @@ fn pm4_decoder_fuzzing_and_malformed_stream_hardening() {
     assert!(
         start.elapsed().as_secs_f64() < 30.0,
         "PM4 decoder fuzz test took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn vk_pipeline_cache_header_validation_fuzz_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x2920_CACA_0001);
+    let key = PipelineCacheDeviceKey {
+        vendor_id: 0x10DE,
+        device_id: 0x2803,
+        driver_version: 0x0001_0002,
+        pipeline_cache_uuid: [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 9, 10, 11, 12, 13, 14, 15, 16,
+        ],
+    };
+
+    let make_hdr =
+        |hdr_sz: u32, hdr_ver: u32, vendor: u32, device: u32, uuid: [u8; 16], tail_len: usize| {
+            let mut out = Vec::with_capacity(32 + tail_len);
+            out.extend_from_slice(&hdr_sz.to_le_bytes());
+            out.extend_from_slice(&hdr_ver.to_le_bytes());
+            out.extend_from_slice(&vendor.to_le_bytes());
+            out.extend_from_slice(&device.to_le_bytes());
+            out.extend_from_slice(&uuid);
+            out.resize(32 + tail_len, 0xAA);
+            out
+        };
+
+    let valid = make_hdr(
+        VK_PIPELINE_CACHE_HEADER_MIN_BYTES as u32,
+        VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
+        key.vendor_id,
+        key.device_id,
+        key.pipeline_cache_uuid,
+        64,
+    );
+    assert!(validate_vk_pipeline_cache_header(&valid, &key));
+    let valid_ext = make_hdr(
+        48,
+        1,
+        key.vendor_id,
+        key.device_id,
+        key.pipeline_cache_uuid,
+        64,
+    );
+    assert!(validate_vk_pipeline_cache_header(&valid_ext, &key));
+
+    // All truncations below minimum header size must reject.
+    for len in 0..VK_PIPELINE_CACHE_HEADER_MIN_BYTES {
+        assert!(!validate_vk_pipeline_cache_header(&valid[..len], &key));
+    }
+
+    // Bad headerSize, version, vendor, device, UUID.
+    assert!(!validate_vk_pipeline_cache_header(
+        &make_hdr(
+            0,
+            1,
+            key.vendor_id,
+            key.device_id,
+            key.pipeline_cache_uuid,
+            64
+        ),
+        &key
+    ));
+    assert!(!validate_vk_pipeline_cache_header(
+        &make_hdr(
+            31,
+            1,
+            key.vendor_id,
+            key.device_id,
+            key.pipeline_cache_uuid,
+            64
+        ),
+        &key
+    ));
+    assert!(!validate_vk_pipeline_cache_header(
+        &make_hdr(
+            97,
+            1,
+            key.vendor_id,
+            key.device_id,
+            key.pipeline_cache_uuid,
+            64
+        ),
+        &key
+    ));
+    assert!(!validate_vk_pipeline_cache_header(
+        &make_hdr(
+            u32::MAX,
+            1,
+            key.vendor_id,
+            key.device_id,
+            key.pipeline_cache_uuid,
+            64
+        ),
+        &key
+    ));
+    for bad_ver in [0u32, 2, 0xFFFF_FFFF] {
+        assert!(!validate_vk_pipeline_cache_header(
+            &make_hdr(
+                32,
+                bad_ver,
+                key.vendor_id,
+                key.device_id,
+                key.pipeline_cache_uuid,
+                16
+            ),
+            &key
+        ));
+    }
+    assert!(!validate_vk_pipeline_cache_header(
+        &make_hdr(
+            32,
+            1,
+            key.vendor_id ^ 1,
+            key.device_id,
+            key.pipeline_cache_uuid,
+            16
+        ),
+        &key
+    ));
+    assert!(!validate_vk_pipeline_cache_header(
+        &make_hdr(
+            32,
+            1,
+            key.vendor_id,
+            key.device_id ^ 1,
+            key.pipeline_cache_uuid,
+            16
+        ),
+        &key
+    ));
+    let mut bad_uuid = key.pipeline_cache_uuid;
+    bad_uuid[15] ^= 0x80;
+    assert!(!validate_vk_pipeline_cache_header(
+        &make_hdr(32, 1, key.vendor_id, key.device_id, bad_uuid, 16),
+        &key
+    ));
+
+    // 1,000 deterministic mutations + random blobs.
+    for i in 0..1_000 {
+        let blob = if i % 2 == 0 {
+            rng.mutate_bytes(&valid)
+        } else {
+            let len = rng.next_usize(128);
+            (0..len).map(|_| rng.next_u64() as u8).collect()
+        };
+        let _ = validate_vk_pipeline_cache_header(&blob, &key);
+    }
+
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "vk_pipeline_cache_header fuzz test took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn rt_sbt_alignment_packing_and_shader_group_descs_fuzz_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x2920_5B70_0002);
+
+    // Explicit overflow / wrap-to-zero / oversized alignment regressions.
+    let overflow_align = SbtAlignment::from_adapter_props(32, 64, u32::MAX);
+    let h32 = [0xABu8; 32];
+    assert!(
+        pack_sbt_buffer(overflow_align, SbtRecord::handle_only(&h32), &[], &[], &[]).is_err(),
+        "oversized base_alignment must fail safely instead of OOM"
+    );
+    let huge_handle_align = SbtAlignment::from_adapter_props(32, u32::MAX, u32::MAX);
+    assert!(pack_sbt_buffer(
+        huge_handle_align,
+        SbtRecord::handle_only(&h32),
+        &[],
+        &[],
+        &[]
+    )
+    .is_err());
+
+    let normal = SbtAlignment::from_adapter_props(32, 32, 64);
+    assert!(
+        map_sbt_region_to_vk_aligned(u64::MAX - 15, 16, 64, 32, normal, false).is_err(),
+        "BDA wraparound to zero must be rejected"
+    );
+    assert!(
+        map_sbt_region_to_vk_aligned(0x1000, 0, u64::MAX, 32, normal, true).is_err(),
+        "raygen size alignment overflow must be rejected"
+    );
+    // Misaligned BDA, undersized stride, misaligned stride.
+    assert!(map_sbt_region_to_vk_aligned(0x1004, 0, 64, 32, normal, false).is_err());
+    assert!(map_sbt_region_to_vk_aligned(0x1000, 0, 64, 16, normal, false).is_err());
+    assert!(map_sbt_region_to_vk_aligned(0x1000, 0, 64, 48, normal, false).is_err());
+    // Zero BDA or zero size returns empty default region cleanly.
+    assert_eq!(
+        map_sbt_region_to_vk_aligned(0, 0, 64, 32, normal, false)
+            .expect("zero bda")
+            .size,
+        0
+    );
+    assert_eq!(
+        map_sbt_region_to_vk_aligned(0x1000, 0, 0, 32, normal, true)
+            .expect("zero size")
+            .size,
+        0
+    );
+
+    // 600 randomized SbtAlignment / pack_sbt_buffer / map_sbt_region_to_vk_aligned cases.
+    let align_choices = [0u32, 1, 16, 32, 64, 128, 256, 1024, u32::MAX];
+    let payload_choices = [0usize, 1, 7, 16, 32, 48, 96];
+    let h_pool = [0x5Au8; 256];
+    let d_pool = [0xC3u8; 128];
+    for iter in 0..600 {
+        let hs = align_choices[rng.next_usize(align_choices.len())];
+        let ha = align_choices[rng.next_usize(align_choices.len())];
+        let ba = align_choices[rng.next_usize(align_choices.len())];
+        let align = SbtAlignment::from_adapter_props(hs, ha, ba);
+        let eff_hs = align.effective_handle_size();
+        assert!(eff_hs > 0);
+        let _ = align.aligned_record_stride(if iter % 17 == 0 {
+            u64::MAX
+        } else {
+            rng.next_u64() % 512
+        });
+
+        let handle_len = if iter % 5 == 0 {
+            rng.next_usize(96)
+        } else {
+            (eff_hs as usize).min(h_pool.len())
+        };
+        let p_len = payload_choices[rng.next_usize(payload_choices.len())];
+        let rg = SbtRecord {
+            handle: &h_pool[..handle_len],
+            data: &d_pool[..p_len],
+        };
+        let ms_count = rng.next_usize(4);
+        let ms: Vec<SbtRecord<'_>> = (0..ms_count)
+            .map(|_| SbtRecord {
+                handle: &h_pool[..handle_len],
+                data: &d_pool[..payload_choices[rng.next_usize(payload_choices.len())]],
+            })
+            .collect();
+        let hg_count = rng.next_usize(4);
+        let hg: Vec<SbtRecord<'_>> = (0..hg_count)
+            .map(|_| SbtRecord {
+                handle: &h_pool[..handle_len],
+                data: &d_pool[..payload_choices[rng.next_usize(payload_choices.len())]],
+            })
+            .collect();
+        let cb_count = rng.next_usize(3);
+        let cb: Vec<SbtRecord<'_>> = (0..cb_count)
+            .map(|_| SbtRecord {
+                handle: &h_pool[..handle_len],
+                data: &d_pool[..payload_choices[rng.next_usize(payload_choices.len())]],
+            })
+            .collect();
+        if let Ok((buf, layout)) = pack_sbt_buffer(align, rg, &ms, &hg, &cb) {
+            assert_eq!(buf.len() as u64, layout.total_bytes);
+            assert_eq!(layout.raygen.size, layout.raygen.stride);
+            let _ = layout.raygen.to_vk_region(0x10_0000);
+            let _ = layout.miss.to_dispatch_region(42);
+            let _ = layout.hit_group.to_dispatch_region(42);
+            let _ = layout.callable.to_dispatch_region(42);
+        }
+
+        let bda = if iter % 8 == 0 {
+            u64::MAX - (rng.next_u64() % 64)
+        } else {
+            rng.next_u64()
+        };
+        let off = rng.next_u64() % 2048;
+        let sz = if iter % 9 == 0 {
+            u64::MAX
+        } else {
+            rng.next_u64() % 1024
+        };
+        let strd = rng.next_u64() % 512;
+        if let Ok(r) = map_sbt_region_to_vk_aligned(bda, off, sz, strd, align, (iter & 1) == 0) {
+            if bda != 0 && sz != 0 {
+                assert_eq!(r.device_address % align.effective_base_alignment(), 0);
+            }
+        }
+    }
+
+    // 400 randomized build_rt_shader_group_descs specs covering valid + malformed graphs.
+    let stages = [
+        D3d12ExecRtShaderStage::RayGeneration,
+        D3d12ExecRtShaderStage::Miss,
+        D3d12ExecRtShaderStage::Callable,
+        D3d12ExecRtShaderStage::ClosestHit,
+        D3d12ExecRtShaderStage::AnyHit,
+        D3d12ExecRtShaderStage::Intersection,
+    ];
+    let empty_spec = D3d12ExecRtPsoSpec {
+        id: 1,
+        shaders: Vec::new(),
+        hit_groups: Vec::new(),
+        max_recursion_depth: 0,
+    };
+    assert!(build_rt_shader_group_descs(&empty_spec).is_err());
+
+    for iter in 0..400 {
+        let num_shaders = rng.next_usize(8);
+        let mut shaders = Vec::with_capacity(num_shaders);
+        for s_idx in 0..num_shaders {
+            shaders.push(D3d12ExecRtShaderSpec {
+                export_name: format!("exp_{s_idx}"),
+                stage: stages[rng.next_usize(stages.len())],
+                spirv: Vec::new(),
+                bindings: Vec::new(),
+            });
+        }
+        let pick_export = |rng: &mut SplitMix64| -> Option<String> {
+            match rng.next_usize(4) {
+                0 => None,
+                1 => Some(format!("exp_{}", rng.next_usize(num_shaders.max(1)))),
+                2 => Some("missing_export".to_owned()),
+                _ => Some(String::new()),
+            }
+        };
+        let num_hg = rng.next_usize(5);
+        let mut hit_groups = Vec::with_capacity(num_hg);
+        for h_idx in 0..num_hg {
+            hit_groups.push(D3d12ExecRtHitGroupSpec {
+                name: format!("hg_{h_idx}"),
+                group_type: match rng.next_usize(4) {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    _ => u32::MAX,
+                },
+                closest_hit_export: pick_export(&mut rng),
+                any_hit_export: pick_export(&mut rng),
+                intersection_export: pick_export(&mut rng),
+            });
+        }
+        let spec = D3d12ExecRtPsoSpec {
+            id: iter as u64,
+            shaders,
+            hit_groups,
+            max_recursion_depth: rng.next_u32(),
+        };
+        if let Ok(groups) = build_rt_shader_group_descs(&spec) {
+            assert!(!groups.is_empty());
+        }
+    }
+
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "RT SBT / shader group fuzz test took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn vrs_shading_rate_combiner_and_patch_topology_fuzz_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x2920_F540_0003);
+
+    // Exhaustive patch control point topology mapping + extreme values.
+    for topo in (0u32..=128).chain([u32::MAX - 1, u32::MAX]) {
+        let cp = d3d12_patch_topology_control_points(topo);
+        if (33..=64).contains(&topo) {
+            assert_eq!(cp, Some(topo - 32));
+        } else {
+            assert_eq!(cp, None);
+        }
+        for max_ps in [0u32, 1, 3, 4, 16, 32, 64, u32::MAX] {
+            let resolved = resolve_tessellation_patch_control_points(topo, topo, max_ps);
+            let cap = max_ps.clamp(1, 32);
+            assert!((1..=cap).contains(&resolved));
+        }
+    }
+
+    // 1,000 randomized SetShadingRate / extent / combiner / patch topology commands.
+    let valid_dims = [1u32, 2, 4];
+    for iter in 0..1_000 {
+        let raw_enum = rng.next_u32();
+        let (ew, eh) = d3d12_shading_rate_enum_to_size(raw_enum);
+        assert!(valid_dims.contains(&ew) && valid_dims.contains(&eh));
+
+        let cmd = D3d12ExecCommand::SetShadingRate {
+            width: if iter % 3 == 0 { rng.next_u32() } else { ew },
+            height: if iter % 5 == 0 { rng.next_u32() } else { eh },
+            combiners: [rng.next_u32(), rng.next_u32()],
+        };
+        if let D3d12ExecCommand::SetShadingRate {
+            width,
+            height,
+            combiners,
+        } = cmd
+        {
+            let max_size = [rng.next_u32() % 8, rng.next_u32() % 8];
+            let (vw, vh) = d3d12_shading_rate_to_vk_extent(width, height, max_size);
+            assert!(valid_dims.contains(&vw) && valid_dims.contains(&vh));
+            for c in combiners {
+                for stage_ok in [false, true] {
+                    for nt_ok in [false, true] {
+                        let vk_c = d3d12_shading_rate_combiner_to_vk(c, stage_ok, nt_ok);
+                        assert!(vk_c <= 4);
+                        if !stage_ok {
+                            assert_eq!(vk_c, 0);
+                        }
+                        if !nt_ok {
+                            assert!(vk_c <= 1);
+                        }
+                    }
+                }
+            }
+        }
+        let exp_cp = rng.next_u32();
+        let topo = rng.next_u32();
+        let max_p = rng.next_u32();
+        let out_cp = resolve_tessellation_patch_control_points(exp_cp, topo, max_p);
+        assert!((1..=32).contains(&out_cp));
+    }
+
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "VRS/patch topology fuzz test took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn enhanced_barriers_split_begin_end_sequences_fuzz_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x2920_5917_0004);
+    let sync_pool = [
+        D3d12BarrierSync::NONE,
+        D3d12BarrierSync::SPLIT,
+        D3d12BarrierSync::from_bits_retain(D3d12BarrierSync::SPLIT.0 | 0x0000_0001),
+        D3d12BarrierSync::from_bits_retain(D3d12BarrierSync::SPLIT.0 | 0x0000_0002),
+        D3d12BarrierSync::from_bits_retain(D3d12BarrierSync::SPLIT.0 | 0x0000_0010),
+        D3d12BarrierSync::from_bits_retain(0x0000_0020),
+        D3d12BarrierSync::from_bits_retain(u32::MAX),
+    ];
+    let access_pool = [
+        D3d12BarrierAccess::COMMON,
+        D3d12BarrierAccess::NO_ACCESS,
+        D3d12BarrierAccess::from_bits_retain(D3d12BarrierAccess::NO_ACCESS.0 | 0x0000_0040),
+        D3d12BarrierAccess::from_bits_retain(0x0000_0080),
+        D3d12BarrierAccess::from_bits_retain(0x0000_0200),
+        D3d12BarrierAccess::from_bits_retain(u32::MAX),
+    ];
+    let layout_pool = [
+        D3d12BarrierLayout::COMMON,
+        D3d12BarrierLayout::UNDEFINED,
+        D3d12BarrierLayout(4),
+        D3d12BarrierLayout(7),
+        D3d12BarrierLayout(18),
+        D3d12BarrierLayout(24),
+        D3d12BarrierLayout(99),
+        D3d12BarrierLayout(u32::MAX),
+    ];
+
+    let mut translator =
+        EnhancedBarrierTranslator::new(BarrierQueueKind::Direct, Sync2DeviceCaps::core_1_3());
+
+    // 1,000 randomized Begin/End/Both/Normal split sequences reusing a small handle set so
+    // pairing, duplicate-Begin conflict flushing, and cross-list orphan Ends all trigger heavily.
+    let mut seq = Vec::with_capacity(1_000);
+    for i in 0..1_000 {
+        let sync_before = sync_pool[rng.next_usize(sync_pool.len())];
+        let sync_after = sync_pool[rng.next_usize(sync_pool.len())];
+        let access_before = access_pool[rng.next_usize(access_pool.len())];
+        let access_after = access_pool[rng.next_usize(access_pool.len())];
+        let desc = match i % 3 {
+            0 => EnhancedBarrierDesc::Global(D3d12GlobalBarrier {
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+            }),
+            1 => EnhancedBarrierDesc::Buffer {
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+                resource: BufferBarrierResourceInfo {
+                    vk_buffer: (rng.next_usize(3) as u64) + 1,
+                },
+                offset: if (i & 3) == 0 {
+                    0
+                } else {
+                    rng.next_u64() % 1024
+                },
+                size: if (i & 1) == 0 { u64::MAX } else { 256 },
+            },
+            _ => EnhancedBarrierDesc::Texture {
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+                layout_before: layout_pool[rng.next_usize(layout_pool.len())],
+                layout_after: layout_pool[rng.next_usize(layout_pool.len())],
+                resource: TextureBarrierResourceInfo {
+                    vk_image: (rng.next_usize(3) as u64) + 1,
+                    mip_levels: (rng.next_u32() % 4).max(1),
+                    array_layers: (rng.next_u32() % 4).max(1),
+                    aspect_mask: if (i & 1) == 0 { 1 } else { rng.next_u32() },
+                    is_swapchain: (i % 7) == 0,
+                    tracked_layout: if (i & 1) == 0 {
+                        Some(VkImageLayout::GENERAL)
+                    } else {
+                        None
+                    },
+                },
+                subresources: D3d12BarrierSubresourceRange::all(),
+                flags: D3d12TextureBarrierFlags::from_bits_retain(if i % 4 == 0 {
+                    1
+                } else {
+                    rng.next_u32()
+                }),
+            },
+        };
+        seq.push(desc);
+    }
+
+    let mut batch = translator.translate_descs(&seq);
+    let flushed = translator.flush_pending_splits();
+    assert_eq!(translator.pending_split_count(), 0);
+
+    for b in [&batch, &flushed] {
+        for mb in &b.memory_barriers {
+            assert!(valid_access_mask_for_stages(mb.src_stage_mask).contains(mb.src_access_mask));
+            assert!(valid_access_mask_for_stages(mb.dst_stage_mask).contains(mb.dst_access_mask));
+        }
+        for bb in &b.buffer_barriers {
+            assert!(valid_access_mask_for_stages(bb.src_stage_mask).contains(bb.src_access_mask));
+            assert!(valid_access_mask_for_stages(bb.dst_stage_mask).contains(bb.dst_access_mask));
+        }
+        for ib in &b.image_barriers {
+            assert_ne!(ib.new_layout, VkImageLayout::UNDEFINED);
+            if ib.old_layout == VkImageLayout::UNDEFINED {
+                assert_eq!(ib.src_access_mask, VkAccessFlags2::NONE);
+            }
+            assert!(valid_access_mask_for_stages(ib.src_stage_mask).contains(ib.src_access_mask));
+            assert!(valid_access_mask_for_stages(ib.dst_stage_mask).contains(ib.dst_access_mask));
+        }
+    }
+    let _ = batch.coalesce();
+    let _ = batch.as_vk_dependency_info();
+
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "split enhanced barriers fuzz test took too long: {:?}",
         start.elapsed()
     );
 }

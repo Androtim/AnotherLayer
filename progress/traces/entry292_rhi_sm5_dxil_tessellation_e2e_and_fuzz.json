@@ -1,0 +1,75 @@
+{
+  "entry": 292,
+  "milestone": "M11/M15",
+  "branch": "entry292-rhi-sm5-dxil-tessellation-e2e-and-fuzz",
+  "base_commit": "352d764",
+  "scope": [
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/rt.rs",
+    "crates/al-rhi/tests/tessellation_vrs_lavapipe_e2e.rs",
+    "crates/al-rhi/tests/rhi_cpu_fuzz_hardening.rs",
+    "progress/traces/entry292_rhi_sm5_dxil_tessellation_e2e_and_fuzz.json"
+  ],
+  "e2e_tessellation": {
+    "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "sm5_dxbc_triangle_patch": {
+      "test": "sm5_dxbc_tessellation_end_to_end_on_lavapipe",
+      "compiler": "al_shader::compile_dxbc_to_spirv",
+      "stages": ["vs_5_0", "hs_5_0", "ds_5_0", "ps_5_0"],
+      "d3d_topology": 35,
+      "patch_control_points": 3,
+      "verification": "barycentric centroid (u+v+w ~ 255), apex blue, bottom-left red, bottom-right green, cleared black corners",
+      "headless_ci_safe": true
+    },
+    "dxil_sm60_quad_patch": {
+      "test": "dxil_sm60_quad_tessellation_end_to_end_on_lavapipe",
+      "compiler": "al_shader::compile_dxil_to_spirv",
+      "stages": ["vs_6_0", "hs_6_0", "ds_6_0", "ps_6_0"],
+      "d3d_topology": 36,
+      "patch_control_points": 4,
+      "verification": "bilinear center ~(128,128,128,255), four quad corners match (u,v,0.5,1.0), cleared black exterior",
+      "headless_ci_safe": true,
+      "upstream_bug_detected": "al-shader/src/dxil.rs lines 7910-7913 and 8711-8717 allocate and flush vec4 output shadow variables into arrayed Output Location variables for ShaderStage::Hull, causing vkCreateGraphicsPipelines to return VK_ERROR_UNKNOWN (-13) on llvmpipe.",
+      "al_rhi_fix": "Added strip_mismatched_tcs_array_output_stores in crates/al-rhi/src/d3d12_vk_exec/pipelines.rs to strip only direct OpStore instructions into arrayed Output variables whose value type does not match the array type (preserving valid whole-array and OpAccessChain stores). Upstream al-shader fix should skip out_shadows for ShaderStage::Hull."
+    }
+  },
+  "fuzz_hardening": {
+    "file": "crates/al-rhi/tests/rhi_cpu_fuzz_hardening.rs",
+    "hang_guard_seconds": 30,
+    "new_tests": [
+      {
+        "name": "vk_pipeline_cache_header_validation_fuzz_hardening",
+        "cases": "32 prefix truncations + 10 header/version/vendor/device/UUID cases + 1000 deterministic mutations/random blobs"
+      },
+      {
+        "name": "rt_sbt_alignment_packing_and_shader_group_descs_fuzz_hardening",
+        "cases": "explicit overflow/wraparound/misalignment cases + 600 randomized SbtAlignment/pack_sbt_buffer/map_sbt_region_to_vk_aligned cases + 400 randomized build_rt_shader_group_descs specs"
+      },
+      {
+        "name": "vrs_shading_rate_combiner_and_patch_topology_fuzz_hardening",
+        "cases": "exhaustive topology 0..=128 + extremes x 8 max_patch_size values + 1000 randomized SetShadingRate/extent/combiner/patch topology commands"
+      },
+      {
+        "name": "enhanced_barriers_split_begin_end_sequences_fuzz_hardening",
+        "cases": "1000 randomized Begin/End/Both/Normal split sequences with NO_ACCESS, SPLIT, COMMON, DISCARD, and malformed flags"
+      }
+    ],
+    "bugs_fixed": [
+      "crates/al-rhi/src/d3d12_vk_exec/rt.rs: pack_sbt_buffer now uses checked arithmetic and enforces MAX_SBT_BUFFER_BYTES (256 MiB) instead of risking OOM panics or out-of-bounds slices on corrupted/huge alignments or payloads.",
+      "crates/al-rhi/src/d3d12_vk_exec/rt.rs: map_sbt_region_to_vk_aligned now uses checked_add for BDA + offset and checked_align_up_u64 for raygen size so wraparound-to-zero and u64::MAX overflows return Err instead of Ok(0) or misaligned values.",
+      "crates/al-rhi/src/d3d12_vk_exec/rt.rs and mod.rs: exported build_rt_shader_group_descs and RtShaderGroupDesc for direct fuzz hardening."
+    ]
+  },
+  "verification": {
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 349,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_tessellation_vrs_e2e_passed": 4,
+    "wsl_rhi_cpu_fuzz_hardening_passed": 8,
+    "rustfmt_check": "pass",
+    "windows_gnu_clippy": "pass",
+    "xtask_policy": "pass",
+    "xtask_devlog_check": "pass"
+  }
+}

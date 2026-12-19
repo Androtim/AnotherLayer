@@ -267,6 +267,87 @@ impl MsaaSpecConstant {
 /// Constructs `VkPipelineShaderStageCreateInfo` entries for either Mesh (`[Task] + Mesh + [Frag]`)
 /// or traditional (`Vert + [Hull + Domain] + [Geom] + [Frag]`) graphics pipelines.
 /// Returns `(stages, is_mesh)`.
+/// Strips invalid `OpStore` instructions targeting a whole arrayed `Output` variable
+/// when the stored value's type does not match the array type (observed in `hs_6_0`
+/// epilogue shadow flushes from `al-shader/src/dxil.rs` lines 8711-8717).
+/// Valid whole-array stores and indexed `OpAccessChain` stores are preserved unchanged.
+fn strip_mismatched_tcs_array_output_stores(words: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    if words.len() < 5 {
+        return std::borrow::Cow::Borrowed(words);
+    }
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_VARIABLE: u32 = 59;
+    const OP_STORE: u32 = 62;
+    const SC_OUTPUT: u32 = 3;
+
+    let mut array_types = std::collections::BTreeSet::new();
+    let mut ptr_to_array = std::collections::BTreeMap::new();
+    let mut var_array_type = std::collections::BTreeMap::new();
+    let mut result_types = std::collections::BTreeMap::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if wc == 0 || i + wc > words.len() {
+            return std::borrow::Cow::Borrowed(words);
+        }
+        if op == OP_TYPE_ARRAY && wc == 4 {
+            array_types.insert(words[i + 1]);
+        } else if op == OP_TYPE_POINTER && wc == 4 && array_types.contains(&words[i + 3]) {
+            ptr_to_array.insert(words[i + 1], words[i + 3]);
+        } else if op == OP_VARIABLE && wc >= 4 && words[i + 3] == SC_OUTPUT {
+            if let Some(&arr_ty) = ptr_to_array.get(&words[i + 1]) {
+                var_array_type.insert(words[i + 2], arr_ty);
+            }
+        } else if wc >= 3 && matches!(op, 43 | 44 | 61 | 80 | 81 | 124) {
+            result_types.insert(words[i + 2], words[i + 1]);
+        }
+        i += wc;
+    }
+
+    if var_array_type.is_empty() {
+        return std::borrow::Cow::Borrowed(words);
+    }
+
+    let is_bad_store = |slice: &[u32]| {
+        (slice[0] & 0xFFFF) == OP_STORE
+            && slice.len() >= 3
+            && var_array_type.get(&slice[1]).is_some_and(|&arr_ty| {
+                result_types
+                    .get(&slice[2])
+                    .is_some_and(|&val_ty| val_ty != arr_ty)
+            })
+    };
+
+    let mut drop_any = false;
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if is_bad_store(&words[i..i + wc]) {
+            drop_any = true;
+            break;
+        }
+        i += wc;
+    }
+    if !drop_any {
+        return std::borrow::Cow::Borrowed(words);
+    }
+
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..5]);
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if !is_bad_store(&words[i..i + wc]) {
+            out.extend_from_slice(&words[i..i + wc]);
+        }
+        i += wc;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(super) fn build_graphics_pipeline_stages(
@@ -1034,7 +1115,8 @@ impl D3d12VkExecutor {
                 };
                 let hs = match &ext.hull_spirv {
                     Some(words) => {
-                        let hs_words = layout.remap_spirv(words);
+                        let remapped = layout.remap_spirv(words);
+                        let hs_words = strip_mismatched_tcs_array_output_stores(&remapped);
                         match self.create_shader_module(&hs_words) {
                             Ok(m) => {
                                 created_mods.push(m);

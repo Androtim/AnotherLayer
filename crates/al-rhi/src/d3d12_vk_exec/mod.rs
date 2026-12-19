@@ -36,9 +36,9 @@ pub use ffi::{
 };
 pub use memory::enumerate_region_tile_indices;
 pub use rt::{
-    align_up_u64, map_sbt_region_to_vk, map_sbt_region_to_vk_aligned, pack_sbt_buffer,
-    SbtAlignment, SbtBufferLayout, SbtRecord, SbtRegionLayout, VkStridedDeviceAddressRegionKHR,
-    VkTraceRaysIndirectCommandKHR,
+    align_up_u64, build_rt_shader_group_descs, map_sbt_region_to_vk, map_sbt_region_to_vk_aligned,
+    pack_sbt_buffer, RtShaderGroupDesc, SbtAlignment, SbtBufferLayout, SbtRecord, SbtRegionLayout,
+    VkStridedDeviceAddressRegionKHR, VkTraceRaysIndirectCommandKHR,
 };
 pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{

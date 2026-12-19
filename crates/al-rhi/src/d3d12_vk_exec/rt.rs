@@ -641,17 +641,59 @@ fn validate_sbt_records(
     Ok(max_payload)
 }
 
-fn pack_region(out: &mut [u8], layout: SbtRegionLayout, records: &[SbtRecord<'_>]) {
+fn pack_region(
+    out: &mut [u8],
+    layout: SbtRegionLayout,
+    records: &[SbtRecord<'_>],
+) -> Result<(), AlError> {
     if layout.count == 0 {
-        return;
+        return Ok(());
     }
     for (idx, rec) in records.iter().enumerate() {
-        let base = (layout.offset + (idx as u64) * layout.stride) as usize;
-        out[base..base + rec.handle.len()].copy_from_slice(rec.handle);
-        if !rec.data.is_empty() {
-            let data_off = base + rec.handle.len();
-            out[data_off..data_off + rec.data.len()].copy_from_slice(rec.data);
+        let entry_off = (idx as u64)
+            .checked_mul(layout.stride)
+            .and_then(|d| layout.offset.checked_add(d))
+            .ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", "SBT region offset overflow")
+            })?;
+        let base = usize::try_from(entry_off).map_err(|_| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", "SBT offset exceeds usize")
+        })?;
+        let handle_end = base.checked_add(rec.handle.len()).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", "SBT handle range overflow")
+        })?;
+        let data_end = handle_end.checked_add(rec.data.len()).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", "SBT payload range overflow")
+        })?;
+        if data_end > out.len() {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "SBT record write [{base}..{data_end}] exceeds buffer length {}",
+                    out.len()
+                ),
+            ));
         }
+        out[base..handle_end].copy_from_slice(rec.handle);
+        if !rec.data.is_empty() {
+            out[handle_end..data_end].copy_from_slice(rec.data);
+        }
+    }
+    Ok(())
+}
+
+/// Upper bound on a single packed SBT allocation to reject corrupted alignments or record sizes.
+const MAX_SBT_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+
+fn checked_align_up_u64(value: u64, alignment: u64) -> Result<u64, AlError> {
+    let a = if alignment == 0 { 1 } else { alignment };
+    let rem = value % a;
+    if rem == 0 {
+        Ok(value)
+    } else {
+        value
+            .checked_add(a - rem)
+            .ok_or_else(|| AlError::invalid_input("rhi::d3d12_vk_exec", "SBT alignment overflow"))
     }
 }
 
@@ -666,6 +708,7 @@ pub fn pack_sbt_buffer(
     callable: &[SbtRecord<'_>],
 ) -> Result<(Vec<u8>, SbtBufferLayout), AlError> {
     let handle_size = alignment.effective_handle_size() as usize;
+    let handle_align = alignment.effective_handle_alignment();
     let base_align = alignment.effective_base_alignment();
 
     let rg_payload = validate_sbt_records("raygen", &[raygen], handle_size)?;
@@ -673,45 +716,71 @@ pub fn pack_sbt_buffer(
     let hg_payload = validate_sbt_records("hit_group", hit_groups, handle_size)?;
     let cb_payload = validate_sbt_records("callable", callable, handle_size)?;
 
+    let aligned_stride = |payload: u64| -> Result<u64, AlError> {
+        let raw = alignment
+            .effective_handle_size()
+            .checked_add(payload)
+            .ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", "SBT record size overflow")
+            })?;
+        checked_align_up_u64(raw, handle_align)
+    };
+
     let mut cursor: u64 = 0;
 
     // Vulkan spec VUID-vkCmdTraceRaysKHR-size-04023: raygen size must equal stride.
-    let rg_stride = alignment.aligned_record_stride(rg_payload);
+    let rg_stride = aligned_stride(rg_payload)?;
     let raygen_layout = SbtRegionLayout {
         offset: cursor,
         stride: rg_stride,
         size: rg_stride,
         count: 1,
     };
-    cursor = cursor.saturating_add(raygen_layout.size);
+    cursor = cursor
+        .checked_add(raygen_layout.size)
+        .ok_or_else(|| AlError::invalid_input("rhi::d3d12_vk_exec", "SBT raygen size overflow"))?;
 
-    let place_region = |cursor: &mut u64, count: usize, max_payload: u64| -> SbtRegionLayout {
-        if count == 0 {
-            return SbtRegionLayout::default();
-        }
-        *cursor = align_up_u64(*cursor, base_align);
-        let stride = alignment.aligned_record_stride(max_payload);
-        let size = stride.saturating_mul(count as u64);
-        let reg = SbtRegionLayout {
-            offset: *cursor,
-            stride,
-            size,
-            count,
+    let place_region =
+        |cursor: &mut u64, count: usize, max_payload: u64| -> Result<SbtRegionLayout, AlError> {
+            if count == 0 {
+                return Ok(SbtRegionLayout::default());
+            }
+            *cursor = checked_align_up_u64(*cursor, base_align)?;
+            let stride = aligned_stride(max_payload)?;
+            let size = stride.checked_mul(count as u64).ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", "SBT region size overflow")
+            })?;
+            let reg = SbtRegionLayout {
+                offset: *cursor,
+                stride,
+                size,
+                count,
+            };
+            *cursor = cursor.checked_add(size).ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", "SBT buffer size overflow")
+            })?;
+            Ok(reg)
         };
-        *cursor = cursor.saturating_add(size);
-        reg
-    };
 
-    let miss_layout = place_region(&mut cursor, miss.len(), ms_payload);
-    let hit_group_layout = place_region(&mut cursor, hit_groups.len(), hg_payload);
-    let callable_layout = place_region(&mut cursor, callable.len(), cb_payload);
-    let total_bytes = align_up_u64(cursor, base_align);
+    let miss_layout = place_region(&mut cursor, miss.len(), ms_payload)?;
+    let hit_group_layout = place_region(&mut cursor, hit_groups.len(), hg_payload)?;
+    let callable_layout = place_region(&mut cursor, callable.len(), cb_payload)?;
+    let total_bytes = checked_align_up_u64(cursor, base_align)?;
+    if total_bytes > MAX_SBT_BUFFER_BYTES {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            format!("SBT buffer size {total_bytes} exceeds safety cap {MAX_SBT_BUFFER_BYTES}"),
+        ));
+    }
+    let alloc_len = usize::try_from(total_bytes).map_err(|_| {
+        AlError::invalid_input("rhi::d3d12_vk_exec", "SBT buffer size exceeds usize")
+    })?;
 
-    let mut out = vec![0u8; total_bytes as usize];
-    pack_region(&mut out, raygen_layout, &[raygen]);
-    pack_region(&mut out, miss_layout, miss);
-    pack_region(&mut out, hit_group_layout, hit_groups);
-    pack_region(&mut out, callable_layout, callable);
+    let mut out = vec![0u8; alloc_len];
+    pack_region(&mut out, raygen_layout, &[raygen])?;
+    pack_region(&mut out, miss_layout, miss)?;
+    pack_region(&mut out, hit_group_layout, hit_groups)?;
+    pack_region(&mut out, callable_layout, callable)?;
 
     let layout = SbtBufferLayout {
         alignment,
@@ -741,7 +810,12 @@ pub fn map_sbt_region_to_vk_aligned(
     let handle_size = alignment.effective_handle_size();
     let handle_align = alignment.effective_handle_alignment();
     let base_align = alignment.effective_base_alignment();
-    let device_address = buffer_base_bda.wrapping_add(offset);
+    let device_address = buffer_base_bda.checked_add(offset).ok_or_else(|| {
+        AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            format!("SBT device address overflow ({buffer_base_bda:#x} + {offset:#x})"),
+        )
+    })?;
     if device_address % base_align != 0 {
         return Err(AlError::invalid_input(
             "rhi::d3d12_vk_exec",
@@ -750,9 +824,9 @@ pub fn map_sbt_region_to_vk_aligned(
             ),
         ));
     }
-    let min_stride = align_up_u64(handle_size, handle_align);
+    let min_stride = checked_align_up_u64(handle_size, handle_align)?;
     if is_raygen {
-        let aligned_sz = align_up_u64(size.max(min_stride), handle_align);
+        let aligned_sz = checked_align_up_u64(size.max(min_stride), handle_align)?;
         return Ok(VkStridedDeviceAddressRegionKHR {
             device_address,
             stride: aligned_sz,
@@ -821,7 +895,7 @@ pub fn map_sbt_region_to_vk(
 
 /// Pure-Rust validated descriptor corresponding to `VkRayTracingShaderGroupCreateInfoKHR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RtShaderGroupDesc {
+pub struct RtShaderGroupDesc {
     pub name: String,
     pub group_type: u32,
     pub general_shader: u32,
@@ -831,7 +905,7 @@ pub(super) struct RtShaderGroupDesc {
 }
 
 /// Validates and builds Vulkan raytracing shader group descriptors from a `D3d12ExecRtPsoSpec`.
-pub(super) fn build_rt_shader_group_descs(
+pub fn build_rt_shader_group_descs(
     spec: &D3d12ExecRtPsoSpec,
 ) -> Result<Vec<RtShaderGroupDesc>, AlError> {
     if spec.shaders.is_empty() {
