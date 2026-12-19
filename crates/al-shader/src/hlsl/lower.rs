@@ -1594,38 +1594,25 @@ impl<'a> Lowerer<'a> {
                 let sv = self.eval_expr(expr)?;
                 let si = self.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), *span)?;
                 self.free_val(&sv);
-                // Lower switch as single-iteration loop + if/else chain so `break;` jumps cleanly to endloop!
-                self.sm5.emit_body(OP_LOOP, false, false, &[]);
-                let mut open_ifs = 0usize;
+                // Emit native SM5 switch/case/default/endswitch so fallthrough and `continue`
+                // inside an enclosing loop behave accurately.
+                self.sm5.emit_body(
+                    OP_SWITCH,
+                    false,
+                    false,
+                    &[Op::src_r(si.regs[0], [0, 0, 0, 0])],
+                );
+                self.free_val(&si);
                 for (label, stmts) in cases {
                     if let Some(cval) = label {
-                        let cmp_r = self.alloc_temp();
-                        self.sm5.emit_body(
-                            OP_IEQ,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(cmp_r, 0x1),
-                                Op::src_r(si.regs[0], [0, 0, 0, 0]),
-                                Op::imm1(*cval as i32 as u32),
-                            ],
-                        );
                         self.sm5
-                            .emit_body(OP_IF, false, true, &[Op::src_r(cmp_r, [0, 0, 0, 0])]);
-                        self.free_regs(&[cmp_r]);
-                        self.lower_stmt_list(stmts)?;
-                        self.sm5.emit_body(OP_ELSE, false, false, &[]);
-                        open_ifs += 1;
+                            .emit_body(OP_CASE, false, false, &[Op::imm1(*cval as i32 as u32)]);
                     } else {
-                        self.lower_stmt_list(stmts)?;
+                        self.sm5.emit_body(OP_DEFAULT, false, false, &[]);
                     }
+                    self.lower_stmt_list(stmts)?;
                 }
-                for _ in 0..open_ifs {
-                    self.sm5.emit_body(OP_ENDIF, false, false, &[]);
-                }
-                self.sm5.emit_body(OP_BREAK, false, false, &[]);
-                self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
-                self.free_val(&si);
+                self.sm5.emit_body(OP_ENDSWITCH, false, false, &[]);
                 Ok(())
             }
             Stmt::Break(_) => {

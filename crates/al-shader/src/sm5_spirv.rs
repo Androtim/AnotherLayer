@@ -93,6 +93,8 @@ const OP_F_MUL: u16 = 133;
 const OP_U_DIV: u16 = 134;
 const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
+const OP_I_ADD_CARRY: u16 = 149;
+const OP_I_SUB_BORROW: u16 = 150;
 const OP_U_MUL_EXTENDED: u16 = 151;
 const OP_S_MUL_EXTENDED: u16 = 152;
 const OP_LOGICAL_NOT_EQUAL: u16 = 165;
@@ -142,6 +144,7 @@ const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 
@@ -169,7 +172,10 @@ const GLSL_S_MAX: u32 = 42;
 #[allow(dead_code)]
 const GLSL_F_CLAMP: u32 = 43;
 const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF_2X16: u32 = 58;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_I_LSB: u32 = 73;
+const GLSL_FIND_S_MSB: u32 = 74;
 const GLSL_FIND_U_MSB: u32 = 75;
 const GLSL_N_MIN: u32 = 79;
 const GLSL_N_MAX: u32 = 80;
@@ -394,6 +400,8 @@ struct ProgramDecls {
     is_sm51: bool,
     workgroup_size: [u32; 3],
     num_temps: usize,
+    indexable_temps: BTreeMap<u32, (u32, u32)>,
+    icb_data: Vec<[u32; 4]>,
     cb_slots: BTreeMap<(u32, u32), u32>,
     tex_srvs: BTreeMap<(u32, u32), Sm5TexDecl>,
     struct_srvs: BTreeMap<(u32, u32), u32>,
@@ -468,6 +476,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let is_sm51 = prog.sm_major > 5 || (prog.sm_major == 5 && prog.sm_minor >= 1);
     let mut workgroup_size = [1u32, 1, 1];
     let mut num_temps = 0usize;
+    let mut indexable_temps: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut icb_data: Vec<[u32; 4]> = Vec::new();
     let mut cb_slots = BTreeMap::new();
     let mut tex_srvs = BTreeMap::new();
     let mut struct_srvs = BTreeMap::new();
@@ -538,6 +548,46 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         ));
                     }
                     num_temps = num_temps.max(n as usize);
+                }
+            }
+            Sm5Opcode::DclIndexableTemp => {
+                if insn.scalar_args.len() >= 3 {
+                    let slot = insn.scalar_args[0];
+                    let num_regs = insn.scalar_args[1];
+                    let num_comps = insn.scalar_args[2];
+                    if slot >= 4096 || num_regs == 0 || num_regs > 4096 {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!(
+                                "SM5 dcl_indexableTemp x{slot}[{num_regs}] exceeds safety limit"
+                            ),
+                        ));
+                    }
+                    let entry = indexable_temps.entry(slot).or_insert((0, 0));
+                    entry.0 = entry.0.max(num_regs);
+                    entry.1 = entry.1.max(num_comps.clamp(1, 4));
+                }
+            }
+            Sm5Opcode::CustomData => {
+                if let Some(&hdr) = insn.raw_words.first() {
+                    let class = (hdr >> 11) & 0x1F_FFFF;
+                    // D3D10_SB_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER = 3
+                    if class == 3 && insn.raw_words.len() >= 2 {
+                        let data = &insn.raw_words[2..];
+                        if data.len() % 4 != 0 || data.len() > 4096 * 4 {
+                            return Err(AlError::parse(
+                                "shader::dxbc",
+                                format!(
+                                    "invalid SM5 immediate constant buffer length {}",
+                                    data.len()
+                                ),
+                            ));
+                        }
+                        icb_data.clear();
+                        for chunk in data.chunks_exact(4) {
+                            icb_data.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        }
+                    }
                 }
             }
             Sm5Opcode::DclThreadGroup if insn.scalar_args.len() >= 3 => {
@@ -888,6 +938,14 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             _ => {}
         }
         for op in &insn.operands {
+            if let Some(rel) = op.rel_index.as_deref() {
+                if rel.reg_type == Sm5RegType::Temp {
+                    let r = rel.indices.first().copied().unwrap_or(0);
+                    if r < 4096 {
+                        num_temps = num_temps.max((r as usize) + 1);
+                    }
+                }
+            }
             match op.reg_type {
                 Sm5RegType::Temp => {
                     let r = op.indices.first().copied().unwrap_or(0);
@@ -996,6 +1054,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         is_sm51,
         workgroup_size,
         num_temps,
+        indexable_temps,
+        icb_data,
         cb_slots,
         tex_srvs,
         struct_srvs,
@@ -1564,6 +1624,8 @@ struct LowerCtx<'a> {
 
     // Function-local variables
     r_vars: Vec<u32>,
+    x_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, num_regs)
+    icb_var: Option<(u32, u32)>,       // (var_id, num_vec4s)
     o_vars: BTreeMap<u32, u32>,
     o_depth_shadow: Option<u32>,
     // Basic-block-local register / read-only load caches (flushed & cleared on every CF boundary)
@@ -1576,7 +1638,7 @@ struct LowerCtx<'a> {
     body_ops: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum CfScope {
     If {
         else_or_merge_lbl: u32,
@@ -1587,6 +1649,11 @@ enum CfScope {
         header_lbl: u32,
         continue_lbl: u32,
         merge_lbl: u32,
+    },
+    Switch {
+        merge_lbl: u32,
+        label_map: BTreeMap<usize, (usize, u32)>,
+        active_group: Option<usize>,
     },
 }
 
@@ -1697,6 +1764,8 @@ impl<'a> LowerCtx<'a> {
             in_local_id: None,
             in_local_index: None,
             r_vars: Vec::new(),
+            x_vars: BTreeMap::new(),
+            icb_var: None,
             o_vars: BTreeMap::new(),
             o_depth_shadow: None,
             r_cache: Vec::new(),
@@ -2514,6 +2583,88 @@ impl<'a> LowerCtx<'a> {
             self.r_vars.push(rv);
         }
         self.r_cache = vec![CachedReg::default(); self.r_vars.len()];
+        let zero_v4_const = {
+            let id = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_CONSTANT_COMPOSITE,
+                &[self.t_v4u32, id, c0, c0, c0, c0],
+            );
+            id
+        };
+        let x_decls: Vec<(u32, u32)> = self
+            .decls
+            .indexable_temps
+            .iter()
+            .map(|(&slot, &(n, _))| (slot, n.max(1)))
+            .collect();
+        let mut x_inits: Vec<(u32, u32)> = Vec::new();
+        for (slot, num_regs) in x_decls {
+            let len_id = self.const_u32(num_regs);
+            let arr_ty = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_ty, self.t_v4u32, len_id],
+            );
+            let ptr_arr_ty = self.ptr_type(SC_FUNCTION, arr_ty);
+            let xv = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_arr_ty, xv, SC_FUNCTION],
+            );
+            let mut init_ops = Vec::with_capacity(2 + num_regs as usize);
+            init_ops.push(arr_ty);
+            let init_id = self.b.alloc();
+            init_ops.push(init_id);
+            for _ in 0..num_regs {
+                init_ops.push(zero_v4_const);
+            }
+            SpvBuilder::push_inst(&mut self.b.types_globals, OP_CONSTANT_COMPOSITE, &init_ops);
+            self.x_vars.insert(slot, (xv, num_regs));
+            x_inits.push((xv, init_id));
+        }
+        let mut icb_init: Option<(u32, u32)> = None;
+        if !self.decls.icb_data.is_empty() {
+            let num_vec4s = self.decls.icb_data.len() as u32;
+            let len_id = self.const_u32(num_vec4s);
+            let arr_ty = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_ty, self.t_v4u32, len_id],
+            );
+            let ptr_arr_ty = self.ptr_type(SC_FUNCTION, arr_ty);
+            let iv = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_arr_ty, iv, SC_FUNCTION],
+            );
+            let mut init_ops = Vec::with_capacity(2 + self.decls.icb_data.len());
+            init_ops.push(arr_ty);
+            let init_id = self.b.alloc();
+            init_ops.push(init_id);
+            for &row in &self.decls.icb_data {
+                let c = [
+                    self.const_u32(row[0]),
+                    self.const_u32(row[1]),
+                    self.const_u32(row[2]),
+                    self.const_u32(row[3]),
+                ];
+                let row_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_CONSTANT_COMPOSITE,
+                    &[self.t_v4u32, row_id, c[0], c[1], c[2], c[3]],
+                );
+                init_ops.push(row_id);
+            }
+            SpvBuilder::push_inst(&mut self.b.types_globals, OP_CONSTANT_COMPOSITE, &init_ops);
+            self.icb_var = Some((iv, num_vec4s));
+            icb_init = Some((iv, init_id));
+        }
         let out_keys: Vec<u32> = self.decls.output_regs.keys().copied().collect();
         for reg in out_keys {
             let ov = self.b.alloc();
@@ -2543,6 +2694,12 @@ impl<'a> LowerCtx<'a> {
         }
         if let Some(dv) = self.o_depth_shadow {
             SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[dv, c0]);
+        }
+        for (xv, init_id) in x_inits {
+            SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[xv, init_id]);
+        }
+        if let Some((iv, init_id)) = icb_init {
+            SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[iv, init_id]);
         }
     }
 
@@ -2944,6 +3101,38 @@ impl<'a> LowerCtx<'a> {
                 self.r_cache[idx].lanes[comp] = lane;
                 Ok(lane)
             }
+            Sm5RegType::IndexableTemp => {
+                let slot = op.indices.first().copied().unwrap_or(0);
+                let &(arr_var, arr_len) = self.x_vars.get(&slot).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("undeclared indexable temp register x{slot}"),
+                    )
+                })?;
+                let base_imm = op.indices.get(1).copied().unwrap_or(0);
+                let elem_ptr = self.resolve_indexed_vec_elem_ptr(
+                    arr_var,
+                    arr_len,
+                    base_imm,
+                    op.rel_index.as_deref(),
+                    comp,
+                )?;
+                Ok(CachedLane::from_u32(self.load(self.t_u32, elem_ptr)))
+            }
+            Sm5RegType::ImmediateConstantBuffer => {
+                let (arr_var, arr_len) = self.icb_var.ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "undeclared immediate constant buffer (icb)")
+                })?;
+                let base_imm = op.indices.first().copied().unwrap_or(0);
+                let elem_ptr = self.resolve_indexed_vec_elem_ptr(
+                    arr_var,
+                    arr_len,
+                    base_imm,
+                    op.rel_index.as_deref(),
+                    comp,
+                )?;
+                Ok(CachedLane::from_u32(self.load(self.t_u32, elem_ptr)))
+            }
             Sm5RegType::Output => {
                 let reg = op.indices.first().copied().unwrap_or(0);
                 let Some(&ptr) = self.o_vars.get(&reg) else {
@@ -3089,6 +3278,43 @@ impl<'a> LowerCtx<'a> {
                 format!("unsupported SM5 source register type {other:?}"),
             )),
         }
+    }
+
+    fn resolve_indexed_vec_elem_ptr(
+        &mut self,
+        arr_var: u32,
+        arr_len: u32,
+        base_imm: u32,
+        rel: Option<&Sm5Operand>,
+        comp: usize,
+    ) -> Result<u32, AlError> {
+        let idx_id = if let Some(rel_op) = rel {
+            let rel_comp = if rel_op.num_components <= 1 {
+                0usize
+            } else {
+                usize::from(rel_op.swizzle[0] & 3)
+            };
+            let mut lane = self.read_src_comp_lane(rel_op, rel_comp)?;
+            let rv = self.resolve_lane_id(&mut lane, RegValKind::U32Raw);
+            self.write_back_src_lane_cache(rel_op, rel_comp, lane);
+            if base_imm != 0 {
+                let b = self.const_u32(base_imm);
+                self.emit(OP_I_ADD, self.t_u32, &[rv, b])
+            } else {
+                rv
+            }
+        } else {
+            self.const_u32(base_imm)
+        };
+        let max_idx = self.const_u32(arr_len.saturating_sub(1));
+        let clamped_idx = self.glsl(GLSL_U_MIN, self.t_u32, &[idx_id, max_idx]);
+        let comp_id = self.const_u32(comp as u32);
+        let ptr_fn_u32 = self.ptr_type(SC_FUNCTION, self.t_u32);
+        Ok(self.emit(
+            OP_ACCESS_CHAIN,
+            ptr_fn_u32,
+            &[arr_var, clamped_idx, comp_id],
+        ))
     }
 
     fn write_back_src_lane_cache(&mut self, op: &Sm5Operand, comp: usize, lane: CachedLane) {
@@ -3250,6 +3476,52 @@ impl<'a> LowerCtx<'a> {
                 entry.dirty_mask |= mask;
                 Ok(())
             }
+            Sm5RegType::IndexableTemp => {
+                let slot = dst.indices.first().copied().unwrap_or(0);
+                let &(arr_var, arr_len) = self.x_vars.get(&slot).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("undeclared indexable temp dst x{slot}"),
+                    )
+                })?;
+                let base_imm = dst.indices.get(1).copied().unwrap_or(0);
+                let idx_id = if let Some(rel_op) = dst.rel_index.as_deref() {
+                    let rel_comp = if rel_op.num_components <= 1 {
+                        0usize
+                    } else {
+                        usize::from(rel_op.swizzle[0] & 3)
+                    };
+                    let mut rl = self.read_src_comp_lane(rel_op, rel_comp)?;
+                    let rv = self.resolve_lane_id(&mut rl, RegValKind::U32Raw);
+                    self.write_back_src_lane_cache(rel_op, rel_comp, rl);
+                    if base_imm != 0 {
+                        let b = self.const_u32(base_imm);
+                        self.emit(OP_I_ADD, self.t_u32, &[rv, b])
+                    } else {
+                        rv
+                    }
+                } else {
+                    self.const_u32(base_imm)
+                };
+                let max_idx = self.const_u32(arr_len.saturating_sub(1));
+                let clamped_idx = self.glsl(GLSL_U_MIN, self.t_u32, &[idx_id, max_idx]);
+                let ptr_fn_u32 = self.ptr_type(SC_FUNCTION, self.t_u32);
+                for (i, &lane) in lanes.iter().enumerate() {
+                    if (mask & (1 << i)) == 0 {
+                        continue;
+                    }
+                    let mut l = lane;
+                    let val = self.resolve_lane_id(&mut l, RegValKind::U32Raw);
+                    let comp_id = self.const_u32(i as u32);
+                    let elem_ptr = self.emit(
+                        OP_ACCESS_CHAIN,
+                        ptr_fn_u32,
+                        &[arr_var, clamped_idx, comp_id],
+                    );
+                    self.emit_void(OP_STORE, &[elem_ptr, val]);
+                }
+                Ok(())
+            }
             Sm5RegType::Output => {
                 let reg = dst.indices.first().copied().unwrap_or(0);
                 if !self.o_vars.contains_key(&reg) {
@@ -3351,15 +3623,19 @@ impl<'a> LowerCtx<'a> {
         let mut dead_cf_depth = 0usize;
         let mut lowered = 0usize;
 
-        for insn in insns {
+        for (idx, insn) in insns.iter().enumerate() {
             if self.cur_terminated {
                 match insn.opcode {
-                    Sm5Opcode::If | Sm5Opcode::Loop => {
+                    Sm5Opcode::If | Sm5Opcode::Loop | Sm5Opcode::Switch => {
                         dead_cf_depth += 1;
                         continue;
                     }
-                    Sm5Opcode::Else if dead_cf_depth > 0 => continue,
-                    Sm5Opcode::Endif | Sm5Opcode::Endloop if dead_cf_depth > 0 => {
+                    Sm5Opcode::Else | Sm5Opcode::Case | Sm5Opcode::Default if dead_cf_depth > 0 => {
+                        continue;
+                    }
+                    Sm5Opcode::Endif | Sm5Opcode::Endloop | Sm5Opcode::Endswitch
+                        if dead_cf_depth > 0 =>
+                    {
                         dead_cf_depth -= 1;
                         continue;
                     }
@@ -3389,12 +3665,89 @@ impl<'a> LowerCtx<'a> {
                 | Sm5Opcode::DclOutputSgv
                 | Sm5Opcode::DclOutputSiv
                 | Sm5Opcode::DclTemps
+                | Sm5Opcode::DclIndexableTemp
+                | Sm5Opcode::DclIndexRange
                 | Sm5Opcode::DclThreadGroup
                 | Sm5Opcode::DclGsInputPrimitive
                 | Sm5Opcode::DclOutputTopology
                 | Sm5Opcode::DclMaxOutputVertexCount
                 | Sm5Opcode::DclGsInstanceCount
-                | Sm5Opcode::DclStream => continue,
+                | Sm5Opcode::DclStream
+                | Sm5Opcode::CustomData
+                | Sm5Opcode::Nop => continue,
+
+                Sm5Opcode::Case | Sm5Opcode::Default => {
+                    let scope = cf_stack.last_mut().ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "SM5 `case`/`default` outside `switch`")
+                    })?;
+                    let (merge_lbl, group_idx, lbl, already_active) = match scope {
+                        CfScope::Switch {
+                            merge_lbl,
+                            label_map,
+                            active_group,
+                        } => {
+                            let &(g_idx, lbl) = label_map.get(&idx).ok_or_else(|| {
+                                AlError::parse(
+                                    "shader::dxbc",
+                                    "SM5 `case`/`default` not found in switch table",
+                                )
+                            })?;
+                            let active = *active_group == Some(g_idx);
+                            *active_group = Some(g_idx);
+                            (*merge_lbl, g_idx, lbl, active)
+                        }
+                        _ => {
+                            return Err(AlError::parse(
+                                "shader::dxbc",
+                                "malformed SM5 `case`/`default` inside non-switch scope",
+                            ));
+                        }
+                    };
+                    let _ = group_idx;
+                    if already_active {
+                        continue;
+                    }
+                    if !self.cur_terminated {
+                        self.flush_and_invalidate_reg_cache();
+                        self.emit_void(OP_BRANCH, &[lbl]);
+                    } else {
+                        self.invalidate_reg_cache();
+                    }
+                    if lbl == merge_lbl {
+                        // Trailing empty case/default shares the switch merge block emitted at `endswitch`.
+                        self.cur_terminated = true;
+                    } else {
+                        self.emit_void(OP_LABEL, &[lbl]);
+                        self.cur_terminated = false;
+                    }
+                    lowered += 1;
+                    continue;
+                }
+
+                Sm5Opcode::Endswitch => {
+                    let scope = cf_stack.pop().ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "unmatched SM5 `endswitch`")
+                    })?;
+                    let merge_lbl = match scope {
+                        CfScope::Switch { merge_lbl, .. } => merge_lbl,
+                        _ => {
+                            return Err(AlError::parse(
+                                "shader::dxbc",
+                                "mismatched `endswitch` inside if/loop",
+                            ));
+                        }
+                    };
+                    if !self.cur_terminated {
+                        self.flush_and_invalidate_reg_cache();
+                        self.emit_void(OP_BRANCH, &[merge_lbl]);
+                    } else {
+                        self.invalidate_reg_cache();
+                    }
+                    self.emit_void(OP_LABEL, &[merge_lbl]);
+                    self.cur_terminated = false;
+                    lowered += 1;
+                    continue;
+                }
 
                 Sm5Opcode::Else => {
                     let scope = cf_stack
@@ -3498,6 +3851,10 @@ impl<'a> LowerCtx<'a> {
             }
 
             lowered += 1;
+            if insn.opcode == Sm5Opcode::Switch {
+                self.lower_switch(insn, insns, idx + 1, &mut cf_stack)?;
+                continue;
+            }
             self.lower_single_op(insn, &mut cf_stack)?;
         }
 
@@ -3512,6 +3869,148 @@ impl<'a> LowerCtx<'a> {
         let _sm5_insns_lowered = self.body_ops;
         let _ = lowered;
         Ok(self.body_ops)
+    }
+
+    fn lower_switch(
+        &mut self,
+        insn: &Sm5Instruction,
+        insns: &[Sm5Instruction],
+        start_idx: usize,
+        cf_stack: &mut Vec<CfScope>,
+    ) -> Result<(), AlError> {
+        let sel_op = insn.operands.first().ok_or_else(|| {
+            AlError::parse("shader::dxbc", "SM5 `switch` missing selector operand")
+        })?;
+        let sel_comp = if sel_op.num_components <= 1 {
+            0usize
+        } else {
+            usize::from(sel_op.swizzle[0] & 3)
+        };
+        let mut sel_lane = self.read_src_comp_lane(sel_op, sel_comp)?;
+        let sel_id = self.resolve_lane_id(&mut sel_lane, RegValKind::U32Raw);
+        self.write_back_src_lane_cache(sel_op, sel_comp, sel_lane);
+
+        // Scan forward for matching `endswitch` and group adjacent empty `case`/`default` labels
+        // so empty fallthrough targets share one SPIR-V basic block cleanly.
+        struct SwitchGroup {
+            has_body: bool,
+        }
+        let mut groups: Vec<SwitchGroup> = Vec::new();
+        let mut case_targets: Vec<(u32, usize)> = Vec::new();
+        let mut default_group: Option<usize> = None;
+        let mut insn_to_group: Vec<(usize, usize)> = Vec::new();
+        let mut depth = 0usize;
+        let mut found_end = false;
+
+        for (j, cur) in insns.iter().enumerate().skip(start_idx) {
+            match cur.opcode {
+                Sm5Opcode::Switch => {
+                    depth += 1;
+                    if depth == 1 {
+                        if let Some(last) = groups.last_mut() {
+                            last.has_body = true;
+                        }
+                    }
+                }
+                Sm5Opcode::Endswitch => {
+                    if depth == 0 {
+                        found_end = true;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Sm5Opcode::Case if depth == 0 => {
+                    let g_idx = match groups.last() {
+                        Some(last) if !last.has_body => groups.len() - 1,
+                        _ => {
+                            groups.push(SwitchGroup { has_body: false });
+                            groups.len() - 1
+                        }
+                    };
+                    let case_op = cur.operands.first().ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "SM5 `case` missing literal operand")
+                    })?;
+                    let lit = if case_op.reg_type == Sm5RegType::Immediate32 {
+                        let c = if case_op.num_components <= 1 {
+                            0usize
+                        } else {
+                            usize::from(case_op.swizzle[0] & 3)
+                        };
+                        case_op.imm32[c]
+                    } else {
+                        case_op.indices.first().copied().unwrap_or(0)
+                    };
+                    case_targets.push((lit, g_idx));
+                    insn_to_group.push((j, g_idx));
+                }
+                Sm5Opcode::Default if depth == 0 => {
+                    let g_idx = match groups.last() {
+                        Some(last) if !last.has_body => groups.len() - 1,
+                        _ => {
+                            groups.push(SwitchGroup { has_body: false });
+                            groups.len() - 1
+                        }
+                    };
+                    if default_group.is_none() {
+                        default_group = Some(g_idx);
+                    }
+                    insn_to_group.push((j, g_idx));
+                }
+                Sm5Opcode::Nop if depth == 0 => {}
+                _ if depth == 0 => {
+                    if let Some(last) = groups.last_mut() {
+                        last.has_body = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found_end {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "unterminated SM5 `switch` (missing `endswitch`)",
+            ));
+        }
+
+        self.flush_and_invalidate_reg_cache();
+        let merge_lbl = self.b.alloc();
+        let mut group_labels = Vec::with_capacity(groups.len());
+        for (gi, g) in groups.iter().enumerate() {
+            let is_trailing_empty = gi + 1 == groups.len() && !g.has_body;
+            if is_trailing_empty {
+                group_labels.push(merge_lbl);
+            } else {
+                group_labels.push(self.b.alloc());
+            }
+        }
+        let default_lbl = default_group
+            .map(|gi| group_labels[gi])
+            .unwrap_or(merge_lbl);
+
+        let mut sw_ops = Vec::with_capacity(2 + case_targets.len() * 2);
+        sw_ops.push(sel_id);
+        sw_ops.push(default_lbl);
+        let mut seen_lits = BTreeSet::new();
+        for (lit, g_idx) in case_targets {
+            if seen_lits.insert(lit) {
+                sw_ops.push(lit);
+                sw_ops.push(group_labels[g_idx]);
+            }
+        }
+        self.emit_void(OP_SELECTION_MERGE, &[merge_lbl, 0]);
+        self.emit_void(OP_SWITCH, &sw_ops);
+        self.cur_terminated = true;
+
+        let mut label_map = BTreeMap::new();
+        for (j, g_idx) in insn_to_group {
+            label_map.insert(j, (g_idx, group_labels[g_idx]));
+        }
+        cf_stack.push(CfScope::Switch {
+            merge_lbl,
+            label_map,
+            active_group: None,
+        });
+        Ok(())
     }
 
     fn lower_single_op(
@@ -3562,28 +4061,36 @@ impl<'a> LowerCtx<'a> {
             }
 
             Sm5Opcode::Break => {
-                let loop_merge = cf_stack
+                let target_merge = cf_stack
                     .iter()
                     .rev()
                     .find_map(|s| match s {
-                        CfScope::Loop { merge_lbl, .. } => Some(*merge_lbl),
+                        CfScope::Loop { merge_lbl, .. } | CfScope::Switch { merge_lbl, .. } => {
+                            Some(*merge_lbl)
+                        }
                         _ => None,
                     })
-                    .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `break` outside loop"))?;
+                    .ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "SM5 `break` outside loop/switch")
+                    })?;
                 self.flush_and_invalidate_reg_cache();
-                self.emit_void(OP_BRANCH, &[loop_merge]);
+                self.emit_void(OP_BRANCH, &[target_merge]);
                 self.cur_terminated = true;
             }
 
             Sm5Opcode::Breakc => {
-                let loop_merge = cf_stack
+                let target_merge = cf_stack
                     .iter()
                     .rev()
                     .find_map(|s| match s {
-                        CfScope::Loop { merge_lbl, .. } => Some(*merge_lbl),
+                        CfScope::Loop { merge_lbl, .. } | CfScope::Switch { merge_lbl, .. } => {
+                            Some(*merge_lbl)
+                        }
                         _ => None,
                     })
-                    .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `breakc` outside loop"))?;
+                    .ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "SM5 `breakc` outside loop/switch")
+                    })?;
                 let cond_op = insn.operands.first().ok_or_else(|| {
                     AlError::parse("shader::dxbc", "SM5 `breakc` missing operand")
                 })?;
@@ -3594,7 +4101,7 @@ impl<'a> LowerCtx<'a> {
                 self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
                 self.emit_void(OP_BRANCH_CONDITIONAL, &[cond, break_lbl, fallthrough_lbl]);
                 self.emit_void(OP_LABEL, &[break_lbl]);
-                self.emit_void(OP_BRANCH, &[loop_merge]);
+                self.emit_void(OP_BRANCH, &[target_merge]);
                 self.emit_void(OP_LABEL, &[fallthrough_lbl]);
             }
 
@@ -3654,13 +4161,34 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Ret => {
                 // Emit epilogue writes and `OpReturn` directly so early returns inside
-                // `if`/`loop` remain valid structured SPIR-V without jumping past merges.
+                // `if`/`loop`/`switch` remain valid structured SPIR-V without jumping past merges.
                 if self.stage != ShaderStage::Geometry {
                     self.emit_epilogue_writes(true)?;
                 }
                 self.invalidate_reg_cache();
                 self.emit_void(OP_RETURN, &[]);
                 self.cur_terminated = true;
+            }
+
+            Sm5Opcode::Retc => {
+                let cond_op = insn
+                    .operands
+                    .first()
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `retc` missing operand"))?;
+                let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                self.flush_and_invalidate_reg_cache();
+                let ret_lbl = self.b.alloc();
+                let fallthrough_lbl = self.b.alloc();
+                self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
+                self.emit_void(OP_BRANCH_CONDITIONAL, &[cond, ret_lbl, fallthrough_lbl]);
+                self.emit_void(OP_LABEL, &[ret_lbl]);
+                if self.stage != ShaderStage::Geometry {
+                    self.emit_epilogue_writes(true)?;
+                }
+                self.invalidate_reg_cache();
+                self.emit_void(OP_RETURN, &[]);
+                self.emit_void(OP_LABEL, &[fallthrough_lbl]);
+                self.cur_terminated = false;
             }
 
             Sm5Opcode::Emit | Sm5Opcode::EmitStream => {
@@ -3885,6 +4413,8 @@ impl<'a> LowerCtx<'a> {
             | Sm5Opcode::RoundNi
             | Sm5Opcode::RoundPi
             | Sm5Opcode::RoundZ
+            | Sm5Opcode::DerivRtx
+            | Sm5Opcode::DerivRty
             | Sm5Opcode::DerivRtxCoarse
             | Sm5Opcode::DerivRtxFine
             | Sm5Opcode::DerivRtyCoarse
@@ -3920,12 +4450,12 @@ impl<'a> LowerCtx<'a> {
                             Sm5Opcode::RoundNi => self.glsl(GLSL_FLOOR, self.t_f32, &[a[i]]),
                             Sm5Opcode::RoundPi => self.glsl(GLSL_CEIL, self.t_f32, &[a[i]]),
                             Sm5Opcode::RoundZ => self.glsl(GLSL_TRUNC, self.t_f32, &[a[i]]),
-                            Sm5Opcode::DerivRtxCoarse | Sm5Opcode::DerivRtxFine => {
-                                self.emit(OP_DPDX, self.t_f32, &[a[i]])
-                            }
-                            Sm5Opcode::DerivRtyCoarse | Sm5Opcode::DerivRtyFine => {
-                                self.emit(OP_DPDY, self.t_f32, &[a[i]])
-                            }
+                            Sm5Opcode::DerivRtx
+                            | Sm5Opcode::DerivRtxCoarse
+                            | Sm5Opcode::DerivRtxFine => self.emit(OP_DPDX, self.t_f32, &[a[i]]),
+                            Sm5Opcode::DerivRty
+                            | Sm5Opcode::DerivRtyCoarse
+                            | Sm5Opcode::DerivRtyFine => self.emit(OP_DPDY, self.t_f32, &[a[i]]),
                             _ => unreachable!(),
                         };
                     }
@@ -4413,11 +4943,86 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst_lanes(dst, out)?;
             }
 
+            Sm5Opcode::F32tof16 => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::F32, mask)?;
+                let f0 = self.const_f32_as_f32(0.0);
+                let c_lo16 = self.const_u32(0xFFFF);
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let v2 = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v2f32, &[a[i], f0]);
+                        let packed = self.glsl(GLSL_PACK_HALF_2X16, self.t_u32, &[v2]);
+                        out[i] = self.emit(OP_BITWISE_AND, self.t_u32, &[packed, c_lo16]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::F16tof32 => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let v2 = self.glsl(GLSL_UNPACK_HALF_2X16, self.t_v2f32, &[a[i]]);
+                        out[i] = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[v2, 0]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::Uaddc | Sm5Opcode::Usubb => {
+                let (dst_res, dst_cb, s0, s1) = ops4(insn)?;
+                let mask_res = dst_mask(dst_res);
+                let mask_cb = dst_mask(dst_cb);
+                let combined = mask_res | mask_cb;
+                if combined == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, combined)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, combined)?;
+                let spv_op = if insn.opcode == Sm5Opcode::Uaddc {
+                    OP_I_ADD_CARRY
+                } else {
+                    OP_I_SUB_BORROW
+                };
+                let mut out_res = [0u32; 4];
+                let mut out_cb = [0u32; 4];
+                for i in 0..4 {
+                    if (combined & (1 << i)) == 0 {
+                        continue;
+                    }
+                    let pair = self.emit(spv_op, self.t_u32_x2_struct, &[a[i], b[i]]);
+                    if (mask_res & (1 << i)) != 0 {
+                        out_res[i] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[pair, 0]);
+                    }
+                    if (mask_cb & (1 << i)) != 0 {
+                        out_cb[i] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[pair, 1]);
+                    }
+                }
+                if mask_res != 0 {
+                    self.write_dst(dst_res, out_res, RegValKind::U32Raw, false)?;
+                }
+                if mask_cb != 0 {
+                    self.write_dst(dst_cb, out_cb, RegValKind::U32Raw, false)?;
+                }
+            }
+
             Sm5Opcode::Not
             | Sm5Opcode::Countbits
             | Sm5Opcode::Bfrev
             | Sm5Opcode::FirstbitLo
-            | Sm5Opcode::FirstbitHi => {
+            | Sm5Opcode::FirstbitHi
+            | Sm5Opcode::FirstbitShi => {
                 let (dst, s0) = ops2(insn)?;
                 let mask = dst_mask(dst);
                 if mask == 0 {
@@ -4460,6 +5065,14 @@ impl<'a> LowerCtx<'a> {
                             let inv = self.emit(OP_I_SUB, self.t_u32, &[c31, msb]);
                             let is_zero = self.emit(OP_I_EQUAL, self.t_bool, &[a[i], c0]);
                             self.emit(OP_SELECT, self.t_u32, &[is_zero, c_all1, inv])
+                        }
+                        Sm5Opcode::FirstbitShi => {
+                            let s_a = self.bitcast(self.t_i32, a[i]);
+                            let s_msb = self.glsl(GLSL_FIND_S_MSB, self.t_i32, &[s_a]);
+                            let u_msb = self.bitcast(self.t_u32, s_msb);
+                            let inv = self.emit(OP_I_SUB, self.t_u32, &[c31, u_msb]);
+                            let is_none = self.emit(OP_I_EQUAL, self.t_bool, &[u_msb, c_all1]);
+                            self.emit(OP_SELECT, self.t_u32, &[is_none, c_all1, inv])
                         }
                         _ => unreachable!(),
                     };
@@ -7715,8 +8328,8 @@ mod tests {
                 0x0304_001F,
                 0x0010_000A,
                 1,
-                //     continue
-                0x0100_000B,
+                //     continue (D3D10_SB_OPCODE_CONTINUE = 0x07)
+                0x0100_0007,
                 //   endif
                 0x0100_0015,
                 //   break
@@ -7960,5 +8573,606 @@ mod tests {
                 "expected {label} ({op}) to flow into PS OpStore (got {ps_ops:?})"
             );
         }
+    }
+
+    fn build_ps_with_body(body: &[u32], num_temps: u32) -> Vec<u8> {
+        let isgn = encode_dxbc_signature_chunk(&[("COLOR", 0, 0, 3, 0, 0x0F)]);
+        let osgn = encode_dxbc_signature_chunk(&[("SV_TARGET", 0, 0, 3, 0, 0x0F)]);
+        let mut shex_body = vec![
+            0x0100_086A, // dcl_globalFlags refactoringAllowed
+            0x0300_1062, // dcl_input_ps linear v0.xyzw
+            0x0010_10F2,
+            0,
+            0x0300_0065, // dcl_output o0.xyzw
+            0x0010_20F2,
+            0,
+            0x0200_0068, // dcl_temps
+            num_temps,
+        ];
+        shex_body.extend_from_slice(body);
+        let shex = pack_shex(0x0000_0050, &shex_body);
+        build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)])
+    }
+
+    #[test]
+    fn sm5_switch_case_default_endswitch_empty_and_nonempty_fallthrough_and_breakc() {
+        // ps_5_0:
+        //   ftoi r0.x, v0.x
+        //   mov r1.xyzw, l(0, 1, 0, 1)
+        //   switch r0.x
+        //     case l(0)
+        //     case l(1)               // empty fallthrough 0 -> 1
+        //       add r1.x, r1.x, l(10.0)
+        //       breakc_nz r1.y      // breakc exits switch merge
+        //     case l(2)
+        //       add r1.x, r1.x, l(2.0)
+        //     case l(-1)              // non-empty fallthrough 2 -> -1 (0xFFFF_FFFF)
+        //       add r1.x, r1.x, l(3.0)
+        //       break
+        //     default
+        //       add r1.x, r1.x, l(99.0)
+        //       break
+        //   endswitch
+        //   mov o0.xyzw, r1.xyzw
+        //   ret
+        let f0 = 0.0f32.to_bits();
+        let f1 = 1.0f32.to_bits();
+        let f2 = 2.0f32.to_bits();
+        let f3 = 3.0f32.to_bits();
+        let f10 = 10.0f32.to_bits();
+        let f99 = 99.0f32.to_bits();
+        let dxbc = build_ps_with_body(
+            &[
+                // ftoi r0.x, v0.x
+                0x0500_001B,
+                0x0010_0012,
+                0,
+                0x0010_100A,
+                0,
+                // mov r1.xyzw, l(0, 1, 0, 1)
+                0x0800_0036,
+                0x0010_00F2,
+                1,
+                0x0000_4002,
+                f0,
+                f1,
+                f0,
+                f1,
+                // switch r0.x (0x4C)
+                0x0300_004C,
+                0x0010_000A,
+                0,
+                // case l(0) (0x06)
+                0x0300_0006,
+                0x0000_4001,
+                0,
+                // case l(1)
+                0x0300_0006,
+                0x0000_4001,
+                1,
+                // add r1.x, r1.x, l(10.0)
+                0x0700_0000,
+                0x0010_0012,
+                1,
+                0x0010_000A,
+                1,
+                0x0000_4001,
+                f10,
+                // breakc_nz r1.y
+                0x0304_0003,
+                0x0010_015A,
+                1,
+                // case l(2)
+                0x0300_0006,
+                0x0000_4001,
+                2,
+                // add r1.x, r1.x, l(2.0)
+                0x0700_0000,
+                0x0010_0012,
+                1,
+                0x0010_000A,
+                1,
+                0x0000_4001,
+                f2,
+                // case l(-1) = 0xFFFF_FFFF
+                0x0300_0006,
+                0x0000_4001,
+                0xFFFF_FFFF,
+                // add r1.x, r1.x, l(3.0)
+                0x0700_0000,
+                0x0010_0012,
+                1,
+                0x0010_000A,
+                1,
+                0x0000_4001,
+                f3,
+                // break
+                0x0100_0002,
+                // default (0x0A)
+                0x0100_000A,
+                // add r1.x, r1.x, l(99.0)
+                0x0700_0000,
+                0x0010_0012,
+                1,
+                0x0010_000A,
+                1,
+                0x0000_4001,
+                f99,
+                // break
+                0x0100_0002,
+                // endswitch (0x17)
+                0x0100_0017,
+                // mov o0.xyzw, r1.xyzw
+                0x0500_0036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                1,
+                // ret
+                0x0100_003E,
+            ],
+            2,
+        );
+        let container = parse_dxbc_container(&dxbc).expect("parse SM5 switch DXBC");
+        let compiled = lower_dxbc_to_spirv(&container, "ps_sm5_switch", WaveTarget::Wave32, None)
+            .expect("lower SM5 switch to SPIR-V 1.5");
+        crate::spirv::validate_spirv(&compiled.spirv.words).expect("valid SPIR-V for switch");
+
+        let insts = spv_instructions(&compiled.spirv.words);
+        let sw_pos = insts
+            .iter()
+            .position(|&(op, _)| op == OP_SWITCH)
+            .expect("must emit OpSwitch");
+        assert!(sw_pos > 0);
+        assert_eq!(
+            insts[sw_pos - 1].0,
+            OP_SELECTION_MERGE,
+            "OpSelectionMerge must immediately precede OpSwitch"
+        );
+        let sw_ops = &insts[sw_pos].1;
+        // [selector, default_lbl, 0, lbl0, 1, lbl1, 2, lbl2, -1, lbl3]
+        assert_eq!(sw_ops.len(), 2 + 4 * 2);
+        let def_lbl = sw_ops[1];
+        let mut lit_to_lbl = BTreeMap::new();
+        let mut k = 2;
+        while k + 1 < sw_ops.len() {
+            lit_to_lbl.insert(sw_ops[k], sw_ops[k + 1]);
+            k += 2;
+        }
+        assert_eq!(
+            lit_to_lbl[&0], lit_to_lbl[&1],
+            "empty fallthrough shares label"
+        );
+        assert_ne!(lit_to_lbl[&1], lit_to_lbl[&2]);
+        assert_ne!(lit_to_lbl[&2], lit_to_lbl[&0xFFFF_FFFF]);
+        assert_ne!(def_lbl, lit_to_lbl[&0]);
+        assert_ne!(def_lbl, sw_ops[0]);
+    }
+
+    #[test]
+    fn sm5_switch_missing_default_nested_in_loop_and_if_with_continue_and_nested_switch() {
+        let f1 = 1.0f32.to_bits();
+        let f5 = 5.0f32.to_bits();
+        let dxbc = build_ps_with_body(
+            &[
+                // mov r0.xyzw, v0.xyzw
+                0x0500_0036,
+                0x0010_00F2,
+                0,
+                0x0010_1E46,
+                0,
+                // ftoi r1.x, v0.x
+                0x0500_001B,
+                0x0010_0012,
+                1,
+                0x0010_100A,
+                0,
+                // loop
+                0x0100_0030,
+                //   if_nz r1.x
+                0x0304_001F,
+                0x0010_000A,
+                1,
+                //     switch r1.x (no default!)
+                0x0300_004C,
+                0x0010_000A,
+                1,
+                //       case l(0)
+                0x0300_0006,
+                0x0000_4001,
+                0,
+                //         continue (0x07) -> enclosing loop continue label
+                0x0100_0007,
+                //       case l(1)
+                0x0300_0006,
+                0x0000_4001,
+                1,
+                //         switch r1.x (nested switch inside case!)
+                0x0300_004C,
+                0x0010_000A,
+                1,
+                //           case l(1)
+                0x0300_0006,
+                0x0000_4001,
+                1,
+                //             add r0.x, r0.x, l(5.0)
+                0x0700_0000,
+                0x0010_0012,
+                0,
+                0x0010_000A,
+                0,
+                0x0000_4001,
+                f5,
+                //             break
+                0x0100_0002,
+                //           case l(2) (trailing empty case)
+                0x0300_0006,
+                0x0000_4001,
+                2,
+                //         endswitch
+                0x0100_0017,
+                //         break (exits outer switch!)
+                0x0100_0002,
+                //         // Dead nested switch after break must be skipped cleanly!
+                //         switch r1.x
+                0x0300_004C,
+                0x0010_000A,
+                1,
+                //           case l(9)
+                0x0300_0006,
+                0x0000_4001,
+                9,
+                //         endswitch
+                0x0100_0017,
+                //       case l(3)
+                0x0300_0006,
+                0x0000_4001,
+                3,
+                //         add r0.y, r0.y, l(1.0)
+                0x0700_0000,
+                0x0010_0022,
+                0,
+                0x0010_001A,
+                0,
+                0x0000_4001,
+                f1,
+                //     endswitch
+                0x0100_0017,
+                //   endif
+                0x0100_0015,
+                //   break (exits loop)
+                0x0100_0002,
+                // endloop
+                0x0100_0016,
+                // mov o0.xyzw, r0.xyzw
+                0x0500_0036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                0,
+                // ret
+                0x0100_003E,
+            ],
+            2,
+        );
+        let container = parse_dxbc_container(&dxbc).expect("parse nested switch DXBC");
+        let compiled =
+            lower_dxbc_to_spirv(&container, "ps_nested_switch", WaveTarget::Wave32, None)
+                .expect("lower nested switch DXBC");
+        crate::spirv::validate_spirv(&compiled.spirv.words).expect("valid SPIR-V nested switch");
+        let insts = spv_instructions(&compiled.spirv.words);
+        let switch_count = insts.iter().filter(|&&(op, _)| op == OP_SWITCH).count();
+        assert_eq!(switch_count, 2, "expected 2 live OpSwitch instructions");
+        assert!(compiled.spirv.validation.loop_merge_count >= 1);
+    }
+
+    #[test]
+    fn sm5_switch_default_first_and_empty_switch_and_malformed_errors() {
+        let f7 = 7.0f32.to_bits();
+        let dxbc = build_ps_with_body(
+            &[
+                // mov r0.xyzw, v0.xyzw
+                0x0500_0036,
+                0x0010_00F2,
+                0,
+                0x0010_1E46,
+                0,
+                // ftoi r1.x, v0.x
+                0x0500_001B,
+                0x0010_0012,
+                1,
+                0x0010_100A,
+                0,
+                // switch r1.x (default before case, falling through into case 2)
+                0x0300_004C,
+                0x0010_000A,
+                1,
+                0x0100_000A, // default
+                0x0700_0000, // add r0.x, r0.x, l(7.0)
+                0x0010_0012,
+                0,
+                0x0010_000A,
+                0,
+                0x0000_4001,
+                f7,
+                0x0300_0006, // case l(2)
+                0x0000_4001,
+                2,
+                0x0700_0000, // add r0.y, r0.y, l(7.0)
+                0x0010_0022,
+                0,
+                0x0010_001A,
+                0,
+                0x0000_4001,
+                f7,
+                0x0100_0017, // endswitch
+                // Empty switch r1.x; endswitch
+                0x0300_004C,
+                0x0010_000A,
+                1,
+                0x0100_0017,
+                // mov o0.xyzw, r0.xyzw
+                0x0500_0036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                0,
+                0x0100_003E,
+            ],
+            2,
+        );
+        let container = parse_dxbc_container(&dxbc).expect("parse default-first & empty switch");
+        let compiled =
+            lower_dxbc_to_spirv(&container, "ps_default_first", WaveTarget::Wave32, None)
+                .expect("lower default-first & empty switch");
+        crate::spirv::validate_spirv(&compiled.spirv.words).expect("valid SPIR-V");
+
+        // Malformed: unterminated switch
+        let bad_unterm = build_ps_with_body(&[0x0300_004C, 0x0010_000A, 0, 0x0100_003E], 1);
+        let c1 = parse_dxbc_container(&bad_unterm).unwrap();
+        assert!(lower_dxbc_to_spirv(&c1, "bad1", WaveTarget::Wave32, None).is_err());
+
+        // Malformed: case outside switch
+        let bad_case = build_ps_with_body(&[0x0300_0006, 0x0000_4001, 0, 0x0100_003E], 1);
+        let c2 = parse_dxbc_container(&bad_case).unwrap();
+        assert!(lower_dxbc_to_spirv(&c2, "bad2", WaveTarget::Wave32, None).is_err());
+
+        // Malformed: endswitch outside switch
+        let bad_end = build_ps_with_body(&[0x0100_0017, 0x0100_003E], 1);
+        let c3 = parse_dxbc_container(&bad_end).unwrap();
+        assert!(lower_dxbc_to_spirv(&c3, "bad3", WaveTarget::Wave32, None).is_err());
+    }
+
+    #[test]
+    fn hlsl_switch_emits_native_sm5_switch_case_default_endswitch() {
+        let src = r#"
+            cbuffer Params : register(b0) { int mode; int count; };
+            float4 main(float4 pos : SV_Position) : SV_Target0 {
+                float4 out_c = float4(0.0, 0.0, 0.0, 1.0);
+                for (int i = 0; i < count; i++) {
+                    switch (mode + i) {
+                        case 0:
+                        case 1:
+                            out_c.x += 0.25;
+                            break;
+                        case -1:
+                            out_c.y += 0.5;
+                            continue;
+                        case 2:
+                            out_c.z += 0.2;
+                        default:
+                            out_c.w = 1.0;
+                            break;
+                    }
+                }
+                return out_c;
+            }
+        "#;
+        let opts = crate::hlsl::HlslCompileOptions {
+            entry_point: "main",
+            target: "ps_5_0",
+            defines: &[],
+            flags: 0,
+            source_name: "switch_test.hlsl",
+        };
+        let dxbc = crate::hlsl::compile_hlsl_to_dxbc(src, &opts).expect("compile HLSL switch");
+        let container = parse_dxbc_container(&dxbc).expect("parse HLSL switch DXBC");
+        let prog = container.sm5_program.as_ref().expect("SM5 program");
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == Sm5Opcode::Switch));
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == Sm5Opcode::Case));
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == Sm5Opcode::Default));
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == Sm5Opcode::Endswitch));
+
+        let compiled = lower_dxbc_to_spirv(&container, "hlsl_ps_switch", WaveTarget::Wave32, None)
+            .expect("lower HLSL switch DXBC to SPIR-V");
+        crate::spirv::validate_spirv(&compiled.spirv.words).expect("valid HLSL switch SPIR-V");
+        let insts = spv_instructions(&compiled.spirv.words);
+        assert!(insts.iter().any(|&(op, _)| op == OP_SWITCH));
+    }
+
+    #[test]
+    fn sm5_extended_opcodes_indexable_temp_icb_half_firstbit_shi_uaddc_usubb_retc_deriv_nop() {
+        let isgn = encode_dxbc_signature_chunk(&[("TEXCOORD", 0, 0, 3, 0, 0x0F)]);
+        let osgn = encode_dxbc_signature_chunk(&[("SV_TARGET", 0, 0, 3, 0, 0x0F)]);
+        let f1 = 1.0f32.to_bits();
+        let f2 = 2.0f32.to_bits();
+        let f3 = 3.0f32.to_bits();
+        let f4 = 4.0f32.to_bits();
+        let shex_body = vec![
+            0x0100_086A, // dcl_globalFlags
+            // D3D10_SB_OPCODE_CUSTOMDATA (0x35), class=3 (ICB), total 10 dwords (2 header + 2 vec4s)
+            0x35 | (3 << 11),
+            10,
+            f1,
+            f2,
+            f3,
+            f4,
+            f4,
+            f3,
+            f2,
+            f1,
+            // dcl_indexableTemp x0[4], 4 (opcode 0x69)
+            0x0400_0069,
+            0,
+            4,
+            4,
+            // dcl_indexRange v0.xyzw, 1 (opcode 0x5B)
+            0x0400_005B,
+            0x0010_10F2,
+            0,
+            1,
+            // dcl_input_ps linear v0.xyzw
+            0x0300_1062,
+            0x0010_10F2,
+            0,
+            // dcl_output o0.xyzw
+            0x0300_0065,
+            0x0010_20F2,
+            0,
+            // dcl_temps 4
+            0x0200_0068,
+            4,
+            // nop (0x3A)
+            0x0100_003A,
+            // ftoi r0.x, v0.x
+            0x0500_001B,
+            0x0010_0012,
+            0,
+            0x0010_100A,
+            0,
+            // mov x0[r0.x + 0].xyzw, v0.xyzw
+            //   dst x0: 4-comp mask=F, type=3 (IndexableTemp), 2D (dim0=imm32(0), dim1=imm32+rel(3))
+            0x0800_0036,
+            2 | (0xF << 4) | (3 << 12) | (2 << 20) | (3 << 25),
+            0,
+            0,
+            2 | (2 << 2) | (1 << 20),
+            0,
+            0x0010_1E46,
+            0,
+            // mov r1.xyzw, x0[r0.x + 0].xyzw
+            0x0800_0036,
+            0x0010_00F2,
+            1,
+            2 | (1 << 2) | (0xE4 << 4) | (3 << 12) | (2 << 20) | (3 << 25),
+            0,
+            0,
+            2 | (2 << 2) | (1 << 20),
+            0,
+            // add r1.xyzw, r1.xyzw, icb[r0.x + 0].xyzw (type=9 ImmediateConstantBuffer, 1D imm32+rel)
+            0x0900_0000,
+            0x0010_00F2,
+            1,
+            0x0010_0E46,
+            1,
+            2 | (1 << 2) | (0xE4 << 4) | (9 << 12) | (1 << 20) | (3 << 22),
+            0,
+            2 | (2 << 2) | (1 << 20),
+            0,
+            // f32tof16 r2.x, r1.x (0x82)
+            0x0500_0082,
+            0x0010_0012,
+            2,
+            0x0010_000A,
+            1,
+            // f16tof32 r2.y, r2.x (0x83)
+            0x0500_0083,
+            0x0010_0022,
+            2,
+            0x0010_000A,
+            2,
+            // firstbit_shi r2.z, r0.x (0x89)
+            0x0500_0089,
+            0x0010_0042,
+            2,
+            0x0010_000A,
+            0,
+            // uaddc r3.x, r3.y, r0.x, l(7) (0x84)
+            0x0900_0084,
+            0x0010_0012,
+            3,
+            0x0010_0022,
+            3,
+            0x0010_000A,
+            0,
+            0x0000_4001,
+            7,
+            // usubb r3.z, r3.w, r3.x, l(3) (0x85)
+            0x0900_0085,
+            0x0010_0042,
+            3,
+            0x0010_0082,
+            3,
+            0x0010_000A,
+            3,
+            0x0000_4001,
+            3,
+            // deriv_rtx r1.x, r2.y (0x0B)
+            0x0500_000B,
+            0x0010_0012,
+            1,
+            0x0010_015A,
+            2,
+            // deriv_rty r1.y, r2.y (0x0C)
+            0x0500_000C,
+            0x0010_0022,
+            1,
+            0x0010_015A,
+            2,
+            // retc_nz r3.w (0x3F)
+            0x0304_003F,
+            0x0010_03FA,
+            3,
+            // mov o0.xyzw, r1.xyzw
+            0x0500_0036,
+            0x0010_20F2,
+            0,
+            0x0010_0E46,
+            1,
+            // ret
+            0x0100_003E,
+        ];
+        let shex = pack_shex(0x0000_0050, &shex_body);
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse extended SM5 opcodes DXBC");
+        let compiled = lower_dxbc_to_spirv(&container, "ps_ext_opcodes", WaveTarget::Wave32, None)
+            .expect("lower extended SM5 opcodes to SPIR-V 1.5");
+        crate::spirv::validate_spirv(&compiled.spirv.words).expect("valid SPIR-V extended ops");
+
+        let insts = spv_instructions(&compiled.spirv.words);
+        let has_op = |target: u16| insts.iter().any(|&(op, _)| op == target);
+        let has_glsl = |ext: u32| {
+            insts
+                .iter()
+                .any(|&(op, a)| op == OP_EXT_INST && a.get(3) == Some(&ext))
+        };
+        assert!(has_op(OP_I_ADD_CARRY), "expected OpIAddCarry for uaddc");
+        assert!(has_op(OP_I_SUB_BORROW), "expected OpISubBorrow for usubb");
+        assert!(has_op(OP_DPDX), "expected OpDPdx for deriv_rtx");
+        assert!(has_op(OP_DPDY), "expected OpDPdy for deriv_rty");
+        assert!(
+            has_glsl(GLSL_PACK_HALF_2X16),
+            "expected PackHalf2x16 for f32tof16"
+        );
+        assert!(
+            has_glsl(GLSL_UNPACK_HALF_2X16),
+            "expected UnpackHalf2x16 for f16tof32"
+        );
+        assert!(
+            has_glsl(GLSL_FIND_S_MSB),
+            "expected FindSMsb for firstbit_shi"
+        );
     }
 }

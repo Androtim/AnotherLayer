@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "entry": 285,
+  "date": "2026-12-19",
+  "milestone": "M10/M12",
+  "mode": "cpu_only",
+  "branch": "entry285-shader-sm5-switch-and-gpui-unblock",
+  "title": "M10/M12: SM5 DXBC switch/case/default/endswitch, Spec Opcode Fixes, and Extended Real-Shader Opcode Completeness",
+  "summary": "Implemented full SM5 DXBC switch/case/default/endswitch decoding and structured SPIR-V 1.5 CFG lowering (OpSelectionMerge + OpSwitch) in crates/al-shader/src/dxbc.rs and crates/al-shader/src/sm5_spirv.rs to clear the Entry #281 Zed GPUI pixel shader id=26 blocker (Unknown(76) = D3D10_SB_OPCODE_SWITCH). Supports empty fallthrough grouping, non-empty fallthrough branching, explicit/missing/reordered default labels, signed/negative 32-bit case literals, break/breakc targeting the innermost enclosing switch or loop merge block, continue/continuec bypassing switch to the enclosing loop continue block, nested switch inside loop/if/switch, and dead control-flow tracking after break/ret. Upgraded the pure-Rust HLSL-to-DXBC compiler (hlsl/sm5_emit.rs, hlsl/lower.rs) to emit native SM5 switch/case/default/endswitch instead of a single-iteration loop wrapper. Fixed misaligned SM5 opcode numbers (continue=0x07, continuec=0x08, deriv_rtx=0x0B, deriv_rty=0x0C, dcl_index_range=0x5B, dcl_indexable_temp=0x69, customdata=0x35 while preserving legacy 0x6B tolerance) and added SPIR-V 1.5 lowering for dcl_indexableTemp (x#[n]), immediate constant buffers (customdata class 3 / icb[]), f32tof16, f16tof32, firstbit_shi, uaddc, usubb, retc, deriv_rtx/deriv_rty, and nop. Bumped DXBC SM5 cache tag from DXBC-SM5-V7 to DXBC-SM5-V8.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "allowed_scope_only": true,
+  "modules_modified": [
+    "crates/al-shader/src/dxbc.rs",
+    "crates/al-shader/src/sm5_spirv.rs",
+    "crates/al-shader/src/hlsl/sm5_emit.rs",
+    "crates/al-shader/src/hlsl/lower.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry285_shader_sm5_switch_and_gpui_unblock.json"
+  ],
+  "sm5_opcodes_added_or_fixed": {
+    "control_flow": [
+      "switch (0x4C / 76)",
+      "case (0x06 / 6)",
+      "default (0x0A / 10)",
+      "endswitch (0x17 / 23)",
+      "continue (0x07, fixed from 0x0B)",
+      "continuec (0x08, fixed from 0x0C)",
+      "retc (0x3F)",
+      "nop (0x3A)"
+    ],
+    "declarations_and_registers": [
+      "customdata (0x35, immediate constant buffer class 3; legacy 0x6B length-in-word[1] preserved)",
+      "dcl_index_range (0x5B, fixed from 0x69)",
+      "dcl_indexableTemp (0x69, x#[n] dynamic arrays)",
+      "ImmediateConstantBuffer register file (9, icb[])",
+      "IndexableTemp register file (3, x#[i])"
+    ],
+    "alu_and_derivatives": [
+      "deriv_rtx (0x0B)",
+      "deriv_rty (0x0C)",
+      "f32tof16 (0x82 -> GLSL.std.450 PackHalf2x16)",
+      "f16tof32 (0x83 -> GLSL.std.450 UnpackHalf2x16)",
+      "uaddc (0x84 -> OpIAddCarry)",
+      "usubb (0x85 -> OpISubBorrow)",
+      "firstbit_shi (0x89 -> GLSL.std.450 FindSMsb)"
+    ]
+  },
+  "unit_tests_added": [
+    "sm5_spirv::tests::sm5_switch_case_default_endswitch_empty_and_nonempty_fallthrough_and_breakc",
+    "sm5_spirv::tests::sm5_switch_missing_default_nested_in_loop_and_if_with_continue_and_nested_switch",
+    "sm5_spirv::tests::sm5_switch_default_first_and_empty_switch_and_malformed_errors",
+    "sm5_spirv::tests::hlsl_switch_emits_native_sm5_switch_case_default_endswitch",
+    "sm5_spirv::tests::sm5_extended_opcodes_indexable_temp_icb_half_firstbit_shi_uaddc_usubb_retc_deriv_nop"
+  ],
+  "cache_version_bump": "DXBC-SM5-V7 -> DXBC-SM5-V8",
+  "note_on_opcode_numbers": "Per D3D10/D3D11 tokenized program format spec, CASE is 0x06 (6), CONTINUE is 0x07 (7), CONTINUEC is 0x08 (8), DEFAULT is 0x0A (10), DERIV_RTX is 0x0B (11), DERIV_RTY is 0x0C (12), ENDSWITCH is 0x17 (23), CUSTOMDATA is 0x35 (53), SWITCH is 0x4C (76), DCL_INDEX_RANGE is 0x5B (91), and DCL_INDEXABLE_TEMP is 0x69 (105)."
+}

@@ -34,9 +34,13 @@ const SM5_OP_ADD: u16 = 0x00;
 const SM5_OP_AND: u16 = 0x01;
 const SM5_OP_BREAK: u16 = 0x02;
 const SM5_OP_BREAKC: u16 = 0x03;
-const SM5_OP_CONTINUE: u16 = 0x0B;
+const SM5_OP_CASE: u16 = 0x06;
+const SM5_OP_CONTINUE: u16 = 0x07;
+const SM5_OP_CONTINUEC: u16 = 0x08;
 const SM5_OP_CUT: u16 = 0x09;
-const SM5_OP_CONTINUEC: u16 = 0x0C;
+const SM5_OP_DEFAULT: u16 = 0x0A;
+const SM5_OP_DERIV_RTX: u16 = 0x0B;
+const SM5_OP_DERIV_RTY: u16 = 0x0C;
 const SM5_OP_DISCARD: u16 = 0x0D;
 const SM5_OP_DIV: u16 = 0x0E;
 const SM5_OP_DP2: u16 = 0x0F;
@@ -48,6 +52,7 @@ const SM5_OP_EMIT: u16 = 0x13;
 const SM5_OP_EMIT_THEN_CUT: u16 = 0x14;
 const SM5_OP_ENDIF: u16 = 0x15;
 const SM5_OP_ENDLOOP: u16 = 0x16;
+const SM5_OP_ENDSWITCH: u16 = 0x17;
 const SM5_OP_EQ: u16 = 0x18;
 const SM5_OP_EXP: u16 = 0x19;
 const SM5_OP_FRC: u16 = 0x1A;
@@ -78,15 +83,18 @@ const SM5_OP_LT: u16 = 0x31;
 const SM5_OP_MAD: u16 = 0x32;
 const SM5_OP_MIN: u16 = 0x33;
 const SM5_OP_MAX: u16 = 0x34;
+const SM5_OP_CUSTOMDATA: u16 = 0x35;
 const SM5_OP_MOV: u16 = 0x36;
 const SM5_OP_MOVC: u16 = 0x37;
 const SM5_OP_MUL: u16 = 0x38;
 const SM5_OP_NE: u16 = 0x39;
+const SM5_OP_NOP: u16 = 0x3A;
 const SM5_OP_NOT: u16 = 0x3B;
 const SM5_OP_OR: u16 = 0x3C;
 // Spec: D3D10_SB_OPCODE_RESINFO = 0x3D
 pub(crate) const SM5_OP_RESINFO: u16 = 0x3D;
 const SM5_OP_RET: u16 = 0x3E;
+const SM5_OP_RETC: u16 = 0x3F;
 const SM5_OP_ROUND_NE: u16 = 0x40;
 const SM5_OP_ROUND_NI: u16 = 0x41;
 const SM5_OP_ROUND_PI: u16 = 0x42;
@@ -99,6 +107,7 @@ const SM5_OP_SAMPLE_L: u16 = 0x48;
 const SM5_OP_SAMPLE_D: u16 = 0x49;
 const SM5_OP_SAMPLE_B: u16 = 0x4A;
 const SM5_OP_SQRT: u16 = 0x4B;
+const SM5_OP_SWITCH: u16 = 0x4C;
 const SM5_OP_SINCOS: u16 = 0x4D;
 const SM5_OP_UDIV: u16 = 0x4E;
 const SM5_OP_ULT: u16 = 0x4F;
@@ -113,6 +122,7 @@ const SM5_OP_XOR: u16 = 0x57;
 const SM5_OP_DCL_RESOURCE: u16 = 0x58;
 const SM5_OP_DCL_CONSTANT_BUFFER: u16 = 0x59;
 const SM5_OP_DCL_SAMPLER: u16 = 0x5A;
+const SM5_OP_DCL_INDEX_RANGE: u16 = 0x5B;
 const SM5_OP_DCL_OUTPUT_TOPOLOGY: u16 = 0x5C;
 const SM5_OP_DCL_INPUT_PRIMITIVE: u16 = 0x5D;
 const SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT: u16 = 0x5E;
@@ -126,7 +136,7 @@ const SM5_OP_DCL_OUTPUT: u16 = 0x65;
 const SM5_OP_DCL_OUTPUT_SGV: u16 = 0x66;
 const SM5_OP_DCL_OUTPUT_SIV: u16 = 0x67;
 const SM5_OP_DCL_TEMPS: u16 = 0x68;
-const SM5_OP_DCL_INDEX_RANGE: u16 = 0x69;
+const SM5_OP_DCL_INDEXABLE_TEMP: u16 = 0x69;
 const SM5_OP_DCL_GLOBAL_FLAGS: u16 = 0x6A;
 // Spec: D3D10_1_SB_OPCODE_LOD = 0x6C, D3D10_1_SB_OPCODE_GATHER4 = 0x6D
 pub(crate) const SM5_OP_LOD: u16 = 0x6C;
@@ -149,9 +159,14 @@ pub(crate) const SM5_OP_GATHER4_C: u16 = 0x7E;
 pub(crate) const SM5_OP_GATHER4_PO: u16 = 0x7F;
 pub(crate) const SM5_OP_GATHER4_PO_C: u16 = 0x80;
 const SM5_OP_RCP: u16 = 0x81;
+const SM5_OP_F32TOF16: u16 = 0x82;
+const SM5_OP_F16TOF32: u16 = 0x83;
+const SM5_OP_UADDC: u16 = 0x84;
+const SM5_OP_USUBB: u16 = 0x85;
 const SM5_OP_COUNTBITS: u16 = 0x86;
 const SM5_OP_FIRSTBIT_HI: u16 = 0x87;
 const SM5_OP_FIRSTBIT_LO: u16 = 0x88;
+const SM5_OP_FIRSTBIT_SHI: u16 = 0x89;
 const SM5_OP_UBFE: u16 = 0x8A;
 const SM5_OP_IBFE: u16 = 0x8B;
 const SM5_OP_BFI: u16 = 0x8C;
@@ -212,10 +227,12 @@ const SM5_OP_DCL_GS_INSTANCE_COUNT: u16 = 0xCE;
 const REG_TEMP: u8 = 0;
 const REG_INPUT: u8 = 1;
 const REG_OUTPUT: u8 = 2;
+const REG_INDEXABLE_TEMP: u8 = 3;
 const REG_IMMEDIATE32: u8 = 4;
 const REG_SAMPLER: u8 = 6;
 const REG_RESOURCE: u8 = 7;
 const REG_CONSTANT_BUFFER: u8 = 8;
+const REG_IMMEDIATE_CONSTANT_BUFFER: u8 = 9;
 const REG_INPUT_PRIMITIVE_ID: u8 = 11;
 const REG_OUTPUT_DEPTH: u8 = 12;
 const REG_NULL: u8 = 13;
@@ -402,10 +419,12 @@ pub enum Sm5RegType {
     Temp,
     Input,
     Output,
+    IndexableTemp,
     Immediate32,
     Sampler,
     Resource,
     ConstantBuffer,
+    ImmediateConstantBuffer,
     InputPrimitiveId,
     OutputDepth,
     Null,
@@ -432,10 +451,12 @@ impl Sm5RegType {
             REG_TEMP => Self::Temp,
             REG_INPUT => Self::Input,
             REG_OUTPUT => Self::Output,
+            REG_INDEXABLE_TEMP => Self::IndexableTemp,
             REG_IMMEDIATE32 => Self::Immediate32,
             REG_SAMPLER => Self::Sampler,
             REG_RESOURCE => Self::Resource,
             REG_CONSTANT_BUFFER => Self::ConstantBuffer,
+            REG_IMMEDIATE_CONSTANT_BUFFER => Self::ImmediateConstantBuffer,
             REG_INPUT_PRIMITIVE_ID => Self::InputPrimitiveId,
             REG_OUTPUT_DEPTH => Self::OutputDepth,
             REG_NULL => Self::Null,
@@ -496,6 +517,7 @@ pub enum Sm5Opcode {
     DclOutputSgv,
     DclOutputSiv,
     DclTemps,
+    DclIndexableTemp,
     DclIndexRange,
     DclThreadGroup,
     DclGsInputPrimitive,
@@ -523,14 +545,20 @@ pub enum Sm5Opcode {
     EmitThenCutStream,
     Break,
     Breakc,
+    Case,
     Continue,
     Continuec,
+    Default,
     Discard,
     Else,
     Endif,
     Endloop,
+    Endswitch,
     If,
     Loop,
+    Switch,
+    CustomData,
+    Nop,
     Sync,
     Mov,
     Movc,
@@ -548,6 +576,10 @@ pub enum Sm5Opcode {
     Sqrt,
     Rsq,
     Rcp,
+    F32tof16,
+    F16tof32,
+    Uaddc,
+    Usubb,
     Frc,
     Sincos,
     RoundNe,
@@ -590,6 +622,7 @@ pub enum Sm5Opcode {
     Bfrev,
     FirstbitHi,
     FirstbitLo,
+    FirstbitShi,
     Ubfe,
     Ibfe,
     Bfi,
@@ -612,6 +645,8 @@ pub enum Sm5Opcode {
     StoreUavTyped,
     LdRaw,
     StoreRaw,
+    DerivRtx,
+    DerivRty,
     DerivRtxCoarse,
     DerivRtxFine,
     DerivRtyCoarse,
@@ -638,6 +673,7 @@ pub enum Sm5Opcode {
     ImmAtomicUmax,
     ImmAtomicUmin,
     Ret,
+    Retc,
     Unknown(u16),
 }
 
@@ -1357,8 +1393,12 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_AND => Sm5Opcode::And,
         SM5_OP_BREAK => Sm5Opcode::Break,
         SM5_OP_BREAKC => Sm5Opcode::Breakc,
+        SM5_OP_CASE => Sm5Opcode::Case,
         SM5_OP_CONTINUE => Sm5Opcode::Continue,
         SM5_OP_CONTINUEC => Sm5Opcode::Continuec,
+        SM5_OP_DEFAULT => Sm5Opcode::Default,
+        SM5_OP_DERIV_RTX => Sm5Opcode::DerivRtx,
+        SM5_OP_DERIV_RTY => Sm5Opcode::DerivRty,
         SM5_OP_DISCARD => Sm5Opcode::Discard,
         SM5_OP_DIV => Sm5Opcode::Div,
         SM5_OP_DP2 => Sm5Opcode::Dp2,
@@ -1368,6 +1408,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_EQ => Sm5Opcode::Eq,
         SM5_OP_ENDIF => Sm5Opcode::Endif,
         SM5_OP_ENDLOOP => Sm5Opcode::Endloop,
+        SM5_OP_ENDSWITCH => Sm5Opcode::Endswitch,
         SM5_OP_EXP => Sm5Opcode::Exp,
         SM5_OP_FRC => Sm5Opcode::Frc,
         SM5_OP_FTOI => Sm5Opcode::Ftoi,
@@ -1395,14 +1436,17 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_MAD => Sm5Opcode::Mad,
         SM5_OP_MIN => Sm5Opcode::Min,
         SM5_OP_MAX => Sm5Opcode::Max,
+        SM5_OP_CUSTOMDATA => Sm5Opcode::CustomData,
         SM5_OP_MOV => Sm5Opcode::Mov,
         SM5_OP_MOVC => Sm5Opcode::Movc,
         SM5_OP_MUL => Sm5Opcode::Mul,
         SM5_OP_NE => Sm5Opcode::Ne,
+        SM5_OP_NOP => Sm5Opcode::Nop,
         SM5_OP_NOT => Sm5Opcode::Not,
         SM5_OP_OR => Sm5Opcode::Or,
         SM5_OP_RESINFO => Sm5Opcode::Resinfo,
         SM5_OP_RET => Sm5Opcode::Ret,
+        SM5_OP_RETC => Sm5Opcode::Retc,
         SM5_OP_ROUND_NE => Sm5Opcode::RoundNe,
         SM5_OP_ROUND_NI => Sm5Opcode::RoundNi,
         SM5_OP_ROUND_PI => Sm5Opcode::RoundPi,
@@ -1415,6 +1459,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_SAMPLE_D => Sm5Opcode::SampleD,
         SM5_OP_SAMPLE_B => Sm5Opcode::SampleB,
         SM5_OP_SQRT => Sm5Opcode::Sqrt,
+        SM5_OP_SWITCH => Sm5Opcode::Switch,
         SM5_OP_SINCOS => Sm5Opcode::Sincos,
         SM5_OP_UDIV => Sm5Opcode::Udiv,
         SM5_OP_ULT => Sm5Opcode::Ult,
@@ -1454,6 +1499,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_DCL_OUTPUT_SGV => Sm5Opcode::DclOutputSgv,
         SM5_OP_DCL_OUTPUT_SIV => Sm5Opcode::DclOutputSiv,
         SM5_OP_DCL_TEMPS => Sm5Opcode::DclTemps,
+        SM5_OP_DCL_INDEXABLE_TEMP => Sm5Opcode::DclIndexableTemp,
         SM5_OP_DCL_INDEX_RANGE => Sm5Opcode::DclIndexRange,
         SM5_OP_DCL_GLOBAL_FLAGS => Sm5Opcode::DclGlobalFlags,
         SM5_OP_LOD => Sm5Opcode::Lod,
@@ -1475,9 +1521,14 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT => Sm5Opcode::DclHsForkPhaseInstanceCount,
         SM5_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT => Sm5Opcode::DclHsJoinPhaseInstanceCount,
         SM5_OP_RCP => Sm5Opcode::Rcp,
+        SM5_OP_F32TOF16 => Sm5Opcode::F32tof16,
+        SM5_OP_F16TOF32 => Sm5Opcode::F16tof32,
+        SM5_OP_UADDC => Sm5Opcode::Uaddc,
+        SM5_OP_USUBB => Sm5Opcode::Usubb,
         SM5_OP_COUNTBITS => Sm5Opcode::Countbits,
         SM5_OP_FIRSTBIT_HI => Sm5Opcode::FirstbitHi,
         SM5_OP_FIRSTBIT_LO => Sm5Opcode::FirstbitLo,
+        SM5_OP_FIRSTBIT_SHI => Sm5Opcode::FirstbitShi,
         SM5_OP_UBFE => Sm5Opcode::Ubfe,
         SM5_OP_IBFE => Sm5Opcode::Ibfe,
         SM5_OP_BFI => Sm5Opcode::Bfi,
@@ -1713,9 +1764,9 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
         let opcode = decode_opcode(raw_opcode);
         let saturate = ((op_tok >> 13) & 0x1) != 0;
         let mut inst_len = ((op_tok >> 24) & 0x7F) as usize;
-        // Spec: D3D10_SB_OPCODE_CUSTOMDATA (0x6B) stores its DWORD length in `words[pc + 1]`
-        // (bits [30:24] of `op_tok` are 0).
-        if raw_opcode == 0x6B && inst_len == 0 {
+        // Spec: D3D10_SB_OPCODE_CUSTOMDATA (0x35) stores its DWORD length in `words[pc + 1]`
+        // (bits [30:24] of `op_tok` are 0). Also tolerate legacy 0x6B length-in-word[1] encoding.
+        if (raw_opcode == SM5_OP_CUSTOMDATA || raw_opcode == 0x6B) && inst_len == 0 {
             inst_len = *words
                 .get(pc + 1)
                 .ok_or_else(|| AlError::parse("shader::dxbc", "truncated SM5 CUSTOMDATA length"))?
@@ -1777,12 +1828,16 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             | Sm5Opcode::Cut
             | Sm5Opcode::Break
             | Sm5Opcode::Continue
+            | Sm5Opcode::Default
             | Sm5Opcode::Else
             | Sm5Opcode::Endif
             | Sm5Opcode::Endloop
+            | Sm5Opcode::Endswitch
             | Sm5Opcode::Loop
+            | Sm5Opcode::Nop
             | Sm5Opcode::Sync => {}
             Sm5Opcode::DclTemps
+            | Sm5Opcode::DclIndexableTemp
             | Sm5Opcode::DclThreadGroup
             | Sm5Opcode::DclGsInputPrimitive
             | Sm5Opcode::DclOutputTopology
@@ -1997,7 +2052,7 @@ pub(crate) fn compile_dxbc_container_with_cache(
                     format!("unsupported DXBC stage `{msg}`"),
                 )
             })?;
-        (st, "DXBC-SM5-V7")
+        (st, "DXBC-SM5-V8")
     } else if has_dxil {
         let (dxil_stage, _wg, _bindings) =
             crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;
