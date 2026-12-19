@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "entry": 264,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry264-m12-40plus-gui-apps-and-large-pe",
+  "title": "M12: 44 Live Unmodified Win64 Desktop GUI Apps on Linux & Safe 1 GiB PE64 Mapping (36 -> 44)",
+  "summary": "Raised the PE64 SizeOfImage ceiling in crates/al-runtime/src/mapper.rs from 512 MiB to 1 GiB (MAX_PE64_IMAGE_SIZE) with lazy OS virtual reservation (removing the eager full-span zero-fill so large images stay demand-paged without RAM spikes), pre-validating section bounds before VM allocation, and capping the non-Windows/non-Linux Vec fallback at 64 MiB. Unblocked solidcraft.exe v0.68.0 (589 MiB Apache-2.0 parametric 3D CAD) to render live on Linux. Added crates/al-hle/src/win64_os_ext/gui_apps_batch5.rs providing 9 sandboxed Win64 exports across ole32.dll, shell32.dll, mfreadwrite.dll, mf.dll, user32.dll, gdi32.dll, and dsound.dll, growing live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux from 36 to 44 (+8 apps).",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch5.rs"
+  ],
+  "modules_modified": [
+    "crates/al-runtime/src/mapper.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "large_pe64_mapper_upgrade": {
+    "file": "crates/al-runtime/src/mapper.rs",
+    "previous_max_size_of_image_bytes": 536870912,
+    "new_max_size_of_image_bytes": 1073741824,
+    "constant": "MAX_PE64_IMAGE_SIZE",
+    "changes": [
+      "Raised PE64 SizeOfImage ceiling from 512 MiB to 1 GiB.",
+      "Removed eager full-span dst.fill(0) because VirtualAlloc, mmap(MAP_PRIVATE | MAP_ANONYMOUS), and zeroed Vec buffers are already guaranteed zero-initialized; large images remain lazily demand-paged.",
+      "Pre-validated all section raw/virtual bounds and overflow checks before reserving OS virtual memory so crafted tiny files with bogus sections fail fast without touching VM.",
+      "Added a 64 MiB cap to the non-Windows/non-Linux heap Vec fallback so OS virtual reservation is required for larger images.",
+      "Added unit test mapper::tests::large_pe64_images_up_to_1gib_map_lazily_and_reject_oversized covering 589 MiB, exact 1 GiB, >1 GiB rejection, and out-of-bounds section rejection."
+    ]
+  },
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Unlicense"
+    ],
+    "verified_direct_license_headers": [
+      "tangency-labs/solidcraft@v0.68.0/LICENSE-APACHE (Apache-2.0)",
+      "AlienTechSoftware/Pubcraft@v0.1.3/LICENSE-APACHE (Apache-2.0)",
+      "peters/horizon@v0.2.7/LICENSE (MIT)",
+      "UCSLabs/mailcraft@v0.18.0/LICENSE-APACHE (Apache-2.0)",
+      "crmne/zapfast@v0.22.1/LICENSE (MIT)",
+      "lzoledziewski/nerka@v0.5.0/LICENSE-APACHE (Apache-2.0)",
+      "ImadGwi/JStream@v1.1.0/LICENSE-APACHE (Apache-2.0)",
+      "rerun-io/rerun@0.47.0/LICENSE-APACHE (Apache-2.0)",
+      "Pivxel/Pivxel@v1.0.0/LICENSE (MIT)",
+      "chobitsX/githalo@v0.10.8/LICENSE (Apache-2.0)",
+      "JasXTD/Rocket@v0.92.12/LICENSE-APACHE (Apache-2.0; bundled git/conpty directories removed immediately without running or inspecting)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry264"
+  },
+  "exports_added_gui_apps_batch5": [
+    "ole32.dll!DoDragDrop",
+    "shell32.dll!ILCreateFromPathW",
+    "shell32.dll!SHCreateShellItemArrayFromIDLists",
+    "shell32.dll!SHCreateShellItemArrayFromDataObject",
+    "mfreadwrite.dll!MFCreateSourceReaderFromMediaSource",
+    "mf.dll!MFEnumDeviceSources",
+    "user32.dll!IsChild",
+    "gdi32.dll!CreateRectRgnIndirect",
+    "dsound.dll!DirectSoundCreate"
+  ],
+  "live_rendered_gui_apps_count": 44,
+  "live_rendered_gui_apps_prior_count": 36,
+  "new_live_rendered_gui_apps_entry264": [
+    {
+      "name": "solidcraft.exe",
+      "repo": "https://github.com/tangency-labs/solidcraft",
+      "version": "v0.68.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Parametric 3D CAD application (589 MiB PE64)",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "467/467 (hle=37, host=393, stub=37, unresolved=0)",
+      "blocker_closed": "Raised mapper::MAX_PE64_IMAGE_SIZE to 1 GiB with lazy OS virtual reservation (solidcraft.exe SizeOfImage=617435136 bytes).",
+      "status": "ALIVE_AT_TIMEOUT(60s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 264,
+        "visual_check": "Crisp dark-slate SolidCraft startup frame showing the SolidCraft heading and blue progress bar. With SOLIDCRAFT_WINDOW_RUNNER=eframe, swap #3 also reached the blue bottom status bar."
+      }
+    },
+    {
+      "name": "pubcraft.exe",
+      "repo": "https://github.com/AlienTechSoftware/Pubcraft",
+      "version": "v0.1.3",
+      "spdx_license": "Apache-2.0",
+      "category": "Pure-Rust desktop publishing application",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "361/361 (hle=40, host=303, stub=18, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(18s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 217,
+        "visual_check": "Crisp light-theme desktop publishing workspace showing page thumbnail 1, vertical inch ruler (1 to 11), white page canvas with dashed margin guide, Page: 1 of 1 footer, view toggles, and zoom controls."
+      }
+    },
+    {
+      "name": "horizon-windows-x64.exe",
+      "repo": "https://github.com/peters/horizon",
+      "version": "v0.2.7",
+      "spdx_license": "MIT",
+      "category": "GPU-accelerated terminal board",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "509/509 (hle=39, host=459, stub=11, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(18s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 1945,
+        "visual_check": "Sharp warm light dotted canvas displaying the rounded Start with a workspace-first flow card, New Workspace / New Terminal / Quick Nav / Fit Workspace buttons, and keyboard shortcut hints."
+      }
+    },
+    {
+      "name": "mailcraft.exe",
+      "repo": "https://github.com/UCSLabs/mailcraft",
+      "version": "v0.18.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Mail, calendar, and contacts desktop client",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "429/429 (hle=38, host=367, stub=24, unresolved=0)",
+      "blocker_closed": "Implemented ole32.dll!DoDragDrop, shell32.dll!ILCreateFromPathW, and shell32.dll!SHCreateShellItemArrayFromIDLists in gui_apps_batch5.rs.",
+      "status": "ALIVE_AT_TIMEOUT(20s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 1368,
+        "visual_check": "Clean light-theme MailCraft UI showing folder sidebar (Drafts, Sent Items, Deleted Items, Archive, Junk Email, Outbox), centered mail envelope icon and Select an item to read text, software rasterizer and update banners with OK/Yes/No buttons, and 0 items status bar."
+      }
+    },
+    {
+      "name": "zapfast.exe",
+      "repo": "https://github.com/crmne/zapfast",
+      "version": "v0.22.1",
+      "spdx_license": "MIT",
+      "category": "Native Rust and egui messaging client",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "624/624 (hle=51, host=549, stub=24, unresolved=0)",
+      "blocker_closed": "Implemented mfreadwrite.dll!MFCreateSourceReaderFromMediaSource and mf.dll!MFEnumDeviceSources in gui_apps_batch5.rs.",
+      "status": "ALIVE_AT_TIMEOUT(20s)",
+      "captured_frame": {
+        "width": 1212,
+        "height": 858,
+        "bytes": 3120849,
+        "nonzero_pixels": 1039896,
+        "total_pixels": 1039896,
+        "unique_colors": 2235,
+        "visual_check": "Full unclipped centered card with soft drop shadow on pale blue-grey background, glossy teal chat bubble logo, ZapFast heading, subtitle, animated loading spinner, and footer disclaimer."
+      }
+    },
+    {
+      "name": "nerka-gui.exe",
+      "repo": "https://github.com/lzoledziewski/nerka",
+      "version": "v0.5.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Log file viewer",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "376/376 (unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(18s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 164,
+        "visual_check": "Clean light-theme log viewer displaying crisp centered Open log files (Ctrl+O) or drop them here text and bottom status divider bar."
+      }
+    },
+    {
+      "name": "jstream.exe",
+      "repo": "https://github.com/ImadGwi/JStream",
+      "version": "v1.1.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Streaming JSON viewer",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #6)",
+      "linux_import_coverage": "379/379 (unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(18s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 444,
+        "visual_check": "Crisp light-theme JStream UI at swap #6 showing onboarding guidance text, Developed by imadGwi link, and Ready status bar."
+      }
+    },
+    {
+      "name": "rerun-cli-0.47.0-x86_64-pc-windows-msvc.exe",
+      "repo": "https://github.com/rerun-io/rerun",
+      "version": "0.47.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Multimodal 2D/3D/timeseries data viewer (245 MiB PE64)",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "572/572 (hle=45, host=499, stub=28, unresolved=0)",
+      "blocker_closed": "Implemented user32.dll!IsChild, gdi32.dll!CreateRectRgnIndirect, shell32.dll!SHCreateShellItemArrayFromDataObject, and dsound.dll!DirectSoundCreate in gui_apps_batch5.rs.",
+      "status": "ALIVE_AT_TIMEOUT(45s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 126,
+        "visual_check": "Live light-theme Rerun viewer frame showing sidebar/header pane dividers and right-edge info/warning notification pills."
+      }
+    }
+  ],
+  "other_probed_candidates_entry264": [
+    {
+      "name": "pivxel.exe",
+      "repo": "https://github.com/Pivxel/Pivxel",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "category": "Pixel-art editor",
+      "linux_import_coverage": "297/297 (unresolved=0)",
+      "note": "Stayed alive through timeout under WGPU_BACKEND=gl; did not reach swap #3 capture within 18s (logged Tokio TcpListener os error 50)."
+    },
+    {
+      "name": "GitHalo.exe",
+      "repo": "https://github.com/chobitsX/githalo",
+      "version": "v0.10.8",
+      "spdx_license": "Apache-2.0",
+      "category": "Multi-repo Git client (GPUI)",
+      "linux_import_coverage": "400/408 (unresolved=8)",
+      "note": "Remaining gaps: kernel32.dll!TrySubmitThreadpoolCallback, user32.dll!ShowWindowAsync, user32.dll!RegisterSuspendResumeNotification, user32.dll!UnregisterSuspendResumeNotification, user32.dll!GetKeyboardLayoutNameW, icuuc.dll!u_strlen, dcomp.dll!DCompositionCreateDevice, shell32.dll!SHGetDesktopFolder."
+    },
+    {
+      "name": "rocket.exe",
+      "repo": "https://github.com/JasXTD/Rocket",
+      "version": "v0.92.12",
+      "spdx_license": "Apache-2.0",
+      "category": "Rust Git GUI",
+      "linux_import_coverage": "433/444 (unresolved=11)",
+      "note": "Excluded from bringup due to setjmp/longjmp and AppContainer/PssWalkSnapshot gaps; bundled git/conpty directories were removed immediately without running or inspecting."
+    }
+  ]
+}

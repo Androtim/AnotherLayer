@@ -16,6 +16,9 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 const PAGE_SIZE: usize = 4096;
+/// Maximum allowed PE64 `SizeOfImage` (1 GiB), backed by lazy OS virtual reservation
+/// so large real-world binaries map cleanly without eager zero-fill heap spikes.
+pub const MAX_PE64_IMAGE_SIZE: usize = 1024 * 1024 * 1024;
 const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -353,9 +356,18 @@ mod os_vm {
 #[cfg(not(any(windows, target_os = "linux")))]
 mod os_vm {
     use super::PageProtection;
-    use al_core::AlError;
+    use al_core::{AlError, ErrorKind};
+
+    const MAX_HEAP_FALLBACK_SIZE: usize = 64 * 1024 * 1024;
 
     pub unsafe fn alloc_rw(size: usize) -> Result<(*mut u8, bool), AlError> {
+        if size > MAX_HEAP_FALLBACK_SIZE {
+            return Err(AlError::new(
+                ErrorKind::Unsupported,
+                "runtime::mapper",
+                format!("OS virtual memory reservation required for {size} byte PE64 image"),
+            ));
+        }
         let mut buf = vec![0u8; size].into_boxed_slice();
         let ptr = buf.as_mut_ptr();
         std::mem::forget(buf);
@@ -415,11 +427,65 @@ impl MappedPe64Image {
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
         let image_size = pe.optional.size_of_image as usize;
-        if image_size == 0 || image_size > 512 * 1024 * 1024 {
+        if image_size == 0 || image_size > MAX_PE64_IMAGE_SIZE {
             return Err(AlError::invalid_input(
                 "runtime::mapper",
-                format!("invalid SizeOfImage: {image_size} bytes"),
+                format!("invalid SizeOfImage: {image_size} bytes (max {MAX_PE64_IMAGE_SIZE})"),
             ));
+        }
+
+        // Pre-validate every section's bounds before reserving OS virtual memory so
+        // crafted tiny files with bogus sections fail fast without touching VM.
+        let mut sections = Vec::with_capacity(pe.sections.len());
+        let mut copy_plans = Vec::with_capacity(pe.sections.len());
+        for sec in &pe.sections {
+            let va_start = sec.virtual_address as usize;
+            let mapped_span = usize::try_from(sec.mapped_span()).map_err(|_| {
+                AlError::parse(
+                    "runtime::mapper",
+                    format!("section {} virtual span exceeds host usize", sec.name),
+                )
+            })?;
+            let span = align_up_page(mapped_span).max(PAGE_SIZE);
+            let prot = PageProtection::from_section_characteristics(sec.characteristics);
+            sections.push(MappedSectionProtection {
+                name: sec.name.clone(),
+                rva: sec.virtual_address,
+                mapped_bytes: span,
+                protection: prot,
+            });
+
+            if sec.size_of_raw_data == 0 {
+                continue;
+            }
+            let raw_start = sec.pointer_to_raw_data as usize;
+            let raw_len = sec.size_of_raw_data as usize;
+            let raw_end = raw_start.checked_add(raw_len).ok_or_else(|| {
+                AlError::parse(
+                    "runtime::mapper",
+                    format!("section {} raw offset overflow", sec.name),
+                )
+            })?;
+            let copy_len = raw_len.min(mapped_span);
+            let va_end = va_start.checked_add(copy_len).ok_or_else(|| {
+                AlError::parse(
+                    "runtime::mapper",
+                    format!("section {} virtual span overflow", sec.name),
+                )
+            })?;
+            if bytes.get(raw_start..raw_end).is_none() {
+                return Err(AlError::parse(
+                    "runtime::mapper",
+                    format!("section {} raw bytes out of bounds", sec.name),
+                ));
+            }
+            if va_end > image_size {
+                return Err(AlError::parse(
+                    "runtime::mapper",
+                    format!("section {} exceeds SizeOfImage", sec.name),
+                ));
+            }
+            copy_plans.push((raw_start..raw_start + copy_len, va_start..va_end));
         }
 
         let aligned_size = align_up_page(image_size);
@@ -447,74 +513,29 @@ impl MappedPe64Image {
             )
         })?;
 
-        let mut mapped = Self {
+        let mapped = Self {
             base,
             aligned_size,
             image_size,
             entry_point_rva: pe.optional.address_of_entry_point,
             size_of_headers: pe.optional.size_of_headers,
-            sections: Vec::with_capacity(pe.sections.len()),
+            sections,
             wx_finalized: false,
             os_backed,
         };
 
-        // Zero-initialize entire span and copy PE headers + section contents.
+        // OS-backed mappings (VirtualAlloc / mmap MAP_ANONYMOUS) and fallback Vec buffers
+        // are already guaranteed zero-initialized; avoid eager full-span zero-fill so
+        // large images stay lazily demand-paged without spiking RAM.
         let dst = unsafe { slice::from_raw_parts_mut(mapped.base.as_ptr(), mapped.image_size) };
-        dst.fill(0);
 
         let hdr_copy = (pe.optional.size_of_headers as usize)
             .min(bytes.len())
             .min(mapped.image_size);
         dst[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
 
-        for sec in &pe.sections {
-            let va_start = sec.virtual_address as usize;
-            let mapped_span = usize::try_from(sec.mapped_span()).map_err(|_| {
-                AlError::parse(
-                    "runtime::mapper",
-                    format!("section {} virtual span exceeds host usize", sec.name),
-                )
-            })?;
-            let span = align_up_page(mapped_span).max(PAGE_SIZE);
-            let prot = PageProtection::from_section_characteristics(sec.characteristics);
-            mapped.sections.push(MappedSectionProtection {
-                name: sec.name.clone(),
-                rva: sec.virtual_address,
-                mapped_bytes: span,
-                protection: prot,
-            });
-
-            if sec.size_of_raw_data == 0 {
-                continue;
-            }
-            let raw_start = sec.pointer_to_raw_data as usize;
-            let raw_len = sec.size_of_raw_data as usize;
-            let raw_end = raw_start.checked_add(raw_len).ok_or_else(|| {
-                AlError::parse(
-                    "runtime::mapper",
-                    format!("section {} raw offset overflow", sec.name),
-                )
-            })?;
-            let copy_len = raw_len.min(sec.mapped_span() as usize);
-            let va_end = va_start.checked_add(copy_len).ok_or_else(|| {
-                AlError::parse(
-                    "runtime::mapper",
-                    format!("section {} virtual span overflow", sec.name),
-                )
-            })?;
-            let src = bytes.get(raw_start..raw_end).ok_or_else(|| {
-                AlError::parse(
-                    "runtime::mapper",
-                    format!("section {} raw bytes out of bounds", sec.name),
-                )
-            })?;
-            let sec_dst = dst.get_mut(va_start..va_end).ok_or_else(|| {
-                AlError::parse(
-                    "runtime::mapper",
-                    format!("section {} exceeds SizeOfImage", sec.name),
-                )
-            })?;
-            sec_dst.copy_from_slice(&src[..copy_len]);
+        for (src_range, dst_range) in copy_plans {
+            dst[dst_range].copy_from_slice(&bytes[src_range]);
         }
 
         if let Some(rec) = recorder {
@@ -868,7 +889,7 @@ mod tests {
         assert!(arena.emit_stub(&[0xC3]).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn build_minimal_pe64_for_mapper(image_base: u64, characteristics: u16) -> Vec<u8> {
         let mut pe = vec![0u8; 0x600];
         let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
@@ -943,5 +964,53 @@ mod tests {
             .expect("fallback mapping when preferred_base is occupied");
         assert_ne!(fallback.base_addr(), pref_base);
         assert_eq!(mapped.as_slice()[0x1000], 0xC3);
+    }
+
+    #[test]
+    fn large_pe64_images_up_to_1gib_map_lazily_and_reject_oversized() {
+        let build_with_size = |size_of_image: u32, sec_raw_end_oob: bool| {
+            let mut pe = build_minimal_pe64_for_mapper(0x0000_0001_4000_0000, 0x0022);
+            let opt = 0x84 + 20;
+            pe[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+            if sec_raw_end_oob {
+                let sec0 = opt + 240;
+                pe[sec0 + 16..sec0 + 20].copy_from_slice(&(0x4000u32).to_le_bytes());
+            }
+            pe
+        };
+
+        // 588.8 MiB (solidcraft.exe v0.68.0 SizeOfImage) maps cleanly via OS virtual memory.
+        let raw_589 = build_with_size(617_435_136, false);
+        let pe_589 = Pe64Image::parse(&raw_589).expect("parse 589 MiB PE64");
+        let mut mapped_589 =
+            MappedPe64Image::map_from_pe(&raw_589, &pe_589, None).expect("map 589 MiB PE64");
+        assert_eq!(mapped_589.image_size(), 617_435_136);
+        assert_eq!(mapped_589.as_slice()[0x1000], 0xC3);
+        assert_eq!(mapped_589.as_slice()[617_435_135], 0);
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(mapped_589.is_os_backed());
+        mapped_589
+            .finalize_wx_protections(None)
+            .expect("finalize W^X for 589 MiB image");
+        drop(mapped_589);
+
+        // Exact 1 GiB ceiling maps cleanly without eager zero-fill.
+        let raw_1g = build_with_size(MAX_PE64_IMAGE_SIZE as u32, false);
+        let pe_1g = Pe64Image::parse(&raw_1g).expect("parse 1 GiB PE64");
+        let mapped_1g =
+            MappedPe64Image::map_from_pe(&raw_1g, &pe_1g, None).expect("map 1 GiB PE64");
+        assert_eq!(mapped_1g.image_size(), MAX_PE64_IMAGE_SIZE);
+        assert_eq!(mapped_1g.as_slice()[0x1000], 0xC3);
+        drop(mapped_1g);
+
+        // Over 1 GiB is cleanly rejected.
+        let raw_over = build_with_size((MAX_PE64_IMAGE_SIZE + PAGE_SIZE) as u32, false);
+        let pe_over = Pe64Image::parse(&raw_over).expect("parse oversized PE64");
+        assert!(MappedPe64Image::map_from_pe(&raw_over, &pe_over, None).is_err());
+
+        // Tiny crafted 1 GiB PE64 with out-of-bounds section fails before VM allocation.
+        let raw_bad = build_with_size(MAX_PE64_IMAGE_SIZE as u32, true);
+        let pe_bad = Pe64Image::parse(&raw_bad).expect("parse bad-section 1 GiB PE64");
+        assert!(MappedPe64Image::map_from_pe(&raw_bad, &pe_bad, None).is_err());
     }
 }

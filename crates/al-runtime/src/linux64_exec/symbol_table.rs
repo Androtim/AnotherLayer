@@ -3679,4 +3679,14 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("cfgmgr32.dll", "CM_Get_Device_Interface_ListW"),
     ("cfgmgr32.dll", "CM_Get_Device_Interface_PropertyW"),
     ("cfgmgr32.dll", "CM_Get_DevNode_PropertyW"),
+    // Entry #264: gui_apps_batch5 (M12 40+ live Win64 desktop GUI apps on Linux)
+    ("ole32.dll", "DoDragDrop"),
+    ("shell32.dll", "ILCreateFromPathW"),
+    ("shell32.dll", "SHCreateShellItemArrayFromIDLists"),
+    ("mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource"),
+    ("mf.dll", "MFEnumDeviceSources"),
+    ("user32.dll", "IsChild"),
+    ("gdi32.dll", "CreateRectRgnIndirect"),
+    ("shell32.dll", "SHCreateShellItemArrayFromDataObject"),
+    ("dsound.dll", "DirectSoundCreate"),
 ];
