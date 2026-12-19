@@ -1,0 +1,106 @@
+{
+  "entry": 291,
+  "milestone": "M11/M14",
+  "branch": "entry291-rhi-tessellation-vrs-and-conservative-raster",
+  "base_commit": "771b960",
+  "scope": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mesh.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/tests/tessellation_vrs_lavapipe_e2e.rs",
+    "progress/traces/entry291_rhi_tessellation_vrs_and_conservative_raster.json"
+  ],
+  "features": {
+    "hardware_tessellation": {
+      "vulkan_feature_index": 5,
+      "limit_field": "max_tessellation_patch_size",
+      "limit_header_offset_bytes": 448,
+      "vk_pipeline_tessellation_state_stype": 21,
+      "vk_pipeline_tessellation_state_size_bytes": 24,
+      "vk_primitive_topology_patch_list": 10,
+      "d3d_patchlist_range": "33..=64",
+      "patch_control_points_range": "1..=min(maxTessellationPatchSize, 32)",
+      "shader_stage_bits": {
+        "tessellation_control": "0x0000_0002",
+        "tessellation_evaluation": "0x0000_0004"
+      },
+      "binding_offsets": {
+        "hull_spirv": 400,
+        "domain_spirv": 500
+      },
+      "public_executor_api": [
+        "D3d12VkExecutor::set_graphics_pso_tessellation",
+        "D3d12VkExecutor::set_graphics_pso_ext"
+      ],
+      "lavapipe_e2e_result": {
+        "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "tessellation_shader": true,
+        "max_tessellation_patch_size": 32,
+        "nonzero_pixels": 1352,
+        "apex_pixel_rgba": [5, 0, 250, 255],
+        "mid_pixel_rgba": [38, 142, 75, 255],
+        "corners_rgba": [0, 0, 0, 255],
+        "barycentric_sum_checked": "240..=270"
+      }
+    },
+    "variable_rate_shading": {
+      "extension": "VK_KHR_fragment_shading_rate",
+      "dynamic_state": 1000226000,
+      "features_probed": [
+        "pipeline_fragment_shading_rate",
+        "primitive_fragment_shading_rate",
+        "attachment_fragment_shading_rate",
+        "fragment_shading_rate_non_trivial_combiner_ops",
+        "fragment_shading_rate_max_size"
+      ],
+      "combiner_fix": "Previously clamped D3D12_SHADING_RATE_COMBINER_SUM (4) down to MAX (3). Now maps 0->KEEP(0), 1->REPLACE(1), 2->MIN(2), 3->MAX(3), 4->MUL(4) with strict feature gating for primitive, attachment, and non-trivial combiner ops.",
+      "supported_rates": ["1x1", "1x2", "2x1", "2x2", "2x4", "4x2", "4x4"],
+      "asymmetric_limit_clamping": true,
+      "lavapipe_capability": {
+        "pipeline_fragment_shading_rate": false,
+        "primitive_fragment_shading_rate": false,
+        "attachment_fragment_shading_rate": false,
+        "non_trivial_combiner_ops": false,
+        "max_fragment_size": [1, 1],
+        "fallback": "clean no-op when extension or feature is absent"
+      }
+    },
+    "conservative_rasterization": {
+      "extension": "VK_EXT_conservative_rasterization",
+      "properties_stype": 1000101000,
+      "properties_struct_size_bytes": 56,
+      "state_create_info_stype": 1000101001,
+      "state_create_info_size_bytes": 32,
+      "modes": {
+        "disabled": 0,
+        "overestimate": 1,
+        "underestimate": 2
+      },
+      "d3d12_on_maps_to": "VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT",
+      "public_executor_api": [
+        "D3d12ExecConservativeRasterMode",
+        "D3d12VkExecutor::set_graphics_pso_conservative_raster"
+      ],
+      "lavapipe_capability": {
+        "supported": false,
+        "fallback": "cleanly omits pNext chain when extension is absent"
+      }
+    }
+  },
+  "abi_compatibility_note": "D3d12ExecGraphicsPsoSpec and VulkanCapabilities struct fields remain unchanged so crates/al-hle/** continues compiling with zero edits outside crates/al-rhi/**.",
+  "verification": {
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 343,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_tessellation_vrs_e2e_passed": 2,
+    "rustfmt_check": "pass",
+    "windows_gnu_clippy": "pass",
+    "windows_gnu_al_hle_check": "pass",
+    "xtask_policy": "pass",
+    "xtask_devlog_check": "pass"
+  }
+}

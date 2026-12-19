@@ -161,6 +161,19 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR: u3
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceCustomBorderColorFeaturesEXT.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT: u32 = 1_000_287_001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT: u32 = 1_000_287_002;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineTessellationStateCreateInfo.html
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO: u32 = 21;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceConservativeRasterizationPropertiesEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT: u32 =
+    1_000_101_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineRasterizationConservativeStateCreateInfoEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT: u32 =
+    1_000_101_001;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT: u32 = 0;
+pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT: u32 = 1;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT: u32 = 2;
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -239,11 +252,14 @@ pub(crate) const VK_ACCESS_TRANSFER_WRITE_BIT: VkFlags = 0x0000_1000;
 pub(crate) const VK_ACCESS_HOST_READ_BIT: VkFlags = 0x0000_2000;
 
 pub(crate) const VK_SHADER_STAGE_VERTEX_BIT: VkFlags = 0x1;
+pub(crate) const VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT: VkFlags = 0x2;
+pub(crate) const VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: VkFlags = 0x4;
 pub(crate) const VK_SHADER_STAGE_FRAGMENT_BIT: VkFlags = 0x10;
 pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x20;
 pub(crate) const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
 pub(crate) const VK_VERTEX_INPUT_RATE_INSTANCE: u32 = 1;
 pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
+pub(crate) const VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: u32 = 10;
 pub(crate) const VK_POLYGON_MODE_FILL: u32 = 0;
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkCullModeFlagBits.html
 const VK_CULL_MODE_NONE: VkFlags = 0;
@@ -344,8 +360,11 @@ pub(crate) struct VkPhysicalDevicePropertiesHeader {
     max_memory_allocation_count: u32,
     max_sampler_allocation_count: u32,
     // Offset 44..216 inside VkPhysicalDeviceLimits:
-    // 4-byte align pad + 2x VkDeviceSize (16 B) + 38x u32 (152 B) = 172 bytes.
-    _limits_mid: [u32; 43],
+    // 4-byte align pad + 2x VkDeviceSize (16 B) + 22x u32 (88 B) = 27 u32s before maxTessellationPatchSize.
+    _limits_mid_before_tess: [u32; 27],
+    max_tessellation_patch_size: u32,
+    // Offset 156..216 inside VkPhysicalDeviceLimits: 15x u32 = 60 B.
+    _limits_mid_after_tess: [u32; 15],
     max_compute_shared_memory_size: u32,
     max_compute_work_group_count: [u32; 3],
     max_compute_work_group_invocations: u32,
@@ -366,6 +385,12 @@ pub(crate) struct VkPhysicalDevicePropertiesHeader {
 }
 
 const _: () = assert!(size_of::<VkPhysicalDevicePropertiesHeader>() == 824);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        max_tessellation_patch_size
+    ) == 448
+);
 const _: () = assert!(
     std::mem::offset_of!(
         VkPhysicalDevicePropertiesHeader,
@@ -633,6 +658,45 @@ pub(crate) struct VkPhysicalDeviceCustomBorderColorPropertiesEXT {
     pub(crate) p_next: *mut c_void,
     pub(crate) max_custom_border_color_samplers: u32,
 }
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceConservativeRasterizationPropertiesEXT.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceConservativeRasterizationPropertiesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) primitive_overestimation_size: f32,
+    pub(crate) max_extra_primitive_overestimation_size: f32,
+    pub(crate) extra_primitive_overestimation_size_granularity: f32,
+    pub(crate) primitive_underestimation: VkBool32,
+    pub(crate) conservative_point_and_line_rasterization: VkBool32,
+    pub(crate) degenerate_triangles_rasterized: VkBool32,
+    pub(crate) degenerate_lines_rasterized: VkBool32,
+    pub(crate) fully_covered_fragment_shader_input_variable: VkBool32,
+    pub(crate) conservative_rasterization_post_depth_coverage: VkBool32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineTessellationStateCreateInfo.html
+#[repr(C)]
+pub(crate) struct VkPipelineTessellationStateCreateInfo {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) patch_control_points: u32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineRasterizationConservativeStateCreateInfoEXT.html
+#[repr(C)]
+pub(crate) struct VkPipelineRasterizationConservativeStateCreateInfoEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) conservative_rasterization_mode: u32,
+    pub(crate) extra_primitive_overestimation_size: f32,
+}
+
+const _: () = assert!(size_of::<VkPipelineTessellationStateCreateInfo>() == 24);
+const _: () = assert!(size_of::<VkPipelineRasterizationConservativeStateCreateInfoEXT>() == 32);
+const _: () = assert!(size_of::<VkPhysicalDeviceConservativeRasterizationPropertiesEXT>() == 56);
 
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceFragmentShadingRatePropertiesKHR {
@@ -1628,10 +1692,16 @@ pub struct VulkanAdapterInfo {
     pub vk_ext_hdr_metadata: bool,
     pub draw_indirect_count: bool,
     pub conditional_rendering: bool,
+    pub tessellation_shader: bool,
+    pub max_tessellation_patch_size: u32,
     pub fragment_shading_rate_primitive: bool,
     pub fragment_shading_rate_attachment: bool,
+    pub fragment_shading_rate_non_trivial_combiner_ops: bool,
     pub fragment_shading_rate_additional_rates: bool,
     pub fragment_shading_rate_max_size: [u32; 2],
+    pub conservative_rasterization: bool,
+    pub conservative_raster_primitive_underestimation: bool,
+    pub conservative_raster_max_extra_overestimation_bits: u32,
     pub custom_border_color: bool,
     pub max_custom_border_color_samplers: u32,
     pub capabilities: VulkanCapabilities,
@@ -1888,8 +1958,12 @@ pub(crate) fn inspect_physical_device(
 
     // Subgroup size properties are only filled in when the driver supports them; zero means
     // "not reported" (e.g. no VK_EXT_subgroup_size_control).
+    let mut cons_props: VkPhysicalDeviceConservativeRasterizationPropertiesEXT =
+        unsafe { zeroed() };
+    cons_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT;
     let mut border_props: VkPhysicalDeviceCustomBorderColorPropertiesEXT = unsafe { zeroed() };
     border_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
+    border_props.p_next = (&raw mut cons_props).cast();
     let mut fsr_props: VkPhysicalDeviceFragmentShadingRatePropertiesKHR = unsafe { zeroed() };
     fsr_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR;
     fsr_props.p_next = (&raw mut border_props).cast();
@@ -2006,12 +2080,20 @@ pub(crate) fn inspect_physical_device(
         has_ext("VK_EXT_conditional_rendering") && cond_feats.conditional_rendering == VK_TRUE;
     let mesh_shader = has_ext("VK_EXT_mesh_shader") && mesh_feats.mesh_shader == VK_TRUE;
     let task_shader = mesh_shader && mesh_feats.task_shader == VK_TRUE;
+    let tessellation_shader = feats2.features.features[5] == VK_TRUE;
+    let max_tessellation_patch_size = if tessellation_shader {
+        props2.properties.max_tessellation_patch_size
+    } else {
+        0
+    };
     let fragment_shading_rate = has_ext("VK_KHR_fragment_shading_rate")
         && fsr_feats.pipeline_fragment_shading_rate == VK_TRUE;
     let fragment_shading_rate_primitive =
         fragment_shading_rate && fsr_feats.primitive_fragment_shading_rate == VK_TRUE;
     let fragment_shading_rate_attachment =
         fragment_shading_rate && fsr_feats.attachment_fragment_shading_rate == VK_TRUE;
+    let fragment_shading_rate_non_trivial_combiner_ops = fragment_shading_rate
+        && fsr_props.fragment_shading_rate_non_trivial_combiner_ops == VK_TRUE;
     let fragment_shading_rate_max_size = if fragment_shading_rate {
         fsr_props.max_fragment_size
     } else {
@@ -2020,6 +2102,14 @@ pub(crate) fn inspect_physical_device(
     let fragment_shading_rate_additional_rates = fragment_shading_rate
         && fragment_shading_rate_max_size[0] >= 4
         && fragment_shading_rate_max_size[1] >= 4;
+    let conservative_rasterization = has_ext("VK_EXT_conservative_rasterization");
+    let conservative_raster_primitive_underestimation =
+        conservative_rasterization && cons_props.primitive_underestimation == VK_TRUE;
+    let conservative_raster_max_extra_overestimation_bits = if conservative_rasterization {
+        cons_props.max_extra_primitive_overestimation_size.to_bits()
+    } else {
+        0.0f32.to_bits()
+    };
     let custom_border_color = has_ext("VK_EXT_custom_border_color")
         && border_feats.custom_border_colors == VK_TRUE
         && border_feats.custom_border_color_without_format == VK_TRUE;
@@ -2218,10 +2308,16 @@ pub(crate) fn inspect_physical_device(
         vk_ext_hdr_metadata,
         draw_indirect_count: vk12.draw_indirect_count == VK_TRUE,
         conditional_rendering,
+        tessellation_shader,
+        max_tessellation_patch_size,
         fragment_shading_rate_primitive,
         fragment_shading_rate_attachment,
+        fragment_shading_rate_non_trivial_combiner_ops,
         fragment_shading_rate_additional_rates,
         fragment_shading_rate_max_size,
+        conservative_rasterization,
+        conservative_raster_primitive_underestimation,
+        conservative_raster_max_extra_overestimation_bits,
         custom_border_color,
         max_custom_border_color_samplers,
         capabilities: caps,
@@ -2856,6 +2952,9 @@ impl VulkanDevice {
             border_enable.custom_border_color_without_format = VK_TRUE;
             ext_names.push(c"VK_EXT_custom_border_color".as_ptr().cast());
         }
+        if adapter_info.conservative_rasterization {
+            ext_names.push(c"VK_EXT_conservative_rasterization".as_ptr().cast());
+        }
 
         let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
         cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
@@ -3021,6 +3120,7 @@ impl VulkanDevice {
             2,  // imageCubeArray
             3,  // independentBlend
             4,  // geometryShader
+            5,  // tessellationShader
             9,  // multiDrawIndirect
             10, // drawIndirectFirstInstance
             11, // depthClamp
@@ -3253,6 +3353,16 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub const fn supports_tessellation_shader(&self) -> bool {
+        self.adapter_info.tessellation_shader
+    }
+
+    #[must_use]
+    pub const fn max_tessellation_patch_size(&self) -> u32 {
+        self.adapter_info.max_tessellation_patch_size
+    }
+
+    #[must_use]
     pub const fn supports_fragment_shading_rate(&self) -> bool {
         self.adapter_info.capabilities.fragment_shading_rate
     }
@@ -3268,8 +3378,25 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub const fn supports_fragment_shading_rate_non_trivial_combiners(&self) -> bool {
+        self.adapter_info
+            .fragment_shading_rate_non_trivial_combiner_ops
+    }
+
+    #[must_use]
     pub const fn supports_additional_fragment_shading_rates(&self) -> bool {
         self.adapter_info.fragment_shading_rate_additional_rates
+    }
+
+    #[must_use]
+    pub const fn supports_conservative_rasterization(&self) -> bool {
+        self.adapter_info.conservative_rasterization
+    }
+
+    #[must_use]
+    pub const fn supports_conservative_raster_underestimation(&self) -> bool {
+        self.adapter_info
+            .conservative_raster_primitive_underestimation
     }
 
     #[must_use]

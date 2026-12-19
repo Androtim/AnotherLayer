@@ -29,6 +29,11 @@ pub use cache::{
 pub use descriptors::{
     extract_storage_image_kinds_into, validate_spirv_declared_bindings, StorageImageScalarKind,
 };
+pub use ffi::{
+    d3d12_patch_topology_control_points, d3d12_shading_rate_combiner_to_vk,
+    d3d12_shading_rate_enum_to_size, d3d12_shading_rate_to_vk_extent,
+    resolve_tessellation_patch_control_points,
+};
 pub use memory::enumerate_region_tile_indices;
 pub use rt::{
     align_up_u64, map_sbt_region_to_vk, map_sbt_region_to_vk_aligned, pack_sbt_buffer,
@@ -45,8 +50,9 @@ pub use timestamps::{
 pub use types::{
     compile_shader_container_to_spirv, compute_resource_tiling, detect_shader_container_kind,
     dxgi_format_tile_shape, D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand,
-    D3d12ExecComputePsoSpec, D3d12ExecEnhancedBarrier, D3d12ExecEnhancedBufferBarrier,
-    D3d12ExecEnhancedGlobalBarrier, D3d12ExecEnhancedTextureBarrier, D3d12ExecGraphicsPsoSpec,
+    D3d12ExecComputePsoSpec, D3d12ExecConservativeRasterMode, D3d12ExecEnhancedBarrier,
+    D3d12ExecEnhancedBufferBarrier, D3d12ExecEnhancedGlobalBarrier,
+    D3d12ExecEnhancedTextureBarrier, D3d12ExecGraphicsPsoExt, D3d12ExecGraphicsPsoSpec,
     D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecRenderTarget,
     D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
     D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec, D3d12ExecRtAsInputs,
@@ -56,8 +62,8 @@ pub use types::{
     D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
     D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape, D3d12PackedMipInfo,
     D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
-    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, GS_SPIRV_BINDING_OFFSET,
-    PS_SPIRV_BINDING_OFFSET,
+    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, DS_SPIRV_BINDING_OFFSET,
+    GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -131,6 +137,7 @@ pub struct D3d12VkExecutor {
     samplers: BTreeMap<SamplerKey, VkSampler>,
     custom_border_sampler_count: u32,
     buffer_views: BTreeMap<(u64, u32, u64, u64), ffi::VkBufferView>,
+    gfx_pso_ext: BTreeMap<u64, D3d12ExecGraphicsPsoExt>,
     gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
     gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
     cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
@@ -244,6 +251,8 @@ impl D3d12VkExecutor {
             pipeline_cache,
             depth_bounds_supported: vk_dev.supports_depth_bounds(),
             fragment_shading_rate_supported: vk_dev.supports_fragment_shading_rate(),
+            max_tessellation_patch_size: vk_dev.max_tessellation_patch_size(),
+            conservative_raster_supported: vk_dev.supports_conservative_rasterization(),
         });
         let prewarmer = Arc::new(PsoPrewarmer::new(
             prewarm_compiler,
@@ -289,6 +298,7 @@ impl D3d12VkExecutor {
             samplers: BTreeMap::new(),
             custom_border_sampler_count: 0,
             buffer_views: BTreeMap::new(),
+            gfx_pso_ext: BTreeMap::new(),
             gfx_pso_data: BTreeMap::new(),
             gfx_pipelines: BTreeMap::new(),
             cmp_pipelines: BTreeMap::new(),
@@ -618,6 +628,77 @@ impl D3d12VkExecutor {
         if let Some(mut sc) = self.swapchains.remove(&swapchain_id) {
             sc.destroy();
         }
+    }
+
+    fn invalidate_graphics_pso(&mut self, pso_id: u64) {
+        if !self.gfx_pso_data.contains_key(&pso_id) {
+            return;
+        }
+        let _ = self.wait_all_pending_submissions();
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let keys_to_remove: Vec<GfxPipelineKey> = self
+            .gfx_pipelines
+            .keys()
+            .filter(|k| k.pso_id == pso_id)
+            .cloned()
+            .collect();
+        for key in keys_to_remove {
+            if let Some(pipe) = self.gfx_pipelines.remove(&key) {
+                unsafe {
+                    (dfns.destroy_pipeline)(dev, pipe, ptr::null());
+                }
+            }
+        }
+        if let Some(pso) = self.gfx_pso_data.remove(&pso_id) {
+            unsafe {
+                for m in [
+                    pso.vs_mod, pso.hs_mod, pso.ds_mod, pso.gs_mod, pso.as_mod, pso.ms_mod,
+                    pso.ps_mod,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    (dfns.destroy_shader_module)(dev, m, ptr::null());
+                }
+                (dfns.destroy_pipeline_layout)(dev, pso.layout.pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, pso.layout.set_layout, ptr::null());
+            }
+        }
+    }
+
+    /// Attaches optional tessellation and/or conservative rasterization extensions to `pso_id`.
+    /// If `pso_id` was already compiled, its cached pipeline variants are invalidated safely.
+    pub fn set_graphics_pso_ext(&mut self, pso_id: u64, ext: D3d12ExecGraphicsPsoExt) {
+        self.invalidate_graphics_pso(pso_id);
+        self.gfx_pso_ext.insert(pso_id, ext);
+    }
+
+    /// Registers hull (TCS) and domain (TES) SPIR-V 1.5 shader stages and optional explicit
+    /// `patch_control_points` (`1..=32`, or `0` to infer from `SetTopology`) for `pso_id`.
+    pub fn set_graphics_pso_tessellation(
+        &mut self,
+        pso_id: u64,
+        hull_spirv: Vec<u32>,
+        domain_spirv: Vec<u32>,
+        patch_control_points: u32,
+    ) {
+        let mut ext = self.gfx_pso_ext.remove(&pso_id).unwrap_or_default();
+        ext.hull_spirv = Some(hull_spirv);
+        ext.domain_spirv = Some(domain_spirv);
+        ext.patch_control_points = patch_control_points;
+        self.set_graphics_pso_ext(pso_id, ext);
+    }
+
+    /// Configures `D3D12_CONSERVATIVE_RASTERIZATION_MODE` (`Off` / `On`) for `pso_id`.
+    pub fn set_graphics_pso_conservative_raster(
+        &mut self,
+        pso_id: u64,
+        mode: D3d12ExecConservativeRasterMode,
+    ) {
+        let mut ext = self.gfx_pso_ext.remove(&pso_id).unwrap_or_default();
+        ext.conservative_raster = mode;
+        self.set_graphics_pso_ext(pso_id, ext);
     }
 
     /// Executes an entire batch of lowered D3D12 COM commands synchronously on the DIRECT queue.
@@ -1112,6 +1193,12 @@ impl Drop for D3d12VkExecutor {
             for pso in self.gfx_pso_data.values() {
                 if let Some(vs) = pso.vs_mod {
                     (dfns.destroy_shader_module)(dev, vs, ptr::null());
+                }
+                if let Some(hs) = pso.hs_mod {
+                    (dfns.destroy_shader_module)(dev, hs, ptr::null());
+                }
+                if let Some(ds) = pso.ds_mod {
+                    (dfns.destroy_shader_module)(dev, ds, ptr::null());
                 }
                 if let Some(gs) = pso.gs_mod {
                     (dfns.destroy_shader_module)(dev, gs, ptr::null());
@@ -4388,6 +4475,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                         sample_count: 1,
                     },
                     &pso_spec,
+                    &D3d12ExecGraphicsPsoExt::default(),
                 );
                 if exec.prewarmer.try_get(pkey).is_some() {
                     break;

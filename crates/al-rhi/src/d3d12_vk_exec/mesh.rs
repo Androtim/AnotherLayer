@@ -741,6 +741,8 @@ mod tests {
         let (task_mesh_ps, is_mesh_tm) = build_graphics_pipeline_stages(
             entry,
             Some(1),
+            None,
+            None,
             Some(2),
             Some(3),
             Some(4),
@@ -760,16 +762,34 @@ mod tests {
         let modules_tm: Vec<VkShaderModule> = task_mesh_ps.iter().map(|s| s.module).collect();
         assert_eq!(modules_tm, vec![3, 4, 5]);
 
-        let (mesh_only_ps, is_mesh_m) =
-            build_graphics_pipeline_stages(entry, None, None, None, Some(4), Some(5), ptr::null());
+        let (mesh_only_ps, is_mesh_m) = build_graphics_pipeline_stages(
+            entry,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(4),
+            Some(5),
+            ptr::null(),
+        );
         assert!(is_mesh_m);
         assert_eq!(
             mesh_only_ps.iter().map(|s| s.stage).collect::<Vec<_>>(),
             vec![VK_SHADER_STAGE_MESH_BIT_EXT, VK_SHADER_STAGE_FRAGMENT_BIT]
         );
 
-        let (vs_ps, is_mesh_vs) =
-            build_graphics_pipeline_stages(entry, Some(1), None, None, None, Some(5), ptr::null());
+        let (vs_ps, is_mesh_vs) = build_graphics_pipeline_stages(
+            entry,
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(5),
+            ptr::null(),
+        );
         assert!(!is_mesh_vs);
         assert_eq!(
             vs_ps.iter().map(|s| s.stage).collect::<Vec<_>>(),
@@ -777,6 +797,34 @@ mod tests {
                 crate::vulkan::VK_SHADER_STAGE_VERTEX_BIT,
                 VK_SHADER_STAGE_FRAGMENT_BIT,
             ]
+        );
+
+        // Verify VS + TCS (HS) + TES (DS) + GS + PS ordering.
+        let (tess_ps, is_mesh_tess) = build_graphics_pipeline_stages(
+            entry,
+            Some(1),
+            Some(6),
+            Some(7),
+            Some(2),
+            None,
+            None,
+            Some(5),
+            ptr::null(),
+        );
+        assert!(!is_mesh_tess);
+        assert_eq!(
+            tess_ps.iter().map(|s| s.stage).collect::<Vec<_>>(),
+            vec![
+                crate::vulkan::VK_SHADER_STAGE_VERTEX_BIT,
+                crate::vulkan::VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                crate::vulkan::VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                crate::d3d12_vk_exec::ffi::VK_SHADER_STAGE_GEOMETRY_BIT,
+                VK_SHADER_STAGE_FRAGMENT_BIT,
+            ]
+        );
+        assert_eq!(
+            tess_ps.iter().map(|s| s.module).collect::<Vec<_>>(),
+            vec![1, 6, 7, 2, 5]
         );
     }
 
@@ -895,12 +943,35 @@ mod tests {
         let mut with_gs = base_spec.clone();
         with_gs.gs_spirv = Some(vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0]);
 
-        let p_base = gfx_pipeline_prewarm_key(&key_1x, &base_spec);
-        assert_eq!(p_base, gfx_pipeline_prewarm_key(&key_1x, &base_spec));
-        assert_ne!(p_base, gfx_pipeline_prewarm_key(&key_4x, &base_spec));
-        assert_ne!(p_base, gfx_pipeline_prewarm_key(&key_1x, &no_task));
-        assert_ne!(p_base, gfx_pipeline_prewarm_key(&key_1x, &diff_ms));
-        assert_ne!(p_base, gfx_pipeline_prewarm_key(&key_1x, &with_gs));
+        let no_ext = crate::d3d12_vk_exec::D3d12ExecGraphicsPsoExt::default();
+        let with_tess_ext = no_ext.clone().with_tessellation(
+            vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0],
+            vec![0x0723_0203u32, 0x0001_0500, 0, 2, 0],
+            3,
+        );
+        let with_cons_ext = no_ext
+            .clone()
+            .with_conservative_raster(crate::d3d12_vk_exec::D3d12ExecConservativeRasterMode::On);
+        let p_base = gfx_pipeline_prewarm_key(&key_1x, &base_spec, &no_ext);
+        assert_eq!(
+            p_base,
+            gfx_pipeline_prewarm_key(&key_1x, &base_spec, &no_ext)
+        );
+        assert_ne!(
+            p_base,
+            gfx_pipeline_prewarm_key(&key_4x, &base_spec, &no_ext)
+        );
+        assert_ne!(p_base, gfx_pipeline_prewarm_key(&key_1x, &no_task, &no_ext));
+        assert_ne!(p_base, gfx_pipeline_prewarm_key(&key_1x, &diff_ms, &no_ext));
+        assert_ne!(p_base, gfx_pipeline_prewarm_key(&key_1x, &with_gs, &no_ext));
+        assert_ne!(
+            p_base,
+            gfx_pipeline_prewarm_key(&key_1x, &base_spec, &with_tess_ext)
+        );
+        assert_ne!(
+            p_base,
+            gfx_pipeline_prewarm_key(&key_1x, &base_spec, &with_cons_ext)
+        );
 
         // ALPC cache key round-trip.
         let dev_key = PipelineCacheDeviceKey {

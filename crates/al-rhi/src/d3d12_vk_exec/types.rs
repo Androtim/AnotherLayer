@@ -479,6 +479,62 @@ pub const PS_SPIRV_BINDING_OFFSET: u32 = 100;
 pub const GS_SPIRV_BINDING_OFFSET: u32 = 200;
 /// Offset applied to amplification/task-shader SPIR-V Set 0 bindings (`300..399`).
 pub const AS_SPIRV_BINDING_OFFSET: u32 = 300;
+/// Offset applied to hull/tessellation-control-shader SPIR-V Set 0 bindings (`400..499`).
+pub const HS_SPIRV_BINDING_OFFSET: u32 = 400;
+/// Offset applied to domain/tessellation-evaluation-shader SPIR-V Set 0 bindings (`500..599`).
+pub const DS_SPIRV_BINDING_OFFSET: u32 = 500;
+
+/// Conservative rasterization mode lowered from `D3D12_CONSERVATIVE_RASTERIZATION_MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum D3d12ExecConservativeRasterMode {
+    #[default]
+    Off = 0,
+    On = 1,
+}
+
+impl D3d12ExecConservativeRasterMode {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::On,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Optional modern graphics PSO extensions (`VK_KHR` / core tessellation & conservative raster)
+/// attached to a `pso_id` on [`super::D3d12VkExecutor`] without altering the base
+/// [`D3d12ExecGraphicsPsoSpec`] ABI.
+#[derive(Debug, Clone, Default)]
+pub struct D3d12ExecGraphicsPsoExt {
+    pub hull_spirv: Option<Vec<u32>>,
+    pub domain_spirv: Option<Vec<u32>>,
+    /// Explicit patch control-point count (`1..=32`). `0` infers from the draw topology
+    /// (`D3D_PRIMITIVE_TOPOLOGY_*_CONTROL_POINT_PATCHLIST`, `33..=64`) or defaults to `3`.
+    pub patch_control_points: u32,
+    pub conservative_raster: D3d12ExecConservativeRasterMode,
+}
+
+impl D3d12ExecGraphicsPsoExt {
+    #[must_use]
+    pub fn with_tessellation(
+        mut self,
+        hull_spirv: Vec<u32>,
+        domain_spirv: Vec<u32>,
+        patch_control_points: u32,
+    ) -> Self {
+        self.hull_spirv = Some(hull_spirv);
+        self.domain_spirv = Some(domain_spirv);
+        self.patch_control_points = patch_control_points;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_conservative_raster(mut self, mode: D3d12ExecConservativeRasterMode) -> Self {
+        self.conservative_raster = mode;
+        self
+    }
+}
 
 pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32 {
     match kind {

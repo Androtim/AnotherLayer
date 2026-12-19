@@ -8,16 +8,17 @@ use super::descriptors::{
 use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk, d3d12_cmp_to_vk, d3d12_stencil_op_to_vk,
     d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_image_format, dxgi_to_vk_vertex_format,
-    vk_format_has_stencil, VkComputePipelineCreateInfo, VkDescriptorSetLayout, VkPipelineCache,
-    VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE,
-    VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE,
-    VK_SHADER_STAGE_ALL_GRAPHICS, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+    resolve_tessellation_patch_control_points, vk_format_has_stencil, VkComputePipelineCreateInfo,
+    VkDescriptorSetLayout, VkPipelineCache, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT,
+    VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE, VK_FRONT_FACE_COUNTER_CLOCKWISE,
+    VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE, VK_SHADER_STAGE_ALL_GRAPHICS,
+    VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
     VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 };
 use super::mesh;
 use super::types::{
-    D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement,
-    D3d12ExecStencilOpDesc,
+    D3d12ExecComputePsoSpec, D3d12ExecConservativeRasterMode, D3d12ExecGraphicsPsoExt,
+    D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement, D3d12ExecStencilOpDesc,
 };
 use super::D3d12VkExecutor;
 use crate::pso_prewarm::{PipelineKey, PrewarmPriority, PsoCompiler};
@@ -26,24 +27,29 @@ use crate::vulkan::{
     VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
     VkPipelineDepthStencilStateCreateInfo, VkPipelineDynamicStateCreateInfo,
     VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout, VkPipelineMultisampleStateCreateInfo,
-    VkPipelineRasterizationStateCreateInfo, VkPipelineRenderingCreateInfo,
-    VkPipelineShaderStageCreateInfo, VkPipelineVertexInputStateCreateInfo,
+    VkPipelineRasterizationConservativeStateCreateInfoEXT, VkPipelineRasterizationStateCreateInfo,
+    VkPipelineRenderingCreateInfo, VkPipelineShaderStageCreateInfo,
+    VkPipelineTessellationStateCreateInfo, VkPipelineVertexInputStateCreateInfo,
     VkPipelineViewportStateCreateInfo, VkShaderModule, VkShaderModuleCreateInfo,
     VkSpecializationInfo, VkSpecializationMapEntry, VkStencilOpState,
     VkVertexInputAttributeDescription, VkVertexInputBindingDescription,
-    VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
-    VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, VK_DYNAMIC_STATE_SCISSOR,
-    VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT, VK_NULL_HANDLE,
-    VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT,
+    VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+    VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
+    VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT,
+    VK_NULL_HANDLE, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, VK_SAMPLE_COUNT_1_BIT,
+    VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_VERTEX_BIT,
     VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
     VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS, VK_VERTEX_INPUT_RATE_INSTANCE,
@@ -73,8 +79,11 @@ pub(super) struct CachedComputePipe {
 
 pub(super) struct CachedGraphicsPsoData {
     pub spec: D3d12ExecGraphicsPsoSpec,
+    pub ext: D3d12ExecGraphicsPsoExt,
     pub layout: CompiledPsoSetLayout,
     pub vs_mod: Option<VkShaderModule>,
+    pub hs_mod: Option<VkShaderModule>,
+    pub ds_mod: Option<VkShaderModule>,
     pub gs_mod: Option<VkShaderModule>,
     pub as_mod: Option<VkShaderModule>,
     pub ms_mod: Option<VkShaderModule>,
@@ -92,8 +101,11 @@ pub(super) type ResolvedGfxPipeline = (
 #[derive(Clone)]
 pub(super) struct ExecGfxPrewarmDesc {
     pub spec: D3d12ExecGraphicsPsoSpec,
+    pub ext: D3d12ExecGraphicsPsoExt,
     pub pipe_layout: VkPipelineLayout,
     pub vs_mod: Option<VkShaderModule>,
+    pub hs_mod: Option<VkShaderModule>,
+    pub ds_mod: Option<VkShaderModule>,
     pub gs_mod: Option<VkShaderModule>,
     pub as_mod: Option<VkShaderModule>,
     pub ms_mod: Option<VkShaderModule>,
@@ -116,6 +128,8 @@ pub(super) struct ExecGfxPsoCompiler {
     pub pipeline_cache: VkPipelineCache,
     pub depth_bounds_supported: bool,
     pub fragment_shading_rate_supported: bool,
+    pub max_tessellation_patch_size: u32,
+    pub conservative_raster_supported: bool,
 }
 
 // SAFETY: `VkDevice`, `VkPipelineCache`, and `create_graphics_pipelines` remain live until after
@@ -135,9 +149,14 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.pipeline_cache,
             self.depth_bounds_supported,
             self.fragment_shading_rate_supported,
+            self.max_tessellation_patch_size,
+            self.conservative_raster_supported,
             &desc.spec,
+            &desc.ext,
             desc.pipe_layout,
             desc.vs_mod,
+            desc.hs_mod,
+            desc.ds_mod,
             desc.gs_mod,
             desc.as_mod,
             desc.ms_mod,
@@ -246,11 +265,15 @@ impl MsaaSpecConstant {
 }
 
 /// Constructs `VkPipelineShaderStageCreateInfo` entries for either Mesh (`[Task] + Mesh + [Frag]`)
-/// or traditional (`Vert + [Geom] + [Frag]`) graphics pipelines. Returns `(stages, is_mesh)`.
+/// or traditional (`Vert + [Hull + Domain] + [Geom] + [Frag]`) graphics pipelines.
+/// Returns `(stages, is_mesh)`.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(super) fn build_graphics_pipeline_stages(
     entry: &[u8],
     vs_mod: Option<VkShaderModule>,
+    hs_mod: Option<VkShaderModule>,
+    ds_mod: Option<VkShaderModule>,
     gs_mod: Option<VkShaderModule>,
     as_mod: Option<VkShaderModule>,
     ms_mod: Option<VkShaderModule>,
@@ -258,7 +281,7 @@ pub(super) fn build_graphics_pipeline_stages(
     ps_spec_info: *const c_void,
 ) -> (Vec<VkPipelineShaderStageCreateInfo>, bool) {
     let is_mesh = ms_mod.is_some();
-    let mut stages = Vec::with_capacity(4);
+    let mut stages = Vec::with_capacity(5);
     if let Some(ms) = ms_mod {
         mesh::append_mesh_shader_stages(&mut stages, entry, as_mod, ms);
     } else {
@@ -269,6 +292,28 @@ pub(super) fn build_graphics_pipeline_stages(
                 flags: 0,
                 stage: VK_SHADER_STAGE_VERTEX_BIT,
                 module: vs,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            });
+        }
+        if let Some(hs) = hs_mod {
+            stages.push(VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                module: hs,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            });
+        }
+        if let Some(ds) = ds_mod {
+            stages.push(VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                module: ds,
                 p_name: entry.as_ptr(),
                 p_specialization_info: ptr::null(),
             });
@@ -302,9 +347,10 @@ pub(super) fn build_graphics_pipeline_stages(
 pub(super) fn gfx_pipeline_prewarm_key(
     key: &GfxPipelineKey,
     spec: &D3d12ExecGraphicsPsoSpec,
+    ext: &D3d12ExecGraphicsPsoExt,
 ) -> PipelineKey {
     let mut data = Vec::with_capacity(64 + key.strides.len() * 8 + key.rt_formats.len() * 4);
-    data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V1");
+    data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V2");
     data.extend_from_slice(&key.pso_id.to_le_bytes());
     data.extend_from_slice(&(key.strides.len() as u32).to_le_bytes());
     for &(slot, stride) in &key.strides {
@@ -322,6 +368,22 @@ pub(super) fn gfx_pipeline_prewarm_key(
     for &w in spec.vs_spirv.iter().take(16) {
         data.extend_from_slice(&w.to_le_bytes());
     }
+    if let Some(hs) = &ext.hull_spirv {
+        data.extend_from_slice(b"HS");
+        data.extend_from_slice(&(hs.len() as u32).to_le_bytes());
+        for &w in hs.iter().take(16) {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    if let Some(ds) = &ext.domain_spirv {
+        data.extend_from_slice(b"DS");
+        data.extend_from_slice(&(ds.len() as u32).to_le_bytes());
+        for &w in ds.iter().take(16) {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    data.extend_from_slice(&ext.patch_control_points.to_le_bytes());
+    data.extend_from_slice(&(ext.conservative_raster as u32).to_le_bytes());
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
@@ -362,9 +424,14 @@ fn compile_graphics_pipeline_raw(
     pipeline_cache: VkPipelineCache,
     depth_bounds_supported: bool,
     fragment_shading_rate_supported: bool,
+    max_tessellation_patch_size: u32,
+    conservative_raster_supported: bool,
     spec: &D3d12ExecGraphicsPsoSpec,
+    ext: &D3d12ExecGraphicsPsoExt,
     pipe_layout: VkPipelineLayout,
     vs_mod: Option<VkShaderModule>,
+    hs_mod: Option<VkShaderModule>,
+    ds_mod: Option<VkShaderModule>,
     gs_mod: Option<VkShaderModule>,
     as_mod: Option<VkShaderModule>,
     ms_mod: Option<VkShaderModule>,
@@ -382,8 +449,18 @@ fn compile_graphics_pipeline_raw(
         (info as *const VkSpecializationInfo).cast::<c_void>()
     });
     let entry = b"main\0";
-    let (stages, is_mesh) =
-        build_graphics_pipeline_stages(entry, vs_mod, gs_mod, as_mod, ms_mod, ps_mod, ps_spec_ptr);
+    let (stages, is_mesh) = build_graphics_pipeline_stages(
+        entry,
+        vs_mod,
+        hs_mod,
+        ds_mod,
+        gs_mod,
+        as_mod,
+        ms_mod,
+        ps_mod,
+        ps_spec_ptr,
+    );
+    let has_tess = !is_mesh && (hs_mod.is_some() || ds_mod.is_some());
 
     let (binding_descs, attr_descs) =
         build_vertex_input_descs(&spec.input_elements, &spec.vs_inputs, vb_strides);
@@ -409,9 +486,23 @@ fn compile_graphics_pipeline_raw(
         s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL,
         p_next: ptr::null(),
         flags: 0,
-        topology: d3d12_topology_to_vk(d3d_topology),
+        topology: if has_tess {
+            VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
+        } else {
+            d3d12_topology_to_vk(d3d_topology)
+        },
         primitive_restart_enable: 0,
     };
+    let tess_ci = has_tess.then(|| VkPipelineTessellationStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        patch_control_points: resolve_tessellation_patch_control_points(
+            ext.patch_control_points,
+            d3d_topology,
+            max_tessellation_patch_size,
+        ),
+    });
     let vp = VkPipelineViewportStateCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
         p_next: ptr::null(),
@@ -421,9 +512,20 @@ fn compile_graphics_pipeline_raw(
         scissor_count: 1,
         p_scissors: ptr::null(),
     };
+    let cons_ci = (conservative_raster_supported
+        && ext.conservative_raster == D3d12ExecConservativeRasterMode::On)
+        .then_some(VkPipelineRasterizationConservativeStateCreateInfoEXT {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+            p_next: ptr::null(),
+            flags: 0,
+            conservative_rasterization_mode: VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
+            extra_primitive_overestimation_size: 0.0,
+        });
     let rs = VkPipelineRasterizationStateCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
-        p_next: ptr::null(),
+        p_next: cons_ci.as_ref().map_or(ptr::null(), |c| {
+            (c as *const VkPipelineRasterizationConservativeStateCreateInfoEXT).cast::<c_void>()
+        }),
         flags: 0,
         depth_clamp_enable: u32::from(spec.depth_clamp_enable),
         rasterizer_discard_enable: 0,
@@ -555,7 +657,9 @@ fn compile_graphics_pipeline_raw(
         p_stages: stages.as_ptr(),
         p_vertex_input_state: if is_mesh { ptr::null() } else { &vi },
         p_input_assembly_state: if is_mesh { ptr::null() } else { &ia },
-        p_tessellation_state: ptr::null(),
+        p_tessellation_state: tess_ci.as_ref().map_or(ptr::null(), |t| {
+            (t as *const VkPipelineTessellationStateCreateInfo).cast::<c_void>()
+        }),
         p_viewport_state: &vp,
         p_rasterization_state: &rs,
         p_multisample_state: &ms,
@@ -793,6 +897,7 @@ impl D3d12VkExecutor {
         if self.gfx_pso_data.contains_key(&spec.id) {
             return Ok(());
         }
+        let ext = self.gfx_pso_ext.get(&spec.id).cloned().unwrap_or_default();
         if spec.as_spirv.is_some() && spec.ms_spirv.is_none() {
             return Err(AlError::invalid_input(
                 "rhi::d3d12_vk_exec",
@@ -802,10 +907,46 @@ impl D3d12VkExecutor {
                 ),
             ));
         }
+        let has_hs = ext.hull_spirv.is_some();
+        let has_ds = ext.domain_spirv.is_some();
+        if has_hs != has_ds {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "PSO {} must provide both hull (TCS) and domain (TES) shaders for tessellation",
+                    spec.id
+                ),
+            ));
+        }
+        if (has_hs || has_ds) && spec.ms_spirv.is_some() {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "PSO {} cannot combine tessellation shaders with mesh shaders",
+                    spec.id
+                ),
+            ));
+        }
+        if (has_hs || has_ds) && !self.vk_dev.supports_tessellation_shader() {
+            return Err(AlError::new(
+                ErrorKind::Unsupported,
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "PSO {} requires tessellationShader, which is unavailable on this Vulkan device",
+                    spec.id
+                ),
+            ));
+        }
         if let Some(ms_words) = &spec.ms_spirv {
             validate_spirv_declared_bindings("ms", spec.id, ms_words, &spec.bindings)?;
         } else {
             validate_spirv_declared_bindings("vs", spec.id, &spec.vs_spirv, &spec.bindings)?;
+        }
+        if let Some(hs_words) = &ext.hull_spirv {
+            validate_spirv_declared_bindings("hs", spec.id, hs_words, &spec.bindings)?;
+        }
+        if let Some(ds_words) = &ext.domain_spirv {
+            validate_spirv_declared_bindings("ds", spec.id, ds_words, &spec.bindings)?;
         }
         if let Some(as_words) = &spec.as_spirv {
             validate_spirv_declared_bindings("as", spec.id, as_words, &spec.bindings)?;
@@ -832,6 +973,12 @@ impl D3d12VkExecutor {
         } else {
             extract_storage_image_kinds_into(&spec.vs_spirv, &mut storage_kinds);
         }
+        if let Some(hs_words) = &ext.hull_spirv {
+            extract_storage_image_kinds_into(hs_words, &mut storage_kinds);
+        }
+        if let Some(ds_words) = &ext.domain_spirv {
+            extract_storage_image_kinds_into(ds_words, &mut storage_kinds);
+        }
         if let Some(as_words) = &spec.as_spirv {
             extract_storage_image_kinds_into(as_words, &mut storage_kinds);
         }
@@ -842,74 +989,99 @@ impl D3d12VkExecutor {
             extract_storage_image_kinds_into(ps_words, &mut storage_kinds);
         }
         layout.storage_image_kinds = Arc::new(storage_kinds);
-        let (vs_mod, gs_mod, as_mod, ms_mod) = if let Some(ms_words) = &spec.ms_spirv {
-            match mesh::create_mesh_modules(self, spec, ms_words, &layout) {
-                Ok((as_m, ms_m)) => (None, None, as_m, Some(ms_m)),
-                Err(err) => {
-                    unsafe {
-                        (self.vk_dev.device_fns().destroy_pipeline_layout)(
-                            self.vk_dev.vk_device(),
-                            layout.pipe_layout,
-                            ptr::null(),
-                        );
-                        (self.fns.destroy_descriptor_set_layout)(
-                            self.vk_dev.vk_device(),
-                            layout.set_layout,
-                            ptr::null(),
-                        );
+        let (vs_mod, hs_mod, ds_mod, gs_mod, as_mod, ms_mod) =
+            if let Some(ms_words) = &spec.ms_spirv {
+                match mesh::create_mesh_modules(self, spec, ms_words, &layout) {
+                    Ok((as_m, ms_m)) => (None, None, None, None, as_m, Some(ms_m)),
+                    Err(err) => {
+                        unsafe {
+                            (self.vk_dev.device_fns().destroy_pipeline_layout)(
+                                self.vk_dev.vk_device(),
+                                layout.pipe_layout,
+                                ptr::null(),
+                            );
+                            (self.fns.destroy_descriptor_set_layout)(
+                                self.vk_dev.vk_device(),
+                                layout.set_layout,
+                                ptr::null(),
+                            );
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
-            }
-        } else {
-            let vs_words = layout.remap_spirv(&spec.vs_spirv);
-            let vs = match self.create_shader_module(&vs_words) {
-                Ok(m) => m,
-                Err(err) => {
-                    unsafe {
-                        (self.vk_dev.device_fns().destroy_pipeline_layout)(
-                            self.vk_dev.vk_device(),
-                            layout.pipe_layout,
-                            ptr::null(),
-                        );
-                        (self.fns.destroy_descriptor_set_layout)(
-                            self.vk_dev.vk_device(),
-                            layout.set_layout,
-                            ptr::null(),
-                        );
+            } else {
+                let mut created_mods: Vec<VkShaderModule> = Vec::with_capacity(4);
+                let cleanup_fail =
+                    |this: &Self, mods: Vec<VkShaderModule>, lay: &CompiledPsoSetLayout| unsafe {
+                        let dfns = this.vk_dev.device_fns();
+                        let dev = this.vk_dev.vk_device();
+                        for m in mods {
+                            (dfns.destroy_shader_module)(dev, m, ptr::null());
+                        }
+                        (dfns.destroy_pipeline_layout)(dev, lay.pipe_layout, ptr::null());
+                        (this.fns.destroy_descriptor_set_layout)(dev, lay.set_layout, ptr::null());
+                    };
+                let vs_words = layout.remap_spirv(&spec.vs_spirv);
+                let vs = match self.create_shader_module(&vs_words) {
+                    Ok(m) => {
+                        created_mods.push(m);
+                        m
                     }
-                    return Err(err);
-                }
-            };
-            let gs = match &spec.gs_spirv {
-                Some(words) => {
-                    let gs_words = layout.remap_spirv(words);
-                    match self.create_shader_module(&gs_words) {
-                        Ok(m) => Some(m),
-                        Err(err) => {
-                            unsafe {
-                                let dfns = self.vk_dev.device_fns();
-                                let dev = self.vk_dev.vk_device();
-                                (dfns.destroy_shader_module)(dev, vs, ptr::null());
-                                (dfns.destroy_pipeline_layout)(
-                                    dev,
-                                    layout.pipe_layout,
-                                    ptr::null(),
-                                );
-                                (self.fns.destroy_descriptor_set_layout)(
-                                    dev,
-                                    layout.set_layout,
-                                    ptr::null(),
-                                );
+                    Err(err) => {
+                        cleanup_fail(self, created_mods, &layout);
+                        return Err(err);
+                    }
+                };
+                let hs = match &ext.hull_spirv {
+                    Some(words) => {
+                        let hs_words = layout.remap_spirv(words);
+                        match self.create_shader_module(&hs_words) {
+                            Ok(m) => {
+                                created_mods.push(m);
+                                Some(m)
                             }
-                            return Err(err);
+                            Err(err) => {
+                                cleanup_fail(self, created_mods, &layout);
+                                return Err(err);
+                            }
                         }
                     }
-                }
-                None => None,
+                    None => None,
+                };
+                let ds = match &ext.domain_spirv {
+                    Some(words) => {
+                        let ds_words = layout.remap_spirv(words);
+                        match self.create_shader_module(&ds_words) {
+                            Ok(m) => {
+                                created_mods.push(m);
+                                Some(m)
+                            }
+                            Err(err) => {
+                                cleanup_fail(self, created_mods, &layout);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let gs = match &spec.gs_spirv {
+                    Some(words) => {
+                        let gs_words = layout.remap_spirv(words);
+                        match self.create_shader_module(&gs_words) {
+                            Ok(m) => {
+                                created_mods.push(m);
+                                Some(m)
+                            }
+                            Err(err) => {
+                                cleanup_fail(self, created_mods, &layout);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                (Some(vs), hs, ds, gs, None, None)
             };
-            (Some(vs), gs, None, None)
-        };
         let ps_mod = match &spec.ps_spirv {
             Some(words) => {
                 let ps_words = layout.remap_spirv(words);
@@ -919,7 +1091,10 @@ impl D3d12VkExecutor {
                         unsafe {
                             let dfns = self.vk_dev.device_fns();
                             let dev = self.vk_dev.vk_device();
-                            for m in [vs_mod, gs_mod, as_mod, ms_mod].into_iter().flatten() {
+                            for m in [vs_mod, hs_mod, ds_mod, gs_mod, as_mod, ms_mod]
+                                .into_iter()
+                                .flatten()
+                            {
                                 (dfns.destroy_shader_module)(dev, m, ptr::null());
                             }
                             (dfns.destroy_pipeline_layout)(dev, layout.pipe_layout, ptr::null());
@@ -937,8 +1112,11 @@ impl D3d12VkExecutor {
         };
         let pso_data = CachedGraphicsPsoData {
             spec: spec.clone(),
+            ext: ext.clone(),
             layout,
             vs_mod,
+            hs_mod,
+            ds_mod,
             gs_mod,
             as_mod,
             ms_mod,
@@ -970,17 +1148,30 @@ impl D3d12VkExecutor {
             let gkey = GfxPipelineKey {
                 pso_id: spec.id,
                 strides: Vec::new(),
-                topology: if spec.ms_spirv.is_some() { 0 } else { 4 },
+                topology: if spec.ms_spirv.is_some() {
+                    0
+                } else if pso_data.hs_mod.is_some() || pso_data.ds_mod.is_some() {
+                    32 + resolve_tessellation_patch_control_points(
+                        ext.patch_control_points,
+                        0,
+                        self.vk_dev.max_tessellation_patch_size(),
+                    )
+                } else {
+                    4
+                },
                 rt_formats: rt_formats.clone(),
                 depth_format,
                 sample_count: eff_samples,
             };
-            let pkey = gfx_pipeline_prewarm_key(&gkey, spec);
+            let pkey = gfx_pipeline_prewarm_key(&gkey, spec, &ext);
             if self.prewarm_submitted.insert(pkey) {
                 let desc = ExecGfxPrewarmDesc {
                     spec: spec.clone(),
+                    ext: ext.clone(),
                     pipe_layout: pso_data.layout.pipe_layout,
                     vs_mod: pso_data.vs_mod,
+                    hs_mod: pso_data.hs_mod,
+                    ds_mod: pso_data.ds_mod,
                     gs_mod: pso_data.gs_mod,
                     as_mod: pso_data.as_mod,
                     ms_mod: pso_data.ms_mod,
@@ -1048,14 +1239,17 @@ impl D3d12VkExecutor {
         if self.gfx_pipelines.contains_key(&key) {
             return Ok(false);
         }
-        let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec);
+        let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec, &pso_data.ext);
         if !self.prewarm_submitted.insert(pkey) {
             return Ok(false);
         }
         let desc = ExecGfxPrewarmDesc {
             spec: pso_data.spec.clone(),
+            ext: pso_data.ext.clone(),
             pipe_layout: pso_data.layout.pipe_layout,
             vs_mod: pso_data.vs_mod,
+            hs_mod: pso_data.hs_mod,
+            ds_mod: pso_data.ds_mod,
             gs_mod: pso_data.gs_mod,
             as_mod: pso_data.as_mod,
             ms_mod: pso_data.ms_mod,
@@ -1126,7 +1320,7 @@ impl D3d12VkExecutor {
             vb_strides.insert(slot, stride);
         }
 
-        let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec);
+        let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec, &pso_data.ext);
         let pipeline = if self.prewarm_submitted.contains(&pkey) {
             let was_ready = matches!(self.prewarmer.try_get(pkey), Some(Ok(_)));
             match self.prewarmer.wait_urgent(pkey) {
@@ -1145,9 +1339,14 @@ impl D3d12VkExecutor {
                     self.pipeline_cache,
                     self.vk_dev.supports_depth_bounds(),
                     self.vk_dev.supports_fragment_shading_rate(),
+                    self.vk_dev.max_tessellation_patch_size(),
+                    self.vk_dev.supports_conservative_rasterization(),
                     &pso_data.spec,
+                    &pso_data.ext,
                     pipe_layout,
                     pso_data.vs_mod,
+                    pso_data.hs_mod,
+                    pso_data.ds_mod,
                     pso_data.gs_mod,
                     pso_data.as_mod,
                     pso_data.ms_mod,
@@ -1166,9 +1365,14 @@ impl D3d12VkExecutor {
                 self.pipeline_cache,
                 self.vk_dev.supports_depth_bounds(),
                 self.vk_dev.supports_fragment_shading_rate(),
+                self.vk_dev.max_tessellation_patch_size(),
+                self.vk_dev.supports_conservative_rasterization(),
                 &pso_data.spec,
+                &pso_data.ext,
                 pipe_layout,
                 pso_data.vs_mod,
+                pso_data.hs_mod,
+                pso_data.ds_mod,
                 pso_data.gs_mod,
                 pso_data.as_mod,
                 pso_data.ms_mod,

@@ -3922,58 +3922,31 @@ impl D3d12VkExecutor {
                         if let Some(set_fsr) = self.fns.cmd_set_fragment_shading_rate_khr {
                             if last_fsr != Some(cur_shading_rate) {
                                 last_fsr = Some(cur_shading_rate);
-                                let allow_add =
-                                    self.vk_dev.supports_additional_fragment_shading_rates();
-                                let extent =
-                                    match (cur_shading_rate.0, cur_shading_rate.1, allow_add) {
-                                        (1, 1, _) => VkExtent2D {
-                                            width: 1,
-                                            height: 1,
-                                        },
-                                        (1, 2, _) => VkExtent2D {
-                                            width: 1,
-                                            height: 2,
-                                        },
-                                        (2, 1, _) => VkExtent2D {
-                                            width: 2,
-                                            height: 1,
-                                        },
-                                        (2, 2, _) => VkExtent2D {
-                                            width: 2,
-                                            height: 2,
-                                        },
-                                        (2, 4, true) => VkExtent2D {
-                                            width: 2,
-                                            height: 4,
-                                        },
-                                        (4, 2, true) => VkExtent2D {
-                                            width: 4,
-                                            height: 2,
-                                        },
-                                        (4, 4, true) => VkExtent2D {
-                                            width: 4,
-                                            height: 4,
-                                        },
-                                        (4, _, false) | (_, 4, false) => VkExtent2D {
-                                            width: 2,
-                                            height: 2,
-                                        },
-                                        _ => VkExtent2D {
-                                            width: 1,
-                                            height: 1,
-                                        },
-                                    };
+                                let max_size =
+                                    self.vk_dev.adapter_info().fragment_shading_rate_max_size;
+                                let (w, h) = super::ffi::d3d12_shading_rate_to_vk_extent(
+                                    cur_shading_rate.0,
+                                    cur_shading_rate.1,
+                                    max_size,
+                                );
+                                let extent = VkExtent2D {
+                                    width: w,
+                                    height: h,
+                                };
+                                let non_trivial = self
+                                    .vk_dev
+                                    .supports_fragment_shading_rate_non_trivial_combiners();
                                 let combiners = [
-                                    if self.vk_dev.supports_fragment_shading_rate_primitive() {
-                                        cur_shading_rate.2[0].min(3)
-                                    } else {
-                                        0
-                                    },
-                                    if self.vk_dev.supports_fragment_shading_rate_attachment() {
-                                        cur_shading_rate.2[1].min(3)
-                                    } else {
-                                        0
-                                    },
+                                    super::ffi::d3d12_shading_rate_combiner_to_vk(
+                                        cur_shading_rate.2[0],
+                                        self.vk_dev.supports_fragment_shading_rate_primitive(),
+                                        non_trivial,
+                                    ),
+                                    super::ffi::d3d12_shading_rate_combiner_to_vk(
+                                        cur_shading_rate.2[1],
+                                        self.vk_dev.supports_fragment_shading_rate_attachment(),
+                                        non_trivial,
+                                    ),
                                 ];
                                 set_fsr(vk_cmd, &extent, combiners.as_ptr());
                             }

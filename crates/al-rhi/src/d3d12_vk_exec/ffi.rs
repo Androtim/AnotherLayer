@@ -6,7 +6,8 @@ use crate::vulkan::{
     VkExtent2D, VkFence, VkFlags, VkImage, VkImageSubresourceLayers, VkImageSubresourceRange,
     VkImageView, VkPipeline, VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkQueue, VkRect2D,
     VkResult, VkSemaphore, VulkanDevice, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 };
 use al_core::AlError;
 use std::ffi::c_void;
@@ -1060,7 +1061,124 @@ pub(super) fn d3d12_topology_to_vk(topo: u32) -> u32 {
         2 => VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
         3 => VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
         5 => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+        33..=64 => VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
         _ => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    }
+}
+
+/// Returns the patch control-point count (`1..=32`) for a D3D12
+/// `D3D_PRIMITIVE_TOPOLOGY_*_CONTROL_POINT_PATCHLIST` (`33..=64`) value.
+#[must_use]
+pub const fn d3d12_patch_topology_control_points(topo: u32) -> Option<u32> {
+    if topo >= 33 && topo <= 64 {
+        Some(topo - 32)
+    } else {
+        None
+    }
+}
+
+/// Resolves and clamps tessellation `patchControlPoints` into `1..=min(max_patch_size, 32)`.
+#[must_use]
+pub const fn resolve_tessellation_patch_control_points(
+    explicit_cp: u32,
+    d3d_topology: u32,
+    max_patch_size: u32,
+) -> u32 {
+    let raw = if let Some(from_topo) = d3d12_patch_topology_control_points(d3d_topology) {
+        from_topo
+    } else if explicit_cp > 0 {
+        explicit_cp
+    } else {
+        3
+    };
+    let cap = if max_patch_size == 0 {
+        1
+    } else if max_patch_size > 32 {
+        32
+    } else {
+        max_patch_size
+    };
+    if raw < 1 {
+        1
+    } else if raw > cap {
+        cap
+    } else {
+        raw
+    }
+}
+
+/// Decodes a raw `D3D12_SHADING_RATE` enum value (`1X1=0x0`, `1X2=0x1`, `2X1=0x4`, `2X2=0x5`,
+/// `2X4=0x6`, `4X2=0x9`, `4X4=0xA`) into `(width, height)`.
+#[must_use]
+pub const fn d3d12_shading_rate_enum_to_size(rate: u32) -> (u32, u32) {
+    match rate {
+        0x0 => (1, 1),
+        0x1 => (1, 2),
+        0x4 => (2, 1),
+        0x5 => (2, 2),
+        0x6 => (2, 4),
+        0x9 => (4, 2),
+        0xA => (4, 4),
+        _ => (1, 1),
+    }
+}
+
+/// Translates a D3D12 variable fragment shading rate `(width, height)` into a valid Vulkan
+/// `VkExtent2D` `(w, h)` clamped to the physical device's `max_fragment_size`.
+#[must_use]
+pub const fn d3d12_shading_rate_to_vk_extent(
+    width: u32,
+    height: u32,
+    max_size: [u32; 2],
+) -> (u32, u32) {
+    let max_w = max_size[0];
+    let max_h = max_size[1];
+    let can_4x4 = max_w >= 4 && max_h >= 4;
+    let can_4x2 = max_w >= 4 && max_h >= 2;
+    let can_2x4 = max_w >= 2 && max_h >= 4;
+    let can_2x2 = max_w >= 2 && max_h >= 2;
+    let can_2x1 = max_w >= 2 && max_h >= 1;
+    let can_1x2 = max_w >= 1 && max_h >= 2;
+    match (width, height) {
+        (1, 1) => (1, 1),
+        (1, 2) if can_1x2 => (1, 2),
+        (2, 1) if can_2x1 => (2, 1),
+        (2, 2) if can_2x2 => (2, 2),
+        (2, 4) if can_2x4 => (2, 4),
+        (2, 4) if can_2x2 => (2, 2),
+        (4, 2) if can_4x2 => (4, 2),
+        (4, 2) if can_2x2 => (2, 2),
+        (4, 4) if can_4x4 => (4, 4),
+        (4, 4) if can_4x2 => (4, 2),
+        (4, 4) if can_2x4 => (2, 4),
+        (4, 4) if can_2x2 => (2, 2),
+        (4, _) if can_2x1 => (2, 1),
+        (_, 4) if can_1x2 => (1, 2),
+        (2, _) if can_2x1 => (2, 1),
+        (_, 2) if can_1x2 => (1, 2),
+        _ => (1, 1),
+    }
+}
+
+/// Translates a `D3D12_SHADING_RATE_COMBINER` (`0=PASSTHROUGH`, `1=OVERRIDE`, `2=MIN`, `3=MAX`,
+/// `4=SUM`) into a `VkFragmentShadingRateCombinerOpKHR` (`0=KEEP`, `1=REPLACE`, `2=MIN`, `3=MAX`,
+/// `4=MUL`), honoring device feature gating (`VUID-vkCmdSetFragmentShadingRateKHR-combinerOps-*`).
+#[must_use]
+pub const fn d3d12_shading_rate_combiner_to_vk(
+    combiner: u32,
+    stage_supported: bool,
+    non_trivial_supported: bool,
+) -> u32 {
+    if !stage_supported {
+        return 0; // VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+    }
+    match combiner {
+        0 => 0,                          // PASSTHROUGH -> KEEP
+        1 => 1,                          // OVERRIDE -> REPLACE
+        2 if non_trivial_supported => 2, // MIN -> MIN
+        3 if non_trivial_supported => 3, // MAX -> MAX
+        4 if non_trivial_supported => 4, // SUM -> MUL
+        _ => 0,                          // Fallback -> KEEP
     }
 }
 
@@ -1206,5 +1324,115 @@ mod tests {
         assert_eq!(vk_format_texel_bytes(104), 12); // R32G32B32_UINT
         assert_eq!(vk_format_texel_bytes(124), 2); // D16_UNORM
         assert_eq!(vk_format_texel_bytes(130), 8); // D32_SFLOAT_S8_UINT
+    }
+
+    #[test]
+    fn patchlist_topology_and_control_points_map_and_clamp() {
+        assert_eq!(d3d12_topology_to_vk(33), VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
+        assert_eq!(d3d12_topology_to_vk(35), VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
+        assert_eq!(d3d12_topology_to_vk(64), VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
+        assert_eq!(
+            d3d12_topology_to_vk(32),
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+        );
+        assert_eq!(
+            d3d12_topology_to_vk(65),
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+        );
+        for cp in 1..=32u32 {
+            assert_eq!(d3d12_patch_topology_control_points(32 + cp), Some(cp));
+            assert_eq!(
+                resolve_tessellation_patch_control_points(0, 32 + cp, 32),
+                cp
+            );
+        }
+        assert_eq!(d3d12_patch_topology_control_points(4), None);
+        assert_eq!(resolve_tessellation_patch_control_points(0, 4, 32), 3);
+        assert_eq!(resolve_tessellation_patch_control_points(4, 4, 32), 4);
+        assert_eq!(resolve_tessellation_patch_control_points(40, 4, 32), 32);
+        assert_eq!(resolve_tessellation_patch_control_points(16, 4, 8), 8);
+        assert_eq!(resolve_tessellation_patch_control_points(0, 64, 16), 16);
+        assert_eq!(resolve_tessellation_patch_control_points(3, 4, 0), 1);
+    }
+
+    #[test]
+    fn vrs_shading_rates_and_combiners_map_exactly_and_respect_limits() {
+        assert_eq!(d3d12_shading_rate_enum_to_size(0x0), (1, 1));
+        assert_eq!(d3d12_shading_rate_enum_to_size(0x1), (1, 2));
+        assert_eq!(d3d12_shading_rate_enum_to_size(0x4), (2, 1));
+        assert_eq!(d3d12_shading_rate_enum_to_size(0x5), (2, 2));
+        assert_eq!(d3d12_shading_rate_enum_to_size(0x6), (2, 4));
+        assert_eq!(d3d12_shading_rate_enum_to_size(0x9), (4, 2));
+        assert_eq!(d3d12_shading_rate_enum_to_size(0xA), (4, 4));
+        assert_eq!(d3d12_shading_rate_enum_to_size(0xFF), (1, 1));
+
+        for &(w, h) in &[(1, 1), (1, 2), (2, 1), (2, 2), (2, 4), (4, 2), (4, 4)] {
+            assert_eq!(d3d12_shading_rate_to_vk_extent(w, h, [4, 4]), (w, h));
+            assert_eq!(d3d12_shading_rate_to_vk_extent(w, h, [1, 1]), (1, 1));
+        }
+        assert_eq!(d3d12_shading_rate_to_vk_extent(2, 4, [2, 2]), (2, 2));
+        assert_eq!(d3d12_shading_rate_to_vk_extent(4, 2, [2, 2]), (2, 2));
+        assert_eq!(d3d12_shading_rate_to_vk_extent(4, 4, [2, 2]), (2, 2));
+        assert_eq!(d3d12_shading_rate_to_vk_extent(4, 4, [4, 2]), (4, 2));
+        assert_eq!(d3d12_shading_rate_to_vk_extent(2, 4, [4, 2]), (2, 2));
+        assert_eq!(d3d12_shading_rate_to_vk_extent(4, 4, [2, 4]), (2, 4));
+        assert_eq!(d3d12_shading_rate_to_vk_extent(4, 2, [2, 4]), (2, 2));
+
+        // PASSTHROUGH=0->KEEP(0), OVERRIDE=1->REPLACE(1), MIN=2->MIN(2), MAX=3->MAX(3), SUM=4->MUL(4)
+        for c in 0..=4u32 {
+            assert_eq!(d3d12_shading_rate_combiner_to_vk(c, true, true), c);
+            assert_eq!(d3d12_shading_rate_combiner_to_vk(c, false, true), 0);
+        }
+        assert_eq!(d3d12_shading_rate_combiner_to_vk(0, true, false), 0);
+        assert_eq!(d3d12_shading_rate_combiner_to_vk(1, true, false), 1);
+        assert_eq!(d3d12_shading_rate_combiner_to_vk(2, true, false), 0);
+        assert_eq!(d3d12_shading_rate_combiner_to_vk(3, true, false), 0);
+        assert_eq!(d3d12_shading_rate_combiner_to_vk(4, true, false), 0);
+        assert_eq!(d3d12_shading_rate_combiner_to_vk(99, true, true), 0);
+    }
+
+    #[test]
+    fn conservative_raster_and_tess_abi_layouts_match_vulkan_spec() {
+        use crate::vulkan::{
+            VkPhysicalDeviceConservativeRasterizationPropertiesEXT,
+            VkPipelineRasterizationConservativeStateCreateInfoEXT,
+            VkPipelineTessellationStateCreateInfo, VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT,
+            VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
+            VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
+            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT,
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+        };
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+            21
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT,
+            1_000_101_000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+            1_000_101_001
+        );
+        assert_eq!(VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT, 0);
+        assert_eq!(VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, 1);
+        assert_eq!(VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT, 2);
+        assert_eq!(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0x0000_0002);
+        assert_eq!(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, 0x0000_0004);
+        assert_eq!(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, 10);
+        assert_eq!(
+            std::mem::size_of::<VkPipelineTessellationStateCreateInfo>(),
+            24
+        );
+        assert_eq!(
+            std::mem::size_of::<VkPipelineRasterizationConservativeStateCreateInfoEXT>(),
+            32
+        );
+        assert_eq!(
+            std::mem::size_of::<VkPhysicalDeviceConservativeRasterizationPropertiesEXT>(),
+            56
+        );
     }
 }
