@@ -168,6 +168,9 @@ const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 // SPV_KHR_ray_tracing / SPV_KHR_ray_query opcodes
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 const OP_TRACE_RAY_KHR: u16 = 4445;
+const OP_EXECUTE_CALLABLE_KHR: u16 = 4446;
+const OP_IGNORE_INTERSECTION_KHR: u16 = 4448;
+const OP_TERMINATE_RAY_KHR: u16 = 4449;
 const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
 const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
@@ -199,8 +202,10 @@ const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_INT64: u32 = 11;
+const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
+const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
@@ -212,8 +217,10 @@ const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
 const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
+const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
@@ -2931,6 +2938,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_ray_query_type = false;
     let mut uses_ray_query_init = false;
     let mut uses_ray_query_runtime_op = false;
+    let mut uses_any_hit_terminator = false;
     let mut has_group_non_uniform_cap = false;
     let mut has_group_non_uniform_vote_cap = false;
     let mut has_group_non_uniform_arithmetic_cap = false;
@@ -3037,8 +3045,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             _ => {}
                         }
                     } else if cap == CAP_SHADER_NON_UNIFORM
+                        || cap == CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING
                         || cap == CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING
                         || cap == CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+                        || cap == CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING
                     {
                         if cap == CAP_SHADER_NON_UNIFORM {
                             has_non_uniform_cap = true;
@@ -3046,8 +3056,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         uses_non_uniform_descriptors = true;
                         uses_bindless_descriptors = true;
                     } else if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY
+                        || cap == CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING
                         || cap == CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING
                         || cap == CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING
+                        || cap == CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING
                     {
                         if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY {
                             has_runtime_desc_array_cap = true;
@@ -3265,6 +3277,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_TRACE_RAY_KHR | OP_REPORT_INTERSECTION_KHR => {
                 uses_ray_tracing = true;
+            }
+            OP_EXECUTE_CALLABLE_KHR => {
+                uses_ray_tracing = true;
+                if ops.len() != 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpExecuteCallableKHR requires 2 operands (got {})", ops.len()),
+                    ));
+                }
+            }
+            OP_IGNORE_INTERSECTION_KHR | OP_TERMINATE_RAY_KHR => {
+                uses_ray_tracing = true;
+                uses_any_hit_terminator = true;
+                if !ops.is_empty() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpIgnoreIntersectionKHR/OpTerminateRayKHR take 0 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
             }
             OP_GROUP_NON_UNIFORM_ELECT => {
                 uses_subgroup_ops = true;
@@ -3563,6 +3597,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_SWITCH
             | OP_KILL
             | OP_RETURN
+            | OP_IGNORE_INTERSECTION_KHR
+            | OP_TERMINATE_RAY_KHR
             | OP_EMIT_MESH_TASKS_EXT => {
                 if !in_block {
                     return Err(AlError::parse("shader::spirv", "terminator outside block"));
@@ -3732,6 +3768,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "RayTracingKHR pipeline shaders require OpCapability RayTracingKHR and SPV_KHR_ray_tracing",
+        ));
+    }
+    if has_entry_point && uses_any_hit_terminator && execution_model != EXEC_MODEL_ANY_HIT_KHR {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpIgnoreIntersectionKHR/OpTerminateRayKHR are only valid in AnyHitKHR execution model",
         ));
     }
     if uses_non_uniform_descriptors

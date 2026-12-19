@@ -51,7 +51,8 @@ pub use sm5_spirv::{
     extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size, spirv_binding_for_cbv,
     spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
     spirv_binding_for_uav_counter, SPIRV_BINDING_BINDLESS_BUF_ARRAY,
-    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY,
+    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 
 pub use ir::{

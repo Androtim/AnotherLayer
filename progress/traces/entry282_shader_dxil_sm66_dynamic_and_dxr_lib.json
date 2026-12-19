@@ -1,0 +1,123 @@
+{
+  "entry": 282,
+  "title": "M10/M11 Shader Completeness: DXIL SM 6.6 Dynamic Resources and DXR lib_6_3/lib_6_6 Shader Library Hardening",
+  "branch": "entry282-shader-dxil-sm66-dynamic-and-dxr-lib",
+  "base_commit": "be8d01c",
+  "scope": [
+    "crates/al-shader/src/dxil.rs",
+    "crates/al-shader/src/dxil_sm66_dxr_tests.rs",
+    "crates/al-shader/src/lib.rs",
+    "crates/al-shader/src/sm5_spirv.rs",
+    "crates/al-shader/src/spirv.rs",
+    "crates/al-shader/src/spv_opt.rs",
+    "progress/traces/entry282_shader_dxil_sm66_dynamic_and_dxr_lib.json"
+  ],
+  "external_crates_added": 0,
+  "spec_sources": [
+    "Microsoft DirectXShaderCompiler DxilConstants.h and DXIL.rst (SM 6.6 Dynamic Resources ResourceProperties/createHandleFromHeap/annotateHandle and DXR lib_6_3/lib_6_6 Raytracing Intrinsics)",
+    "Khronos SPIR-V 1.5 Core Specification, SPV_EXT_descriptor_indexing, and SPV_KHR_ray_tracing"
+  ],
+  "areas": [
+    {
+      "category": "DXIL SM 6.6 Dynamic Resources (ResourceDescriptorHeap and SamplerDescriptorHeap)",
+      "dxil_opcodes": [
+        "createHandleFromHeap (218)",
+        "annotateHandle (216)",
+        "textureStore (67)",
+        "textureLoad (66)",
+        "getDimensions (72)",
+        "sample (60)",
+        "bufferLoad (68) / rawBufferLoad (139)",
+        "bufferStore (69) / rawBufferStore (140)",
+        "cbufferLoad (58) / cbufferLoadLegacy (59)",
+        "atomicBinOp (78) / atomicCompareExchange (79)"
+      ],
+      "spirv_capabilities_and_decorations": [
+        "SPV_EXT_descriptor_indexing",
+        "OpCapability RuntimeDescriptorArray (5302)",
+        "OpCapability ShaderNonUniform (5301)",
+        "OpCapability UniformBufferArrayDynamicIndexing (28)",
+        "OpCapability SampledImageArrayDynamicIndexing (29)",
+        "OpCapability StorageBufferArrayDynamicIndexing (30)",
+        "OpCapability StorageImageArrayDynamicIndexing (31)",
+        "OpCapability UniformBufferArrayNonUniformIndexing (5306)",
+        "OpCapability SampledImageArrayNonUniformIndexing (5307)",
+        "OpCapability StorageBufferArrayNonUniformIndexing (5308)",
+        "OpCapability StorageImageArrayNonUniformIndexing (5309)",
+        "OpDecorate NonUniform (5300)"
+      ],
+      "fixes": [
+        "Decoded DXIL ResourceProperties.RawDword0 IsUAV flag (bit 12, 0x1000) to distinguish RWTexture2D (StorageImage) from sampled Texture2D handles.",
+        "Added dedicated Set 0 storage-image runtime array binding SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY (83) using DxbcBindingKind::StorageImage (zero changes to crates/al-hle or crates/al-rhi).",
+        "Added DXOP_TEXTURE_STORE handling for BindlessHandle (RWTexture2D) with NonUniform decoration on access chain pointer and loaded image handle, plus unannotated heap textureStore inference in detect_bindless_usage_in_func.",
+        "Fixed load_image_handle to dispatch BindlessHeapResKind::StorageImage to bindless_storage_img_var (is_uav = true) so textureLoad emits OpImageRead and getDimensions emits OpImageQuerySize.",
+        "Fixed load_image_handle to reject Buffer, CBuffer, and Sampler BindlessHandle kinds so DXOP_GET_DIMENSIONS on heap buffers reaches the OpArrayLength path instead of querying a sampled 2D image.",
+        "Stored raw_kind in BindlessHandle so bufferLoad/bufferStore/rawBufferLoad/rawBufferStore reuse buffer_uses_byte_address for ByteAddressBuffer and RWByteAddressBuffer (kind 11).",
+        "Fixed scalar byte-offset DXOP_CBUFFER_LOAD (58) on BindlessHandle when ret_ty is not a struct, while keeping struct-row DXOP_CBUFFER_LOAD_LEGACY (59) unchanged.",
+        "Emitted UniformBufferArrayDynamicIndexing/NonUniformIndexing and StorageImageArrayDynamicIndexing/NonUniformIndexing only when matching heap resource kinds are used (and recognized all 4 capabilities in validate_spirv).",
+        "Documented compatibility note: heap ConstantBuffer reads remain backed by the BindlessStorageBufferArray SSBO binding (81) because crates/al-hle has exhaustive matches on DxbcBindingKind without a separate BindlessUniformBufferArray variant."
+      ]
+    },
+    {
+      "category": "DXIL Raytracing Shader Libraries (lib_6_3 / lib_6_6 -> SPV_KHR_ray_tracing)",
+      "dxil_opcodes": [
+        "InstanceID (141)",
+        "InstanceIndex (142)",
+        "HitKind (143)",
+        "RayFlags (144)",
+        "DispatchRaysIndex (145)",
+        "DispatchRaysDimensions (146)",
+        "WorldRayOrigin (147)",
+        "WorldRayDirection (148)",
+        "ObjectRayOrigin (149)",
+        "ObjectRayDirection (150)",
+        "ObjectToWorld3x4 (151)",
+        "WorldToObject3x4 (152)",
+        "RayTMin (153)",
+        "RayTCurrent (154)",
+        "IgnoreHit (155)",
+        "AcceptHitAndEndSearch (156)",
+        "TraceRay (157)",
+        "ReportHit (158)",
+        "CallShader (159)",
+        "PrimitiveIndex (161)",
+        "GeometryIndex (213)"
+      ],
+      "spirv_opcodes_and_storage_classes": [
+        "OpTraceRayKHR (4445)",
+        "OpExecuteCallableKHR (4446)",
+        "OpIgnoreIntersectionKHR (4448)",
+        "OpTerminateRayKHR (4449)",
+        "OpReportIntersectionKHR (5334)",
+        "StorageClass CallableDataKHR (5328)",
+        "StorageClass IncomingCallableDataKHR (5329)",
+        "StorageClass RayPayloadKHR (5338)",
+        "StorageClass HitAttributeKHR (5339)",
+        "StorageClass IncomingRayPayloadKHR (5342)",
+        "BuiltIn InstanceId (6)",
+        "BuiltIn PrimitiveId (7)",
+        "BuiltIn InstanceCustomIndexKHR (5327)",
+        "BuiltIn HitKindKHR (5333)",
+        "BuiltIn IncomingRayFlagsKHR (5351)",
+        "BuiltIn RayGeometryIndexKHR (5352)"
+      ],
+      "fixes": [
+        "Fixed InstanceID opcode mismatch: DXOP_INSTANCE_ID is 141 (maps to BuiltIn InstanceCustomIndexKHR = 5327), and added DXOP_INSTANCE_INDEX = 142 (maps to BuiltIn InstanceId = 6).",
+        "Added DXOP_GEOMETRY_INDEX (213) mapped to BuiltIn RayGeometryIndexKHR (5352).",
+        "Added DXOP_IGNORE_HIT (155 -> OpIgnoreIntersectionKHR 4448) and DXOP_ACCEPT_HIT_AND_END_SEARCH (156 -> OpTerminateRayKHR 4449) as terminating instructions.",
+        "Added DXOP_CALL_SHADER (159 -> OpExecuteCallableKHR 4446) with callable_data_alloca_ids promotion to StorageClass CallableDataKHR (5328) and Location decoration.",
+        "Fixed CallableKHR entry-point parameter 0 to use IncomingCallableDataKHR (5329) instead of IncomingRayPayloadKHR (5342).",
+        "Fixed resolve_dxil_resource_slots_scoped so createHandle/createHandleFromBinding referencing an SRV with shape 16 (RTAccelerationStructure) registers accel_slots instead of falling through to tex_slots inside lib_6_3/lib_6_6 entries.",
+        "Hardened validate_spirv in spirv.rs to require RayTracingKHR + SPV_KHR_ray_tracing for OpExecuteCallableKHR/OpIgnoreIntersectionKHR/OpTerminateRayKHR, enforce 2 operands on OpExecuteCallableKHR, 0 operands on AnyHit terminators, and restrict OpIgnoreIntersectionKHR/OpTerminateRayKHR to AnyHitKHR execution model.",
+        "Updated spv_opt.rs opcode tables (result/use tracking, is_terminator, side-effect guards) for OpExecuteCallableKHR, OpIgnoreIntersectionKHR, and OpTerminateRayKHR."
+      ]
+    }
+  ],
+  "verification": {
+    "spirv_val_external": "not installed on host Windows VulkanSDK or WSL",
+    "wsl_linux": "cargo clippy -p al-shader --all-targets -- -D warnings PASS; cargo test -p al-shader PASS (218 lib + 7 fuzz = 225 passed, 0 failed)",
+    "windows_gnu": "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check PASS; clippy -p al-shader --all-targets -- -D warnings PASS; test -p al-shader PASS (218 lib + 7 fuzz = 225 passed, 0 failed)",
+    "xtask_policy": "0 violations in Entry #282 files (crates/al-shader/** and progress/traces/entry282_*.json); 1 pre-existing unrelated violation on base be8d01c in crates/al-hle/src/d3d12_com.rs (1056098 bytes > 1048576 byte max-blob-size limit, untouched per strict ownership rules)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

@@ -226,6 +226,9 @@ const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 const OP_TERMINATE_INVOCATION: u16 = 4416;
 const OP_TRACE_RAY_KHR: u16 = 4445;
+const OP_EXECUTE_CALLABLE_KHR: u16 = 4446;
+const OP_IGNORE_INTERSECTION_KHR: u16 = 4448;
+const OP_TERMINATE_RAY_KHR: u16 = 4449;
 const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
 const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
@@ -723,6 +726,8 @@ impl SpvInst {
             | OP_LABEL
             | OP_RETURN
             | OP_KILL
+            | OP_IGNORE_INTERSECTION_KHR
+            | OP_TERMINATE_RAY_KHR
             | OP_UNREACHABLE
             | OP_TERMINATE_INVOCATION
             | OP_DEMOTE_TO_HELPER_INVOCATION
@@ -985,6 +990,7 @@ impl SpvInst {
             | OP_ATOMIC_STORE
             | OP_ATOMIC_FLAG_CLEAR
             | OP_TRACE_RAY_KHR
+            | OP_EXECUTE_CALLABLE_KHR
             | OP_RAY_QUERY_INITIALIZE_KHR
             | OP_RAY_QUERY_TERMINATE_KHR
             | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR
@@ -1411,6 +1417,8 @@ impl SpvInst {
                 | OP_SWITCH
                 | OP_KILL
                 | OP_RETURN
+                | OP_IGNORE_INTERSECTION_KHR
+                | OP_TERMINATE_RAY_KHR
                 | OP_UNREACHABLE
                 | OP_TERMINATE_INVOCATION
                 | OP_EMIT_MESH_TASKS_EXT
@@ -1902,6 +1910,9 @@ impl ModuleTables {
                             | OP_ATOMIC_FLAG_CLEAR
                             | OP_ATOMIC_F_ADD_EXT
                             | OP_TRACE_RAY_KHR
+                            | OP_EXECUTE_CALLABLE_KHR
+                            | OP_IGNORE_INTERSECTION_KHR
+                            | OP_TERMINATE_RAY_KHR
                             | OP_REPORT_INTERSECTION_KHR
                             | OP_RAY_QUERY_INITIALIZE_KHR
                             | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR

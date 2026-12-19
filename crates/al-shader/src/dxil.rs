@@ -18,7 +18,8 @@ use crate::passes::WaveTarget;
 use crate::sm5_spirv::{
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
     spirv_binding_for_uav_counter, SPIRV_BINDING_BINDLESS_BUF_ARRAY,
-    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY,
+    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSION_1_5};
 use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
@@ -241,7 +242,8 @@ const DXOP_WAVE_PREFIX_BIT_COUNT: u32 = 136;
 const DXOP_VIEW_ID: u32 = 138;
 const DXOP_RAW_BUFFER_LOAD: u32 = 139;
 const DXOP_RAW_BUFFER_STORE: u32 = 140;
-const DXOP_INSTANCE_ID: u32 = 142;
+const DXOP_INSTANCE_ID: u32 = 141;
+const DXOP_INSTANCE_INDEX: u32 = 142;
 const DXOP_HIT_KIND: u32 = 143;
 const DXOP_RAY_FLAGS: u32 = 144;
 const DXOP_DISPATCH_RAYS_INDEX: u32 = 145;
@@ -254,8 +256,11 @@ const DXOP_OBJECT_TO_WORLD: u32 = 151;
 const DXOP_WORLD_TO_OBJECT: u32 = 152;
 const DXOP_RAY_TMIN: u32 = 153;
 const DXOP_RAY_TCURRENT: u32 = 154;
+const DXOP_IGNORE_HIT: u32 = 155;
+const DXOP_ACCEPT_HIT_AND_END_SEARCH: u32 = 156;
 const DXOP_TRACE_RAY: u32 = 157;
 const DXOP_REPORT_HIT: u32 = 158;
+const DXOP_CALL_SHADER: u32 = 159;
 const DXOP_CREATE_HANDLE_FOR_LIB: u32 = 160;
 const DXOP_PRIMITIVE_INDEX: u32 = 161;
 const DXOP_DOT2_ADD_HALF: u32 = 162;
@@ -308,6 +313,7 @@ const DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX: u32 = 209;
 const DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX: u32 = 210;
 const DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
 const DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION: u32 = 212;
+const DXOP_GEOMETRY_INDEX: u32 = 213;
 const DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX: u32 = 214;
 const DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX: u32 = 215;
 const DXOP_ANNOTATE_HANDLE: u32 = 216;
@@ -477,6 +483,9 @@ const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
 const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 const OP_TRACE_RAY_KHR: u16 = 4445;
+const OP_EXECUTE_CALLABLE_KHR: u16 = 4446;
+const OP_IGNORE_INTERSECTION_KHR: u16 = 4448;
+const OP_TERMINATE_RAY_KHR: u16 = 4449;
 const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
 const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
@@ -545,8 +554,10 @@ const GLSL_N_CLAMP: u32 = 81;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
+const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
+const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
@@ -565,8 +576,10 @@ const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
 const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
+const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_GEOMETRY: u32 = 3;
 const EXEC_MODEL_FRAGMENT: u32 = 4;
@@ -605,6 +618,8 @@ const SC_PRIVATE: u32 = 6;
 const SC_FUNCTION: u32 = 7;
 const SC_IMAGE: u32 = 11;
 const SC_STORAGE_BUFFER: u32 = 12;
+const SC_CALLABLE_DATA_KHR: u32 = 5328;
+const SC_INCOMING_CALLABLE_DATA_KHR: u32 = 5329;
 const SC_RAY_PAYLOAD_KHR: u32 = 5338;
 const SC_HIT_ATTRIBUTE_KHR: u32 = 5339;
 const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
@@ -625,6 +640,7 @@ const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_INSTANCE_ID: u32 = 6;
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_FRONT_FACING: u32 = 17;
@@ -655,6 +671,7 @@ const BUILTIN_OBJECT_TO_WORLD_KHR: u32 = 5330;
 const BUILTIN_WORLD_TO_OBJECT_KHR: u32 = 5331;
 const BUILTIN_HIT_KIND_KHR: u32 = 5333;
 const BUILTIN_INCOMING_RAY_FLAGS_KHR: u32 = 5351;
+const BUILTIN_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
@@ -3817,12 +3834,14 @@ fn resolve_dxil_resource_slots_scoped(
                     // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#shader-resources
                     // Shape and stride describe the entire range. Materialize only
                     // referenced registers, even for an unbounded declaration.
-                    if let Some(res) = resource
-                        .filter(|r| r.class == DxilResClass::Srv && matches!(r.shape, 10..=12))
-                    {
-                        slots
-                            .srv_buf_slots
-                            .insert(key, (res.stride_bytes, Some(res.shape)));
+                    if let Some(res) = resource.filter(|r| r.class == DxilResClass::Srv) {
+                        if res.shape == 16 {
+                            slots.accel_slots.insert(key);
+                        } else if matches!(res.shape, 10..=12) {
+                            slots
+                                .srv_buf_slots
+                                .insert(key, (res.stride_bytes, Some(res.shape)));
+                        }
                     }
                     match class {
                         DxilResClass::Srv
@@ -4073,6 +4092,15 @@ fn build_dxil_binding_plan(
             vec4_count_or_stride: 0,
         });
     }
+    if bindless.uses_storage_img {
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StorageImage,
+            register: 0,
+            space: 0,
+            spirv_binding: SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY,
+            vec4_count_or_stride: 0,
+        });
+    }
     plan.bindings.sort_by_key(|b| b.spirv_binding);
     plan.bindings.dedup_by_key(|b| b.spirv_binding);
     plan
@@ -4097,10 +4125,14 @@ fn collect_dxil_bindings_scoped(
     Ok(build_dxil_binding_plan(&slots, &bindless).bindings)
 }
 
+// DXIL ResourceProperties.RawDword0 IsUAV flag (bit 12).
+const DXIL_RP_FLAG_IS_UAV: u32 = 1 << 12;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindlessHeapResKind {
     Unknown,
     Texture,
+    StorageImage,
     Buffer,
     CBuffer,
     Sampler,
@@ -4108,7 +4140,9 @@ enum BindlessHeapResKind {
 
 impl BindlessHeapResKind {
     fn from_resource_properties_word0(w0: u32) -> Self {
+        let is_uav = (w0 & DXIL_RP_FLAG_IS_UAV) != 0;
         match w0 & 0xFF {
+            1..=9 if is_uav => Self::StorageImage,
             1..=9 => Self::Texture,
             10..=12 | 15 => Self::Buffer,
             13 => Self::CBuffer,
@@ -4121,15 +4155,23 @@ impl BindlessHeapResKind {
 #[derive(Debug, Clone, Copy, Default)]
 struct BindlessUsageInfo {
     uses_tex: bool,
+    uses_storage_img: bool,
     uses_buf: bool,
+    uses_cbuf: bool,
     uses_sampler: bool,
     non_uniform_tex_or_smp: bool,
+    non_uniform_storage_img: bool,
     non_uniform_buf: bool,
+    non_uniform_cbuf: bool,
 }
 
 impl BindlessUsageInfo {
     fn uses_any(self) -> bool {
-        self.uses_tex || self.uses_buf || self.uses_sampler
+        self.uses_tex
+            || self.uses_storage_img
+            || self.uses_buf
+            || self.uses_cbuf
+            || self.uses_sampler
     }
 }
 
@@ -4279,10 +4321,24 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
                                         info.non_uniform_tex_or_smp = true;
                                     }
                                 }
-                                BindlessHeapResKind::Buffer | BindlessHeapResKind::CBuffer => {
+                                BindlessHeapResKind::StorageImage => {
+                                    info.uses_storage_img = true;
+                                    if nu {
+                                        info.non_uniform_storage_img = true;
+                                    }
+                                }
+                                BindlessHeapResKind::Buffer => {
                                     info.uses_buf = true;
                                     if nu {
                                         info.non_uniform_buf = true;
+                                    }
+                                }
+                                BindlessHeapResKind::CBuffer => {
+                                    info.uses_buf = true;
+                                    info.uses_cbuf = true;
+                                    if nu {
+                                        info.non_uniform_buf = true;
+                                        info.non_uniform_cbuf = true;
                                     }
                                 }
                                 BindlessHeapResKind::Sampler => {
@@ -4351,10 +4407,27 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
                     }
                     DXOP_TEXTURE_LOAD | DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION => {
                         if let Some(&tex_arg) = args.get(1) {
+                            if let Some(&(false, nu, kind)) = heap_handles.get(&tex_arg) {
+                                if kind == BindlessHeapResKind::StorageImage {
+                                    info.uses_storage_img = true;
+                                    if nu {
+                                        info.non_uniform_storage_img = true;
+                                    }
+                                } else {
+                                    info.uses_tex = true;
+                                    if nu {
+                                        info.non_uniform_tex_or_smp = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DXOP_TEXTURE_STORE => {
+                        if let Some(&tex_arg) = args.get(1) {
                             if let Some(&(false, nu, _)) = heap_handles.get(&tex_arg) {
-                                info.uses_tex = true;
+                                info.uses_storage_img = true;
                                 if nu {
-                                    info.non_uniform_tex_or_smp = true;
+                                    info.non_uniform_storage_img = true;
                                 }
                             }
                         }
@@ -4366,6 +4439,11 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
                                     info.uses_buf = true;
                                     if nu {
                                         info.non_uniform_buf = true;
+                                    }
+                                } else if kind == BindlessHeapResKind::StorageImage {
+                                    info.uses_storage_img = true;
+                                    if nu {
+                                        info.non_uniform_storage_img = true;
                                     }
                                 } else {
                                     info.uses_tex = true;
@@ -4381,14 +4459,24 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
                     | DXOP_BUFFER_STORE
                     | DXOP_RAW_BUFFER_STORE
                     | DXOP_ATOMIC_BINOP
-                    | DXOP_ATOMIC_CMP_XCHG
-                    | DXOP_CBUFFER_LOAD
-                    | DXOP_CBUFFER_LOAD_LEGACY => {
+                    | DXOP_ATOMIC_CMP_XCHG => {
                         if let Some(&buf_arg) = args.get(1) {
                             if let Some(&(false, nu, _)) = heap_handles.get(&buf_arg) {
                                 info.uses_buf = true;
                                 if nu {
                                     info.non_uniform_buf = true;
+                                }
+                            }
+                        }
+                    }
+                    DXOP_CBUFFER_LOAD | DXOP_CBUFFER_LOAD_LEGACY => {
+                        if let Some(&buf_arg) = args.get(1) {
+                            if let Some(&(false, nu, _)) = heap_handles.get(&buf_arg) {
+                                info.uses_buf = true;
+                                info.uses_cbuf = true;
+                                if nu {
+                                    info.non_uniform_buf = true;
+                                    info.non_uniform_cbuf = true;
                                 }
                             }
                         }
@@ -4399,7 +4487,11 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
         }
     }
 
-    if heap_handles.values().any(|&(s, _, _)| !s) && !info.uses_tex && !info.uses_buf {
+    if heap_handles.values().any(|&(s, _, _)| !s)
+        && !info.uses_tex
+        && !info.uses_storage_img
+        && !info.uses_buf
+    {
         info.uses_tex = true;
         if heap_handles.values().any(|&(s, nu, _)| !s && nu) {
             info.non_uniform_tex_or_smp = true;
@@ -4563,6 +4655,7 @@ enum DxilLoweredVal {
         index_val_id: usize,
         non_uniform: bool,
         res_kind: BindlessHeapResKind,
+        raw_kind: u32,
         struct_stride_bytes: u32,
     },
     Ptr {
@@ -4868,6 +4961,7 @@ struct DxilSpirvCtx<'a> {
     uav_buf_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
     uav_counter_vars: BTreeMap<(u32, u32), u32>,
     bindless_tex_var: Option<u32>,
+    bindless_storage_img_var: Option<u32>,
     bindless_buf_var: Option<u32>,
     bindless_sampler_var: Option<u32>,
 
@@ -4904,6 +4998,8 @@ struct DxilSpirvCtx<'a> {
     in_ray_flags: Option<u32>,
     in_hit_kind: Option<u32>,
     in_instance_id_custom: Option<u32>,
+    in_rt_instance_index: Option<u32>,
+    in_geometry_index: Option<u32>,
     out_hit_attr_var: Option<(u32, u32)>,
     out_shadows: BTreeMap<u32, u32>, // loc -> Function vec4 variable written during shader, copied before return
 
@@ -4928,6 +5024,7 @@ struct DxilSpirvCtx<'a> {
 struct DxilInterfaceSetup {
     iface_vars: Vec<u32>,
     payload_alloca_ids: BTreeSet<usize>,
+    callable_data_alloca_ids: BTreeSet<usize>,
     task_payload_alloca_ids: BTreeSet<usize>,
 }
 
@@ -5044,6 +5141,7 @@ impl<'a> DxilSpirvCtx<'a> {
             uav_buf_vars: BTreeMap::new(),
             uav_counter_vars: BTreeMap::new(),
             bindless_tex_var: None,
+            bindless_storage_img_var: None,
             bindless_buf_var: None,
             bindless_sampler_var: None,
             in_loc_vars: BTreeMap::new(),
@@ -5079,6 +5177,8 @@ impl<'a> DxilSpirvCtx<'a> {
             in_ray_flags: None,
             in_hit_kind: None,
             in_instance_id_custom: None,
+            in_rt_instance_index: None,
+            in_geometry_index: None,
             out_hit_attr_var: None,
             out_shadows: BTreeMap::new(),
             val_map: BTreeMap::new(),
@@ -5703,10 +5803,13 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_ray_flags = false;
         let mut uses_hit_kind = false;
         let mut uses_instance_id_custom = false;
+        let mut uses_rt_instance_index = false;
+        let mut uses_geometry_index = false;
         let mut uses_trace_ray = false;
         let mut uses_ray_query = false;
         let mut uses_tex_store = false;
         let mut payload_alloca_ids: BTreeSet<usize> = BTreeSet::new();
+        let mut callable_data_alloca_ids: BTreeSet<usize> = BTreeSet::new();
         let mut hit_attr_pointee: Option<usize> = None;
         let mut task_payload_globals: BTreeSet<usize> = BTreeSet::new();
         let mut mesh_payload_pointee: Option<usize> = None;
@@ -5820,6 +5923,22 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_hit_kind = true;
                     } else if op_scan == DXOP_INSTANCE_ID {
                         uses_instance_id_custom = true;
+                    } else if op_scan == DXOP_INSTANCE_INDEX {
+                        uses_rt_instance_index = true;
+                    } else if op_scan == DXOP_GEOMETRY_INDEX {
+                        uses_geometry_index = true;
+                    } else if op_scan == DXOP_CALL_SHADER {
+                        if let Some(&c_arg) = args.get(2) {
+                            let mut cur = c_arg;
+                            for _ in 0..8 {
+                                if let Some(&parent) = gep_roots.get(&cur) {
+                                    cur = parent;
+                                } else {
+                                    break;
+                                }
+                            }
+                            callable_data_alloca_ids.insert(cur);
+                        }
                     } else if op_scan == DXOP_REPORT_HIT {
                         if hit_attr_pointee.is_none() {
                             if let Some(&attr_arg) = args.get(3) {
@@ -6073,13 +6192,19 @@ impl<'a> DxilSpirvCtx<'a> {
 
         // SM 6.6 dynamic bindless descriptor arrays & descriptor-table Texture[] arrays
         let uses_bindless_tex = bindless.uses_tex;
+        let uses_bindless_storage_img = bindless.uses_storage_img;
         let uses_bindless_buf = bindless.uses_buf;
+        let uses_bindless_cbuf = bindless.uses_cbuf;
         let uses_bindless_sampler = bindless.uses_sampler;
         let uses_tex_arrays = !tex_array_slots.is_empty();
         let non_uniform_tex_arrays = !tex_array_non_uniform.is_empty();
         if bindless.uses_any() || uses_tex_arrays {
             self.spv.ext("SPV_EXT_descriptor_indexing");
-            if bindless.non_uniform_tex_or_smp || bindless.non_uniform_buf || non_uniform_tex_arrays
+            if bindless.non_uniform_tex_or_smp
+                || bindless.non_uniform_storage_img
+                || bindless.non_uniform_buf
+                || bindless.non_uniform_cbuf
+                || non_uniform_tex_arrays
             {
                 self.spv.cap(CAP_SHADER_NON_UNIFORM);
             }
@@ -6090,10 +6215,22 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.spv.cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
                 }
             }
+            if uses_bindless_storage_img {
+                self.spv.cap(CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING);
+                if bindless.non_uniform_storage_img {
+                    self.spv.cap(CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+                }
+            }
             if uses_bindless_buf {
                 self.spv.cap(CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING);
                 if bindless.non_uniform_buf {
                     self.spv.cap(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+                }
+            }
+            if uses_bindless_cbuf {
+                self.spv.cap(CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING);
+                if bindless.non_uniform_cbuf {
+                    self.spv.cap(CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
                 }
             }
         }
@@ -6176,6 +6313,30 @@ impl<'a> DxilSpirvCtx<'a> {
             self.spv
                 .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY]);
             self.bindless_sampler_var = Some(var_id);
+            iface_vars.push(var_id);
+        }
+        if uses_bindless_storage_img {
+            let t_simg = self.get_image_type(9, 2, true, 1);
+            let t_rt_simg = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_TYPE_RUNTIME_ARRAY,
+                &[t_rt_simg, t_simg],
+            );
+            let ptr_rt_simg = self.ptr_type(SC_UNIFORM_CONSTANT, t_rt_simg);
+            let var_id = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_rt_simg, var_id, SC_UNIFORM_CONSTANT],
+            );
+            self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            self.spv.dec(
+                var_id,
+                DEC_BINDING,
+                &[SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY],
+            );
+            self.bindless_storage_img_var = Some(var_id);
             iface_vars.push(var_id);
         }
 
@@ -6438,6 +6599,29 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.spv
                     .dec(v, DEC_BUILTIN, &[BUILTIN_INSTANCE_CUSTOM_INDEX_KHR]);
                 self.in_instance_id_custom = Some(v);
+                iface_vars.push(v);
+            }
+            if uses_rt_instance_index {
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_in_u32, v, SC_INPUT],
+                );
+                self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_INSTANCE_ID]);
+                self.in_rt_instance_index = Some(v);
+                iface_vars.push(v);
+            }
+            if uses_geometry_index {
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_in_u32, v, SC_INPUT],
+                );
+                self.spv
+                    .dec(v, DEC_BUILTIN, &[BUILTIN_RAY_GEOMETRY_INDEX_KHR]);
+                self.in_geometry_index = Some(v);
                 iface_vars.push(v);
             }
             if let Some(attr_pt_ty) = hit_attr_pointee {
@@ -6916,6 +7100,7 @@ impl<'a> DxilSpirvCtx<'a> {
         Ok(DxilInterfaceSetup {
             iface_vars,
             payload_alloca_ids,
+            callable_data_alloca_ids,
             task_payload_alloca_ids,
         })
     }
@@ -6939,6 +7124,7 @@ impl<'a> DxilSpirvCtx<'a> {
         let DxilInterfaceSetup {
             mut iface_vars,
             payload_alloca_ids,
+            callable_data_alloca_ids,
             task_payload_alloca_ids,
         } = self.setup_interface_and_resources(func)?;
 
@@ -6961,7 +7147,11 @@ impl<'a> DxilSpirvCtx<'a> {
                     };
                     let pointee_spv = self.materialize_spv_type(pointee);
                     let sc = if arg_index == 0 {
-                        SC_INCOMING_RAY_PAYLOAD_KHR
+                        if self.module.stage == ShaderStage::Callable {
+                            SC_INCOMING_CALLABLE_DATA_KHR
+                        } else {
+                            SC_INCOMING_RAY_PAYLOAD_KHR
+                        }
                     } else {
                         SC_HIT_ATTRIBUTE_KHR
                     };
@@ -6972,7 +7162,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         OP_VARIABLE,
                         &[ptr_ty, var_id, sc],
                     );
-                    if sc == SC_INCOMING_RAY_PAYLOAD_KHR {
+                    if sc == SC_INCOMING_RAY_PAYLOAD_KHR || sc == SC_INCOMING_CALLABLE_DATA_KHR {
                         self.spv.dec(var_id, DEC_LOCATION, &[0]);
                     }
                     iface_vars.push(var_id);
@@ -6988,6 +7178,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
         }
         let mut next_payload_loc = 0u32;
+        let mut next_callable_loc = 0u32;
         let mut promoted_task_payload_alloca = false;
         let mut promoted_task_allocas: BTreeSet<usize> = BTreeSet::new();
         for blk in &func.blocks {
@@ -7015,6 +7206,27 @@ impl<'a> DxilSpirvCtx<'a> {
                                 var_id,
                                 elem_spv_ty: spv_ty,
                                 storage_class: SC_RAY_PAYLOAD_KHR,
+                            },
+                        );
+                    } else if callable_data_alloca_ids.contains(res_id) {
+                        let spv_ty = self.materialize_spv_type(*elem_ty);
+                        let ptr_ty = self.ptr_type(SC_CALLABLE_DATA_KHR, spv_ty);
+                        let var_id = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, var_id, SC_CALLABLE_DATA_KHR],
+                        );
+                        self.spv.dec(var_id, DEC_LOCATION, &[next_callable_loc]);
+                        next_callable_loc += 1;
+                        iface_vars.push(var_id);
+                        self.alloca_vars.insert(*res_id, (var_id, spv_ty));
+                        self.val_map.insert(
+                            *res_id,
+                            DxilLoweredVal::Ptr {
+                                var_id,
+                                elem_spv_ty: spv_ty,
+                                storage_class: SC_CALLABLE_DATA_KHR,
                             },
                         );
                     } else if task_payload_alloca_ids.contains(res_id)
@@ -8610,12 +8822,27 @@ impl<'a> DxilSpirvCtx<'a> {
                 is_sampler_heap: false,
                 index_val_id,
                 non_uniform,
+                res_kind,
                 ..
-            }) => {
-                let heap_var = self.bindless_tex_var?;
+            }) if !matches!(
+                res_kind,
+                BindlessHeapResKind::Buffer
+                    | BindlessHeapResKind::CBuffer
+                    | BindlessHeapResKind::Sampler
+            ) =>
+            {
+                let is_uav = res_kind == BindlessHeapResKind::StorageImage;
+                let (heap_var, t_img) = if is_uav {
+                    (
+                        self.bindless_storage_img_var?,
+                        self.get_image_type(9, 2, true, 1),
+                    )
+                } else {
+                    (self.bindless_tex_var?, self.t_img2d)
+                };
                 let (idx_u, _) =
                     self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
-                let ptr_ty = self.ptr_type(SC_UNIFORM_CONSTANT, self.t_img2d);
+                let ptr_ty = self.ptr_type(SC_UNIFORM_CONSTANT, t_img);
                 let ptr = self.spv.alloc();
                 SpvEmitter::inst(
                     &mut self.spv.body,
@@ -8623,12 +8850,12 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[ptr_ty, ptr, heap_var, idx_u],
                 );
                 let img = self.spv.alloc();
-                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_img2d, img, ptr]);
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_img, img, ptr]);
                 if non_uniform {
                     self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
                     self.spv.dec(img, DEC_NON_UNIFORM, &[]);
                 }
-                Some((img, non_uniform, 2, 9, false))
+                Some((img, non_uniform, 2, 9, is_uav))
             }
             _ => None,
         }
@@ -9117,6 +9344,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         if let DxilLoweredVal::BindlessHandle {
                             is_sampler_heap,
                             res_kind,
+                            raw_kind,
                             struct_stride_bytes,
                             ..
                         } = &mut h
@@ -9125,6 +9353,10 @@ impl<'a> DxilSpirvCtx<'a> {
                                 .get(2)
                                 .and_then(|&p| decode_dxil_resource_properties(p, func_values))
                             {
+                                let rk = w0 & 0xFF;
+                                if rk != 0 {
+                                    *raw_kind = rk;
+                                }
                                 let decoded =
                                     BindlessHeapResKind::from_resource_properties_word0(w0);
                                 if decoded != BindlessHeapResKind::Unknown {
@@ -9134,7 +9366,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                     }
                                 }
                                 // ResourceProperties word1 holds StructStrideInBytes for StructuredBuffer (kind 12).
-                                if (w0 & 0xFF) == 12 && w1 > 0 {
+                                if rk == 12 && w1 > 0 {
                                     *struct_stride_bytes = w1;
                                 }
                             }
@@ -9167,6 +9399,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             index_val_id,
                             non_uniform,
                             res_kind,
+                            raw_kind: if is_sampler_heap { 14 } else { 0 },
                             struct_stride_bytes: 0,
                         },
                     );
@@ -9395,12 +9628,52 @@ impl<'a> DxilSpirvCtx<'a> {
                             let buf_var = self.bindless_buf_var.unwrap();
                             let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                             let c0 = self.const_u32(0);
-                            let c4 = self.const_u32(4);
                             let (h_u, _) = self.resolve_val_scalar(
                                 index_val_id,
                                 func_values,
                                 Some(self.t_u32),
                             );
+                            let is_scalar_ret = opcode == DXOP_CBUFFER_LOAD
+                                && !matches!(
+                                    self.module.types.get(ret_ty),
+                                    Some(LlvmType::Struct { .. })
+                                );
+                            if is_scalar_ret {
+                                let scalar_ty = self.llvm_ty_to_spv(ret_ty);
+                                let c2 = self.const_u32(2);
+                                let word_idx = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[self.t_u32, word_idx, vec_idx, c2],
+                                );
+                                let ptr = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_u32, ptr, buf_var, h_u, c0, word_idx],
+                                );
+                                if non_uniform {
+                                    self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                                }
+                                let raw_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_LOAD,
+                                    &[self.t_u32, raw_u, ptr],
+                                );
+                                let sc = self.bitcast_to(scalar_ty, raw_u, self.t_u32);
+                                self.body_ops += 1;
+                                self.val_map.insert(
+                                    rid,
+                                    DxilLoweredVal::Scalar {
+                                        spv_id: sc,
+                                        spv_ty: scalar_ty,
+                                    },
+                                );
+                                return Ok(());
+                            }
+                            let c4 = self.const_u32(4);
                             let base_word = self.spv.alloc();
                             SpvEmitter::inst(
                                 &mut self.spv.body,
@@ -10435,6 +10708,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         index_val_id,
                         non_uniform,
                         res_kind,
+                        raw_kind,
                         struct_stride_bytes,
                     }) = self.lookup_val(handle_arg, func_values)
                     {
@@ -10461,7 +10735,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                 OP_ARRAY_LENGTH,
                                 &[self.t_u32, word_cnt, elem_ptr, 0],
                             );
-                            let is_raw = struct_stride_bytes == 0;
+                            let is_raw = raw_kind == 11 || struct_stride_bytes == 0;
                             if is_raw {
                                 let c4 = self.const_u32(4);
                                 let bytes = self.spv.alloc();
@@ -11246,10 +11520,14 @@ impl<'a> DxilSpirvCtx<'a> {
                             is_sampler_heap: false,
                             index_val_id,
                             non_uniform,
+                            raw_kind,
                             struct_stride_bytes,
                             ..
                         }) => self.bindless_buf_var.map(|bv| {
-                            let is_raw = struct_stride_bytes == 0 && opcode == DXOP_RAW_BUFFER_LOAD;
+                            let is_raw = Self::buffer_uses_byte_address(
+                                (raw_kind != 0).then_some(raw_kind),
+                                opcode,
+                            );
                             let sw = (struct_stride_bytes / 4).max(1);
                             (bv, sw, is_raw, Some((index_val_id, non_uniform)))
                         }),
@@ -11350,10 +11628,14 @@ impl<'a> DxilSpirvCtx<'a> {
                         is_sampler_heap: false,
                         index_val_id,
                         non_uniform,
+                        raw_kind,
                         struct_stride_bytes,
                         ..
                     }) => self.bindless_buf_var.map(|bv| {
-                        let is_raw = struct_stride_bytes == 0 && opcode == DXOP_RAW_BUFFER_STORE;
+                        let is_raw = Self::buffer_uses_byte_address(
+                            (raw_kind != 0).then_some(raw_kind),
+                            opcode,
+                        );
                         let sw = (struct_stride_bytes / 4).max(1);
                         (bv, sw, is_raw, Some((index_val_id, non_uniform)))
                     }),
@@ -12003,41 +12285,103 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_TEXTURE_STORE => {
                 let handle_val = args.get(1).copied().unwrap_or(0);
-                if let Some(DxilLoweredVal::Handle { space, reg, .. }) =
-                    self.lookup_val(handle_val, func_values)
-                {
-                    if let Some(&(img_var, shape, elem_type, t_simg)) =
-                        self.uav_img_vars.get(&(space, reg))
-                    {
-                        let coord = self.build_tex_coord_int(
-                            shape,
-                            args.get(2..).unwrap_or(&[]),
-                            None,
-                            func_values,
-                        );
-                        let (_, img_comp_ty) = self.elem_comp_ty(elem_type);
-                        let vec4_ty = self.vector_type(img_comp_ty, 4);
-                        let mut ch = [0u32; 4];
-                        for (i, slot) in ch.iter_mut().enumerate() {
-                            *slot = self
-                                .resolve_val_scalar(
-                                    args.get(5 + i).copied().unwrap_or(0),
-                                    func_values,
-                                    Some(img_comp_ty),
-                                )
-                                .0;
+                match self.lookup_val(handle_val, func_values) {
+                    Some(DxilLoweredVal::Handle { space, reg, .. }) => {
+                        if let Some(&(img_var, shape, elem_type, t_simg)) =
+                            self.uav_img_vars.get(&(space, reg))
+                        {
+                            let coord = self.build_tex_coord_int(
+                                shape,
+                                args.get(2..).unwrap_or(&[]),
+                                None,
+                                func_values,
+                            );
+                            let (_, img_comp_ty) = self.elem_comp_ty(elem_type);
+                            let vec4_ty = self.vector_type(img_comp_ty, 4);
+                            let mut ch = [0u32; 4];
+                            for (i, slot) in ch.iter_mut().enumerate() {
+                                *slot = self
+                                    .resolve_val_scalar(
+                                        args.get(5 + i).copied().unwrap_or(0),
+                                        func_values,
+                                        Some(img_comp_ty),
+                                    )
+                                    .0;
+                            }
+                            let texel = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[vec4_ty, texel, ch[0], ch[1], ch[2], ch[3]],
+                            );
+                            let img = self.spv.alloc();
+                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_simg, img, img_var]);
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_IMAGE_WRITE,
+                                &[img, coord, texel],
+                            );
+                            self.body_ops += 1;
                         }
-                        let texel = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[vec4_ty, texel, ch[0], ch[1], ch[2], ch[3]],
-                        );
-                        let img = self.spv.alloc();
-                        SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_simg, img, img_var]);
-                        SpvEmitter::inst(&mut self.spv.body, OP_IMAGE_WRITE, &[img, coord, texel]);
-                        self.body_ops += 1;
                     }
+                    Some(DxilLoweredVal::BindlessHandle {
+                        is_sampler_heap: false,
+                        index_val_id,
+                        non_uniform,
+                        ..
+                    }) => {
+                        if let Some(heap_var) = self.bindless_storage_img_var {
+                            let t_simg = self.get_image_type(9, 2, true, 1);
+                            let (idx_u, _) = self.resolve_val_scalar(
+                                index_val_id,
+                                func_values,
+                                Some(self.t_u32),
+                            );
+                            let ptr_ty = self.ptr_type(SC_UNIFORM_CONSTANT, t_simg);
+                            let ptr = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ptr, heap_var, idx_u],
+                            );
+                            let img = self.spv.alloc();
+                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_simg, img, ptr]);
+                            if non_uniform {
+                                self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                                self.spv.dec(img, DEC_NON_UNIFORM, &[]);
+                            }
+                            let coord = self.build_tex_coord_int(
+                                2,
+                                args.get(2..).unwrap_or(&[]),
+                                None,
+                                func_values,
+                            );
+                            let vec4_ty = self.vector_type(self.t_f32, 4);
+                            let mut ch = [0u32; 4];
+                            for (i, slot) in ch.iter_mut().enumerate() {
+                                *slot = self
+                                    .resolve_val_scalar(
+                                        args.get(5 + i).copied().unwrap_or(0),
+                                        func_values,
+                                        Some(self.t_f32),
+                                    )
+                                    .0;
+                            }
+                            let texel = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[vec4_ty, texel, ch[0], ch[1], ch[2], ch[3]],
+                            );
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_IMAGE_WRITE,
+                                &[img, coord, texel],
+                            );
+                            self.body_ops += 1;
+                        }
+                    }
+                    _ => {}
                 }
             }
             DXOP_DISPATCH_RAYS_INDEX
@@ -12162,14 +12506,17 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
             }
-            DXOP_PRIMITIVE_INDEX | DXOP_RAY_FLAGS | DXOP_HIT_KIND | DXOP_INSTANCE_ID => {
+            DXOP_PRIMITIVE_INDEX | DXOP_RAY_FLAGS | DXOP_HIT_KIND | DXOP_INSTANCE_ID
+            | DXOP_INSTANCE_INDEX | DXOP_GEOMETRY_INDEX => {
                 if let Some(rid) = res_id {
                     let spv_ty = self.llvm_ty_to_spv(ret_ty);
                     let var_opt = match opcode {
                         DXOP_PRIMITIVE_INDEX => self.in_primitive_id,
                         DXOP_RAY_FLAGS => self.in_ray_flags,
                         DXOP_HIT_KIND => self.in_hit_kind,
-                        _ => self.in_instance_id_custom,
+                        DXOP_INSTANCE_ID => self.in_instance_id_custom,
+                        DXOP_INSTANCE_INDEX => self.in_rt_instance_index,
+                        _ => self.in_geometry_index,
                     };
                     let val = if let Some(var_id) = var_opt {
                         let u = self.spv.alloc();
@@ -12187,6 +12534,32 @@ impl<'a> DxilSpirvCtx<'a> {
                             spv_ty,
                         },
                     );
+                }
+            }
+            DXOP_IGNORE_HIT => {
+                SpvEmitter::inst(&mut self.spv.body, OP_IGNORE_INTERSECTION_KHR, &[]);
+                self.body_ops += 1;
+                self.block_terminated = true;
+            }
+            DXOP_ACCEPT_HIT_AND_END_SEARCH => {
+                SpvEmitter::inst(&mut self.spv.body, OP_TERMINATE_RAY_KHR, &[]);
+                self.body_ops += 1;
+                self.block_terminated = true;
+            }
+            DXOP_CALL_SHADER => {
+                let (sbt_idx, _) = self.resolve_val_scalar(
+                    args.get(1).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_u32),
+                );
+                let data_arg = args.get(2).copied().unwrap_or(0);
+                if let Some((data_var, _, _)) = self.resolve_ptr_val(data_arg, func_values) {
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_EXECUTE_CALLABLE_KHR,
+                        &[sbt_idx, data_var],
+                    );
+                    self.body_ops += 1;
                 }
             }
             DXOP_REPORT_HIT => {
@@ -13916,6 +14289,16 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_HIT_KIND
     } else if name.starts_with("dx.op.instanceID") {
         DXOP_INSTANCE_ID
+    } else if name.starts_with("dx.op.instanceIndex") {
+        DXOP_INSTANCE_INDEX
+    } else if name.starts_with("dx.op.geometryIndex") {
+        DXOP_GEOMETRY_INDEX
+    } else if name.starts_with("dx.op.ignoreHit") {
+        DXOP_IGNORE_HIT
+    } else if name.starts_with("dx.op.acceptHitAndEndSearch") {
+        DXOP_ACCEPT_HIT_AND_END_SEARCH
+    } else if name.starts_with("dx.op.callShader") {
+        DXOP_CALL_SHADER
     } else if name.starts_with("dx.op.reportHit") {
         DXOP_REPORT_HIT
     } else if name.starts_with("dx.op.rayTMin") {
@@ -24801,4 +25184,5 @@ mod tests {
     }
 
     include!("dxil_mesh_sm66_tests.rs");
+    include!("dxil_sm66_dxr_tests.rs");
 }

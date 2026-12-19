@@ -282,6 +282,8 @@ pub const SPIRV_BINDING_BINDLESS_TEX_ARRAY: u32 = 80;
 pub const SPIRV_BINDING_BINDLESS_BUF_ARRAY: u32 = 81;
 /// Set 0 SPIR-V binding index for SM 6.6 `SamplerDescriptorHeap[]` samplers.
 pub const SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY: u32 = 82;
+/// Set 0 SPIR-V binding index for SM 6.6 `ResourceDescriptorHeap[]` storage images (`RWTexture2D`).
+pub const SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY: u32 = 83;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Sm5ResDim {
