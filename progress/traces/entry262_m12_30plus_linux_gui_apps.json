@@ -1,0 +1,301 @@
+{
+  "schema_version": 1,
+  "entry": 262,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry262-m12-30plus-linux-gui-apps",
+  "title": "M12: 36 Live Unmodified Win64 Desktop GUI Apps on Linux (27 -> 36)",
+  "summary": "Added a pure-Rust Win64 HLE extension module (crates/al-hle/src/win64_os_ext/gui_apps_batch4.rs) providing 26 sandboxed exports across crypt32.dll, ucrtbase.dll, ntdll.dll, gdi32.dll, kernel32.dll, user32.dll, and cfgmgr32.dll, plus hle_virtual_protect_ex in crates/al-runtime/src/linux64_exec.rs. Reused existing bcrypt::Sha1, bcrypt::Sha256, gui_apps_ext::hle_ext_text_out_w, godot_user32_batch6::set_last_error, and hle_virtual_protect helpers. Grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux from 27 to 36 (+9 diverse apps across database administration, JSON/NDJSON/CSV/Parquet data tooling, and C/raylib UI layout/style/icon editors). Also reached 100% resolved imports on solidcraft.exe v0.68.0 (467/467) and runtime-resolved all 8 gaps on rhex.exe v1.0.0.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch4.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Unlicense"
+    ],
+    "verified_direct_license_headers": [
+      "claudiofsr/polars-view@v0.43.0/LICENSE (MIT)",
+      "raysan5/rguilayout@4.0/LICENSE (Zlib)",
+      "raysan5/rguistyler@6.0/LICENSE (Zlib)",
+      "raysan5/riconpacker@3.0/LICENSE (Zlib)",
+      "igor-alexandrov/tabletist@v0.11.1/LICENSE (MIT)",
+      "nujufas/jsonquery_gui@v0.6.0/LICENSE (MIT)",
+      "vataiadrian/jsonviewer@v0.4.0/LICENSE-APACHE (Apache-2.0)",
+      "macolszewski/dbeast_manager@v0.6.0/LICENSE (Apache-2.0)",
+      "kasfulk/nook@v0.2.0/LICENSE-APACHE (Apache-2.0)",
+      "tangency-labs/solidcraft@v0.68.0/LICENSE-APACHE (Apache-2.0)",
+      "helord/rhex@v1.0.0/LICENSE-APACHE (Apache-2.0)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry262"
+  },
+  "exports_added_gui_apps_batch4": [
+    "crypt32.dll!CryptProtectMemory",
+    "crypt32.dll!CryptHashCertificate",
+    "ucrtbase.dll!nan",
+    "ucrtbase.dll!remquo",
+    "ntdll.dll!atan",
+    "ntdll.dll!ceil",
+    "ntdll.dll!cos",
+    "ntdll.dll!floor",
+    "ntdll.dll!pow",
+    "ntdll.dll!sin",
+    "ntdll.dll!tan",
+    "gdi32.dll!TextOutW",
+    "gdi32.dll!EnumFontFamiliesExW",
+    "gdi32.dll!StartDocW",
+    "gdi32.dll!EndDoc",
+    "gdi32.dll!AbortDoc",
+    "gdi32.dll!StartPage",
+    "gdi32.dll!EndPage",
+    "kernel32.dll!VirtualProtectEx",
+    "kernel32.dll!GetOverlappedResultEx",
+    "user32.dll!GetCurrentInputMessageSource",
+    "user32.dll!SetClassLongPtrW",
+    "cfgmgr32.dll!CM_Locate_DevNodeW",
+    "cfgmgr32.dll!CM_Get_Device_Interface_List_SizeW",
+    "cfgmgr32.dll!CM_Get_Device_Interface_ListW",
+    "cfgmgr32.dll!CM_Get_Device_Interface_PropertyW",
+    "cfgmgr32.dll!CM_Get_DevNode_PropertyW"
+  ],
+  "live_rendered_gui_apps_count": 36,
+  "live_rendered_gui_apps_prior_count": 27,
+  "new_live_rendered_gui_apps_entry262": [
+    {
+      "name": "polars-view.exe",
+      "repo": "https://github.com/claudiofsr/polars-view",
+      "version": "v0.43.0",
+      "spdx_license": "MIT",
+      "category": "CSV, JSON, and Parquet data viewer",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "346/346 (hle=30, host=297, stub=19, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 816,
+        "height": 639,
+        "bytes": 1565094,
+        "nonzero_pixels": 521424,
+        "total_pixels": 521424,
+        "unique_colors": 182,
+        "visual_check": "Clean light-theme data viewer showing File/Help menu bar, theme toggle icons, Format and Query sidebar expanders, centered prompt to open or drop CSV/JSON/Parquet files, and No file loaded status bar."
+      }
+    },
+    {
+      "name": "rguilayout.exe",
+      "repo": "https://github.com/raysan5/rguilayout",
+      "version": "4.0",
+      "spdx_license": "Zlib",
+      "category": "C/raylib UI layout editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "219/219 (hle=16, host=191, stub=12, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1296,
+        "height": 839,
+        "bytes": 3263184,
+        "nonzero_pixels": 1087344,
+        "total_pixels": 1087344,
+        "unique_colors": 31,
+        "visual_check": "Crisp raygui layout editor with full top toolbar (Control, Anchor, Tracemap, Style: Light 1/12), grid workspace, right Controls Palette (WindowBox, GroupBox, Label, Button, Toggle, TextBox, sliders, StatusBar), and bottom status bar."
+      }
+    },
+    {
+      "name": "rguistyler.exe",
+      "repo": "https://github.com/raysan5/rguistyler",
+      "version": "6.0",
+      "spdx_license": "Zlib",
+      "category": "C/raylib UI style editor and font atlas generator",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "214/214 (hle=16, host=188, stub=10, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1828,
+        "height": 899,
+        "bytes": 4931458,
+        "nonzero_pixels": 1630440,
+        "total_pixels": 1643372,
+        "unique_colors": 46497,
+        "visual_check": "Sharp raygui style editor displaying theme list, control and property lists, live HSV color picker with palette and hex readout (E62937FF), rendered bitmap Font Atlas Generation preview, Font selector, full NORMAL/FOCUSED/PRESSED/DISABLED widget matrix, and status bar."
+      }
+    },
+    {
+      "name": "riconpacker.exe",
+      "repo": "https://github.com/raysan5/riconpacker",
+      "version": "3.0",
+      "spdx_license": "Zlib",
+      "category": "C/raylib icon packer and extractor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "212/212 (hle=16, host=186, stub=10, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 402,
+        "height": 405,
+        "bytes": 488938,
+        "nonzero_pixels": 152000,
+        "total_pixels": 162810,
+        "unique_colors": 12,
+        "visual_check": "Crisp icon packer UI with top toolbar and Windows platform selector, size buckets (ALL, 256x256 through 16x16), nested size preview frames, custom image text field, and BUCKET COUNT: 0 / PACK COUNT: 8 status bar."
+      }
+    },
+    {
+      "name": "tabletist.exe",
+      "repo": "https://github.com/igor-alexandrov/tabletist",
+      "version": "v0.11.1",
+      "spdx_license": "MIT",
+      "category": "Native database GUI",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "460/460 (hle=40, host=397, stub=23, unresolved=0)",
+      "runtime_blocker_closed": "Implemented crypt32.dll!CryptProtectMemory in gui_apps_batch4.rs.",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1312,
+        "height": 878,
+        "bytes": 3457014,
+        "nonzero_pixels": 1151936,
+        "total_pixels": 1151936,
+        "unique_colors": 1417,
+        "visual_check": "Sharp warm-cream Tabletist database manager showing Connections 0 header, search input, Groups/Environment toggle, + New connection Ctrl+N button, centered No connections yet empty state for PostgreSQL/MySQL/SQLite, and keyboard shortcut footer."
+      }
+    },
+    {
+      "name": "jsonquery_gui.exe",
+      "repo": "https://github.com/nujufas/jsonquery_gui",
+      "version": "v0.6.0",
+      "spdx_license": "MIT",
+      "category": "JSON browser and query GUI",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "379/379 (hle=45, host=310, stub=24, unresolved=0)",
+      "runtime_blocker_closed": "Implemented ntdll.dll!{atan, ceil, cos, floor, pow, sin, tan} in gui_apps_batch4.rs.",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 280,
+        "visual_check": "Crisp dark-mode split-pane JSON query GUI showing Source pane (drag-and-drop/URL prompt, Paste JSON here...) and Results pane with Tree/Text switcher, [...] (0 items), Save... button, and scrollbar."
+      }
+    },
+    {
+      "name": "jsonviewer.exe",
+      "repo": "https://github.com/vataiadrian/jsonviewer",
+      "version": "v0.4.0",
+      "spdx_license": "Apache-2.0",
+      "category": "JSON and NDJSON viewer and editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "297/297 (hle=24, host=251, stub=22, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1132,
+        "height": 838,
+        "bytes": 2846969,
+        "nonzero_pixels": 948616,
+        "total_pixels": 948616,
+        "unique_colors": 273,
+        "visual_check": "Sharp dark-mode JSON/NDJSON viewer displaying toolbar (Open..., Reload, Tree, Text, Short arrays on one line, Search, Query (jq), Edit, No mmap, Light theme), centered Drop a JSON / NDJSON file here card with shortcuts, and status bar (startup: 36 ms | UI: 1.9 ms | RAM: 16.0 MiB)."
+      }
+    },
+    {
+      "name": "DBeast.exe",
+      "repo": "https://github.com/macolszewski/dbeast_manager",
+      "version": "v0.6.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Multi-engine database client (PostgreSQL, MySQL, SQLite)",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "464/464 (hle=43, host=407, stub=14, unresolved=0)",
+      "runtime_blocker_closed": "Implemented crypt32.dll!CryptHashCertificate (reusing bcrypt::Sha1/Sha256), ucrtbase.dll!remquo, and ucrtbase.dll!nan in gui_apps_batch4.rs.",
+      "status": "ALIVE_AT_TIMEOUT(16s)",
+      "captured_frame": {
+        "width": 1312,
+        "height": 878,
+        "bytes": 3457014,
+        "nonzero_pixels": 1151936,
+        "total_pixels": 1151936,
+        "unique_colors": 2764,
+        "visual_check": "Crisp dark-mode DBeast splash window with detailed wolf/database logo, DBeast heading, Ultra Fast Database Manager subtitle, orange accent divider, and Click or press any key to continue prompt."
+      }
+    },
+    {
+      "name": "nook.exe",
+      "repo": "https://github.com/kasfulk/nook",
+      "version": "v0.2.0",
+      "spdx_license": "Apache-2.0",
+      "category": "SQLite, PostgreSQL, and MySQL database administration GUI",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "422/422 (hle=39, host=368, stub=15, unresolved=0)",
+      "runtime_blocker_closed": "Implemented crypt32.dll!CryptHashCertificate (reusing bcrypt::Sha1/Sha256) in gui_apps_batch4.rs.",
+      "status": "ALIVE_AT_TIMEOUT(16s)",
+      "captured_frame": {
+        "width": 1472,
+        "height": 978,
+        "bytes": 4320219,
+        "nonzero_pixels": 1439616,
+        "total_pixels": 1439616,
+        "unique_colors": 1030,
+        "visual_check": "Sharp dark-mode Nook workspace showing menu bar, command search (Cmd K), Compact/Comfortable/Light switches, Connections sidebar, Start here action panel (Add a connection, Load the sample database, New query tab, Jobs and automation, Command palette), This session counters, right Columns/Indexes/Foreign keys/Preview inspector, and status bar (204/226 features)."
+      }
+    }
+  ],
+  "other_probed_candidates_entry262": [
+    {
+      "name": "solidcraft.exe",
+      "repo": "https://github.com/tangency-labs/solidcraft",
+      "version": "v0.68.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Parametric 3D CAD application",
+      "linux_import_coverage_before": "459/467 (unresolved=8)",
+      "linux_import_coverage_after": "467/467 (unresolved=0)",
+      "exports_closed": "kernel32.dll!GetOverlappedResultEx, user32.dll!GetCurrentInputMessageSource, user32.dll!SetClassLongPtrW, and 5 cfgmgr32.dll device query exports.",
+      "remaining_blocker": "PE64 SizeOfImage is 617435136 bytes (588.8 MiB), exceeding the current mapper ceiling in runtime::mapper."
+    },
+    {
+      "name": "rhex.exe",
+      "repo": "https://github.com/helord/rhex",
+      "version": "v1.0.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Hex editor",
+      "linux_import_coverage_before": "335/343 (unresolved=8)",
+      "linux_import_coverage_after": "343/343 runtime (static inspect 342/343 because kernel32.dll!VirtualProtectEx is wired in linux64_exec.rs)",
+      "exports_closed": "kernel32.dll!VirtualProtectEx plus gdi32.dll!{TextOutW, EnumFontFamiliesExW, StartDocW, EndDoc, AbortDoc, StartPage, EndPage}.",
+      "remaining_blocker": "Exits with wgpu FailedToCreateSurfaceForAnyBackend under WGPU_BACKEND=gl."
+    },
+    {
+      "name": "nerka-gui.exe",
+      "repo": "https://github.com/lzoledziewski/nerka",
+      "version": "v0.5.0",
+      "spdx_license": "Apache-2.0",
+      "linux_import_coverage": "376/376 (unresolved=0)",
+      "note": "Rendered 1280x720 non-blank frame at swap #3 (Open log files (Ctrl+O) or drop them here); excluded from verified total because initial frame appeared slightly clipped prior to resize."
+    },
+    {
+      "name": "jstream.exe",
+      "repo": "https://github.com/ImadGwi/JStream",
+      "version": "v1.1.0",
+      "spdx_license": "Apache-2.0",
+      "linux_import_coverage": "379/379 (unresolved=0)",
+      "note": "Rendered 1280x720 non-blank frame at swap #3; excluded from verified total because initial frame edges were clipped prior to resize."
+    }
+  ]
+}

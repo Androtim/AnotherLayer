@@ -72,6 +72,7 @@ pub mod godot_user32_final_a_m;
 pub mod godot_user32_final_n_z;
 pub mod gui_apps_batch2;
 pub mod gui_apps_batch3;
+pub mod gui_apps_batch4;
 pub mod gui_apps_ext;
 pub mod kernel32_rsrc;
 pub(crate) mod keyboard;
@@ -1573,6 +1574,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| gui_apps_ext::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch2::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch3::classify_export(&canonical, name))
+            .or_else(|| gui_apps_batch4::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1658,6 +1660,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
@@ -1686,7 +1689,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch21_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch22_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
         "windowscodecs.dll" => crate::wic_com::lookup_export(sym_name),
@@ -1752,6 +1756,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
@@ -1767,7 +1772,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
         }
         "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
-        "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name),
+        "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)
+            .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name)),
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "hid.dll" | "avrt.dll" | "iphlpapi.dll"
         | "uxtheme.dll" => dwm_uxtheme_ext::lookup_export(&canonical, sym_name)
             .or_else(|| comctl_comdlg_imm_ext::lookup_export(&canonical, sym_name))
@@ -1792,7 +1798,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch6_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch7_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name)),
         "opengl32.dll" => wgl_linux_bridge::lookup_export(&canonical, sym_name)
             .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name)),

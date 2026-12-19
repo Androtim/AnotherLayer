@@ -3695,6 +3695,20 @@ unsafe extern "win64" fn hle_virtual_protect(
     1
 }
 
+unsafe extern "win64" fn hle_virtual_protect_ex(
+    h_process: *mut c_void,
+    lp_address: *mut c_void,
+    dw_size: usize,
+    fl_new_protect: u32,
+    lpfl_old_protect: *mut u32,
+) -> i32 {
+    if h_process != INVALID_HANDLE_VAL && h_process as usize != std::process::id() as usize {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    hle_virtual_protect(lp_address, dw_size, fl_new_protect, lpfl_old_protect)
+}
+
 unsafe extern "win64" fn hle_virtual_free(
     lp_address: *mut c_void,
     dw_size: usize,

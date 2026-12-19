@@ -416,6 +416,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("kernel32.dll" | "kernelbase.dll", "VirtualProtect") => {
             hle_virtual_protect as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualProtectEx") => {
+            hle_virtual_protect_ex as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "VirtualFree") => {
             hle_virtual_free as *const () as usize
         }
@@ -3648,4 +3651,32 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
         "msvcp140.dll",
         "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
     ),
+    // Entry #262: gui_apps_batch4 (M12 cross 30+ live Win64 desktop GUI apps on Linux)
+    ("crypt32.dll", "CryptProtectMemory"),
+    ("crypt32.dll", "CryptHashCertificate"),
+    ("ucrtbase.dll", "nan"),
+    ("ucrtbase.dll", "remquo"),
+    ("ntdll.dll", "atan"),
+    ("ntdll.dll", "ceil"),
+    ("ntdll.dll", "cos"),
+    ("ntdll.dll", "floor"),
+    ("ntdll.dll", "pow"),
+    ("ntdll.dll", "sin"),
+    ("ntdll.dll", "tan"),
+    ("gdi32.dll", "TextOutW"),
+    ("gdi32.dll", "EnumFontFamiliesExW"),
+    ("gdi32.dll", "StartDocW"),
+    ("gdi32.dll", "EndDoc"),
+    ("gdi32.dll", "AbortDoc"),
+    ("gdi32.dll", "StartPage"),
+    ("gdi32.dll", "EndPage"),
+    ("kernel32.dll", "VirtualProtectEx"),
+    ("kernel32.dll", "GetOverlappedResultEx"),
+    ("user32.dll", "GetCurrentInputMessageSource"),
+    ("user32.dll", "SetClassLongPtrW"),
+    ("cfgmgr32.dll", "CM_Locate_DevNodeW"),
+    ("cfgmgr32.dll", "CM_Get_Device_Interface_List_SizeW"),
+    ("cfgmgr32.dll", "CM_Get_Device_Interface_ListW"),
+    ("cfgmgr32.dll", "CM_Get_Device_Interface_PropertyW"),
+    ("cfgmgr32.dll", "CM_Get_DevNode_PropertyW"),
 ];
