@@ -79,6 +79,7 @@ pub mod ucrt_cli_ext;
 pub mod userenv_net_ext;
 pub mod uv_ext;
 pub mod version_rsrc;
+pub mod wgl_linux_bridge;
 pub mod winhttp_ext;
 pub mod wininet_ext;
 pub mod wintrust_ext;
@@ -196,6 +197,7 @@ pub struct Win64OsExtContext {
     pub cli_batch22_ext: cli_batch22_ext::CliBatch22State,
     pub gui_apps_ext: gui_apps_ext::GuiAppsExtState,
     pub uv_ext: uv_ext::UvExtState,
+    pub wgl_linux_bridge: wgl_linux_bridge::WglBridgeState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -272,6 +274,7 @@ impl Win64OsExtContext {
             cli_batch22_ext: cli_batch22_ext::CliBatch22State::new(),
             gui_apps_ext: gui_apps_ext::GuiAppsExtState::new(),
             uv_ext: uv_ext::UvExtState::new(),
+            wgl_linux_bridge: wgl_linux_bridge::WglBridgeState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -336,6 +339,7 @@ impl Win64OsExtContext {
         self.cli_batch22_ext.attach_recorder(Arc::clone(&recorder));
         self.gui_apps_ext.attach_recorder(Arc::clone(&recorder));
         self.uv_ext.attach_recorder(Arc::clone(&recorder));
+        self.wgl_linux_bridge.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -1227,6 +1231,12 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "wglGetProcAddress"
             | "wglMakeCurrent",
         ) => Some(ImportResolution::HleStubbed),
+        ("opengl32.dll", sym)
+            if !matches!(sym, "wglShareLists" | "wglGetCurrentDC")
+                && wgl_linux_bridge::is_known_gl_or_wgl_export(sym) =>
+        {
+            Some(ImportResolution::HleImplemented)
+        }
         (
             "msvcrt.dll" | "ucrtbase.dll",
             "_close" | "_localtime64" | "_lock" | "_open_osfhandle" | "_strtoi64" | "_strtoui64"
@@ -1576,7 +1586,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch15_ext::lookup_export(&canonical, sym_name)),
         "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
-            crt_gdi_ext::lookup_export(&canonical, sym_name)
+            wgl_linux_bridge::lookup_export(&canonical, sym_name)
+                .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
                 .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
@@ -1723,7 +1734,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch7_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name)),
-        "opengl32.dll" => api_set_ext::lookup_export(&canonical, sym_name)
+        "opengl32.dll" => wgl_linux_bridge::lookup_export(&canonical, sym_name)
+            .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name)),
         "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll" => {
             d3dcompiler_ext::lookup_export(sym_name)

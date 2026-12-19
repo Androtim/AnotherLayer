@@ -11595,6 +11595,21 @@ unsafe fn create_window_common(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(hwnd, wndproc);
+    {
+        let eff_hinst = if !h_instance.is_null() {
+            h_instance as isize
+        } else {
+            env.guest_base as usize as isize
+        };
+        let mut wl = env
+            .window_long_ptrs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wl.entry((hwnd, -6)).or_insert(eff_hinst);
+        if wndproc != 0 {
+            wl.entry((hwnd, -4)).or_insert(wndproc as isize);
+        }
+    }
     env.tracked_hwnds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -12417,8 +12432,16 @@ unsafe extern "win64" fn hle_get_window_long_ptr_w(hwnd: *mut c_void, index: i32
     }
     set_last_error(0);
     match index {
-        -16 => win_st.style as isize,    // GWL_STYLE
-        -20 => win_st.ex_style as isize, // GWL_EXSTYLE
+        -4 => env
+            .hwnd_procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&h)
+            .copied()
+            .unwrap_or(0) as isize, // GWLP_WNDPROC
+        -6 => env.guest_base as usize as isize, // GWLP_HINSTANCE
+        -16 => win_st.style as isize,           // GWL_STYLE
+        -20 => win_st.ex_style as isize,        // GWL_EXSTYLE
         _ => 0,
     }
 }

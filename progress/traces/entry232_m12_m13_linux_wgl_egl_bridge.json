@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "entry": 232,
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "component": "wgl_linux_bridge (pure-Rust zero-crate opengl32.dll WGL-to-EGL bridge on Linux + GWLP_HINSTANCE fix)",
+  "summary": "Added a pure-Rust, zero-external-crate opengl32.dll WGL-to-EGL bridge in crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs using runtime dlopen/dlsym to libEGL.so.1 and libGL.so.1 with Mesa surfaceless pbuffer fallback and statically typed extern \"win64\" -> extern \"C\" trampolines (zero W^X mappings, zero raw assembly, plus a reverse extern \"C\" -> extern \"win64\" adapter for glDebugMessageCallback). Wired gdi32.dll!SwapBuffers, WGL ARB/EXT context and pixel-format extensions, and 400+ OpenGL 1.1-4.6 Core/Compat functions. Also populated GWLP_HINSTANCE (-6) and GWLP_WNDPROC (-4) in Linux create_window_common / GetWindowLongPtrW so winit+glutin pass window initialization. Verified live on Linux with AL_HEADLESS=1, LIBGL_ALWAYS_SOFTWARE=1, and --no-gpu (zero Wine, zero Proton): all 4 unmodified raylib/raygui Win64 desktop apps now render real frames on Mesa 26.0.8 llvmpipe OpenGL 4.5, and Alacritty v0.17.0 completes both dummy and 3.3 Core WGL context creation.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-runtime/src/linux64_exec.rs"
+  ],
+  "mesa_runtime_observed": {
+    "egl_version": "1.5",
+    "surfaceless_platform": true,
+    "gl_vendor": "Mesa",
+    "gl_renderer": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "gl_version_compat": "4.5 (Compatibility Profile) Mesa 26.0.8-1ubuntu0.3"
+  },
+  "tested_permissive_opengl_apps": [
+    {
+      "name": "riconpacker.exe",
+      "repo": "https://github.com/raysan5/riconpacker",
+      "spdx_license": "Zlib",
+      "version": "3.0",
+      "entry229_status": "crashed at 7.15ms on NULL glGenFramebuffers",
+      "entry232_status": "ALIVE_AT_TIMEOUT (6005.7ms), rendering real frames",
+      "swap_buffers_in_3s": "120+",
+      "resolved_gl_procs": 401,
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "unique_sampled_colors": 12,
+        "visual_check": "toolbar, icon size list (ALL, 256x256..16x16), nested preview canvas, status bar rendered cleanly"
+      }
+    },
+    {
+      "name": "rguilayout.exe",
+      "repo": "https://github.com/raysan5/rguilayout",
+      "spdx_license": "Zlib",
+      "version": "4.0",
+      "entry229_status": "crashed at 8.70ms on NULL glGenFramebuffers",
+      "entry232_status": "ALIVE_AT_TIMEOUT (6007.8ms), rendering real frames",
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "unique_sampled_colors": 16,
+        "visual_check": "grid canvas, control palette (GroupBox, Label, Button, Toggle, TextBox, sliders, StatusBar), status bar rendered cleanly"
+      }
+    },
+    {
+      "name": "rguistyler.exe",
+      "repo": "https://github.com/raysan5/rguistyler",
+      "spdx_license": "Zlib",
+      "version": "6.0",
+      "entry229_status": "crashed at 6.99ms on NULL glGenFramebuffers",
+      "entry232_status": "ALIVE_AT_TIMEOUT (6013.0ms), rendering real frames",
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "unique_sampled_colors": 21,
+        "visual_check": "HSV gradient color picker, hue bar, hex field, palette swatches, font atlas preview, full control state matrix rendered cleanly"
+      }
+    },
+    {
+      "name": "rfxgen.exe",
+      "repo": "https://github.com/raysan5/rfxgen",
+      "spdx_license": "Zlib",
+      "version": "5.0",
+      "entry229_status": "crashed at 8.84ms on NULL glGenFramebuffers",
+      "entry232_status": "ALIVE_AT_TIMEOUT (6006.0ms), rendering real frames",
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "unique_sampled_colors": 8,
+        "visual_check": "dark Genesis theme synthesizer UI, slots 1..10, waveform buttons, preset buttons, 24 parameter sliders, status bar rendered cleanly"
+      }
+    },
+    {
+      "name": "Alacritty-v0.17.0-portable.exe",
+      "repo": "https://github.com/alacritty/alacritty",
+      "spdx_license": "Apache-2.0",
+      "version": "v0.17.0",
+      "entry229_status": "panicked at glutin-0.32.3/src/api/wgl/display.rs:73:42 (hinstance was None) with 0 opengl32.dll calls",
+      "entry232_status": "passed glutin WGL display init and created both dummy and 3.3 Core WGL contexts on Mesa llvmpipe; now stops downstream at dwrote-0.11.5/src/lib.rs:125:13 (dwrite.dll, outside Entry #232 scope)",
+      "hle_calls": 1516,
+      "hle_errors": 0,
+      "opengl32_calls": 36,
+      "gdi32_calls": 6,
+      "wx_violations": 0,
+      "wall_ms": 195.27
+    }
+  ],
+  "notes": [
+    "No temporary Win64 test binaries were committed to the repository; staged files lived only in /tmp/al_entry232 inside WSL.",
+    "rtexpacker repo returned HTTP 404 under raysan5 on GitHub API and was skipped."
+  ]
+}
