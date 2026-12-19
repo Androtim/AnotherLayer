@@ -2995,6 +2995,8 @@ mod tests {
                 sm_minor: 0,
                 workgroup_size: [1, 1, 1],
                 gs_state: None,
+                hs_state: None,
+                ds_state: None,
                 ms_state: None,
                 as_state: None,
                 types: self.types,
@@ -3005,6 +3007,7 @@ mod tests {
                 outputs: Vec::new(),
                 prim_outputs: Vec::new(),
                 resources: Vec::new(),
+                patch_constant_function: None,
                 entry_function: Some(ParsedFunction {
                     fn_val_id: 0,
                     name: "cs_main".into(),

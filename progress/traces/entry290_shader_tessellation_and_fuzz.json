@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "entry": 290,
+  "title": "SM5 and DXIL tessellation parity (hs_5_0/ds_5_0/hs_6_0/ds_6_0) and M15 shader frontend fuzz hardening",
+  "branch": "entry290-shader-tessellation-and-fuzz",
+  "base_commit": "771b960",
+  "scope": "crates/al-shader only (zero external crates, zero runtime/rhi/hle edits)",
+  "changes": {
+    "spirv_validation": {
+      "file": "crates/al-shader/src/spirv.rs",
+      "added_constants": [
+        "CAP_TESSELLATION",
+        "EXEC_MODEL_TESSELLATION_CONTROL",
+        "EXEC_MODEL_TESSELLATION_EVALUATION",
+        "EXEC_MODE_SPACING_EQUAL",
+        "EXEC_MODE_SPACING_FRACTIONAL_EVEN",
+        "EXEC_MODE_SPACING_FRACTIONAL_ODD",
+        "EXEC_MODE_VERTEX_ORDER_CW",
+        "EXEC_MODE_VERTEX_ORDER_CCW",
+        "EXEC_MODE_POINT_MODE",
+        "EXEC_MODE_TRIANGLES",
+        "EXEC_MODE_QUADS",
+        "EXEC_MODE_ISOLINES",
+        "BUILTIN_TESS_LEVEL_OUTER",
+        "BUILTIN_TESS_LEVEL_INNER",
+        "BUILTIN_TESS_COORD",
+        "BUILTIN_PATCH_VERTICES"
+      ],
+      "checks_added": [
+        "TessellationControl and TessellationEvaluation require OpCapability Tessellation",
+        "Tessellation execution modes (Quads/Isolines/Spacing*/VertexOrder*/PointMode) and built-ins (TessLevelOuter/TessLevelInner/TessCoord/PatchVertices) require OpCapability Tessellation",
+        "TessellationControl requires OpExecutionMode OutputVertices in 1..=32",
+        "TessellationEvaluation requires OpExecutionMode Triangles, Quads, or Isolines"
+      ]
+    },
+    "dxbc_hardening": {
+      "file": "crates/al-shader/src/dxbc.rs",
+      "change": "Added MAX_OPERAND_NESTING (8) recursion depth guard in parse_operand to prevent stack overflow on malformed nested relative operands"
+    },
+    "sm5_tessellation_lowering": {
+      "file": "crates/al-shader/src/sm5_spirv.rs",
+      "features": [
+        "Native hs_5_0 -> TessellationControl and ds_5_0 -> TessellationEvaluation SPIR-V 1.5 lowering through lower_sm5_dxbc_to_spirv / compile_dxbc_to_spirv",
+        "Reuses tessellation::parse_sm5_hull_metadata and parse_sm5_domain_metadata",
+        "Control point phase, implicit pass-through copy when omitted, OpControlBarrier, single-invocation (gl_InvocationID == 0) fork/join patch-constant phases, and instanced fork/join loops",
+        "SV_TessFactor -> BuiltIn TessLevelOuter (Patch float[4]), SV_InsideTessFactor -> BuiltIn TessLevelInner (Patch float[2]), SV_DomainLocation -> BuiltIn TessCoord (vec3), SV_OutputControlPointID -> BuiltIn InvocationId, SV_PrimitiveID -> BuiltIn PrimitiveId",
+        "Arrayed Block-decorated gl_PerVertex Position inputs/outputs for HS/DS and bounds-clamped dynamic vicp/vocp indexing"
+      ]
+    },
+    "dxil_tessellation_lowering": {
+      "file": "crates/al-shader/src/dxil.rs",
+      "features": [
+        "Added DxilHsState (kDxilHSStateTag = 3) and DxilDsState (kDxilDSStateTag = 2) metadata parsing and patch_constant_function extraction",
+        "Added DXIL semantic kind normalization for PrimitiveID, TessFactor, InsideTessFactor, DomainLocation, and OutputControlPointID",
+        "Added dx.op lowering for loadOutputControlPoint (103), loadPatchConstant (104), domainLocation (105), storePatchConstant (106), outputControlPointID (107), and primitiveID (108)",
+        "Native hs_6_0 -> TessellationControl (with OpControlBarrier and single-invocation patch constant function lowering) and ds_6_0 -> TessellationEvaluation SPIR-V 1.5 lowering"
+      ]
+    },
+    "m15_fuzz_hardening": {
+      "file": "crates/al-shader/tests/compiler_fuzz_hardening.rs",
+      "new_tests": [
+        {
+          "name": "sm5_switch_indexable_temp_icb_and_nested_operand_fuzz_hardening",
+          "hang_guard_seconds": 30,
+          "cases": 1215,
+          "targets": "Malformed/nested/unterminated SM5 switch/case/default/endswitch, dcl_indexableTemp, customdata icb[], deeply nested relative operands"
+        },
+        {
+          "name": "tessellation_sm5_and_dxil_hs_ds_fuzz_hardening",
+          "hang_guard_seconds": 30,
+          "cases": 1200,
+          "targets": "SM5 tri/quad hs_5_0 and ds_5_0 DXBC plus DXIL hs_6_0/ds_6_0 containers across metadata parsers, SPIR-V lowerers, and validate_tessellation_spirv"
+        },
+        {
+          "name": "dxil_sm66_heap_annotate_and_dxr_lib66_fuzz_hardening",
+          "hang_guard_seconds": 30,
+          "cases": 1000,
+          "targets": "DXIL SM 6.6 createHandleFromHeap/annotateHandle and lib_6_6 DXR TraceRay/CallShader containers"
+        }
+      ]
+    }
+  },
+  "bugs_found_and_fixed": [
+    "dxbc.rs: Unbounded recursion in parse_operand for nested relative-indexed operands (fixed with MAX_OPERAND_NESTING = 8)",
+    "dxil.rs: Duplicate OpLabel ID and unterminated then-block when inlining Hull patch_constant_function (fixed by lowering patch_constant_function body instructions directly without re-emitting entry OpLabel and breaking cleanly on Ret before emitting OpBranch to merge)",
+    "sm5_spirv.rs: hs_5_0 and ds_5_0 previously fell through to EXEC_MODEL_GL_COMPUTE instead of TessellationControl/TessellationEvaluation",
+    "dxil.rs: hs_6_0 and ds_6_0 previously failed with unsupported stage error in DxilSpirvCtx",
+    "spirv.rs: validate_spirv previously did not enforce CAP_TESSELLATION, OutputVertices range 1..=32, or TES domain execution modes"
+  ],
+  "verification": {
+    "windows_gnu": {
+      "unit_tests_passed": 226,
+      "fuzz_integration_tests_passed": 10,
+      "unit_wall_seconds": 0.22,
+      "fuzz_wall_seconds": 1.34
+    },
+    "wsl_linux": {
+      "clippy": "PASS (-D warnings)",
+      "unit_tests_passed": 226,
+      "fuzz_integration_tests_passed": 10,
+      "unit_wall_seconds": 0.04,
+      "fuzz_wall_seconds": 1.15
+    },
+    "xtask_policy": "PASS (655 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

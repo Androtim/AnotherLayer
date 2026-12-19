@@ -5246,6 +5246,8 @@ fn dxil_high_reg_and_nonzero_space_bindings_map_distinctly() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: Vec::new(),
@@ -5308,6 +5310,7 @@ fn dxil_high_reg_and_nonzero_space_bindings_map_distinctly() {
             },
         ],
         entry_function: Some(entry),
+        patch_constant_function: None,
     };
     let bindings = collect_dxil_bindings(&module).expect("collect bindings");
     assert!(bindings
@@ -5552,6 +5555,8 @@ fn dxil_non2d_textures_sample_grad_load_dims_atomics_and_viewid_validate() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: Vec::new(),
@@ -5635,6 +5640,7 @@ fn dxil_non2d_textures_sample_grad_load_dims_atomics_and_viewid_validate() {
                 stride_bytes: 4,
             },
         ],
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -5824,6 +5830,8 @@ fn dxil_bool_bitwise_emits_logical_ops() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: vec![DxilSigElem {
@@ -5850,6 +5858,7 @@ fn dxil_bool_bitwise_emits_logical_ops() {
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -5962,6 +5971,8 @@ fn dxil_fmin_fmax_saturate_use_nmin_nmax_nclamp_and_log_zero_neg_inf() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: vec![DxilSigElem {
@@ -5988,6 +5999,7 @@ fn dxil_fmin_fmax_saturate_use_nmin_nmax_nclamp_and_log_zero_neg_inf() {
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -6175,6 +6187,8 @@ fn dxil_depth_sample_and_sample_cmp_share_depth2_image_and_validate() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: Vec::new(),
@@ -6214,6 +6228,7 @@ fn dxil_depth_sample_and_sample_cmp_share_depth2_image_and_validate() {
                 stride_bytes: 0,
             },
         ],
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -6405,6 +6420,8 @@ fn dxil_sample_cmp_inside_non_uniform_selection_uses_explicit_lod() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: vec![DxilSigElem {
@@ -6454,6 +6471,7 @@ fn dxil_sample_cmp_inside_non_uniform_selection_uses_explicit_lod() {
                 stride_bytes: 0,
             },
         ],
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -6568,6 +6586,8 @@ fn dxil_firstbit_hi_and_shi_invert_msb_to_leading_zero_count() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: vec![DxilSigElem {
@@ -6594,6 +6614,7 @@ fn dxil_firstbit_hi_and_shi_invert_msb_to_leading_zero_count() {
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -6699,6 +6720,8 @@ fn dxil_fragment_is_front_face_lowers_to_builtin_front_facing() {
         metadata: Vec::new(),
         named_metadata: BTreeMap::new(),
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         inputs: vec![DxilSigElem {
@@ -6725,6 +6748,7 @@ fn dxil_fragment_is_front_face_lowers_to_builtin_front_facing() {
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -7008,6 +7032,8 @@ fn mk_test_module(
         sm_minor: 6,
         workgroup_size: [64, 1, 1],
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         types: entry271_base_types(),
@@ -7018,6 +7044,7 @@ fn mk_test_module(
         outputs: Vec::new(),
         prim_outputs: Vec::new(),
         resources,
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),

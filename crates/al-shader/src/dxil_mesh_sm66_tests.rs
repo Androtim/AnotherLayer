@@ -164,6 +164,8 @@ fn entry272_mesh_shader_triangles_lines_points_and_payload_trace() {
             sm_minor: 5,
             workgroup_size: [32, 1, 1],
             gs_state: None,
+            hs_state: None,
+            ds_state: None,
             ms_state: Some(DxilMsState {
                 max_vertex_count: 3,
                 max_primitive_count: 1,
@@ -225,7 +227,8 @@ fn entry272_mesh_shader_triangles_lines_points_and_payload_trace() {
                     cols: 1,
                 },
             ],
-            entry_function: Some(ParsedFunction {
+            patch_constant_function: None,
+        entry_function: Some(ParsedFunction {
                 fn_val_id: 0,
                 name: "main".to_owned(),
                 fn_ty: 0,
@@ -351,6 +354,8 @@ fn entry272_amplification_shader_alloca_and_no_payload_dispatch_mesh() {
             sm_minor: 5,
             workgroup_size: [32, 1, 1],
             gs_state: None,
+            hs_state: None,
+            ds_state: None,
             ms_state: None,
             as_state: Some(DxilAsState {
                 payload_size_bytes: 4,
@@ -363,7 +368,8 @@ fn entry272_amplification_shader_alloca_and_no_payload_dispatch_mesh() {
             inputs: Vec::new(),
             outputs: Vec::new(),
             prim_outputs: Vec::new(),
-            entry_function: Some(ParsedFunction {
+            patch_constant_function: None,
+        entry_function: Some(ParsedFunction {
                 fn_val_id: 0,
                 name: "main".to_owned(),
                 fn_ty: 0,
@@ -414,6 +420,8 @@ fn entry272_amplification_shader_alloca_and_no_payload_dispatch_mesh() {
             sm_minor: 5,
             workgroup_size: [16, 1, 1],
             gs_state: None,
+            hs_state: None,
+            ds_state: None,
             ms_state: None,
             as_state: None,
             types,
@@ -424,7 +432,8 @@ fn entry272_amplification_shader_alloca_and_no_payload_dispatch_mesh() {
             inputs: Vec::new(),
             outputs: Vec::new(),
             prim_outputs: Vec::new(),
-            entry_function: Some(ParsedFunction {
+            patch_constant_function: None,
+        entry_function: Some(ParsedFunction {
                 fn_val_id: 0,
                 name: "main".to_owned(),
                 fn_ty: 0,
@@ -587,6 +596,8 @@ fn entry272_dot4_packed_dot2_half_and_pack_unpack_operand_trace() {
         sm_minor: 6,
         workgroup_size: [1, 1, 1],
         gs_state: None,
+        hs_state: None,
+        ds_state: None,
         ms_state: None,
         as_state: None,
         types,
@@ -597,6 +608,7 @@ fn entry272_dot4_packed_dot2_half_and_pack_unpack_operand_trace() {
         inputs: Vec::new(),
         outputs: Vec::new(),
         prim_outputs: Vec::new(),
+        patch_constant_function: None,
         entry_function: Some(ParsedFunction {
             fn_val_id: 0,
             name: "main".to_owned(),
@@ -807,6 +819,8 @@ fn entry272_wave_match_and_multi_prefix_wave32_and_wave64_trace() {
             sm_minor: 5,
             workgroup_size: [wg_x, 1, 1],
             gs_state: None,
+            hs_state: None,
+            ds_state: None,
             ms_state: None,
             as_state: None,
             types,
@@ -817,7 +831,8 @@ fn entry272_wave_match_and_multi_prefix_wave32_and_wave64_trace() {
             inputs: Vec::new(),
             outputs: Vec::new(),
             prim_outputs: Vec::new(),
-            entry_function: Some(ParsedFunction {
+            patch_constant_function: None,
+        entry_function: Some(ParsedFunction {
                 fn_val_id: 0,
                 name: "main".to_owned(),
                 fn_ty: 0,
@@ -884,4 +899,389 @@ fn entry272_wave_match_and_multi_prefix_wave32_and_wave64_trace() {
         let _ = (r_prod_i, r_prod_f);
     }
 }
+
+#[test]
+fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() {
+        use crate::tessellation::{validate_tessellation_spirv, SpirvTessExecutionMode};
+
+        let make_types = || {
+            vec![
+                LlvmType::Void,       // 0
+                LlvmType::Integer(32), // 1
+                LlvmType::Float,      // 2
+                LlvmType::Function {
+                    is_vararg: false,
+                    ret: 0,
+                    params: vec![],
+                }, // 3
+                LlvmType::Struct {
+                    name: Some("dx.types.Handle".into()),
+                    is_packed: false,
+                    fields: vec![],
+                }, // 4
+            ]
+        };
+        let c_u32 = |v: u32| LlvmValue {
+            ty: 1,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 1,
+                val: LlvmConstant::Int(v as u64),
+            },
+        };
+        let c_f32 = |v: f32| LlvmValue {
+            ty: 2,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 2,
+                val: LlvmConstant::FloatBits(v.to_bits()),
+            },
+        };
+        let fn_decl = |name: &str| LlvmValue {
+            ty: 3,
+            name: Some(name.into()),
+            kind: LlvmValueKind::FunctionDecl {
+                fn_ty: 3,
+                is_proto: true,
+            },
+        };
+        let has_op = |words: &[u32], target: u16| {
+            let mut i = 5usize;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xFFFF) as u16;
+                if wc == 0 || i + wc > words.len() {
+                    break;
+                }
+                if op == target {
+                    return true;
+                }
+                i += wc;
+            }
+            false
+        };
+
+        for (domain, cp_count, expected_dom_mode) in [
+            (2u32, 3u32, SpirvTessExecutionMode::Triangles),
+            (3u32, 4u32, SpirvTessExecutionMode::Quads),
+        ] {
+            // Hull shader (hs_6_0) with patch_constant_function emitting TessLevelOuter/Inner
+            let mut hs_vals = vec![
+                c_u32(0),                            // 0
+                c_u32(1),                            // 1
+                c_u32(2),                            // 2
+                c_u32(3),                            // 3
+                c_f32(4.0),                          // 4: outer factor
+                c_f32(2.0),                          // 5: inner factor
+                c_u32(DXOP_OUTPUT_CONTROL_POINT_ID), // 6
+                c_u32(DXOP_LOAD_INPUT),              // 7
+                c_u32(DXOP_STORE_OUTPUT),            // 8
+                c_u32(DXOP_STORE_PATCH_CONSTANT),    // 9
+                fn_decl("dx.op.outputControlPointID"),     // 10
+                fn_decl("dx.op.loadInput.f32"),            // 11
+                fn_decl("dx.op.storeOutput.f32"),          // 12
+                fn_decl("dx.op.storePatchConstant.f32"),   // 13
+            ];
+            let entry_base = hs_vals.len();
+            let id_cp = entry_base;
+            let id_px = entry_base + 1;
+            hs_vals.push(LlvmValue {
+                ty: 1,
+                name: None,
+                kind: LlvmValueKind::Inst { ty: 1 },
+            });
+            hs_vals.push(LlvmValue {
+                ty: 2,
+                name: None,
+                kind: LlvmValueKind::Inst { ty: 2 },
+            });
+            let hs_entry = ParsedFunction {
+                fn_val_id: 100,
+                name: "hs_main".into(),
+                fn_ty: 3,
+                values: hs_vals.clone(),
+                blocks: vec![vec![
+                    IrInstruction::Call {
+                        res_id: Some(id_cp),
+                        ret_ty: 1,
+                        callee_id: 10,
+                        callee_name: "dx.op.outputControlPointID".into(),
+                        args: vec![6],
+                    },
+                    IrInstruction::Call {
+                        res_id: Some(id_px),
+                        ret_ty: 2,
+                        callee_id: 11,
+                        callee_name: "dx.op.loadInput.f32".into(),
+                        args: vec![7, 0, 0, 0, id_cp],
+                    },
+                    IrInstruction::Call {
+                        res_id: None,
+                        ret_ty: 0,
+                        callee_id: 12,
+                        callee_name: "dx.op.storeOutput.f32".into(),
+                        args: vec![8, 0, 0, 0, id_px],
+                    },
+                    IrInstruction::Ret { val: None },
+                ]],
+            };
+            let pcf = ParsedFunction {
+                fn_val_id: 101,
+                name: "patch_const".into(),
+                fn_ty: 3,
+                values: hs_vals,
+                blocks: vec![vec![
+                    IrInstruction::Call {
+                        res_id: None,
+                        ret_ty: 0,
+                        callee_id: 13,
+                        callee_name: "dx.op.storePatchConstant.f32".into(),
+                        args: vec![9, 0, 0, 0, 4], // outer[0] = 4.0
+                    },
+                    IrInstruction::Call {
+                        res_id: None,
+                        ret_ty: 0,
+                        callee_id: 13,
+                        callee_name: "dx.op.storePatchConstant.f32".into(),
+                        args: vec![9, 1, 0, 0, 5], // inner[0] = 2.0
+                    },
+                    IrInstruction::Ret { val: None },
+                ]],
+            };
+            let hs_mod = ParsedDxilModule {
+                stage: ShaderStage::Hull,
+                sm_major: 6,
+                sm_minor: 0,
+                workgroup_size: [1, 1, 1],
+                gs_state: None,
+                hs_state: Some(DxilHsState {
+                    patch_const_fn_val_id: Some(101),
+                    input_cp_count: cp_count,
+                    output_cp_count: cp_count,
+                    domain,
+                    partitioning: 1,
+                    output_primitive: 3,
+                    max_tess_factor: 64.0,
+                }),
+                ds_state: None,
+                ms_state: None,
+                as_state: None,
+                types: make_types(),
+                module_values: Vec::new(),
+                metadata: Vec::new(),
+                named_metadata: BTreeMap::new(),
+                inputs: vec![DxilSigElem {
+                    sig_id: 0,
+                    semantic_name: "SV_Position".into(),
+                    semantic_index: 0,
+                    sys_val_kind: 1,
+                    comp_type: 3,
+                    rows: 1,
+                    cols: 4,
+                    start_row: 0,
+                    start_col: 0,
+                }],
+                outputs: vec![DxilSigElem {
+                    sig_id: 0,
+                    semantic_name: "SV_Position".into(),
+                    semantic_index: 0,
+                    sys_val_kind: 1,
+                    comp_type: 3,
+                    rows: 1,
+                    cols: 4,
+                    start_row: 0,
+                    start_col: 0,
+                }],
+                prim_outputs: vec![
+                    DxilSigElem {
+                        sig_id: 0,
+                        semantic_name: "SV_TessFactor".into(),
+                        semantic_index: 0,
+                        sys_val_kind: 13,
+                        comp_type: 3,
+                        rows: 1,
+                        cols: 1,
+                        start_row: 0,
+                        start_col: 0,
+                    },
+                    DxilSigElem {
+                        sig_id: 1,
+                        semantic_name: "SV_InsideTessFactor".into(),
+                        semantic_index: 0,
+                        sys_val_kind: 14,
+                        comp_type: 3,
+                        rows: 1,
+                        cols: 1,
+                        start_row: 1,
+                        start_col: 0,
+                    },
+                ],
+                resources: Vec::new(),
+                patch_constant_function: Some(pcf),
+                entry_function: Some(hs_entry),
+            };
+            let mut hs_ctx = DxilSpirvCtx::new(&hs_mod);
+            hs_ctx
+                .lower_function(hs_mod.entry_function.as_ref().unwrap())
+                .expect("lower hs_6_0");
+            let hs_spv = hs_ctx.spv.finish();
+            let hs_rep =
+                validate_tessellation_spirv(&hs_spv).expect("validate dxil hs_6_0 SPIR-V");
+            assert_eq!(hs_rep.output_vertices, Some(cp_count));
+            assert!(
+                has_op(&hs_spv, OP_CONTROL_BARRIER),
+                "expected OpControlBarrier before HS patch constant function"
+            );
+
+            // Domain shader (ds_6_0) interpolating control points via TessCoord.
+            let mut ds_vals = vec![
+                c_u32(0),                               // 0
+                c_u32(1),                               // 1
+                c_u32(DXOP_DOMAIN_LOCATION),            // 2
+                c_u32(DXOP_LOAD_OUTPUT_CONTROL_POINT),  // 3
+                c_u32(DXOP_LOAD_PATCH_CONSTANT),        // 4
+                c_u32(DXOP_STORE_OUTPUT),               // 5
+                fn_decl("dx.op.domainLocation.f32"),         // 6
+                fn_decl("dx.op.loadOutputControlPoint.f32"), // 7
+                fn_decl("dx.op.loadPatchConstant.f32"),      // 8
+                fn_decl("dx.op.storeOutput.f32"),            // 9
+            ];
+            let base = ds_vals.len();
+            for _ in 0..5 {
+                ds_vals.push(LlvmValue {
+                    ty: 2,
+                    name: None,
+                    kind: LlvmValueKind::Inst { ty: 2 },
+                });
+            }
+            let (id_u, id_v, id_p0, id_p1, id_mul) = (base, base + 1, base + 2, base + 3, base + 4);
+            let ds_entry = ParsedFunction {
+                fn_val_id: 200,
+                name: "ds_main".into(),
+                fn_ty: 3,
+                values: ds_vals,
+                blocks: vec![vec![
+                    IrInstruction::Call {
+                        res_id: Some(id_u),
+                        ret_ty: 2,
+                        callee_id: 6,
+                        callee_name: "dx.op.domainLocation.f32".into(),
+                        args: vec![2, 0],
+                    },
+                    IrInstruction::Call {
+                        res_id: Some(id_v),
+                        ret_ty: 2,
+                        callee_id: 6,
+                        callee_name: "dx.op.domainLocation.f32".into(),
+                        args: vec![2, 1],
+                    },
+                    IrInstruction::Call {
+                        res_id: Some(id_p0),
+                        ret_ty: 2,
+                        callee_id: 7,
+                        callee_name: "dx.op.loadOutputControlPoint.f32".into(),
+                        args: vec![3, 0, 0, 0, 0],
+                    },
+                    IrInstruction::Call {
+                        res_id: Some(id_p1),
+                        ret_ty: 2,
+                        callee_id: 7,
+                        callee_name: "dx.op.loadOutputControlPoint.f32".into(),
+                        args: vec![3, 0, 0, 0, 1],
+                    },
+                    IrInstruction::BinOp {
+                        res_id: id_mul,
+                        ty: 2,
+                        op: 2, // fmul
+                        lhs: id_p0,
+                        rhs: id_u,
+                    },
+                    IrInstruction::Call {
+                        res_id: None,
+                        ret_ty: 0,
+                        callee_id: 9,
+                        callee_name: "dx.op.storeOutput.f32".into(),
+                        args: vec![5, 0, 0, 0, id_mul],
+                    },
+                    IrInstruction::Call {
+                        res_id: None,
+                        ret_ty: 0,
+                        callee_id: 9,
+                        callee_name: "dx.op.storeOutput.f32".into(),
+                        args: vec![5, 0, 0, 1, id_p1],
+                    },
+                    IrInstruction::Call {
+                        res_id: None,
+                        ret_ty: 0,
+                        callee_id: 9,
+                        callee_name: "dx.op.storeOutput.f32".into(),
+                        args: vec![5, 0, 0, 2, id_v],
+                    },
+                    IrInstruction::Ret { val: None },
+                ]],
+            };
+            let ds_mod = ParsedDxilModule {
+                stage: ShaderStage::Domain,
+                sm_major: 6,
+                sm_minor: 0,
+                workgroup_size: [1, 1, 1],
+                gs_state: None,
+                hs_state: None,
+                ds_state: Some(DxilDsState {
+                    domain,
+                    input_cp_count: cp_count,
+                }),
+                ms_state: None,
+                as_state: None,
+                types: make_types(),
+                module_values: Vec::new(),
+                metadata: Vec::new(),
+                named_metadata: BTreeMap::new(),
+                inputs: vec![DxilSigElem {
+                    sig_id: 0,
+                    semantic_name: "SV_Position".into(),
+                    semantic_index: 0,
+                    sys_val_kind: 1,
+                    comp_type: 3,
+                    rows: 1,
+                    cols: 4,
+                    start_row: 0,
+                    start_col: 0,
+                }],
+                outputs: vec![DxilSigElem {
+                    sig_id: 0,
+                    semantic_name: "SV_Position".into(),
+                    semantic_index: 0,
+                    sys_val_kind: 1,
+                    comp_type: 3,
+                    rows: 1,
+                    cols: 4,
+                    start_row: 0,
+                    start_col: 0,
+                }],
+                prim_outputs: vec![DxilSigElem {
+                    sig_id: 0,
+                    semantic_name: "SV_TessFactor".into(),
+                    semantic_index: 0,
+                    sys_val_kind: 13,
+                    comp_type: 3,
+                    rows: 1,
+                    cols: 1,
+                    start_row: 0,
+                    start_col: 0,
+                }],
+                resources: Vec::new(),
+                patch_constant_function: None,
+                entry_function: Some(ds_entry),
+            };
+            let mut ds_ctx = DxilSpirvCtx::new(&ds_mod);
+            ds_ctx
+                .lower_function(ds_mod.entry_function.as_ref().unwrap())
+                .expect("lower ds_6_0");
+            let ds_spv = ds_ctx.spv.finish();
+            let ds_rep =
+                validate_tessellation_spirv(&ds_spv).expect("validate dxil ds_6_0 SPIR-V");
+            assert!(ds_rep.execution_modes.contains(&expected_dom_mode));
+        }
+    }
 }

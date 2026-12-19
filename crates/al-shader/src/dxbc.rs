@@ -1571,11 +1571,28 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
     }
 }
 
+const MAX_OPERAND_NESTING: usize = 8;
+
 fn parse_operand(
     words: &[u32],
     cursor: &mut usize,
     stage: DxbcProgramStage,
 ) -> Result<Sm5Operand, AlError> {
+    parse_operand_depth(words, cursor, stage, 0)
+}
+
+fn parse_operand_depth(
+    words: &[u32],
+    cursor: &mut usize,
+    stage: DxbcProgramStage,
+    depth: usize,
+) -> Result<Sm5Operand, AlError> {
+    if depth >= MAX_OPERAND_NESTING {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "SM5 nested relative operand depth exceeds safety limit",
+        ));
+    }
     let token = *words
         .get(*cursor)
         .ok_or_else(|| AlError::parse("shader::dxbc", "truncated SM5 operand token"))?;
@@ -1669,7 +1686,7 @@ fn parse_operand(
             }
             2 => {
                 // Relative indexing `[reg]`
-                let rel = parse_operand(words, cursor, stage)?;
+                let rel = parse_operand_depth(words, cursor, stage, depth + 1)?;
                 rel_index = Some(Box::new(rel));
                 indices.push(0);
             }
@@ -1680,7 +1697,7 @@ fn parse_operand(
                     AlError::parse("shader::dxbc", "truncated SM5 relative offset")
                 })?;
                 *cursor += 1;
-                let rel = parse_operand(words, cursor, stage)?;
+                let rel = parse_operand_depth(words, cursor, stage, depth + 1)?;
                 rel_index = Some(Box::new(rel));
                 indices.push(idx);
             }

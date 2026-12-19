@@ -201,6 +201,7 @@ const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
 // Capabilities & Storage Classes & Execution Models
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
+const CAP_TESSELLATION: u32 = 3;
 const CAP_INT64: u32 = 11;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
@@ -230,6 +231,8 @@ const SC_FUNCTION: u32 = 7;
 const SC_STORAGE_BUFFER: u32 = 12;
 
 pub const EXEC_MODEL_VERTEX: u32 = 0;
+pub const EXEC_MODEL_TESSELLATION_CONTROL: u32 = 1;
+pub const EXEC_MODEL_TESSELLATION_EVALUATION: u32 = 2;
 pub const EXEC_MODEL_GEOMETRY: u32 = 3;
 pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
@@ -242,8 +245,17 @@ pub const EXEC_MODEL_CALLABLE_KHR: u32 = 5318;
 pub const EXEC_MODEL_TASK_EXT: u32 = 5364;
 pub const EXEC_MODEL_MESH_EXT: u32 = 5365;
 
+const EXEC_MODE_SPACING_EQUAL: u32 = 1;
+const EXEC_MODE_SPACING_FRACTIONAL_EVEN: u32 = 2;
+const EXEC_MODE_SPACING_FRACTIONAL_ODD: u32 = 3;
+const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
+const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+const EXEC_MODE_POINT_MODE: u32 = 10;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+const EXEC_MODE_TRIANGLES: u32 = 22;
+const EXEC_MODE_QUADS: u32 = 24;
+const EXEC_MODE_ISOLINES: u32 = 25;
 const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
 const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
 const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
@@ -261,6 +273,10 @@ const DEC_OFFSET: u32 = 35;
 const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
+const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
+const BUILTIN_TESS_COORD: u32 = 13;
+const BUILTIN_PATCH_VERTICES: u32 = 14;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
@@ -2933,6 +2949,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut defined_ids = BTreeSet::new();
     let mut has_shader_cap = false;
     let mut has_geometry_cap = false;
+    let mut has_tessellation_cap = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
     let mut has_ray_query_type = false;
@@ -2963,6 +2980,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_origin_upper_left = false;
     let mut has_local_size = false;
     let mut has_output_vertices = false;
+    let mut output_vertices_count: Option<u32> = None;
+    let mut has_tess_domain_mode = false;
+    let mut uses_tess_exec_mode = false;
+    let mut uses_tess_builtin = false;
     let mut has_output_primitives_ext = false;
     let mut has_mesh_output_topology = false;
     let mut uses_geometry_ops = false;
@@ -3017,6 +3038,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_shader_cap = true;
                     } else if cap == CAP_GEOMETRY {
                         has_geometry_cap = true;
+                    } else if cap == CAP_TESSELLATION {
+                        has_tessellation_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
                     } else if cap == CAP_RAY_TRACING_KHR {
@@ -3083,6 +3106,33 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 if ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
                     uses_non_uniform_descriptors = true;
                     uses_bindless_descriptors = true;
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && matches!(
+                        ops.get(2).copied(),
+                        Some(
+                            BUILTIN_TESS_LEVEL_OUTER
+                                | BUILTIN_TESS_LEVEL_INNER
+                                | BUILTIN_TESS_COORD
+                                | BUILTIN_PATCH_VERTICES
+                        )
+                    )
+                {
+                    uses_tess_builtin = true;
+                }
+            }
+            OP_MEMBER_DECORATE => {
+                if ops.get(2).copied() == Some(DEC_BUILTIN)
+                    && matches!(
+                        ops.get(3).copied(),
+                        Some(
+                            BUILTIN_TESS_LEVEL_OUTER
+                                | BUILTIN_TESS_LEVEL_INNER
+                                | BUILTIN_TESS_COORD
+                                | BUILTIN_PATCH_VERTICES
+                        )
+                    )
+                {
+                    uses_tess_builtin = true;
                 }
             }
             OP_VARIABLE => {
@@ -3109,6 +3159,27 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                     has_output_vertices = true;
+                    output_vertices_count = Some(ops[2]);
+                } else if ops.get(1).copied() == Some(EXEC_MODE_TRIANGLES) {
+                    has_tess_domain_mode = true;
+                } else if matches!(
+                    ops.get(1).copied(),
+                    Some(EXEC_MODE_QUADS | EXEC_MODE_ISOLINES)
+                ) {
+                    has_tess_domain_mode = true;
+                    uses_tess_exec_mode = true;
+                } else if matches!(
+                    ops.get(1).copied(),
+                    Some(
+                        EXEC_MODE_SPACING_EQUAL
+                            | EXEC_MODE_SPACING_FRACTIONAL_EVEN
+                            | EXEC_MODE_SPACING_FRACTIONAL_ODD
+                            | EXEC_MODE_VERTEX_ORDER_CW
+                            | EXEC_MODE_VERTEX_ORDER_CCW
+                            | EXEC_MODE_POINT_MODE
+                    )
+                ) {
+                    uses_tess_exec_mode = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_PRIMITIVES_EXT) {
                     if ops.len() < 3 || ops[2] == 0 {
                         return Err(AlError::parse(
@@ -3802,6 +3873,46 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "Geometry OpEntryPoint requires OpCapability Geometry and OpExecutionMode OutputVertices",
+        ));
+    }
+    let is_tess_model = matches!(
+        execution_model,
+        EXEC_MODEL_TESSELLATION_CONTROL | EXEC_MODEL_TESSELLATION_EVALUATION
+    );
+    if (uses_tess_exec_mode || uses_tess_builtin || (has_entry_point && is_tess_model))
+        && !has_tessellation_cap
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Tessellation shaders, execution modes, and built-ins require OpCapability Tessellation",
+        ));
+    }
+    if has_entry_point && execution_model == EXEC_MODEL_TESSELLATION_CONTROL {
+        match output_vertices_count {
+            Some(c) if (1..=32).contains(&c) => {}
+            Some(c) => {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "TessellationControl OutputVertices count {c} out of valid range 1..=32"
+                    ),
+                ));
+            }
+            None => {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    "TessellationControl OpEntryPoint requires OpExecutionMode OutputVertices",
+                ));
+            }
+        }
+    }
+    if has_entry_point
+        && execution_model == EXEC_MODEL_TESSELLATION_EVALUATION
+        && !has_tess_domain_mode
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "TessellationEvaluation OpEntryPoint requires OpExecutionMode Triangles, Quads, or Isolines",
         ));
     }
     let is_mesh_model = matches!(execution_model, EXEC_MODEL_TASK_EXT | EXEC_MODEL_MESH_EXT);
@@ -8770,5 +8881,135 @@ mod tests {
             .unwrap_err()
             .message()
             .contains("SPIR-V 1.4"));
+    }
+
+    #[test]
+    fn validate_spirv_enforces_tessellation_capability_and_execution_modes() {
+        let build_tess = |caps: &[u32],
+                          exec_model: u32,
+                          exec_modes: &[(u32, &[u32])],
+                          decorate_tess_coord: bool| {
+            let mut sw = SpirvWriter::new();
+            for &c in caps {
+                sw.emit(OP_CAPABILITY, &[c]);
+            }
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let fn_id = sw.alloc_id();
+            let t_void = sw.alloc_id();
+            let t_fn = sw.alloc_id();
+            let t_f32 = sw.alloc_id();
+            let t_v3 = sw.alloc_id();
+            let ptr_in_v3 = sw.alloc_id();
+            let var_tc = sw.alloc_id();
+            let entry_lbl = sw.alloc_id();
+            let mut ep = vec![exec_model, fn_id];
+            ep.extend_from_slice(&encode_spirv_string("main"));
+            if decorate_tess_coord {
+                ep.push(var_tc);
+            }
+            sw.emit(OP_ENTRY_POINT, &ep);
+            for &(mode, args) in exec_modes {
+                let mut mops = vec![fn_id, mode];
+                mops.extend_from_slice(args);
+                sw.emit(OP_EXECUTION_MODE, &mops);
+            }
+            if decorate_tess_coord {
+                sw.emit(OP_DECORATE, &[var_tc, DEC_BUILTIN, BUILTIN_TESS_COORD]);
+            }
+            sw.emit(OP_TYPE_VOID, &[t_void]);
+            sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+            sw.emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+            sw.emit(OP_TYPE_VECTOR, &[t_v3, t_f32, 3]);
+            sw.emit(OP_TYPE_POINTER, &[ptr_in_v3, SC_INPUT, t_v3]);
+            if decorate_tess_coord {
+                sw.emit(OP_VARIABLE, &[ptr_in_v3, var_tc, SC_INPUT]);
+            }
+            sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+            sw.emit(OP_LABEL, &[entry_lbl]);
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            let mut out = vec![SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, sw.next_id, 0];
+            out.extend_from_slice(&sw.words);
+            out
+        };
+
+        // Valid TCS & TES pass.
+        let tcs_ok = build_tess(
+            &[CAP_SHADER, CAP_TESSELLATION],
+            EXEC_MODEL_TESSELLATION_CONTROL,
+            &[(EXEC_MODE_OUTPUT_VERTICES, &[3])],
+            false,
+        );
+        assert_eq!(
+            validate_spirv(&tcs_ok).expect("valid TCS").execution_model,
+            EXEC_MODEL_TESSELLATION_CONTROL
+        );
+        let tes_ok = build_tess(
+            &[CAP_SHADER, CAP_TESSELLATION],
+            EXEC_MODEL_TESSELLATION_EVALUATION,
+            &[
+                (EXEC_MODE_QUADS, &[]),
+                (EXEC_MODE_SPACING_FRACTIONAL_EVEN, &[]),
+                (EXEC_MODE_VERTEX_ORDER_CCW, &[]),
+            ],
+            true,
+        );
+        assert_eq!(
+            validate_spirv(&tes_ok).expect("valid TES").execution_model,
+            EXEC_MODEL_TESSELLATION_EVALUATION
+        );
+
+        // Missing OpCapability Tessellation fails.
+        let tcs_no_cap = build_tess(
+            &[CAP_SHADER],
+            EXEC_MODEL_TESSELLATION_CONTROL,
+            &[(EXEC_MODE_OUTPUT_VERTICES, &[3])],
+            false,
+        );
+        assert!(validate_spirv(&tcs_no_cap)
+            .unwrap_err()
+            .message()
+            .contains("Tessellation"));
+
+        // TCS missing OutputVertices or > 32 fails.
+        let tcs_no_ov = build_tess(
+            &[CAP_SHADER, CAP_TESSELLATION],
+            EXEC_MODEL_TESSELLATION_CONTROL,
+            &[],
+            false,
+        );
+        assert!(validate_spirv(&tcs_no_ov)
+            .unwrap_err()
+            .message()
+            .contains("OutputVertices"));
+        let tcs_ov_33 = build_tess(
+            &[CAP_SHADER, CAP_TESSELLATION],
+            EXEC_MODEL_TESSELLATION_CONTROL,
+            &[(EXEC_MODE_OUTPUT_VERTICES, &[33])],
+            false,
+        );
+        assert!(validate_spirv(&tcs_ov_33)
+            .unwrap_err()
+            .message()
+            .contains("1..=32"));
+
+        // TES missing domain mode fails.
+        let tes_no_dom = build_tess(
+            &[CAP_SHADER, CAP_TESSELLATION],
+            EXEC_MODEL_TESSELLATION_EVALUATION,
+            &[(EXEC_MODE_SPACING_EQUAL, &[])],
+            false,
+        );
+        assert!(validate_spirv(&tes_no_dom)
+            .unwrap_err()
+            .message()
+            .contains("Triangles, Quads, or Isolines"));
+
+        // TessCoord built-in on non-tessellation stage without capability fails.
+        let vs_tc_no_cap = build_tess(&[CAP_SHADER], EXEC_MODEL_VERTEX, &[], true);
+        assert!(validate_spirv(&vs_tc_no_cap)
+            .unwrap_err()
+            .message()
+            .contains("Tessellation"));
     }
 }

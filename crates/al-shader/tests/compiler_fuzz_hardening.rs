@@ -1325,3 +1325,371 @@ fn alsc_v2_bomb_and_dxbc_cstr_cap_guards() {
         start.elapsed()
     );
 }
+
+#[test]
+fn sm5_switch_indexable_temp_icb_and_nested_operand_fuzz_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x0290_5F17_C1B0_0001);
+
+    let pack_shex = |ver: u32, body: &[u32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity((body.len() + 2) * 4);
+        out.extend_from_slice(&ver.to_le_bytes());
+        out.extend_from_slice(&((body.len() + 2) as u32).to_le_bytes());
+        for &w in body {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+    let build_ps = |body: &[u32]| -> Vec<u8> {
+        let shex = pack_shex(0x0000_0050, body);
+        build_synthetic_dxbc_with_chunk(b"SHEX", &shex)
+    };
+
+    // 1. Targeted malformed edge cases for switch / indexableTemp / customdata icb / deep rel_index.
+    let malformed_cases: Vec<Vec<u32>> = vec![
+        // Unterminated switch
+        vec![0x0200_0068, 2, 0x0300_004A, 0x0010_000A, 0, 0x0100_003E],
+        // Case outside switch
+        vec![0x0200_0068, 2, 0x0300_0009, 0x0000_4001, 1, 0x0100_003E],
+        // Default outside switch
+        vec![0x0200_0068, 2, 0x0100_0010, 0x0100_003E],
+        // Endswitch outside switch
+        vec![0x0200_0068, 2, 0x0100_0017, 0x0100_003E],
+        // Nested switch missing inner endswitch
+        vec![
+            0x0200_0068,
+            2,
+            0x0300_004A,
+            0x0010_000A,
+            0,
+            0x0300_0009,
+            0x0000_4001,
+            0,
+            0x0300_004A,
+            0x0010_000A,
+            1,
+            0x0100_0017,
+            0x0100_003E,
+        ],
+        // dcl_indexableTemp with zero regs
+        vec![0x0400_0069, 0, 0, 4, 0x0100_003E],
+        // dcl_indexableTemp with huge slot / huge reg count
+        vec![0x0400_0069, 0xFFFF_FFFF, 4, 4, 0x0100_003E],
+        vec![0x0400_0069, 0, 0xFFFF_FFFF, 4, 0x0100_003E],
+        // customdata icb[] with 0 payload dwords (header only)
+        vec![(3 << 11) | 0x35, 2, 0x0100_003E],
+        // customdata icb[] with non-multiple-of-4 payload length
+        vec![(3 << 11) | 0x35, 5, 1, 2, 3, 0x0100_003E],
+        // customdata icb[] claiming huge length overflowing declared_len
+        vec![(3 << 11) | 0x35, 0xFFFF_FFFE, 0x0100_003E],
+        // Undeclared icb[0] read
+        vec![
+            0x0200_0068,
+            2,
+            0x0500_0036,
+            0x0010_00F2,
+            0,
+            0x0010_9E46,
+            0,
+            0x0100_003E,
+        ],
+        // Undeclared x0[0] write
+        vec![
+            0x0200_0068,
+            2,
+            0x0600_0036,
+            0x0020_30F2,
+            0,
+            0,
+            0x0000_4001,
+            1,
+            0x0100_003E,
+        ],
+        // Deeply nested relative operands (must trip MAX_OPERAND_NESTING cleanly, no stack overflow!)
+        {
+            let mut v = vec![0x0200_0068, 2];
+            // inst len will be patched below
+            let inst_pos = v.len();
+            v.push(0); // opcode placeholder
+                       // 16 levels of 1D relative-indexed temp operand: rep=2 << 22 | dim=1 << 20 | vec4
+            v.resize(v.len() + 16, 0x0090_000A); // num_comp=1, reg=0(temp), dim=1, rep0=2(rel)
+            v.push(0x0010_000A); // base temp leaf
+            v.push(0); // leaf index
+            let inst_len = (v.len() - inst_pos) as u32;
+            v[inst_pos] = (inst_len << 24) | 0x36; // mov
+            v.push(0x0100_003E);
+            v
+        },
+    ];
+
+    for (i, body) in malformed_cases.iter().enumerate() {
+        let dxbc = build_ps(body);
+        if let Ok(c) = parse_dxbc_container(&dxbc) {
+            let _ =
+                lower_dxbc_to_spirv(&c, &format!("malformed_sm5_{i}"), WaveTarget::Wave32, None);
+        }
+    }
+
+    // Verify deeply nested relative operand is rejected explicitly.
+    let deep_dxbc = build_ps(&malformed_cases[malformed_cases.len() - 1]);
+    let deep_err = parse_dxbc_container(&deep_dxbc).expect_err("deep rel_index must be rejected");
+    assert!(
+        deep_err.message().contains("depth"),
+        "unexpected error for deep rel_index: {}",
+        deep_err.message()
+    );
+
+    // 2. Deterministic mutation sweep (1,200 cases) over rich switch + indexableTemp + icb seed.
+    let rich_seed_body: Vec<u32> = vec![
+        (3 << 11) | 0x35,
+        10,
+        0x3F80_0000,
+        0x4000_0000,
+        0x4040_0000,
+        0x4080_0000,
+        0x3F00_0000,
+        0x3E80_0000,
+        0x0000_0000,
+        0x3F80_0000,
+        0x0400_0069,
+        0,
+        4,
+        4, // dcl_indexableTemp x0[4], 4
+        0x0200_0068,
+        4, // dcl_temps 4
+        0x0300_0065,
+        0x0010_20F2,
+        0, // dcl_output o0.xyzw
+        // switch r0.x
+        0x0300_004A,
+        0x0010_000A,
+        0,
+        0x0300_0009,
+        0x0000_4001,
+        0, // case 0
+        // mov x0[r0.x + 0].xyzw, icb[r0.x + 0].xyzw
+        0x0900_0036,
+        0x00E0_30F2,
+        0,
+        0,
+        0x0010_000A,
+        0,
+        0x00D0_9E46,
+        0,
+        0x0010_000A,
+        0,
+        0x0100_0002, // break
+        0x0300_0009,
+        0x0000_4001,
+        1, // case 1
+        0x0300_004A,
+        0x0010_000A,
+        1,           // nested switch r1.x
+        0x0100_0010, // default
+        0x0100_0002, // break
+        0x0100_0017, // endswitch
+        0x0100_0002, // break
+        0x0100_0010, // default
+        0x0100_0017, // endswitch
+        0x0100_003E, // ret
+    ];
+    let rich_dxbc = build_ps(&rich_seed_body);
+
+    for _ in 0..1200usize {
+        let mutated = rng.mutate_bytes(&rich_dxbc);
+        if let Ok(c) = parse_dxbc_container(&mutated) {
+            let _ = lower_dxbc_to_spirv(&c, "fuzz_sw_icb", WaveTarget::Wave32, None);
+        }
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 30.0,
+        "SM5 switch/indexableTemp/icb fuzz took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn tessellation_sm5_and_dxil_hs_ds_fuzz_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x0290_7E55_F022_0002);
+
+    let hs_tri = build_sm5_hull_dxbc(&Sm5HullSpec {
+        input_control_point_count: 3,
+        output_control_point_count: 3,
+        domain: TessellatorDomain::Tri,
+        partitioning: TessellatorPartitioning::FractionalEven,
+        output_primitive: TessellatorOutputPrimitive::TriangleCcw,
+        max_tessfactor: Some(16.0),
+        include_control_point_phase: true,
+        fork_phase_instance_counts: vec![Some(1)],
+        join_phase_instance_counts: vec![Some(2)],
+    });
+    let hs_quad = build_sm5_hull_dxbc(&Sm5HullSpec {
+        input_control_point_count: 4,
+        output_control_point_count: 4,
+        domain: TessellatorDomain::Quad,
+        partitioning: TessellatorPartitioning::FractionalOdd,
+        output_primitive: TessellatorOutputPrimitive::TriangleCw,
+        max_tessfactor: Some(64.0),
+        include_control_point_phase: false,
+        fork_phase_instance_counts: vec![Some(4)],
+        join_phase_instance_counts: vec![],
+    });
+    let ds_tri = build_sm5_domain_dxbc(&Sm5DomainSpec {
+        domain: TessellatorDomain::Tri,
+        input_control_point_count: Some(3),
+        emit_tess_factor_siv_input: true,
+    });
+    let ds_quad = build_sm5_domain_dxbc(&Sm5DomainSpec {
+        domain: TessellatorDomain::Quad,
+        input_control_point_count: Some(4),
+        emit_tess_factor_siv_input: true,
+    });
+
+    // Craft minimal DXIL hs_6_0 and ds_6_0 container headers wrapping real bitcode.
+    let vs_dxil = build_m8_dxil_vertex_dxbc();
+    let vs_c = parse_dxbc_container(&vs_dxil).expect("parse DXIL seed");
+    let vs_dxil_raw = vs_c
+        .chunks
+        .iter()
+        .find(|c| &c.fourcc == b"DXIL")
+        .expect("DXIL chunk")
+        .payload
+        .clone();
+    let mut hs_dxil_raw = vs_dxil_raw.clone();
+    hs_dxil_raw[0..4].copy_from_slice(&0x0003_0060u32.to_le_bytes()); // hs_6_0
+    let mut ds_dxil_raw = vs_dxil_raw;
+    ds_dxil_raw[0..4].copy_from_slice(&0x0004_0060u32.to_le_bytes()); // ds_6_0
+    let hs_dxil = build_synthetic_dxbc_with_chunk(b"DXIL", &hs_dxil_raw);
+    let ds_dxil = build_synthetic_dxbc_with_chunk(b"DXIL", &ds_dxil_raw);
+
+    let seeds = [&hs_tri, &hs_quad, &ds_tri, &ds_quad, &hs_dxil, &ds_dxil];
+    for iter in 0..1200usize {
+        let seed = seeds[iter % seeds.len()];
+        let mutated = rng.mutate_bytes(seed);
+        let _ = parse_hs_dxbc_bytes(&mutated);
+        let _ = parse_ds_dxbc_bytes(&mutated);
+        if let Ok(c) = parse_dxbc_container(&mutated) {
+            if c.sm5_program.is_some() {
+                let _ = parse_dxbc_hull_metadata(&c);
+                let _ = parse_dxbc_domain_metadata(&c);
+                if let Ok(compiled) =
+                    lower_dxbc_to_spirv(&c, "fuzz_tess_sm5", WaveTarget::Wave32, None)
+                {
+                    if matches!(compiled.stage, ShaderStage::Hull | ShaderStage::Domain) {
+                        let _ = validate_tessellation_spirv(&compiled.spirv.words);
+                    }
+                }
+            } else if c.dxil_info.is_some() {
+                let _ = extract_dxil_spirv_bindings_and_wg(&c);
+                if let Ok(lowered) =
+                    lower_dxil_container_to_spirv(&c, "fuzz_tess_dxil", WaveTarget::Wave32, None)
+                {
+                    if matches!(lowered.stage, ShaderStage::Hull | ShaderStage::Domain) {
+                        let _ = validate_tessellation_spirv(&lowered.spirv.words);
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 30.0,
+        "SM5/DXIL tessellation fuzz took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn dxil_sm66_heap_annotate_and_dxr_lib66_fuzz_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x0290_66D7_8F02_0003);
+
+    // Seed 1: DXIL SM 6.3/6.6 raytracing library container (TraceRay / CallShader / Hit shaders).
+    let rt_lib = build_m10_dxil_raytracing_lib_dxbc();
+    // Clone as lib_6_6 by updating program version header in the DXIL chunk.
+    let rt_c = parse_dxbc_container(&rt_lib).expect("parse RT lib seed");
+    let mut rt66_chunk = rt_c
+        .chunks
+        .iter()
+        .find(|c| &c.fourcc == b"DXIL")
+        .expect("DXIL chunk")
+        .payload
+        .clone();
+    rt66_chunk[0..4].copy_from_slice(&0x0006_0066u32.to_le_bytes()); // lib_6_6
+    let rt66_dxbc = build_synthetic_dxbc_with_chunk(b"DXIL", &rt66_chunk);
+
+    // Seed 2: Minimal synthetic SM 6.6 bitcode referencing createHandleFromHeap + annotateHandle.
+    let mut bw = BitcodeWriter::new();
+    bw.write_bits(0x42, 8);
+    bw.write_bits(0x43, 8);
+    bw.write_bits(0xC0, 8);
+    bw.write_bits(0xDE, 8);
+    // MODULE_BLOCK (id=8, abbrev_len=3, 32-bit length placeholder)
+    bw.write_bits(1, 3); // ENTER_SUBBLOCK
+    bw.write_vbr(8, 8);
+    bw.write_vbr(3, 4);
+    bw.align_32();
+    bw.write_bits(2, 32);
+    bw.write_bits(0, 3); // END_BLOCK
+    bw.align_32();
+    let mut sm66_raw = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &bw.finish()); // cs_6_6
+    sm66_raw.extend_from_slice(b"dx.op.createHandleFromHeap\0dx.op.annotateHandle\0");
+    let sm66_dxbc = build_synthetic_dxbc_with_chunk(b"DXIL", &sm66_raw);
+
+    let dxil_cs = build_m8_dxil_compute_dxbc();
+    let seeds = [&rt_lib, &rt66_dxbc, &sm66_dxbc, &dxil_cs];
+    let local_cbvs = BTreeMap::new();
+
+    for iter in 0..1000usize {
+        let seed = seeds[iter % seeds.len()];
+        let mutated = rng.mutate_bytes(seed);
+        let _ = inspect_dxil_library_entries(&mutated);
+        let _ = compile_dxil_library_entry_to_spirv(
+            &mutated,
+            "RayGen",
+            &local_cbvs,
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        );
+        let _ = compile_dxil_library_entry_to_spirv(
+            &mutated,
+            "Miss",
+            &local_cbvs,
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        );
+        let _ = compile_dxil_library_entry_to_spirv(
+            &mutated,
+            "Callable",
+            &local_cbvs,
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        );
+        if let Ok(c) = parse_dxbc_container(&mutated) {
+            let _ = extract_dxil_spirv_bindings_and_wg(&c);
+            let _ = lower_dxil_container_to_spirv(&c, "fuzz_sm66_dxr", WaveTarget::Wave32, None);
+        }
+        let _ = compile_dxil_to_spirv(
+            &mutated,
+            "fuzz_dxil_sm66",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        );
+    }
+
+    assert!(
+        start.elapsed().as_secs_f32() < 30.0,
+        "DXIL SM6.6 heap/annotate & lib_6_6 DXR fuzz took {:?}",
+        start.elapsed()
+    );
+}
