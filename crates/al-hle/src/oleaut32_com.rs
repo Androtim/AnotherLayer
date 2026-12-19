@@ -2261,7 +2261,7 @@ impl ExactNum {
     fn to_i64(self, min: i64, max: i64) -> Result<i64, i32> {
         match self {
             Self::Signed(v) => {
-                if v < min || v > max {
+                if !(min..=max).contains(&v) {
                     Err(DISP_E_OVERFLOW)
                 } else {
                     Ok(v)
@@ -2284,7 +2284,7 @@ impl ExactNum {
                     return Err(DISP_E_OVERFLOW);
                 }
                 let iv = r as i64;
-                if iv < min || iv > max {
+                if !(min..=max).contains(&iv) {
                     Err(DISP_E_OVERFLOW)
                 } else {
                     Ok(iv)
@@ -2645,14 +2645,14 @@ const fn civil_from_days(z: i64) -> (i32, u16, u16) {
 /// For negative dates (before 1899-12-30), the fractional day magnitude is subtracted
 /// from the truncated negative day count (e.g. `1899-12-29 06:00:00 == -1.25`).
 pub fn system_time_to_variant_time_impl(st: &SystemTime, out: &mut f64) -> i32 {
-    if st.w_year < 100 || st.w_year > 9999 {
+    if !(100..=9999).contains(&st.w_year) {
         return 0;
     }
-    if st.w_month < 1 || st.w_month > 12 {
+    if !(1..=12).contains(&st.w_month) {
         return 0;
     }
     let dim = days_in_month(i32::from(st.w_year), st.w_month);
-    if st.w_day < 1 || st.w_day > dim {
+    if !(1..=dim).contains(&st.w_day) {
         return 0;
     }
     if st.w_hour > 23 || st.w_minute > 59 || st.w_second > 59 {
@@ -2746,7 +2746,7 @@ pub fn variant_time_to_dos_date_time_impl(
     if variant_time_to_system_time_impl(vtime, &mut st) == 0 {
         return 0;
     }
-    if st.w_year < 1980 || st.w_year > 2107 {
+    if !(1980..=2107).contains(&st.w_year) {
         return 0;
     }
     *w_dos_date = (st.w_day & 0x1F) | ((st.w_month & 0x0F) << 5) | ((st.w_year - 1980) << 9);

@@ -690,7 +690,7 @@ unsafe fn read_utf16_with_len(ptr: *const u16, cch: i32) -> Option<(Vec<u16>, bo
         }
         return None;
     }
-    if cch <= 0 || cch > 4096 {
+    if !(1..=4096).contains(&cch) {
         return None;
     }
     let mut units = Vec::with_capacity(cch as usize);

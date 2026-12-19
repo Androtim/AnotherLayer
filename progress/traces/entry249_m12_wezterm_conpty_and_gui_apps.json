@@ -1,0 +1,179 @@
+{
+  "schema_version": 1,
+  "entry": 249,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry249-m12-wezterm-conpty-and-15-gui-apps",
+  "title": "M12: WezTerm Interactive /bin/sh ConPTY Fix, 15 Live Win64 GUI Apps on Linux (objdiff, JereIDE), and Clippy Hygiene",
+  "summary": "Fixed the wezterm-gui.exe -- /bin/sh interactive shell crash on Linux by supporting ConPTY child process handle duplication in hle_duplicate_handle (backed by shared Arc<Mutex<ConPtyChildState>>) and ensuring hle_wait_for_single_object releases the conpty_children map lock before polling/sleeping. WezTerm now spawns /bin/sh through conpty_linux.rs with path validation intact and renders a repeatable interactive POSIX /bin/sh prompt ($) with hollow green cursor over Mesa llvmpipe OpenGL. Added real implementations for user32.dll!VkKeyScanW (reusing keyboard.rs layout mapping) and gdi32.dll!SetBitmapBits (updating TrackedBitmap pixel storage), bringing RustClock to 291/291 and JereIDE to 399/399 resolved Linux imports. Grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux from 13 to 15 by verifying objdiff-windows-x86_64.exe v3.8.3 (MIT/Apache-2.0, egui/wgpu GL) and JereIDE.exe v0.30.1 (MIT, egui/wgpu GL). Cleaned up integer range checks outside mfplat_opus*.rs to use RangeBounds::contains idioms.",
+  "external_crates_added": 0,
+  "modules_added": [],
+  "modules_modified": [
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-hle/src/win64_os_ext/keyboard.rs",
+    "crates/al-hle/src/win64_os_ext/godot_batch3.rs",
+    "crates/al-hle/src/win64_os_ext/godot_msvcrt_gdi_final.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/oleaut32_com.rs",
+    "crates/al-hle/src/win64_os_ext/cli_batch9_ext.rs",
+    "crates/al-hle/src/win64_os_ext/godot_kernel32_batch6.rs",
+    "crates/al-hle/src/mfplat_av1.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "MPL-2.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "verified_direct_license_headers": [
+      "wezterm/wezterm@20240203-110809-5046fc22/LICENSE.md (MIT)",
+      "encounter/objdiff@v3.8.3/LICENSE-MIT and LICENSE-APACHE (MIT OR Apache-2.0)",
+      "JereIDE/JereIDE@v0.30.1/LICENSE (MIT)",
+      "hoothin/RustClock@0.1.5/LICENSE (MIT)",
+      "Dissimilis/FlashTester@v0.4.1/LICENSE (MIT)",
+      "wolfpld/tracy@v0.15.1/LICENSE (BSD-3-Clause)",
+      "raphamorim/rio@v0.5.32/LICENSE (MIT)",
+      "Plutoberth/SonyHeadphonesClient@v1.3.2/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry249"
+  },
+  "wezterm_conpty_fix": {
+    "app": "wezterm-gui.exe",
+    "version": "20240203-110809-5046fc22",
+    "args": "-n start --always-new-process -- /bin/sh",
+    "root_cause": "portable_pty::win::WinChild::clone_killer (pty/src/win/mod.rs:60:58) calls OwnedHandle::try_clone() -> DuplicateHandle on the ConPTY child process handle. hle_duplicate_handle checked files, named_pipes, and threading handles, but omitted env.conpty_children, returning ERROR_INVALID_HANDLE (6). The resulting panic triggered backtrace-0.3.69 dbghelp.rs unwrap_failed inside Local\\RustBacktraceMutex, causing double-panic __fastfail(7). After adding DuplicateHandle support, a second lifetime bug surfaced where `if let Some(child_state) = env.conpty_children.lock()...get(&h).cloned()` held the map mutex across the sleep polling loop in hle_wait_for_single_object, blocking CloseHandle and DuplicateHandle.",
+    "fix": [
+      "Wrapped ConPtyChildState in Arc<Mutex<ConPtyChildState>> inside LinuxExecEnv::conpty_children so duplicated process handles share live child process and exit-code state.",
+      "Added env.conpty_children lookup and handle duplication in hle_duplicate_handle.",
+      "Updated hle_close_handle to remove duplicated ConPTY process handle keys when Arc::strong_count > 1 while retaining the final handle for drop reaping.",
+      "Updated hle_wait_for_single_object, hle_terminate_process, and bw_hook_get_exit_code_process to clone the Arc and release the conpty_children map lock immediately before locking or sleeping."
+    ],
+    "conpty_path_validation_preserved": true,
+    "captured_frame": {
+      "width": 820,
+      "height": 578,
+      "bytes": 1422631,
+      "nonzero_pixels": 23157,
+      "total_pixels": 473960,
+      "unique_colors": 58,
+      "sha256_repeatability": "e959dd4cb29aed8acce7e94682c6d2ab2aa647292b31328e96b4c10fe96c4cf7 (identical across two independent runs)",
+      "visual_check": "Repeatable sharp OpenGL terminal window displaying top tab bar, live interactive POSIX /bin/sh prompt ($), and hollow green cursor."
+    }
+  },
+  "live_rendered_gui_apps_count": 15,
+  "live_rendered_gui_apps_baseline_from_prior_entries": [
+    "neovide.exe (MIT, OpenGL/Skia/DirectWrite, Entry #237)",
+    "lite-xl.exe (MIT, GDI32/SDL2, Entry #236)",
+    "Alacritty-v0.17.0-portable.exe (Apache-2.0, OpenGL 3.3/DirectWrite/ConPTY, Entry #238, re-verified Entry #245)",
+    "rguilayout.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rguistyler.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "riconpacker.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rfxgen.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rguiicons.exe (Zlib, raylib/WGL, Entry #245)",
+    "eframe_template.exe (MIT OR Apache-2.0, Rust egui/eframe OpenGL, Entry #245)",
+    "lite.exe + SDL2.dll (MIT/Zlib, GDI32, Entry #245)",
+    "wezterm-gui.exe (MIT, WGL/OpenGL, Entry #248; interactive -- /bin/sh fixed in Entry #249)",
+    "lapce.exe (Apache-2.0, Floem tiny-skia/softbuffer/GDI32 + /bin/sh ConPTY, Entry #248)",
+    "rpc.exe (Zlib, raylib-project-creator WGL/OpenGL, Entry #248)"
+  ],
+  "new_live_rendered_gui_apps_entry249": [
+    {
+      "name": "objdiff-windows-x86_64.exe",
+      "repo": "https://github.com/encounter/objdiff",
+      "version": "v3.8.3",
+      "spdx_license": "MIT OR Apache-2.0",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, wgpu 27.0.1 GL backend, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "346/346 (hle=33, host=297, stub=16, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(8s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 713,
+        "visual_check": "Crisp dark-theme egui UI showing File, Tools, Diff Options menus, Jobs: Check for updates (0/1), Updates section with Check on startup checkbox, Check now button, Current version: 3.8.3, and Project Settings panel."
+      },
+      "default_d3d12_note": "Without WGPU_BACKEND=gl, wgpu D3D12 path fails FXC compilation on egui(69,54): error X3004: undeclared identifier `r_tex_color`."
+    },
+    {
+      "name": "JereIDE.exe",
+      "repo": "https://github.com/JereIDE/JereIDE",
+      "version": "v0.30.1",
+      "spdx_license": "MIT",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, wgpu 30.0.0 GL backend, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "399/399 (hle=37, host=339, stub=23, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(8s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 564096,
+        "total_pixels": 921600,
+        "unique_colors": 343,
+        "visual_check": "Crisp light-theme egui code editor showing top bar (Open..., Code, Compose-), centered Welcome to JereIDE v0.30.1 / The ready-to-use editor nobody uses, and bottom status bar v0.30.1."
+      },
+      "runtime_blockers_closed": [
+        "Implemented user32.dll!VkKeyScanW in godot_batch3.rs backed by keyboard.rs symbol lookup across shift/ctrl/altGr states.",
+        "Implemented gdi32.dll!SetBitmapBits in godot_msvcrt_gdi_final.rs updating TrackedBitmap pixel storage."
+      ],
+      "default_d3d12_note": "Without WGPU_BACKEND=gl, wgpu 30.0.0 D3D12 path hits the same FXC error X3004: undeclared identifier `r_tex_color`."
+    }
+  ],
+  "other_probed_gui_candidates": [
+    {
+      "name": "rust_clock.exe",
+      "repo": "https://github.com/hoothin/RustClock",
+      "version": "0.1.9",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "291/291 (unresolved=0 after adding VkKeyScanW)",
+      "status": "ALIVE_AT_TIMEOUT(8s); initializes EGL/Mesa llvmpipe cleanly and idles without swapping on startup (popup/tray clock)."
+    },
+    {
+      "name": "flashtester.exe",
+      "repo": "https://github.com/Dissimilis/FlashTester",
+      "version": "v0.4.1",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "366/371 (unresolved=5: SetBitmapBits now fixed; remaining cfgmgr32/SetFileValidData/IsUserAnAdmin)"
+    },
+    {
+      "name": "rio-portable-x86_64.exe",
+      "repo": "https://github.com/raphamorim/rio",
+      "version": "v0.5.32",
+      "spdx_license": "MIT",
+      "status": "54 unresolved Linux imports (mostly MSVCP140.dll C++ iostream/locale exports)."
+    },
+    {
+      "name": "tracy-profiler.exe",
+      "repo": "https://github.com/wolfpld/tracy",
+      "version": "v0.15.1",
+      "spdx_license": "BSD-3-Clause",
+      "linux_import_coverage": "394/504 (unresolved=110, including WLDAP32.dll ordinals)."
+    },
+    {
+      "name": "SonyHeadphonesClient.exe",
+      "repo": "https://github.com/Plutoberth/SonyHeadphonesClient",
+      "version": "v1.3.2",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "148/235 (unresolved=87, mostly MSVCP140.dll and d3d11.dll)."
+    }
+  ],
+  "clippy_hygiene": {
+    "note": "Checked cargo clippy -p al-hle --no-deps --all-targets -- -W clippy::manual_range_contains on both WSL Rust 1.100.1 and Windows GNU Rust 1.98.1 (0 warnings reported on both toolchains; mfplat_opus*.rs untouched). Also replaced 9 manual integer range checks across oleaut32_com.rs, cli_batch9_ext.rs, godot_kernel32_batch6.rs, and mfplat_av1.rs with idiomatic RangeBounds::contains expressions.",
+    "files_cleaned": [
+      "crates/al-hle/src/oleaut32_com.rs",
+      "crates/al-hle/src/win64_os_ext/cli_batch9_ext.rs",
+      "crates/al-hle/src/win64_os_ext/godot_kernel32_batch6.rs",
+      "crates/al-hle/src/mfplat_av1.rs"
+    ]
+  }
+}

@@ -1054,6 +1054,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "ClipCursor"
             | "GetKeyNameTextW"
             | "MapVirtualKeyW"
+            | "VkKeyScanW"
             | "ToUnicode"
             | "GetKeyboardState"
             | "GetWindowLongPtrW"
@@ -1363,7 +1364,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         (
             "gdi32.dll",
             "CombineRgn" | "CreateBitmap" | "CreatePolygonRgn" | "CreateRectRgn" | "GetDIBits"
-            | "GetPixel" | "SetDIBitsToDevice" | "StretchDIBits",
+            | "GetPixel" | "SetBitmapBits" | "SetDIBitsToDevice" | "StretchDIBits",
         ) => Some(ImportResolution::HleImplemented),
         ("gdi32.dll", "ChoosePixelFormat" | "SetPixelFormat" | "SwapBuffers") => {
             Some(ImportResolution::HleStubbed)

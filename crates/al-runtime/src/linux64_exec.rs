@@ -840,7 +840,7 @@ struct LinuxExecEnv {
     named_pipes: Mutex<BTreeMap<u64, Arc<LinuxPipeState>>>,
     named_pipe_names: Mutex<BTreeMap<String, Arc<LinuxPipeState>>>,
     conpty_bridges: Mutex<BTreeMap<usize, ConPtyBridgeState>>,
-    conpty_children: Mutex<BTreeMap<u64, ConPtyChildState>>,
+    conpty_children: Mutex<BTreeMap<u64, Arc<Mutex<ConPtyChildState>>>>,
     iocp_file_keys: Mutex<BTreeMap<u64, (IoCompletionPortHandle, u64)>>,
     toolhelp_snapshots: Mutex<BTreeMap<u64, LinuxToolhelpSnapshot>>,
     stack_guarantee: AtomicU32,
@@ -904,8 +904,11 @@ impl Drop for LinuxExecEnv {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (_, mut child_state) in children {
-            child_state.kill_and_reap(None);
+        for (_, child_state) in children {
+            child_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kill_and_reap(None);
         }
         let tracked = std::mem::take(
             &mut *self
@@ -2840,18 +2843,22 @@ unsafe extern "win64" fn hle_terminate_process(h_process: *mut c_void, exit_code
     }
     if let Some(env) = LinuxExecEnv::get_env() {
         let h = h_process as usize as u64;
-        if let Some(entry) = env
+        let child_state = env
             .conpty_children
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(&h)
-        {
+            .get(&h)
+            .cloned();
+        if let Some(entry) = child_state {
             env.recorder.record_hle_call(
                 "KERNEL32.dll",
                 "TerminateProcess",
                 HleCallDisposition::Handled,
             );
-            entry.kill_and_reap(Some(exit_code));
+            entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kill_and_reap(Some(exit_code));
             set_last_error(0);
             return 1;
         }
@@ -5627,31 +5634,34 @@ unsafe extern "win64" fn hle_wait_for_single_object(handle: *mut c_void, timeout
             WAIT_FAILED
         } else {
             let h = handle as usize as u64;
-            if env
+            let is_terminated_thread = env
                 .terminated_thread_exit_codes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&h)
-            {
+                .contains_key(&h);
+            let conpty_child = if is_terminated_thread {
+                None
+            } else {
+                env.conpty_children
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&h)
+                    .cloned()
+            };
+            if is_terminated_thread {
                 0
-            } else if env
-                .conpty_children
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&h)
-            {
+            } else if let Some(child_state) = conpty_child {
                 let deadline = if timeout_ms == u32::MAX {
                     None
                 } else {
                     Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
                 };
                 loop {
-                    let done = env
-                        .conpty_children
+                    let done = child_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get_mut(&h)
-                        .map_or(true, |c| c.poll_exit_code() != 259);
+                        .poll_exit_code()
+                        != 259;
                     if done {
                         break 0; // WAIT_OBJECT_0
                     }
@@ -7730,15 +7740,31 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
-    if env
-        .conpty_children
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|(&ph, c)| ph == h || c.thread_handle == h)
     {
-        set_last_error(0);
-        return 1;
+        let mut children = env
+            .conpty_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_proc_handle = children.contains_key(&h);
+        let is_thread_handle = !is_proc_handle
+            && children.values().any(|c| {
+                c.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .thread_handle
+                    == h
+            });
+        if is_proc_handle || is_thread_handle {
+            if is_proc_handle {
+                let keep_for_reap = children
+                    .get(&h)
+                    .is_some_and(|arc| Arc::strong_count(arc) <= 1);
+                if !keep_for_reap {
+                    children.remove(&h);
+                }
+            }
+            set_last_error(0);
+            return 1;
+        }
     }
     let ok = env.threading.close_handle(h, &env.recorder)
         || al_hle::win64_os_ext::default_os_ext()
@@ -8378,6 +8404,18 @@ unsafe extern "win64" fn hle_duplicate_handle(
                 }
             }
             dup
+        } else if let Some(dup_child) = {
+            let mut children = env
+                .conpty_children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            children.get(&h).cloned().map(|arc| {
+                let dup = env.next_handle.fetch_add(1, Ordering::Relaxed);
+                children.insert(dup, arc);
+                dup
+            })
+        } {
+            dup_child
         } else if let Some(dup_sync) = env.threading.duplicate_handle(h, &env.recorder) {
             dup_sync
         } else {
@@ -17739,11 +17777,11 @@ fn bw_hook_spawn_conpty_process(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(
             h_process,
-            ConPtyChildState {
+            Arc::new(Mutex::new(ConPtyChildState {
                 child: Some(child),
                 exit_code: None,
                 thread_handle: h_thread,
-            },
+            })),
         );
     env.recorder.emit_event(
         SubsystemDomain::Hle,
@@ -17763,11 +17801,17 @@ fn bw_hook_spawn_conpty_process(
 fn bw_hook_get_exit_code_process(h_process: usize) -> Option<u32> {
     let env = LinuxExecEnv::get_env()?;
     let h = h_process as u64;
-    let mut guard = env
+    let entry = env
         .conpty_children
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.get_mut(&h).map(ConPtyChildState::poll_exit_code)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned()?;
+    let code = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .poll_exit_code();
+    Some(code)
 }
 
 static LINUX_BGFX_WGPU_HOOKS: al_hle::win64_os_ext::bgfx_wgpu_100::BgfxWgpuRuntimeHooks =

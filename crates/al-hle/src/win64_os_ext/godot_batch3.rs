@@ -1829,6 +1829,12 @@ impl GodotBatch3State {
         super::keyboard::map(u_code, u_map_type, self.keyboard.resolve(0))
     }
 
+    /// `VkKeyScanW` translating a UTF-16 character to a virtual-key code and shift state.
+    pub fn vk_key_scan_w(&self, ch: u16) -> i16 {
+        self.record_call(USER32_DLL, "VkKeyScanW", HleCallDisposition::Handled);
+        super::keyboard::vk_key_scan(ch, self.keyboard.resolve(0))
+    }
+
     /// `ToUnicode` translating a virtual key and 256-byte keyboard state to UTF-16LE output.
     ///
     /// # Safety
@@ -3572,6 +3578,10 @@ win64_abi_fn!(hle_map_virtual_key_w(u_code: u32, u_map_type: u32) -> u32 {
         .map_virtual_key_w(u_code, u_map_type)
 });
 
+win64_abi_fn!(hle_vk_key_scan_w(ch: u16) -> i16 {
+    default_os_ext().godot_batch3.vk_key_scan_w(ch)
+});
+
 win64_abi_fn!(hle_to_unicode(
     w_virt_key: u32,
     w_scan_code: u32,
@@ -3701,6 +3711,7 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (USER32_DLL, "ClipCursor") => hle_clip_cursor as *const () as usize,
         (USER32_DLL, "GetKeyNameTextW") => hle_get_key_name_text_w as *const () as usize,
         (USER32_DLL, "MapVirtualKeyW") => hle_map_virtual_key_w as *const () as usize,
+        (USER32_DLL, "VkKeyScanW") => hle_vk_key_scan_w as *const () as usize,
         (USER32_DLL, "ToUnicode") => hle_to_unicode as *const () as usize,
         (USER32_DLL, "GetKeyboardState") => hle_get_keyboard_state as *const () as usize,
         (USER32_DLL, "GetWindowLongPtrW") => hle_get_window_long_ptr_w as *const () as usize,
@@ -3793,6 +3804,7 @@ mod tests {
             ("user32.dll", "ClipCursor"),
             ("user32.dll", "GetKeyNameTextW"),
             ("user32.dll", "MapVirtualKeyW"),
+            ("user32.dll", "VkKeyScanW"),
             ("user32.dll", "ToUnicode"),
             ("user32.dll", "GetKeyboardState"),
             ("user32.dll", "GetWindowLongPtrW"),
@@ -3805,7 +3817,7 @@ mod tests {
             ("user32.dll", "GetSystemMetrics"),
             ("user32.dll", "GetSystemMetricsForDpi"),
         ];
-        assert_eq!(expected.len(), 34);
+        assert_eq!(expected.len(), 35);
         for &(dll, sym) in expected {
             let res = classify_import(
                 dll,

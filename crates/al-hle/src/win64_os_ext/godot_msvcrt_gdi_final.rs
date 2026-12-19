@@ -2445,6 +2445,36 @@ gfinal_abi_fn!(pub hle_gdi32_combine_rgn(
     kind
 });
 
+gfinal_abi_fn!(pub hle_gdi32_set_bitmap_bits(
+    hbm: *mut c_void,
+    cb: u32,
+    pv_bits: *const c_void,
+) -> i32 {
+    let st = &default_os_ext().godot_msvcrt_gdi_final;
+    st.record_call(GDI32_DLL, "SetBitmapBits", HleCallDisposition::Handled);
+    if hbm.is_null() || !is_valid_guest_ptr(pv_bits) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut bitmaps = st
+        .bitmaps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(entry) = bitmaps.get_mut(&(hbm as usize)) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let copy_len = (cb as usize).min(entry.pixels.len());
+    if copy_len > 0 {
+        // SAFETY: Caller supplies at least `cb` readable bytes and `copy_len <= entry.pixels.len()`.
+        unsafe {
+            ptr::copy_nonoverlapping(pv_bits.cast::<u8>(), entry.pixels.as_mut_ptr(), copy_len);
+        }
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    copy_len as i32
+});
+
 gfinal_abi_fn!(pub hle_gdi32_create_bitmap(
     n_width: i32,
     n_height: i32,
@@ -3326,6 +3356,7 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (GDI32_DLL, "CreateRectRgn") => hle_gdi32_create_rect_rgn as *const () as usize,
         (GDI32_DLL, "GetDIBits") => hle_gdi32_get_dibits as *const () as usize,
         (GDI32_DLL, "GetPixel") => hle_gdi32_get_pixel as *const () as usize,
+        (GDI32_DLL, "SetBitmapBits") => hle_gdi32_set_bitmap_bits as *const () as usize,
         (GDI32_DLL, "SetDIBitsToDevice") => hle_gdi32_set_dibits_to_device as *const () as usize,
         (GDI32_DLL, "SetPixelFormat") => hle_gdi32_set_pixel_format as *const () as usize,
         (GDI32_DLL, "StretchDIBits") => hle_gdi32_stretch_dibits as *const () as usize,
@@ -3435,6 +3466,11 @@ mod tests {
             ),
             (
                 "gdi32.dll",
+                "SetBitmapBits",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "gdi32.dll",
                 "CreatePolygonRgn",
                 ImportResolution::HleImplemented,
             ),
@@ -3463,7 +3499,7 @@ mod tests {
                 ImportResolution::HleImplemented,
             ),
         ];
-        assert_eq!(expected.len(), 40);
+        assert_eq!(expected.len(), 41);
         for &(dll, sym, res) in expected {
             assert!(
                 lookup_win64_os_export(dll, sym).is_some(),
@@ -3853,6 +3889,11 @@ mod tests {
                 lookup_win64_os_export("gdi32.dll", "CreateBitmap").unwrap() as usize
             )
         };
+        let set_bitmap_bits: abi_fn!(fn(*mut c_void, u32, *const c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("gdi32.dll", "SetBitmapBits").unwrap() as usize,
+            )
+        };
         let get_dibits: abi_fn!(
             fn(*mut c_void, *mut c_void, u32, u32, *mut c_void, *mut c_void, u32) -> i32
         ) = unsafe {
@@ -3962,6 +4003,24 @@ mod tests {
                 2
             );
             assert_eq!(out_dib, src_px);
+            let mut updated_px = src_px;
+            updated_px[0] = 0x77;
+            assert_eq!(set_bitmap_bits(hbm, 16, updated_px.as_ptr().cast()), 16);
+            assert_eq!(
+                get_dibits(
+                    hdc,
+                    hbm,
+                    0,
+                    2,
+                    out_dib.as_mut_ptr().cast(),
+                    bmi.as_mut_ptr().cast(),
+                    0
+                ),
+                2
+            );
+            assert_eq!(out_dib, updated_px);
+            assert_eq!(set_bitmap_bits(hbm, 16, src_px.as_ptr().cast()), 16);
+            out_dib = src_px;
             assert_eq!(
                 set_dibits_to_dev(
                     hdc,

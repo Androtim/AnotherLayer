@@ -6704,7 +6704,7 @@ fn predict_intra_block(
             let upsample_left =
                 seq.enable_intra_edge_filter && should_upsample(w + h, p_angle, false, filter_type);
             if seq.enable_intra_edge_filter && p_angle != 90 && p_angle != 180 {
-                if p_angle > 90 && p_angle < 180 && (w + h) >= 24 {
+                if (91..180).contains(&p_angle) && (w + h) >= 24 {
                     let corner = clip1(round2(
                         i32::from(left_f[1]) * 5
                             + i32::from(above_f[0]) * 6
@@ -6933,7 +6933,7 @@ fn should_upsample(blk_wh: usize, p_angle: i32, is_above: bool, filter_type: u8)
     } else {
         (p_angle - 180).abs()
     };
-    if d <= 0 || d >= 40 {
+    if !(1..40).contains(&d) {
         false
     } else if filter_type == 0 {
         blk_wh <= 16

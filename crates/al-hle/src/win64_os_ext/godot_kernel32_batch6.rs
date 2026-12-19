@@ -1575,12 +1575,11 @@ fn civil_from_days(days_since_1970: i64) -> (i64, u16, u16) {
 
 #[must_use]
 pub fn systemtime_to_filetime_ticks(st: SystemTimeWin32) -> Option<u64> {
-    if st.w_year < 1601 || st.w_year > MAX_SYSTEM_YEAR || st.w_month < 1 || st.w_month > 12 {
+    if !(1601..=MAX_SYSTEM_YEAR).contains(&st.w_year) || !(1..=12).contains(&st.w_month) {
         return None;
     }
     let dim = days_in_month(st.w_year, st.w_month);
-    if st.w_day < 1
-        || st.w_day > dim
+    if !(1..=dim).contains(&st.w_day)
         || st.w_hour > 23
         || st.w_minute > 59
         || st.w_second > 59
@@ -1615,7 +1614,7 @@ pub fn filetime_ticks_to_systemtime(ticks: u64) -> Option<SystemTimeWin32> {
 
     let days_1970 = (days_1601 as i64) - DAYS_1601_TO_1970;
     let (year, month, day) = civil_from_days(days_1970);
-    if year < 1601 || year > i64::from(MAX_SYSTEM_YEAR) {
+    if !(1601..=i64::from(MAX_SYSTEM_YEAR)).contains(&year) {
         return None;
     }
     // 1601-01-01 was Monday (1 in 0=Sun..6=Sat).

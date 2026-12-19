@@ -137,6 +137,37 @@ pub(crate) fn symbol(vk: u32, state: &[u8; 256], layout: u16) -> Option<(char, b
     super::godot_batch3::translate_vk_to_char(vk, state).map(|c| (c, false))
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanw
+pub(super) fn vk_key_scan(ch: u16, layout: u16) -> i16 {
+    let Some(target) = char::from_u32(u32::from(ch)) else {
+        return -1;
+    };
+    const SHIFT_STATES: [(u8, &[usize]); 5] = [
+        (0, &[]),
+        (1, &[0x10]),
+        (2, &[0x11]),
+        (3, &[0x10, 0x11]),
+        (6, &[0x11, 0x12]),
+    ];
+    for &(mask, mods) in &SHIFT_STATES {
+        let mut keys = [0u8; 256];
+        for &m in mods {
+            keys[m] = 0x80;
+        }
+        for vk in 0x08u32..=0xFE {
+            if matches!(vk, 0x10..=0x12 | 0x14 | 0x90 | 0x91 | 0xA0..=0xA5) {
+                continue;
+            }
+            if let Some((c, false)) = symbol(vk, &keys, layout) {
+                if c == target {
+                    return i16::from(mask) << 8 | (vk as i16);
+                }
+            }
+        }
+    }
+    -1
+}
+
 // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input
 fn compose(accent: char, c: char) -> Option<char> {
     if c == ' ' || c == accent {
@@ -294,4 +325,13 @@ fn keyboard_numlock_extended() {
     assert_eq!(map(0x90, 4, 0x409), 0xe045);
     assert_eq!(map(0xe045, 3, 0x409), 0x90);
     assert_eq!(map(0x90, 0, 0x409), 0x45);
+}
+
+#[test]
+fn keyboard_vk_key_scan_us_and_de() {
+    assert_eq!(vk_key_scan(b'a' as u16, 0x409), 0x0041);
+    assert_eq!(vk_key_scan(b'A' as u16, 0x409), 0x0141);
+    assert_eq!(vk_key_scan(b'0' as u16, 0x409), 0x0030);
+    assert_eq!(vk_key_scan(b'=' as u16, 0x407), 0x0130);
+    assert_eq!(vk_key_scan(0xD800, 0x409), -1);
 }
