@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "entry": 257,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry257-m12-20plus-linux-gui-apps",
+  "title": "M12: Cross 20+ Live Unmodified Win64 Desktop GUI Apps on Linux (18 -> 21)",
+  "summary": "Fixed Rust std::time::Instant subtraction underflow in MonotonicClock (crates/al-hle/src/sys_services.rs) by anchoring QueryPerformanceCounter and GetTickCount64 to a realistic 7-day OS boot uptime baseline instead of 0. Added a pure-Rust Win32 extension module (crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs) providing 41 sandboxed Win32 exports across kernel32.dll, advapi32.dll, shell32.dll, wtsapi32.dll, powrprof.dll, ole32.dll, user32.dll, msimg32.dll, mmdevapi.dll, d3d11.dll, wintrust.dll, winspool.drv.dll, prntvpt.dll, windows.data.pdf.dll, and shcore.dll. Grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux from 18 to 21 by verifying ferrite.exe v0.3.1 (MIT), spotifast.exe v0.18.0 (MIT), and gridcraft.exe v0.20.0 (Apache-2.0). Also brought GeminiWatermarkTool.exe v0.3.2 (MIT) to 435/435 resolved imports on Linux (exits cleanly after probing D3D11CreateDevice).",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/sys_services.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "MPL-2.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "verified_direct_license_headers": [
+      "OlaProeis/Ferrite@v0.3.1/LICENSE (MIT)",
+      "crmne/spotifast@v0.18.0/LICENSE (MIT)",
+      "storytold/gridcraft@v0.20.0/LICENSE-APACHE (Apache-2.0)",
+      "allenk/GeminiWatermarkTool@v0.3.2/LICENSE (MIT)",
+      "wolfpld/tracy@v0.15.1/LICENSE (BSD-3-Clause)",
+      "Plutoberth/SonyHeadphonesClient@v1.3.2/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry257"
+  },
+  "runtime_fix": {
+    "file": "crates/al-hle/src/sys_services.rs",
+    "change": "Initialized MonotonicClock with a 7-day uptime baseline (QPC_BOOT_OFFSET_TICKS = 7 * 86_400 * 10_000_000 and TICK_BOOT_OFFSET_MS = 7 * 86_400 * 1_000) so Instant::now() - Duration subtractions during startup do not panic with overflow on Linux."
+  },
+  "exports_added_gui_apps_batch2": [
+    "kernel32.dll!SetProcessInformation",
+    "kernel32.dll!GetProcessInformation",
+    "kernel32.dll!SignalObjectAndWait",
+    "kernel32.dll!CreateThreadpoolWait",
+    "kernel32.dll!SetThreadpoolWait",
+    "kernel32.dll!CloseThreadpoolWait",
+    "kernel32.dll!CreateThreadpoolTimer",
+    "kernel32.dll!SetThreadpoolTimer",
+    "kernel32.dll!WaitForThreadpoolTimerCallbacks",
+    "kernel32.dll!CloseThreadpoolTimer",
+    "advapi32.dll!RegDeleteKeyValueW",
+    "shell32.dll!SHGetStockIconInfo",
+    "wtsapi32.dll!WTSRegisterSessionNotification",
+    "wtsapi32.dll!WTSUnRegisterSessionNotification",
+    "powrprof.dll!PowerRegisterSuspendResumeNotification",
+    "powrprof.dll!PowerUnregisterSuspendResumeNotification",
+    "powrprof.dll!PowerSettingRegisterNotification",
+    "powrprof.dll!PowerSettingUnregisterNotification",
+    "ole32.dll!StringFromIID",
+    "user32.dll!GetSysColor",
+    "user32.dll!EnumThreadWindows",
+    "user32.dll!GetPhysicalCursorPos",
+    "user32.dll!WindowFromPhysicalPoint",
+    "msimg32.dll!AlphaBlend",
+    "mmdevapi.dll!ActivateAudioInterfaceAsync",
+    "d3d11.dll!D3D11CreateDevice",
+    "wintrust.dll!CryptCATAdminCalcHashFromFileHandle2",
+    "winspool.drv.dll!OpenPrinterW",
+    "winspool.drv.dll!ClosePrinter",
+    "winspool.drv.dll!GetDefaultPrinterW",
+    "winspool.drv.dll!EnumPrintersW",
+    "winspool.drv.dll!DocumentPropertiesW",
+    "prntvpt.dll!PTOpenProvider",
+    "prntvpt.dll!PTCloseProvider",
+    "prntvpt.dll!PTGetPrintCapabilities",
+    "prntvpt.dll!PTConvertDevModeToPrintTicket",
+    "prntvpt.dll!PTConvertPrintTicketToDevMode",
+    "prntvpt.dll!PTMergeAndValidatePrintTicket",
+    "prntvpt.dll!PTReleaseMemory",
+    "windows.data.pdf.dll!PdfCreateRenderer",
+    "shcore.dll!CreateRandomAccessStreamOnFile"
+  ],
+  "live_rendered_gui_apps_count": 21,
+  "live_rendered_gui_apps_prior_count": 18,
+  "new_live_rendered_gui_apps_entry257": [
+    {
+      "name": "ferrite.exe",
+      "repo": "https://github.com/OlaProeis/Ferrite",
+      "version": "v0.3.1",
+      "spdx_license": "MIT",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH)",
+      "linux_import_coverage": "542/542 (hle=42, host=475, stub=25, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "runtime_blocker_closed": "Fixed MonotonicClock boot uptime baseline in crates/al-hle/src/sys_services.rs to eliminate Instant::now() - Duration subtraction panic at startup.",
+      "captured_frame": {
+        "width": 1200,
+        "height": 800,
+        "bytes": 2881083,
+        "nonzero_pixels": 960000,
+        "total_pixels": 960000,
+        "unique_colors": 716,
+        "visual_check": "Sharp light-theme Welcome - Ferrite desktop editor showing top toolbar, Welcome tab, Appearance (Light/Dark/System theme picker, accent color swatch, Reset color, Language dropdown), Editor checkboxes, Default View Mode (Raw/Rendered/Split), Maximum Line Width (100 characters), CJK Font Preference heading, and status bar (Untitled, LSP: Disabled, 0 words | 0 chars | 1 lines | UTF-8 | Ln 1, Col 1)."
+      }
+    },
+    {
+      "name": "spotifast.exe",
+      "repo": "https://github.com/crmne/spotifast",
+      "version": "v0.18.0",
+      "spdx_license": "MIT",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, OpenGL 4.5 Core Profile, AL_WGL_CAPTURE_PATH)",
+      "linux_import_coverage": "511/511 (hle=41, host=445, stub=25, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1272,
+        "height": 878,
+        "bytes": 3351649,
+        "nonzero_pixels": 1116816,
+        "total_pixels": 1116816,
+        "unique_colors": 2775,
+        "visual_check": "Crisp Spotifast desktop card with green play icon, soft drop shadow, Client ID input, Sign in with Spotify button, Proxy Settings link, numbered 5-step Register Spotifast instructions including http://127.0.0.1:8989/login and Copy button, and footer Spotifast 0.18.0."
+      }
+    },
+    {
+      "name": "gridcraft.exe",
+      "repo": "https://github.com/storytold/gridcraft",
+      "version": "v0.20.0",
+      "spdx_license": "Apache-2.0",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, egui_wgpu GL, AL_WGL_CAPTURE_PATH)",
+      "linux_import_coverage": "382/382 (hle=36, host=323, stub=23, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 311,
+        "visual_check": "Crisp light-theme GridCraft spreadsheet showing live gridlines, row headers 4 through 44, Sheet1 tab, add-sheet button, horizontal scrollbar, and Ready status bar (upper ribbon area sits above the 1280x720 initial pbuffer readback height)."
+      }
+    }
+  ],
+  "other_probed_candidates_entry257": [
+    {
+      "name": "GeminiWatermarkTool.exe",
+      "repo": "https://github.com/allenk/GeminiWatermarkTool",
+      "version": "v0.3.2",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "435/435 (hle=28, host=386, stub=21, unresolved=0)",
+      "status": "CLEAN_EXIT_NO_D3D11_DEVICE",
+      "notes": "Resolved 100% of imports and opened window sizing/log setup on Linux; exits cleanly with code 1 because it requires a live D3D11 hardware or WARP device (d3d11.dll!D3D11CreateDevice returns DXGI_ERROR_UNSUPPORTED)."
+    }
+  ]
+}

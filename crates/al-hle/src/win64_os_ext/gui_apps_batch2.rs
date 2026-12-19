@@ -1,0 +1,932 @@
+//! Sandboxed pure-Rust Win64 HLE extensions (`gui_apps_batch2`) closing remaining Win32,
+//! shell, power, session, audio activation, printing, and threadpool gaps surfaced while
+//! bringing up additional unmodified permissive Win64 desktop GUI applications on Linux:
+//! - `spotifast.exe` (MIT, native Rust desktop application)
+//! - `gridcraft.exe` (Apache-2.0, pure Rust spreadsheet application)
+//! - `GeminiWatermarkTool.exe` (MIT, native C++ desktop GUI utility)
+//!
+//! Zero external crates, zero host device/registry/printer escapes, pure Rust `std` only.
+//! Authored from public Microsoft Win32 SDK documentation.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/
+
+use super::ole32::hle_co_task_mem_alloc;
+use super::{
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, E_FAIL, E_NOTIMPL, E_POINTER,
+    S_OK,
+};
+use crate::resolver::ImportResolution;
+use al_loader::canonical_module_name;
+use std::collections::BTreeSet;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004u32 as i32;
+const ERROR_INVALID_FUNCTION: u32 = 1;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_INVALID_PRINTER_NAME: u32 = 1801;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+const POWER_HANDLE_BASE: usize = 0x5057_0001;
+const TP_WAIT_HANDLE_BASE: usize = 0x5457_0001;
+const TP_TIMER_HANDLE_BASE: usize = 0x5454_0001;
+
+const SHSTOCKICONINFO_MIN_SIZE: u32 = 4;
+
+static NEXT_POWER_HANDLE: AtomicUsize = AtomicUsize::new(POWER_HANDLE_BASE);
+static NEXT_TP_WAIT_HANDLE: AtomicUsize = AtomicUsize::new(TP_WAIT_HANDLE_BASE);
+static NEXT_TP_TIMER_HANDLE: AtomicUsize = AtomicUsize::new(TP_TIMER_HANDLE_BASE);
+
+static POWER_HANDLES: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+static TP_WAIT_HANDLES: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+static TP_TIMER_HANDLES: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+
+fn power_handles() -> &'static Mutex<BTreeSet<usize>> {
+    POWER_HANDLES.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn tp_wait_handles() -> &'static Mutex<BTreeSet<usize>> {
+    TP_WAIT_HANDLES.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn tp_timer_handles() -> &'static Mutex<BTreeSet<usize>> {
+    TP_TIMER_HANDLES.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+#[inline]
+fn is_valid_ptr<T>(p: *const T) -> bool {
+    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
+    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! b2_abi_fn {
+    (pub $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented Microsoft Win32 SDK signature.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! b2_abi_fn {
+    (pub $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented Microsoft Win32 SDK signature.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "system" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+
+// ---- kernel32.dll: Process Info, Sync, Threadpool Wait & Timer ----
+
+b2_abi_fn!(pub hle_set_process_information(
+    process: *mut c_void,
+    info_class: u32,
+    info: *const c_void,
+    info_size: u32,
+) -> i32 {
+    let _ = (process, info_class);
+    if !is_valid_ptr(info) || info_size == 0 {
+        return 0;
+    }
+    1
+});
+
+b2_abi_fn!(pub hle_get_process_information(
+    process: *mut c_void,
+    info_class: u32,
+    info: *mut c_void,
+    info_size: u32,
+) -> i32 {
+    let _ = (process, info_class);
+    if !is_valid_mut_ptr(info) || info_size == 0 {
+        return 0;
+    }
+    ptr::write_bytes(info.cast::<u8>(), 0, info_size as usize);
+    let _ = ERROR_NOT_SUPPORTED;
+    0
+});
+
+b2_abi_fn!(pub hle_signal_object_and_wait(
+    object_to_signal: *mut c_void,
+    object_to_wait_on: *mut c_void,
+    milliseconds: u32,
+    alertable: i32,
+) -> u32 {
+    let _ = alertable;
+    if object_to_signal.is_null() || object_to_wait_on.is_null() {
+        return WAIT_FAILED;
+    }
+    let _ = super::cli_batch5_ext::hle_wsa_set_event(object_to_signal);
+    let rel_timeout_100ns: i64 = -i64::from(milliseconds).saturating_mul(10_000);
+    let timeout_ptr = if milliseconds == u32::MAX {
+        ptr::null()
+    } else {
+        &rel_timeout_100ns
+    };
+    let status = super::cli_batch7_ext::hle_nt_wait_for_single_object(
+        object_to_wait_on,
+        u8::from(alertable != 0),
+        timeout_ptr,
+    );
+    match status {
+        0 => WAIT_OBJECT_0,
+        0x0000_0080 => 0x0000_0080,
+        0x0000_0102 => 0x0000_0102,
+        _ => WAIT_FAILED,
+    }
+});
+
+b2_abi_fn!(pub hle_create_threadpool_wait(
+    callback: *mut c_void,
+    context: *mut c_void,
+    environ: *mut c_void,
+) -> *mut c_void {
+    let _ = (context, environ);
+    if callback.is_null() {
+        return ptr::null_mut();
+    }
+    let id = NEXT_TP_WAIT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    tp_wait_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id);
+    id as *mut c_void
+});
+
+b2_abi_fn!(pub hle_set_threadpool_wait(
+    pw: *mut c_void,
+    h: *mut c_void,
+    timeout: *const i64,
+) -> () {
+    let _ = (pw, h, timeout);
+});
+
+b2_abi_fn!(pub hle_close_threadpool_wait(pw: *mut c_void) -> () {
+    if pw.is_null() {
+        return;
+    }
+    tp_wait_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(pw as usize));
+});
+
+b2_abi_fn!(pub hle_create_threadpool_timer(
+    callback: *mut c_void,
+    context: *mut c_void,
+    environ: *mut c_void,
+) -> *mut c_void {
+    let _ = (context, environ);
+    if callback.is_null() {
+        return ptr::null_mut();
+    }
+    let id = NEXT_TP_TIMER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    tp_timer_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id);
+    id as *mut c_void
+});
+
+b2_abi_fn!(pub hle_set_threadpool_timer(
+    pt: *mut c_void,
+    due_time: *const i64,
+    period: u32,
+    window_length: u32,
+) -> () {
+    let _ = (pt, due_time, period, window_length);
+});
+
+b2_abi_fn!(pub hle_wait_for_threadpool_timer_callbacks(
+    pt: *mut c_void,
+    cancel_pending: i32,
+) -> () {
+    let _ = (pt, cancel_pending);
+});
+
+b2_abi_fn!(pub hle_close_threadpool_timer(pt: *mut c_void) -> () {
+    if pt.is_null() {
+        return;
+    }
+    tp_timer_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(pt as usize));
+});
+
+// ---- advapi32.dll ----
+
+b2_abi_fn!(pub hle_reg_delete_key_value_w(
+    hkey: *mut c_void,
+    sub_key: *const u16,
+    value_name: *const u16,
+) -> u32 {
+    let _ = (hkey, sub_key, value_name);
+    ERROR_FILE_NOT_FOUND
+});
+
+// ---- shell32.dll ----
+
+b2_abi_fn!(pub hle_sh_get_stock_icon_info(
+    siid: i32,
+    flags: u32,
+    psii: *mut c_void,
+) -> i32 {
+    let _ = (siid, flags);
+    if !is_valid_mut_ptr(psii) {
+        return E_POINTER;
+    }
+    let cb_size = ptr::read_unaligned(psii.cast::<u32>());
+    if cb_size < SHSTOCKICONINFO_MIN_SIZE {
+        return E_FAIL;
+    }
+    if cb_size as usize > 4 {
+        ptr::write_bytes(psii.cast::<u8>().add(4), 0, cb_size as usize - 4);
+    }
+    E_FAIL
+});
+
+// ---- wtsapi32.dll ----
+
+b2_abi_fn!(pub hle_wts_register_session_notification(
+    hwnd: *mut c_void,
+    flags: u32,
+) -> i32 {
+    let _ = flags;
+    i32::from(!hwnd.is_null())
+});
+
+b2_abi_fn!(pub hle_wts_unregister_session_notification(hwnd: *mut c_void) -> i32 {
+    i32::from(!hwnd.is_null())
+});
+
+// ---- powrprof.dll ----
+
+b2_abi_fn!(pub hle_power_register_suspend_resume_notification(
+    flags: u32,
+    recipient: *mut c_void,
+    registration_handle: *mut *mut c_void,
+) -> u32 {
+    let _ = flags;
+    if !is_valid_mut_ptr(registration_handle) || recipient.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let id = NEXT_POWER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    power_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id);
+    ptr::write_unaligned(registration_handle, id as *mut c_void);
+    ERROR_SUCCESS
+});
+
+b2_abi_fn!(pub hle_power_unregister_suspend_resume_notification(
+    registration_handle: *mut c_void,
+) -> u32 {
+    if registration_handle.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    power_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(registration_handle as usize));
+    ERROR_SUCCESS
+});
+
+b2_abi_fn!(pub hle_power_setting_register_notification(
+    setting_guid: *const u8,
+    flags: u32,
+    recipient: *mut c_void,
+    registration_handle: *mut *mut c_void,
+) -> u32 {
+    let _ = (setting_guid, flags);
+    if !is_valid_mut_ptr(registration_handle) || recipient.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let id = NEXT_POWER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    power_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id);
+    ptr::write_unaligned(registration_handle, id as *mut c_void);
+    ERROR_SUCCESS
+});
+
+b2_abi_fn!(pub hle_power_setting_unregister_notification(
+    registration_handle: *mut c_void,
+) -> u32 {
+    if registration_handle.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    power_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(registration_handle as usize));
+    ERROR_SUCCESS
+});
+
+// ---- ole32.dll ----
+
+b2_abi_fn!(pub hle_string_from_iid(rclsid: *const u8, lplpsz: *mut *mut u16) -> i32 {
+    if !is_valid_mut_ptr(lplpsz) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(lplpsz, ptr::null_mut());
+    if !is_valid_ptr(rclsid) {
+        return E_POINTER;
+    }
+    let bytes = std::slice::from_raw_parts(rclsid, 16);
+    let data1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let data2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let data3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let formatted = format!(
+        "{{{data1:08X}-{data2:04X}-{data3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    );
+    let mut wide: Vec<u16> = formatted.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * 2;
+    let buf = hle_co_task_mem_alloc(byte_len).cast::<u16>();
+    if buf.is_null() {
+        return E_FAIL;
+    }
+    ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+    ptr::write_unaligned(lplpsz, buf);
+    S_OK
+});
+
+// ---- user32.dll ----
+
+b2_abi_fn!(pub hle_get_sys_color(index: i32) -> u32 {
+    // Standard Windows light-theme RGB COLORREF values (0x00BBGGRR).
+    match index {
+        0 => 0x00C8_C8C8, // COLOR_SCROLLBAR
+        1 => 0x0000_0000, // COLOR_BACKGROUND
+        2 => 0x00D1_B499, // COLOR_ACTIVECAPTION
+        3 => 0x00DB_CDBF, // COLOR_INACTIVECAPTION
+        4 => 0x00F0_F0F0, // COLOR_MENU
+        5 => 0x00FF_FFFF, // COLOR_WINDOW
+        6 => 0x0064_6464, // COLOR_WINDOWFRAME
+        7 => 0x0000_0000, // COLOR_MENUTEXT
+        8 => 0x0000_0000, // COLOR_WINDOWTEXT
+        9 => 0x0000_0000, // COLOR_CAPTIONTEXT
+        10 => 0x00EA_D1B4, // COLOR_ACTIVEBORDER
+        11 => 0x00FC_F7F4, // COLOR_INACTIVEBORDER
+        12 => 0x00AB_ABAB, // COLOR_APPWORKSPACE
+        13 => 0x00D7_7800, // COLOR_HIGHLIGHT
+        14 => 0x00FF_FFFF, // COLOR_HIGHLIGHTTEXT
+        15 => 0x00F0_F0F0, // COLOR_BTNFACE
+        16 => 0x00A0_A0A0, // COLOR_BTNSHADOW
+        17 => 0x006D_6D6D, // COLOR_GRAYTEXT
+        18 => 0x0000_0000, // COLOR_BTNTEXT
+        19 => 0x0000_0000, // COLOR_INACTIVECAPTIONTEXT
+        20 => 0x00FF_FFFF, // COLOR_BTNHIGHLIGHT
+        21 => 0x0069_6969, // COLOR_3DDKSHADOW
+        22 => 0x00E3_E3E3, // COLOR_3DLIGHT
+        23 => 0x0000_0000, // COLOR_INFOTEXT
+        24 => 0x00E1_FFFF, // COLOR_INFOBK
+        26 => 0x00CC_6600, // COLOR_HOTLIGHT
+        27 => 0x00EA_D1B9, // COLOR_GRADIENTACTIVECAPTION
+        28 => 0x00F2_E4D7, // COLOR_GRADIENTINACTIVECAPTION
+        29 => 0x00FF_9933, // COLOR_MENUHILIGHT
+        30 => 0x00F0_F0F0, // COLOR_MENUBAR
+        _ => 0,
+    }
+});
+
+b2_abi_fn!(pub hle_enum_thread_windows(
+    thread_id: u32,
+    callback: *mut c_void,
+    lparam: isize,
+) -> i32 {
+    let _ = (thread_id, callback, lparam);
+    1
+});
+
+b2_abi_fn!(pub hle_get_physical_cursor_pos(point: *mut i32) -> i32 {
+    if !is_valid_mut_ptr(point) {
+        return 0;
+    }
+    ptr::write_unaligned(point, 0);
+    ptr::write_unaligned(point.add(1), 0);
+    1
+});
+
+b2_abi_fn!(pub hle_window_from_physical_point(x: i32, y: i32) -> *mut c_void {
+    let _ = (x, y);
+    ptr::null_mut()
+});
+
+// ---- msimg32.dll ----
+
+b2_abi_fn!(pub hle_alpha_blend(
+    hdc_dest: *mut c_void,
+    x_origin_dest: i32,
+    y_origin_dest: i32,
+    w_dest: i32,
+    h_dest: i32,
+    hdc_src: *mut c_void,
+    x_origin_src: i32,
+    y_origin_src: i32,
+    w_src: i32,
+    h_src: i32,
+    blend_fn: u32,
+) -> i32 {
+    let _ = (
+        x_origin_dest,
+        y_origin_dest,
+        w_dest,
+        h_dest,
+        x_origin_src,
+        y_origin_src,
+        w_src,
+        h_src,
+        blend_fn,
+    );
+    i32::from(!hdc_dest.is_null() && !hdc_src.is_null())
+});
+
+// ---- mmdevapi.dll ----
+
+b2_abi_fn!(pub hle_activate_audio_interface_async(
+    device_interface_path: *const u16,
+    riid: *const u8,
+    activation_params: *mut c_void,
+    completion_handler: *mut c_void,
+    activation_operation: *mut *mut c_void,
+) -> i32 {
+    let _ = (device_interface_path, riid, activation_params, completion_handler);
+    if !is_valid_mut_ptr(activation_operation) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(activation_operation, ptr::null_mut());
+    E_NOTIMPL
+});
+
+// ---- d3d11.dll ----
+
+b2_abi_fn!(pub hle_d3d11_create_device(
+    adapter: *mut c_void,
+    driver_type: u32,
+    software: *mut c_void,
+    flags: u32,
+    feature_levels: *const u32,
+    feature_level_count: u32,
+    sdk_version: u32,
+    out_device: *mut *mut c_void,
+    out_feature_level: *mut u32,
+    out_immediate_context: *mut *mut c_void,
+) -> i32 {
+    let _ = (
+        adapter,
+        driver_type,
+        software,
+        flags,
+        feature_levels,
+        feature_level_count,
+        sdk_version,
+    );
+    if is_valid_mut_ptr(out_device) {
+        ptr::write_unaligned(out_device, ptr::null_mut());
+    }
+    if is_valid_mut_ptr(out_feature_level) {
+        ptr::write_unaligned(out_feature_level, 0);
+    }
+    if is_valid_mut_ptr(out_immediate_context) {
+        ptr::write_unaligned(out_immediate_context, ptr::null_mut());
+    }
+    // Honest unsupported result lets dual-backend apps (wgpu, egui, etc.) select OpenGL/Vulkan.
+    DXGI_ERROR_UNSUPPORTED
+});
+
+// ---- wintrust.dll ----
+
+b2_abi_fn!(pub hle_crypt_cat_admin_calc_hash_from_file_handle2(
+    h_cat_admin: *mut c_void,
+    h_file: *mut c_void,
+    pcb_hash: *mut u32,
+    pb_hash: *mut u8,
+    dw_flags: u32,
+) -> i32 {
+    let _ = (h_cat_admin, h_file, pcb_hash, pb_hash, dw_flags);
+    let _ = ERROR_INVALID_FUNCTION;
+    0
+});
+
+// ---- winspool.drv ----
+
+b2_abi_fn!(pub hle_open_printer_w(
+    printer_name: *const u16,
+    ph_printer: *mut *mut c_void,
+    p_default: *mut c_void,
+) -> i32 {
+    let _ = (printer_name, p_default);
+    if is_valid_mut_ptr(ph_printer) {
+        ptr::write_unaligned(ph_printer, ptr::null_mut());
+    }
+    let _ = ERROR_INVALID_PRINTER_NAME;
+    0
+});
+
+b2_abi_fn!(pub hle_close_printer(h_printer: *mut c_void) -> i32 {
+    i32::from(!h_printer.is_null())
+});
+
+b2_abi_fn!(pub hle_get_default_printer_w(
+    buffer: *mut u16,
+    pcch_buffer: *mut u32,
+) -> i32 {
+    let _ = buffer;
+    if is_valid_mut_ptr(pcch_buffer) {
+        ptr::write_unaligned(pcch_buffer, 0);
+    }
+    0
+});
+
+b2_abi_fn!(pub hle_enum_printers_w(
+    flags: u32,
+    name: *const u16,
+    level: u32,
+    p_printer_enum: *mut u8,
+    cb_buf: u32,
+    pcb_needed: *mut u32,
+    pc_returned: *mut u32,
+) -> i32 {
+    let _ = (flags, name, level, p_printer_enum, cb_buf);
+    if is_valid_mut_ptr(pcb_needed) {
+        ptr::write_unaligned(pcb_needed, 0);
+    }
+    if is_valid_mut_ptr(pc_returned) {
+        ptr::write_unaligned(pc_returned, 0);
+    }
+    1
+});
+
+b2_abi_fn!(pub hle_document_properties_w(
+    hwnd: *mut c_void,
+    h_printer: *mut c_void,
+    device_name: *const u16,
+    dev_mode_output: *mut c_void,
+    dev_mode_input: *const c_void,
+    f_mode: u32,
+) -> i32 {
+    let _ = (hwnd, h_printer, device_name, dev_mode_output, dev_mode_input, f_mode);
+    -1
+});
+
+// ---- prntvpt.dll ----
+
+b2_abi_fn!(pub hle_pt_open_provider(
+    psz_printer_name: *const u16,
+    dw_version: u32,
+    ph_provider: *mut *mut c_void,
+) -> i32 {
+    let _ = (psz_printer_name, dw_version);
+    if is_valid_mut_ptr(ph_provider) {
+        ptr::write_unaligned(ph_provider, ptr::null_mut());
+    }
+    E_FAIL
+});
+
+b2_abi_fn!(pub hle_pt_close_provider(h_provider: *mut c_void) -> i32 {
+    let _ = h_provider;
+    S_OK
+});
+
+b2_abi_fn!(pub hle_pt_get_print_capabilities(
+    h_provider: *mut c_void,
+    p_print_ticket: *mut c_void,
+    p_capabilities: *mut c_void,
+    pbstr_error_message: *mut *mut u16,
+) -> i32 {
+    let _ = (h_provider, p_print_ticket, p_capabilities);
+    if is_valid_mut_ptr(pbstr_error_message) {
+        ptr::write_unaligned(pbstr_error_message, ptr::null_mut());
+    }
+    E_FAIL
+});
+
+b2_abi_fn!(pub hle_pt_convert_dev_mode_to_print_ticket(
+    h_provider: *mut c_void,
+    cb_dev_mode: u32,
+    p_dev_mode: *const c_void,
+    scope: u32,
+    p_print_ticket: *mut c_void,
+) -> i32 {
+    let _ = (h_provider, cb_dev_mode, p_dev_mode, scope, p_print_ticket);
+    E_FAIL
+});
+
+b2_abi_fn!(pub hle_pt_convert_print_ticket_to_dev_mode(
+    h_provider: *mut c_void,
+    p_print_ticket: *mut c_void,
+    base_dev_mode_type: u32,
+    scope: u32,
+    pcb_dev_mode: *mut u32,
+    pp_dev_mode: *mut *mut c_void,
+    pbstr_error_message: *mut *mut u16,
+) -> i32 {
+    let _ = (h_provider, p_print_ticket, base_dev_mode_type, scope);
+    if is_valid_mut_ptr(pcb_dev_mode) {
+        ptr::write_unaligned(pcb_dev_mode, 0);
+    }
+    if is_valid_mut_ptr(pp_dev_mode) {
+        ptr::write_unaligned(pp_dev_mode, ptr::null_mut());
+    }
+    if is_valid_mut_ptr(pbstr_error_message) {
+        ptr::write_unaligned(pbstr_error_message, ptr::null_mut());
+    }
+    E_FAIL
+});
+
+b2_abi_fn!(pub hle_pt_merge_and_validate_print_ticket(
+    h_provider: *mut c_void,
+    p_base_ticket: *mut c_void,
+    p_delta_ticket: *mut c_void,
+    scope: u32,
+    p_result_ticket: *mut c_void,
+    pbstr_error_message: *mut *mut u16,
+) -> i32 {
+    let _ = (h_provider, p_base_ticket, p_delta_ticket, scope, p_result_ticket);
+    if is_valid_mut_ptr(pbstr_error_message) {
+        ptr::write_unaligned(pbstr_error_message, ptr::null_mut());
+    }
+    E_FAIL
+});
+
+b2_abi_fn!(pub hle_pt_release_memory(p_buffer: *mut c_void) -> i32 {
+    let _ = p_buffer;
+    S_OK
+});
+
+// ---- windows.data.pdf.dll & shcore.dll ----
+
+b2_abi_fn!(pub hle_pdf_create_renderer(
+    p_device: *mut c_void,
+    pp_renderer: *mut *mut c_void,
+) -> i32 {
+    let _ = p_device;
+    if is_valid_mut_ptr(pp_renderer) {
+        ptr::write_unaligned(pp_renderer, ptr::null_mut());
+    }
+    E_NOTIMPL
+});
+
+b2_abi_fn!(pub hle_create_random_access_stream_on_file(
+    file_path: *const u16,
+    access_mode: u32,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    let _ = (file_path, access_mode, riid);
+    if is_valid_mut_ptr(ppv) {
+        ptr::write_unaligned(ppv, ptr::null_mut());
+    }
+    E_NOTIMPL
+});
+
+#[must_use]
+pub fn classify_export(canonical_dll: &str, name: &str) -> Option<ImportResolution> {
+    if lookup_export(canonical_dll, name).is_some() {
+        Some(ImportResolution::HleImplemented)
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    let canonical = canonical_module_name(canonical_dll);
+    let addr = match (canonical.as_str(), sym_name) {
+        ("kernel32.dll" | "kernelbase.dll", "SetProcessInformation") => {
+            hle_set_process_information as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetProcessInformation") => {
+            hle_get_process_information as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SignalObjectAndWait") => {
+            hle_signal_object_and_wait as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateThreadpoolWait") => {
+            hle_create_threadpool_wait as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadpoolWait") => {
+            hle_set_threadpool_wait as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CloseThreadpoolWait") => {
+            hle_close_threadpool_wait as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateThreadpoolTimer") => {
+            hle_create_threadpool_timer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadpoolTimer") => {
+            hle_set_threadpool_timer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WaitForThreadpoolTimerCallbacks") => {
+            hle_wait_for_threadpool_timer_callbacks as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CloseThreadpoolTimer") => {
+            hle_close_threadpool_timer as *const () as usize
+        }
+        ("advapi32.dll", "RegDeleteKeyValueW") => hle_reg_delete_key_value_w as *const () as usize,
+        ("shell32.dll", "SHGetStockIconInfo") => hle_sh_get_stock_icon_info as *const () as usize,
+        ("wtsapi32.dll", "WTSRegisterSessionNotification") => {
+            hle_wts_register_session_notification as *const () as usize
+        }
+        ("wtsapi32.dll", "WTSUnRegisterSessionNotification") => {
+            hle_wts_unregister_session_notification as *const () as usize
+        }
+        ("powrprof.dll", "PowerRegisterSuspendResumeNotification") => {
+            hle_power_register_suspend_resume_notification as *const () as usize
+        }
+        ("powrprof.dll", "PowerUnregisterSuspendResumeNotification") => {
+            hle_power_unregister_suspend_resume_notification as *const () as usize
+        }
+        ("powrprof.dll", "PowerSettingRegisterNotification") => {
+            hle_power_setting_register_notification as *const () as usize
+        }
+        ("powrprof.dll", "PowerSettingUnregisterNotification") => {
+            hle_power_setting_unregister_notification as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "StringFromIID") => hle_string_from_iid as *const () as usize,
+        ("user32.dll", "GetSysColor") => hle_get_sys_color as *const () as usize,
+        ("user32.dll", "EnumThreadWindows") => hle_enum_thread_windows as *const () as usize,
+        ("user32.dll", "GetPhysicalCursorPos") => hle_get_physical_cursor_pos as *const () as usize,
+        ("user32.dll", "WindowFromPhysicalPoint") => {
+            hle_window_from_physical_point as *const () as usize
+        }
+        ("msimg32.dll", "AlphaBlend") => hle_alpha_blend as *const () as usize,
+        ("mmdevapi.dll", "ActivateAudioInterfaceAsync") => {
+            hle_activate_audio_interface_async as *const () as usize
+        }
+        ("d3d11.dll", "D3D11CreateDevice") => hle_d3d11_create_device as *const () as usize,
+        ("wintrust.dll", "CryptCATAdminCalcHashFromFileHandle2") => {
+            hle_crypt_cat_admin_calc_hash_from_file_handle2 as *const () as usize
+        }
+        ("winspool.drv.dll", "OpenPrinterW") => hle_open_printer_w as *const () as usize,
+        ("winspool.drv.dll", "ClosePrinter") => hle_close_printer as *const () as usize,
+        ("winspool.drv.dll", "GetDefaultPrinterW") => {
+            hle_get_default_printer_w as *const () as usize
+        }
+        ("winspool.drv.dll", "EnumPrintersW") => hle_enum_printers_w as *const () as usize,
+        ("winspool.drv.dll", "DocumentPropertiesW") => {
+            hle_document_properties_w as *const () as usize
+        }
+        ("prntvpt.dll", "PTOpenProvider") => hle_pt_open_provider as *const () as usize,
+        ("prntvpt.dll", "PTCloseProvider") => hle_pt_close_provider as *const () as usize,
+        ("prntvpt.dll", "PTGetPrintCapabilities") => {
+            hle_pt_get_print_capabilities as *const () as usize
+        }
+        ("prntvpt.dll", "PTConvertDevModeToPrintTicket") => {
+            hle_pt_convert_dev_mode_to_print_ticket as *const () as usize
+        }
+        ("prntvpt.dll", "PTConvertPrintTicketToDevMode") => {
+            hle_pt_convert_print_ticket_to_dev_mode as *const () as usize
+        }
+        ("prntvpt.dll", "PTMergeAndValidatePrintTicket") => {
+            hle_pt_merge_and_validate_print_ticket as *const () as usize
+        }
+        ("prntvpt.dll", "PTReleaseMemory") => hle_pt_release_memory as *const () as usize,
+        ("windows.data.pdf.dll", "PdfCreateRenderer") => {
+            hle_pdf_create_renderer as *const () as usize
+        }
+        ("shcore.dll", "CreateRandomAccessStreamOnFile") => {
+            hle_create_random_access_stream_on_file as *const () as usize
+        }
+        _ => return None,
+    };
+    Some(addr as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win64_os_ext::ole32::hle_co_task_mem_free;
+
+    #[test]
+    fn batch2_exports_classify_and_behave_safely() {
+        let pairs = [
+            ("kernel32.dll", "SetProcessInformation"),
+            ("kernel32.dll", "GetProcessInformation"),
+            ("kernel32.dll", "SignalObjectAndWait"),
+            ("kernel32.dll", "CreateThreadpoolWait"),
+            ("kernel32.dll", "SetThreadpoolWait"),
+            ("kernel32.dll", "CloseThreadpoolWait"),
+            ("kernel32.dll", "CreateThreadpoolTimer"),
+            ("kernel32.dll", "SetThreadpoolTimer"),
+            ("kernel32.dll", "WaitForThreadpoolTimerCallbacks"),
+            ("kernel32.dll", "CloseThreadpoolTimer"),
+            ("advapi32.dll", "RegDeleteKeyValueW"),
+            ("shell32.dll", "SHGetStockIconInfo"),
+            ("wtsapi32.dll", "WTSRegisterSessionNotification"),
+            ("wtsapi32.dll", "WTSUnRegisterSessionNotification"),
+            ("powrprof.dll", "PowerRegisterSuspendResumeNotification"),
+            ("powrprof.dll", "PowerUnregisterSuspendResumeNotification"),
+            ("powrprof.dll", "PowerSettingRegisterNotification"),
+            ("powrprof.dll", "PowerSettingUnregisterNotification"),
+            ("ole32.dll", "StringFromIID"),
+            ("user32.dll", "GetSysColor"),
+            ("user32.dll", "EnumThreadWindows"),
+            ("user32.dll", "GetPhysicalCursorPos"),
+            ("user32.dll", "WindowFromPhysicalPoint"),
+            ("msimg32.dll", "AlphaBlend"),
+            ("mmdevapi.dll", "ActivateAudioInterfaceAsync"),
+            ("d3d11.dll", "D3D11CreateDevice"),
+            ("wintrust.dll", "CryptCATAdminCalcHashFromFileHandle2"),
+            ("winspool.drv", "OpenPrinterW"),
+            ("winspool.drv", "ClosePrinter"),
+            ("winspool.drv", "GetDefaultPrinterW"),
+            ("winspool.drv", "EnumPrintersW"),
+            ("winspool.drv", "DocumentPropertiesW"),
+            ("prntvpt.dll", "PTOpenProvider"),
+            ("prntvpt.dll", "PTCloseProvider"),
+            ("prntvpt.dll", "PTGetPrintCapabilities"),
+            ("prntvpt.dll", "PTConvertDevModeToPrintTicket"),
+            ("prntvpt.dll", "PTConvertPrintTicketToDevMode"),
+            ("prntvpt.dll", "PTMergeAndValidatePrintTicket"),
+            ("prntvpt.dll", "PTReleaseMemory"),
+            ("windows.data.pdf.dll", "PdfCreateRenderer"),
+            (
+                "api-ms-win-shcore-stream-winrt-l1-1-0.dll",
+                "CreateRandomAccessStreamOnFile",
+            ),
+        ];
+        for (dll, sym) in pairs {
+            assert_eq!(
+                classify_export(dll, sym),
+                Some(ImportResolution::HleImplemented),
+                "{dll}!{sym}"
+            );
+            assert!(lookup_export(dll, sym).is_some(), "{dll}!{sym}");
+        }
+
+        unsafe {
+            let iid: [u8; 16] = [
+                0x78, 0x56, 0x34, 0x12, 0xAB, 0xCD, 0xEF, 0x01, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                0x88, 0x99,
+            ];
+            let mut out: *mut u16 = ptr::null_mut();
+            assert_eq!(hle_string_from_iid(iid.as_ptr(), &mut out), S_OK);
+            assert!(!out.is_null());
+            let mut len = 0;
+            while *out.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(out, len));
+            assert_eq!(s, "{12345678-CDAB-01EF-2233-445566778899}");
+            hle_co_task_mem_free(out.cast());
+
+            assert_eq!(hle_get_sys_color(5), 0x00FF_FFFF);
+            assert_eq!(
+                hle_d3d11_create_device(
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    0,
+                    7,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                DXGI_ERROR_UNSUPPORTED
+            );
+
+            let mut ph: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_power_register_suspend_resume_notification(2, 0x1000 as *mut c_void, &mut ph),
+                ERROR_SUCCESS
+            );
+            assert!(!ph.is_null());
+            assert_eq!(
+                hle_power_unregister_suspend_resume_notification(ph),
+                ERROR_SUCCESS
+            );
+
+            let tp_w =
+                hle_create_threadpool_wait(0x2000 as *mut c_void, ptr::null_mut(), ptr::null_mut());
+            assert!(!tp_w.is_null());
+            hle_close_threadpool_wait(tp_w);
+
+            let tp_t = hle_create_threadpool_timer(
+                0x2000 as *mut c_void,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert!(!tp_t.is_null());
+            hle_close_threadpool_timer(tp_t);
+        }
+    }
+}

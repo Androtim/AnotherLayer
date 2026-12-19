@@ -24,6 +24,10 @@ const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 
 /// Standard Win64 hardware QPC tick frequency (`10 MHz` = 100 ns resolution).
 pub const WIN32_QPC_FREQUENCY_HZ: u64 = 10_000_000;
+/// Realistic 7-day OS boot uptime baseline so `Instant::now() - Duration` never underflows.
+const QPC_BOOT_OFFSET_TICKS: u64 = 7 * 86_400 * WIN32_QPC_FREQUENCY_HZ;
+/// Matching 7-day uptime baseline in milliseconds for `GetTickCount64` (fits in `i32` and `i64`).
+const TICK_BOOT_OFFSET_MS: u64 = 7 * 86_400 * 1_000;
 /// Default deterministic local user identifier returned by `XUserGetId`.
 pub const DEFAULT_LOCAL_USER_ID: u64 = 0x0009_0000_1234_5678;
 
@@ -57,8 +61,8 @@ impl MonotonicClock {
         Self {
             epoch: Instant::now(),
             frequency_hz: WIN32_QPC_FREQUENCY_HZ,
-            last_qpc: AtomicU64::new(1),
-            last_tick_ms: AtomicU64::new(0),
+            last_qpc: AtomicU64::new(QPC_BOOT_OFFSET_TICKS),
+            last_tick_ms: AtomicU64::new(TICK_BOOT_OFFSET_MS),
         }
     }
 
@@ -72,8 +76,8 @@ impl MonotonicClock {
     #[must_use]
     pub fn sample_qpc(&self) -> u64 {
         let elapsed_ns = self.epoch.elapsed().as_nanos();
-        // 10 MHz = 1 tick per 100 ns; floor at 1 so counter is always non-zero.
-        let raw_ticks = ((elapsed_ns / 100) as u64).max(1);
+        // 10 MHz = 1 tick per 100 ns, offset by a realistic OS boot uptime.
+        let raw_ticks = QPC_BOOT_OFFSET_TICKS.saturating_add((elapsed_ns / 100) as u64);
         let mut prev = self.last_qpc.load(Ordering::Relaxed);
         loop {
             let next = raw_ticks.max(prev.saturating_add(1));
@@ -92,7 +96,7 @@ impl MonotonicClock {
     /// Reads non-decreasing elapsed milliseconds since epoch (`GetTickCount64`).
     #[must_use]
     pub fn sample_tick_count64(&self) -> u64 {
-        let raw_ms = self.epoch.elapsed().as_millis() as u64;
+        let raw_ms = TICK_BOOT_OFFSET_MS.saturating_add(self.epoch.elapsed().as_millis() as u64);
         let mut prev = self.last_tick_ms.load(Ordering::Relaxed);
         loop {
             let next = raw_ms.max(prev);
@@ -1208,6 +1212,9 @@ mod tests {
         let t1 = sys.get_tick_count64(&rec);
 
         assert!(q1 > q0);
+        // Realistic uptime baseline prevents `Instant::now() - Duration` underflow in guest runtimes.
+        assert!(q0 >= QPC_BOOT_OFFSET_TICKS);
+        assert!(t0 >= TICK_BOOT_OFFSET_MS);
         // At 10 MHz, >= 10 ms should produce >= 100_000 ticks (allow timer jitter >= 50_000).
         assert!(q1 - q0 >= 50_000, "delta ticks={} too small", q1 - q0);
         assert!(
