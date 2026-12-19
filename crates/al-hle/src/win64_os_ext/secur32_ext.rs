@@ -8,6 +8,10 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 
 use super::{default_os_ext, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS};
+use crate::tls13::{
+    SchannelStepStatus, SchannelTlsBridge, Tls13ClientConfig, Tls13ClientState, Tls13Error,
+    Tls13TrustStore, AEAD_TAG_LEN, MAX_RECORD_PLAINTEXT_LEN, TLS_RECORD_HEADER_LEN,
+};
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -49,14 +53,70 @@ pub const NAME_SURNAME: u32 = 14;
 
 /// SSPI status: success (`0`).
 pub const SEC_E_OK: i32 = 0;
+/// SSPI status: more handshake round-trips needed (`0x00090312`).
+pub const SEC_I_CONTINUE_NEEDED: i32 = 0x0009_0312u32 as i32;
+/// SSPI status: peer sent `close_notify` alert (`0x00090317`).
+pub const SEC_I_CONTEXT_EXPIRED: i32 = 0x0009_0317u32 as i32;
 /// SSPI status: invalid handle (`0x80090301`).
 pub const SEC_E_INVALID_HANDLE: i32 = 0x8009_0301u32 as i32;
 /// SSPI status: unsupported function (`0x80090302`).
 pub const SEC_E_UNSUPPORTED_FUNCTION: i32 = 0x8009_0302u32 as i32;
+/// SSPI status: internal error (`0x80090304`).
+pub const SEC_E_INTERNAL_ERROR: i32 = 0x8009_0304u32 as i32;
 /// SSPI status: requested security package not found (`0x80090305`).
 pub const SEC_E_SECPKG_NOT_FOUND: i32 = 0x8009_0305u32 as i32;
+/// SSPI status: invalid token (`0x80090308`).
+pub const SEC_E_INVALID_TOKEN: i32 = 0x8009_0308u32 as i32;
 /// SSPI status: no credentials available (`0x8009030E`).
 pub const SEC_E_NO_CREDENTIALS: i32 = 0x8009_030Eu32 as i32;
+/// SSPI status: message integrity check failed (`0x8009030F`).
+pub const SEC_E_MESSAGE_ALTERED: i32 = 0x8009_030Fu32 as i32;
+/// SSPI status: incomplete TLS record received (`0x80090318`).
+pub const SEC_E_INCOMPLETE_MESSAGE: i32 = 0x8009_0318u32 as i32;
+/// SSPI status: caller output buffer is too small (`0x80090321`).
+pub const SEC_E_BUFFER_TOO_SMALL: i32 = 0x8009_0321u32 as i32;
+/// SSPI status: certificate hostname mismatch (`0x80090322`).
+pub const SEC_E_WRONG_PRINCIPAL: i32 = 0x8009_0322u32 as i32;
+/// SSPI status: untrusted root certificate (`0x80090325`).
+pub const SEC_E_UNTRUSTED_ROOT: i32 = 0x8009_0325u32 as i32;
+/// SSPI status: certificate expired or not yet valid (`0x80090328`).
+pub const SEC_E_CERT_EXPIRED: i32 = 0x8009_0328u32 as i32;
+
+/// SSPI `SecBufferDesc` version (`0`).
+pub const SECBUFFER_VERSION: u32 = 0;
+/// `SECBUFFER_EMPTY` (`0`).
+pub const SECBUFFER_EMPTY: u32 = 0;
+/// `SECBUFFER_DATA` (`1`).
+pub const SECBUFFER_DATA: u32 = 1;
+/// `SECBUFFER_TOKEN` (`2`).
+pub const SECBUFFER_TOKEN: u32 = 2;
+/// `SECBUFFER_EXTRA` (`5`).
+pub const SECBUFFER_EXTRA: u32 = 5;
+/// `SECBUFFER_STREAM_TRAILER` (`6`).
+pub const SECBUFFER_STREAM_TRAILER: u32 = 6;
+/// `SECBUFFER_STREAM_HEADER` (`7`).
+pub const SECBUFFER_STREAM_HEADER: u32 = 7;
+
+/// `SECPKG_ATTR_STREAM_SIZES` (`4`).
+pub const SECPKG_ATTR_STREAM_SIZES: u32 = 4;
+
+/// `ISC_REQ_ALLOCATE_MEMORY` (`0x00000100`).
+pub const ISC_REQ_ALLOCATE_MEMORY: u32 = 0x0000_0100;
+/// `ISC_RET_SEQUENCE_DETECT` (`0x00000008`).
+pub const ISC_RET_SEQUENCE_DETECT: u32 = 0x0000_0008;
+/// `ISC_RET_CONFIDENTIALITY` (`0x00000010`).
+pub const ISC_RET_CONFIDENTIALITY: u32 = 0x0000_0010;
+/// `ISC_RET_ALLOCATE_MEMORY` (`0x00000100`).
+pub const ISC_RET_ALLOCATE_MEMORY: u32 = 0x0000_0100;
+/// `ISC_RET_STREAM` (`0x00008000`).
+pub const ISC_RET_STREAM: u32 = 0x0000_8000;
+/// `ISC_RET_INTEGRITY` (`0x00010000`).
+pub const ISC_RET_INTEGRITY: u32 = 0x0001_0000;
+
+/// Safety cap for iterating guest `SecBufferDesc` arrays.
+const MAX_SEC_BUFFERS: u32 = 16;
+/// Maximum Schannel TLS 1.3 trailer size: inner content-type byte (1) + GCM tag (16).
+const TLS13_TRAILER_LEN: usize = 1 + AEAD_TAG_LEN;
 
 /// Deterministic privacy-safe sandbox user identity strings.
 const SANDBOX_USER: &str = "AnotherLayerUser";
@@ -89,6 +149,58 @@ pub struct SecHandle {
     pub dwUpper: usize,
 }
 
+/// C-ABI `SecBuffer` matching Win64 `sspi.h` (`16` bytes).
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SecBuffer {
+    pub cbBuffer: u32,
+    pub BufferType: u32,
+    pub pvBuffer: *mut c_void,
+}
+
+impl Default for SecBuffer {
+    fn default() -> Self {
+        Self {
+            cbBuffer: 0,
+            BufferType: SECBUFFER_EMPTY,
+            pvBuffer: ptr::null_mut(),
+        }
+    }
+}
+
+/// C-ABI `SecBufferDesc` matching Win64 `sspi.h` (`16` bytes).
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SecBufferDesc {
+    pub ulVersion: u32,
+    pub cBuffers: u32,
+    pub pBuffers: *mut SecBuffer,
+}
+
+impl Default for SecBufferDesc {
+    fn default() -> Self {
+        Self {
+            ulVersion: SECBUFFER_VERSION,
+            cBuffers: 0,
+            pBuffers: ptr::null_mut(),
+        }
+    }
+}
+
+/// C-ABI `SecPkgContext_StreamSizes` matching Win64 `sspi.h` (`20` bytes).
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SecPkgContext_StreamSizes {
+    pub cbHeader: u32,
+    pub cbTrailer: u32,
+    pub cbMaximumMessage: u32,
+    pub cBuffers: u32,
+    pub cbBlockSize: u32,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct CredEntry {
@@ -98,10 +210,11 @@ struct CredEntry {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CtxtEntry {
     cred_lower: usize,
     target_name: Option<String>,
+    bridge: Option<SchannelTlsBridge>,
 }
 
 #[derive(Debug)]
@@ -148,6 +261,7 @@ impl Secur32Table {
 #[derive(Debug)]
 pub struct Secur32State {
     table: Mutex<Secur32Table>,
+    trust_store: RwLock<Tls13TrustStore>,
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
     last_error_hook: RwLock<Option<fn(u32)>>,
     last_error_fallback: AtomicU32,
@@ -165,10 +279,37 @@ impl Secur32State {
     pub fn new() -> Self {
         Self {
             table: Mutex::new(Secur32Table::default()),
+            trust_store: RwLock::new(Tls13TrustStore::empty()),
             attached_recorder: RwLock::new(None),
             last_error_hook: RwLock::new(None),
             last_error_fallback: AtomicU32::new(ERROR_SUCCESS),
         }
+    }
+
+    /// Configures the X.509 trust store used by Schannel TLS 1.3 contexts.
+    /// Empty by default so untrusted certificates are strictly rejected.
+    pub fn set_schannel_trust_store(&self, store: Tls13TrustStore) {
+        *self
+            .trust_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+    }
+
+    /// Adds a DER-encoded root CA certificate to the Schannel TLS 1.3 trust store.
+    pub fn add_schannel_trusted_root_der(&self, root_der: &[u8]) -> Result<(), Tls13Error> {
+        self.trust_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .add_root_der(root_der)
+    }
+
+    /// Returns a snapshot clone of the currently configured Schannel trust store.
+    #[must_use]
+    pub fn schannel_trust_store(&self) -> Tls13TrustStore {
+        self.trust_store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Attaches an optional [`FlightRecorder`] for Win64 ABI HLE telemetry.
@@ -200,12 +341,16 @@ impl Secur32State {
         self.reset();
     }
 
-    /// Clears all tracked `CredHandle` / `CtxtHandle` entries and context buffers.
+    /// Clears all tracked `CredHandle` / `CtxtHandle` entries, context buffers, and trust store.
     pub fn reset(&self) {
         self.table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reset();
+        *self
+            .trust_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Tls13TrustStore::empty();
         self.last_error_fallback
             .store(ERROR_SUCCESS, Ordering::Release);
     }
@@ -300,6 +445,7 @@ impl Secur32State {
             CtxtEntry {
                 cred_lower: 0,
                 target_name: target_name.map(str::to_owned),
+                bridge: None,
             },
         );
         handle
@@ -817,21 +963,22 @@ impl Secur32State {
         ph_credential: *const SecHandle,
         ph_context: *const SecHandle,
         psz_target_name: *const T,
-        _f_context_req: u32,
+        f_context_req: u32,
         _reserved1: u32,
         _target_data_rep: u32,
-        _p_input: *const c_void,
+        p_input: *const c_void,
         _reserved2: u32,
-        _ph_new_context: *mut SecHandle,
-        _p_output: *mut c_void,
+        ph_new_context: *mut SecHandle,
+        p_output: *mut c_void,
         pf_context_attr: *mut u32,
-        _pts_expiry: *mut i64,
+        pts_expiry: *mut i64,
     ) -> i32 {
         if is_valid_guest_ptr(pf_context_attr) {
             // SAFETY: `pf_context_attr` passed `is_valid_guest_ptr`.
             unsafe { ptr::write_unaligned(pf_context_attr, 0) };
         }
 
+        let mut existing_ctxt_id: Option<usize> = None;
         if !ph_context.is_null() {
             if !is_valid_guest_ptr(ph_context) {
                 self.record_call(
@@ -861,10 +1008,12 @@ impl Secur32State {
                 );
                 return SEC_E_INVALID_HANDLE;
             }
+            existing_ctxt_id = Some(ctxt.dwLower);
         }
 
+        let mut cred_info: Option<(usize, String)> = None;
         if ph_credential.is_null() {
-            if ph_context.is_null() {
+            if existing_ctxt_id.is_none() {
                 self.record_call(
                     symbol,
                     format!("{symbol}(phCredential=NULL) -> SEC_E_NO_CREDENTIALS"),
@@ -883,14 +1032,17 @@ impl Secur32State {
             }
             // SAFETY: `ph_credential` passed `is_valid_guest_ptr`.
             let cred = unsafe { ptr::read_unaligned(ph_credential) };
-            let valid_cred = cred.dwUpper == (CRED_UPPER_TAG ^ cred.dwLower)
-                && self
-                    .table
+            let found_pkg = if cred.dwUpper == (CRED_UPPER_TAG ^ cred.dwLower) {
+                self.table
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .credentials
-                    .contains_key(&cred.dwLower);
-            if !valid_cred {
+                    .get(&cred.dwLower)
+                    .map(|c| c.package.clone())
+            } else {
+                None
+            };
+            let Some(pkg) = found_pkg else {
                 self.record_call(
                     symbol,
                     format!(
@@ -900,7 +1052,8 @@ impl Secur32State {
                     i64::from(SEC_E_INVALID_HANDLE),
                 );
                 return SEC_E_INVALID_HANDLE;
-            }
+            };
+            cred_info = Some((cred.dwLower, pkg));
         }
 
         // SAFETY: Helper validates null and `MIN_VALID_GUEST_PTR`.
@@ -908,12 +1061,173 @@ impl Secur32State {
             .ok()
             .flatten();
         let target_desc = target.as_deref().unwrap_or("<none>");
+
+        // Preserve offline compatibility when callers probe without output/context buffers
+        // or use non-Schannel packages (Negotiate/NTLM).
+        if !is_valid_guest_ptr(p_output) {
+            self.record_call(
+                symbol,
+                format!("{symbol}(target={target_desc:?}) offline -> SEC_E_UNSUPPORTED_FUNCTION"),
+                i64::from(SEC_E_UNSUPPORTED_FUNCTION),
+            );
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        }
+
+        let base_ret_attrs =
+            ISC_RET_SEQUENCE_DETECT | ISC_RET_CONFIDENTIALITY | ISC_RET_INTEGRITY | ISC_RET_STREAM;
+        let allocate_mem = (f_context_req & ISC_REQ_ALLOCATE_MEMORY) != 0;
+
+        if let Some(ctxt_id) = existing_ctxt_id {
+            // Subsequent handshake step on an existing Schannel TLS 1.3 context.
+            let in_token = unsafe { read_sec_buffer_bytes(p_input, SECBUFFER_TOKEN) };
+            let mut table = self
+                .table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = table.contexts.get_mut(&ctxt_id) else {
+                return SEC_E_INVALID_HANDLE;
+            };
+            let Some(bridge) = entry.bridge.as_mut() else {
+                drop(table);
+                return SEC_E_UNSUPPORTED_FUNCTION;
+            };
+            let step = match bridge.initialize_step(&in_token) {
+                Ok(out) => out,
+                Err(err) => {
+                    let code = map_tls13_err_to_sspi(&err);
+                    drop(table);
+                    self.record_call(
+                        symbol,
+                        format!(
+                            "{symbol}(ctxt=0x{ctxt_id:x}) TLS 1.3 error {err:?} -> 0x{code:08x}"
+                        ),
+                        i64::from(code),
+                    );
+                    return code;
+                }
+            };
+            let write_res = unsafe {
+                write_sec_buffer_token(&mut table, p_output, &step.output_token, allocate_mem)
+            };
+            drop(table);
+            let allocated = match write_res {
+                Ok(a) => a,
+                Err(code) => return code,
+            };
+            if is_valid_guest_ptr(pf_context_attr) {
+                let attrs = if allocated {
+                    base_ret_attrs | ISC_RET_ALLOCATE_MEMORY
+                } else {
+                    base_ret_attrs
+                };
+                unsafe { ptr::write_unaligned(pf_context_attr, attrs) };
+            }
+            if is_valid_guest_ptr(pts_expiry) {
+                unsafe { ptr::write_unaligned(pts_expiry, i64::MAX) };
+            }
+            if is_valid_guest_ptr(ph_new_context) {
+                unsafe {
+                    ptr::write_unaligned(
+                        ph_new_context,
+                        SecHandle {
+                            dwLower: ctxt_id,
+                            dwUpper: CTXT_UPPER_TAG ^ ctxt_id,
+                        },
+                    )
+                };
+            }
+            let status = match step.status {
+                SchannelStepStatus::ContinueNeeded => SEC_I_CONTINUE_NEEDED,
+                SchannelStepStatus::Complete => SEC_E_OK,
+            };
+            self.record_call(
+                symbol,
+                format!(
+                    "{symbol}(ctxt=0x{ctxt_id:x}, out_len={}) -> 0x{status:08x}",
+                    step.output_token.len()
+                ),
+                i64::from(status),
+            );
+            return status;
+        }
+
+        // First handshake call: requires Schannel/UNISP package and valid phNewContext.
+        let Some((cred_lower, pkg)) = cred_info else {
+            return SEC_E_NO_CREDENTIALS;
+        };
+        if !is_schannel_package(&pkg) || !is_valid_guest_ptr(ph_new_context) {
+            self.record_call(
+                symbol,
+                format!("{symbol}(pkg={pkg:?}, target={target_desc:?}) offline -> SEC_E_UNSUPPORTED_FUNCTION"),
+                i64::from(SEC_E_UNSUPPORTED_FUNCTION),
+            );
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        }
+
+        let mut cfg = Tls13ClientConfig::new(target.clone().unwrap_or_default());
+        cfg.trust_store = self.schannel_trust_store();
+        let mut bridge = SchannelTlsBridge::new(cfg);
+        let step = match bridge.initialize_step(&[]) {
+            Ok(out) => out,
+            Err(err) => {
+                let code = map_tls13_err_to_sspi(&err);
+                self.record_call(
+                    symbol,
+                    format!("{symbol}(target={target_desc:?}) init error {err:?} -> 0x{code:08x}"),
+                    i64::from(code),
+                );
+                return code;
+            }
+        };
+
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let allocated = match unsafe {
+            write_sec_buffer_token(&mut table, p_output, &step.output_token, allocate_mem)
+        } {
+            Ok(a) => a,
+            Err(code) => return code,
+        };
+        let Some(ctxt_id) = table.allocate_id() else {
+            return SEC_E_INTERNAL_ERROR;
+        };
+        table.contexts.insert(
+            ctxt_id,
+            CtxtEntry {
+                cred_lower,
+                target_name: target.clone(),
+                bridge: Some(bridge),
+            },
+        );
+        drop(table);
+
+        let ctxt_handle = SecHandle {
+            dwLower: ctxt_id,
+            dwUpper: CTXT_UPPER_TAG ^ ctxt_id,
+        };
+        unsafe { ptr::write_unaligned(ph_new_context, ctxt_handle) };
+        if is_valid_guest_ptr(pf_context_attr) {
+            let attrs = if allocated {
+                base_ret_attrs | ISC_RET_ALLOCATE_MEMORY
+            } else {
+                base_ret_attrs
+            };
+            unsafe { ptr::write_unaligned(pf_context_attr, attrs) };
+        }
+        if is_valid_guest_ptr(pts_expiry) {
+            unsafe { ptr::write_unaligned(pts_expiry, i64::MAX) };
+        }
         self.record_call(
             symbol,
-            format!("{symbol}(target={target_desc:?}) offline -> SEC_E_UNSUPPORTED_FUNCTION"),
-            i64::from(SEC_E_UNSUPPORTED_FUNCTION),
+            format!(
+                "{symbol}(target={target_desc:?}, ctxt=0x{ctxt_id:x}, ch_len={}) -> SEC_I_CONTINUE_NEEDED",
+                step.output_token.len()
+            ),
+            i64::from(SEC_I_CONTINUE_NEEDED),
         );
-        SEC_E_UNSUPPORTED_FUNCTION
+        SEC_I_CONTINUE_NEEDED
     }
 
     /// `DeleteSecurityContext` -> frees a valid `CtxtHandle` or returns `SEC_E_INVALID_HANDLE`.
@@ -963,34 +1277,112 @@ impl Secur32State {
         }
     }
 
-    /// `QueryContextAttributesA` -> returns `SEC_E_INVALID_HANDLE` cleanly.
+    /// `QueryContextAttributesA` -> reports real `SecPkgContext_StreamSizes` for live TLS 1.3 contexts.
     pub fn query_context_attributes_a(
         &self,
-        _ph_context: *const SecHandle,
+        ph_context: *const SecHandle,
         ul_attribute: u32,
-        _p_buffer: *mut c_void,
+        p_buffer: *mut c_void,
     ) -> i32 {
-        self.record_call(
+        self.query_context_attributes_impl(
             "QueryContextAttributesA",
-            format!("QueryContextAttributesA(attr={ul_attribute}) -> SEC_E_INVALID_HANDLE"),
-            i64::from(SEC_E_INVALID_HANDLE),
-        );
-        SEC_E_INVALID_HANDLE
+            ph_context,
+            ul_attribute,
+            p_buffer,
+        )
     }
 
-    /// `QueryContextAttributesW` -> returns `SEC_E_INVALID_HANDLE` cleanly.
+    /// `QueryContextAttributesW` -> reports real `SecPkgContext_StreamSizes` for live TLS 1.3 contexts.
     pub fn query_context_attributes_w(
         &self,
-        _ph_context: *const SecHandle,
+        ph_context: *const SecHandle,
         ul_attribute: u32,
-        _p_buffer: *mut c_void,
+        p_buffer: *mut c_void,
     ) -> i32 {
-        self.record_call(
+        self.query_context_attributes_impl(
             "QueryContextAttributesW",
-            format!("QueryContextAttributesW(attr={ul_attribute}) -> SEC_E_INVALID_HANDLE"),
-            i64::from(SEC_E_INVALID_HANDLE),
+            ph_context,
+            ul_attribute,
+            p_buffer,
+        )
+    }
+
+    fn query_context_attributes_impl(
+        &self,
+        symbol: &str,
+        ph_context: *const SecHandle,
+        ul_attribute: u32,
+        p_buffer: *mut c_void,
+    ) -> i32 {
+        if !is_valid_guest_ptr(ph_context) {
+            self.record_call(
+                symbol,
+                format!("{symbol}(attr={ul_attribute}) -> SEC_E_INVALID_HANDLE"),
+                i64::from(SEC_E_INVALID_HANDLE),
+            );
+            return SEC_E_INVALID_HANDLE;
+        }
+        // SAFETY: `ph_context` passed `is_valid_guest_ptr`.
+        let handle = unsafe { ptr::read_unaligned(ph_context) };
+        if handle.dwUpper != (CTXT_UPPER_TAG ^ handle.dwLower) {
+            self.record_call(
+                symbol,
+                format!("{symbol}(attr={ul_attribute}) -> SEC_E_INVALID_HANDLE"),
+                i64::from(SEC_E_INVALID_HANDLE),
+            );
+            return SEC_E_INVALID_HANDLE;
+        }
+
+        let table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = table.contexts.get(&handle.dwLower) else {
+            drop(table);
+            self.record_call(
+                symbol,
+                format!("{symbol}(attr={ul_attribute}) -> SEC_E_INVALID_HANDLE"),
+                i64::from(SEC_E_INVALID_HANDLE),
+            );
+            return SEC_E_INVALID_HANDLE;
+        };
+        let Some(bridge) = entry.bridge.as_ref() else {
+            drop(table);
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        };
+        let connected = bridge.client().state() == Tls13ClientState::Connected;
+        drop(table);
+
+        if ul_attribute == SECPKG_ATTR_STREAM_SIZES {
+            if !connected {
+                return SEC_E_INVALID_HANDLE;
+            }
+            if !is_valid_guest_ptr(p_buffer) {
+                return SEC_E_BUFFER_TOO_SMALL;
+            }
+            let sizes = SecPkgContext_StreamSizes {
+                cbHeader: TLS_RECORD_HEADER_LEN as u32,
+                cbTrailer: TLS13_TRAILER_LEN as u32,
+                cbMaximumMessage: MAX_RECORD_PLAINTEXT_LEN as u32,
+                cBuffers: 4,
+                cbBlockSize: 1,
+            };
+            // SAFETY: `p_buffer` passed `is_valid_guest_ptr`.
+            unsafe { ptr::write_unaligned(p_buffer.cast::<SecPkgContext_StreamSizes>(), sizes) };
+            self.record_call(
+                symbol,
+                format!("{symbol}(SECPKG_ATTR_STREAM_SIZES) -> SEC_E_OK"),
+                i64::from(SEC_E_OK),
+            );
+            return SEC_E_OK;
+        }
+
+        self.record_call(
+            symbol,
+            format!("{symbol}(attr={ul_attribute}) -> SEC_E_UNSUPPORTED_FUNCTION"),
+            i64::from(SEC_E_UNSUPPORTED_FUNCTION),
         );
-        SEC_E_INVALID_HANDLE
+        SEC_E_UNSUPPORTED_FUNCTION
     }
 
     /// `EnumerateSecurityPackagesA` -> writes `0` packages and `NULL` if non-null, returns `SEC_E_OK`.
@@ -1189,31 +1581,141 @@ impl Secur32State {
         code
     }
 
-    /// `EncryptMessage` (offline SSPI).
+    /// `EncryptMessage` -> encrypts a TLS 1.3 application record across `STREAM_HEADER`,
+    /// `DATA`, and `STREAM_TRAILER` `SecBuffer`s for an established Schannel context.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn encrypt_message(
+        &self,
+        ph_context: *const SecHandle,
+        f_qop: u32,
+        p_message: *mut c_void,
+        message_seq_no: u32,
+    ) -> i32 {
+        // SAFETY: `encrypt_message_impl` checks `is_valid_guest_ptr` before dereferencing.
+        unsafe { self.encrypt_message_impl(ph_context, f_qop, p_message, message_seq_no) }
+    }
+
+    unsafe fn encrypt_message_impl(
         &self,
         ph_context: *const SecHandle,
         _f_qop: u32,
         p_message: *mut c_void,
         _message_seq_no: u32,
     ) -> i32 {
-        let code = if !self.is_tracked_context(ph_context) || !is_valid_guest_ptr(p_message) {
-            SEC_E_INVALID_HANDLE
-        } else {
-            SEC_E_UNSUPPORTED_FUNCTION
+        if !is_valid_guest_ptr(ph_context) || !is_valid_guest_ptr(p_message) {
+            return SEC_E_INVALID_HANDLE;
+        }
+        // SAFETY: `ph_context` passed `is_valid_guest_ptr`.
+        let handle = unsafe { ptr::read_unaligned(ph_context) };
+        if handle.dwUpper != (CTXT_UPPER_TAG ^ handle.dwLower) {
+            return SEC_E_INVALID_HANDLE;
+        }
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = table.contexts.get_mut(&handle.dwLower) else {
+            return SEC_E_INVALID_HANDLE;
         };
+        let Some(bridge) = entry.bridge.as_mut() else {
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        };
+        if bridge.client().state() != Tls13ClientState::Connected {
+            return SEC_E_INVALID_HANDLE;
+        }
+
+        // SAFETY: `p_message` passed `is_valid_guest_ptr`.
+        let desc = unsafe { ptr::read_unaligned(p_message.cast::<SecBufferDesc>()) };
+        if !is_valid_guest_ptr(desc.pBuffers)
+            || desc.cBuffers == 0
+            || desc.cBuffers > MAX_SEC_BUFFERS
+        {
+            return SEC_E_INVALID_TOKEN;
+        }
+
+        let mut hdr_idx: Option<usize> = None;
+        let mut data_idx: Option<usize> = None;
+        let mut trl_idx: Option<usize> = None;
+        for i in 0..desc.cBuffers as usize {
+            let buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(i)) };
+            match buf.BufferType {
+                SECBUFFER_STREAM_HEADER if hdr_idx.is_none() => hdr_idx = Some(i),
+                SECBUFFER_DATA if data_idx.is_none() => data_idx = Some(i),
+                SECBUFFER_STREAM_TRAILER if trl_idx.is_none() => trl_idx = Some(i),
+                _ => {}
+            }
+        }
+        let (Some(hi), Some(di), Some(ti)) = (hdr_idx, data_idx, trl_idx) else {
+            return SEC_E_INVALID_TOKEN;
+        };
+        let mut hdr_buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(hi)) };
+        let data_buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(di)) };
+        let mut trl_buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(ti)) };
+        let pt_len = data_buf.cbBuffer as usize;
+        if pt_len > MAX_RECORD_PLAINTEXT_LEN {
+            return SEC_E_BUFFER_TOO_SMALL;
+        }
+        if (hdr_buf.cbBuffer as usize) < TLS_RECORD_HEADER_LEN
+            || (trl_buf.cbBuffer as usize) < TLS13_TRAILER_LEN
+            || !is_valid_guest_ptr(hdr_buf.pvBuffer)
+            || !is_valid_guest_ptr(trl_buf.pvBuffer)
+            || (pt_len > 0 && !is_valid_guest_ptr(data_buf.pvBuffer))
+        {
+            return SEC_E_BUFFER_TOO_SMALL;
+        }
+
+        let plaintext = if pt_len > 0 {
+            unsafe { std::slice::from_raw_parts(data_buf.pvBuffer.cast::<u8>(), pt_len) }
+        } else {
+            &[]
+        };
+        let record = match bridge.encrypt_message(plaintext) {
+            Ok(r) => r,
+            Err(e) => return map_tls13_err_to_sspi(&e),
+        };
+        if record.len() != TLS_RECORD_HEADER_LEN + pt_len + TLS13_TRAILER_LEN {
+            return SEC_E_INTERNAL_ERROR;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                record.as_ptr(),
+                hdr_buf.pvBuffer.cast::<u8>(),
+                TLS_RECORD_HEADER_LEN,
+            );
+            if pt_len > 0 {
+                ptr::copy_nonoverlapping(
+                    record[TLS_RECORD_HEADER_LEN..].as_ptr(),
+                    data_buf.pvBuffer.cast::<u8>(),
+                    pt_len,
+                );
+            }
+            ptr::copy_nonoverlapping(
+                record[TLS_RECORD_HEADER_LEN + pt_len..].as_ptr(),
+                trl_buf.pvBuffer.cast::<u8>(),
+                TLS13_TRAILER_LEN,
+            );
+            hdr_buf.cbBuffer = TLS_RECORD_HEADER_LEN as u32;
+            trl_buf.cbBuffer = TLS13_TRAILER_LEN as u32;
+            ptr::write_unaligned(desc.pBuffers.add(hi), hdr_buf);
+            ptr::write_unaligned(desc.pBuffers.add(ti), trl_buf);
+        }
+        drop(table);
         self.record_call(
             "EncryptMessage",
-            format!("EncryptMessage (offline) -> 0x{code:08x}"),
-            i64::from(code),
+            format!(
+                "EncryptMessage(ctxt=0x{:x}, pt={pt_len}) -> SEC_E_OK",
+                handle.dwLower
+            ),
+            i64::from(SEC_E_OK),
         );
-        code
+        SEC_E_OK
     }
 
-    /// `DecryptMessage` (offline SSPI).
+    /// `DecryptMessage` -> decrypts a TLS 1.3 record in place across standard Schannel
+    /// `SecBuffer`s (`STREAM_HEADER`, `DATA`, `STREAM_TRAILER`, optional `EXTRA`).
     ///
     /// # Safety
-    /// Non-null `pf_qop` must point to writable guest memory.
+    /// Non-null `pf_qop` and `SecBuffer` pointers must point to writable guest memory.
     pub unsafe fn decrypt_message(
         &self,
         ph_context: *const SecHandle,
@@ -1225,17 +1727,172 @@ impl Secur32State {
             // SAFETY: `pf_qop` passed `is_valid_guest_ptr`.
             unsafe { ptr::write_unaligned(pf_qop, 0) };
         }
-        let code = if !self.is_tracked_context(ph_context) || !is_valid_guest_ptr(p_message) {
-            SEC_E_INVALID_HANDLE
-        } else {
-            SEC_E_UNSUPPORTED_FUNCTION
+        if !is_valid_guest_ptr(ph_context) || !is_valid_guest_ptr(p_message) {
+            return SEC_E_INVALID_HANDLE;
+        }
+        // SAFETY: `ph_context` passed `is_valid_guest_ptr`.
+        let handle = unsafe { ptr::read_unaligned(ph_context) };
+        if handle.dwUpper != (CTXT_UPPER_TAG ^ handle.dwLower) {
+            return SEC_E_INVALID_HANDLE;
+        }
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = table.contexts.get_mut(&handle.dwLower) else {
+            return SEC_E_INVALID_HANDLE;
         };
+        let Some(bridge) = entry.bridge.as_mut() else {
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        };
+        if bridge.client().state() != Tls13ClientState::Connected {
+            return SEC_E_INVALID_HANDLE;
+        }
+
+        let desc = unsafe { ptr::read_unaligned(p_message.cast::<SecBufferDesc>()) };
+        if !is_valid_guest_ptr(desc.pBuffers)
+            || desc.cBuffers == 0
+            || desc.cBuffers > MAX_SEC_BUFFERS
+        {
+            return SEC_E_INVALID_TOKEN;
+        }
+
+        let mut data_idx: Option<usize> = None;
+        for i in 0..desc.cBuffers as usize {
+            let buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(i)) };
+            if buf.BufferType == SECBUFFER_DATA {
+                data_idx = Some(i);
+                break;
+            }
+        }
+        let Some(di) = data_idx else {
+            return SEC_E_INVALID_TOKEN;
+        };
+        let data_buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(di)) };
+        let in_len = data_buf.cbBuffer as usize;
+        if in_len < TLS_RECORD_HEADER_LEN || !is_valid_guest_ptr(data_buf.pvBuffer) {
+            return SEC_E_INCOMPLETE_MESSAGE;
+        }
+        let base_ptr = data_buf.pvBuffer.cast::<u8>();
+        let input = unsafe { std::slice::from_raw_parts(base_ptr, in_len) };
+        let frag_len = u16::from_be_bytes([input[3], input[4]]) as usize;
+        let record_len = TLS_RECORD_HEADER_LEN + frag_len;
+        if in_len < record_len {
+            return SEC_E_INCOMPLETE_MESSAGE;
+        }
+        let extra_len = in_len - record_len;
+        let single_rec = &input[..record_len];
+
+        let dec_out = match bridge.decrypt_record_detailed(single_rec) {
+            Ok(o) => o,
+            Err(e) => {
+                let code = map_tls13_err_to_sspi(&e);
+                drop(table);
+                self.record_call(
+                    "DecryptMessage",
+                    format!(
+                        "DecryptMessage(ctxt=0x{:x}) error {e:?} -> 0x{code:08x}",
+                        handle.dwLower
+                    ),
+                    i64::from(code),
+                );
+                return code;
+            }
+        };
+        drop(table);
+
+        if dec_out.close_notify_received {
+            self.record_call(
+                "DecryptMessage",
+                format!(
+                    "DecryptMessage(ctxt=0x{:x}) -> SEC_I_CONTEXT_EXPIRED",
+                    handle.dwLower
+                ),
+                i64::from(SEC_I_CONTEXT_EXPIRED),
+            );
+            return SEC_I_CONTEXT_EXPIRED;
+        }
+
+        let pt = &dec_out.app_data;
+        let max_pt = frag_len.saturating_sub(TLS13_TRAILER_LEN);
+        if pt.len() > max_pt {
+            return SEC_E_INTERNAL_ERROR;
+        }
+
+        // Write decrypted plaintext directly at offset 5 inside caller's record buffer.
+        if !pt.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    pt.as_ptr(),
+                    base_ptr.add(TLS_RECORD_HEADER_LEN),
+                    pt.len(),
+                );
+            }
+        }
+        // Populate standard Schannel SecBuffer slots (HEADER, DATA, TRAILER, optional EXTRA).
+        unsafe {
+            let mut empty_slots = Vec::new();
+            for i in 0..desc.cBuffers as usize {
+                if i != di {
+                    let b = ptr::read_unaligned(desc.pBuffers.add(i));
+                    if b.BufferType == SECBUFFER_EMPTY {
+                        empty_slots.push(i);
+                    }
+                }
+            }
+            ptr::write_unaligned(
+                desc.pBuffers.add(di),
+                SecBuffer {
+                    cbBuffer: TLS_RECORD_HEADER_LEN as u32,
+                    BufferType: SECBUFFER_STREAM_HEADER,
+                    pvBuffer: base_ptr.cast::<c_void>(),
+                },
+            );
+            if let Some(&slot_data) = empty_slots.first() {
+                ptr::write_unaligned(
+                    desc.pBuffers.add(slot_data),
+                    SecBuffer {
+                        cbBuffer: pt.len() as u32,
+                        BufferType: SECBUFFER_DATA,
+                        pvBuffer: base_ptr.add(TLS_RECORD_HEADER_LEN).cast::<c_void>(),
+                    },
+                );
+            }
+            if let Some(&slot_trl) = empty_slots.get(1) {
+                ptr::write_unaligned(
+                    desc.pBuffers.add(slot_trl),
+                    SecBuffer {
+                        cbBuffer: TLS13_TRAILER_LEN as u32,
+                        BufferType: SECBUFFER_STREAM_TRAILER,
+                        pvBuffer: base_ptr
+                            .add(TLS_RECORD_HEADER_LEN + pt.len())
+                            .cast::<c_void>(),
+                    },
+                );
+            }
+            if extra_len > 0 {
+                if let Some(&slot_extra) = empty_slots.get(2) {
+                    ptr::write_unaligned(
+                        desc.pBuffers.add(slot_extra),
+                        SecBuffer {
+                            cbBuffer: extra_len as u32,
+                            BufferType: SECBUFFER_EXTRA,
+                            pvBuffer: base_ptr.add(record_len).cast::<c_void>(),
+                        },
+                    );
+                }
+            }
+        }
         self.record_call(
             "DecryptMessage",
-            format!("DecryptMessage (offline) -> 0x{code:08x}"),
-            i64::from(code),
+            format!(
+                "DecryptMessage(ctxt=0x{:x}, pt={}, extra={extra_len}) -> SEC_E_OK",
+                handle.dwLower,
+                pt.len()
+            ),
+            i64::from(SEC_E_OK),
         );
-        code
+        SEC_E_OK
     }
 
     /// `CompleteAuthToken` -> validates `SecHandle` and returns `SEC_E_OK` or `SEC_E_INVALID_HANDLE`.
@@ -1451,10 +2108,110 @@ fn sandbox_computer_identity(name_format: u32) -> Option<&'static str> {
 
 fn is_supported_package(package: &str) -> bool {
     let trimmed = package.trim();
-    trimmed.eq_ignore_ascii_case("Microsoft Unified Security Protocol Provider")
-        || trimmed.eq_ignore_ascii_case("Schannel")
+    is_schannel_package(trimmed)
         || trimmed.eq_ignore_ascii_case("Negotiate")
         || trimmed.eq_ignore_ascii_case("NTLM")
+}
+
+fn is_schannel_package(package: &str) -> bool {
+    let trimmed = package.trim();
+    trimmed.eq_ignore_ascii_case("Microsoft Unified Security Protocol Provider")
+        || trimmed.eq_ignore_ascii_case("Schannel")
+}
+
+fn map_tls13_err_to_sspi(err: &Tls13Error) -> i32 {
+    match err {
+        Tls13Error::InvalidCertificate(msg) => {
+            if msg.contains("expired") || msg.contains("not yet valid") {
+                SEC_E_CERT_EXPIRED
+            } else if msg.contains("hostname mismatch") || msg.contains("empty server name") {
+                SEC_E_WRONG_PRINCIPAL
+            } else if msg.contains("untrusted root") {
+                SEC_E_UNTRUSTED_ROOT
+            } else {
+                SEC_E_INVALID_TOKEN
+            }
+        }
+        Tls13Error::BadRecordMac | Tls13Error::BadFinishedVerifyData => SEC_E_MESSAGE_ALTERED,
+        Tls13Error::InvalidSignature => SEC_E_MESSAGE_ALTERED,
+        Tls13Error::BufferLimitExceeded | Tls13Error::RecordOverflow => SEC_E_BUFFER_TOO_SMALL,
+        Tls13Error::InvalidState => SEC_E_INVALID_HANDLE,
+        _ => SEC_E_INVALID_TOKEN,
+    }
+}
+
+unsafe fn read_sec_buffer_bytes(p_desc: *const c_void, want_type: u32) -> Vec<u8> {
+    if !is_valid_guest_ptr(p_desc) {
+        return Vec::new();
+    }
+    let desc = unsafe { ptr::read_unaligned(p_desc.cast::<SecBufferDesc>()) };
+    if !is_valid_guest_ptr(desc.pBuffers) || desc.cBuffers == 0 || desc.cBuffers > MAX_SEC_BUFFERS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..desc.cBuffers as usize {
+        let buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(i)) };
+        if buf.BufferType == want_type && buf.cbBuffer > 0 && is_valid_guest_ptr(buf.pvBuffer) {
+            let slice = unsafe {
+                std::slice::from_raw_parts(buf.pvBuffer.cast::<u8>(), buf.cbBuffer as usize)
+            };
+            out.extend_from_slice(slice);
+        }
+    }
+    out
+}
+
+unsafe fn write_sec_buffer_token(
+    table: &mut Secur32Table,
+    p_desc: *mut c_void,
+    token: &[u8],
+    allocate_mem: bool,
+) -> Result<bool, i32> {
+    if !is_valid_guest_ptr(p_desc) {
+        return Err(SEC_E_INVALID_TOKEN);
+    }
+    let desc = unsafe { ptr::read_unaligned(p_desc.cast::<SecBufferDesc>()) };
+    if !is_valid_guest_ptr(desc.pBuffers) || desc.cBuffers == 0 || desc.cBuffers > MAX_SEC_BUFFERS {
+        return Err(SEC_E_INVALID_TOKEN);
+    }
+    let mut target_idx: Option<usize> = None;
+    for i in 0..desc.cBuffers as usize {
+        let buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(i)) };
+        if buf.BufferType == SECBUFFER_TOKEN {
+            target_idx = Some(i);
+            break;
+        }
+    }
+    let Some(idx) = target_idx else {
+        if token.is_empty() {
+            return Ok(false);
+        }
+        return Err(SEC_E_INVALID_TOKEN);
+    };
+    let mut buf = unsafe { ptr::read_unaligned(desc.pBuffers.add(idx)) };
+    if token.is_empty() {
+        buf.cbBuffer = 0;
+        unsafe { ptr::write_unaligned(desc.pBuffers.add(idx), buf) };
+        return Ok(false);
+    }
+    if allocate_mem && buf.pvBuffer.is_null() {
+        let mut boxed = token.to_vec().into_boxed_slice();
+        let ptr_val = boxed.as_mut_ptr().cast::<c_void>();
+        table.context_buffers.insert(ptr_val as usize, boxed);
+        buf.pvBuffer = ptr_val;
+        buf.cbBuffer = token.len() as u32;
+        unsafe { ptr::write_unaligned(desc.pBuffers.add(idx), buf) };
+        return Ok(true);
+    }
+    if !is_valid_guest_ptr(buf.pvBuffer) || (buf.cbBuffer as usize) < token.len() {
+        return Err(SEC_E_BUFFER_TOO_SMALL);
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(token.as_ptr(), buf.pvBuffer.cast::<u8>(), token.len());
+        buf.cbBuffer = token.len() as u32;
+        ptr::write_unaligned(desc.pBuffers.add(idx), buf);
+    }
+    Ok(false)
 }
 
 trait CharUnit: Copy + PartialEq {
@@ -2580,5 +3337,491 @@ mod tests {
             unsafe { ctx.secur32_ext.free_credentials_handle(&cred) },
             SEC_E_INVALID_HANDLE
         );
+    }
+
+    #[test]
+    fn schannel_win64_sspi_full_tls13_handshake_stream_sizes_encrypt_decrypt_and_rejects_untrusted()
+    {
+        use crate::tls13::test_support::{LoopbackTlsServer, TestCaAndLeaf};
+
+        // ALWAYS acquire global os_ext lock before any reset guard so parallel tests never deadlock.
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _guard = ScopedDefaultSecur32Guard::acquire();
+
+        let chain = TestCaAndLeaf::new("schannel-wire.local", &[], 0x41);
+        let state = &default_os_ext().secur32_ext;
+        let pkg_w = utf16_z("Microsoft Unified Security Protocol Provider");
+        let target_w = utf16_z("schannel-wire.local");
+
+        // 1. Default empty trust store MUST reject untrusted server cert with SEC_E_UNTRUSTED_ROOT.
+        {
+            let mut cred = SecHandle::default();
+            assert_eq!(
+                unsafe {
+                    state.acquire_credentials_handle_w(
+                        ptr::null(),
+                        pkg_w.as_ptr(),
+                        2,
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        &mut cred,
+                        ptr::null_mut(),
+                    )
+                },
+                SEC_E_OK
+            );
+            let mut out_storage = vec![0u8; 4096];
+            let mut out_buf = SecBuffer {
+                cbBuffer: out_storage.len() as u32,
+                BufferType: SECBUFFER_TOKEN,
+                pvBuffer: out_storage.as_mut_ptr().cast(),
+            };
+            let mut out_desc = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: &mut out_buf,
+            };
+            let mut ctxt = SecHandle::default();
+            let mut attrs = 0u32;
+            let s1 = unsafe {
+                state.initialize_security_context_w(
+                    &cred,
+                    ptr::null(),
+                    target_w.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    &mut ctxt,
+                    (&mut out_desc as *mut SecBufferDesc).cast(),
+                    &mut attrs,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(s1, SEC_I_CONTINUE_NEEDED);
+            let ch = &out_storage[..out_buf.cbBuffer as usize];
+            let mut server = LoopbackTlsServer::new(
+                chain.leaf_priv,
+                chain.leaf_cert.clone(),
+                vec![chain.root_cert.clone()],
+            );
+            let (sh_flight, _) = server.process_client_bytes(ch);
+
+            let mut in_buf = SecBuffer {
+                cbBuffer: sh_flight.len() as u32,
+                BufferType: SECBUFFER_TOKEN,
+                pvBuffer: sh_flight.as_ptr().cast_mut().cast(),
+            };
+            let in_desc = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: &mut in_buf,
+            };
+            let mut out_storage2 = vec![0u8; 4096];
+            let mut out_buf2 = SecBuffer {
+                cbBuffer: out_storage2.len() as u32,
+                BufferType: SECBUFFER_TOKEN,
+                pvBuffer: out_storage2.as_mut_ptr().cast(),
+            };
+            let mut out_desc2 = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: &mut out_buf2,
+            };
+            let s2 = unsafe {
+                state.initialize_security_context_w(
+                    &cred,
+                    &ctxt,
+                    target_w.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    (&in_desc as *const SecBufferDesc).cast(),
+                    0,
+                    &mut ctxt,
+                    (&mut out_desc2 as *mut SecBufferDesc).cast(),
+                    &mut attrs,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(s2, SEC_E_UNTRUSTED_ROOT);
+            assert_eq!(unsafe { state.delete_security_context(&ctxt) }, SEC_E_OK);
+            assert_eq!(unsafe { state.free_credentials_handle(&cred) }, SEC_E_OK);
+            assert_eq!(state.open_context_count(), 0);
+            assert_eq!(state.open_cred_count(), 0);
+        }
+
+        // 2. Full trusted TLS 1.3 handshake via Win64 ABI exports with ISC_REQ_ALLOCATE_MEMORY,
+        // QueryContextAttributesW(SECPKG_ATTR_STREAM_SIZES), EncryptMessage, DecryptMessage (+EXTRA),
+        // close_notify -> SEC_I_CONTEXT_EXPIRED, and clean zero-leak teardown.
+        state.set_schannel_trust_store(chain.trust_store.clone());
+        let acq_w: abi_fn!(
+            fn(
+                *const u16,
+                *const u16,
+                u32,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+                *mut SecHandle,
+                *mut i64,
+            ) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("secur32.dll", "AcquireCredentialsHandleW").unwrap()
+                    as usize,
+            )
+        };
+        let isc_w: abi_fn!(
+            fn(
+                *const SecHandle,
+                *const SecHandle,
+                *const u16,
+                u32,
+                u32,
+                u32,
+                *const c_void,
+                u32,
+                *mut SecHandle,
+                *mut c_void,
+                *mut u32,
+                *mut i64,
+            ) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("sspicli.dll", "InitializeSecurityContextW").unwrap()
+                    as usize,
+            )
+        };
+        let qca_w: abi_fn!(fn(*const SecHandle, u32, *mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("secur32.dll", "QueryContextAttributesW").unwrap() as usize,
+            )
+        };
+        let enc_msg: abi_fn!(fn(*const SecHandle, u32, *mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("secur32.dll", "EncryptMessage").unwrap() as usize,
+            )
+        };
+        let dec_msg: abi_fn!(fn(*const SecHandle, *mut c_void, u32, *mut u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("secur32.dll", "DecryptMessage").unwrap() as usize,
+            )
+        };
+        let del_ctxt: abi_fn!(fn(*const SecHandle) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("secur32.dll", "DeleteSecurityContext").unwrap() as usize,
+            )
+        };
+        let free_cred: abi_fn!(fn(*const SecHandle) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("secur32.dll", "FreeCredentialsHandle").unwrap() as usize,
+            )
+        };
+        let free_buf: abi_fn!(fn(*mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("secur32.dll", "FreeContextBuffer").unwrap() as usize,
+            )
+        };
+
+        unsafe {
+            let mut cred = SecHandle::default();
+            assert_eq!(
+                acq_w(
+                    ptr::null(),
+                    pkg_w.as_ptr(),
+                    2,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut cred,
+                    ptr::null_mut(),
+                ),
+                SEC_E_OK
+            );
+
+            // Step 1: allocate ClientHello token via ISC_REQ_ALLOCATE_MEMORY
+            let mut out_tok1 = SecBuffer {
+                cbBuffer: 0,
+                BufferType: SECBUFFER_TOKEN,
+                pvBuffer: ptr::null_mut(),
+            };
+            let mut out_desc1 = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: &mut out_tok1,
+            };
+            let mut ctxt = SecHandle::default();
+            let mut attrs = 0u32;
+            let s1 = isc_w(
+                &cred,
+                ptr::null(),
+                target_w.as_ptr(),
+                ISC_REQ_ALLOCATE_MEMORY,
+                0,
+                0,
+                ptr::null(),
+                0,
+                &mut ctxt,
+                (&mut out_desc1 as *mut SecBufferDesc).cast(),
+                &mut attrs,
+                ptr::null_mut(),
+            );
+            assert_eq!(s1, SEC_I_CONTINUE_NEEDED);
+            assert_ne!(attrs & ISC_RET_ALLOCATE_MEMORY, 0);
+            assert_eq!(state.tracked_buffer_count(), 1);
+            let ch = std::slice::from_raw_parts(
+                out_tok1.pvBuffer.cast::<u8>(),
+                out_tok1.cbBuffer as usize,
+            )
+            .to_vec();
+            assert_eq!(free_buf(out_tok1.pvBuffer), SEC_E_OK);
+            assert_eq!(state.tracked_buffer_count(), 0);
+
+            let mut server = LoopbackTlsServer::new(
+                chain.leaf_priv,
+                chain.leaf_cert.clone(),
+                vec![chain.root_cert.clone()],
+            );
+            let (sh_flight, _) = server.process_client_bytes(&ch);
+
+            // Step 2: feed ServerHello..Finished -> returns client Finished & SEC_E_OK
+            let mut in_tok2 = SecBuffer {
+                cbBuffer: sh_flight.len() as u32,
+                BufferType: SECBUFFER_TOKEN,
+                pvBuffer: sh_flight.as_ptr().cast_mut().cast(),
+            };
+            let in_desc2 = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: &mut in_tok2,
+            };
+            let mut out_tok2 = SecBuffer {
+                cbBuffer: 0,
+                BufferType: SECBUFFER_TOKEN,
+                pvBuffer: ptr::null_mut(),
+            };
+            let mut out_desc2 = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: &mut out_tok2,
+            };
+            let s2 = isc_w(
+                &cred,
+                &ctxt,
+                target_w.as_ptr(),
+                ISC_REQ_ALLOCATE_MEMORY,
+                0,
+                0,
+                (&in_desc2 as *const SecBufferDesc).cast(),
+                0,
+                &mut ctxt,
+                (&mut out_desc2 as *mut SecBufferDesc).cast(),
+                &mut attrs,
+                ptr::null_mut(),
+            );
+            assert_eq!(s2, SEC_E_OK);
+            let client_fin = std::slice::from_raw_parts(
+                out_tok2.pvBuffer.cast::<u8>(),
+                out_tok2.cbBuffer as usize,
+            )
+            .to_vec();
+            assert_eq!(free_buf(out_tok2.pvBuffer), SEC_E_OK);
+            server.process_client_bytes(&client_fin);
+            assert!(server.connected);
+
+            // QueryContextAttributesW(SECPKG_ATTR_STREAM_SIZES)
+            let mut sizes = SecPkgContext_StreamSizes::default();
+            assert_eq!(
+                qca_w(
+                    &ctxt,
+                    SECPKG_ATTR_STREAM_SIZES,
+                    (&mut sizes as *mut SecPkgContext_StreamSizes).cast(),
+                ),
+                SEC_E_OK
+            );
+            assert_eq!(sizes.cbHeader, 5);
+            assert_eq!(sizes.cbTrailer, 17);
+            assert_eq!(sizes.cbMaximumMessage, MAX_RECORD_PLAINTEXT_LEN as u32);
+            assert_eq!(sizes.cBuffers, 4);
+            assert_eq!(sizes.cbBlockSize, 1);
+
+            // EncryptMessage with standard HEADER/DATA/TRAILER layout
+            let payload = b"GET /schannel-ok HTTP/1.1\r\nHost: schannel-wire.local\r\n\r\n";
+            let mut wire =
+                vec![0u8; sizes.cbHeader as usize + payload.len() + sizes.cbTrailer as usize];
+            let hdr_len = sizes.cbHeader as usize;
+            let trl_len = sizes.cbTrailer as usize;
+            wire[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
+            let mut enc_bufs = [
+                SecBuffer {
+                    cbBuffer: sizes.cbHeader,
+                    BufferType: SECBUFFER_STREAM_HEADER,
+                    pvBuffer: wire.as_mut_ptr().cast(),
+                },
+                SecBuffer {
+                    cbBuffer: payload.len() as u32,
+                    BufferType: SECBUFFER_DATA,
+                    pvBuffer: wire[hdr_len..].as_mut_ptr().cast(),
+                },
+                SecBuffer {
+                    cbBuffer: sizes.cbTrailer,
+                    BufferType: SECBUFFER_STREAM_TRAILER,
+                    pvBuffer: wire[hdr_len + payload.len()..].as_mut_ptr().cast(),
+                },
+                SecBuffer::default(),
+            ];
+            let mut enc_desc = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 4,
+                pBuffers: enc_bufs.as_mut_ptr(),
+            };
+            assert_eq!(
+                enc_msg(&ctxt, 0, (&mut enc_desc as *mut SecBufferDesc).cast(), 0,),
+                SEC_E_OK
+            );
+            assert_eq!(enc_bufs[0].cbBuffer as usize, hdr_len);
+            assert_eq!(enc_bufs[2].cbBuffer as usize, trl_len);
+            let (_, srv_rx) = server.process_client_bytes(&wire);
+            assert_eq!(srv_rx, payload);
+
+            // DecryptMessage: feed TWO coalesced records -> verifies SECBUFFER_EXTRA splitting!
+            let r1 = server.send_app_data(b"first-tls13-chunk");
+            let r2 = server.send_app_data(b"second-tls13-chunk");
+            let mut both = Vec::with_capacity(r1.len() + r2.len());
+            both.extend_from_slice(&r1);
+            both.extend_from_slice(&r2);
+            let mut dec_bufs = [
+                SecBuffer {
+                    cbBuffer: both.len() as u32,
+                    BufferType: SECBUFFER_DATA,
+                    pvBuffer: both.as_mut_ptr().cast(),
+                },
+                SecBuffer::default(),
+                SecBuffer::default(),
+                SecBuffer::default(),
+            ];
+            let mut dec_desc = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 4,
+                pBuffers: dec_bufs.as_mut_ptr(),
+            };
+            let mut qop = 99u32;
+            assert_eq!(
+                dec_msg(
+                    &ctxt,
+                    (&mut dec_desc as *mut SecBufferDesc).cast(),
+                    0,
+                    &mut qop
+                ),
+                SEC_E_OK
+            );
+            assert_eq!(dec_bufs[0].BufferType, SECBUFFER_STREAM_HEADER);
+            assert_eq!(dec_bufs[1].BufferType, SECBUFFER_DATA);
+            assert_eq!(
+                std::slice::from_raw_parts(
+                    dec_bufs[1].pvBuffer.cast::<u8>(),
+                    dec_bufs[1].cbBuffer as usize
+                ),
+                b"first-tls13-chunk"
+            );
+            assert_eq!(dec_bufs[3].BufferType, SECBUFFER_EXTRA);
+            let extra = std::slice::from_raw_parts(
+                dec_bufs[3].pvBuffer.cast::<u8>(),
+                dec_bufs[3].cbBuffer as usize,
+            )
+            .to_vec();
+            assert_eq!(extra.len(), r2.len());
+
+            // Incomplete message detection
+            let mut partial = r2[..4].to_vec();
+            let mut part_bufs = [SecBuffer {
+                cbBuffer: partial.len() as u32,
+                BufferType: SECBUFFER_DATA,
+                pvBuffer: partial.as_mut_ptr().cast(),
+            }];
+            let mut part_desc = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: part_bufs.as_mut_ptr(),
+            };
+            assert_eq!(
+                dec_msg(
+                    &ctxt,
+                    (&mut part_desc as *mut SecBufferDesc).cast(),
+                    0,
+                    ptr::null_mut()
+                ),
+                SEC_E_INCOMPLETE_MESSAGE
+            );
+
+            // Second record decrypts cleanly
+            let mut r2_mut = extra;
+            let mut dec2_bufs = [
+                SecBuffer {
+                    cbBuffer: r2_mut.len() as u32,
+                    BufferType: SECBUFFER_DATA,
+                    pvBuffer: r2_mut.as_mut_ptr().cast(),
+                },
+                SecBuffer::default(),
+                SecBuffer::default(),
+                SecBuffer::default(),
+            ];
+            let mut dec2_desc = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 4,
+                pBuffers: dec2_bufs.as_mut_ptr(),
+            };
+            assert_eq!(
+                dec_msg(
+                    &ctxt,
+                    (&mut dec2_desc as *mut SecBufferDesc).cast(),
+                    0,
+                    ptr::null_mut()
+                ),
+                SEC_E_OK
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(
+                    dec2_bufs[1].pvBuffer.cast::<u8>(),
+                    dec2_bufs[1].cbBuffer as usize
+                ),
+                b"second-tls13-chunk"
+            );
+
+            // close_notify -> SEC_I_CONTEXT_EXPIRED
+            let mut cn = server.send_close_notify();
+            let mut cn_bufs = [SecBuffer {
+                cbBuffer: cn.len() as u32,
+                BufferType: SECBUFFER_DATA,
+                pvBuffer: cn.as_mut_ptr().cast(),
+            }];
+            let mut cn_desc = SecBufferDesc {
+                ulVersion: SECBUFFER_VERSION,
+                cBuffers: 1,
+                pBuffers: cn_bufs.as_mut_ptr(),
+            };
+            assert_eq!(
+                dec_msg(
+                    &ctxt,
+                    (&mut cn_desc as *mut SecBufferDesc).cast(),
+                    0,
+                    ptr::null_mut()
+                ),
+                SEC_I_CONTEXT_EXPIRED
+            );
+
+            // Zero leaked handles/buffers
+            assert_eq!(del_ctxt(&ctxt), SEC_E_OK);
+            assert_eq!(free_cred(&cred), SEC_E_OK);
+            assert_eq!(state.open_context_count(), 0);
+            assert_eq!(state.open_cred_count(), 0);
+            assert_eq!(state.tracked_buffer_count(), 0);
+        }
     }
 }

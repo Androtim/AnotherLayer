@@ -1330,6 +1330,12 @@ impl<'a> DerReader<'a> {
         Ok(val)
     }
 
+    fn read_tlv_with_header(&mut self, expected_tag: u8) -> Result<&'a [u8], Tls13Error> {
+        let start = self.pos;
+        let _ = self.read_tlv(expected_tag)?;
+        Ok(&self.data[start..self.pos])
+    }
+
     fn read_any_tlv(&mut self) -> Result<(u8, &'a [u8]), Tls13Error> {
         let &tag = self
             .data
@@ -1381,6 +1387,28 @@ const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
 const OID_SECP256R1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 /// OID `1.2.840.113549.1.1.1` (`rsaEncryption`).
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+/// OID `1.2.840.10045.4.3.2` (`ecdsa-with-SHA256`).
+const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+/// OID `1.2.840.113549.1.1.11` (`sha256WithRSAEncryption`).
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+/// OID `1.2.840.113549.1.1.12` (`sha384WithRSAEncryption`).
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+/// OID `1.2.840.113549.1.1.13` (`sha512WithRSAEncryption`).
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
+/// OID `1.2.840.113549.1.1.10` (`id-RSASSA-PSS`).
+const OID_RSASSA_PSS: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
+/// OID `2.16.840.1.101.3.4.2.1` (`id-sha256`).
+const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+/// OID `2.16.840.1.101.3.4.2.2` (`id-sha384`).
+const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+/// OID `2.16.840.1.101.3.4.2.3` (`id-sha512`).
+const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+/// OID `2.5.4.3` (`commonName`).
+const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+/// OID `2.5.29.17` (`subjectAltName`).
+const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
+/// OID `2.5.29.19` (`basicConstraints`).
+const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
 
 /// Decoded leaf certificate public key extracted from X.509 DER `SubjectPublicKeyInfo`.
 #[derive(Debug, Clone)]
@@ -1575,6 +1603,733 @@ pub fn verify_server_cert_verify(
             }
         }
         _ => Err(Tls13Error::UnsupportedSignatureScheme),
+    }
+}
+
+// ============================================================================
+// Pure-Rust X.509 v3 Parsing, RFC 6125 Hostname & Chain Verification
+// ============================================================================
+
+/// Signature algorithm extracted from an X.509 certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X509SignatureAlgorithm {
+    EcdsaSha256,
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPkcs1Sha512,
+    RsaPss { hash: HashAlg, salt_len: usize },
+}
+
+/// Parsed X.509 v3 certificate fields needed for hostname, validity, and chain checks.
+#[derive(Debug, Clone)]
+pub struct ParsedX509Certificate {
+    pub raw_der: Vec<u8>,
+    pub tbs_der: Vec<u8>,
+    pub sig_alg: X509SignatureAlgorithm,
+    pub signature_bytes: Vec<u8>,
+    pub issuer_raw: Vec<u8>,
+    pub subject_raw: Vec<u8>,
+    pub subject_cn: Option<String>,
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+    pub spki: CertificatePublicKey,
+    pub san_dns: Vec<String>,
+    pub san_ips: Vec<std::net::IpAddr>,
+    pub has_san_extension: bool,
+    pub is_ca: bool,
+    pub path_len_constraint: Option<u32>,
+}
+
+/// Trust store holding explicitly trusted root CA certificates (empty by default).
+#[derive(Debug, Clone, Default)]
+pub struct Tls13TrustStore {
+    roots: Vec<ParsedX509Certificate>,
+}
+
+impl Tls13TrustStore {
+    /// Creates an empty trust store that rejects all unpinned certificates.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { roots: Vec::new() }
+    }
+
+    /// Creates a trust store seeded with a single DER-encoded root CA certificate.
+    pub fn with_root_der(root_der: &[u8]) -> Result<Self, Tls13Error> {
+        let mut store = Self::empty();
+        store.add_root_der(root_der)?;
+        Ok(store)
+    }
+
+    /// Parses and appends a DER-encoded root CA certificate to this trust store.
+    pub fn add_root_der(&mut self, root_der: &[u8]) -> Result<(), Tls13Error> {
+        let cert = parse_x509_certificate(root_der)?;
+        self.roots.push(cert);
+        Ok(())
+    }
+
+    /// Returns `true` when no trusted root certificates are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Returns the number of registered root CA certificates.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// Returns the parsed trusted root certificates.
+    #[must_use]
+    pub fn roots(&self) -> &[ParsedX509Certificate] {
+        &self.roots
+    }
+}
+
+/// Returns the current host wall-clock timestamp in Unix seconds.
+#[must_use]
+pub fn current_unix_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Result<i64, Tls13Error> {
+    let mut val = 0i64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return Err(Tls13Error::InvalidCertificate("non-digit in X.509 time"));
+        }
+        val = val * 10 + i64::from(b - b'0');
+    }
+    Ok(val)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Converts a UTC Gregorian civil date (`year`, `month` 1..=12, `day` 1..=31) to days since 1970-01-01.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_x509_time(tag: u8, bytes: &[u8]) -> Result<i64, Tls13Error> {
+    let (year, rest) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280 Section 4.1.2.5.1)
+        0x17 => {
+            if bytes.len() != 13 || bytes[12] != b'Z' {
+                return Err(Tls13Error::InvalidCertificate("malformed UTCTime"));
+            }
+            let yy = parse_ascii_digits(&bytes[0..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &bytes[2..12])
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (RFC 5280 Section 4.1.2.5.2)
+        0x18 => {
+            if bytes.len() != 15 || bytes[14] != b'Z' {
+                return Err(Tls13Error::InvalidCertificate("malformed GeneralizedTime"));
+            }
+            let year = parse_ascii_digits(&bytes[0..4])?;
+            (year, &bytes[4..14])
+        }
+        _ => return Err(Tls13Error::InvalidCertificate("invalid X.509 time tag")),
+    };
+
+    let month = parse_ascii_digits(&rest[0..2])?;
+    let day = parse_ascii_digits(&rest[2..4])?;
+    let hour = parse_ascii_digits(&rest[4..6])?;
+    let minute = parse_ascii_digits(&rest[6..8])?;
+    let second = parse_ascii_digits(&rest[8..10])?;
+
+    let max_day = days_in_month(year, month);
+    if max_day == 0 || day < 1 || day > max_day || hour > 23 || minute > 59 || second > 59 {
+        return Err(Tls13Error::InvalidCertificate("out-of-range X.509 time"));
+    }
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn parse_der_small_uint(bytes: &[u8]) -> Result<u32, Tls13Error> {
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err(Tls13Error::InvalidCertificate("invalid DER integer"));
+    }
+    let trimmed = if bytes.len() > 1 && bytes[0] == 0x00 {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if trimmed.len() > 4 {
+        return Err(Tls13Error::InvalidCertificate("DER integer overflow"));
+    }
+    let mut out = 0u32;
+    for &b in trimmed {
+        out = (out << 8) | u32::from(b);
+    }
+    Ok(out)
+}
+
+fn parse_hash_alg_oid(oid: &[u8]) -> Result<HashAlg, Tls13Error> {
+    if oid == OID_SHA256 {
+        Ok(HashAlg::Sha256)
+    } else if oid == OID_SHA384 {
+        Ok(HashAlg::Sha384)
+    } else if oid == OID_SHA512 {
+        Ok(HashAlg::Sha512)
+    } else {
+        Err(Tls13Error::InvalidCertificate("unsupported hash OID"))
+    }
+}
+
+fn parse_x509_sig_alg(alg_id_body: &[u8]) -> Result<X509SignatureAlgorithm, Tls13Error> {
+    let mut r = DerReader::new(alg_id_body);
+    let oid = r.read_tlv(0x06)?;
+    if oid == OID_ECDSA_WITH_SHA256 {
+        Ok(X509SignatureAlgorithm::EcdsaSha256)
+    } else if oid == OID_SHA256_WITH_RSA {
+        Ok(X509SignatureAlgorithm::RsaPkcs1Sha256)
+    } else if oid == OID_SHA384_WITH_RSA {
+        Ok(X509SignatureAlgorithm::RsaPkcs1Sha384)
+    } else if oid == OID_SHA512_WITH_RSA {
+        Ok(X509SignatureAlgorithm::RsaPkcs1Sha512)
+    } else if oid == OID_RSASSA_PSS {
+        // RFC 4055 RSASSA-PSS-params defaults: SHA-1 unless specified; we require SHA-256/384/512.
+        if r.is_empty() {
+            return Err(Tls13Error::InvalidCertificate(
+                "missing RSASSA-PSS parameters",
+            ));
+        }
+        let params_seq = r.read_tlv(0x30)?;
+        let mut pr = DerReader::new(params_seq);
+        let mut hash = HashAlg::Sha256;
+        let mut salt_len: Option<usize> = None;
+        while !pr.is_empty() {
+            let (tag, val) = pr.read_any_tlv()?;
+            match tag {
+                // [0] hashAlgorithm
+                0xA0 => {
+                    let mut hr = DerReader::new(val);
+                    let h_alg = hr.read_tlv(0x30)?;
+                    let mut h_oid_r = DerReader::new(h_alg);
+                    let h_oid = h_oid_r.read_tlv(0x06)?;
+                    hash = parse_hash_alg_oid(h_oid)?;
+                }
+                // [2] saltLength
+                0xA2 => {
+                    let mut sr = DerReader::new(val);
+                    let sl_bytes = sr.read_tlv(0x02)?;
+                    salt_len = Some(parse_der_small_uint(sl_bytes)? as usize);
+                }
+                _ => {}
+            }
+        }
+        let final_salt = salt_len.unwrap_or_else(|| hash.digest_len());
+        Ok(X509SignatureAlgorithm::RsaPss {
+            hash,
+            salt_len: final_salt,
+        })
+    } else {
+        Err(Tls13Error::InvalidCertificate(
+            "unsupported X.509 signature algorithm",
+        ))
+    }
+}
+
+fn decode_der_string(tag: u8, bytes: &[u8]) -> Option<String> {
+    match tag {
+        // UTF8String, PrintableString, IA5String, T61String
+        0x0C | 0x13 | 0x16 | 0x14 => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        // BMPString (UTF-16BE)
+        0x1E if bytes.len() % 2 == 0 => {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).ok()
+        }
+        _ => None,
+    }
+}
+
+fn extract_subject_cn(subject_body: &[u8]) -> Option<String> {
+    let mut rdn_seq = DerReader::new(subject_body);
+    let mut last_cn = None;
+    while !rdn_seq.is_empty() {
+        let Ok(set_body) = rdn_seq.read_tlv(0x31) else {
+            break;
+        };
+        let mut set_r = DerReader::new(set_body);
+        while !set_r.is_empty() {
+            let Ok(atv_body) = set_r.read_tlv(0x30) else {
+                break;
+            };
+            let mut atv_r = DerReader::new(atv_body);
+            let Ok(oid) = atv_r.read_tlv(0x06) else {
+                continue;
+            };
+            if oid == OID_COMMON_NAME {
+                if let Ok((val_tag, val_bytes)) = atv_r.read_any_tlv() {
+                    if let Some(s) = decode_der_string(val_tag, val_bytes) {
+                        last_cn = Some(s);
+                    }
+                }
+            }
+        }
+    }
+    last_cn
+}
+
+fn parse_san_extension(
+    ext_val: &[u8],
+    san_dns: &mut Vec<String>,
+    san_ips: &mut Vec<std::net::IpAddr>,
+) -> Result<(), Tls13Error> {
+    let mut outer = DerReader::new(ext_val);
+    let seq = outer.read_tlv(0x30)?;
+    if !outer.is_empty() {
+        return Err(Tls13Error::InvalidCertificate("trailing bytes in SAN"));
+    }
+    let mut r = DerReader::new(seq);
+    while !r.is_empty() {
+        let (tag, val) = r.read_any_tlv()?;
+        match tag {
+            // [2] dNSName (IA5String)
+            0x82 => {
+                if val.is_empty() || !val.is_ascii() {
+                    return Err(Tls13Error::InvalidCertificate("invalid SAN dNSName"));
+                }
+                let dns = std::str::from_utf8(val)
+                    .map_err(|_| Tls13Error::InvalidCertificate("invalid SAN dNSName UTF-8"))?;
+                san_dns.push(dns.to_owned());
+            }
+            // [7] iPAddress (4 bytes IPv4 or 16 bytes IPv6)
+            0x87 => {
+                if val.len() == 4 {
+                    let mut octets = [0u8; 4];
+                    octets.copy_from_slice(val);
+                    san_ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)));
+                } else if val.len() == 16 {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(val);
+                    san_ips.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+                } else {
+                    return Err(Tls13Error::InvalidCertificate(
+                        "invalid SAN iPAddress length",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_basic_constraints(ext_val: &[u8]) -> Result<(bool, Option<u32>), Tls13Error> {
+    let mut outer = DerReader::new(ext_val);
+    let seq = outer.read_tlv(0x30)?;
+    if !outer.is_empty() {
+        return Err(Tls13Error::InvalidCertificate(
+            "trailing bytes in BasicConstraints",
+        ));
+    }
+    let mut r = DerReader::new(seq);
+    let mut is_ca = false;
+    let mut path_len = None;
+    if !r.is_empty() {
+        let (tag, val) = r.read_any_tlv()?;
+        if tag == 0x01 {
+            if val.len() != 1 {
+                return Err(Tls13Error::InvalidCertificate(
+                    "invalid BasicConstraints BOOLEAN",
+                ));
+            }
+            is_ca = val[0] != 0x00;
+            if !r.is_empty() {
+                let pl_bytes = r.read_tlv(0x02)?;
+                path_len = Some(parse_der_small_uint(pl_bytes)?);
+            }
+        } else if tag == 0x02 {
+            path_len = Some(parse_der_small_uint(val)?);
+        } else {
+            return Err(Tls13Error::InvalidCertificate(
+                "unexpected BasicConstraints field tag",
+            ));
+        }
+    }
+    Ok((is_ca, path_len))
+}
+
+/// Parses an X.509 v3 DER certificate into [`ParsedX509Certificate`].
+pub fn parse_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Certificate, Tls13Error> {
+    let mut outer = DerReader::new(cert_der);
+    let cert_seq = outer.read_tlv(0x30)?;
+    if !outer.is_empty() {
+        return Err(Tls13Error::InvalidCertificate("trailing bytes after cert"));
+    }
+    let mut cert = DerReader::new(cert_seq);
+    let tbs_der = cert.read_tlv_with_header(0x30)?;
+    let outer_sig_alg_body = cert.read_tlv(0x30)?;
+    let sig_bit_str = cert.read_tlv(0x03)?;
+    if !cert.is_empty() {
+        return Err(Tls13Error::InvalidCertificate(
+            "trailing bytes in certificate sequence",
+        ));
+    }
+    if sig_bit_str.is_empty() || sig_bit_str[0] != 0x00 {
+        return Err(Tls13Error::InvalidCertificate(
+            "invalid certificate signature BIT STRING",
+        ));
+    }
+    let sig_alg = parse_x509_sig_alg(outer_sig_alg_body)?;
+    let signature_bytes = sig_bit_str[1..].to_vec();
+
+    let mut tbs_outer = DerReader::new(tbs_der);
+    let tbs_body = tbs_outer.read_tlv(0x30)?;
+    let mut tbs_r = DerReader::new(tbs_body);
+
+    // Optional explicit [0] version tag
+    let (tag, _first) = tbs_r.read_any_tlv()?;
+    if tag == 0xA0 {
+        let _serial = tbs_r.read_tlv(0x02)?;
+    } else if tag != 0x02 {
+        return Err(Tls13Error::InvalidCertificate("expected serialNumber"));
+    }
+    let tbs_sig_alg_body = tbs_r.read_tlv(0x30)?;
+    if tbs_sig_alg_body != outer_sig_alg_body {
+        return Err(Tls13Error::InvalidCertificate(
+            "TBS signature algorithm mismatch",
+        ));
+    }
+
+    let issuer_raw = tbs_r.read_tlv_with_header(0x30)?.to_vec();
+
+    let validity_body = tbs_r.read_tlv(0x30)?;
+    let mut val_r = DerReader::new(validity_body);
+    let (nb_tag, nb_bytes) = val_r.read_any_tlv()?;
+    let (na_tag, na_bytes) = val_r.read_any_tlv()?;
+    if !val_r.is_empty() {
+        return Err(Tls13Error::InvalidCertificate(
+            "trailing bytes in X.509 validity",
+        ));
+    }
+    let not_before_unix = parse_x509_time(nb_tag, nb_bytes)?;
+    let not_after_unix = parse_x509_time(na_tag, na_bytes)?;
+    if not_before_unix > not_after_unix {
+        return Err(Tls13Error::InvalidCertificate("inverted validity window"));
+    }
+
+    let subject_raw_slice = tbs_r.read_tlv_with_header(0x30)?;
+    let mut subj_inner_r = DerReader::new(subject_raw_slice);
+    let subj_body = subj_inner_r.read_tlv(0x30)?;
+    let subject_cn = extract_subject_cn(subj_body);
+    let subject_raw = subject_raw_slice.to_vec();
+
+    let spki_body = tbs_r.read_tlv(0x30)?;
+    let spki = parse_spki(spki_body)?;
+
+    let mut san_dns = Vec::new();
+    let mut san_ips = Vec::new();
+    let mut has_san_extension = false;
+    let mut is_ca = false;
+    let mut path_len_constraint = None;
+
+    while !tbs_r.is_empty() {
+        let (ext_tag, ext_val) = tbs_r.read_any_tlv()?;
+        if ext_tag == 0xA3 {
+            let mut exts_outer = DerReader::new(ext_val);
+            let exts_seq = exts_outer.read_tlv(0x30)?;
+            let mut exts_r = DerReader::new(exts_seq);
+            while !exts_r.is_empty() {
+                let ext_seq = exts_r.read_tlv(0x30)?;
+                let mut er = DerReader::new(ext_seq);
+                let oid = er.read_tlv(0x06)?;
+                let (next_tag, next_val) = er.read_any_tlv()?;
+                let octet_val = if next_tag == 0x01 {
+                    er.read_tlv(0x04)?
+                } else if next_tag == 0x04 {
+                    next_val
+                } else {
+                    return Err(Tls13Error::InvalidCertificate("invalid X.509 extension"));
+                };
+                if oid == OID_SUBJECT_ALT_NAME {
+                    has_san_extension = true;
+                    parse_san_extension(octet_val, &mut san_dns, &mut san_ips)?;
+                } else if oid == OID_BASIC_CONSTRAINTS {
+                    let (ca, pl) = parse_basic_constraints(octet_val)?;
+                    is_ca = ca;
+                    path_len_constraint = pl;
+                }
+            }
+        }
+    }
+
+    Ok(ParsedX509Certificate {
+        raw_der: cert_der.to_vec(),
+        tbs_der: tbs_der.to_vec(),
+        sig_alg,
+        signature_bytes,
+        issuer_raw,
+        subject_raw,
+        subject_cn,
+        not_before_unix,
+        not_after_unix,
+        spki,
+        san_dns,
+        san_ips,
+        has_san_extension,
+        is_ca,
+        path_len_constraint,
+    })
+}
+
+/// Matches a DNS pattern against a normalized host per RFC 6125 Section 6.4.3.
+#[must_use]
+pub fn match_dns_name_rfc6125(pattern: &str, host: &str) -> bool {
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if p.is_empty() || h.is_empty() || !p.is_ascii() || !h.is_ascii() {
+        return false;
+    }
+    if !p.contains('*') {
+        return p == h;
+    }
+    // Wildcard must be the entire leftmost label, with no other '*' in the pattern.
+    let Some(suffix) = p.strip_prefix("*.") else {
+        return false;
+    };
+    if suffix.contains('*') || !suffix.contains('.') {
+        return false;
+    }
+    let Some((first_label, rest)) = h.split_once('.') else {
+        return false;
+    };
+    !first_label.is_empty() && rest == suffix
+}
+
+/// Verifies that `cert` matches `server_name` per RFC 6125 (SAN DNS/IP, CN fallback only if no SAN).
+pub fn verify_x509_hostname(
+    cert: &ParsedX509Certificate,
+    server_name: &str,
+) -> Result<(), Tls13Error> {
+    let trimmed = server_name.trim();
+    if trimmed.is_empty() {
+        return Err(Tls13Error::InvalidCertificate("empty server name"));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if cert.san_ips.contains(&ip) {
+            return Ok(());
+        }
+        return Err(Tls13Error::InvalidCertificate("hostname mismatch"));
+    }
+
+    if cert.has_san_extension {
+        if cert
+            .san_dns
+            .iter()
+            .any(|pat| match_dns_name_rfc6125(pat, trimmed))
+        {
+            return Ok(());
+        }
+        return Err(Tls13Error::InvalidCertificate("hostname mismatch"));
+    }
+
+    if let Some(cn) = cert.subject_cn.as_deref() {
+        if match_dns_name_rfc6125(cn, trimmed) {
+            return Ok(());
+        }
+    }
+    Err(Tls13Error::InvalidCertificate("hostname mismatch"))
+}
+
+/// Verifies `child`'s X.509 signature using `issuer_key`.
+pub fn verify_x509_signature(
+    child: &ParsedX509Certificate,
+    issuer_key: &CertificatePublicKey,
+) -> Result<(), Tls13Error> {
+    match (child.sig_alg, issuer_key) {
+        (X509SignatureAlgorithm::EcdsaSha256, CertificatePublicKey::EcP256 { x, y }) => {
+            let digest = HashAlg::Sha256.digest(&child.tbs_der);
+            let rs = parse_der_ecdsa_p256_sig(&child.signature_bytes)?;
+            if ecdsa_p256_verify_hash(x, y, &digest, &rs) {
+                Ok(())
+            } else {
+                Err(Tls13Error::InvalidCertificate(
+                    "certificate chain signature invalid",
+                ))
+            }
+        }
+        (X509SignatureAlgorithm::RsaPkcs1Sha256, CertificatePublicKey::Rsa(rsa)) => {
+            let digest = HashAlg::Sha256.digest(&child.tbs_der);
+            if rsa.verify_pkcs1(Some(HashAlg::Sha256), &digest, &child.signature_bytes) {
+                Ok(())
+            } else {
+                Err(Tls13Error::InvalidCertificate(
+                    "certificate chain signature invalid",
+                ))
+            }
+        }
+        (X509SignatureAlgorithm::RsaPkcs1Sha384, CertificatePublicKey::Rsa(rsa)) => {
+            let digest = HashAlg::Sha384.digest(&child.tbs_der);
+            if rsa.verify_pkcs1(Some(HashAlg::Sha384), &digest, &child.signature_bytes) {
+                Ok(())
+            } else {
+                Err(Tls13Error::InvalidCertificate(
+                    "certificate chain signature invalid",
+                ))
+            }
+        }
+        (X509SignatureAlgorithm::RsaPkcs1Sha512, CertificatePublicKey::Rsa(rsa)) => {
+            let digest = HashAlg::Sha512.digest(&child.tbs_der);
+            if rsa.verify_pkcs1(Some(HashAlg::Sha512), &digest, &child.signature_bytes) {
+                Ok(())
+            } else {
+                Err(Tls13Error::InvalidCertificate(
+                    "certificate chain signature invalid",
+                ))
+            }
+        }
+        (X509SignatureAlgorithm::RsaPss { hash, salt_len }, CertificatePublicKey::Rsa(rsa)) => {
+            let digest = hash.digest(&child.tbs_der);
+            if rsa.verify_pss(hash, &digest, salt_len, &child.signature_bytes) {
+                Ok(())
+            } else {
+                Err(Tls13Error::InvalidCertificate(
+                    "certificate chain signature invalid",
+                ))
+            }
+        }
+        _ => Err(Tls13Error::InvalidCertificate(
+            "issuer key algorithm mismatch",
+        )),
+    }
+}
+
+fn check_cert_validity(cert: &ParsedX509Certificate, now_unix: i64) -> Result<(), Tls13Error> {
+    if now_unix < cert.not_before_unix {
+        return Err(Tls13Error::InvalidCertificate("certificate not yet valid"));
+    }
+    if now_unix > cert.not_after_unix {
+        return Err(Tls13Error::InvalidCertificate("certificate expired"));
+    }
+    Ok(())
+}
+
+/// Verifies an X.509 certificate chain (`[leaf, intermediates...]`) for `server_name`
+/// against `trust_store` at Unix timestamp `now_unix`.
+pub fn verify_x509_chain(
+    chain_ders: &[Vec<u8>],
+    server_name: &str,
+    trust_store: &Tls13TrustStore,
+    now_unix: i64,
+) -> Result<ParsedX509Certificate, Tls13Error> {
+    if chain_ders.is_empty() {
+        return Err(Tls13Error::InvalidCertificate("empty certificate chain"));
+    }
+    let leaf = parse_x509_certificate(&chain_ders[0])?;
+    check_cert_validity(&leaf, now_unix)?;
+    verify_x509_hostname(&leaf, server_name)?;
+
+    if trust_store.is_empty() {
+        return Err(Tls13Error::InvalidCertificate("untrusted root certificate"));
+    }
+
+    // Walk supplied intermediates and verify each signature and CA BasicConstraints.
+    let mut current = leaf.clone();
+    let mut intermediates_passed = 0u32;
+    for inter_der in &chain_ders[1..] {
+        let issuer = parse_x509_certificate(inter_der)?;
+        check_cert_validity(&issuer, now_unix)?;
+        if !issuer.is_ca {
+            return Err(Tls13Error::InvalidCertificate(
+                "CA BasicConstraints missing",
+            ));
+        }
+        if let Some(max_len) = issuer.path_len_constraint {
+            if intermediates_passed > max_len {
+                return Err(Tls13Error::InvalidCertificate(
+                    "CA pathLenConstraint exceeded",
+                ));
+            }
+        }
+        if current.issuer_raw != issuer.subject_raw {
+            return Err(Tls13Error::InvalidCertificate(
+                "certificate issuer mismatch",
+            ));
+        }
+        verify_x509_signature(&current, &issuer.spki)?;
+        // If this supplied cert is itself a pinned trust anchor, chain verification succeeds.
+        if trust_store
+            .roots()
+            .iter()
+            .any(|r| r.raw_der == issuer.raw_der)
+        {
+            return Ok(leaf);
+        }
+        current = issuer;
+        intermediates_passed = intermediates_passed.saturating_add(1);
+    }
+
+    // Check if the leaf (or last intermediate) directly matches a pinned trust anchor
+    // (supports self-signed loopback certs pinned explicitly in the trust store).
+    for root in trust_store.roots() {
+        if root.raw_der == current.raw_der {
+            check_cert_validity(root, now_unix)?;
+            return Ok(leaf);
+        }
+    }
+
+    // Otherwise find a valid trusted root CA that issued `current`.
+    let mut saw_matching_subject = false;
+    let mut last_err = Tls13Error::InvalidCertificate("untrusted root certificate");
+    for root in trust_store.roots() {
+        if current.issuer_raw != root.subject_raw {
+            continue;
+        }
+        saw_matching_subject = true;
+        if let Err(e) = check_cert_validity(root, now_unix) {
+            last_err = e;
+            continue;
+        }
+        if !root.is_ca {
+            last_err = Tls13Error::InvalidCertificate("CA BasicConstraints missing");
+            continue;
+        }
+        if let Some(max_len) = root.path_len_constraint {
+            if intermediates_passed > max_len {
+                last_err = Tls13Error::InvalidCertificate("CA pathLenConstraint exceeded");
+                continue;
+            }
+        }
+        match verify_x509_signature(&current, &root.spki) {
+            Ok(()) => return Ok(leaf),
+            Err(e) => last_err = e,
+        }
+    }
+    if saw_matching_subject {
+        Err(last_err)
+    } else {
+        Err(Tls13Error::InvalidCertificate("untrusted root certificate"))
     }
 }
 
@@ -1883,6 +2638,13 @@ pub struct Tls13ClientConfig {
     pub cipher_suites: Vec<CipherSuite>,
     pub key_share_groups: Vec<NamedGroup>,
     pub alpn_protocols: Vec<Vec<u8>>,
+    /// Trusted root CA certificates used when verifying peer chains.
+    /// Empty by default so untrusted certificates are strictly rejected.
+    pub trust_store: Tls13TrustStore,
+    /// When `true` (default), verifies peer X.509 validity, hostname, and chain signature.
+    pub verify_peer_certificate: bool,
+    /// Optional fixed Unix timestamp for deterministic certificate validity checks.
+    pub now_unix_override: Option<i64>,
 }
 
 impl Tls13ClientConfig {
@@ -1896,6 +2658,9 @@ impl Tls13ClientConfig {
             ],
             key_share_groups: vec![NamedGroup::X25519],
             alpn_protocols: Vec::new(),
+            trust_store: Tls13TrustStore::empty(),
+            verify_peer_certificate: true,
+            now_unix_override: None,
         }
     }
 }
@@ -2286,7 +3051,21 @@ impl Tls13Client {
             }
             (Tls13ClientState::WaitCertificate, HandshakeType::Certificate) => {
                 let certs = parse_certificate_message(body)?;
-                let leaf_key = extract_x509_spki_key(&certs[0])?;
+                let leaf_key = if self.config.verify_peer_certificate {
+                    let now_unix = self
+                        .config
+                        .now_unix_override
+                        .unwrap_or_else(current_unix_timestamp);
+                    let parsed = verify_x509_chain(
+                        &certs,
+                        &self.config.server_name,
+                        &self.config.trust_store,
+                        now_unix,
+                    )?;
+                    parsed.spki
+                } else {
+                    extract_x509_spki_key(&certs[0])?
+                };
                 self.peer_certs = certs;
                 self.peer_leaf_key = Some(leaf_key);
                 self.transcript.update(full_msg);
@@ -2612,6 +3391,14 @@ impl SchannelTlsBridge {
     pub fn decrypt_message(&mut self, ciphertext_records: &[u8]) -> Result<Vec<u8>, Tls13Error> {
         let out = self.client.process_incoming_bytes(ciphertext_records)?;
         Ok(out.app_data)
+    }
+
+    /// Detailed `DecryptMessage` exposing `close_notify_received` and `outbound_records` (e.g. `KeyUpdate` replies).
+    pub fn decrypt_record_detailed(
+        &mut self,
+        ciphertext_records: &[u8],
+    ) -> Result<Tls13ClientOutput, Tls13Error> {
+        self.client.process_incoming_bytes(ciphertext_records)
     }
 }
 
@@ -3367,6 +4154,7 @@ mod tests {
     #[test]
     fn loopback_tls13_x25519_aes128_gcm_sha256_ecdsa_handshake_and_key_update() {
         let mut client_cfg = Tls13ClientConfig::new("example.anotherlayer.local");
+        client_cfg.verify_peer_certificate = false;
         client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let mut client = Tls13Client::new(client_cfg);
         let mut server = TestTls13Server::new(TestServerConfig {
@@ -3455,6 +4243,7 @@ mod tests {
     #[test]
     fn loopback_tls13_p256_aes256_gcm_sha384_rsa_pss_and_hrr_full_handshake() {
         let mut client_cfg = Tls13ClientConfig::new("p256.anotherlayer.local");
+        client_cfg.verify_peer_certificate = false;
         // Client offers X25519 initially while server requires P-256 -> triggers HelloRetryRequest!
         client_cfg.key_share_groups = vec![NamedGroup::X25519];
         let mut client = Tls13Client::new(client_cfg);
@@ -3497,9 +4286,14 @@ mod tests {
 
     #[test]
     fn loopback_tls13_rejects_tampered_messages_and_downgrades() {
+        let make_cfg = |host: &str| {
+            let mut cfg = Tls13ClientConfig::new(host);
+            cfg.verify_peer_certificate = false;
+            cfg
+        };
         // 1. Tampered CertificateVerify
         {
-            let mut client = Tls13Client::new(Tls13ClientConfig::new("t1.local"));
+            let mut client = Tls13Client::new(make_cfg("t1.local"));
             let mut server = TestTls13Server::new(TestServerConfig {
                 suite: CipherSuite::TlsAes128GcmSha256,
                 group: NamedGroup::X25519,
@@ -3521,7 +4315,7 @@ mod tests {
 
         // 2. Tampered Server Finished verify_data
         {
-            let mut client = Tls13Client::new(Tls13ClientConfig::new("t2.local"));
+            let mut client = Tls13Client::new(make_cfg("t2.local"));
             let mut server = TestTls13Server::new(TestServerConfig {
                 suite: CipherSuite::TlsAes128GcmSha256,
                 group: NamedGroup::X25519,
@@ -3543,7 +4337,7 @@ mod tests {
 
         // 3. Tampered AEAD tag in server flight
         {
-            let mut client = Tls13Client::new(Tls13ClientConfig::new("t3.local"));
+            let mut client = Tls13Client::new(make_cfg("t3.local"));
             let mut server = TestTls13Server::new(TestServerConfig {
                 suite: CipherSuite::TlsAes128GcmSha256,
                 group: NamedGroup::X25519,
@@ -3567,7 +4361,7 @@ mod tests {
 
         // 4. Double HelloRetryRequest rejected
         {
-            let mut client = Tls13Client::new(Tls13ClientConfig::new("t4.local"));
+            let mut client = Tls13Client::new(make_cfg("t4.local"));
             let mut server = TestTls13Server::new(TestServerConfig {
                 suite: CipherSuite::TlsAes128GcmSha256,
                 group: NamedGroup::Secp256r1,
@@ -3594,7 +4388,7 @@ mod tests {
 
         // 5. Downgrade to TLS 1.2 rejected
         {
-            let mut client = Tls13Client::new(Tls13ClientConfig::new("t5.local"));
+            let mut client = Tls13Client::new(make_cfg("t5.local"));
             let mut server = TestTls13Server::new(TestServerConfig {
                 suite: CipherSuite::TlsAes128GcmSha256,
                 group: NamedGroup::X25519,
@@ -3617,7 +4411,9 @@ mod tests {
 
     #[test]
     fn schannel_bridge_token_pump_roundtrip() {
-        let mut bridge = SchannelTlsBridge::new(Tls13ClientConfig::new("schannel.local"));
+        let mut cfg = Tls13ClientConfig::new("schannel.local");
+        cfg.verify_peer_certificate = false;
+        let mut bridge = SchannelTlsBridge::new(cfg);
         let mut server = TestTls13Server::new(TestServerConfig {
             suite: CipherSuite::TlsAes128GcmSha256,
             group: NamedGroup::X25519,
@@ -3698,6 +4494,809 @@ mod tests {
             let mut framer = RecordFramer::new();
             let _ = framer.push_bytes(&buf);
             let _ = framer.next_record();
+        }
+    }
+
+    #[test]
+    fn x509_san_wildcard_ip_validity_and_chain_verification() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use test_support::{
+            build_signed_x509_v3_cert, generate_test_p256_key, CertBuildOptions, CertSigner,
+        };
+
+        // RFC 6125 wildcard matching rules
+        assert!(match_dns_name_rfc6125(
+            "api.example.com",
+            "API.EXAMPLE.COM."
+        ));
+        assert!(match_dns_name_rfc6125("*.example.com", "api.example.com"));
+        assert!(!match_dns_name_rfc6125("*.example.com", "example.com"));
+        assert!(!match_dns_name_rfc6125("*.example.com", "a.b.example.com"));
+        assert!(!match_dns_name_rfc6125("*.com", "example.com"));
+        assert!(!match_dns_name_rfc6125("a*.example.com", "abc.example.com"));
+        assert!(!match_dns_name_rfc6125(
+            "*.*.example.com",
+            "a.b.example.com"
+        ));
+
+        // Fixed reference time: 2026-06-01T00:00:00Z
+        let now_unix = days_from_civil(2026, 6, 1) * 86_400;
+        let not_before = b"250101000000Z";
+        let not_after = b"300101000000Z";
+
+        // Build ECDSA-P256 Root CA -> Intermediate CA -> Leaf (SAN DNS wildcard + IPv4 + IPv6)
+        let (root_d, root_x, root_y) = generate_test_p256_key(0x11);
+        let root_spki = build_p256_spki(&root_x, &root_y);
+        let root_signer = CertSigner::P256(root_d);
+        let root_cert = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "AnotherLayer Test Root CA",
+                issuer_cn: "AnotherLayer Test Root CA",
+                not_before,
+                not_after,
+                is_generalized_time: false,
+                san_dns: &[],
+                san_ips: &[],
+                include_san: false,
+                is_ca: Some((true, Some(1))),
+            },
+            &root_spki,
+            &root_signer,
+        );
+
+        let (inter_d, inter_x, inter_y) = generate_test_p256_key(0x22);
+        let inter_spki = build_p256_spki(&inter_x, &inter_y);
+        let inter_signer = CertSigner::P256(inter_d);
+        let inter_cert = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "AnotherLayer Test Intermediate CA",
+                issuer_cn: "AnotherLayer Test Root CA",
+                not_before,
+                not_after,
+                is_generalized_time: false,
+                san_dns: &[],
+                san_ips: &[],
+                include_san: false,
+                is_ca: Some((true, Some(0))),
+            },
+            &inter_spki,
+            &root_signer,
+        );
+
+        let (_leaf_d, leaf_x, leaf_y) = generate_test_p256_key(0x33);
+        let leaf_spki = build_p256_spki(&leaf_x, &leaf_y);
+        let leaf_cert = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "fallback-ignored.invalid",
+                issuer_cn: "AnotherLayer Test Intermediate CA",
+                not_before: b"20250101000000Z",
+                not_after: b"20300101000000Z",
+                is_generalized_time: true,
+                san_dns: &["*.loopback.local", "localhost"],
+                san_ips: &[
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                ],
+                include_san: true,
+                is_ca: Some((false, None)),
+            },
+            &leaf_spki,
+            &inter_signer,
+        );
+
+        let store = Tls13TrustStore::with_root_der(&root_cert).unwrap();
+        let chain = vec![leaf_cert.clone(), inter_cert.clone()];
+
+        // Wildcard DNS, exact DNS, IPv4, IPv6 all pass
+        assert!(verify_x509_chain(&chain, "api.loopback.local", &store, now_unix).is_ok());
+        assert!(verify_x509_chain(&chain, "localhost", &store, now_unix).is_ok());
+        assert!(verify_x509_chain(&chain, "127.0.0.1", &store, now_unix).is_ok());
+        assert!(verify_x509_chain(&chain, "::1", &store, now_unix).is_ok());
+        assert!(verify_x509_chain(&chain, "[::1]", &store, now_unix).is_ok());
+
+        // CN fallback MUST be ignored when SAN extension is present
+        assert_eq!(
+            verify_x509_chain(&chain, "fallback-ignored.invalid", &store, now_unix).unwrap_err(),
+            Tls13Error::InvalidCertificate("hostname mismatch")
+        );
+        // Empty trust store rejects by default
+        assert_eq!(
+            verify_x509_chain(&chain, "localhost", &Tls13TrustStore::empty(), now_unix)
+                .unwrap_err(),
+            Tls13Error::InvalidCertificate("untrusted root certificate")
+        );
+        // Multi-label wildcard and wrong IP rejected
+        assert_eq!(
+            verify_x509_chain(&chain, "a.b.loopback.local", &store, now_unix).unwrap_err(),
+            Tls13Error::InvalidCertificate("hostname mismatch")
+        );
+        assert_eq!(
+            verify_x509_chain(&chain, "127.0.0.2", &store, now_unix).unwrap_err(),
+            Tls13Error::InvalidCertificate("hostname mismatch")
+        );
+        // Expired and not-yet-valid rejected
+        let past = days_from_civil(2024, 1, 1) * 86_400;
+        let future = days_from_civil(2035, 1, 1) * 86_400;
+        assert_eq!(
+            verify_x509_chain(&chain, "localhost", &store, past).unwrap_err(),
+            Tls13Error::InvalidCertificate("certificate not yet valid")
+        );
+        assert_eq!(
+            verify_x509_chain(&chain, "localhost", &store, future).unwrap_err(),
+            Tls13Error::InvalidCertificate("certificate expired")
+        );
+
+        // Missing CA BasicConstraints on intermediate rejected
+        let bad_inter = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "AnotherLayer Test Intermediate CA",
+                issuer_cn: "AnotherLayer Test Root CA",
+                not_before,
+                not_after,
+                is_generalized_time: false,
+                san_dns: &[],
+                san_ips: &[],
+                include_san: false,
+                is_ca: Some((false, None)),
+            },
+            &inter_spki,
+            &root_signer,
+        );
+        assert_eq!(
+            verify_x509_chain(
+                &[leaf_cert.clone(), bad_inter],
+                "localhost",
+                &store,
+                now_unix
+            )
+            .unwrap_err(),
+            Tls13Error::InvalidCertificate("CA BasicConstraints missing")
+        );
+
+        // Tampered certificate signature rejected
+        let mut tampered_leaf = leaf_cert.clone();
+        let last = tampered_leaf.len() - 1;
+        tampered_leaf[last] ^= 0x01;
+        assert_eq!(
+            verify_x509_chain(&[tampered_leaf, inter_cert], "localhost", &store, now_unix)
+                .unwrap_err(),
+            Tls13Error::InvalidCertificate("certificate chain signature invalid")
+        );
+
+        // CN fallback works when SAN extension is absent (DNS only, never IP)
+        let cn_only_leaf = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "cn-only.local",
+                issuer_cn: "AnotherLayer Test Root CA",
+                not_before,
+                not_after,
+                is_generalized_time: false,
+                san_dns: &[],
+                san_ips: &[],
+                include_san: false,
+                is_ca: Some((false, None)),
+            },
+            &leaf_spki,
+            &root_signer,
+        );
+        assert!(verify_x509_chain(
+            std::slice::from_ref(&cn_only_leaf),
+            "cn-only.local",
+            &store,
+            now_unix
+        )
+        .is_ok());
+        assert_eq!(
+            verify_x509_chain(&[cn_only_leaf], "127.0.0.1", &store, now_unix).unwrap_err(),
+            Tls13Error::InvalidCertificate("hostname mismatch")
+        );
+
+        // RSA-PKCS1-SHA256 & RSA-PSS-SHA256 CA -> leaf verification
+        let rsa_ca = RsaKey::generate(1024).expect("RSA-1024 CA");
+        let rsa_ca_spki = build_rsa_spki(&rsa_ca);
+        let rsa_pkcs1_signer = CertSigner::RsaPkcs1Sha256(&rsa_ca);
+        let rsa_pss_signer = CertSigner::RsaPssSha256(&rsa_ca);
+        let rsa_root = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "RSA Root CA",
+                issuer_cn: "RSA Root CA",
+                not_before,
+                not_after,
+                is_generalized_time: false,
+                san_dns: &[],
+                san_ips: &[],
+                include_san: false,
+                is_ca: Some((true, None)),
+            },
+            &rsa_ca_spki,
+            &rsa_pkcs1_signer,
+        );
+        let rsa_store = Tls13TrustStore::with_root_der(&rsa_root).unwrap();
+        let rsa_leaf_pkcs1 = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "rsa-pkcs1.local",
+                issuer_cn: "RSA Root CA",
+                not_before,
+                not_after,
+                is_generalized_time: false,
+                san_dns: &["rsa-pkcs1.local"],
+                san_ips: &[],
+                include_san: true,
+                is_ca: None,
+            },
+            &leaf_spki,
+            &rsa_pkcs1_signer,
+        );
+        let rsa_leaf_pss = build_signed_x509_v3_cert(
+            &CertBuildOptions {
+                subject_cn: "rsa-pss.local",
+                issuer_cn: "RSA Root CA",
+                not_before,
+                not_after,
+                is_generalized_time: false,
+                san_dns: &["rsa-pss.local"],
+                san_ips: &[],
+                include_san: true,
+                is_ca: None,
+            },
+            &leaf_spki,
+            &rsa_pss_signer,
+        );
+        assert!(
+            verify_x509_chain(&[rsa_leaf_pkcs1], "rsa-pkcs1.local", &rsa_store, now_unix).is_ok()
+        );
+        assert!(verify_x509_chain(&[rsa_leaf_pss], "rsa-pss.local", &rsa_store, now_unix).is_ok());
+    }
+
+    #[test]
+    fn tls13_client_enforces_x509_trust_store_by_default() {
+        let chain = test_support::TestCaAndLeaf::new("verified.local", &[], 0x51);
+        let server_cfg = || {
+            test_support::LoopbackTlsServer::new(
+                chain.leaf_priv,
+                chain.leaf_cert.clone(),
+                vec![chain.root_cert.clone()],
+            )
+        };
+
+        // Default config has empty trust store -> rejects untrusted peer cert!
+        {
+            let mut client = Tls13Client::new(Tls13ClientConfig::new("verified.local"));
+            let mut server = server_cfg();
+            let ch = client.build_client_hello().unwrap();
+            let (sh_flight, _) = server.process_client_bytes(&ch);
+            assert_eq!(
+                client.process_incoming_bytes(&sh_flight).unwrap_err(),
+                Tls13Error::InvalidCertificate("untrusted root certificate")
+            );
+        }
+
+        // Wrong hostname rejected even with trusted root!
+        {
+            let mut cfg = Tls13ClientConfig::new("wrong-host.local");
+            cfg.trust_store = chain.trust_store.clone();
+            let mut client = Tls13Client::new(cfg);
+            let mut server = server_cfg();
+            let ch = client.build_client_hello().unwrap();
+            let (sh_flight, _) = server.process_client_bytes(&ch);
+            assert_eq!(
+                client.process_incoming_bytes(&sh_flight).unwrap_err(),
+                Tls13Error::InvalidCertificate("hostname mismatch")
+            );
+        }
+
+        // Matching hostname + trusted root completes handshake cleanly!
+        {
+            let mut cfg = Tls13ClientConfig::new("verified.local");
+            cfg.trust_store = chain.trust_store.clone();
+            let mut client = Tls13Client::new(cfg);
+            let mut server = server_cfg();
+            let ch = client.build_client_hello().unwrap();
+            let (sh_flight, _) = server.process_client_bytes(&ch);
+            let out = client.process_incoming_bytes(&sh_flight).unwrap();
+            assert!(out.handshake_completed);
+            assert_eq!(client.state(), Tls13ClientState::Connected);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::win64_os_ext::bcrypt::bcrypt_asym::{
+        ecdsa_p256_sign_hash, p256_public_from_private,
+    };
+    use std::net::IpAddr;
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(content.len() + 5);
+        out.push(tag);
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_int_be(val: &[u8]) -> Vec<u8> {
+        let trimmed = val
+            .iter()
+            .position(|&b| b != 0)
+            .map_or(&val[val.len() - 1..], |idx| &val[idx..]);
+        let mut content = Vec::with_capacity(trimmed.len() + 1);
+        if (trimmed[0] & 0x80) != 0 {
+            content.push(0x00);
+        }
+        content.extend_from_slice(trimmed);
+        der_tlv(0x02, &content)
+    }
+
+    fn encode_der_ecdsa_sig(rs: &[u8; 64]) -> Vec<u8> {
+        let mut body = der_int_be(&rs[..32]);
+        body.extend_from_slice(&der_int_be(&rs[32..64]));
+        der_tlv(0x30, &body)
+    }
+
+    pub(crate) fn generate_test_p256_key(seed_byte: u8) -> ([u8; 32], [u8; 32], [u8; 32]) {
+        let mut priv_d = [seed_byte; 32];
+        priv_d[0] = 0x13;
+        priv_d[31] = 0x45;
+        let (x, y) = p256_public_from_private(&priv_d).expect("valid P-256 test scalar");
+        (priv_d, x, y)
+    }
+
+    fn build_p256_spki(x: &[u8; 32], y: &[u8; 32]) -> Vec<u8> {
+        let mut alg_body = der_tlv(0x06, OID_EC_PUBLIC_KEY);
+        alg_body.extend_from_slice(&der_tlv(0x06, OID_SECP256R1));
+        let alg_id = der_tlv(0x30, &alg_body);
+        let mut bit_body = Vec::with_capacity(66);
+        bit_body.push(0x00);
+        bit_body.push(0x04);
+        bit_body.extend_from_slice(x);
+        bit_body.extend_from_slice(y);
+        let mut spki = alg_id;
+        spki.extend_from_slice(&der_tlv(0x03, &bit_body));
+        der_tlv(0x30, &spki)
+    }
+
+    fn build_cn_name(cn: &str) -> Vec<u8> {
+        let mut atv = der_tlv(0x06, OID_COMMON_NAME);
+        atv.extend_from_slice(&der_tlv(0x0C, cn.as_bytes()));
+        let rdn = der_tlv(0x31, &der_tlv(0x30, &atv));
+        der_tlv(0x30, &rdn)
+    }
+
+    pub(crate) enum CertSigner<'a> {
+        P256([u8; 32]),
+        RsaPkcs1Sha256(&'a RsaKey),
+        RsaPssSha256(&'a RsaKey),
+    }
+
+    pub(crate) struct CertBuildOptions<'a> {
+        pub subject_cn: &'a str,
+        pub issuer_cn: &'a str,
+        pub not_before: &'a [u8],
+        pub not_after: &'a [u8],
+        pub is_generalized_time: bool,
+        pub san_dns: &'a [&'a str],
+        pub san_ips: &'a [IpAddr],
+        pub include_san: bool,
+        pub is_ca: Option<(bool, Option<u32>)>,
+    }
+
+    pub(crate) fn build_signed_x509_v3_cert(
+        opts: &CertBuildOptions<'_>,
+        spki_der: &[u8],
+        signer: &CertSigner<'_>,
+    ) -> Vec<u8> {
+        let sig_alg_id = match signer {
+            CertSigner::P256(_) => der_tlv(0x30, &der_tlv(0x06, OID_ECDSA_WITH_SHA256)),
+            CertSigner::RsaPkcs1Sha256(_) => {
+                let mut body = der_tlv(0x06, OID_SHA256_WITH_RSA);
+                body.extend_from_slice(&[0x05, 0x00]);
+                der_tlv(0x30, &body)
+            }
+            CertSigner::RsaPssSha256(_) => {
+                let hash_alg = der_tlv(0x30, &der_tlv(0x06, OID_SHA256));
+                let mut params = der_tlv(0xA0, &hash_alg);
+                params.extend_from_slice(&der_tlv(0xA2, &der_tlv(0x02, &[32])));
+                let mut body = der_tlv(0x06, OID_RSASSA_PSS);
+                body.extend_from_slice(&der_tlv(0x30, &params));
+                der_tlv(0x30, &body)
+            }
+        };
+
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[2]));
+        let serial = der_tlv(0x02, &[1]);
+        let issuer = build_cn_name(opts.issuer_cn);
+        let time_tag = if opts.is_generalized_time { 0x18 } else { 0x17 };
+        let mut validity_body = der_tlv(time_tag, opts.not_before);
+        validity_body.extend_from_slice(&der_tlv(time_tag, opts.not_after));
+        let validity = der_tlv(0x30, &validity_body);
+        let subject = build_cn_name(opts.subject_cn);
+
+        let mut exts_body = Vec::new();
+        if let Some((ca, path_len)) = opts.is_ca {
+            let mut bc_seq = Vec::new();
+            if ca {
+                bc_seq.extend_from_slice(&der_tlv(0x01, &[0xFF]));
+            }
+            if let Some(pl) = path_len {
+                bc_seq.extend_from_slice(&der_int_be(&pl.to_be_bytes()));
+            }
+            let bc_val = der_tlv(0x30, &bc_seq);
+            let mut ext = der_tlv(0x06, OID_BASIC_CONSTRAINTS);
+            ext.extend_from_slice(&der_tlv(0x01, &[0xFF])); // critical
+            ext.extend_from_slice(&der_tlv(0x04, &bc_val));
+            exts_body.extend_from_slice(&der_tlv(0x30, &ext));
+        }
+        if opts.include_san {
+            let mut san_seq = Vec::new();
+            for dns in opts.san_dns {
+                san_seq.extend_from_slice(&der_tlv(0x82, dns.as_bytes()));
+            }
+            for ip in opts.san_ips {
+                match ip {
+                    IpAddr::V4(v4) => san_seq.extend_from_slice(&der_tlv(0x87, &v4.octets())),
+                    IpAddr::V6(v6) => san_seq.extend_from_slice(&der_tlv(0x87, &v6.octets())),
+                }
+            }
+            let san_val = der_tlv(0x30, &san_seq);
+            let mut ext = der_tlv(0x06, OID_SUBJECT_ALT_NAME);
+            ext.extend_from_slice(&der_tlv(0x04, &san_val));
+            exts_body.extend_from_slice(&der_tlv(0x30, &ext));
+        }
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&version);
+        tbs_body.extend_from_slice(&serial);
+        tbs_body.extend_from_slice(&sig_alg_id);
+        tbs_body.extend_from_slice(&issuer);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&subject);
+        tbs_body.extend_from_slice(spki_der);
+        if !exts_body.is_empty() {
+            tbs_body.extend_from_slice(&der_tlv(0xA3, &der_tlv(0x30, &exts_body)));
+        }
+        let tbs = der_tlv(0x30, &tbs_body);
+
+        let raw_sig = match signer {
+            CertSigner::P256(priv_d) => {
+                let digest = HashAlg::Sha256.digest(&tbs);
+                let rs = ecdsa_p256_sign_hash(priv_d, &digest).expect("ECDSA cert sign");
+                encode_der_ecdsa_sig(&rs)
+            }
+            CertSigner::RsaPkcs1Sha256(rsa) => {
+                let digest = HashAlg::Sha256.digest(&tbs);
+                rsa.sign_pkcs1(Some(HashAlg::Sha256), &digest)
+                    .expect("RSA PKCS1 cert sign")
+            }
+            CertSigner::RsaPssSha256(rsa) => {
+                let digest = HashAlg::Sha256.digest(&tbs);
+                rsa.sign_pss(HashAlg::Sha256, &digest, HashAlg::Sha256.digest_len())
+                    .expect("RSA PSS cert sign")
+            }
+        };
+
+        let mut sig_bit = Vec::with_capacity(1 + raw_sig.len());
+        sig_bit.push(0x00);
+        sig_bit.extend_from_slice(&raw_sig);
+
+        let mut cert_body = tbs;
+        cert_body.extend_from_slice(&sig_alg_id);
+        cert_body.extend_from_slice(&der_tlv(0x03, &sig_bit));
+        der_tlv(0x30, &cert_body)
+    }
+
+    pub(crate) struct TestCaAndLeaf {
+        pub root_cert: Vec<u8>,
+        pub leaf_cert: Vec<u8>,
+        pub leaf_priv: [u8; 32],
+        pub trust_store: Tls13TrustStore,
+    }
+
+    impl TestCaAndLeaf {
+        pub(crate) fn new(dns_name: &str, ips: &[IpAddr], seed: u8) -> Self {
+            let (ca_d, ca_x, ca_y) = generate_test_p256_key(seed);
+            let ca_spki = build_p256_spki(&ca_x, &ca_y);
+            let ca_signer = CertSigner::P256(ca_d);
+            let root_cert = build_signed_x509_v3_cert(
+                &CertBuildOptions {
+                    subject_cn: "AnotherLayer Loopback Root CA",
+                    issuer_cn: "AnotherLayer Loopback Root CA",
+                    not_before: b"200101000000Z",
+                    not_after: b"400101000000Z",
+                    is_generalized_time: false,
+                    san_dns: &[],
+                    san_ips: &[],
+                    include_san: false,
+                    is_ca: Some((true, None)),
+                },
+                &ca_spki,
+                &ca_signer,
+            );
+
+            let (leaf_d, leaf_x, leaf_y) = generate_test_p256_key(seed.wrapping_add(17));
+            let leaf_spki = build_p256_spki(&leaf_x, &leaf_y);
+            let dns_slice = if dns_name.is_empty() {
+                vec![]
+            } else {
+                vec![dns_name]
+            };
+            let leaf_cert = build_signed_x509_v3_cert(
+                &CertBuildOptions {
+                    subject_cn: if dns_name.is_empty() {
+                        "loopback"
+                    } else {
+                        dns_name
+                    },
+                    issuer_cn: "AnotherLayer Loopback Root CA",
+                    not_before: b"200101000000Z",
+                    not_after: b"400101000000Z",
+                    is_generalized_time: false,
+                    san_dns: &dns_slice,
+                    san_ips: ips,
+                    include_san: true,
+                    is_ca: Some((false, None)),
+                },
+                &leaf_spki,
+                &ca_signer,
+            );
+            let trust_store = Tls13TrustStore::with_root_der(&root_cert).expect("valid root cert");
+            Self {
+                root_cert,
+                leaf_cert,
+                leaf_priv: leaf_d,
+                trust_store,
+            }
+        }
+    }
+
+    pub(crate) struct LoopbackTlsServer {
+        leaf_priv: [u8; 32],
+        cert_chain: Vec<Vec<u8>>,
+        transcript: TranscriptHash,
+        framer: RecordFramer,
+        server_hs_cipher: Option<RecordCipher>,
+        client_hs_cipher: Option<RecordCipher>,
+        server_app_cipher: Option<RecordCipher>,
+        client_app_cipher: Option<RecordCipher>,
+        client_hs_secret: Vec<u8>,
+        pub(crate) connected: bool,
+        pub(crate) close_notify_received: bool,
+    }
+
+    impl LoopbackTlsServer {
+        pub(crate) fn new(
+            leaf_priv: [u8; 32],
+            leaf_cert: Vec<u8>,
+            extra_certs: Vec<Vec<u8>>,
+        ) -> Self {
+            let mut cert_chain = vec![leaf_cert];
+            cert_chain.extend(extra_certs);
+            Self {
+                leaf_priv,
+                cert_chain,
+                transcript: TranscriptHash::new(),
+                framer: RecordFramer::new(),
+                server_hs_cipher: None,
+                client_hs_cipher: None,
+                server_app_cipher: None,
+                client_app_cipher: None,
+                client_hs_secret: Vec::new(),
+                connected: false,
+                close_notify_received: false,
+            }
+        }
+
+        pub(crate) fn process_client_bytes(&mut self, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            let mut out = Vec::new();
+            let mut app = Vec::new();
+            self.framer.push_bytes(data).unwrap();
+            while let Some((ct, raw)) = self.framer.next_record().unwrap() {
+                if self.server_hs_cipher.is_none() {
+                    assert_eq!(ct, ContentType::Handshake);
+                    let hs = &raw[TLS_RECORD_HEADER_LEN..];
+                    assert_eq!(hs[0], HandshakeType::ClientHello as u8);
+                    let mut r = WireReader::new(&hs[4..]);
+                    let _ver = r.read_u16().unwrap();
+                    let _rand = r.read_bytes(32).unwrap();
+                    let sid = r.read_vec_u8().unwrap().to_vec();
+                    let _cs = r.read_vec_u16().unwrap();
+                    let _comp = r.read_vec_u8().unwrap();
+                    let ext_bytes = r.read_vec_u16().unwrap();
+                    let mut er = WireReader::new(ext_bytes);
+                    let mut client_x25519 = None;
+                    while er.remaining() > 0 {
+                        let et = er.read_u16().unwrap();
+                        let ev = er.read_vec_u16().unwrap();
+                        if et == ext_type::KEY_SHARE {
+                            let mut kr = WireReader::new(ev);
+                            let list = kr.read_vec_u16().unwrap();
+                            let mut lr = WireReader::new(list);
+                            while lr.remaining() > 0 {
+                                let g = lr.read_u16().unwrap();
+                                let kd = lr.read_vec_u16().unwrap();
+                                if g == NamedGroup::X25519.wire_id() {
+                                    client_x25519 = Some(kd.to_vec());
+                                }
+                            }
+                        }
+                    }
+                    let suite = CipherSuite::TlsAes128GcmSha256;
+                    let alg = suite.hash_alg();
+                    self.transcript.lock_algorithm(alg);
+                    self.transcript.update(hs);
+
+                    let (srv_priv, srv_pub) = x25519_generate_keypair().unwrap();
+                    let mut peer = [0u8; 32];
+                    peer.copy_from_slice(&client_x25519.expect("client X25519 share"));
+                    let shared = x25519_diffie_hellman(&srv_priv, &peer).unwrap();
+
+                    let mut sh_body = Vec::new();
+                    write_u16(&mut sh_body, TLS_LEGACY_VERSION);
+                    sh_body.extend_from_slice(&[0x5Au8; 32]);
+                    write_vec_u8(&mut sh_body, &sid);
+                    write_u16(&mut sh_body, suite.wire_id());
+                    sh_body.push(0);
+                    let mut exts = Vec::new();
+                    write_u16(&mut exts, ext_type::SUPPORTED_VERSIONS);
+                    write_vec_u16(&mut exts, &TLS_13_VERSION.to_be_bytes());
+                    let mut ks_val = Vec::new();
+                    write_u16(&mut ks_val, NamedGroup::X25519.wire_id());
+                    write_vec_u16(&mut ks_val, &srv_pub);
+                    write_u16(&mut exts, ext_type::KEY_SHARE);
+                    write_vec_u16(&mut exts, &ks_val);
+                    write_vec_u16(&mut sh_body, &exts);
+                    let sh_msg = wrap_handshake(HandshakeType::ServerHello, &sh_body);
+                    self.transcript.update(&sh_msg);
+                    out.extend_from_slice(&frame_plaintext_record(
+                        ContentType::Handshake,
+                        TLS_LEGACY_VERSION,
+                        &sh_msg,
+                    ));
+
+                    let th = self.transcript.current_hash(alg);
+                    let mut ks = KeySchedule::new(suite);
+                    ks.advance_to_handshake(&shared).unwrap();
+                    let (c_hs, s_hs) = ks.handshake_traffic_secrets(&th).unwrap();
+                    let mut s_cipher = RecordCipher::from_traffic_secret(suite, s_hs).unwrap();
+                    let c_cipher = RecordCipher::from_traffic_secret(suite, c_hs.clone()).unwrap();
+
+                    // EncryptedExtensions
+                    let ee_msg = wrap_handshake(HandshakeType::EncryptedExtensions, &[0, 0]);
+                    self.transcript.update(&ee_msg);
+                    out.extend_from_slice(
+                        &s_cipher
+                            .encrypt_record(ContentType::Handshake, &ee_msg, 0)
+                            .unwrap(),
+                    );
+
+                    // Certificate list
+                    let mut entries = Vec::new();
+                    for cert_der in &self.cert_chain {
+                        entries.push(((cert_der.len() >> 16) & 0xFF) as u8);
+                        entries.push(((cert_der.len() >> 8) & 0xFF) as u8);
+                        entries.push((cert_der.len() & 0xFF) as u8);
+                        entries.extend_from_slice(cert_der);
+                        write_u16(&mut entries, 0);
+                    }
+                    let mut cert_body = vec![0u8];
+                    cert_body.push(((entries.len() >> 16) & 0xFF) as u8);
+                    cert_body.push(((entries.len() >> 8) & 0xFF) as u8);
+                    cert_body.push((entries.len() & 0xFF) as u8);
+                    cert_body.extend_from_slice(&entries);
+                    let cert_msg = wrap_handshake(HandshakeType::Certificate, &cert_body);
+                    self.transcript.update(&cert_msg);
+                    out.extend_from_slice(
+                        &s_cipher
+                            .encrypt_record(ContentType::Handshake, &cert_msg, 0)
+                            .unwrap(),
+                    );
+
+                    // CertificateVerify
+                    let th_cv = self.transcript.current_hash(alg);
+                    let cv_digest =
+                        HashAlg::Sha256.digest(&build_server_cert_verify_message(&th_cv));
+                    let rs = ecdsa_p256_sign_hash(&self.leaf_priv, &cv_digest).unwrap();
+                    let sig = encode_der_ecdsa_sig(&rs);
+                    let mut cv_body = Vec::new();
+                    write_u16(
+                        &mut cv_body,
+                        SignatureScheme::EcdsaSecp256r1Sha256.wire_id(),
+                    );
+                    write_vec_u16(&mut cv_body, &sig);
+                    let cv_msg = wrap_handshake(HandshakeType::CertificateVerify, &cv_body);
+                    self.transcript.update(&cv_msg);
+                    out.extend_from_slice(
+                        &s_cipher
+                            .encrypt_record(ContentType::Handshake, &cv_msg, 0)
+                            .unwrap(),
+                    );
+
+                    // Finished
+                    let th_sf = self.transcript.current_hash(alg);
+                    let s_fin_key = derive_finished_key(alg, &s_cipher.traffic_secret).unwrap();
+                    let s_vd = compute_finished_verify_data(alg, &s_fin_key, &th_sf);
+                    let sf_msg = wrap_handshake(HandshakeType::Finished, &s_vd);
+                    self.transcript.update(&sf_msg);
+                    out.extend_from_slice(
+                        &s_cipher
+                            .encrypt_record(ContentType::Handshake, &sf_msg, 0)
+                            .unwrap(),
+                    );
+
+                    let th_after = self.transcript.current_hash(alg);
+                    ks.advance_to_master().unwrap();
+                    let (c_ap, s_ap) = ks.application_traffic_secrets(&th_after).unwrap();
+                    self.server_hs_cipher = Some(s_cipher);
+                    self.client_hs_cipher = Some(c_cipher);
+                    self.server_app_cipher =
+                        Some(RecordCipher::from_traffic_secret(suite, s_ap).unwrap());
+                    self.client_app_cipher =
+                        Some(RecordCipher::from_traffic_secret(suite, c_ap).unwrap());
+                    self.client_hs_secret = c_hs;
+                } else if !self.connected {
+                    let c_hs = self.client_hs_cipher.as_mut().unwrap();
+                    let (inner_ct, payload) = c_hs.decrypt_record(&raw).unwrap();
+                    assert_eq!(inner_ct, ContentType::Handshake);
+                    assert_eq!(payload[0], HandshakeType::Finished as u8);
+                    let alg = CipherSuite::TlsAes128GcmSha256.hash_alg();
+                    let c_fin_key = derive_finished_key(alg, &self.client_hs_secret).unwrap();
+                    let th = self.transcript.current_hash(alg);
+                    let expected = compute_finished_verify_data(alg, &c_fin_key, &th);
+                    assert!(constant_time_eq(&payload[4..], &expected));
+                    self.connected = true;
+                } else {
+                    let c_ap = self.client_app_cipher.as_mut().unwrap();
+                    let (inner_ct, payload) = c_ap.decrypt_record(&raw).unwrap();
+                    match inner_ct {
+                        ContentType::ApplicationData => app.extend_from_slice(&payload),
+                        ContentType::Alert => self.close_notify_received = true,
+                        ContentType::Handshake if payload[0] == HandshakeType::KeyUpdate as u8 => {
+                            c_ap.rekey().unwrap();
+                        }
+                        other => panic!("unexpected inner ct: {other:?}"),
+                    }
+                }
+            }
+            (out, app)
+        }
+
+        pub(crate) fn send_app_data(&mut self, data: &[u8]) -> Vec<u8> {
+            let s_ap = self.server_app_cipher.as_mut().unwrap();
+            let mut out = Vec::new();
+            for chunk in data.chunks(MAX_RECORD_PLAINTEXT_LEN) {
+                out.extend_from_slice(
+                    &s_ap
+                        .encrypt_record(ContentType::ApplicationData, chunk, 0)
+                        .unwrap(),
+                );
+            }
+            out
+        }
+
+        pub(crate) fn send_close_notify(&mut self) -> Vec<u8> {
+            self.server_app_cipher
+                .as_mut()
+                .unwrap()
+                .encrypt_record(
+                    ContentType::Alert,
+                    &[
+                        AlertLevel::Warning as u8,
+                        AlertDescription::CloseNotify.to_u8(),
+                    ],
+                    0,
+                )
+                .unwrap()
         }
     }
 }

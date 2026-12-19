@@ -12,6 +12,7 @@ use super::{
     default_os_ext, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
     ERROR_SUCCESS,
 };
+use crate::tls13::{Tls13Client, Tls13ClientConfig, Tls13ClientState, Tls13TrustStore};
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -68,6 +69,8 @@ pub const ERROR_WINHTTP_INCORRECT_HANDLE_STATE: u32 = 12019;
 pub const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
 /// WinHTTP error: requested HTTP header not found (`12150`).
 pub const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150;
+/// WinHTTP error: TLS handshake or certificate verification failed (`12175`).
+pub const ERROR_WINHTTP_SECURE_FAILURE: u32 = 12175;
 
 /// WinHTTP option: resolve timeout (`2`).
 pub const WINHTTP_OPTION_RESOLVE_TIMEOUT: u32 = 2;
@@ -338,6 +341,7 @@ impl HandleTable {
 #[derive(Debug)]
 pub struct WinHttpState {
     handles: Mutex<HandleTable>,
+    loopback_tls_policy: RwLock<Option<Tls13TrustStore>>,
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
     last_error_hook: RwLock<Option<fn(u32)>>,
     last_error_fallback: AtomicU32,
@@ -355,10 +359,35 @@ impl WinHttpState {
     pub fn new() -> Self {
         Self {
             handles: Mutex::new(HandleTable::default()),
+            loopback_tls_policy: RwLock::new(None),
             attached_recorder: RwLock::new(None),
             last_error_hook: RwLock::new(None),
             last_error_fallback: AtomicU32::new(ERROR_SUCCESS),
         }
+    }
+
+    /// Explicitly opts in to TLS 1.3 HTTPS requests strictly on loopback hosts
+    /// (`127.0.0.0/8`, `::1`, `localhost`), verified against `trust_store`.
+    pub fn enable_loopback_tls(&self, trust_store: Tls13TrustStore) {
+        *self
+            .loopback_tls_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trust_store);
+    }
+
+    /// Disables loopback TLS 1.3, restoring strict offline rejection of `WINHTTP_FLAG_SECURE`.
+    pub fn disable_loopback_tls(&self) {
+        *self
+            .loopback_tls_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn loopback_tls_trust_store(&self) -> Option<Tls13TrustStore> {
+        self.loopback_tls_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Attaches an optional [`FlightRecorder`] for Win64 ABI HLE telemetry.
@@ -379,6 +408,10 @@ impl WinHttpState {
 
     /// Detaches runtime-scoped [`FlightRecorder`] / `SetLastError` hooks and resets handles.
     pub fn detach_runtime_hooks(&self) {
+        *self
+            .loopback_tls_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .attached_recorder
             .write()
@@ -1303,7 +1336,13 @@ impl WinHttpState {
         };
 
         // Strict offline-loopback sandbox check before opening any socket.
-        if (req_flags & WINHTTP_FLAG_SECURE) != 0 || !is_loopback_host(&server_name) {
+        let is_secure = (req_flags & WINHTTP_FLAG_SECURE) != 0;
+        let tls_trust = if is_secure {
+            self.loopback_tls_trust_store()
+        } else {
+            None
+        };
+        if !is_loopback_host(&server_name) || (is_secure && tls_trust.is_none()) {
             return self.fail_with(
                 "WinHttpSendRequest",
                 ERROR_WINHTTP_CANNOT_CONNECT,
@@ -1334,14 +1373,28 @@ impl WinHttpState {
             );
         }
 
-        match perform_loopback_http_request(
-            &server_name,
-            server_port,
-            user_agent.as_deref(),
-            &req_snapshot,
-            send_headers.as_deref(),
-            &initial_body,
-        ) {
+        let res = if let Some(trust_store) = tls_trust {
+            perform_loopback_https_request(
+                &server_name,
+                server_port,
+                user_agent.as_deref(),
+                &req_snapshot,
+                send_headers.as_deref(),
+                &initial_body,
+                trust_store,
+            )
+        } else {
+            perform_loopback_http_request(
+                &server_name,
+                server_port,
+                user_agent.as_deref(),
+                &req_snapshot,
+                send_headers.as_deref(),
+                &initial_body,
+            )
+            .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))
+        };
+        match res {
             Ok(response) => {
                 let mut table = self
                     .handles
@@ -1353,14 +1406,18 @@ impl WinHttpState {
                 drop(table);
                 self.succeed_with(
                     "WinHttpSendRequest",
-                    format!("WinHttpSendRequest(0x{h_request:x}, loopback) -> TRUE"),
+                    format!(
+                        "WinHttpSendRequest(0x{h_request:x}, loopback, secure={is_secure}) -> TRUE"
+                    ),
                     1,
                 )
             }
-            Err(_) => self.fail_with(
+            Err((err_code, msg)) => self.fail_with(
                 "WinHttpSendRequest",
-                ERROR_WINHTTP_CANNOT_CONNECT,
-                format!("WinHttpSendRequest(0x{h_request:x}, loopback connect failed) -> ERROR_WINHTTP_CANNOT_CONNECT"),
+                err_code,
+                format!(
+                    "WinHttpSendRequest(0x{h_request:x}, loopback failed: {msg}) -> {err_code}"
+                ),
                 0,
             ),
         }
@@ -1525,22 +1582,44 @@ impl WinHttpState {
         };
 
         let (server_name, server_port, user_agent, req_snap, send_headers, body) = pending_write;
-        if !is_loopback_host(&server_name) {
+        let is_secure = (req_snap.flags & WINHTTP_FLAG_SECURE) != 0;
+        let tls_trust = if is_secure {
+            self.loopback_tls_trust_store()
+        } else {
+            None
+        };
+        if !is_loopback_host(&server_name) || (is_secure && tls_trust.is_none()) {
             return self.fail_with(
                 "WinHttpReceiveResponse",
                 ERROR_WINHTTP_CANNOT_CONNECT,
-                format!("WinHttpReceiveResponse(0x{h_request:x}) non-loopback rejected"),
+                format!(
+                    "WinHttpReceiveResponse(0x{h_request:x}) non-loopback or offline TLS rejected"
+                ),
                 0,
             );
         }
-        match perform_loopback_http_request(
-            &server_name,
-            server_port,
-            user_agent.as_deref(),
-            &req_snap,
-            send_headers.as_deref(),
-            &body,
-        ) {
+        let res = if let Some(trust_store) = tls_trust {
+            perform_loopback_https_request(
+                &server_name,
+                server_port,
+                user_agent.as_deref(),
+                &req_snap,
+                send_headers.as_deref(),
+                &body,
+                trust_store,
+            )
+        } else {
+            perform_loopback_http_request(
+                &server_name,
+                server_port,
+                user_agent.as_deref(),
+                &req_snap,
+                send_headers.as_deref(),
+                &body,
+            )
+            .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))
+        };
+        match res {
             Ok(response) => {
                 let mut table = self
                     .handles
@@ -1556,10 +1635,10 @@ impl WinHttpState {
                     1,
                 )
             }
-            Err(_) => self.fail_with(
+            Err((err_code, msg)) => self.fail_with(
                 "WinHttpReceiveResponse",
-                ERROR_WINHTTP_CANNOT_CONNECT,
-                format!("WinHttpReceiveResponse(0x{h_request:x}) loopback connect failed"),
+                err_code,
+                format!("WinHttpReceiveResponse(0x{h_request:x}) loopback failed: {msg}"),
                 0,
             ),
         }
@@ -2721,14 +2800,11 @@ fn resolve_loopback_addr(host: &str, port: u16) -> Option<SocketAddr> {
     }
 }
 
-fn perform_loopback_http_request(
+fn connect_loopback_stream(
     server_name: &str,
     server_port: u16,
-    user_agent: Option<&str>,
-    req: &RequestHandle,
-    send_headers: Option<&str>,
-    body: &[u8],
-) -> std::io::Result<HttpResponseData> {
+    timeouts: &WinHttpTimeouts,
+) -> std::io::Result<TcpStream> {
     let addr = resolve_loopback_addr(server_name, server_port)
         .or_else(|| {
             if server_name.eq_ignore_ascii_case("localhost") {
@@ -2742,8 +2818,8 @@ fn perform_loopback_http_request(
         })
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "non-loopback"))?;
 
-    let connect_timeout = Duration::from_millis(req.timeouts.connect_ms.clamp(100, 30_000) as u64);
-    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).or_else(|e| {
+    let connect_timeout = Duration::from_millis(timeouts.connect_ms.clamp(100, 30_000) as u64);
+    let stream = TcpStream::connect_timeout(&addr, connect_timeout).or_else(|e| {
         if server_name.eq_ignore_ascii_case("localhost") && addr.is_ipv4() {
             TcpStream::connect_timeout(
                 &SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), server_port),
@@ -2753,17 +2829,28 @@ fn perform_loopback_http_request(
             Err(e)
         }
     })?;
-    if req.timeouts.read_timeout_valid() {
+    if timeouts.read_timeout_valid() {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(
-            req.timeouts.receive_ms.clamp(100, 30_000) as u64,
+            timeouts.receive_ms.clamp(100, 30_000) as u64,
         )));
     }
-    if req.timeouts.write_timeout_valid() {
+    if timeouts.write_timeout_valid() {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(
-            req.timeouts.send_ms.clamp(100, 30_000) as u64,
+            timeouts.send_ms.clamp(100, 30_000) as u64,
         )));
     }
+    Ok(stream)
+}
 
+fn format_http11_request(
+    server_name: &str,
+    server_port: u16,
+    default_port: u16,
+    user_agent: Option<&str>,
+    req: &RequestHandle,
+    send_headers: Option<&str>,
+    body: &[u8],
+) -> Vec<u8> {
     let path = if req.object_name.is_empty() {
         "/"
     } else {
@@ -2771,7 +2858,7 @@ fn perform_loopback_http_request(
     };
     let host_header = if server_name.contains(':') && !server_name.starts_with('[') {
         format!("[{server_name}]:{server_port}")
-    } else if server_port == INTERNET_DEFAULT_HTTP_PORT {
+    } else if server_port == default_port {
         server_name.to_owned()
     } else {
         format!("{server_name}:{server_port}")
@@ -2813,10 +2900,10 @@ fn perform_loopback_http_request(
     }
     wire.extend_from_slice(b"\r\n");
     wire.extend_from_slice(body);
-    stream.write_all(&wire)?;
-    stream.flush()?;
+    wire
+}
 
-    let mut reader = BufReader::new(stream);
+fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResponseData> {
     let mut status_line = String::new();
     reader.read_line(&mut status_line)?;
     let trimmed_status = status_line.trim_end_matches(['\r', '\n']);
@@ -2856,7 +2943,7 @@ fn perform_loopback_http_request(
     }
 
     let resp_body = if is_chunked {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(reader)?
     } else if let Some(len) = content_length {
         let capped = len.min(64 * 1024 * 1024);
         let mut buf = vec![0u8; capped];
@@ -2879,6 +2966,136 @@ fn perform_loopback_http_request(
         body: resp_body,
         read_pos: 0,
     })
+}
+
+fn perform_loopback_http_request(
+    server_name: &str,
+    server_port: u16,
+    user_agent: Option<&str>,
+    req: &RequestHandle,
+    send_headers: Option<&str>,
+    body: &[u8],
+) -> std::io::Result<HttpResponseData> {
+    let mut stream = connect_loopback_stream(server_name, server_port, &req.timeouts)?;
+    let wire = format_http11_request(
+        server_name,
+        server_port,
+        INTERNET_DEFAULT_HTTP_PORT,
+        user_agent,
+        req,
+        send_headers,
+        body,
+    );
+    stream.write_all(&wire)?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    parse_http11_response(&mut reader)
+}
+
+fn perform_loopback_https_request(
+    server_name: &str,
+    server_port: u16,
+    user_agent: Option<&str>,
+    req: &RequestHandle,
+    send_headers: Option<&str>,
+    body: &[u8],
+    trust_store: Tls13TrustStore,
+) -> Result<HttpResponseData, (u32, String)> {
+    let mut stream = connect_loopback_stream(server_name, server_port, &req.timeouts)
+        .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))?;
+
+    let mut tls_cfg = Tls13ClientConfig::new(server_name);
+    tls_cfg.trust_store = trust_store;
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut tls = Tls13Client::new(tls_cfg);
+
+    let ch = tls
+        .build_client_hello()
+        .map_err(|e| (ERROR_WINHTTP_SECURE_FAILURE, format!("{e:?}")))?;
+    stream
+        .write_all(&ch)
+        .and_then(|()| stream.flush())
+        .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))?;
+
+    let mut io_buf = [0u8; 8192];
+    while tls.state() != Tls13ClientState::Connected {
+        let n = stream
+            .read(&mut io_buf)
+            .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))?;
+        if n == 0 {
+            return Err((
+                ERROR_WINHTTP_SECURE_FAILURE,
+                "peer closed during TLS 1.3 handshake".to_owned(),
+            ));
+        }
+        let out = tls
+            .process_incoming_bytes(&io_buf[..n])
+            .map_err(|e| (ERROR_WINHTTP_SECURE_FAILURE, format!("{e:?}")))?;
+        if !out.outbound_records.is_empty() {
+            stream
+                .write_all(&out.outbound_records)
+                .and_then(|()| stream.flush())
+                .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))?;
+        }
+    }
+
+    let wire = format_http11_request(
+        server_name,
+        server_port,
+        INTERNET_DEFAULT_HTTPS_PORT,
+        user_agent,
+        req,
+        send_headers,
+        body,
+    );
+    let enc_req = tls
+        .encrypt_app_data(&wire)
+        .map_err(|e| (ERROR_WINHTTP_SECURE_FAILURE, format!("{e:?}")))?;
+    stream
+        .write_all(&enc_req)
+        .and_then(|()| stream.flush())
+        .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))?;
+
+    let mut plaintext = Vec::new();
+    const MAX_RESP_BYTES: usize = 64 * 1024 * 1024;
+    loop {
+        let n = stream
+            .read(&mut io_buf)
+            .map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        let out = tls
+            .process_incoming_bytes(&io_buf[..n])
+            .map_err(|e| (ERROR_WINHTTP_SECURE_FAILURE, format!("{e:?}")))?;
+        if !out.outbound_records.is_empty() {
+            let _ = stream
+                .write_all(&out.outbound_records)
+                .and_then(|()| stream.flush());
+        }
+        if !out.app_data.is_empty() {
+            if plaintext.len().saturating_add(out.app_data.len()) > MAX_RESP_BYTES {
+                return Err((
+                    ERROR_WINHTTP_CANNOT_CONNECT,
+                    "response exceeded size cap".to_owned(),
+                ));
+            }
+            plaintext.extend_from_slice(&out.app_data);
+        }
+        if out.close_notify_received {
+            break;
+        }
+    }
+
+    if tls.state() == Tls13ClientState::Connected {
+        if let Ok(cn) = tls.build_close_notify() {
+            let _ = stream.write_all(&cn).and_then(|()| stream.flush());
+        }
+    }
+
+    let mut cursor = std::io::Cursor::new(plaintext);
+    parse_http11_response(&mut cursor).map_err(|e| (ERROR_WINHTTP_CANNOT_CONNECT, e.to_string()))
 }
 
 fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
@@ -4209,5 +4426,214 @@ mod tests {
         );
         let built = String::from_utf16_lossy(&url_out[..url_len as usize]);
         assert_eq!(built, "http://localhost:8080/api/test?a=1");
+    }
+
+    #[test]
+    fn live_loopback_https_tls13_get_and_rejects_untrusted_or_offline_default() {
+        use crate::tls13::test_support::{LoopbackTlsServer, TestCaAndLeaf};
+        use std::net::TcpListener;
+
+        let chain = TestCaAndLeaf::new("localhost", &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0x67);
+        let state = WinHttpState::new();
+        let agent = utf16_z("AnotherLayer-TLS13-Test/1.0");
+        let host = utf16_z("127.0.0.1");
+        let verb = utf16_z("GET");
+        let path = utf16_z("/secure/hello");
+
+        let session = unsafe {
+            state.open(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        assert_ne!(session, 0);
+
+        // 1. Default offline state MUST reject WINHTTP_FLAG_SECURE with ERROR_WINHTTP_CANNOT_CONNECT.
+        let conn_off = unsafe { state.connect(session, host.as_ptr(), 443, 0) };
+        let req_off = unsafe {
+            state.open_request(
+                conn_off,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request(req_off, ptr::null(), 0, ptr::null(), 0, 0, 0) },
+            0
+        );
+        assert_eq!(state.last_error(), ERROR_WINHTTP_CANNOT_CONNECT);
+        assert_eq!(state.close_handle(req_off), 1);
+        assert_eq!(state.close_handle(conn_off), 1);
+
+        // 2. Spin up real in-process TcpListener TLS 1.3 loopback server (accepts 2 connections:
+        //    first with empty trust store -> ERROR_WINHTTP_SECURE_FAILURE; second trusted -> 200 OK).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS loopback");
+        let port = listener.local_addr().unwrap().port();
+        let leaf_priv = chain.leaf_priv;
+        let leaf_cert = chain.leaf_cert.clone();
+        let root_cert = chain.root_cert.clone();
+        let server_thread = std::thread::spawn(move || {
+            for conn_idx in 0..2 {
+                let (mut sock, _) = listener.accept().expect("accept TLS loopback");
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut srv =
+                    LoopbackTlsServer::new(leaf_priv, leaf_cert.clone(), vec![root_cert.clone()]);
+                let mut buf = [0u8; 8192];
+                let mut req_bytes = Vec::new();
+                loop {
+                    let n = match sock.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    let (out, app) = srv.process_client_bytes(&buf[..n]);
+                    if !out.is_empty() {
+                        let _ = sock.write_all(&out).and_then(|()| sock.flush());
+                    }
+                    if conn_idx == 0 && !srv.connected {
+                        // First client drops after rejecting untrusted root cert.
+                        continue;
+                    }
+                    if !app.is_empty() {
+                        req_bytes.extend_from_slice(&app);
+                        if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let body = b"hello-over-tls13-loopback";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let mut full = resp.into_bytes();
+                            full.extend_from_slice(body);
+                            let enc = srv.send_app_data(&full);
+                            let cn = srv.send_close_notify();
+                            sock.write_all(&enc).unwrap();
+                            sock.write_all(&cn).unwrap();
+                            sock.flush().unwrap();
+                            break;
+                        }
+                    }
+                }
+                if conn_idx == 1 {
+                    let req_str = String::from_utf8_lossy(&req_bytes);
+                    assert!(req_str.starts_with("GET /secure/hello HTTP/1.1\r\n"));
+                }
+            }
+        });
+
+        let conn = unsafe { state.connect(session, host.as_ptr(), port, 0) };
+
+        // 2a. Opt in with EMPTY trust store -> strictly rejects cert with ERROR_WINHTTP_SECURE_FAILURE.
+        state.enable_loopback_tls(Tls13TrustStore::empty());
+        let req_bad = unsafe {
+            state.open_request(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request(req_bad, ptr::null(), 0, ptr::null(), 0, 0, 0) },
+            0
+        );
+        assert_eq!(state.last_error(), ERROR_WINHTTP_SECURE_FAILURE);
+        assert_eq!(state.close_handle(req_bad), 1);
+
+        // 2b. External host still rejected even when loopback TLS is enabled.
+        let ext_host = utf16_z("example.invalid");
+        let conn_ext = unsafe { state.connect(session, ext_host.as_ptr(), 443, 0) };
+        let req_ext = unsafe {
+            state.open_request(
+                conn_ext,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request(req_ext, ptr::null(), 0, ptr::null(), 0, 0, 0) },
+            0
+        );
+        assert_eq!(state.last_error(), ERROR_WINHTTP_CANNOT_CONNECT);
+        assert_eq!(state.close_handle(req_ext), 1);
+        assert_eq!(state.close_handle(conn_ext), 1);
+
+        // 2c. Trusted root store + matching IPv4 SAN completes real HTTPS/1.1 over TLS 1.3 round-trip.
+        state.enable_loopback_tls(chain.trust_store);
+        let req = unsafe {
+            state.open_request(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request(req, ptr::null(), 0, ptr::null(), 0, 0, 0) },
+            1
+        );
+        assert_eq!(state.receive_response(req, ptr::null_mut()), 1);
+
+        let mut status_code = 0u32;
+        let mut status_len = size_of::<u32>() as u32;
+        assert_eq!(
+            unsafe {
+                state.query_headers(
+                    req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&mut status_code as *mut u32).cast(),
+                    &mut status_len,
+                    ptr::null_mut(),
+                )
+            },
+            1
+        );
+        assert_eq!(status_code, 200);
+
+        let mut body = Vec::new();
+        let mut chunk = [0u8; 64];
+        loop {
+            let mut read = 0u32;
+            assert_eq!(
+                unsafe {
+                    state.read_data(
+                        req,
+                        chunk.as_mut_ptr().cast(),
+                        chunk.len() as u32,
+                        &mut read,
+                    )
+                },
+                1
+            );
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read as usize]);
+        }
+        assert_eq!(body, b"hello-over-tls13-loopback");
+
+        assert_eq!(state.close_handle(req), 1);
+        assert_eq!(state.close_handle(conn), 1);
+        assert_eq!(state.close_handle(session), 1);
+        assert_eq!(state.open_handle_count(), 0);
+        state.disable_loopback_tls();
+        server_thread.join().unwrap();
     }
 }

@@ -16,6 +16,7 @@ use crate::bcrypt_crypt32::{
     CertPublicKeyInfo, CryptAlgorithmIdentifier, CryptBitBlob, CryptoApiBlob, ParsedX509Cert,
     WinFileTime,
 };
+use crate::tls13::{verify_x509_chain, Tls13Error, Tls13TrustStore};
 use crate::win64_os_ext::bcrypt::fill_os_csprng;
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -991,6 +992,40 @@ impl Crypt32ExtState {
             i64::from(ERROR_SUCCESS),
         );
         0
+    }
+
+    /// Verifies a DER X.509 certificate chain (`[leaf, intermediates...]`) for `server_name`
+    /// using the shared pure-Rust TLS 1.3 verifier (validity dates, SAN/CN RFC 6125 matching,
+    /// `BasicConstraints`, and ECDSA-P256 / RSA-PKCS1 / RSA-PSS chain signatures).
+    pub fn verify_x509_chain_for_host(
+        &self,
+        chain_ders: &[Vec<u8>],
+        server_name: &str,
+        trust_store: &Tls13TrustStore,
+        now_unix: i64,
+    ) -> Result<(), Tls13Error> {
+        match verify_x509_chain(chain_ders, server_name, trust_store, now_unix) {
+            Ok(_) => {
+                self.set_last_error(ERROR_SUCCESS);
+                self.record_call(
+                    "verify_x509_chain_for_host",
+                    HleCallDisposition::Handled,
+                    format!("verify_x509_chain_for_host({server_name:?}) -> OK"),
+                    0,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                self.set_last_error(CERT_E_UNTRUSTEDROOT);
+                self.record_call(
+                    "verify_x509_chain_for_host",
+                    HleCallDisposition::Handled,
+                    format!("verify_x509_chain_for_host({server_name:?}) -> {err:?}"),
+                    i64::from(CERT_E_UNTRUSTEDROOT),
+                );
+                Err(err)
+            }
+        }
     }
 
     /// `crypt32.dll!CertVerifyCertificateChainPolicy` (strictly offline).
@@ -3815,5 +3850,45 @@ mod tests {
             assert_eq!(thread_last_error(), CRYPT_E_NOT_FOUND);
             assert_eq!(close_store(store, 0), 1);
         }
+    }
+
+    #[test]
+    fn crypt32_verify_x509_chain_for_host_reuses_tls13_verifier() {
+        use crate::tls13::current_unix_timestamp;
+        use crate::tls13::test_support::TestCaAndLeaf;
+
+        let state = Crypt32ExtState::new();
+        let chain = TestCaAndLeaf::new("crypt32.local", &[], 0x73);
+        let now = current_unix_timestamp();
+
+        assert!(state
+            .verify_x509_chain_for_host(
+                std::slice::from_ref(&chain.leaf_cert),
+                "crypt32.local",
+                &chain.trust_store,
+                now,
+            )
+            .is_ok());
+        assert_eq!(state.last_error(), ERROR_SUCCESS);
+
+        assert!(state
+            .verify_x509_chain_for_host(
+                std::slice::from_ref(&chain.leaf_cert),
+                "wrong.local",
+                &chain.trust_store,
+                now,
+            )
+            .is_err());
+        assert_eq!(state.last_error(), CERT_E_UNTRUSTEDROOT);
+
+        assert!(state
+            .verify_x509_chain_for_host(
+                &[chain.leaf_cert],
+                "crypt32.local",
+                &Tls13TrustStore::empty(),
+                now,
+            )
+            .is_err());
+        assert_eq!(state.last_error(), CERT_E_UNTRUSTEDROOT);
     }
 }
