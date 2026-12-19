@@ -1,0 +1,179 @@
+{
+  "entry": 279,
+  "milestone": "M14",
+  "title": "Heavy 4K performance engineering across al-rhi and al-shader",
+  "branch": "entry279-m14-heavy-4k-rhi-shader-perf",
+  "base_commit": "9455789",
+  "reference_benchmark": {
+    "source_trace": "progress/traces/entry242_m15_rtx4060ti_build4_verification.json",
+    "workload": "LayerBench v0.4.1 Heavy 4K (3840x2160, RT full, 32 point lights, SSAO, SSR, Volumetric Fog, TAA, Bloom)",
+    "native_d3d12_fps": 68.816,
+    "native_d3d12_gpu_ms": 13.7492,
+    "anotherlayer_fps_before": 56.4154,
+    "anotherlayer_gpu_ms_before": 16.8085,
+    "delta_gpu_ms_before": 3.0593,
+    "hardware_gpu_benchmarks_run": false,
+    "verification_mode": "CPU-only plus live Mesa Lavapipe"
+  },
+  "layerbench_heavy_workload_audit": {
+    "source_read_only": "D:\\LayerBench\\crates\\layerbench\\src\\platform\\win64\\d3d12_v3.rs",
+    "hlsl_source_read_only": "D:\\LayerBench\\crates\\layerbench\\src\\scene.rs (SCENE_V3_HLSL_SOURCE, 11 SM 5.0 shaders)",
+    "pass_structure": [
+      "CopyBufferRegion for indirect draw arguments (INDIRECT_ARGUMENT <-> COPY_DEST)",
+      "Shadow pass (ExecuteIndirect, DEPTH_WRITE, ClearDsv -> LOAD_OP_CLEAR)",
+      "Main Sky + Scene HDR MRT pass (scene_hdr + scene_gbuf + scene_depth, ExecuteIndirect, 32 point lights, SDF/primitive RT shadows & reflections, rotating streamed PBR textures)",
+      "PostFX pass (full-res SSAO 8 taps, SSR 18 steps + 2 binary-search refinements, Volumetric Fog 24 steps)",
+      "TAA ping-pong pass (full-res 3x3 neighborhood clamp)",
+      "Bloom extract + separable H/V Gaussian blur (half-res)",
+      "Final EASU + RCAS upscale + ACES tone map",
+      "ResolveQueryData timestamp readback at frame end"
+    ],
+    "key_findings": [
+      "PS_Scene_HDR and PS_PostFX dominated GPU shader work with 108/25 OpFNegate instructions feeding OpFAdd/OpFSub, 38/29 OpFDiv instructions including 10/15 repeated same-block denominator divides, 22 duplicate immutable OpLoad globals and 29 duplicate OpCompositeConstruct vectors across the 8-branch SampleStreamedTile if/else chain, and dead loop-carried OpPhi cycles inside PS_PostFX volumetric fog",
+      "al-rhi emitted EARLY_FRAGMENT_TESTS | LATE_FRAGMENT_TESTS on depth PIXEL_SHADER_RESOURCE barriers even without DEPTH_READ, and used VK_PIPELINE_STAGE_ALL_COMMANDS_BIT in timestamps ResolveQueryData, Direct global RW fallback barriers, and RT AS build post-barriers",
+      "al-rhi record_commands allocated fresh TranslatedBarrierBatch, PrePassHoist (8 Vecs), and 2 HashSets on every barrier run and render pass start, and performed Arc::clone on empty storage_image_kinds on every draw call"
+    ]
+  },
+  "al_shader_optimizations": {
+    "file": "crates/al-shader/src/spv_opt.rs",
+    "passes_added": [
+      "Mark-and-sweep live-value DCE replacing refcount-only DCE to eliminate dead OpPhi cycles and their feeding chains",
+      "IEEE-754 exact OpFAdd(a, OpFNegate(b)) -> OpFSub(a, b), OpFAdd(OpFNegate(a), b) -> OpFSub(b, a), and OpFSub(a, OpFNegate(b)) -> OpFAdd(a, b)",
+      "Bit-exact finite normal power-of-two constant OpFDiv -> OpFMul reciprocal fold",
+      "Same-block repeated-denominator scalar f32 OpFDiv reciprocal sharing (1.0 / d reused across >=2 divides, matching Direct3D SM5 2-ULP div precision, skipping decorated/NoContraction results)",
+      "Lowest-common-dominator (LCD) hoisting for identical immutable OpLoad, OpCompositeConstruct, and OpAccessChain/OpInBoundsAccessChain across sibling branches"
+    ],
+    "real_layerbench_sm5_dxbc_metrics": {
+      "valid_spirv_all_11": true,
+      "total_words_before": 29333,
+      "total_words_after": 28489,
+      "total_words_delta": -844,
+      "total_words_delta_pct": -2.88,
+      "total_body_insts_before": 4775,
+      "total_body_insts_after": 4585,
+      "total_body_insts_delta": -190,
+      "total_body_insts_delta_pct": -3.98,
+      "per_shader": [
+        { "shader": "VS_Quad", "words_before": 243, "words_after": 243, "body_before": 14, "body_after": 14 },
+        { "shader": "PS_Sky_HDR", "words_before": 963, "words_after": 947, "body_before": 120, "body_after": 116 },
+        { "shader": "VS_Shadow_V3", "words_before": 1214, "words_after": 1214, "body_before": 179, "body_after": 179 },
+        { "shader": "VS_Scene_V3", "words_before": 1786, "words_after": 1786, "body_before": 271, "body_after": 271 },
+        {
+          "shader": "PS_Scene_HDR",
+          "words_before": 13257,
+          "words_after": 12608,
+          "body_before": 2413,
+          "body_after": 2269,
+          "fdiv_before": 38,
+          "fdiv_after": 28,
+          "fneg_before": 108,
+          "fneg_after": 34,
+          "load_before": 66,
+          "load_after": 43,
+          "composite_construct_before": 45,
+          "composite_construct_after": 17,
+          "phi_before": 133,
+          "phi_after": 117,
+          "bitcast_before": 158,
+          "bitcast_after": 151
+        },
+        {
+          "shader": "PS_PostFX",
+          "words_before": 5326,
+          "words_after": 5204,
+          "body_before": 909,
+          "body_after": 881,
+          "fdiv_before": 29,
+          "fdiv_after": 14,
+          "fneg_before": 25,
+          "fneg_after": 5,
+          "load_before": 36,
+          "load_after": 30,
+          "phi_before": 22,
+          "phi_after": 20,
+          "bitcast_before": 96,
+          "bitcast_after": 94
+        },
+        { "shader": "PS_TAA", "words_before": 1528, "words_after": 1516, "body_before": 202, "body_after": 199 },
+        { "shader": "PS_BloomExtract", "words_before": 591, "words_after": 583, "body_before": 59, "body_after": 57 },
+        { "shader": "PS_BloomBlur", "words_before": 1369, "words_after": 1369, "body_before": 171, "body_after": 171 },
+        {
+          "shader": "PS_UpscaleEasuRcas",
+          "words_before": 2781,
+          "words_after": 2744,
+          "body_before": 420,
+          "body_after": 411,
+          "fdiv_before": 13,
+          "fdiv_after": 11,
+          "load_before": 10,
+          "load_after": 9
+        },
+        { "shader": "PS_HudOverlay", "words_before": 275, "words_after": 275, "body_before": 17, "body_after": 17 }
+      ]
+    }
+  },
+  "al_rhi_optimizations": {
+    "files": [
+      "crates/al-rhi/src/enhanced_barriers.rs",
+      "crates/al-rhi/src/d3d12_vk_exec/barriers.rs",
+      "crates/al-rhi/src/d3d12_vk_exec/timestamps.rs",
+      "crates/al-rhi/src/d3d12_vk_exec/rt.rs",
+      "crates/al-rhi/src/d3d12_vk_exec/submit.rs"
+    ],
+    "barriers_narrowed": [
+      "d3d12_legacy_state_stage_access2: removed unnecessary EARLY_FRAGMENT_TESTS | LATE_FRAGMENT_TESTS stage bits on depth PIXEL_SHADER_RESOURCE (0x80); DEPTH_READ (0x20) retains them",
+      "direct_global_rw_stage_mask: replaced VK_PIPELINE_STAGE_ALL_COMMANDS_BIT on Direct global RW fallback barrier with explicit pipeline stage bits",
+      "timestamps.rs ResolveQueryData: replaced VK_PIPELINE_STAGE_ALL_COMMANDS_BIT with explicit TRANSFER | DRAW_INDIRECT | VERTEX_SHADER | FRAGMENT_SHADER | COMPUTE_SHADER | HOST (plus CONDITIONAL_RENDERING when supported) and explicit access bits including VK_ACCESS_HOST_READ_BIT",
+      "rt.rs BuildRaytracingAs: replaced VK_PIPELINE_STAGE_ALL_COMMANDS_BIT with ACCELERATION_STRUCTURE_BUILD | VERTEX_SHADER | FRAGMENT_SHADER | COMPUTE_SHADER (plus RAY_TRACING_SHADER when enabled)"
+    ],
+    "render_pass_load_store_audit": {
+      "shadow_map": "ClearDsv consumed as VK_ATTACHMENT_LOAD_OP_CLEAR; STORE_OP_STORE required for main and fog sampling",
+      "scene_depth": "ClearDsv consumed as VK_ATTACHMENT_LOAD_OP_CLEAR; STORE_OP_STORE required for PostFX SSAO/SSR/fog",
+      "scene_hdr_and_scene_gbuf": "No D3D12 ClearRtv issued before sky fullscreen triangle; kept LOAD_OP_LOAD conservatively because CPU cannot prove arbitrary vertex shader fullscreen coverage without risk of corrupting partial draws"
+    },
+    "allocations_removed_per_batch": [
+      "Added TranslatedBarrierBatch::clear() and PrePassHoist::clear() and reused barrier_batch_scratch, pre_pass_hoist_scratch, hoist_rt_ids_scratch, and hoist_touched_ids_scratch across record_commands (eliminating 13 heap container allocations per barrier run and render pass start)",
+      "Skipped Arc::clone on layout.storage_image_kinds on every draw call when the map is empty"
+    ],
+    "cpu_microbenchmark_barrier_and_hoist_reuse": {
+      "frames": 20000,
+      "passes_per_frame": 7,
+      "fresh_alloc_ms": 43.181,
+      "reused_scratch_ms": 11.755,
+      "speedup_x": 3.67,
+      "per_frame_fresh_alloc_us": 2.16,
+      "per_frame_reused_scratch_us": 0.59
+    }
+  },
+  "verification": {
+    "new_unit_tests_added": [
+      "al-shader: spv_opt::tests::fadd_fsub_fnegate_and_pow2_fdiv_fold_cleanly",
+      "al-shader: spv_opt::tests::shared_block_fdiv_reciprocals_reuses_single_rcp",
+      "al-shader: spv_opt::tests::hoist_invariant_ops_to_lcd_deduplicates_sibling_loads_and_constructs",
+      "al-shader: spv_opt::tests::mark_and_sweep_dce_eliminates_dead_phi_cycle",
+      "al-rhi: d3d12_vk_exec::barriers::tests::depth_psr_state_does_not_stall_depth_test_stages",
+      "al-rhi: d3d12_vk_exec::barriers::tests::direct_global_rw_stage_mask_excludes_all_commands_and_all_graphics"
+    ],
+    "wsl_linux": {
+      "clippy_all_targets_deny_warnings": "PASS",
+      "al_shader_unit_tests": 214,
+      "al_shader_fuzz_tests": 7,
+      "al_rhi_unit_tests": 284,
+      "al_gpu_probe_tests": 18,
+      "d3d12_vk_bindless_sync_stress_tests": 3,
+      "frame_arena_zero_alloc_tests": 1,
+      "rhi_cpu_fuzz_hardening_tests": 4,
+      "rhi_fuzz_hardening_tests": 3,
+      "sm5_dxil_lavapipe_e2e_tests": 10,
+      "sm66_dxil_bindless_wave_gpu_tests": 3,
+      "failed": 0
+    },
+    "windows_gnu": {
+      "fmt_check": "PASS",
+      "clippy_all_targets_deny_warnings": "PASS",
+      "al_shader_unit_tests": 214,
+      "al_shader_fuzz_tests": 7,
+      "failed": 0
+    }
+  }
+}

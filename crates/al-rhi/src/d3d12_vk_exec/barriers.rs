@@ -6,7 +6,7 @@ use super::ffi::{
     VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
     VK_ACCESS_UNIFORM_READ_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+    VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 };
 use super::memory::GpuImageRes;
 use super::types::{D3d12ExecEnhancedBarrier, D3d12ExecQueueKind};
@@ -189,12 +189,9 @@ pub(super) fn d3d12_legacy_state_stage_access2(
     }
     if (state & 0x0000_0080) != 0 {
         // PIXEL_SHADER_RESOURCE
+        let _ = is_depth;
         if queue_kind == D3d12ExecQueueKind::Direct {
             stage |= VkPipelineStageFlags2::FRAGMENT_SHADER_BIT;
-            if is_depth {
-                stage |= VkPipelineStageFlags2::EARLY_FRAGMENT_TESTS_BIT
-                    | VkPipelineStageFlags2::LATE_FRAGMENT_TESTS_BIT;
-            }
         } else if queue_kind == D3d12ExecQueueKind::Compute {
             stage |= VkPipelineStageFlags2::COMPUTE_SHADER_BIT;
         }
@@ -481,6 +478,20 @@ fn fixup_enhanced_image_barrier(
     }
 }
 
+#[inline]
+#[must_use]
+pub(super) const fn direct_global_rw_stage_mask() -> VkFlags {
+    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+        | crate::vulkan::VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
+        | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+        | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+        | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+        | VK_PIPELINE_STAGE_TRANSFER_BIT
+}
+
 impl D3d12VkExecutor {
     pub(super) fn resolve_queue_family(&self, kind: D3d12ExecQueueKind) -> u32 {
         match kind {
@@ -584,7 +595,7 @@ impl D3d12VkExecutor {
                     | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
             ),
             D3d12ExecQueueKind::Direct => (
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                direct_global_rw_stage_mask(),
                 VK_ACCESS_MEMORY_WRITE_BIT
                     | VK_ACCESS_SHADER_WRITE_BIT
                     | VK_ACCESS_TRANSFER_WRITE_BIT
@@ -1454,5 +1465,56 @@ mod tests {
         );
         assert_eq!(ib.old_layout.0, VK_IMAGE_LAYOUT_UNDEFINED);
         assert_eq!(ib.src_access_mask, VkAccessFlags2::NONE);
+    }
+
+    #[test]
+    fn depth_psr_state_does_not_stall_depth_test_stages() {
+        let caps = Sync2DeviceCaps {
+            ray_tracing: true,
+            transform_feedback: false,
+            fragment_shading_rate: false,
+            conditional_rendering: true,
+            video_decode: false,
+            video_encode: false,
+        };
+        let (psr_stage, psr_access) = d3d12_legacy_state_stage_access2(
+            0x0000_0080, // PIXEL_SHADER_RESOURCE
+            D3d12ExecQueueKind::Direct,
+            false,
+            true,
+            caps,
+        );
+        assert_eq!(psr_stage, VkPipelineStageFlags2::FRAGMENT_SHADER_BIT);
+        assert_eq!(psr_access, VkAccessFlags2::SHADER_READ_BIT);
+
+        let (dr_stage, dr_access) = d3d12_legacy_state_stage_access2(
+            0x0000_0020, // DEPTH_READ
+            D3d12ExecQueueKind::Direct,
+            false,
+            true,
+            caps,
+        );
+        assert!(dr_stage.contains(VkPipelineStageFlags2::EARLY_FRAGMENT_TESTS_BIT));
+        assert!(dr_stage.contains(VkPipelineStageFlags2::LATE_FRAGMENT_TESTS_BIT));
+        assert_eq!(dr_access, VkAccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    }
+
+    #[test]
+    fn direct_global_rw_stage_mask_excludes_all_commands_and_all_graphics() {
+        const VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT_VAL: u32 = 0x0000_8000;
+        let mask = direct_global_rw_stage_mask();
+        assert_eq!(
+            mask & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT_VAL),
+            0
+        );
+        assert_ne!(mask & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+        assert_ne!(mask & VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
     }
 }

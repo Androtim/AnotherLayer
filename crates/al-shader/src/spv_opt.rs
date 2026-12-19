@@ -1948,6 +1948,12 @@ impl ModuleTables {
             .is_some_and(|t| matches!(t.op, OP_TYPE_INT | OP_TYPE_FLOAT) && t.width_or_count == 32)
     }
 
+    fn is_32bit_float_scalar(&self, ty: u32) -> bool {
+        self.types
+            .get(&ty)
+            .is_some_and(|t| t.op == OP_TYPE_FLOAT && t.width_or_count == 32)
+    }
+
     fn get_or_create_const_32(&mut self, m: &mut SpvModule, ty: u32, bits: u32) -> u32 {
         if let Some(&id) = self.const_lookup.get(&(ty, bits)) {
             return id;
@@ -2003,6 +2009,8 @@ impl ModuleTables {
 struct CfgInfo {
     succs: Vec<Vec<usize>>,
     rpo_order: Vec<usize>,
+    rpo_num: Vec<usize>,
+    idom: Vec<usize>,
     dom_children: Vec<Vec<usize>>,
     dom_frontier: Vec<Vec<usize>>,
 }
@@ -2119,9 +2127,54 @@ impl CfgInfo {
         Self {
             succs,
             rpo_order,
+            rpo_num,
+            idom,
             dom_children,
             dom_frontier,
         }
+    }
+
+    fn dominates(&self, a: usize, mut b: usize) -> bool {
+        if a >= self.idom.len() || b >= self.idom.len() {
+            return false;
+        }
+        if self.rpo_num[a] == usize::MAX || self.rpo_num[b] == usize::MAX {
+            return false;
+        }
+        while b != a {
+            let next = self.idom[b];
+            if next == usize::MAX || next == b {
+                return false;
+            }
+            b = next;
+        }
+        true
+    }
+
+    fn dom_lca(&self, mut a: usize, mut b: usize) -> Option<usize> {
+        if a >= self.idom.len() || b >= self.idom.len() {
+            return None;
+        }
+        if self.rpo_num[a] == usize::MAX || self.rpo_num[b] == usize::MAX {
+            return None;
+        }
+        while a != b {
+            while self.rpo_num[a] > self.rpo_num[b] {
+                let next = self.idom[a];
+                if next == usize::MAX || next == a {
+                    return None;
+                }
+                a = next;
+            }
+            while self.rpo_num[b] > self.rpo_num[a] {
+                let next = self.idom[b];
+                if next == usize::MAX || next == b {
+                    return None;
+                }
+                b = next;
+            }
+        }
+        Some(a)
     }
 }
 
@@ -3616,6 +3669,47 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                         replaced_with = Some(b);
                     }
                 }
+                OP_F_ADD if inst.ops.len() == 4 => {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    if let Some(DefPattern::FNegate(nb)) = defs.get(&b) {
+                        let nb = resolve(*nb, remap);
+                        inst = SpvInst::new(OP_F_SUB, vec![res_ty, res_id, a, nb]);
+                        *changed = true;
+                    } else if let Some(DefPattern::FNegate(na)) = defs.get(&a) {
+                        let na = resolve(*na, remap);
+                        inst = SpvInst::new(OP_F_SUB, vec![res_ty, res_id, b, na]);
+                        *changed = true;
+                    }
+                }
+                OP_F_SUB if inst.ops.len() == 4 => {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    if let Some(DefPattern::FNegate(nb)) = defs.get(&b) {
+                        let nb = resolve(*nb, remap);
+                        inst = SpvInst::new(OP_F_ADD, vec![res_ty, res_id, a, nb]);
+                        *changed = true;
+                    }
+                }
+                OP_F_DIV if inst.ops.len() == 4 => {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    // Bit-exact fold for finite normal power-of-two f32 constant divisors.
+                    if tbl.is_32bit_float_scalar(res_ty) {
+                        if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&b) {
+                            let exp = (bits >> 23) & 0xFF;
+                            let mant = bits & 0x007F_FFFF;
+                            if mant == 0 && (2..=253).contains(&exp) {
+                                let sign = bits & 0x8000_0000;
+                                let inv_exp = 254 - exp;
+                                let inv_bits = sign | (inv_exp << 23);
+                                let inv_c = tbl.get_or_create_const_32(m, res_ty, inv_bits);
+                                inst = SpvInst::new(OP_F_MUL, vec![res_ty, res_id, a, inv_c]);
+                                *changed = true;
+                            }
+                        }
+                    }
+                }
                 OP_I_ADD
                 | OP_I_SUB
                 | OP_I_MUL
@@ -3839,70 +3933,343 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
     changed
 }
 
-fn dce_function(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
+/// Shares `1.0 / d` across repeated scalar f32 `OpFDiv(x, d)` instructions within the same
+/// basic block (matching Direct3D SM5 2-ULP div precision while avoiding duplicate IEEE divides).
+fn share_block_fdiv_reciprocals(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize) -> bool {
     let mut changed = false;
-    loop {
-        let f = &mut m.functions[f_idx];
-        let uses = count_uses_in_function(f);
-        let mut any_removed = false;
+    let one_bits = 1.0f32.to_bits();
 
-        // Track ptr storage classes to allow removing dead immutable OpLoads (and StorageBuffer
-        // loads when shader has no writes).
-        let cfg = CfgInfo::compute(&f.blocks);
-        let mut ptr_sc: HashMap<u32, u32> = tbl.global_var_sc.clone();
-        for &bi in &cfg.rpo_order {
-            let b = &f.blocks[bi];
-            for inst in &b.insts {
-                if matches!(
-                    inst.op,
-                    OP_ACCESS_CHAIN
-                        | OP_IN_BOUNDS_ACCESS_CHAIN
-                        | OP_PTR_ACCESS_CHAIN
-                        | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
-                ) && inst.ops.len() >= 3
+    for bi in 0..m.functions[f_idx].blocks.len() {
+        let mut denom_counts: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut existing_rcp: HashMap<(u32, u32), u32> = HashMap::new();
+        for inst in &m.functions[f_idx].blocks[bi].insts {
+            if inst.op == OP_F_DIV && inst.ops.len() == 4 {
+                let res_ty = inst.ops[0];
+                let res_id = inst.ops[1];
+                let num = inst.ops[2];
+                let denom = inst.ops[3];
+                if tbl.is_32bit_float_scalar(res_ty)
+                    && !tbl.consts.contains_key(&denom)
+                    && !tbl.decorated_ids.any_dec.contains(&res_id)
                 {
-                    if let Some(&sc) = ptr_sc.get(&inst.ops[2]) {
-                        ptr_sc.insert(inst.ops[1], sc);
+                    let is_one = matches!(
+                        tbl.consts.get(&num),
+                        Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits
+                    );
+                    if is_one {
+                        existing_rcp.entry((res_ty, denom)).or_insert(res_id);
+                    } else {
+                        *denom_counts.entry((res_ty, denom)).or_default() += 1;
                     }
                 }
             }
         }
+        denom_counts.retain(|k, c| *c >= 2 || existing_rcp.contains_key(k));
+        if denom_counts.is_empty() {
+            continue;
+        }
 
-        for b in &mut f.blocks {
-            let before_p = b.phis.len();
-            b.phis
-                .retain(|phi| uses.get(&phi.ops[1]).copied().unwrap_or(0) > 0);
-            if b.phis.len() != before_p {
-                any_removed = true;
-            }
-            let before_i = b.insts.len();
-            b.insts.retain(|inst| {
-                let Some(rid) = inst.result_id() else {
-                    return true;
-                };
-                if uses.get(&rid).copied().unwrap_or(0) > 0 {
-                    return true;
+        let old_insts = std::mem::take(&mut m.functions[f_idx].blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + denom_counts.len());
+        let mut rcp_ids: HashMap<(u32, u32), u32> = existing_rcp;
+        for inst in old_insts {
+            if inst.op == OP_F_DIV && inst.ops.len() == 4 {
+                let res_ty = inst.ops[0];
+                let res_id = inst.ops[1];
+                let num = inst.ops[2];
+                let denom = inst.ops[3];
+                let key = (res_ty, denom);
+                let is_one = matches!(
+                    tbl.consts.get(&num),
+                    Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits
+                );
+                if denom_counts.contains_key(&key)
+                    && !is_one
+                    && !tbl.decorated_ids.any_dec.contains(&res_id)
+                {
+                    let rcp_id = if let Some(&existing) = rcp_ids.get(&key) {
+                        existing
+                    } else {
+                        let one_c = tbl.get_or_create_const_32(m, res_ty, one_bits);
+                        let rid = m.alloc();
+                        tbl.id_types.insert(rid, res_ty);
+                        new_insts.push(SpvInst::new(OP_F_DIV, vec![res_ty, rid, one_c, denom]));
+                        rcp_ids.insert(key, rid);
+                        rid
+                    };
+                    new_insts.push(SpvInst::new(OP_F_MUL, vec![res_ty, res_id, num, rcp_id]));
+                    changed = true;
+                    continue;
                 }
-                if inst.op == OP_LOAD {
-                    if inst.ops.len() != 3 || tbl.has_coherent_or_volatile {
-                        return true;
-                    }
+            }
+            new_insts.push(inst);
+        }
+        m.functions[f_idx].blocks[bi].insts = new_insts;
+    }
+
+    changed
+}
+
+/// Hoists identical immutable `OpLoad`s, `OpCompositeConstruct`s, and `OpAccessChain`s
+/// that occur across multiple sibling blocks to their lowest common dominator (LCD).
+fn hoist_invariant_ops_to_lcd(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
+    let cfg = CfgInfo::compute(&m.functions[f_idx].blocks);
+    let mut ptr_sc: HashMap<u32, u32> = tbl.global_var_sc.clone();
+    let mut def_block: HashMap<u32, usize> = HashMap::new();
+    for &bi in &cfg.rpo_order {
+        let b = &m.functions[f_idx].blocks[bi];
+        for phi in &b.phis {
+            if let Some(rid) = phi.result_id() {
+                def_block.insert(rid, bi);
+            }
+        }
+        for v in &b.vars {
+            if let Some(rid) = v.result_id() {
+                def_block.insert(rid, bi);
+            }
+        }
+        for inst in &b.insts {
+            if matches!(
+                inst.op,
+                OP_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_ACCESS_CHAIN
+                    | OP_PTR_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+            ) && inst.ops.len() >= 3
+            {
+                if let Some(&sc) = ptr_sc.get(&inst.ops[2]) {
+                    ptr_sc.insert(inst.ops[1], sc);
+                }
+            }
+            if let Some(rid) = inst.result_id() {
+                def_block.insert(rid, bi);
+            }
+        }
+    }
+
+    type HoistKey = (u16, u32, Vec<u32>);
+    let mut groups: HashMap<HoistKey, Vec<(usize, usize, u32)>> = HashMap::new();
+
+    for &bi in &cfg.rpo_order {
+        for (ii, inst) in m.functions[f_idx].blocks[bi].insts.iter().enumerate() {
+            let Some(res_id) = inst.result_id() else {
+                continue;
+            };
+            if tbl.decorated_ids.non_uniform.contains(&res_id)
+                || tbl.decorated_ids.any_dec.contains(&res_id)
+            {
+                continue;
+            }
+            let eligible = match inst.op {
+                OP_LOAD if inst.ops.len() == 3 && !tbl.has_coherent_or_volatile => {
+                    let ptr = inst.ops[2];
+                    !tbl.decorated_ids.non_uniform.contains(&ptr)
+                        && match ptr_sc.get(&ptr).copied() {
+                            Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM) => true,
+                            Some(SC_STORAGE_BUFFER) if !tbl.has_ssbo_write => true,
+                            _ => false,
+                        }
+                }
+                OP_COMPOSITE_CONSTRUCT if inst.ops.len() >= 3 => true,
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if inst.ops.len() >= 3 => true,
+                _ => false,
+            };
+            if eligible {
+                let key = (inst.op, inst.ops[0], inst.ops[2..].to_vec());
+                groups.entry(key).or_default().push((bi, ii, res_id));
+            }
+        }
+    }
+
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut move_to_block: Vec<(usize, SpvInst)> = Vec::new();
+    let mut remove_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut moved_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut changed = false;
+
+    let mut sorted_groups: Vec<_> = groups.into_iter().collect();
+    sorted_groups.sort_by_key(|((op, _, _), _)| match *op {
+        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => 0u8,
+        OP_LOAD => 1u8,
+        OP_COMPOSITE_CONSTRUCT => 2u8,
+        _ => 3u8,
+    });
+
+    for ((_op, _ty, args), occs) in sorted_groups {
+        if occs.len() < 2 {
+            continue;
+        }
+        let first_b = occs[0].0;
+        if occs.iter().all(|&(bi, _, _)| bi == first_b) {
+            continue;
+        }
+        // Wait for next iteration if an operand itself is being moved/deduped in this pass.
+        if args.iter().any(|aid| moved_ids.contains(aid)) {
+            continue;
+        }
+        let mut lca_opt = Some(first_b);
+        for &(bi, _, _) in &occs[1..] {
+            lca_opt = lca_opt.and_then(|acc| cfg.dom_lca(acc, bi));
+        }
+        let Some(lca) = lca_opt else {
+            continue;
+        };
+        let args_dom = args.iter().all(|aid| match def_block.get(aid) {
+            None => true,
+            Some(&db) => cfg.dominates(db, lca),
+        });
+        if !args_dom {
+            continue;
+        }
+        if let Some(rep_idx) = occs.iter().position(|&(bi, _, _)| bi == lca) {
+            let (_rbi, _rii, rep_id) = occs[rep_idx];
+            for (k, &(bi, ii, rid)) in occs.iter().enumerate() {
+                if k == rep_idx || bi == lca {
+                    continue;
+                }
+                remap.insert(rid, rep_id);
+                remove_set.insert((bi, ii));
+                moved_ids.insert(rid);
+                changed = true;
+            }
+        } else {
+            let (s_bi, s_ii, rep_id) = occs[0];
+            let hoisted_inst = m.functions[f_idx].blocks[s_bi].insts[s_ii].clone();
+            move_to_block.push((lca, hoisted_inst));
+            remove_set.insert((s_bi, s_ii));
+            moved_ids.insert(rep_id);
+            def_block.insert(rep_id, lca);
+            for &(bi, ii, rid) in &occs[1..] {
+                remap.insert(rid, rep_id);
+                remove_set.insert((bi, ii));
+                moved_ids.insert(rid);
+            }
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return false;
+    }
+
+    for (bi, b) in m.functions[f_idx].blocks.iter_mut().enumerate() {
+        let mut new_insts = Vec::with_capacity(b.insts.len());
+        for (ii, inst) in b.insts.drain(..).enumerate() {
+            if !remove_set.contains(&(bi, ii)) {
+                new_insts.push(inst);
+            }
+        }
+        b.insts = new_insts;
+    }
+
+    for (lca, inst) in move_to_block {
+        m.functions[f_idx].blocks[lca].insts.push(inst);
+    }
+
+    replace_ids_in_function(&mut m.functions[f_idx], &remap);
+    true
+}
+
+fn dce_function(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
+    let f = &mut m.functions[f_idx];
+    let cfg = CfgInfo::compute(&f.blocks);
+    let mut ptr_sc: HashMap<u32, u32> = tbl.global_var_sc.clone();
+    for &bi in &cfg.rpo_order {
+        let b = &f.blocks[bi];
+        for inst in &b.insts {
+            if matches!(
+                inst.op,
+                OP_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_ACCESS_CHAIN
+                    | OP_PTR_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+            ) && inst.ops.len() >= 3
+            {
+                if let Some(&sc) = ptr_sc.get(&inst.ops[2]) {
+                    ptr_sc.insert(inst.ops[1], sc);
+                }
+            }
+        }
+    }
+
+    // Mark-and-sweep live-value DCE eliminates both unused values and dead OpPhi cycles.
+    let mut def_loc: HashMap<u32, (bool, usize, usize)> = HashMap::new();
+    let mut live: BTreeSet<u32> = BTreeSet::new();
+    let mut worklist: Vec<u32> = Vec::new();
+
+    let enqueue_uses = |inst: &SpvInst, live: &mut BTreeSet<u32>, worklist: &mut Vec<u32>| {
+        let _ = inst.visit_used_ids(|id| {
+            if live.insert(id) {
+                worklist.push(id);
+            }
+        });
+    };
+
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (pi, phi) in b.phis.iter().enumerate() {
+            def_loc.insert(phi.ops[1], (true, bi, pi));
+        }
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if let Some(rid) = inst.result_id() {
+                def_loc.insert(rid, (false, bi, ii));
+            }
+            let is_removable = if inst.result_id().is_none() {
+                false
+            } else if inst.op == OP_LOAD {
+                if inst.ops.len() != 3 || tbl.has_coherent_or_volatile {
+                    false
+                } else {
                     let sc = ptr_sc.get(&inst.ops[2]).copied();
-                    return !matches!(
+                    matches!(
                         sc,
                         Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM | SC_FUNCTION)
-                    ) && !(sc == Some(SC_STORAGE_BUFFER) && !tbl.has_ssbo_write);
+                    ) || (sc == Some(SC_STORAGE_BUFFER) && !tbl.has_ssbo_write)
                 }
-                !inst.is_pure_for_dce()
-            });
-            if b.insts.len() != before_i {
-                any_removed = true;
+            } else {
+                inst.is_pure_for_dce()
+            };
+            if !is_removable {
+                if let Some(rid) = inst.result_id() {
+                    live.insert(rid);
+                }
+                enqueue_uses(inst, &mut live, &mut worklist);
             }
         }
-        if !any_removed {
-            break;
+        if let Some(m_inst) = &b.merge {
+            enqueue_uses(m_inst, &mut live, &mut worklist);
         }
-        changed = true;
+        enqueue_uses(&b.term, &mut live, &mut worklist);
+    }
+
+    while let Some(id) = worklist.pop() {
+        let Some(&(is_phi, bi, idx)) = def_loc.get(&id) else {
+            continue;
+        };
+        let inst = if is_phi {
+            &f.blocks[bi].phis[idx]
+        } else {
+            &f.blocks[bi].insts[idx]
+        };
+        enqueue_uses(inst, &mut live, &mut worklist);
+    }
+
+    let mut changed = false;
+    for b in &mut f.blocks {
+        let before_p = b.phis.len();
+        b.phis.retain(|phi| live.contains(&phi.ops[1]));
+        if b.phis.len() != before_p {
+            changed = true;
+        }
+        let before_i = b.insts.len();
+        b.insts.retain(|inst| {
+            let Some(rid) = inst.result_id() else {
+                return true;
+            };
+            live.contains(&rid)
+        });
+        if b.insts.len() != before_i {
+            changed = true;
+        }
     }
     changed
 }
@@ -4172,8 +4539,11 @@ pub fn optimize_spirv(words: Vec<u32>) -> Result<Vec<u32>, AlError> {
         promote_function_vars_mem2reg(&mut module, &mut tbl, f_idx);
         for _ in 0..6 {
             let mut changed = false;
+            changed |= dce_function(&mut module, &tbl, f_idx);
             changed |= simplify_phis_and_typed_bitcasts(&mut module, &mut tbl, f_idx);
             changed |= peephole_and_gvn_pass(&mut module, &mut tbl, f_idx);
+            changed |= hoist_invariant_ops_to_lcd(&mut module, &tbl, f_idx);
+            changed |= share_block_fdiv_reciprocals(&mut module, &mut tbl, f_idx);
             changed |= dce_function(&mut module, &tbl, f_idx);
             prune_unreachable_blocks(&mut module.functions[f_idx]);
             if !changed {
@@ -4706,6 +5076,275 @@ mod tests {
         let rep = validate_spirv(&opt).expect("post-opt loop spirv must pass validator");
         assert_eq!(rep.loop_merge_count, 1);
         assert_eq!(count_opcode(&opt, OP_STORE), 1);
+        assert_eq!(count_opcode(&opt, OP_I_ADD), 1);
+    }
+
+    #[test]
+    fn fadd_fsub_fnegate_and_pow2_fdiv_fold_cleanly() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        let f_main = spv.alloc();
+        let v_in = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_in, v_out]);
+
+        let t_void = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_v3f = spv.alloc();
+        let t_fn = spv.alloc();
+        let t_in_ptr = spv.alloc();
+        let t_out_ptr = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_VECTOR, &[t_v3f, t_f32, 3]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[t_in_ptr, SC_INPUT, t_v3f]);
+        spv.push(OP_TYPE_POINTER, &[t_out_ptr, 3, t_f32]);
+
+        let c_f4 = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_f32, c_f4, 4.0f32.to_bits()]);
+        spv.push(OP_VARIABLE, &[t_in_ptr, v_in, SC_INPUT]);
+        spv.push(OP_VARIABLE, &[t_out_ptr, v_out, 3]);
+
+        let l_entry = spv.alloc();
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l_entry]);
+        let ld = spv.alloc();
+        spv.push(OP_LOAD, &[t_v3f, ld, v_in]);
+        let a = spv.alloc();
+        let b = spv.alloc();
+        let c = spv.alloc();
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, a, ld, 0]);
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, b, ld, 1]);
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, c, ld, 2]);
+        let neg_b = spv.alloc();
+        let neg_c = spv.alloc();
+        spv.push(OP_F_NEGATE, &[t_f32, neg_b, b]);
+        spv.push(OP_F_NEGATE, &[t_f32, neg_c, c]);
+        let r0 = spv.alloc();
+        let r1 = spv.alloc();
+        let r2 = spv.alloc();
+        spv.push(OP_F_ADD, &[t_f32, r0, a, neg_b]); // -> FSub(a, b)
+        spv.push(OP_F_SUB, &[t_f32, r1, r0, neg_c]); // -> FAdd(r0, c)
+        spv.push(OP_F_DIV, &[t_f32, r2, r1, c_f4]); // -> FMul(r1, 0.25)
+        spv.push(OP_STORE, &[v_out, r2]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt spirv must pass validator");
+        assert_eq!(count_opcode(&opt, OP_F_NEGATE), 0);
+        assert_eq!(count_opcode(&opt, OP_F_DIV), 0);
+        assert_eq!(count_opcode(&opt, OP_F_SUB), 1);
+        assert_eq!(count_opcode(&opt, OP_F_ADD), 1);
+        assert_eq!(count_opcode(&opt, OP_F_MUL), 1);
+    }
+
+    #[test]
+    fn shared_block_fdiv_reciprocals_reuses_single_rcp() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        let f_main = spv.alloc();
+        let v_in = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_in, v_out]);
+
+        let t_void = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_v4f = spv.alloc();
+        let t_fn = spv.alloc();
+        let t_in_ptr = spv.alloc();
+        let t_out_ptr = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_VECTOR, &[t_v4f, t_f32, 4]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[t_in_ptr, SC_INPUT, t_v4f]);
+        spv.push(OP_TYPE_POINTER, &[t_out_ptr, 3, t_v4f]);
+
+        spv.push(OP_VARIABLE, &[t_in_ptr, v_in, SC_INPUT]);
+        spv.push(OP_VARIABLE, &[t_out_ptr, v_out, 3]);
+
+        let l_entry = spv.alloc();
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l_entry]);
+        let ld = spv.alloc();
+        spv.push(OP_LOAD, &[t_v4f, ld, v_in]);
+        let x = spv.alloc();
+        let y = spv.alloc();
+        let z = spv.alloc();
+        let w = spv.alloc();
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, x, ld, 0]);
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, y, ld, 1]);
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, z, ld, 2]);
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, w, ld, 3]);
+        let dx = spv.alloc();
+        let dy = spv.alloc();
+        let dz = spv.alloc();
+        spv.push(OP_F_DIV, &[t_f32, dx, x, w]);
+        spv.push(OP_F_DIV, &[t_f32, dy, y, w]);
+        spv.push(OP_F_DIV, &[t_f32, dz, z, w]);
+        let res = spv.alloc();
+        spv.push(OP_COMPOSITE_CONSTRUCT, &[t_v4f, res, dx, dy, dz, w]);
+        spv.push(OP_STORE, &[v_out, res]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt spirv must pass validator");
+        assert_eq!(count_opcode(&opt, OP_F_DIV), 1);
+        assert_eq!(count_opcode(&opt, OP_F_MUL), 3);
+    }
+
+    #[test]
+    fn hoist_invariant_ops_to_lcd_deduplicates_sibling_loads_and_constructs() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        let f_main = spv.alloc();
+        let v_in = spv.alloc();
+        let v_u = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_in, v_out]);
+
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_v2f = spv.alloc();
+        let t_fn = spv.alloc();
+        let t_in_ptr = spv.alloc();
+        let t_u_ptr = spv.alloc();
+        let t_out_ptr = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_VECTOR, &[t_v2f, t_f32, 2]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[t_in_ptr, SC_INPUT, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_u_ptr, SC_UNIFORM_CONSTANT, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_out_ptr, 3, t_v2f]);
+
+        let c_0 = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_f32, c_0, 0.0f32.to_bits()]);
+        spv.push(OP_VARIABLE, &[t_in_ptr, v_in, SC_INPUT]);
+        spv.push(OP_VARIABLE, &[t_u_ptr, v_u, SC_UNIFORM_CONSTANT]);
+        spv.push(OP_VARIABLE, &[t_out_ptr, v_out, 3]);
+
+        let l_entry = spv.alloc();
+        let l_then = spv.alloc();
+        let l_else = spv.alloc();
+        let l_merge = spv.alloc();
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l_entry]);
+        let x = spv.alloc();
+        spv.push(OP_LOAD, &[t_f32, x, v_in]);
+        let cond = spv.alloc();
+        spv.push(OP_F_ORD_GREATER_THAN, &[t_bool, cond, x, c_0]);
+        spv.push(OP_SELECTION_MERGE, &[l_merge, 0]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[cond, l_then, l_else]);
+
+        spv.push(OP_LABEL, &[l_then]);
+        let u1 = spv.alloc();
+        spv.push(OP_LOAD, &[t_f32, u1, v_u]);
+        let vec1 = spv.alloc();
+        spv.push(OP_COMPOSITE_CONSTRUCT, &[t_v2f, vec1, x, u1]);
+        spv.push(OP_STORE, &[v_out, vec1]);
+        spv.push(OP_BRANCH, &[l_merge]);
+
+        spv.push(OP_LABEL, &[l_else]);
+        let u2 = spv.alloc();
+        spv.push(OP_LOAD, &[t_f32, u2, v_u]);
+        let vec2 = spv.alloc();
+        spv.push(OP_COMPOSITE_CONSTRUCT, &[t_v2f, vec2, x, u2]);
+        spv.push(OP_STORE, &[v_out, vec2]);
+        spv.push(OP_BRANCH, &[l_merge]);
+
+        spv.push(OP_LABEL, &[l_merge]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt spirv must pass validator");
+        // 1 input load + 1 hoisted uniform load; 1 hoisted composite construct.
+        assert_eq!(count_opcode(&opt, OP_LOAD), 2);
+        assert_eq!(count_opcode(&opt, OP_COMPOSITE_CONSTRUCT), 1);
+    }
+
+    #[test]
+    fn mark_and_sweep_dce_eliminates_dead_phi_cycle() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        let f_main = spv.alloc();
+        let v_out = spv.alloc();
+        spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_out]);
+
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_fn = spv.alloc();
+        let t_out_ptr = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[t_out_ptr, 3, t_u32]);
+
+        let c0 = spv.alloc();
+        let c1 = spv.alloc();
+        let c4 = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_u32, c0, 0]);
+        spv.push(OP_CONSTANT, &[t_u32, c1, 1]);
+        spv.push(OP_CONSTANT, &[t_u32, c4, 4]);
+        spv.push(OP_VARIABLE, &[t_out_ptr, v_out, 3]);
+
+        let l_entry = spv.alloc();
+        let l_hdr = spv.alloc();
+        let l_body = spv.alloc();
+        let l_cont = spv.alloc();
+        let l_merge = spv.alloc();
+        spv.push(OP_FUNCTION, &[t_void, f_main, 0, t_fn]);
+        spv.push(OP_LABEL, &[l_entry]);
+        spv.push(OP_BRANCH, &[l_hdr]);
+
+        spv.push(OP_LABEL, &[l_hdr]);
+        let i_phi = spv.alloc();
+        let i_next = spv.alloc();
+        let dead_phi = spv.alloc();
+        let dead_next = spv.alloc();
+        spv.push(OP_PHI, &[t_u32, i_phi, c0, l_entry, i_next, l_cont]);
+        spv.push(OP_PHI, &[t_u32, dead_phi, c0, l_entry, dead_next, l_cont]);
+        let cond = spv.alloc();
+        spv.push(OP_U_LESS_THAN, &[t_bool, cond, i_phi, c4]);
+        spv.push(OP_LOOP_MERGE, &[l_merge, l_cont, 0]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[cond, l_body, l_merge]);
+
+        spv.push(OP_LABEL, &[l_body]);
+        spv.push(OP_I_ADD, &[t_u32, i_next, i_phi, c1]);
+        spv.push(OP_I_ADD, &[t_u32, dead_next, dead_phi, c1]);
+        spv.push(OP_BRANCH, &[l_cont]);
+
+        spv.push(OP_LABEL, &[l_cont]);
+        spv.push(OP_BRANCH, &[l_hdr]);
+
+        spv.push(OP_LABEL, &[l_merge]);
+        spv.push(OP_STORE, &[v_out, i_phi]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+        let opt = optimize_spirv(words).expect("optimize_spirv should succeed");
+        validate_spirv(&opt).expect("post-opt spirv must pass validator");
+        assert_eq!(count_opcode(&opt, OP_PHI), 1);
         assert_eq!(count_opcode(&opt, OP_I_ADD), 1);
     }
 }

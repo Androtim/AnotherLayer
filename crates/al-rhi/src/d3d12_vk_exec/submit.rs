@@ -1202,6 +1202,10 @@ impl D3d12VkExecutor {
         let mut rt_infos_scratch: Vec<VkRenderingAttachmentInfo> = Vec::with_capacity(8);
         let mut stride_scratch: Vec<(u32, u32)> = Vec::with_capacity(8);
         let mut hoisted_barrier_cmds: HashSet<usize> = HashSet::new();
+        let mut barrier_batch_scratch = TranslatedBarrierBatch::default();
+        let mut pre_pass_hoist_scratch = PrePassHoist::default();
+        let mut hoist_rt_ids_scratch: HashSet<u64> = HashSet::with_capacity(8);
+        let mut hoist_touched_ids_scratch: HashSet<u64> = HashSet::with_capacity(32);
 
         let cur_qf = self.resolve_queue_family(queue_kind);
         let mut cmd_idx = 0usize;
@@ -1343,7 +1347,7 @@ impl D3d12VkExecutor {
                     } else {
                         None
                     };
-                    let mut barrier_batch = TranslatedBarrierBatch::default();
+                    barrier_batch_scratch.clear();
                     for b_cmd in &commands[cmd_idx..end_idx] {
                         if let D3d12ExecCommand::ResourceBarrier {
                             resource_id,
@@ -1352,7 +1356,7 @@ impl D3d12VkExecutor {
                         } = b_cmd
                         {
                             self.queue_legacy_barrier_into_batch(
-                                &mut barrier_batch,
+                                &mut barrier_batch_scratch,
                                 &mut pending_qfots,
                                 queue_kind,
                                 *resource_id,
@@ -1361,8 +1365,8 @@ impl D3d12VkExecutor {
                             );
                         }
                     }
-                    barrier_batch.coalesce();
-                    if !barrier_batch.is_empty() {
+                    barrier_batch_scratch.coalesce();
+                    if !barrier_batch_scratch.is_empty() {
                         if in_render_pass {
                             if let Some(prof) = self.profiler.as_mut() {
                                 prof.counters.render_pass_breaks_by_barrier += 1;
@@ -1385,7 +1389,7 @@ impl D3d12VkExecutor {
                         self.flush_barrier_batch(
                             vk_cmd,
                             queue_kind,
-                            &mut barrier_batch,
+                            &mut barrier_batch_scratch,
                             &mut vk_barriers,
                         );
                         if let Some(pr) = prof_rec.as_mut() {
@@ -3189,7 +3193,7 @@ impl D3d12VkExecutor {
                         } else {
                             None
                         };
-                        let hoisted = self.collect_pre_pass_hoist(
+                        self.collect_pre_pass_hoist_into(
                             commands,
                             cmd_idx,
                             &cur_rtvs,
@@ -3202,7 +3206,11 @@ impl D3d12VkExecutor {
                             &buf_hazards_scratch,
                             &pending_rtv_clears,
                             &pending_dsv_clears,
+                            &mut pre_pass_hoist_scratch,
+                            &mut hoist_rt_ids_scratch,
+                            &mut hoist_touched_ids_scratch,
                         );
+                        let hoisted = &pre_pass_hoist_scratch;
                         for &j in &hoisted.eb_cmds {
                             if let D3d12ExecCommand::EnhancedBarriers(b_list) = &commands[j] {
                                 let (eb_batch, vk_to_id) = self.prepare_enhanced_barriers(
@@ -3221,7 +3229,8 @@ impl D3d12VkExecutor {
                             }
                             hoisted_barrier_cmds.insert(j);
                         }
-                        let mut pass_batch = TranslatedBarrierBatch::default();
+                        barrier_batch_scratch.clear();
+                        let pass_batch = &mut barrier_batch_scratch;
                         for &j in &hoisted.legacy_cmds {
                             if let D3d12ExecCommand::ResourceBarrier {
                                 resource_id,
@@ -3230,7 +3239,7 @@ impl D3d12VkExecutor {
                             } = &commands[j]
                             {
                                 self.queue_legacy_barrier_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     &mut pending_qfots,
                                     queue_kind,
                                     *resource_id,
@@ -3245,7 +3254,7 @@ impl D3d12VkExecutor {
                                 continue;
                             };
                             self.queue_image_transition_into_batch(
-                                &mut pass_batch,
+                                pass_batch,
                                 &mut pending_qfots,
                                 rid,
                                 if is_depth {
@@ -3260,7 +3269,7 @@ impl D3d12VkExecutor {
                         }
                         for &rid in &uav_ids_scratch {
                             self.queue_image_transition_into_batch(
-                                &mut pass_batch,
+                                pass_batch,
                                 &mut pending_qfots,
                                 rid,
                                 super::ffi::VK_IMAGE_LAYOUT_GENERAL,
@@ -3271,7 +3280,7 @@ impl D3d12VkExecutor {
                         }
                         for rtv in &cur_rtvs {
                             self.queue_image_transition_into_batch(
-                                &mut pass_batch,
+                                pass_batch,
                                 &mut pending_qfots,
                                 rtv.resource_id,
                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -3287,7 +3296,7 @@ impl D3d12VkExecutor {
                                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                             };
                             self.queue_image_transition_into_batch(
-                                &mut pass_batch,
+                                pass_batch,
                                 &mut pending_qfots,
                                 dsv.resource_id,
                                 dsv_layout,
@@ -3320,7 +3329,7 @@ impl D3d12VkExecutor {
                                         | VkAccessFlags2::UNIFORM_READ_BIT
                                 };
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     id,
                                     shader_dst_stage,
                                     dst_access,
@@ -3328,7 +3337,7 @@ impl D3d12VkExecutor {
                             }
                             for &id in &hoisted.ro_bufs {
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     id,
                                     shader_dst_stage,
                                     VkAccessFlags2::SHADER_READ_BIT
@@ -3342,7 +3351,7 @@ impl D3d12VkExecutor {
                             ) {
                                 for &(vb_id, _, _) in cur_vbs.values() {
                                     self.queue_buffer_hazard_into_batch(
-                                        &mut pass_batch,
+                                        pass_batch,
                                         vb_id,
                                         VkPipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT_BIT,
                                         VkAccessFlags2::VERTEX_ATTRIBUTE_READ_BIT,
@@ -3351,7 +3360,7 @@ impl D3d12VkExecutor {
                             }
                             for &vb_id in &hoisted.vbs {
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     vb_id,
                                     VkPipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT_BIT,
                                     VkAccessFlags2::VERTEX_ATTRIBUTE_READ_BIT,
@@ -3359,7 +3368,7 @@ impl D3d12VkExecutor {
                             }
                             if let Some((ib_id, _, _)) = cur_ib {
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     ib_id,
                                     VkPipelineStageFlags2::INDEX_INPUT_BIT,
                                     VkAccessFlags2::INDEX_READ_BIT,
@@ -3367,7 +3376,7 @@ impl D3d12VkExecutor {
                             }
                             for &ib_id in &hoisted.ibs {
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     ib_id,
                                     VkPipelineStageFlags2::INDEX_INPUT_BIT,
                                     VkAccessFlags2::INDEX_READ_BIT,
@@ -3375,7 +3384,7 @@ impl D3d12VkExecutor {
                             }
                             if let Some((pred_id, _, _)) = cur_predication {
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     pred_id,
                                     VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
                                     VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
@@ -3383,7 +3392,7 @@ impl D3d12VkExecutor {
                             }
                             for &pred_id in &hoisted.preds {
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     pred_id,
                                     VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
                                     VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
@@ -3392,7 +3401,7 @@ impl D3d12VkExecutor {
                             match command {
                                 D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. } => {
                                     self.queue_buffer_hazard_into_batch(
-                                        &mut pass_batch,
+                                        pass_batch,
                                         *arg_buf_id,
                                         VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
                                         VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
@@ -3409,14 +3418,14 @@ impl D3d12VkExecutor {
                                     ..
                                 } => {
                                     self.queue_buffer_hazard_into_batch(
-                                        &mut pass_batch,
+                                        pass_batch,
                                         *arg_buf_id,
                                         VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
                                         VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
                                     );
                                     if let Some(cid) = count_buf_id {
                                         self.queue_buffer_hazard_into_batch(
-                                            &mut pass_batch,
+                                            pass_batch,
                                             *cid,
                                             VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
                                             VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
@@ -3427,7 +3436,7 @@ impl D3d12VkExecutor {
                             }
                             for &ind_id in &hoisted.ind_bufs {
                                 self.queue_buffer_hazard_into_batch(
-                                    &mut pass_batch,
+                                    pass_batch,
                                     ind_id,
                                     VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
                                     VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
@@ -3442,7 +3451,7 @@ impl D3d12VkExecutor {
                             self.flush_barrier_batch(
                                 vk_cmd,
                                 queue_kind,
-                                &mut pass_batch,
+                                pass_batch,
                                 &mut vk_barriers,
                             );
                             last_gfx_dset_key = None;
@@ -3902,10 +3911,13 @@ impl D3d12VkExecutor {
                         } else {
                             None
                         };
-                        let gfx_storage_kinds = self
-                            .gfx_pso_data
-                            .get(pso_id)
-                            .map(|d| std::sync::Arc::clone(&d.layout.storage_image_kinds));
+                        let gfx_storage_kinds = self.gfx_pso_data.get(pso_id).and_then(|d| {
+                            if d.layout.storage_image_kinds.is_empty() {
+                                None
+                            } else {
+                                Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
+                            }
+                        });
                         self.bind_or_push_descriptors(
                             vk_cmd,
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -4916,7 +4928,7 @@ impl D3d12VkExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_pre_pass_hoist(
+    fn collect_pre_pass_hoist_into(
         &self,
         commands: &[D3d12ExecCommand],
         cmd_idx: usize,
@@ -4930,16 +4942,19 @@ impl D3d12VkExecutor {
         first_buf_hazards: &[(u64, bool)],
         pending_rtv_clears: &BTreeMap<ClearSubresourceKey, [f32; 4]>,
         pending_dsv_clears: &BTreeMap<ClearSubresourceKey, PendingDsvClear>,
-    ) -> PrePassHoist {
-        let mut out = PrePassHoist::default();
+        out: &mut PrePassHoist,
+        rt_ids: &mut HashSet<u64>,
+        touched_ids: &mut HashSet<u64>,
+    ) {
+        out.clear();
         if cmd_idx + 1 >= commands.len()
             || !first_uavs.is_empty()
             || first_buf_hazards.iter().any(|&(_, is_uav)| is_uav)
         {
-            return out;
+            return;
         }
 
-        let mut rt_ids: HashSet<u64> = HashSet::with_capacity(cur_rtvs.len() + 1);
+        rt_ids.clear();
         for r in cur_rtvs {
             rt_ids.insert(r.resource_id);
         }
@@ -4947,8 +4962,7 @@ impl D3d12VkExecutor {
             rt_ids.insert(d.resource_id);
         }
 
-        let mut touched_ids: HashSet<u64> =
-            HashSet::with_capacity(first_srvs.len() + first_buf_hazards.len() + cur_vbs.len() + 4);
+        touched_ids.clear();
         for &id in first_srvs {
             touched_ids.insert(id);
         }
@@ -5006,7 +5020,7 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::SetVertexBuffers { views, .. } => {
                     for &(res_id, _, _) in views {
                         if rt_ids.contains(&res_id) {
-                            return out;
+                            return;
                         }
                         if touched_ids.insert(res_id)
                             && self
@@ -5194,7 +5208,6 @@ impl D3d12VkExecutor {
                 _ => break,
             }
         }
-        out
     }
 }
 
@@ -5211,6 +5224,17 @@ struct PrePassHoist {
 }
 
 impl PrePassHoist {
+    fn clear(&mut self) {
+        self.eb_cmds.clear();
+        self.legacy_cmds.clear();
+        self.srvs.clear();
+        self.ro_bufs.clear();
+        self.vbs.clear();
+        self.ibs.clear();
+        self.preds.clear();
+        self.ind_bufs.clear();
+    }
+
     fn bufs_empty(&self) -> bool {
         self.ro_bufs.is_empty()
             && self.vbs.is_empty()

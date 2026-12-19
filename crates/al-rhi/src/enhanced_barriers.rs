@@ -1360,6 +1360,14 @@ impl TranslatedBarrierBatch {
         self.memory_barriers.len() + self.buffer_barriers.len() + self.image_barriers.len()
     }
 
+    /// Clears all queued barriers while keeping allocated vector capacity for reuse.
+    pub fn clear(&mut self) {
+        self.memory_barriers.clear();
+        self.buffer_barriers.clear();
+        self.image_barriers.clear();
+        self.diagnostics = TranslationDiagnostics::default();
+    }
+
     /// Borrows the barrier vectors into a zero-copy `VkDependencyInfo`.
     #[must_use]
     pub fn as_vk_dependency_info(&self) -> VkDependencyInfo {
