@@ -3146,7 +3146,7 @@ pub(crate) fn eval_method_call(
 ) -> Result<Val, HlslCompileError> {
     let (res_ty, t_slot, t_sym_id) = resolve_resource_by_expr(l, obj, span)?;
     match res_ty {
-        Ty::Texture2D(_) => match method {
+        Ty::Texture2D(elem) => match method {
             "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
             | "SampleCmpLevelZero" => {
                 if args.len() < 2 {
@@ -3270,11 +3270,37 @@ pub(crate) fn eval_method_call(
                 })
             }
             "Load" => {
-                // `tex.Load(int3(x, y, mip))`: convert integer pixel coords via normalized fallback
                 expect_arg_count(l, "Texture2D.Load", args, 1, span)?;
-                let c = l.eval_expr(&args[0])?;
-                l.free_val(&c);
-                Ok(l.make_zero_val(&Ty::Vec(ScalarTy::Float, 4)))
+                // The resource declaration currently describes four float components.
+                if *elem != Ty::Vec(ScalarTy::Float, 4) {
+                    return Err(l.err(
+                        span,
+                        "X3017",
+                        "Texture2D.Load only supports Texture2D<float4>",
+                    ));
+                }
+                let location = l.eval_expr(&args[0])?;
+                let coord = l.cast_val(&location, &Ty::Vec(ScalarTy::Int, 3), span)?;
+                l.free_val(&location);
+                let dst = l.alloc_temp();
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-load
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld--sm4---asm-
+                // HLSL puts the mip in z. For a 2D texture, ld ignores z and reads the mip from w.
+                l.sm5.emit_body(
+                    crate::dxbc::SM5_OP_LD,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::src_r(coord.regs[0], [0, 1, 2, 2]),
+                        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    ],
+                );
+                l.free_val(&coord);
+                Ok(Val {
+                    ty: *elem,
+                    regs: vec![dst],
+                })
             }
             _ => Err(l.err(
                 span,

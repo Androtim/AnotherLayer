@@ -606,6 +606,111 @@ mod tests {
     }
 
     #[test]
+    fn texture2d_load_encodes_texel_address_and_resource() {
+        use crate::dxbc::{DxbcBindingKind, Sm5Opcode, Sm5RegType};
+
+        // The extra SRV gives the SM5.1 texture a nonzero ID distinct from its slot.
+        for (target, space, resources, coord) in [
+            (
+                "ps_5_0",
+                0,
+                "Texture2D<float4> tex : register(t5);",
+                "int3(2, 0, 1)",
+            ),
+            (
+                "ps_5_1",
+                3,
+                "StructuredBuffer<int3> coords : register(t1, space2);
+                Texture2D<float4> tex : register(t5, space3);",
+                "coords[0].yxz",
+            ),
+        ] {
+            let source =
+                format!("{resources} float4 main() : SV_Target {{ return tex.Load({coord}); }}");
+            let dxbc = compile_hlsl_to_dxbc(
+                &source,
+                &HlslCompileOptions {
+                    source_name: "load.hlsl",
+                    entry_point: "main",
+                    target,
+                    defines: &[],
+                    flags: 0,
+                },
+            )
+            .unwrap();
+            let program = parse_dxbc_container(&dxbc).unwrap().sm5_program.unwrap();
+            let ops = &program.instructions;
+            let mut loads = ops.iter().filter(|i| i.opcode == Sm5Opcode::Ld);
+            let load = loads.next().expect("Texture2D.Load must emit ld");
+            assert!(loads.next().is_none());
+            let [dst, address, texture] = load.operands.as_slice() else {
+                panic!("unexpected ld operands: {:?}", load.operands);
+            };
+            assert_eq!(dst.write_mask, 0xf);
+            assert_eq!(address.swizzle, [0, 1, 2, 2]);
+            assert_eq!(texture.reg_type, Sm5RegType::Resource);
+            assert_eq!(texture.swizzle, [0, 1, 2, 3]);
+            if space == 0 {
+                assert_eq!(texture.indices, [5]);
+            } else {
+                let decl = ops
+                    .iter()
+                    .find(|i| i.opcode == Sm5Opcode::DclResource)
+                    .unwrap();
+                assert_eq!(decl.operands[0].indices, [1, 5, 5]);
+                assert_eq!(texture.indices, [1, 5]);
+                assert_eq!(
+                    ops.iter()
+                        .filter(|i| i.opcode == Sm5Opcode::LdStructured)
+                        .count(),
+                    1
+                );
+            }
+            let compiled = compile_and_validate_spirv(&source, "main", target, &[]);
+            assert!(compiled
+                .bindings
+                .iter()
+                .any(|b| b.kind == DxbcBindingKind::TextureSrv
+                    && b.register == 5
+                    && b.space == space));
+            assert!(!compiled
+                .bindings
+                .iter()
+                .any(|b| b.kind == DxbcBindingKind::Sampler));
+        }
+    }
+
+    #[test]
+    fn texture2d_load_rejects_unsupported_calls() {
+        for (element, args, code) in [
+            ("float4", "", "X3013"),
+            ("float4", "int3(0,0,0), int2(1,1)", "X3013"),
+            ("uint4", "int3(0,0,0)", "X3017"),
+            ("float", "int3(0,0,0)", "X3017"),
+        ] {
+            let source = format!(
+                "Texture2D<{element}> tex : register(t0);
+                float4 main() : SV_Target {{ return tex.Load({args}); }}"
+            );
+            let error = compile_hlsl_to_dxbc(
+                &source,
+                &HlslCompileOptions {
+                    source_name: "load.hlsl",
+                    entry_point: "main",
+                    target: "ps_5_0",
+                    defines: &[],
+                    flags: 0,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.message.contains(code) && error.message.contains("Texture2D.Load"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn texture2d_sample_grad_emits_sample_d_and_valid_spirv() {
         let hlsl = r#"
             Texture2D<float4> tex_albedo : register(t0);
