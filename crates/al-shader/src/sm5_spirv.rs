@@ -6181,6 +6181,70 @@ mod tests {
     }
 
     #[test]
+    fn texture2d_load_reaches_pixel_and_compute_outputs() {
+        use crate::hlsl::{compile_hlsl_to_dxbc, HlslCompileOptions};
+
+        for (target, body) in [
+            (
+                "ps_5_0",
+                "float4 main() : SV_Target { return tex.Load(int3(2, 0, 1)); }",
+            ),
+            (
+                "cs_5_0",
+                "RWStructuredBuffer<uint> dst : register(u0);
+                [numthreads(1,1,1)] void main() { dst[0] = asuint(tex.Load(int3(2, 0, 1)).z); }",
+            ),
+        ] {
+            let source = format!("Texture2D<float4> tex : register(t5); {body}");
+            let dxbc = compile_hlsl_to_dxbc(
+                &source,
+                &HlslCompileOptions {
+                    source_name: "load.hlsl",
+                    entry_point: "main",
+                    target,
+                    defines: &[],
+                    flags: 0,
+                },
+            )
+            .unwrap();
+            let container = parse_dxbc_container(&dxbc).unwrap();
+            let shader = lower_dxbc_to_spirv(&container, "main", WaveTarget::Wave32, None).unwrap();
+            validate_spirv(&shader.spirv.words).unwrap();
+            let insts = spv_instructions(&shader.spirv.words);
+            let find = |opcode, predicate: &dyn Fn(&[u32]) -> bool| {
+                insts
+                    .iter()
+                    .find_map(|&(op, a)| (op == opcode && predicate(a)).then_some(a))
+                    .unwrap_or_else(|| panic!("{target}: missing SPIR-V instruction {opcode}"))
+            };
+            let binding = |slot| find(OP_DECORATE, &|a| a[1..] == [DEC_BINDING, slot])[0];
+            let constant = |ty, value| find(OP_CONSTANT, &|a| a[0] == ty && a[2] == value)[1];
+            let int = find(OP_TYPE_INT, &|a| a[1..] == [32, 1])[0];
+            let coords = find(OP_COMPOSITE_CONSTRUCT, &|a| {
+                a[2..] == [constant(int, 2), constant(int, 0)]
+            })[1];
+            // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpImageFetch
+            let image = find(OP_LOAD, &|a| a[2] == binding(16 + 5))[1];
+            let texel = find(OP_IMAGE_FETCH, &|a| {
+                a[2..] == [image, coords, IMAGE_OPERAND_LOD, constant(int, 1)]
+            })[1];
+            let channel = |i| find(OP_COMPOSITE_EXTRACT, &|a| a[2..] == [texel, i])[1];
+            let (ptr, value) = if target == "ps_5_0" {
+                let output = find(OP_DECORATE, &|a| a[1..] == [DEC_LOCATION, 0])[0];
+                let rgba = [0, 1, 2, 3].map(channel);
+                (output, find(OP_COMPOSITE_CONSTRUCT, &|a| a[2..] == rgba)[1])
+            } else {
+                let uint = find(OP_TYPE_INT, &|a| a[1..] == [32, 0])[0];
+                let zero = constant(uint, 0);
+                let ptr = find(OP_ACCESS_CHAIN, &|a| a[2..] == [binding(64), zero, zero])[1];
+                let bits = find(OP_BITCAST, &|a| a[0] == uint && a[2] == channel(2))[1];
+                (ptr, bits)
+            };
+            assert!(insts.contains(&(OP_STORE, &[ptr, value][..])));
+        }
+    }
+
+    #[test]
     fn sm5_non2d_resources_sample_d_ld_and_typed_uav_validate() {
         let isgn = encode_dxbc_signature_chunk(&[
             ("SV_Position", 0, 1, 3, 0, 0x0F),
