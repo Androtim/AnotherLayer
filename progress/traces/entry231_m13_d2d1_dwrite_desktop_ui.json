@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "entry": 231,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "d2d1.dll + dwrite.dll",
+  "summary": "Upgraded the pure-Rust std-only Direct2D and DirectWrite desktop UI stack in d2d1_com.rs and dwrite_com.rs, authored strictly from public Microsoft d2d1.h, d2d1_1.h, and dwrite.h specifications with zero external crates. Added full ID2D1RadialGradientBrush (IID_ID2D1_RADIAL_GRADIENT_BRUSH, D2d1RadialGradientBrushProperties, 17-slot vtable, setters/getters, QueryInterface, ray-ellipse focal-point evaluation, opacity, and brush transform), D2D1_GAMMA_1_0 linear-light gradient interpolation alongside D2D1_GAMMA_2_2 across Clamp/Wrap/Mirror extend modes, smooth edge anti-aliasing for DrawLine, DrawRoundedRectangle, FillRoundedRectangle, DrawEllipse, FillEllipse, and DrawGeometry (Taubin ellipse SDF honoring antialias_mode), a 4x supersampled scanline polygon rasterizer for FillGeometry honoring ALTERNATE (even-odd) and WINDING fill modes, empty/inverted clip handling in transformed_clip_bounds, and underline/strikethrough decoration rendering inside DrawTextLayout/DrawText under active 3x2 affine transforms and nested clips. On the DirectWrite side, added ExtractedTextDecoration and ExtractedTextLayout emitting coalesced underline and strikethrough spans from OpenType font metrics, exact contiguous range reporting for GetFontWeight/GetFontStyle/GetUnderline/GetStrikethrough, and fixed HitTestTextRange zero-length mid-line caret queries. Fixed a self-deadlock on surface mutex re-entry during decoration clip computation.",
+  "external_crates_added": 0,
+  "modules_added": [],
+  "modules_modified": [
+    "crates/al-hle/src/d2d1_com.rs",
+    "crates/al-hle/src/dwrite_com.rs"
+  ],
+  "new_com_interfaces_and_methods": [
+    "ID2D1RadialGradientBrush (17-slot vtable: SetCenter, SetGradientOriginOffset, SetRadiusX, SetRadiusY, GetCenter, GetGradientOriginOffset, GetRadiusX, GetRadiusY, GetGradientStopCollection)",
+    "ID2D1RenderTarget::CreateRadialGradientBrush (vtable slot 11)",
+    "GradientStopCollectionState D2D1_GAMMA_1_0 sRGB-linear-sRGB interpolation",
+    "4x supersampled scanline FillGeometry rasterizer (ALTERNATE/WINDING)",
+    "Anti-aliased DrawLine, FillRoundedRectangle, DrawRoundedRectangle, FillEllipse, DrawEllipse, and DrawGeometry",
+    "DrawTextLayout / DrawText underline and strikethrough decoration rasterization under active transform and clip",
+    "DirectWrite ExtractedTextDecoration + ExtractedTextLayout coalesced decoration spans",
+    "DirectWrite exact contiguous range reporting for GetFontWeight, GetFontStyle, GetUnderline, GetStrikethrough",
+    "DirectWrite HitTestTextRange mid-line zero-length caret box support"
+  ],
+  "tests": {
+    "windows_d2d1_dwrite_passed": 16,
+    "windows_d2d1_dwrite_failed": 0,
+    "new_tests_added": 5,
+    "new_test_names": [
+      "d2d1_com::tests::linear_and_radial_gradients_extend_modes_and_gamma",
+      "d2d1_com::tests::path_geometry_bezier_even_odd_hole_winding_and_stroke",
+      "d2d1_com::tests::affine_transform_nested_clip_and_bitmap_opacity",
+      "d2d1_com::tests::draw_text_layout_underline_and_strikethrough_pixels",
+      "dwrite_com::tests::dwrite_desktop_ui_wrapping_alignment_ranges_and_hit_testing"
+    ]
+  },
+  "standards_verified": [
+    "Windows SDK d2d1.h ID2D1RadialGradientBrush GUID (2cd906ac-12e2-11dc-9fed-001143a055f9), vtable layout, ray-ellipse focal-point gradient math, ExtendMode Clamp/Wrap/Mirror, D2D1_GAMMA_1_0 / D2D1_GAMMA_2_2",
+    "Windows SDK d2d1.h ID2D1PathGeometry / ID2D1GeometrySink (BeginFigure, AddLine, AddLines, AddBezier, AddBeziers, AddQuadraticBezier, AddArc, EndFigure, Close) with ALTERNATE and WINDING fill rules",
+    "Windows SDK d2d1.h 3x2 affine SetTransform/GetTransform and nested PushAxisAlignedClip/PopAxisAlignedClip intersection stack",
+    "Windows SDK dwrite.h IDWriteTextLayout wrapping (Wrap, NoWrap, EmergencyBreak, \\r\\n, \\n, long-word character fallback), TextAlignment, ParagraphAlignment, per-range DWRITE_TEXT_RANGE overrides, GetMetrics, GetLineMetrics, HitTestPoint <-> HitTestTextPosition round-trip, and multi-line HitTestTextRange"
+  ]
+}

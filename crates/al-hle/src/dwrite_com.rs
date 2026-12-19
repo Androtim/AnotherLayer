@@ -1839,6 +1839,45 @@ impl TextLayoutState {
         )
     }
 
+    fn effective_decorations_at(&self, pos: u32) -> (bool, bool) {
+        let mut underline = false;
+        let mut strikethrough = false;
+        for ov in &self.overrides {
+            if pos >= ov.start && pos < ov.end {
+                if let Some(u) = ov.underline {
+                    underline = u;
+                }
+                if let Some(s) = ov.strikethrough {
+                    strikethrough = s;
+                }
+            }
+        }
+        (underline, strikethrough)
+    }
+
+    fn contiguous_override_range<T: PartialEq>(
+        &self,
+        pos: u32,
+        mut query: impl FnMut(u32) -> T,
+    ) -> DwriteTextRange {
+        let text_len = self.text_utf16.len() as u32;
+        if pos >= text_len {
+            return DwriteTextRange {
+                start_position: pos,
+                length: 0,
+            };
+        }
+        let target = query(pos);
+        let mut end = pos + 1;
+        while end < text_len && query(end) == target {
+            end += 1;
+        }
+        DwriteTextRange {
+            start_position: pos,
+            length: end - pos,
+        }
+    }
+
     fn ensure_computed(&mut self) -> &ComputedLayout {
         if self.cached.is_none() {
             self.recompute_layout();
@@ -5070,17 +5109,21 @@ unsafe fn dw_tl_get_weight_impl(
         return E_POINTER;
     }
     with_layout(this, |tl| {
-        write_optional_range(tl, pos, range_out);
-        let w = tl
-            .overrides
-            .iter()
-            .rev()
-            .find_map(|o| {
-                (pos >= o.start && pos < o.end)
-                    .then_some(o.font_weight)
-                    .flatten()
-            })
-            .unwrap_or(tl.format.font_weight);
+        let val_at = |p: u32| {
+            tl.overrides
+                .iter()
+                .rev()
+                .find_map(|o| {
+                    (p >= o.start && p < o.end)
+                        .then_some(o.font_weight)
+                        .flatten()
+                })
+                .unwrap_or(tl.format.font_weight)
+        };
+        let w = val_at(pos);
+        if is_valid_guest_mut_ptr(range_out) {
+            unsafe { ptr::write_unaligned(range_out, tl.contiguous_override_range(pos, val_at)) };
+        }
         unsafe { ptr::write_unaligned(out, w) };
         S_OK
     })
@@ -5097,17 +5140,21 @@ unsafe fn dw_tl_get_style_impl(
         return E_POINTER;
     }
     with_layout(this, |tl| {
-        write_optional_range(tl, pos, range_out);
-        let st = tl
-            .overrides
-            .iter()
-            .rev()
-            .find_map(|o| {
-                (pos >= o.start && pos < o.end)
-                    .then_some(o.font_style)
-                    .flatten()
-            })
-            .unwrap_or(tl.format.font_style);
+        let val_at = |p: u32| {
+            tl.overrides
+                .iter()
+                .rev()
+                .find_map(|o| {
+                    (p >= o.start && p < o.end)
+                        .then_some(o.font_style)
+                        .flatten()
+                })
+                .unwrap_or(tl.format.font_style)
+        };
+        let st = val_at(pos);
+        if is_valid_guest_mut_ptr(range_out) {
+            unsafe { ptr::write_unaligned(range_out, tl.contiguous_override_range(pos, val_at)) };
+        }
         unsafe { ptr::write_unaligned(out, st) };
         S_OK
     })
@@ -5178,17 +5225,11 @@ unsafe fn dw_tl_get_underline_impl(
         return E_POINTER;
     }
     with_layout(this, |tl| {
-        write_optional_range(tl, pos, range_out);
-        let u = tl
-            .overrides
-            .iter()
-            .rev()
-            .find_map(|o| {
-                (pos >= o.start && pos < o.end)
-                    .then_some(o.underline)
-                    .flatten()
-            })
-            .unwrap_or(false);
+        let val_at = |p: u32| tl.effective_decorations_at(p).0;
+        let u = val_at(pos);
+        if is_valid_guest_mut_ptr(range_out) {
+            unsafe { ptr::write_unaligned(range_out, tl.contiguous_override_range(pos, val_at)) };
+        }
         unsafe { ptr::write_unaligned(out, i32::from(u)) };
         S_OK
     })
@@ -5205,17 +5246,11 @@ unsafe fn dw_tl_get_strikethrough_impl(
         return E_POINTER;
     }
     with_layout(this, |tl| {
-        write_optional_range(tl, pos, range_out);
-        let s = tl
-            .overrides
-            .iter()
-            .rev()
-            .find_map(|o| {
-                (pos >= o.start && pos < o.end)
-                    .then_some(o.strikethrough)
-                    .flatten()
-            })
-            .unwrap_or(false);
+        let val_at = |p: u32| tl.effective_decorations_at(p).1;
+        let s = val_at(pos);
+        if is_valid_guest_mut_ptr(range_out) {
+            unsafe { ptr::write_unaligned(range_out, tl.contiguous_override_range(pos, val_at)) };
+        }
         unsafe { ptr::write_unaligned(out, i32::from(s)) };
         S_OK
     })
@@ -5722,30 +5757,54 @@ unsafe fn dw_tl_hit_test_text_range_impl(
         let range_start = text_position;
         let range_end = text_position.saturating_add(text_length);
         let mut boxes = Vec::new();
-        for line in &computed.lines {
+        let line_count = computed.lines.len();
+        for (line_idx, line) in computed.lines.iter().enumerate() {
             let line_end = line.utf16_start + line.utf16_len;
             let ov_start = range_start.max(line.utf16_start);
             let ov_end = range_end.min(line_end);
-            if ov_start >= ov_end && !(text_length == 0 && range_start == line.utf16_start) {
+            let empty_caret_here = text_length == 0
+                && range_start >= line.utf16_start
+                && (range_start < line_end
+                    || (range_start == line_end && line_idx + 1 == line_count));
+            if ov_start >= ov_end && !empty_caret_here {
                 continue;
             }
-            let mut min_x = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            for c in &computed.clusters[line.cluster_start..line.cluster_end] {
-                let c_end = c.utf16_start + u32::from(c.utf16_len);
-                if c_end > ov_start && c.utf16_start < ov_end {
-                    min_x = min_x.min(c.left);
-                    max_x = max_x.max(c.left + c.width);
-                }
-            }
-            let (left, width) = if min_x.is_finite() {
-                (min_x, (max_x - min_x).max(0.0))
+            let (left, width) = if empty_caret_here {
+                let caret_x = computed.clusters[line.cluster_start..line.cluster_end]
+                    .iter()
+                    .find(|c| {
+                        let c_end = c.utf16_start + u32::from(c.utf16_len);
+                        range_start >= c.utf16_start && range_start < c_end
+                    })
+                    .map_or(line.left + line.full_width, |c| c.left);
+                (caret_x, 0.0)
             } else {
-                (line.left, 0.0)
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                for c in &computed.clusters[line.cluster_start..line.cluster_end] {
+                    let c_end = c.utf16_start + u32::from(c.utf16_len);
+                    if c_end > ov_start && c.utf16_start < ov_end {
+                        min_x = min_x.min(c.left);
+                        max_x = max_x.max(c.left + c.width);
+                    }
+                }
+                if min_x.is_finite() {
+                    (min_x, (max_x - min_x).max(0.0))
+                } else {
+                    (line.left, 0.0)
+                }
             };
             boxes.push(DwriteHitTestMetrics {
-                text_position: ov_start,
-                length: ov_end.saturating_sub(ov_start),
+                text_position: if empty_caret_here {
+                    range_start
+                } else {
+                    ov_start
+                },
+                length: if empty_caret_here {
+                    0
+                } else {
+                    ov_end.saturating_sub(ov_start)
+                },
                 left: origin_x + left,
                 top: origin_y + line.top,
                 width,
@@ -6063,15 +6122,57 @@ fn decode_utf16_cluster(units: &[u16], start: usize, len: usize) -> Option<char>
     char::from_u32(u32::from(u0))
 }
 
-fn extract_runs_from_layout_state(
+/// Extracted text decoration rectangle (underline or strikethrough) ready for CPU rasterization.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ExtractedTextDecoration {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub thickness: f32,
+}
+
+/// Extracted positioned glyph runs and decorations for a laid-out text block.
+pub(crate) struct ExtractedTextLayout {
+    pub runs: Vec<ExtractedGlyphRun>,
+    pub decorations: Vec<ExtractedTextDecoration>,
+}
+
+fn push_or_extend_decoration(
+    list: &mut Vec<ExtractedTextDecoration>,
+    x: f32,
+    y: f32,
+    width: f32,
+    thickness: f32,
+) {
+    if width <= 0.0 || thickness <= 0.0 {
+        return;
+    }
+    if let Some(last) = list.last_mut() {
+        let same_row = (last.y - y).abs() < 1e-3 && (last.thickness - thickness).abs() < 1e-3;
+        let adjacent = (last.x + last.width - x).abs() < 0.25;
+        if same_row && adjacent {
+            last.width += width;
+            return;
+        }
+    }
+    list.push(ExtractedTextDecoration {
+        x,
+        y,
+        width,
+        thickness,
+    });
+}
+
+fn extract_layout_from_state(
     tl: &mut TextLayoutState,
     origin_x: f32,
     origin_y: f32,
-) -> Vec<ExtractedGlyphRun> {
+) -> ExtractedTextLayout {
     let has_overrides = !tl.overrides.is_empty();
     let default_size = tl.format.font_size;
     let computed = tl.ensure_computed().clone();
-    let mut out = Vec::new();
+    let mut runs = Vec::new();
+    let mut decorations = Vec::new();
 
     for line in &computed.lines {
         let base_y = origin_y + line.top + line.baseline;
@@ -6087,6 +6188,24 @@ fn extract_runs_from_layout_state(
             } else {
                 (Arc::clone(&computed.font), default_size)
             };
+            let (underline, strikethrough) = if has_overrides {
+                tl.effective_decorations_at(c.utf16_start)
+            } else {
+                (false, false)
+            };
+            if underline || strikethrough {
+                let scale = em_size / f32::from(font.units_per_em);
+                if underline {
+                    let uy = base_y - f32::from(font.metrics.underline_position) * scale;
+                    let ut = (f32::from(font.metrics.underline_thickness) * scale).max(1.0);
+                    push_or_extend_decoration(&mut decorations, cur_x, uy, c.width, ut);
+                }
+                if strikethrough {
+                    let sy = base_y - f32::from(font.metrics.strikethrough_position) * scale;
+                    let st = (f32::from(font.metrics.strikethrough_thickness) * scale).max(1.0);
+                    push_or_extend_decoration(&mut decorations, cur_x, sy, c.width, st);
+                }
+            }
             let ch = decode_utf16_cluster(
                 &tl.text_utf16,
                 c.utf16_start as usize,
@@ -6097,7 +6216,7 @@ fn extract_runs_from_layout_state(
             });
             if !same_run {
                 if let Some(prev) = current.take() {
-                    out.push(prev);
+                    runs.push(prev);
                 }
                 current = Some(ExtractedGlyphRun {
                     font,
@@ -6120,26 +6239,26 @@ fn extract_runs_from_layout_state(
             cur_x += c.width;
         }
         if let Some(last) = current.take() {
-            out.push(last);
+            runs.push(last);
         }
     }
 
-    out
+    ExtractedTextLayout { runs, decorations }
 }
 
-/// Safely extracts positioned glyph runs from an `IDWriteTextLayout` COM pointer.
+/// Safely extracts positioned glyph runs and decorations from an `IDWriteTextLayout` COM pointer.
 pub(crate) unsafe fn extract_text_layout_runs(
     text_layout: *mut c_void,
     origin_x: f32,
     origin_y: f32,
-) -> Option<Vec<ExtractedGlyphRun>> {
+) -> Option<ExtractedTextLayout> {
     with_layout(text_layout, |tl| {
-        extract_runs_from_layout_state(tl, origin_x, origin_y)
+        extract_layout_from_state(tl, origin_x, origin_y)
     })
 }
 
 /// Creates a transient layout from an `IDWriteTextFormat` COM pointer and UTF-16 slice,
-/// returning positioned glyph runs ready for rasterization.
+/// returning positioned glyph runs and decorations ready for rasterization.
 pub(crate) unsafe fn layout_text_format_runs(
     text_format: *mut c_void,
     text_utf16: &[u16],
@@ -6147,7 +6266,7 @@ pub(crate) unsafe fn layout_text_format_runs(
     origin_y: f32,
     max_width: f32,
     max_height: f32,
-) -> Option<Vec<ExtractedGlyphRun>> {
+) -> Option<ExtractedTextLayout> {
     if text_utf16.len() > DWRITE_MAX_TEXT_UNITS {
         return None;
     }
@@ -6160,7 +6279,7 @@ pub(crate) unsafe fn layout_text_format_runs(
         overrides: Vec::new(),
         cached: None,
     };
-    Some(extract_runs_from_layout_state(&mut tl, origin_x, origin_y))
+    Some(extract_layout_from_state(&mut tl, origin_x, origin_y))
 }
 
 /// Safely extracts the underlying `SfntFont` from an `IDWriteFontFace` COM pointer.
@@ -7958,6 +8077,302 @@ mod tests {
             let rel: FnRel = vslot(factory, 2);
             let _ = rel(gra);
             let _ = rel(face);
+            let _ = rel(factory);
+        }
+        assert_eq!(active_dwrite_object_count(), initial_live);
+    }
+
+    #[test]
+    fn dwrite_desktop_ui_wrapping_alignment_ranges_and_hit_testing() {
+        let _os_ext_guard = lock_global_os_ext_for_test();
+        let initial_live = active_dwrite_object_count();
+
+        #[cfg(target_arch = "x86_64")]
+        macro_rules! abi {
+            ($($tt:tt)*) => { unsafe extern "win64" $($tt)* };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        macro_rules! abi {
+            ($($tt:tt)*) => { unsafe extern "system" $($tt)* };
+        }
+
+        let reg = parse_sfnt_font(
+            Arc::new(build_synthetic_ttf("UiSans", "Regular", 400, false)),
+            0,
+        )
+        .expect("reg");
+        let bold = parse_sfnt_font(
+            Arc::new(build_synthetic_ttf("UiSans", "Bold", 700, false)),
+            0,
+        )
+        .expect("bold");
+        let synth_coll = alloc_dwrite_com(DWritePayload::FontCollection(
+            FontCollectionData::from_fonts(vec![Arc::new(reg), Arc::new(bold)]),
+        ))
+        .cast::<c_void>();
+
+        let mut factory: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut factory) },
+            S_OK
+        );
+
+        unsafe {
+            let rel: abi!(fn(*mut c_void) -> u32) = vslot(factory, 2);
+            let create_tf: abi!(
+                fn(
+                    *mut c_void,
+                    *const u16,
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    f32,
+                    *const u16,
+                    *mut *mut c_void,
+                ) -> i32
+            ) = vslot(factory, 15);
+            let create_tl: abi!(
+                fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+            ) = vslot(factory, 18);
+
+            let fam = wide_z("UiSans");
+            let loc = wide_z("en-us");
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tf(
+                    factory,
+                    fam.as_ptr(),
+                    synth_coll,
+                    400,
+                    0,
+                    5,
+                    100.0,
+                    loc.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+
+            // Synthetic font widths at size 100.0: A=70, B=60, space=40, W=90, fallback=50.
+            // Text with \r\n, \n, word break, and long unbreakable word "WAAA".
+            let text_str = "AB AB\r\nWAAA\nB";
+            let txt: Vec<u16> = text_str.encode_utf16().collect();
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    factory,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    200.0,
+                    600.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+
+            let set_align: abi!(fn(*mut c_void, u32) -> i32) = vslot(tl, 3);
+            let set_para: abi!(fn(*mut c_void, u32) -> i32) = vslot(tl, 4);
+            let set_wrap: abi!(fn(*mut c_void, u32) -> i32) = vslot(tl, 5);
+            let set_weight: abi!(fn(*mut c_void, u32, DwriteTextRange) -> i32) = vslot(tl, 32);
+            let set_style: abi!(fn(*mut c_void, u32, DwriteTextRange) -> i32) = vslot(tl, 33);
+            let set_ul: abi!(fn(*mut c_void, i32, DwriteTextRange) -> i32) = vslot(tl, 36);
+            let set_st: abi!(fn(*mut c_void, i32, DwriteTextRange) -> i32) = vslot(tl, 37);
+            let get_weight: abi!(fn(*mut c_void, u32, *mut u32, *mut DwriteTextRange) -> i32) =
+                vslot(tl, 47);
+            let get_style: abi!(fn(*mut c_void, u32, *mut u32, *mut DwriteTextRange) -> i32) =
+                vslot(tl, 48);
+            let get_ul: abi!(fn(*mut c_void, u32, *mut i32, *mut DwriteTextRange) -> i32) =
+                vslot(tl, 51);
+            let get_st: abi!(fn(*mut c_void, u32, *mut i32, *mut DwriteTextRange) -> i32) =
+                vslot(tl, 52);
+            let get_line_metrics: abi!(
+                fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32
+            ) = vslot(tl, 59);
+            let get_metrics: abi!(fn(*mut c_void, *mut DwriteTextMetrics) -> i32) = vslot(tl, 60);
+            let hit_pt: abi!(
+                fn(*mut c_void, f32, f32, *mut i32, *mut i32, *mut DwriteHitTestMetrics) -> i32
+            ) = vslot(tl, 64);
+            let hit_pos: abi!(
+                fn(*mut c_void, u32, i32, *mut f32, *mut f32, *mut DwriteHitTestMetrics) -> i32
+            ) = vslot(tl, 65);
+            let hit_range: abi!(
+                fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    f32,
+                    f32,
+                    *mut DwriteHitTestMetrics,
+                    u32,
+                    *mut u32,
+                ) -> i32
+            ) = vslot(tl, 66);
+
+            // 1. WRAP: "AB " (170), "AB\r\n" (130), "WA" (160, emergency break), "AA\n" (140), "B" (60) -> 5 lines
+            let mut tm = DwriteTextMetrics::default();
+            assert_eq!(get_metrics(tl, &mut tm), S_OK);
+            assert_eq!(tm.line_count, 5);
+            assert_eq!(tm.max_bidi_reordering_depth, 1);
+
+            let mut actual_lines = 0u32;
+            let mut lm = [DwriteLineMetrics::default(); 5];
+            assert_eq!(
+                get_line_metrics(tl, lm.as_mut_ptr(), 5, &mut actual_lines),
+                S_OK
+            );
+            assert_eq!(actual_lines, 5);
+            assert_eq!(lm[0].trailing_whitespace_length, 1);
+            assert_eq!(lm[1].newline_length, 2); // \r\n
+            assert_eq!(lm[3].newline_length, 1); // \n
+            assert!(lm[0].height > 0.0 && lm[0].baseline > 0.0);
+
+            // 2. EMERGENCY_BREAK keeps identical character fallback for long words.
+            assert_eq!(set_wrap(tl, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK), S_OK);
+            assert_eq!(get_metrics(tl, &mut tm), S_OK);
+            assert_eq!(tm.line_count, 5);
+
+            // 3. NO_WRAP honors explicit \r\n and \n -> 3 lines.
+            assert_eq!(set_wrap(tl, DWRITE_WORD_WRAPPING_NO_WRAP), S_OK);
+            assert_eq!(get_metrics(tl, &mut tm), S_OK);
+            assert_eq!(tm.line_count, 3);
+
+            // Restore WRAP for alignment & hit-test checks.
+            assert_eq!(set_wrap(tl, DWRITE_WORD_WRAPPING_WRAP), S_OK);
+
+            // 4. TextAlignment & ParagraphAlignment shift line origin properly.
+            assert_eq!(set_align(tl, DWRITE_TEXT_ALIGNMENT_CENTER), S_OK);
+            assert_eq!(set_para(tl, DWRITE_PARAGRAPH_ALIGNMENT_FAR), S_OK);
+            assert_eq!(get_metrics(tl, &mut tm), S_OK);
+            assert!(tm.left > 0.0, "centered text must have positive left");
+            assert!(
+                (tm.top + tm.height - 600.0).abs() < 1e-2,
+                "far-aligned text must end at maxHeight"
+            );
+
+            // Trailing alignment shifts line 0 right edge to maxWidth (200.0).
+            assert_eq!(set_align(tl, DWRITE_TEXT_ALIGNMENT_TRAILING), S_OK);
+            assert_eq!(set_para(tl, DWRITE_PARAGRAPH_ALIGNMENT_NEAR), S_OK);
+            let (mut x_end, mut y_end) = (0.0f32, 0.0f32);
+            let mut htm = DwriteHitTestMetrics::default();
+            assert_eq!(hit_pos(tl, 1, 1, &mut x_end, &mut y_end, &mut htm), S_OK);
+            assert!(
+                (x_end - 200.0).abs() < 1e-2,
+                "trailing-aligned 'AB' end should be at maxWidth 200, got {x_end}"
+            );
+
+            // 5. HitTestPoint <-> HitTestTextPosition round-trip on every non-newline cluster.
+            assert_eq!(set_align(tl, DWRITE_TEXT_ALIGNMENT_CENTER), S_OK);
+            for pos in [0u32, 1, 3, 4, 7, 8, 9, 10, 12] {
+                let (mut px, mut py) = (0.0f32, 0.0f32);
+                let mut m1 = DwriteHitTestMetrics::default();
+                assert_eq!(hit_pos(tl, pos, 0, &mut px, &mut py, &mut m1), S_OK);
+                let (mut tr, mut ins) = (0i32, 0i32);
+                let mut m2 = DwriteHitTestMetrics::default();
+                assert_eq!(
+                    hit_pt(
+                        tl,
+                        px + 1.0,
+                        py + m1.height * 0.5,
+                        &mut tr,
+                        &mut ins,
+                        &mut m2
+                    ),
+                    S_OK
+                );
+                assert_eq!(ins, 1, "pos {pos} should be inside");
+                assert_eq!(tr, 0, "pos {pos} leading hit");
+                assert_eq!(m2.text_position, pos, "round-trip mismatch at pos {pos}");
+
+                // Trailing edge round-trip.
+                assert_eq!(hit_pos(tl, pos, 1, &mut px, &mut py, &mut m1), S_OK);
+                assert_eq!(
+                    hit_pt(
+                        tl,
+                        px - 1.0,
+                        py + m1.height * 0.5,
+                        &mut tr,
+                        &mut ins,
+                        &mut m2
+                    ),
+                    S_OK
+                );
+                assert_eq!(ins, 1, "pos {pos} trailing should be inside");
+                assert_eq!(tr, 1, "pos {pos} trailing hit");
+                assert_eq!(
+                    m2.text_position, pos,
+                    "trailing round-trip mismatch at pos {pos}"
+                );
+            }
+
+            // 6. HitTestTextRange across multiple lines + zero-length mid-line caret.
+            let mut range_cnt = 0u32;
+            let mut boxes = [DwriteHitTestMetrics::default(); 6];
+            assert_eq!(
+                hit_range(tl, 1, 9, 10.0, 20.0, boxes.as_mut_ptr(), 6, &mut range_cnt),
+                S_OK
+            );
+            assert!(
+                range_cnt >= 3,
+                "range [1..10) must span 3+ lines, got {range_cnt}"
+            );
+            assert!(boxes[1].top > boxes[0].top);
+            assert_eq!(
+                hit_range(tl, 1, 0, 10.0, 20.0, boxes.as_mut_ptr(), 6, &mut range_cnt),
+                S_OK
+            );
+            assert_eq!(range_cnt, 1, "mid-line zero-length caret must yield 1 box");
+            assert_eq!(boxes[0].width, 0.0);
+            assert_eq!(boxes[0].text_position, 1);
+
+            // 7. Per-range font weight, style, underline, strikethrough & contiguous range getters.
+            let r_bold = DwriteTextRange {
+                start_position: 3,
+                length: 2,
+            };
+            let r_ul = DwriteTextRange {
+                start_position: 0,
+                length: 2,
+            };
+            let r_st = DwriteTextRange {
+                start_position: 7,
+                length: 4,
+            };
+            assert_eq!(set_weight(tl, DWRITE_FONT_WEIGHT_BOLD, r_bold), S_OK);
+            assert_eq!(set_style(tl, DWRITE_FONT_STYLE_ITALIC, r_bold), S_OK);
+            assert_eq!(set_ul(tl, 1, r_ul), S_OK);
+            assert_eq!(set_st(tl, 1, r_st), S_OK);
+
+            let mut out_w = 0u32;
+            let mut out_st_enum = 0u32;
+            let mut out_ul = 0i32;
+            let mut out_strike = 0i32;
+            let mut out_range = DwriteTextRange::default();
+            assert_eq!(get_weight(tl, 3, &mut out_w, &mut out_range), S_OK);
+            assert_eq!(out_w, DWRITE_FONT_WEIGHT_BOLD);
+            assert_eq!(out_range, r_bold);
+            assert_eq!(get_style(tl, 3, &mut out_st_enum, &mut out_range), S_OK);
+            assert_eq!(out_st_enum, DWRITE_FONT_STYLE_ITALIC);
+            assert_eq!(out_range, r_bold);
+            assert_eq!(get_ul(tl, 0, &mut out_ul, &mut out_range), S_OK);
+            assert_eq!(out_ul, 1);
+            assert_eq!(out_range, r_ul);
+            assert_eq!(get_st(tl, 7, &mut out_strike, &mut out_range), S_OK);
+            assert_eq!(out_strike, 1);
+            assert_eq!(out_range, r_st);
+
+            let extracted = extract_text_layout_runs(tl, 0.0, 0.0).expect("extract layout");
+            assert!(extracted.runs.len() >= 3);
+            assert!(
+                extracted.decorations.len() >= 3,
+                "expected coalesced underline + wrapped strikethrough spans, got {:?}",
+                extracted.decorations
+            );
+
+            let _ = rel(tl);
+            let _ = rel(tf);
+            let _ = rel(synth_coll);
             let _ = rel(factory);
         }
         assert_eq!(active_dwrite_object_count(), initial_live);
