@@ -36,6 +36,7 @@ const MSVCRT_DLL: &str = "msvcrt.dll";
 const NTDLL_DLL: &str = "ntdll.dll";
 const RPCRT4_DLL: &str = "rpcrt4.dll";
 const SETUPAPI_DLL: &str = "setupapi.dll";
+const SHELL32_DLL: &str = "shell32.dll";
 const UCRTBASE_DLL: &str = "ucrtbase.dll";
 const USER32_DLL: &str = "user32.dll";
 const UXTHEME_DLL: &str = "uxtheme.dll";
@@ -2231,6 +2232,155 @@ win64_abi_fn!(hle_map_window_points(
 });
 
 // ============================================================================
+// Entry #256: Additional Win32 & UCRT helpers for FlashTester, Oculante, Rio
+// ============================================================================
+
+const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+static DUMMY_STREAM_BASE: AtomicUsize = AtomicUsize::new(0);
+static DUMMY_STREAM_PTR: AtomicUsize = AtomicUsize::new(0);
+static DUMMY_STREAM_CNT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+gui_abi_fn!(pub hle_set_file_valid_data(_h_file: *mut c_void, _valid_data_length: i64) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "SetFileValidData",
+        HleCallDisposition::Handled,
+    );
+    // Requires SE_MANAGE_VOLUME_NAME privilege; callers fall back cleanly to normal writes.
+    st.set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+    0
+});
+
+gui_abi_fn!(pub hle_is_user_an_admin() -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(SHELL32_DLL, "IsUserAnAdmin", HleCallDisposition::Handled);
+    st.set_last_error(ERROR_SUCCESS);
+    0
+});
+
+gui_abi_fn!(pub hle_get_numa_highest_node_number(highest_node_number: *mut u32) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "GetNumaHighestNodeNumber",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_mut_ptr(highest_node_number) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { ptr::write_unaligned(highest_node_number, 0) };
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+gui_abi_fn!(pub hle_get_numa_node_processor_mask_ex(
+    node: u16,
+    processor_mask: *mut GroupAffinity,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "GetNumaNodeProcessorMaskEx",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_mut_ptr(processor_mask) || node != 0 {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(usize::BITS as usize);
+    let mask = if cpus >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        (1usize << cpus) - 1
+    };
+    unsafe {
+        ptr::write_unaligned(
+            processor_mask,
+            GroupAffinity {
+                mask,
+                group: 0,
+                reserved: [0; 3],
+            },
+        );
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+gui_abi_fn!(pub hle_open_file_mapping_a(
+    dw_desired_access: u32,
+    b_inherit_handle: i32,
+    lp_name: *const u8,
+) -> *mut c_void {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "OpenFileMappingA",
+        HleCallDisposition::Handled,
+    );
+    let Some(name) = (unsafe { read_cstr_bounded(lp_name, MAX_CSTR_LEN) }) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        super::cli_batch7_ext::hle_open_file_mapping_w(
+            dw_desired_access,
+            b_inherit_handle,
+            wide.as_ptr(),
+        )
+    }
+});
+
+gui_abi_fn!(pub hle_get_stream_buffer_pointers(
+    _stream: *mut c_void,
+    base_out: *mut *mut *mut u8,
+    ptr_out: *mut *mut *mut u8,
+    cnt_out: *mut *mut i32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        UCRTBASE_DLL,
+        "_get_stream_buffer_pointers",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_mut_ptr(base_out) {
+        DUMMY_STREAM_BASE.store(0, std::sync::atomic::Ordering::Release);
+        unsafe {
+            ptr::write_unaligned(base_out, (&raw const DUMMY_STREAM_BASE) as *mut *mut u8);
+        }
+    }
+    if is_valid_mut_ptr(ptr_out) {
+        DUMMY_STREAM_PTR.store(0, std::sync::atomic::Ordering::Release);
+        unsafe {
+            ptr::write_unaligned(ptr_out, (&raw const DUMMY_STREAM_PTR) as *mut *mut u8);
+        }
+    }
+    if is_valid_mut_ptr(cnt_out) {
+        DUMMY_STREAM_CNT.store(0, std::sync::atomic::Ordering::Release);
+        unsafe {
+            ptr::write_unaligned(cnt_out, (&raw const DUMMY_STREAM_CNT) as *mut i32);
+        }
+    }
+    0
+});
+
+// ============================================================================
 // Classification & Export Lookup
 // ============================================================================
 
@@ -2241,8 +2391,16 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
         (NTDLL_DLL, "RtlVerifyVersionInfo")
         | (
             KERNEL32_DLL | KERNELBASE_DLL,
-            "PeekConsoleInputA" | "DebugBreakProcess" | "WinExec" | "lstrcatW",
+            "PeekConsoleInputA"
+            | "DebugBreakProcess"
+            | "WinExec"
+            | "lstrcatW"
+            | "SetFileValidData"
+            | "GetNumaHighestNodeNumber"
+            | "GetNumaNodeProcessorMaskEx"
+            | "OpenFileMappingA",
         )
+        | (SHELL32_DLL, "IsUserAnAdmin")
         | (
             USER32_DLL,
             "CreateIcon"
@@ -2256,9 +2414,23 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
         | (GDI32_DLL, "CreateFontW" | "CreatePen" | "Rectangle" | "ExtTextOutW")
         | (
             MSVCRT_DLL | UCRTBASE_DLL,
-            "_itoa" | "_ltoa" | "_i64toa" | "_ultoa" | "_ui64toa" | "_strrev" | "difftime"
-            | "wcsstr" | "_wfullpath" | "_wstat" | "_chdir" | "_findfirst64" | "_findnext64"
-            | "sprintf" | "_snwprintf" | "fscanf",
+            "_itoa"
+            | "_ltoa"
+            | "_i64toa"
+            | "_ultoa"
+            | "_ui64toa"
+            | "_strrev"
+            | "difftime"
+            | "wcsstr"
+            | "_wfullpath"
+            | "_wstat"
+            | "_chdir"
+            | "_findfirst64"
+            | "_findnext64"
+            | "sprintf"
+            | "_snwprintf"
+            | "fscanf"
+            | "_get_stream_buffer_pointers",
         )
         | (
             SETUPAPI_DLL,
@@ -2333,6 +2505,22 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "WinExec") => hle_win_exec as *const () as usize,
         (KERNEL32_DLL | KERNELBASE_DLL, "lstrcatW") => hle_lstrcat_w as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "SetFileValidData") => {
+            hle_set_file_valid_data as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetNumaHighestNodeNumber") => {
+            hle_get_numa_highest_node_number as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetNumaNodeProcessorMaskEx") => {
+            hle_get_numa_node_processor_mask_ex as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "OpenFileMappingA") => {
+            hle_open_file_mapping_a as *const () as usize
+        }
+        (SHELL32_DLL, "IsUserAnAdmin") => hle_is_user_an_admin as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_get_stream_buffer_pointers") => {
+            hle_get_stream_buffer_pointers as *const () as usize
+        }
         (USER32_DLL, "CreateIcon") => hle_create_icon as *const () as usize,
         (USER32_DLL, "InvalidateRect") => hle_invalidate_rect as *const () as usize,
         (USER32_DLL, "IsRectEmpty") => hle_is_rect_empty as *const () as usize,

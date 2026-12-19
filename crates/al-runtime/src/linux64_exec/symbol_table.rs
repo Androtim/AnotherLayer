@@ -3363,4 +3363,211 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "DrawIconEx"),
     ("user32.dll", "GetWindowDC"),
     ("user32.dll", "MapWindowPoints"),
+    // Entry #256: M12 MSVCP140 C++11/17 runtime & permissive GUI app exports
+    ("cfgmgr32.dll", "CM_Get_Device_IDW"),
+    ("cfgmgr32.dll", "CM_Get_DevNode_Registry_PropertyW"),
+    ("kernel32.dll", "SetFileValidData"),
+    ("kernel32.dll", "GetNumaHighestNodeNumber"),
+    ("kernel32.dll", "GetNumaNodeProcessorMaskEx"),
+    ("kernel32.dll", "OpenFileMappingA"),
+    ("shell32.dll", "IsUserAnAdmin"),
+    ("ucrtbase.dll", "_get_stream_buffer_pointers"),
+    ("msvcp140.dll", "_Mtx_init_in_situ"),
+    ("msvcp140.dll", "_Mtx_destroy_in_situ"),
+    ("msvcp140.dll", "_Mtx_lock"),
+    ("msvcp140.dll", "_Mtx_trylock"),
+    ("msvcp140.dll", "_Mtx_unlock"),
+    ("msvcp140.dll", "_Mtx_current_owns"),
+    ("msvcp140.dll", "_Cnd_init_in_situ"),
+    ("msvcp140.dll", "_Cnd_destroy_in_situ"),
+    ("msvcp140.dll", "_Cnd_wait"),
+    ("msvcp140.dll", "_Cnd_timedwait"),
+    ("msvcp140.dll", "_Cnd_signal"),
+    ("msvcp140.dll", "_Cnd_broadcast"),
+    ("msvcp140.dll", "_Cnd_register_at_thread_exit"),
+    ("msvcp140.dll", "_Cnd_unregister_at_thread_exit"),
+    ("msvcp140.dll", "_Cnd_do_broadcast_at_thread_exit"),
+    ("msvcp140.dll", "_Thrd_hardware_concurrency"),
+    ("msvcp140.dll", "_Thrd_id"),
+    ("msvcp140.dll", "_Thrd_join"),
+    ("msvcp140.dll", "_Thrd_detach"),
+    ("msvcp140.dll", "_Thrd_yield"),
+    ("msvcp140.dll", "_Thrd_sleep"),
+    ("msvcp140.dll", "_Xtime_get_ticks"),
+    ("msvcp140.dll", "_Query_perf_counter"),
+    ("msvcp140.dll", "_Query_perf_frequency"),
+    ("msvcp140.dll", "?_Xbad_alloc@std@@YAXXZ"),
+    ("msvcp140.dll", "?_Xbad_function_call@std@@YAXXZ"),
+    ("msvcp140.dll", "?_Throw_Cpp_error@std@@YAXH@Z"),
+    ("msvcp140.dll", "?_Throw_C_error@std@@YAXH@Z"),
+    ("msvcp140.dll", "?_Syserror_map@std@@YAPEBDH@Z"),
+    ("msvcp140.dll", "?_Winerror_map@std@@YAHH@Z"),
+    ("msvcp140.dll", "?uncaught_exception@std@@YA_NXZ"),
+    ("msvcp140.dll", "?uncaught_exceptions@std@@YAHXZ"),
+    ("msvcp140.dll", "?_Random_device@std@@YAIXZ"),
+    ("msvcp140.dll", "??0_Lockit@std@@QEAA@H@Z"),
+    ("msvcp140.dll", "??1_Lockit@std@@QEAA@XZ"),
+    ("msvcp140.dll", "?_Id_cnt@id@locale@std@@0HA"),
+    (
+        "msvcp140.dll",
+        "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+    ),
+    (
+        "msvcp140.dll",
+        "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+    ),
+    ("msvcp140.dll", "?classic@locale@std@@SAAEBV12@XZ"),
+    (
+        "msvcp140.dll",
+        "?always_noconv@codecvt_base@std@@QEBA_NXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+    ),
+    (
+        "msvcp140.dll",
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    ),
+    ("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z"),
 ];

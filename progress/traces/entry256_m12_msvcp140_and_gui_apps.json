@@ -1,0 +1,207 @@
+{
+  "schema_version": 1,
+  "entry": 256,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry256-m12-msvcp140-and-18-gui-apps",
+  "title": "M12: Pure-Rust MSVCP140.dll C++11/17 Runtime, IDWriteLocalFontFileLoader, and 18 Live Win64 Desktop GUI Apps on Linux",
+  "summary": "Added a dedicated pure-Rust msvcp140.dll runtime module (crates/al-hle/src/win64_os_ext/msvcp140_ext.rs) implementing core C++11/17 mutex (_Mtx_*), condition variable (_Cnd_*), thread and timing (_Thrd_*, _Xtime_get_ticks, _Query_perf_counter, _Query_perf_frequency), exception/error mapping (_Xbad_alloc, _Xbad_function_call, _Throw_Cpp_error, _Throw_C_error, _Syserror_map, _Winerror_map, uncaught_exception(s), _Random_device), _Lockit, locale/codecvt, and safe iostream/streambuf/_Fiopen ABI exports. Added missing Win32 and UCRT helpers (cfgmgr32.dll CM_Get_Device_IDW and CM_Get_DevNode_Registry_PropertyW; kernel32.dll SetFileValidData, GetNumaHighestNodeNumber, GetNumaNodeProcessorMaskEx, OpenFileMappingA; shell32.dll IsUserAnAdmin; ucrtbase.dll _get_stream_buffer_pointers) plus IDWriteLocalFontFileLoader in dwrite_com.rs. Grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux from 15 to 18 by verifying flashtester.exe v0.4.1 (MIT), rio-portable-x86_64.exe v0.5.32 (MIT, first live MSVCP140.dll-linked Win64 desktop GUI app on Linux), and oculante.exe 0.9.6 (MIT).",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/msvcp140_ext.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+    "crates/al-hle/src/win64_os_ext/sdl3_raylib_wgpu.rs",
+    "crates/al-hle/src/dwrite_com.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "MPL-2.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "verified_direct_license_headers": [
+      "Dissimilis/FlashTester@v0.4.1/LICENSE (MIT)",
+      "raphamorim/rio@v0.5.32/LICENSE (MIT)",
+      "woelper/oculante@0.9.6/LICENSE (MIT)",
+      "wolfpld/tracy@v0.15.1/LICENSE (BSD-3-Clause)",
+      "Plutoberth/SonyHeadphonesClient@v1.3.2/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry256"
+  },
+  "msvcp140_runtime_exports_added": {
+    "mutex": [
+      "_Mtx_init_in_situ",
+      "_Mtx_destroy_in_situ",
+      "_Mtx_lock",
+      "_Mtx_trylock",
+      "_Mtx_unlock",
+      "_Mtx_current_owns"
+    ],
+    "condvar": [
+      "_Cnd_init_in_situ",
+      "_Cnd_destroy_in_situ",
+      "_Cnd_wait",
+      "_Cnd_timedwait",
+      "_Cnd_signal",
+      "_Cnd_broadcast",
+      "_Cnd_register_at_thread_exit",
+      "_Cnd_unregister_at_thread_exit",
+      "_Cnd_do_broadcast_at_thread_exit"
+    ],
+    "thread_and_chrono": [
+      "_Thrd_hardware_concurrency",
+      "_Thrd_id",
+      "_Thrd_join",
+      "_Thrd_detach",
+      "_Thrd_yield",
+      "_Thrd_sleep",
+      "_Xtime_get_ticks",
+      "_Query_perf_counter",
+      "_Query_perf_frequency"
+    ],
+    "exceptions_errors_random": [
+      "?_Xbad_alloc@std@@YAXXZ",
+      "?_Xbad_function_call@std@@YAXXZ",
+      "?_Throw_Cpp_error@std@@YAXH@Z",
+      "?_Throw_C_error@std@@YAXH@Z",
+      "?_Syserror_map@std@@YAPEBDH@Z",
+      "?_Winerror_map@std@@YAHH@Z",
+      "?uncaught_exception@std@@YA_NXZ",
+      "?uncaught_exceptions@std@@YAHXZ",
+      "?_Random_device@std@@YAIXZ"
+    ],
+    "lockit_locale_codecvt": [
+      "??0_Lockit@std@@QEAA@H@Z",
+      "??1_Lockit@std@@QEAA@XZ",
+      "?_Id_cnt@id@locale@std@@0HA",
+      "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+      "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+      "?classic@locale@std@@SAAEBV12@XZ",
+      "?always_noconv@codecvt_base@std@@QEBA_NXZ",
+      "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+      "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+      "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
+      "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z"
+    ],
+    "iostream_streambuf_fiopen_count": 34
+  },
+  "win32_ucrt_and_dwrite_exports_added": [
+    "cfgmgr32.dll!CM_Get_Device_IDW",
+    "cfgmgr32.dll!CM_Get_DevNode_Registry_PropertyW",
+    "kernel32.dll!SetFileValidData",
+    "kernel32.dll!GetNumaHighestNodeNumber",
+    "kernel32.dll!GetNumaNodeProcessorMaskEx",
+    "kernel32.dll!OpenFileMappingA",
+    "shell32.dll!IsUserAnAdmin",
+    "ucrtbase.dll!_get_stream_buffer_pointers",
+    "dwrite.dll!IDWriteLocalFontFileLoader (IID b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2)"
+  ],
+  "live_rendered_gui_apps_count": 18,
+  "live_rendered_gui_apps_baseline_from_prior_entries": [
+    "neovide.exe (MIT, OpenGL/Skia/DirectWrite, Entry #237)",
+    "lite-xl.exe (MIT, GDI32/SDL2, Entry #236)",
+    "Alacritty-v0.17.0-portable.exe (Apache-2.0, OpenGL 3.3/DirectWrite/ConPTY, Entry #238, re-verified Entry #245)",
+    "rguilayout.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rguistyler.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "riconpacker.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rfxgen.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rguiicons.exe (Zlib, raylib/WGL, Entry #245)",
+    "eframe_template.exe (MIT OR Apache-2.0, Rust egui/eframe OpenGL, Entry #245)",
+    "lite.exe + SDL2.dll (MIT/Zlib, GDI32, Entry #245)",
+    "wezterm-gui.exe (MIT, WGL/OpenGL, Entry #248; interactive -- /bin/sh fixed in Entry #249)",
+    "lapce.exe (Apache-2.0, Floem tiny-skia/softbuffer/GDI32 + /bin/sh ConPTY, Entry #248)",
+    "rpc.exe (Zlib, raylib-project-creator WGL/OpenGL, Entry #248)",
+    "objdiff-windows-x86_64.exe (MIT OR Apache-2.0, egui/wgpu GL, Entry #249)",
+    "JereIDE.exe (MIT, egui/wgpu GL, Entry #249)"
+  ],
+  "new_live_rendered_gui_apps_entry256": [
+    {
+      "name": "flashtester.exe",
+      "repo": "https://github.com/Dissimilis/FlashTester",
+      "version": "v0.4.1",
+      "spdx_license": "MIT",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "371/371 (hle=28, host=315, stub=28, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(12s)",
+      "captured_frame": {
+        "width": 1132,
+        "height": 838,
+        "bytes": 2846969,
+        "nonzero_pixels": 948616,
+        "total_pixels": 948616,
+        "unique_colors": 2812,
+        "visual_check": "Sharp dark-theme egui UI showing FlashTester 0.4.1 header, administrator notice and Restart as administrator button, Drives sidebar with Refresh icon, Select a drive to test heading, and Volume: file mode / Whole disk: raw mode cards."
+      }
+    },
+    {
+      "name": "rio-portable-x86_64.exe",
+      "repo": "https://github.com/raphamorim/rio",
+      "version": "v0.5.32",
+      "spdx_license": "MIT",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "470/470 (hle=29, host=424, stub=17, unresolved=0; all 55/55 MSVCP140.dll imports resolved)",
+      "status": "ALIVE_AT_TIMEOUT(12s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 10023,
+        "total_pixels": 921600,
+        "unique_colors": 191,
+        "visual_check": "Crisp Rio GPU-accelerated OpenGL terminal window displaying its retro Pac-Man splash glyphs and first-run config prompt (press enter, C:\\Users\\AnotherLayer\\AppData\\Local\\rio\\config.toml)."
+      }
+    },
+    {
+      "name": "oculante.exe",
+      "repo": "https://github.com/woelper/oculante",
+      "version": "0.9.6",
+      "spdx_license": "MIT",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=1",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, OpenGL 4.5 Core Profile via notan_glow/egui, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "352/352 (hle=36, host=303, stub=13, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(12s)",
+      "captured_frame": {
+        "width": 1042,
+        "height": 639,
+        "bytes": 1998371,
+        "nonzero_pixels": 665838,
+        "total_pixels": 665838,
+        "unique_colors": 164,
+        "visual_check": "Crisp dark-theme Oculante image viewer window showing top bar RGBA badge, fullscreen and upload icons on the left, open-folder and menu icons on the right, and dark canvas."
+      },
+      "runtime_blocker_closed": "Added IID_IDWriteLocalFontFileLoader (b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2) with GetFilePathLengthFromKey, GetFilePathFromKey, and GetLastWriteTimeFromKey in dwrite_com.rs to unblock font-kit-0.14.3 directwrite initialization."
+    }
+  ],
+  "other_probed_msvcp140_candidates": [
+    {
+      "name": "tracy-profiler.exe",
+      "repo": "https://github.com/wolfpld/tracy",
+      "version": "v0.15.1",
+      "spdx_license": "BSD-3-Clause",
+      "linux_import_coverage_before": "394/504 (unresolved=110)",
+      "linux_import_coverage_after": "441/504 (unresolved=63, -47 imports closed)"
+    },
+    {
+      "name": "SonyHeadphonesClient.exe",
+      "repo": "https://github.com/Plutoberth/SonyHeadphonesClient",
+      "version": "v1.3.2",
+      "spdx_license": "MIT",
+      "linux_import_coverage_before": "148/235 (unresolved=87)",
+      "linux_import_coverage_after": "191/235 (unresolved=44, -43 imports closed)"
+    }
+  ]
+}

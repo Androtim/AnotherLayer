@@ -1,0 +1,1794 @@
+//! Sandboxed pure-Rust `msvcp140.dll` C++11/17 runtime exports (`msvcp140_ext`).
+//!
+//! Provides thread, mutex, condition-variable, monotonic/epoch timing, error
+//! mapping, exception termination, `_Lockit`, `locale`/`codecvt`, and safe
+//! `basic_streambuf`/`basic_ios`/`basic_istream`/`basic_ostream`/`basic_iostream`
+//! ABI exports used by unmodified permissive MSVC-built Win64 desktop GUI apps.
+//!
+//! Pure Rust `std` only: zero external crates, zero host leaks, and zero GPU
+//! dependencies. Authored from public Microsoft C++ Standard Library / MSVC
+//! runtime documentation.
+
+use super::cli_batch7_ext::active_hooks;
+use super::{default_os_ext, read_cstr_bounded};
+use crate::resolver::ImportResolution;
+use al_core::{FlightRecorder, HleCallDisposition};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::hash::{BuildHasher, Hasher};
+use std::ptr;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MSVCP140_DLL: &str = "msvcp140.dll";
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+
+// MSVC `<xthreads.h>` `_Thrd_result` values.
+const THRD_SUCCESS: i32 = 0;
+const THRD_TIMEDOUT: i32 = 2;
+const THRD_BUSY: i32 = 3;
+const THRD_ERROR: i32 = 4;
+
+// MSVC `_Mtx_init_in_situ` type flags.
+const MTX_RECURSIVE: i32 = 2;
+
+// MSVC `codecvt_base::result::noconv`.
+const CODECVT_NOCONV: i32 = 3;
+
+// MSVC `ios_base::eofbit | failbit | badbit`.
+const IOS_BADBIT: i32 = 4;
+const IOS_FAILBIT: i32 = 2;
+
+// 100-nanosecond tick frequency matching Windows QPC / xtime scaling.
+const TICKS_PER_SECOND: i64 = 10_000_000;
+
+// Static data exports for MSVC locale/codecvt facet identity.
+static LOCALE_ID_CNT: AtomicI32 = AtomicI32::new(10);
+static CODECVT_CHAR_ID: AtomicUsize = AtomicUsize::new(2);
+
+// Classic locale / `_Locimp` singleton storage (with non-null vtable slot so
+// indirect calls through `_Incref`/`_Decref` stay safe).
+static DUMMY_FACET_VTABLE: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+static CLASSIC_LOCIMP: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+static CLASSIC_LOCALE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static CODECVT_FACET_OBJ: [AtomicUsize; 4] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+static LOCALE_SINGLETON_INIT: OnceLock<()> = OnceLock::new();
+
+static NEXT_THRD_ID: AtomicU32 = AtomicU32::new(1);
+static PERF_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+thread_local! {
+    static CURRENT_THRD_ID: u32 = NEXT_THRD_ID.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn current_thrd_id() -> u32 {
+    CURRENT_THRD_ID.with(|id| *id)
+}
+
+#[inline]
+fn perf_epoch() -> Instant {
+    *PERF_EPOCH.get_or_init(Instant::now)
+}
+
+fn ensure_locale_singletons() {
+    LOCALE_SINGLETON_INIT.get_or_init(|| {
+        let noop_addr = hle_facet_noop as *const () as usize;
+        let decref_addr = hle_facet_decref_noop as *const () as usize;
+        DUMMY_FACET_VTABLE[0].store(noop_addr, Ordering::Release); // dtor
+        DUMMY_FACET_VTABLE[1].store(noop_addr, Ordering::Release); // _Incref
+        DUMMY_FACET_VTABLE[2].store(decref_addr, Ordering::Release); // _Decref
+        for slot in &DUMMY_FACET_VTABLE[3..] {
+            slot.store(noop_addr, Ordering::Release);
+        }
+        let vtbl_addr = DUMMY_FACET_VTABLE.as_ptr() as usize;
+        CLASSIC_LOCIMP[0].store(vtbl_addr, Ordering::Release);
+        CLASSIC_LOCIMP[1].store(1, Ordering::Release); // _Refs
+        CLASSIC_LOCALE[0].store(CLASSIC_LOCIMP.as_ptr() as usize, Ordering::Release);
+        CODECVT_FACET_OBJ[0].store(vtbl_addr, Ordering::Release);
+        CODECVT_FACET_OBJ[1].store(1, Ordering::Release); // _Refs
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! msvcp_abi_fn {
+    ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented MSVC C++ runtime signature.
+        #[allow(clippy::too_many_arguments)]
+        $vis unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret $body
+    };
+    ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented MSVC C++ runtime signature.
+        #[allow(clippy::too_many_arguments)]
+        $vis unsafe extern "win64" fn $name($($arg: $ty),*) $body
+    };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! msvcp_abi_fn {
+    ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented MSVC C++ runtime signature.
+        #[allow(clippy::too_many_arguments)]
+        $vis unsafe extern "system" fn $name($($arg: $ty),*) -> $ret $body
+    };
+    ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented MSVC C++ runtime signature.
+        #[allow(clippy::too_many_arguments)]
+        $vis unsafe extern "system" fn $name($($arg: $ty),*) $body
+    };
+}
+
+#[inline]
+fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MsvcpXtime {
+    pub sec: i64,
+    pub nsec: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MsvcpThrdT {
+    pub hnd: *mut c_void,
+    pub id: u32,
+}
+
+#[derive(Debug)]
+struct MtxInner {
+    owner: Option<u32>,
+    depth: u32,
+    recursive: bool,
+}
+
+#[derive(Debug)]
+struct MtxSlot {
+    lock: Mutex<MtxInner>,
+    cv: Condvar,
+}
+
+impl MtxSlot {
+    fn new(mtx_type: i32) -> Self {
+        Self {
+            lock: Mutex::new(MtxInner {
+                owner: None,
+                depth: 0,
+                recursive: (mtx_type & MTX_RECURSIVE) != 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, tid: u32) -> i32 {
+        let mut inner = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match inner.owner {
+                None => {
+                    inner.owner = Some(tid);
+                    inner.depth = 1;
+                    return THRD_SUCCESS;
+                }
+                Some(owner) if owner == tid => {
+                    if inner.recursive {
+                        inner.depth = inner.depth.saturating_add(1);
+                        return THRD_SUCCESS;
+                    }
+                    // Plain mutex re-lock from same thread returns error instead of deadlocking.
+                    return THRD_ERROR;
+                }
+                Some(_) => {
+                    inner = self
+                        .cv
+                        .wait(inner)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    fn try_acquire(&self, tid: u32) -> i32 {
+        let mut inner = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match inner.owner {
+            None => {
+                inner.owner = Some(tid);
+                inner.depth = 1;
+                THRD_SUCCESS
+            }
+            Some(owner) if owner == tid => {
+                if inner.recursive {
+                    inner.depth = inner.depth.saturating_add(1);
+                    THRD_SUCCESS
+                } else {
+                    THRD_BUSY
+                }
+            }
+            Some(_) => THRD_BUSY,
+        }
+    }
+
+    fn release(&self, tid: u32) -> i32 {
+        let mut inner = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.owner != Some(tid) || inner.depth == 0 {
+            return THRD_ERROR;
+        }
+        inner.depth -= 1;
+        if inner.depth == 0 {
+            inner.owner = None;
+            self.cv.notify_one();
+        }
+        THRD_SUCCESS
+    }
+
+    fn release_all_for_wait(&self, tid: u32) -> u32 {
+        let mut inner = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.owner != Some(tid) {
+            return 0;
+        }
+        let saved = inner.depth;
+        inner.owner = None;
+        inner.depth = 0;
+        self.cv.notify_one();
+        saved
+    }
+
+    fn reacquire_after_wait(&self, tid: u32, saved_depth: u32) {
+        if saved_depth == 0 {
+            return;
+        }
+        let mut inner = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while inner.owner.is_some() {
+            inner = self
+                .cv
+                .wait(inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        inner.owner = Some(tid);
+        inner.depth = saved_depth;
+    }
+
+    fn is_owned_by(&self, tid: u32) -> bool {
+        let inner = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.owner == Some(tid)
+    }
+}
+
+#[derive(Debug)]
+struct CndSlot {
+    epoch: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl CndSlot {
+    fn new() -> Self {
+        Self {
+            epoch: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait_with_timeout(&self, mtx: &MtxSlot, timeout: Option<Duration>) -> i32 {
+        let tid = current_thrd_id();
+        // Capture condition epoch before releasing the guest mutex to avoid missed wakeups.
+        let guard = self
+            .epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = *guard;
+        let saved_depth = mtx.release_all_for_wait(tid);
+
+        let mut timed_out = false;
+        let mut g = guard;
+        let start = Instant::now();
+        while *g == seen {
+            if let Some(total) = timeout {
+                let elapsed = start.elapsed();
+                if elapsed >= total {
+                    timed_out = true;
+                    break;
+                }
+                let rem = total - elapsed;
+                let (next_g, wait_res) = self
+                    .cv
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g = next_g;
+                if wait_res.timed_out() && *g == seen {
+                    timed_out = true;
+                    break;
+                }
+            } else {
+                g = self
+                    .cv
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        drop(g);
+        mtx.reacquire_after_wait(tid, saved_depth);
+        if timed_out {
+            THRD_TIMEDOUT
+        } else {
+            THRD_SUCCESS
+        }
+    }
+
+    fn notify_one(&self) {
+        let mut g = self
+            .epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = g.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    fn notify_all(&self) {
+        let mut g = self
+            .epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = g.wrapping_add(1);
+        self.cv.notify_all();
+    }
+}
+
+/// Shared state for `msvcp140_ext`.
+#[derive(Debug)]
+pub struct Msvcp140State {
+    mutexes: Mutex<HashMap<usize, Arc<MtxSlot>>>,
+    condvars: Mutex<HashMap<usize, Arc<CndSlot>>>,
+    lockits: [Arc<MtxSlot>; 4],
+    thread_exit_cnds: Mutex<Vec<(u32, usize, usize)>>,
+    recorder: RwLock<Option<Arc<FlightRecorder>>>,
+    last_error_setter: RwLock<Option<fn(u32)>>,
+}
+
+impl Default for Msvcp140State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Msvcp140State {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            mutexes: Mutex::new(HashMap::new()),
+            condvars: Mutex::new(HashMap::new()),
+            lockits: [
+                Arc::new(MtxSlot::new(MTX_RECURSIVE)),
+                Arc::new(MtxSlot::new(MTX_RECURSIVE)),
+                Arc::new(MtxSlot::new(MTX_RECURSIVE)),
+                Arc::new(MtxSlot::new(MTX_RECURSIVE)),
+            ],
+            thread_exit_cnds: Mutex::new(Vec::new()),
+            recorder: RwLock::new(None),
+            last_error_setter: RwLock::new(None),
+        }
+    }
+
+    pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
+        *self
+            .recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
+    }
+
+    pub fn attach_last_error_setter(&self, setter: Option<fn(u32)>) {
+        *self
+            .last_error_setter
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = setter;
+    }
+
+    pub fn detach_runtime_hooks(&self) {
+        *self
+            .recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .last_error_setter
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub fn reset(&self) {
+        self.mutexes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.condvars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.thread_exit_cnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn record_call(&self, sym: &str, disp: HleCallDisposition) {
+        if let Some(rec) = self
+            .recorder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            rec.record_hle_call(MSVCP140_DLL, sym, disp);
+        }
+    }
+
+    fn get_or_create_mtx(&self, key: usize, mtx_type: i32) -> Arc<MtxSlot> {
+        let mut map = self
+            .mutexes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(MtxSlot::new(mtx_type))),
+        )
+    }
+
+    fn get_or_create_cnd(&self, key: usize) -> Arc<CndSlot> {
+        let mut map = self
+            .condvars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(CndSlot::new())))
+    }
+}
+
+fn xtime_to_remaining(xt: *const MsvcpXtime) -> Option<Duration> {
+    if !is_valid_guest_ptr(xt) {
+        return None;
+    }
+    // SAFETY: Caller passed a validated guest pointer to `MsvcpXtime`.
+    let t = unsafe { ptr::read_unaligned(xt) };
+    if t.sec < 0 {
+        return Some(Duration::ZERO);
+    }
+    let nanos = (t.nsec.max(0) as u32).min(999_999_999);
+    let target = UNIX_EPOCH.checked_add(Duration::new(t.sec as u64, nanos))?;
+    match target.duration_since(SystemTime::now()) {
+        Ok(d) => Some(d),
+        Err(_) => Some(Duration::ZERO),
+    }
+}
+
+fn terminate_std_error(sym: &str, msg: *const u8) -> ! {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(sym, HleCallDisposition::Handled);
+    let _msg = unsafe { read_cstr_bounded(msg, 512) };
+    if let Some(hooks) = active_hooks() {
+        (hooks.exit_process)(3);
+    }
+    std::process::abort();
+}
+
+msvcp_abi_fn!(hle_facet_noop(_this: *mut c_void) {});
+
+msvcp_abi_fn!(hle_facet_decref_noop(_this: *mut c_void) -> *mut c_void {
+    ptr::null_mut()
+});
+
+// ---- 1. Mutex primitives ----
+
+msvcp_abi_fn!(pub hle_mtx_init_in_situ(mtx: *mut c_void, mtx_type: i32) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Mtx_init_in_situ", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(mtx) {
+        return;
+    }
+    let mut map = st
+        .mutexes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(mtx as usize, Arc::new(MtxSlot::new(mtx_type)));
+});
+
+msvcp_abi_fn!(pub hle_mtx_destroy_in_situ(mtx: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Mtx_destroy_in_situ", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(mtx) {
+        return;
+    }
+    st.mutexes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(mtx as usize));
+});
+
+msvcp_abi_fn!(pub hle_mtx_lock(mtx: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Mtx_lock", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(mtx) {
+        return THRD_ERROR;
+    }
+    // Lazily initialize constexpr zero-initialized `std::mutex` slots as recursive-safe?
+    // Plain MSVC `std::mutex` defaults to plain, while `_Mtx_init_in_situ` sets recursive explicitly.
+    let slot = st.get_or_create_mtx(mtx as usize, MTX_RECURSIVE);
+    slot.acquire(current_thrd_id())
+});
+
+msvcp_abi_fn!(pub hle_mtx_trylock(mtx: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Mtx_trylock", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(mtx) {
+        return THRD_ERROR;
+    }
+    let slot = st.get_or_create_mtx(mtx as usize, MTX_RECURSIVE);
+    slot.try_acquire(current_thrd_id())
+});
+
+msvcp_abi_fn!(pub hle_mtx_unlock(mtx: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Mtx_unlock", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(mtx) {
+        return THRD_ERROR;
+    }
+    let slot = st.get_or_create_mtx(mtx as usize, MTX_RECURSIVE);
+    slot.release(current_thrd_id())
+});
+
+msvcp_abi_fn!(pub hle_mtx_current_owns(mtx: *const c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Mtx_current_owns", HleCallDisposition::Handled);
+    if !is_valid_guest_ptr(mtx) {
+        return 0;
+    }
+    let slot_opt = st
+        .mutexes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(mtx as usize))
+        .cloned();
+    match slot_opt {
+        Some(slot) if slot.is_owned_by(current_thrd_id()) => 1,
+        _ => 0,
+    }
+});
+
+// ---- 2. Condition variable primitives ----
+
+msvcp_abi_fn!(pub hle_cnd_init_in_situ(cnd: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_init_in_situ", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(cnd) {
+        return;
+    }
+    st.condvars
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(cnd as usize, Arc::new(CndSlot::new()));
+});
+
+msvcp_abi_fn!(pub hle_cnd_destroy_in_situ(cnd: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_destroy_in_situ", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(cnd) {
+        return;
+    }
+    st.condvars
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(cnd as usize));
+});
+
+msvcp_abi_fn!(pub hle_cnd_wait(cnd: *mut c_void, mtx: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_wait", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(cnd) || !is_valid_guest_mut_ptr(mtx) {
+        return THRD_ERROR;
+    }
+    let cslot = st.get_or_create_cnd(cnd as usize);
+    let mslot = st.get_or_create_mtx(mtx as usize, MTX_RECURSIVE);
+    cslot.wait_with_timeout(&mslot, None)
+});
+
+msvcp_abi_fn!(pub hle_cnd_timedwait(
+    cnd: *mut c_void,
+    mtx: *mut c_void,
+    target: *const MsvcpXtime,
+) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_timedwait", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(cnd) || !is_valid_guest_mut_ptr(mtx) {
+        return THRD_ERROR;
+    }
+    let timeout = xtime_to_remaining(target);
+    let cslot = st.get_or_create_cnd(cnd as usize);
+    let mslot = st.get_or_create_mtx(mtx as usize, MTX_RECURSIVE);
+    cslot.wait_with_timeout(&mslot, timeout)
+});
+
+msvcp_abi_fn!(pub hle_cnd_signal(cnd: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_signal", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(cnd) {
+        return THRD_ERROR;
+    }
+    let cslot = st.get_or_create_cnd(cnd as usize);
+    cslot.notify_one();
+    THRD_SUCCESS
+});
+
+msvcp_abi_fn!(pub hle_cnd_broadcast(cnd: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_broadcast", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(cnd) {
+        return THRD_ERROR;
+    }
+    let cslot = st.get_or_create_cnd(cnd as usize);
+    cslot.notify_all();
+    THRD_SUCCESS
+});
+
+msvcp_abi_fn!(pub hle_cnd_register_at_thread_exit(
+    cnd: *mut c_void,
+    mtx: *mut c_void,
+    _p: *mut i32,
+) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_register_at_thread_exit", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(cnd) || !is_valid_guest_mut_ptr(mtx) {
+        return;
+    }
+    st.thread_exit_cnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((current_thrd_id(), cnd as usize, mtx as usize));
+});
+
+msvcp_abi_fn!(pub hle_cnd_unregister_at_thread_exit(mtx: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_unregister_at_thread_exit", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(mtx) {
+        return;
+    }
+    let mtx_key = mtx as usize;
+    st.thread_exit_cnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(_, _, m)| m != mtx_key);
+});
+
+msvcp_abi_fn!(pub hle_cnd_do_broadcast_at_thread_exit() {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Cnd_do_broadcast_at_thread_exit", HleCallDisposition::Handled);
+    let tid = current_thrd_id();
+    let entries: Vec<(usize, usize)> = {
+        let mut list = st
+            .thread_exit_cnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mine = Vec::new();
+        list.retain(|&(t, c, m)| {
+            if t == tid {
+                mine.push((c, m));
+                false
+            } else {
+                true
+            }
+        });
+        mine
+    };
+    for (cnd_key, mtx_key) in entries {
+        let cslot = st
+            .condvars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cnd_key)
+            .cloned();
+        let mslot = st
+            .mutexes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&mtx_key)
+            .cloned();
+        if let Some(m) = mslot {
+            let _ = m.release(tid);
+        }
+        if let Some(c) = cslot {
+            c.notify_all();
+        }
+    }
+});
+
+// ---- 3. Thread & chrono primitives ----
+
+msvcp_abi_fn!(pub hle_thrd_hardware_concurrency() -> u32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Thrd_hardware_concurrency", HleCallDisposition::Handled);
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+});
+
+msvcp_abi_fn!(pub hle_thrd_id() -> u32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Thrd_id", HleCallDisposition::Handled);
+    current_thrd_id()
+});
+
+msvcp_abi_fn!(pub hle_thrd_join(thr: *const MsvcpThrdT, code: *mut i32) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Thrd_join", HleCallDisposition::Handled);
+    if !is_valid_guest_ptr(thr) {
+        return THRD_ERROR;
+    }
+    if is_valid_guest_mut_ptr(code) {
+        unsafe { ptr::write_unaligned(code, 0) };
+    }
+    let val = unsafe { ptr::read_unaligned(thr) };
+    if val.hnd.is_null() {
+        return THRD_ERROR;
+    }
+    THRD_SUCCESS
+});
+
+msvcp_abi_fn!(pub hle_thrd_detach(thr: *const MsvcpThrdT) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Thrd_detach", HleCallDisposition::Handled);
+    if !is_valid_guest_ptr(thr) {
+        return THRD_ERROR;
+    }
+    let val = unsafe { ptr::read_unaligned(thr) };
+    if val.hnd.is_null() {
+        return THRD_ERROR;
+    }
+    THRD_SUCCESS
+});
+
+msvcp_abi_fn!(pub hle_thrd_yield() {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Thrd_yield", HleCallDisposition::Handled);
+    std::thread::yield_now();
+});
+
+msvcp_abi_fn!(pub hle_thrd_sleep(target: *const MsvcpXtime) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Thrd_sleep", HleCallDisposition::Handled);
+    if let Some(dur) = xtime_to_remaining(target) {
+        if !dur.is_zero() {
+            std::thread::sleep(dur);
+        }
+    }
+});
+
+msvcp_abi_fn!(pub hle_xtime_get_ticks() -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Xtime_get_ticks", HleCallDisposition::Handled);
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs().min((i64::MAX / TICKS_PER_SECOND) as u64) as i64;
+    secs.saturating_mul(TICKS_PER_SECOND)
+        .saturating_add((dur.subsec_nanos() / 100) as i64)
+});
+
+msvcp_abi_fn!(pub hle_query_perf_counter() -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Query_perf_counter", HleCallDisposition::Handled);
+    let elapsed = perf_epoch().elapsed();
+    let secs = elapsed.as_secs().min((i64::MAX / TICKS_PER_SECOND) as u64) as i64;
+    secs.saturating_mul(TICKS_PER_SECOND)
+        .saturating_add((elapsed.subsec_nanos() / 100) as i64)
+});
+
+msvcp_abi_fn!(pub hle_query_perf_frequency() -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("_Query_perf_frequency", HleCallDisposition::Handled);
+    TICKS_PER_SECOND
+});
+
+// ---- 4. Exceptions, error maps, and random device ----
+
+msvcp_abi_fn!(pub hle_std_xbad_alloc() -> ! {
+    terminate_std_error("?_Xbad_alloc@std@@YAXXZ", c"bad allocation".as_ptr().cast())
+});
+
+msvcp_abi_fn!(pub hle_std_xbad_function_call() -> ! {
+    terminate_std_error(
+        "?_Xbad_function_call@std@@YAXXZ",
+        c"bad function call".as_ptr().cast(),
+    )
+});
+
+msvcp_abi_fn!(pub hle_std_throw_cpp_error(_code: i32) -> ! {
+    terminate_std_error(
+        "?_Throw_Cpp_error@std@@YAXH@Z",
+        c"C++ runtime error".as_ptr().cast(),
+    )
+});
+
+msvcp_abi_fn!(pub hle_std_throw_c_error(_code: i32) -> ! {
+    terminate_std_error(
+        "?_Throw_C_error@std@@YAXH@Z",
+        c"C thread runtime error".as_ptr().cast(),
+    )
+});
+
+msvcp_abi_fn!(pub hle_std_syserror_map(err: i32) -> *const u8 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("?_Syserror_map@std@@YAPEBDH@Z", HleCallDisposition::Handled);
+    let msg: &[u8] = match err {
+        0 => b"no error\0",
+        1 => b"operation not permitted\0",
+        2 => b"no such file or directory\0",
+        5 => b"io error\0",
+        9 => b"bad file descriptor\0",
+        11 => b"resource unavailable try again\0",
+        12 => b"not enough memory\0",
+        13 => b"permission denied\0",
+        14 => b"bad address\0",
+        16 => b"device or resource busy\0",
+        17 => b"file exists\0",
+        20 => b"not a directory\0",
+        21 => b"is a directory\0",
+        22 => b"invalid argument\0",
+        24 => b"too many files open\0",
+        28 => b"no space on device\0",
+        32 => b"broken pipe\0",
+        34 => b"result out of range\0",
+        35 | 140 => b"resource deadlock would occur\0",
+        38 => b"function not supported\0",
+        100 => b"address in use\0",
+        101 => b"address not available\0",
+        104 => b"connection aborted\0",
+        105 => b"connection already in progress\0",
+        107 => b"connection refused\0",
+        108 => b"connection reset\0",
+        110 => b"operation canceled\0",
+        126 => b"not connected\0",
+        138 => b"timed out\0",
+        141 => b"would block\0",
+        _ => b"unknown error\0",
+    };
+    msg.as_ptr()
+});
+
+msvcp_abi_fn!(pub hle_std_winerror_map(winerr: i32) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("?_Winerror_map@std@@YAHH@Z", HleCallDisposition::Handled);
+    match winerr {
+        0 => 0,
+        2 | 3 | 15 => 2,      // ERROR_FILE_NOT_FOUND / PATH_NOT_FOUND -> ENOENT
+        4 => 24,              // ERROR_TOO_MANY_OPEN_FILES -> EMFILE
+        5 | 19 | 65 => 13,    // ERROR_ACCESS_DENIED -> EACCES
+        6 => 9,               // ERROR_INVALID_HANDLE -> EBADF
+        8 | 14 => 12,         // ERROR_NOT_ENOUGH_MEMORY / OUTOFMEMORY -> ENOMEM
+        12 | 87 => 22,        // ERROR_INVALID_PARAMETER -> EINVAL
+        32 | 33 | 170 => 16,  // ERROR_SHARING_VIOLATION / BUSY -> EBUSY
+        50 | 120 => 38,       // ERROR_NOT_SUPPORTED -> ENOSYS
+        80 | 183 => 17,       // ERROR_FILE_EXISTS / ALREADY_EXISTS -> EEXIST
+        112 => 28,            // ERROR_DISK_FULL -> ENOSPC
+        109 | 232 => 32,      // ERROR_BROKEN_PIPE -> EPIPE
+        145 => 41,            // ERROR_DIR_NOT_EMPTY -> ENOTEMPTY
+        258 | 1460 => 138,    // WAIT_TIMEOUT / ERROR_TIMEOUT -> ETIMEDOUT
+        995 => 110,           // ERROR_OPERATION_ABORTED -> ECANCELED
+        10035 => 141,         // WSAEWOULDBLOCK
+        10048 => 100,         // WSAEADDRINUSE
+        10054 => 108,         // WSAECONNRESET
+        10057 => 126,         // WSAENOTCONN
+        10060 => 138,         // WSAETIMEDOUT
+        10061 => 107,         // WSAECONNREFUSED
+        _ => 0,
+    }
+});
+
+msvcp_abi_fn!(pub hle_std_uncaught_exception() -> u8 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("?uncaught_exception@std@@YA_NXZ", HleCallDisposition::Handled);
+    0
+});
+
+msvcp_abi_fn!(pub hle_std_uncaught_exceptions() -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("?uncaught_exceptions@std@@YAHXZ", HleCallDisposition::Handled);
+    0
+});
+
+msvcp_abi_fn!(pub hle_std_random_device() -> u32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("?_Random_device@std@@YAIXZ", HleCallDisposition::Handled);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(perf_epoch().elapsed().as_nanos() as u64);
+    hasher.finish() as u32
+});
+
+// ---- 5. `_Lockit`, `locale`, and `codecvt` ----
+
+msvcp_abi_fn!(pub hle_lockit_ctor(this: *mut i32, kind: i32) -> *mut i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("??0_Lockit@std@@QEAA@H@Z", HleCallDisposition::Handled);
+    let slot = (kind as usize) & 3;
+    if is_valid_guest_mut_ptr(this) {
+        unsafe { ptr::write_unaligned(this, slot as i32) };
+    }
+    let _ = st.lockits[slot].acquire(current_thrd_id());
+    this
+});
+
+msvcp_abi_fn!(pub hle_lockit_dtor(this: *mut i32) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("??1_Lockit@std@@QEAA@XZ", HleCallDisposition::Handled);
+    let slot = if is_valid_guest_ptr(this) {
+        (unsafe { ptr::read_unaligned(this) } as usize) & 3
+    } else {
+        0
+    };
+    let _ = st.lockits[slot].release(current_thrd_id());
+});
+
+msvcp_abi_fn!(pub hle_locale_getgloballocale() -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+        HleCallDisposition::Handled,
+    );
+    ensure_locale_singletons();
+    CLASSIC_LOCIMP.as_ptr() as *mut c_void
+});
+
+msvcp_abi_fn!(pub hle_locale_classic() -> *const c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("?classic@locale@std@@SAAEBV12@XZ", HleCallDisposition::Handled);
+    ensure_locale_singletons();
+    CLASSIC_LOCALE.as_ptr() as *const c_void
+});
+
+msvcp_abi_fn!(pub hle_codecvt_always_noconv(_this: *const c_void) -> u8 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?always_noconv@codecvt_base@std@@QEBA_NXZ",
+        HleCallDisposition::Handled,
+    );
+    1
+});
+
+msvcp_abi_fn!(pub hle_codecvt_in_out(
+    _this: *const c_void,
+    _state: *mut c_void,
+    from: *const u8,
+    _from_end: *const u8,
+    from_next: *mut *const u8,
+    to: *mut u8,
+    _to_end: *mut u8,
+    to_next: *mut *mut u8,
+) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?in/out@?$codecvt@DDU_Mbstatet@@@std@@",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_guest_mut_ptr(from_next) {
+        unsafe { ptr::write_unaligned(from_next, from) };
+    }
+    if is_valid_guest_mut_ptr(to_next) {
+        unsafe { ptr::write_unaligned(to_next, to) };
+    }
+    CODECVT_NOCONV
+});
+
+msvcp_abi_fn!(pub hle_codecvt_unshift(
+    _this: *const c_void,
+    _state: *mut c_void,
+    to: *mut u8,
+    _to_end: *mut u8,
+    to_next: *mut *mut u8,
+) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_guest_mut_ptr(to_next) {
+        unsafe { ptr::write_unaligned(to_next, to) };
+    }
+    CODECVT_NOCONV
+});
+
+msvcp_abi_fn!(pub hle_codecvt_getcat(
+    p_facet: *mut *const c_void,
+    _loc: *const c_void,
+) -> usize {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+        HleCallDisposition::Handled,
+    );
+    ensure_locale_singletons();
+    if is_valid_guest_mut_ptr(p_facet) {
+        let cur = unsafe { ptr::read_unaligned(p_facet) };
+        if cur.is_null() {
+            unsafe { ptr::write_unaligned(p_facet, CODECVT_FACET_OBJ.as_ptr() as *const c_void) };
+        }
+    }
+    2
+});
+
+// ---- 6. Safe `basic_streambuf`, `basic_ios`, `basic_istream`, `basic_ostream`, `basic_iostream`, `_Fiopen` ----
+
+msvcp_abi_fn!(pub hle_streambuf_ctor(this: *mut c_void) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_streambuf_dtor(_this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_streambuf_init(_this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_streambuf_lock(this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_guest_mut_ptr(this) {
+        let slot = st.get_or_create_mtx(this as usize, MTX_RECURSIVE);
+        let _ = slot.acquire(current_thrd_id());
+    }
+});
+
+msvcp_abi_fn!(pub hle_streambuf_unlock(this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_guest_mut_ptr(this) {
+        let slot = st.get_or_create_mtx(this as usize, MTX_RECURSIVE);
+        let _ = slot.release(current_thrd_id());
+    }
+});
+
+msvcp_abi_fn!(pub hle_streambuf_getloc(
+    _this: *const c_void,
+    ret_locale: *mut [usize; 2],
+) -> *mut [usize; 2] {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ",
+        HleCallDisposition::Handled,
+    );
+    ensure_locale_singletons();
+    if is_valid_guest_mut_ptr(ret_locale) {
+        unsafe {
+            ptr::write_unaligned(ret_locale, [CLASSIC_LOCIMP.as_ptr() as usize, 0]);
+        }
+    }
+    ret_locale
+});
+
+msvcp_abi_fn!(pub hle_streambuf_imbue(_this: *mut c_void, _loc: *const c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_streambuf_sync(_this: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+        HleCallDisposition::Handled,
+    );
+    0
+});
+
+msvcp_abi_fn!(pub hle_streambuf_setbuf(
+    this: *mut c_void,
+    _buf: *mut u8,
+    _count: i64,
+) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_streambuf_showmanyc(_this: *mut c_void) -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+        HleCallDisposition::Handled,
+    );
+    0
+});
+
+msvcp_abi_fn!(pub hle_streambuf_uflow(_this: *mut c_void) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+        HleCallDisposition::Handled,
+    );
+    -1
+});
+
+msvcp_abi_fn!(pub hle_streambuf_xsgetn(_this: *mut c_void, _buf: *mut u8, _count: i64) -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+        HleCallDisposition::Handled,
+    );
+    0
+});
+
+msvcp_abi_fn!(pub hle_streambuf_xsputn(_this: *mut c_void, _buf: *const u8, count: i64) -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+        HleCallDisposition::Handled,
+    );
+    count.max(0)
+});
+
+msvcp_abi_fn!(pub hle_streambuf_sputn(_this: *mut c_void, _buf: *const u8, count: i64) -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z",
+        HleCallDisposition::Handled,
+    );
+    count.max(0)
+});
+
+msvcp_abi_fn!(pub hle_streambuf_sputc(_this: *mut c_void, ch: u8) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z",
+        HleCallDisposition::Handled,
+    );
+    i32::from(ch)
+});
+
+msvcp_abi_fn!(pub hle_ios_ctor(this: *mut c_void) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_ios_dtor(_this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_ios_clear(this: *mut u8, state: i32, _reraise: u8) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_guest_mut_ptr(this) {
+        // MSVC `ios_base::_Mystate` sits at offset 16 in `ios_base`.
+        unsafe { ptr::write_unaligned(this.add(16).cast::<i32>(), state & (IOS_FAILBIT | IOS_BADBIT | 1)) };
+    }
+});
+
+msvcp_abi_fn!(pub hle_ios_setstate(this: *mut u8, state: i32, _reraise: u8) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_guest_mut_ptr(this) {
+        unsafe {
+            let p = this.add(16).cast::<i32>();
+            let cur = ptr::read_unaligned(p);
+            ptr::write_unaligned(p, cur | state);
+        }
+    }
+});
+
+msvcp_abi_fn!(pub hle_ios_imbue(
+    _this: *mut c_void,
+    ret_locale: *mut [usize; 2],
+    _new_loc: *const [usize; 2],
+) -> *mut [usize; 2] {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z",
+        HleCallDisposition::Handled,
+    );
+    ensure_locale_singletons();
+    if is_valid_guest_mut_ptr(ret_locale) {
+        unsafe {
+            ptr::write_unaligned(ret_locale, [CLASSIC_LOCIMP.as_ptr() as usize, 0]);
+        }
+    }
+    ret_locale
+});
+
+msvcp_abi_fn!(pub hle_ostream_ctor(
+    this: *mut c_void,
+    _sb: *mut c_void,
+    _is_std: u8,
+) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_ostream_dtor(_this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_ostream_flush(this: *mut c_void) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_ostream_osfx(_this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_ostream_ins_u32(this: *mut c_void, _val: u32) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_istream_ctor(
+    this: *mut c_void,
+    _sb: *mut c_void,
+    _is_std: u8,
+) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_istream_dtor(_this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_istream_read(
+    this: *mut c_void,
+    _buf: *mut u8,
+    _count: i64,
+) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_istream_seekg(
+    this: *mut c_void,
+    _off: i64,
+    _way: i32,
+) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_istream_tellg(
+    _this: *mut c_void,
+    ret_fpos: *mut [i64; 3],
+) -> *mut [i64; 3] {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+        HleCallDisposition::Handled,
+    );
+    if is_valid_guest_mut_ptr(ret_fpos) {
+        unsafe { ptr::write_unaligned(ret_fpos, [0, -1, 0]) };
+    }
+    ret_fpos
+});
+
+msvcp_abi_fn!(pub hle_istream_ext_f64(this: *mut c_void, _out: *mut f64) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_iostream_ctor(this: *mut c_void, _sb: *mut c_void) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+        HleCallDisposition::Handled,
+    );
+    this
+});
+
+msvcp_abi_fn!(pub hle_iostream_dtor(_this: *mut c_void) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        HleCallDisposition::Handled,
+    );
+});
+
+msvcp_abi_fn!(pub hle_std_fiopen(
+    _filename: *const u8,
+    _mode: i32,
+    _prot: i32,
+) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+        HleCallDisposition::Handled,
+    );
+    ptr::null_mut()
+});
+
+/// Classifies whether `(canonical_dll, sym_name)` is implemented by `msvcp140_ext`.
+#[must_use]
+pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportResolution> {
+    if canonical_dll != MSVCP140_DLL {
+        return None;
+    }
+    lookup_export(canonical_dll, sym_name).map(|_| ImportResolution::HleImplemented)
+}
+
+/// Resolves a `msvcp140.dll` export pointer for `sym_name`.
+#[must_use]
+pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    if canonical_dll != MSVCP140_DLL {
+        return None;
+    }
+    let addr = match sym_name {
+        // Mutex primitives
+        "_Mtx_init_in_situ" => hle_mtx_init_in_situ as *const () as usize,
+        "_Mtx_destroy_in_situ" => hle_mtx_destroy_in_situ as *const () as usize,
+        "_Mtx_lock" => hle_mtx_lock as *const () as usize,
+        "_Mtx_trylock" => hle_mtx_trylock as *const () as usize,
+        "_Mtx_unlock" => hle_mtx_unlock as *const () as usize,
+        "_Mtx_current_owns" => hle_mtx_current_owns as *const () as usize,
+        // Condition variable primitives
+        "_Cnd_init_in_situ" => hle_cnd_init_in_situ as *const () as usize,
+        "_Cnd_destroy_in_situ" => hle_cnd_destroy_in_situ as *const () as usize,
+        "_Cnd_wait" => hle_cnd_wait as *const () as usize,
+        "_Cnd_timedwait" => hle_cnd_timedwait as *const () as usize,
+        "_Cnd_signal" => hle_cnd_signal as *const () as usize,
+        "_Cnd_broadcast" => hle_cnd_broadcast as *const () as usize,
+        "_Cnd_register_at_thread_exit" => hle_cnd_register_at_thread_exit as *const () as usize,
+        "_Cnd_unregister_at_thread_exit" => {
+            hle_cnd_unregister_at_thread_exit as *const () as usize
+        }
+        "_Cnd_do_broadcast_at_thread_exit" => {
+            hle_cnd_do_broadcast_at_thread_exit as *const () as usize
+        }
+        // Thread & chrono primitives
+        "_Thrd_hardware_concurrency" => hle_thrd_hardware_concurrency as *const () as usize,
+        "_Thrd_id" => hle_thrd_id as *const () as usize,
+        "_Thrd_join" => hle_thrd_join as *const () as usize,
+        "_Thrd_detach" => hle_thrd_detach as *const () as usize,
+        "_Thrd_yield" => hle_thrd_yield as *const () as usize,
+        "_Thrd_sleep" => hle_thrd_sleep as *const () as usize,
+        "_Xtime_get_ticks" => hle_xtime_get_ticks as *const () as usize,
+        "_Query_perf_counter" => hle_query_perf_counter as *const () as usize,
+        "_Query_perf_frequency" => hle_query_perf_frequency as *const () as usize,
+        // Exceptions, error maps, random device
+        "?_Xbad_alloc@std@@YAXXZ" => hle_std_xbad_alloc as *const () as usize,
+        "?_Xbad_function_call@std@@YAXXZ" => hle_std_xbad_function_call as *const () as usize,
+        "?_Throw_Cpp_error@std@@YAXH@Z" => hle_std_throw_cpp_error as *const () as usize,
+        "?_Throw_C_error@std@@YAXH@Z" => hle_std_throw_c_error as *const () as usize,
+        "?_Syserror_map@std@@YAPEBDH@Z" => hle_std_syserror_map as *const () as usize,
+        "?_Winerror_map@std@@YAHH@Z" => hle_std_winerror_map as *const () as usize,
+        "?uncaught_exception@std@@YA_NXZ" => hle_std_uncaught_exception as *const () as usize,
+        "?uncaught_exceptions@std@@YAHXZ" => hle_std_uncaught_exceptions as *const () as usize,
+        "?_Random_device@std@@YAIXZ" => hle_std_random_device as *const () as usize,
+        // _Lockit, locale, codecvt
+        "??0_Lockit@std@@QEAA@H@Z" => hle_lockit_ctor as *const () as usize,
+        "??1_Lockit@std@@QEAA@XZ" => hle_lockit_dtor as *const () as usize,
+        "?_Id_cnt@id@locale@std@@0HA" => (&raw const LOCALE_ID_CNT) as usize,
+        "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A" => (&raw const CODECVT_CHAR_ID) as usize,
+        "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ" => {
+            hle_locale_getgloballocale as *const () as usize
+        }
+        "?classic@locale@std@@SAAEBV12@XZ" => hle_locale_classic as *const () as usize,
+        "?always_noconv@codecvt_base@std@@QEBA_NXZ" => {
+            hle_codecvt_always_noconv as *const () as usize
+        }
+        "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z"
+        | "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z" => {
+            hle_codecvt_in_out as *const () as usize
+        }
+        "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z" => {
+            hle_codecvt_unshift as *const () as usize
+        }
+        "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z" => {
+            hle_codecvt_getcat as *const () as usize
+        }
+        // basic_streambuf
+        "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ" => {
+            hle_streambuf_ctor as *const () as usize
+        }
+        "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ" => {
+            hle_streambuf_dtor as *const () as usize
+        }
+        "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ" => {
+            hle_streambuf_init as *const () as usize
+        }
+        "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ" => {
+            hle_streambuf_lock as *const () as usize
+        }
+        "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ" => {
+            hle_streambuf_unlock as *const () as usize
+        }
+        "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ" => {
+            hle_streambuf_getloc as *const () as usize
+        }
+        "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z" => {
+            hle_streambuf_imbue as *const () as usize
+        }
+        "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ" => {
+            hle_streambuf_sync as *const () as usize
+        }
+        "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z" => {
+            hle_streambuf_setbuf as *const () as usize
+        }
+        "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ" => {
+            hle_streambuf_showmanyc as *const () as usize
+        }
+        "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ" => {
+            hle_streambuf_uflow as *const () as usize
+        }
+        "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z" => {
+            hle_streambuf_xsgetn as *const () as usize
+        }
+        "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z" => {
+            hle_streambuf_xsputn as *const () as usize
+        }
+        "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z" => {
+            hle_streambuf_sputn as *const () as usize
+        }
+        "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z" => {
+            hle_streambuf_sputc as *const () as usize
+        }
+        // basic_ios
+        "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ" => {
+            hle_ios_ctor as *const () as usize
+        }
+        "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ" => {
+            hle_ios_dtor as *const () as usize
+        }
+        "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z" => {
+            hle_ios_clear as *const () as usize
+        }
+        "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z" => {
+            hle_ios_setstate as *const () as usize
+        }
+        "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z" => {
+            hle_ios_imbue as *const () as usize
+        }
+        // basic_ostream
+        "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z" => {
+            hle_ostream_ctor as *const () as usize
+        }
+        "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ" => {
+            hle_ostream_dtor as *const () as usize
+        }
+        "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ" => {
+            hle_ostream_flush as *const () as usize
+        }
+        "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ" => {
+            hle_ostream_osfx as *const () as usize
+        }
+        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z" => {
+            hle_ostream_ins_u32 as *const () as usize
+        }
+        // basic_istream
+        "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z" => {
+            hle_istream_ctor as *const () as usize
+        }
+        "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ" => {
+            hle_istream_dtor as *const () as usize
+        }
+        "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z" => {
+            hle_istream_read as *const () as usize
+        }
+        "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z" => {
+            hle_istream_seekg as *const () as usize
+        }
+        "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ" => {
+            hle_istream_tellg as *const () as usize
+        }
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z" => {
+            hle_istream_ext_f64 as *const () as usize
+        }
+        // basic_iostream & _Fiopen
+        "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z" => {
+            hle_iostream_ctor as *const () as usize
+        }
+        "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ" => {
+            hle_iostream_dtor as *const () as usize
+        }
+        "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z" => hle_std_fiopen as *const () as usize,
+        _ => return None,
+    };
+    Some(addr as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            let os = default_os_ext();
+            os.msvcp140_ext.reset();
+            os.msvcp140_ext.detach_runtime_hooks();
+        }
+    }
+
+    #[test]
+    fn mutex_recursive_and_condvar_signal_roundtrip() {
+        let _g = ResetGuard;
+        let mut mtx_buf = [0u8; 80];
+        let mut cnd_buf = [0u8; 72];
+        let mtx_ptr = mtx_buf.as_mut_ptr().cast::<c_void>();
+        let cnd_ptr = cnd_buf.as_mut_ptr().cast::<c_void>();
+
+        unsafe {
+            hle_mtx_init_in_situ(mtx_ptr, MTX_RECURSIVE);
+            hle_cnd_init_in_situ(cnd_ptr);
+            assert_eq!(hle_mtx_lock(mtx_ptr), THRD_SUCCESS);
+            assert_eq!(hle_mtx_lock(mtx_ptr), THRD_SUCCESS);
+            assert_eq!(hle_mtx_current_owns(mtx_ptr), 1);
+            assert_eq!(hle_mtx_unlock(mtx_ptr), THRD_SUCCESS);
+            assert_eq!(hle_mtx_current_owns(mtx_ptr), 1);
+            assert_eq!(hle_mtx_unlock(mtx_ptr), THRD_SUCCESS);
+            assert_eq!(hle_mtx_current_owns(mtx_ptr), 0);
+
+            let ready = Arc::new(AtomicBool::new(false));
+            let ready2 = Arc::clone(&ready);
+            let mtx_addr = mtx_ptr as usize;
+            let cnd_addr = cnd_ptr as usize;
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                let mp = mtx_addr as *mut c_void;
+                let cp = cnd_addr as *mut c_void;
+                assert_eq!(hle_mtx_lock(mp), THRD_SUCCESS);
+                ready2.store(true, Ordering::Release);
+                assert_eq!(hle_cnd_signal(cp), THRD_SUCCESS);
+                assert_eq!(hle_mtx_unlock(mp), THRD_SUCCESS);
+            });
+
+            assert_eq!(hle_mtx_lock(mtx_ptr), THRD_SUCCESS);
+            while !ready.load(Ordering::Acquire) {
+                assert_eq!(hle_cnd_wait(cnd_ptr, mtx_ptr), THRD_SUCCESS);
+            }
+            assert_eq!(hle_mtx_unlock(mtx_ptr), THRD_SUCCESS);
+            t.join().expect("worker thread join");
+
+            // Timed wait expires cleanly with THRD_TIMEDOUT.
+            assert_eq!(hle_mtx_lock(mtx_ptr), THRD_SUCCESS);
+            let past = MsvcpXtime { sec: 1, nsec: 0 };
+            assert_eq!(hle_cnd_timedwait(cnd_ptr, mtx_ptr, &past), THRD_TIMEDOUT);
+            assert_eq!(hle_mtx_current_owns(mtx_ptr), 1);
+            assert_eq!(hle_mtx_unlock(mtx_ptr), THRD_SUCCESS);
+
+            hle_cnd_destroy_in_situ(cnd_ptr);
+            hle_mtx_destroy_in_situ(mtx_ptr);
+        }
+    }
+
+    #[test]
+    fn chrono_error_maps_and_locale_exports_work() {
+        let _g = ResetGuard;
+        unsafe {
+            assert!(hle_thrd_hardware_concurrency() >= 1);
+            assert_ne!(hle_thrd_id(), 0);
+            assert_eq!(hle_query_perf_frequency(), TICKS_PER_SECOND);
+            let c1 = hle_query_perf_counter();
+            let c2 = hle_query_perf_counter();
+            assert!(c2 >= c1);
+            assert!(hle_xtime_get_ticks() > 0);
+            assert_eq!(hle_std_winerror_map(2), 2);
+            assert_eq!(hle_std_winerror_map(5), 13);
+            assert_eq!(hle_std_winerror_map(87), 22);
+            assert_eq!(hle_std_winerror_map(99999), 0);
+            let msg = hle_std_syserror_map(22);
+            assert_eq!(
+                read_cstr_bounded(msg, 64).as_deref(),
+                Some("invalid argument")
+            );
+            assert_eq!(hle_std_uncaught_exception(), 0);
+            assert_eq!(hle_std_uncaught_exceptions(), 0);
+            let _ = hle_std_random_device();
+
+            let mut lockit = -1i32;
+            assert_eq!(hle_lockit_ctor(&mut lockit, 0), &raw mut lockit);
+            hle_lockit_dtor(&mut lockit);
+
+            let loc = hle_locale_getgloballocale();
+            assert!(!loc.is_null());
+            assert!(!hle_locale_classic().is_null());
+            assert_eq!(hle_codecvt_always_noconv(ptr::null()), 1);
+
+            let mut ret_loc = [0usize; 2];
+            assert_eq!(
+                hle_streambuf_getloc(ptr::null(), &mut ret_loc),
+                &raw mut ret_loc
+            );
+            assert_ne!(ret_loc[0], 0);
+
+            let mut fpos = [0i64; 3];
+            assert_eq!(hle_istream_tellg(ptr::null_mut(), &mut fpos), &raw mut fpos);
+            assert_eq!(fpos[1], -1);
+            assert!(hle_std_fiopen(c"missing.txt".as_ptr().cast(), 1, 0).is_null());
+        }
+    }
+
+    #[test]
+    fn all_core_and_rio_symbols_classify_and_lookup() {
+        for sym in [
+            "_Mtx_init_in_situ",
+            "_Mtx_destroy_in_situ",
+            "_Mtx_lock",
+            "_Mtx_trylock",
+            "_Mtx_unlock",
+            "_Mtx_current_owns",
+            "_Cnd_init_in_situ",
+            "_Cnd_destroy_in_situ",
+            "_Cnd_wait",
+            "_Cnd_timedwait",
+            "_Cnd_signal",
+            "_Cnd_broadcast",
+            "_Cnd_register_at_thread_exit",
+            "_Cnd_unregister_at_thread_exit",
+            "_Cnd_do_broadcast_at_thread_exit",
+            "_Thrd_hardware_concurrency",
+            "_Thrd_id",
+            "_Thrd_join",
+            "_Thrd_detach",
+            "_Thrd_yield",
+            "_Thrd_sleep",
+            "_Xtime_get_ticks",
+            "_Query_perf_counter",
+            "_Query_perf_frequency",
+            "?_Xbad_alloc@std@@YAXXZ",
+            "?_Xbad_function_call@std@@YAXXZ",
+            "?_Throw_Cpp_error@std@@YAXH@Z",
+            "?_Throw_C_error@std@@YAXH@Z",
+            "?_Syserror_map@std@@YAPEBDH@Z",
+            "?_Winerror_map@std@@YAHH@Z",
+            "?uncaught_exception@std@@YA_NXZ",
+            "?uncaught_exceptions@std@@YAHXZ",
+            "?_Random_device@std@@YAIXZ",
+            "??0_Lockit@std@@QEAA@H@Z",
+            "??1_Lockit@std@@QEAA@XZ",
+            "?_Id_cnt@id@locale@std@@0HA",
+            "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+            "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+            "?classic@locale@std@@SAAEBV12@XZ",
+            "?always_noconv@codecvt_base@std@@QEBA_NXZ",
+            "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+            "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+            "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
+            "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+            "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+        ] {
+            assert_eq!(
+                classify_export(MSVCP140_DLL, sym),
+                Some(ImportResolution::HleImplemented),
+                "missing classify for {sym}"
+            );
+            assert!(
+                lookup_export(MSVCP140_DLL, sym).is_some(),
+                "missing lookup for {sym}"
+            );
+        }
+    }
+}

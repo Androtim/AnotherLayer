@@ -167,6 +167,13 @@ pub const IID_IDWRITE_FONT_FILE_LOADER: Guid = Guid::new(
     0x4c9e,
     [0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49],
 );
+/// `IID_IDWriteLocalFontFileLoader` (`b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2`).
+pub const IID_IDWRITE_LOCAL_FONT_FILE_LOADER: Guid = Guid::new(
+    0xb2d9_f3ec,
+    0xc9fe,
+    0x4a11,
+    [0xa2, 0xec, 0xd8, 0x62, 0x08, 0xf7, 0xc0, 0xa2],
+);
 /// `IID_IDWriteFontFileStream` (`6d4865fe-0ab8-4d91-8f62-5dd6be34a3e0`).
 pub const IID_IDWRITE_FONT_FILE_STREAM: Guid = Guid::new(
     0x6d48_65fe,
@@ -3254,7 +3261,7 @@ enum DWritePayload {
     FontFallback(Arc<FontCollectionData>),
     LocalizedStrings(Vec<(String, String)>),
     FontFile(Arc<FontFileState>),
-    LocalFontFileLoader(Arc<Vec<u8>>),
+    LocalFontFileLoader(Arc<FontFileState>),
     FontFileStream(Arc<Vec<u8>>),
     FontFace(Arc<SfntFont>),
     RenderingParams(Arc<RenderingParamsState>),
@@ -3339,7 +3346,9 @@ fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
         DWritePayload::FontFallback(_) => *iid == IID_IDWRITE_FONT_FALLBACK,
         DWritePayload::LocalizedStrings(_) => *iid == IID_IDWRITE_LOCALIZED_STRINGS,
         DWritePayload::FontFile(_) => *iid == IID_IDWRITE_FONT_FILE,
-        DWritePayload::LocalFontFileLoader(_) => *iid == IID_IDWRITE_FONT_FILE_LOADER,
+        DWritePayload::LocalFontFileLoader(_) => {
+            *iid == IID_IDWRITE_FONT_FILE_LOADER || *iid == IID_IDWRITE_LOCAL_FONT_FILE_LOADER
+        }
         DWritePayload::FontFileStream(_) => *iid == IID_IDWRITE_FONT_FILE_STREAM,
         DWritePayload::FontFace(_) => *iid == IID_IDWRITE_FONT_FACE,
         DWritePayload::RenderingParams(_) => *iid == IID_IDWRITE_RENDERING_PARAMS,
@@ -5039,7 +5048,7 @@ unsafe fn dw_ff_get_loader_impl(this: *mut c_void, pp_loader: *mut *mut c_void) 
     let DWritePayload::FontFile(ref state) = obj.payload else {
         return E_INVALIDARG;
     };
-    let loader = alloc_dwrite_com(DWritePayload::LocalFontFileLoader(Arc::clone(&state.bytes)));
+    let loader = alloc_dwrite_com(DWritePayload::LocalFontFileLoader(Arc::clone(state)));
     unsafe { ptr::write_unaligned(pp_loader, loader.cast()) };
     S_OK
 }
@@ -5087,9 +5096,10 @@ unsafe fn dw_ffl_create_stream_impl(
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
         return E_INVALIDARG;
     };
-    let DWritePayload::LocalFontFileLoader(ref bytes) = obj.payload else {
+    let DWritePayload::LocalFontFileLoader(ref state) = obj.payload else {
         return E_INVALIDARG;
     };
+    let bytes = &state.bytes;
     if dwrite_trace_enabled() {
         eprintln!(
             "[dwrite] LocalFontFileLoader::CreateStreamFromKey len={}",
@@ -5098,6 +5108,102 @@ unsafe fn dw_ffl_create_stream_impl(
     }
     let stream = alloc_dwrite_com(DWritePayload::FontFileStream(Arc::clone(bytes)));
     unsafe { ptr::write_unaligned(pp_stream, stream.cast()) };
+    S_OK
+}
+
+fn local_font_file_path_w(state: &FontFileState) -> Vec<u16> {
+    if state.ref_key.len() >= 4 && state.ref_key.len() % 2 == 0 {
+        let mut units = Vec::with_capacity(state.ref_key.len() / 2);
+        for chunk in state.ref_key.chunks_exact(2) {
+            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        let s = String::from_utf16_lossy(&units);
+        if s.contains('\\') || s.contains('/') || s.contains(':') {
+            return units;
+        }
+    }
+    let raw_name = String::from_utf8_lossy(&state.ref_key);
+    let clean: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let stem = if clean.is_empty() {
+        "SegoeUI"
+    } else {
+        clean.as_str()
+    };
+    format!("C:\\Windows\\Fonts\\{stem}.ttf")
+        .encode_utf16()
+        .collect()
+}
+
+unsafe fn dw_ffl_get_file_path_len_impl(
+    this: *mut c_void,
+    _key: *const c_void,
+    _key_size: u32,
+    file_path_length: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(file_path_length) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalFontFileLoader(ref state) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let path_w = local_font_file_path_w(state);
+    unsafe { ptr::write_unaligned(file_path_length, path_w.len() as u32) };
+    S_OK
+}
+
+unsafe fn dw_ffl_get_file_path_impl(
+    this: *mut c_void,
+    _key: *const c_void,
+    _key_size: u32,
+    file_path: *mut u16,
+    file_path_size: u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(file_path) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalFontFileLoader(ref state) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let path_w = local_font_file_path_w(state);
+    if (file_path_size as usize) <= path_w.len() {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(path_w.as_ptr(), file_path, path_w.len());
+        ptr::write_unaligned(file_path.add(path_w.len()), 0);
+    }
+    S_OK
+}
+
+unsafe fn dw_ffl_get_last_write_time_impl(
+    this: *mut c_void,
+    _key: *const c_void,
+    _key_size: u32,
+    last_write_time: *mut u64,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(last_write_time) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalFontFileLoader(_) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(last_write_time, 0) };
     S_OK
 }
 
@@ -5183,6 +5289,9 @@ dwrite_com_fn!(dw_ff_get_ref_key(this: *mut c_void, k: *mut *const c_void, s: *m
 dwrite_com_fn!(dw_ff_get_loader(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_ff_get_loader_impl);
 dwrite_com_fn!(dw_ff_analyze(this: *mut c_void, sup: *mut i32, fft: *mut u32, fct: *mut u32, nf: *mut u32) -> i32 => dw_ff_analyze_impl);
 dwrite_com_fn!(dw_ffl_create_stream(this: *mut c_void, k: *const c_void, ks: u32, pp: *mut *mut c_void) -> i32 => dw_ffl_create_stream_impl);
+dwrite_com_fn!(dw_ffl_get_file_path_len(this: *mut c_void, k: *const c_void, ks: u32, len: *mut u32) -> i32 => dw_ffl_get_file_path_len_impl);
+dwrite_com_fn!(dw_ffl_get_file_path(this: *mut c_void, k: *const c_void, ks: u32, buf: *mut u16, sz: u32) -> i32 => dw_ffl_get_file_path_impl);
+dwrite_com_fn!(dw_ffl_get_last_write_time(this: *mut c_void, k: *const c_void, ks: u32, lwt: *mut u64) -> i32 => dw_ffl_get_last_write_time_impl);
 
 // ---- `IDWriteFontFace` ----
 
@@ -7637,13 +7746,16 @@ fn font_file_vtable() -> *const *const c_void {
 }
 
 fn font_file_loader_vtable() -> *const *const c_void {
-    static VTABLE: OnceLock<[usize; 4]> = OnceLock::new();
+    static VTABLE: OnceLock<[usize; 7]> = OnceLock::new();
     let table = VTABLE.get_or_init(|| {
         [
-            dw_query_interface as *const () as usize,   // 0
-            dw_add_ref as *const () as usize,           // 1
-            dw_release as *const () as usize,           // 2
-            dw_ffl_create_stream as *const () as usize, // 3 CreateStreamFromKey
+            dw_query_interface as *const () as usize,         // 0
+            dw_add_ref as *const () as usize,                 // 1
+            dw_release as *const () as usize,                 // 2
+            dw_ffl_create_stream as *const () as usize,       // 3 CreateStreamFromKey
+            dw_ffl_get_file_path_len as *const () as usize,   // 4 GetFilePathLengthFromKey
+            dw_ffl_get_file_path as *const () as usize,       // 5 GetFilePathFromKey
+            dw_ffl_get_last_write_time as *const () as usize, // 6 GetLastWriteTimeFromKey
         ]
     });
     table.as_ptr().cast()
