@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "entry": 247,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "mfplat.dll",
+  "summary": "Landed RFC 6716 Section 4.3 CELT precision fixes in crates/al-hle/src/mfplat_opus_celt.rs: unified block-contiguous quant_band output with single-pass apply_tf_transform deinterleaving and Haar transform, added RFC 6716 3<<BITRES sibling rebalance threshold in recursive splits and M/S stereo, fixed compute_allocation N_c/den separation, removed spurious M/S -1 bit offset and non-RFC N==1 fine_quant override, capped fine_quant at MAX_FINE_BITS - 1 (7) before unquant_energy_finalise, initialized skipped-band fine_priority to 1, assigned fine_quant=1 and pulses=0 for below-threshold bands retaining alloc_floor, fixed negative balance truncation toward zero (balance / 2), removed phantom inv bit on M/S stereo N==2, added RFC 6716 3:1 biased itheta PDF for M/S stereo N>2, fixed side_ortho eligibility for N==2, switched dual_stereo right channel to symmetric b/2 budget, and bit-shifted collapse_masks across short-block recursive splits. Added and updated targeted unit tests locking down these RFC 6716 equations. Verified exact 36/36 sample counts and major correlation/SNR gains across CELT 2.5ms/5ms/10ms/20ms mono, stereo M/S, dual-stereo, and transient streams with zero regressions on Hybrid/SILK.",
+  "external_crates_added": 0,
+  "modules_modified": [
+    "crates/al-hle/src/mfplat_opus_celt.rs"
+  ],
+  "fixes_applied": [
+    "celt_quant_band_block_contiguous_and_unified_apply_tf_transform_rfc6716_4_3_4_5",
+    "celt_sibling_rebalance_3_bitres_threshold_in_split_and_ms_stereo_rfc6716_4_3_4_4",
+    "celt_compute_allocation_nc_vs_den_and_remove_spurious_ms_offset_rfc6716_4_3_3",
+    "celt_compute_allocation_fine_quant_cap_7_priority_1_and_below_thresh_alloc_floor_rfc6716_4_3_3",
+    "celt_compute_allocation_remove_non_rfc_n1_fine_quant_override_for_2p5ms_rfc6716_4_3_3",
+    "celt_quant_all_bands_negative_balance_div2_truncation_toward_zero_rfc6716_4_3_4",
+    "celt_stereo_n2_remove_phantom_inv_flag_and_fix_side_ortho_condition_rfc6716_4_3_4_4",
+    "celt_stereo_n_gt_2_3_to_1_biased_itheta_pdf_rfc6716_4_3_4_4",
+    "celt_dual_stereo_symmetric_half_budget_rfc6716_4_3_4_4",
+    "celt_quant_band_collapse_mask_subblock_bitshift_for_anti_collapse_rfc6716_4_3_5",
+    "unit_test_decode_stereo_itheta_uses_uniform_for_n2_and_biased_3_to_1_for_n_gt_2",
+    "unit_test_compute_allocation_2p5ms_caps_fine_quant_and_uses_alloc_floor_below_thresh",
+    "unit_test_quant_band_collapse_mask_shifts_short_blocks_across_recursive_split"
+  ],
+  "opus_black_box_oracle_results": {
+    "oracle_tool": "ffmpeg 8.0.1 libopus (strictly black-box, finite 0.4s 48kHz fixtures)",
+    "fixture_count": 36,
+    "exact_sample_counts": "36/36",
+    "key_before_vs_after": {
+      "celt_5ms_m_64k.opus": {
+        "before": "lag0(r=+0.9487, snr=+9.96dB)",
+        "after": "got=19200 want=19200 rms=0.3074/0.3295 lag0(r=+0.9698, snr=+12.16dB)"
+      },
+      "celt_5ms_m_96k.opus": {
+        "before": "lag0(r=+0.8549)",
+        "after": "got=19200 want=19200 rms=0.2851/0.3296 lag0(r=+0.8798, snr=+6.46dB)"
+      },
+      "celt_5ms_m_128k.opus": {
+        "before": "lag0(r=+0.8946)",
+        "after": "got=19200 want=19200 rms=0.2791/0.3292 lag0(r=+0.9109, snr=+7.59dB)"
+      },
+      "celt_5ms_s_ms_96k.opus": {
+        "before": "lag0(r=+0.4652, snr=+0.58dB)",
+        "after": "got=38400 want=38400 rms=0.2569/0.2818 lag0(r=+0.8037, snr=+4.37dB)"
+      },
+      "celt_5ms_s_dual_128k.opus": {
+        "before": "lag0(r=+0.3294, snr=-1.91dB)",
+        "after": "got=38400 want=38400 rms=0.3501/0.3161 lag0(r=+0.4928, snr=-0.55dB)"
+      },
+      "celt_10ms_m_64k.opus": {
+        "before": "lag0(r=+0.8997, snr=+7.18dB)",
+        "after": "got=19200 want=19200 rms=0.2864/0.3293 lag0(r=+0.9024, snr=+7.29dB)"
+      },
+      "celt_10ms_m_96k.opus": {
+        "before": "lag0(r=+0.8518, snr=+5.59dB)",
+        "after": "got=19200 want=19200 rms=0.2931/0.3296 lag0(r=+0.8591, snr=+5.80dB)"
+      },
+      "celt_10ms_m_128k.opus": {
+        "before": "lag0(r=+0.7960)",
+        "after": "got=19200 want=19200 rms=0.2592/0.3299 lag0(r=+0.8160, snr=+4.75dB)"
+      },
+      "celt_10ms_rich_m.opus": {
+        "before": "lag0(r=+0.5844)",
+        "after": "got=19200 want=19200 rms=0.2431/0.2369 lag0(r=+0.6000, snr=+0.85dB)"
+      },
+      "celt_10ms_trans_m.opus": {
+        "before": "lag0(r=+0.1168)",
+        "after": "got=19200 want=19200 rms=0.0680/0.0701 lag0(r=+0.4321, snr=-0.42dB)"
+      },
+      "celt_10ms_s_ms_96k.opus": {
+        "before": "lag0(r=+0.0305, snr=-1.09dB)",
+        "after": "got=38400 want=38400 rms=0.2514/0.2812 lag0(r=+0.3730, snr=-0.54dB)"
+      },
+      "celt_10ms_s_dual_128k.opus": {
+        "before": "lag0(r=+0.3589, snr=-1.87dB)",
+        "after": "got=38400 want=38400 rms=0.3748/0.3161 lag0(r=+0.4419, snr=-1.33dB)"
+      },
+      "celt_10ms_s_rich_128k.opus": {
+        "before": "lag0(r=+0.4313, snr=-0.70dB)",
+        "after": "got=38400 want=38400 rms=0.1900/0.1989 lag0(r=+0.6860, snr=+2.20dB)"
+      },
+      "celt_20ms_m_64k.opus": {
+        "before": "lag0(r=+0.6351)",
+        "after": "got=19200 want=19200 rms=0.2373/0.3293 lag0(r=+0.6673, snr=+2.54dB)"
+      },
+      "celt_20ms_m_96k.opus": {
+        "before": "lag0(r=+0.6945)",
+        "after": "got=19200 want=19200 rms=0.2507/0.3296 lag0(r=+0.7796, snr=+4.06dB)"
+      },
+      "celt_20ms_chirp_m.opus": {
+        "before": "lag0(r=+0.3272)",
+        "after": "got=19200 want=19200 rms=0.2994/0.3184 lag0(r=+0.3859, snr=-0.64dB)"
+      },
+      "celt_20ms_s_ms_64k.opus": {
+        "before": "lag0(r=+0.1000)",
+        "after": "got=38400 want=38400 rms=0.2611/0.2818 lag0(r=+0.5067, snr=+0.37dB)"
+      },
+      "celt_20ms_s_ms_96k.opus": {
+        "before": "lag0(r=+0.0500)",
+        "after": "got=38400 want=38400 rms=0.2768/0.2816 lag0(r=+0.2639, snr=-1.61dB)"
+      },
+      "celt_20ms_s_dual_128k.opus": {
+        "before": "lag0(r=+0.0899, snr=-3.43dB)",
+        "after": "got=38400 want=38400 rms=0.3516/0.3163 lag0(r=+0.1654, snr=-2.71dB)"
+      },
+      "celt_2p5ms_m_64k.opus": {
+        "before": "lag0(r=+0.0604)",
+        "after": "got=19200 want=19200 rms=0.2792/0.3303 lag0(r=+0.2633, snr=-1.04dB)"
+      },
+      "celt_2p5ms_m_128k.opus": {
+        "before": "lag0(r=+0.1697)",
+        "after": "got=19200 want=19200 rms=0.2437/0.3297 lag0(r=+0.3526, snr=-0.11dB)"
+      },
+      "hybrid_10ms_fb_m_48k.opus": {
+        "before": "lag0(r=+0.9825, snr=+14.59dB)",
+        "after": "got=19200 want=19200 rms=0.3188/0.3280 lag0(r=+0.9825, snr=+14.59dB)"
+      },
+      "hybrid_20ms_fb_m_32k.opus": {
+        "before": "lag0(r=+0.9558, snr=+10.63dB)",
+        "after": "got=19200 want=19200 rms=0.3134/0.3273 lag0(r=+0.9558, snr=+10.63dB)"
+      },
+      "hybrid_20ms_fb_m_48k.opus": {
+        "before": "lag0(r=+0.9525, snr=+10.33dB)",
+        "after": "got=19200 want=19200 rms=0.3146/0.3288 lag0(r=+0.9525, snr=+10.33dB)"
+      },
+      "hybrid_20ms_fb_s_64k.opus": {
+        "before": "lag0(r=+0.0000)",
+        "after": "got=38400 want=38400 rms=0.2413/0.2817 lag0(r=+0.2639, snr=-1.08dB)"
+      },
+      "hybrid_20ms_swb_s_48k.opus": {
+        "before": "lag0(r=+0.0000)",
+        "after": "got=38400 want=38400 rms=0.2415/0.2814 lag0(r=+0.3160, snr=-0.77dB)"
+      },
+      "silk_20ms_wb_m_24k.opus": {
+        "before": "lag0(r=+0.9857, snr=+15.46dB)",
+        "after": "got=19200 want=19200 rms=0.3227/0.3254 lag0(r=+0.9857, snr=+15.46dB)"
+      },
+      "silk_20ms_wb_s_32k.opus": {
+        "before": "lag0(r=+0.9202, snr=+8.14dB)",
+        "after": "got=38400 want=38400 rms=0.2596/0.2805 lag0(r=+0.9202, snr=+8.14dB)"
+      }
+    }
+  },
+  "verification": {
+    "windows_gnu_fmt_check": "pass",
+    "windows_gnu_clippy": "pass (-D warnings, 0 errors)",
+    "windows_gnu_mfplat_tests": "114 passed, 0 failed, 1 ignored",
+    "wsl_linux_clippy": "pass (-D warnings, 0 errors)",
+    "wsl_linux_mfplat_tests": "114 passed, 0 failed, 1 ignored",
+    "xtask_policy": "pass",
+    "xtask_devlog_check": "pass"
+  }
+}
