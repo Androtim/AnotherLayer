@@ -17,8 +17,20 @@ use std::sync::{Mutex, OnceLock};
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 const MAX_FB_DIM: u32 = 4096;
+const MAX_CAPTURE_DIM: u32 = 8192;
 const MAX_DIB_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_BITMAP_HEADER_SIZE: u32 = 4096;
 const DEFAULT_MAX_AUTO_CAPTURES: u64 = 16;
+
+fn checked_capture_pixel_count(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+        return None;
+    }
+    let count = (width as usize).checked_mul(height as usize)?;
+    let bytes = count.checked_mul(4)?;
+    (bytes <= MAX_CAPTURE_BYTES).then_some(count)
+}
 
 /// Converts a Win32 `COLORREF` (`0x00BB_GGRR`) to packed `0x00RR_GGBB`.
 #[inline]
@@ -248,9 +260,18 @@ impl GdiFramebufferStore {
         let fb_h = surf.height;
         let mut lines_written = 0i32;
 
-        for row in 0..dh_abs {
-            let dy_i = y_dest.saturating_add(row as i32);
-            if dy_i < 0 || (dy_i as u32) >= fb_h {
+        // Clip destination iteration range directly against [0, fb_w) x [0, fb_h) so
+        // extreme guest extents (such as i32::MAX / i32::MIN) never wrap or hang.
+        let y_dest_64 = i64::from(y_dest);
+        let x_dest_64 = i64::from(x_dest);
+        let row_start = (0i64 - y_dest_64).max(0).min(i64::from(dh_abs)) as u32;
+        let row_end = (i64::from(fb_h) - y_dest_64).max(0).min(i64::from(dh_abs)) as u32;
+        let col_start = (0i64 - x_dest_64).max(0).min(i64::from(dw_abs)) as u32;
+        let col_end = (i64::from(fb_w) - x_dest_64).max(0).min(i64::from(dw_abs)) as u32;
+
+        for row in row_start..row_end {
+            let dy_i = y_dest_64 + i64::from(row);
+            if dy_i < 0 || dy_i >= i64::from(fb_h) {
                 continue;
             }
             let sy_rel = if flip_y {
@@ -271,8 +292,12 @@ impl GdiFramebufferStore {
                 continue;
             }
             let band_row = (dib_scan - start_scan) as usize;
-            let s_off = band_row.saturating_mul(src_stride);
-            let s_end = s_off.saturating_add(src_stride);
+            let Some(s_off) = band_row.checked_mul(src_stride) else {
+                continue;
+            };
+            let Some(s_end) = s_off.checked_add(src_stride) else {
+                continue;
+            };
             if s_end > src_bytes.len() {
                 continue;
             }
@@ -280,9 +305,9 @@ impl GdiFramebufferStore {
             let d_row_off = (dy_i as usize) * (fb_w as usize);
             let mut row_touched = false;
 
-            for col in 0..dw_abs {
-                let dx_i = x_dest.saturating_add(col as i32);
-                if dx_i < 0 || (dx_i as u32) >= fb_w {
+            for col in col_start..col_end {
+                let dx_i = x_dest_64 + i64::from(col);
+                if dx_i < 0 || dx_i >= i64::from(fb_w) {
                     continue;
                 }
                 let sx_rel = if flip_x {
@@ -299,13 +324,13 @@ impl GdiFramebufferStore {
                 row_touched = true;
             }
             if row_touched {
-                lines_written += 1;
+                lines_written = lines_written.saturating_add(1);
             }
         }
         if lines_written > 0 {
             surf.dirty = true;
         }
-        lines_written.max(band_lines.min(dh_abs) as i32)
+        lines_written.max(band_lines.min(dh_abs).min(MAX_FB_DIM) as i32)
     }
 
     /// Blits a top-down or bottom-up memory bitmap (from `CreateDIBSection` /
@@ -431,7 +456,7 @@ pub unsafe fn parse_dib_info(pbmi: *const u8, color_use: u32) -> Option<ParsedDi
         let h = i32::from(unsafe { ptr::read_unaligned(pbmi.add(6).cast::<u16>()) });
         let bpp = unsafe { ptr::read_unaligned(pbmi.add(10).cast::<u16>()) };
         (w, h, bpp, 0u32, 0u32)
-    } else if bi_size >= 40 {
+    } else if (40..=MAX_BITMAP_HEADER_SIZE).contains(&bi_size) {
         let w = unsafe { ptr::read_unaligned(pbmi.add(4).cast::<i32>()) };
         let h = unsafe { ptr::read_unaligned(pbmi.add(8).cast::<i32>()) };
         let bpp = unsafe { ptr::read_unaligned(pbmi.add(14).cast::<u16>()) };
@@ -449,7 +474,12 @@ pub unsafe fn parse_dib_info(pbmi: *const u8, color_use: u32) -> Option<ParsedDi
     let eff_bpp = if bpp == 0 { 32 } else { bpp };
     let top_down = h < 0;
     let src_stride_u64 = (u64::from(src_w) * u64::from(eff_bpp)).div_ceil(32) * 4;
-    if src_stride_u64 == 0 || src_stride_u64 > MAX_DIB_BYTES {
+    if src_stride_u64 == 0
+        || src_stride_u64 > MAX_DIB_BYTES
+        || src_stride_u64
+            .checked_mul(u64::from(src_h))
+            .map_or(true, |total| total > MAX_DIB_BYTES)
+    {
         return None;
     }
     let bit_masks = if compression == 3 && bi_size >= 40 && (eff_bpp == 16 || eff_bpp == 32) {
@@ -526,8 +556,10 @@ fn read_dib_pixel_xrgb(
 ) -> u32 {
     match bpp {
         32 => {
-            let off = x * 4;
-            if off + 3 < src.len() {
+            let Some(off) = x.checked_mul(4) else {
+                return 0;
+            };
+            if off.checked_add(3).is_some_and(|e| e < src.len()) {
                 if let Some((rm, gm, bm)) = bit_masks {
                     let v =
                         u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
@@ -546,8 +578,10 @@ fn read_dib_pixel_xrgb(
             }
         }
         24 => {
-            let off = x * 3;
-            if off + 2 < src.len() {
+            let Some(off) = x.checked_mul(3) else {
+                return 0;
+            };
+            if off.checked_add(2).is_some_and(|e| e < src.len()) {
                 let b = u32::from(src[off]);
                 let g = u32::from(src[off + 1]);
                 let r = u32::from(src[off + 2]);
@@ -557,8 +591,10 @@ fn read_dib_pixel_xrgb(
             }
         }
         16 => {
-            let off = x * 2;
-            if off + 1 < src.len() {
+            let Some(off) = x.checked_mul(2) else {
+                return 0;
+            };
+            if off.checked_add(1).is_some_and(|e| e < src.len()) {
                 let v = u32::from(u16::from_le_bytes([src[off], src[off + 1]]));
                 let (rm, gm, bm) = bit_masks.unwrap_or((0x7C00, 0x03E0, 0x001F));
                 let r = u32::from(extract_channel(v, rm));
@@ -684,6 +720,18 @@ pub fn write_capture_atomic(
     height: u32,
     xrgb: &[u32],
 ) -> std::io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "capture path must not be empty",
+        ));
+    }
+    if checked_capture_pixel_count(width, height).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "capture dimensions out of bounds",
+        ));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -713,9 +761,17 @@ pub fn write_capture_atomic(
 /// Encodes an `0x00RR_GGBB` pixel buffer as a binary `P6` PPM image.
 #[must_use]
 pub fn encode_ppm_from_xrgb(width: u32, height: u32, xrgb: &[u32]) -> Vec<u8> {
+    let Some(count) = checked_capture_pixel_count(width, height) else {
+        return Vec::new();
+    };
+    let Some(rgb_len) = count.checked_mul(3) else {
+        return Vec::new();
+    };
     let header = format!("P6\n{width} {height}\n255\n");
-    let count = (width as usize).saturating_mul(height as usize);
-    let mut out = Vec::with_capacity(header.len() + count * 3);
+    let Some(total) = header.len().checked_add(rgb_len) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(header.as_bytes());
     for &px in xrgb.iter().take(count) {
         out.push(((px >> 16) & 0xFF) as u8);
@@ -728,10 +784,18 @@ pub fn encode_ppm_from_xrgb(width: u32, height: u32, xrgb: &[u32]) -> Vec<u8> {
 /// Encodes an `0x00RR_GGBB` pixel buffer as a valid, uncompressed pure-`std` 24-bit RGB PNG.
 #[must_use]
 pub fn encode_png_rgb_from_xrgb(width: u32, height: u32, xrgb: &[u32]) -> Vec<u8> {
+    if checked_capture_pixel_count(width, height).is_none() {
+        return Vec::new();
+    }
     let w = width as usize;
     let h = height as usize;
-    let raw_row_len = 1 + w * 3;
-    let mut raw = Vec::with_capacity(raw_row_len * h);
+    let Some(raw_row_len) = w.checked_mul(3).and_then(|v| v.checked_add(1)) else {
+        return Vec::new();
+    };
+    let Some(raw_len) = raw_row_len.checked_mul(h) else {
+        return Vec::new();
+    };
+    let mut raw = Vec::with_capacity(raw_len);
     for y in 0..h {
         raw.push(0); // filter type 0 (None)
         let row_off = y * w;

@@ -737,7 +737,12 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
         }
     }
 
-    if edges.is_empty() || !min_x.is_finite() {
+    if edges.is_empty()
+        || !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+    {
         return GlyphBitmap::default();
     }
 
@@ -750,8 +755,8 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
         return GlyphBitmap::default();
     }
 
-    let w = (ix1 - ix0).min(MAX_GLYPH_BITMAP_DIM as i32) as usize;
-    let h = (iy1 - iy0).min(MAX_GLYPH_BITMAP_DIM as i32) as usize;
+    let w = (i64::from(ix1) - i64::from(ix0)).min(MAX_GLYPH_BITMAP_DIM as i64) as usize;
+    let h = (i64::from(iy1) - i64::from(iy0)).min(MAX_GLYPH_BITMAP_DIM as i64) as usize;
     if w == 0 || h == 0 {
         return GlyphBitmap::default();
     }
@@ -789,13 +794,16 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
                     span_start = cx;
                 } else if prev != 0 && winding == 0 {
                     let span_end = cx;
-                    if span_end > span_start {
+                    if span_start.is_finite() && span_end.is_finite() && span_end > span_start {
                         // Map [span_start, span_end) to 4x sub-column sample indices.
-                        let sc_start = ((span_start - base_x) * 4.0 - 0.5).ceil().max(0.0) as isize;
-                        let sc_end = ((span_end - base_x) * 4.0 - 0.5).floor() as isize;
                         let max_sc = (w * 4) as isize - 1;
-                        let lo = sc_start.max(0);
-                        let hi = sc_end.min(max_sc);
+                        let max_scf = max_sc as f32;
+                        let lo = ((span_start - base_x) * 4.0 - 0.5)
+                            .ceil()
+                            .clamp(0.0, max_scf) as isize;
+                        let hi = ((span_end - base_x) * 4.0 - 0.5)
+                            .floor()
+                            .clamp(0.0, max_scf) as isize;
                         for sc in lo..=hi {
                             let sx = base_x + (sc as f32 + 0.5) * 0.25;
                             if sx >= span_start && sx < span_end {
@@ -824,8 +832,15 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
 }
 
 fn push_edge(edges: &mut Vec<Edge>, a: GlyphPoint, b: GlyphPoint) {
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return;
+    }
     let dy = b.y - a.y;
-    if dy.abs() <= 1e-6 {
+    if !dy.is_finite() || dy.abs() <= 1e-6 {
+        return;
+    }
+    let inv_dy = 1.0 / dy;
+    if !inv_dy.is_finite() {
         return;
     }
     let (y_lo, y_hi, dir) = if dy > 0.0 {
@@ -840,7 +855,7 @@ fn push_edge(edges: &mut Vec<Edge>, a: GlyphPoint, b: GlyphPoint) {
         y_lo,
         y_hi,
         dir,
-        inv_dy: 1.0 / dy,
+        inv_dy,
     });
 }
 
@@ -880,8 +895,8 @@ fn trim_empty_border(bmp: GlyphBitmap) -> GlyphBitmap {
     GlyphBitmap {
         width: nw as u32,
         height: nh as u32,
-        offset_x: bmp.offset_x + min_x as i32,
-        offset_y: bmp.offset_y + min_y as i32,
+        offset_x: bmp.offset_x.saturating_add(min_x as i32),
+        offset_y: bmp.offset_y.saturating_add(min_y as i32),
         alpha,
     }
 }
@@ -899,6 +914,12 @@ pub fn composite_glyph_bitmaps(items: &[GlyphBitmap]) -> GlyphBitmap {
         if b.is_empty() {
             continue;
         }
+        let Some(needed) = (b.width as usize).checked_mul(b.height as usize) else {
+            continue;
+        };
+        if b.alpha.len() < needed {
+            continue;
+        }
         min_x = min_x.min(b.offset_x);
         min_y = min_y.min(b.offset_y);
         max_x = max_x.max(b.offset_x.saturating_add(b.width as i32));
@@ -910,8 +931,8 @@ pub fn composite_glyph_bitmaps(items: &[GlyphBitmap]) -> GlyphBitmap {
     }
 
     // Clamp total analysis texture dimensions to keep memory bounded.
-    let w = (max_x - min_x).clamp(0, 4096) as usize;
-    let h = (max_y - min_y).clamp(0, 2048) as usize;
+    let w = (i64::from(max_x) - i64::from(min_x)).clamp(0, 4096) as usize;
+    let h = (i64::from(max_y) - i64::from(min_y)).clamp(0, 2048) as usize;
     if w == 0 || h == 0 {
         return GlyphBitmap::default();
     }
@@ -923,15 +944,21 @@ pub fn composite_glyph_bitmaps(items: &[GlyphBitmap]) -> GlyphBitmap {
         }
         let bw = b.width as usize;
         let bh = b.height as usize;
+        let Some(needed) = bw.checked_mul(bh) else {
+            continue;
+        };
+        if b.alpha.len() < needed {
+            continue;
+        }
         for py in 0..bh {
-            let dy = b.offset_y - min_y + py as i32;
-            if dy < 0 || dy >= h as i32 {
+            let dy = i64::from(b.offset_y) - i64::from(min_y) + py as i64;
+            if dy < 0 || dy >= h as i64 {
                 continue;
             }
             let dy = dy as usize;
             for px in 0..bw {
-                let dx = b.offset_x - min_x + px as i32;
-                if dx < 0 || dx >= w as i32 {
+                let dx = i64::from(b.offset_x) - i64::from(min_x) + px as i64;
+                if dx < 0 || dx >= w as i64 {
                     continue;
                 }
                 let src_a = b.alpha[py * bw + px];

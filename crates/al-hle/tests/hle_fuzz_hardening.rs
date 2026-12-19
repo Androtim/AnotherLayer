@@ -10,21 +10,35 @@
 //! - UCRT printf formatter, `strtod`, scanset, integer scanner, IPv4/IPv6, GUID, time, BCP-47, `evdev`, `resolver`, and `xg_layout`.
 
 use al_core::{AlError, ErrorKind};
+use al_hle::dwrite_com::{analyze_sfnt_header, parse_sfnt_font};
 use al_hle::evdev::{parse_input_events, EvdevGamepadTracker, LINUX_INPUT_EVENT_BYTES};
 use al_hle::evdev_device::{capability_has_bit, is_gamepad, parse_capability_bitmap};
 use al_hle::resolver::{classify_import, resolve_import_symbol_name, resolve_ordinal_symbol};
 use al_hle::vfs::{
-    matches_win32_wildcard, normalize_mount_prefix, split_guest_dir_and_pattern, VfsRouter,
+    matches_win32_wildcard, normalize_mount_prefix, pack_dir_info_entries,
+    split_guest_dir_and_pattern, DirInfoLayout, DirPackResult, VfsDirEntry, VfsRouter,
 };
 use al_hle::win64_os_ext::advapi32::{
     decode_value_bytes, encode_wide_bytes, split_subkey_path, RegistryValue, REG_BINARY, REG_DWORD,
     REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
+};
+use al_hle::win64_os_ext::bcrypt::bcrypt_asym::{
+    decode_ecc_blob, derive_key_capi, ecdh_p256_shared_secret, ecdsa_p256_verify_hash,
+    encode_ecc_private_blob, encode_ecc_public_blob, hkdf, hkdf_expand, mgf1, sp800_108_ctr_hmac,
+    tls_p_hash, validate_p256_point, HashAlg, RsaKey, BCRYPT_ECDH_PRIVATE_P256_MAGIC,
+    BCRYPT_ECDH_PUBLIC_P256_MAGIC, BCRYPT_ECDSA_PRIVATE_P256_MAGIC, BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
+    BCRYPT_RSAFULLPRIVATE_MAGIC, BCRYPT_RSAPRIVATE_MAGIC, BCRYPT_RSAPUBLIC_MAGIC, MAX_KDF_OUT_LEN,
+    MAX_MGF1_LEN,
 };
 use al_hle::win64_os_ext::bcrypt::bcrypt_crypto::{
     aes_cbc_decrypt, aes_cbc_encrypt, aes_ecb_decrypt, aes_ecb_encrypt, aes_gcm_decrypt,
     aes_gcm_encrypt, constant_time_eq, padded_cipher_len, pbkdf2_hmac_sha256, AesKey,
 };
 use al_hle::win64_os_ext::bgfx_wgpu_100::CrtTm;
+use al_hle::win64_os_ext::conpty_linux::{
+    parse_win32_command_line, resolve_conpty_command, sanitize_conpty_dims, LinuxPty,
+    MAX_CONPTY_ARGS, MAX_CONPTY_CMD_LEN, MAX_CONPTY_DIM, MAX_CONPTY_PATH_LEN,
+};
 use al_hle::win64_os_ext::crypt32_ext::{
     decode_base64_header_str, decode_base64_str, decode_crypt_string, decode_hex_ascii_str,
     decode_hex_raw_str, decode_hex_spaced_tokens, encode_base64_bytes, format_crypt_binary,
@@ -32,6 +46,9 @@ use al_hle::win64_os_ext::crypt32_ext::{
     CRYPT_STRING_BASE64REQUESTHEADER, CRYPT_STRING_BASE64X509CRLHEADER, CRYPT_STRING_BINARY,
     CRYPT_STRING_HEX, CRYPT_STRING_HEXADDR, CRYPT_STRING_HEXASCII, CRYPT_STRING_HEXASCIIADDR,
     CRYPT_STRING_HEXRAW, CRYPT_STRING_HEX_ANY, CRYPT_STRING_NOCR, CRYPT_STRING_NOCRLF,
+};
+use al_hle::win64_os_ext::gdi_framebuffer::{
+    encode_png_rgb_from_xrgb, encode_ppm_from_xrgb, write_capture_atomic, GdiFramebufferStore,
 };
 use al_hle::win64_os_ext::godot_batch4::{
     format_ipv4, format_ipv6_rfc5952, match_scanset, parse_ipv4_strict, parse_ipv6_strict,
@@ -59,6 +76,10 @@ use al_hle::win64_os_ext::version_rsrc::{
     find_version_child_value, inspect_version_node_layout, parse_sub_block_segments,
     read_utf16_nul_key,
 };
+use al_hle::win64_os_ext::wgl_linux_bridge::{
+    notify_window_resized, read_current_framebuffer_rgba, MAX_WGL_FB_DIM,
+};
+use al_hle::win64_os_ext::wgl_wsi_linux::{clamp_wsi_dim, select_platform_order, MAX_WSI_DIM};
 use al_hle::win64_os_ext::winhttp_ext::{
     is_valid_host_units, parse_port_units, parse_utf16_url, ICU_REJECT_USERPWD,
 };
@@ -1126,4 +1147,428 @@ fn fuzz_printf_strtod_scanset_ip_time_evdev_resolver_and_xg_layout() {
     let _: fn(&str) -> AlError = |s| AlError::invalid_input("test", s);
 
     assert!(start.elapsed().as_secs_f64() < 2.0);
+}
+
+#[test]
+fn fuzz_bcrypt_asym_ecc_rsa_and_kdfs() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1500_0001_ECA5_5A25);
+
+    // 1. P-256 point edge cases: zero/infinity, >= p, and off-curve values.
+    let zero = [0u8; 32];
+    let p_be: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF,
+    ];
+    let ff = [0xFFu8; 32];
+    assert!(!validate_p256_point(&zero, &zero));
+    assert!(!validate_p256_point(&p_be, &zero));
+    assert!(!validate_p256_point(&zero, &p_be));
+    assert!(!validate_p256_point(&ff, &ff));
+    assert!(ecdh_p256_shared_secret(&zero, &zero, &zero).is_err());
+    assert!(ecdh_p256_shared_secret(&p_be, &zero, &zero).is_err());
+    assert!(!ecdsa_p256_verify_hash(&zero, &zero, b"msg", &[0u8; 64]));
+    assert!(!ecdsa_p256_verify_hash(&p_be, &p_be, &[], &[1u8; 64]));
+
+    // 2. ECC blob parser mutation fuzzing (ECS1/ECS2/ECK1/ECK2).
+    let ecc_magics = [
+        BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
+        BCRYPT_ECDSA_PRIVATE_P256_MAGIC,
+        BCRYPT_ECDH_PUBLIC_P256_MAGIC,
+        BCRYPT_ECDH_PRIVATE_P256_MAGIC,
+    ];
+    let ecc_pub_seed = encode_ecc_public_blob(BCRYPT_ECDSA_PUBLIC_P256_MAGIC, &zero, &zero);
+    let ecc_priv_seed =
+        encode_ecc_private_blob(BCRYPT_ECDSA_PRIVATE_P256_MAGIC, &zero, &zero, &zero);
+    for i in 0..800 {
+        let mut blob = if (i & 1) == 0 {
+            rng.mutate_bytes(&ecc_pub_seed)
+        } else {
+            rng.mutate_bytes(&ecc_priv_seed)
+        };
+        if blob.len() >= 8 && rng.next_usize(3) == 0 {
+            let m = ecc_magics[rng.next_usize(ecc_magics.len())];
+            blob[0..4].copy_from_slice(&m.to_le_bytes());
+            let bad_cb = [0u32, 31, 32, 33, 64, u32::MAX][rng.next_usize(6)];
+            blob[4..8].copy_from_slice(&bad_cb.to_le_bytes());
+        }
+        let _ = decode_ecc_blob(&blob, false);
+        let _ = decode_ecc_blob(&blob, true);
+    }
+
+    // 3. RSA blob parser edge cases (huge cb_exp, spoofed bit_len, even/small n, bad CRT).
+    let rsa_magics = [
+        BCRYPT_RSAPUBLIC_MAGIC,
+        BCRYPT_RSAPRIVATE_MAGIC,
+        BCRYPT_RSAFULLPRIVATE_MAGIC,
+    ];
+    let mut rsa_seed = vec![0u8; 24 + 3 + 64];
+    rsa_seed[0..4].copy_from_slice(&BCRYPT_RSAPUBLIC_MAGIC.to_le_bytes());
+    rsa_seed[4..8].copy_from_slice(&512u32.to_le_bytes());
+    rsa_seed[8..12].copy_from_slice(&3u32.to_le_bytes());
+    rsa_seed[12..16].copy_from_slice(&64u32.to_le_bytes());
+    rsa_seed[24..27].copy_from_slice(&[0x01, 0x00, 0x01]);
+    rsa_seed[27] = 0x80;
+    rsa_seed[90] = 0x01; // odd 512-bit modulus
+    let valid_pub = RsaKey::import_blob(&rsa_seed).expect("valid synthetic 512-bit RSA1");
+    assert_eq!(valid_pub.bit_len, 512);
+    assert!(!valid_pub.verify_pkcs1(Some(HashAlg::Sha256), &[0u8; 32], &[0u8; 64]));
+    assert!(!valid_pub.verify_pss(HashAlg::Sha256, &[0u8; 32], usize::MAX, &[0u8; 64]));
+    assert!(!valid_pub.verify_pss(HashAlg::Sha256, &[0u8; 32], u32::MAX as usize, &[0u8; 64]));
+
+    // Spoofed bit_len header (1, 511, 2048, u32::MAX) must be rejected.
+    for spoof_bits in [1u32, 511, 2048, 4096, u32::MAX] {
+        let mut spoofed = rsa_seed.clone();
+        spoofed[4..8].copy_from_slice(&spoof_bits.to_le_bytes());
+        assert!(RsaKey::import_blob(&spoofed).is_err());
+    }
+    // Huge cb_exp / cb_p1 / cb_p2 > cb_mod must be rejected.
+    let mut huge_exp = vec![0u8; 24 + 65 + 64];
+    huge_exp[0..4].copy_from_slice(&BCRYPT_RSAPUBLIC_MAGIC.to_le_bytes());
+    huge_exp[8..12].copy_from_slice(&65u32.to_le_bytes());
+    huge_exp[12..16].copy_from_slice(&64u32.to_le_bytes());
+    assert!(RsaKey::import_blob(&huge_exp).is_err());
+
+    // Even modulus and exponent 0/1/2 must be rejected.
+    for bad_e in [0u8, 1u8, 2u8] {
+        let mut b = rsa_seed.clone();
+        b[24..27].copy_from_slice(&[0, 0, bad_e]);
+        assert!(RsaKey::import_blob(&b).is_err());
+    }
+    let mut even_n = rsa_seed.clone();
+    even_n[90] = 0x00;
+    assert!(RsaKey::import_blob(&even_n).is_err());
+
+    // Deterministic mutation fuzzing across RSA1/RSA2/RSA3 headers and bodies.
+    for _ in 0..1200 {
+        let mut blob = rng.mutate_bytes(&rsa_seed);
+        if blob.len() >= 24 && rng.next_usize(2) == 0 {
+            let m = rsa_magics[rng.next_usize(rsa_magics.len())];
+            blob[0..4].copy_from_slice(&m.to_le_bytes());
+            let poison = [0u32, 1, 3, 64, 65, 512, 513, 4096, u32::MAX];
+            let field = 4 * (1 + rng.next_usize(5));
+            let val = poison[rng.next_usize(poison.len())];
+            blob[field..field + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let _ = RsaKey::import_blob(&blob);
+    }
+
+    // 4. MGF1 & KDF overflow / anti-OOM caps.
+    let algs = [
+        HashAlg::Md5,
+        HashAlg::Sha1,
+        HashAlg::Sha256,
+        HashAlg::Sha384,
+        HashAlg::Sha512,
+    ];
+    for alg in algs {
+        assert_eq!(mgf1(alg, b"seed", usize::MAX).len(), MAX_MGF1_LEN);
+        assert_eq!(tls_p_hash(alg, b"sec", b"seed", 0).len(), 0);
+        assert_eq!(
+            tls_p_hash(alg, b"sec", b"seed", MAX_KDF_OUT_LEN + 1024).len(),
+            MAX_KDF_OUT_LEN
+        );
+        assert!(hkdf_expand(alg, b"prk", b"info", 255 * alg.digest_len() + 1).is_err());
+        assert!(hkdf(alg, b"salt", b"ikm", b"info", usize::MAX).is_err());
+        assert!(
+            sp800_108_ctr_hmac(alg, b"k", Some(b"l"), Some(b"c"), None, MAX_KDF_OUT_LEN + 1)
+                .is_err()
+        );
+        assert!(sp800_108_ctr_hmac(alg, b"k", Some(b"l"), Some(b"c"), None, usize::MAX).is_err());
+        assert!(
+            derive_key_capi(alg, &vec![0u8; alg.digest_len()], 2 * alg.digest_len() + 1).is_err()
+        );
+    }
+    for _ in 0..400 {
+        let alg = algs[rng.next_usize(algs.len())];
+        let a = rng.random_bytes(32);
+        let b = rng.random_bytes(32);
+        let out_len = rng.next_usize(128);
+        let _ = hkdf(alg, &a, &b, b"ctx", out_len);
+        let _ = sp800_108_ctr_hmac(alg, &a, Some(&b), None, None, out_len);
+        let _ = tls_p_hash(alg, &a, &b, out_len);
+        let _ = mgf1(alg, &a, out_len);
+    }
+
+    assert!(start.elapsed().as_secs_f64() < 4.0);
+}
+
+#[test]
+fn fuzz_gdi_framebuffer_and_dwrite_sfnt_tables() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1500_0002_6D10_F047);
+
+    // 1. Capture encoder & atomic writer bounds (zero, overflow, huge dimensions).
+    let tmp = TempDir::new("gdi_cap");
+    for (w, h) in [
+        (0u32, 0u32),
+        (0, 16),
+        (16, 0),
+        (u32::MAX, 2),
+        (100_000, 100_000),
+        (8193, 8193),
+    ] {
+        assert!(encode_ppm_from_xrgb(w, h, &[]).is_empty());
+        assert!(encode_png_rgb_from_xrgb(w, h, &[]).is_empty());
+        assert!(write_capture_atomic(&tmp.path().join("bad.png"), w, h, &[]).is_err());
+    }
+    assert!(write_capture_atomic(Path::new(""), 4, 4, &[0u32; 16]).is_err());
+    let valid_png = encode_png_rgb_from_xrgb(2, 2, &[0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0]);
+    assert!(valid_png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+    // 2. GDI framebuffer extreme coordinates, negative/huge extents, and malformed DIB strides.
+    let store = GdiFramebufferStore::default();
+    let hdc = 0x5500_0250usize;
+    let bpps = [0u16, 1, 4, 8, 16, 24, 32, 64, u16::MAX];
+    for _ in 0..800 {
+        let x = rng.next_u32() as i32;
+        let y = rng.next_u32() as i32;
+        let dw = [0i32, -1, 1, 16, i32::MIN, i32::MAX][rng.next_usize(6)];
+        let dh = [0i32, -1, 1, 16, i32::MIN, i32::MAX][rng.next_usize(6)];
+        let sw = [0u32, 1, 8, u32::MAX][rng.next_usize(4)];
+        let sh = [0u32, 1, 8, u32::MAX][rng.next_usize(4)];
+        let bpp = bpps[rng.next_usize(bpps.len())];
+        let stride = [0usize, 1, 32, usize::MAX / 2, usize::MAX][rng.next_usize(5)];
+        let band = [0u32, 1, 8, u32::MAX][rng.next_usize(4)];
+        let src = rng.random_bytes(64);
+        let masks = if rng.next_usize(2) == 0 {
+            Some((rng.next_u32(), rng.next_u32(), rng.next_u32()))
+        } else {
+            None
+        };
+        let _ = store.blit_dib_bits(
+            hdc,
+            x,
+            y,
+            dw,
+            dh,
+            x,
+            y,
+            sw,
+            sh,
+            bpp,
+            rng.next_usize(2) == 0,
+            stride,
+            rng.next_u32(),
+            band,
+            &src,
+            &[],
+            masks,
+            dw,
+            dh,
+        );
+        let _ = store.fill_rect(
+            hdc,
+            x,
+            y,
+            x.saturating_add(dw),
+            y.saturating_add(dh),
+            rng.next_u32(),
+        );
+        store.set_pixel_colorref(hdc, x, y, rng.next_u32());
+        let _ = store.get_pixel_colorref(hdc, x, y);
+    }
+    store.clear_dc(hdc);
+
+    // 3. DirectWrite SFNT / TTC header and table mutation fuzzing.
+    let mut head = vec![0u8; 54];
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    let mut maxp = vec![0u8; 6];
+    maxp[4..6].copy_from_slice(&4u16.to_be_bytes());
+    let mut hhea = vec![0u8; 36];
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+    let hmtx = vec![0u8; 16];
+    let mut name = vec![0u8; 24];
+    name[2..4].copy_from_slice(&1u16.to_be_bytes());
+    name[4..6].copy_from_slice(&18u16.to_be_bytes());
+    name[6..8].copy_from_slice(&3u16.to_be_bytes()); // Windows
+    name[8..10].copy_from_slice(&1u16.to_be_bytes()); // Unicode BMP
+    name[10..12].copy_from_slice(&0x0409u16.to_be_bytes());
+    name[12..14].copy_from_slice(&1u16.to_be_bytes()); // family
+    name[14..16].copy_from_slice(&4u16.to_be_bytes());
+    name[18..22].copy_from_slice(&[0x00, b'A', 0x00, b'L']);
+    let mut cmap = vec![0u8; 28];
+    cmap[2..4].copy_from_slice(&1u16.to_be_bytes());
+    cmap[4..6].copy_from_slice(&3u16.to_be_bytes());
+    cmap[6..8].copy_from_slice(&1u16.to_be_bytes());
+    cmap[8..12].copy_from_slice(&12u32.to_be_bytes());
+    cmap[12..14].copy_from_slice(&12u16.to_be_bytes()); // format 12
+
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"cmap", cmap),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"maxp", maxp),
+        (b"name", name),
+    ];
+    tables.sort_by_key(|(t, _)| **t);
+    let dir_len = 12 + tables.len() * 16;
+    let mut sfnt_seed = vec![0u8; dir_len];
+    sfnt_seed[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+    sfnt_seed[4..6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+    let mut off = dir_len;
+    for (i, (tag, body)) in tables.iter().enumerate() {
+        let rec = 12 + i * 16;
+        sfnt_seed[rec..rec + 4].copy_from_slice(*tag);
+        sfnt_seed[rec + 8..rec + 12].copy_from_slice(&(off as u32).to_be_bytes());
+        sfnt_seed[rec + 12..rec + 16].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        sfnt_seed.extend_from_slice(body);
+        off += body.len();
+    }
+    assert!(analyze_sfnt_header(&sfnt_seed).is_ok());
+    assert!(parse_sfnt_font(Arc::new(sfnt_seed.clone()), 0).is_ok());
+
+    for i in 0..1200 {
+        let mut mutated = if i % 4 == 0 {
+            let mut ttc = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x10".to_vec();
+            ttc.extend_from_slice(&sfnt_seed);
+            rng.mutate_bytes(&ttc)
+        } else {
+            rng.mutate_bytes(&sfnt_seed)
+        };
+        if mutated.len() >= 12 && rng.next_usize(3) == 0 {
+            let bad_tables = [0u16, 1, 256, 257, u16::MAX][rng.next_usize(5)];
+            mutated[4..6].copy_from_slice(&bad_tables.to_be_bytes());
+        }
+        let _ = analyze_sfnt_header(&mutated);
+        let _ = parse_sfnt_font(Arc::new(mutated), rng.next_u32() % 4);
+    }
+
+    assert!(start.elapsed().as_secs_f64() < 3.0);
+}
+
+#[test]
+fn fuzz_conpty_wgl_and_vfs_hardening() {
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x1500_0003_C049_776C);
+
+    // 1. ConPTY dimension, command-line, and path sanitization fuzzing.
+    for (c, r) in [
+        (0, 0),
+        (0, 24),
+        (80, 0),
+        (-1, 24),
+        (i16::MIN, 24),
+        (i16::MAX, 24),
+        (80, i16::MAX),
+        (MAX_CONPTY_DIM + 1, 24),
+    ] {
+        assert!(sanitize_conpty_dims(c, r).is_none());
+        assert!(LinuxPty::open(c, r).is_err());
+    }
+    let bad_cmds = [
+        "/bin/../bin/sh",
+        "\\..\\etc\\passwd",
+        "/bin/.. /sh",
+        "/bin/sh\0evil",
+        "/bin/sh\n",
+        "/bin/sh\x1b[2J",
+        "relative/bin",
+        "",
+    ];
+    for cmd in bad_cmds {
+        assert!(resolve_conpty_command(&[cmd.to_owned()]).is_none());
+    }
+    assert!(resolve_conpty_command(&[format!("/{}", "a".repeat(MAX_CONPTY_PATH_LEN))]).is_none());
+    let too_many_args: Vec<String> = (0..=MAX_CONPTY_ARGS).map(|_| "x".to_owned()).collect();
+    assert!(resolve_conpty_command(&too_many_args).is_none());
+    assert!(parse_win32_command_line(None, Some(&"x".repeat(MAX_CONPTY_CMD_LEN + 1))).is_empty());
+
+    let conpty_frags = [
+        "/", "\\", "..", ".. ", "...", "\0", "\n", "\r", "\x07", "\"", " ", "bin", "sh", "-c", "€",
+    ];
+    for _ in 0..1000 {
+        let cmd = rng.random_adversarial_text(&conpty_frags, 160);
+        let argv = parse_win32_command_line(None, Some(&cmd));
+        assert!(argv.len() <= MAX_CONPTY_ARGS);
+        let _ = resolve_conpty_command(&argv);
+        let _ = sanitize_conpty_dims(rng.next_u16() as i16, rng.next_u16() as i16);
+    }
+
+    // 2. WGL / WSI dimension and platform selection bounds.
+    assert_eq!(clamp_wsi_dim(0), 1);
+    assert_eq!(clamp_wsi_dim(MAX_WSI_DIM + 1), MAX_WSI_DIM);
+    assert_eq!(clamp_wsi_dim(u32::MAX), MAX_WSI_DIM);
+    assert!(read_current_framebuffer_rgba(0, 16).is_none());
+    assert!(read_current_framebuffer_rgba(-1, 16).is_none());
+    assert!(read_current_framebuffer_rgba(i32::MIN, i32::MAX).is_none());
+    assert!(read_current_framebuffer_rgba(MAX_WGL_FB_DIM + 1, 16).is_none());
+    notify_window_resized(0, 0, 0);
+    notify_window_resized(1, u32::MAX, u32::MAX);
+
+    let prefs = [
+        None,
+        Some(""),
+        Some("x11"),
+        Some("wayland"),
+        Some("headless"),
+        Some("bogus"),
+    ];
+    for _ in 0..300 {
+        let pref = prefs[rng.next_usize(prefs.len())];
+        let order = select_platform_order(
+            rng.next_usize(2) == 0,
+            pref,
+            rng.next_usize(2) == 0,
+            rng.next_usize(2) == 0,
+        );
+        assert!(!order.is_empty());
+        let d = clamp_wsi_dim(rng.next_u32());
+        assert!((1..=MAX_WSI_DIM).contains(&d));
+    }
+
+    // 3. VFS trailing-space traversal + DirInfo packing bounds.
+    let sandbox = TempDir::new("vfs_m15");
+    fs::write(sandbox.path().join("ok.bin"), b"OK").expect("write ok.bin");
+    let vfs = VfsRouter::new(Arc::new(AtomicU64::new(500)));
+    vfs.mount_root("T:\\", sandbox.path()).expect("mount T:");
+    for bad in [
+        r"T:\.. \secret",
+        r"T:\...\secret",
+        r"T:\sub\.. \secret",
+        r"T:\ok.bin:stream",
+        "T:\\ok.bin\0.txt",
+        r"\\?\C:\Windows\win.ini",
+    ] {
+        assert_eq!(
+            vfs.resolve_guest_path(bad).unwrap_err().kind(),
+            ErrorKind::PolicyViolation,
+            "expected PolicyViolation for {bad}"
+        );
+    }
+
+    let entries = vec![VfsDirEntry {
+        file_name: "a.bin".to_owned(),
+        file_size: 2,
+        allocation_size: 4096,
+        file_attributes: 0x20,
+        creation_time_100ns: 0,
+        last_access_time_100ns: 0,
+        last_write_time_100ns: 0,
+        ea_size: 0,
+        file_id: 1,
+    }];
+    let layouts = [
+        DirInfoLayout::Names,
+        DirInfoLayout::Directory,
+        DirInfoLayout::FullDirectory,
+        DirInfoLayout::BothDirectory,
+        DirInfoLayout::IdBothDirectory,
+        DirInfoLayout::IdFullDirectory,
+        DirInfoLayout::IdExtdDirectory,
+    ];
+    for layout in layouts {
+        for len in [0usize, 1, 11, 12, 64, 128, 256] {
+            let mut buf = vec![0u8; len];
+            match pack_dir_info_entries(&entries, 0, layout, false, &mut buf) {
+                DirPackResult::Written { bytes_written, .. } => assert!(bytes_written <= len),
+                DirPackResult::BufferTooSmall | DirPackResult::NoMoreFiles => {}
+            }
+        }
+    }
+
+    assert!(start.elapsed().as_secs_f64() < 3.0);
 }

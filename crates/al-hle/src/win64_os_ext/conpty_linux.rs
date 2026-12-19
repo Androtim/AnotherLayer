@@ -26,12 +26,40 @@ pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: u32 = 0x0000_0004;
 /// Win32 `PSEUDOCONSOLE_PASSTHROUGH_MODE` flag.
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: u32 = 0x0000_0008;
 
+/// Maximum terminal column or row dimension accepted by `LinuxPty::open` / `resize`.
+pub const MAX_CONPTY_DIM: i16 = 4096;
+/// Maximum raw Win32 command-line byte length accepted by `parse_win32_command_line`.
+pub const MAX_CONPTY_CMD_LEN: usize = 32 * 1024;
+/// Maximum executable path byte length accepted by `resolve_conpty_command`.
+pub const MAX_CONPTY_PATH_LEN: usize = 4096;
+/// Maximum number of argv entries accepted for ConPTY execution.
+pub const MAX_CONPTY_ARGS: usize = 1024;
+/// Maximum cumulative byte length across all argv entries.
+pub const MAX_CONPTY_ARG_BYTES: usize = 32 * 1024;
+
+/// Validates ConPTY dimensions are strictly positive and within [`MAX_CONPTY_DIM`].
+#[must_use]
+pub const fn sanitize_conpty_dims(cols: i16, rows: i16) -> Option<(i16, i16)> {
+    if cols >= 1 && cols <= MAX_CONPTY_DIM && rows >= 1 && rows <= MAX_CONPTY_DIM {
+        Some((cols, rows))
+    } else {
+        None
+    }
+}
+
 /// Parses a Win32 application name and command line into an argv list.
 #[must_use]
 pub fn parse_win32_command_line(app_name: Option<&str>, cmd_line: Option<&str>) -> Vec<String> {
     let mut args = Vec::new();
     let raw = match (app_name, cmd_line) {
         (Some(app), Some(cmd)) if !cmd.trim().is_empty() => {
+            if app.len() > MAX_CONPTY_CMD_LEN
+                || cmd.len() > MAX_CONPTY_CMD_LEN
+                || app.contains('\0')
+                || cmd.contains('\0')
+            {
+                return args;
+            }
             let parsed = split_win32_args(cmd);
             if parsed.is_empty() {
                 args.push(app.to_owned());
@@ -44,6 +72,9 @@ pub fn parse_win32_command_line(app_name: Option<&str>, cmd_line: Option<&str>) 
         (_, Some(cmd)) if !cmd.trim().is_empty() => cmd,
         _ => return args,
     };
+    if raw.len() > MAX_CONPTY_CMD_LEN || raw.contains('\0') {
+        return args;
+    }
     split_win32_args(raw)
 }
 
@@ -51,6 +82,9 @@ fn split_win32_args(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = input.chars().peekable();
     while let Some(&c) = chars.peek() {
+        if out.len() >= MAX_CONPTY_ARGS {
+            break;
+        }
         if c.is_whitespace() {
             chars.next();
             continue;
@@ -93,12 +127,28 @@ fn split_win32_args(input: &str) -> Vec<String> {
 }
 
 /// Validates that a ConPTY command targets an explicit, existing host executable path
-/// without invoking any implicit shell interpolation.
+/// without traversal, control characters, NUL bytes, oversized argv, or shell interpolation.
 #[must_use]
 pub fn resolve_conpty_command(argv: &[String]) -> Option<(PathBuf, Vec<String>)> {
-    let first = argv.first()?;
-    if first.is_empty() {
+    if argv.is_empty() || argv.len() > MAX_CONPTY_ARGS {
         return None;
+    }
+    let first = argv.first()?;
+    if first.is_empty() || first.len() > MAX_CONPTY_PATH_LEN {
+        return None;
+    }
+    if first.chars().any(char::is_control) {
+        return None;
+    }
+    let mut total_arg_bytes = 0usize;
+    for arg in argv {
+        if arg.contains('\0') {
+            return None;
+        }
+        total_arg_bytes = total_arg_bytes.checked_add(arg.len())?;
+        if total_arg_bytes > MAX_CONPTY_ARG_BYTES {
+            return None;
+        }
     }
     let normalized = if first.starts_with('/') {
         first.clone()
@@ -108,6 +158,12 @@ pub fn resolve_conpty_command(argv: &[String]) -> Option<(PathBuf, Vec<String>)>
     } else {
         return None;
     };
+    if normalized.split('/').any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        trimmed == ".." || (trimmed.contains("..") && trimmed.trim_matches('.').is_empty())
+    }) {
+        return None;
+    }
     let path = Path::new(&normalized);
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -193,9 +249,9 @@ mod imp {
     impl LinuxPty {
         /// Opens a new POSIX PTY master/slave pair initialized to `(cols, rows)`.
         pub fn open(cols: i16, rows: i16) -> Result<Self, i32> {
-            if cols <= 0 || rows <= 0 {
+            let Some((cols, rows)) = super::sanitize_conpty_dims(cols, rows) else {
                 return Err(22); // EINVAL
-            }
+            };
             // SAFETY: Standard POSIX PTY allocation sequence.
             let master_fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
             if master_fd < 0 {
@@ -246,9 +302,9 @@ mod imp {
 
         /// Applies `TIOCSWINSZ` to the live PTY master descriptor.
         pub fn resize(&self, cols: i16, rows: i16) -> Result<(), i32> {
-            if cols <= 0 || rows <= 0 {
+            let Some((cols, rows)) = super::sanitize_conpty_dims(cols, rows) else {
                 return Err(22);
-            }
+            };
             if self.closed.load(Ordering::Acquire) {
                 return Err(9); // EBADF
             }
@@ -432,9 +488,9 @@ mod imp {
 
     impl LinuxPty {
         pub fn open(cols: i16, rows: i16) -> Result<Self, i32> {
-            if cols <= 0 || rows <= 0 {
+            let Some((cols, rows)) = super::sanitize_conpty_dims(cols, rows) else {
                 return Err(22);
-            }
+            };
             Ok(Self {
                 cols: std::sync::atomic::AtomicI16::new(cols),
                 rows: std::sync::atomic::AtomicI16::new(rows),
@@ -447,9 +503,9 @@ mod imp {
         }
 
         pub fn resize(&self, cols: i16, rows: i16) -> Result<(), i32> {
-            if cols <= 0 || rows <= 0 {
+            let Some((cols, rows)) = super::sanitize_conpty_dims(cols, rows) else {
                 return Err(22);
-            }
+            };
             self.cols.store(cols, std::sync::atomic::Ordering::Release);
             self.rows.store(rows, std::sync::atomic::Ordering::Release);
             Ok(())
@@ -514,6 +570,24 @@ mod tests {
         assert_eq!(argv2, vec!["/bin/echo".to_owned()]);
         assert!(resolve_conpty_command(&[]).is_none());
         assert!(resolve_conpty_command(&["cmd.exe".to_owned()]).is_none());
+        assert!(resolve_conpty_command(&["/bin/../bin/sh".to_owned()]).is_none());
+        assert!(resolve_conpty_command(&["\\..\\etc\\passwd".to_owned()]).is_none());
+        assert!(resolve_conpty_command(&["/bin/sh\0evil".to_owned()]).is_none());
+        assert!(resolve_conpty_command(&["/bin/sh\n".to_owned()]).is_none());
+        assert!(parse_win32_command_line(None, Some("/bin/sh\0arg")).is_empty());
+        assert!(
+            parse_win32_command_line(None, Some(&"a".repeat(MAX_CONPTY_CMD_LEN + 1))).is_empty()
+        );
+        assert!(sanitize_conpty_dims(0, 24).is_none());
+        assert!(sanitize_conpty_dims(80, 0).is_none());
+        assert!(sanitize_conpty_dims(-1, 24).is_none());
+        assert!(sanitize_conpty_dims(i16::MAX, 24).is_none());
+        assert!(sanitize_conpty_dims(80, i16::MAX).is_none());
+        assert_eq!(sanitize_conpty_dims(80, 24), Some((80, 24)));
+        assert_eq!(
+            sanitize_conpty_dims(MAX_CONPTY_DIM, MAX_CONPTY_DIM),
+            Some((MAX_CONPTY_DIM, MAX_CONPTY_DIM))
+        );
     }
 
     #[cfg(target_os = "linux")]

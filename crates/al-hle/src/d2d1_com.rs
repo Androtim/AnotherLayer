@@ -34,6 +34,9 @@ pub const D2D1_MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
 pub const D2D1_DEFAULT_DPI: f32 = 96.0;
 pub const D2D1_DRAW_TEXT_OPTIONS_CLIP: u32 = 0x0000_0002;
 const D2D1_MAX_GLYPHS_PER_RUN: usize = 4096;
+const D2D1_MAX_GEOMETRY_DEPTH: usize = 32;
+const D2D1_MAX_GEOMETRY_FIGURES: usize = 4096;
+const D2D1_MAX_PATH_POINTS: usize = 65_536;
 
 // ---- HRESULT / DXGI / Direct2D Constants (`d2d1.h` / `d2derror.h`) ----
 
@@ -874,8 +877,13 @@ impl PixelSurface {
         }
         let dst_stride = self.stride();
         let rows = (rect.bottom - rect.top) as usize;
+        if rows.checked_mul(pitch as usize).is_none() {
+            return E_INVALIDARG;
+        }
         for row in 0..rows {
-            let src_off = row * (pitch as usize);
+            let Some(src_off) = row.checked_mul(pitch as usize) else {
+                return E_INVALIDARG;
+            };
             let dst_off = ((rect.top as usize) + row) * dst_stride + (rect.left as usize) * 4;
             unsafe {
                 ptr::copy_nonoverlapping(
@@ -1015,6 +1023,16 @@ fn flatten_arc(p0: D2d1Point2F, arc: &D2d1ArcSegment, out: &mut Vec<D2d1Point2F>
     let mut rx = arc.size.width.abs();
     let mut ry = arc.size.height.abs();
     let p1 = arc.point;
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || !p1.x.is_finite()
+        || !p1.y.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || !arc.rotation_angle.is_finite()
+    {
+        return;
+    }
     if (p0.x - p1.x).abs() < 1e-6 && (p0.y - p1.y).abs() < 1e-6 {
         return;
     }
@@ -1071,6 +1089,20 @@ fn flatten_arc(p0: D2d1Point2F, arc: &D2d1ArcSegment, out: &mut Vec<D2d1Point2F>
 }
 
 fn flatten_geometry(geo: &GeometryData, transform: &D2d1Matrix3x2F) -> (u32, Vec<PathFigure>) {
+    let mut figs = Vec::new();
+    let mode = flatten_geometry_inner(geo, transform, 0, &mut figs);
+    (mode, figs)
+}
+
+fn flatten_geometry_inner(
+    geo: &GeometryData,
+    transform: &D2d1Matrix3x2F,
+    depth: usize,
+    figs_out: &mut Vec<PathFigure>,
+) -> u32 {
+    if depth >= D2D1_MAX_GEOMETRY_DEPTH || figs_out.len() >= D2D1_MAX_GEOMETRY_FIGURES {
+        return D2D1_FILL_MODE_ALTERNATE;
+    }
     match &geo.kind {
         GeometryKind::Rectangle(r) => {
             let pts = [
@@ -1094,14 +1126,12 @@ fn flatten_geometry(geo: &GeometryData, transform: &D2d1Matrix3x2F) -> (u32, Vec
             .into_iter()
             .map(|p| transform.transform_point(p))
             .collect();
-            (
-                D2D1_FILL_MODE_WINDING,
-                vec![PathFigure {
-                    points: pts,
-                    closed: true,
-                    filled: true,
-                }],
-            )
+            figs_out.push(PathFigure {
+                points: pts,
+                closed: true,
+                filled: true,
+            });
+            D2D1_FILL_MODE_WINDING
         }
         GeometryKind::RoundedRectangle(rr) => {
             let r = rr.rect;
@@ -1126,14 +1156,12 @@ fn flatten_geometry(geo: &GeometryData, transform: &D2d1Matrix3x2F) -> (u32, Vec
                     }));
                 }
             }
-            (
-                D2D1_FILL_MODE_WINDING,
-                vec![PathFigure {
-                    points: pts,
-                    closed: true,
-                    filled: true,
-                }],
-            )
+            figs_out.push(PathFigure {
+                points: pts,
+                closed: true,
+                filled: true,
+            });
+            D2D1_FILL_MODE_WINDING
         }
         GeometryKind::Ellipse(e) => {
             const SEGMENTS: usize = 48;
@@ -1146,38 +1174,36 @@ fn flatten_geometry(geo: &GeometryData, transform: &D2d1Matrix3x2F) -> (u32, Vec
                     y: e.point.y + e.radius_y * sa,
                 }));
             }
-            (
-                D2D1_FILL_MODE_WINDING,
-                vec![PathFigure {
-                    points: pts,
-                    closed: true,
-                    filled: true,
-                }],
-            )
+            figs_out.push(PathFigure {
+                points: pts,
+                closed: true,
+                filled: true,
+            });
+            D2D1_FILL_MODE_WINDING
         }
         GeometryKind::Group { fill_mode, sources } => {
-            let mut figs = Vec::new();
             for s in sources {
-                let (_, sub) = flatten_geometry(s, transform);
-                figs.extend(sub);
+                if figs_out.len() >= D2D1_MAX_GEOMETRY_FIGURES {
+                    break;
+                }
+                let _ = flatten_geometry_inner(s, transform, depth + 1, figs_out);
             }
-            (*fill_mode, figs)
+            *fill_mode
         }
         GeometryKind::Transformed {
             source,
             transform: inner,
         } => {
             let combined = inner.multiply(transform);
-            flatten_geometry(source, &combined)
+            flatten_geometry_inner(source, &combined, depth + 1, figs_out)
         }
         GeometryKind::Path(path) => {
             let guard = path
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let figs = guard
-                .figures
-                .iter()
-                .map(|f| PathFigure {
+            let remain = D2D1_MAX_GEOMETRY_FIGURES.saturating_sub(figs_out.len());
+            for f in guard.figures.iter().take(remain) {
+                figs_out.push(PathFigure {
                     points: f
                         .points
                         .iter()
@@ -1186,9 +1212,9 @@ fn flatten_geometry(geo: &GeometryData, transform: &D2d1Matrix3x2F) -> (u32, Vec
                         .collect(),
                     closed: f.closed,
                     filled: f.filled,
-                })
-                .collect();
-            (guard.fill_mode, figs)
+                });
+            }
+            guard.fill_mode
         }
     }
 }
@@ -1344,8 +1370,15 @@ struct ScanEdge {
 fn build_scan_edges(figures: &[PathFigure]) -> Vec<ScanEdge> {
     let mut edges = Vec::new();
     let push_edge = |edges: &mut Vec<ScanEdge>, a: D2d1Point2F, b: D2d1Point2F| {
+        if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+            return;
+        }
         let dy = b.y - a.y;
-        if dy.abs() <= 1e-6 {
+        if !dy.is_finite() || dy.abs() <= 1e-6 {
+            return;
+        }
+        let inv_dy = 1.0 / dy;
+        if !inv_dy.is_finite() {
             return;
         }
         let (y_lo, y_hi, dir) = if dy > 0.0 {
@@ -1360,7 +1393,7 @@ fn build_scan_edges(figures: &[PathFigure]) -> Vec<ScanEdge> {
             y_lo,
             y_hi,
             dir,
-            inv_dy: 1.0 / dy,
+            inv_dy,
         });
     };
     for fig in figures {
@@ -1430,11 +1463,15 @@ fn rasterize_fill_scanline(
                     span_start = cx;
                 } else if prev_inside && !inside {
                     let span_end = cx;
-                    if span_end > span_start {
+                    if span_start.is_finite() && span_end.is_finite() && span_end > span_start {
                         let sf = samples as f32;
                         let max_sc = (w as isize) * (samples as isize) - 1;
-                        let lo = (((span_start - base_x) * sf - 0.5).ceil() as isize).max(0);
-                        let hi = (((span_end - base_x) * sf - 0.5).floor() as isize).min(max_sc);
+                        let max_scf = max_sc as f32;
+                        let lo = ((span_start - base_x) * sf - 0.5)
+                            .ceil()
+                            .clamp(0.0, max_scf) as isize;
+                        let hi =
+                            ((span_end - base_x) * sf - 0.5).floor().clamp(0.0, max_scf) as isize;
                         for sc in lo..=hi {
                             let sx = base_x + (sc as f32 + 0.5) / sf;
                             if sx >= span_start && sx < span_end {
@@ -1864,7 +1901,13 @@ impl RenderTargetState {
 
     fn transformed_clip_bounds(&self, rect: &D2d1RectF) -> (u32, u32, u32, u32) {
         let parent = self.active_clip();
-        if rect.left >= rect.right || rect.top >= rect.bottom {
+        if !rect.left.is_finite()
+            || !rect.top.is_finite()
+            || !rect.right.is_finite()
+            || !rect.bottom.is_finite()
+            || rect.left >= rect.right
+            || rect.top >= rect.bottom
+        {
             return (parent.0, parent.1, parent.0, parent.1);
         }
         let m = self.world_to_device();
@@ -1891,6 +1934,9 @@ impl RenderTargetState {
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for c in corners {
+            if !c.x.is_finite() || !c.y.is_finite() {
+                return (parent.0, parent.1, parent.0, parent.1);
+            }
             min_x = min_x.min(c.x);
             min_y = min_y.min(c.y);
             max_x = max_x.max(c.x);
@@ -3789,11 +3835,13 @@ unsafe fn sink_add_lines_impl(this: *mut c_void, points: *const D2d1Point2F, cou
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fig) = g.active_figure.as_mut() {
-            for i in 0..count as usize {
+            let max_add = D2D1_MAX_PATH_POINTS.saturating_sub(fig.points.len());
+            let take = (count as usize).min(max_add);
+            for i in 0..take {
                 fig.points
                     .push(unsafe { ptr::read_unaligned(points.add(i)) });
             }
-            g.segment_count = g.segment_count.saturating_add(count);
+            g.segment_count = g.segment_count.saturating_add(take as u32);
         }
     }
 }
@@ -3805,12 +3853,17 @@ unsafe fn sink_add_beziers_impl(this: *mut c_void, beziers: *const D2d1BezierSeg
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fig) = g.active_figure.as_mut() {
+            let mut added = 0u32;
             for i in 0..count as usize {
+                if fig.points.len() >= D2D1_MAX_PATH_POINTS {
+                    break;
+                }
                 let seg = unsafe { ptr::read_unaligned(beziers.add(i)) };
                 let p0 = fig.points.last().copied().unwrap_or_default();
                 flatten_cubic(p0, seg.point1, seg.point2, seg.point3, &mut fig.points);
+                added = added.saturating_add(1);
             }
-            g.segment_count = g.segment_count.saturating_add(count);
+            g.segment_count = g.segment_count.saturating_add(added);
         }
     }
 }
@@ -3820,7 +3873,9 @@ unsafe fn sink_end_figure_impl(this: *mut c_void, figure_end: u32) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(mut fig) = g.active_figure.take() {
             fig.closed = figure_end == D2D1_FIGURE_END_CLOSED;
-            g.figures.push(fig);
+            if g.figures.len() < D2D1_MAX_GEOMETRY_FIGURES {
+                g.figures.push(fig);
+            }
         }
     }
 }
@@ -3841,8 +3896,10 @@ unsafe fn sink_add_line_impl(this: *mut c_void, point: D2d1Point2F) {
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fig) = g.active_figure.as_mut() {
-            fig.points.push(point);
-            g.segment_count = g.segment_count.saturating_add(1);
+            if fig.points.len() < D2D1_MAX_PATH_POINTS {
+                fig.points.push(point);
+                g.segment_count = g.segment_count.saturating_add(1);
+            }
         }
     }
 }
@@ -3872,12 +3929,17 @@ unsafe fn sink_add_qbeziers_impl(
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fig) = g.active_figure.as_mut() {
+            let mut added = 0u32;
             for i in 0..count as usize {
+                if fig.points.len() >= D2D1_MAX_PATH_POINTS {
+                    break;
+                }
                 let seg = unsafe { ptr::read_unaligned(beziers.add(i)) };
                 let p0 = fig.points.last().copied().unwrap_or_default();
                 flatten_quadratic(p0, seg.point1, seg.point2, &mut fig.points);
+                added = added.saturating_add(1);
             }
-            g.segment_count = g.segment_count.saturating_add(count);
+            g.segment_count = g.segment_count.saturating_add(added);
         }
     }
 }
@@ -8940,5 +9002,111 @@ mod tests {
             release(rt);
             release(fac);
         }
+    }
+
+    #[test]
+    fn d2d1_fuzz_hardening_nan_clips_arcs_edges_and_deep_geometry() {
+        // 1. Degenerate / NaN / Inf arc segments must produce zero non-finite points.
+        let mut arc_pts = Vec::new();
+        let bad_arc = D2d1ArcSegment {
+            point: D2d1Point2F {
+                x: f32::NAN,
+                y: 10.0,
+            },
+            size: D2d1SizeF {
+                width: 20.0,
+                height: f32::INFINITY,
+            },
+            rotation_angle: f32::NAN,
+            sweep_direction: 0,
+            arc_size: 0,
+        };
+        flatten_arc(D2d1Point2F { x: 0.0, y: 0.0 }, &bad_arc, &mut arc_pts);
+        assert!(arc_pts.is_empty());
+
+        // 2. Scan-edge construction drops NaN/Inf and degenerate zero-height segments.
+        let figs = vec![PathFigure {
+            points: vec![
+                D2d1Point2F {
+                    x: f32::NAN,
+                    y: 0.0,
+                },
+                D2d1Point2F {
+                    x: f32::INFINITY,
+                    y: 5.0,
+                },
+                D2d1Point2F { x: 1.0, y: 2.0 },
+                D2d1Point2F { x: 1.0, y: 2.0 },
+            ],
+            closed: true,
+            filled: true,
+        }];
+        assert!(build_scan_edges(&figs).is_empty());
+
+        // 3. Deeply nested Transformed geometry stops cleanly at D2D1_MAX_GEOMETRY_DEPTH.
+        let factory = Arc::new(D2d1FactoryState {
+            factory_type: D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        });
+        let mut cur = Arc::new(GeometryData {
+            factory: Arc::clone(&factory),
+            kind: GeometryKind::Rectangle(D2d1RectF {
+                left: 0.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 10.0,
+            }),
+        });
+        for _ in 0..80 {
+            cur = Arc::new(GeometryData {
+                factory: Arc::clone(&factory),
+                kind: GeometryKind::Transformed {
+                    source: cur,
+                    transform: D2d1Matrix3x2F::identity(),
+                },
+            });
+        }
+        let (_, flattened) = flatten_geometry(&cur, &D2d1Matrix3x2F::identity());
+        assert!(flattened.is_empty());
+
+        // 4. NaN / huge clip bounds clamp safely without panicking.
+        let surf = PixelSurface::new(
+            16,
+            16,
+            D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            96.0,
+            96.0,
+        )
+        .expect("surface");
+        let rt_state = RenderTargetState {
+            kind: RenderTargetKind::Wic,
+            hwnd: ptr::null_mut(),
+            wic_bitmap: ptr::null_mut(),
+            surface: Arc::new(Mutex::new(surf)),
+            transform: D2d1Matrix3x2F::identity(),
+            antialias_mode: 0,
+            text_antialias_mode: 0,
+            text_rendering_params: ptr::null_mut(),
+            tag1: 0,
+            tag2: 0,
+            clip_stack: Vec::new(),
+            in_draw: false,
+        };
+        let nan_clip = rt_state.transformed_clip_bounds(&D2d1RectF {
+            left: f32::NAN,
+            top: 0.0,
+            right: 10.0,
+            bottom: 10.0,
+        });
+        assert_eq!(nan_clip.0, nan_clip.2);
+        let huge_clip = rt_state.transformed_clip_bounds(&D2d1RectF {
+            left: -1e30,
+            top: -1e30,
+            right: 1e30,
+            bottom: 1e30,
+        });
+        assert_eq!(huge_clip, (0, 0, 16, 16));
     }
 }

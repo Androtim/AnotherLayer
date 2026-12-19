@@ -66,6 +66,12 @@ const GDI32_DLL: &str = "gdi32.dll";
 
 const DEFAULT_PBUFFER_WIDTH: i32 = 1280;
 const DEFAULT_PBUFFER_HEIGHT: i32 = 720;
+/// Maximum WGL framebuffer/readback dimension in pixels.
+pub const MAX_WGL_FB_DIM: i32 = 8192;
+/// Maximum WGL RGBA readback buffer size in bytes (256 MiB).
+pub const MAX_WGL_FB_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum pixel-format attributes queried in one `wglGetPixelFormatAttrib*ARB` call.
+pub const MAX_PIXEL_FORMAT_ATTRIBS: u32 = 256;
 const HGLRC_BASE: usize = 0x5747_4C01;
 const MIN_VALID_HOST_FN: usize = 0x1000;
 const MAX_PROC_NAME_LEN: usize = 256;
@@ -1266,6 +1272,8 @@ pub fn notify_window_resized(hwnd: u64, width: u32, height: u32) {
     if hwnd == 0 || width == 0 || height == 0 {
         return;
     }
+    let width = width.min(MAX_WGL_FB_DIM as u32);
+    let height = height.min(MAX_WGL_FB_DIM as u32);
     let st = state();
     if let Some(meta) = st
         .windows
@@ -1390,7 +1398,7 @@ pub fn drain_window_events() -> Vec<WglWindowEvent> {
 pub fn read_current_framebuffer_rgba(width: i32, height: i32) -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
-        if width <= 0 || height <= 0 {
+        if width <= 0 || height <= 0 || width > MAX_WGL_FB_DIM || height > MAX_WGL_FB_DIM {
             return None;
         }
         if THREAD_CURRENT_HGLRC.with(Cell::get) == 0 {
@@ -1405,6 +1413,9 @@ pub fn read_current_framebuffer_rgba(width: i32, height: i32) -> Option<Vec<u8>>
         let len = (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)?;
+        if len > MAX_WGL_FB_BYTES {
+            return None;
+        }
         let mut buf = vec![0u8; len];
         unsafe {
             read_pixels(
@@ -2070,7 +2081,10 @@ wgl_abi_fn!(pub hle_wgl_get_pixel_format_attribiv_arb(
         set_last_error(ERROR_SUCCESS);
         return 1;
     }
-    if !is_valid_guest_ptr(pi_attributes) || !is_valid_guest_mut_ptr(pi_values) {
+    if n_attributes > MAX_PIXEL_FORMAT_ATTRIBS
+        || !is_valid_guest_ptr(pi_attributes)
+        || !is_valid_guest_mut_ptr(pi_values)
+    {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -2115,7 +2129,11 @@ wgl_abi_fn!(pub hle_wgl_get_pixel_format_attribfv_arb(
         set_last_error(ERROR_SUCCESS);
         return 1;
     }
-    if i_pixel_format != 1 || !is_valid_guest_ptr(pi_attributes) || !is_valid_guest_mut_ptr(pf_values) {
+    if i_pixel_format != 1
+        || n_attributes > MAX_PIXEL_FORMAT_ATTRIBS
+        || !is_valid_guest_ptr(pi_attributes)
+        || !is_valid_guest_mut_ptr(pf_values)
+    {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -2263,7 +2281,19 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
                             non_uniform = rgba.chunks_exact(4).any(|px| px != first);
                         }
                         let (wu, hu) = (w as usize, h as usize);
-                        let mut xrgb = Vec::with_capacity(wu * hu);
+                        let Some(pixel_count) = wu.checked_mul(hu) else {
+                            set_last_error(ERROR_SUCCESS);
+                            return 1;
+                        };
+                        let Some(expected_rgba) = pixel_count.checked_mul(4) else {
+                            set_last_error(ERROR_SUCCESS);
+                            return 1;
+                        };
+                        if rgba.len() < expected_rgba {
+                            set_last_error(ERROR_SUCCESS);
+                            return 1;
+                        }
+                        let mut xrgb = Vec::with_capacity(pixel_count);
                         for y in (0..hu).rev() {
                             let row = &rgba[y * wu * 4..(y + 1) * wu * 4];
                             for px in row.chunks_exact(4) {

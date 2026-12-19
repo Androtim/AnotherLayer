@@ -9,6 +9,21 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+/// Maximum native WSI window or presentation dimension in pixels.
+pub const MAX_WSI_DIM: u32 = 8192;
+
+/// Clamps a native WSI window dimension to `[1, MAX_WSI_DIM]` so casts to `i32` never wrap negative.
+#[must_use]
+pub const fn clamp_wsi_dim(dim: u32) -> u32 {
+    if dim == 0 {
+        1
+    } else if dim > MAX_WSI_DIM {
+        MAX_WSI_DIM
+    } else {
+        dim
+    }
+}
+
 /// EGL display platform selection for the Linux WGL bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EglPlatform {
@@ -365,8 +380,8 @@ pub mod imp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dpy = st.display as *mut c_void;
-            let w = width.max(1);
-            let h = height.max(1);
+            let w = super::clamp_wsi_dim(width);
+            let h = super::clamp_wsi_dim(height);
             let win = unsafe { (st.create_simple_window)(dpy, st.root, 0, 0, w, h, 0, 0, 0) };
             if win == 0 {
                 return None;
@@ -404,7 +419,12 @@ pub mod imp {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dpy = st.display as *mut c_void;
             unsafe {
-                let _ = (st.resize_window)(dpy, window, width.max(1), height.max(1));
+                let _ = (st.resize_window)(
+                    dpy,
+                    window,
+                    super::clamp_wsi_dim(width),
+                    super::clamp_wsi_dim(height),
+                );
                 let _ = (st.flush)(dpy);
             }
         }
@@ -1152,7 +1172,11 @@ pub mod imp {
             }
 
             let wl_egl_window = unsafe {
-                (st.egl_window_create)(wl_surface, width.max(1) as i32, height.max(1) as i32)
+                (st.egl_window_create)(
+                    wl_surface,
+                    super::clamp_wsi_dim(width) as i32,
+                    super::clamp_wsi_dim(height) as i32,
+                )
             };
             if wl_egl_window.is_null() {
                 unsafe {
@@ -1227,8 +1251,8 @@ pub mod imp {
                 unsafe {
                     (st.egl_window_resize)(
                         wl_egl_window as *mut c_void,
-                        width.max(1) as i32,
-                        height.max(1) as i32,
+                        super::clamp_wsi_dim(width) as i32,
+                        super::clamp_wsi_dim(height) as i32,
                         0,
                         0,
                     );
@@ -1416,6 +1440,7 @@ pub mod imp {
 
     extern "C" {
         fn malloc(size: usize) -> *mut c_void;
+        fn free(ptr: *mut c_void);
     }
 
     const X_Z_PIXMAP: c_int = 2;
@@ -1481,7 +1506,24 @@ pub mod imp {
         }
 
         fn present(&self, hwnd: u64, width: u32, height: u32, xrgb: &[u32]) {
-            if hwnd == 0 || width == 0 || height == 0 {
+            if hwnd == 0
+                || width == 0
+                || height == 0
+                || width > super::MAX_WSI_DIM
+                || height > super::MAX_WSI_DIM
+            {
+                return;
+            }
+            let Some(count) = (width as usize).checked_mul(height as usize) else {
+                return;
+            };
+            let Some(byte_len) = count.checked_mul(4) else {
+                return;
+            };
+            let Some(bytes_per_line) = (width as c_int).checked_mul(4) else {
+                return;
+            };
+            if byte_len == 0 || xrgb.len() < count {
                 return;
             }
             let mut st = self
@@ -1508,11 +1550,6 @@ pub mod imp {
             let NativeWindowHandle::X11 { window } = handle else {
                 return;
             };
-            let count = (width as usize).saturating_mul(height as usize);
-            let byte_len = count.saturating_mul(4);
-            if byte_len == 0 || xrgb.len() < count {
-                return;
-            }
             // Allocate with libc `malloc` so `XDestroyImage` frees the buffer with matching allocator.
             let raw = unsafe { malloc(byte_len) }.cast::<u8>();
             if raw.is_null() {
@@ -1531,7 +1568,7 @@ pub mod imp {
                     width,
                     height,
                     32,
-                    (width as c_int) * 4,
+                    bytes_per_line,
                 );
                 if !img.is_null() {
                     let _ = (st.put_image)(
@@ -1547,6 +1584,8 @@ pub mod imp {
                         height,
                     );
                     let _ = (st.destroy_image)(img);
+                } else {
+                    free(raw.cast::<c_void>());
                 }
             }
         }

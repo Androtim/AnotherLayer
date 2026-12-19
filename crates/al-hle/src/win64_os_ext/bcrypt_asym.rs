@@ -40,6 +40,11 @@ pub const P256_COORD_LEN: usize = 32;
 /// Fixed byte length of `BCRYPT_RSAKEY_BLOB` header.
 pub const RSA_BLOB_HEADER_LEN: usize = 24;
 
+/// Maximum byte length allowed for MGF1 mask generation (anti-OOM cap).
+pub const MAX_MGF1_LEN: usize = 64 * 1024;
+/// Maximum byte length allowed for KDF output expansion (anti-OOM cap).
+pub const MAX_KDF_OUT_LEN: usize = 1024 * 1024;
+
 /// Errors specific to signature verification and asymmetric operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsymError {
@@ -1686,7 +1691,7 @@ impl RsaKey {
         if e.is_even() || e.cmp_mag(&BigUint::from_u64(3)) == std::cmp::Ordering::Less {
             return Err(AsymError::InvalidKey);
         }
-        if p.is_even() || q.is_even() || p == q {
+        if p.bit_len() < 2 || q.bit_len() < 2 || p.is_even() || q.is_even() || p == q {
             return Err(AsymError::InvalidKey);
         }
         let one = BigUint::one();
@@ -1857,6 +1862,9 @@ impl RsaKey {
         if cb_exp == 0 || !(64..=512).contains(&cb_mod) {
             return Err(AsymError::InvalidParameter);
         }
+        if cb_exp > cb_mod || cb_p1 > cb_mod || cb_p2 > cb_mod {
+            return Err(AsymError::InvalidParameter);
+        }
         let mut cursor = RSA_BLOB_HEADER_LEN;
         let exp_end = cursor
             .checked_add(cb_exp)
@@ -1874,13 +1882,17 @@ impl RsaKey {
         if e.is_even() || e.cmp_mag(&BigUint::from_u64(3)) == std::cmp::Ordering::Less {
             return Err(AsymError::InvalidKey);
         }
-        if n.is_even() || n.bit_len() < 512 {
+        let n_bits = n.bit_len();
+        if n.is_even() || !(512..=4096).contains(&n_bits) {
             return Err(AsymError::InvalidKey);
         }
         let actual_bits = if bit_len != 0 {
+            if bit_len != n_bits as u32 {
+                return Err(AsymError::InvalidKey);
+            }
             bit_len
         } else {
-            n.bit_len() as u32
+            n_bits as u32
         };
 
         match magic {
@@ -1942,13 +1954,20 @@ impl RsaKey {
                 cursor += cb_p1;
                 let d = BigUint::from_be_bytes(&blob[cursor..cursor + cb_mod]);
 
+                if p.bit_len() < 2 || q.bit_len() < 2 || p.is_even() || q.is_even() || p == q {
+                    return Err(AsymError::InvalidKey);
+                }
                 if p.mul(&q) != n {
                     return Err(AsymError::InvalidKey);
                 }
                 let one = BigUint::one();
                 let p1 = p.sub(&one).ok_or(AsymError::InvalidKey)?;
                 let q1 = q.sub(&one).ok_or(AsymError::InvalidKey)?;
-                if d.rem(&p1) != dp || d.rem(&q1) != dq || q.mul(&qinv).rem(&p) != one {
+                if d.is_zero()
+                    || d.rem(&p1) != dp
+                    || d.rem(&q1) != dq
+                    || q.mul(&qinv).rem(&p) != one
+                {
                     return Err(AsymError::InvalidKey);
                 }
                 Ok(Self {
@@ -2039,6 +2058,22 @@ impl RsaKey {
         digest: &[u8],
         salt_len: usize,
     ) -> Result<Vec<u8>, AsymError> {
+        let h_len = hash_alg.digest_len();
+        if digest.len() != h_len {
+            return Err(AsymError::InvalidParameter);
+        }
+        let em_bits = (self.bit_len as usize)
+            .checked_sub(1)
+            .filter(|&b| b > 0)
+            .ok_or(AsymError::InvalidKey)?;
+        let em_len = em_bits.div_ceil(8);
+        let min_em_len = h_len
+            .checked_add(salt_len)
+            .and_then(|v| v.checked_add(2))
+            .ok_or(AsymError::InvalidParameter)?;
+        if em_len < min_em_len {
+            return Err(AsymError::InvalidParameter);
+        }
         let mut salt = vec![0u8; salt_len];
         if salt_len > 0 {
             fill_os_csprng(&mut salt).map_err(|_| AsymError::RngFailed)?;
@@ -2060,9 +2095,16 @@ impl RsaKey {
             return Err(AsymError::InvalidParameter);
         }
         let k = self.modulus_len();
-        let em_bits = self.bit_len as usize - 1;
+        let em_bits = (self.bit_len as usize)
+            .checked_sub(1)
+            .filter(|&b| b > 0)
+            .ok_or(AsymError::InvalidKey)?;
         let em_len = em_bits.div_ceil(8);
-        if em_len < h_len + salt.len() + 2 {
+        let min_em_len = h_len
+            .checked_add(salt.len())
+            .and_then(|v| v.checked_add(2))
+            .ok_or(AsymError::InvalidParameter)?;
+        if em_len < min_em_len {
             return Err(AsymError::InvalidParameter);
         }
 
@@ -2111,9 +2153,14 @@ impl RsaKey {
         if digest.len() != h_len || sig.len() != k {
             return false;
         }
-        let em_bits = self.bit_len as usize - 1;
+        let Some(em_bits) = (self.bit_len as usize).checked_sub(1).filter(|&b| b > 0) else {
+            return false;
+        };
         let em_len = em_bits.div_ceil(8);
-        if em_len < h_len + salt_len + 2 {
+        let Some(min_em_len) = h_len.checked_add(salt_len).and_then(|v| v.checked_add(2)) else {
+            return false;
+        };
+        if em_len < min_em_len {
             return false;
         }
         let s = BigUint::from_be_bytes(sig);
@@ -2160,17 +2207,19 @@ impl RsaKey {
 /// RFC 8017 Appendix B.2.1 MGF1 mask generation function.
 #[must_use]
 pub fn mgf1(hash_alg: HashAlg, seed: &[u8], mask_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(mask_len + hash_alg.digest_len());
+    let capped_len = mask_len.min(MAX_MGF1_LEN);
+    let h_len = hash_alg.digest_len();
+    let mut out = Vec::with_capacity(capped_len.saturating_add(h_len));
     let mut counter = 0u32;
-    let mut buf = Vec::with_capacity(seed.len() + 4);
+    let mut buf = Vec::with_capacity(seed.len().saturating_add(4));
     buf.extend_from_slice(seed);
-    while out.len() < mask_len {
+    while out.len() < capped_len {
         buf.truncate(seed.len());
         buf.extend_from_slice(&counter.to_be_bytes());
         out.extend_from_slice(&hash_alg.digest(&buf));
         counter = counter.wrapping_add(1);
     }
-    out.truncate(mask_len);
+    out.truncate(capped_len);
     out
 }
 
@@ -2203,6 +2252,9 @@ pub fn hkdf_expand(
     }
     if out_len == 0 {
         return Ok(Vec::new());
+    }
+    if out_len > MAX_KDF_OUT_LEN {
+        return Err(CryptoError::InvalidInputLength);
     }
     let mut okm = Vec::with_capacity(out_len);
     let mut prev: Vec<u8> = Vec::new();
@@ -2244,6 +2296,9 @@ pub fn sp800_108_ctr_hmac(
     if out_len == 0 {
         return Ok(Vec::new());
     }
+    if out_len > MAX_KDF_OUT_LEN {
+        return Err(CryptoError::InvalidInputLength);
+    }
     let l_bits = u32::try_from(
         out_len
             .checked_mul(8)
@@ -2280,14 +2335,18 @@ pub fn sp800_108_ctr_hmac(
 /// RFC 5246 / RFC 4346 `P_hash` expansion function.
 #[must_use]
 pub fn tls_p_hash(hash_alg: HashAlg, secret: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(out_len);
+    let capped_len = out_len.min(MAX_KDF_OUT_LEN);
+    if capped_len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(capped_len);
     let mut a = hash_alg.hmac(secret, seed);
-    while out.len() < out_len {
-        let mut msg = Vec::with_capacity(a.len() + seed.len());
+    while out.len() < capped_len {
+        let mut msg = Vec::with_capacity(a.len().saturating_add(seed.len()));
         msg.extend_from_slice(&a);
         msg.extend_from_slice(seed);
         let block = hash_alg.hmac(secret, &msg);
-        let take = (out_len - out.len()).min(block.len());
+        let take = (capped_len - out.len()).min(block.len());
         out.extend_from_slice(&block[..take]);
         a = hash_alg.hmac(secret, &a);
     }

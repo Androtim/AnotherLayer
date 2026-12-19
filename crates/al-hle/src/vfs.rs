@@ -346,7 +346,10 @@ impl VfsRouter {
             if seg.is_empty() || seg == "." {
                 continue;
             }
-            if seg == ".." || seg.contains("..") && seg.trim_matches('.').is_empty() {
+            let seg_trimmed = seg.trim_end_matches(' ');
+            if seg_trimmed == ".."
+                || (seg_trimmed.contains("..") && seg_trimmed.trim_matches('.').is_empty())
+            {
                 return Err(AlError::new(
                     ErrorKind::PolicyViolation,
                     "hle::vfs",
@@ -1061,7 +1064,9 @@ pub fn pack_dir_info_entries(
         }
 
         out_buf[offset..entry_end].fill(0);
-        let aligned_next = (entry_end + 7) & !7;
+        let Some(aligned_next) = entry_end.checked_add(7).map(|v| v & !7) else {
+            return DirPackResult::BufferTooSmall;
+        };
         let next_off = (aligned_next - offset) as u32;
         out_buf[offset..offset + 4].copy_from_slice(&next_off.to_le_bytes());
         out_buf[offset + 4..offset + 8].copy_from_slice(&(idx as u32).to_le_bytes());

@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "entry": 250,
+  "milestone": "M15",
+  "branch": "entry250-m15-security-fuzz-hardening",
+  "title": "M15 Security Hardening & Deterministic Mutation Fuzzing for M12/M13 Subsystems",
+  "source": "synthetic_cpu_fuzz",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "subsystems_audited": [
+    "crates/al-hle/src/win64_os_ext/bcrypt_asym.rs",
+    "crates/al-hle/src/win64_os_ext/bcrypt.rs",
+    "crates/al-hle/src/win64_os_ext/gdi_framebuffer.rs",
+    "crates/al-hle/src/d2d1_com.rs",
+    "crates/al-hle/src/dwrite_com.rs",
+    "crates/al-hle/src/dwrite_glyph.rs",
+    "crates/al-hle/src/win64_os_ext/conpty_linux.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_wsi_linux.rs",
+    "crates/al-hle/src/vfs.rs"
+  ],
+  "issues_fixed": [
+    {
+      "id": "BCRYPT-01",
+      "file": "crates/al-hle/src/win64_os_ext/bcrypt_asym.rs",
+      "summary": "Bounded cb_exp, cb_p1, and cb_p2 to cb_mod and validated header bit_len strictly matches n.bit_len() in 512..=4096 in RsaKey::import_blob, preventing huge exponent DoS and spoofed bit_len panics or oversized PSS allocations."
+    },
+    {
+      "id": "BCRYPT-02",
+      "file": "crates/al-hle/src/win64_os_ext/bcrypt_asym.rs",
+      "summary": "Added checked arithmetic on em_bits and h_len + salt_len + 2 before allocating salt in RsaKey::sign_pss, sign_pss_with_salt, and verify_pss, preventing integer overflow and OOM on salt_len = u32::MAX or usize::MAX."
+    },
+    {
+      "id": "BCRYPT-03",
+      "file": "crates/al-hle/src/win64_os_ext/bcrypt_asym.rs",
+      "summary": "Explicitly rejected degenerate primes (p <= 1, q <= 1) and zero private exponent d in RsaKey::from_primes and RSA3 import."
+    },
+    {
+      "id": "BCRYPT-04",
+      "file": "crates/al-hle/src/win64_os_ext/bcrypt_asym.rs",
+      "summary": "Added MAX_MGF1_LEN (64 KiB) and MAX_KDF_OUT_LEN (1 MiB) caps plus checked/saturating capacity math in mgf1, sp800_108_ctr_hmac, hkdf_expand, and tls_p_hash."
+    },
+    {
+      "id": "BCRYPT-05",
+      "file": "crates/al-hle/src/win64_os_ext/bcrypt.rs",
+      "summary": "Added MAX_BCRYPT_INPUT_BYTES (64 MiB) cap in read_guest_bytes, pre-slice MAX_BCRYPT_RANDOM_BYTES check in hle_bcrypt_gen_random, and explicit TLS_PRF output length rejection above MAX_KDF_OUT_LEN."
+    },
+    {
+      "id": "GDI-01",
+      "file": "crates/al-hle/src/win64_os_ext/gdi_framebuffer.rs",
+      "summary": "Clipped blit_dib_bits destination row and column loops directly against framebuffer bounds using i64 math, preventing wraparound and multi-billion-iteration hangs on i32::MAX or i32::MIN extents, and clamped returned line count."
+    },
+    {
+      "id": "GDI-02",
+      "file": "crates/al-hle/src/win64_os_ext/gdi_framebuffer.rs",
+      "summary": "Added checked_capture_pixel_count (MAX_CAPTURE_DIM = 8192, MAX_CAPTURE_BYTES = 256 MiB) and checked_mul capacity math in encode_ppm_from_xrgb, encode_png_rgb_from_xrgb, and write_capture_atomic, plus empty capture path rejection."
+    },
+    {
+      "id": "GDI-03",
+      "file": "crates/al-hle/src/win64_os_ext/gdi_framebuffer.rs",
+      "summary": "Capped BITMAPINFO bi_size to 4096 bytes, checked total DIB byte size (stride * height <= MAX_DIB_BYTES) in parse_dib_info, and switched read_dib_pixel_xrgb byte offset math to checked arithmetic."
+    },
+    {
+      "id": "DWRITE-01",
+      "file": "crates/al-hle/src/dwrite_com.rs",
+      "summary": "Fixed u16 overflow panic/wrap in (units_per_em * 4) / 5 when units_per_em == 16384 in both parse_sfnt_font and scan_sfnt_face_header by widening to u32, and used checked_add(2) in CmapMapping::map_codepoint."
+    },
+    {
+      "id": "DWRITE-02",
+      "file": "crates/al-hle/src/dwrite_glyph.rs",
+      "summary": "Widened bounding span and composition offset calculations to i64 in rasterize_outline_matrix and composite_glyph_bitmaps, added finite guards in push_edge and sub-column span clamping, used saturating_add in trim_empty_border, and skipped GlyphBitmap entries with truncated alpha buffers."
+    },
+    {
+      "id": "D2D1-01",
+      "file": "crates/al-hle/src/d2d1_com.rs",
+      "summary": "Added D2D1_MAX_GEOMETRY_DEPTH (32), D2D1_MAX_GEOMETRY_FIGURES (4096), and D2D1_MAX_PATH_POINTS (65536) limits across flatten_geometry and path sink builders to prevent stack overflow and unbounded allocations."
+    },
+    {
+      "id": "D2D1-02",
+      "file": "crates/al-hle/src/d2d1_com.rs",
+      "summary": "Added NaN/Inf guards to flatten_arc, build_scan_edges, rasterize_fill_scanline, and transformed_clip_bounds, plus checked_mul row stride verification in PixelSurface::copy_from_memory."
+    },
+    {
+      "id": "CONPTY-01",
+      "file": "crates/al-hle/src/win64_os_ext/conpty_linux.rs",
+      "summary": "Added sanitize_conpty_dims (1..=4096) enforced by LinuxPty::open and resize on both Linux and non-Linux targets, and enforced MAX_CONPTY_CMD_LEN, MAX_CONPTY_PATH_LEN, MAX_CONPTY_ARGS, MAX_CONPTY_ARG_BYTES, NUL-byte rejection, control-character rejection, and traversal segment rejection in parse_win32_command_line and resolve_conpty_command."
+    },
+    {
+      "id": "WGL-01",
+      "file": "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+      "summary": "Added MAX_PIXEL_FORMAT_ATTRIBS (256) bound to wglGetPixelFormatAttribivARB and wglGetPixelFormatAttribfvARB, MAX_WGL_FB_DIM (8192) and MAX_WGL_FB_BYTES (256 MiB) caps to read_current_framebuffer_rgba, clamped notify_window_resized extents, and verified RGBA buffer length before SwapBuffers capture slicing."
+    },
+    {
+      "id": "WGL-02",
+      "file": "crates/al-hle/src/win64_os_ext/wgl_wsi_linux.rs",
+      "summary": "Added MAX_WSI_DIM (8192) and clamp_wsi_dim across X11 and Wayland create_window/resize_window so u32::MAX never wraps negative as i32, added checked_mul guards in GdiX11Presenter::present, and freed the malloc buffer when XCreateImage returns null."
+    },
+    {
+      "id": "VFS-01",
+      "file": "crates/al-hle/src/vfs.rs",
+      "summary": "Rejected trailing-space dot-dot traversal segments in resolve_guest_path and replaced unchecked entry_end + 7 alignment math with checked_add in pack_dir_info_entries."
+    }
+  ],
+  "deterministic_mutation_cases": {
+    "fuzz_bcrypt_asym_ecc_rsa_and_kdfs": 2461,
+    "fuzz_gdi_framebuffer_and_dwrite_sfnt_tables": 2020,
+    "fuzz_conpty_wgl_and_vfs_hardening": 1391,
+    "new_total_cases": 5872
+  },
+  "verification": {
+    "wsl_linux": {
+      "pre_emit_hle_catalog_has_no_duplicates_and_wires_os_ext_groups": "1 passed, 0 failed",
+      "clippy_workspace_all_targets_deny_warnings": "passed (0 warnings, 0 errors)",
+      "hle_fuzz_hardening": "8 passed, 0 failed (3.31s)",
+      "al_hle_lib_bcrypt": "16 passed, 0 failed (1.87s)",
+      "al_hle_lib_gdi": "16 passed, 0 failed (0.00s)",
+      "al_hle_lib_conpty": "3 passed, 0 failed (0.00s)"
+    },
+    "windows_gnu": {
+      "fmt_all_check": "passed",
+      "clippy_workspace_all_targets_deny_warnings": "passed (0 warnings, 0 errors)",
+      "hle_fuzz_hardening": "8 passed, 0 failed (4.00s)",
+      "new_module_unit_tests": "3 passed, 0 failed (0.01s)"
+    }
+  }
+}

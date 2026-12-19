@@ -128,6 +128,7 @@ pub struct BcryptPssPaddingInfo {
 const _: () = assert!(std::mem::size_of::<BcryptPssPaddingInfo>() == 16);
 
 const MAX_BCRYPT_RANDOM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BCRYPT_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const SHA256_DIGEST_LEN: usize = 32;
 const SHA1_DIGEST_LEN: usize = 20;
 const HASH_BLOCK_LEN: usize = 64;
@@ -2419,6 +2420,9 @@ impl BcryptStore {
             label_seed.extend_from_slice(label);
             label_seed.extend_from_slice(seed);
             let req_len = out_len.unwrap_or(48);
+            if req_len > bcrypt_asym::MAX_KDF_OUT_LEN {
+                return Err(NTSTATUS_INVALID_PARAMETER);
+            }
             if let Some(hash_alg) = params.hash_alg {
                 tls_p_hash(hash_alg, &shared, &label_seed, req_len)
             } else {
@@ -2889,7 +2893,7 @@ unsafe fn read_guest_bytes(ptr: *const u8, len: u32) -> Result<Vec<u8>, i32> {
     if len == 0 {
         return Ok(Vec::new());
     }
-    if !is_valid_guest_ptr(ptr) {
+    if !is_valid_guest_ptr(ptr) || (len as usize) > MAX_BCRYPT_INPUT_BYTES {
         return Err(NTSTATUS_INVALID_PARAMETER);
     }
     Ok(unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec())
@@ -2901,7 +2905,7 @@ win64_abi_fn!(hle_bcrypt_gen_random(
     cb_buffer: u32,
     dw_flags: u32,
 ) -> i32 {
-    if !is_valid_guest_ptr(pb_buffer) {
+    if !is_valid_guest_ptr(pb_buffer) || (cb_buffer as usize) > MAX_BCRYPT_RANDOM_BYTES {
         return NTSTATUS_INVALID_PARAMETER;
     }
     let slice = unsafe { std::slice::from_raw_parts_mut(pb_buffer, cb_buffer as usize) };

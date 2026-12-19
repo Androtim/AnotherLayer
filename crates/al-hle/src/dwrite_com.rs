@@ -627,7 +627,7 @@ impl CmapMapping {
                     let Some(pos) = glyph_pos else {
                         return 0;
                     };
-                    if pos + 2 > subtable.len() {
+                    if pos.checked_add(2).map_or(true, |e| e > subtable.len()) {
                         return 0;
                     }
                     let raw = u16::from_be_bytes([subtable[pos], subtable[pos + 1]]);
@@ -1047,7 +1047,7 @@ pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont,
     } else if hhea_ascender > 0 {
         hhea_ascender as u16
     } else {
-        (units_per_em * 4) / 5
+        ((u32::from(units_per_em) * 4) / 5) as u16
     };
 
     let descent = if os2_typo_metrics && os2_typo_descender != 0 {
@@ -2434,7 +2434,7 @@ fn scan_sfnt_face_header(
     } else if hhea_ascender > 0 {
         hhea_ascender as u16
     } else {
-        (units_per_em * 4) / 5
+        ((u32::from(units_per_em) * 4) / 5) as u16
     };
     let descent = if os2_typo_metrics && os2_typo_descender != 0 {
         os2_typo_descender.unsigned_abs()
@@ -11211,5 +11211,72 @@ mod tests {
             assert_eq!(rel(factory), 0);
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
+    }
+
+    #[test]
+    fn dwrite_units_per_em_16384_and_glyph_extremes_do_not_overflow() {
+        // units_per_em == 16384 previously panicked in debug on `(units_per_em * 4) / 5` u16 math.
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&16384u16.to_be_bytes());
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[4..6].copy_from_slice(&(-1i16).to_be_bytes()); // forces fallback `(units_per_em * 4) / 5`
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let hmtx = vec![0u8; 4];
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let dir_len = 12 + tables.len() * 16;
+        let mut font = vec![0u8; dir_len];
+        font[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        font[4..6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+        let mut off = dir_len;
+        for (i, (tag, body)) in tables.iter().enumerate() {
+            let rec = 12 + i * 16;
+            font[rec..rec + 4].copy_from_slice(*tag);
+            font[rec + 8..rec + 12].copy_from_slice(&(off as u32).to_be_bytes());
+            font[rec + 12..rec + 16].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            font.extend_from_slice(body);
+            off += body.len();
+        }
+        let parsed = parse_sfnt_font(Arc::new(font), 0).expect("valid 16384 upm font");
+        assert_eq!(parsed.metrics.ascent, 13107);
+
+        // Extreme coordinates and truncated GlyphBitmap alpha must never panic.
+        let extreme = glyph::GlyphOutline {
+            contours: vec![glyph::GlyphContour {
+                start: glyph::GlyphPoint::new(-1e12, -1e12),
+                segments: vec![
+                    glyph::GlyphSegment::LineTo(glyph::GlyphPoint::new(1e12, -1e12)),
+                    glyph::GlyphSegment::LineTo(glyph::GlyphPoint::new(0.0, 1e12)),
+                ],
+            }],
+        };
+        let bmp = glyph::rasterize_outline_matrix(&extreme, glyph::GlyphTransform::identity());
+        assert!(bmp.width <= glyph::MAX_GLYPH_BITMAP_DIM as u32);
+        assert!(bmp.height <= glyph::MAX_GLYPH_BITMAP_DIM as u32);
+
+        let bad_a = glyph::GlyphBitmap {
+            width: 4,
+            height: 4,
+            offset_x: i32::MIN + 1,
+            offset_y: 0,
+            alpha: vec![255u8; 16],
+        };
+        let bad_b = glyph::GlyphBitmap {
+            width: 4,
+            height: 4,
+            offset_x: i32::MAX - 10,
+            offset_y: 0,
+            alpha: vec![255u8; 2], // deliberately truncated
+        };
+        let comp = glyph::composite_glyph_bitmaps(&[bad_a, bad_b]);
+        assert!(comp.width <= 4096 && comp.height <= 2048);
     }
 }
