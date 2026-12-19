@@ -879,6 +879,138 @@ b7_abi_fn!(pub hle_ro_get_agile_reference(
     E_NOTIMPL
 });
 
+// ---- Entry #286: shell32 / user32 / gdi32 / imm32 / cfgmgr32 / setupapi ----
+
+const E_FAIL: i32 = 0x8000_4005u32 as i32;
+const CR_NO_SUCH_DEVNODE: u32 = 0x0000_000D;
+const INVALID_HANDLE_VALUE: usize = usize::MAX;
+
+b7_abi_fn!(pub hle_sh_add_to_recent_docs(_flags: u32, _pv: *const c_void) -> () {
+});
+
+b7_abi_fn!(pub hle_sh_parse_display_name(
+    _psz_name: *const u16,
+    _pbc: *mut c_void,
+    ppidl: *mut *mut c_void,
+    _sfgao_in: u32,
+    psfgao_out: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(ppidl) {
+        unsafe { ptr::write_unaligned(ppidl, ptr::null_mut()) };
+    }
+    if is_valid_mut_ptr(psfgao_out) {
+        unsafe { ptr::write_unaligned(psfgao_out, 0) };
+    }
+    E_NOTIMPL
+});
+
+b7_abi_fn!(pub hle_get_current_process_explicit_app_user_model_id(
+    app_id: *mut *mut u16,
+) -> i32 {
+    if !is_valid_mut_ptr(app_id) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(app_id, ptr::null_mut()) };
+    E_FAIL
+});
+
+b7_abi_fn!(pub hle_copy_icon(h_icon: usize) -> usize {
+    h_icon
+});
+
+b7_abi_fn!(pub hle_set_system_cursor(h_cur: usize, _id: u32) -> i32 {
+    i32::from(h_cur != 0)
+});
+
+b7_abi_fn!(pub hle_get_dpi_for_system() -> u32 {
+    96
+});
+
+b7_abi_fn!(pub hle_print_window(_hwnd: usize, _hdc_blt: usize, _flags: u32) -> i32 {
+    0
+});
+
+b7_abi_fn!(pub hle_gdi_flush() -> i32 {
+    1
+});
+
+b7_abi_fn!(pub hle_create_di_bitmap(
+    _hdc: usize,
+    _lpbmih: *const c_void,
+    _fdw_init: u32,
+    _lpb_init: *const c_void,
+    _lpbmi: *const c_void,
+    _fu_usage: u32,
+) -> usize {
+    0
+});
+
+b7_abi_fn!(pub hle_set_enh_meta_file_bits(_n_size: u32, _pb: *const u8) -> usize {
+    0
+});
+
+b7_abi_fn!(pub hle_delete_enh_meta_file(h_emf: usize) -> i32 {
+    i32::from(h_emf != 0)
+});
+
+b7_abi_fn!(pub hle_imm_get_virtual_key(_hwnd: usize) -> u32 {
+    0
+});
+
+b7_abi_fn!(pub hle_cm_get_dev_node_status(
+    pul_status: *mut u32,
+    pul_problem_number: *mut u32,
+    _dn_dev_inst: u32,
+    _ul_flags: u32,
+) -> u32 {
+    if is_valid_mut_ptr(pul_status) {
+        unsafe { ptr::write_unaligned(pul_status, 0) };
+    }
+    if is_valid_mut_ptr(pul_problem_number) {
+        unsafe { ptr::write_unaligned(pul_problem_number, 0) };
+    }
+    CR_NO_SUCH_DEVNODE
+});
+
+b7_abi_fn!(pub hle_setup_di_open_dev_reg_key(
+    _device_info_set: *mut c_void,
+    _device_info_data: *mut c_void,
+    _scope: u32,
+    _hw_profile: u32,
+    _key_type: u32,
+    _sam_desired: u32,
+) -> usize {
+    set_last_error(ERROR_INVALID_PARAMETER);
+    INVALID_HANDLE_VALUE
+});
+
+b7_abi_fn!(pub hle_setup_di_get_device_instance_id_w(
+    _device_info_set: *mut c_void,
+    _device_info_data: *mut c_void,
+    _device_instance_id: *mut u16,
+    _device_instance_id_size: u32,
+    required_size: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(required_size) {
+        unsafe { ptr::write_unaligned(required_size, 0) };
+    }
+    set_last_error(ERROR_INVALID_PARAMETER);
+    0
+});
+
+b7_abi_fn!(pub hle_setup_di_class_guids_from_name_w(
+    _class_name: *const u16,
+    _class_guid_list: *mut Guid,
+    _class_guid_list_size: u32,
+    required_size: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(required_size) {
+        unsafe { ptr::write_unaligned(required_size, 0) };
+    }
+    set_last_error(ERROR_INVALID_PARAMETER);
+    0
+});
+
 // ---- Dispatch tables ----
 
 /// Classifies exports owned by `gui_apps_batch7`.
@@ -964,6 +1096,33 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         // combase.dll / ole32.dll
         ("combase.dll" | "ole32.dll", "RoGetAgileReference") => {
             hle_ro_get_agile_reference as *const () as usize
+        }
+        // Entry #286: shell32 / user32 / gdi32 / imm32 / cfgmgr32 / setupapi
+        ("shell32.dll", "SHAddToRecentDocs") => hle_sh_add_to_recent_docs as *const () as usize,
+        ("shell32.dll", "SHParseDisplayName") => hle_sh_parse_display_name as *const () as usize,
+        ("shell32.dll", "GetCurrentProcessExplicitAppUserModelID") => {
+            hle_get_current_process_explicit_app_user_model_id as *const () as usize
+        }
+        ("user32.dll", "CopyIcon") => hle_copy_icon as *const () as usize,
+        ("user32.dll", "SetSystemCursor") => hle_set_system_cursor as *const () as usize,
+        ("user32.dll", "GetDpiForSystem") => hle_get_dpi_for_system as *const () as usize,
+        ("user32.dll", "PrintWindow") => hle_print_window as *const () as usize,
+        ("gdi32.dll", "GdiFlush") => hle_gdi_flush as *const () as usize,
+        ("gdi32.dll", "CreateDIBitmap") => hle_create_di_bitmap as *const () as usize,
+        ("gdi32.dll", "SetEnhMetaFileBits") => hle_set_enh_meta_file_bits as *const () as usize,
+        ("gdi32.dll", "DeleteEnhMetaFile") => hle_delete_enh_meta_file as *const () as usize,
+        ("imm32.dll", "ImmGetVirtualKey") => hle_imm_get_virtual_key as *const () as usize,
+        ("cfgmgr32.dll", "CM_Get_DevNode_Status") => {
+            hle_cm_get_dev_node_status as *const () as usize
+        }
+        ("setupapi.dll", "SetupDiOpenDevRegKey") => {
+            hle_setup_di_open_dev_reg_key as *const () as usize
+        }
+        ("setupapi.dll", "SetupDiGetDeviceInstanceIdW") => {
+            hle_setup_di_get_device_instance_id_w as *const () as usize
+        }
+        ("setupapi.dll", "SetupDiClassGuidsFromNameW") => {
+            hle_setup_di_class_guids_from_name_w as *const () as usize
         }
         _ => return None,
     };
@@ -1137,6 +1296,66 @@ mod tests {
                 E_NOTIMPL
             );
             assert!(agile.is_null());
+
+            // Entry #286 exports
+            hle_sh_add_to_recent_docs(0, ptr::null());
+            let mut pidl: *mut c_void = 0x20000usize as *mut c_void;
+            let mut sfgao = 7u32;
+            assert_eq!(
+                hle_sh_parse_display_name(ptr::null(), ptr::null_mut(), &mut pidl, 0, &mut sfgao),
+                E_NOTIMPL
+            );
+            assert!(pidl.is_null());
+            assert_eq!(sfgao, 0);
+            let mut app_id: *mut u16 = 0x20000usize as *mut u16;
+            assert_eq!(
+                hle_get_current_process_explicit_app_user_model_id(&mut app_id),
+                E_FAIL
+            );
+            assert!(app_id.is_null());
+            assert_eq!(hle_copy_icon(0x1234), 0x1234);
+            assert_eq!(hle_set_system_cursor(0x1234, 32512), 1);
+            assert_eq!(hle_set_system_cursor(0, 32512), 0);
+            assert_eq!(hle_get_dpi_for_system(), 96);
+            assert_eq!(hle_print_window(0, 0, 0), 0);
+            assert_eq!(hle_gdi_flush(), 1);
+            assert_eq!(
+                hle_create_di_bitmap(0, ptr::null(), 0, ptr::null(), ptr::null(), 0),
+                0
+            );
+            assert_eq!(hle_set_enh_meta_file_bits(0, ptr::null()), 0);
+            assert_eq!(hle_delete_enh_meta_file(1), 1);
+            assert_eq!(hle_delete_enh_meta_file(0), 0);
+            assert_eq!(hle_imm_get_virtual_key(0), 0);
+            let mut st = 5u32;
+            let mut prob = 5u32;
+            assert_eq!(
+                hle_cm_get_dev_node_status(&mut st, &mut prob, 0, 0),
+                CR_NO_SUCH_DEVNODE
+            );
+            assert_eq!((st, prob), (0, 0));
+            assert_eq!(
+                hle_setup_di_open_dev_reg_key(ptr::null_mut(), ptr::null_mut(), 0, 0, 0, 0),
+                INVALID_HANDLE_VALUE
+            );
+            let mut req_sz = 9u32;
+            assert_eq!(
+                hle_setup_di_get_device_instance_id_w(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    &mut req_sz,
+                ),
+                0
+            );
+            assert_eq!(req_sz, 0);
+            req_sz = 9;
+            assert_eq!(
+                hle_setup_di_class_guids_from_name_w(ptr::null(), ptr::null_mut(), 0, &mut req_sz),
+                0
+            );
+            assert_eq!(req_sz, 0);
         }
     }
 }

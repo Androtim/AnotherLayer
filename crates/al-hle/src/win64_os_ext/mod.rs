@@ -1645,7 +1645,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch5::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name)),
         "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
             wgl_linux_bridge::lookup_export(&canonical, sym_name)
                 .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name))
@@ -1796,7 +1797,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name)),
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "hid.dll" | "avrt.dll" | "iphlpapi.dll"
         | "uxtheme.dll" => dwm_uxtheme_ext::lookup_export(&canonical, sym_name)
             .or_else(|| comctl_comdlg_imm_ext::lookup_export(&canonical, sym_name))

@@ -11,14 +11,21 @@ use super::{
     default_os_ext, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
     ERROR_SUCCESS,
 };
+use crate::tls13::{
+    SchannelStepStatus, SchannelTlsBridge, Tls13ClientConfig, Tls13ClientState, Tls13Error,
+    Tls13TrustStore, X509VerifyOptions,
+};
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::io::{BufRead, Cursor, Read, Write};
 use std::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 const WININET_DLL: &str = "wininet.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -57,6 +64,32 @@ pub const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 /// `ICU_REJECT_USERPWD` flag (`0x00000080`).
 pub const ICU_REJECT_USERPWD: u32 = 0x0000_0080;
 
+/// WinINet request flag: use TLS (`0x00800000`).
+pub const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
+
+/// WinINet security flag: ignore certificate revocation errors (`0x00000080`).
+pub const SECURITY_FLAG_IGNORE_REVOCATION: u32 = 0x0000_0080;
+/// WinINet security flag: ignore unknown/untrusted root CA (`0x00000100`).
+pub const SECURITY_FLAG_IGNORE_UNKNOWN_CA: u32 = 0x0000_0100;
+/// WinINet security flag: ignore wrong certificate usage (`0x00000200`).
+pub const SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE: u32 = 0x0000_0200;
+/// WinINet security flag: ignore hostname / CN / SAN mismatch (`0x00001000`).
+pub const SECURITY_FLAG_IGNORE_CERT_CN_INVALID: u32 = 0x0000_1000;
+/// WinINet security flag: ignore expired or not-yet-valid certificate dates (`0x00002000`).
+pub const SECURITY_FLAG_IGNORE_CERT_DATE_INVALID: u32 = 0x0000_2000;
+
+/// WinINet HTTP query IDs (`wininet.h`).
+pub const HTTP_QUERY_CONTENT_TYPE: u32 = 1;
+pub const HTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+pub const HTTP_QUERY_VERSION: u32 = 18;
+pub const HTTP_QUERY_STATUS_CODE: u32 = 19;
+pub const HTTP_QUERY_STATUS_TEXT: u32 = 20;
+pub const HTTP_QUERY_RAW_HEADERS: u32 = 21;
+pub const HTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+pub const HTTP_QUERY_CUSTOM: u32 = 65535;
+/// Return numeric value as little-endian `u32` (`0x20000000`).
+pub const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
 /// WinINet error: malformed URL (`12005`).
 pub const ERROR_INTERNET_INVALID_URL: u32 = 12005;
 /// WinINet error: unrecognized URL scheme (`12006`).
@@ -69,8 +102,16 @@ pub const ERROR_INTERNET_INCORRECT_HANDLE_TYPE: u32 = 12018;
 pub const ERROR_INTERNET_INCORRECT_HANDLE_STATE: u32 = 12019;
 /// WinINet error: offline sandbox cannot connect (`12029`).
 pub const ERROR_INTERNET_CANNOT_CONNECT: u32 = 12029;
+/// WinINet error: SSL certificate date invalid (`12037`).
+pub const ERROR_INTERNET_SEC_CERT_DATE_INVALID: u32 = 12037;
+/// WinINet error: SSL certificate CN/hostname invalid (`12038`).
+pub const ERROR_INTERNET_SEC_CERT_CN_INVALID: u32 = 12038;
+/// WinINet error: SSL certificate authority unknown/untrusted (`12045`).
+pub const ERROR_INTERNET_INVALID_CA: u32 = 12045;
 /// WinINet error: requested HTTP header not found (`12150`).
 pub const ERROR_HTTP_HEADER_NOT_FOUND: u32 = 12150;
+/// WinINet error: generic Schannel / TLS channel error (`12157`).
+pub const ERROR_INTERNET_SECURITY_CHANNEL_ERROR: u32 = 12157;
 
 /// WinINet option: connect timeout (`2`).
 pub const INTERNET_OPTION_CONNECT_TIMEOUT: u32 = 2;
@@ -199,6 +240,16 @@ struct ConnectHandle {
     options: BTreeMap<u32, Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+struct HttpResponseData {
+    version: String,
+    status_code: u32,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    read_pos: usize,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct RequestHandle {
@@ -212,6 +263,7 @@ struct RequestHandle {
     context: usize,
     headers: Vec<(u32, String)>,
     options: BTreeMap<u32, Vec<u8>>,
+    response: Option<HttpResponseData>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,13 +312,15 @@ impl HandleTable {
     }
 }
 
-/// Thread-safe, strictly offline, sandboxed `wininet.dll` HLE state.
+/// Thread-safe, strictly offline-by-default, sandboxed `wininet.dll` HLE state.
 ///
 /// Tracks opaque `HINTERNET` handles (Session, Connect, Request) in memory without touching
-/// host sockets or proxy registries.
+/// external hosts or proxy registries. Opt-in loopback TLS 1.3 (`127.0.0.0/8`, `::1`,
+/// `localhost`) routes through [`SchannelTlsBridge`] with strict default-deny X.509 checks.
 #[derive(Debug)]
 pub struct WinInetState {
     handles: Mutex<HandleTable>,
+    loopback_tls_policy: RwLock<Option<Tls13TrustStore>>,
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
     last_error_hook: RwLock<Option<fn(u32)>>,
     last_error_fallback: AtomicU32,
@@ -284,10 +338,36 @@ impl WinInetState {
     pub fn new() -> Self {
         Self {
             handles: Mutex::new(HandleTable::default()),
+            loopback_tls_policy: RwLock::new(None),
             attached_recorder: RwLock::new(None),
             last_error_hook: RwLock::new(None),
             last_error_fallback: AtomicU32::new(ERROR_SUCCESS),
         }
+    }
+
+    /// Explicitly opts in to RFC 8446 TLS 1.3 HTTPS requests strictly on loopback hosts
+    /// (`127.0.0.0/8`, `::1`, `localhost`), verified against `trust_store` via
+    /// [`SchannelTlsBridge`].
+    pub fn enable_loopback_tls(&self, trust_store: Tls13TrustStore) {
+        *self
+            .loopback_tls_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trust_store);
+    }
+
+    /// Disables loopback TLS 1.3, restoring strict offline rejection of `INTERNET_FLAG_SECURE`.
+    pub fn disable_loopback_tls(&self) {
+        *self
+            .loopback_tls_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn loopback_tls_trust_store(&self) -> Option<Tls13TrustStore> {
+        self.loopback_tls_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Attaches an optional [`FlightRecorder`] for Win64 ABI HLE telemetry.
@@ -319,12 +399,16 @@ impl WinInetState {
         self.reset();
     }
 
-    /// Clears all open `HINTERNET` handles and resets the recorded error state.
+    /// Clears all open `HINTERNET` handles, disables loopback TLS, and resets error state.
     pub fn reset(&self) {
         self.handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reset();
+        *self
+            .loopback_tls_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.last_error_fallback
             .store(ERROR_SUCCESS, Ordering::Release);
     }
@@ -960,6 +1044,7 @@ impl WinInetState {
             context: dw_context,
             headers: Vec::new(),
             options: BTreeMap::new(),
+            response: None,
         })) else {
             return self.fail_with(
                 symbol,
@@ -1040,9 +1125,9 @@ impl WinInetState {
         h_internet: usize,
         lpsz_url: *const T,
         lpsz_headers: *const T,
-        _dw_headers_length: u32,
-        _dw_flags: u32,
-        _dw_context: usize,
+        dw_headers_length: u32,
+        dw_flags: u32,
+        dw_context: usize,
     ) -> usize {
         if let Some(err) = self.validate_session_handle(h_internet) {
             return self.fail_with(
@@ -1069,13 +1154,121 @@ impl WinInetState {
                 0,
             );
         }
-        if !lpsz_headers.is_null() && !is_valid_guest_ptr(lpsz_headers) {
+        let send_headers = if lpsz_headers.is_null() {
+            None
+        } else if !is_valid_guest_ptr(lpsz_headers) {
             return self.fail_with(
                 symbol,
                 ERROR_INVALID_PARAMETER,
                 format!("{symbol}(0x{h_internet:x}) invalid headers pointer"),
                 0,
             );
+        } else {
+            // SAFETY: `lpsz_headers` passed `is_valid_guest_ptr`.
+            Some(unsafe { read_len_or_nul_str(lpsz_headers, dw_headers_length) })
+        };
+
+        if (dw_flags & INTERNET_FLAG_SECURE) != 0 {
+            if let Some(trust_store) = self.loopback_tls_trust_store() {
+                if let Ok(units) = unsafe { read_url_units(lpsz_url, 0) } {
+                    if let Ok(parsed) = parse_url_units(&units, 0) {
+                        if parsed.n_scheme == INTERNET_SCHEME_HTTPS {
+                            let host = T::decode_lossy(&units[parsed.host.clone()]);
+                            if super::winhttp_ext::is_loopback_host(&host) {
+                                let port = if parsed.n_port == 0 {
+                                    INTERNET_DEFAULT_HTTPS_PORT
+                                } else {
+                                    parsed.n_port
+                                };
+                                let mut path = T::decode_lossy(&units[parsed.path.clone()]);
+                                if path.is_empty() {
+                                    path.push('/');
+                                }
+                                if !parsed.extra_info.is_empty() {
+                                    path.push_str(&T::decode_lossy(
+                                        &units[parsed.extra_info.clone()],
+                                    ));
+                                }
+                                let (user_agent, timeouts, sec_flags) = {
+                                    let table = self
+                                        .handles
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    match table.entries.get(&h_internet) {
+                                        Some(HandleEntry::Session(sess)) => (
+                                            sess.user_agent.clone(),
+                                            timeouts_from_options(&sess.options),
+                                            security_flags_from_options(&sess.options),
+                                        ),
+                                        _ => (None, WinInetTimeouts::default(), 0),
+                                    }
+                                };
+                                let req = RequestHandle {
+                                    connect_handle: h_internet,
+                                    verb: "GET".to_owned(),
+                                    object_name: path,
+                                    version: "HTTP/1.1".to_owned(),
+                                    referrer: None,
+                                    accept_types: Vec::new(),
+                                    flags: dw_flags,
+                                    context: dw_context,
+                                    headers: Vec::new(),
+                                    options: BTreeMap::new(),
+                                    response: None,
+                                };
+                                let verify_opts = x509_verify_options_from_flags(sec_flags);
+                                match perform_loopback_https_request(
+                                    &host,
+                                    port,
+                                    user_agent.as_deref(),
+                                    &req,
+                                    send_headers.as_deref(),
+                                    &[],
+                                    trust_store,
+                                    verify_opts,
+                                    timeouts,
+                                ) {
+                                    Ok(resp) => {
+                                        let mut table = self
+                                            .handles
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        let mut stored = req;
+                                        let status = resp.status_code;
+                                        stored.response = Some(resp);
+                                        let Some(handle) =
+                                            table.allocate(HandleEntry::Request(stored))
+                                        else {
+                                            return self.fail_with(
+                                                symbol,
+                                                ERROR_INVALID_HANDLE,
+                                                format!("{symbol} handle space exhausted"),
+                                                0,
+                                            );
+                                        };
+                                        drop(table);
+                                        return self.succeed_with(
+                                            symbol,
+                                            format!("{symbol}(0x{h_internet:x}, {url:?}) tls13 -> 0x{handle:x} (status={status})"),
+                                            handle,
+                                        );
+                                    }
+                                    Err((code, msg)) => {
+                                        return self.fail_with(
+                                            symbol,
+                                            code,
+                                            format!(
+                                                "{symbol}(0x{h_internet:x}, {url:?}) tls13 err={code}: {msg}"
+                                            ),
+                                            0,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         self.fail_with(
@@ -1252,7 +1445,7 @@ impl WinInetState {
         symbol: &str,
         h_request: usize,
         lpsz_headers: *const T,
-        _dw_headers_length: u32,
+        dw_headers_length: u32,
         lp_optional: *const c_void,
         dw_optional_length: u32,
     ) -> i32 {
@@ -1264,14 +1457,19 @@ impl WinInetState {
                 0,
             );
         }
-        if !lpsz_headers.is_null() && !is_valid_guest_ptr(lpsz_headers) {
+        let send_headers = if lpsz_headers.is_null() {
+            None
+        } else if !is_valid_guest_ptr(lpsz_headers) {
             return self.fail_with(
                 symbol,
                 ERROR_INVALID_PARAMETER,
                 format!("{symbol} invalid headers pointer -> ERROR_INVALID_PARAMETER"),
                 0,
             );
-        }
+        } else {
+            // SAFETY: `lpsz_headers` passed `is_valid_guest_ptr`.
+            Some(unsafe { read_len_or_nul_str(lpsz_headers, dw_headers_length) })
+        };
         if dw_optional_length > 0 && !is_valid_guest_ptr(lp_optional) {
             return self.fail_with(
                 symbol,
@@ -1289,6 +1487,120 @@ impl WinInetState {
             );
         }
 
+        let body_bytes = if dw_optional_length > 0 {
+            let cap = (dw_optional_length as usize).min(16 * 1024 * 1024);
+            let mut out = vec![0u8; cap];
+            // SAFETY: `lp_optional` passed `is_valid_guest_ptr` and caller owns `dw_optional_length` bytes.
+            unsafe { ptr::copy_nonoverlapping(lp_optional.cast::<u8>(), out.as_mut_ptr(), cap) };
+            out
+        } else {
+            Vec::new()
+        };
+
+        let snapshot = {
+            let table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(HandleEntry::Request(req)) = table.entries.get(&h_request) else {
+                return self.fail_with(
+                    symbol,
+                    ERROR_INVALID_HANDLE,
+                    format!("{symbol}(0x{h_request:x}) -> ERROR_INVALID_HANDLE"),
+                    0,
+                );
+            };
+            let Some(HandleEntry::Connect(conn)) = table.entries.get(&req.connect_handle) else {
+                return self.fail_with(
+                    symbol,
+                    ERROR_INVALID_HANDLE,
+                    format!("{symbol}(0x{h_request:x}) missing connect handle"),
+                    0,
+                );
+            };
+            let (ua, sess_opts) = match table.entries.get(&conn.session_handle) {
+                Some(HandleEntry::Session(sess)) => (sess.user_agent.clone(), Some(&sess.options)),
+                _ => (None, None),
+            };
+            let mut timeouts = WinInetTimeouts::default();
+            if let Some(opts) = sess_opts {
+                apply_timeouts_from_options(&mut timeouts, opts);
+            }
+            apply_timeouts_from_options(&mut timeouts, &conn.options);
+            apply_timeouts_from_options(&mut timeouts, &req.options);
+            let sec_flags = req
+                .options
+                .get(&INTERNET_OPTION_SECURITY_FLAGS)
+                .map(|b| u32_from_opt_bytes(b))
+                .or_else(|| {
+                    conn.options
+                        .get(&INTERNET_OPTION_SECURITY_FLAGS)
+                        .map(|b| u32_from_opt_bytes(b))
+                })
+                .or_else(|| {
+                    sess_opts
+                        .and_then(|opts| opts.get(&INTERNET_OPTION_SECURITY_FLAGS))
+                        .map(|b| u32_from_opt_bytes(b))
+                })
+                .unwrap_or(0);
+            (
+                req.clone(),
+                conn.server_name.clone(),
+                conn.server_port,
+                ua,
+                timeouts,
+                sec_flags,
+            )
+        };
+
+        let (req_snap, server_name, server_port, user_agent, timeouts, sec_flags) = snapshot;
+        let is_secure = (req_snap.flags & INTERNET_FLAG_SECURE) != 0;
+        if is_secure {
+            if let Some(trust_store) = self.loopback_tls_trust_store() {
+                if super::winhttp_ext::is_loopback_host(&server_name) {
+                    let verify_opts = x509_verify_options_from_flags(sec_flags);
+                    match perform_loopback_https_request(
+                        &server_name,
+                        server_port,
+                        user_agent.as_deref(),
+                        &req_snap,
+                        send_headers.as_deref(),
+                        &body_bytes,
+                        trust_store,
+                        verify_opts,
+                        timeouts,
+                    ) {
+                        Ok(resp) => {
+                            let status = resp.status_code;
+                            let mut table = self
+                                .handles
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(HandleEntry::Request(req)) =
+                                table.entries.get_mut(&h_request)
+                            {
+                                req.response = Some(resp);
+                            }
+                            drop(table);
+                            return self.succeed_with(
+                                symbol,
+                                format!("{symbol}(0x{h_request:x}, https://{server_name}:{server_port}) tls13 -> 200/status={status}"),
+                                1,
+                            );
+                        }
+                        Err((code, msg)) => {
+                            return self.fail_with(
+                                symbol,
+                                code,
+                                format!("{symbol}(0x{h_request:x}) tls13 err={code}: {msg}"),
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         self.fail_with(
             symbol,
             ERROR_INTERNET_CANNOT_CONNECT,
@@ -1297,7 +1609,8 @@ impl WinInetState {
         )
     }
 
-    /// `HttpQueryInfoA` -> validates Request handle, sets `ERROR_HTTP_HEADER_NOT_FOUND` (`12150`), returns `0`.
+    /// `HttpQueryInfoA` -> queries received HTTP/HTTPS headers or returns
+    /// `ERROR_HTTP_HEADER_NOT_FOUND` (`12150`) when no response is attached.
     ///
     /// # Safety
     /// Any non-null pointer arguments must reference valid guest memory.
@@ -1313,6 +1626,7 @@ impl WinInetState {
         unsafe {
             self.query_info_impl(
                 "HttpQueryInfoA",
+                false,
                 h_request,
                 dw_info_level,
                 lp_buffer,
@@ -1322,7 +1636,8 @@ impl WinInetState {
         }
     }
 
-    /// `HttpQueryInfoW` -> validates Request handle, sets `ERROR_HTTP_HEADER_NOT_FOUND` (`12150`), returns `0`.
+    /// `HttpQueryInfoW` -> queries received HTTP/HTTPS headers or returns
+    /// `ERROR_HTTP_HEADER_NOT_FOUND` (`12150`) when no response is attached.
     ///
     /// # Safety
     /// Any non-null pointer arguments must reference valid guest memory.
@@ -1338,6 +1653,7 @@ impl WinInetState {
         unsafe {
             self.query_info_impl(
                 "HttpQueryInfoW",
+                true,
                 h_request,
                 dw_info_level,
                 lp_buffer,
@@ -1347,11 +1663,13 @@ impl WinInetState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn query_info_impl(
         &self,
         symbol: &str,
+        is_wide: bool,
         h_request: usize,
-        _dw_info_level: u32,
+        dw_info_level: u32,
         lp_buffer: *mut c_void,
         lpdw_buffer_length: *mut u32,
         lpdw_index: *mut u32,
@@ -1389,16 +1707,229 @@ impl WinInetState {
             );
         }
 
-        self.fail_with(
+        let response = {
+            let table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match table.entries.get(&h_request) {
+                Some(HandleEntry::Request(req)) => req.response.clone(),
+                _ => None,
+            }
+        };
+        let Some(response) = response else {
+            return self.fail_with(
+                symbol,
+                ERROR_HTTP_HEADER_NOT_FOUND,
+                format!("{symbol}(0x{h_request:x}) -> ERROR_HTTP_HEADER_NOT_FOUND"),
+                0,
+            );
+        };
+
+        let as_number = (dw_info_level & HTTP_QUERY_FLAG_NUMBER) != 0;
+        let query_id = dw_info_level & 0xFFFF;
+        // SAFETY: `lpdw_index` was validated when non-null.
+        let start_idx = if !lpdw_index.is_null() {
+            unsafe { ptr::read_unaligned(lpdw_index) as usize }
+        } else {
+            0
+        };
+
+        let find_header = |target: &str| -> Option<(String, usize)> {
+            let mut match_count = 0usize;
+            for (k, v) in &response.headers {
+                if k.eq_ignore_ascii_case(target) {
+                    if match_count == start_idx {
+                        return Some((v.clone(), match_count + 1));
+                    }
+                    match_count += 1;
+                }
+            }
+            None
+        };
+
+        let (value_str, next_idx) = match query_id {
+            HTTP_QUERY_STATUS_CODE => (response.status_code.to_string(), start_idx),
+            HTTP_QUERY_STATUS_TEXT => (response.status_text.clone(), start_idx),
+            HTTP_QUERY_VERSION => (response.version.clone(), start_idx),
+            HTTP_QUERY_CONTENT_TYPE => match find_header("content-type") {
+                Some(pair) => pair,
+                None => {
+                    return self.fail_with(
+                        symbol,
+                        ERROR_HTTP_HEADER_NOT_FOUND,
+                        format!("{symbol}(Content-Type) -> ERROR_HTTP_HEADER_NOT_FOUND"),
+                        0,
+                    );
+                }
+            },
+            HTTP_QUERY_CONTENT_LENGTH => match find_header("content-length") {
+                Some(pair) => pair,
+                None => (response.body.len().to_string(), start_idx),
+            },
+            HTTP_QUERY_RAW_HEADERS => {
+                let mut raw = format!(
+                    "{} {} {}\0",
+                    response.version, response.status_code, response.status_text
+                );
+                for (k, v) in &response.headers {
+                    raw.push_str(k);
+                    raw.push_str(": ");
+                    raw.push_str(v);
+                    raw.push('\0');
+                }
+                (raw, start_idx)
+            }
+            HTTP_QUERY_RAW_HEADERS_CRLF => {
+                let mut raw = format!(
+                    "{} {} {}\r\n",
+                    response.version, response.status_code, response.status_text
+                );
+                for (k, v) in &response.headers {
+                    raw.push_str(k);
+                    raw.push_str(": ");
+                    raw.push_str(v);
+                    raw.push_str("\r\n");
+                }
+                raw.push_str("\r\n");
+                (raw, start_idx)
+            }
+            HTTP_QUERY_CUSTOM => {
+                if lp_buffer.is_null() {
+                    return self.fail_with(
+                        symbol,
+                        ERROR_INVALID_PARAMETER,
+                        format!("{symbol}(CUSTOM) null header name buffer"),
+                        0,
+                    );
+                }
+                let name = if is_wide {
+                    // SAFETY: `lp_buffer` passed `is_valid_guest_ptr`.
+                    unsafe { read_len_or_nul_str(lp_buffer.cast::<u16>(), u32::MAX) }
+                } else {
+                    // SAFETY: `lp_buffer` passed `is_valid_guest_ptr`.
+                    unsafe { read_len_or_nul_str(lp_buffer.cast::<u8>(), u32::MAX) }
+                };
+                match find_header(&name) {
+                    Some(pair) => pair,
+                    None => {
+                        return self.fail_with(
+                            symbol,
+                            ERROR_HTTP_HEADER_NOT_FOUND,
+                            format!("{symbol}({name}) -> ERROR_HTTP_HEADER_NOT_FOUND"),
+                            0,
+                        );
+                    }
+                }
+            }
+            _ => {
+                return self.fail_with(
+                    symbol,
+                    ERROR_HTTP_HEADER_NOT_FOUND,
+                    format!("{symbol}(id={query_id}) -> ERROR_HTTP_HEADER_NOT_FOUND"),
+                    0,
+                );
+            }
+        };
+
+        // SAFETY: `lpdw_buffer_length` passed `is_valid_guest_ptr`.
+        let avail = unsafe { ptr::read_unaligned(lpdw_buffer_length) };
+        if as_number {
+            let Ok(num) = value_str.trim().parse::<u32>() else {
+                return self.fail_with(
+                    symbol,
+                    ERROR_INVALID_PARAMETER,
+                    format!("{symbol} numeric parse failed for {value_str:?}"),
+                    0,
+                );
+            };
+            let need = size_of::<u32>() as u32;
+            if lp_buffer.is_null() || avail < need {
+                // SAFETY: `lpdw_buffer_length` passed `is_valid_guest_ptr`.
+                unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
+                return self.fail_with(
+                    symbol,
+                    ERROR_INSUFFICIENT_BUFFER,
+                    format!("{symbol} numeric -> ERROR_INSUFFICIENT_BUFFER"),
+                    0,
+                );
+            }
+            // SAFETY: Validated non-null pointers and capacity.
+            unsafe {
+                ptr::write_unaligned(lp_buffer.cast::<u32>(), num);
+                ptr::write_unaligned(lpdw_buffer_length, need);
+                if !lpdw_index.is_null() {
+                    ptr::write_unaligned(lpdw_index, next_idx as u32);
+                }
+            }
+            return self.succeed_with(
+                symbol,
+                format!("{symbol}(0x{h_request:x}, id={query_id}, num={num}) -> TRUE"),
+                1,
+            );
+        }
+
+        if is_wide {
+            let wide: Vec<u16> = value_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let need_bytes = (wide.len() * 2) as u32;
+            if lp_buffer.is_null() || avail < need_bytes {
+                // SAFETY: `lpdw_buffer_length` passed `is_valid_guest_ptr`.
+                unsafe { ptr::write_unaligned(lpdw_buffer_length, need_bytes) };
+                return self.fail_with(
+                    symbol,
+                    ERROR_INSUFFICIENT_BUFFER,
+                    format!("{symbol} wide string -> ERROR_INSUFFICIENT_BUFFER"),
+                    0,
+                );
+            }
+            // SAFETY: Validated non-null pointers and capacity.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    wide.as_ptr().cast::<u8>(),
+                    lp_buffer.cast::<u8>(),
+                    need_bytes as usize,
+                );
+                ptr::write_unaligned(lpdw_buffer_length, need_bytes.saturating_sub(2));
+                if !lpdw_index.is_null() {
+                    ptr::write_unaligned(lpdw_index, next_idx as u32);
+                }
+            }
+        } else {
+            let mut bytes = value_str.into_bytes();
+            bytes.push(0);
+            let need_bytes = bytes.len() as u32;
+            if lp_buffer.is_null() || avail < need_bytes {
+                // SAFETY: `lpdw_buffer_length` passed `is_valid_guest_ptr`.
+                unsafe { ptr::write_unaligned(lpdw_buffer_length, need_bytes) };
+                return self.fail_with(
+                    symbol,
+                    ERROR_INSUFFICIENT_BUFFER,
+                    format!("{symbol} ansi string -> ERROR_INSUFFICIENT_BUFFER"),
+                    0,
+                );
+            }
+            // SAFETY: Validated non-null pointers and capacity.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    lp_buffer.cast::<u8>(),
+                    need_bytes as usize,
+                );
+                ptr::write_unaligned(lpdw_buffer_length, need_bytes.saturating_sub(1));
+                if !lpdw_index.is_null() {
+                    ptr::write_unaligned(lpdw_index, next_idx as u32);
+                }
+            }
+        }
+        self.succeed_with(
             symbol,
-            ERROR_HTTP_HEADER_NOT_FOUND,
-            format!("{symbol}(0x{h_request:x}) -> ERROR_HTTP_HEADER_NOT_FOUND"),
-            0,
+            format!("{symbol}(0x{h_request:x}, id={query_id}) -> TRUE"),
+            1,
         )
     }
 
-    /// `InternetQueryDataAvailable` -> validates Request handle, writes `0` if out-ptr non-null,
-    /// sets `ERROR_INTERNET_INCORRECT_HANDLE_STATE` (`12019`), returns `0`.
+    /// `InternetQueryDataAvailable` -> reports unread response bytes when a response is present,
+    /// otherwise writes `0` and sets `ERROR_INTERNET_INCORRECT_HANDLE_STATE` (`12019`).
     ///
     /// # Safety
     /// When non-null, `lpdw_number_of_bytes_available` must point to a writable `u32`.
@@ -1417,15 +1948,41 @@ impl WinInetState {
                 0,
             );
         }
-        if !lpdw_number_of_bytes_available.is_null() {
-            if !is_valid_guest_ptr(lpdw_number_of_bytes_available) {
-                return self.fail_with(
-                    "InternetQueryDataAvailable",
-                    ERROR_INVALID_PARAMETER,
-                    "InternetQueryDataAvailable invalid out pointer".to_owned(),
-                    0,
-                );
+        if !lpdw_number_of_bytes_available.is_null()
+            && !is_valid_guest_ptr(lpdw_number_of_bytes_available)
+        {
+            return self.fail_with(
+                "InternetQueryDataAvailable",
+                ERROR_INVALID_PARAMETER,
+                "InternetQueryDataAvailable invalid out pointer".to_owned(),
+                0,
+            );
+        }
+        let avail_opt = {
+            let table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match table.entries.get(&h_file) {
+                Some(HandleEntry::Request(req)) => req
+                    .response
+                    .as_ref()
+                    .map(|r| r.body.len().saturating_sub(r.read_pos) as u32),
+                _ => None,
             }
+        };
+        if let Some(avail) = avail_opt {
+            if !lpdw_number_of_bytes_available.is_null() {
+                // SAFETY: Non-null pointer validated by `is_valid_guest_ptr`.
+                unsafe { ptr::write_unaligned(lpdw_number_of_bytes_available, avail) };
+            }
+            return self.succeed_with(
+                "InternetQueryDataAvailable",
+                format!("InternetQueryDataAvailable(0x{h_file:x}) -> {avail}"),
+                1,
+            );
+        }
+        if !lpdw_number_of_bytes_available.is_null() {
             // SAFETY: Non-null pointer validated by `is_valid_guest_ptr`.
             unsafe { ptr::write_unaligned(lpdw_number_of_bytes_available, 0) };
         }
@@ -1437,8 +1994,8 @@ impl WinInetState {
         )
     }
 
-    /// `InternetReadFile` -> validates Request handle, writes `0` bytes read if out-ptr non-null,
-    /// sets `ERROR_INTERNET_INCORRECT_HANDLE_STATE` (`12019`), returns `0`.
+    /// `InternetReadFile` -> reads unread HTTP/HTTPS response bytes into `lp_buffer`, or sets
+    /// `ERROR_INTERNET_INCORRECT_HANDLE_STATE` (`12019`) when no response is attached.
     ///
     /// # Safety
     /// Non-null output pointers must reference writable guest memory.
@@ -1473,15 +2030,54 @@ impl WinInetState {
                 0,
             );
         }
-        if !lpdw_number_of_bytes_read.is_null() {
-            if !is_valid_guest_ptr(lpdw_number_of_bytes_read) {
-                return self.fail_with(
-                    "InternetReadFile",
-                    ERROR_INVALID_PARAMETER,
-                    "InternetReadFile invalid bytes-read pointer".to_owned(),
-                    0,
-                );
+        if !lpdw_number_of_bytes_read.is_null() && !is_valid_guest_ptr(lpdw_number_of_bytes_read) {
+            return self.fail_with(
+                "InternetReadFile",
+                ERROR_INVALID_PARAMETER,
+                "InternetReadFile invalid bytes-read pointer".to_owned(),
+                0,
+            );
+        }
+
+        let chunk_opt = {
+            let mut table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match table.entries.get_mut(&h_file) {
+                Some(HandleEntry::Request(req)) => {
+                    if let Some(resp) = req.response.as_mut() {
+                        let rem = resp.body.len().saturating_sub(resp.read_pos);
+                        let take = rem.min(dw_number_of_bytes_to_read as usize);
+                        let start = resp.read_pos;
+                        resp.read_pos = resp.read_pos.saturating_add(take);
+                        Some(resp.body[start..start + take].to_vec())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             }
+        };
+        if let Some(chunk) = chunk_opt {
+            if !chunk.is_empty() {
+                // SAFETY: `lp_buffer` passed `is_valid_guest_ptr` and `chunk.len() <= dw_number_of_bytes_to_read`.
+                unsafe {
+                    ptr::copy_nonoverlapping(chunk.as_ptr(), lp_buffer.cast::<u8>(), chunk.len());
+                }
+            }
+            if !lpdw_number_of_bytes_read.is_null() {
+                // SAFETY: Non-null pointer validated by `is_valid_guest_ptr`.
+                unsafe { ptr::write_unaligned(lpdw_number_of_bytes_read, chunk.len() as u32) };
+            }
+            return self.succeed_with(
+                "InternetReadFile",
+                format!("InternetReadFile(0x{h_file:x}) -> {} bytes", chunk.len()),
+                1,
+            );
+        }
+
+        if !lpdw_number_of_bytes_read.is_null() {
             // SAFETY: Non-null pointer validated by `is_valid_guest_ptr`.
             unsafe { ptr::write_unaligned(lpdw_number_of_bytes_read, 0) };
         }
@@ -2458,6 +3054,441 @@ unsafe fn apply_url_component<T: CharUnit>(
     // SAFETY: Write trailing NUL terminator inside caller buffer.
     unsafe { ptr::write_unaligned(dst.add(range.len()), T::ZERO) };
     *len_field = range.len() as u32;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WinInetTimeouts {
+    connect_ms: u32,
+    send_ms: u32,
+    receive_ms: u32,
+}
+
+impl Default for WinInetTimeouts {
+    fn default() -> Self {
+        Self {
+            connect_ms: 5_000,
+            send_ms: 5_000,
+            receive_ms: 5_000,
+        }
+    }
+}
+
+fn u32_from_opt_bytes(bytes: &[u8]) -> u32 {
+    if bytes.len() >= 4 {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        0
+    }
+}
+
+fn apply_timeouts_from_options(timeouts: &mut WinInetTimeouts, opts: &BTreeMap<u32, Vec<u8>>) {
+    if let Some(b) = opts.get(&INTERNET_OPTION_CONNECT_TIMEOUT) {
+        if b.len() >= 4 {
+            timeouts.connect_ms = u32_from_opt_bytes(b);
+        }
+    }
+    if let Some(b) = opts.get(&INTERNET_OPTION_SEND_TIMEOUT) {
+        if b.len() >= 4 {
+            timeouts.send_ms = u32_from_opt_bytes(b);
+        }
+    }
+    if let Some(b) = opts.get(&INTERNET_OPTION_RECEIVE_TIMEOUT) {
+        if b.len() >= 4 {
+            timeouts.receive_ms = u32_from_opt_bytes(b);
+        }
+    }
+}
+
+fn timeouts_from_options(opts: &BTreeMap<u32, Vec<u8>>) -> WinInetTimeouts {
+    let mut t = WinInetTimeouts::default();
+    apply_timeouts_from_options(&mut t, opts);
+    t
+}
+
+fn security_flags_from_options(opts: &BTreeMap<u32, Vec<u8>>) -> u32 {
+    opts.get(&INTERNET_OPTION_SECURITY_FLAGS)
+        .map(|b| u32_from_opt_bytes(b))
+        .unwrap_or(0)
+}
+
+fn x509_verify_options_from_flags(sec_flags: u32) -> X509VerifyOptions {
+    X509VerifyOptions {
+        ignore_unknown_ca: (sec_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA) != 0,
+        ignore_cn_invalid: (sec_flags & SECURITY_FLAG_IGNORE_CERT_CN_INVALID) != 0,
+        ignore_date_invalid: (sec_flags & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID) != 0,
+    }
+}
+
+fn map_tls_error_to_wininet(err: &Tls13Error) -> (u32, String) {
+    let msg = format!("{err:?}");
+    let code = match err {
+        Tls13Error::InvalidCertificate(reason) => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("expired") || lower.contains("not yet valid") {
+                ERROR_INTERNET_SEC_CERT_DATE_INVALID
+            } else if lower.contains("hostname")
+                || lower.contains("san")
+                || lower.contains("common name")
+                || lower.contains("ip ")
+                || lower.contains("mismatch")
+            {
+                ERROR_INTERNET_SEC_CERT_CN_INVALID
+            } else if lower.contains("untrusted")
+                || lower.contains("ca ")
+                || lower.contains("issuer")
+                || lower.contains("signature")
+            {
+                ERROR_INTERNET_INVALID_CA
+            } else {
+                ERROR_INTERNET_SECURITY_CHANNEL_ERROR
+            }
+        }
+        _ => ERROR_INTERNET_SECURITY_CHANNEL_ERROR,
+    };
+    (code, msg)
+}
+
+fn resolve_loopback_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip = unbracketed.parse::<IpAddr>().ok()?;
+    if ip.is_loopback() {
+        Some(SocketAddr::new(ip, port))
+    } else {
+        None
+    }
+}
+
+fn connect_loopback_stream(
+    server_name: &str,
+    server_port: u16,
+    timeouts: WinInetTimeouts,
+) -> std::io::Result<TcpStream> {
+    let addr = resolve_loopback_addr(server_name, server_port).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "non-loopback host")
+    })?;
+    let connect_timeout = Duration::from_millis(timeouts.connect_ms.clamp(100, 30_000) as u64);
+    let stream = TcpStream::connect_timeout(&addr, connect_timeout).or_else(|e| {
+        if server_name.eq_ignore_ascii_case("localhost") && addr.is_ipv4() {
+            TcpStream::connect_timeout(
+                &SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), server_port),
+                connect_timeout,
+            )
+        } else {
+            Err(e)
+        }
+    })?;
+    if timeouts.receive_ms > 0 {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(
+            timeouts.receive_ms.clamp(100, 30_000) as u64,
+        )));
+    }
+    if timeouts.send_ms > 0 {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(
+            timeouts.send_ms.clamp(100, 30_000) as u64,
+        )));
+    }
+    Ok(stream)
+}
+
+fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
+    for line in raw.split(['\r', '\n']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            out.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+}
+
+fn format_http11_request(
+    server_name: &str,
+    server_port: u16,
+    default_port: u16,
+    user_agent: Option<&str>,
+    req: &RequestHandle,
+    send_headers: Option<&str>,
+    body: &[u8],
+) -> Vec<u8> {
+    let path = if req.object_name.is_empty() {
+        "/"
+    } else {
+        req.object_name.as_str()
+    };
+    let host_header = if server_name.contains(':') && !server_name.starts_with('[') {
+        format!("[{server_name}]:{server_port}")
+    } else if server_port == default_port {
+        server_name.to_owned()
+    } else {
+        format!("{server_name}:{server_port}")
+    };
+
+    let mut header_lines: Vec<(String, String)> = Vec::new();
+    for (_, raw) in &req.headers {
+        append_parsed_headers(&mut header_lines, raw);
+    }
+    if let Some(extra) = send_headers {
+        append_parsed_headers(&mut header_lines, extra);
+    }
+    let has_header = |name: &str| {
+        header_lines
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(name))
+    };
+
+    let mut wire = Vec::with_capacity(256 + body.len());
+    wire.extend_from_slice(format!("{} {} {}\r\n", req.verb, path, req.version).as_bytes());
+    if !has_header("host") {
+        wire.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
+    }
+    if !has_header("user-agent") {
+        if let Some(ua) = user_agent {
+            if !ua.is_empty() {
+                wire.extend_from_slice(format!("User-Agent: {ua}\r\n").as_bytes());
+            }
+        }
+    }
+    if !has_header("content-length") && !body.is_empty() {
+        wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    if !has_header("connection") {
+        wire.extend_from_slice(b"Connection: close\r\n");
+    }
+    for (k, v) in &header_lines {
+        wire.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line)?;
+        if n == 0 {
+            break;
+        }
+        let hex = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_size = usize::from_str_radix(hex, 16)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+        if chunk_size == 0 {
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 {
+                    break;
+                }
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > 64 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked body too large",
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf)?;
+    }
+    Ok(out)
+}
+
+fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResponseData> {
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line)?;
+    let trimmed_status = status_line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed_status.splitn(3, ' ');
+    let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
+    let status_code = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad status code"))?;
+    let status_text = parts.next().unwrap_or("").to_owned();
+
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_owned();
+            let val = v.trim().to_owned();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+            headers.push((key, val));
+        }
+    }
+
+    let resp_body = if is_chunked {
+        read_chunked_body(reader)?
+    } else if let Some(len) = content_length {
+        let capped = len.min(64 * 1024 * 1024);
+        let mut buf = vec![0u8; capped];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .by_ref()
+            .take(64 * 1024 * 1024)
+            .read_to_end(&mut buf)?;
+        buf
+    };
+
+    Ok(HttpResponseData {
+        version,
+        status_code,
+        status_text,
+        headers,
+        body: resp_body,
+        read_pos: 0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_loopback_https_request(
+    server_name: &str,
+    server_port: u16,
+    user_agent: Option<&str>,
+    req: &RequestHandle,
+    send_headers: Option<&str>,
+    body: &[u8],
+    trust_store: Tls13TrustStore,
+    verify_options: X509VerifyOptions,
+    timeouts: WinInetTimeouts,
+) -> Result<HttpResponseData, (u32, String)> {
+    let mut stream = connect_loopback_stream(server_name, server_port, timeouts)
+        .map_err(|e| (ERROR_INTERNET_CANNOT_CONNECT, e.to_string()))?;
+
+    let mut tls_cfg = Tls13ClientConfig::new(server_name);
+    tls_cfg.trust_store = trust_store;
+    tls_cfg.verify_options = verify_options;
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut bridge = SchannelTlsBridge::new(tls_cfg);
+
+    let step0 = bridge
+        .initialize_step(&[])
+        .map_err(|e| map_tls_error_to_wininet(&e))?;
+    if !step0.output_token.is_empty() {
+        stream
+            .write_all(&step0.output_token)
+            .and_then(|()| stream.flush())
+            .map_err(|e| (ERROR_INTERNET_CANNOT_CONNECT, e.to_string()))?;
+    }
+
+    let mut io_buf = [0u8; 8192];
+    let mut handshake_status = step0.status;
+    while handshake_status != SchannelStepStatus::Complete {
+        let n = stream
+            .read(&mut io_buf)
+            .map_err(|e| (ERROR_INTERNET_CANNOT_CONNECT, e.to_string()))?;
+        if n == 0 {
+            return Err((
+                ERROR_INTERNET_SECURITY_CHANNEL_ERROR,
+                "peer closed during TLS 1.3 handshake".to_owned(),
+            ));
+        }
+        let step = bridge
+            .initialize_step(&io_buf[..n])
+            .map_err(|e| map_tls_error_to_wininet(&e))?;
+        handshake_status = step.status;
+        if !step.output_token.is_empty() {
+            stream
+                .write_all(&step.output_token)
+                .and_then(|()| stream.flush())
+                .map_err(|e| (ERROR_INTERNET_CANNOT_CONNECT, e.to_string()))?;
+        }
+    }
+
+    let wire = format_http11_request(
+        server_name,
+        server_port,
+        INTERNET_DEFAULT_HTTPS_PORT,
+        user_agent,
+        req,
+        send_headers,
+        body,
+    );
+    let enc_req = bridge
+        .encrypt_message(&wire)
+        .map_err(|e| map_tls_error_to_wininet(&e))?;
+    stream
+        .write_all(&enc_req)
+        .and_then(|()| stream.flush())
+        .map_err(|e| (ERROR_INTERNET_CANNOT_CONNECT, e.to_string()))?;
+
+    let mut plaintext = Vec::new();
+    const MAX_RESP_BYTES: usize = 64 * 1024 * 1024;
+    loop {
+        let n = stream
+            .read(&mut io_buf)
+            .map_err(|e| (ERROR_INTERNET_CANNOT_CONNECT, e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        let out = bridge
+            .decrypt_record_detailed(&io_buf[..n])
+            .map_err(|e| map_tls_error_to_wininet(&e))?;
+        if !out.outbound_records.is_empty() {
+            let _ = stream
+                .write_all(&out.outbound_records)
+                .and_then(|()| stream.flush());
+        }
+        if !out.app_data.is_empty() {
+            if plaintext.len().saturating_add(out.app_data.len()) > MAX_RESP_BYTES {
+                return Err((
+                    ERROR_INTERNET_CANNOT_CONNECT,
+                    "response exceeded size cap".to_owned(),
+                ));
+            }
+            plaintext.extend_from_slice(&out.app_data);
+        }
+        if out.close_notify_received {
+            break;
+        }
+    }
+
+    if bridge.client().state() == Tls13ClientState::Connected {
+        if let Ok(cn) = bridge.build_close_notify() {
+            let _ = stream.write_all(&cn).and_then(|()| stream.flush());
+        }
+    }
+
+    let mut cursor = Cursor::new(plaintext);
+    parse_http11_response(&mut cursor).map_err(|e| (ERROR_INTERNET_CANNOT_CONNECT, e.to_string()))
 }
 
 // ---- Win64 ABI Exports ----
@@ -3884,5 +4915,355 @@ mod tests {
         assert_eq!(ctx.wininet_ext.open_handle_count(), 0);
         assert_eq!(ctx.wininet_ext.close_handle(h), 0);
         assert_eq!(ctx.wininet_ext.last_error(), ERROR_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn live_loopback_https_tls13_wininet_and_security_flags() {
+        use crate::tls13::test_support::{LoopbackTlsServer, TestCaAndLeaf};
+        use crate::win64_os_ext::lock_global_os_ext_for_test;
+        use std::net::TcpListener;
+
+        let _os_ext_guard = lock_global_os_ext_for_test();
+        let chain = TestCaAndLeaf::new("localhost", &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0x71);
+        let mismatched = TestCaAndLeaf::new("wrong.local", &[], 0x72);
+        let state = WinInetState::new();
+
+        let agent = utf16_z("AnotherLayer-WinINet-TLS13/1.0");
+        let host = utf16_z("127.0.0.1");
+        let verb = utf16_z("GET");
+        let path = utf16_z("/wininet/secure");
+
+        let session = unsafe {
+            state.open_w(
+                agent.as_ptr(),
+                INTERNET_OPEN_TYPE_DIRECT,
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        assert_ne!(session, 0);
+
+        // 1. Default offline state rejects INTERNET_FLAG_SECURE with ERROR_INTERNET_CANNOT_CONNECT.
+        let conn_off = unsafe {
+            state.connect_w(
+                session,
+                host.as_ptr(),
+                INTERNET_DEFAULT_HTTPS_PORT,
+                ptr::null(),
+                ptr::null(),
+                INTERNET_SERVICE_HTTP,
+                0,
+                0,
+            )
+        };
+        let req_off = unsafe {
+            state.open_request_w(
+                conn_off,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                INTERNET_FLAG_SECURE,
+                0,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request_w(req_off, ptr::null(), 0, ptr::null(), 0) },
+            0
+        );
+        assert_eq!(state.last_error(), ERROR_INTERNET_CANNOT_CONNECT);
+        assert_eq!(state.close_handle(req_off), 1);
+        assert_eq!(state.close_handle(conn_off), 1);
+
+        // 2. Spin up loopback TLS 1.3 server serving 5 connections:
+        //    (0) untrusted root (empty store) -> ERROR_INTERNET_INVALID_CA
+        //    (1) mismatched cert hostname -> ERROR_INTERNET_SEC_CERT_CN_INVALID
+        //    (2) valid cert with trusted store -> 200 OK + exact headers & body
+        //    (3) untrusted root with explicit SECURITY_FLAG_IGNORE_UNKNOWN_CA -> 200 OK
+        //    (4) InternetOpenUrlW over HTTPS loopback -> 200 OK
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS loopback");
+        let port = listener.local_addr().unwrap().port();
+        let leaf_priv = chain.leaf_priv;
+        let leaf_cert = chain.leaf_cert.clone();
+        let root_cert = chain.root_cert.clone();
+        let bad_priv = mismatched.leaf_priv;
+        let bad_cert = mismatched.leaf_cert.clone();
+        let bad_root = mismatched.root_cert.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            for conn_idx in 0..5 {
+                let (mut sock, _) = listener.accept().expect("accept TLS loopback");
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut srv = if conn_idx == 1 {
+                    LoopbackTlsServer::new(bad_priv, bad_cert.clone(), vec![bad_root.clone()])
+                } else {
+                    LoopbackTlsServer::new(leaf_priv, leaf_cert.clone(), vec![root_cert.clone()])
+                };
+                let mut buf = [0u8; 8192];
+                let mut req_bytes = Vec::new();
+                loop {
+                    let n = match sock.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    let (out, app) = srv.process_client_bytes(&buf[..n]);
+                    if !out.is_empty() {
+                        let _ = sock.write_all(&out).and_then(|()| sock.flush());
+                    }
+                    if matches!(conn_idx, 0 | 1) && !srv.connected {
+                        continue;
+                    }
+                    if !app.is_empty() {
+                        req_bytes.extend_from_slice(&app);
+                        if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let body = b"wininet-tls13-ok-payload";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Test-Header: schannel-bridge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let mut full = resp.into_bytes();
+                            full.extend_from_slice(body);
+                            let enc = srv.send_app_data(&full);
+                            let cn = srv.send_close_notify();
+                            sock.write_all(&enc).unwrap();
+                            sock.write_all(&cn).unwrap();
+                            sock.flush().unwrap();
+                            break;
+                        }
+                    }
+                }
+                if conn_idx >= 2 {
+                    let req_str = String::from_utf8_lossy(&req_bytes);
+                    assert!(req_str.starts_with("GET /wininet/secure HTTP/1.1\r\n"));
+                }
+            }
+        });
+
+        let conn = unsafe {
+            state.connect_w(
+                session,
+                host.as_ptr(),
+                port,
+                ptr::null(),
+                ptr::null(),
+                INTERNET_SERVICE_HTTP,
+                0,
+                0,
+            )
+        };
+        assert_ne!(conn, 0);
+
+        // (0) Empty trust store -> rejected with ERROR_INTERNET_INVALID_CA.
+        state.enable_loopback_tls(Tls13TrustStore::empty());
+        let req0 = unsafe {
+            state.open_request_w(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                INTERNET_FLAG_SECURE,
+                0,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request_w(req0, ptr::null(), 0, ptr::null(), 0) },
+            0
+        );
+        assert_eq!(state.last_error(), ERROR_INTERNET_INVALID_CA);
+        assert_eq!(state.close_handle(req0), 1);
+
+        // (1) Mismatched hostname even with CA trusted -> ERROR_INTERNET_SEC_CERT_CN_INVALID.
+        state.enable_loopback_tls(mismatched.trust_store);
+        let req1 = unsafe {
+            state.open_request_w(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                INTERNET_FLAG_SECURE,
+                0,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request_w(req1, ptr::null(), 0, ptr::null(), 0) },
+            0
+        );
+        assert_eq!(state.last_error(), ERROR_INTERNET_SEC_CERT_CN_INVALID);
+        assert_eq!(state.close_handle(req1), 1);
+
+        // (2) Valid trusted CA + matching IPv4 SAN -> full HTTPS round-trip.
+        state.enable_loopback_tls(chain.trust_store.clone());
+        let req2 = unsafe {
+            state.open_request_w(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                INTERNET_FLAG_SECURE,
+                0,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request_w(req2, ptr::null(), 0, ptr::null(), 0) },
+            1
+        );
+
+        let mut status = 0u32;
+        let mut status_len = size_of::<u32>() as u32;
+        assert_eq!(
+            unsafe {
+                state.query_info_w(
+                    req2,
+                    HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                    (&mut status as *mut u32).cast(),
+                    &mut status_len,
+                    ptr::null_mut(),
+                )
+            },
+            1
+        );
+        assert_eq!(status, 200);
+
+        let mut ctype_buf = [0u16; 64];
+        let mut ctype_len = (ctype_buf.len() * 2) as u32;
+        assert_eq!(
+            unsafe {
+                state.query_info_w(
+                    req2,
+                    HTTP_QUERY_CONTENT_TYPE,
+                    ctype_buf.as_mut_ptr().cast(),
+                    &mut ctype_len,
+                    ptr::null_mut(),
+                )
+            },
+            1
+        );
+        let ctype = String::from_utf16_lossy(&ctype_buf[..(ctype_len as usize / 2)]);
+        assert_eq!(ctype, "text/plain");
+
+        let mut custom_hdr_a = [0u8; 64];
+        let hdr_name = b"X-Test-Header\0";
+        custom_hdr_a[..hdr_name.len()].copy_from_slice(hdr_name);
+        let mut custom_len = custom_hdr_a.len() as u32;
+        assert_eq!(
+            unsafe {
+                state.query_info_a(
+                    req2,
+                    HTTP_QUERY_CUSTOM,
+                    custom_hdr_a.as_mut_ptr().cast(),
+                    &mut custom_len,
+                    ptr::null_mut(),
+                )
+            },
+            1
+        );
+        assert_eq!(&custom_hdr_a[..custom_len as usize], b"schannel-bridge");
+
+        let mut avail = 0u32;
+        assert_eq!(
+            unsafe { state.query_data_available(req2, &mut avail, 0, 0) },
+            1
+        );
+        assert_eq!(avail as usize, b"wininet-tls13-ok-payload".len());
+
+        let mut body = Vec::new();
+        let mut chunk = [0u8; 10];
+        loop {
+            let mut n_read = 0u32;
+            assert_eq!(
+                unsafe {
+                    state.read_file(
+                        req2,
+                        chunk.as_mut_ptr().cast(),
+                        chunk.len() as u32,
+                        &mut n_read,
+                    )
+                },
+                1
+            );
+            if n_read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n_read as usize]);
+        }
+        assert_eq!(body, b"wininet-tls13-ok-payload");
+        assert_eq!(state.close_handle(req2), 1);
+
+        // (3) Untrusted root allowed ONLY when SECURITY_FLAG_IGNORE_UNKNOWN_CA is explicitly set.
+        state.enable_loopback_tls(Tls13TrustStore::empty());
+        let req3 = unsafe {
+            state.open_request_w(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                INTERNET_FLAG_SECURE,
+                0,
+            )
+        };
+        let ignore_ca = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+        assert_eq!(
+            unsafe {
+                state.set_option_w(
+                    req3,
+                    INTERNET_OPTION_SECURITY_FLAGS,
+                    (&raw const ignore_ca).cast(),
+                    size_of::<u32>() as u32,
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe { state.send_request_w(req3, ptr::null(), 0, ptr::null(), 0) },
+            1
+        );
+        assert_eq!(state.close_handle(req3), 1);
+
+        // (4) InternetOpenUrlW over HTTPS loopback.
+        state.enable_loopback_tls(chain.trust_store);
+        let url = utf16_z(&format!("https://127.0.0.1:{port}/wininet/secure"));
+        let req4 = unsafe {
+            state.open_url_w(
+                session,
+                url.as_ptr(),
+                ptr::null(),
+                0,
+                INTERNET_FLAG_SECURE,
+                0,
+            )
+        };
+        assert_ne!(req4, 0);
+        let mut url_body = [0u8; 64];
+        let mut url_read = 0u32;
+        assert_eq!(
+            unsafe {
+                state.read_file(
+                    req4,
+                    url_body.as_mut_ptr().cast(),
+                    url_body.len() as u32,
+                    &mut url_read,
+                )
+            },
+            1
+        );
+        assert_eq!(&url_body[..url_read as usize], b"wininet-tls13-ok-payload");
+        assert_eq!(state.close_handle(req4), 1);
+
+        assert_eq!(state.close_handle(conn), 1);
+        assert_eq!(state.close_handle(session), 1);
+        assert_eq!(state.open_handle_count(), 0);
+        state.disable_loopback_tls();
+        server_thread.join().unwrap();
     }
 }

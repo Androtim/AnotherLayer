@@ -2235,20 +2235,59 @@ fn check_cert_validity(cert: &ParsedX509Certificate, now_unix: i64) -> Result<()
     Ok(())
 }
 
+/// Explicit opt-out flags for X.509 certificate chain verification.
+///
+/// All flags default to `false` (strict default-deny verification).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct X509VerifyOptions {
+    /// Skips root trust anchor chain checking (`SECURITY_FLAG_IGNORE_UNKNOWN_CA`).
+    pub ignore_unknown_ca: bool,
+    /// Skips hostname/SAN/CN matching (`SECURITY_FLAG_IGNORE_CERT_CN_INVALID`).
+    pub ignore_cn_invalid: bool,
+    /// Skips NotBefore/NotAfter validity window checks (`SECURITY_FLAG_IGNORE_CERT_DATE_INVALID`).
+    pub ignore_date_invalid: bool,
+}
+
 /// Verifies an X.509 certificate chain (`[leaf, intermediates...]`) for `server_name`
-/// against `trust_store` at Unix timestamp `now_unix`.
+/// against `trust_store` at Unix timestamp `now_unix` using strict default-deny options.
 pub fn verify_x509_chain(
     chain_ders: &[Vec<u8>],
     server_name: &str,
     trust_store: &Tls13TrustStore,
     now_unix: i64,
 ) -> Result<ParsedX509Certificate, Tls13Error> {
+    verify_x509_chain_with_options(
+        chain_ders,
+        server_name,
+        trust_store,
+        now_unix,
+        X509VerifyOptions::default(),
+    )
+}
+
+/// Verifies an X.509 certificate chain (`[leaf, intermediates...]`) for `server_name`
+/// against `trust_store` at Unix timestamp `now_unix`, honoring explicit `options`.
+pub fn verify_x509_chain_with_options(
+    chain_ders: &[Vec<u8>],
+    server_name: &str,
+    trust_store: &Tls13TrustStore,
+    now_unix: i64,
+    options: X509VerifyOptions,
+) -> Result<ParsedX509Certificate, Tls13Error> {
     if chain_ders.is_empty() {
         return Err(Tls13Error::InvalidCertificate("empty certificate chain"));
     }
     let leaf = parse_x509_certificate(&chain_ders[0])?;
-    check_cert_validity(&leaf, now_unix)?;
-    verify_x509_hostname(&leaf, server_name)?;
+    if !options.ignore_date_invalid {
+        check_cert_validity(&leaf, now_unix)?;
+    }
+    if !options.ignore_cn_invalid {
+        verify_x509_hostname(&leaf, server_name)?;
+    }
+
+    if options.ignore_unknown_ca {
+        return Ok(leaf);
+    }
 
     if trust_store.is_empty() {
         return Err(Tls13Error::InvalidCertificate("untrusted root certificate"));
@@ -2259,7 +2298,9 @@ pub fn verify_x509_chain(
     let mut intermediates_passed = 0u32;
     for inter_der in &chain_ders[1..] {
         let issuer = parse_x509_certificate(inter_der)?;
-        check_cert_validity(&issuer, now_unix)?;
+        if !options.ignore_date_invalid {
+            check_cert_validity(&issuer, now_unix)?;
+        }
         if !issuer.is_ca {
             return Err(Tls13Error::InvalidCertificate(
                 "CA BasicConstraints missing",
@@ -2294,7 +2335,9 @@ pub fn verify_x509_chain(
     // (supports self-signed loopback certs pinned explicitly in the trust store).
     for root in trust_store.roots() {
         if root.raw_der == current.raw_der {
-            check_cert_validity(root, now_unix)?;
+            if !options.ignore_date_invalid {
+                check_cert_validity(root, now_unix)?;
+            }
             return Ok(leaf);
         }
     }
@@ -2307,9 +2350,11 @@ pub fn verify_x509_chain(
             continue;
         }
         saw_matching_subject = true;
-        if let Err(e) = check_cert_validity(root, now_unix) {
-            last_err = e;
-            continue;
+        if !options.ignore_date_invalid {
+            if let Err(e) = check_cert_validity(root, now_unix) {
+                last_err = e;
+                continue;
+            }
         }
         if !root.is_ca {
             last_err = Tls13Error::InvalidCertificate("CA BasicConstraints missing");
@@ -2643,6 +2688,8 @@ pub struct Tls13ClientConfig {
     pub trust_store: Tls13TrustStore,
     /// When `true` (default), verifies peer X.509 validity, hostname, and chain signature.
     pub verify_peer_certificate: bool,
+    /// Optional explicit opt-out flags for individual X.509 checks (all `false` by default).
+    pub verify_options: X509VerifyOptions,
     /// Optional fixed Unix timestamp for deterministic certificate validity checks.
     pub now_unix_override: Option<i64>,
 }
@@ -2660,6 +2707,7 @@ impl Tls13ClientConfig {
             alpn_protocols: Vec::new(),
             trust_store: Tls13TrustStore::empty(),
             verify_peer_certificate: true,
+            verify_options: X509VerifyOptions::default(),
             now_unix_override: None,
         }
     }
@@ -3056,11 +3104,12 @@ impl Tls13Client {
                         .config
                         .now_unix_override
                         .unwrap_or_else(current_unix_timestamp);
-                    let parsed = verify_x509_chain(
+                    let parsed = verify_x509_chain_with_options(
                         &certs,
                         &self.config.server_name,
                         &self.config.trust_store,
                         now_unix,
+                        self.config.verify_options,
                     )?;
                     parsed.spki
                 } else {
@@ -3399,6 +3448,11 @@ impl SchannelTlsBridge {
         ciphertext_records: &[u8],
     ) -> Result<Tls13ClientOutput, Tls13Error> {
         self.client.process_incoming_bytes(ciphertext_records)
+    }
+
+    /// Builds an encrypted TLS 1.3 `close_notify` alert record.
+    pub fn build_close_notify(&mut self) -> Result<Vec<u8>, Tls13Error> {
+        self.client.build_close_notify()
     }
 }
 

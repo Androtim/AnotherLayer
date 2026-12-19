@@ -1,0 +1,320 @@
+{
+  "schema_version": 1,
+  "entry": 286,
+  "date": "2026-12-19",
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "branch": "entry286-m12-wininet-tls13-and-75-gui-apps",
+  "title": "M12/M13: Pure-Rust RFC 8446 TLS 1.3 Wired into WinINet HTTPS and 76 Live Pixel-Verified Win64 Desktop GUI Apps on Linux (66 -> 76)",
+  "summary": "Wired pure-Rust RFC 8446 TLS 1.3 via SchannelTlsBridge directly into wininet.dll HTTPS (HttpSendRequestA/W, InternetOpenUrlA/W, HttpQueryInfoA/W, InternetQueryDataAvailable, InternetReadFile) with strict default-deny X.509 trust store and SNI/SAN hostname verification shared from tls13.rs, honoring SECURITY_FLAG_IGNORE_UNKNOWN_CA, SECURITY_FLAG_IGNORE_CERT_CN_INVALID, and SECURITY_FLAG_IGNORE_CERT_DATE_INVALID only when explicitly set via InternetSetOptionA/W. Added X509VerifyOptions and verify_x509_chain_with_options in tls13.rs while keeping verify_x509_chain strictly default-deny. Added 16 sandboxed pure-Rust Win32 exports in gui_apps_batch7.rs (wired into mod.rs and symbol_table.rs) and grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux (no Wine, no Proton) from 66 to 76 (+10 apps).",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "modules_added": [],
+  "modules_modified": [
+    "crates/al-hle/src/tls13.rs",
+    "crates/al-hle/src/win64_os_ext/wininet_ext.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch7.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "wininet_tls13_wiring": {
+    "files": [
+      "crates/al-hle/src/tls13.rs",
+      "crates/al-hle/src/win64_os_ext/wininet_ext.rs"
+    ],
+    "changes": [
+      "Added X509VerifyOptions (all false by default) and verify_x509_chain_with_options in tls13.rs; verify_x509_chain delegates to strict default-deny defaults.",
+      "Added verify_options field on Tls13ClientConfig and build_close_notify() on SchannelTlsBridge.",
+      "Added opt-in WinInetState::enable_loopback_tls(trust_store) / disable_loopback_tls() while preserving strict offline rejection of INTERNET_FLAG_SECURE (0x0080_0000) and external hosts by default (reset() clears the policy).",
+      "Wired HttpSendRequestA/W and InternetOpenUrlA/W through SchannelTlsBridge (initialize_step, encrypt_message, decrypt_record_detailed, build_close_notify) for loopback HTTPS requests, enforcing SNI/SAN and trust-store checks by default and honoring SECURITY_FLAG_IGNORE_* only when explicitly set via InternetSetOptionA/W.",
+      "Implemented HttpQueryInfoA/W (HTTP_QUERY_STATUS_CODE, STATUS_TEXT, VERSION, CONTENT_TYPE, CONTENT_LENGTH, RAW_HEADERS, RAW_HEADERS_CRLF, CUSTOM, FLAG_NUMBER), InternetQueryDataAvailable, and InternetReadFile over received TLS 1.3 HTTP/1.1 responses while preserving offline error behavior when no response is attached.",
+      "Added live loopback 127.0.0.1 TLS 1.3 test (holding lock_global_os_ext_for_test()) covering offline default rejection, empty trust-store rejection (ERROR_INTERNET_INVALID_CA), hostname mismatch rejection (ERROR_INTERNET_SEC_CERT_CN_INVALID), full trusted GET round-trip + headers + chunked read, explicit SECURITY_FLAG_IGNORE_UNKNOWN_CA opt-out, and InternetOpenUrlW."
+    ]
+  },
+  "exports_added_gui_apps_batch7": [
+    "shell32.dll!SHAddToRecentDocs",
+    "shell32.dll!SHParseDisplayName",
+    "shell32.dll!GetCurrentProcessExplicitAppUserModelID",
+    "user32.dll!CopyIcon",
+    "user32.dll!SetSystemCursor",
+    "user32.dll!GetDpiForSystem",
+    "user32.dll!PrintWindow",
+    "gdi32.dll!GdiFlush",
+    "gdi32.dll!CreateDIBitmap",
+    "gdi32.dll!SetEnhMetaFileBits",
+    "gdi32.dll!DeleteEnhMetaFile",
+    "imm32.dll!ImmGetVirtualKey",
+    "cfgmgr32.dll!CM_Get_DevNode_Status",
+    "setupapi.dll!SetupDiOpenDevRegKey",
+    "setupapi.dll!SetupDiGetDeviceInstanceIdW",
+    "setupapi.dll!SetupDiClassGuidsFromNameW"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Unlicense"
+    ],
+    "verified_direct_license_headers": [
+      "storytold/craft-launcher@main/LICENSE-APACHE (Apache-2.0)",
+      "rkiaer/hp12c-emulator-rust@main/LICENSE (MIT)",
+      "EltosianLK/c16an-json-viewer@main/LICENSE (MIT)",
+      "saleheen-dev/TempSweep@main/LICENSE (MIT)",
+      "Rocan2007yt/RustyCalculator@main/LICENSE (MIT)",
+      "storytold/texturecraft@main/LICENSE-APACHE (Apache-2.0)",
+      "candiesdoodle/mdnotepad@main/LICENSE (MIT)",
+      "misutesu-desu/swift-explorer@main/LICENSE (MIT)",
+      "storytold/vectorcraft@main/LICENSE-APACHE (Apache-2.0)",
+      "crmne/tonepush@main/LICENSE (MIT)",
+      "raysan5/rfxgen@master/LICENSE (Zlib)",
+      "ersinkoc/rustcalc@main/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry286"
+  },
+  "live_rendered_gui_apps_count": 76,
+  "live_rendered_gui_apps_prior_count": 66,
+  "new_live_rendered_gui_apps_entry286": [
+    {
+      "name": "artcraft-launcher.exe",
+      "repo": "https://github.com/storytold/craft-launcher",
+      "version": "v0.21.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Desktop application launcher",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "435/435 (unresolved=0, 100.0%)",
+      "pe_file_bytes": 43183496,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "png_bytes": 134197,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 8831,
+        "visual_check": "Crisp light-mode launcher displaying app cards (AniCraft, CADCraft, Craft Anything, DeckCraft, DesignCraft, EffectCraft, FigCraft, FilmCraft) with artwork icons, tabs (All apps, ArtCraft, Community), Installed filter, and Offline status buttons."
+      }
+    },
+    {
+      "name": "HP12C.exe",
+      "repo": "https://github.com/rkiaer/hp12c-emulator-rust",
+      "version": "v0.1.1",
+      "spdx_license": "MIT",
+      "category": "Financial calculator emulator",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "296/296 (unresolved=0, 100.0%)",
+      "pe_file_bytes": 5487616,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 726,
+        "height": 448,
+        "png_bytes": 58761,
+        "nonzero_pixels": 311968,
+        "total_pixels": 325248,
+        "unique_colors": 2531,
+        "visual_check": "Crisp brushed-gold 12C financial calculator with LCD 0.00 display, orange f and blue g shift keys, financial function labels, ENTER key, and dark keypad."
+      }
+    },
+    {
+      "name": "c16an-json-viewer.exe",
+      "repo": "https://github.com/EltosianLK/c16an-json-viewer",
+      "version": "v0.6.0",
+      "spdx_license": "MIT",
+      "category": "Large JSON file viewer",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "362/362 (unresolved=0, 100.0%)",
+      "pe_file_bytes": 17367040,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "png_bytes": 31020,
+        "nonzero_pixels": 875520,
+        "total_pixels": 921600,
+        "unique_colors": 1680,
+        "visual_check": "Crisp light-mode JSON viewer showing orange C16 emblem, title, open-file CTA button, Ctrl+O shortcut hint, and language selector."
+      }
+    },
+    {
+      "name": "tempsweep.exe",
+      "repo": "https://github.com/saleheen-dev/TempSweep",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "category": "Temp and build-cache cleaner",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "359/359 (unresolved=0, 100.0%)",
+      "pe_file_bytes": 10770944,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "png_bytes": 60701,
+        "nonzero_pixels": 728640,
+        "total_pixels": 921600,
+        "unique_colors": 459,
+        "visual_check": "Crisp light-mode cleanup utility listing User Temp, Windows Temp, gradle/npm/pnpm/uv caches, browser caches, crash dumps, Recycle Bin, Next.js, Turborepo, node_modules, and Settings expander."
+      }
+    },
+    {
+      "name": "RustyCalculator-windows-x64.exe",
+      "repo": "https://github.com/Rocan2007yt/RustyCalculator",
+      "version": "v0.2",
+      "spdx_license": "MIT",
+      "category": "Desktop calculator",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "262/262 (unresolved=0, 100.0%)",
+      "pe_file_bytes": 7811072,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 462,
+        "height": 758,
+        "png_bytes": 21209,
+        "nonzero_pixels": 350196,
+        "total_pixels": 350196,
+        "unique_colors": 1255,
+        "visual_check": "Crisp dark-mode calculator with red clear key, purple operator keys, green equals key, 0 display, and top action buttons."
+      }
+    },
+    {
+      "name": "texturecraft.exe",
+      "repo": "https://github.com/storytold/texturecraft",
+      "version": "v0.7.4",
+      "spdx_license": "Apache-2.0",
+      "category": "3D texture painting studio",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "438/438 (unresolved=0, 100.0%; closed user32!CopyIcon and SetSystemCursor)",
+      "pe_file_bytes": 124006264,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "png_bytes": 58197,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 4457,
+        "visual_check": "Crisp dark-mode 3D texture studio with live shaded material sphere previews (Bamboo, Bark, Bone) and full material library grid (Brass through Glass Frosted)."
+      }
+    },
+    {
+      "name": "MdNotePad.exe",
+      "repo": "https://github.com/candiesdoodle/mdnotepad",
+      "version": "v1.0.4",
+      "spdx_license": "MIT",
+      "category": "Tabbed Markdown editor",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "313/313 (unresolved=0, 100.0%; closed shell32!SHAddToRecentDocs)",
+      "pe_file_bytes": 10387968,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1024,
+        "height": 768,
+        "png_bytes": 20886,
+        "nonzero_pixels": 786432,
+        "total_pixels": 786432,
+        "unique_colors": 299,
+        "visual_check": "Crisp tabbed Markdown editor showing Untitled tab, File/Edit/View menus, rich-text toolbar, Edit/Raw/Split/Preview switcher, and status bar (Ln 1, Col 1, 100%, Windows (CRLF), UTF-8)."
+      }
+    },
+    {
+      "name": "SwiftExplorer.exe",
+      "repo": "https://github.com/misutesu-desu/swift-explorer",
+      "version": "v0.10.0",
+      "spdx_license": "MIT",
+      "category": "Tabbed desktop file manager",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "389/389 (unresolved=0, 100.0%; closed shell32!SHParseDisplayName and user32!GetDpiForSystem)",
+      "pe_file_bytes": 10142720,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1060,
+        "height": 640,
+        "png_bytes": 23182,
+        "nonzero_pixels": 678400,
+        "total_pixels": 678400,
+        "unique_colors": 272,
+        "visual_check": "Crisp light-mode tabbed file manager showing Home tab, sidebar (Desktop, Downloads, Documents, This PC, Network), Quick access items, Search Home bar, and Sort/View/Details controls."
+      }
+    },
+    {
+      "name": "vectorcraft.exe",
+      "repo": "https://github.com/storytold/vectorcraft",
+      "version": "v0.26.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Vector art studio (448 MiB PE64)",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "501/501 (unresolved=0, 100.0%; closed 8 gdi32/shell32/cfgmgr32/setupapi exports)",
+      "pe_file_bytes": 470323064,
+      "status": "ALIVE_AT_TIMEOUT(50s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "png_bytes": 69887,
+        "nonzero_pixels": 921563,
+        "total_pixels": 921600,
+        "unique_colors": 985,
+        "visual_check": "Crisp dark-mode vector art studio showing left/right tool rails, document presets (Letter, A4, Web 1920x1080, Phone 390x844, Postcard, Social Square Post, More Settings), Learn cards, Discord CTA, and status bar."
+      }
+    },
+    {
+      "name": "tonepush-gui.exe",
+      "repo": "https://github.com/crmne/tonepush",
+      "version": "v0.13.0",
+      "spdx_license": "MIT",
+      "category": "Audio pedalboard tone editor",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "343/343 (unresolved=0, 100.0%)",
+      "pe_file_bytes": 25674344,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1312,
+        "height": 838,
+        "png_bytes": 106332,
+        "nonzero_pixels": 1099456,
+        "total_pixels": 1099456,
+        "unique_colors": 3983,
+        "visual_check": "Crisp light-mode tone editor showing pedal illustrations, Presets sidebar, Tones/Setlists/Cloud tabs, search bar, TonePush 0.13.0 footer, and crash-report preference dialog."
+      }
+    }
+  ],
+  "other_probed_candidates_entry286": [
+    {
+      "name": "rfxgen.exe",
+      "repo": "https://github.com/raysan5/rfxgen",
+      "version": "5.0",
+      "spdx_license": "Zlib",
+      "linux_import_coverage": "225/225 (unresolved=0)",
+      "note": "Ran 3,168 HLE calls cleanly before SignalFault (0xC0000005)."
+    },
+    {
+      "name": "rustcalc-windows-x86_64.exe",
+      "repo": "https://github.com/ersinkoc/rustcalc",
+      "version": "v0.10.0",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "300/300 (unresolved=0 after user32!PrintWindow, gdi32!GdiFlush, imm32!ImmGetVirtualKey)",
+      "note": "Ran 4,770 HLE calls cleanly, exited with 'Creating DirectX renderer' (requires full D3D11/DirectComposition path on Linux)."
+    }
+  ],
+  "verification": {
+    "windows_gnu_fmt_check": "pass",
+    "windows_gnu_clippy_workspace_all_targets": "pass (CARGO_INCREMENTAL=0, exit 0)",
+    "wsl_linux_clippy_workspace_all_targets": "pass",
+    "wsl_linux_test_tls13_wininet_secur32_winhttp_crypt32": "20 passed, 0 failed (1.30s)",
+    "wsl_linux_test_al_hle_lib_parallel": "763 passed, 0 failed, 1 ignored (3.41s)",
+    "wsl_linux_test_al_hle_fuzz": "8 passed, 0 failed (4.04s)",
+    "wsl_linux_test_al_hle_m1_boot_tracer": "1 passed, 0 failed",
+    "wsl_linux_test_al_runtime_pre_emit_hle_catalog": "1 passed, 0 failed"
+  }
+}
