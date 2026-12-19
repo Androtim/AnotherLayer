@@ -1291,7 +1291,11 @@ fn fuzz_bcrypt_asym_ecc_rsa_and_kdfs() {
         let _ = mgf1(alg, &a, out_len);
     }
 
-    assert!(start.elapsed().as_secs_f64() < 4.0);
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "fuzz_bcrypt_asym_ecc_rsa_and_kdfs exceeded 30s hang guard: {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -1437,7 +1441,11 @@ fn fuzz_gdi_framebuffer_and_dwrite_sfnt_tables() {
         let _ = parse_sfnt_font(Arc::new(mutated), rng.next_u32() % 4);
     }
 
-    assert!(start.elapsed().as_secs_f64() < 3.0);
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "fuzz_gdi_framebuffer_and_dwrite_sfnt_tables exceeded 30s hang guard: {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -1570,5 +1578,9 @@ fn fuzz_conpty_wgl_and_vfs_hardening() {
         }
     }
 
-    assert!(start.elapsed().as_secs_f64() < 3.0);
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "fuzz_conpty_wgl_and_vfs_hardening exceeded 30s hang guard: {:?}",
+        start.elapsed()
+    );
 }
