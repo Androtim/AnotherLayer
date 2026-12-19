@@ -4957,6 +4957,7 @@ float4 PSMain() : SV_TARGET { return tint; }
 
     #[test]
     fn legacy_barrier_batching_uav_preservation_and_read_to_read_elision() {
+        let _gpu_guard = crate::gpu_test_lock();
         let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
             return;
         };
@@ -5094,6 +5095,7 @@ float4 PSMain() : SV_TARGET { return tint; }
 
     #[test]
     fn exclusive_image_qfot_preserves_pixels_across_queues() {
+        let _gpu_guard = crate::gpu_test_lock();
         let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
             return;
         };
@@ -5244,13 +5246,53 @@ float4 PSMain() : SV_TARGET { return tint; }
 
     #[test]
     fn subrect_clear_dsv_and_rtv_preserve_surrounding_pixels() {
+        let _gpu_guard = crate::gpu_test_lock();
         let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
             return;
         };
         let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
 
+        // Self-contained SV_VertexID shader pair with zero descriptor bindings or vertex inputs.
+        // Using the textured/CBV DXIL fixture with empty bindings caused Mesa Lavapipe to index
+        // past an empty VkPipelineLayout descriptor array and SIGSEGV during pipeline creation.
+        let vs_hlsl = r"
+struct VSOut { float4 pos : SV_POSITION; };
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    o.pos = float4(p, 0.5, 1.0);
+    return o;
+}
+";
+        let ps_hlsl = r"
+float4 main(float4 pos : SV_POSITION) : SV_TARGET {
+    return float4(1.0, 0.0, 1.0, 1.0);
+}
+";
+        let vs_dxbc = al_shader::compile_hlsl_to_dxbc(
+            vs_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "e166_subrect_vs.hlsl",
+                entry_point: "main",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("vs dxbc");
+        let ps_dxbc = al_shader::compile_hlsl_to_dxbc(
+            ps_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "e166_subrect_ps.hlsl",
+                entry_point: "main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("ps dxbc");
         let (vs, _) = compile_dxbc_to_spirv(
-            &build_m8_dxil_vertex_dxbc(),
+            &vs_dxbc,
             "e166_subrect_vs",
             WaveTarget::Wave32,
             None,
@@ -5259,7 +5301,7 @@ float4 PSMain() : SV_TARGET { return tint; }
         )
         .expect("vs");
         let (ps, _) = compile_dxbc_to_spirv(
-            &build_m8_dxil_pixel_dxbc(),
+            &ps_dxbc,
             "e166_subrect_ps",
             WaveTarget::Wave32,
             None,
@@ -5525,6 +5567,7 @@ float4 PSMain() : SV_TARGET { return tint; }
 
     #[test]
     fn depth_clamp_enable_preserves_out_of_range_z_fragments() {
+        let _gpu_guard = crate::gpu_test_lock();
         let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
             return;
         };
@@ -5763,5 +5806,516 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             .1[0..4];
         assert_eq!(clipped_px, [0, 0, 0, 255]); // DepthClipEnable=TRUE clips z=2.0
         assert_eq!(clamped_px, [0, 255, 0, 255]); // DepthClipEnable=FALSE clamps z=2.0
+    }
+
+    #[test]
+    fn pso_layout_guard_rejects_undeclared_spirv_bindings() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let (vs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_vertex_dxbc(),
+            "e241_guard_vs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("vs");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_pixel_dxbc(),
+            "e241_guard_ps",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("ps");
+
+        let bad_pso = D3d12ExecGraphicsPsoSpec {
+            id: 7950,
+            vs_spirv: vs.spirv.words,
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: Vec::new(),
+            vs_inputs: Vec::new(),
+            input_elements: Vec::new(),
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 2,
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+        };
+        let err = exec
+            .ensure_graphics_pso_data(&bad_pso)
+            .expect_err("undeclared SPIR-V bindings must be rejected before Vulkan PSO creation");
+        assert!(
+            err.to_string().contains("absent from pipeline layout"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn subrect_clear_edge_cases_d24s8_masks_and_multislice_array() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let vs_hlsl = r"
+struct VSOut { float4 pos : SV_POSITION; };
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    o.pos = float4(p, 0.5, 1.0);
+    return o;
+}
+";
+        let ps_green_hlsl = r"
+float4 main(float4 pos : SV_POSITION) : SV_TARGET {
+    return float4(0.0, 1.0, 0.0, 1.0);
+}
+";
+        let vs_dxbc = al_shader::compile_hlsl_to_dxbc(
+            vs_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "e241_edge_vs.hlsl",
+                entry_point: "main",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("vs dxbc");
+        let ps_dxbc = al_shader::compile_hlsl_to_dxbc(
+            ps_green_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "e241_edge_ps.hlsl",
+                entry_point: "main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("ps dxbc");
+        let (vs, _) = compile_dxbc_to_spirv(
+            &vs_dxbc,
+            "e241_edge_vs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("vs");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &ps_dxbc,
+            "e241_edge_ps",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("ps");
+
+        let keep_equal_stencil = D3d12ExecStencilOpDesc {
+            fail_op: 1,       // KEEP
+            depth_fail_op: 1, // KEEP
+            pass_op: 1,       // KEEP
+            func: 3,          // EQUAL
+        };
+        let stencil_pso = D3d12ExecGraphicsPsoSpec {
+            id: 7960,
+            vs_spirv: vs.spirv.words,
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: Vec::new(),
+            vs_inputs: Vec::new(),
+            input_elements: Vec::new(),
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: true,
+            depth_write: false,
+            depth_func: 2, // LESS (draw z=0.5 passes only where depth > 0.5)
+            depth_bounds_test_enable: false,
+            stencil_enable: true,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0x00,
+            front_stencil: keep_equal_stencil,
+            back_stencil: keep_equal_stencil,
+            sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 45, // D24_UNORM_S8_UINT (auto-promotes to D32_SFLOAT_S8_UINT if needed)
+        };
+
+        let resources = [
+            // Color target for D24S8 depth+stencil mask verification.
+            D3d12ExecResourceSpec {
+                id: 7961,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            // Combined depth+stencil target.
+            D3d12ExecResourceSpec {
+                id: 7962,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 45,
+                    is_depth: true,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            // Depth-only target to verify stencil-only clear is a clean no-op.
+            D3d12ExecResourceSpec {
+                id: 7963,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 40, // D32_FLOAT
+                    is_depth: true,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            // 4-slice Texture2DArray for multi-slice subrect clears.
+            D3d12ExecResourceSpec {
+                id: 7964,
+                kind: D3d12ExecResourceKind::Texture {
+                    dimension: 3, // TEX2D
+                    width: 8,
+                    height: 8,
+                    depth_or_array_size: 4,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7965,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7966,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7967,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let rt = D3d12ExecRenderTarget::mip(7961, 0);
+        let dsv = D3d12ExecRenderTarget::mip(7962, 0);
+        let cmds = vec![
+            // Base full clears: RTV red, D24S8 depth=0.25 stencil=0x33, D32 depth=0.3.
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7961,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [1.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7962,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 3,
+                depth: 0.25,
+                stencil: 0x33,
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7963,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 1,
+                depth: 0.3,
+                stencil: 0,
+                rects: Vec::new(),
+            },
+            // All-clipped / inverted / negative rects must be safe no-ops.
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7961,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.0, 0.0, 1.0, 1.0],
+                rects: vec![[10, 10, 20, 20], [-10, -10, -1, -1], [5, 2, 3, 6]],
+            },
+            // Stencil-only subrect clear on depth-only D32_FLOAT must be a safe no-op.
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7963,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 2,
+                depth: 0.9,
+                stencil: 0x77,
+                rects: vec![[0, 0, 4, 4]],
+            },
+            // Depth-only subrect clear on [0, 0, 4, 4]: depth=0.8, stencil must stay 0x33.
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7962,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 1,
+                depth: 0.8,
+                stencil: 0xFF,
+                rects: vec![[0, 0, 4, 4]],
+            },
+            // Stencil-only subrect clear on [2, 0, 6, 4]: stencil=0xAA, depth must stay 0.8 inside
+            // [2, 0, 4, 4] and 0.25 inside [4, 0, 6, 4].
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7962,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 2,
+                depth: 0.05,
+                stencil: 0xAA,
+                rects: vec![[2, 0, 6, 4]],
+            },
+            // Draw green at z=0.5 requiring depth < 0.5 and stencil == 0x33:
+            // Only [0, 0, 2, 4] should turn green!
+            // - [2, 0, 4, 4]: depth=0.8 passes, stencil=0xAA fails (proves depth-only kept 0x33 and stencil-only changed to 0xAA)
+            // - [4, 0, 6, 4]: stencil=0xAA fails, depth=0.25 fails (proves stencil-only kept depth=0.25)
+            // - [6, 0, 8, 8]: stencil=0x33 passes, depth=0.25 fails (proves outside rect preserved)
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![rt],
+                dsv: Some(dsv),
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 8, 8]]),
+            D3d12ExecCommand::SetTopology(4),
+            D3d12ExecCommand::SetStencilRef(0x33),
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 7960,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            // Combined depth+stencil subrect clear on [4, 4, 8, 8]: depth=0.9, stencil=0x55.
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7962,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 3,
+                depth: 0.9,
+                stencil: 0x55,
+                rects: vec![[4, 4, 8, 8]],
+            },
+            // Draw green again with stencil ref 0x55: only [4, 4, 8, 8] should turn green!
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![rt],
+                dsv: Some(dsv),
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 8, 8]]),
+            D3d12ExecCommand::SetStencilRef(0x55),
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 7960,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            // Extreme i32 bounds clamped safely on full 8x8 target? Test on D32_FLOAT only with depth=0.75.
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 7963,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 1,
+                depth: 0.75,
+                stencil: 0,
+                rects: vec![[i32::MIN, i32::MIN, i32::MAX, i32::MAX]],
+            },
+            // Multi-slice array: full clear all 4 slices to red, then subrect clear slices [1..3) to blue.
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7964,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 4,
+                color: [1.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7964,
+                mip_slice: 0,
+                first_array_slice: 1,
+                array_size: 2,
+                color: [0.0, 0.0, 1.0, 1.0],
+                rects: vec![[2, 2, 6, 6]],
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 7965,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 7961,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 7967,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 7963,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+        ];
+        let mut cmds = cmds;
+        for slice in 0..4u32 {
+            cmds.push(D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 7966,
+                dst_offset: u64::from(slice) * 256 * 8,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 7964,
+                src_mip: 0,
+                src_array_slice: slice,
+            });
+        }
+
+        let res = exec
+            .execute_batch(
+                &resources,
+                &[],
+                &[(7965, 256 * 8), (7966, 256 * 8 * 4), (7967, 256 * 8)],
+                &[stencil_pso],
+                &[],
+                &cmds,
+                None,
+            )
+            .expect("edge-case subrect batch");
+
+        let rtv = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7965)
+            .unwrap()
+            .1;
+        let arr = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7966)
+            .unwrap()
+            .1;
+        let d32 = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7967)
+            .unwrap()
+            .1;
+        let px = |buf: &[u8], base: usize, x: usize, y: usize| -> [u8; 4] {
+            let off = base + y * 256 + x * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+
+        assert_eq!(px(rtv, 0, 1, 1), [0, 255, 0, 255]); // depth-only kept stencil 0x33, updated depth 0.8
+        assert_eq!(px(rtv, 0, 3, 1), [255, 0, 0, 255]); // stencil-only changed stencil to 0xAA
+        assert_eq!(px(rtv, 0, 5, 1), [255, 0, 0, 255]); // outside depth clear stayed red
+        assert_eq!(px(rtv, 0, 7, 1), [255, 0, 0, 255]); // completely outside stayed red
+        assert_eq!(px(rtv, 0, 5, 5), [0, 255, 0, 255]); // depth+stencil subrect updated both
+
+        let d32_val = f32::from_le_bytes([d32[0], d32[1], d32[2], d32[3]]);
+        assert!(
+            (d32_val - 0.75).abs() < 1e-6,
+            "extreme clamped rect should clear to 0.75, got {d32_val}"
+        );
+
+        let stride = 256 * 8;
+        assert_eq!(px(arr, 0, 3, 3), [255, 0, 0, 255]); // slice 0 untouched
+        assert_eq!(px(arr, stride, 3, 3), [0, 0, 255, 255]); // slice 1 center cleared blue
+        assert_eq!(px(arr, stride, 0, 0), [255, 0, 0, 255]); // slice 1 border preserved red
+        assert_eq!(px(arr, stride * 2, 3, 3), [0, 0, 255, 255]); // slice 2 center cleared blue
+        assert_eq!(px(arr, stride * 2, 0, 0), [255, 0, 0, 255]); // slice 2 border preserved red
+        assert_eq!(px(arr, stride * 3, 3, 3), [255, 0, 0, 255]); // slice 3 untouched
     }
 }

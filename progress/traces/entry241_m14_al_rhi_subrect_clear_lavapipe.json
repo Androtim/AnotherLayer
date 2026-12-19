@@ -1,0 +1,78 @@
+{
+  "entry": 241,
+  "milestone": "M14/M15",
+  "title": "al-rhi subrectangle clear Mesa Lavapipe SIGSEGV root-cause fix and Vulkan PSO layout hardening",
+  "branch": "entry241-m14-al-rhi-subrect-clear-lavapipe-hardening",
+  "base_commit": "d7cf028",
+  "reported_by": "@Duty188 (PR #79)",
+  "environment": {
+    "linux_wsl_rustc": "1.100.1 (20ddd0171 2026-11-25)",
+    "windows_rustc": "1.98.1-x86_64-pc-windows-gnu",
+    "mesa_vulkan_drivers": "26.0.8-1ubuntu0.3",
+    "icd": "/usr/share/vulkan/icd.d/lvp_icd.json (libvulkan_lvp.so, Vulkan 1.4.335)",
+    "llvm": "1:21.1.8-6ubuntu1"
+  },
+  "reproduction": {
+    "command": "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1 cargo test -p al-rhi --lib subrect",
+    "signal": "SIGSEGV (signal 11)",
+    "crashing_thread": "al-pso-prewarm-",
+    "crashing_frame_rust": "al_rhi::d3d12_vk_exec::pipelines::compile_graphics_pipeline_raw (crates/al-rhi/src/d3d12_vk_exec/pipelines.rs:441)",
+    "crashing_frame_driver": "libvulkan_lvp.so (+0x...493e): mov (%rax), %ecx with rax=0x7ff817f4f69c (rdi=pipe_layout, rsi=0, rdx=0, rcx=0)"
+  },
+  "root_cause": {
+    "summary": "subrect_clear_dsv_and_rtv_preserve_surrounding_pixels compiled build_m8_dxil_vertex_dxbc() and build_m8_dxil_pixel_dxbc() (which declare and sample descriptor bindings cb0/t0/s0) but constructed D3d12ExecGraphicsPsoSpec with bindings: Vec::new(). This produced an empty VkDescriptorSetLayout (binding_count=0, p_bindings=NULL) passed to vkCreateGraphicsPipelines on the background al-pso-prewarm- thread, causing Mesa Lavapipe to index past layout->set_layouts[0] at binding offset 0xc0 and dereference uninitialized heap memory (0x7ff817f4f69c). When adjacent heap bytes happened to be zero, the test passed intermittently; otherwise it terminated with SIGSEGV.",
+    "contributing_issues": [
+      "D3d12VkExecutor lacked pre-compile validation ensuring every SPIR-V descriptor OpVariable (UniformConstant/Uniform/StorageBuffer with Binding decoration) exists in the compiled Set 0 VkPipelineLayout.",
+      "Four live Vulkan tests in d3d12_vk_exec/mod.rs omitted crate::gpu_test_lock(): legacy_barrier_batching_uav_preservation_and_read_to_read_elision, exclusive_image_qfot_preserves_pixels_across_queues, subrect_clear_dsv_and_rtv_preserve_surrounding_pixels, and depth_clamp_enable_preserves_out_of_range_z_fragments."
+    ]
+  },
+  "fixes": [
+    "Added validate_spirv_declared_bindings in crates/al-rhi/src/d3d12_vk_exec/descriptors.rs and called it in ensure_graphics_pso_data and ensure_compute_pso (crates/al-rhi/src/d3d12_vk_exec/pipelines.rs) before creating Vulkan pipeline layouts or shader modules, returning AlError::invalid_input instead of triggering driver out-of-bounds reads.",
+    "Replaced build_m8_dxil_vertex_dxbc/build_m8_dxil_pixel_dxbc in subrect_clear_dsv_and_rtv_preserve_surrounding_pixels with self-contained SV_VertexID vs_5_0/ps_5_0 HLSL shaders (zero descriptors, zero vertex inputs).",
+    "Added crate::gpu_test_lock() to the four unsynchronized live Vulkan tests in crates/al-rhi/src/d3d12_vk_exec/mod.rs.",
+    "Added regression tests pso_layout_guard_rejects_undeclared_spirv_bindings and subrect_clear_edge_cases_d24s8_masks_and_multislice_array covering undeclared SPIR-V binding rejection, all-clipped/negative/inverted/extreme-i32-clamped clear rects, stencil-only no-op on D32_FLOAT, depth-only/stencil-only/depth+stencil subrect clears on D24_UNORM_S8_UINT (verified via GPU stencil+depth test draws), and multi-slice Texture2DArray subrect clears."
+  ],
+  "subrect_clear_audit": {
+    "build_vk_clear_rects": "Verified safe clamping for negative, inverted, empty, all-clipped, and i32::MIN/i32::MAX rects with no overflow or zero-extent vkCmdClearAttachments calls.",
+    "clear_rtv_3d": "Verified memory.rs sets VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT on non-sparse non-depth 3D images; full clears pass base_array_layer=0 and layer_count=1.",
+    "clear_dsv_masks": "Verified depth-only (flag 1), stencil-only (flag 2), depth+stencil (flag 3 / 0), and stencil-only on depth-only formats (aspect_mask==0 early return). Dynamic rendering attachment structs stay alive across cmd_begin_rendering/cmd_clear_attachments/cmd_end_rendering.",
+    "barriers_and_transitions": "Verified pending full-clear flushing before subrect clears, TRANSFER_DST_OPTIMAL to COLOR/DEPTH_STENCIL_ATTACHMENT_OPTIMAL layout transitions, post-clear write stage/access tracking, and readback transition to TRANSFER_SRC_OPTIMAL."
+  },
+  "verification": {
+    "wsl_lavapipe_serial": {
+      "command": "cargo test -p al-rhi -- --test-threads=1",
+      "unit_tests_passed": 278,
+      "al_gpu_probe_passed": 18,
+      "d3d12_vk_bindless_sync_stress_passed": 3,
+      "frame_arena_zero_alloc_passed": 1,
+      "rhi_cpu_fuzz_hardening_passed": 4,
+      "sm66_dxil_bindless_wave_gpu_passed": 3,
+      "total_passed": 307,
+      "sigsegv_count": 0
+    },
+    "wsl_lavapipe_subrect_loop": {
+      "parallel_runs": 10,
+      "serial_runs": 10,
+      "tests_per_run": 3,
+      "passed_runs": 20,
+      "sigsegv_count": 0
+    },
+    "wsl_lavapipe_parallel": {
+      "command": "cargo test -p al-rhi --quiet",
+      "total_passed": 307,
+      "sigsegv_count": 0
+    },
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (0 warnings on rustc 1.100.1)",
+    "windows_fmt_check": "PASS",
+    "windows_al_rhi_lib": {
+      "passed": 243,
+      "failed": 0,
+      "duration_s": 41.55
+    },
+    "windows_clippy_all_targets_deny_warnings": "PASS (0 warnings on rustc 1.98.1, CLIPPY_EXIT=0)",
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS",
+    "cargo_lock_external_crates": 0
+  }
+}

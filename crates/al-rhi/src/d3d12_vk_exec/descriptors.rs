@@ -229,6 +229,70 @@ pub(super) fn extract_storage_image_kinds_into(
     }
 }
 
+/// Validates that every descriptor `OpVariable` (`UniformConstant`, `Uniform`, `StorageBuffer`)
+/// with a `Binding` decoration in `spirv` is declared in Set 0 of `declared_bindings`.
+/// Returning `InvalidInput` here prevents Vulkan drivers (including Mesa Lavapipe) from reading
+/// past `VkPipelineLayout` descriptor arrays during pipeline compilation.
+pub(super) fn validate_spirv_declared_bindings(
+    stage: &str,
+    pso_id: u64,
+    spirv: &[u32],
+    declared_bindings: &[D3d12ExecShaderBindingSpec],
+) -> Result<(), AlError> {
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return Ok(());
+    }
+    let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dsets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut descriptor_vars: Vec<u32> = Vec::new();
+    let mut idx = 5usize;
+    while idx < spirv.len() {
+        let word0 = spirv[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || idx + wc > spirv.len() {
+            break;
+        }
+        match op {
+            71 if wc >= 4 => {
+                // OpDecorate
+                let target = spirv[idx + 1];
+                let dec = spirv[idx + 2];
+                if dec == 33 {
+                    bindings.insert(target, spirv[idx + 3]);
+                } else if dec == 34 {
+                    dsets.insert(target, spirv[idx + 3]);
+                }
+            }
+            59 if wc >= 4 => {
+                // OpVariable: result_ty, result_id, storage_class
+                let storage_class = spirv[idx + 3];
+                if matches!(storage_class, 0 | 2 | 12) {
+                    descriptor_vars.push(spirv[idx + 2]);
+                }
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+    for var_id in descriptor_vars {
+        let Some(&binding) = bindings.get(&var_id) else {
+            continue;
+        };
+        let set = dsets.get(&var_id).copied().unwrap_or(0);
+        let declared = set == 0 && declared_bindings.iter().any(|b| b.spirv_binding == binding);
+        if !declared {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "PSO {pso_id} {stage} shader declares descriptor (set={set}, binding={binding}) absent from pipeline layout"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Returns the typed Vulkan `VkFormat` compatible with `expected_kind` when binding a typeless
 /// mutable image as a storage UAV view, or `None` when the base image format already matches.
 pub(super) fn storage_image_vk_format_override(

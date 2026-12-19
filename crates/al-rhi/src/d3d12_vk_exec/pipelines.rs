@@ -2,7 +2,8 @@
 //! and Vulkan `VkPipelineCache` integration.
 
 use super::descriptors::{
-    extract_storage_image_kinds_into, CompiledPsoSetLayout, StorageImageScalarKind,
+    extract_storage_image_kinds_into, validate_spirv_declared_bindings, CompiledPsoSetLayout,
+    StorageImageScalarKind,
 };
 use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk, d3d12_cmp_to_vk, d3d12_stencil_op_to_vk,
@@ -560,6 +561,7 @@ impl D3d12VkExecutor {
         if self.cmp_pipelines.contains_key(&spec.id) {
             return Ok(());
         }
+        validate_spirv_declared_bindings("cs", spec.id, &spec.cs_spirv, &spec.bindings)?;
         let mut layout =
             self.build_layout_for_bindings(&spec.bindings, VK_SHADER_STAGE_COMPUTE_BIT)?;
         let mut storage_kinds = BTreeMap::new();
@@ -658,6 +660,20 @@ impl D3d12VkExecutor {
     ) -> Result<(), AlError> {
         if self.gfx_pso_data.contains_key(&spec.id) {
             return Ok(());
+        }
+        if let Some(ms_words) = &spec.ms_spirv {
+            validate_spirv_declared_bindings("ms", spec.id, ms_words, &spec.bindings)?;
+        } else {
+            validate_spirv_declared_bindings("vs", spec.id, &spec.vs_spirv, &spec.bindings)?;
+        }
+        if let Some(as_words) = &spec.as_spirv {
+            validate_spirv_declared_bindings("as", spec.id, as_words, &spec.bindings)?;
+        }
+        if let Some(gs_words) = &spec.gs_spirv {
+            validate_spirv_declared_bindings("gs", spec.id, gs_words, &spec.bindings)?;
+        }
+        if let Some(ps_words) = &spec.ps_spirv {
+            validate_spirv_declared_bindings("ps", spec.id, ps_words, &spec.bindings)?;
         }
         let is_mesh = spec.ms_spirv.is_some();
         let stage_flags = if is_mesh {
