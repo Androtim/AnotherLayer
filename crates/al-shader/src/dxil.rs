@@ -3579,9 +3579,10 @@ struct ResolvedDxilResourceSlots {
     tex_array_non_uniform: BTreeSet<(u32, u32)>,
     accel_slots: BTreeSet<(u32, u32)>,
     samp_slots: BTreeSet<(u32, u32)>,
-    srv_buf_slots: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (stride_bytes, shape)
-    uav_buf_slots: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (stride_bytes, shape)
-    uav_img_slots: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (shape, elem_type)
+    // A buffer inferred from a call without dx.resources has no declared shape.
+    srv_buf_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>, // (space, reg) -> (stride_bytes, shape)
+    uav_buf_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>, // (space, reg) -> (stride_bytes, shape)
+    uav_img_slots: BTreeMap<(u32, u32), (u32, u32)>,         // (space, reg) -> (shape, elem_type)
     uav_counter_slots: BTreeSet<(u32, u32)>,
 }
 
@@ -3645,7 +3646,7 @@ fn resolve_dxil_resource_slots_scoped(
                 } else if matches!(res.shape, 10..=12) {
                     slots
                         .srv_buf_slots
-                        .insert(key, (res.stride_bytes, res.shape));
+                        .insert(key, (res.stride_bytes, Some(res.shape)));
                 } else if res.range_size > 1 {
                     slots
                         .tex_array_slots
@@ -3664,7 +3665,7 @@ fn resolve_dxil_resource_slots_scoped(
                 } else {
                     slots
                         .uav_buf_slots
-                        .insert(key, (res.stride_bytes, res.shape));
+                        .insert(key, (res.stride_bytes, Some(res.shape)));
                 }
             }
         }
@@ -3733,7 +3734,7 @@ fn resolve_dxil_resource_slots_scoped(
                     {
                         slots
                             .srv_buf_slots
-                            .insert(key, (res.stride_bytes, res.shape));
+                            .insert(key, (res.stride_bytes, Some(res.shape)));
                     }
                     match class {
                         DxilResClass::Srv
@@ -3754,7 +3755,7 @@ fn resolve_dxil_resource_slots_scoped(
                             // when this handle selects a non-base register in the range.
                             let layout = resource
                                 .filter(|r| matches!(r.shape, 10..=12))
-                                .map_or((4, 11), |r| (r.stride_bytes, r.shape));
+                                .map_or((4, None), |r| (r.stride_bytes, Some(r.shape)));
                             slots.uav_buf_slots.entry(key).or_insert(layout);
                         }
                         DxilResClass::Cbv
@@ -3820,7 +3821,7 @@ fn resolve_dxil_resource_slots_scoped(
                 {
                     let key = (space, reg);
                     slots.tex_slots.remove(&key);
-                    slots.srv_buf_slots.entry(key).or_insert((4, 11));
+                    slots.srv_buf_slots.entry(key).or_insert((4, None));
                 }
             }
         }
@@ -4735,8 +4736,8 @@ struct DxilSpirvCtx<'a> {
     accel_vars: BTreeMap<(u32, u32), u32>,
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
     sampler_vars: BTreeMap<(u32, u32), u32>,
-    srv_buf_vars: BTreeMap<(u32, u32), (u32, u32, u32)>,
-    uav_buf_vars: BTreeMap<(u32, u32), (u32, u32, u32)>,
+    srv_buf_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
+    uav_buf_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
     uav_counter_vars: BTreeMap<(u32, u32), u32>,
     bindless_tex_var: Option<u32>,
     bindless_buf_var: Option<u32>,
@@ -8574,6 +8575,18 @@ impl<'a> DxilSpirvCtx<'a> {
         }
     }
 
+    // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferload
+    // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferstore
+    // Both opcode families take byte addresses for RawBuffer. Without a declaration,
+    // keep the opcode fallback because BufferLoad/Store can also index typed elements.
+    fn buffer_uses_byte_address(shape: Option<u32>, opcode: u32) -> bool {
+        match shape {
+            Some(11) => true,
+            Some(10 | 12) => false,
+            _ => matches!(opcode, DXOP_RAW_BUFFER_LOAD | DXOP_RAW_BUFFER_STORE),
+        }
+    }
+
     fn buffer_base_word_idx(&mut self, is_raw: bool, stride_words: u32, idx: u32, off: u32) -> u32 {
         let c2 = self.const_u32(2);
         if is_raw {
@@ -9913,6 +9926,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.srv_buf_vars.get(&(space, reg)).copied()
                         };
                         if let Some((buf_var, stride_words, shape)) = info {
+                            let shape = shape.unwrap_or(11);
                             let word_cnt = self.spv.alloc();
                             SpvEmitter::inst(
                                 &mut self.spv.body,
@@ -10049,6 +10063,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                 func_values,
                                 Some(self.t_u32),
                             );
+                            let shape = shape.unwrap_or(11);
                             let word_idx = if shape == 10 {
                                 c0_u
                             } else {
@@ -10313,7 +10328,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             struct_stride_bytes,
                             ..
                         }) => self.bindless_buf_var.map(|bv| {
-                            let is_raw = struct_stride_bytes == 0;
+                            let is_raw = struct_stride_bytes == 0 && opcode == DXOP_RAW_BUFFER_LOAD;
                             let sw = (struct_stride_bytes / 4).max(1);
                             (bv, sw, is_raw, Some((index_val_id, non_uniform)))
                         }),
@@ -10323,7 +10338,9 @@ impl<'a> DxilSpirvCtx<'a> {
                             } else {
                                 self.srv_buf_vars.get(&(space, reg)).copied()
                             };
-                            info.map(|(v, sw, shape)| (v, sw, shape != 12, None))
+                            info.map(|(v, sw, shape)| {
+                                (v, sw, Self::buffer_uses_byte_address(shape, opcode), None)
+                            })
                         }
                         _ => None,
                     };
@@ -10338,12 +10355,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     if let Some((buf_var, stride_words, is_raw, bindless_idx)) = target {
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
-                        let base_word = self.buffer_base_word_idx(
-                            is_raw && opcode == DXOP_RAW_BUFFER_LOAD,
-                            stride_words,
-                            idx,
-                            off,
-                        );
+                        let base_word = self.buffer_base_word_idx(is_raw, stride_words, idx, off);
                         let heap_idx = bindless_idx.map(|(id, nu)| {
                             (
                                 self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
@@ -10420,7 +10432,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         struct_stride_bytes,
                         ..
                     }) => self.bindless_buf_var.map(|bv| {
-                        let is_raw = struct_stride_bytes == 0;
+                        let is_raw = struct_stride_bytes == 0 && opcode == DXOP_RAW_BUFFER_STORE;
                         let sw = (struct_stride_bytes / 4).max(1);
                         (bv, sw, is_raw, Some((index_val_id, non_uniform)))
                     }),
@@ -10428,7 +10440,9 @@ impl<'a> DxilSpirvCtx<'a> {
                         .uav_buf_vars
                         .get(&(space, reg))
                         .copied()
-                        .map(|(v, sw, shape)| (v, sw, shape != 12, None)),
+                        .map(|(v, sw, shape)| {
+                            (v, sw, Self::buffer_uses_byte_address(shape, opcode), None)
+                        }),
                     _ => None,
                 };
                 if let Some((buf_var, stride_words, is_raw, bindless_idx)) = target {
@@ -10448,12 +10462,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .unwrap_or(0xF);
                     let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                     let c0 = self.const_u32(0);
-                    let base_word = self.buffer_base_word_idx(
-                        is_raw && opcode == DXOP_RAW_BUFFER_STORE,
-                        stride_words,
-                        idx,
-                        off,
-                    );
+                    let base_word = self.buffer_base_word_idx(is_raw, stride_words, idx, off);
                     let heap_idx = bindless_idx.map(|(id, nu)| {
                         (
                             self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
@@ -13077,7 +13086,12 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
     w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(cur, cb_ret), 0]);
     let mul_k = cur;
     cur += 1;
-    // 35: srv_ret = bufferLoad(68, h_srv, tid, 0)
+    // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferload
+    // 35: Both raw buffers address one 32-bit value per thread in bytes.
+    w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, tid), rel(cur, 10), 2]); // tid * 4
+    let byte_offset = cur;
+    cur += 1;
+    // 36: srv_ret = bufferLoad(68, h_srv, byte_offset, 0)
     w.write_unabbrev(
         4,
         FUNC_CODE_INST_CALL,
@@ -13087,24 +13101,24 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
             rel(cur, 5),
             rel(cur, 16),
             rel(cur, h_srv),
-            rel(cur, tid),
+            rel(cur, byte_offset),
             rel(cur, 8),
         ],
     );
     let srv_ret = cur;
     cur += 1;
-    // 36: in_val = extractvalue srv_ret, 0
+    // 37: in_val = extractvalue srv_ret, 0
     w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(cur, srv_ret), 0]);
     let in_val = cur;
     cur += 1;
-    // 37: cond = icmp eq(32) gid, 0
+    // 38: cond = icmp eq(32) gid, 0
     w.write_unabbrev(4, FUNC_CODE_INST_CMP2, &[rel(cur, gid), rel(cur, 8), 32]);
     let cond = cur;
     cur += 1;
     // cond_br bb1, bb2, cond
     w.write_unabbrev(4, FUNC_CODE_INST_BR, &[1, 2, rel(cur, cond)]);
 
-    // BB 1: 38: v1 = in_val * mul_k + 1.0
+    // BB 1: 39: v1 = in_val * mul_k + 1.0
     w.write_unabbrev(
         4,
         FUNC_CODE_INST_BINOP,
@@ -13117,7 +13131,7 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
     cur += 1;
     w.write_unabbrev(4, FUNC_CODE_INST_BR, &[3]);
 
-    // BB 2: 40: v2 = in_val + 2.0
+    // BB 2: 41: v2 = in_val + 2.0
     w.write_unabbrev(
         4,
         FUNC_CODE_INST_BINOP,
@@ -13127,7 +13141,7 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
     cur += 1;
     w.write_unabbrev(4, FUNC_CODE_INST_BR, &[3]);
 
-    // BB 3: 41: phi float [t_res, 1], [f_res, 2] -> barrier -> bufferStore(u0, tid, 0, phi, 0, 0, 0, mask=1)
+    // BB 3: 42: phi float [t_res, 1], [f_res, 2] -> barrier -> bufferStore(u0, byte_offset, 0, phi, 0, 0, 0, mask=1)
     let phi_delta_t = encode_signed_vbr((cur - t_res) as i64);
     let phi_delta_f = encode_signed_vbr((cur - f_res) as i64);
     w.write_unabbrev(4, FUNC_CODE_INST_PHI, &[1, phi_delta_t, 1, phi_delta_f, 2]);
@@ -13147,7 +13161,7 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
             rel(cur, 6),
             rel(cur, 17),
             rel(cur, h_uav),
-            rel(cur, tid),
+            rel(cur, byte_offset),
             rel(cur, 8),
             rel(cur, merged),
             rel(cur, merged),
@@ -13170,7 +13184,7 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
     w.write_unabbrev(4, METADATA_VALUE, &[2, 9]); // md 6: i32 1
     w.write_unabbrev(4, METADATA_VALUE, &[2, 10]); // md 7: i32 4
     w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // md 8: i32 8
-    w.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // md 9: i32 11 (StructuredBuffer)
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // md 9: i32 11 (RawBuffer)
                                                    // md 10: numthreads tag (4) + md 11: !{8, 1, 1}
     w.write_unabbrev(4, METADATA_NODE, &[9, 7, 7]); // md 10: !{8, 1, 1}
     w.write_unabbrev(4, METADATA_NODE, &[8, 11]); // md 11: props [4, !{8,1,1}]
@@ -13727,7 +13741,20 @@ mod tests {
             None,
         )
         .expect("cold DXIL compile");
-        assert!(!art_cold.expect("cold artifact").cache_hit);
+        let cold_artifact = art_cold.expect("cold artifact");
+        assert!(!cold_artifact.cache_hit);
+        // The same DXIL bytes used to select a module with word-indexed raw accesses.
+        let (_, old_key) =
+            LocalShaderCache::compute_bytes_key(&crate::cache::ShaderCacheBytesKeyInput {
+                source_tag: "DXBC-DXIL-V12",
+                source_bytes: &cs_dxbc,
+                wave_target: WaveTarget::Wave32,
+                compiler_version: "al-shader-0.1.0-m14.210",
+                device_vendor_id: 0x10DE,
+                device_id: 0x2803,
+                driver_version: 1,
+            });
+        assert_ne!(cold_artifact.key_hex, old_key);
 
         let (warm, art_warm) = compile_dxbc_to_spirv(
             &cs_dxbc,
@@ -16823,12 +16850,12 @@ mod tests {
         w.finish()
     }
 
-    // Follow every loaded SSBO pointer, evaluating its actual word offset.
-    fn buffer_load_words(words: &[u32], variant: &str) -> Vec<(u32, u32)> {
+    // Follow every SSBO pointer used by the requested instruction, evaluating its actual word offset.
+    fn buffer_access_words(words: &[u32], variant: &str, access: u16) -> Vec<(u32, u32)> {
         let mut bindings = BTreeMap::new();
         let mut values = BTreeMap::<u32, u32>::new();
         let mut addresses = BTreeMap::new();
-        let mut loads = Vec::new();
+        let mut accesses = Vec::new();
         for (op, a) in decode_spv_insts(words) {
             let operand = |instruction: &str, id: u32| {
                 *values.get(&id).unwrap_or_else(|| {
@@ -16866,12 +16893,10 @@ mod tests {
                     addresses.insert(a[1], (binding, operand("OpAccessChain", a[4])));
                     continue;
                 }
-                OP_LOAD => {
-                    loads.push(*addresses.get(&a[2]).unwrap_or_else(|| {
-                        panic!(
-                            "{variant}, OpLoad %{} missing OpAccessChain %{}",
-                            a[1], a[2]
-                        )
+                OP_LOAD | OP_STORE if op == access => {
+                    let ptr = if op == OP_LOAD { a[2] } else { a[0] };
+                    accesses.push(*addresses.get(&ptr).unwrap_or_else(|| {
+                        panic!("{variant}, memory operation {op} missing OpAccessChain %{ptr}")
                     }));
                     continue;
                 }
@@ -16879,7 +16904,125 @@ mod tests {
             };
             values.insert(a[1], value);
         }
-        loads
+        accesses
+    }
+
+    #[test]
+    fn dxil_buffer_load_and_store_word_addresses_follow_resource_shape() {
+        // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferload
+        // shape, stride in bytes, c0, c1, expected first word, use RawBuffer opcodes
+        for (shape, stride, index, offset, word, raw_ops) in [
+            (Some(11), 4, 0, 0, 0, false),
+            (Some(11), 4, 4, 0, 1, false),
+            (Some(11), 4, 12, 0, 3, false),
+            (Some(11), 4, 12, 0, 3, true),
+            (Some(10), 4, 7, 0, 7, false),
+            (Some(12), 4, 4, 0, 4, false),
+            (Some(12), 16, 2, 4, 9, false),
+            (Some(12), 16, 2, 4, 9, true),
+            (None, 4, 4, 0, 4, false),
+            (None, 4, 4, 0, 1, true),
+        ] {
+            let mut module = parse_dxil_module(
+                &structured_array_bitcode(false),
+                Some((ShaderStage::Compute, 6, 6)),
+                &[],
+                &[],
+            )
+            .unwrap();
+            let template = module.resources.remove(0);
+            if let Some(shape) = shape {
+                for class in [DxilResClass::Srv, DxilResClass::Uav] {
+                    module.resources.push(DxilResDesc {
+                        class,
+                        reg: 0,
+                        range_size: 1,
+                        shape,
+                        stride_bytes: stride,
+                        ..template.clone()
+                    });
+                }
+            }
+            let f = module.entry_function.as_mut().unwrap();
+            let (load, store) = if raw_ops {
+                (DXOP_RAW_BUFFER_LOAD, DXOP_RAW_BUFFER_STORE)
+            } else {
+                (DXOP_BUFFER_LOAD, DXOP_BUFFER_STORE)
+            };
+            // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferstore
+            let mask = if shape == Some(11) { 3 } else { 1 };
+            let mut constant = |v: u32| {
+                let id = f.values.len();
+                f.values.push(LlvmValue {
+                    ty: 1,
+                    name: None,
+                    kind: LlvmValueKind::Constant {
+                        ty: 1,
+                        val: LlvmConstant::Int(v.into()),
+                    },
+                });
+                id
+            };
+            let [zero, one, four, create] = [0, 1, 4, DXOP_CREATE_HANDLE].map(&mut constant);
+            let [ld, st, c0, c1, write_mask] = [load, store, index, offset, mask].map(constant);
+            let srv = f.values.len();
+            let uav = srv + 1;
+            let call = |res_id, ret_ty, name: &str, args: &[usize]| IrInstruction::Call {
+                res_id,
+                ret_ty,
+                callee_id: 0,
+                callee_name: format!("dx.op.{name}"),
+                args: args.to_vec(),
+            };
+            let mut read = vec![ld, srv, c0, c1];
+            let mut write = vec![st, uav, c0, c1, one, four, zero, zero, write_mask];
+            let (read_name, write_name) = if raw_ops {
+                read.extend([one, four]);
+                write.push(four);
+                ("rawBufferLoad.i32", "rawBufferStore.i32")
+            } else {
+                ("bufferLoad.i32", "bufferStore.i32")
+            };
+            let handle = |id, class| {
+                call(
+                    Some(id),
+                    5,
+                    "createHandle",
+                    &[create, class, zero, zero, zero],
+                )
+            };
+            let mut read_uav = read.clone();
+            read_uav[1] = uav;
+            f.blocks = vec![vec![
+                handle(srv, zero),
+                handle(uav, one),
+                call(Some(uav + 1), 8, read_name, &read),
+                call(Some(uav + 2), 8, read_name, &read_uav),
+                call(None, 0, write_name, &write),
+                IrInstruction::Ret { val: None },
+            ]];
+            let mut ctx = DxilSpirvCtx::new(&module);
+            ctx.lower_function(module.entry_function.as_ref().unwrap())
+                .unwrap();
+            let words = ctx.spv.finish();
+            validate_spirv(&words).unwrap();
+            let variant = format!("shape={shape:?}, c0={index}, c1={offset}, op={load}/{store}");
+            let loads = buffer_access_words(&words, &variant, OP_LOAD);
+            let stores = buffer_access_words(&words, &variant, OP_STORE);
+            let read_words = word..word + if raw_ops { 1 } else { 4 };
+            let expected_loads = [16, 64]
+                .into_iter()
+                .flat_map(|binding| read_words.clone().map(move |w| (binding, w)))
+                .collect::<Vec<_>>();
+            let expected_stores = (word..word + mask.count_ones())
+                .map(|w| (64, w))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                (loads, stores),
+                (expected_loads, expected_stores),
+                "{variant}"
+            );
+        }
     }
 
     #[test]
@@ -16912,7 +17055,7 @@ mod tests {
             let words = &compiled.spirv.words;
             let variant = format!("annotate={annotate}");
             assert_eq!(
-                buffer_load_words(words, &variant),
+                buffer_access_words(words, &variant, OP_LOAD),
                 [(18, 5), (19, 5)],
                 "{variant}, OpLoad binding and word"
             );
@@ -17043,8 +17186,8 @@ mod tests {
             .unwrap();
             assert!(slots.tex_slots.is_empty());
             assert_eq!(slots.srv_buf_slots.len(), if base == reg { 2 } else { 4 });
-            assert_eq!(slots.srv_buf_slots[&(0, reg)], (stride, 12));
-            assert_eq!(slots.srv_buf_slots[&(1, reg)], (4, 11));
+            assert_eq!(slots.srv_buf_slots[&(0, reg)], (stride, Some(12)));
+            assert_eq!(slots.srv_buf_slots[&(1, reg)], (4, Some(11)));
 
             let reflected = collect_dxil_bindings(&module).unwrap();
             let binding = |space| {
@@ -17061,7 +17204,7 @@ mod tests {
             let words = ctx.spv.finish();
             validate_spirv(&words).unwrap();
             assert_eq!(
-                buffer_load_words(&words, &format!("legacy t{reg}, stride={stride}")),
+                buffer_access_words(&words, &format!("legacy t{reg}, stride={stride}"), OP_LOAD),
                 [(binding(0), stride / 4), (binding(1), 1)]
             );
         }
