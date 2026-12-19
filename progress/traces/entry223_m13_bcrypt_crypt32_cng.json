@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "entry": 223,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "bcrypt.dll + bcryptprimitives.dll + crypt32.dll",
+  "summary": "Added pure-Rust std-only CNG and CryptoAPI backend in crates/al-hle/src/bcrypt_crypt32.rs and wired it into win64_os_ext::{bcrypt, crypt32_ext, godot_batch2, mod} and al-runtime Win64 IAT dispatch on both Windows and Linux. Completed RFC 1321 MD5, HMAC-MD5, PBKDF2-HMAC-MD5, NIST SP 800-38A AES-128/192/256 CFB-8/CFB-128 (MessageBlockLength property), BCryptDuplicateHash, BCryptHash, BCryptExportKey/BCryptImportKey (KeyDataBlob), bcryptprimitives.dll!ProcessPrng, sandboxed AES-256-GCM DPAPI CryptProtectData/CryptUnprotectData with LocalAlloc/LocalFree hooks, CryptHashPublicKeyInfo, HEXADDR/HEXASCIIADDR decoding, and DER/ASN.1 X.509 certificate context/store enumeration and Subject/Issuer name parsing with zero external crates and zero host credential or certificate store access.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/bcrypt_crypt32.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/lib.rs",
+    "crates/al-hle/src/win64_os_ext/bcrypt.rs",
+    "crates/al-hle/src/win64_os_ext/crypt32_ext.rs",
+    "crates/al-hle/src/win64_os_ext/godot_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-runtime/src/export_forwarder.rs"
+  ],
+  "exports": {
+    "bcrypt_dll": 18,
+    "bcryptprimitives_dll": 1,
+    "crypt32_dll_core_implemented": 28,
+    "crypt32_dll_stubbed": 1
+  },
+  "standards_verified": [
+    "FIPS 180-4 SHA-1, SHA-256, SHA-384, SHA-512",
+    "RFC 1321 MD5",
+    "RFC 2104 / RFC 2202 HMAC-MD5, HMAC-SHA1",
+    "RFC 4231 HMAC-SHA256, HMAC-SHA384, HMAC-SHA512",
+    "RFC 6070 PBKDF2-HMAC-SHA1 and RFC 7914 PBKDF2-HMAC-SHA256",
+    "FIPS 197 AES-128, AES-192, AES-256 ECB",
+    "NIST SP 800-38A AES-128/192/256 CBC (with PKCS#7 padding) and AES-128/256 CFB-8/CFB-128",
+    "NIST SP 800-38D AES-128-GCM and AES-256-GCM (empty plaintext, AAD-only, multi-block, constant-time tag tamper rejection returning 0xC000A002)",
+    "Win32 CNG KeyDataBlob export/import, BCryptDuplicateHash, BCryptHash, bcryptprimitives.dll!ProcessPrng",
+    "Win32 CryptoAPI CryptBinaryToStringA/W and CryptStringToBinaryA/W (Base64, NOCRLF, NOCR, PEM headers, HEX, HEXRAW, HEXASCII, HEXADDR, HEXASCIIADDR)",
+    "Sandboxed DPAPI CryptProtectData/CryptUnprotectData round-trip, description recovery, wrong-entropy rejection, and tamper rejection",
+    "Win32 CryptoAPI CryptHashPublicKeyInfo and in-memory X.509 DER CertCreateCertificateContext/CertAddEncodedCertificateToStore/CertEnumCertificatesInStore/CertGetNameStringA/W"
+  ]
+}

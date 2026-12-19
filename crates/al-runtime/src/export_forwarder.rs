@@ -1290,6 +1290,8 @@ mod tests {
             "d3dcompiler_43.dll",
             "version.dll",
             "bcrypt.dll",
+            "bcryptprimitives.dll",
+            "crypt32.dll",
         ] {
             hle.synthetic_dlls.insert(dll.to_owned());
         }
@@ -1306,7 +1308,16 @@ mod tests {
             ("version.dll", "VerQueryValueW"),
             ("bcrypt.dll", "BCryptOpenAlgorithmProvider"),
             ("bcrypt.dll", "BCryptHashData"),
+            ("bcrypt.dll", "BCryptDuplicateHash"),
+            ("bcrypt.dll", "BCryptHash"),
+            ("bcrypt.dll", "BCryptExportKey"),
+            ("bcrypt.dll", "BCryptImportKey"),
             ("bcrypt.dll", "BCryptCloseAlgorithmProvider"),
+            ("bcryptprimitives.dll", "ProcessPrng"),
+            ("crypt32.dll", "CryptProtectData"),
+            ("crypt32.dll", "CryptUnprotectData"),
+            ("crypt32.dll", "CryptHashPublicKeyInfo"),
+            ("crypt32.dll", "CertEnumCertificatesInStore"),
         ];
 
         for (dll, sym) in cases {

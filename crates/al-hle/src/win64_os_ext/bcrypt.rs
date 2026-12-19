@@ -11,6 +11,10 @@ use super::{
     NTSTATUS_INVALID_PARAMETER, NTSTATUS_NOT_FOUND, NTSTATUS_NOT_IMPLEMENTED,
     NTSTATUS_NOT_SUPPORTED, NTSTATUS_SUCCESS, NTSTATUS_UNSUCCESSFUL,
 };
+use crate::bcrypt_crypt32::{
+    aes_cfb_decrypt, aes_cfb_encrypt, decode_key_data_blob, encode_key_data_blob, HmacMd5, Md5,
+    MD5_DIGEST_LEN,
+};
 use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
 };
@@ -26,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const BCRYPT_DLL: &str = "bcrypt.dll";
+const BCRYPTPRIMITIVES_DLL: &str = "bcryptprimitives.dll";
 
 /// Flag for `BCryptOpenAlgorithmProvider` to open an HMAC-capable hash provider.
 pub const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x0000_0008;
@@ -77,6 +82,7 @@ pub enum AesChainingMode {
     Cbc,
     Gcm,
     Ecb,
+    Cfb,
 }
 
 impl AesChainingMode {
@@ -88,6 +94,8 @@ impl AesChainingMode {
             Some(Self::Gcm)
         } else if trimmed.eq_ignore_ascii_case("ChainingModeECB") {
             Some(Self::Ecb)
+        } else if trimmed.eq_ignore_ascii_case("ChainingModeCFB") {
+            Some(Self::Cfb)
         } else {
             None
         }
@@ -99,6 +107,7 @@ impl AesChainingMode {
             Self::Cbc => "ChainingModeCBC",
             Self::Gcm => "ChainingModeGCM",
             Self::Ecb => "ChainingModeECB",
+            Self::Cfb => "ChainingModeCFB",
         }
     }
 }
@@ -110,6 +119,7 @@ pub enum BcryptAlgKind {
     Sha384,
     Sha512,
     Sha1,
+    Md5,
     Rng,
     Aes,
 }
@@ -122,6 +132,7 @@ impl BcryptAlgKind {
             "SHA384" => Some(Self::Sha384),
             "SHA512" => Some(Self::Sha512),
             "SHA1" => Some(Self::Sha1),
+            "MD5" => Some(Self::Md5),
             "RNG" => Some(Self::Rng),
             "AES" => Some(Self::Aes),
             _ => None,
@@ -135,6 +146,7 @@ impl BcryptAlgKind {
             Self::Sha384 => "SHA384",
             Self::Sha512 => "SHA512",
             Self::Sha1 => "SHA1",
+            Self::Md5 => "MD5",
             Self::Rng => "RNG",
             Self::Aes => "AES",
         }
@@ -144,7 +156,7 @@ impl BcryptAlgKind {
     pub const fn is_hash(self) -> bool {
         matches!(
             self,
-            Self::Sha256 | Self::Sha384 | Self::Sha512 | Self::Sha1
+            Self::Sha256 | Self::Sha384 | Self::Sha512 | Self::Sha1 | Self::Md5
         )
     }
 
@@ -155,6 +167,7 @@ impl BcryptAlgKind {
             Self::Sha384 => Some(SHA384_DIGEST_LEN as u32),
             Self::Sha512 => Some(SHA512_DIGEST_LEN as u32),
             Self::Sha1 => Some(SHA1_DIGEST_LEN as u32),
+            Self::Md5 => Some(MD5_DIGEST_LEN as u32),
             Self::Rng | Self::Aes => None,
         }
     }
@@ -162,7 +175,7 @@ impl BcryptAlgKind {
     #[must_use]
     pub const fn hash_block_len(self) -> Option<u32> {
         match self {
-            Self::Sha256 | Self::Sha1 => Some(HASH_BLOCK_LEN as u32),
+            Self::Sha256 | Self::Sha1 | Self::Md5 => Some(HASH_BLOCK_LEN as u32),
             Self::Sha384 | Self::Sha512 => Some(SHA512_BLOCK_LEN as u32),
             Self::Rng | Self::Aes => None,
         }
@@ -501,6 +514,7 @@ struct AlgEntry {
     hmac: bool,
     reusable: bool,
     chaining_mode: AesChainingMode,
+    cfb_block_len: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -509,10 +523,12 @@ enum HashEngine {
     Sha384(Sha384),
     Sha512(Sha512),
     Sha1(Sha1),
+    Md5(Md5),
     HmacSha256(HmacSha256),
     HmacSha384(HmacSha384),
     HmacSha512(HmacSha512),
     HmacSha1(HmacSha1),
+    HmacMd5(HmacMd5),
 }
 
 impl HashEngine {
@@ -524,10 +540,12 @@ impl HashEngine {
             (BcryptAlgKind::Sha384, false) => Some(Self::Sha384(Sha384::new())),
             (BcryptAlgKind::Sha512, false) => Some(Self::Sha512(Sha512::new())),
             (BcryptAlgKind::Sha1, false) => Some(Self::Sha1(Sha1::new())),
+            (BcryptAlgKind::Md5, false) => Some(Self::Md5(Md5::new())),
             (BcryptAlgKind::Sha256, true) => Some(Self::HmacSha256(HmacSha256::new(key))),
             (BcryptAlgKind::Sha384, true) => Some(Self::HmacSha384(HmacSha384::new(key))),
             (BcryptAlgKind::Sha512, true) => Some(Self::HmacSha512(HmacSha512::new(key))),
             (BcryptAlgKind::Sha1, true) => Some(Self::HmacSha1(HmacSha1::new(key))),
+            (BcryptAlgKind::Md5, true) => Some(Self::HmacMd5(HmacMd5::new(key))),
             (BcryptAlgKind::Rng | BcryptAlgKind::Aes, _) => None,
         }
     }
@@ -538,6 +556,7 @@ impl HashEngine {
             Self::Sha384(_) | Self::HmacSha384(_) => BcryptAlgKind::Sha384,
             Self::Sha512(_) | Self::HmacSha512(_) => BcryptAlgKind::Sha512,
             Self::Sha1(_) | Self::HmacSha1(_) => BcryptAlgKind::Sha1,
+            Self::Md5(_) | Self::HmacMd5(_) => BcryptAlgKind::Md5,
         }
     }
 
@@ -547,10 +566,12 @@ impl HashEngine {
             Self::Sha384(h) => h.update(data),
             Self::Sha512(h) => h.update(data),
             Self::Sha1(h) => h.update(data),
+            Self::Md5(h) => h.update(data),
             Self::HmacSha256(h) => h.update(data),
             Self::HmacSha384(h) => h.update(data),
             Self::HmacSha512(h) => h.update(data),
             Self::HmacSha1(h) => h.update(data),
+            Self::HmacMd5(h) => h.update(data),
         }
     }
 
@@ -584,6 +605,13 @@ impl HashEngine {
                 }
                 digest
             }
+            Self::Md5(h) => {
+                let digest = h.clone().finalize().to_vec();
+                if reusable {
+                    *h = Md5::new();
+                }
+                digest
+            }
             Self::HmacSha256(h) => {
                 let digest = h.clone().finalize().to_vec();
                 if reusable {
@@ -612,6 +640,13 @@ impl HashEngine {
                 }
                 digest
             }
+            Self::HmacMd5(h) => {
+                let digest = h.clone().finalize().to_vec();
+                if reusable {
+                    h.reset();
+                }
+                digest
+            }
         }
     }
 }
@@ -626,7 +661,16 @@ struct HashEntry {
 #[derive(Debug, Clone)]
 struct KeyEntry {
     key: AesKey,
+    raw_key: Vec<u8>,
     chaining_mode: AesChainingMode,
+    cfb_block_len: u32,
+}
+
+impl Drop for KeyEntry {
+    fn drop(&mut self) {
+        self.raw_key.fill(0);
+        std::hint::black_box(&self.raw_key);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -636,6 +680,7 @@ enum PropertyTarget {
     Key {
         chaining_mode: AesChainingMode,
         key_bits: u32,
+        cfb_block_len: u32,
     },
 }
 
@@ -774,6 +819,7 @@ impl BcryptStore {
                     hmac,
                     reusable,
                     chaining_mode: AesChainingMode::Cbc,
+                    cfb_block_len: 1,
                 },
             );
         if let Some(rec) = recorder {
@@ -833,6 +879,7 @@ impl BcryptStore {
             .map(|k| PropertyTarget::Key {
                 chaining_mode: k.chaining_mode,
                 key_bits: k.key.key_bits(),
+                cfb_block_len: k.cfb_block_len,
             })
     }
 
@@ -901,6 +948,29 @@ impl BcryptStore {
                 PropertyTarget::Key { .. } => Ok((AES_BLOCK_LEN as u32).to_le_bytes().to_vec()),
                 _ => Err(NTSTATUS_NOT_SUPPORTED),
             },
+            "MessageBlockLength" => match target {
+                PropertyTarget::Algorithm(a) if a.kind == BcryptAlgKind::Aes => {
+                    let len = if a.chaining_mode == AesChainingMode::Cfb {
+                        a.cfb_block_len
+                    } else {
+                        AES_BLOCK_LEN as u32
+                    };
+                    Ok(len.to_le_bytes().to_vec())
+                }
+                PropertyTarget::Key {
+                    chaining_mode,
+                    cfb_block_len,
+                    ..
+                } => {
+                    let len = if chaining_mode == AesChainingMode::Cfb {
+                        cfb_block_len
+                    } else {
+                        AES_BLOCK_LEN as u32
+                    };
+                    Ok(len.to_le_bytes().to_vec())
+                }
+                _ => Err(NTSTATUS_NOT_SUPPORTED),
+            },
             "KeyLength" => match target {
                 PropertyTarget::Key { key_bits, .. } => Ok(key_bits.to_le_bytes().to_vec()),
                 PropertyTarget::Algorithm(a) if a.kind == BcryptAlgKind::Aes => {
@@ -941,7 +1011,8 @@ impl BcryptStore {
         }
     }
 
-    /// Updates a mutable CNG property (`ChainingMode`) on an `AES` algorithm or key handle.
+    /// Updates a mutable CNG property (`ChainingMode` or `MessageBlockLength`) on an `AES`
+    /// algorithm or key handle.
     pub fn set_property(
         &self,
         handle: u64,
@@ -949,6 +1020,53 @@ impl BcryptStore {
         value: &[u8],
         recorder: Option<&FlightRecorder>,
     ) -> i32 {
+        if property_name == "MessageBlockLength" {
+            if value.len() != 4 {
+                return NTSTATUS_INVALID_PARAMETER;
+            }
+            let block_len = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+            if !(1..=AES_BLOCK_LEN as u32).contains(&block_len) {
+                return NTSTATUS_INVALID_PARAMETER;
+            }
+            {
+                let mut algs = self
+                    .algorithms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = algs.get_mut(&handle) {
+                    if entry.kind != BcryptAlgKind::Aes {
+                        return NTSTATUS_NOT_SUPPORTED;
+                    }
+                    entry.cfb_block_len = block_len;
+                    if let Some(rec) = recorder {
+                        rec.record_hle_call(
+                            BCRYPT_DLL,
+                            "BCryptSetProperty",
+                            HleCallDisposition::Handled,
+                        );
+                    }
+                    return NTSTATUS_SUCCESS;
+                }
+            }
+            {
+                let mut keys = self
+                    .keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = keys.get_mut(&handle) {
+                    entry.cfb_block_len = block_len;
+                    if let Some(rec) = recorder {
+                        rec.record_hle_call(
+                            BCRYPT_DLL,
+                            "BCryptSetProperty",
+                            HleCallDisposition::Handled,
+                        );
+                    }
+                    return NTSTATUS_SUCCESS;
+                }
+            }
+            return NTSTATUS_INVALID_HANDLE;
+        }
         if property_name != "ChainingMode" {
             let exists = self.lookup_property_target(handle).is_some();
             return if exists {
@@ -1130,6 +1248,58 @@ impl BcryptStore {
         }
     }
 
+    /// Duplicates an active hash handle, cloning its running digest/HMAC state.
+    pub fn duplicate_hash(
+        &self,
+        hash_handle: u64,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<u64, i32> {
+        let cloned = self
+            .hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hash_handle)
+            .cloned()
+            .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        let new_handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(new_handle, cloned);
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                BCRYPT_DLL,
+                "BCryptDuplicateHash",
+                HleCallDisposition::Handled,
+            );
+        }
+        Ok(new_handle)
+    }
+
+    /// Computes a single-shot hash or HMAC (`BCryptHash`).
+    pub fn one_shot_hash(
+        &self,
+        alg_handle: u64,
+        secret: Option<&[u8]>,
+        input: &[u8],
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, i32> {
+        let alg = self
+            .algorithms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&alg_handle)
+            .copied()
+            .ok_or(NTSTATUS_INVALID_HANDLE)?;
+        let mut engine = HashEngine::new(alg, secret).ok_or(NTSTATUS_NOT_SUPPORTED)?;
+        engine.update(input);
+        let digest = engine.finish(false);
+        if let Some(rec) = recorder {
+            rec.record_hle_call(BCRYPT_DLL, "BCryptHash", HleCallDisposition::Handled);
+        }
+        Ok(digest)
+    }
+
     /// Generates a symmetric AES key handle from `secret` (16, 24, or 32 bytes).
     pub fn generate_symmetric_key(
         &self,
@@ -1160,7 +1330,9 @@ impl BcryptStore {
                 handle,
                 KeyEntry {
                     key,
+                    raw_key: secret.to_vec(),
                     chaining_mode: alg.chaining_mode,
+                    cfb_block_len: alg.cfb_block_len,
                 },
             );
         if let Some(rec) = recorder {
@@ -1169,6 +1341,45 @@ impl BcryptStore {
                 "BCryptGenerateSymmetricKey",
                 HleCallDisposition::Handled,
             );
+        }
+        Ok(handle)
+    }
+
+    /// Exports a symmetric AES key as a Win32 CNG `BCRYPT_KEY_DATA_BLOB`.
+    pub fn export_key_data_blob(
+        &self,
+        key_handle: u64,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, i32> {
+        let blob = {
+            let guard = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard.get(&key_handle).ok_or(NTSTATUS_INVALID_HANDLE)?;
+            encode_key_data_blob(&entry.raw_key)
+        };
+        if let Some(rec) = recorder {
+            rec.record_hle_call(BCRYPT_DLL, "BCryptExportKey", HleCallDisposition::Handled);
+        }
+        Ok(blob)
+    }
+
+    /// Imports a symmetric AES key from a Win32 CNG `BCRYPT_KEY_DATA_BLOB`.
+    pub fn import_key_data_blob(
+        &self,
+        alg_handle: u64,
+        blob: &[u8],
+        flags: u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<u64, i32> {
+        if flags != 0 {
+            return Err(NTSTATUS_INVALID_PARAMETER);
+        }
+        let raw_key = decode_key_data_blob(blob).map_err(map_crypto_err)?;
+        let handle = self.generate_symmetric_key(alg_handle, raw_key, 0, None)?;
+        if let Some(rec) = recorder {
+            rec.record_hle_call(BCRYPT_DLL, "BCryptImportKey", HleCallDisposition::Handled);
         }
         Ok(handle)
     }
@@ -1229,6 +1440,20 @@ impl BcryptStore {
             }
             (AesChainingMode::Ecb, false) => {
                 aes_ecb_decrypt(&entry.key, input, pkcs7_padding).map_err(map_crypto_err)?
+            }
+            (AesChainingMode::Cfb, true) => {
+                if pkcs7_padding {
+                    return Err(NTSTATUS_INVALID_PARAMETER);
+                }
+                aes_cfb_encrypt(&entry.key, iv, input, entry.cfb_block_len as usize)
+                    .map_err(map_crypto_err)?
+            }
+            (AesChainingMode::Cfb, false) => {
+                if pkcs7_padding {
+                    return Err(NTSTATUS_INVALID_PARAMETER);
+                }
+                aes_cfb_decrypt(&entry.key, iv, input, entry.cfb_block_len as usize)
+                    .map_err(map_crypto_err)?
             }
             (AesChainingMode::Gcm, _) => return Err(NTSTATUS_INVALID_PARAMETER),
         };
@@ -1325,6 +1550,9 @@ impl BcryptStore {
             }
             BcryptAlgKind::Sha1 => {
                 pbkdf2_hmac::<Sha1>(params.password, params.salt, params.iterations, &mut out)
+            }
+            BcryptAlgKind::Md5 => {
+                pbkdf2_hmac::<Md5>(params.password, params.salt, params.iterations, &mut out)
             }
             BcryptAlgKind::Rng | BcryptAlgKind::Aes => return Err(NTSTATUS_NOT_SUPPORTED),
         };
@@ -1842,12 +2070,16 @@ unsafe fn bcrypt_cipher_abi(
     };
 
     match mode {
-        AesChainingMode::Cbc | AesChainingMode::Ecb => {
+        AesChainingMode::Cbc | AesChainingMode::Ecb | AesChainingMode::Cfb => {
             if (dw_flags & !BCRYPT_BLOCK_PADDING) != 0 {
                 return NTSTATUS_INVALID_PARAMETER;
             }
             let pkcs7 = (dw_flags & BCRYPT_BLOCK_PADDING) != 0;
-            if mode == AesChainingMode::Cbc {
+            if mode == AesChainingMode::Cfb && pkcs7 {
+                return NTSTATUS_INVALID_PARAMETER;
+            }
+            let uses_iv = matches!(mode, AesChainingMode::Cbc | AesChainingMode::Cfb);
+            if uses_iv {
                 if pb_iv.is_null() {
                     if cb_iv != 0 {
                         return NTSTATUS_INVALID_PARAMETER;
@@ -1857,7 +2089,9 @@ unsafe fn bcrypt_cipher_abi(
                 }
             }
             if pb_output.is_null() {
-                let needed = if is_encrypt {
+                let needed = if mode == AesChainingMode::Cfb {
+                    cb_input
+                } else if is_encrypt {
                     match padded_cipher_len(cb_input as usize, pkcs7) {
                         Some(n) => n as u32,
                         None => return NTSTATUS_INVALID_PARAMETER,
@@ -1879,7 +2113,7 @@ unsafe fn bcrypt_cipher_abi(
                 Err(e) => return e,
             };
             let mut iv = [0u8; AES_BLOCK_LEN];
-            if mode == AesChainingMode::Cbc && !pb_iv.is_null() {
+            if uses_iv && !pb_iv.is_null() {
                 unsafe {
                     std::ptr::copy_nonoverlapping(pb_iv, iv.as_mut_ptr(), AES_BLOCK_LEN);
                 }
@@ -1905,7 +2139,7 @@ unsafe fn bcrypt_cipher_abi(
                     std::ptr::copy_nonoverlapping(out.as_ptr(), pb_output, out.len());
                 }
             }
-            if mode == AesChainingMode::Cbc && !pb_iv.is_null() {
+            if uses_iv && !pb_iv.is_null() {
                 unsafe {
                     std::ptr::copy_nonoverlapping(iv.as_ptr(), pb_iv, AES_BLOCK_LEN);
                 }
@@ -2107,6 +2341,232 @@ win64_abi_fn!(hle_bcrypt_derive_key_pbkdf2(
     NTSTATUS_SUCCESS
 });
 
+win64_abi_fn!(hle_bcrypt_duplicate_hash(
+    h_hash: *mut c_void,
+    ph_new_hash: *mut *mut c_void,
+    pb_hash_object: *mut u8,
+    cb_hash_object: u32,
+    dw_flags: u32,
+) -> i32 {
+    if h_hash.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if dw_flags != 0 || !is_valid_guest_ptr(ph_new_hash) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    unsafe { *ph_new_hash = std::ptr::null_mut() };
+    if !pb_hash_object.is_null() {
+        if !is_valid_guest_ptr(pb_hash_object) {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        if cb_hash_object < HASH_OBJECT_LEN {
+            return NTSTATUS_BUFFER_TOO_SMALL;
+        }
+    }
+    let ctx = default_os_ext();
+    match ctx
+        .bcrypt
+        .duplicate_hash(h_hash as usize as u64, ctx.recorder())
+    {
+        Ok(h) => {
+            if !pb_hash_object.is_null() {
+                unsafe {
+                    std::ptr::write_bytes(pb_hash_object, 0, HASH_OBJECT_LEN as usize);
+                    std::ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), pb_hash_object, 8);
+                }
+            }
+            unsafe { *ph_new_hash = h as usize as *mut c_void };
+            NTSTATUS_SUCCESS
+        }
+        Err(e) => e,
+    }
+});
+
+win64_abi_fn!(hle_bcrypt_hash(
+    h_algorithm: *mut c_void,
+    pb_secret: *const u8,
+    cb_secret: u32,
+    pb_input: *const u8,
+    cb_input: u32,
+    pb_output: *mut u8,
+    cb_output: u32,
+) -> i32 {
+    if h_algorithm.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if !is_valid_guest_ptr(pb_output) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let secret = if pb_secret.is_null() {
+        if cb_secret != 0 {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        None
+    } else if cb_secret == 0 {
+        if !is_valid_guest_ptr(pb_secret) {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        Some(Vec::new())
+    } else {
+        match unsafe { read_guest_bytes(pb_secret, cb_secret) } {
+            Ok(b) => Some(b),
+            Err(e) => return e,
+        }
+    };
+    let input = match unsafe { read_guest_bytes(pb_input, cb_input) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let ctx = default_os_ext();
+    let alg_id = h_algorithm as usize as u64;
+    let dlen = match ctx.bcrypt.get_property(alg_id, "HashDigestLength", None) {
+        Ok(b) if b.len() == 4 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        Ok(_) => return NTSTATUS_UNSUCCESSFUL,
+        Err(e) => return e,
+    };
+    if cb_output < dlen {
+        return NTSTATUS_BUFFER_TOO_SMALL;
+    }
+    let digest = match ctx
+        .bcrypt
+        .one_shot_hash(alg_id, secret.as_deref(), &input, ctx.recorder())
+    {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(digest.as_ptr(), pb_output, digest.len());
+    }
+    NTSTATUS_SUCCESS
+});
+
+win64_abi_fn!(hle_bcrypt_export_key(
+    h_key: *mut c_void,
+    _h_export_key: *mut c_void,
+    psz_blob_type: *const u16,
+    pb_output: *mut u8,
+    cb_output: u32,
+    pcb_result: *mut u32,
+    dw_flags: u32,
+) -> i32 {
+    if h_key.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if dw_flags != 0 || !is_valid_guest_ptr(pcb_result) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let Some(blob_type) = (unsafe { read_wstr_bounded(psz_blob_type, 128) }) else {
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    if !blob_type.eq_ignore_ascii_case("KeyDataBlob") {
+        return NTSTATUS_NOT_SUPPORTED;
+    }
+    let ctx = default_os_ext();
+    let blob = match ctx
+        .bcrypt
+        .export_key_data_blob(h_key as usize as u64, ctx.recorder())
+    {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let needed = blob.len() as u32;
+    unsafe { *pcb_result = needed };
+    if pb_output.is_null() {
+        return NTSTATUS_SUCCESS;
+    }
+    if !is_valid_guest_ptr(pb_output) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    if cb_output < needed {
+        return NTSTATUS_BUFFER_TOO_SMALL;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(blob.as_ptr(), pb_output, blob.len());
+    }
+    NTSTATUS_SUCCESS
+});
+
+win64_abi_fn!(hle_bcrypt_import_key(
+    h_algorithm: *mut c_void,
+    _h_import_key: *mut c_void,
+    psz_blob_type: *const u16,
+    ph_key: *mut *mut c_void,
+    pb_key_object: *mut u8,
+    cb_key_object: u32,
+    pb_input: *const u8,
+    cb_input: u32,
+    dw_flags: u32,
+) -> i32 {
+    if !is_valid_guest_ptr(ph_key) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    unsafe { *ph_key = std::ptr::null_mut() };
+    if h_algorithm.is_null() {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    let Some(blob_type) = (unsafe { read_wstr_bounded(psz_blob_type, 128) }) else {
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    if !blob_type.eq_ignore_ascii_case("KeyDataBlob") {
+        return NTSTATUS_NOT_SUPPORTED;
+    }
+    if !pb_key_object.is_null() {
+        if !is_valid_guest_ptr(pb_key_object) {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        if cb_key_object < KEY_OBJECT_LEN {
+            return NTSTATUS_BUFFER_TOO_SMALL;
+        }
+    }
+    let blob = match unsafe { read_guest_bytes(pb_input, cb_input) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let ctx = default_os_ext();
+    match ctx
+        .bcrypt
+        .import_key_data_blob(h_algorithm as usize as u64, &blob, dw_flags, ctx.recorder())
+    {
+        Ok(h) => {
+            if !pb_key_object.is_null() {
+                unsafe {
+                    std::ptr::write_bytes(pb_key_object, 0, KEY_OBJECT_LEN as usize);
+                    std::ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), pb_key_object, 8);
+                }
+            }
+            unsafe { *ph_key = h as usize as *mut c_void };
+            NTSTATUS_SUCCESS
+        }
+        Err(e) => e,
+    }
+});
+
+win64_abi_fn!(hle_process_prng(pb_data: *mut u8, cb_data: usize) -> i32 {
+    if cb_data == 0 {
+        return 1;
+    }
+    if !is_valid_guest_ptr(pb_data) || cb_data > MAX_BCRYPT_RANDOM_BYTES {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(pb_data, cb_data) };
+    let ok = fill_os_csprng(slice).is_ok();
+    if let Some(rec) = default_os_ext().recorder() {
+        rec.record_hle_call(
+            BCRYPTPRIMITIVES_DLL,
+            "ProcessPrng",
+            HleCallDisposition::Handled,
+        );
+    }
+    i32::from(ok)
+});
+
+pub(super) fn lookup_bcryptprimitives_export(sym: &str) -> Option<u64> {
+    match sym {
+        "ProcessPrng" => Some(hle_process_prng as *const () as usize as u64),
+        _ => None,
+    }
+}
+
 pub(super) fn lookup_export(sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "BCryptGenRandom" => hle_bcrypt_gen_random as *const () as usize,
@@ -2118,8 +2578,12 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "BCryptHashData" => hle_bcrypt_hash_data as *const () as usize,
         "BCryptFinishHash" => hle_bcrypt_finish_hash as *const () as usize,
         "BCryptDestroyHash" => hle_bcrypt_destroy_hash as *const () as usize,
+        "BCryptDuplicateHash" => hle_bcrypt_duplicate_hash as *const () as usize,
+        "BCryptHash" => hle_bcrypt_hash as *const () as usize,
         "BCryptGenerateSymmetricKey" => hle_bcrypt_generate_symmetric_key as *const () as usize,
         "BCryptDestroyKey" => hle_bcrypt_destroy_key as *const () as usize,
+        "BCryptExportKey" => hle_bcrypt_export_key as *const () as usize,
+        "BCryptImportKey" => hle_bcrypt_import_key as *const () as usize,
         "BCryptEncrypt" => hle_bcrypt_encrypt as *const () as usize,
         "BCryptDecrypt" => hle_bcrypt_decrypt as *const () as usize,
         "BCryptDeriveKeyPBKDF2" => hle_bcrypt_derive_key_pbkdf2 as *const () as usize,
@@ -2829,5 +3293,288 @@ mod tests {
             crate::win64_os_ext::classify_win64_os_symbol("bcrypt.dll", "BCryptEncrypt"),
             Some(crate::resolver::ImportResolution::HleImplemented)
         );
+    }
+
+    #[test]
+    fn cng_abi_md5_duplicate_one_shot_cfb_export_import_and_process_prng() {
+        let open_alg: abi_fn!(fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptOpenAlgorithmProvider").unwrap() as usize)
+        };
+        let close_alg: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(lookup_export("BCryptCloseAlgorithmProvider").unwrap() as usize)
+        };
+        let set_prop: abi_fn!(fn(*mut c_void, *const u16, *const u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptSetProperty").unwrap() as usize) };
+        let get_prop: abi_fn!(fn(*mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptGetProperty").unwrap() as usize) };
+        let create_hash: abi_fn!(
+            fn(*mut c_void, *mut *mut c_void, *mut u8, u32, *const u8, u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptCreateHash").unwrap() as usize) };
+        let dup_hash: abi_fn!(fn(*mut c_void, *mut *mut c_void, *mut u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDuplicateHash").unwrap() as usize) };
+        let hash_data: abi_fn!(fn(*mut c_void, *const u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptHashData").unwrap() as usize) };
+        let finish_hash: abi_fn!(fn(*mut c_void, *mut u8, u32, u32) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptFinishHash").unwrap() as usize) };
+        let destroy_hash: abi_fn!(fn(*mut c_void) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDestroyHash").unwrap() as usize) };
+        let one_shot: abi_fn!(
+            fn(*mut c_void, *const u8, u32, *const u8, u32, *mut u8, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptHash").unwrap() as usize) };
+        let gen_key: abi_fn!(
+            fn(*mut c_void, *mut *mut c_void, *mut u8, u32, *const u8, u32, u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(lookup_export("BCryptGenerateSymmetricKey").unwrap() as usize)
+        };
+        let export_key: abi_fn!(
+            fn(*mut c_void, *mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptExportKey").unwrap() as usize) };
+        let import_key: abi_fn!(
+            fn(
+                *mut c_void,
+                *mut c_void,
+                *const u16,
+                *mut *mut c_void,
+                *mut u8,
+                u32,
+                *const u8,
+                u32,
+                u32,
+            ) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptImportKey").unwrap() as usize) };
+        let destroy_key: abi_fn!(fn(*mut c_void) -> i32) =
+            unsafe { std::mem::transmute(lookup_export("BCryptDestroyKey").unwrap() as usize) };
+        let encrypt: abi_fn!(
+            fn(
+                *mut c_void,
+                *const u8,
+                u32,
+                *const c_void,
+                *mut u8,
+                u32,
+                *mut u8,
+                u32,
+                *mut u32,
+                u32,
+            ) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptEncrypt").unwrap() as usize) };
+        let decrypt: abi_fn!(
+            fn(
+                *mut c_void,
+                *const u8,
+                u32,
+                *const c_void,
+                *mut u8,
+                u32,
+                *mut u8,
+                u32,
+                *mut u32,
+                u32,
+            ) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("BCryptDecrypt").unwrap() as usize) };
+        let process_prng: abi_fn!(fn(*mut u8, usize) -> i32) = unsafe {
+            std::mem::transmute(lookup_bcryptprimitives_export("ProcessPrng").unwrap() as usize)
+        };
+
+        unsafe {
+            // 1. MD5 + BCryptDuplicateHash fork + BCryptHash one-shot
+            let w_md5 = wide_z("MD5");
+            let mut h_md5_alg = std::ptr::null_mut();
+            assert_eq!(
+                open_alg(&mut h_md5_alg, w_md5.as_ptr(), std::ptr::null(), 0),
+                0
+            );
+            let mut h1 = std::ptr::null_mut();
+            assert_eq!(
+                create_hash(
+                    h_md5_alg,
+                    &mut h1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0
+                ),
+                0
+            );
+            assert_eq!(hash_data(h1, b"ab".as_ptr(), 2, 0), 0);
+            let mut h2 = std::ptr::null_mut();
+            assert_eq!(dup_hash(h1, &mut h2, std::ptr::null_mut(), 0, 0), 0);
+            assert_eq!(hash_data(h1, b"c".as_ptr(), 1, 0), 0);
+            assert_eq!(hash_data(h2, b"cdefg".as_ptr(), 5, 0), 0);
+            let mut d1 = [0u8; 16];
+            let mut d2 = [0u8; 16];
+            assert_eq!(finish_hash(h1, d1.as_mut_ptr(), 16, 0), 0);
+            assert_eq!(finish_hash(h2, d2.as_mut_ptr(), 16, 0), 0);
+            assert_eq!(to_hex(&d1), "900150983cd24fb0d6963f7d28e17f72");
+            assert_ne!(d1, d2);
+            let mut d_oneshot = [0u8; 16];
+            assert_eq!(
+                one_shot(
+                    h_md5_alg,
+                    std::ptr::null(),
+                    0,
+                    b"abcdefg".as_ptr(),
+                    7,
+                    d_oneshot.as_mut_ptr(),
+                    16
+                ),
+                0
+            );
+            assert_eq!(d2, d_oneshot);
+            assert_eq!(destroy_hash(h1), 0);
+            assert_eq!(destroy_hash(h2), 0);
+            assert_eq!(close_alg(h_md5_alg, 0), 0);
+
+            // 2. AES-128-CFB128 + ExportKey / ImportKey round-trip
+            let w_aes = wide_z("AES");
+            let w_chain = wide_z("ChainingMode");
+            let w_cfb = wide_z("ChainingModeCFB");
+            let w_mbl = wide_z("MessageBlockLength");
+            let w_blob = wide_z("KeyDataBlob");
+            let cfb_bytes: Vec<u8> = w_cfb.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let mut h_aes = std::ptr::null_mut();
+            assert_eq!(open_alg(&mut h_aes, w_aes.as_ptr(), std::ptr::null(), 0), 0);
+            assert_eq!(
+                set_prop(
+                    h_aes,
+                    w_chain.as_ptr(),
+                    cfb_bytes.as_ptr(),
+                    cfb_bytes.len() as u32,
+                    0
+                ),
+                0
+            );
+            let mut default_mbl = 0u32;
+            let mut prop_res = 0u32;
+            assert_eq!(
+                get_prop(
+                    h_aes,
+                    w_mbl.as_ptr(),
+                    (&raw mut default_mbl).cast(),
+                    4,
+                    &mut prop_res,
+                    0
+                ),
+                0
+            );
+            assert_eq!(default_mbl, 1);
+            let mbl16 = 16u32.to_le_bytes();
+            assert_eq!(set_prop(h_aes, w_mbl.as_ptr(), mbl16.as_ptr(), 4, 0), 0);
+
+            let key128 = from_hex("2b7e151628aed2a6abf7158809cf4f3c");
+            let iv0: [u8; 16] = from_hex("000102030405060708090a0b0c0d0e0f")
+                .try_into()
+                .unwrap();
+            let mut h_key = std::ptr::null_mut();
+            assert_eq!(
+                gen_key(
+                    h_aes,
+                    &mut h_key,
+                    std::ptr::null_mut(),
+                    0,
+                    key128.as_ptr(),
+                    16,
+                    0
+                ),
+                0
+            );
+
+            // Export key data blob (two-pass sizing)
+            let mut blob_len = 0u32;
+            assert_eq!(
+                export_key(
+                    h_key,
+                    std::ptr::null_mut(),
+                    w_blob.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut blob_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(blob_len, 28);
+            let mut blob = vec![0u8; blob_len as usize];
+            assert_eq!(
+                export_key(
+                    h_key,
+                    std::ptr::null_mut(),
+                    w_blob.as_ptr(),
+                    blob.as_mut_ptr(),
+                    blob_len,
+                    &mut blob_len,
+                    0
+                ),
+                0
+            );
+
+            // Import into a second key handle and decrypt what h_key encrypted
+            let mut h_key2 = std::ptr::null_mut();
+            assert_eq!(
+                import_key(
+                    h_aes,
+                    std::ptr::null_mut(),
+                    w_blob.as_ptr(),
+                    &mut h_key2,
+                    std::ptr::null_mut(),
+                    0,
+                    blob.as_ptr(),
+                    blob.len() as u32,
+                    0
+                ),
+                0
+            );
+            let pt = b"Unaligned CFB-128 stream test payload!";
+            let mut ct = vec![0u8; pt.len()];
+            let mut iv_e = iv0;
+            let mut out_len = 0u32;
+            assert_eq!(
+                encrypt(
+                    h_key,
+                    pt.as_ptr(),
+                    pt.len() as u32,
+                    std::ptr::null(),
+                    iv_e.as_mut_ptr(),
+                    16,
+                    ct.as_mut_ptr(),
+                    ct.len() as u32,
+                    &mut out_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(out_len as usize, pt.len());
+            let mut rt = vec![0u8; ct.len()];
+            let mut iv_d = iv0;
+            assert_eq!(
+                decrypt(
+                    h_key2,
+                    ct.as_ptr(),
+                    ct.len() as u32,
+                    std::ptr::null(),
+                    iv_d.as_mut_ptr(),
+                    16,
+                    rt.as_mut_ptr(),
+                    rt.len() as u32,
+                    &mut out_len,
+                    0
+                ),
+                0
+            );
+            assert_eq!(rt, pt);
+            assert_eq!(destroy_key(h_key), 0);
+            assert_eq!(destroy_key(h_key2), 0);
+            assert_eq!(close_alg(h_aes, 0), 0);
+
+            // 3. bcryptprimitives.dll!ProcessPrng
+            let mut r1 = [0u8; 32];
+            let mut r2 = [0u8; 32];
+            assert_eq!(process_prng(r1.as_mut_ptr(), r1.len()), 1);
+            assert_eq!(process_prng(r2.as_mut_ptr(), r2.len()), 1);
+            assert_ne!(r1, [0u8; 32]);
+            assert_ne!(r1, r2);
+            assert_eq!(process_prng(std::ptr::null_mut(), 16), 0);
+        }
     }
 }

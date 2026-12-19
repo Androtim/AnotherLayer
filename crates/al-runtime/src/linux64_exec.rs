@@ -19616,6 +19616,12 @@ pub(super) fn run_native_linux64(
     os_ext
         .cli_batch_ext
         .attach_runtime_hooks(LINUX_CLI_BATCH_EXT_HOOKS);
+    os_ext.crypt32_ext.attach_runtime_hooks(
+        al_hle::win64_os_ext::crypt32_ext::Crypt32RuntimeHooks {
+            local_alloc: cli8_hook_local_alloc,
+            local_free: cli8_hook_local_free,
+        },
+    );
     let _os_ext_guard = OsExtRuntimeGuard;
     os_ext
         .kernel32_rsrc

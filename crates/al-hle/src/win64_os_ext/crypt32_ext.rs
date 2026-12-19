@@ -8,9 +8,15 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/
 
 use super::{
-    default_os_ext, read_cstr_bounded, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS,
+    default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS,
 };
+use crate::bcrypt_crypt32::{
+    dpapi_protect, dpapi_unprotect, encode_spki_der, hash_public_key_info, CertInfo,
+    CertPublicKeyInfo, CryptAlgorithmIdentifier, CryptBitBlob, CryptoApiBlob, ParsedX509Cert,
+    WinFileTime,
+};
+use crate::win64_os_ext::bcrypt::fill_os_csprng;
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::Cell;
@@ -100,26 +106,74 @@ pub struct CertContext {
     pub hCertStore: *mut c_void,
 }
 
+/// Runtime allocator hooks matching Win32 `LocalAlloc` / `LocalFree` for DPAPI buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct Crypt32RuntimeHooks {
+    pub local_alloc: fn(flags: u32, bytes: usize) -> *mut c_void,
+    pub local_free: fn(ptr: *mut c_void) -> *mut c_void,
+}
+
 #[derive(Debug)]
-struct OwnedCertAlloc {
+struct OwnedCertContext {
+    ref_count: usize,
+    ctx_ptr: *mut CertContext,
+    info_ptr: *mut CertInfo,
+    der_ptr: *mut u8,
+    der_len: usize,
+    _serial: Box<[u8]>,
+    _issuer_der: Box<[u8]>,
+    _subject_der: Box<[u8]>,
+    _spki_oid_c: Box<[u8]>,
+    _spki_params: Box<[u8]>,
+    _spki_key: Box<[u8]>,
+    _sig_oid_c: Box<[u8]>,
+    parsed: Option<ParsedX509Cert>,
+}
+
+// SAFETY: Owned raw pointers are exclusively managed by `Crypt32ExtState` under a `Mutex`,
+// heap-allocated via `Box::into_raw`, and reclaimed in `Drop`.
+unsafe impl Send for OwnedCertContext {}
+
+impl Drop for OwnedCertContext {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ctx_ptr.is_null() {
+                drop(Box::from_raw(self.ctx_ptr));
+            }
+            if !self.info_ptr.is_null() {
+                drop(Box::from_raw(self.info_ptr));
+            }
+            if !self.der_ptr.is_null() {
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.der_ptr, self.der_len);
+                drop(Box::from_raw(slice_ptr));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TrackedDpapiAlloc {
     ptr: *mut u8,
     layout: Layout,
 }
 
-// SAFETY: Tracked allocations are owned exclusively by `Crypt32ExtState` under a `Mutex`
-// and freed when explicitly released or when the state resets/drops.
-unsafe impl Send for OwnedCertAlloc {}
+// SAFETY: Tracked fallback allocations are exclusively owned by `Crypt32ExtState`.
+unsafe impl Send for TrackedDpapiAlloc {}
 
 /// Thread-safe, strictly offline `crypt32.dll` extension state.
 #[derive(Debug)]
 pub struct Crypt32ExtState {
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
     last_error_hook: RwLock<Option<fn(u32)>>,
+    runtime_hooks: RwLock<Option<Crypt32RuntimeHooks>>,
     last_error_fallback: AtomicU32,
     next_chain_engine: AtomicUsize,
     chain_engines: Mutex<BTreeSet<usize>>,
-    cert_allocs: Mutex<BTreeMap<usize, OwnedCertAlloc>>,
+    cert_allocs: Mutex<BTreeMap<usize, OwnedCertContext>>,
+    store_certs: Mutex<BTreeMap<usize, Vec<usize>>>,
     cert_props: Mutex<BTreeMap<(usize, u32), Vec<u8>>>,
+    dpapi_master_key: Mutex<Option<[u8; 32]>>,
+    dpapi_allocs: Mutex<BTreeMap<usize, TrackedDpapiAlloc>>,
 }
 
 impl Default for Crypt32ExtState {
@@ -131,6 +185,14 @@ impl Default for Crypt32ExtState {
 impl Drop for Crypt32ExtState {
     fn drop(&mut self) {
         self.clear_cert_allocs();
+        self.clear_dpapi_allocs();
+        if let Ok(mut key_opt) = self.dpapi_master_key.lock() {
+            if let Some(ref mut k) = *key_opt {
+                k.fill(0);
+                std::hint::black_box(&*k);
+            }
+            *key_opt = None;
+        }
     }
 }
 
@@ -141,22 +203,275 @@ impl Crypt32ExtState {
         Self {
             attached_recorder: RwLock::new(None),
             last_error_hook: RwLock::new(None),
+            runtime_hooks: RwLock::new(None),
             last_error_fallback: AtomicU32::new(ERROR_SUCCESS),
             next_chain_engine: AtomicUsize::new(0xC300_0001),
             chain_engines: Mutex::new(BTreeSet::new()),
             cert_allocs: Mutex::new(BTreeMap::new()),
+            store_certs: Mutex::new(BTreeMap::new()),
             cert_props: Mutex::new(BTreeMap::new()),
+            dpapi_master_key: Mutex::new(None),
+            dpapi_allocs: Mutex::new(BTreeMap::new()),
         }
     }
 
     fn clear_cert_allocs(&self) {
+        self.store_certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let mut allocs = self
             .cert_allocs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        allocs.clear();
+    }
+
+    fn clear_dpapi_allocs(&self) {
+        let mut allocs = self
+            .dpapi_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, item) in std::mem::take(&mut *allocs) {
-            // SAFETY: Allocated with `alloc_zeroed(item.layout)`.
             unsafe { dealloc(item.ptr, item.layout) };
+        }
+    }
+
+    fn get_or_init_dpapi_key(&self) -> Result<[u8; 32], u32> {
+        let mut guard = self
+            .dpapi_master_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(k) = *guard {
+            return Ok(k);
+        }
+        let mut key = [0u8; 32];
+        if fill_os_csprng(&mut key).is_err() {
+            return Err(ERROR_INVALID_DATA);
+        }
+        *guard = Some(key);
+        Ok(key)
+    }
+
+    fn local_alloc_bytes(&self, data: &[u8]) -> Option<*mut u8> {
+        let size = data.len().max(1);
+        let hooks = *self
+            .runtime_hooks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ptr = if let Some(h) = hooks {
+            (h.local_alloc)(0x0040, size).cast::<u8>()
+        } else {
+            let layout = Layout::from_size_align(size, 8).ok()?;
+            let raw = unsafe { alloc_zeroed(layout) };
+            if !raw.is_null() {
+                self.dpapi_allocs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(raw as usize, TrackedDpapiAlloc { ptr: raw, layout });
+            }
+            raw
+        };
+        if ptr.is_null() {
+            return None;
+        }
+        if !data.is_empty() {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+        }
+        Some(ptr)
+    }
+
+    /// Frees a buffer previously allocated by [`Self::local_alloc_bytes`] when using the fallback heap.
+    pub fn local_free_if_owned(&self, ptr: *mut c_void) -> bool {
+        if ptr.is_null() {
+            return false;
+        }
+        if let Some(item) = self
+            .dpapi_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(ptr as usize))
+        {
+            unsafe { dealloc(item.ptr, item.layout) };
+            return true;
+        }
+        let hooks = *self
+            .runtime_hooks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = hooks {
+            (h.local_free)(ptr);
+            return true;
+        }
+        false
+    }
+
+    fn alloc_cert_context(
+        &self,
+        dw_cert_encoding_type: u32,
+        der_bytes: &[u8],
+        h_cert_store: *mut c_void,
+    ) -> Option<*const c_void> {
+        let mut der_box = der_bytes.to_vec().into_boxed_slice();
+        let der_len = der_box.len();
+        let der_ptr = der_box.as_mut_ptr();
+        std::mem::forget(der_box);
+
+        let parsed = ParsedX509Cert::parse(der_bytes);
+
+        let mut serial_box = parsed
+            .as_ref()
+            .map(|p| p.serial_number.clone())
+            .unwrap_or_default()
+            .into_boxed_slice();
+        let mut issuer_box = parsed
+            .as_ref()
+            .map(|p| p.issuer_der.clone())
+            .unwrap_or_default()
+            .into_boxed_slice();
+        let mut subject_box = parsed
+            .as_ref()
+            .map(|p| p.subject_der.clone())
+            .unwrap_or_default()
+            .into_boxed_slice();
+        let mut spki_oid_bytes = parsed
+            .as_ref()
+            .map(|p| p.spki_alg_oid.as_bytes().to_vec())
+            .unwrap_or_default();
+        spki_oid_bytes.push(0);
+        let mut spki_oid_c = spki_oid_bytes.into_boxed_slice();
+        let mut spki_params = parsed
+            .as_ref()
+            .map(|p| p.spki_alg_params.clone())
+            .unwrap_or_default()
+            .into_boxed_slice();
+        let mut spki_key = parsed
+            .as_ref()
+            .map(|p| p.spki_key_bytes.clone())
+            .unwrap_or_default()
+            .into_boxed_slice();
+        let mut sig_oid_bytes = parsed
+            .as_ref()
+            .map(|p| p.sig_alg_oid.as_bytes().to_vec())
+            .unwrap_or_default();
+        sig_oid_bytes.push(0);
+        let mut sig_oid_c = sig_oid_bytes.into_boxed_slice();
+
+        let info_ptr = if let Some(ref p) = parsed {
+            let info = CertInfo {
+                dwVersion: p.version,
+                _pad0: 0,
+                SerialNumber: CryptoApiBlob {
+                    cbData: serial_box.len() as u32,
+                    _pad: 0,
+                    pbData: if serial_box.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        serial_box.as_mut_ptr()
+                    },
+                },
+                SignatureAlgorithm: CryptAlgorithmIdentifier {
+                    pszObjId: sig_oid_c.as_mut_ptr(),
+                    Parameters: CryptoApiBlob::default(),
+                },
+                Issuer: CryptoApiBlob {
+                    cbData: issuer_box.len() as u32,
+                    _pad: 0,
+                    pbData: if issuer_box.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        issuer_box.as_mut_ptr()
+                    },
+                },
+                NotBefore: WinFileTime::from_u64(p.not_before_filetime),
+                NotAfter: WinFileTime::from_u64(p.not_after_filetime),
+                Subject: CryptoApiBlob {
+                    cbData: subject_box.len() as u32,
+                    _pad: 0,
+                    pbData: if subject_box.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        subject_box.as_mut_ptr()
+                    },
+                },
+                SubjectPublicKeyInfo: CertPublicKeyInfo {
+                    Algorithm: CryptAlgorithmIdentifier {
+                        pszObjId: spki_oid_c.as_mut_ptr(),
+                        Parameters: CryptoApiBlob {
+                            cbData: spki_params.len() as u32,
+                            _pad: 0,
+                            pbData: if spki_params.is_empty() {
+                                ptr::null_mut()
+                            } else {
+                                spki_params.as_mut_ptr()
+                            },
+                        },
+                    },
+                    PublicKey: CryptBitBlob {
+                        cbData: spki_key.len() as u32,
+                        _pad0: 0,
+                        pbData: if spki_key.is_empty() {
+                            ptr::null_mut()
+                        } else {
+                            spki_key.as_mut_ptr()
+                        },
+                        cUnusedBits: p.spki_unused_bits,
+                        _pad1: 0,
+                    },
+                },
+                ..CertInfo::default()
+            };
+            Box::into_raw(Box::new(info))
+        } else {
+            ptr::null_mut()
+        };
+
+        let ctx_ptr = Box::into_raw(Box::new(CertContext {
+            dwCertEncodingType: dw_cert_encoding_type,
+            pbCertEncoded: der_ptr,
+            cbCertEncoded: der_len as u32,
+            pCertInfo: info_ptr.cast::<c_void>(),
+            hCertStore: h_cert_store,
+        }));
+
+        let key = ctx_ptr as usize;
+        self.cert_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key,
+                OwnedCertContext {
+                    ref_count: 1,
+                    ctx_ptr,
+                    info_ptr,
+                    der_ptr,
+                    der_len,
+                    _serial: serial_box,
+                    _issuer_der: issuer_box,
+                    _subject_der: subject_box,
+                    _spki_oid_c: spki_oid_c,
+                    _spki_params: spki_params,
+                    _spki_key: spki_key,
+                    _sig_oid_c: sig_oid_c,
+                    parsed,
+                },
+            );
+        Some(ctx_ptr.cast::<c_void>())
+    }
+
+    fn inc_cert_ref_if_owned(&self, p_cert_context: *const c_void) -> bool {
+        if p_cert_context.is_null() {
+            return false;
+        }
+        let mut allocs = self
+            .cert_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = allocs.get_mut(&(p_cert_context as usize)) {
+            entry.ref_count = entry.ref_count.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
 
@@ -165,19 +480,94 @@ impl Crypt32ExtState {
             return;
         }
         let key = p_cert_context as usize;
-        self.cert_props
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|&(ctx, _), _| ctx != key);
-        if let Some(item) = self
-            .cert_allocs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key)
-        {
-            // SAFETY: Allocated with `alloc_zeroed(item.layout)`.
-            unsafe { dealloc(item.ptr, item.layout) };
+        let removed = {
+            let mut allocs = self
+                .cert_allocs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match allocs.get_mut(&key) {
+                Some(entry) if entry.ref_count > 1 => {
+                    entry.ref_count -= 1;
+                    None
+                }
+                Some(_) => allocs.remove(&key),
+                None => None,
+            }
+        };
+        if removed.is_some() {
+            self.cert_props
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&(ctx, _), _| ctx != key);
         }
+    }
+
+    pub(super) fn release_store_certs(&self, store_key: usize) {
+        let certs = self
+            .store_certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&store_key)
+            .unwrap_or_default();
+        for cert_addr in certs {
+            self.free_cert_context_if_owned(cert_addr as *const c_void);
+        }
+    }
+
+    pub(super) fn enum_certificates_in_store(
+        &self,
+        h_cert_store: *mut c_void,
+        p_prev_cert_context: *const c_void,
+    ) -> *const c_void {
+        let valid = !h_cert_store.is_null()
+            && default_os_ext()
+                .godot_batch2
+                .has_cert_store(h_cert_store as usize);
+        if !valid {
+            if !p_prev_cert_context.is_null() {
+                self.free_cert_context_if_owned(p_prev_cert_context);
+            }
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return ptr::null();
+        }
+        let next_opt = {
+            let stores = self
+                .store_certs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(list) = stores.get(&(h_cert_store as usize)) {
+                if p_prev_cert_context.is_null() {
+                    list.first().copied()
+                } else {
+                    let prev_key = p_prev_cert_context as usize;
+                    list.iter()
+                        .position(|&x| x == prev_key)
+                        .and_then(|idx| list.get(idx + 1).copied())
+                }
+            } else {
+                None
+            }
+        };
+        if !p_prev_cert_context.is_null() {
+            self.free_cert_context_if_owned(p_prev_cert_context);
+        }
+        if let Some(next_addr) = next_opt {
+            let next_ptr = next_addr as *const c_void;
+            self.inc_cert_ref_if_owned(next_ptr);
+            self.set_last_error(ERROR_SUCCESS);
+            next_ptr
+        } else {
+            self.set_last_error(CRYPT_E_NOT_FOUND);
+            ptr::null()
+        }
+    }
+
+    /// Attaches runtime `LocalAlloc`/`LocalFree` hooks for DPAPI output allocations.
+    pub fn attach_runtime_hooks(&self, hooks: Crypt32RuntimeHooks) {
+        *self
+            .runtime_hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hooks);
     }
 
     /// Attaches an optional [`FlightRecorder`] for Win64 ABI HLE telemetry.
@@ -206,6 +596,10 @@ impl Crypt32ExtState {
             .last_error_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .runtime_hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.reset();
     }
 
@@ -222,6 +616,7 @@ impl Crypt32ExtState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.clear_cert_allocs();
+        self.clear_dpapi_allocs();
     }
 
     /// Returns the most recent Win32 error recorded by this state.
@@ -649,10 +1044,14 @@ impl Crypt32ExtState {
         1
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn cert_get_name_string_common<T: CharUnit>(
         &self,
         symbol: &str,
         p_cert_context: *const c_void,
+        dw_type: u32,
+        dw_flags: u32,
+        pv_type_para: *mut c_void,
         psz_name_string: *mut T,
         cch_name_string: u32,
     ) -> u32 {
@@ -666,15 +1065,48 @@ impl Crypt32ExtState {
             );
             return 0;
         }
+        let attr_oid = if dw_type == crate::bcrypt_crypt32::CERT_NAME_ATTR_TYPE
+            && !pv_type_para.is_null()
+            && is_valid_guest_ptr(pv_type_para)
+        {
+            unsafe { read_cstr_bounded(pv_type_para.cast::<u8>(), 128) }
+        } else {
+            None
+        };
+        let resolved_name = self
+            .cert_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(p_cert_context as usize))
+            .and_then(|c| c.parsed.as_ref())
+            .map(|p| p.format_name_string(dw_type, dw_flags, attr_oid.as_deref()))
+            .unwrap_or_default();
+
+        let units: Vec<u16> = if T::IS_WIDE {
+            resolved_name.encode_utf16().collect()
+        } else {
+            resolved_name
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii() {
+                        u16::from(b)
+                    } else {
+                        u16::from(b'?')
+                    }
+                })
+                .collect()
+        };
+        let needed_with_nul = (units.len() as u32).saturating_add(1);
+
         if psz_name_string.is_null() {
             self.set_last_error(ERROR_SUCCESS);
             self.record_call(
                 symbol,
                 HleCallDisposition::Handled,
-                format!("{symbol} size query -> 1"),
+                format!("{symbol} size query -> {needed_with_nul}"),
                 i64::from(ERROR_SUCCESS),
             );
-            return 1;
+            return needed_with_nul;
         }
         if !is_valid_guest_ptr(psz_name_string) {
             self.set_last_error(ERROR_INVALID_PARAMETER);
@@ -684,76 +1116,96 @@ impl Crypt32ExtState {
             self.set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return 0;
         }
-        // SAFETY: `psz_name_string` passed `is_valid_guest_ptr` and `cch_name_string >= 1`.
-        unsafe { ptr::write_unaligned(psz_name_string, T::ZERO) };
+        let copy_len = units.len().min((cch_name_string - 1) as usize);
+        unsafe {
+            for (idx, &u) in units.iter().take(copy_len).enumerate() {
+                ptr::write_unaligned(psz_name_string.add(idx), T::from_u16(u));
+            }
+            ptr::write_unaligned(psz_name_string.add(copy_len), T::ZERO);
+        }
+        let written_with_nul = (copy_len as u32).saturating_add(1);
         self.set_last_error(ERROR_SUCCESS);
         self.record_call(
             symbol,
             HleCallDisposition::Handled,
-            format!("{symbol} (offline) -> empty string (1)"),
+            format!("{symbol} -> {written_with_nul} units"),
             i64::from(ERROR_SUCCESS),
         );
-        1
+        written_with_nul
     }
 
-    /// `crypt32.dll!CertGetNameStringA` (sandboxed empty-name fallback).
+    /// `crypt32.dll!CertGetNameStringA` (parses X.509 DER Subject/Issuer names when owned).
     ///
     /// # Safety
     /// Guest pointers must reference valid memory when non-null.
     pub unsafe fn cert_get_name_string_a(
         &self,
         p_cert_context: *const c_void,
-        _dw_type: u32,
-        _dw_flags: u32,
-        _pv_type_para: *mut c_void,
+        dw_type: u32,
+        dw_flags: u32,
+        pv_type_para: *mut c_void,
         psz_name_string: *mut u8,
         cch_name_string: u32,
     ) -> u32 {
-        // SAFETY: Helper validates `p_cert_context` and `psz_name_string`.
         unsafe {
             self.cert_get_name_string_common(
                 "CertGetNameStringA",
                 p_cert_context,
+                dw_type,
+                dw_flags,
+                pv_type_para,
                 psz_name_string,
                 cch_name_string,
             )
         }
     }
 
-    /// `crypt32.dll!CertGetNameStringW` (sandboxed empty-name fallback).
+    /// `crypt32.dll!CertGetNameStringW` (parses X.509 DER Subject/Issuer names when owned).
     ///
     /// # Safety
     /// Guest pointers must reference valid memory when non-null.
     pub unsafe fn cert_get_name_string_w(
         &self,
         p_cert_context: *const c_void,
-        _dw_type: u32,
-        _dw_flags: u32,
-        _pv_type_para: *mut c_void,
+        dw_type: u32,
+        dw_flags: u32,
+        pv_type_para: *mut c_void,
         psz_name_string: *mut u16,
         cch_name_string: u32,
     ) -> u32 {
-        // SAFETY: Helper validates `p_cert_context` and `psz_name_string`.
         unsafe {
             self.cert_get_name_string_common(
                 "CertGetNameStringW",
                 p_cert_context,
+                dw_type,
+                dw_flags,
+                pv_type_para,
                 psz_name_string,
                 cch_name_string,
             )
         }
     }
 
-    /// `crypt32.dll!CertFindCertificateInStore` (strictly offline empty store).
+    /// `crypt32.dll!CertFindCertificateInStore` (strictly offline in-memory store).
     pub fn cert_find_certificate_in_store(
         &self,
         h_cert_store: *mut c_void,
         _dw_cert_encoding_type: u32,
         _dw_find_flags: u32,
-        _dw_find_type: u32,
+        dw_find_type: u32,
         _pv_find_para: *const c_void,
-        _p_prev_cert_context: *const c_void,
+        p_prev_cert_context: *const c_void,
     ) -> *const c_void {
+        if dw_find_type == 0 {
+            let found = self.enum_certificates_in_store(h_cert_store, p_prev_cert_context);
+            self.record_call(
+                "CertFindCertificateInStore",
+                HleCallDisposition::Handled,
+                format!("CertFindCertificateInStore(ANY) -> 0x{:x}", found as usize),
+                i64::from(thread_last_error()),
+            );
+            return found;
+        }
         let valid = !h_cert_store.is_null()
             && default_os_ext()
                 .godot_batch2
@@ -763,10 +1215,13 @@ impl Crypt32ExtState {
         } else {
             ERROR_INVALID_HANDLE
         };
+        if !p_prev_cert_context.is_null() {
+            self.free_cert_context_if_owned(p_prev_cert_context);
+        }
         self.set_last_error(code);
         self.record_call(
             "CertFindCertificateInStore",
-            HleCallDisposition::Stubbed,
+            HleCallDisposition::Handled,
             format!("CertFindCertificateInStore -> NULL (0x{code:x})"),
             i64::from(code),
         );
@@ -782,7 +1237,7 @@ impl Crypt32ExtState {
             self.set_last_error(ERROR_SUCCESS);
             self.record_call(
                 "CertDuplicateCertificateContext",
-                HleCallDisposition::Stubbed,
+                HleCallDisposition::Handled,
                 "CertDuplicateCertificateContext(NULL) -> NULL".to_owned(),
                 i64::from(ERROR_SUCCESS),
             );
@@ -792,11 +1247,12 @@ impl Crypt32ExtState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return ptr::null();
         }
+        let _ = self.inc_cert_ref_if_owned(p_cert_context);
         self.set_last_error(ERROR_SUCCESS);
         self.record_call(
             "CertDuplicateCertificateContext",
-            HleCallDisposition::Stubbed,
-            "CertDuplicateCertificateContext -> passthrough".to_owned(),
+            HleCallDisposition::Handled,
+            "CertDuplicateCertificateContext -> ref incremented".to_owned(),
             i64::from(ERROR_SUCCESS),
         );
         p_cert_context
@@ -884,10 +1340,25 @@ impl Crypt32ExtState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
+        let owned = self.inc_cert_ref_if_owned(p_cert_context);
+        if owned {
+            self.store_certs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(h_cert_store as usize)
+                .or_default()
+                .push(p_cert_context as usize);
+        }
         if !pp_store_context.is_null() {
             if !is_valid_guest_ptr(pp_store_context) {
+                if owned {
+                    self.free_cert_context_if_owned(p_cert_context);
+                }
                 self.set_last_error(ERROR_INVALID_PARAMETER);
                 return 0;
+            }
+            if owned {
+                self.inc_cert_ref_if_owned(p_cert_context);
             }
             // SAFETY: `pp_store_context` passed `is_valid_guest_ptr`.
             unsafe { ptr::write_unaligned(pp_store_context, p_cert_context) };
@@ -902,10 +1373,13 @@ impl Crypt32ExtState {
         1
     }
 
-    /// `crypt32.dll!CertCreateCertificateContext` (strictly offline sandboxed).
-    pub fn cert_create_certificate_context(
+    /// `crypt32.dll!CertCreateCertificateContext` (strictly offline DER/ASN.1 parser).
+    ///
+    /// # Safety
+    /// Non-null `pb_cert_encoded` must reference at least `cb_cert_encoded` readable bytes.
+    pub unsafe fn cert_create_certificate_context(
         &self,
-        _dw_cert_encoding_type: u32,
+        dw_cert_encoding_type: u32,
         pb_cert_encoded: *const u8,
         cb_cert_encoded: u32,
     ) -> *const c_void {
@@ -913,20 +1387,29 @@ impl Crypt32ExtState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             self.record_call(
                 "CertCreateCertificateContext",
-                HleCallDisposition::Stubbed,
+                HleCallDisposition::Handled,
                 "CertCreateCertificateContext invalid parameter".to_owned(),
                 i64::from(ERROR_INVALID_PARAMETER),
             );
             return ptr::null();
         }
-        self.set_last_error(ERROR_NOT_SUPPORTED);
+        let der = unsafe { std::slice::from_raw_parts(pb_cert_encoded, cb_cert_encoded as usize) };
+        let Some(ctx_ptr) = self.alloc_cert_context(dw_cert_encoding_type, der, ptr::null_mut())
+        else {
+            self.set_last_error(ERROR_INVALID_DATA);
+            return ptr::null();
+        };
+        self.set_last_error(ERROR_SUCCESS);
         self.record_call(
             "CertCreateCertificateContext",
-            HleCallDisposition::Stubbed,
-            "CertCreateCertificateContext (offline) -> NULL".to_owned(),
-            i64::from(ERROR_NOT_SUPPORTED),
+            HleCallDisposition::Handled,
+            format!(
+                "CertCreateCertificateContext(bytes={cb_cert_encoded}) -> 0x{:x}",
+                ctx_ptr as usize
+            ),
+            i64::from(ERROR_SUCCESS),
         );
-        ptr::null()
+        ctx_ptr
     }
 
     /// `crypt32.dll!CertOpenStore` (strictly offline sandboxed store).
@@ -1100,54 +1583,339 @@ impl Crypt32ExtState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
+        if !pp_cert_context.is_null() && !is_valid_guest_ptr(pp_cert_context) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let der = unsafe { std::slice::from_raw_parts(pb_cert_encoded, cb_cert_encoded as usize) };
+        let Some(ctx_ptr) = self.alloc_cert_context(dw_cert_encoding_type, der, h_cert_store)
+        else {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        self.store_certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(h_cert_store as usize)
+            .or_default()
+            .push(ctx_ptr as usize);
         if !pp_cert_context.is_null() {
-            if !is_valid_guest_ptr(pp_cert_context) {
-                self.set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            let total_bytes = size_of::<CertContext>().saturating_add(cb_cert_encoded as usize);
-            let Ok(layout) = Layout::from_size_align(total_bytes, 8) else {
-                self.set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            };
-            // SAFETY: `total_bytes >= size_of::<CertContext>()` and alignment is 8.
-            let raw_mem = unsafe { alloc_zeroed(layout) };
-            if raw_mem.is_null() {
-                self.set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // SAFETY: `raw_mem` has `size_of::<CertContext>() + cb_cert_encoded` writable bytes.
-            unsafe {
-                let blob_ptr = raw_mem.add(size_of::<CertContext>());
-                ptr::copy_nonoverlapping(pb_cert_encoded, blob_ptr, cb_cert_encoded as usize);
-                ptr::write_unaligned(
-                    raw_mem.cast::<CertContext>(),
-                    CertContext {
-                        dwCertEncodingType: dw_cert_encoding_type,
-                        pbCertEncoded: blob_ptr,
-                        cbCertEncoded: cb_cert_encoded,
-                        pCertInfo: ptr::null_mut(),
-                        hCertStore: h_cert_store,
-                    },
-                );
-                ptr::write_unaligned(pp_cert_context, raw_mem.cast::<c_void>());
-            }
-            self.cert_allocs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    raw_mem as usize,
-                    OwnedCertAlloc {
-                        ptr: raw_mem,
-                        layout,
-                    },
-                );
+            self.inc_cert_ref_if_owned(ctx_ptr);
+            unsafe { ptr::write_unaligned(pp_cert_context, ctx_ptr) };
         }
         self.set_last_error(ERROR_SUCCESS);
         self.record_call(
             "CertAddEncodedCertificateToStore",
             HleCallDisposition::Handled,
             format!("CertAddEncodedCertificateToStore(bytes={cb_cert_encoded}) -> 1"),
+            i64::from(ERROR_SUCCESS),
+        );
+        1
+    }
+
+    /// `crypt32.dll!CryptProtectData` (sandboxed per-process AES-256-GCM DPAPI envelope).
+    ///
+    /// # Safety
+    /// Guest pointers must reference valid memory when non-null.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn crypt_protect_data(
+        &self,
+        p_data_in: *const CryptoApiBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const CryptoApiBlob,
+        _pv_reserved: *mut c_void,
+        _p_prompt_struct: *const c_void,
+        dw_flags: u32,
+        p_data_out: *mut CryptoApiBlob,
+    ) -> i32 {
+        if !is_valid_guest_ptr(p_data_out) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { ptr::write_unaligned(p_data_out, CryptoApiBlob::default()) };
+        if !is_valid_guest_ptr(p_data_in) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let data_in = unsafe { ptr::read_unaligned(p_data_in) };
+        if data_in.cbData > 0 && !is_valid_guest_ptr(data_in.pbData) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let plaintext = if data_in.cbData == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(data_in.pbData, data_in.cbData as usize) }
+        };
+        let entropy = if p_optional_entropy.is_null() {
+            &[][..]
+        } else {
+            if !is_valid_guest_ptr(p_optional_entropy) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let ent = unsafe { ptr::read_unaligned(p_optional_entropy) };
+            if ent.cbData > 0 && !is_valid_guest_ptr(ent.pbData) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            if ent.cbData == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(ent.pbData, ent.cbData as usize) }
+            }
+        };
+        let descr_units: Vec<u16> = if sz_data_descr.is_null() {
+            Vec::new()
+        } else {
+            let Some(s) = (unsafe { read_wstr_bounded(sz_data_descr, 1024) }) else {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            s.encode_utf16().collect()
+        };
+        let master = match self.get_or_init_dpapi_key() {
+            Ok(k) => k,
+            Err(code) => {
+                self.set_last_error(code);
+                return 0;
+            }
+        };
+        let Ok(envelope) = dpapi_protect(&master, plaintext, &descr_units, entropy, dw_flags)
+        else {
+            self.set_last_error(ERROR_INVALID_DATA);
+            return 0;
+        };
+        let Some(out_ptr) = self.local_alloc_bytes(&envelope) else {
+            self.set_last_error(ERROR_INVALID_DATA);
+            return 0;
+        };
+        unsafe {
+            ptr::write_unaligned(
+                p_data_out,
+                CryptoApiBlob {
+                    cbData: envelope.len() as u32,
+                    _pad: 0,
+                    pbData: out_ptr,
+                },
+            );
+        }
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CryptProtectData",
+            HleCallDisposition::Handled,
+            format!(
+                "CryptProtectData({} -> {} bytes)",
+                plaintext.len(),
+                envelope.len()
+            ),
+            i64::from(ERROR_SUCCESS),
+        );
+        1
+    }
+
+    /// `crypt32.dll!CryptUnprotectData` (sandboxed per-process AES-256-GCM DPAPI envelope).
+    ///
+    /// # Safety
+    /// Guest pointers must reference valid memory when non-null.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn crypt_unprotect_data(
+        &self,
+        p_data_in: *const CryptoApiBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const CryptoApiBlob,
+        _pv_reserved: *mut c_void,
+        _p_prompt_struct: *const c_void,
+        _dw_flags: u32,
+        p_data_out: *mut CryptoApiBlob,
+    ) -> i32 {
+        if !is_valid_guest_ptr(p_data_out) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { ptr::write_unaligned(p_data_out, CryptoApiBlob::default()) };
+        if !ppsz_data_descr.is_null() {
+            if !is_valid_guest_ptr(ppsz_data_descr) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            unsafe { ptr::write_unaligned(ppsz_data_descr, ptr::null_mut()) };
+        }
+        if !is_valid_guest_ptr(p_data_in) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let data_in = unsafe { ptr::read_unaligned(p_data_in) };
+        if data_in.cbData == 0 || !is_valid_guest_ptr(data_in.pbData) {
+            self.set_last_error(ERROR_INVALID_DATA);
+            return 0;
+        }
+        let envelope =
+            unsafe { std::slice::from_raw_parts(data_in.pbData, data_in.cbData as usize) };
+        let entropy = if p_optional_entropy.is_null() {
+            &[][..]
+        } else {
+            if !is_valid_guest_ptr(p_optional_entropy) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let ent = unsafe { ptr::read_unaligned(p_optional_entropy) };
+            if ent.cbData > 0 && !is_valid_guest_ptr(ent.pbData) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            if ent.cbData == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(ent.pbData, ent.cbData as usize) }
+            }
+        };
+        let master = match self.get_or_init_dpapi_key() {
+            Ok(k) => k,
+            Err(code) => {
+                self.set_last_error(code);
+                return 0;
+            }
+        };
+        let Ok(unprotected) = dpapi_unprotect(&master, envelope, entropy) else {
+            self.set_last_error(ERROR_INVALID_DATA);
+            self.record_call(
+                "CryptUnprotectData",
+                HleCallDisposition::Handled,
+                "CryptUnprotectData authentication failed".to_owned(),
+                i64::from(ERROR_INVALID_DATA),
+            );
+            return 0;
+        };
+        let Some(out_ptr) = self.local_alloc_bytes(&unprotected.plaintext) else {
+            self.set_last_error(ERROR_INVALID_DATA);
+            return 0;
+        };
+        if !ppsz_data_descr.is_null() && !unprotected.description_utf16.is_empty() {
+            let mut descr_bytes = Vec::with_capacity((unprotected.description_utf16.len() + 1) * 2);
+            for u in unprotected
+                .description_utf16
+                .iter()
+                .copied()
+                .chain(std::iter::once(0))
+            {
+                descr_bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            if let Some(descr_ptr) = self.local_alloc_bytes(&descr_bytes) {
+                unsafe { ptr::write_unaligned(ppsz_data_descr, descr_ptr.cast::<u16>()) };
+            }
+        }
+        unsafe {
+            ptr::write_unaligned(
+                p_data_out,
+                CryptoApiBlob {
+                    cbData: unprotected.plaintext.len() as u32,
+                    _pad: 0,
+                    pbData: out_ptr,
+                },
+            );
+        }
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CryptUnprotectData",
+            HleCallDisposition::Handled,
+            format!(
+                "CryptUnprotectData({} -> {} bytes)",
+                envelope.len(),
+                unprotected.plaintext.len()
+            ),
+            i64::from(ERROR_SUCCESS),
+        );
+        1
+    }
+
+    /// `crypt32.dll!CryptHashPublicKeyInfo` (hashes DER-encoded `SubjectPublicKeyInfo`).
+    ///
+    /// # Safety
+    /// Guest pointers must reference valid memory when non-null.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn crypt_hash_public_key_info(
+        &self,
+        _h_crypt_prov: usize,
+        alg_id: u32,
+        _dw_flags: u32,
+        _dw_cert_encoding_type: u32,
+        p_info: *const CertPublicKeyInfo,
+        pb_computed_hash: *mut u8,
+        pcb_computed_hash: *mut u32,
+    ) -> i32 {
+        if !is_valid_guest_ptr(p_info) || !is_valid_guest_ptr(pcb_computed_hash) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let info = unsafe { ptr::read_unaligned(p_info) };
+        let Some(oid) = (unsafe { read_cstr_bounded(info.Algorithm.pszObjId, 128) }) else {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let params = if info.Algorithm.Parameters.cbData == 0 {
+            &[][..]
+        } else {
+            if !is_valid_guest_ptr(info.Algorithm.Parameters.pbData) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.Algorithm.Parameters.pbData,
+                    info.Algorithm.Parameters.cbData as usize,
+                )
+            }
+        };
+        let pub_key = if info.PublicKey.cbData == 0 {
+            &[][..]
+        } else {
+            if !is_valid_guest_ptr(info.PublicKey.pbData) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            unsafe {
+                std::slice::from_raw_parts(info.PublicKey.pbData, info.PublicKey.cbData as usize)
+            }
+        };
+        let Some(spki_der) = encode_spki_der(
+            &oid,
+            params,
+            pub_key,
+            (info.PublicKey.cUnusedBits & 7) as u8,
+        ) else {
+            self.set_last_error(ERROR_INVALID_DATA);
+            return 0;
+        };
+        let Some(digest) = hash_public_key_info(alg_id, &spki_der) else {
+            self.set_last_error(ERROR_NOT_SUPPORTED);
+            return 0;
+        };
+        let needed = digest.len() as u32;
+        if pb_computed_hash.is_null() {
+            unsafe { ptr::write_unaligned(pcb_computed_hash, needed) };
+            self.set_last_error(ERROR_SUCCESS);
+            return 1;
+        }
+        if !is_valid_guest_ptr(pb_computed_hash) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let cap = unsafe { ptr::read_unaligned(pcb_computed_hash) };
+        if cap < needed {
+            unsafe { ptr::write_unaligned(pcb_computed_hash, needed) };
+            self.set_last_error(ERROR_MORE_DATA);
+            return 0;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(digest.as_ptr(), pb_computed_hash, digest.len());
+            ptr::write_unaligned(pcb_computed_hash, needed);
+        }
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CryptHashPublicKeyInfo",
+            HleCallDisposition::Handled,
+            format!("CryptHashPublicKeyInfo(alg=0x{alg_id:x}) -> {needed} bytes"),
             i64::from(ERROR_SUCCESS),
         );
         1
@@ -1163,20 +1931,30 @@ fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
 
 trait CharUnit: Copy + PartialEq + Eq {
     const ZERO: Self;
+    const IS_WIDE: bool;
     fn to_u16(self) -> u16;
+    fn from_u16(v: u16) -> Self;
 }
 
 impl CharUnit for u8 {
     const ZERO: Self = 0;
+    const IS_WIDE: bool = false;
     fn to_u16(self) -> u16 {
         u16::from(self)
+    }
+    fn from_u16(v: u16) -> Self {
+        v as u8
     }
 }
 
 impl CharUnit for u16 {
     const ZERO: Self = 0;
+    const IS_WIDE: bool = true;
     fn to_u16(self) -> u16 {
         self
+    }
+    fn from_u16(v: u16) -> Self {
+        v
     }
 }
 
@@ -1553,6 +2331,34 @@ pub fn decode_hex_ascii_str(input: &str) -> Result<Vec<u8>, u32> {
     Ok(out)
 }
 
+pub fn decode_hex_addr_str(input: &str, with_ascii: bool) -> Result<Vec<u8>, u32> {
+    let mut out = Vec::new();
+    let mut saw_line = false;
+    for raw_line in input.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        let Some((_, after_addr)) = line.split_once("  ") else {
+            return Err(ERROR_INVALID_DATA);
+        };
+        let hex_part = if with_ascii {
+            let Some((h, _ascii)) = after_addr.split_once("  ") else {
+                return Err(ERROR_INVALID_DATA);
+            };
+            h
+        } else {
+            after_addr
+        };
+        out.extend_from_slice(&decode_hex_spaced_tokens(hex_part)?);
+    }
+    if !saw_line || out.is_empty() {
+        return Err(ERROR_INVALID_DATA);
+    }
+    Ok(out)
+}
+
 pub fn decode_crypt_string(input: &str, dw_flags: u32) -> Result<DecodedCryptString, u32> {
     let mode = dw_flags & 0x0FFF_FFFF;
     match mode {
@@ -1582,6 +2388,16 @@ pub fn decode_crypt_string(input: &str, dw_flags: u32) -> Result<DecodedCryptStr
             skip: 0,
             matched_flags: CRYPT_STRING_HEXASCII,
         }),
+        CRYPT_STRING_HEXADDR => Ok(DecodedCryptString {
+            bytes: decode_hex_addr_str(input, false)?,
+            skip: 0,
+            matched_flags: CRYPT_STRING_HEXADDR,
+        }),
+        CRYPT_STRING_HEXASCIIADDR => Ok(DecodedCryptString {
+            bytes: decode_hex_addr_str(input, true)?,
+            skip: 0,
+            matched_flags: CRYPT_STRING_HEXASCIIADDR,
+        }),
         CRYPT_STRING_HEXRAW => Ok(DecodedCryptString {
             bytes: decode_hex_raw_str(input)?,
             skip: 0,
@@ -1605,6 +2421,20 @@ pub fn decode_crypt_string(input: &str, dw_flags: u32) -> Result<DecodedCryptStr
                     bytes,
                     skip: 0,
                     matched_flags: CRYPT_STRING_HEXASCII,
+                })
+            })
+            .or_else(|_| {
+                decode_hex_addr_str(input, true).map(|bytes| DecodedCryptString {
+                    bytes,
+                    skip: 0,
+                    matched_flags: CRYPT_STRING_HEXASCIIADDR,
+                })
+            })
+            .or_else(|_| {
+                decode_hex_addr_str(input, false).map(|bytes| DecodedCryptString {
+                    bytes,
+                    skip: 0,
+                    matched_flags: CRYPT_STRING_HEXADDR,
                 })
             }),
         CRYPT_STRING_ANY => decode_crypt_string(input, CRYPT_STRING_BASE64ANY)
@@ -1803,11 +2633,13 @@ win64_abi_fn!(hle_cert_create_certificate_context(
     pb_cert_encoded: *const u8,
     cb_cert_encoded: u32,
 ) -> *const c_void {
-    default_os_ext().crypt32_ext.cert_create_certificate_context(
-        dw_cert_encoding_type,
-        pb_cert_encoded,
-        cb_cert_encoded,
-    )
+    unsafe {
+        default_os_ext().crypt32_ext.cert_create_certificate_context(
+            dw_cert_encoding_type,
+            pb_cert_encoded,
+            cb_cert_encoded,
+        )
+    }
 });
 
 win64_abi_fn!(hle_cert_open_store(
@@ -1912,11 +2744,80 @@ win64_abi_fn!(hle_cert_duplicate_certificate_chain(
         .cert_duplicate_certificate_chain(p_chain_context)
 });
 
+win64_abi_fn!(hle_crypt_protect_data(
+    p_data_in: *const CryptoApiBlob,
+    sz_data_descr: *const u16,
+    p_optional_entropy: *const CryptoApiBlob,
+    pv_reserved: *mut c_void,
+    p_prompt_struct: *const c_void,
+    dw_flags: u32,
+    p_data_out: *mut CryptoApiBlob,
+) -> i32 {
+    unsafe {
+        default_os_ext().crypt32_ext.crypt_protect_data(
+            p_data_in,
+            sz_data_descr,
+            p_optional_entropy,
+            pv_reserved,
+            p_prompt_struct,
+            dw_flags,
+            p_data_out,
+        )
+    }
+});
+
+win64_abi_fn!(hle_crypt_unprotect_data(
+    p_data_in: *const CryptoApiBlob,
+    ppsz_data_descr: *mut *mut u16,
+    p_optional_entropy: *const CryptoApiBlob,
+    pv_reserved: *mut c_void,
+    p_prompt_struct: *const c_void,
+    dw_flags: u32,
+    p_data_out: *mut CryptoApiBlob,
+) -> i32 {
+    unsafe {
+        default_os_ext().crypt32_ext.crypt_unprotect_data(
+            p_data_in,
+            ppsz_data_descr,
+            p_optional_entropy,
+            pv_reserved,
+            p_prompt_struct,
+            dw_flags,
+            p_data_out,
+        )
+    }
+});
+
+win64_abi_fn!(hle_crypt_hash_public_key_info(
+    h_crypt_prov: usize,
+    alg_id: u32,
+    dw_flags: u32,
+    dw_cert_encoding_type: u32,
+    p_info: *const CertPublicKeyInfo,
+    pb_computed_hash: *mut u8,
+    pcb_computed_hash: *mut u32,
+) -> i32 {
+    unsafe {
+        default_os_ext().crypt32_ext.crypt_hash_public_key_info(
+            h_crypt_prov,
+            alg_id,
+            dw_flags,
+            dw_cert_encoding_type,
+            p_info,
+            pb_computed_hash,
+            pcb_computed_hash,
+        )
+    }
+});
+
 pub(super) fn lookup_export(sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "CryptStringToBinaryA" => hle_crypt_string_to_binary_a as *const () as usize,
         "CryptStringToBinaryW" => hle_crypt_string_to_binary_w as *const () as usize,
         "CryptBinaryToStringW" => hle_crypt_binary_to_string_w as *const () as usize,
+        "CryptProtectData" => hle_crypt_protect_data as *const () as usize,
+        "CryptUnprotectData" => hle_crypt_unprotect_data as *const () as usize,
+        "CryptHashPublicKeyInfo" => hle_crypt_hash_public_key_info as *const () as usize,
         "CertGetCertificateChain" => hle_cert_get_certificate_chain as *const () as usize,
         "CertFreeCertificateChain" => hle_cert_free_certificate_chain as *const () as usize,
         "CertVerifyCertificateChainPolicy" => {
@@ -2603,10 +3504,312 @@ mod tests {
                 dummy_cert.as_ptr().cast()
             );
             let fake_der = [0x30u8, 0x03, 0x02, 0x01, 0x01];
-            assert!(create_cert(1, fake_der.as_ptr(), fake_der.len() as u32).is_null());
-            assert_eq!(thread_last_error(), ERROR_NOT_SUPPORTED);
+            let created = create_cert(1, fake_der.as_ptr(), fake_der.len() as u32);
+            assert!(!created.is_null());
+            assert_eq!(thread_last_error(), ERROR_SUCCESS);
+            let free_cert: abi_fn!(fn(*const c_void) -> i32) = std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertFreeCertificateContext").unwrap()
+                    as usize,
+            );
+            assert_eq!(free_cert(created), 1);
             assert!(create_cert(1, ptr::null(), 0).is_null());
             assert_eq!(thread_last_error(), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn crypt32_dpapi_spki_hexaddr_and_x509_store_lifecycle() {
+        let bin_to_a: abi_fn!(fn(*const u8, u32, u32, *mut u8, *mut u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CryptBinaryToStringA").unwrap() as usize,
+            )
+        };
+        let str_to_a: abi_fn!(
+            fn(*const u8, u32, u32, *mut u8, *mut u32, *mut u32, *mut u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CryptStringToBinaryA").unwrap() as usize,
+            )
+        };
+        let protect: abi_fn!(
+            fn(
+                *const CryptoApiBlob,
+                *const u16,
+                *const CryptoApiBlob,
+                *mut c_void,
+                *const c_void,
+                u32,
+                *mut CryptoApiBlob,
+            ) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("CryptProtectData").unwrap() as usize) };
+        let unprotect: abi_fn!(
+            fn(
+                *const CryptoApiBlob,
+                *mut *mut u16,
+                *const CryptoApiBlob,
+                *mut c_void,
+                *const c_void,
+                u32,
+                *mut CryptoApiBlob,
+            ) -> i32
+        ) = unsafe { std::mem::transmute(lookup_export("CryptUnprotectData").unwrap() as usize) };
+        let hash_spki: abi_fn!(
+            fn(usize, u32, u32, u32, *const CertPublicKeyInfo, *mut u8, *mut u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(lookup_export("CryptHashPublicKeyInfo").unwrap() as usize)
+        };
+        let open_store: abi_fn!(fn(*const u8, u32, usize, u32, *const c_void) -> *mut c_void) =
+            unsafe { std::mem::transmute(lookup_export("CertOpenStore").unwrap() as usize) };
+        let add_encoded: abi_fn!(
+            fn(*mut c_void, u32, *const u8, u32, u32, *mut *const c_void) -> i32
+        ) = unsafe {
+            std::mem::transmute(lookup_export("CertAddEncodedCertificateToStore").unwrap() as usize)
+        };
+        let enum_certs: abi_fn!(fn(*mut c_void, *const c_void) -> *const c_void) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertEnumCertificatesInStore").unwrap()
+                    as usize,
+            )
+        };
+        let get_name_w: abi_fn!(fn(*const c_void, u32, u32, *mut c_void, *mut u16, u32) -> u32) =
+            unsafe { std::mem::transmute(lookup_export("CertGetNameStringW").unwrap() as usize) };
+        let get_name_a: abi_fn!(fn(*const c_void, u32, u32, *mut c_void, *mut u8, u32) -> u32) =
+            unsafe { std::mem::transmute(lookup_export("CertGetNameStringA").unwrap() as usize) };
+        let free_cert: abi_fn!(fn(*const c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertFreeCertificateContext").unwrap()
+                    as usize,
+            )
+        };
+        let close_store: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertCloseStore").unwrap() as usize,
+            )
+        };
+
+        unsafe {
+            // 1. HEXADDR and HEXASCIIADDR round-trips
+            let sample = b"AnotherLayer-HEXADDR-Test!";
+            for mode in [CRYPT_STRING_HEXADDR, CRYPT_STRING_HEXASCIIADDR] {
+                let mut cap = 0u32;
+                assert_eq!(
+                    bin_to_a(
+                        sample.as_ptr(),
+                        sample.len() as u32,
+                        mode,
+                        ptr::null_mut(),
+                        &mut cap
+                    ),
+                    1
+                );
+                let mut txt = vec![0u8; cap as usize];
+                let mut len = cap;
+                assert_eq!(
+                    bin_to_a(
+                        sample.as_ptr(),
+                        sample.len() as u32,
+                        mode,
+                        txt.as_mut_ptr(),
+                        &mut len
+                    ),
+                    1
+                );
+                let mut dec = vec![0u8; sample.len()];
+                let mut dec_len = sample.len() as u32;
+                let mut matched = 0u32;
+                assert_eq!(
+                    str_to_a(
+                        txt.as_ptr(),
+                        len,
+                        mode,
+                        dec.as_mut_ptr(),
+                        &mut dec_len,
+                        ptr::null_mut(),
+                        &mut matched
+                    ),
+                    1
+                );
+                assert_eq!(dec, sample);
+                assert_eq!(matched, mode);
+            }
+
+            // 2. CryptProtectData / CryptUnprotectData round-trip + wrong-entropy rejection
+            let secret = b"dpapi-desktop-session-token";
+            let entropy = b"app-specific-salt";
+            let wrong_entropy = b"other-salt";
+            let descr_w = wide_z("Desktop Token");
+            let data_in = CryptoApiBlob {
+                cbData: secret.len() as u32,
+                _pad: 0,
+                pbData: secret.as_ptr().cast_mut(),
+            };
+            let ent_blob = CryptoApiBlob {
+                cbData: entropy.len() as u32,
+                _pad: 0,
+                pbData: entropy.as_ptr().cast_mut(),
+            };
+            let wrong_blob = CryptoApiBlob {
+                cbData: wrong_entropy.len() as u32,
+                _pad: 0,
+                pbData: wrong_entropy.as_ptr().cast_mut(),
+            };
+            let mut protected = CryptoApiBlob::default();
+            assert_eq!(
+                protect(
+                    &data_in,
+                    descr_w.as_ptr(),
+                    &ent_blob,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    0,
+                    &mut protected
+                ),
+                1
+            );
+            assert!(protected.cbData > secret.len() as u32);
+
+            let mut out_descr: *mut u16 = ptr::null_mut();
+            let mut recovered = CryptoApiBlob::default();
+            assert_eq!(
+                unprotect(
+                    &protected,
+                    &mut out_descr,
+                    &ent_blob,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    0,
+                    &mut recovered
+                ),
+                1
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(recovered.pbData, recovered.cbData as usize),
+                secret
+            );
+            assert!(!out_descr.is_null());
+            let got_descr = read_wstr_bounded(out_descr, 64).unwrap();
+            assert_eq!(got_descr, "Desktop Token");
+
+            let mut bad_out = CryptoApiBlob::default();
+            assert_eq!(
+                unprotect(
+                    &protected,
+                    ptr::null_mut(),
+                    &wrong_blob,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    0,
+                    &mut bad_out
+                ),
+                0
+            );
+            assert_eq!(thread_last_error(), ERROR_INVALID_DATA);
+            assert!(bad_out.pbData.is_null());
+
+            let c32 = &default_os_ext().crypt32_ext;
+            c32.local_free_if_owned(protected.pbData.cast());
+            c32.local_free_if_owned(recovered.pbData.cast());
+            c32.local_free_if_owned(out_descr.cast());
+
+            // 3. CryptHashPublicKeyInfo two-pass sizing + SHA-256
+            let oid = c"1.2.840.113549.1.1.1";
+            let key_bytes = [0x30u8, 0x05, 0x02, 0x01, 0x03, 0x02, 0x01];
+            let spki = CertPublicKeyInfo {
+                Algorithm: CryptAlgorithmIdentifier {
+                    pszObjId: oid.as_ptr().cast_mut().cast::<u8>(),
+                    Parameters: CryptoApiBlob::default(),
+                },
+                PublicKey: CryptBitBlob {
+                    cbData: key_bytes.len() as u32,
+                    _pad0: 0,
+                    pbData: key_bytes.as_ptr().cast_mut(),
+                    cUnusedBits: 0,
+                    _pad1: 0,
+                },
+            };
+            let mut hlen = 0u32;
+            assert_eq!(
+                hash_spki(
+                    0,
+                    crate::bcrypt_crypt32::CALG_SHA_256,
+                    0,
+                    1,
+                    &spki,
+                    ptr::null_mut(),
+                    &mut hlen
+                ),
+                1
+            );
+            assert_eq!(hlen, 32);
+            let mut digest = [0u8; 32];
+            assert_eq!(
+                hash_spki(
+                    0,
+                    crate::bcrypt_crypt32::CALG_SHA_256,
+                    0,
+                    1,
+                    &spki,
+                    digest.as_mut_ptr(),
+                    &mut hlen
+                ),
+                1
+            );
+            assert_ne!(digest, [0u8; 32]);
+
+            // 4. In-memory store + X.509 DER CertEnumCertificatesInStore + CertGetNameStringA/W
+            let der = crate::bcrypt_crypt32::build_test_x509_der(
+                "app.sandbox.local",
+                "Local Test CA",
+                Some("AnotherLayer"),
+                Some("dev@sandbox.local"),
+                &key_bytes,
+            );
+            let store = open_store(2usize as *const u8, 1, 0, 0, ptr::null());
+            assert!(!store.is_null());
+            let mut ctx: *const c_void = ptr::null();
+            assert_eq!(
+                add_encoded(store, 1, der.as_ptr(), der.len() as u32, 3, &mut ctx),
+                1
+            );
+            assert!(!ctx.is_null());
+            assert_eq!(free_cert(ctx), 1);
+
+            let first = enum_certs(store, ptr::null());
+            assert!(!first.is_null());
+            let mut subj_w = [0u16; 64];
+            let n_w = get_name_w(
+                first,
+                crate::bcrypt_crypt32::CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                ptr::null_mut(),
+                subj_w.as_mut_ptr(),
+                subj_w.len() as u32,
+            );
+            assert_eq!(
+                read_wstr_bounded(subj_w.as_ptr(), 64).unwrap(),
+                "app.sandbox.local"
+            );
+            assert_eq!(n_w as usize, "app.sandbox.local".len() + 1);
+
+            let mut iss_a = [0u8; 64];
+            let _ = get_name_a(
+                first,
+                crate::bcrypt_crypt32::CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                crate::bcrypt_crypt32::CERT_NAME_ISSUER_FLAG,
+                ptr::null_mut(),
+                iss_a.as_mut_ptr(),
+                iss_a.len() as u32,
+            );
+            assert_eq!(
+                read_cstr_bounded(iss_a.as_ptr(), 64).unwrap(),
+                "Local Test CA"
+            );
+
+            // Enumerating past the single cert frees `first` and returns NULL
+            let second = enum_certs(store, first);
+            assert!(second.is_null());
+            assert_eq!(thread_last_error(), CRYPT_E_NOT_FOUND);
+            assert_eq!(close_store(store, 0), 1);
         }
     }
 }

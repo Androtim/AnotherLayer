@@ -7,6 +7,7 @@ pub mod audio_alsa;
 pub mod audio_apu;
 pub mod audio_input_com;
 pub mod audio_wasapi;
+pub mod bcrypt_crypt32;
 pub mod bvh_builder;
 pub mod d2d1_com;
 pub mod d3d11on12_d2d;

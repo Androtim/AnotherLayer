@@ -1396,25 +1396,18 @@ win64_abi_fn!(hle_cert_open_system_store_w(
 
 win64_abi_fn!(hle_cert_enum_certificates_in_store(
     h_cert_store: *mut c_void,
-    _p_prev_cert_context: *const c_void,
+    p_prev_cert_context: *const c_void,
 ) -> *const c_void {
     let st = &default_os_ext().godot_batch2;
+    let c32 = &default_os_ext().crypt32_ext;
     st.record_call(
         CRYPT32_DLL,
         "CertEnumCertificatesInStore",
-        HleCallDisposition::Stubbed,
+        HleCallDisposition::Handled,
     );
-    let valid = st
-        .cert_stores
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(&(h_cert_store as usize));
-    if !valid {
-        st.set_last_error(ERROR_INVALID_HANDLE);
-    } else {
-        st.set_last_error(CRYPT_E_NOT_FOUND);
-    }
-    std::ptr::null()
+    let next = c32.enum_certificates_in_store(h_cert_store, p_prev_cert_context);
+    st.set_last_error(super::crypt32_ext::thread_last_error());
+    next
 });
 
 win64_abi_fn!(hle_cert_get_certificate_context_property(
@@ -1474,6 +1467,9 @@ win64_abi_fn!(hle_cert_close_store(h_cert_store: *mut c_void, _dw_flags: u32) ->
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&key)
     };
+    if should_remove {
+        default_os_ext().crypt32_ext.release_store_certs(key);
+    }
     if known {
         st.set_last_error(ERROR_SUCCESS);
         1
@@ -1498,22 +1494,29 @@ win64_abi_fn!(hle_cert_free_certificate_context(p_cert_context: *const c_void) -
 });
 
 win64_abi_fn!(hle_crypt_protect_data(
-    _p_data_in: *const c_void,
-    _sz_data_descr: *const u16,
-    _p_optional_entropy: *const c_void,
-    _pv_reserved: *mut c_void,
-    _p_prompt_struct: *const c_void,
-    _dw_flags: u32,
+    p_data_in: *const c_void,
+    sz_data_descr: *const u16,
+    p_optional_entropy: *const c_void,
+    pv_reserved: *mut c_void,
+    p_prompt_struct: *const c_void,
+    dw_flags: u32,
     p_data_out: *mut c_void,
 ) -> i32 {
     let st = &default_os_ext().godot_batch2;
-    st.record_call(CRYPT32_DLL, "CryptProtectData", HleCallDisposition::Stubbed);
-    if is_valid_guest_ptr(p_data_out) {
-        // SAFETY: Zero `DATA_BLOB` `{ cbData: u32, pbData: *mut u8 }` (16 bytes on x64).
-        unsafe { std::ptr::write_bytes(p_data_out.cast::<u8>(), 0, 16) };
-    }
-    st.set_last_error(ERROR_NOT_SUPPORTED);
-    0
+    let c32 = &default_os_ext().crypt32_ext;
+    let ok = unsafe {
+        c32.crypt_protect_data(
+            p_data_in.cast::<crate::bcrypt_crypt32::CryptoApiBlob>(),
+            sz_data_descr,
+            p_optional_entropy.cast::<crate::bcrypt_crypt32::CryptoApiBlob>(),
+            pv_reserved,
+            p_prompt_struct,
+            dw_flags,
+            p_data_out.cast::<crate::bcrypt_crypt32::CryptoApiBlob>(),
+        )
+    };
+    st.set_last_error(super::crypt32_ext::thread_last_error());
+    ok
 });
 
 win64_abi_fn!(hle_crypt_binary_to_string_a(
@@ -2419,17 +2422,17 @@ mod tests {
             (
                 "crypt32.dll",
                 "CertOpenSystemStoreA",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "crypt32.dll",
                 "CertOpenSystemStoreW",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "crypt32.dll",
                 "CertEnumCertificatesInStore",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "crypt32.dll",
@@ -2439,17 +2442,17 @@ mod tests {
             (
                 "crypt32.dll",
                 "CertCloseStore",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "crypt32.dll",
                 "CertFreeCertificateContext",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "crypt32.dll",
                 "CryptProtectData",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "crypt32.dll",
@@ -3069,21 +3072,34 @@ mod tests {
             assert_eq!(cert_free(std::ptr::null()), 1);
             assert_eq!(cert_close(h_store, 0), 1);
 
-            let mut data_out = [0xAAu8; 16];
+            let secret = b"secret";
+            let data_in = crate::bcrypt_crypt32::CryptoApiBlob {
+                cbData: secret.len() as u32,
+                _pad: 0,
+                pbData: secret.as_ptr().cast_mut(),
+            };
+            let mut data_out = crate::bcrypt_crypt32::CryptoApiBlob::default();
             assert_eq!(
                 crypt_protect(
-                    b"secret".as_ptr().cast::<c_void>(),
+                    (&raw const data_in).cast::<c_void>(),
                     std::ptr::null(),
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     0,
-                    data_out.as_mut_ptr().cast::<c_void>(),
+                    (&raw mut data_out).cast::<c_void>(),
                 ),
-                0
+                1
             );
-            assert_eq!(data_out, [0u8; 16]);
-            assert_eq!(thread_last_error(), ERROR_NOT_SUPPORTED);
+            assert!(data_out.cbData > secret.len() as u32);
+            assert!(!data_out.pbData.is_null());
+            assert_eq!(
+                crate::win64_os_ext::crypt32_ext::thread_last_error(),
+                ERROR_SUCCESS
+            );
+            default_os_ext()
+                .crypt32_ext
+                .local_free_if_owned(data_out.pbData.cast::<c_void>());
 
             let payload = b"Man";
             let mut needed = 0u32;

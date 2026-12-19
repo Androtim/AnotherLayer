@@ -564,12 +564,17 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "BCryptHashData"
             | "BCryptFinishHash"
             | "BCryptDestroyHash"
+            | "BCryptDuplicateHash"
+            | "BCryptHash"
             | "BCryptGenerateSymmetricKey"
             | "BCryptDestroyKey"
+            | "BCryptExportKey"
+            | "BCryptImportKey"
             | "BCryptEncrypt"
             | "BCryptDecrypt"
             | "BCryptDeriveKeyPBKDF2",
         ) => Some(ImportResolution::HleImplemented),
+        ("bcryptprimitives.dll", "ProcessPrng") => Some(ImportResolution::HleImplemented),
         (
             "ole32.dll" | "combase.dll",
             "CoInitialize"
@@ -767,12 +772,15 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "ImmSetCompositionFontW"
             | "ImmNotifyIME",
         ) => Some(ImportResolution::HleStubbed),
-        ("crypt32.dll", "CryptBinaryToStringA") => Some(ImportResolution::HleImplemented),
         (
             "crypt32.dll",
-            "CryptStringToBinaryA"
+            "CryptBinaryToStringA"
+            | "CryptStringToBinaryA"
             | "CryptStringToBinaryW"
             | "CryptBinaryToStringW"
+            | "CryptProtectData"
+            | "CryptUnprotectData"
+            | "CryptHashPublicKeyInfo"
             | "CertGetCertificateChain"
             | "CertFreeCertificateChain"
             | "CertVerifyCertificateChainPolicy"
@@ -782,6 +790,11 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "CertDuplicateCertificateContext"
             | "CertCreateCertificateContext"
             | "CertOpenStore"
+            | "CertOpenSystemStoreA"
+            | "CertOpenSystemStoreW"
+            | "CertEnumCertificatesInStore"
+            | "CertCloseStore"
+            | "CertFreeCertificateContext"
             | "CertCreateCertificateChainEngine"
             | "CertFreeCertificateChainEngine"
             | "CertSetCertificateContextProperty"
@@ -790,16 +803,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "CertDuplicateStore"
             | "CertDuplicateCertificateChain",
         ) => Some(ImportResolution::HleImplemented),
-        (
-            "crypt32.dll",
-            "CertOpenSystemStoreA"
-            | "CertOpenSystemStoreW"
-            | "CertEnumCertificatesInStore"
-            | "CertGetCertificateContextProperty"
-            | "CertCloseStore"
-            | "CertFreeCertificateContext"
-            | "CryptProtectData",
-        ) => Some(ImportResolution::HleStubbed),
+        ("crypt32.dll", "CertGetCertificateContextProperty") => Some(ImportResolution::HleStubbed),
         ("hid.dll", "HidD_GetHidGuid") => Some(ImportResolution::HleImplemented),
         (
             "hid.dll",
@@ -1390,6 +1394,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
             .or_else(|| uv_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
+        "bcryptprimitives.dll" => bcrypt::lookup_bcryptprimitives_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
             .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
             .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
@@ -1532,8 +1537,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch12_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name)),
-        "crypt32.dll" => godot_batch2::lookup_export(&canonical, sym_name)
-            .or_else(|| crypt32_ext::lookup_export(sym_name))
+        "crypt32.dll" => crypt32_ext::lookup_export(sym_name)
+            .or_else(|| godot_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch6_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch7_ext::lookup_export(&canonical, sym_name))
