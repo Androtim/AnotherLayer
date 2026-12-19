@@ -1,0 +1,64 @@
+{
+  "entry": 265,
+  "milestone": "M13",
+  "title": "Live Linux audio bridge for WASAPI and winmm waveOut plus pure-Rust X3DAudioCalculate upgrades",
+  "branch": "entry265-m13-wasapi-winmm-x3daudio-linux-live",
+  "files_changed": [
+    "crates/al-hle/src/audio_wasapi.rs",
+    "crates/al-hle/src/xaudio2_com.rs",
+    "crates/al-hle/src/xaudio2_com/live.rs",
+    "crates/al-hle/src/win64_os_ext/ole32.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+    "progress/traces/entry265_m13_wasapi_winmm_x3daudio_linux_live.json"
+  ],
+  "external_crates_added": 0,
+  "features": {
+    "shared_audio_pipeline": [
+      "AL_AUDIO_SINK mode selector (null, none, capture, capture_ring, alsa, wasapi, auto) in open_audio_sink_for_mode and open_default_audio_sink for deterministic headless CI execution without touching OS audio hardware",
+      "SharedCaptureSink thread-safe CaptureAudioSink wrapper for deterministic verification of background playback pumps",
+      "Shared pure-Rust WAVEFORMATEX / WAVEFORMATEXTENSIBLE parser (PCM 8/16/24/32-bit and IEEE float 32/64-bit) with NaN sanitization",
+      "Shared mix_to_stereo_48k downmixer and linear resampler supporting mono, stereo, 2.1/3ch, quad, 5ch, 5.1, 6.1, and 7.1 inputs, reused by IXAudio2 LivePump, WASAPI IAudioRenderClient, and winmm waveOutWrite"
+    ],
+    "wasapi_com_bridge": [
+      "Pure-Rust guest COM bridge for IMMDeviceEnumerator, IMMDeviceCollection, IMMDevice, IPropertyStore, IAudioClient, and IAudioRenderClient with atomic AddRef/Release refcounting",
+      "ole32.dll!CoCreateInstance hook routing CLSID_MMDeviceEnumerator to try_co_create_mmdevice_enumerator",
+      "Non-blocking background playback pump feeding the existing runtime-dlopen libasound.so.2 ALSA sink on Linux, WASAPI on Windows, or CaptureAudioSink under AL_AUDIO_SINK=null with safe shutdown on Stop and Drop",
+      "Full GetBuffer/ReleaseBuffer handling including AUDCLNT_BUFFERFLAGS_SILENT, live native-rate padding, buffer bounds checks, and Reset validation"
+    ],
+    "winmm_waveout": [
+      "Pure-Rust winmm.dll waveOut playback engine wired into gui_apps_ext.rs (waveOutGetNumDevs, waveOutGetDevCapsW, waveOutOpen, waveOutClose, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutReset, waveOutWrite)",
+      "Exact Win64 WAVEHDR (48 bytes) and WAVEOUTCAPSW (84 bytes) ABI layouts with compile-time size assertions",
+      "Background playback pump feeding the shared AudioSink with volume scaling, resampling, WAVE_FORMAT_QUERY validation, WHDR_PREPARED/WHDR_DONE lifecycle, and CALLBACK_FUNCTION delivery for WOM_OPEN, WOM_DONE, and WOM_CLOSE"
+    ],
+    "x3daudio": [
+      "Inverse-square default volume falloff (1 / (1 + (effective_dist / scaler)^2)) when p_volume_curve is null",
+      "Custom distance curve interpolation for p_volume_curve, p_lfe_curve, p_lpf_direct_curve, p_lpf_reverb_curve, and p_reverb_curve",
+      "Elevation-aware azimuth panning across stereo, quad, 5.1, and 7.1 speaker layouts so overhead emitters blend smoothly across horizontal speakers",
+      "Relative ITD delay times in milliseconds per speaker direction, emitter cone attenuation, and Doppler shift ratio clamped safely against supersonic division-by-zero and NaN/Inf vectors"
+    ]
+  },
+  "tests_added": {
+    "audio_wasapi": [
+      "audio_sink_mode_null_and_unknown_stay_headless",
+      "decode_and_mix_to_stereo_48k_cover_pcm_float_and_surround",
+      "guest_wasapi_render_client_pump_resamples_into_capture_sink",
+      "guest_wasapi_mmdevice_enumerator_via_co_create_instance",
+      "winmm_waveout_mixes_pcm_resamples_and_delivers_callbacks"
+    ],
+    "xaudio2_com": [
+      "x3daudio_inverse_square_curves_quad_71_elevation_doppler_and_fuzz"
+    ]
+  },
+  "verification": {
+    "wsl_linux_clippy_al_hle_all_targets": "pass",
+    "wsl_linux_test_audio": "35 passed, 0 failed",
+    "wsl_linux_test_xaudio2": "11 passed, 0 failed",
+    "wsl_linux_test_wasapi": "8 passed, 0 failed",
+    "wsl_linux_test_winmm": "3 passed, 0 failed",
+    "windows_gnu_fmt_check": "pass",
+    "windows_gnu_clippy_al_hle_all_targets": "pass",
+    "windows_gnu_test_audio": "31 passed, 0 failed",
+    "windows_gnu_test_xaudio2": "11 passed, 0 failed",
+    "windows_gnu_test_winmm": "3 passed, 0 failed"
+  }
+}

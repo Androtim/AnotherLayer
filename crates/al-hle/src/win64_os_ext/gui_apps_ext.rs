@@ -1607,7 +1607,7 @@ gui_abi_fn!(pub hle_wave_out_get_num_devs() -> u32 {
     default_os_ext()
         .gui_apps_ext
         .record_call(WINMM_DLL, "waveOutGetNumDevs", HleCallDisposition::Handled);
-    0
+    crate::audio_wasapi::winmm_waveout::wave_out_get_num_devs()
 });
 
 gui_abi_fn!(pub hle_wave_in_get_num_devs() -> u32 {
@@ -1617,11 +1617,11 @@ gui_abi_fn!(pub hle_wave_in_get_num_devs() -> u32 {
     0
 });
 
-gui_abi_fn!(pub hle_wave_out_get_dev_caps_w(_id: usize, _pwoc: *mut c_void, _cb: u32) -> u32 {
+gui_abi_fn!(pub hle_wave_out_get_dev_caps_w(id: usize, pwoc: *mut c_void, cb: u32) -> u32 {
     default_os_ext()
         .gui_apps_ext
         .record_call(WINMM_DLL, "waveOutGetDevCapsW", HleCallDisposition::Handled);
-    MMSYSERR_BADDEVICEID
+    unsafe { crate::audio_wasapi::winmm_waveout::wave_out_get_dev_caps_w(id, pwoc, cb) }
 });
 
 gui_abi_fn!(pub hle_wave_in_get_dev_caps_w(_id: usize, _pwic: *mut c_void, _cb: u32) -> u32 {
@@ -1655,19 +1655,25 @@ gui_abi_fn!(pub hle_wave_out_get_error_text_w(mmr_error: u32, psz_text: *mut u16
 
 gui_abi_fn!(pub hle_wave_out_open(
     phwo: *mut *mut c_void,
-    _u_device_id: u32,
-    _pwfx: *const c_void,
-    _dw_callback: usize,
-    _dw_instance: usize,
-    _fdw_open: u32,
+    u_device_id: u32,
+    pwfx: *const c_void,
+    dw_callback: usize,
+    dw_instance: usize,
+    fdw_open: u32,
 ) -> u32 {
     default_os_ext()
         .gui_apps_ext
         .record_call(WINMM_DLL, "waveOutOpen", HleCallDisposition::Handled);
-    if is_valid_mut_ptr(phwo) {
-        unsafe { ptr::write_unaligned(phwo, ptr::null_mut()) };
+    unsafe {
+        crate::audio_wasapi::winmm_waveout::wave_out_open(
+            phwo,
+            u_device_id,
+            pwfx,
+            dw_callback,
+            dw_instance,
+            fdw_open,
+        )
     }
-    MMSYSERR_BADDEVICEID
 });
 
 gui_abi_fn!(pub hle_wave_in_open(
@@ -1702,23 +1708,36 @@ macro_rules! wave_handle_fn {
     };
 }
 
-wave_handle_fn!(hle_wave_out_close, "waveOutClose", ());
-wave_handle_fn!(
-    hle_wave_out_prepare_header,
-    "waveOutPrepareHeader",
-    (_pwh: *mut c_void, _cbwh: u32)
-);
-wave_handle_fn!(
-    hle_wave_out_unprepare_header,
-    "waveOutUnprepareHeader",
-    (_pwh: *mut c_void, _cbwh: u32)
-);
-wave_handle_fn!(hle_wave_out_reset, "waveOutReset", ());
-wave_handle_fn!(
-    hle_wave_out_write,
-    "waveOutWrite",
-    (_pwh: *mut c_void, _cbwh: u32)
-);
+gui_abi_fn!(pub hle_wave_out_close(handle: *mut c_void) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutClose", HleCallDisposition::Handled);
+    crate::audio_wasapi::winmm_waveout::wave_out_close(handle)
+});
+gui_abi_fn!(pub hle_wave_out_prepare_header(handle: *mut c_void, pwh: *mut c_void, cbwh: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutPrepareHeader", HleCallDisposition::Handled);
+    unsafe { crate::audio_wasapi::winmm_waveout::wave_out_prepare_header(handle, pwh, cbwh) }
+});
+gui_abi_fn!(pub hle_wave_out_unprepare_header(handle: *mut c_void, pwh: *mut c_void, cbwh: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutUnprepareHeader", HleCallDisposition::Handled);
+    unsafe { crate::audio_wasapi::winmm_waveout::wave_out_unprepare_header(handle, pwh, cbwh) }
+});
+gui_abi_fn!(pub hle_wave_out_reset(handle: *mut c_void) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutReset", HleCallDisposition::Handled);
+    crate::audio_wasapi::winmm_waveout::wave_out_reset(handle)
+});
+gui_abi_fn!(pub hle_wave_out_write(handle: *mut c_void, pwh: *mut c_void, cbwh: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutWrite", HleCallDisposition::Handled);
+    unsafe { crate::audio_wasapi::winmm_waveout::wave_out_write(handle, pwh, cbwh) }
+});
 
 wave_handle_fn!(hle_wave_in_close, "waveInClose", ());
 wave_handle_fn!(
@@ -2929,10 +2948,14 @@ mod tests {
     #[test]
     fn winmm_setupapi_and_lookup_table_cover_all_exports() {
         let _guard = DetachGuard::lock();
-        assert_eq!(unsafe { hle_wave_out_get_num_devs() }, 0);
+        assert_eq!(unsafe { hle_wave_out_get_num_devs() }, 1);
         assert_eq!(unsafe { hle_wave_in_get_num_devs() }, 0);
         assert_eq!(
             unsafe { hle_wave_out_get_dev_caps_w(0, ptr::null_mut(), 0) },
+            MMSYSERR_INVALPARAM
+        );
+        assert_eq!(
+            unsafe { hle_wave_out_get_dev_caps_w(99, ptr::null_mut(), 0) },
             MMSYSERR_BADDEVICEID
         );
         assert_eq!(
@@ -2953,6 +2976,11 @@ mod tests {
         let mut h_out: *mut c_void = 0x1 as *mut c_void;
         assert_eq!(
             unsafe { hle_wave_out_open(&mut h_out, 0, ptr::null(), 0, 0, 0) },
+            MMSYSERR_INVALPARAM
+        );
+        assert!(h_out.is_null());
+        assert_eq!(
+            unsafe { hle_wave_out_open(&mut h_out, 99, ptr::null(), 0, 0, 0) },
             MMSYSERR_BADDEVICEID
         );
         assert!(h_out.is_null());

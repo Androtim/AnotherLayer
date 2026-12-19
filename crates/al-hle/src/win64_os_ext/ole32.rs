@@ -734,6 +734,11 @@ win64_abi_fn!(hle_co_create_instance(
     {
         return hr;
     }
+    if let Some(hr) = unsafe {
+        crate::audio_wasapi::try_co_create_mmdevice_enumerator(&clsid, p_unk_outer, &iid, ppv)
+    } {
+        return hr;
+    }
     let ctx = default_os_ext();
     ctx.com
         .co_create_instance(&clsid, p_unk_outer, &iid, ctx.recorder())

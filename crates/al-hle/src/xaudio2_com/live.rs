@@ -98,35 +98,9 @@ impl LivePump {
     }
 }
 
-/// Downmixes to stereo (centre and rear channels of 5.1 and up at -3 dB) and resamples linearly.
+/// Downmixes to stereo (centre and surround channels at -3 dB) and resamples linearly to 48 kHz.
 fn to_stereo_48k(mix: &[f32], channels: usize, rate: u32, out: &mut Vec<f32>) {
-    const MINUS_3_DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let stereo: Vec<[f32; 2]> = mix
-        .chunks_exact(channels.max(1))
-        .map(|f| match f.len() {
-            1 => [f[0], f[0]],
-            2..=5 => [f[0], f[1]],
-            _ => [
-                f[0] + MINUS_3_DB * (f[2] + f[4]),
-                f[1] + MINUS_3_DB * (f[2] + f[5]),
-            ],
-        })
-        .collect();
-    out.clear();
-    if stereo.is_empty() {
-        return;
-    }
-    let out_frames =
-        (stereo.len() as u64 * u64::from(WASAPI_SAMPLE_RATE_HZ) / u64::from(rate)) as usize;
-    let step = f64::from(rate) / f64::from(WASAPI_SAMPLE_RATE_HZ);
-    for i in 0..out_frames {
-        let pos = i as f64 * step;
-        let a = (pos as usize).min(stereo.len() - 1);
-        let b = (a + 1).min(stereo.len() - 1);
-        let t = (pos - a as f64) as f32;
-        out.push(stereo[a][0] + (stereo[b][0] - stereo[a][0]) * t);
-        out.push(stereo[a][1] + (stereo[b][1] - stereo[a][1]) * t);
-    }
+    crate::audio_wasapi::mix_to_stereo_48k(mix, channels, rate, out);
 }
 
 #[cfg(test)]
