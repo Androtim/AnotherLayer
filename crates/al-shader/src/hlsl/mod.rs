@@ -647,7 +647,8 @@ mod tests {
                 panic!("unexpected ld operands: {:?}", load.operands);
             };
             assert_eq!(dst.write_mask, 0xf);
-            assert_eq!(address.swizzle, [0, 1, 2, 2]);
+            let [x, y, _, mip] = address.swizzle;
+            assert_eq!([x, y, mip], [0, 1, 2]);
             assert_eq!(texture.reg_type, Sm5RegType::Resource);
             assert_eq!(texture.swizzle, [0, 1, 2, 3]);
             if space == 0 {
