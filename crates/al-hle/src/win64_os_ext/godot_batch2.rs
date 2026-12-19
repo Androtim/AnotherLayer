@@ -136,7 +136,6 @@ const SOCKADDR_IN6_SIZE: usize = 28;
 // ---- UxTheme constants ----
 
 const E_HANDLE: i32 = 0x8007_0006u32 as i32;
-const THEME_HANDLE_BASE: usize = 0x5448_0001;
 
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
@@ -175,8 +174,6 @@ pub struct GodotBatch2State {
     next_cert_store: AtomicUsize,
     avrt_tasks: Mutex<BTreeMap<usize, AvrtTaskEntry>>,
     next_avrt_handle: AtomicUsize,
-    theme_handles: Mutex<BTreeMap<usize, String>>,
-    next_theme_handle: AtomicUsize,
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
     last_error_hook: RwLock<Option<fn(u32)>>,
     last_error_fallback: AtomicU32,
@@ -206,8 +203,6 @@ impl GodotBatch2State {
             next_cert_store: AtomicUsize::new(CERT_STORE_HANDLE_BASE),
             avrt_tasks: Mutex::new(BTreeMap::new()),
             next_avrt_handle: AtomicUsize::new(AVRT_HANDLE_BASE),
-            theme_handles: Mutex::new(BTreeMap::new()),
-            next_theme_handle: AtomicUsize::new(THEME_HANDLE_BASE),
             attached_recorder: RwLock::new(None),
             last_error_hook: RwLock::new(None),
             last_error_fallback: AtomicU32::new(0),
@@ -310,10 +305,7 @@ impl GodotBatch2State {
     /// Returns the count of open theme handles.
     #[must_use]
     pub fn open_theme_handle_count(&self) -> usize {
-        self.theme_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        default_os_ext().dwm_uxtheme.open_theme_handle_count()
     }
 
     // ---- 1. winmm.dll ----
@@ -2006,51 +1998,63 @@ win64_abi_fn!(hle_get_best_interface(
 
 win64_abi_fn!(hle_set_window_theme(
     hwnd: *mut c_void,
-    _psz_sub_app_name: *const u16,
-    _psz_sub_id_list: *const u16,
+    psz_sub_app_name: *const u16,
+    psz_sub_id_list: *const u16,
 ) -> i32 {
-    default_os_ext()
-        .godot_batch2
-        .record_call(UXTHEME_DLL, "SetWindowTheme", HleCallDisposition::Stubbed);
+    let ctx = default_os_ext();
+    ctx.godot_batch2
+        .record_call(UXTHEME_DLL, "SetWindowTheme", HleCallDisposition::Handled);
     if hwnd.is_null() {
-        E_HANDLE
-    } else {
-        S_OK
+        return E_HANDLE;
     }
+    let app = unsafe { read_wstr_bounded(psz_sub_app_name, 128) };
+    let id = unsafe { read_wstr_bounded(psz_sub_id_list, 128) };
+    ctx.dwm_uxtheme
+        .set_window_theme(hwnd as usize as u64, app, id);
+    S_OK
 });
 
 win64_abi_fn!(hle_should_apps_use_dark_mode() -> u8 {
-    default_os_ext().godot_batch2.record_call(
+    let ctx = default_os_ext();
+    ctx.godot_batch2.record_call(
         UXTHEME_DLL,
         "ShouldAppsUseDarkMode",
-        HleCallDisposition::Stubbed,
+        HleCallDisposition::Handled,
     );
-    0
+    u8::from(ctx.dwm_uxtheme.apps_use_dark_mode())
 });
 
-win64_abi_fn!(hle_allow_dark_mode_for_window(_hwnd: *mut c_void, _allow: u8) -> u8 {
-    default_os_ext().godot_batch2.record_call(
+win64_abi_fn!(hle_allow_dark_mode_for_window(hwnd: *mut c_void, allow: u8) -> u8 {
+    let ctx = default_os_ext();
+    ctx.godot_batch2.record_call(
         UXTHEME_DLL,
         "AllowDarkModeForWindow",
-        HleCallDisposition::Stubbed,
+        HleCallDisposition::Handled,
     );
-    0
+    if hwnd.is_null() {
+        return 0;
+    }
+    u8::from(
+        ctx.dwm_uxtheme
+            .allow_dark_mode_for_window(hwnd as usize as u64, allow != 0),
+    )
 });
 
-win64_abi_fn!(hle_set_preferred_app_mode(_app_mode: i32) -> i32 {
-    default_os_ext().godot_batch2.record_call(
+win64_abi_fn!(hle_set_preferred_app_mode(app_mode: i32) -> i32 {
+    let ctx = default_os_ext();
+    ctx.godot_batch2.record_call(
         UXTHEME_DLL,
         "SetPreferredAppMode",
-        HleCallDisposition::Stubbed,
+        HleCallDisposition::Handled,
     );
-    0
+    ctx.dwm_uxtheme.set_preferred_app_mode(app_mode)
 });
 
 win64_abi_fn!(hle_refresh_immersive_color_policy_state() -> () {
     default_os_ext().godot_batch2.record_call(
         UXTHEME_DLL,
         "RefreshImmersiveColorPolicyState",
-        HleCallDisposition::Stubbed,
+        HleCallDisposition::Handled,
     );
 });
 
@@ -2058,27 +2062,28 @@ win64_abi_fn!(hle_flush_menu_themes() -> () {
     default_os_ext().godot_batch2.record_call(
         UXTHEME_DLL,
         "FlushMenuThemes",
-        HleCallDisposition::Stubbed,
+        HleCallDisposition::Handled,
     );
 });
 
 win64_abi_fn!(hle_is_theme_active() -> i32 {
     default_os_ext()
         .godot_batch2
-        .record_call(UXTHEME_DLL, "IsThemeActive", HleCallDisposition::Stubbed);
-    0
+        .record_call(UXTHEME_DLL, "IsThemeActive", HleCallDisposition::Handled);
+    1
 });
 
 win64_abi_fn!(hle_is_app_themed() -> i32 {
     default_os_ext()
         .godot_batch2
-        .record_call(UXTHEME_DLL, "IsAppThemed", HleCallDisposition::Stubbed);
-    0
+        .record_call(UXTHEME_DLL, "IsAppThemed", HleCallDisposition::Handled);
+    1
 });
 
 win64_abi_fn!(hle_open_theme_data(_hwnd: *mut c_void, psz_class_list: *const u16) -> *mut c_void {
-    let st = &default_os_ext().godot_batch2;
-    st.record_call(UXTHEME_DLL, "OpenThemeData", HleCallDisposition::Stubbed);
+    let ctx = default_os_ext();
+    let st = &ctx.godot_batch2;
+    st.record_call(UXTHEME_DLL, "OpenThemeData", HleCallDisposition::Handled);
     let Some(class_name) = (unsafe { read_wstr_bounded(psz_class_list, 128) }) else {
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -2087,27 +2092,19 @@ win64_abi_fn!(hle_open_theme_data(_hwnd: *mut c_void, psz_class_list: *const u16
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    let handle = st.next_theme_handle.fetch_add(1, Ordering::Relaxed);
-    st.theme_handles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(handle, class_name);
+    let handle = ctx.dwm_uxtheme.open_theme(class_name, 96);
     st.set_last_error(ERROR_SUCCESS);
     handle as *mut c_void
 });
 
 win64_abi_fn!(hle_close_theme_data(h_theme: *mut c_void) -> i32 {
-    let st = &default_os_ext().godot_batch2;
-    st.record_call(UXTHEME_DLL, "CloseThemeData", HleCallDisposition::Stubbed);
+    let ctx = default_os_ext();
+    let st = &ctx.godot_batch2;
+    st.record_call(UXTHEME_DLL, "CloseThemeData", HleCallDisposition::Handled);
     if h_theme.is_null() {
         return S_OK;
     }
-    let removed = st
-        .theme_handles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&(h_theme as usize));
-    if removed.is_some() {
+    if ctx.dwm_uxtheme.close_theme(h_theme as usize) {
         S_OK
     } else {
         E_HANDLE
@@ -2576,41 +2573,53 @@ mod tests {
             (
                 "uxtheme.dll",
                 "SetWindowTheme",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "uxtheme.dll",
                 "ShouldAppsUseDarkMode",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "uxtheme.dll",
                 "AllowDarkModeForWindow",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
-            ("uxtheme.dll", "OpenThemeData", ImportResolution::HleStubbed),
+            (
+                "uxtheme.dll",
+                "OpenThemeData",
+                ImportResolution::HleImplemented,
+            ),
             (
                 "uxtheme.dll",
                 "CloseThemeData",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "uxtheme.dll",
                 "SetPreferredAppMode",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "uxtheme.dll",
                 "RefreshImmersiveColorPolicyState",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "uxtheme.dll",
                 "FlushMenuThemes",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
-            ("uxtheme.dll", "IsThemeActive", ImportResolution::HleStubbed),
-            ("uxtheme.dll", "IsAppThemed", ImportResolution::HleStubbed),
+            (
+                "uxtheme.dll",
+                "IsThemeActive",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "uxtheme.dll",
+                "IsAppThemed",
+                ImportResolution::HleImplemented,
+            ),
         ];
         assert_eq!(cases.len(), 81);
         for &(dll, sym, expected) in cases {
@@ -2634,7 +2643,7 @@ mod tests {
         for ord in [104u16, 132, 133, 135, 136] {
             assert_eq!(
                 classify_import("uxtheme.dll", &ImportSymbol::ByOrdinal(ord)),
-                ImportResolution::HleStubbed
+                ImportResolution::HleImplemented
             );
         }
     }
@@ -3008,7 +3017,10 @@ mod tests {
                 E_HANDLE
             );
             assert_eq!(dark_mode(), 0);
-            assert_eq!(allow_dark(hwnd, 1), 0);
+            assert_eq!(allow_dark(hwnd, 1), 1);
+            assert!(default_os_ext()
+                .dwm_uxtheme
+                .is_dark_mode_allowed_for_window(hwnd as usize as u64));
             let h_theme = open_theme(hwnd, cls.as_ptr());
             assert!(!h_theme.is_null());
             assert_eq!(close_theme(h_theme), S_OK);
@@ -3550,8 +3562,8 @@ mod tests {
             assert_eq!(pref_mode(0), 0);
             refresh_theme();
             flush_menu();
-            assert_eq!(theme_active(), 0);
-            assert_eq!(app_themed(), 0);
+            assert_eq!(theme_active(), 1);
+            assert_eq!(app_themed(), 1);
         }
     }
 }

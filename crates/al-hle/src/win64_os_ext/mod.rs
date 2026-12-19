@@ -52,6 +52,7 @@ pub mod cli_batch_ext;
 pub mod crt_gdi_ext;
 pub mod crypt32_ext;
 pub mod d3dcompiler_ext;
+pub mod dwm_uxtheme_ext;
 pub mod engine_ui_sys;
 pub mod godot_batch2;
 pub mod godot_batch3;
@@ -70,6 +71,7 @@ pub mod ole32;
 pub mod sdl3_raylib_wgpu;
 pub mod secur32_ext;
 pub mod shell32;
+pub mod shlwapi_ext;
 pub mod ucrt_cli_ext;
 pub mod userenv_net_ext;
 pub mod uv_ext;
@@ -136,6 +138,7 @@ pub struct Win64OsExtContext {
     pub bcrypt: bcrypt::BcryptStore,
     pub com: ole32::ComRuntimeState,
     pub shell: shell32::ShellSandboxState,
+    pub dwm_uxtheme: dwm_uxtheme_ext::DwmUxThemeState,
     pub mfplat: mfplat::MfPlatState,
     pub wic: crate::wic_com::WicState,
     pub engine_ui: engine_ui_sys::EngineUiSysState,
@@ -206,6 +209,7 @@ impl Win64OsExtContext {
             bcrypt: bcrypt::BcryptStore::new(),
             com: ole32::ComRuntimeState::new(),
             shell: shell32::ShellSandboxState::new(),
+            dwm_uxtheme: dwm_uxtheme_ext::DwmUxThemeState::new(),
             mfplat: mfplat::MfPlatState::new(),
             wic: crate::wic_com::WicState::new(),
             engine_ui: engine_ui_sys::EngineUiSysState::new(),
@@ -593,9 +597,19 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "PropVariantClear"
             | "CoCreateInstance",
         ) => Some(ImportResolution::HleImplemented),
-        ("shell32.dll", "SHGetKnownFolderPath" | "SHGetFolderPathW" | "CommandLineToArgvW") => {
-            Some(ImportResolution::HleImplemented)
-        }
+        (
+            "shell32.dll",
+            "SHGetKnownFolderPath"
+            | "SHGetFolderPathA"
+            | "SHGetFolderPathW"
+            | "SHGetSpecialFolderPathA"
+            | "SHGetSpecialFolderPathW"
+            | "CommandLineToArgvW"
+            | "DragQueryFileA"
+            | "ExtractIconExW"
+            | "SHGetFileInfoW"
+            | "ShellExecuteExW",
+        ) => Some(ImportResolution::HleImplemented),
         ("shell32.dll", "DragQueryFileW" | "ShellExecuteA" | "ShellExecuteW") => {
             Some(ImportResolution::HleStubbed)
         }
@@ -617,9 +631,58 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "BitBlt"
             | "GetTextExtentPoint32W",
         ) => Some(ImportResolution::HleImplemented),
-        ("shlwapi.dll", "PathFileExistsW" | "PathRemoveFileSpecW" | "PathFindExtensionW") => {
-            Some(ImportResolution::HleImplemented)
-        }
+        (
+            "shlwapi.dll",
+            "PathFileExistsA"
+            | "PathFileExistsW"
+            | "PathRemoveFileSpecA"
+            | "PathRemoveFileSpecW"
+            | "PathFindExtensionA"
+            | "PathFindExtensionW"
+            | "PathCanonicalizeA"
+            | "PathCanonicalizeW"
+            | "PathCombineA"
+            | "PathCombineW"
+            | "PathFindFileNameA"
+            | "PathFindFileNameW"
+            | "PathStripPathA"
+            | "PathStripPathW"
+            | "PathRenameExtensionA"
+            | "PathRenameExtensionW"
+            | "PathAddBackslashA"
+            | "PathAddBackslashW"
+            | "PathRemoveBackslashA"
+            | "PathRemoveBackslashW"
+            | "PathIsRelativeW"
+            | "PathIsDirectoryA"
+            | "PathIsDirectoryW"
+            | "PathMatchSpecA"
+            | "PathMatchSpecW"
+            | "StrStrA"
+            | "StrStrW"
+            | "StrStrIA"
+            | "StrStrIW"
+            | "StrChrA"
+            | "StrChrW"
+            | "StrChrIA"
+            | "StrChrIW"
+            | "StrRChrA"
+            | "StrRChrW"
+            | "StrCmpNIA"
+            | "StrCmpNIW"
+            | "StrCmpLogicalW"
+            | "UrlCanonicalizeA"
+            | "UrlCanonicalizeW"
+            | "UrlCombineA"
+            | "UrlCombineW"
+            | "UrlEscapeA"
+            | "UrlEscapeW"
+            | "UrlUnescapeA"
+            | "UrlUnescapeW"
+            | "UrlIsA"
+            | "UrlIsW"
+            | "SHCreateMemStream",
+        ) => Some(ImportResolution::HleImplemented),
         (
             "mfplat.dll",
             "MFStartup"
@@ -705,9 +768,15 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("shcore.dll", "GetDpiForMonitor" | "SetProcessDpiAwareness") => {
             Some(ImportResolution::HleImplemented)
         }
-        ("dwmapi.dll", "DwmGetWindowAttribute" | "DwmSetWindowAttribute") => {
-            Some(ImportResolution::HleImplemented)
-        }
+        (
+            "dwmapi.dll",
+            "DwmGetWindowAttribute"
+            | "DwmSetWindowAttribute"
+            | "DwmIsCompositionEnabled"
+            | "DwmExtendFrameIntoClientArea"
+            | "DwmFlush"
+            | "DwmGetColorizationColor",
+        ) => Some(ImportResolution::HleImplemented),
         (
             "kernel32.dll" | "kernelbase.dll",
             "GetModuleHandleExW"
@@ -842,13 +911,19 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "ShouldAppsUseDarkMode"
             | "AllowDarkModeForWindow"
             | "OpenThemeData"
+            | "OpenThemeDataForDpi"
             | "CloseThemeData"
             | "SetPreferredAppMode"
             | "RefreshImmersiveColorPolicyState"
             | "FlushMenuThemes"
             | "IsThemeActive"
-            | "IsAppThemed",
-        ) => Some(ImportResolution::HleStubbed),
+            | "IsAppThemed"
+            | "GetThemePartSize"
+            | "GetThemeColor"
+            | "GetThemeSysColor"
+            | "GetThemeInt"
+            | "GetThemeMargins",
+        ) => Some(ImportResolution::HleImplemented),
         (
             "kernel32.dll" | "kernelbase.dll",
             "GetFinalPathNameByHandleW"
@@ -1227,11 +1302,13 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "WinHttpQueryOption"
             | "WinHttpAddRequestHeaders"
             | "WinHttpSendRequest"
+            | "WinHttpWriteData"
             | "WinHttpReceiveResponse"
             | "WinHttpQueryHeaders"
             | "WinHttpQueryDataAvailable"
             | "WinHttpReadData"
             | "WinHttpCrackUrl"
+            | "WinHttpCreateUrl"
             | "WinHttpGetIEProxyConfigForCurrentUser"
             | "WinHttpGetDefaultProxyConfiguration",
         ) => Some(ImportResolution::HleImplemented),
@@ -1403,6 +1480,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch8_ext::lookup_export(&canonical, sym_name)),
         "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name)
+            .or_else(|| shlwapi_ext::lookup_export(&canonical, sym_name))
             .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name))
             .or_else(|| godot_batch5::lookup_export(&canonical, sym_name))
             .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name))
@@ -1472,6 +1550,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             engine_ui_sys::lookup_export(&canonical, sym_name)
         }
         "dwmapi.dll" => engine_ui_sys::lookup_export(&canonical, sym_name)
+            .or_else(|| dwm_uxtheme_ext::lookup_export(&canonical, sym_name))
             .or_else(|| godot_batch5::lookup_export(&canonical, sym_name)),
         "oleaut32.dll" => engine_ui_sys::lookup_export(&canonical, sym_name)
             .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
@@ -1525,7 +1604,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name),
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "hid.dll" | "avrt.dll" | "iphlpapi.dll"
-        | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name)
+        | "uxtheme.dll" => dwm_uxtheme_ext::lookup_export(&canonical, sym_name)
+            .or_else(|| godot_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name))
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch3_ext::lookup_export(&canonical, sym_name))

@@ -108,10 +108,32 @@ pub const FOLDERID_WINDOWS: Guid = Guid::new(
     0x42F2,
     [0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23],
 );
+/// `FOLDERID_Downloads` (`{374DE290-123F-4565-9164-39C4925E467B}`).
+pub const FOLDERID_DOWNLOADS: Guid = Guid::new(
+    0x374D_E290,
+    0x123F,
+    0x4565,
+    [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+);
+/// `FOLDERID_Public` (`{DFDF76A2-C82A-4D63-906A-5644AC457385}`).
+pub const FOLDERID_PUBLIC: Guid = Guid::new(
+    0xDFDF_76A2,
+    0xC82A,
+    0x4D63,
+    [0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85],
+);
+/// `FOLDERID_Fonts` (`{FD228CB7-AE11-4AE3-864C-16F3910AB8FE}`).
+pub const FOLDERID_FONTS: Guid = Guid::new(
+    0xFD22_8CB7,
+    0xAE11,
+    0x4AE3,
+    [0x86, 0x4C, 0x16, 0xF3, 0x91, 0x0A, 0xB8, 0xFE],
+);
 
-/// Standard `CSIDL_*` constants for `SHGetFolderPathW`.
+/// Standard `CSIDL_*` constants for `SHGetFolderPathA/W` and `SHGetSpecialFolderPathA/W`.
 pub const CSIDL_DESKTOP: i32 = 0x0000;
 pub const CSIDL_PERSONAL: i32 = 0x0005;
+pub const CSIDL_FONTS: i32 = 0x0014;
 pub const CSIDL_APPDATA: i32 = 0x001A;
 pub const CSIDL_LOCAL_APPDATA: i32 = 0x001C;
 pub const CSIDL_COMMON_APPDATA: i32 = 0x0023;
@@ -125,14 +147,57 @@ const SANDBOX_ROAMING_APPDATA: &str = "C:\\Users\\AnotherLayer\\AppData\\Roaming
 const SANDBOX_LOCAL_APPDATA: &str = "C:\\Users\\AnotherLayer\\AppData\\Local";
 const SANDBOX_LOCAL_APPDATA_LOW: &str = "C:\\Users\\AnotherLayer\\AppData\\LocalLow";
 const SANDBOX_DOCUMENTS: &str = "C:\\Users\\AnotherLayer\\Documents";
+const SANDBOX_DOWNLOADS: &str = "C:\\Users\\AnotherLayer\\Downloads";
 const SANDBOX_PROGRAM_DATA: &str = "C:\\ProgramData";
 const SANDBOX_PROFILE: &str = "C:\\Users\\AnotherLayer";
+const SANDBOX_PUBLIC: &str = "C:\\Users\\Public";
 const SANDBOX_PUBLIC_DOCUMENTS: &str = "C:\\Users\\Public\\Documents";
 const SANDBOX_USER_SAVES: &str = "C:\\Users\\AnotherLayer\\SavedData";
 const SANDBOX_DESKTOP: &str = "C:\\Users\\AnotherLayer\\Desktop";
 const SANDBOX_PROGRAM_FILES: &str = "C:\\Program Files";
+const SANDBOX_FONTS: &str = "C:\\Windows\\Fonts";
 const SANDBOX_SYSTEM: &str = "C:\\Windows\\System32";
 const SANDBOX_WINDOWS: &str = "C:\\Windows";
+
+const SE_ERR_ACCESSDENIED_PTR: usize = 5;
+const SHGFI_ATTRIBUTES: u32 = 0x0000_0800;
+const SHGFI_DISPLAYNAME: u32 = 0x0000_0200;
+const SHGFI_TYPENAME: u32 = 0x0000_0400;
+const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+
+/// Win64 `SHFILEINFOW` layout (`shellapi.h`, 696 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShFileInfoW {
+    pub h_icon: *mut c_void,
+    pub i_icon: i32,
+    pub dw_attributes: u32,
+    pub sz_display_name: [u16; MAX_PATH_UNITS],
+    pub sz_type_name: [u16; 80],
+}
+
+/// Win64 `SHELLEXECUTEINFOW` layout (`shellapi.h`, 112 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShellExecuteInfoW {
+    pub cb_size: u32,
+    pub f_mask: u32,
+    pub hwnd: *mut c_void,
+    pub lp_verb: *const u16,
+    pub lp_file: *const u16,
+    pub lp_parameters: *const u16,
+    pub lp_directory: *const u16,
+    pub n_show: i32,
+    pub h_inst_app: *mut c_void,
+    pub lp_id_list: *mut c_void,
+    pub lp_class: *const u16,
+    pub hkey_class: *mut c_void,
+    pub dw_hot_key: u32,
+    pub h_icon_or_monitor: *mut c_void,
+    pub h_process: *mut c_void,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct LocalArgvAlloc {
@@ -148,6 +213,7 @@ unsafe impl Send for LocalArgvAlloc {}
 pub struct ShellSandboxState {
     vfs: RwLock<Option<Arc<VfsRouter>>>,
     virtual_existing_paths: RwLock<BTreeSet<String>>,
+    virtual_dirs: RwLock<BTreeSet<String>>,
     argv_allocs: Mutex<BTreeMap<usize, LocalArgvAlloc>>,
 }
 
@@ -179,25 +245,35 @@ impl ShellSandboxState {
     #[must_use]
     pub fn new() -> Self {
         let mut virtual_paths = BTreeSet::new();
+        let mut virtual_dirs = BTreeSet::new();
         for dir in [
             SANDBOX_ROAMING_APPDATA,
             SANDBOX_LOCAL_APPDATA,
             SANDBOX_LOCAL_APPDATA_LOW,
             SANDBOX_DOCUMENTS,
+            SANDBOX_DOWNLOADS,
             SANDBOX_PROGRAM_DATA,
             SANDBOX_PROFILE,
+            SANDBOX_PUBLIC,
             SANDBOX_PUBLIC_DOCUMENTS,
             SANDBOX_USER_SAVES,
             SANDBOX_DESKTOP,
             SANDBOX_PROGRAM_FILES,
+            SANDBOX_FONTS,
             SANDBOX_SYSTEM,
             SANDBOX_WINDOWS,
+            "C:\\Users",
+            "C:\\Users\\AnotherLayer\\AppData",
+            "C:\\",
         ] {
-            virtual_paths.insert(normalize_sandbox_key(dir));
+            let key = normalize_sandbox_key(dir);
+            virtual_paths.insert(key.clone());
+            virtual_dirs.insert(key);
         }
         Self {
             vfs: RwLock::new(None),
             virtual_existing_paths: RwLock::new(virtual_paths),
+            virtual_dirs: RwLock::new(virtual_dirs),
             argv_allocs: Mutex::new(BTreeMap::new()),
         }
     }
@@ -210,12 +286,54 @@ impl ShellSandboxState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vfs);
     }
 
-    /// Registers a synthetic sandbox file or directory path for `PathFileExistsW`.
+    /// Registers a synthetic sandbox file path for `PathFileExistsA/W`.
     pub fn register_virtual_path(&self, guest_path: &str) {
         self.virtual_existing_paths
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(normalize_sandbox_key(guest_path));
+    }
+
+    /// Registers a synthetic sandbox directory path for `PathFileExistsA/W` and `PathIsDirectoryA/W`.
+    pub fn register_virtual_dir(&self, guest_path: &str) {
+        let key = normalize_sandbox_key(guest_path);
+        self.virtual_existing_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone());
+        self.virtual_dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+    }
+
+    /// Checks whether a sandboxed path is an existing directory (VFS-aware).
+    #[must_use]
+    pub fn path_is_directory(&self, raw_path: &str) -> bool {
+        if raw_path.is_empty() || raw_path.contains('\0') || raw_path.starts_with("\\\\") {
+            return false;
+        }
+        if let Some(vfs) = self
+            .vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+        {
+            if let Ok((_, host_path)) = vfs.resolve_guest_path(raw_path) {
+                if host_path.is_dir() {
+                    return true;
+                }
+            }
+        }
+        let norm = normalize_sandbox_key(raw_path);
+        if norm.split('\\').any(|seg| seg == "..") {
+            return false;
+        }
+        self.virtual_dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&norm)
     }
 
     /// Number of active `CommandLineToArgvW` buffers awaiting `LocalFree` / `free_argv_w`.
@@ -238,10 +356,14 @@ impl ShellSandboxState {
             Some(SANDBOX_LOCAL_APPDATA_LOW)
         } else if *rfid == FOLDERID_DOCUMENTS {
             Some(SANDBOX_DOCUMENTS)
+        } else if *rfid == FOLDERID_DOWNLOADS {
+            Some(SANDBOX_DOWNLOADS)
         } else if *rfid == FOLDERID_PROGRAM_DATA {
             Some(SANDBOX_PROGRAM_DATA)
         } else if *rfid == FOLDERID_PROFILE {
             Some(SANDBOX_PROFILE)
+        } else if *rfid == FOLDERID_PUBLIC {
+            Some(SANDBOX_PUBLIC)
         } else if *rfid == FOLDERID_PUBLIC_DOCUMENTS {
             Some(SANDBOX_PUBLIC_DOCUMENTS)
         } else if *rfid == FOLDERID_USER_SAVES {
@@ -250,6 +372,8 @@ impl ShellSandboxState {
             Some(SANDBOX_DESKTOP)
         } else if *rfid == FOLDERID_PROGRAM_FILES {
             Some(SANDBOX_PROGRAM_FILES)
+        } else if *rfid == FOLDERID_FONTS {
+            Some(SANDBOX_FONTS)
         } else if *rfid == FOLDERID_SYSTEM {
             Some(SANDBOX_SYSTEM)
         } else if *rfid == FOLDERID_WINDOWS {
@@ -265,6 +389,7 @@ impl ShellSandboxState {
         match csidl & 0x00FF {
             CSIDL_DESKTOP => Some(SANDBOX_DESKTOP),
             CSIDL_PERSONAL => Some(SANDBOX_DOCUMENTS),
+            CSIDL_FONTS => Some(SANDBOX_FONTS),
             CSIDL_APPDATA => Some(SANDBOX_ROAMING_APPDATA),
             CSIDL_LOCAL_APPDATA => Some(SANDBOX_LOCAL_APPDATA),
             CSIDL_COMMON_APPDATA => Some(SANDBOX_PROGRAM_DATA),
@@ -702,17 +827,400 @@ win64_abi_fn!(hle_path_find_extension_w(psz_path: *const u16) -> *const u16 {
     unsafe { psz_path.add(off) }
 });
 
+win64_abi_fn!(hle_sh_get_folder_path_a(
+    _hwnd: *mut c_void,
+    csidl: i32,
+    _h_token: *mut c_void,
+    _dw_flags: u32,
+    psz_path: *mut u8,
+) -> i32 {
+    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+        return E_INVALIDARG;
+    }
+    let ctx = default_os_ext();
+    if let Some(rec) = ctx.recorder() {
+        rec.record_hle_call(SHELL32_DLL, "SHGetFolderPathA", HleCallDisposition::Handled);
+    }
+    let Some(path) = ShellSandboxState::resolve_csidl(csidl) else {
+        unsafe { *psz_path = 0 };
+        return E_INVALIDARG;
+    };
+    let bytes = path.as_bytes();
+    if bytes.len() + 1 > MAX_PATH_UNITS {
+        unsafe { *psz_path = 0 };
+        return E_FAIL;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), psz_path, bytes.len());
+        *psz_path.add(bytes.len()) = 0;
+    }
+    S_OK
+});
+
+win64_abi_fn!(hle_sh_get_special_folder_path_a(
+    _hwnd: *mut c_void,
+    psz_path: *mut u8,
+    csidl: i32,
+    _f_create: i32,
+) -> i32 {
+    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+        return 0;
+    }
+    let ctx = default_os_ext();
+    if let Some(rec) = ctx.recorder() {
+        rec.record_hle_call(
+            SHELL32_DLL,
+            "SHGetSpecialFolderPathA",
+            HleCallDisposition::Handled,
+        );
+    }
+    let Some(path) = ShellSandboxState::resolve_csidl(csidl) else {
+        unsafe { *psz_path = 0 };
+        return 0;
+    };
+    let bytes = path.as_bytes();
+    if bytes.len() + 1 > MAX_PATH_UNITS {
+        unsafe { *psz_path = 0 };
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), psz_path, bytes.len());
+        *psz_path.add(bytes.len()) = 0;
+    }
+    1
+});
+
+win64_abi_fn!(hle_sh_get_special_folder_path_w(
+    _hwnd: *mut c_void,
+    psz_path: *mut u16,
+    csidl: i32,
+    _f_create: i32,
+) -> i32 {
+    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+        return 0;
+    }
+    let ctx = default_os_ext();
+    if let Some(rec) = ctx.recorder() {
+        rec.record_hle_call(
+            SHELL32_DLL,
+            "SHGetSpecialFolderPathW",
+            HleCallDisposition::Handled,
+        );
+    }
+    let Some(path) = ShellSandboxState::resolve_csidl(csidl) else {
+        unsafe { *psz_path = 0 };
+        return 0;
+    };
+    let units: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    if units.len() > MAX_PATH_UNITS {
+        unsafe { *psz_path = 0 };
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), psz_path, units.len());
+    }
+    1
+});
+
+win64_abi_fn!(hle_drag_query_file_a(
+    _h_drop: *mut c_void,
+    i_file: u32,
+    lpsz_file: *mut u8,
+    cch: u32,
+) -> u32 {
+    let ctx = default_os_ext();
+    if let Some(rec) = ctx.recorder() {
+        rec.record_hle_call(SHELL32_DLL, "DragQueryFileA", HleCallDisposition::Handled);
+    }
+    if i_file != u32::MAX && !lpsz_file.is_null() && (lpsz_file as usize) >= 0x10000 && cch > 0 {
+        unsafe { *lpsz_file = 0 };
+    }
+    0
+});
+
+win64_abi_fn!(hle_extract_icon_ex_w(
+    _lpsz_file: *const u16,
+    n_icon_index: i32,
+    phicon_large: *mut *mut c_void,
+    phicon_small: *mut *mut c_void,
+    n_icons: u32,
+) -> u32 {
+    let ctx = default_os_ext();
+    if let Some(rec) = ctx.recorder() {
+        rec.record_hle_call(SHELL32_DLL, "ExtractIconExW", HleCallDisposition::Handled);
+    }
+    if n_icon_index != -1 {
+        let count = n_icons.min(256) as usize;
+        if !phicon_large.is_null() && (phicon_large as usize) >= 0x10000 {
+            for i in 0..count {
+                unsafe { *phicon_large.add(i) = std::ptr::null_mut() };
+            }
+        }
+        if !phicon_small.is_null() && (phicon_small as usize) >= 0x10000 {
+            for i in 0..count {
+                unsafe { *phicon_small.add(i) = std::ptr::null_mut() };
+            }
+        }
+    }
+    0
+});
+
+win64_abi_fn!(hle_sh_get_file_info_w(
+    psz_path: *const u16,
+    dw_file_attributes: u32,
+    psfi: *mut ShFileInfoW,
+    cb_file_info: u32,
+    u_flags: u32,
+) -> usize {
+    let ctx = default_os_ext();
+    if let Some(rec) = ctx.recorder() {
+        rec.record_hle_call(SHELL32_DLL, "SHGetFileInfoW", HleCallDisposition::Handled);
+    }
+    if psfi.is_null()
+        || (psfi as usize) < 0x10000
+        || (cb_file_info as usize) < std::mem::size_of::<ShFileInfoW>()
+    {
+        return 0;
+    }
+    let Some(path) = (unsafe { read_wstr_bounded(psz_path, 4096) }) else {
+        return 0;
+    };
+    let use_attrs = (u_flags & SHGFI_USEFILEATTRIBUTES) != 0;
+    let is_dir = if use_attrs {
+        (dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+    } else {
+        if !ctx.shell.path_file_exists(&path, None) {
+            return 0;
+        }
+        ctx.shell.path_is_directory(&path)
+    };
+    let mut info = ShFileInfoW {
+        h_icon: std::ptr::null_mut(),
+        i_icon: 0,
+        dw_attributes: 0,
+        sz_display_name: [0u16; MAX_PATH_UNITS],
+        sz_type_name: [0u16; 80],
+    };
+    if (u_flags & SHGFI_ATTRIBUTES) != 0 {
+        info.dw_attributes = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+    }
+    if (u_flags & SHGFI_DISPLAYNAME) != 0 {
+        let base = path
+            .rsplit(['\\', '/'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(path.as_str());
+        let units: Vec<u16> = base.encode_utf16().take(MAX_PATH_UNITS - 1).collect();
+        info.sz_display_name[..units.len()].copy_from_slice(&units);
+    }
+    if (u_flags & SHGFI_TYPENAME) != 0 {
+        let type_name = if is_dir { "File folder" } else { "File" };
+        let units: Vec<u16> = type_name.encode_utf16().take(79).collect();
+        info.sz_type_name[..units.len()].copy_from_slice(&units);
+    }
+    unsafe { std::ptr::write_unaligned(psfi, info) };
+    1
+});
+
+win64_abi_fn!(hle_shell_execute_ex_w(p_exec_info: *mut ShellExecuteInfoW) -> i32 {
+    let ctx = default_os_ext();
+    if let Some(rec) = ctx.recorder() {
+        rec.record_hle_call(SHELL32_DLL, "ShellExecuteExW", HleCallDisposition::Handled);
+    }
+    if p_exec_info.is_null() || (p_exec_info as usize) < 0x10000 {
+        return 0;
+    }
+    let mut info = unsafe { std::ptr::read_unaligned(p_exec_info) };
+    if (info.cb_size as usize) < std::mem::size_of::<ShellExecuteInfoW>() {
+        return 0;
+    }
+    // Sandboxed: reject host command execution cleanly without leaking or spawning processes.
+    info.h_inst_app = SE_ERR_ACCESSDENIED_PTR as *mut c_void;
+    info.h_process = std::ptr::null_mut();
+    unsafe { std::ptr::write_unaligned(p_exec_info, info) };
+    0
+});
+
 pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
     let addr: usize = match (dll, sym) {
         ("shell32.dll", "SHGetKnownFolderPath") => {
             hle_sh_get_known_folder_path as *const () as usize
         }
+        ("shell32.dll", "SHGetFolderPathA") => hle_sh_get_folder_path_a as *const () as usize,
         ("shell32.dll", "SHGetFolderPathW") => hle_sh_get_folder_path_w as *const () as usize,
+        ("shell32.dll", "SHGetSpecialFolderPathA") => {
+            hle_sh_get_special_folder_path_a as *const () as usize
+        }
+        ("shell32.dll", "SHGetSpecialFolderPathW") => {
+            hle_sh_get_special_folder_path_w as *const () as usize
+        }
         ("shell32.dll", "CommandLineToArgvW") => hle_command_line_to_argv_w as *const () as usize,
+        ("shell32.dll", "DragQueryFileA") => hle_drag_query_file_a as *const () as usize,
+        ("shell32.dll", "ExtractIconExW") => hle_extract_icon_ex_w as *const () as usize,
+        ("shell32.dll", "SHGetFileInfoW") => hle_sh_get_file_info_w as *const () as usize,
+        ("shell32.dll", "ShellExecuteExW") => hle_shell_execute_ex_w as *const () as usize,
         ("shlwapi.dll", "PathFileExistsW") => hle_path_file_exists_w as *const () as usize,
         ("shlwapi.dll", "PathRemoveFileSpecW") => hle_path_remove_file_spec_w as *const () as usize,
         ("shlwapi.dll", "PathFindExtensionW") => hle_path_find_extension_w as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[test]
+    fn known_folders_downloads_public_fonts_and_csidl() {
+        assert_eq!(
+            ShellSandboxState::resolve_known_folder_guid(&FOLDERID_DOWNLOADS),
+            Some("C:\\Users\\AnotherLayer\\Downloads")
+        );
+        assert_eq!(
+            ShellSandboxState::resolve_known_folder_guid(&FOLDERID_PUBLIC),
+            Some("C:\\Users\\Public")
+        );
+        assert_eq!(
+            ShellSandboxState::resolve_known_folder_guid(&FOLDERID_FONTS),
+            Some("C:\\Windows\\Fonts")
+        );
+        assert_eq!(
+            ShellSandboxState::resolve_csidl(CSIDL_FONTS),
+            Some("C:\\Windows\\Fonts")
+        );
+        let state = ShellSandboxState::new();
+        assert!(state.path_is_directory("C:\\Users\\AnotherLayer\\Downloads"));
+        assert!(state.path_is_directory("C:\\Windows\\Fonts"));
+        assert!(state.path_is_directory("C:\\Users\\Public"));
+        assert!(!state.path_is_directory("C:\\Windows\\..\\System32"));
+    }
+
+    #[test]
+    fn command_line_to_argv_microsoft_edge_cases() {
+        assert_eq!(
+            parse_command_line_w(r#""C:\Program Files\App\app.exe" "a\\b" c\"d "e\" f" "g\\""#),
+            vec![
+                r"C:\Program Files\App\app.exe",
+                r"a\\b",
+                r#"c"d"#,
+                r#"e" f"#,
+                r"g\",
+            ]
+        );
+        assert_eq!(
+            parse_command_line_w(r#"app.exe "a""b" c"#),
+            vec!["app.exe", r#"a"b"#, "c"]
+        );
+        assert_eq!(parse_command_line_w(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn shell_folder_a_special_folder_file_info_and_shellexecuteex_sandbox() {
+        let mut buf_a = [0u8; MAX_PATH_UNITS];
+        assert_eq!(
+            unsafe {
+                hle_sh_get_folder_path_a(
+                    std::ptr::null_mut(),
+                    CSIDL_FONTS,
+                    std::ptr::null_mut(),
+                    0,
+                    buf_a.as_mut_ptr(),
+                )
+            },
+            S_OK
+        );
+        let len_a = buf_a.iter().position(|&b| b == 0).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&buf_a[..len_a]).unwrap(),
+            "C:\\Windows\\Fonts"
+        );
+
+        let mut buf_w = [0u16; MAX_PATH_UNITS];
+        assert_eq!(
+            unsafe {
+                hle_sh_get_special_folder_path_w(
+                    std::ptr::null_mut(),
+                    buf_w.as_mut_ptr(),
+                    CSIDL_LOCAL_APPDATA,
+                    0,
+                )
+            },
+            1
+        );
+        let len_w = buf_w.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&buf_w[..len_w]),
+            "C:\\Users\\AnotherLayer\\AppData\\Local"
+        );
+
+        let dir_w = wide_z("C:\\Users\\AnotherLayer\\Downloads");
+        let mut sfi = ShFileInfoW {
+            h_icon: std::ptr::null_mut(),
+            i_icon: 0,
+            dw_attributes: 0,
+            sz_display_name: [0u16; MAX_PATH_UNITS],
+            sz_type_name: [0u16; 80],
+        };
+        assert_eq!(
+            unsafe {
+                hle_sh_get_file_info_w(
+                    dir_w.as_ptr(),
+                    0,
+                    &mut sfi,
+                    std::mem::size_of::<ShFileInfoW>() as u32,
+                    SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES,
+                )
+            },
+            1
+        );
+        let disp_len = sfi.sz_display_name.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&sfi.sz_display_name[..disp_len]),
+            "Downloads"
+        );
+        assert_eq!(sfi.dw_attributes, FILE_ATTRIBUTE_DIRECTORY);
+
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: 0,
+            hwnd: std::ptr::null_mut(),
+            lp_verb: std::ptr::null(),
+            lp_file: dir_w.as_ptr(),
+            lp_parameters: std::ptr::null(),
+            lp_directory: std::ptr::null(),
+            n_show: 1,
+            h_inst_app: std::ptr::null_mut(),
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: std::ptr::null_mut(),
+            h_process: std::ptr::null_mut(),
+        };
+        assert_eq!(unsafe { hle_shell_execute_ex_w(&mut sei) }, 0);
+        assert_eq!(sei.h_inst_app as usize, SE_ERR_ACCESSDENIED_PTR);
+
+        let mut large = [0x1usize as *mut c_void; 2];
+        assert_eq!(
+            unsafe {
+                hle_extract_icon_ex_w(
+                    dir_w.as_ptr(),
+                    0,
+                    large.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    2,
+                )
+            },
+            0
+        );
+        assert!(large[0].is_null() && large[1].is_null());
+    }
 }

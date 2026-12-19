@@ -15,11 +15,14 @@ use super::{
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 const WINHTTP_DLL: &str = "winhttp.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -78,6 +81,32 @@ pub const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6;
 pub const WINHTTP_OPTION_HANDLE_TYPE: u32 = 9;
 /// WinHTTP option: security flags (`31`).
 pub const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
+
+/// WinHTTP handle types for `WINHTTP_OPTION_HANDLE_TYPE`.
+pub const WINHTTP_TYPE_HTTP_SESSION: u32 = 1;
+pub const WINHTTP_TYPE_HTTP_CONNECT: u32 = 2;
+pub const WINHTTP_TYPE_HTTP_REQUEST: u32 = 3;
+
+/// `WINHTTP_FLAG_SECURE` (`0x00800000`).
+pub const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+
+/// `WINHTTP_QUERY_*` header info levels (`winhttp.h`).
+pub const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
+pub const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+pub const WINHTTP_QUERY_VERSION: u32 = 18;
+pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+pub const WINHTTP_QUERY_STATUS_TEXT: u32 = 20;
+pub const WINHTTP_QUERY_RAW_HEADERS: u32 = 21;
+pub const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+pub const WINHTTP_QUERY_CUSTOM: u32 = 65535;
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+/// `WINHTTP_ADDREQ_FLAG_*` modifiers.
+pub const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
+pub const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
+
+/// `ICU_ESCAPE` flag for `WinHttpCreateUrl` (`0x80000000`).
+pub const ICU_ESCAPE: u32 = 0x8000_0000;
 
 /// C-ABI `URL_COMPONENTSW` layout matching Win64 `winhttp.h` (`104` bytes).
 #[allow(non_camel_case_types)]
@@ -206,6 +235,32 @@ struct ConnectHandle {
     options: BTreeMap<u32, Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+struct HttpResponseData {
+    version: String,
+    status_code: u32,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    read_pos: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+enum RequestState {
+    #[default]
+    Open,
+    Writing {
+        send_headers: Option<String>,
+        body: Vec<u8>,
+    },
+    Sent {
+        response: HttpResponseData,
+    },
+    Received {
+        response: HttpResponseData,
+    },
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct RequestHandle {
@@ -219,6 +274,7 @@ struct RequestHandle {
     timeouts: WinHttpTimeouts,
     headers: Vec<(u32, String)>,
     options: BTreeMap<u32, Vec<u8>>,
+    state: RequestState,
 }
 
 #[derive(Debug, Clone)]
@@ -726,6 +782,7 @@ impl WinHttpState {
             timeouts: connect_timeouts,
             headers: Vec::new(),
             options: BTreeMap::new(),
+            state: RequestState::Open,
         })) else {
             return self.fail_with(
                 "WinHttpOpenRequest",
@@ -973,8 +1030,22 @@ impl WinHttpState {
             );
         }
         if avail == 0 {
+            let table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let need = table
+                .entries
+                .get(&h_internet)
+                .and_then(|e| match e {
+                    HandleEntry::Session(s) => s.options.get(&dw_option).map(Vec::len),
+                    HandleEntry::Connect(c) => c.options.get(&dw_option).map(Vec::len),
+                    HandleEntry::Request(r) => r.options.get(&dw_option).map(Vec::len),
+                })
+                .unwrap_or(size_of::<u32>()) as u32;
+            drop(table);
             // SAFETY: `lpdw_buffer_length` passed `is_valid_guest_ptr`.
-            unsafe { ptr::write_unaligned(lpdw_buffer_length, size_of::<u32>() as u32) };
+            unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
             return self.fail_with(
                 "WinHttpQueryOption",
                 ERROR_INSUFFICIENT_BUFFER,
@@ -982,6 +1053,72 @@ impl WinHttpState {
                     "WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> INSUFFICIENT_BUFFER"
                 ),
                 0,
+            );
+        }
+
+        let value_bytes: Option<Vec<u8>> = {
+            let table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = table.entries.get(&h_internet) else {
+                return self.fail_with(
+                    "WinHttpQueryOption",
+                    ERROR_INVALID_HANDLE,
+                    format!("WinHttpQueryOption(0x{h_internet:x}) -> ERROR_INVALID_HANDLE"),
+                    0,
+                );
+            };
+            let timeouts = match entry {
+                HandleEntry::Session(s) => s.timeouts,
+                HandleEntry::Connect(c) => c.timeouts,
+                HandleEntry::Request(r) => r.timeouts,
+            };
+            let stored = match entry {
+                HandleEntry::Session(s) => s.options.get(&dw_option),
+                HandleEntry::Connect(c) => c.options.get(&dw_option),
+                HandleEntry::Request(r) => r.options.get(&dw_option),
+            };
+            match dw_option {
+                WINHTTP_OPTION_HANDLE_TYPE => {
+                    let kind = match entry {
+                        HandleEntry::Session(_) => WINHTTP_TYPE_HTTP_SESSION,
+                        HandleEntry::Connect(_) => WINHTTP_TYPE_HTTP_CONNECT,
+                        HandleEntry::Request(_) => WINHTTP_TYPE_HTTP_REQUEST,
+                    };
+                    Some(kind.to_le_bytes().to_vec())
+                }
+                WINHTTP_OPTION_RESOLVE_TIMEOUT => Some(timeouts.resolve_ms.to_le_bytes().to_vec()),
+                WINHTTP_OPTION_CONNECT_TIMEOUT => Some(timeouts.connect_ms.to_le_bytes().to_vec()),
+                WINHTTP_OPTION_SEND_TIMEOUT => Some(timeouts.send_ms.to_le_bytes().to_vec()),
+                WINHTTP_OPTION_RECEIVE_TIMEOUT => Some(timeouts.receive_ms.to_le_bytes().to_vec()),
+                _ => stored.cloned(),
+            }
+        };
+
+        if let Some(bytes) = value_bytes {
+            let need = bytes.len() as u32;
+            if avail < need {
+                unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
+                return self.fail_with(
+                    "WinHttpQueryOption",
+                    ERROR_INSUFFICIENT_BUFFER,
+                    format!(
+                        "WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> INSUFFICIENT_BUFFER"
+                    ),
+                    0,
+                );
+            }
+            if !bytes.is_empty() {
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), lp_buffer.cast::<u8>(), bytes.len());
+                }
+            }
+            unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
+            return self.succeed_with(
+                "WinHttpQueryOption",
+                format!("WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> TRUE"),
+                1,
             );
         }
 
@@ -1061,8 +1198,10 @@ impl WinHttpState {
         )
     }
 
-    /// `WinHttpSendRequest` -> strictly offline; validates Request handle and fails with
-    /// `ERROR_WINHTTP_CANNOT_CONNECT` (`12029`).
+    /// `WinHttpSendRequest` -> enforces loopback-only sandbox policy (matching
+    /// `winsock_sandbox.rs`): real HTTP/1.1 requests to `127.0.0.1` / `localhost` / `[::1]`
+    /// run over real `std::net::TcpStream`, while any non-loopback host immediately fails
+    /// with `ERROR_WINHTTP_CANNOT_CONNECT` (`12029`) and zero external sockets opened.
     ///
     /// # Safety
     /// Any non-null `lpsz_headers` / `lp_optional` pointers must reference valid guest memory.
@@ -1071,10 +1210,10 @@ impl WinHttpState {
         &self,
         h_request: usize,
         lpsz_headers: *const u16,
-        _dw_headers_length: u32,
+        dw_headers_length: u32,
         lp_optional: *const c_void,
         dw_optional_length: u32,
-        _dw_total_length: u32,
+        dw_total_length: u32,
         _dw_context: usize,
     ) -> i32 {
         if let Some(err) = self.validate_request_handle(h_request) {
@@ -1112,16 +1251,207 @@ impl WinHttpState {
             );
         }
 
-        self.fail_with(
-            "WinHttpSendRequest",
-            ERROR_WINHTTP_CANNOT_CONNECT,
-            format!("WinHttpSendRequest(0x{h_request:x}) offline -> ERROR_WINHTTP_CANNOT_CONNECT"),
-            0,
+        let send_headers = if !lpsz_headers.is_null() && dw_headers_length != 0 {
+            Some(unsafe { read_len_or_nul_wstr(lpsz_headers, dw_headers_length) })
+        } else {
+            None
+        };
+        let mut initial_body = Vec::with_capacity(dw_optional_length as usize);
+        if dw_optional_length > 0 {
+            initial_body.resize(dw_optional_length as usize, 0);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    lp_optional.cast::<u8>(),
+                    initial_body.as_mut_ptr(),
+                    dw_optional_length as usize,
+                );
+            }
+        }
+
+        let (server_name, server_port, req_flags, user_agent, req_snapshot) = {
+            let table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(HandleEntry::Request(req)) = table.entries.get(&h_request) else {
+                return self.fail_with(
+                    "WinHttpSendRequest",
+                    ERROR_INVALID_HANDLE,
+                    format!("WinHttpSendRequest(0x{h_request:x}) -> ERROR_INVALID_HANDLE"),
+                    0,
+                );
+            };
+            let Some(HandleEntry::Connect(conn)) = table.entries.get(&req.connect_handle) else {
+                return self.fail_with(
+                    "WinHttpSendRequest",
+                    ERROR_INVALID_HANDLE,
+                    format!("WinHttpSendRequest(0x{h_request:x}) orphaned connect handle"),
+                    0,
+                );
+            };
+            let ua = match table.entries.get(&conn.session_handle) {
+                Some(HandleEntry::Session(s)) => s.user_agent.clone(),
+                _ => None,
+            };
+            (
+                conn.server_name.clone(),
+                conn.server_port,
+                req.flags,
+                ua,
+                req.clone(),
+            )
+        };
+
+        // Strict offline-loopback sandbox check before opening any socket.
+        if (req_flags & WINHTTP_FLAG_SECURE) != 0 || !is_loopback_host(&server_name) {
+            return self.fail_with(
+                "WinHttpSendRequest",
+                ERROR_WINHTTP_CANNOT_CONNECT,
+                format!(
+                    "WinHttpSendRequest(0x{h_request:x}, host={server_name:?}) offline -> ERROR_WINHTTP_CANNOT_CONNECT"
+                ),
+                0,
+            );
+        }
+
+        // If caller declared a larger body than optional bytes, wait for WinHttpWriteData calls.
+        if (dw_total_length as usize) > initial_body.len() {
+            let mut table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) {
+                req.state = RequestState::Writing {
+                    send_headers,
+                    body: initial_body,
+                };
+            }
+            drop(table);
+            return self.succeed_with(
+                "WinHttpSendRequest",
+                format!("WinHttpSendRequest(0x{h_request:x}) -> TRUE (awaiting WriteData)"),
+                1,
+            );
+        }
+
+        match perform_loopback_http_request(
+            &server_name,
+            server_port,
+            user_agent.as_deref(),
+            &req_snapshot,
+            send_headers.as_deref(),
+            &initial_body,
+        ) {
+            Ok(response) => {
+                let mut table = self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) {
+                    req.state = RequestState::Sent { response };
+                }
+                drop(table);
+                self.succeed_with(
+                    "WinHttpSendRequest",
+                    format!("WinHttpSendRequest(0x{h_request:x}, loopback) -> TRUE"),
+                    1,
+                )
+            }
+            Err(_) => self.fail_with(
+                "WinHttpSendRequest",
+                ERROR_WINHTTP_CANNOT_CONNECT,
+                format!("WinHttpSendRequest(0x{h_request:x}, loopback connect failed) -> ERROR_WINHTTP_CANNOT_CONNECT"),
+                0,
+            ),
+        }
+    }
+
+    /// `WinHttpWriteData` -> appends request body bytes during deferred-body send state.
+    ///
+    /// # Safety
+    /// Non-null buffer / output pointers must reference valid guest memory.
+    pub unsafe fn write_data(
+        &self,
+        h_request: usize,
+        lp_buffer: *const c_void,
+        dw_number_of_bytes_to_write: u32,
+        lpdw_number_of_bytes_written: *mut u32,
+    ) -> i32 {
+        if let Some(err) = self.validate_request_handle(h_request) {
+            return self.fail_with(
+                "WinHttpWriteData",
+                err,
+                format!("WinHttpWriteData(0x{h_request:x}) -> {err}"),
+                0,
+            );
+        }
+        if dw_number_of_bytes_to_write > 0 && !is_valid_guest_ptr(lp_buffer) {
+            return self.fail_with(
+                "WinHttpWriteData",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpWriteData invalid buffer pointer".to_owned(),
+                0,
+            );
+        }
+        if !lpdw_number_of_bytes_written.is_null()
+            && !is_valid_guest_ptr(lpdw_number_of_bytes_written)
+        {
+            return self.fail_with(
+                "WinHttpWriteData",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpWriteData invalid bytes-written pointer".to_owned(),
+                0,
+            );
+        }
+
+        let mut chunk = vec![0u8; dw_number_of_bytes_to_write as usize];
+        if dw_number_of_bytes_to_write > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    lp_buffer.cast::<u8>(),
+                    chunk.as_mut_ptr(),
+                    dw_number_of_bytes_to_write as usize,
+                );
+            }
+        }
+
+        let mut table = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
+            return self.fail_with(
+                "WinHttpWriteData",
+                ERROR_INVALID_HANDLE,
+                format!("WinHttpWriteData(0x{h_request:x}) -> ERROR_INVALID_HANDLE"),
+                0,
+            );
+        };
+        let RequestState::Writing { body, .. } = &mut req.state else {
+            return self.fail_with(
+                "WinHttpWriteData",
+                ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                format!("WinHttpWriteData(0x{h_request:x}) -> INCORRECT_HANDLE_STATE"),
+                0,
+            );
+        };
+        body.extend_from_slice(&chunk);
+        drop(table);
+
+        if !lpdw_number_of_bytes_written.is_null() {
+            unsafe {
+                ptr::write_unaligned(lpdw_number_of_bytes_written, dw_number_of_bytes_to_write)
+            };
+        }
+        self.succeed_with(
+            "WinHttpWriteData",
+            format!("WinHttpWriteData(0x{h_request:x}, {dw_number_of_bytes_to_write}) -> TRUE"),
+            1,
         )
     }
 
-    /// `WinHttpReceiveResponse` -> validates Request handle, sets
-    /// `ERROR_WINHTTP_INCORRECT_HANDLE_STATE` (`12019`), returns `0`.
+    /// `WinHttpReceiveResponse` -> flushes any pending `WinHttpWriteData` request body over
+    /// loopback TCP and transitions the handle to `Received` so headers and body can be queried.
     pub fn receive_response(&self, h_request: usize, _lp_reserved: *mut c_void) -> i32 {
         if let Some(err) = self.validate_request_handle(h_request) {
             return self.fail_with(
@@ -1131,23 +1461,118 @@ impl WinHttpState {
                 0,
             );
         }
-        self.fail_with(
-            "WinHttpReceiveResponse",
-            ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
-            format!("WinHttpReceiveResponse(0x{h_request:x}) -> INCORRECT_HANDLE_STATE"),
-            0,
-        )
+
+        let pending_write = {
+            let mut table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
+                return self.fail_with(
+                    "WinHttpReceiveResponse",
+                    ERROR_INVALID_HANDLE,
+                    format!("WinHttpReceiveResponse(0x{h_request:x}) -> ERROR_INVALID_HANDLE"),
+                    0,
+                );
+            };
+            match std::mem::take(&mut req.state) {
+                RequestState::Sent { response } => {
+                    req.state = RequestState::Received { response };
+                    return self.succeed_with(
+                        "WinHttpReceiveResponse",
+                        format!("WinHttpReceiveResponse(0x{h_request:x}) -> TRUE"),
+                        1,
+                    );
+                }
+                RequestState::Writing {
+                    send_headers, body, ..
+                } => {
+                    let req_snap = req.clone();
+                    let conn_handle = req.connect_handle;
+                    let Some(HandleEntry::Connect(conn)) = table.entries.get(&conn_handle) else {
+                        return self.fail_with(
+                            "WinHttpReceiveResponse",
+                            ERROR_INVALID_HANDLE,
+                            format!("WinHttpReceiveResponse(0x{h_request:x}) orphaned connect"),
+                            0,
+                        );
+                    };
+                    let ua = match table.entries.get(&conn.session_handle) {
+                        Some(HandleEntry::Session(s)) => s.user_agent.clone(),
+                        _ => None,
+                    };
+                    (
+                        conn.server_name.clone(),
+                        conn.server_port,
+                        ua,
+                        req_snap,
+                        send_headers,
+                        body,
+                    )
+                }
+                other => {
+                    req.state = other;
+                    return self.fail_with(
+                        "WinHttpReceiveResponse",
+                        ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                        format!(
+                            "WinHttpReceiveResponse(0x{h_request:x}) -> INCORRECT_HANDLE_STATE"
+                        ),
+                        0,
+                    );
+                }
+            }
+        };
+
+        let (server_name, server_port, user_agent, req_snap, send_headers, body) = pending_write;
+        if !is_loopback_host(&server_name) {
+            return self.fail_with(
+                "WinHttpReceiveResponse",
+                ERROR_WINHTTP_CANNOT_CONNECT,
+                format!("WinHttpReceiveResponse(0x{h_request:x}) non-loopback rejected"),
+                0,
+            );
+        }
+        match perform_loopback_http_request(
+            &server_name,
+            server_port,
+            user_agent.as_deref(),
+            &req_snap,
+            send_headers.as_deref(),
+            &body,
+        ) {
+            Ok(response) => {
+                let mut table = self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) {
+                    req.state = RequestState::Received { response };
+                }
+                drop(table);
+                self.succeed_with(
+                    "WinHttpReceiveResponse",
+                    format!("WinHttpReceiveResponse(0x{h_request:x}) -> TRUE"),
+                    1,
+                )
+            }
+            Err(_) => self.fail_with(
+                "WinHttpReceiveResponse",
+                ERROR_WINHTTP_CANNOT_CONNECT,
+                format!("WinHttpReceiveResponse(0x{h_request:x}) loopback connect failed"),
+                0,
+            ),
+        }
     }
 
-    /// `WinHttpQueryHeaders` -> validates Request handle, sets
-    /// `ERROR_WINHTTP_HEADER_NOT_FOUND` (`12150`), returns `0`.
+    /// `WinHttpQueryHeaders` -> queries received HTTP/1.1 response status and headers.
     ///
     /// # Safety
     /// Any non-null pointer arguments must reference valid guest memory.
     pub unsafe fn query_headers(
         &self,
         h_request: usize,
-        _dw_info_level: u32,
+        dw_info_level: u32,
         pwsz_name: *const u16,
         lp_buffer: *mut c_void,
         lpdw_buffer_length: *mut u32,
@@ -1194,16 +1619,198 @@ impl WinHttpState {
             );
         }
 
-        self.fail_with(
+        let response = {
+            let table = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match table.entries.get(&h_request) {
+                Some(HandleEntry::Request(req)) => match &req.state {
+                    RequestState::Received { response } => response.clone(),
+                    _ => {
+                        return self.fail_with(
+                            "WinHttpQueryHeaders",
+                            ERROR_WINHTTP_HEADER_NOT_FOUND,
+                            format!("WinHttpQueryHeaders(0x{h_request:x}) -> HEADER_NOT_FOUND"),
+                            0,
+                        );
+                    }
+                },
+                _ => {
+                    return self.fail_with(
+                        "WinHttpQueryHeaders",
+                        ERROR_INVALID_HANDLE,
+                        format!("WinHttpQueryHeaders(0x{h_request:x}) -> ERROR_INVALID_HANDLE"),
+                        0,
+                    );
+                }
+            }
+        };
+
+        let as_number = (dw_info_level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
+        let query_id = dw_info_level & 0xFFFF;
+        let start_idx = if !lpdw_index.is_null() {
+            unsafe { ptr::read_unaligned(lpdw_index) as usize }
+        } else {
+            0
+        };
+
+        let find_header = |target: &str| -> Option<(String, usize)> {
+            let mut match_count = 0usize;
+            for (k, v) in &response.headers {
+                if k.eq_ignore_ascii_case(target) {
+                    if match_count == start_idx {
+                        return Some((v.clone(), match_count + 1));
+                    }
+                    match_count += 1;
+                }
+            }
+            None
+        };
+
+        let (value_str, next_idx) = match query_id {
+            WINHTTP_QUERY_STATUS_CODE => (response.status_code.to_string(), start_idx),
+            WINHTTP_QUERY_STATUS_TEXT => (response.status_text.clone(), start_idx),
+            WINHTTP_QUERY_VERSION => (response.version.clone(), start_idx),
+            WINHTTP_QUERY_CONTENT_TYPE => match find_header("content-type") {
+                Some(pair) => pair,
+                None => {
+                    return self.fail_with(
+                        "WinHttpQueryHeaders",
+                        ERROR_WINHTTP_HEADER_NOT_FOUND,
+                        "WinHttpQueryHeaders(Content-Type) -> HEADER_NOT_FOUND".to_owned(),
+                        0,
+                    );
+                }
+            },
+            WINHTTP_QUERY_CONTENT_LENGTH => match find_header("content-length") {
+                Some(pair) => pair,
+                None => (response.body.len().to_string(), start_idx),
+            },
+            WINHTTP_QUERY_RAW_HEADERS => {
+                let mut raw = format!(
+                    "{} {} {}\0",
+                    response.version, response.status_code, response.status_text
+                );
+                for (k, v) in &response.headers {
+                    raw.push_str(k);
+                    raw.push_str(": ");
+                    raw.push_str(v);
+                    raw.push('\0');
+                }
+                (raw, start_idx)
+            }
+            WINHTTP_QUERY_RAW_HEADERS_CRLF => {
+                let mut raw = format!(
+                    "{} {} {}\r\n",
+                    response.version, response.status_code, response.status_text
+                );
+                for (k, v) in &response.headers {
+                    raw.push_str(k);
+                    raw.push_str(": ");
+                    raw.push_str(v);
+                    raw.push_str("\r\n");
+                }
+                raw.push_str("\r\n");
+                (raw, start_idx)
+            }
+            WINHTTP_QUERY_CUSTOM => {
+                if pwsz_name.is_null() {
+                    return self.fail_with(
+                        "WinHttpQueryHeaders",
+                        ERROR_INVALID_PARAMETER,
+                        "WinHttpQueryHeaders(CUSTOM) null header name".to_owned(),
+                        0,
+                    );
+                }
+                let name = unsafe { read_len_or_nul_wstr(pwsz_name, u32::MAX) };
+                match find_header(&name) {
+                    Some(pair) => pair,
+                    None => {
+                        return self.fail_with(
+                            "WinHttpQueryHeaders",
+                            ERROR_WINHTTP_HEADER_NOT_FOUND,
+                            format!("WinHttpQueryHeaders({name}) -> HEADER_NOT_FOUND"),
+                            0,
+                        );
+                    }
+                }
+            }
+            _ => {
+                return self.fail_with(
+                    "WinHttpQueryHeaders",
+                    ERROR_WINHTTP_HEADER_NOT_FOUND,
+                    format!("WinHttpQueryHeaders(id={query_id}) -> HEADER_NOT_FOUND"),
+                    0,
+                );
+            }
+        };
+
+        let avail = unsafe { ptr::read_unaligned(lpdw_buffer_length) };
+        if as_number {
+            let Ok(num) = value_str.trim().parse::<u32>() else {
+                return self.fail_with(
+                    "WinHttpQueryHeaders",
+                    ERROR_INVALID_PARAMETER,
+                    format!("WinHttpQueryHeaders numeric parse failed for {value_str:?}"),
+                    0,
+                );
+            };
+            let need = size_of::<u32>() as u32;
+            if lp_buffer.is_null() || avail < need {
+                unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
+                return self.fail_with(
+                    "WinHttpQueryHeaders",
+                    ERROR_INSUFFICIENT_BUFFER,
+                    "WinHttpQueryHeaders numeric -> INSUFFICIENT_BUFFER".to_owned(),
+                    0,
+                );
+            }
+            unsafe {
+                ptr::write_unaligned(lp_buffer.cast::<u32>(), num);
+                ptr::write_unaligned(lpdw_buffer_length, need);
+                if !lpdw_index.is_null() {
+                    ptr::write_unaligned(lpdw_index, next_idx as u32);
+                }
+            }
+            return self.succeed_with(
+                "WinHttpQueryHeaders",
+                format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}, num={num}) -> TRUE"),
+                1,
+            );
+        }
+
+        let wide: Vec<u16> = value_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let need_bytes = (wide.len() * 2) as u32;
+        if lp_buffer.is_null() || avail < need_bytes {
+            unsafe { ptr::write_unaligned(lpdw_buffer_length, need_bytes) };
+            return self.fail_with(
+                "WinHttpQueryHeaders",
+                ERROR_INSUFFICIENT_BUFFER,
+                "WinHttpQueryHeaders string -> INSUFFICIENT_BUFFER".to_owned(),
+                0,
+            );
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                wide.as_ptr().cast::<u8>(),
+                lp_buffer.cast::<u8>(),
+                need_bytes as usize,
+            );
+            // Per WinHTTP docs, on success *lpdwBufferLength receives bytes written excluding trailing NUL.
+            ptr::write_unaligned(lpdw_buffer_length, need_bytes.saturating_sub(2));
+            if !lpdw_index.is_null() {
+                ptr::write_unaligned(lpdw_index, next_idx as u32);
+            }
+        }
+        self.succeed_with(
             "WinHttpQueryHeaders",
-            ERROR_WINHTTP_HEADER_NOT_FOUND,
-            format!("WinHttpQueryHeaders(0x{h_request:x}) -> HEADER_NOT_FOUND"),
-            0,
+            format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}) -> TRUE"),
+            1,
         )
     }
 
-    /// `WinHttpQueryDataAvailable` -> validates Request handle, writes `0` if out-ptr non-null,
-    /// sets `ERROR_WINHTTP_INCORRECT_HANDLE_STATE` (`12019`), returns `0`.
+    /// `WinHttpQueryDataAvailable` -> reports remaining unread response body bytes.
     ///
     /// # Safety
     /// When non-null, `lpdw_number_of_bytes_available` must point to a writable `u32`.
@@ -1220,28 +1827,54 @@ impl WinHttpState {
                 0,
             );
         }
-        if !lpdw_number_of_bytes_available.is_null() {
-            if !is_valid_guest_ptr(lpdw_number_of_bytes_available) {
-                return self.fail_with(
-                    "WinHttpQueryDataAvailable",
-                    ERROR_INVALID_PARAMETER,
-                    "WinHttpQueryDataAvailable invalid out pointer".to_owned(),
-                    0,
-                );
-            }
-            // SAFETY: Non-null pointer validated by `is_valid_guest_ptr`.
-            unsafe { ptr::write_unaligned(lpdw_number_of_bytes_available, 0) };
+        if !lpdw_number_of_bytes_available.is_null()
+            && !is_valid_guest_ptr(lpdw_number_of_bytes_available)
+        {
+            return self.fail_with(
+                "WinHttpQueryDataAvailable",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpQueryDataAvailable invalid out pointer".to_owned(),
+                0,
+            );
         }
-        self.fail_with(
+
+        let table = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let avail_opt = match table.entries.get(&h_request) {
+            Some(HandleEntry::Request(req)) => match &req.state {
+                RequestState::Received { response } => {
+                    Some(response.body.len().saturating_sub(response.read_pos) as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        drop(table);
+
+        let Some(avail) = avail_opt else {
+            if !lpdw_number_of_bytes_available.is_null() {
+                unsafe { ptr::write_unaligned(lpdw_number_of_bytes_available, 0) };
+            }
+            return self.fail_with(
+                "WinHttpQueryDataAvailable",
+                ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                format!("WinHttpQueryDataAvailable(0x{h_request:x}) -> INCORRECT_HANDLE_STATE"),
+                0,
+            );
+        };
+        if !lpdw_number_of_bytes_available.is_null() {
+            unsafe { ptr::write_unaligned(lpdw_number_of_bytes_available, avail) };
+        }
+        self.succeed_with(
             "WinHttpQueryDataAvailable",
-            ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
-            format!("WinHttpQueryDataAvailable(0x{h_request:x}) -> INCORRECT_HANDLE_STATE"),
-            0,
+            format!("WinHttpQueryDataAvailable(0x{h_request:x}) -> {avail}"),
+            1,
         )
     }
 
-    /// `WinHttpReadData` -> validates Request handle, writes `0` bytes read if out-ptr non-null,
-    /// sets `ERROR_WINHTTP_INCORRECT_HANDLE_STATE` (`12019`), returns `0`.
+    /// `WinHttpReadData` -> reads received HTTP/1.1 response body bytes into `lp_buffer`.
     ///
     /// # Safety
     /// Non-null output pointers must reference writable guest memory.
@@ -1276,23 +1909,183 @@ impl WinHttpState {
                 0,
             );
         }
-        if !lpdw_number_of_bytes_read.is_null() {
-            if !is_valid_guest_ptr(lpdw_number_of_bytes_read) {
-                return self.fail_with(
-                    "WinHttpReadData",
-                    ERROR_INVALID_PARAMETER,
-                    "WinHttpReadData invalid bytes-read pointer".to_owned(),
-                    0,
-                );
-            }
-            // SAFETY: Non-null pointer validated by `is_valid_guest_ptr`.
-            unsafe { ptr::write_unaligned(lpdw_number_of_bytes_read, 0) };
+        if !lpdw_number_of_bytes_read.is_null() && !is_valid_guest_ptr(lpdw_number_of_bytes_read) {
+            return self.fail_with(
+                "WinHttpReadData",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpReadData invalid bytes-read pointer".to_owned(),
+                0,
+            );
         }
-        self.fail_with(
+
+        let mut table = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_result = match table.entries.get_mut(&h_request) {
+            Some(HandleEntry::Request(req)) => match &mut req.state {
+                RequestState::Received { response } => {
+                    let rem = response.body.len().saturating_sub(response.read_pos);
+                    let to_read = (dw_number_of_bytes_to_read as usize).min(rem);
+                    let chunk =
+                        response.body[response.read_pos..response.read_pos + to_read].to_vec();
+                    response.read_pos += to_read;
+                    Some(chunk)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        drop(table);
+
+        let Some(chunk) = read_result else {
+            if !lpdw_number_of_bytes_read.is_null() {
+                unsafe { ptr::write_unaligned(lpdw_number_of_bytes_read, 0) };
+            }
+            return self.fail_with(
+                "WinHttpReadData",
+                ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                format!("WinHttpReadData(0x{h_request:x}) -> INCORRECT_HANDLE_STATE"),
+                0,
+            );
+        };
+
+        if !chunk.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(chunk.as_ptr(), lp_buffer.cast::<u8>(), chunk.len());
+            }
+        }
+        if !lpdw_number_of_bytes_read.is_null() {
+            unsafe { ptr::write_unaligned(lpdw_number_of_bytes_read, chunk.len() as u32) };
+        }
+        self.succeed_with(
             "WinHttpReadData",
-            ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
-            format!("WinHttpReadData(0x{h_request:x}) -> INCORRECT_HANDLE_STATE"),
-            0,
+            format!("WinHttpReadData(0x{h_request:x}) -> {} bytes", chunk.len()),
+            1,
+        )
+    }
+
+    /// `WinHttpCreateUrl` -> formats a `URL_COMPONENTSW` struct into a UTF-16LE URL string.
+    ///
+    /// # Safety
+    /// Pointers inside `lp_url_components` and `pwsz_url` must reference valid guest memory.
+    pub unsafe fn create_url(
+        &self,
+        lp_url_components: *const URL_COMPONENTSW,
+        dw_flags: u32,
+        pwsz_url: *mut u16,
+        pdw_url_length: *mut u32,
+    ) -> i32 {
+        if !is_valid_guest_ptr(lp_url_components) || !is_valid_guest_ptr(pdw_url_length) {
+            return self.fail_with(
+                "WinHttpCreateUrl",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpCreateUrl invalid pointer".to_owned(),
+                0,
+            );
+        }
+        let comp = unsafe { ptr::read_unaligned(lp_url_components) };
+        if comp.dw_struct_size != size_of::<URL_COMPONENTSW>() as u32 {
+            return self.fail_with(
+                "WinHttpCreateUrl",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpCreateUrl invalid dwStructSize".to_owned(),
+                0,
+            );
+        }
+
+        let read_comp = |p: *mut u16, len: u32| -> String {
+            if p.is_null() || !is_valid_guest_ptr(p) {
+                return String::new();
+            }
+            if len == 0 {
+                unsafe { read_len_or_nul_wstr(p, u32::MAX) }
+            } else {
+                unsafe { read_len_or_nul_wstr(p, len) }
+            }
+        };
+
+        let scheme_raw = read_comp(comp.lpsz_scheme, comp.dw_scheme_length);
+        let scheme = if !scheme_raw.is_empty() {
+            scheme_raw.to_ascii_lowercase()
+        } else if comp.n_scheme == INTERNET_SCHEME_HTTPS {
+            "https".to_owned()
+        } else {
+            "http".to_owned()
+        };
+        let host = read_comp(comp.lpsz_host_name, comp.dw_host_name_length);
+        if host.is_empty() {
+            return self.fail_with(
+                "WinHttpCreateUrl",
+                ERROR_WINHTTP_INVALID_URL,
+                "WinHttpCreateUrl missing host".to_owned(),
+                0,
+            );
+        }
+        let user = read_comp(comp.lpsz_user_name, comp.dw_user_name_length);
+        let pass = read_comp(comp.lpsz_password, comp.dw_password_length);
+        let mut path = read_comp(comp.lpsz_url_path, comp.dw_url_path_length);
+        let extra = read_comp(comp.lpsz_extra_info, comp.dw_extra_info_length);
+
+        if (dw_flags & ICU_ESCAPE) != 0 {
+            path = path.replace(' ', "%20");
+        }
+
+        let mut url = format!("{scheme}://");
+        if !user.is_empty() {
+            url.push_str(&user);
+            if !pass.is_empty() {
+                url.push(':');
+                url.push_str(&pass);
+            }
+            url.push('@');
+        }
+        if host.contains(':') && !host.starts_with('[') {
+            url.push('[');
+            url.push_str(&host);
+            url.push(']');
+        } else {
+            url.push_str(&host);
+        }
+        let default_port = if scheme == "https" {
+            INTERNET_DEFAULT_HTTPS_PORT
+        } else {
+            INTERNET_DEFAULT_HTTP_PORT
+        };
+        if comp.n_port != 0 && comp.n_port != default_port {
+            url.push(':');
+            url.push_str(&comp.n_port.to_string());
+        }
+        if !path.is_empty() {
+            if !path.starts_with('/') {
+                url.push('/');
+            }
+            url.push_str(&path);
+        }
+        url.push_str(&extra);
+
+        let wide: Vec<u16> = url.encode_utf16().collect();
+        let cap = unsafe { ptr::read_unaligned(pdw_url_length) } as usize;
+        if pwsz_url.is_null() || cap < wide.len() + 1 {
+            unsafe { ptr::write_unaligned(pdw_url_length, (wide.len() + 1) as u32) };
+            return self.fail_with(
+                "WinHttpCreateUrl",
+                ERROR_INSUFFICIENT_BUFFER,
+                "WinHttpCreateUrl buffer too small -> ERROR_INSUFFICIENT_BUFFER".to_owned(),
+                0,
+            );
+        }
+        unsafe {
+            if !wide.is_empty() {
+                ptr::copy_nonoverlapping(wide.as_ptr(), pwsz_url, wide.len());
+            }
+            ptr::write_unaligned(pwsz_url.add(wide.len()), 0);
+            ptr::write_unaligned(pdw_url_length, wide.len() as u32);
+        }
+        self.succeed_with(
+            "WinHttpCreateUrl",
+            format!("WinHttpCreateUrl -> {url:?}"),
+            1,
         )
     }
 
@@ -1890,6 +2683,269 @@ unsafe fn apply_url_component(
 
 // ---- Win64 ABI Exports ----
 
+/// Returns `true` strictly for loopback targets (`127.0.0.0/8`, `::1`, `[::1]`, `localhost`).
+/// Never performs DNS lookups or permits external/LAN/unspecified hosts.
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn resolve_loopback_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip = unbracketed.parse::<IpAddr>().ok()?;
+    if ip.is_loopback() {
+        Some(SocketAddr::new(ip, port))
+    } else {
+        None
+    }
+}
+
+fn perform_loopback_http_request(
+    server_name: &str,
+    server_port: u16,
+    user_agent: Option<&str>,
+    req: &RequestHandle,
+    send_headers: Option<&str>,
+    body: &[u8],
+) -> std::io::Result<HttpResponseData> {
+    let addr = resolve_loopback_addr(server_name, server_port)
+        .or_else(|| {
+            if server_name.eq_ignore_ascii_case("localhost") {
+                Some(SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    server_port,
+                ))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "non-loopback"))?;
+
+    let connect_timeout = Duration::from_millis(req.timeouts.connect_ms.clamp(100, 30_000) as u64);
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).or_else(|e| {
+        if server_name.eq_ignore_ascii_case("localhost") && addr.is_ipv4() {
+            TcpStream::connect_timeout(
+                &SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), server_port),
+                connect_timeout,
+            )
+        } else {
+            Err(e)
+        }
+    })?;
+    if req.timeouts.read_timeout_valid() {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(
+            req.timeouts.receive_ms.clamp(100, 30_000) as u64,
+        )));
+    }
+    if req.timeouts.write_timeout_valid() {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(
+            req.timeouts.send_ms.clamp(100, 30_000) as u64,
+        )));
+    }
+
+    let path = if req.object_name.is_empty() {
+        "/"
+    } else {
+        req.object_name.as_str()
+    };
+    let host_header = if server_name.contains(':') && !server_name.starts_with('[') {
+        format!("[{server_name}]:{server_port}")
+    } else if server_port == INTERNET_DEFAULT_HTTP_PORT {
+        server_name.to_owned()
+    } else {
+        format!("{server_name}:{server_port}")
+    };
+
+    let mut header_lines: Vec<(String, String)> = Vec::new();
+    for (_, raw) in &req.headers {
+        append_parsed_headers(&mut header_lines, raw);
+    }
+    if let Some(extra) = send_headers {
+        append_parsed_headers(&mut header_lines, extra);
+    }
+    let has_header = |name: &str| {
+        header_lines
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(name))
+    };
+
+    let mut wire = Vec::with_capacity(256 + body.len());
+    wire.extend_from_slice(format!("{} {} {}\r\n", req.verb, path, req.version).as_bytes());
+    if !has_header("host") {
+        wire.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
+    }
+    if !has_header("user-agent") {
+        if let Some(ua) = user_agent {
+            if !ua.is_empty() {
+                wire.extend_from_slice(format!("User-Agent: {ua}\r\n").as_bytes());
+            }
+        }
+    }
+    if !has_header("content-length") && !body.is_empty() {
+        wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    if !has_header("connection") {
+        wire.extend_from_slice(b"Connection: close\r\n");
+    }
+    for (k, v) in &header_lines {
+        wire.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(body);
+    stream.write_all(&wire)?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line)?;
+    let trimmed_status = status_line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed_status.splitn(3, ' ');
+    let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
+    let status_code = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad status code"))?;
+    let status_text = parts.next().unwrap_or("").to_owned();
+
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_owned();
+            let val = v.trim().to_owned();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+            headers.push((key, val));
+        }
+    }
+
+    let resp_body = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else if let Some(len) = content_length {
+        let capped = len.min(64 * 1024 * 1024);
+        let mut buf = vec![0u8; capped];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .by_ref()
+            .take(64 * 1024 * 1024)
+            .read_to_end(&mut buf)?;
+        buf
+    };
+
+    Ok(HttpResponseData {
+        version,
+        status_code,
+        status_text,
+        headers,
+        body: resp_body,
+        read_pos: 0,
+    })
+}
+
+fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
+    for line in raw.split(['\r', '\n']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            out.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line)?;
+        if n == 0 {
+            break;
+        }
+        let hex = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_size = usize::from_str_radix(hex, 16)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+        if chunk_size == 0 {
+            // Drain trailing headers until empty line.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 {
+                    break;
+                }
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > 64 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked body too large",
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf)?;
+    }
+    Ok(out)
+}
+
+impl WinHttpTimeouts {
+    fn read_timeout_valid(self) -> bool {
+        self.receive_ms > 0
+    }
+    fn write_timeout_valid(self) -> bool {
+        self.send_ms > 0
+    }
+}
+
 win64_abi_fn!(hle_winhttp_check_platform() -> i32 {
     default_os_ext().winhttp_ext.check_platform()
 });
@@ -2120,6 +3176,38 @@ win64_abi_fn!(hle_winhttp_crack_url(
     }
 });
 
+win64_abi_fn!(hle_winhttp_write_data(
+    h_request: usize,
+    lp_buffer: *const c_void,
+    dw_number_of_bytes_to_write: u32,
+    lpdw_number_of_bytes_written: *mut u32,
+) -> i32 {
+    unsafe {
+        default_os_ext().winhttp_ext.write_data(
+            h_request,
+            lp_buffer,
+            dw_number_of_bytes_to_write,
+            lpdw_number_of_bytes_written,
+        )
+    }
+});
+
+win64_abi_fn!(hle_winhttp_create_url(
+    lp_url_components: *const URL_COMPONENTSW,
+    dw_flags: u32,
+    pwsz_url: *mut u16,
+    pdw_url_length: *mut u32,
+) -> i32 {
+    unsafe {
+        default_os_ext().winhttp_ext.create_url(
+            lp_url_components,
+            dw_flags,
+            pwsz_url,
+            pdw_url_length,
+        )
+    }
+});
+
 win64_abi_fn!(hle_winhttp_get_ie_proxy_config_for_current_user(
     p_proxy_config: *mut WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
 ) -> i32 {
@@ -2154,11 +3242,13 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "WinHttpQueryOption" => hle_winhttp_query_option as *const () as usize,
         "WinHttpAddRequestHeaders" => hle_winhttp_add_request_headers as *const () as usize,
         "WinHttpSendRequest" => hle_winhttp_send_request as *const () as usize,
+        "WinHttpWriteData" => hle_winhttp_write_data as *const () as usize,
         "WinHttpReceiveResponse" => hle_winhttp_receive_response as *const () as usize,
         "WinHttpQueryHeaders" => hle_winhttp_query_headers as *const () as usize,
         "WinHttpQueryDataAvailable" => hle_winhttp_query_data_available as *const () as usize,
         "WinHttpReadData" => hle_winhttp_read_data as *const () as usize,
         "WinHttpCrackUrl" => hle_winhttp_crack_url as *const () as usize,
+        "WinHttpCreateUrl" => hle_winhttp_create_url as *const () as usize,
         "WinHttpGetIEProxyConfigForCurrentUser" => {
             hle_winhttp_get_ie_proxy_config_for_current_user as *const () as usize
         }
@@ -2707,6 +3797,12 @@ mod tests {
                     opt_buf.as_mut_ptr().cast(),
                     &mut opt_len,
                 ),
+                1
+            );
+            assert_eq!(u32::from_le_bytes(opt_buf), sec_flags);
+            let mut bogus_len: u32 = 4;
+            assert_eq!(
+                query_option(req, 99999, opt_buf.as_mut_ptr().cast(), &mut bogus_len),
                 0
             );
             assert_eq!(
@@ -2839,5 +3935,279 @@ mod tests {
         assert_eq!(ctx.winhttp_ext.open_handle_count(), 0);
         assert_eq!(ctx.winhttp_ext.close_handle(h), 0);
         assert_eq!(ctx.winhttp_ext.last_error(), ERROR_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn loopback_sandbox_rejects_external_hosts() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.1.2.3"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+
+        assert!(!is_loopback_host(""));
+        assert!(!is_loopback_host("example.com"));
+        assert!(!is_loopback_host("offline.invalid"));
+        assert!(!is_loopback_host("1.1.1.1"));
+        assert!(!is_loopback_host("192.168.1.10"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("::"));
+    }
+
+    #[test]
+    fn live_loopback_http11_get_post_chunked_404_and_create_url() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                let mut custom_hdr = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let t = line.trim_end_matches(['\r', '\n']);
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = t.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("x-test-hdr") {
+                            custom_hdr = v.trim().to_owned();
+                        }
+                    }
+                }
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut req_body).unwrap();
+                }
+
+                if req_line.starts_with("GET /hello ") {
+                    let body = format!("hi:{custom_hdr}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nX-Echo: {custom_hdr}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else if req_line.starts_with("POST /echo ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                        req_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                    sock.write_all(&req_body).unwrap();
+                } else if req_line.starts_with("GET /chunked ") {
+                    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nchunk\r\n4\r\n-ok!\r\n0\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope";
+                    sock.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let state = WinHttpState::new();
+        let ua = utf16_z("AL-Test/1.0");
+        let host = utf16_z("127.0.0.1");
+        let session = unsafe {
+            state.open(
+                ua.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        let conn = unsafe { state.connect(session, host.as_ptr(), port, 0) };
+        assert_ne!(conn, 0);
+
+        let do_req = |verb: &str, path: &str, hdr: Option<&str>, body: &[u8], deferred: bool| {
+            let v = utf16_z(verb);
+            let p = utf16_z(path);
+            let req = unsafe {
+                state.open_request(
+                    conn,
+                    v.as_ptr(),
+                    p.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            };
+            if let Some(h) = hdr {
+                let hw = utf16_z(h);
+                assert_eq!(
+                    unsafe {
+                        state.add_request_headers(
+                            req,
+                            hw.as_ptr(),
+                            u32::MAX,
+                            WINHTTP_ADDREQ_FLAG_ADD,
+                        )
+                    },
+                    1
+                );
+            }
+            if deferred {
+                assert_eq!(
+                    unsafe {
+                        state.send_request(
+                            req,
+                            ptr::null(),
+                            0,
+                            ptr::null(),
+                            0,
+                            body.len() as u32,
+                            0,
+                        )
+                    },
+                    1
+                );
+                let mut written = 0u32;
+                assert_eq!(
+                    unsafe {
+                        state.write_data(req, body.as_ptr().cast(), body.len() as u32, &mut written)
+                    },
+                    1
+                );
+                assert_eq!(written as usize, body.len());
+            } else {
+                let body_ptr = if body.is_empty() {
+                    ptr::null()
+                } else {
+                    body.as_ptr().cast()
+                };
+                assert_eq!(
+                    unsafe {
+                        state.send_request(
+                            req,
+                            ptr::null(),
+                            0,
+                            body_ptr,
+                            body.len() as u32,
+                            body.len() as u32,
+                            0,
+                        )
+                    },
+                    1
+                );
+            }
+            assert_eq!(state.receive_response(req, ptr::null_mut()), 1);
+
+            let mut status = 0u32;
+            let mut slen = 4u32;
+            assert_eq!(
+                unsafe {
+                    state.query_headers(
+                        req,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        ptr::null(),
+                        (&raw mut status).cast(),
+                        &mut slen,
+                        ptr::null_mut(),
+                    )
+                },
+                1
+            );
+
+            let mut out = Vec::new();
+            loop {
+                let mut avail = 0u32;
+                assert_eq!(unsafe { state.query_data_available(req, &mut avail) }, 1);
+                if avail == 0 {
+                    break;
+                }
+                let mut buf = vec![0u8; avail as usize];
+                let mut got = 0u32;
+                assert_eq!(
+                    unsafe { state.read_data(req, buf.as_mut_ptr().cast(), avail, &mut got) },
+                    1
+                );
+                if got == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..got as usize]);
+            }
+            (req, status, out)
+        };
+
+        // 1. GET with custom header
+        let (r1, s1, b1) = do_req("GET", "/hello", Some("X-Test-Hdr: magic\r\n"), &[], false);
+        assert_eq!(s1, 200);
+        assert_eq!(b1, b"hi:magic");
+        let mut echo_buf = [0u16; 32];
+        let mut echo_len = 64u32;
+        let echo_name = utf16_z("X-Echo");
+        assert_eq!(
+            unsafe {
+                state.query_headers(
+                    r1,
+                    WINHTTP_QUERY_CUSTOM,
+                    echo_name.as_ptr(),
+                    echo_buf.as_mut_ptr().cast(),
+                    &mut echo_len,
+                    ptr::null_mut(),
+                )
+            },
+            1
+        );
+        let echo_str = String::from_utf16_lossy(&echo_buf[..(echo_len as usize / 2)]);
+        assert_eq!(echo_str, "magic");
+        assert_eq!(state.close_handle(r1), 1);
+
+        // 2. POST with deferred WinHttpWriteData body
+        let (r2, s2, b2) = do_req("POST", "/echo", None, b"payload-123", true);
+        assert_eq!(s2, 200);
+        assert_eq!(b2, b"payload-123");
+        assert_eq!(state.close_handle(r2), 1);
+
+        // 3. Chunked Transfer-Encoding
+        let (r3, s3, b3) = do_req("GET", "/chunked", None, &[], false);
+        assert_eq!(s3, 200);
+        assert_eq!(b3, b"chunk-ok!");
+        assert_eq!(state.close_handle(r3), 1);
+
+        // 4. 404 response
+        let (r4, s4, b4) = do_req("GET", "/missing", None, &[], false);
+        assert_eq!(s4, 404);
+        assert_eq!(b4, b"nope");
+        assert_eq!(state.close_handle(r4), 1);
+
+        assert_eq!(state.close_handle(conn), 1);
+        assert_eq!(state.close_handle(session), 1);
+        server.join().unwrap();
+
+        // WinHttpCreateUrl test
+        let mut host_u = utf16_z("localhost");
+        let mut path_u = utf16_z("/api/test");
+        let mut extra_u = utf16_z("?a=1");
+        let comp = URL_COMPONENTSW {
+            dw_struct_size: size_of::<URL_COMPONENTSW>() as u32,
+            n_scheme: INTERNET_SCHEME_HTTP,
+            lpsz_host_name: host_u.as_mut_ptr(),
+            dw_host_name_length: 9,
+            n_port: 8080,
+            lpsz_url_path: path_u.as_mut_ptr(),
+            dw_url_path_length: 9,
+            lpsz_extra_info: extra_u.as_mut_ptr(),
+            dw_extra_info_length: 4,
+            ..URL_COMPONENTSW::default()
+        };
+        let mut url_out = [0u16; 128];
+        let mut url_len = url_out.len() as u32;
+        assert_eq!(
+            unsafe { state.create_url(&comp, 0, url_out.as_mut_ptr(), &mut url_len) },
+            1
+        );
+        let built = String::from_utf16_lossy(&url_out[..url_len as usize]);
+        assert_eq!(built, "http://localhost:8080/api/test?a=1");
     }
 }

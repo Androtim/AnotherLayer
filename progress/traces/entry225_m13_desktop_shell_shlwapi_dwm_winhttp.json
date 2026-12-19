@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "entry": 225,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "shlwapi.dll + shell32.dll + dwmapi.dll + uxtheme.dll + winhttp.dll",
+  "summary": "Implemented pure-Rust std-only Win64 desktop shell, theme, DWM, and loopback-sandboxed HTTP/1.1 APIs across shlwapi.dll, shell32.dll, dwmapi.dll, uxtheme.dll, and winhttp.dll, authored from public Windows SDK docs and RFC 9110/3986. Added shlwapi_ext.rs (path canonicalize/combine/find/strip/rename/backslash/relative/directory/exists/wildcard MatchSpec, case-sensitive/insensitive StrStr/StrChr/StrRChr/StrCmpNI, natural Explorer StrCmpLogicalW, RFC 3986 UrlCanonicalize/Combine/Escape/Unescape/Is, and COM IStream SHCreateMemStream), extended shell32.rs (Downloads/Public/Fonts known folders, SHGetFolderPathA, SHGetSpecialFolderPathA/W, DragQueryFileA, ExtractIconExW, SHGetFileInfoW, ShellExecuteExW sandbox rejection), added dwm_uxtheme_ext.rs and upgraded godot_batch2.rs uxtheme exports (DwmIsCompositionEnabled, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetColorizationColor, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1=19, IsThemeActive/IsAppThemed, SetWindowTheme, refcounted OpenThemeData/OpenThemeDataForDpi/CloseThemeData, GetThemePartSize/Color/SysColor/Int/Margins, SetPreferredAppMode #135, AllowDarkModeForWindow #133, ShouldAppsUseDarkMode #132), and upgraded winhttp_ext.rs with real loopback-only TCP HTTP/1.1 (WinHttpSendRequest, WinHttpWriteData, WinHttpReceiveResponse, WinHttpQueryHeaders, WinHttpQueryDataAvailable, WinHttpReadData, WinHttpCreateUrl, WinHttpQueryOption) while rejecting all non-loopback hosts with ERROR_WINHTTP_CANNOT_CONNECT (12029) and zero external sockets.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/shlwapi_ext.rs",
+    "crates/al-hle/src/win64_os_ext/dwm_uxtheme_ext.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/shell32.rs",
+    "crates/al-hle/src/win64_os_ext/engine_ui_sys.rs",
+    "crates/al-hle/src/win64_os_ext/godot_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/winhttp_ext.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-runtime/src/export_forwarder.rs"
+  ],
+  "exports": {
+    "shlwapi_dll_new_implemented": 46,
+    "shell32_dll_new_implemented": 7,
+    "dwmapi_dll_new_implemented": 4,
+    "uxtheme_dll_new_implemented": 6,
+    "uxtheme_dll_upgraded_from_stubbed": 10,
+    "winhttp_dll_new_implemented": 2,
+    "total_new_exports": 65
+  },
+  "standards_verified": [
+    "Windows SDK shlwapi.h path canonicalization, combination, wildcard PathMatchSpecA/W (*, ?, ;), StrCmpLogicalW natural numeric sort, and COM IStream SHCreateMemStream",
+    "RFC 3986 UrlCanonicalizeA/W, UrlCombineA/W, UrlEscapeA/W, UrlUnescapeA/W, UrlIsA/W, WinHttpCrackUrl/WinHttpCreateUrl",
+    "Windows SDK shlobj_core.h / shellapi.h sandboxed Known Folders (Downloads, Public, Fonts), SHGetFolderPathA/W, SHGetSpecialFolderPathA/W, CommandLineToArgvW quote/backslash edge cases, SHGetFileInfoW, ExtractIconExW, ShellExecuteExW sandbox denial",
+    "Windows SDK dwmapi.h / uxtheme.h DwmIsCompositionEnabled, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetColorizationColor, DWMWA_USE_IMMERSIVE_DARK_MODE (19/20), OpenThemeDataForDpi, GetThemePartSize/Color/SysColor/Int/Margins, and dark-mode ordinals #132/#133/#135",
+    "RFC 9110 / RFC 9112 loopback-only HTTP/1.1 client over real std::net::TcpStream (GET, POST with deferred WinHttpWriteData, custom headers, chunked Transfer-Encoding, 200/404 status codes, header querying) with strict ERROR_WINHTTP_CANNOT_CONNECT (12029) rejection for non-loopback hosts"
+  ]
+}
