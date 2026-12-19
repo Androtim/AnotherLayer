@@ -2911,6 +2911,7 @@ mod tests {
 
     #[test]
     fn crypt32_base64_and_pem_roundtrip_a_and_w() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let bin_to_a: abi_fn!(fn(*const u8, u32, u32, *mut u8, *mut u32) -> i32) = unsafe {
             std::mem::transmute(
                 lookup_win64_os_export("crypt32.dll", "CryptBinaryToStringA").unwrap() as usize,
@@ -3098,6 +3099,7 @@ mod tests {
 
     #[test]
     fn crypt32_hex_hexraw_hexascii_and_malformed_errors() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let bin_to_a: abi_fn!(fn(*const u8, u32, u32, *mut u8, *mut u32) -> i32) = unsafe {
             std::mem::transmute(
                 lookup_win64_os_export("crypt32.dll", "CryptBinaryToStringA").unwrap() as usize,
@@ -3310,6 +3312,7 @@ mod tests {
 
     #[test]
     fn crypt32_offline_cert_chain_and_context_safety() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let get_chain: abi_fn!(
             fn(
                 *mut c_void,
@@ -3519,6 +3522,7 @@ mod tests {
 
     #[test]
     fn crypt32_dpapi_spki_hexaddr_and_x509_store_lifecycle() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let bin_to_a: abi_fn!(fn(*const u8, u32, u32, *mut u8, *mut u32) -> i32) = unsafe {
             std::mem::transmute(
                 lookup_win64_os_export("crypt32.dll", "CryptBinaryToStringA").unwrap() as usize,

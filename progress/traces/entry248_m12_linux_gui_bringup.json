@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "entry": 248,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry248-m12-linux-gui-lapce-wezterm",
+  "title": "M12: 13 Unmodified Permissive Win64 Desktop GUI Apps Live on Linux (Lapce, WezTerm, RPC) and crypt32 Parallel Test Fix",
+  "summary": "Expanded live pixel-verified unmodified strictly permissive Win64 desktop GUI apps rendering directly on Linux (zero Wine, zero Proton, zero external crates) from 10 to 13 by verifying wezterm-gui.exe (MIT, WGL/OpenGL), lapce.exe (Apache-2.0, 53 MB native Rust IDE with live POSIX /bin/sh ConPTY terminal pane via tiny-skia/softbuffer/GDI32), and rpc.exe (Zlib, raylib-project-creator WGL/OpenGL). Diagnosed why lapce.exe previously tore down on ProxyRpcHandler (unresolved default Windows shell in alacritty_terminal; resolved without weakening conpty_linux.rs security rules by configuring an explicit /bin/sh terminal profile in portable lapce-data/config/settings.toml and selecting Floem's built-in FLOEM_FORCE_TINY_SKIA=1 renderer). Diagnosed pragtical.exe (MIT) exiting with LuaJIT RaiseException 0xE24C4A02 because hle_raise_exception does not yet dispatch non-debug SEH unwind handlers, and diagnosed wezterm-gui.exe -- /bin/sh triggering Rust double-panic (__fastfail 7) inside Local\\RustBacktraceMutex after ConPTY spawns /bin/sh. Fixed the rare parallel-run flake in crypt32_dpapi_spki_hexaddr_and_x509_store_lifecycle (reported by @Duty188 on PR #80) by holding lock_global_os_ext_for_test() across all 4 behavioral tests in crypt32_ext.rs so concurrent default_os_ext().detach_runtime_hooks() calls in cli_batch14_ext, cli_batch17_ext, crt_gdi_ext, and wic_com cannot wipe live cert/DPAPI allocations mid-test.",
+  "external_crates_added": 0,
+  "modules_added": [],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/crypt32_ext.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "MPL-2.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "verified_direct_license_headers": [
+      "wezterm/wezterm@20240203-110809-5046fc22/LICENSE.md (MIT)",
+      "lapce/lapce@v0.4.6/LICENSE (Apache-2.0)",
+      "raysan5/raylib-project-creator@2.1/LICENSE (Zlib)",
+      "pragtical/pragtical@v3.16.0/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry248"
+  },
+  "live_rendered_gui_apps_count": 13,
+  "live_rendered_gui_apps_baseline_from_prior_entries": [
+    "neovide.exe (MIT, OpenGL/Skia/DirectWrite, Entry #237)",
+    "lite-xl.exe (MIT, GDI32/SDL2, Entry #236)",
+    "Alacritty-v0.17.0-portable.exe (Apache-2.0, OpenGL 3.3/DirectWrite/ConPTY, Entry #238, re-verified Entry #245)",
+    "rguilayout.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rguistyler.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "riconpacker.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rfxgen.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rguiicons.exe (Zlib, raylib/WGL, Entry #245)",
+    "eframe_template.exe (MIT OR Apache-2.0, Rust egui/eframe OpenGL, Entry #245)",
+    "lite.exe + SDL2.dll (MIT/Zlib, GDI32, Entry #245)"
+  ],
+  "new_live_rendered_gui_apps_entry248": [
+    {
+      "name": "wezterm-gui.exe",
+      "repo": "https://github.com/wezterm/wezterm",
+      "version": "20240203-110809-5046fc22",
+      "spdx_license": "MIT",
+      "args": "-n start --always-new-process",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "475/475 (hle=52, host=407, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(8s)",
+      "captured_frame": {
+        "width": 820,
+        "height": 578,
+        "bytes": 1422631,
+        "nonzero_pixels": 35473,
+        "total_pixels": 473960,
+        "unique_colors": 277,
+        "visual_check": "Repeatable sharp OpenGL terminal window showing JetBrains Mono text, yellow warning triangle icon, hollow green cursor, and top tab bar."
+      },
+      "follow_up_note": "When launched with -- /bin/sh, ConPTY spawns /bin/sh cleanly and WezTerm then triggers a Rust double-panic (__fastfail 7) inside Local\\RustBacktraceMutex; diagnosed as a follow-up."
+    },
+    {
+      "name": "lapce.exe",
+      "repo": "https://github.com/lapce/lapce",
+      "version": "v0.4.6",
+      "spdx_license": "Apache-2.0",
+      "args": "--wait",
+      "env": "FLOEM_FORCE_TINY_SKIA=1",
+      "config": "portable lapce-data/config/settings.toml with [terminal] default-profile = { windows = \"sh\" } and [terminal.profiles.sh] command = \"/bin/sh\"",
+      "backend": "GDI32 software framebuffer (Floem tiny_skia + softbuffer, AL_GDI_CAPTURE_PATH, frame #1 and #2)",
+      "linux_import_coverage": "478/478 (hle=39, host=426, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(6s)",
+      "captured_frame": {
+        "width": 800,
+        "height": 600,
+        "bytes": 1440773,
+        "nonzero_pixels": 476959,
+        "total_pixels": 480000,
+        "unique_colors": 580,
+        "visual_check": "Crisp anti-aliased dark-theme Lapce v0.4.6 IDE UI showing top bar (Open Folder, play, settings, window buttons), Open Editors and File Explorer sidebar, bottom status bar, offline plugin sandbox toast (dns error 0x00002751), and an active POSIX /bin/sh prompt ($) inside the built-in alacritty_terminal ConPTY tab."
+      },
+      "runtime_blockers_closed": [
+        "Avoided alacritty_terminal ConPTY panic on missing Windows powershell by specifying explicit POSIX /bin/sh in portable settings.toml while preserving conpty_linux.rs explicit-path security policy.",
+        "Used Floem's built-in FLOEM_FORCE_TINY_SKIA=1 software renderer so frames blit cleanly via softbuffer/GDI32."
+      ]
+    },
+    {
+      "name": "rpc.exe",
+      "repo": "https://github.com/raysan5/raylib-project-creator",
+      "version": "2.1",
+      "spdx_license": "Zlib",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "217/217 (hle=15, host=190, stub=12, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(6s)",
+      "captured_frame": {
+        "width": 1072,
+        "height": 925,
+        "bytes": 2976018,
+        "nonzero_pixels": 984976,
+        "total_pixels": 991600,
+        "unique_colors": 26,
+        "visual_check": "Clean raylib-project-creator v2.1 Welcome dialog displaying rpc, raylib, raygui, and rini badges, dimmed template grid background, startup checkbox, and Close button."
+      }
+    }
+  ],
+  "other_probed_gui_candidates": [
+    {
+      "name": "pragtical.exe / pragtical.com",
+      "repo": "https://github.com/pragtical/pragtical",
+      "version": "v3.16.0",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "411/411 (unresolved=0)",
+      "status": "Exits with RaiseException(0xE24C4A02) (LuaJIT LUA_ERRRUN) after 10,234 HLE calls because hle_raise_exception does not yet dispatch non-debug .pdata SEH unwind handlers."
+    }
+  ],
+  "test_hygiene_fix": {
+    "test": "crypt32_dpapi_spki_hexaddr_and_x509_store_lifecycle",
+    "reported_by": "@Duty188 (PR #80)",
+    "file": "crates/al-hle/src/win64_os_ext/crypt32_ext.rs",
+    "root_cause": "Four behavioral tests in crypt32_ext.rs mutated default_os_ext().crypt32_ext without acquiring lock_global_os_ext_for_test(). Concurrent tests holding the lock (cli_batch14_ext, cli_batch17_ext, crt_gdi_ext, wic_com) invoke default_os_ext().detach_runtime_hooks(), which calls self.crypt32_ext.reset() and clears active cert contexts and DPAPI allocations mid-test.",
+    "fix": "Added let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test(); at the top of crypt32_base64_and_pem_roundtrip_a_and_w, crypt32_hex_hexraw_hexascii_and_malformed_errors, crypt32_offline_cert_chain_and_context_safety, and crypt32_dpapi_spki_hexaddr_and_x509_store_lifecycle.",
+    "verified_iterations": "30/30 passed concurrently with detach_runtime_hooks tests"
+  }
+}
