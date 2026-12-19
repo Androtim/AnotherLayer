@@ -16,15 +16,16 @@
 use crate::pso_cache::PsoKey;
 use al_core::{sha256, AlError, ErrorKind};
 use al_shader::crc32_ieee;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Four-byte file magic identifying AnotherLayer pipeline pre-warm manifests (`ALPW`).
 pub const PREWARM_MANIFEST_MAGIC: [u8; 4] = *b"ALPW";
@@ -172,6 +173,13 @@ pub fn detect_hardware_parallelism() -> usize {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
         .max(1)
+}
+
+/// Computes the default bounded pre-launch warm-up worker count:
+/// `min(4, available_parallelism)` (always at least `1`).
+#[must_use]
+pub fn default_prewarm_worker_count() -> usize {
+    detect_hardware_parallelism().clamp(1, 4)
 }
 
 /// Adaptive concurrency and throttling configuration for [`PsoPrewarmer`].
@@ -1083,6 +1091,519 @@ impl<C: PsoCompiler> Drop for PsoPrewarmer<C> {
     }
 }
 
+/// Configuration for the bounded pre-launch [`PsoPrewarmQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsoPrewarmQueueConfig {
+    /// Worker thread count (defaults to `min(4, available_parallelism)`).
+    pub worker_count: usize,
+    /// Maximum number of queued (not yet started) descriptors retained in memory.
+    pub max_queue_capacity: usize,
+    /// Optional default timeout applied when draining the queue.
+    pub default_timeout: Option<Duration>,
+}
+
+impl Default for PsoPrewarmQueueConfig {
+    fn default() -> Self {
+        Self {
+            worker_count: default_prewarm_worker_count(),
+            max_queue_capacity: 1024,
+            default_timeout: None,
+        }
+    }
+}
+
+impl PsoPrewarmQueueConfig {
+    /// Validates bounded queue configuration parameters.
+    pub fn validate(&self) -> Result<(), AlError> {
+        if self.worker_count == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::pso_prewarm",
+                "worker_count must be >= 1",
+            ));
+        }
+        if self.max_queue_capacity == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::pso_prewarm",
+                "max_queue_capacity must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Disposition returned by [`PsoPrewarmQueue::enqueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsoPrewarmEnqueueStatus {
+    Queued,
+    DedupInFlight,
+    DedupQueued,
+    CacheHit,
+    RejectedQueueFull,
+    RejectedCancelled,
+}
+
+/// Result returned immediately by [`PsoPrewarmQueue::enqueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsoPrewarmEnqueueOutcome {
+    pub key: PipelineKey,
+    pub status: PsoPrewarmEnqueueStatus,
+}
+
+/// Telemetry snapshot reported by [`PsoPrewarmQueue::telemetry`] and
+/// [`PsoPrewarmQueue::drain_with_timeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PsoPrewarmQueueTelemetry {
+    pub queued: u64,
+    pub compiled_ok: u64,
+    pub dedup_hits: u64,
+    pub cache_hits: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub rejected_full: u64,
+    pub elapsed_us: u64,
+    pub p99_compile_us: u64,
+    pub in_flight: usize,
+    pub pending: usize,
+    pub worker_threads: usize,
+    pub max_queue_capacity: usize,
+    pub timed_out: bool,
+}
+
+/// Final summary report returned by [`PsoPrewarmQueue::drain_with_timeout`].
+pub type PsoPrewarmReport = PsoPrewarmQueueTelemetry;
+
+struct BoundedQueueState<D, O> {
+    cancelled: bool,
+    pending: VecDeque<(PipelineKey, D)>,
+    queued_keys: HashSet<PipelineKey>,
+    in_flight_keys: HashSet<PipelineKey>,
+    warm_cache_keys: HashSet<PipelineKey>,
+    completed: HashMap<PipelineKey, Result<O, AlError>>,
+    queued: u64,
+    compiled_ok: u64,
+    dedup_hits: u64,
+    cache_hits: u64,
+    failed: u64,
+    cancelled_count: u64,
+    rejected_full: u64,
+    compile_durations_us: Vec<u64>,
+    timed_out: bool,
+}
+
+struct BoundedShared<C: PsoCompiler> {
+    compiler: Arc<C>,
+    worker_threads: usize,
+    max_queue_capacity: usize,
+    started_at: Instant,
+    state: Mutex<BoundedQueueState<C::Desc, C::Output>>,
+    cv_work: Condvar,
+    cv_done: Condvar,
+}
+
+/// Pure-std bounded multi-threaded pre-launch PSO warm-up queue.
+///
+/// Accepts persisted ALSC/PSO descriptor keys before first draw, deduplicates queued and
+/// in-flight keys, compiles pipelines across `min(4, available_parallelism)` workers by
+/// default, catches failing or panicking compiler callbacks safely, supports graceful
+/// cancellation and timeout, and reports crisp latency/hit telemetry.
+pub struct PsoPrewarmQueue<C: PsoCompiler> {
+    shared: Arc<BoundedShared<C>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl<C: PsoCompiler> PsoPrewarmQueue<C> {
+    /// Creates and starts a [`PsoPrewarmQueue`] with `config`.
+    pub fn new(compiler: Arc<C>, config: PsoPrewarmQueueConfig) -> Result<Self, AlError> {
+        config.validate()?;
+        let shared = Arc::new(BoundedShared {
+            compiler,
+            worker_threads: config.worker_count,
+            max_queue_capacity: config.max_queue_capacity,
+            started_at: Instant::now(),
+            state: Mutex::new(BoundedQueueState {
+                cancelled: false,
+                pending: VecDeque::new(),
+                queued_keys: HashSet::new(),
+                in_flight_keys: HashSet::new(),
+                warm_cache_keys: HashSet::new(),
+                completed: HashMap::new(),
+                queued: 0,
+                compiled_ok: 0,
+                dedup_hits: 0,
+                cache_hits: 0,
+                failed: 0,
+                cancelled_count: 0,
+                rejected_full: 0,
+                compile_durations_us: Vec::new(),
+                timed_out: false,
+            }),
+            cv_work: Condvar::new(),
+            cv_done: Condvar::new(),
+        });
+
+        let mut workers = Vec::with_capacity(config.worker_count);
+        for idx in 0..config.worker_count {
+            let shared_clone = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("al-pso-qwarm-{idx}"))
+                .spawn(move || bounded_worker_loop(shared_clone))
+                .map_err(|err| {
+                    AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::pso_prewarm",
+                        format!("failed spawning bounded PSO warm-up worker {idx}: {err}"),
+                    )
+                })?;
+            workers.push(handle);
+        }
+
+        Ok(Self {
+            shared,
+            workers: Mutex::new(workers),
+        })
+    }
+
+    /// Creates a [`PsoPrewarmQueue`] using [`PsoPrewarmQueueConfig::default`].
+    #[must_use]
+    pub fn with_default_config(compiler: Arc<C>) -> Self {
+        Self::new(compiler, PsoPrewarmQueueConfig::default())
+            .expect("default PsoPrewarmQueueConfig is valid")
+    }
+
+    /// Marks `key` as already resident in a persistent warm cache (e.g., on-disk ALSC/PSO cache)
+    /// so subsequent submissions report `CacheHit` immediately without recompiling.
+    pub fn mark_cached(&self, key: PipelineKey) {
+        let mut st = lock_unpoisoned(&self.shared.state);
+        st.warm_cache_keys.insert(key);
+    }
+
+    /// Enqueues a single `(key, desc)` pair for background compilation, deduplicating queued
+    /// and in-flight keys and enforcing `max_queue_capacity`.
+    pub fn enqueue(&self, key: PipelineKey, desc: C::Desc) -> PsoPrewarmEnqueueOutcome {
+        let mut st = lock_unpoisoned(&self.shared.state);
+        if st.cancelled {
+            return PsoPrewarmEnqueueOutcome {
+                key,
+                status: PsoPrewarmEnqueueStatus::RejectedCancelled,
+            };
+        }
+        if st.warm_cache_keys.contains(&key) || st.completed.contains_key(&key) {
+            st.cache_hits += 1;
+            return PsoPrewarmEnqueueOutcome {
+                key,
+                status: PsoPrewarmEnqueueStatus::CacheHit,
+            };
+        }
+        if st.in_flight_keys.contains(&key) {
+            st.dedup_hits += 1;
+            return PsoPrewarmEnqueueOutcome {
+                key,
+                status: PsoPrewarmEnqueueStatus::DedupInFlight,
+            };
+        }
+        if st.queued_keys.contains(&key) {
+            st.dedup_hits += 1;
+            return PsoPrewarmEnqueueOutcome {
+                key,
+                status: PsoPrewarmEnqueueStatus::DedupQueued,
+            };
+        }
+        if st.pending.len() >= self.shared.max_queue_capacity {
+            st.rejected_full += 1;
+            return PsoPrewarmEnqueueOutcome {
+                key,
+                status: PsoPrewarmEnqueueStatus::RejectedQueueFull,
+            };
+        }
+
+        st.queued += 1;
+        st.queued_keys.insert(key);
+        st.pending.push_back((key, desc));
+        self.shared.cv_work.notify_one();
+        PsoPrewarmEnqueueOutcome {
+            key,
+            status: PsoPrewarmEnqueueStatus::Queued,
+        }
+    }
+
+    /// Enqueues a batch of `(key, desc)` pairs atomically under the queue mutex.
+    pub fn enqueue_batch(
+        &self,
+        items: impl IntoIterator<Item = (PipelineKey, C::Desc)>,
+    ) -> Vec<PsoPrewarmEnqueueOutcome> {
+        let mut out = Vec::new();
+        let mut wake = false;
+        let mut st = lock_unpoisoned(&self.shared.state);
+        for (key, desc) in items {
+            if st.cancelled {
+                out.push(PsoPrewarmEnqueueOutcome {
+                    key,
+                    status: PsoPrewarmEnqueueStatus::RejectedCancelled,
+                });
+                continue;
+            }
+            if st.warm_cache_keys.contains(&key) || st.completed.contains_key(&key) {
+                st.cache_hits += 1;
+                out.push(PsoPrewarmEnqueueOutcome {
+                    key,
+                    status: PsoPrewarmEnqueueStatus::CacheHit,
+                });
+                continue;
+            }
+            if st.in_flight_keys.contains(&key) {
+                st.dedup_hits += 1;
+                out.push(PsoPrewarmEnqueueOutcome {
+                    key,
+                    status: PsoPrewarmEnqueueStatus::DedupInFlight,
+                });
+                continue;
+            }
+            if st.queued_keys.contains(&key) {
+                st.dedup_hits += 1;
+                out.push(PsoPrewarmEnqueueOutcome {
+                    key,
+                    status: PsoPrewarmEnqueueStatus::DedupQueued,
+                });
+                continue;
+            }
+            if st.pending.len() >= self.shared.max_queue_capacity {
+                st.rejected_full += 1;
+                out.push(PsoPrewarmEnqueueOutcome {
+                    key,
+                    status: PsoPrewarmEnqueueStatus::RejectedQueueFull,
+                });
+                continue;
+            }
+            st.queued += 1;
+            st.queued_keys.insert(key);
+            st.pending.push_back((key, desc));
+            wake = true;
+            out.push(PsoPrewarmEnqueueOutcome {
+                key,
+                status: PsoPrewarmEnqueueStatus::Queued,
+            });
+        }
+        if wake {
+            self.shared.cv_work.notify_all();
+        }
+        out
+    }
+
+    /// Enqueues the hottest descriptors from an `ALPW` [`WarmupManifest`].
+    pub fn enqueue_from_manifest(
+        &self,
+        manifest: &WarmupManifest,
+        max_entries: Option<usize>,
+        mut resolve_desc: impl FnMut(PipelineKey) -> Option<C::Desc>,
+    ) -> usize {
+        let ranked = manifest.entries_by_hotness();
+        let limit = max_entries.unwrap_or(ranked.len());
+        let mut batch = Vec::new();
+        for entry in ranked.into_iter().take(limit) {
+            if let Some(desc) = resolve_desc(entry.key) {
+                batch.push((entry.key, desc));
+            }
+        }
+        self.enqueue_batch(batch)
+            .into_iter()
+            .filter(|o| o.status == PsoPrewarmEnqueueStatus::Queued)
+            .count()
+    }
+
+    /// Returns a cloned copy of the compiled result for `key` if completed.
+    #[must_use]
+    pub fn try_get(&self, key: PipelineKey) -> Option<Result<C::Output, AlError>> {
+        let st = lock_unpoisoned(&self.shared.state);
+        st.completed.get(&key).cloned()
+    }
+
+    /// Returns all successfully compiled `(PipelineKey, Output)` pairs currently retained.
+    #[must_use]
+    pub fn take_compiled_ok(&self) -> Vec<(PipelineKey, C::Output)> {
+        let st = lock_unpoisoned(&self.shared.state);
+        st.completed
+            .iter()
+            .filter_map(|(&k, res)| res.as_ref().ok().cloned().map(|v| (k, v)))
+            .collect()
+    }
+
+    /// Signals graceful cancellation: drains unstarted queued items cleanly, records
+    /// `cancelled` telemetry, and wakes workers and waiters without blocking on in-flight work.
+    pub fn cancel(&self) {
+        let mut st = lock_unpoisoned(&self.shared.state);
+        if st.cancelled {
+            return;
+        }
+        st.cancelled = true;
+        let drained = st.pending.len();
+        st.pending.clear();
+        st.queued_keys.clear();
+        st.cancelled_count += drained as u64;
+        self.shared.cv_work.notify_all();
+        self.shared.cv_done.notify_all();
+    }
+
+    /// Returns `true` after [`Self::cancel`] has been called or a drain timeout fired.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        lock_unpoisoned(&self.shared.state).cancelled
+    }
+
+    /// Waits for all queued and in-flight items to complete, cancelling unstarted work
+    /// gracefully if `timeout` elapses first.
+    pub fn drain_with_timeout(&self, timeout: Duration) -> PsoPrewarmReport {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock_unpoisoned(&self.shared.state);
+        while !st.pending.is_empty() || !st.in_flight_keys.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                st.timed_out = true;
+                if !st.cancelled {
+                    st.cancelled = true;
+                    let drained = st.pending.len();
+                    st.pending.clear();
+                    st.queued_keys.clear();
+                    st.cancelled_count += drained as u64;
+                    self.shared.cv_work.notify_all();
+                }
+                break;
+            }
+            let wait_for = deadline - now;
+            let (guard, timeout_res) = self
+                .shared
+                .cv_done
+                .wait_timeout(st, wait_for)
+                .unwrap_or_else(PoisonError::into_inner);
+            st = guard;
+            if timeout_res.timed_out() && (!st.pending.is_empty() || !st.in_flight_keys.is_empty())
+            {
+                st.timed_out = true;
+                if !st.cancelled {
+                    st.cancelled = true;
+                    let drained = st.pending.len();
+                    st.pending.clear();
+                    st.queued_keys.clear();
+                    st.cancelled_count += drained as u64;
+                    self.shared.cv_work.notify_all();
+                }
+                break;
+            }
+        }
+        snapshot_bounded_telemetry(&self.shared, &st)
+    }
+
+    /// Waits until all queued and in-flight work finishes (no timeout).
+    pub fn drain(&self) -> PsoPrewarmReport {
+        let mut st = lock_unpoisoned(&self.shared.state);
+        while !st.pending.is_empty() || !st.in_flight_keys.is_empty() {
+            st = self
+                .shared
+                .cv_done
+                .wait(st)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        snapshot_bounded_telemetry(&self.shared, &st)
+    }
+
+    /// Returns a point-in-time telemetry snapshot.
+    #[must_use]
+    pub fn telemetry(&self) -> PsoPrewarmQueueTelemetry {
+        let st = lock_unpoisoned(&self.shared.state);
+        snapshot_bounded_telemetry(&self.shared, &st)
+    }
+
+    /// Cancels unstarted work and joins every worker thread cleanly.
+    pub fn shutdown(&self) {
+        self.cancel();
+        let handles: Vec<JoinHandle<()>> = lock_unpoisoned(&self.workers).drain(..).collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<C: PsoCompiler> Drop for PsoPrewarmQueue<C> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn compute_p99_us(samples: &[u64]) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() * 99) / 100).min(sorted.len() - 1);
+    sorted[idx]
+}
+
+fn snapshot_bounded_telemetry<C: PsoCompiler>(
+    shared: &BoundedShared<C>,
+    st: &BoundedQueueState<C::Desc, C::Output>,
+) -> PsoPrewarmQueueTelemetry {
+    PsoPrewarmQueueTelemetry {
+        queued: st.queued,
+        compiled_ok: st.compiled_ok,
+        dedup_hits: st.dedup_hits,
+        cache_hits: st.cache_hits,
+        failed: st.failed,
+        cancelled: st.cancelled_count,
+        rejected_full: st.rejected_full,
+        elapsed_us: shared.started_at.elapsed().as_micros() as u64,
+        p99_compile_us: compute_p99_us(&st.compile_durations_us),
+        in_flight: st.in_flight_keys.len(),
+        pending: st.pending.len(),
+        worker_threads: shared.worker_threads,
+        max_queue_capacity: shared.max_queue_capacity,
+        timed_out: st.timed_out,
+    }
+}
+
+fn bounded_worker_loop<C: PsoCompiler>(shared: Arc<BoundedShared<C>>) {
+    loop {
+        let (key, desc) = {
+            let mut st = lock_unpoisoned(&shared.state);
+            loop {
+                if st.cancelled {
+                    return;
+                }
+                if let Some(job) = st.pending.pop_front() {
+                    st.queued_keys.remove(&job.0);
+                    st.in_flight_keys.insert(job.0);
+                    break job;
+                }
+                st = shared
+                    .cv_work
+                    .wait(st)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+
+        let started = Instant::now();
+        let compile_result = catch_unwind(AssertUnwindSafe(|| shared.compiler.compile(key, &desc)))
+            .unwrap_or_else(|_| {
+                Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::pso_prewarm",
+                    format!("compile callback panicked for pipeline key {key}"),
+                ))
+            });
+        let elapsed_us = started.elapsed().as_micros() as u64;
+
+        let mut st = lock_unpoisoned(&shared.state);
+        st.in_flight_keys.remove(&key);
+        st.compile_durations_us.push(elapsed_us);
+        if compile_result.is_ok() {
+            st.compiled_ok += 1;
+        } else {
+            st.failed += 1;
+        }
+        st.completed.insert(key, compile_result);
+        shared.cv_done.notify_all();
+    }
+}
+
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1984,5 +2505,323 @@ mod tests {
 
         compiler.release_gate();
         shut_handle.join().expect("shutdown joined cleanly");
+    }
+
+    #[derive(Clone, Debug)]
+    struct PanicOrFailDesc {
+        label: String,
+        delay_ms: u64,
+        fail: bool,
+        panic: bool,
+    }
+
+    struct PanicOrFailCompiler {
+        calls: AtomicUsize,
+        order_log: Mutex<Vec<PipelineKey>>,
+        gate: Mutex<bool>,
+        gate_cv: Condvar,
+        started: AtomicUsize,
+    }
+
+    impl PanicOrFailCompiler {
+        fn immediate() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                order_log: Mutex::new(Vec::new()),
+                gate: Mutex::new(true),
+                gate_cv: Condvar::new(),
+                started: AtomicUsize::new(0),
+            }
+        }
+
+        fn gated() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                order_log: Mutex::new(Vec::new()),
+                gate: Mutex::new(false),
+                gate_cv: Condvar::new(),
+                started: AtomicUsize::new(0),
+            }
+        }
+
+        fn release(&self) {
+            let mut open = lock_unpoisoned(&self.gate);
+            *open = true;
+            self.gate_cv.notify_all();
+        }
+    }
+
+    impl PsoCompiler for PanicOrFailCompiler {
+        type Desc = PanicOrFailDesc;
+        type Output = String;
+
+        fn compile(&self, key: PipelineKey, desc: &Self::Desc) -> Result<Self::Output, AlError> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut open = lock_unpoisoned(&self.gate);
+                while !*open {
+                    open = self
+                        .gate_cv
+                        .wait(open)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            if desc.delay_ms > 0 {
+                thread::sleep(Duration::from_millis(desc.delay_ms));
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            lock_unpoisoned(&self.order_log).push(key);
+            if desc.panic {
+                panic!("simulated compiler panic for {}", desc.label);
+            }
+            if desc.fail {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "mock::bounded",
+                    format!("simulated failure for {}", desc.label),
+                ));
+            }
+            Ok(desc.label.clone())
+        }
+    }
+
+    #[test]
+    fn bounded_prewarm_queue_deduplicates_tracks_cache_hits_and_enforces_capacity() {
+        let default_workers = default_prewarm_worker_count();
+        assert!((1..=4).contains(&default_workers));
+
+        let compiler = Arc::new(PanicOrFailCompiler::gated());
+        let queue = PsoPrewarmQueue::new(
+            Arc::clone(&compiler),
+            PsoPrewarmQueueConfig {
+                worker_count: 1,
+                max_queue_capacity: 2,
+                default_timeout: Some(Duration::from_secs(2)),
+            },
+        )
+        .expect("bounded queue builds");
+
+        let k_cached = PipelineKey::from_u64(1);
+        let k_a = PipelineKey::from_u64(2);
+        let k_b = PipelineKey::from_u64(3);
+        let k_c = PipelineKey::from_u64(4);
+        let k_overflow = PipelineKey::from_u64(5);
+
+        queue.mark_cached(k_cached);
+        assert_eq!(
+            queue
+                .enqueue(
+                    k_cached,
+                    PanicOrFailDesc {
+                        label: "cached".to_owned(),
+                        delay_ms: 0,
+                        fail: false,
+                        panic: false,
+                    }
+                )
+                .status,
+            PsoPrewarmEnqueueStatus::CacheHit
+        );
+
+        let desc = |s: &str| PanicOrFailDesc {
+            label: s.to_owned(),
+            delay_ms: 0,
+            fail: false,
+            panic: false,
+        };
+
+        // First item starts immediately on the single worker and blocks on gate.
+        assert_eq!(
+            queue.enqueue(k_a, desc("a")).status,
+            PsoPrewarmEnqueueStatus::Queued
+        );
+        while compiler.started.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        assert_eq!(
+            queue.enqueue(k_a, desc("a_dup")).status,
+            PsoPrewarmEnqueueStatus::DedupInFlight
+        );
+
+        // Fill bounded pending queue (capacity 2) and verify dedup + overflow rejection.
+        assert_eq!(
+            queue.enqueue(k_b, desc("b")).status,
+            PsoPrewarmEnqueueStatus::Queued
+        );
+        assert_eq!(
+            queue.enqueue(k_b, desc("b_dup")).status,
+            PsoPrewarmEnqueueStatus::DedupQueued
+        );
+        assert_eq!(
+            queue.enqueue(k_c, desc("c")).status,
+            PsoPrewarmEnqueueStatus::Queued
+        );
+        assert_eq!(
+            queue.enqueue(k_overflow, desc("overflow")).status,
+            PsoPrewarmEnqueueStatus::RejectedQueueFull
+        );
+
+        compiler.release();
+        let report = queue.drain_with_timeout(Duration::from_secs(2));
+        assert!(!report.timed_out);
+        assert_eq!(report.queued, 3);
+        assert_eq!(report.compiled_ok, 3);
+        assert_eq!(report.dedup_hits, 2);
+        assert_eq!(report.cache_hits, 1);
+        assert_eq!(report.rejected_full, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(compiler.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            lock_unpoisoned(&compiler.order_log).clone(),
+            vec![k_a, k_b, k_c]
+        );
+        assert!(report.p99_compile_us <= report.elapsed_us.saturating_add(1_000));
+    }
+
+    #[test]
+    fn bounded_prewarm_queue_catches_errors_and_panics_and_cancels_on_timeout() {
+        let compiler = Arc::new(PanicOrFailCompiler::immediate());
+        let queue = PsoPrewarmQueue::with_default_config(Arc::clone(&compiler));
+
+        let k_ok = PipelineKey::from_u64(11);
+        let k_err = PipelineKey::from_u64(12);
+        let k_panic = PipelineKey::from_u64(13);
+
+        queue.enqueue_batch([
+            (
+                k_ok,
+                PanicOrFailDesc {
+                    label: "ok".to_owned(),
+                    delay_ms: 1,
+                    fail: false,
+                    panic: false,
+                },
+            ),
+            (
+                k_err,
+                PanicOrFailDesc {
+                    label: "err".to_owned(),
+                    delay_ms: 0,
+                    fail: true,
+                    panic: false,
+                },
+            ),
+            (
+                k_panic,
+                PanicOrFailDesc {
+                    label: "panic".to_owned(),
+                    delay_ms: 0,
+                    fail: false,
+                    panic: true,
+                },
+            ),
+        ]);
+
+        let report = queue.drain_with_timeout(Duration::from_secs(2));
+        assert!(!report.timed_out);
+        assert_eq!(report.compiled_ok, 1);
+        assert_eq!(report.failed, 2);
+        assert!(queue.try_get(k_ok).expect("ok present").is_ok());
+        assert!(queue.try_get(k_err).expect("err present").is_err());
+        assert!(queue.try_get(k_panic).expect("panic present").is_err());
+        assert!(report.p99_compile_us > 0 || report.elapsed_us > 0);
+
+        // Verify graceful timeout cancellation drops queued work cleanly.
+        let slow_compiler = Arc::new(PanicOrFailCompiler::gated());
+        let slow_queue = PsoPrewarmQueue::new(
+            Arc::clone(&slow_compiler),
+            PsoPrewarmQueueConfig {
+                worker_count: 1,
+                max_queue_capacity: 8,
+                default_timeout: Some(Duration::from_millis(15)),
+            },
+        )
+        .expect("slow queue");
+        slow_queue.enqueue(
+            PipelineKey::from_u64(100),
+            PanicOrFailDesc {
+                label: "held".to_owned(),
+                delay_ms: 0,
+                fail: false,
+                panic: false,
+            },
+        );
+        while slow_compiler.started.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        slow_queue.enqueue(
+            PipelineKey::from_u64(101),
+            PanicOrFailDesc {
+                label: "cancelled_1".to_owned(),
+                delay_ms: 0,
+                fail: false,
+                panic: false,
+            },
+        );
+        slow_queue.enqueue(
+            PipelineKey::from_u64(102),
+            PanicOrFailDesc {
+                label: "cancelled_2".to_owned(),
+                delay_ms: 0,
+                fail: false,
+                panic: false,
+            },
+        );
+
+        let timeout_report = slow_queue.drain_with_timeout(Duration::from_millis(20));
+        assert!(timeout_report.timed_out);
+        assert!(slow_queue.is_cancelled());
+        assert_eq!(timeout_report.cancelled, 2);
+        slow_compiler.release();
+        slow_queue.shutdown();
+    }
+
+    #[test]
+    fn bounded_prewarm_queue_achieves_100_percent_warm_pso_cache_hit_rate() {
+        let mut cache = crate::pso_cache::PsoCache::<String>::new(16).expect("cache");
+        let pso_keys: Vec<PsoKey> = (1..=8u64)
+            .map(|i| PsoKey {
+                vs_hash: i * 17,
+                fs_hash: i * 31,
+                cull_mode: CullMode::Back,
+                depth_test: true,
+                depth_write: true,
+                blend_mode: BlendMode::Opaque,
+                color_format: 44,
+                depth_format: 126,
+            })
+            .collect();
+        let mut by_pipe_key = HashMap::new();
+        let compiler = Arc::new(PanicOrFailCompiler::immediate());
+        let queue = PsoPrewarmQueue::with_default_config(Arc::clone(&compiler));
+
+        for (idx, pso_key) in pso_keys.iter().enumerate() {
+            let pk = PipelineKey::from_pso_key(pso_key);
+            by_pipe_key.insert(pk, *pso_key);
+            queue.enqueue(
+                pk,
+                PanicOrFailDesc {
+                    label: format!("pso_{idx}"),
+                    delay_ms: 0,
+                    fail: false,
+                    panic: false,
+                },
+            );
+        }
+        let report = queue.drain();
+        assert_eq!(report.compiled_ok, 8);
+        assert_eq!(report.failed, 0);
+
+        for (pk, compiled) in queue.take_compiled_ok() {
+            let pso_key = by_pipe_key[&pk];
+            assert!(cache.insert_prewarmed(pso_key, compiled, |_, _| {}));
+        }
+        for (idx, pso_key) in pso_keys.iter().enumerate() {
+            assert_eq!(cache.get_cloned(pso_key), Some(format!("pso_{idx}")));
+        }
+        let cache_stats = cache.stats();
+        assert_eq!(cache_stats.hits, 8);
+        assert_eq!(cache_stats.misses, 0);
+        assert!((cache_stats.hit_ratio() - 1.0).abs() < 1e-12);
     }
 }

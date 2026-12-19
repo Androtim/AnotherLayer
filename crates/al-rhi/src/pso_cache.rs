@@ -436,6 +436,65 @@ impl<T> PsoCache<T> {
         Ok((&self.entries[&key].value, false))
     }
 
+    /// Returns `true` if `key` is already resident in the cache without mutating hit counters.
+    #[must_use]
+    pub fn contains(&self, key: &PsoKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Looks up a cached entry by `key`, updating LRU recency and hit telemetry on success.
+    #[must_use]
+    pub fn get_cloned(&mut self, key: &PsoKey) -> Option<T>
+    where
+        T: Clone,
+    {
+        if self.entries.contains_key(key) {
+            self.access_seq += 1;
+            let seq = self.access_seq;
+            self.hits += 1;
+            if let Some(slot) = self.entries.get_mut(key) {
+                slot.last_used_seq = seq;
+                return Some(slot.value.clone());
+            }
+        }
+        None
+    }
+
+    /// Inserts a pre-warmed pipeline value directly into the cache without incrementing miss
+    /// counters. If the cache is full, evicts the least-recently-used entry via `on_evict`.
+    /// Returns `true` if newly inserted, or `false` if `key` was already present.
+    pub fn insert_prewarmed(
+        &mut self,
+        key: PsoKey,
+        value: T,
+        mut on_evict: impl FnMut(PsoKey, T),
+    ) -> bool {
+        self.access_seq += 1;
+        let seq = self.access_seq;
+        if self.entries.contains_key(&key) {
+            if let Some(slot) = self.entries.get_mut(&key) {
+                slot.last_used_seq = seq;
+            }
+            return false;
+        }
+        if self.entries.len() >= self.max_entries {
+            if let Some((&lru_key, _)) = self.entries.iter().min_by_key(|(_, s)| s.last_used_seq) {
+                if let Some(evicted) = self.entries.remove(&lru_key) {
+                    self.evictions += 1;
+                    on_evict(lru_key, evicted.value);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            PsoSlot {
+                value,
+                last_used_seq: seq,
+            },
+        );
+        true
+    }
+
     /// Returns current hit/miss/eviction statistics.
     #[must_use]
     pub fn stats(&self) -> PsoCacheStats {
@@ -585,6 +644,477 @@ impl DescriptorPoolRing {
             total_resets: self.total_resets,
             peak_sets_per_frame: self.peak_sets_per_frame,
             exhaustion_errors: self.exhaustion_errors,
+        }
+    }
+}
+
+/// Vulkan `VkResult` value for `VK_ERROR_OUT_OF_POOL_MEMORY` (`-1000069000`).
+pub const VK_ERROR_OUT_OF_POOL_MEMORY: i32 = -1_000_069_000;
+/// Vulkan `VkResult` value for `VK_ERROR_FRAGMENTED_POOL` (`-1000069001`).
+pub const VK_ERROR_FRAGMENTED_POOL: i32 = -1_000_069_001;
+
+/// Returns `true` when a Vulkan `VkResult` signals descriptor pool exhaustion or fragmentation
+/// that can be recovered by growing a new pool chunk cleanly.
+#[must_use]
+pub const fn is_pool_exhaustion_vk_result(vk_result: i32) -> bool {
+    vk_result == VK_ERROR_OUT_OF_POOL_MEMORY || vk_result == VK_ERROR_FRAGMENTED_POOL
+}
+
+/// Policy configuration for [`AdaptiveDescriptorPoolManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorPoolManagerConfig {
+    pub frames_in_flight: usize,
+    pub initial_sets_per_chunk: u32,
+    pub growth_factor: u32,
+    pub max_total_sets_per_frame: u32,
+    pub max_chunks_per_frame: usize,
+}
+
+impl Default for DescriptorPoolManagerConfig {
+    fn default() -> Self {
+        Self {
+            frames_in_flight: DEFAULT_FRAMES_IN_FLIGHT,
+            initial_sets_per_chunk: 256,
+            growth_factor: 2,
+            max_total_sets_per_frame: 16_384,
+            max_chunks_per_frame: 8,
+        }
+    }
+}
+
+impl DescriptorPoolManagerConfig {
+    /// Validates descriptor pool manager bounds before creating any backend handles.
+    pub fn validate(&self) -> Result<(), AlError> {
+        if self.frames_in_flight == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::descriptor_pool_mgr",
+                "frames_in_flight must be >= 1",
+            ));
+        }
+        if self.initial_sets_per_chunk == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::descriptor_pool_mgr",
+                "initial_sets_per_chunk must be >= 1",
+            ));
+        }
+        if self.growth_factor < 1 {
+            return Err(AlError::invalid_input(
+                "rhi::descriptor_pool_mgr",
+                "growth_factor must be >= 1",
+            ));
+        }
+        if self.max_total_sets_per_frame < self.initial_sets_per_chunk {
+            return Err(AlError::invalid_input(
+                "rhi::descriptor_pool_mgr",
+                "max_total_sets_per_frame must be >= initial_sets_per_chunk",
+            ));
+        }
+        if self.max_chunks_per_frame == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::descriptor_pool_mgr",
+                "max_chunks_per_frame must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Error returned by a backend descriptor-set allocation callback inside
+/// [`AdaptiveDescriptorPoolManager::allocate_with_recovery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescriptorPoolError {
+    /// Driver returned `VK_ERROR_OUT_OF_POOL_MEMORY`.
+    OutOfPoolMemory,
+    /// Driver returned `VK_ERROR_FRAGMENTED_POOL`.
+    FragmentedPool,
+    /// Non-recoverable backend error.
+    Other(AlError),
+}
+
+impl DescriptorPoolError {
+    /// Maps a raw Vulkan `VkResult` status code into a typed pool error.
+    #[must_use]
+    pub fn from_vk_result(vk_result: i32, context: &str) -> Self {
+        if vk_result == VK_ERROR_OUT_OF_POOL_MEMORY {
+            Self::OutOfPoolMemory
+        } else if vk_result == VK_ERROR_FRAGMENTED_POOL {
+            Self::FragmentedPool
+        } else {
+            Self::Other(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::descriptor_pool_mgr",
+                format!("{context} (VkResult={vk_result})"),
+            ))
+        }
+    }
+}
+
+/// Metadata for a single growable descriptor pool chunk owned by one frame-in-flight bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorPoolChunk {
+    pub chunk_index: usize,
+    pub pool_handle: u64,
+    pub sets_allocated: u32,
+    pub capacity_sets: u32,
+    pub exhausted: bool,
+    pub reset_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct FrameDescriptorBucket {
+    chunks: Vec<DescriptorPoolChunk>,
+    submitted_fence: Option<u64>,
+    active_sets: u32,
+    total_capacity_sets: u32,
+}
+
+/// Point-in-time telemetry snapshot for [`AdaptiveDescriptorPoolManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorPoolManagerStats {
+    pub frames_in_flight: usize,
+    pub total_frames_begun: u64,
+    pub total_fences_reclaimed: u64,
+    pub total_allocations: u64,
+    pub total_sets_allocated: u64,
+    pub total_chunks_created: u64,
+    pub total_chunks_destroyed: u64,
+    pub out_of_pool_memory_recoveries: u64,
+    pub fragmented_pool_recoveries: u64,
+    pub growth_events: u64,
+    pub high_water_sets_per_frame: u32,
+    pub cap_rejections: u64,
+    pub total_resets: u64,
+    pub active_frame_chunks: usize,
+    pub active_frame_capacity_sets: u32,
+}
+
+/// Adaptive descriptor pool state machine with automatic chunk growth, bounded high-water
+/// caps, `VK_ERROR_OUT_OF_POOL_MEMORY` / `VK_ERROR_FRAGMENTED_POOL` recovery, and
+/// fence-gated per-frame pool reclamation.
+#[derive(Debug, Clone)]
+pub struct AdaptiveDescriptorPoolManager {
+    config: DescriptorPoolManagerConfig,
+    buckets: Vec<FrameDescriptorBucket>,
+    active_slot: usize,
+    total_frames_begun: u64,
+    total_fences_reclaimed: u64,
+    total_allocations: u64,
+    total_sets_allocated: u64,
+    total_chunks_created: u64,
+    total_chunks_destroyed: u64,
+    out_of_pool_memory_recoveries: u64,
+    fragmented_pool_recoveries: u64,
+    growth_events: u64,
+    high_water_sets_per_frame: u32,
+    cap_rejections: u64,
+    total_resets: u64,
+}
+
+impl AdaptiveDescriptorPoolManager {
+    /// Initializes `frames_in_flight` frame buckets, each starting with one pool chunk
+    /// sized to `config.initial_sets_per_chunk`.
+    pub fn new(
+        config: DescriptorPoolManagerConfig,
+        mut create_pool: impl FnMut(u32) -> Result<u64, AlError>,
+    ) -> Result<Self, AlError> {
+        config.validate()?;
+        let mut buckets = Vec::with_capacity(config.frames_in_flight);
+        let mut created = 0u64;
+        for _ in 0..config.frames_in_flight {
+            let handle = create_pool(config.initial_sets_per_chunk)?;
+            created += 1;
+            buckets.push(FrameDescriptorBucket {
+                chunks: vec![DescriptorPoolChunk {
+                    chunk_index: 0,
+                    pool_handle: handle,
+                    sets_allocated: 0,
+                    capacity_sets: config.initial_sets_per_chunk,
+                    exhausted: false,
+                    reset_count: 0,
+                }],
+                submitted_fence: None,
+                active_sets: 0,
+                total_capacity_sets: config.initial_sets_per_chunk,
+            });
+        }
+        Ok(Self {
+            config,
+            buckets,
+            active_slot: 0,
+            total_frames_begun: 0,
+            total_fences_reclaimed: 0,
+            total_allocations: 0,
+            total_sets_allocated: 0,
+            total_chunks_created: created,
+            total_chunks_destroyed: 0,
+            out_of_pool_memory_recoveries: 0,
+            fragmented_pool_recoveries: 0,
+            growth_events: 0,
+            high_water_sets_per_frame: 0,
+            cap_rejections: 0,
+            total_resets: 0,
+        })
+    }
+
+    /// Reclaims every frame bucket whose submitted fence has completed (`fence <= completed_fence`),
+    /// resetting all chunks in those buckets via `reset_pool`. Returns reclaimed pool count.
+    pub fn reclaim_completed_fences(
+        &mut self,
+        completed_fence: u64,
+        mut reset_pool: impl FnMut(u64),
+    ) -> usize {
+        let mut reclaimed_pools = 0usize;
+        for bucket in &mut self.buckets {
+            let ready = bucket
+                .submitted_fence
+                .is_some_and(|submitted| submitted <= completed_fence);
+            if !ready {
+                continue;
+            }
+            bucket.submitted_fence = None;
+            bucket.active_sets = 0;
+            self.total_fences_reclaimed += 1;
+            for chunk in &mut bucket.chunks {
+                if chunk.sets_allocated > 0 || chunk.exhausted {
+                    chunk.sets_allocated = 0;
+                    chunk.exhausted = false;
+                    chunk.reset_count += 1;
+                    self.total_resets += 1;
+                    reclaimed_pools += 1;
+                    reset_pool(chunk.pool_handle);
+                }
+            }
+        }
+        reclaimed_pools
+    }
+
+    /// Selects the bucket for `frame_index`, first reclaiming any buckets completed at
+    /// `completed_fence`. Returns `(slot_index, handles_to_reset)`.
+    pub fn begin_frame(&mut self, frame_index: u64, completed_fence: u64) -> (usize, Vec<u64>) {
+        let mut to_reset = Vec::new();
+        self.reclaim_completed_fences(completed_fence, |h| to_reset.push(h));
+        let idx = (frame_index as usize) % self.buckets.len();
+        self.active_slot = idx;
+        self.total_frames_begun += 1;
+        let bucket = &mut self.buckets[idx];
+        for chunk in &mut bucket.chunks {
+            if chunk.sets_allocated > 0 || chunk.exhausted {
+                chunk.sets_allocated = 0;
+                chunk.exhausted = false;
+                chunk.reset_count += 1;
+                self.total_resets += 1;
+                to_reset.push(chunk.pool_handle);
+            }
+        }
+        bucket.active_sets = 0;
+        bucket.submitted_fence = None;
+        (idx, to_reset)
+    }
+
+    /// Records the timeline fence value submitted for `frame_index` so future calls to
+    /// [`Self::reclaim_completed_fences`] or [`Self::begin_frame`] can safely reclaim its pools.
+    pub fn mark_frame_submitted(&mut self, frame_index: u64, fence_value: u64) {
+        let idx = (frame_index as usize) % self.buckets.len();
+        self.buckets[idx].submitted_fence = Some(fence_value);
+    }
+
+    /// Allocates `set_count` descriptor sets from the active frame bucket using `alloc_fn`,
+    /// automatically recovering from `VK_ERROR_OUT_OF_POOL_MEMORY` and
+    /// `VK_ERROR_FRAGMENTED_POOL` by growing a bounded new pool chunk via `create_pool_fn`.
+    pub fn allocate_with_recovery<T, F, C>(
+        &mut self,
+        set_count: u32,
+        mut alloc_fn: F,
+        mut create_pool_fn: C,
+    ) -> Result<(u64, T), AlError>
+    where
+        F: FnMut(u64, u32) -> Result<T, DescriptorPoolError>,
+        C: FnMut(u32) -> Result<u64, AlError>,
+    {
+        if set_count == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::descriptor_pool_mgr",
+                "set_count must be >= 1",
+            ));
+        }
+
+        let slot = self.active_slot;
+        let max_total = self.config.max_total_sets_per_frame;
+        let projected_total = self.buckets[slot].active_sets.saturating_add(set_count);
+        if projected_total > max_total {
+            self.cap_rejections += 1;
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "rhi::descriptor_pool_mgr",
+                format!(
+                    "descriptor pool frame cap reached (slot={slot}, active={} + req={set_count} > cap={max_total})",
+                    self.buckets[slot].active_sets
+                ),
+            ));
+        }
+
+        let existing_len = self.buckets[slot].chunks.len();
+        for i in 0..existing_len {
+            let (handle, has_room) = {
+                let chunk = &self.buckets[slot].chunks[i];
+                let room = !chunk.exhausted
+                    && chunk.sets_allocated.saturating_add(set_count) <= chunk.capacity_sets;
+                (chunk.pool_handle, room)
+            };
+            if !has_room {
+                continue;
+            }
+            match alloc_fn(handle, set_count) {
+                Ok(val) => {
+                    let bucket = &mut self.buckets[slot];
+                    bucket.chunks[i].sets_allocated += set_count;
+                    bucket.active_sets += set_count;
+                    self.total_allocations += 1;
+                    self.total_sets_allocated += u64::from(set_count);
+                    self.high_water_sets_per_frame =
+                        self.high_water_sets_per_frame.max(bucket.active_sets);
+                    return Ok((handle, val));
+                }
+                Err(DescriptorPoolError::OutOfPoolMemory) => {
+                    self.buckets[slot].chunks[i].exhausted = true;
+                    self.out_of_pool_memory_recoveries += 1;
+                }
+                Err(DescriptorPoolError::FragmentedPool) => {
+                    self.buckets[slot].chunks[i].exhausted = true;
+                    self.fragmented_pool_recoveries += 1;
+                }
+                Err(DescriptorPoolError::Other(err)) => return Err(err),
+            }
+        }
+
+        let current_chunks = self.buckets[slot].chunks.len();
+        let current_cap = self.buckets[slot].total_capacity_sets;
+        let remaining_cap = max_total.saturating_sub(current_cap);
+        if current_chunks >= self.config.max_chunks_per_frame || remaining_cap < set_count {
+            self.cap_rejections += 1;
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "rhi::descriptor_pool_mgr",
+                format!(
+                    "descriptor pool growth capped (slot={slot}, chunks={current_chunks}/{}, cap_used={current_cap}/{max_total}, req={set_count})",
+                    self.config.max_chunks_per_frame
+                ),
+            ));
+        }
+
+        let prev_cap = self.buckets[slot]
+            .chunks
+            .last()
+            .map_or(self.config.initial_sets_per_chunk, |c| c.capacity_sets);
+        let scaled_cap = prev_cap
+            .saturating_mul(self.config.growth_factor)
+            .max(set_count);
+        let new_cap = scaled_cap.min(remaining_cap);
+
+        let new_handle = create_pool_fn(new_cap)?;
+        let chunk_index = self.buckets[slot].chunks.len();
+        self.buckets[slot].chunks.push(DescriptorPoolChunk {
+            chunk_index,
+            pool_handle: new_handle,
+            sets_allocated: 0,
+            capacity_sets: new_cap,
+            exhausted: false,
+            reset_count: 0,
+        });
+        self.buckets[slot].total_capacity_sets = self.buckets[slot]
+            .total_capacity_sets
+            .saturating_add(new_cap);
+        self.total_chunks_created += 1;
+        self.growth_events += 1;
+
+        match alloc_fn(new_handle, set_count) {
+            Ok(val) => {
+                let bucket = &mut self.buckets[slot];
+                bucket.chunks[chunk_index].sets_allocated += set_count;
+                bucket.active_sets += set_count;
+                self.total_allocations += 1;
+                self.total_sets_allocated += u64::from(set_count);
+                self.high_water_sets_per_frame =
+                    self.high_water_sets_per_frame.max(bucket.active_sets);
+                Ok((new_handle, val))
+            }
+            Err(DescriptorPoolError::OutOfPoolMemory) => {
+                self.buckets[slot].chunks[chunk_index].exhausted = true;
+                self.out_of_pool_memory_recoveries += 1;
+                Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "rhi::descriptor_pool_mgr",
+                    format!(
+                        "newly grown descriptor pool {new_handle} still exhausted for {set_count} sets"
+                    ),
+                ))
+            }
+            Err(DescriptorPoolError::FragmentedPool) => {
+                self.buckets[slot].chunks[chunk_index].exhausted = true;
+                self.fragmented_pool_recoveries += 1;
+                Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "rhi::descriptor_pool_mgr",
+                    format!(
+                        "newly grown descriptor pool {new_handle} fragmented for {set_count} sets"
+                    ),
+                ))
+            }
+            Err(DescriptorPoolError::Other(err)) => Err(err),
+        }
+    }
+
+    /// Logical-count allocation convenience wrapper backed by [`Self::allocate_with_recovery`].
+    pub fn allocate_sets(
+        &mut self,
+        set_count: u32,
+        create_pool_fn: impl FnMut(u32) -> Result<u64, AlError>,
+    ) -> Result<u64, AlError> {
+        let (handle, ()) = self.allocate_with_recovery(set_count, |_, _| Ok(()), create_pool_fn)?;
+        Ok(handle)
+    }
+
+    /// Returns chunks belonging to `slot_index` for inspection or diagnostics.
+    #[must_use]
+    pub fn chunks_for_slot(&self, slot_index: usize) -> &[DescriptorPoolChunk] {
+        self.buckets
+            .get(slot_index)
+            .map_or(&[], |b| b.chunks.as_slice())
+    }
+
+    /// Explicitly tears down all owned descriptor pool handles across all frame buckets.
+    pub fn drain_and_destroy_with(&mut self, mut destroy_pool: impl FnMut(u64)) {
+        for bucket in &mut self.buckets {
+            bucket.submitted_fence = None;
+            bucket.active_sets = 0;
+            bucket.total_capacity_sets = 0;
+            for chunk in bucket.chunks.drain(..) {
+                self.total_chunks_destroyed += 1;
+                destroy_pool(chunk.pool_handle);
+            }
+        }
+    }
+
+    /// Returns a point-in-time telemetry snapshot.
+    #[must_use]
+    pub fn stats(&self) -> DescriptorPoolManagerStats {
+        let active = &self.buckets[self.active_slot];
+        DescriptorPoolManagerStats {
+            frames_in_flight: self.buckets.len(),
+            total_frames_begun: self.total_frames_begun,
+            total_fences_reclaimed: self.total_fences_reclaimed,
+            total_allocations: self.total_allocations,
+            total_sets_allocated: self.total_sets_allocated,
+            total_chunks_created: self.total_chunks_created,
+            total_chunks_destroyed: self.total_chunks_destroyed,
+            out_of_pool_memory_recoveries: self.out_of_pool_memory_recoveries,
+            fragmented_pool_recoveries: self.fragmented_pool_recoveries,
+            growth_events: self.growth_events,
+            high_water_sets_per_frame: self.high_water_sets_per_frame,
+            cap_rejections: self.cap_rejections,
+            total_resets: self.total_resets,
+            active_frame_chunks: active.chunks.len(),
+            active_frame_capacity_sets: active.total_capacity_sets,
         }
     }
 }
@@ -2308,5 +2838,143 @@ mod tests {
         assert_ne!(opaque_px, additive_px);
         // Emerald foreground pillar at z=0.22 occludes both glass (z=0.38) and diamond B (z=0.42).
         assert!(emerald_px[1] > 180 && emerald_px[0] < 50);
+    }
+
+    #[test]
+    fn pso_cache_insert_prewarmed_delivers_100_percent_warm_hits() {
+        let mut cache: PsoCache<u64> = PsoCache::new(4).unwrap();
+        let make_key = |h: u64| PsoKey {
+            vs_hash: h,
+            fs_hash: h ^ 0xAA,
+            cull_mode: CullMode::Back,
+            depth_test: true,
+            depth_write: true,
+            blend_mode: BlendMode::Opaque,
+            color_format: 44,
+            depth_format: 126,
+        };
+        let keys: Vec<PsoKey> = (1..=4).map(make_key).collect();
+        for (i, k) in keys.iter().enumerate() {
+            assert!(cache.insert_prewarmed(*k, (i as u64) + 100, |_, _| {}));
+            assert!(cache.contains(k));
+        }
+        // Duplicate pre-warm insert is a no-op and does not evict or increment misses.
+        assert!(!cache.insert_prewarmed(keys[0], 999, |_, _| {}));
+        assert_eq!(cache.stats().misses, 0);
+
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(cache.get_cloned(k), Some((i as u64) + 100));
+        }
+        let st = cache.stats();
+        assert_eq!(st.hits, 4);
+        assert_eq!(st.misses, 0);
+        assert!((st.hit_ratio() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn adaptive_descriptor_pool_recovers_from_pool_exhaustion_and_reclaims_on_fence() {
+        assert!(is_pool_exhaustion_vk_result(VK_ERROR_OUT_OF_POOL_MEMORY));
+        assert!(is_pool_exhaustion_vk_result(VK_ERROR_FRAGMENTED_POOL));
+        assert!(!is_pool_exhaustion_vk_result(0));
+
+        let next_handle = std::cell::Cell::new(100u64);
+        let created_caps = std::cell::RefCell::new(Vec::new());
+        let mut create_pool = |cap: u32| -> Result<u64, AlError> {
+            let h = next_handle.get() + 1;
+            next_handle.set(h);
+            created_caps.borrow_mut().push(cap);
+            Ok(h)
+        };
+
+        let cfg = DescriptorPoolManagerConfig {
+            frames_in_flight: 2,
+            initial_sets_per_chunk: 8,
+            growth_factor: 2,
+            max_total_sets_per_frame: 32,
+            max_chunks_per_frame: 4,
+        };
+        let mut mgr = AdaptiveDescriptorPoolManager::new(cfg, &mut create_pool).unwrap();
+        assert_eq!(*created_caps.borrow(), vec![8, 8]);
+
+        let (slot0, reset0) = mgr.begin_frame(0, 0);
+        assert_eq!(slot0, 0);
+        assert!(reset0.is_empty());
+
+        // Simulate VK_ERROR_OUT_OF_POOL_MEMORY on the initial chunk (101) despite logical space.
+        let (h1, ()) = mgr
+            .allocate_with_recovery(
+                4,
+                |pool, _n| {
+                    if pool == 101 {
+                        Err(DescriptorPoolError::from_vk_result(
+                            VK_ERROR_OUT_OF_POOL_MEMORY,
+                            "alloc",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut create_pool,
+            )
+            .unwrap();
+        assert_eq!(h1, 103); // grown 16-set chunk
+        assert_eq!(*created_caps.borrow(), vec![8, 8, 16]);
+
+        // Simulate VK_ERROR_FRAGMENTED_POOL on chunk 103 -> grows capped remaining 8-set chunk (104).
+        let (h2, ()) = mgr
+            .allocate_with_recovery(
+                4,
+                |pool, _n| {
+                    if pool == 103 {
+                        Err(DescriptorPoolError::from_vk_result(
+                            VK_ERROR_FRAGMENTED_POOL,
+                            "alloc",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut create_pool,
+            )
+            .unwrap();
+        assert_eq!(h2, 104);
+        assert_eq!(*created_caps.borrow(), vec![8, 8, 16, 8]); // 8 + 16 + 8 == 32 high-water cap
+
+        // Further growth past 32-set frame cap is rejected cleanly without panicking.
+        let cap_err = mgr.allocate_sets(28, &mut create_pool).unwrap_err();
+        assert_eq!(cap_err.kind(), ErrorKind::BudgetExhausted);
+
+        mgr.mark_frame_submitted(0, 10);
+
+        // Advance frame 1 before fence 10 completes: slot 0 stays untouched.
+        let (slot1, reset1) = mgr.begin_frame(1, 5);
+        assert_eq!(slot1, 1);
+        assert!(reset1.is_empty());
+        assert_eq!(mgr.chunks_for_slot(0).len(), 3);
+
+        // Fence 10 completes: reclaim_completed_fences resets all 3 chunks in slot 0.
+        let mut reclaimed = Vec::new();
+        let reclaimed_count = mgr.reclaim_completed_fences(10, |h| reclaimed.push(h));
+        assert_eq!(reclaimed_count, 3);
+        assert_eq!(reclaimed, vec![101, 103, 104]);
+
+        // Now slot 0 chunks are reusable with zero additional growth.
+        let (slot0_again, _) = mgr.begin_frame(2, 10);
+        assert_eq!(slot0_again, 0);
+        let reused = mgr.allocate_sets(8, &mut create_pool).unwrap();
+        assert_eq!(reused, 101);
+
+        let st = mgr.stats();
+        assert_eq!(st.out_of_pool_memory_recoveries, 1);
+        assert_eq!(st.fragmented_pool_recoveries, 1);
+        assert_eq!(st.growth_events, 2);
+        assert_eq!(st.cap_rejections, 1);
+        assert_eq!(st.total_fences_reclaimed, 1);
+        assert_eq!(st.total_resets, 3);
+
+        let mut destroyed = Vec::new();
+        mgr.drain_and_destroy_with(|h| destroyed.push(h));
+        assert_eq!(destroyed.len(), 4);
+        assert_eq!(mgr.stats().total_chunks_destroyed, 4);
     }
 }

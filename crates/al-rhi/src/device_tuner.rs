@@ -39,6 +39,8 @@ pub struct DeviceCapabilitySignals {
     pub async_compute_topology: AsyncComputeTopology,
     pub has_async_transfer_queue: bool,
     pub ray_query_supported: bool,
+    pub acceleration_structure_supported: bool,
+    pub buffer_device_address_supported: bool,
     pub draw_indirect_count: bool,
     pub memory_budget_supported: bool,
     pub vram_budget_bytes: u64,
@@ -69,6 +71,8 @@ pub struct DeviceCapabilityProfile {
     pub async_compute_topology: AsyncComputeTopology,
     pub has_async_transfer_queue: bool,
     pub ray_query_supported: bool,
+    pub acceleration_structure_supported: bool,
+    pub buffer_device_address_supported: bool,
     pub draw_indirect_count: bool,
     pub memory_budget_supported: bool,
     pub vram_budget_bytes: u64,
@@ -115,6 +119,8 @@ impl DeviceCapabilityProfile {
             async_compute_topology: signals.async_compute_topology,
             has_async_transfer_queue: signals.has_async_transfer_queue,
             ray_query_supported: signals.ray_query_supported,
+            acceleration_structure_supported: signals.acceleration_structure_supported,
+            buffer_device_address_supported: signals.buffer_device_address_supported,
             draw_indirect_count: signals.draw_indirect_count,
             memory_budget_supported: signals.memory_budget_supported,
             vram_budget_bytes: signals.vram_budget_bytes,
@@ -159,6 +165,8 @@ impl DeviceCapabilityProfile {
             async_compute_topology: info.async_compute_topology,
             has_async_transfer_queue: info.async_transfer_queue_family.is_some(),
             ray_query_supported: info.ray_tracing_supported && info.capabilities.ray_query,
+            acceleration_structure_supported: info.ray_tracing_supported,
+            buffer_device_address_supported: info.capabilities.buffer_device_address,
             draw_indirect_count: info.draw_indirect_count,
             memory_budget_supported: info.capabilities.memory_budget,
             vram_budget_bytes: budget.budget_bytes,
@@ -189,6 +197,82 @@ impl DeviceCapabilityProfile {
             || (self.subgroup_size_control
                 && self.min_subgroup_size <= 64
                 && self.max_subgroup_size >= 64)
+    }
+
+    /// Returns `true` when `requested_size` is a valid power-of-two subgroup width aligned
+    /// with the driver's reported default size or `VK_EXT_subgroup_size_control` range.
+    #[must_use]
+    pub const fn is_subgroup_size_aligned(&self, requested_size: u32) -> bool {
+        if requested_size == 0 || !requested_size.is_power_of_two() {
+            return false;
+        }
+        let range_consistent = (self.min_subgroup_size == 0 && self.max_subgroup_size == 0)
+            || (self.min_subgroup_size > 0 && self.min_subgroup_size <= self.max_subgroup_size);
+        if !range_consistent {
+            return false;
+        }
+        if self.subgroup_size == requested_size {
+            if self.min_subgroup_size == 0 && self.max_subgroup_size == 0 {
+                return true;
+            }
+            return self.min_subgroup_size <= requested_size
+                && requested_size <= self.max_subgroup_size;
+        }
+        self.subgroup_size_control
+            && self.min_subgroup_size > 0
+            && self.min_subgroup_size <= requested_size
+            && requested_size <= self.max_subgroup_size
+    }
+
+    /// Computes the preferred subgroup width directly from live device subgroup signals.
+    #[must_use]
+    pub const fn preferred_subgroup_size_raw(&self) -> u32 {
+        if self.subgroup_size >= 64 {
+            64
+        } else if self.subgroup_size == 32
+            || (self.subgroup_size_control
+                && self.min_subgroup_size <= 32
+                && self.max_subgroup_size >= 32)
+        {
+            32
+        } else if self.subgroup_size_control
+            && self.min_subgroup_size <= 64
+            && self.max_subgroup_size >= 64
+        {
+            64
+        } else if self.subgroup_size >= 16 {
+            self.subgroup_size
+        } else {
+            16
+        }
+    }
+
+    /// Signal-driven ray-query safety guard: enables inline `SPV_KHR_ray_query` only when
+    /// `ray_query`, `acceleration_structure`, `buffer_device_address`, Vulkan API >= 1.2,
+    /// and subgroup-size alignment all hold simultaneously.
+    #[must_use]
+    pub const fn can_use_hardware_ray_query(&self) -> bool {
+        let api_ok = self.api_version.0 > 1 || (self.api_version.0 == 1 && self.api_version.1 >= 2);
+        let features_ok = self.ray_query_supported
+            && self.acceleration_structure_supported
+            && self.buffer_device_address_supported;
+        let preferred_sg = self.preferred_subgroup_size_raw();
+        let subgroup_ok = self.subgroup_size == 0 || self.is_subgroup_size_aligned(preferred_sg);
+        api_ok && features_ok && subgroup_ok
+    }
+
+    /// Variant of [`Self::can_use_hardware_ray_query`] verifying compatibility with an
+    /// explicit pipeline subgroup width (preventing mismatched Wave32/Wave64 ray-query PSOs).
+    #[must_use]
+    pub const fn can_use_hardware_ray_query_for_subgroup(
+        &self,
+        requested_subgroup_size: u32,
+    ) -> bool {
+        let api_ok = self.api_version.0 > 1 || (self.api_version.0 == 1 && self.api_version.1 >= 2);
+        let features_ok = self.ray_query_supported
+            && self.acceleration_structure_supported
+            && self.buffer_device_address_supported;
+        api_ok && features_ok && self.is_subgroup_size_aligned(requested_subgroup_size)
     }
 
     /// Refreshes live VRAM usage/budget signals smoothly in either direction.
@@ -291,6 +375,8 @@ pub struct AdaptivePipelinePlan {
     pub async_compute_policy: AsyncComputeExecutionPolicy,
     pub small_texture_pool_mode: SmallTexturePoolMode,
     pub rt_execution_mode: RtExecutionMode,
+    pub hardware_ray_query_safe: bool,
+    pub subgroup_size_aligned_for_rq: bool,
     pub frames_in_flight: usize,
     pub drs_floor_scale: f32,
     pub prefer_indirect_count: bool,
@@ -359,7 +445,11 @@ impl AdaptivePipelinePlan {
         let has_relaxed_headroom = profile.vram_headroom_bytes >= CRITICAL_RT_HEADROOM_BYTES
             || profile.vram_headroom_ratio >= RELAXED_HEADROOM_RATIO;
 
-        let rt_execution_mode = if !profile.ray_query_supported {
+        let subgroup_size_aligned_for_rq =
+            profile.subgroup_size == 0 || profile.is_subgroup_size_aligned(preferred_subgroup_size);
+        let hardware_ray_query_safe = profile.can_use_hardware_ray_query();
+
+        let rt_execution_mode = if !hardware_ray_query_safe {
             RtExecutionMode::ScreenSpaceFallback
         } else if !has_relaxed_headroom && profile.vram_budget_bytes > 0 {
             RtExecutionMode::BudgetThrottledFallback
@@ -389,6 +479,8 @@ impl AdaptivePipelinePlan {
             async_compute_policy,
             small_texture_pool_mode,
             rt_execution_mode,
+            hardware_ray_query_safe,
+            subgroup_size_aligned_for_rq,
             frames_in_flight,
             drs_floor_scale,
             prefer_indirect_count: profile.draw_indirect_count,
@@ -508,6 +600,8 @@ mod tests {
             async_compute_topology: AsyncComputeTopology::DedicatedFamily,
             has_async_transfer_queue: true,
             ray_query_supported: true,
+            acceleration_structure_supported: true,
+            buffer_device_address_supported: true,
             draw_indirect_count: true,
             memory_budget_supported: true,
             vram_budget_bytes: 7_300 * MIB,
@@ -538,6 +632,8 @@ mod tests {
             async_compute_topology: AsyncComputeTopology::DedicatedFamily,
             has_async_transfer_queue: false,
             ray_query_supported: true,
+            acceleration_structure_supported: true,
+            buffer_device_address_supported: true,
             draw_indirect_count: true,
             memory_budget_supported: true,
             vram_budget_bytes: 7_800 * MIB,
@@ -568,6 +664,8 @@ mod tests {
             async_compute_topology: AsyncComputeTopology::SharedGraphicsQueue,
             has_async_transfer_queue: false,
             ray_query_supported: false,
+            acceleration_structure_supported: false,
+            buffer_device_address_supported: true,
             draw_indirect_count: true,
             memory_budget_supported: true,
             vram_budget_bytes: 8_000 * MIB,
@@ -690,5 +788,127 @@ mod tests {
             RtExecutionMode::HardwareRayQuery
         );
         assert_eq!(plan_recovered.frames_in_flight, 3);
+    }
+
+    #[test]
+    fn ray_query_guard_handles_multi_vendor_vulkan_14_profiles_and_edge_cases() {
+        // 1. NVIDIA Ada/Blackwell/Turing Wave32: all signals aligned -> safe for Wave32, not Wave64.
+        let nv = DeviceCapabilityProfile::from_signals(sample_nvidia_wave32_signals());
+        assert!(nv.can_use_hardware_ray_query());
+        assert!(nv.can_use_hardware_ray_query_for_subgroup(32));
+        assert!(!nv.can_use_hardware_ray_query_for_subgroup(64));
+
+        // 2. AMD RDNA2/3 Wave64 (Mesa RADV / Adrenalin): subgroup_size_control=true allows both 32 & 64.
+        let amd_rdna = DeviceCapabilityProfile::from_signals(sample_amd_rdna_wave64_signals());
+        assert!(amd_rdna.can_use_hardware_ray_query());
+        assert!(amd_rdna.can_use_hardware_ray_query_for_subgroup(64));
+        assert!(amd_rdna.can_use_hardware_ray_query_for_subgroup(32));
+
+        // Without subgroup_size_control, Wave64 works while Wave32 ray-query is blocked safely.
+        let mut amd_no_ctrl_sig = sample_amd_rdna_wave64_signals();
+        amd_no_ctrl_sig.subgroup_size_control = false;
+        let amd_no_ctrl = DeviceCapabilityProfile::from_signals(amd_no_ctrl_sig);
+        assert!(amd_no_ctrl.can_use_hardware_ray_query());
+        assert!(amd_no_ctrl.can_use_hardware_ray_query_for_subgroup(64));
+        assert!(!amd_no_ctrl.can_use_hardware_ray_query_for_subgroup(32));
+
+        // 3. AMD RDNA4 edge cases: missing accel structure, missing BDA, API < 1.2, or mismatched bounds.
+        let mut rdna4_no_as = sample_amd_rdna_wave64_signals();
+        rdna4_no_as.device_name = "Simulated RDNA4 GPU".to_owned();
+        rdna4_no_as.acceleration_structure_supported = false;
+        let rdna4_no_as_prof = DeviceCapabilityProfile::from_signals(rdna4_no_as);
+        assert!(!rdna4_no_as_prof.can_use_hardware_ray_query());
+        assert_eq!(
+            AdaptivePipelinePlan::derive(&rdna4_no_as_prof).rt_execution_mode,
+            RtExecutionMode::ScreenSpaceFallback
+        );
+
+        let mut rdna4_no_bda = sample_amd_rdna_wave64_signals();
+        rdna4_no_bda.buffer_device_address_supported = false;
+        assert!(!DeviceCapabilityProfile::from_signals(rdna4_no_bda).can_use_hardware_ray_query());
+
+        let mut rdna4_old_api = sample_amd_rdna_wave64_signals();
+        rdna4_old_api.api_version = (1, 1, 130);
+        assert!(!DeviceCapabilityProfile::from_signals(rdna4_old_api).can_use_hardware_ray_query());
+
+        let mut rdna4_bad_sg = sample_amd_rdna_wave64_signals();
+        rdna4_bad_sg.subgroup_size = 64;
+        rdna4_bad_sg.min_subgroup_size = 32;
+        rdna4_bad_sg.max_subgroup_size = 32;
+        let bad_sg_prof = DeviceCapabilityProfile::from_signals(rdna4_bad_sg);
+        assert!(!bad_sg_prof.can_use_hardware_ray_query());
+        let bad_sg_plan = AdaptivePipelinePlan::derive(&bad_sg_prof);
+        assert!(!bad_sg_plan.subgroup_size_aligned_for_rq);
+        assert_eq!(
+            bad_sg_plan.rt_execution_mode,
+            RtExecutionMode::ScreenSpaceFallback
+        );
+
+        // 4. Intel Arc Battlemage B580 / B390 handheld (Wave16..32 subgroup range).
+        let mut intel_b580_sig = sample_single_queue_narrow_subgroup_signals();
+        intel_b580_sig.device_name = "Simulated Arc Battlemage Wave16-32 GPU".to_owned();
+        intel_b580_sig.api_version = (1, 4, 300);
+        intel_b580_sig.subgroup_size = 16;
+        intel_b580_sig.min_subgroup_size = 16;
+        intel_b580_sig.max_subgroup_size = 32;
+        intel_b580_sig.subgroup_size_control = true;
+        intel_b580_sig.ray_query_supported = true;
+        intel_b580_sig.acceleration_structure_supported = true;
+        intel_b580_sig.buffer_device_address_supported = true;
+        let b580_prof = DeviceCapabilityProfile::from_signals(intel_b580_sig);
+        let b580_plan = AdaptivePipelinePlan::derive(&b580_prof);
+        assert_eq!(b580_plan.wave_target, WaveTarget::Wave32);
+        assert_eq!(b580_plan.preferred_subgroup_size, 32);
+        assert!(b580_plan.requires_subgroup_size_control);
+        assert!(b580_prof.can_use_hardware_ray_query());
+        assert!(b580_prof.can_use_hardware_ray_query_for_subgroup(16));
+        assert!(b580_prof.can_use_hardware_ray_query_for_subgroup(32));
+        assert!(!b580_prof.can_use_hardware_ray_query_for_subgroup(64));
+        assert_eq!(
+            b580_plan.rt_execution_mode,
+            RtExecutionMode::HardwareRayQuery
+        );
+
+        // 5. Mesa llvmpipe software fallback.
+        let llvmpipe_prof = DeviceCapabilityProfile::from_signals(DeviceCapabilitySignals {
+            device_name: "llvmpipe (LLVM software renderer)".to_owned(),
+            vendor_id: 0x10005,
+            device_id: 0x0000,
+            is_discrete: false,
+            api_version: (1, 3, 255),
+            subgroup_size: 8,
+            min_subgroup_size: 8,
+            max_subgroup_size: 8,
+            subgroup_size_control: false,
+            min_uniform_buffer_offset_alignment: 16,
+            min_storage_buffer_offset_alignment: 16,
+            max_push_constants_size: 128,
+            max_compute_shared_memory_size: 32_768,
+            max_compute_work_group_invocations: 1024,
+            max_compute_work_group_count: [65_535, 65_535, 65_535],
+            async_compute_topology: AsyncComputeTopology::SharedGraphicsQueue,
+            has_async_transfer_queue: false,
+            ray_query_supported: false,
+            acceleration_structure_supported: false,
+            buffer_device_address_supported: false,
+            draw_indirect_count: false,
+            memory_budget_supported: false,
+            vram_budget_bytes: 0,
+            vram_used_bytes: 0,
+            small_texture_alignment_bytes: 4096,
+            timestamp_compute_and_graphics: true,
+            timestamp_period_ns: 1.0,
+        });
+        let llvmpipe_plan = AdaptivePipelinePlan::derive(&llvmpipe_prof);
+        assert!(!llvmpipe_prof.can_use_hardware_ray_query());
+        assert!(!llvmpipe_plan.hardware_ray_query_safe);
+        assert_eq!(
+            llvmpipe_plan.rt_execution_mode,
+            RtExecutionMode::ScreenSpaceFallback
+        );
+        assert_eq!(
+            llvmpipe_plan.async_compute_policy,
+            AsyncComputeExecutionPolicy::InlineGraphicsQueue
+        );
     }
 }

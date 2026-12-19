@@ -2905,6 +2905,21 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_geometry_cap = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
+    let mut has_ray_query_type = false;
+    let mut uses_ray_query_init = false;
+    let mut uses_ray_query_runtime_op = false;
+    let mut has_group_non_uniform_cap = false;
+    let mut has_group_non_uniform_vote_cap = false;
+    let mut has_group_non_uniform_arithmetic_cap = false;
+    let mut has_group_non_uniform_ballot_cap = false;
+    let mut has_group_non_uniform_shuffle_cap = false;
+    let mut has_group_non_uniform_quad_cap = false;
+    let mut uses_sg_elect = false;
+    let mut uses_sg_vote = false;
+    let mut uses_sg_arithmetic = false;
+    let mut uses_sg_ballot = false;
+    let mut uses_sg_shuffle = false;
+    let mut uses_sg_quad = false;
     let mut has_ray_tracing_cap = false;
     let mut has_ray_tracing_ext = false;
     let mut has_mesh_shading_cap = false;
@@ -2982,6 +2997,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         || cap == CAP_GROUP_NON_UNIFORM_QUAD
                     {
                         uses_subgroup_ops = true;
+                        match cap {
+                            CAP_GROUP_NON_UNIFORM => has_group_non_uniform_cap = true,
+                            CAP_GROUP_NON_UNIFORM_VOTE => has_group_non_uniform_vote_cap = true,
+                            CAP_GROUP_NON_UNIFORM_ARITHMETIC => {
+                                has_group_non_uniform_arithmetic_cap = true
+                            }
+                            CAP_GROUP_NON_UNIFORM_BALLOT => has_group_non_uniform_ballot_cap = true,
+                            CAP_GROUP_NON_UNIFORM_SHUFFLE => {
+                                has_group_non_uniform_shuffle_cap = true
+                            }
+                            CAP_GROUP_NON_UNIFORM_QUAD => has_group_non_uniform_quad_cap = true,
+                            _ => {}
+                        }
                     } else if cap == CAP_SHADER_NON_UNIFORM
                         || cap == CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING
                         || cap == CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
@@ -3047,14 +3075,43 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_EMIT_MESH_TASKS_EXT | OP_SET_MESH_OUTPUTS_EXT => {
                 uses_mesh_shader_ops = true;
             }
-            OP_TYPE_RAY_QUERY_KHR
-            | OP_RAY_QUERY_INITIALIZE_KHR
-            | OP_RAY_QUERY_PROCEED_KHR
-            | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+            OP_TYPE_RAY_QUERY_KHR => {
+                uses_ray_query = true;
+                has_ray_query_type = true;
+            }
+            OP_RAY_QUERY_INITIALIZE_KHR => {
+                uses_ray_query = true;
+                uses_ray_query_init = true;
+                uses_ray_query_runtime_op = true;
+                if ops.len() < 8 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpRayQueryInitializeKHR requires 8 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+            }
+            OP_RAY_QUERY_PROCEED_KHR => {
+                uses_ray_query = true;
+                uses_ray_query_runtime_op = true;
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpRayQueryProceedKHR requires 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+            }
+            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR => {
                 uses_ray_query = true;
+                uses_ray_query_runtime_op = true;
             }
             OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
                 uses_accel_type = true;
@@ -3062,14 +3119,25 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_TRACE_RAY_KHR | OP_REPORT_INTERSECTION_KHR => {
                 uses_ray_tracing = true;
             }
-            OP_GROUP_NON_UNIFORM_ELECT
-            | OP_GROUP_NON_UNIFORM_ALL
-            | OP_GROUP_NON_UNIFORM_ANY
-            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+            OP_GROUP_NON_UNIFORM_ELECT => {
+                uses_subgroup_ops = true;
+                uses_sg_elect = true;
+            }
+            OP_GROUP_NON_UNIFORM_ALL | OP_GROUP_NON_UNIFORM_ANY => {
+                uses_subgroup_ops = true;
+                uses_sg_vote = true;
+            }
+            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
             | OP_GROUP_NON_UNIFORM_BALLOT
-            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
-            | OP_GROUP_NON_UNIFORM_SHUFFLE
-            | OP_GROUP_NON_UNIFORM_I_ADD
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
+                uses_subgroup_ops = true;
+                uses_sg_ballot = true;
+            }
+            OP_GROUP_NON_UNIFORM_SHUFFLE => {
+                uses_subgroup_ops = true;
+                uses_sg_shuffle = true;
+            }
+            OP_GROUP_NON_UNIFORM_I_ADD
             | OP_GROUP_NON_UNIFORM_F_ADD
             | OP_GROUP_NON_UNIFORM_I_MUL
             | OP_GROUP_NON_UNIFORM_F_MUL
@@ -3081,10 +3149,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_F_MAX
             | OP_GROUP_NON_UNIFORM_BITWISE_AND
             | OP_GROUP_NON_UNIFORM_BITWISE_OR
-            | OP_GROUP_NON_UNIFORM_BITWISE_XOR
-            | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
-            | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR => {
                 uses_subgroup_ops = true;
+                uses_sg_arithmetic = true;
+            }
+            OP_GROUP_NON_UNIFORM_QUAD_BROADCAST | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
+                uses_subgroup_ops = true;
+                uses_sg_quad = true;
             }
             OP_TYPE_IMAGE
             | OP_TYPE_SAMPLER
@@ -3388,6 +3459,80 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "RayQuery instructions require OpCapability RayQueryKHR and SPV_KHR_ray_query",
+        ));
+    }
+    if has_ray_query_cap != has_ray_query_ext {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpCapability RayQueryKHR and OpExtension \"SPV_KHR_ray_query\" must be declared together",
+        ));
+    }
+    if uses_ray_query && version < 0x0001_0400 {
+        return Err(AlError::parse(
+            "shader::spirv",
+            format!("RayQueryKHR requires SPIR-V >= 1.4 (got 0x{version:08x})"),
+        ));
+    }
+    if uses_ray_query_runtime_op && !has_ray_query_type {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "RayQueryKHR runtime instructions require OpTypeRayQueryKHR",
+        ));
+    }
+    if uses_ray_query_init && !uses_accel_type {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpRayQueryInitializeKHR requires OpTypeAccelerationStructureKHR",
+        ));
+    }
+    let uses_any_sg_instr = uses_sg_elect
+        || uses_sg_vote
+        || uses_sg_arithmetic
+        || uses_sg_ballot
+        || uses_sg_shuffle
+        || uses_sg_quad;
+    if uses_any_sg_instr && version < 0x0001_0300 {
+        return Err(AlError::parse(
+            "shader::spirv",
+            format!(
+                "GroupNonUniform subgroup instructions require SPIR-V >= 1.3 (got 0x{version:08x})"
+            ),
+        ));
+    }
+    if uses_any_sg_instr && !has_group_non_uniform_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "GroupNonUniform subgroup instructions require OpCapability GroupNonUniform",
+        ));
+    }
+    if uses_sg_vote && !has_group_non_uniform_vote_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpGroupNonUniformAll/Any require OpCapability GroupNonUniformVote",
+        ));
+    }
+    if uses_sg_arithmetic && !has_group_non_uniform_arithmetic_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "GroupNonUniform arithmetic/bitwise instructions require OpCapability GroupNonUniformArithmetic",
+        ));
+    }
+    if uses_sg_ballot && !has_group_non_uniform_ballot_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "GroupNonUniform ballot/broadcast-first instructions require OpCapability GroupNonUniformBallot",
+        ));
+    }
+    if uses_sg_shuffle && !has_group_non_uniform_shuffle_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpGroupNonUniformShuffle requires OpCapability GroupNonUniformShuffle",
+        ));
+    }
+    if uses_sg_quad && !has_group_non_uniform_quad_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "GroupNonUniform quad instructions require OpCapability GroupNonUniformQuad",
         ));
     }
     if uses_accel_type
@@ -7793,5 +7938,340 @@ mod tests {
             sw.emit(OP_BRANCH, &[ghost]);
         });
         assert!(validate_spirv(&bad_sel).is_err());
+    }
+
+    fn build_minimal_compute_spv(
+        caps: &[u32],
+        exts: &[&str],
+        declare_rq_type: bool,
+        declare_as_type: bool,
+        emit_body: impl FnOnce(&mut SpirvWriter, u32, u32, u32, u32),
+    ) -> Vec<u32> {
+        let mut sw = SpirvWriter::new();
+        sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+        for &c in caps {
+            sw.emit(OP_CAPABILITY, &[c]);
+        }
+        for ext in exts {
+            sw.emit(OP_EXTENSION, &encode_spirv_string(ext));
+        }
+        sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+        let fn_id = sw.alloc_id();
+        sw.emit(OP_ENTRY_POINT, &{
+            let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+            ops.extend(encode_spirv_string("main"));
+            ops
+        });
+        sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 32, 1, 1]);
+        let void_t = sw.alloc_id();
+        let bool_t = sw.alloc_id();
+        let u32_t = sw.alloc_id();
+        let u32x4_t = sw.alloc_id();
+        let fn_t = sw.alloc_id();
+        let entry_lbl = sw.alloc_id();
+        let scope_subgroup = sw.alloc_id();
+        sw.emit(OP_TYPE_VOID, &[void_t]);
+        sw.emit(OP_TYPE_BOOL, &[bool_t]);
+        sw.emit(OP_TYPE_INT, &[u32_t, 32, 0]);
+        sw.emit(OP_TYPE_VECTOR, &[u32x4_t, u32_t, 4]);
+        sw.emit(OP_CONSTANT, &[u32_t, scope_subgroup, 3]);
+        if declare_rq_type {
+            let rq_t = sw.alloc_id();
+            sw.emit(OP_TYPE_RAY_QUERY_KHR, &[rq_t]);
+        }
+        if declare_as_type {
+            let as_t = sw.alloc_id();
+            sw.emit(OP_TYPE_ACCELERATION_STRUCTURE_KHR, &[as_t]);
+        }
+        sw.emit(OP_TYPE_FUNCTION, &[fn_t, void_t]);
+        sw.emit(OP_FUNCTION, &[void_t, fn_id, 0, fn_t]);
+        sw.emit(OP_LABEL, &[entry_lbl]);
+        emit_body(&mut sw, bool_t, u32_t, u32x4_t, scope_subgroup);
+        sw.emit(OP_RETURN, &[]);
+        sw.emit(OP_FUNCTION_END, &[]);
+        sw.finish_with_header()
+    }
+
+    #[test]
+    fn validate_spirv_enforces_ray_query_capability_extension_and_structure() {
+        let valid_rq = build_minimal_compute_spv(
+            &[CAP_RAY_QUERY_KHR],
+            &["SPV_KHR_ray_query"],
+            true,
+            true,
+            |sw, bool_t, u32_t, _, _| {
+                let rq_var = sw.alloc_id();
+                let accel = sw.alloc_id();
+                let flags = sw.alloc_id();
+                let origin = sw.alloc_id();
+                let tmin = sw.alloc_id();
+                let dir = sw.alloc_id();
+                let tmax = sw.alloc_id();
+                let proceeded = sw.alloc_id();
+                sw.emit(
+                    OP_RAY_QUERY_INITIALIZE_KHR,
+                    &[rq_var, accel, flags, u32_t, origin, tmin, dir, tmax],
+                );
+                sw.emit(OP_RAY_QUERY_PROCEED_KHR, &[bool_t, proceeded, rq_var]);
+            },
+        );
+        let report = validate_spirv(&valid_rq).expect("valid ray-query SPIR-V passes");
+        assert!(report.uses_ray_query);
+
+        // Missing OpCapability RayQueryKHR.
+        let missing_cap = build_minimal_compute_spv(
+            &[],
+            &["SPV_KHR_ray_query"],
+            true,
+            true,
+            |sw, bool_t, _, _, _| {
+                let proceeded = sw.alloc_id();
+                let rq_var = sw.alloc_id();
+                sw.emit(OP_RAY_QUERY_PROCEED_KHR, &[bool_t, proceeded, rq_var]);
+            },
+        );
+        assert!(validate_spirv(&missing_cap).is_err());
+
+        // Missing SPV_KHR_ray_query extension.
+        let missing_ext = build_minimal_compute_spv(
+            &[CAP_RAY_QUERY_KHR],
+            &[],
+            true,
+            true,
+            |sw, bool_t, _, _, _| {
+                let proceeded = sw.alloc_id();
+                let rq_var = sw.alloc_id();
+                sw.emit(OP_RAY_QUERY_PROCEED_KHR, &[bool_t, proceeded, rq_var]);
+            },
+        );
+        assert!(validate_spirv(&missing_ext).is_err());
+
+        // OpCapability RayQueryKHR declared without extension (even with no ops).
+        let cap_without_ext =
+            build_minimal_compute_spv(&[CAP_RAY_QUERY_KHR], &[], false, false, |_, _, _, _, _| {});
+        assert!(validate_spirv(&cap_without_ext).is_err());
+
+        // OpExtension SPV_KHR_ray_query declared without capability.
+        let ext_without_cap = build_minimal_compute_spv(
+            &[],
+            &["SPV_KHR_ray_query"],
+            false,
+            false,
+            |_, _, _, _, _| {},
+        );
+        assert!(validate_spirv(&ext_without_cap).is_err());
+
+        // Missing OpTypeRayQueryKHR for runtime RayQuery op.
+        let missing_rq_type = build_minimal_compute_spv(
+            &[CAP_RAY_QUERY_KHR],
+            &["SPV_KHR_ray_query"],
+            false,
+            true,
+            |sw, bool_t, _, _, _| {
+                let proceeded = sw.alloc_id();
+                let rq_var = sw.alloc_id();
+                sw.emit(OP_RAY_QUERY_PROCEED_KHR, &[bool_t, proceeded, rq_var]);
+            },
+        );
+        assert!(validate_spirv(&missing_rq_type)
+            .unwrap_err()
+            .message()
+            .contains("OpTypeRayQueryKHR"));
+
+        // Missing OpTypeAccelerationStructureKHR for OpRayQueryInitializeKHR.
+        let missing_as_type = build_minimal_compute_spv(
+            &[CAP_RAY_QUERY_KHR],
+            &["SPV_KHR_ray_query"],
+            true,
+            false,
+            |sw, _, u32_t, _, _| {
+                sw.emit(
+                    OP_RAY_QUERY_INITIALIZE_KHR,
+                    &[u32_t, u32_t, u32_t, u32_t, u32_t, u32_t, u32_t, u32_t],
+                );
+            },
+        );
+        assert!(validate_spirv(&missing_as_type)
+            .unwrap_err()
+            .message()
+            .contains("OpTypeAccelerationStructureKHR"));
+
+        // Truncated OpRayQueryInitializeKHR operand count.
+        let bad_init_arity = build_minimal_compute_spv(
+            &[CAP_RAY_QUERY_KHR],
+            &["SPV_KHR_ray_query"],
+            true,
+            true,
+            |sw, _, u32_t, _, _| {
+                sw.emit(OP_RAY_QUERY_INITIALIZE_KHR, &[u32_t, u32_t, u32_t]);
+            },
+        );
+        assert!(validate_spirv(&bad_init_arity).is_err());
+
+        // SPIR-V 1.3 module using RayQueryKHR is rejected cleanly (requires >= 1.4).
+        let mut old_ver = valid_rq.clone();
+        old_ver[1] = 0x0001_0300;
+        assert!(validate_spirv(&old_ver).is_err());
+    }
+
+    #[test]
+    fn validate_spirv_enforces_subgroup_capability_consistency() {
+        // Valid subgroup module containing Ballot + Arithmetic + Quad + Vote + Shuffle.
+        let valid_sg = build_minimal_compute_spv(
+            &[
+                CAP_GROUP_NON_UNIFORM,
+                CAP_GROUP_NON_UNIFORM_VOTE,
+                CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+                CAP_GROUP_NON_UNIFORM_BALLOT,
+                CAP_GROUP_NON_UNIFORM_SHUFFLE,
+                CAP_GROUP_NON_UNIFORM_QUAD,
+            ],
+            &[],
+            false,
+            false,
+            |sw, bool_t, u32_t, u32x4_t, scope| {
+                let b_val = sw.alloc_id();
+                let u_val = sw.alloc_id();
+                let ballot_res = sw.alloc_id();
+                let add_res = sw.alloc_id();
+                let quad_res = sw.alloc_id();
+                let all_res = sw.alloc_id();
+                let shuf_res = sw.alloc_id();
+                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
+                sw.emit(OP_CONSTANT, &[u32_t, u_val, 1]);
+                sw.emit(
+                    OP_GROUP_NON_UNIFORM_BALLOT,
+                    &[u32x4_t, ballot_res, scope, b_val],
+                );
+                sw.emit(
+                    OP_GROUP_NON_UNIFORM_I_ADD,
+                    &[u32_t, add_res, scope, 0, u_val],
+                );
+                sw.emit(
+                    OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                    &[u32_t, quad_res, scope, u_val, u_val],
+                );
+                sw.emit(OP_GROUP_NON_UNIFORM_ALL, &[bool_t, all_res, scope, b_val]);
+                sw.emit(
+                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    &[u32_t, shuf_res, scope, u_val, u_val],
+                );
+            },
+        );
+        let report = validate_spirv(&valid_sg).expect("valid subgroup SPIR-V passes");
+        assert!(report.uses_subgroup_ops);
+
+        // Missing base GroupNonUniform capability.
+        let missing_base = build_minimal_compute_spv(
+            &[CAP_GROUP_NON_UNIFORM_BALLOT],
+            &[],
+            false,
+            false,
+            |sw, bool_t, _, u32x4_t, scope| {
+                let b_val = sw.alloc_id();
+                let res = sw.alloc_id();
+                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
+                sw.emit(OP_GROUP_NON_UNIFORM_BALLOT, &[u32x4_t, res, scope, b_val]);
+            },
+        );
+        assert!(validate_spirv(&missing_base)
+            .unwrap_err()
+            .message()
+            .contains("GroupNonUniform"));
+
+        // Missing GroupNonUniformBallot.
+        let missing_ballot = build_minimal_compute_spv(
+            &[CAP_GROUP_NON_UNIFORM],
+            &[],
+            false,
+            false,
+            |sw, bool_t, _, u32x4_t, scope| {
+                let b_val = sw.alloc_id();
+                let res = sw.alloc_id();
+                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
+                sw.emit(OP_GROUP_NON_UNIFORM_BALLOT, &[u32x4_t, res, scope, b_val]);
+            },
+        );
+        assert!(validate_spirv(&missing_ballot)
+            .unwrap_err()
+            .message()
+            .contains("GroupNonUniformBallot"));
+
+        // Missing GroupNonUniformArithmetic.
+        let missing_arith = build_minimal_compute_spv(
+            &[CAP_GROUP_NON_UNIFORM],
+            &[],
+            false,
+            false,
+            |sw, _, u32_t, _, scope| {
+                let v = sw.alloc_id();
+                let res = sw.alloc_id();
+                sw.emit(OP_CONSTANT, &[u32_t, v, 2]);
+                sw.emit(OP_GROUP_NON_UNIFORM_I_ADD, &[u32_t, res, scope, 0, v]);
+            },
+        );
+        assert!(validate_spirv(&missing_arith)
+            .unwrap_err()
+            .message()
+            .contains("GroupNonUniformArithmetic"));
+
+        // Missing GroupNonUniformQuad.
+        let missing_quad = build_minimal_compute_spv(
+            &[CAP_GROUP_NON_UNIFORM],
+            &[],
+            false,
+            false,
+            |sw, _, u32_t, _, scope| {
+                let v = sw.alloc_id();
+                let res = sw.alloc_id();
+                sw.emit(OP_CONSTANT, &[u32_t, v, 1]);
+                sw.emit(OP_GROUP_NON_UNIFORM_QUAD_SWAP, &[u32_t, res, scope, v, v]);
+            },
+        );
+        assert!(validate_spirv(&missing_quad)
+            .unwrap_err()
+            .message()
+            .contains("GroupNonUniformQuad"));
+
+        // Missing GroupNonUniformVote.
+        let missing_vote = build_minimal_compute_spv(
+            &[CAP_GROUP_NON_UNIFORM],
+            &[],
+            false,
+            false,
+            |sw, bool_t, _, _, scope| {
+                let b_val = sw.alloc_id();
+                let res = sw.alloc_id();
+                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
+                sw.emit(OP_GROUP_NON_UNIFORM_ALL, &[bool_t, res, scope, b_val]);
+            },
+        );
+        assert!(validate_spirv(&missing_vote)
+            .unwrap_err()
+            .message()
+            .contains("GroupNonUniformVote"));
+
+        // Missing GroupNonUniformShuffle.
+        let missing_shuffle = build_minimal_compute_spv(
+            &[CAP_GROUP_NON_UNIFORM],
+            &[],
+            false,
+            false,
+            |sw, _, u32_t, _, scope| {
+                let v = sw.alloc_id();
+                let res = sw.alloc_id();
+                sw.emit(OP_CONSTANT, &[u32_t, v, 0]);
+                sw.emit(OP_GROUP_NON_UNIFORM_SHUFFLE, &[u32_t, res, scope, v, v]);
+            },
+        );
+        assert!(validate_spirv(&missing_shuffle)
+            .unwrap_err()
+            .message()
+            .contains("GroupNonUniformShuffle"));
+
+        // SPIR-V 1.2 module using GroupNonUniform ops is rejected cleanly (requires >= 1.3).
+        let mut old_sg_ver = valid_sg.clone();
+        old_sg_ver[1] = 0x0001_0200;
+        assert!(validate_spirv(&old_sg_ver).is_err());
     }
 }

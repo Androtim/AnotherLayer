@@ -1,0 +1,51 @@
+{
+  "entry": 228,
+  "date": "2026-12-19",
+  "milestone": "M14/M15",
+  "branch": "entry228-m14-m15-pso-prewarm-multivendor-guard",
+  "title": "Pre-Launch Async PSO Warm-Up Queue & Multi-Vendor Vulkan 1.4 Capability/Pool Hardening",
+  "summary": "Added a pure-std bounded multi-threaded PsoPrewarmQueue wired into al-rhi and PsoCache for zero-stutter pre-launch warm-up, hardened DeviceCapabilityProfile and AdaptivePipelinePlan with a signal-driven ray-query safety guard across NVIDIA Wave32, AMD RDNA2/3/4 Wave32/64, Intel Arc Battlemage Wave16..32, and Mesa llvmpipe profiles, introduced AdaptiveDescriptorPoolManager for automatic chunk growth and VK_ERROR_OUT_OF_POOL_MEMORY/VK_ERROR_FRAGMENTED_POOL recovery with fence-gated reclamation, and extended al-shader validate_spirv with defensive RayQueryKHR and GroupNonUniform subgroup capability consistency checks.",
+  "changes": [
+    {
+      "area": "crates/al-rhi/src/pso_prewarm.rs",
+      "description": "Added default_prewarm_worker_count (min(4, available_parallelism)), PsoPrewarmQueueConfig, PsoPrewarmEnqueueStatus, PsoPrewarmEnqueueOutcome, PsoPrewarmQueueTelemetry, PsoPrewarmReport, and bounded pure-std PsoPrewarmQueue with queued/in-flight deduplication, persistent cache-hit tracking, catch_unwind panic safety, graceful cancel and drain_with_timeout, and elapsed_us/p99_compile_us telemetry."
+    },
+    {
+      "area": "crates/al-rhi/src/pso_cache.rs",
+      "description": "Added PsoCache::contains, PsoCache::get_cloned, and PsoCache::insert_prewarmed for warm-cache promotion, plus VK_ERROR_OUT_OF_POOL_MEMORY, VK_ERROR_FRAGMENTED_POOL, is_pool_exhaustion_vk_result, DescriptorPoolManagerConfig, DescriptorPoolError, DescriptorPoolChunk, DescriptorPoolManagerStats, and AdaptiveDescriptorPoolManager with bounded high-water caps and fence-gated pool resets."
+    },
+    {
+      "area": "crates/al-rhi/src/device_tuner.rs",
+      "description": "Added acceleration_structure_supported and buffer_device_address_supported signals to DeviceCapabilitySignals and DeviceCapabilityProfile, plus is_subgroup_size_aligned, preferred_subgroup_size_raw, can_use_hardware_ray_query, and can_use_hardware_ray_query_for_subgroup. Wired AdaptivePipelinePlan rt_execution_mode and safety flags strictly from live device signals."
+    },
+    {
+      "area": "crates/al-rhi/src/lib.rs",
+      "description": "Re-exported new pso_cache descriptor pool manager types and pso_prewarm queue/manifest APIs from al-rhi."
+    },
+    {
+      "area": "crates/al-shader/src/spirv.rs",
+      "description": "Extended validate_spirv with RayQueryKHR capability/extension pairing, SPIR-V version checks (>=1.4 for ray-query, >=1.3 for GroupNonUniform), OpTypeRayQueryKHR/OpTypeAccelerationStructureKHR presence checks, operand arity checks for OpRayQueryInitializeKHR and OpRayQueryProceedKHR, and exact GroupNonUniform base and sub-capability consistency checks (Vote, Arithmetic, Ballot, Shuffle, Quad)."
+    }
+  ],
+  "verification": {
+    "windows_toolchain": "+1.98.1-x86_64-pc-windows-gnu",
+    "windows_al_rhi_lib": "241 passed; 0 failed",
+    "windows_al_shader_lib": "188 passed; 0 failed",
+    "wsl_al_rhi_lib": "276 passed; 0 failed",
+    "wsl_al_shader_lib": "188 passed; 0 failed",
+    "fmt_check": "pass (Windows and WSL)",
+    "clippy_check": "pass -D warnings (Windows and WSL)",
+    "cpu_only": true,
+    "external_crates_added": 0
+  },
+  "new_tests": [
+    "al-rhi::pso_prewarm::tests::bounded_prewarm_queue_deduplicates_tracks_cache_hits_and_enforces_capacity",
+    "al-rhi::pso_prewarm::tests::bounded_prewarm_queue_catches_errors_and_panics_and_cancels_on_timeout",
+    "al-rhi::pso_prewarm::tests::bounded_prewarm_queue_achieves_100_percent_warm_pso_cache_hit_rate",
+    "al-rhi::pso_cache::tests::pso_cache_insert_prewarmed_delivers_100_percent_warm_hits",
+    "al-rhi::pso_cache::tests::adaptive_descriptor_pool_recovers_from_pool_exhaustion_and_reclaims_on_fence",
+    "al-rhi::device_tuner::tests::ray_query_guard_handles_multi_vendor_vulkan_14_profiles_and_edge_cases",
+    "al-shader::spirv::tests::validate_spirv_enforces_ray_query_capability_extension_and_structure",
+    "al-shader::spirv::tests::validate_spirv_enforces_subgroup_capability_consistency"
+  ]
+}

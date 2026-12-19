@@ -185,10 +185,19 @@ pub use pm4::{
     SH_REG_USER_DATA_BASE, SH_REG_VERTEX_BUFFER_BASE,
 };
 pub use pso_cache::{
-    build_m5_pso_matrix_scene, execute_m5_pso_blend_matrix, reference_m5_pso_matrix_rgba8,
-    BlendMode, DescriptorPoolRing, DescriptorPoolRingStats, DescriptorPoolSlot,
-    M5PsoMatrixRunResult, PsoCache, PsoCacheStats, PsoKey, PsoMatrixDraw, DEFAULT_FRAMES_IN_FLIGHT,
-    M5_PSO_MATRIX_FRAMES,
+    build_m5_pso_matrix_scene, execute_m5_pso_blend_matrix, is_pool_exhaustion_vk_result,
+    reference_m5_pso_matrix_rgba8, AdaptiveDescriptorPoolManager, BlendMode, DescriptorPoolChunk,
+    DescriptorPoolError, DescriptorPoolManagerConfig, DescriptorPoolManagerStats,
+    DescriptorPoolRing, DescriptorPoolRingStats, DescriptorPoolSlot, M5PsoMatrixRunResult,
+    PsoCache, PsoCacheStats, PsoKey, PsoMatrixDraw, DEFAULT_FRAMES_IN_FLIGHT, M5_PSO_MATRIX_FRAMES,
+    VK_ERROR_FRAGMENTED_POOL, VK_ERROR_OUT_OF_POOL_MEMORY,
+};
+pub use pso_prewarm::{
+    default_prewarm_worker_count, detect_hardware_parallelism, PipelineKey, PrewarmConfig,
+    PrewarmPriority, PrewarmStats, PrewarmSubmitOutcome, PrewarmSubmitStatus, PsoCompiler,
+    PsoPrewarmEnqueueOutcome, PsoPrewarmEnqueueStatus, PsoPrewarmQueue, PsoPrewarmQueueConfig,
+    PsoPrewarmQueueTelemetry, PsoPrewarmReport, PsoPrewarmer, WarmupManifest, WarmupManifestEntry,
+    PREWARM_MANIFEST_MAGIC, PREWARM_MANIFEST_VERSION,
 };
 pub use render_graph::{
     build_m5_render_graph_scene_mesh, build_m6_animated_scene_mesh, execute_m5_render_graph,
