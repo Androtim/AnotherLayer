@@ -133,6 +133,13 @@ pub const IID_ID3D11_DEVICE5: Guid = Guid::new(
     0x45df,
     [0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0],
 );
+/// `ID3DUserDefinedAnnotation` (`b2daad8b-03d4-4dbf-95eb-32ab4b63d0ab`, `d3d11_1.h`).
+pub const IID_ID3D_USER_DEFINED_ANNOTATION: Guid = Guid::new(
+    0xb2da_ad8b,
+    0x03d4,
+    0x4dbf,
+    [0x95, 0xeb, 0x32, 0xab, 0x4b, 0x63, 0xd0, 0xab],
+);
 pub const IID_ID3D11_DEVICE_CONTEXT1: Guid = Guid::new(
     0xbb2c_6faa,
     0xb5fb,
@@ -1548,6 +1555,7 @@ enum D3d11Payload {
     Device(Arc<D3d11DeviceState>),
     DxgiDevice(Arc<D3d11DeviceState>),
     DeviceContext(Arc<D3d11DeviceState>),
+    UserDefinedAnnotation(Arc<D3d11DeviceState>),
     Buffer {
         state: Arc<D3d11DeviceState>,
         id: u64,
@@ -1617,7 +1625,10 @@ enum D3d11Payload {
 impl D3d11Payload {
     fn state(&self) -> &Arc<D3d11DeviceState> {
         match self {
-            Self::Device(s) | Self::DxgiDevice(s) | Self::DeviceContext(s) => s,
+            Self::Device(s)
+            | Self::DxgiDevice(s)
+            | Self::DeviceContext(s)
+            | Self::UserDefinedAnnotation(s) => s,
             Self::Buffer { state, .. }
             | Self::Texture2D { state, .. }
             | Self::DxgiSurface { state, .. }
@@ -1639,7 +1650,10 @@ impl D3d11Payload {
 
     fn object_id(&self) -> u64 {
         match self {
-            Self::Device(_) | Self::DxgiDevice(_) | Self::DeviceContext(_) => 0,
+            Self::Device(_)
+            | Self::DxgiDevice(_)
+            | Self::DeviceContext(_)
+            | Self::UserDefinedAnnotation(_) => 0,
             Self::Buffer { id, .. }
             | Self::Texture2D { id, .. }
             | Self::DxgiSurface { id, .. }
@@ -1731,6 +1745,7 @@ fn supports_iid(payload: &D3d11Payload, iid: &Guid) -> bool {
                 || *iid == IID_ID3D11_DEVICE_CONTEXT
                 || *iid == IID_ID3D11_DEVICE_CONTEXT1
         }
+        D3d11Payload::UserDefinedAnnotation(_) => *iid == IID_ID3D_USER_DEFINED_ANNOTATION,
         D3d11Payload::Buffer { .. } => {
             *iid == IID_ID3D11_DEVICE_CHILD
                 || *iid == IID_ID3D11_RESOURCE
@@ -1838,6 +1853,25 @@ unsafe fn qi_impl(this: *mut D3d11ComObject, riid: *const Guid, ppv: *mut *mut c
                 || iid == IID_IDXGI_DEVICE4
             {
                 Some(D3d11Payload::DxgiDevice(Arc::clone(s)))
+            } else if iid == IID_ID3D_USER_DEFINED_ANNOTATION {
+                Some(D3d11Payload::UserDefinedAnnotation(Arc::clone(s)))
+            } else {
+                None
+            }
+        }
+        D3d11Payload::DeviceContext(s) => {
+            if iid == IID_ID3D_USER_DEFINED_ANNOTATION {
+                Some(D3d11Payload::UserDefinedAnnotation(Arc::clone(s)))
+            } else {
+                None
+            }
+        }
+        D3d11Payload::UserDefinedAnnotation(s) => {
+            if iid == IID_ID3D11_DEVICE_CHILD
+                || iid == IID_ID3D11_DEVICE_CONTEXT
+                || iid == IID_ID3D11_DEVICE_CONTEXT1
+            {
+                Some(D3d11Payload::DeviceContext(Arc::clone(s)))
             } else {
                 None
             }
@@ -3070,7 +3104,14 @@ unsafe fn compile_stage_shader(
     let compiled = state
         .bridge
         .compile_d3d11_shader(bytes, &format!("d3d11_{tag}_{id}"))
-        .map_err(|_| E_INVALIDARG)?;
+        .map_err(|err| {
+            if std::env::var_os("AL_TRACE_D3D11").is_some() {
+                eprintln!(
+                    "[d3d11] compile_d3d11_shader failed tag={tag} id={id} len={bytecode_len}: {err}"
+                );
+            }
+            E_INVALIDARG
+        })?;
     let offset = if shift_ps { PS_SPIRV_BINDING_OFFSET } else { 0 };
     let shifted_ps_words = if shift_ps {
         let mut words = compiled.spirv.words.clone();
@@ -5800,11 +5841,38 @@ static VTBL_QUERY: VTable<9> = VTable([
     q_desc as *const () as *const c_void,
 ]);
 
+unsafe fn uda_begin_event_impl(_t: *mut D3d11ComObject, _name: *const u16) -> i32 {
+    0
+}
+unsafe fn uda_end_event_impl(_t: *mut D3d11ComObject) -> i32 {
+    0
+}
+unsafe fn uda_set_marker_impl(_t: *mut D3d11ComObject, _name: *const u16) {}
+unsafe fn uda_get_status_impl(_t: *mut D3d11ComObject) -> i32 {
+    0
+}
+
+d11p_abi_fn!(uda_begin_event(t: *mut D3d11ComObject, n: *const u16) -> i32 => uda_begin_event_impl);
+d11p_abi_fn!(uda_end_event(t: *mut D3d11ComObject) -> i32 => uda_end_event_impl);
+d11p_abi_fn!(uda_set_marker(t: *mut D3d11ComObject, n: *const u16) => uda_set_marker_impl);
+d11p_abi_fn!(uda_get_status(t: *mut D3d11ComObject) -> i32 => uda_get_status_impl);
+
+static VTBL_USER_DEFINED_ANNOTATION: VTable<7> = VTable([
+    qi(),
+    ar(),
+    rl(),
+    uda_begin_event as *const () as *const c_void,
+    uda_end_event as *const () as *const c_void,
+    uda_set_marker as *const () as *const c_void,
+    uda_get_status as *const () as *const c_void,
+]);
+
 fn vtable_for(payload: &D3d11Payload) -> *const *const c_void {
     match payload {
         D3d11Payload::Device(_) => VTBL_DEVICE1.0.as_ptr(),
         D3d11Payload::DxgiDevice(_) => VTBL_DXGI_DEVICE3.0.as_ptr(),
         D3d11Payload::DeviceContext(_) => VTBL_DEVICE_CONTEXT1.0.as_ptr(),
+        D3d11Payload::UserDefinedAnnotation(_) => VTBL_USER_DEFINED_ANNOTATION.0.as_ptr(),
         D3d11Payload::Buffer { .. } => VTBL_BUFFER.0.as_ptr(),
         D3d11Payload::Texture2D { .. } => VTBL_TEXTURE2D.0.as_ptr(),
         D3d11Payload::DxgiSurface { .. } => VTBL_DXGI_SURFACE.0.as_ptr(),

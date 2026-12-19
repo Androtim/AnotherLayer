@@ -2165,6 +2165,8 @@ struct SwapChainEntry {
     present_count: u64,
     waitable_event: Option<u64>,
     color_space: u32,
+    bg_color: [f32; 4],
+    matrix_transform: [f32; 6],
     d3d11_device: Option<Weak<crate::d3d11_com::D3d11DeviceState>>,
 }
 
@@ -2547,6 +2549,104 @@ impl D3D12ComBridge {
         if let Some(exec) = vk_guard.as_mut() {
             exec.0.destroy_resource(res_id);
         }
+    }
+
+    /// Returns `true` when `ptr` points to a live `IDXGISwapChain3` allocated by this module.
+    #[allow(dead_code)]
+    pub(crate) unsafe fn is_guest_swapchain_ptr(ptr: *mut c_void) -> bool {
+        let Some(obj) = valid_obj(ptr.cast::<GuestComObject>()) else {
+            return false;
+        };
+        obj.kind == ComObjectKind::DxgiSwapChain3
+    }
+
+    /// Binds a composition swapchain to an `HWND` (called by `dcomp_com::Commit`).
+    pub(crate) unsafe fn bind_swapchain_hwnd(ptr: *mut c_void, hwnd: u64) -> bool {
+        let Some(obj) = valid_obj(ptr.cast::<GuestComObject>()) else {
+            return false;
+        };
+        if obj.kind != ComObjectKind::DxgiSwapChain3 {
+            return false;
+        }
+        let sc_id = obj.id;
+        let (old_hwnd, is_managed, width, height, count) = {
+            let mut st = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(sc) = st.swapchains.get_mut(&sc_id) else {
+                return false;
+            };
+            let prev = sc.hwnd;
+            sc.hwnd = hwnd;
+            (
+                prev,
+                sc.is_managed_os_window,
+                sc.width,
+                sc.height,
+                sc.buffer_count,
+            )
+        };
+        if !is_managed && hwnd != 0 && old_hwnd != hwnd {
+            let (eff_w, eff_h) = query_external_hwnd_client_extent(hwnd)
+                .filter(|&(cw, ch)| cw > 0 && ch > 0)
+                .unwrap_or((width.max(64), height.max(64)));
+            let live_metrics = {
+                let mut vk_guard = obj
+                    .bridge
+                    .vk_exec
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(exec) = vk_guard.as_mut() {
+                    exec.0.destroy_swapchain(sc_id);
+                    exec.0
+                        .create_swapchain(
+                            sc_id,
+                            &LiveSwapchainConfig {
+                                target: SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd),
+                                width: eff_w,
+                                height: eff_h,
+                                buffer_count: count,
+                                preferred_present_mode: PresentMode::Mailbox,
+                            },
+                        )
+                        .ok()
+                } else {
+                    None
+                }
+            };
+            if let Some(m) = live_metrics {
+                let mut st = obj
+                    .bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let bb_ids = if let Some(sc) = st.swapchains.get_mut(&sc_id) {
+                    if m.width > 0 && m.height > 0 {
+                        sc.width = m.width;
+                        sc.height = m.height;
+                        sc.backbuffer_resource_ids.clone()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                for rid in bb_ids {
+                    if let Some(res) = st.resources.get_mut(&rid) {
+                        res.desc.width = u64::from(m.width);
+                        res.desc.height = m.height;
+                    }
+                }
+                drop(st);
+                *obj.bridge
+                    .last_swapchain_metrics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
+            }
+        }
+        true
     }
 
     /// Creates a real `IDXGISwapChain3` owned by a pure-Rust D3D11 device so
@@ -8906,6 +9006,8 @@ unsafe fn create_swapchain_common(
             present_count: 0,
             waitable_event: None,
             color_space: 0,
+            bg_color: [0.0, 0.0, 0.0, 1.0],
+            matrix_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             d3d11_device,
         },
     );
@@ -9084,6 +9186,45 @@ unsafe fn dxgi_factory_create_swapchain_for_core_window_impl(
     )
 }
 
+unsafe fn dxgi_factory_create_swapchain_for_composition_impl(
+    this: *mut GuestComObject,
+    p_device: *mut GuestComObject,
+    p_desc: *const DxgiSwapChainDesc1,
+    _p_output: *mut c_void,
+    pp_swapchain: *mut *mut GuestComObject,
+) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if p_desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let desc = ptr::read_unaligned(p_desc);
+    let d3d11_device = crate::d3d11_com::weak_state_from_com_ptr(p_device.cast());
+    let hr = create_swapchain_common(
+        obj,
+        DxgiSwapChainCreateSpec {
+            hwnd: 0,
+            width: desc.width,
+            height: desc.height,
+            format: desc.format,
+            buffer_count: desc.buffer_count,
+            fullscreen: false,
+            flags: desc.flags,
+            d3d11_device,
+        },
+        pp_swapchain,
+    );
+    if hr == S_OK {
+        obj.bridge.recorder.record_hle_call(
+            "dxgi.dll",
+            "IDXGIFactory2::CreateSwapChainForComposition",
+            HleCallDisposition::Handled,
+        );
+    }
+    hr
+}
+
 unsafe fn dxgi_factory_make_window_association_impl(
     this: *mut GuestComObject,
     hwnd: u64,
@@ -9182,6 +9323,7 @@ com_fn!(dxgi_factory_enum_warp_adapter(this: *mut GuestComObject, riid: *const G
 com_fn!(dxgi_factory_create_swapchain(this: *mut GuestComObject, dev: *mut GuestComObject, desc: *const DxgiSwapChainDesc, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_impl);
 com_fn!(dxgi_factory_create_swapchain_for_hwnd(this: *mut GuestComObject, dev: *mut GuestComObject, hwnd: u64, desc: *const DxgiSwapChainDesc1, fs: *const c_void, out: *mut c_void, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_for_hwnd_impl);
 com_fn!(dxgi_factory_create_swapchain_for_core_window(this: *mut GuestComObject, dev: *mut GuestComObject, win: *mut c_void, desc: *const DxgiSwapChainDesc1, out: *mut c_void, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_for_core_window_impl);
+com_fn!(dxgi_factory_create_swapchain_for_composition(this: *mut GuestComObject, dev: *mut GuestComObject, desc: *const DxgiSwapChainDesc1, out: *mut c_void, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_for_composition_impl);
 com_fn!(dxgi_factory5_check_feature_support(this: *mut GuestComObject, feat: u32, p: *mut c_void, sz: u32) -> i32 => dxgi_factory5_check_feature_support_impl);
 com_fn!(dxgi_factory6_enum_adapter_by_gpu_pref(this: *mut GuestComObject, idx: u32, pref: u32, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory6_enum_adapter_by_gpu_preference_impl);
 
@@ -10319,6 +10461,94 @@ unsafe fn dxgi_swapchain_get_hwnd_impl(this: *mut GuestComObject, p_hwnd: *mut u
     S_OK
 }
 
+unsafe fn dxgi_swapchain_set_bg_color_impl(
+    this: *mut GuestComObject,
+    p_color: *const [f32; 4],
+) -> i32 {
+    if p_color.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let color = ptr::read_unaligned(p_color);
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(sc) = st.swapchains.get_mut(&obj.id) {
+        sc.bg_color = color;
+    }
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_get_bg_color_impl(
+    this: *mut GuestComObject,
+    p_color: *mut [f32; 4],
+) -> i32 {
+    if p_color.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let color = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .swapchains
+        .get(&obj.id)
+        .map_or([0.0, 0.0, 0.0, 1.0], |s| s.bg_color);
+    ptr::write_unaligned(p_color, color);
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_set_matrix_transform_impl(
+    this: *mut GuestComObject,
+    p_matrix: *const [f32; 6],
+) -> i32 {
+    if p_matrix.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let matrix = ptr::read_unaligned(p_matrix);
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(sc) = st.swapchains.get_mut(&obj.id) {
+        sc.matrix_transform = matrix;
+    }
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_get_matrix_transform_impl(
+    this: *mut GuestComObject,
+    p_matrix: *mut [f32; 6],
+) -> i32 {
+    if p_matrix.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let matrix = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .swapchains
+        .get(&obj.id)
+        .map_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], |s| s.matrix_transform);
+    ptr::write_unaligned(p_matrix, matrix);
+    S_OK
+}
+
 #[cfg(windows)]
 fn duplicate_current_process_handle(raw: u64) -> *mut c_void {
     if raw == 0 {
@@ -10676,6 +10906,10 @@ com_fn!(dxgi_sc_set_fullscreen_state(this: *mut GuestComObject, fs: i32, tgt: *m
 com_fn!(dxgi_sc_get_fullscreen_state(this: *mut GuestComObject, p_fs: *mut i32, pp_tgt: *mut *mut GuestComObject) -> i32 => dxgi_swapchain_get_fullscreen_state_impl);
 com_fn!(dxgi_sc_get_fullscreen_desc(this: *mut GuestComObject, p: *mut DxgiSwapChainFullscreenDesc) -> i32 => dxgi_swapchain_get_fullscreen_desc_impl);
 com_fn!(dxgi_sc_get_hwnd(this: *mut GuestComObject, p: *mut u64) -> i32 => dxgi_swapchain_get_hwnd_impl);
+com_fn!(dxgi_sc_set_bg_color(this: *mut GuestComObject, p: *const [f32; 4]) -> i32 => dxgi_swapchain_set_bg_color_impl);
+com_fn!(dxgi_sc_get_bg_color(this: *mut GuestComObject, p: *mut [f32; 4]) -> i32 => dxgi_swapchain_get_bg_color_impl);
+com_fn!(dxgi_sc_set_matrix(this: *mut GuestComObject, p: *const [f32; 6]) -> i32 => dxgi_swapchain_set_matrix_transform_impl);
+com_fn!(dxgi_sc_get_matrix(this: *mut GuestComObject, p: *mut [f32; 6]) -> i32 => dxgi_swapchain_get_matrix_transform_impl);
 com_fn!(dxgi_sc_resize_buffers(this: *mut GuestComObject, cnt: u32, w: u32, h: u32, fmt: u32, fl: u32) -> i32 => dxgi_swapchain_resize_buffers_impl);
 com_fn!(dxgi_sc_get_bb_index(this: *mut GuestComObject) -> u32 => dxgi_swapchain_get_current_backbuffer_index_impl);
 com_fn!(dxgi_sc_get_last_present(this: *mut GuestComObject, p: *mut u32) -> i32 => dxgi_swapchain_get_last_present_count_impl);
@@ -18930,10 +19164,10 @@ static VTBL_DXGI_FACTORY4: ComVTable<32> = ComVTable([
     s_hr(), // 21: RegisterOcclusionStatusWindow
     s_hr(), // 22: RegisterOcclusionStatusEvent
     s_vd(), // 23: UnregisterOcclusionStatus
-    s_ni(), // 24: CreateSwapChainForComposition
-    s_hr(), // 25: GetCreationFlags
-    dxgi_factory_enum_adapter_by_luid as *const () as *const c_void, // 26: EnumAdapterByLuid
-    dxgi_factory_enum_warp_adapter as *const () as *const c_void, // 27: EnumWarpAdapter
+    dxgi_factory_create_swapchain_for_composition as *const () as *const c_void, // 24: CreateSwapChainForComposition
+    s_hr(),                                                            // 25: GetCreationFlags
+    dxgi_factory_enum_adapter_by_luid as *const () as *const c_void,   // 26: EnumAdapterByLuid
+    dxgi_factory_enum_warp_adapter as *const () as *const c_void,      // 27: EnumWarpAdapter
     dxgi_factory5_check_feature_support as *const () as *const c_void, // 28: IDXGIFactory5::CheckFeatureSupport
     dxgi_factory6_enum_adapter_by_gpu_pref as *const () as *const c_void, // 29: IDXGIFactory6::EnumAdapterByGpuPreference
     s_hr(), // 30: IDXGIFactory7::RegisterAdaptersChangedEvent
@@ -19020,8 +19254,8 @@ static VTBL_DXGI_SWAPCHAIN3: ComVTable<41> = ComVTable([
     dxgi_sc_present1 as *const () as *const c_void,              // 22: Present1
     s_hr(),                                                      // 23: IsTemporaryMonoSupported
     s_hr(),                                                      // 24: GetRestrictToOutput
-    s_hr(),                                                      // 25: SetBackgroundColor
-    s_hr(),                                                      // 26: GetBackgroundColor
+    dxgi_sc_set_bg_color as *const () as *const c_void,          // 25: SetBackgroundColor
+    dxgi_sc_get_bg_color as *const () as *const c_void,          // 26: GetBackgroundColor
     s_hr(),                                                      // 27: SetRotation
     s_hr(),                                                      // 28: GetRotation
     s_hr(),                                                      // 29: SetSourceSize
@@ -19029,8 +19263,8 @@ static VTBL_DXGI_SWAPCHAIN3: ComVTable<41> = ComVTable([
     s_hr(),                                                      // 31: SetMaximumFrameLatency
     s_hr(),                                                      // 32: GetMaximumFrameLatency
     dxgi_sc_get_waitable_object as *const () as *const c_void, // 33: GetFrameLatencyWaitableObject
-    s_hr(),                                                    // 34: SetMatrixTransform
-    s_hr(),                                                    // 35: GetMatrixTransform
+    dxgi_sc_set_matrix as *const () as *const c_void,          // 34: SetMatrixTransform
+    dxgi_sc_get_matrix as *const () as *const c_void,          // 35: GetMatrixTransform
     dxgi_sc_get_bb_index as *const () as *const c_void,        // 36: GetCurrentBackBufferIndex
     dxgi_sc_check_color_space as *const () as *const c_void,   // 37: CheckColorSpaceSupport
     dxgi_sc_set_color_space1 as *const () as *const c_void,    // 38: SetColorSpace1

@@ -15,13 +15,18 @@ use al_hle::d3d11_com::{
     D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
     D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, IID_ID3D11_DEVICE1,
+    IID_ID3D_USER_DEFINED_ANNOTATION,
 };
 use al_hle::d3d11on12_d2d::{
     IID_ID3D11_TEXTURE2D, IID_IDXGI_DEVICE, IID_IDXGI_DEVICE1, IID_IDXGI_DEVICE2, IID_IDXGI_DEVICE3,
 };
 use al_hle::d3d12_com::{
     D3D12ComBridge, DxgiAdapterDesc1, DxgiModeDesc, DxgiSampleDesc, DxgiSwapChainDesc,
-    GuestComObject, Guid, DXGI_FORMAT_R8G8B8A8_UNORM, IID_IDXGI_ADAPTER1, S_OK,
+    DxgiSwapChainDesc1, GuestComObject, Guid, DXGI_FORMAT_R8G8B8A8_UNORM, IID_IDXGI_ADAPTER1, S_OK,
+};
+use al_hle::dcomp_com::{
+    hle_dcomposition_create_device2, DcompFrameStatistics, IID_IDCOMPOSITION_DESKTOP_DEVICE,
+    IID_IDCOMPOSITION_DEVICE3,
 };
 use al_rhi::{GraphicsDevice, VulkanDevice};
 use al_shader::{compile_hlsl_to_dxbc, HlslCompileOptions};
@@ -862,5 +867,325 @@ fn d3d11_lavapipe_swapchain_get_buffer_and_buffer_map_update_roundtrip() {
         }
         let rel_sc: abi::Rel12 = vslot12(sc, 2);
         rel_sc(sc);
+    }
+}
+
+#[test]
+fn d3d11_lavapipe_dcomp_composition_swapchain_and_annotation() {
+    let bridge = new_live_bridge("entry281-dcomp-d3d11-e2e");
+    let factory = bridge.create_dxgi_factory4();
+    assert!(!factory.is_null());
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn raw_slot<T: Copy>(obj: *mut c_void, idx: usize) -> T {
+        let vtbl = *(obj as *const *const *const c_void);
+        let p = *vtbl.add(idx);
+        std::mem::transmute_copy(&p)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn raw_slot<T: Copy>(obj: *mut c_void, idx: usize) -> T {
+        let vtbl = *(obj as *const *const *const c_void);
+        let p = *vtbl.add(idx);
+        std::mem::transmute_copy(&p)
+    }
+
+    unsafe {
+        let enum_adapters: abi::EnumAdapters = vslot12(factory, 7);
+        let mut adapter: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(enum_adapters(factory, 0, &mut adapter), S_OK);
+        assert!(!adapter.is_null());
+
+        let fls = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut fl_out = 0u32;
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut ctx_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            hle_d3d11_create_device(
+                adapter.cast(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                ptr::null_mut(),
+                0,
+                fls.as_ptr(),
+                fls.len() as u32,
+                7,
+                &mut dev_raw,
+                &mut fl_out,
+                &mut ctx_raw,
+            ),
+            S_OK
+        );
+        assert!(!dev_raw.is_null() && !ctx_raw.is_null());
+        let dev = dev_raw.cast::<D3d11ComObject>();
+        let ctx = ctx_raw.cast::<D3d11ComObject>();
+
+        // Verify ID3DUserDefinedAnnotation (b2daad8b-03d4-4dbf-95eb-32ab4b63d0ab) on both Device and Context
+        let dev_qi: abi::Qi = vslot(dev, 0);
+        let mut uda_from_dev: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            dev_qi(dev, &IID_ID3D_USER_DEFINED_ANNOTATION, &mut uda_from_dev),
+            S_OK
+        );
+        assert!(!uda_from_dev.is_null());
+        let ctx_qi: abi::Qi = vslot(ctx, 0);
+        let mut uda_from_ctx: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            ctx_qi(ctx, &IID_ID3D_USER_DEFINED_ANNOTATION, &mut uda_from_ctx),
+            S_OK
+        );
+        assert!(!uda_from_ctx.is_null());
+        #[cfg(target_arch = "x86_64")]
+        {
+            let begin_ev: unsafe extern "win64" fn(*mut c_void, *const u16) -> i32 =
+                raw_slot(uda_from_ctx, 3);
+            let end_ev: unsafe extern "win64" fn(*mut c_void) -> i32 = raw_slot(uda_from_ctx, 4);
+            let set_marker: unsafe extern "win64" fn(*mut c_void, *const u16) =
+                raw_slot(uda_from_ctx, 5);
+            let get_status: unsafe extern "win64" fn(*mut c_void) -> i32 =
+                raw_slot(uda_from_ctx, 6);
+            let label: Vec<u16> = "gpui\0".encode_utf16().collect();
+            assert_eq!(begin_ev(uda_from_ctx, label.as_ptr()), 0);
+            set_marker(uda_from_ctx, label.as_ptr());
+            assert_eq!(end_ev(uda_from_ctx), 0);
+            assert_eq!(get_status(uda_from_ctx), 0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let get_status: unsafe extern "C" fn(*mut c_void) -> i32 = raw_slot(uda_from_ctx, 6);
+            assert_eq!(get_status(uda_from_ctx), 0);
+        }
+
+        // Create composition swapchain via IDXGIFactory2::CreateSwapChainForComposition (slot 24)
+        let sc_desc = DxgiSwapChainDesc1 {
+            width: 64,
+            height: 64,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            buffer_usage: 0x20,
+            buffer_count: 2,
+            scaling: 0,
+            swap_effect: 4,
+            alpha_mode: 0,
+            flags: 0,
+        };
+        let mut sc: *mut GuestComObject = ptr::null_mut();
+        #[cfg(target_arch = "x86_64")]
+        let create_comp: unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *mut c_void,
+            *const DxgiSwapChainDesc1,
+            *mut c_void,
+            *mut *mut GuestComObject,
+        ) -> i32 = vslot12(factory, 24);
+        #[cfg(not(target_arch = "x86_64"))]
+        let create_comp: unsafe extern "C" fn(
+            *mut GuestComObject,
+            *mut c_void,
+            *const DxgiSwapChainDesc1,
+            *mut c_void,
+            *mut *mut GuestComObject,
+        ) -> i32 = vslot12(factory, 24);
+        assert_eq!(
+            create_comp(factory, dev.cast(), &sc_desc, ptr::null_mut(), &mut sc),
+            S_OK
+        );
+        assert!(!sc.is_null());
+
+        // Initially unbound (hwnd == 0)
+        #[cfg(target_arch = "x86_64")]
+        let get_hwnd: unsafe extern "win64" fn(*mut GuestComObject, *mut u64) -> i32 =
+            vslot12(sc, 20);
+        #[cfg(not(target_arch = "x86_64"))]
+        let get_hwnd: unsafe extern "C" fn(*mut GuestComObject, *mut u64) -> i32 = vslot12(sc, 20);
+        let mut bound_hwnd = u64::MAX;
+        assert_eq!(get_hwnd(sc, &mut bound_hwnd), S_OK);
+        assert_eq!(bound_hwnd, 0);
+
+        // SetBackgroundColor / GetBackgroundColor and SetMatrixTransform / GetMatrixTransform
+        let bg_in = [0.25f32, 0.5, 0.75, 1.0];
+        let mut bg_out = [0.0f32; 4];
+        let mat_in = [2.0f32, 0.0, 0.0, 2.0, 4.0, 8.0];
+        let mut mat_out = [0.0f32; 6];
+        #[cfg(target_arch = "x86_64")]
+        {
+            let set_bg: unsafe extern "win64" fn(*mut GuestComObject, *const [f32; 4]) -> i32 =
+                vslot12(sc, 25);
+            let get_bg: unsafe extern "win64" fn(*mut GuestComObject, *mut [f32; 4]) -> i32 =
+                vslot12(sc, 26);
+            let set_mat: unsafe extern "win64" fn(*mut GuestComObject, *const [f32; 6]) -> i32 =
+                vslot12(sc, 34);
+            let get_mat: unsafe extern "win64" fn(*mut GuestComObject, *mut [f32; 6]) -> i32 =
+                vslot12(sc, 35);
+            assert_eq!(set_bg(sc, &bg_in), S_OK);
+            assert_eq!(get_bg(sc, &mut bg_out), S_OK);
+            assert_eq!(set_mat(sc, &mat_in), S_OK);
+            assert_eq!(get_mat(sc, &mut mat_out), S_OK);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let set_bg: unsafe extern "C" fn(*mut GuestComObject, *const [f32; 4]) -> i32 =
+                vslot12(sc, 25);
+            let get_bg: unsafe extern "C" fn(*mut GuestComObject, *mut [f32; 4]) -> i32 =
+                vslot12(sc, 26);
+            let set_mat: unsafe extern "C" fn(*mut GuestComObject, *const [f32; 6]) -> i32 =
+                vslot12(sc, 34);
+            let get_mat: unsafe extern "C" fn(*mut GuestComObject, *mut [f32; 6]) -> i32 =
+                vslot12(sc, 35);
+            assert_eq!(set_bg(sc, &bg_in), S_OK);
+            assert_eq!(get_bg(sc, &mut bg_out), S_OK);
+            assert_eq!(set_mat(sc, &mat_in), S_OK);
+            assert_eq!(get_mat(sc, &mut mat_out), S_OK);
+        }
+        assert_eq!(bg_out, bg_in);
+        assert_eq!(mat_out, mat_in);
+
+        // Bind via DirectComposition: DCompositionCreateDevice2 -> CreateTargetForHwnd -> CreateVisual -> SetContent -> SetRoot -> Commit
+        let mut dxgi_dev: *mut c_void = ptr::null_mut();
+        assert_eq!(dev_qi(dev, &IID_IDXGI_DEVICE, &mut dxgi_dev), S_OK);
+        let mut dcomp: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            hle_dcomposition_create_device2(
+                dxgi_dev,
+                (&IID_IDCOMPOSITION_DESKTOP_DEVICE as *const Guid).cast(),
+                &mut dcomp,
+            ),
+            S_OK
+        );
+        assert!(!dcomp.is_null());
+
+        let mut dcomp3: *mut c_void = ptr::null_mut();
+        let mut target: *mut c_void = ptr::null_mut();
+        let mut visual: *mut c_void = ptr::null_mut();
+        let mut stats = DcompFrameStatistics::default();
+        let target_hwnd = 0x1234_5678u64;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let dc_qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                raw_slot(dcomp, 0);
+            let dc_commit: unsafe extern "win64" fn(*mut c_void) -> i32 = raw_slot(dcomp, 3);
+            let dc_stats: unsafe extern "win64" fn(*mut c_void, *mut DcompFrameStatistics) -> i32 =
+                raw_slot(dcomp, 5);
+            let dc_visual: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                raw_slot(dcomp, 6);
+            let dc_target: unsafe extern "win64" fn(
+                *mut c_void,
+                u64,
+                i32,
+                *mut *mut c_void,
+            ) -> i32 = raw_slot(dcomp, 24);
+            assert_eq!(dc_qi(dcomp, &IID_IDCOMPOSITION_DEVICE3, &mut dcomp3), S_OK);
+            assert_eq!(dc_stats(dcomp, &mut stats), S_OK);
+            assert_eq!(stats.current_composition_rate_num, 60);
+            assert_eq!(dc_target(dcomp, target_hwnd, 1, &mut target), S_OK);
+            assert_eq!(dc_visual(dcomp, &mut visual), S_OK);
+
+            let vis_content: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> i32 =
+                raw_slot(visual, 15);
+            let tgt_root: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> i32 =
+                raw_slot(target, 3);
+            assert_eq!(vis_content(visual, sc.cast()), S_OK);
+            assert_eq!(tgt_root(target, visual), S_OK);
+            assert_eq!(dc_commit(dcomp), S_OK);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let dc_qi: unsafe extern "C" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                raw_slot(dcomp, 0);
+            let dc_commit: unsafe extern "C" fn(*mut c_void) -> i32 = raw_slot(dcomp, 3);
+            let dc_stats: unsafe extern "C" fn(*mut c_void, *mut DcompFrameStatistics) -> i32 =
+                raw_slot(dcomp, 5);
+            let dc_visual: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                raw_slot(dcomp, 6);
+            let dc_target: unsafe extern "C" fn(*mut c_void, u64, i32, *mut *mut c_void) -> i32 =
+                raw_slot(dcomp, 24);
+            assert_eq!(dc_qi(dcomp, &IID_IDCOMPOSITION_DEVICE3, &mut dcomp3), S_OK);
+            assert_eq!(dc_stats(dcomp, &mut stats), S_OK);
+            assert_eq!(stats.current_composition_rate_num, 60);
+            assert_eq!(dc_target(dcomp, target_hwnd, 1, &mut target), S_OK);
+            assert_eq!(dc_visual(dcomp, &mut visual), S_OK);
+
+            let vis_content: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+                raw_slot(visual, 15);
+            let tgt_root: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+                raw_slot(target, 3);
+            assert_eq!(vis_content(visual, sc.cast()), S_OK);
+            assert_eq!(tgt_root(target, visual), S_OK);
+            assert_eq!(dc_commit(dcomp), S_OK);
+        }
+
+        // After Commit, the swapchain is now bound to target_hwnd!
+        assert_eq!(get_hwnd(sc, &mut bound_hwnd), S_OK);
+        assert_eq!(bound_hwnd, target_hwnd);
+
+        // Fetch D3D11 backbuffer, clear to green, and Present1
+        let get_buf: abi::GetBuffer = vslot12(sc, 9);
+        let mut bb_tex: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(get_buf(sc, 0, &IID_ID3D11_TEXTURE2D, &mut bb_tex), S_OK);
+        assert!(!bb_tex.is_null());
+
+        let create_rtv: abi::CreateRtv = vslot(dev, 9);
+        let mut bb_rtv: *mut D3d11ComObject = ptr::null_mut();
+        assert_eq!(create_rtv(dev, bb_tex, ptr::null(), &mut bb_rtv), S_OK);
+        assert!(!bb_rtv.is_null());
+
+        let clear_rtv: abi::ClearRtv = vslot(ctx, 50);
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        clear_rtv(ctx, bb_rtv, green.as_ptr());
+
+        #[cfg(target_arch = "x86_64")]
+        let present1: unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *const c_void,
+        ) -> i32 = vslot12(sc, 22);
+        #[cfg(not(target_arch = "x86_64"))]
+        let present1: unsafe extern "C" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *const c_void,
+        ) -> i32 = vslot12(sc, 22);
+        assert_eq!(present1(sc, 1, 0, ptr::null()), S_OK);
+
+        // Release everything cleanly
+        #[cfg(target_arch = "x86_64")]
+        for obj in [
+            visual,
+            target,
+            dcomp3,
+            dcomp,
+            dxgi_dev,
+            uda_from_ctx,
+            uda_from_dev,
+        ] {
+            let rel: unsafe extern "win64" fn(*mut c_void) -> u32 = raw_slot(obj, 2);
+            rel(obj);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        for obj in [
+            visual,
+            target,
+            dcomp3,
+            dcomp,
+            dxgi_dev,
+            uda_from_ctx,
+            uda_from_dev,
+        ] {
+            let rel: unsafe extern "C" fn(*mut c_void) -> u32 = raw_slot(obj, 2);
+            rel(obj);
+        }
+        for obj in [bb_rtv, bb_tex, ctx, dev] {
+            let rel: abi::Rel = vslot(obj, 2);
+            rel(obj);
+        }
+        for obj in [sc, adapter, factory] {
+            let rel: abi::Rel12 = vslot12(obj, 2);
+            rel(obj);
+        }
     }
 }

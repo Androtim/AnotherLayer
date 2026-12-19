@@ -13,7 +13,7 @@
 use super::{
     default_os_ext, lookup_win64_os_export, read_cstr_bounded, read_wstr_bounded,
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
-    E_INVALIDARG, E_NOTIMPL, E_POINTER, NTSTATUS_INVALID_PARAMETER, NTSTATUS_SUCCESS, S_OK,
+    E_INVALIDARG, E_POINTER, NTSTATUS_INVALID_PARAMETER, NTSTATUS_SUCCESS, S_OK,
 };
 use crate::resolver::ImportResolution;
 use crate::vfs::VfsRouter;
@@ -355,7 +355,7 @@ impl GuiAppsExtState {
             .clone()
     }
 
-    fn record_call(&self, dll: &str, sym: &str, disp: HleCallDisposition) {
+    pub(crate) fn record_call(&self, dll: &str, sym: &str, disp: HleCallDisposition) {
         let mut counts = self
             .call_counts
             .lock()
@@ -1009,22 +1009,17 @@ gui_abi_fn!(pub hle_dwm_get_composition_timing_info(
 });
 
 gui_abi_fn!(pub hle_dcomposition_create_device2(
-    _rendering_device: *mut c_void,
-    _iid: *const c_void,
+    rendering_device: *mut c_void,
+    iid: *const c_void,
     dcomposition_device: *mut *mut c_void,
 ) -> i32 {
-    let st = &default_os_ext().gui_apps_ext;
-    st.record_call(
-        DCOMP_DLL,
-        "DCompositionCreateDevice2",
-        HleCallDisposition::Handled,
-    );
-    if !is_valid_mut_ptr(dcomposition_device) {
-        return E_POINTER;
+    unsafe {
+        crate::dcomp_com::hle_dcomposition_create_device2(
+            rendering_device,
+            iid,
+            dcomposition_device,
+        )
     }
-    unsafe { ptr::write_unaligned(dcomposition_device, ptr::null_mut()) };
-    // Headless/non-Windows presentation uses direct swapchain fallback.
-    E_NOTIMPL
 });
 
 // ============================================================================
@@ -2804,9 +2799,32 @@ mod tests {
         let mut out_dev: *mut c_void = 0x1234 as *mut c_void;
         assert_eq!(
             unsafe { hle_dcomposition_create_device2(ptr::null_mut(), ptr::null(), &mut out_dev) },
-            E_NOTIMPL
+            E_INVALIDARG
         );
         assert!(out_dev.is_null());
+        assert_eq!(
+            unsafe {
+                hle_dcomposition_create_device2(
+                    ptr::null_mut(),
+                    (&crate::dcomp_com::IID_IDCOMPOSITION_DESKTOP_DEVICE
+                        as *const crate::d3d12_com::Guid)
+                        .cast(),
+                    &mut out_dev,
+                )
+            },
+            S_OK
+        );
+        assert!(!out_dev.is_null());
+        unsafe {
+            let vtbl = *(out_dev as *const *const *const c_void);
+            #[cfg(target_arch = "x86_64")]
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            #[cfg(not(target_arch = "x86_64"))]
+            let release: unsafe extern "C" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            assert_eq!(release(out_dev), 0);
+        }
 
         let face: Vec<u16> = "Consolas\0".encode_utf16().collect();
         let font =

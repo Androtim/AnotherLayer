@@ -963,7 +963,14 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             al_hle::dwrite_com::hle_dwrite_create_factory as *const () as usize
         }
         ("dcomp.dll", "DCompositionCreateDevice") => {
-            hle_dcomposition_create_device as *const () as usize
+            let _ = hle_dcomposition_create_device;
+            al_hle::dcomp_com::hle_dcomposition_create_device as *const () as usize
+        }
+        ("dcomp.dll", "DCompositionCreateDevice2") => {
+            al_hle::dcomp_com::hle_dcomposition_create_device2 as *const () as usize
+        }
+        ("dcomp.dll", "DCompositionCreateDevice3") => {
+            al_hle::dcomp_com::hle_dcomposition_create_device3 as *const () as usize
         }
         ("xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
             let _ = hle_xaudio2_create;
@@ -1682,6 +1689,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("d2d1.dll", "D2D1InvertMatrix"),
     ("dwrite.dll", "DWriteCreateFactory"),
     ("dcomp.dll", "DCompositionCreateDevice"),
+    ("dcomp.dll", "DCompositionCreateDevice2"),
+    ("dcomp.dll", "DCompositionCreateDevice3"),
     ("dstorage.dll", "DStorageGetFactory"),
     ("xaudio2_9.dll", "XAudio2Create"),
     ("xaudio2_9.dll", "XAudio2CreateWithVersionInfo"),
@@ -3300,7 +3309,6 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "AdjustWindowRectExForDpi"),
     ("user32.dll", "EnableNonClientDpiScaling"),
     ("dwmapi.dll", "DwmGetCompositionTimingInfo"),
-    ("dcomp.dll", "DCompositionCreateDevice2"),
     ("gdi32.dll", "CreateFontW"),
     ("gdi32.dll", "CreatePen"),
     ("gdi32.dll", "Rectangle"),

@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "entry": 281,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry281-m12-gpui-dcomp-d3d11-phase2",
+  "title": "M12: Pure-Rust DirectComposition (dcomp_com.rs), CreateSwapChainForComposition, ID3DUserDefinedAnnotation, and Live Zed GPUI Progress (3039 -> 3063 HLE calls)",
+  "summary": "Implemented pure-Rust, zero-crate DirectComposition COM support in crates/al-hle/src/dcomp_com.rs (DCompositionCreateDevice, DCompositionCreateDevice2, DCompositionCreateDevice3, IDCompositionDevice, IDCompositionDevice2, IDCompositionDesktopDevice, IDCompositionDevice3, IDCompositionTarget, IDCompositionVisual/Visual2/VisualDebug/Visual3 with MSVC C++ overload reverse-order vtable layout), wired IDXGIFactory2::CreateSwapChainForComposition (slot 24) plus IDXGISwapChain2 SetBackgroundColor/GetBackgroundColor and SetMatrixTransform/GetMatrixTransform in crates/al-hle/src/d3d12_com.rs, and implemented ID3DUserDefinedAnnotation (b2daad8b-03d4-4dbf-95eb-32ab4b63d0ab) in crates/al-hle/src/d3d11_com.rs. Committing a DirectComposition visual tree whose content is a composition swapchain binds the target HWND onto the swapchain and rebinds the live Vulkan swapchain target. Re-running Zed GPUI (GitHalo.exe v0.10.8, Apache-2.0) live on Linux WSL advanced past Creating DirectX resources (E_NOTIMPL) into Creating DirectX render pipelines, loading/compiling 5 real GPUI DXBC shaders (d3d11_vs_4, d3d11_ps_5, d3d11_vs_20, d3d11_ps_21, d3d11_vs_25) and reaching 3,063 HLE calls before hitting the exact next blocker in al-shader: unsupported SM5 opcode Unknown(76) (0x4C, D3D10_SB_OPCODE_SWITCH) in pixel shader id=26.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/dcomp_com.rs",
+    "progress/traces/entry281_m12_gpui_dcomp_d3d11_phase2.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/lib.rs",
+    "crates/al-hle/src/d3d11_com.rs",
+    "crates/al-hle/src/d3d12_com.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch7.rs",
+    "crates/al-hle/tests/d3d11_lavapipe_e2e.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "dcomp_com": {
+    "exports": [
+      "dcomp.dll!DCompositionCreateDevice",
+      "dcomp.dll!DCompositionCreateDevice2",
+      "dcomp.dll!DCompositionCreateDevice3"
+    ],
+    "interfaces": [
+      "IDCompositionDevice (27 slots, C37EA93A-E7AA-450D-B16F-9746CB0407F3)",
+      "IDCompositionDevice2 (24 slots, 75F6468D-1B8E-447C-9BC6-75FEA80B5B25)",
+      "IDCompositionDesktopDevice (27 slots, 5F4633FE-1E08-4CB8-8C75-CE24333F5602)",
+      "IDCompositionDevice3 (37 slots, 0987CB06-F916-48BF-8D35-CE7641781BD9)",
+      "IDCompositionTarget (4 slots, EACDD04C-117E-4E17-88F4-D1B12B0E3D89)",
+      "IDCompositionVisual / Visual2 / VisualDebug / Visual3 (34 slots, MSVC overload reverse ordering)"
+    ],
+    "hwnd_commit_binding": "On IDCompositionDevice::Commit(), walks each target visual tree (cycle-safe BTreeSet) and invokes D3D12ComBridge::bind_swapchain_hwnd(content_ptr, target.hwnd), updating sc.hwnd and rebinding the live Vulkan swapchain to ExternalWin32Hwnd(hwnd)."
+  },
+  "dxgi_swapchain_additions": [
+    "IDXGIFactory2::CreateSwapChainForComposition (slot 24) for D3D11 and D3D12 devices",
+    "IDXGISwapChain2::SetBackgroundColor / GetBackgroundColor (slots 25, 26)",
+    "IDXGISwapChain2::SetMatrixTransform / GetMatrixTransform (slots 34, 35)",
+    "D3D12ComBridge::is_guest_swapchain_ptr and D3D12ComBridge::bind_swapchain_hwnd"
+  ],
+  "d3d11_additions": [
+    "IID_ID3D_USER_DEFINED_ANNOTATION (b2daad8b-03d4-4dbf-95eb-32ab4b63d0ab)",
+    "ID3DUserDefinedAnnotation COM tear-off (7 slots: QI, AddRef, Release, BeginEvent, EndEvent, SetMarker, GetStatus) queryable on both ID3D11Device and ID3D11DeviceContext",
+    "Optional AL_TRACE_D3D11=1 stderr diagnostic when compile_d3d11_shader returns Err"
+  ],
+  "gpui_live_retest": {
+    "app": "GitHalo.exe",
+    "repo": "https://github.com/chobitsX/githalo",
+    "version": "v0.10.8",
+    "spdx_license": "Apache-2.0",
+    "license_header_verified": true,
+    "temp_dir_cleaned": "/tmp/al_entry281",
+    "prior_entry276_hle_calls": 885,
+    "prior_entry278_hle_calls": 3039,
+    "entry281_hle_calls": 3063,
+    "hle_calls_delta_vs_entry278": 24,
+    "hle_calls_delta_vs_entry276": 2178,
+    "hle_errors": 0,
+    "hle_faults": 0,
+    "unresolved_imports": 0,
+    "wx_violations": 0,
+    "wall_time_ms": 612.78,
+    "exit_via": "ExitProcess (exit_code=1, MessageBoxW error dialog, no panic)",
+    "dxbc_shaders_loaded_or_compiled_ok": [
+      "d3d11_vs_4",
+      "d3d11_ps_5",
+      "d3d11_vs_20",
+      "d3d11_ps_21",
+      "d3d11_vs_25"
+    ],
+    "next_blocker": "Failed to open GitHalo window: Creating DirectX renderer: Creating DirectX render pipelines: Win32 error 0x80070057 (E_INVALIDARG). Exact cause (AL_TRACE_D3D11=1): [d3d11] compile_d3d11_shader failed tag=ps id=26 len=10948: [unsupported: shader::dxbc] unsupported SM5 opcode Unknown(76) in SPIR-V lowering. Opcode 76 (0x4C) is D3D10_SB_OPCODE_SWITCH (alongside CASE, DEFAULT, ENDSWITCH=0x17) in crates/al-shader/src/dxbc.rs, which is out of scope for Entry #281."
+  }
+}

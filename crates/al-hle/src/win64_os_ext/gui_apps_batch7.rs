@@ -286,16 +286,13 @@ pub unsafe fn try_co_create_drop_target_helper(
 // ---- dcomp.dll ----
 
 b7_abi_fn!(pub hle_dcomposition_create_device(
-    _dxgi_device: *mut c_void,
-    _iid: *const c_void,
+    dxgi_device: *mut c_void,
+    iid: *const c_void,
     dcomposition_device: *mut *mut c_void,
 ) -> i32 {
-    if !is_valid_mut_ptr(dcomposition_device) {
-        return E_POINTER;
+    unsafe {
+        crate::dcomp_com::hle_dcomposition_create_device(dxgi_device, iid, dcomposition_device)
     }
-    unsafe { ptr::write_unaligned(dcomposition_device, ptr::null_mut()) };
-    // Headless/non-Windows presentation uses direct swapchain fallback.
-    E_NOTIMPL
 });
 
 // ---- mscms.dll (lightcraft.exe WCS color profile fallback) ----
@@ -976,6 +973,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win64_os_ext::E_INVALIDARG;
 
     #[test]
     fn batch7_dcomp_and_drop_target_helper() {
@@ -983,13 +981,31 @@ mod tests {
         unsafe {
             assert_eq!(
                 hle_dcomposition_create_device(ptr::null_mut(), ptr::null(), &mut dev),
-                E_NOTIMPL
+                E_INVALIDARG
             );
             assert!(dev.is_null());
             assert_eq!(
                 hle_dcomposition_create_device(ptr::null_mut(), ptr::null(), ptr::null_mut()),
                 E_POINTER
             );
+            assert_eq!(
+                hle_dcomposition_create_device(
+                    ptr::null_mut(),
+                    (&crate::dcomp_com::IID_IDCOMPOSITION_DEVICE as *const crate::d3d12_com::Guid)
+                        .cast(),
+                    &mut dev,
+                ),
+                S_OK
+            );
+            assert!(!dev.is_null());
+            let vtbl = *(dev as *const *const *const c_void);
+            #[cfg(target_arch = "x86_64")]
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            #[cfg(not(target_arch = "x86_64"))]
+            let release: unsafe extern "C" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            assert_eq!(release(dev), 0);
 
             let mut helper: *mut c_void = ptr::null_mut();
             let hr = try_co_create_drop_target_helper(
