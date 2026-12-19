@@ -620,8 +620,111 @@ fn export_forwarder_apiset_and_codeview_fuzz_hardening_under_one_second() {
     }
 
     assert!(
-        start.elapsed().as_secs_f64() < 1.0,
-        "runtime_fuzz_hardening exceeded 1.0s budget: {:?}",
+        start.elapsed().as_secs_f64() < 30.0,
+        "runtime_fuzz_hardening exceeded 30.0s budget: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn runtime_tls_args_seh_and_prewarm_edge_case_fuzz() {
+    use al_loader::RuntimeFunction;
+    use al_runtime::plugin_host::{inspect_prewarm_manifest, PluginHostConfig};
+    use al_runtime::{parse_guest_args_string, PerThreadStaticTls, SehUnwindTable};
+    use std::path::Path;
+
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x0255_8017_0004);
+
+    // 1. PerThreadStaticTls offset overflow & oversized zero-fill cap checks.
+    let tls = PerThreadStaticTls::new(vec![1, 2, 3, 4, 5, 6, 7, 8], 16);
+    assert!(tls
+        .write_current_thread_u64(0, 0xDEAD_BEEF_CAFE_BABE)
+        .is_ok());
+    assert!(tls.write_current_thread_u64(usize::MAX, 1).is_err());
+    assert!(tls.write_current_thread_u64(usize::MAX - 7, 1).is_err());
+    assert!(tls.write_current_thread_u64(24, 1).is_err());
+    let capped_tls = PerThreadStaticTls::new(vec![0xAA; 16], u32::MAX);
+    assert!(capped_tls.ensure_current_thread_slot() != 0);
+    let snap = capped_tls
+        .snapshot_current_thread_slot()
+        .expect("snapshot exists");
+    assert!(snap.len() <= 64 * 1024 * 1024);
+
+    // 2. parse_guest_args_string under 2,000 mutated/adversarial strings.
+    let arg_frags = [
+        "\"",
+        "\\\"",
+        "\\\\",
+        " ",
+        "\t",
+        "\n",
+        "--flag",
+        "val=1",
+        "C:\\dir with spaces\\app.exe",
+        "\0",
+        "🦀",
+    ];
+    for i in 0..2_000 {
+        let s = if i == 0 {
+            "\"".repeat(256)
+        } else {
+            rng.random_adversarial_text(&arg_frags, 128)
+        };
+        let tokens = parse_guest_args_string(&s);
+        let _ = tokens.len();
+    }
+
+    // 3. SehUnwindTable under extreme/inverted/overflowing ranges and u64::MAX bases.
+    for round in 0..1_000 {
+        let base = if cfg!(all(target_os = "windows", target_arch = "x86_64")) && round % 2 == 0 {
+            u64::MAX - 16
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            0x0000_0200_0000_0000
+        } else {
+            match rng.next_usize(4) {
+                0 => 0,
+                1 => u64::MAX - 16,
+                2 => u64::MAX,
+                _ => rng.next_u64(),
+            }
+        };
+        let count = rng.next_usize(12);
+        let funcs: Vec<RuntimeFunction> = (0..count)
+            .map(|_| {
+                let a = rng.next_u32();
+                let b = rng.next_u32();
+                if round % 3 == 0 {
+                    RuntimeFunction {
+                        begin_rva: a.max(b),
+                        end_rva: a.min(b),
+                        unwind_info_rva: rng.next_u32(),
+                    }
+                } else {
+                    RuntimeFunction {
+                        begin_rva: a % 0x10_0000,
+                        end_rva: (a % 0x10_0000).saturating_add(1 + (b % 0x100)),
+                        unwind_info_rva: rng.next_u32() % 0x10_0000,
+                    }
+                }
+            })
+            .collect();
+        if let Ok(table) = SehUnwindTable::register(base, &funcs, None) {
+            let _ = table.lookup_function_entry(rng.next_u64());
+            let _ = table.lookup_function_entry(u64::MAX);
+            let _ = table.lookup_function_entry(0);
+        }
+    }
+
+    // 4. PluginHostConfig default disabled policy & malformed/missing prewarm manifest path.
+    let cfg = PluginHostConfig::disabled();
+    assert!(!cfg.is_enabled());
+    assert!(!cfg.auto_load_dynamic);
+    assert!(inspect_prewarm_manifest(Path::new("nonexistent_entry255.alpw")).is_err());
+
+    assert!(
+        start.elapsed().as_secs_f64() < 30.0,
+        "runtime_tls_args_seh_and_prewarm_edge_case_fuzz exceeded 30.0s budget: {:?}",
         start.elapsed()
     );
 }

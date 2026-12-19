@@ -26,15 +26,25 @@ impl D3d12VkExecutor {
         if (eff_stride & 3) != 0 {
             return;
         }
-        let needed_bytes = u64::from(max_count - 1)
-            .saturating_mul(u64::from(eff_stride))
-            .saturating_add(16);
-        if arg_offset.saturating_add(needed_bytes) > arg_b.size_bytes {
+        let Some(needed_bytes) = u64::from(max_count - 1)
+            .checked_mul(u64::from(eff_stride))
+            .and_then(|n| n.checked_add(16))
+        else {
+            return;
+        };
+        if !arg_offset
+            .checked_add(needed_bytes)
+            .is_some_and(|end| end <= arg_b.size_bytes)
+        {
             return;
         }
         if let (Some(cnt_id), Some(count_fn)) = (count_buf_id, self.fns.cmd_draw_indirect_count) {
             if let Some(cnt_b) = self.buffers.get(&cnt_id) {
-                if (count_offset & 3) == 0 && count_offset.saturating_add(4) <= cnt_b.size_bytes {
+                if (count_offset & 3) == 0
+                    && count_offset
+                        .checked_add(4)
+                        .is_some_and(|end| end <= cnt_b.size_bytes)
+                {
                     unsafe {
                         count_fn(
                             vk_cmd,
@@ -82,10 +92,16 @@ impl D3d12VkExecutor {
         if (eff_stride & 3) != 0 {
             return;
         }
-        let needed_bytes = u64::from(max_count - 1)
-            .saturating_mul(u64::from(eff_stride))
-            .saturating_add(20);
-        if arg_offset.saturating_add(needed_bytes) > arg_b.size_bytes {
+        let Some(needed_bytes) = u64::from(max_count - 1)
+            .checked_mul(u64::from(eff_stride))
+            .and_then(|n| n.checked_add(20))
+        else {
+            return;
+        };
+        if !arg_offset
+            .checked_add(needed_bytes)
+            .is_some_and(|end| end <= arg_b.size_bytes)
+        {
             return;
         }
         let idx_ty = if ib_fmt == 42 {
@@ -104,7 +120,11 @@ impl D3d12VkExecutor {
             (count_buf_id, self.fns.cmd_draw_indexed_indirect_count)
         {
             if let Some(cnt_b) = self.buffers.get(&cnt_id) {
-                if (count_offset & 3) == 0 && count_offset.saturating_add(4) <= cnt_b.size_bytes {
+                if (count_offset & 3) == 0
+                    && count_offset
+                        .checked_add(4)
+                        .is_some_and(|end| end <= cnt_b.size_bytes)
+                {
                     unsafe {
                         count_fn(
                             vk_cmd,
@@ -141,7 +161,10 @@ impl D3d12VkExecutor {
             return;
         }
         if let Some(arg_b) = self.buffers.get(&arg_buf_id) {
-            if arg_offset.saturating_add(12) <= arg_b.size_bytes {
+            if arg_offset
+                .checked_add(12)
+                .is_some_and(|end| end <= arg_b.size_bytes)
+            {
                 unsafe {
                     (self.fns.cmd_dispatch_indirect)(vk_cmd, arg_b.buffer, arg_offset);
                 }

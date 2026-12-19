@@ -682,6 +682,8 @@ pub(super) struct SparseImageState {
 pub(super) const COMMITTED_SLAB_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const COMMITTED_SLAB_MAX_ALLOC_BYTES: u64 = 2 * 1024 * 1024;
 
+const MAX_ENUMERATED_TILES: usize = 1_048_576;
+
 /// Enumerates linear overall tile indices covered by a D3D12 tile coordinate + region size.
 #[must_use]
 pub fn enumerate_region_tile_indices(
@@ -699,11 +701,14 @@ pub fn enumerate_region_tile_indices(
         let count = region
             .num_tiles
             .max(1)
-            .min(tiling.packed_mip_info.num_tiles_for_packed_mips);
-        let base = packed_start.saturating_add(coord.x);
+            .min(tiling.packed_mip_info.num_tiles_for_packed_mips)
+            .min(MAX_ENUMERATED_TILES as u32);
+        let Some(base) = packed_start.checked_add(coord.x) else {
+            return Vec::new();
+        };
         return (0..count)
             .filter_map(|i| {
-                let idx = base.saturating_add(i);
+                let idx = base.checked_add(i)?;
                 (idx < total).then_some(idx)
             })
             .collect();
@@ -711,23 +716,50 @@ pub fn enumerate_region_tile_indices(
     let Some(sub) = tiling.subresource_tilings.get(coord.subresource as usize) else {
         return Vec::new();
     };
+    let sw = sub.width_in_tiles.max(1);
+    let sh = u32::from(sub.height_in_tiles.max(1));
+    let Some(slice_tiles) = sw.checked_mul(sh) else {
+        return Vec::new();
+    };
     if region.use_box {
-        let mut out = Vec::with_capacity(
-            region.width as usize
-                * usize::from(region.height.max(1))
-                * usize::from(region.depth.max(1)),
-        );
-        let sw = sub.width_in_tiles.max(1);
-        let sh = u32::from(sub.height_in_tiles.max(1));
-        for dz in 0..u32::from(region.depth.max(1)) {
-            for dy in 0..u32::from(region.height.max(1)) {
-                for dx in 0..region.width.max(1) {
-                    let tx = coord.x.saturating_add(dx);
-                    let ty = coord.y.saturating_add(dy);
-                    let tz = coord.z.saturating_add(dz);
-                    let idx = sub
-                        .start_tile_index_in_overall_resource
-                        .saturating_add(tz * sw * sh + ty * sw + tx);
+        let rw = region.width.max(1);
+        let rh = u32::from(region.height.max(1));
+        let rd = u32::from(region.depth.max(1));
+        let cap = (rw as usize)
+            .saturating_mul(rh as usize)
+            .saturating_mul(rd as usize)
+            .min(total as usize)
+            .min(MAX_ENUMERATED_TILES);
+        let mut out = Vec::with_capacity(cap);
+        'outer: for dz in 0..rd {
+            let Some(tz) = coord.z.checked_add(dz) else {
+                continue;
+            };
+            let Some(z_off) = tz.checked_mul(slice_tiles) else {
+                continue;
+            };
+            for dy in 0..rh {
+                let Some(ty) = coord.y.checked_add(dy) else {
+                    continue;
+                };
+                let Some(y_off) = ty.checked_mul(sw) else {
+                    continue;
+                };
+                let Some(zy_off) = z_off.checked_add(y_off) else {
+                    continue;
+                };
+                for dx in 0..rw {
+                    if out.len() >= MAX_ENUMERATED_TILES {
+                        break 'outer;
+                    }
+                    let Some(tx) = coord.x.checked_add(dx) else {
+                        break;
+                    };
+                    let Some(idx) = zy_off.checked_add(tx).and_then(|local| {
+                        sub.start_tile_index_in_overall_resource.checked_add(local)
+                    }) else {
+                        break;
+                    };
                     if idx < total {
                         out.push(idx);
                     }
@@ -736,12 +768,33 @@ pub fn enumerate_region_tile_indices(
         }
         out
     } else {
-        let sw = sub.width_in_tiles.max(1);
-        let sh = u32::from(sub.height_in_tiles.max(1));
-        let start = sub
+        let Some(local_start) = coord
+            .z
+            .checked_mul(slice_tiles)
+            .and_then(|z_off| {
+                coord
+                    .y
+                    .checked_mul(sw)
+                    .and_then(|y_off| z_off.checked_add(y_off))
+            })
+            .and_then(|zy| zy.checked_add(coord.x))
+        else {
+            return Vec::new();
+        };
+        let Some(start) = sub
             .start_tile_index_in_overall_resource
-            .saturating_add(coord.z * sw * sh + coord.y * sw + coord.x);
-        let count = region.num_tiles.max(1).min(total.saturating_sub(start));
+            .checked_add(local_start)
+        else {
+            return Vec::new();
+        };
+        if start >= total {
+            return Vec::new();
+        }
+        let count = region
+            .num_tiles
+            .max(1)
+            .min(total - start)
+            .min(MAX_ENUMERATED_TILES as u32);
         (start..start + count).collect()
     }
 }
@@ -764,7 +817,12 @@ fn tile_index_to_location(
         let sw = sub.width_in_tiles;
         let sh = u32::from(sub.height_in_tiles);
         let sd = u32::from(sub.depth_in_tiles);
-        let sub_count = sw.saturating_mul(sh).saturating_mul(sd);
+        let Some(slice_tiles) = sw.checked_mul(sh) else {
+            continue;
+        };
+        let Some(sub_count) = slice_tiles.checked_mul(sd) else {
+            continue;
+        };
         if sub_count == 0 {
             continue;
         }
@@ -773,8 +831,8 @@ fn tile_index_to_location(
             .saturating_add(sub_count);
         if overall_idx >= sub.start_tile_index_in_overall_resource && overall_idx < end {
             let local = overall_idx - sub.start_tile_index_in_overall_resource;
-            let z = local / (sw * sh).max(1);
-            let rem = local % (sw * sh).max(1);
+            let z = local / slice_tiles.max(1);
+            let rem = local % slice_tiles.max(1);
             let y = rem / sw.max(1);
             let x = rem % sw.max(1);
             return Some(TileIndexLoc::Standard {

@@ -132,13 +132,19 @@ pub(crate) fn finite_or_zero(value: f64) -> f64 {
     }
 }
 
-fn write_json_f64(out: &mut String, value: f64) {
+pub(crate) fn write_json_f64(out: &mut String, value: f64) {
     let clean = finite_or_zero(value);
     if clean == 0.0 || (clean.abs() >= 1e-4 && clean.abs() < 1e15) {
         let _ = write!(out, "{clean:.6}");
     } else {
         let _ = write!(out, "{clean:e}");
     }
+}
+
+pub(crate) fn format_json_f64_compact(value: f64) -> String {
+    let mut s = String::new();
+    write_json_f64(&mut s, value);
+    s
 }
 
 fn percentile_nearest_rank(sorted: &[f64], quantile: f64) -> f64 {
@@ -325,6 +331,12 @@ impl BenchmarkReport {
             std_dev_ms: get_non_negative_f64(stats_obj, "std_dev_ms")?,
             stability_score: get_unit_interval_f64(stats_obj, "stability_score")?,
         };
+        if stats.min_frame_ms > stats.max_frame_ms {
+            return Err(AlError::parse(
+                "al-bench",
+                "stats.min_frame_ms must be <= stats.max_frame_ms",
+            ));
+        }
 
         Ok(Self {
             schema_version,
@@ -463,6 +475,7 @@ fn escape_json(s: &str) -> String {
 }
 
 const MAX_JSON_DEPTH: usize = 128;
+const MAX_JSON_NODES: usize = 500_000;
 
 #[derive(Debug)]
 enum JsonVal {
@@ -561,6 +574,7 @@ fn get_u64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64, AlError> {
         Some(JsonVal::Number { val, .. })
             if val.is_finite()
                 && *val >= 0.0
+                && !val.is_sign_negative()
                 && val.fract() == 0.0
                 && *val < 18_446_744_073_709_551_616.0 =>
         {
@@ -597,6 +611,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -605,6 +620,7 @@ impl<'a> JsonParser<'a> {
             bytes: input.as_bytes(),
             pos: 0,
             depth: 0,
+            nodes: 0,
         }
     }
 
@@ -628,6 +644,13 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonVal, AlError> {
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err(AlError::parse(
+                "al-bench",
+                "JSON node count exceeds maximum limit",
+            ));
+        }
         match self.peek() {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),

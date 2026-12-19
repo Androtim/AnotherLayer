@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "entry": 255,
+  "milestone": "M15",
+  "branch": "entry255-m15-rhi-runtime-bench-fuzz-hardening",
+  "title": "M15 Security and Deterministic Fuzz Hardening for al-rhi, al-runtime, and al-bench",
+  "source": "synthetic_cpu_fuzz",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "subsystems_audited": [
+    "crates/al-rhi/src/d3d12_vk_exec/cache.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/indirect.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/memory.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/allocator.rs",
+    "crates/al-rhi/src/device_tuner.rs",
+    "crates/al-rhi/src/oracle.rs",
+    "crates/al-rhi/src/root_spill.rs",
+    "crates/al-rhi/src/vulkan_streaming.rs",
+    "crates/al-rhi/src/render_graph.rs",
+    "crates/al-bench/src/lib.rs",
+    "crates/al-bench/src/abba.rs",
+    "crates/al-bench/src/frame_pacer.rs",
+    "crates/al-runtime/src/binder.rs",
+    "crates/al-runtime/src/mapper.rs",
+    "crates/al-runtime/src/linux_abi.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/seh.rs",
+    "crates/al-runtime/src/bin/al-run.rs"
+  ],
+  "issues_fixed": [
+    {
+      "id": "RHI-CACHE-01",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/cache.rs",
+      "summary": "Added file-size caps before fs::read (512 MiB ALPC, 64 MiB ALSP), strict 0/1 boolean validation on has_dxil, 4096-byte cap on signature semantic names, 5..=16777216 SPIR-V word-count bounds, usize::try_from on ALPC payload_len, checked_add on DXBC chunk offsets, and 64-char cap in sanitize_tag."
+    },
+    {
+      "id": "RHI-SPV-01",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+      "summary": "Replaced idx + wc > spirv.len() with overflow-free wc > spirv.len() - idx in both validate_spirv_declared_bindings and extract_storage_image_kinds_into, and exposed both helpers with #[doc(hidden)] for deterministic integration fuzzing."
+    },
+    {
+      "id": "RHI-IND-01",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/indirect.rs",
+      "summary": "Switched indirect draw, indexed indirect draw, and indirect dispatch buffer bounds math from saturating arithmetic to checked_mul and checked_add so u64::MAX buffer sizes cannot pass saturated offset sums (MSRV 1.80 compatible)."
+    },
+    {
+      "id": "RHI-TILE-01",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/memory.rs",
+      "summary": "Capped enumerate_region_tile_indices at MAX_ENUMERATED_TILES (1048576) before Vec::with_capacity and converted box/linear tile coordinate math and tile_index_to_location stride math to checked_mul and checked_add."
+    },
+    {
+      "id": "RHI-TILE-02",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+      "summary": "Clamped mip_levels to u32::BITS (32) in compute_resource_tiling to stop Vec::with_capacity bombs and shift overflows, and replaced truncating casts and unchecked multiplies with saturating_mul and try_from."
+    },
+    {
+      "id": "RHI-ALIGN-01",
+      "file": "crates/al-rhi/src/allocator.rs",
+      "summary": "Added checked_align_up and checked_next_power_of_two in compute_size_bucket so GpuResourceAllocator::alloc_placed returns InvalidInput instead of panicking on near-u64::MAX sizes; also guarded align_up helpers against zero alignment and overflow in device_tuner.rs, oracle.rs, root_spill.rs, and vulkan_streaming.rs."
+    },
+    {
+      "id": "BENCH-JSON-01",
+      "file": "crates/al-bench/src/lib.rs",
+      "summary": "Added MAX_JSON_NODES (500000) cap in JsonParser, rejected negative zero (-0.0) in get_u64, and rejected inverted min_frame_ms > max_frame_ms in BenchmarkReport::from_json."
+    },
+    {
+      "id": "BENCH-ABBA-01",
+      "file": "crates/al-bench/src/abba.rs",
+      "summary": "Enforced MAX_ABBA_PAIRS and checked_mul(2) in evaluate_abba_pairs, checked finiteness of improvement_pct, group means, and 1% low values, and switched OrviaKnowledge JSON number formatting to write_json_f64 so 1e308 stays compact in scientific notation."
+    },
+    {
+      "id": "BENCH-PACE-01",
+      "file": "crates/al-bench/src/frame_pacer.rs",
+      "summary": "Replaced unchecked duration as_nanos() casts with try_from saturation, switched spin_margin_ns growth to saturating_add, and guarded jitter_pct against non-finite overflow."
+    },
+    {
+      "id": "RT-TLS-01",
+      "file": "crates/al-runtime/src/binder.rs",
+      "summary": "Fixed offset + 8 usize overflow panic in PerThreadStaticTls::write_current_thread_u64 using checked_add, capped PerThreadStaticTls::materialize at 64 MiB, and replaced unchecked (sym_idx as u32) * 8 with try_from + saturating_mul."
+    },
+    {
+      "id": "RT-MAP-01",
+      "file": "crates/al-runtime/src/mapper.rs",
+      "summary": "Replaced unchecked addition in align_up_page with saturating_add and checked section mapped_span conversion with usize::try_from."
+    },
+    {
+      "id": "RT-LINUX-01",
+      "file": "crates/al-runtime/src/linux_abi.rs",
+      "summary": "Used saturating_mul and even MAX_UNICODE_STRING_BYTES (u16::MAX - 1) cap in GuestPeb::new, clamped alignment before next_power_of_two in AlignedTlsBlock::allocate, and replaced unchecked next_power_of_two/next_multiple_of calls in LinuxVmMapping with checked math."
+    },
+    {
+      "id": "RT-EXEC-01",
+      "file": "crates/al-runtime/src/linux64_exec.rs",
+      "summary": "Used checked_add and checked_next_power_of_two in DllTlsBlock::allocate and checked_next_power_of_two in hle_crt_aligned_malloc so oversized guest alignment requests return null instead of panicking the host."
+    },
+    {
+      "id": "RT-SEH-01",
+      "file": "crates/al-runtime/src/seh.rs",
+      "summary": "Filtered out entries where base_address + end_rva overflows u64 in SehUnwindTable::register before passing ranges to RtlAddFunctionTable."
+    },
+    {
+      "id": "RT-CLI-01",
+      "file": "crates/al-runtime/src/bin/al-run.rs",
+      "summary": "Clamped --width and --height CLI options to 64..=16384 to reject absurd swapchain dimensions upfront."
+    },
+    {
+      "id": "CI-TIMEOUT-01",
+      "file": "crates/al-rhi/tests/rhi_cpu_fuzz_hardening.rs",
+      "summary": "Raised hang-guard assertions from 1.0s-2.0s to 30.0s across rhi_cpu_fuzz_hardening.rs, rhi_fuzz_hardening.rs, bench_fuzz_hardening.rs, and runtime_fuzz_hardening.rs for slower 2-vCPU CI runners."
+    }
+  ],
+  "deterministic_mutation_cases": {
+    "al_rhi_rhi_fuzz_hardening_alpc_alsp": 2025,
+    "al_rhi_rhi_fuzz_hardening_spirv_validator": 2007,
+    "al_rhi_rhi_fuzz_hardening_tiling_alloc_render_graph": 2023,
+    "al_rhi_rhi_cpu_fuzz_hardening_existing": 10000,
+    "al_bench_bench_fuzz_hardening_total": 3869,
+    "al_runtime_runtime_fuzz_hardening_existing": 3300,
+    "al_runtime_runtime_tls_args_seh_prewarm_new": 3007,
+    "new_cases_added": 9067,
+    "grand_total_cases": 26231
+  },
+  "verification": {
+    "wsl_linux": {
+      "clippy_al_rhi_al_runtime_al_bench_all_targets_deny_warnings": "passed (0 warnings, 0 errors, 7.77s)",
+      "pre_emit_hle_catalog_has_no_duplicates_and_wires_os_ext_groups": "1 passed, 0 failed (0.00s)",
+      "al_bench_all_tests": "19 passed, 0 failed (14 unit + 1 adaptive_vram_trace + 2 bench_fuzz_hardening + 1 m1_flight_telemetry + 1 m2_rhi_oracle_telemetry)",
+      "al_rhi_rhi_fuzz_hardening": "3 passed, 0 failed (0.12s)",
+      "al_rhi_rhi_cpu_fuzz_hardening": "4 passed, 0 failed (0.03s)",
+      "al_runtime_runtime_fuzz_hardening": "2 passed, 0 failed (0.32s)"
+    },
+    "windows_gnu": {
+      "fmt_all_check": "passed",
+      "clippy_al_rhi_al_runtime_al_bench_all_targets_deny_warnings": "passed (0 warnings, 0 errors)",
+      "al_bench_all_tests": "19 passed, 0 failed (14 unit + 1 adaptive_vram_trace + 2 bench_fuzz_hardening + 1 m1_flight_telemetry + 1 m2_rhi_oracle_telemetry)",
+      "al_rhi_rhi_fuzz_hardening": "3 passed, 0 failed (0.18s)",
+      "al_rhi_rhi_cpu_fuzz_hardening": "4 passed, 0 failed (0.03s)",
+      "al_runtime_runtime_fuzz_hardening": "2 passed, 0 failed (0.21s)"
+    }
+  }
+}

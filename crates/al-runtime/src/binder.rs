@@ -82,6 +82,9 @@ pub struct PerThreadStaticTls {
     slots: Mutex<HashMap<ThreadId, Pin<Box<[u8]>>>>,
 }
 
+/// Safety cap for materialized per-thread static TLS slots (64 MiB).
+const MAX_STATIC_TLS_SLOT_BYTES: usize = 64 * 1024 * 1024;
+
 impl PerThreadStaticTls {
     #[must_use]
     pub fn new(template_bytes: Vec<u8>, zero_fill_bytes: u32) -> Self {
@@ -96,9 +99,11 @@ impl PerThreadStaticTls {
         let total = self
             .template_bytes
             .len()
-            .saturating_add(self.zero_fill_bytes as usize);
+            .saturating_add(self.zero_fill_bytes as usize)
+            .min(MAX_STATIC_TLS_SLOT_BYTES);
+        let copy_len = self.template_bytes.len().min(total);
         let mut buf = Vec::with_capacity(total);
-        buf.extend_from_slice(&self.template_bytes);
+        buf.extend_from_slice(&self.template_bytes[..copy_len]);
         buf.resize(total, 0);
         Pin::new(buf.into_boxed_slice())
     }
@@ -123,10 +128,16 @@ impl PerThreadStaticTls {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.entry(tid).or_insert_with(|| self.materialize());
+        let end = offset.checked_add(8).ok_or_else(|| {
+            AlError::invalid_input(
+                "runtime::tls",
+                format!("static TLS offset {offset} overflows usize"),
+            )
+        })?;
         let dst = entry
             .as_mut()
             .get_mut()
-            .get_mut(offset..offset + 8)
+            .get_mut(offset..end)
             .ok_or_else(|| {
                 AlError::invalid_input(
                     "runtime::tls",
@@ -785,7 +796,9 @@ pub fn bind_and_prepare_pe64(
                 ));
             }
             for (sym_idx, sym) in desc.symbols.iter().enumerate() {
-                let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
+                let slot_rva = desc
+                    .first_thunk_rva
+                    .saturating_add(u32::try_from(sym_idx).unwrap_or(u32::MAX).saturating_mul(8));
                 let slot_off = slot_rva as usize;
                 let slot_dst = mapped_slice
                     .get_mut(slot_off..slot_off + 8)

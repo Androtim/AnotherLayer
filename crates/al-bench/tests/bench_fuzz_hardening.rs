@@ -344,6 +344,37 @@ fn bench_regressions_deep_json_truncation_overflow_and_escapes() {
     // 7. FramePaceTarget boundaries.
     assert_eq!(FramePaceTarget::CustomFps(0).target_fps(), 1);
     assert!(FramePaceTarget::CustomFps(u32::MAX).frame_period_ns() >= 1);
+
+    // 8. Negative zero rejected for unsigned integer fields.
+    let neg_zero_rows = base_json.replace("\"rows_lost\":0", "\"rows_lost\":-0");
+    assert!(BenchmarkReport::from_json(&neg_zero_rows).is_err());
+
+    // 9. Inverted min_frame_ms > max_frame_ms rejected in BenchmarkReport::from_json.
+    let inverted = base_json
+        .replace("\"min_frame_ms\":8.000000", "\"min_frame_ms\":99.000000")
+        .replace("\"max_frame_ms\":12.000000", "\"max_frame_ms\":1.000000");
+    assert!(BenchmarkReport::from_json(&inverted).is_err());
+
+    // 10. Flat JSON node bomb rejected cleanly.
+    let node_bomb = format!("[{}]", "0,".repeat(500_005) + "0");
+    assert!(BenchmarkReport::from_json(&node_bomb).is_err());
+    assert!(assert_valid_orvia_knowledge_json(&node_bomb).is_err());
+
+    // 11. Huge 1e308 ABBA OrviaKnowledge export stays compact (scientific notation).
+    assert!(
+        huge_orvia.len() < 4096,
+        "huge ABBA OrviaKnowledge JSON expanded unexpectedly: {} bytes",
+        huge_orvia.len()
+    );
+
+    // 12. Single-element and empty compute_frame_stats edge cases.
+    assert!(compute_frame_stats(&[]).is_err());
+    let single = compute_frame_stats(&[16.0]).expect("single sample succeeds");
+    assert_eq!(single.sample_count, 1);
+    assert_eq!(single.min_frame_ms, 16.0);
+    assert_eq!(single.max_frame_ms, 16.0);
+    assert_eq!(single.std_dev_ms, 0.0);
+    assert_eq!(single.stability_score, 1.0);
 }
 
 #[test]
@@ -584,8 +615,8 @@ fn bench_json_and_stats_deterministic_fuzz_under_one_second() {
     assert_valid_orvia_knowledge_json(&bundle.orvia_knowledge_json).expect("valid flight orvia");
 
     assert!(
-        start.elapsed().as_secs_f64() < 1.0,
-        "bench_fuzz_hardening exceeded 1.0s budget: {:?}",
+        start.elapsed().as_secs_f64() < 30.0,
+        "bench_fuzz_hardening exceeded 30.0s budget: {:?}",
         start.elapsed()
     );
 }

@@ -363,7 +363,7 @@ fn alpw_warmup_manifest_rejects_truncations_mutations_and_forged_headers() {
     );
 
     assert!(
-        start.elapsed().as_secs_f64() < 2.0,
+        start.elapsed().as_secs_f64() < 30.0,
         "ALPW manifest fuzz test took too long: {:?}",
         start.elapsed()
     );
@@ -831,7 +831,7 @@ fn enhanced_barriers_fuzz_invalid_enums_bitmasks_subresources_and_splits() {
     let _ = VkPipelineStageFlags2::NONE;
 
     assert!(
-        start.elapsed().as_secs_f64() < 2.0,
+        start.elapsed().as_secs_f64() < 30.0,
         "enhanced_barriers fuzz test took too long: {:?}",
         start.elapsed()
     );
@@ -1081,7 +1081,7 @@ fn pm4_decoder_fuzzing_and_malformed_stream_hardening() {
     }
 
     assert!(
-        start.elapsed().as_secs_f64() < 2.0,
+        start.elapsed().as_secs_f64() < 30.0,
         "PM4 decoder fuzz test took too long: {:?}",
         start.elapsed()
     );

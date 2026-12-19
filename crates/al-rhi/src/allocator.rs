@@ -641,7 +641,14 @@ impl GpuResourceAllocator {
         }
 
         let effective_align = alignment.max(STANDARD_TEXTURE_PLACEMENT_BYTES);
-        let size_bucket = compute_size_bucket(requested_bytes, effective_align);
+        let size_bucket = compute_size_bucket(requested_bytes, effective_align).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::allocator",
+                format!(
+                    "placed allocation size {requested_bytes} with alignment {effective_align} overflows u64"
+                ),
+            )
+        })?;
         let key = PlacedReuseKey {
             memory_class,
             size_bucket,
@@ -955,24 +962,32 @@ impl GpuResourceAllocator {
 }
 
 #[inline]
-const fn align_up(value: u64, align: u64) -> u64 {
+const fn checked_align_up(value: u64, align: u64) -> Option<u64> {
     if align <= 1 {
-        return value;
+        return Some(value);
     }
     let rem = value % align;
     if rem == 0 {
-        value
+        Some(value)
     } else {
-        value + (align - rem)
+        value.checked_add(align - rem)
     }
 }
 
-fn compute_size_bucket(requested_bytes: u64, effective_align: u64) -> u64 {
-    let aligned = align_up(requested_bytes, effective_align);
+#[inline]
+const fn align_up(value: u64, align: u64) -> u64 {
+    match checked_align_up(value, align) {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+fn compute_size_bucket(requested_bytes: u64, effective_align: u64) -> Option<u64> {
+    let aligned = checked_align_up(requested_bytes, effective_align)?;
     if aligned <= 1024 * 1024 {
-        aligned
+        Some(aligned)
     } else {
-        aligned.next_power_of_two()
+        aligned.checked_next_power_of_two()
     }
 }
 

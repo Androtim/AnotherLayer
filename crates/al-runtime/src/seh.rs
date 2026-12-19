@@ -86,7 +86,10 @@ impl SehUnwindTable {
     ) -> Result<Self, AlError> {
         let mut entries_vec: Vec<RuntimeFunctionEntry> = pdata_entries
             .iter()
-            .filter(|rf| rf.begin_rva < rf.end_rva)
+            .filter(|rf| {
+                rf.begin_rva < rf.end_rva
+                    && base_address.checked_add(u64::from(rf.end_rva)).is_some()
+            })
             .map(|rf| RuntimeFunctionEntry {
                 begin_address: rf.begin_rva,
                 end_address: rf.end_rva,

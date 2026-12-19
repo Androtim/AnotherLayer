@@ -278,7 +278,7 @@ pub fn compute_resource_tiling(
     };
     let w0 = width.max(1);
     let h0 = height.max(1);
-    let mips = mip_levels.max(1);
+    let mips = mip_levels.clamp(1, u32::BITS);
 
     let bytes_per_pixel = match dxgi_format {
         1..=4 => 16u64,
@@ -300,7 +300,7 @@ pub fn compute_resource_tiling(
         let fits_standard = mw >= tile_shape.width_in_texels && mh >= tile_shape.height_in_texels;
         if first_packed_mip.is_none() && !forced_packed && fits_standard {
             let wt = mw.div_ceil(tile_shape.width_in_texels);
-            let ht = mh.div_ceil(tile_shape.height_in_texels) as u16;
+            let ht = u16::try_from(mh.div_ceil(tile_shape.height_in_texels)).unwrap_or(u16::MAX);
             let dt = 1u16;
             subresource_tilings.push(D3d12ExecSubresourceTiling {
                 width_in_tiles: wt,
@@ -308,13 +308,19 @@ pub fn compute_resource_tiling(
                 depth_in_tiles: dt,
                 start_tile_index_in_overall_resource: tile_cursor,
             });
-            tile_cursor = tile_cursor.saturating_add(wt * u32::from(ht) * u32::from(dt));
+            tile_cursor = tile_cursor.saturating_add(
+                wt.saturating_mul(u32::from(ht))
+                    .saturating_mul(u32::from(dt)),
+            );
         } else {
             if first_packed_mip.is_none() {
                 first_packed_mip = Some(m);
             }
-            packed_bytes_est =
-                packed_bytes_est.saturating_add(u64::from(mw) * u64::from(mh) * bytes_per_pixel);
+            packed_bytes_est = packed_bytes_est.saturating_add(
+                u64::from(mw)
+                    .saturating_mul(u64::from(mh))
+                    .saturating_mul(bytes_per_pixel),
+            );
             subresource_tilings.push(D3d12ExecSubresourceTiling {
                 width_in_tiles: 0,
                 height_in_tiles: 0,
@@ -328,10 +334,15 @@ pub fn compute_resource_tiling(
         if let Some(first_packed) = first_packed_mip {
             let packed_count = mips - first_packed;
             let tail_tiles = match vk_mip_tail_size {
-                Some(sz) if sz > 0 => sz.div_ceil(D3D12_STANDARD_TILE_SIZE_BYTES) as u32,
-                _ => packed_bytes_est
-                    .div_ceil(D3D12_STANDARD_TILE_SIZE_BYTES)
-                    .max(1) as u32,
+                Some(sz) if sz > 0 => {
+                    u32::try_from(sz.div_ceil(D3D12_STANDARD_TILE_SIZE_BYTES)).unwrap_or(u32::MAX)
+                }
+                _ => u32::try_from(
+                    packed_bytes_est
+                        .div_ceil(D3D12_STANDARD_TILE_SIZE_BYTES)
+                        .max(1),
+                )
+                .unwrap_or(u32::MAX),
             };
             (
                 first_packed as u8,

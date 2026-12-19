@@ -24,6 +24,10 @@ pub use cache::{
     resolve_cache_root, ExecCacheStats, ExecDiskCache, PipelineCacheDeviceKey,
     DEFAULT_EXEC_SHADER_COMPILER_TAG,
 };
+#[doc(hidden)]
+pub use descriptors::{
+    extract_storage_image_kinds_into, validate_spirv_declared_bindings, StorageImageScalarKind,
+};
 pub use memory::enumerate_region_tile_indices;
 pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{

@@ -122,7 +122,8 @@ fn resolve_sampler_border(
 
 /// Sampled scalar element kind declared on a SPIR-V `OpTypeImage` storage image (`Sampled == 2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum StorageImageScalarKind {
+#[doc(hidden)]
+pub enum StorageImageScalarKind {
     Float,
     Uint,
     Sint,
@@ -130,7 +131,8 @@ pub(super) enum StorageImageScalarKind {
 
 /// Scans a SPIR-V module for Set 0 storage image variables (`Sampled == 2`) and records each
 /// binding's expected scalar element kind so typeless Vulkan storage image views match the shader.
-pub(super) fn extract_storage_image_kinds_into(
+#[doc(hidden)]
+pub fn extract_storage_image_kinds_into(
     spirv: &[u32],
     out: &mut BTreeMap<u32, StorageImageScalarKind>,
 ) {
@@ -150,7 +152,7 @@ pub(super) fn extract_storage_image_kinds_into(
         let word0 = spirv[idx];
         let wc = (word0 >> 16) as usize;
         let op = (word0 & 0xFFFF) as u16;
-        if wc == 0 || idx + wc > spirv.len() {
+        if wc == 0 || wc > spirv.len() - idx {
             break;
         }
         match op {
@@ -233,7 +235,8 @@ pub(super) fn extract_storage_image_kinds_into(
 /// with a `Binding` decoration in `spirv` is declared in Set 0 of `declared_bindings`.
 /// Returning `InvalidInput` here prevents Vulkan drivers (including Mesa Lavapipe) from reading
 /// past `VkPipelineLayout` descriptor arrays during pipeline compilation.
-pub(super) fn validate_spirv_declared_bindings(
+#[doc(hidden)]
+pub fn validate_spirv_declared_bindings(
     stage: &str,
     pso_id: u64,
     spirv: &[u32],
@@ -250,7 +253,7 @@ pub(super) fn validate_spirv_declared_bindings(
         let word0 = spirv[idx];
         let wc = (word0 >> 16) as usize;
         let op = (word0 & 0xFFFF) as u16;
-        if wc == 0 || idx + wc > spirv.len() {
+        if wc == 0 || wc > spirv.len() - idx {
             break;
         }
         match op {

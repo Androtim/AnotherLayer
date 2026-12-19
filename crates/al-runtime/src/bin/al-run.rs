@@ -318,7 +318,7 @@ where
                 demo_width = v
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --width `{v}`: {e}"))?
-                    .max(64);
+                    .clamp(64, 16_384);
                 has_demo_opts = true;
                 i += 2;
             }
@@ -329,7 +329,7 @@ where
                 demo_height = v
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --height `{v}`: {e}"))?
-                    .max(64);
+                    .clamp(64, 16_384);
                 has_demo_opts = true;
                 i += 2;
             }

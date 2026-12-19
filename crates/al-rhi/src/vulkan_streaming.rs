@@ -2106,7 +2106,7 @@ const fn align_up(value: u64, align: u64) -> u64 {
     if rem == 0 {
         value
     } else {
-        value + (align - rem)
+        value.saturating_add(align - rem)
     }
 }
 

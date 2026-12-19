@@ -390,7 +390,7 @@ mod os_vm {
 }
 
 const fn align_up_page(val: usize) -> usize {
-    (val + (PAGE_SIZE - 1)) & !(PAGE_SIZE - 1)
+    val.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
 /// Real virtual-memory mapped PE64 image enforcing `RW -> patch/bind -> W^X (RX/RO/RW)`.
@@ -469,7 +469,13 @@ impl MappedPe64Image {
 
         for sec in &pe.sections {
             let va_start = sec.virtual_address as usize;
-            let span = align_up_page(sec.mapped_span() as usize).max(PAGE_SIZE);
+            let mapped_span = usize::try_from(sec.mapped_span()).map_err(|_| {
+                AlError::parse(
+                    "runtime::mapper",
+                    format!("section {} virtual span exceeds host usize", sec.name),
+                )
+            })?;
+            let span = align_up_page(mapped_span).max(PAGE_SIZE);
             let prot = PageProtection::from_section_characteristics(sec.characteristics);
             mapped.sections.push(MappedSectionProtection {
                 name: sec.name.clone(),

@@ -28,8 +28,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const ALPC_MAGIC: [u8; 4] = *b"ALPC";
 const ALPC_VERSION: u32 = 1;
 const ALPC_HEADER_BYTES: usize = 4 + 4 + 4 + 4 + 4 + 16 + 8; // 44 bytes
+const MAX_ALPC_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const ALSP_MAGIC: [u8; 4] = *b"ALSP";
 const ALSP_VERSION: u32 = 2;
+const MAX_ALSP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ALSP_SIG_NAME_BYTES: usize = 4096;
+const MAX_ALSP_SPIRV_WORDS: usize = 16 * 1024 * 1024;
+const MAX_SANITIZED_TAG_BYTES: usize = 64;
 const TRAILER_SHA256_BYTES: usize = 32;
 
 /// Default compiler version tag embedded in persistent DXBC/DXIL -> SPIR-V cache keys.
@@ -200,6 +205,16 @@ impl ExecDiskCache {
         stats: &mut ExecCacheStats,
     ) -> Option<Vec<u8>> {
         let path = self.pipeline_cache_path(key);
+        let Ok(meta) = fs::metadata(&path) else {
+            stats.pipeline_cache_disk_misses += 1;
+            return None;
+        };
+        if meta.len() > MAX_ALPC_FILE_BYTES {
+            stats.corrupt_evictions += 1;
+            stats.pipeline_cache_disk_misses += 1;
+            let _ = fs::remove_file(&path);
+            return None;
+        }
         let Ok(bytes) = fs::read(&path) else {
             stats.pipeline_cache_disk_misses += 1;
             return None;
@@ -268,6 +283,14 @@ impl ExecDiskCache {
             wave_target,
             source_bytes,
         );
+        let Ok(meta) = fs::metadata(&path) else {
+            return None;
+        };
+        if meta.len() > MAX_ALSP_FILE_BYTES {
+            stats.corrupt_evictions += 1;
+            let _ = fs::remove_file(&path);
+            return None;
+        }
         let Ok(bytes) = fs::read(&path) else {
             return None;
         };
@@ -459,7 +482,7 @@ fn infer_shader_stage_tag(bytes: &[u8], fallback_name: &str) -> &'static str {
                     bytes[off_pos + 2],
                     bytes[off_pos + 3],
                 ]) as usize;
-                if chunk_off + 12 <= bytes.len() {
+                if chunk_off.checked_add(12).is_some_and(|e| e <= bytes.len()) {
                     let fourcc = &bytes[chunk_off..chunk_off + 4];
                     if fourcc == b"SHEX" || fourcc == b"SHDR" {
                         let ver = u32::from_le_bytes([
@@ -478,7 +501,9 @@ fn infer_shader_stage_tag(bytes: &[u8], fallback_name: &str) -> &'static str {
                             _ => "sm5",
                         };
                     }
-                    if fourcc == b"DXIL" && chunk_off + 16 <= bytes.len() {
+                    if fourcc == b"DXIL"
+                        && chunk_off.checked_add(16).is_some_and(|e| e <= bytes.len())
+                    {
                         let dxil_ver = u32::from_le_bytes([
                             bytes[chunk_off + 8],
                             bytes[chunk_off + 9],
@@ -513,6 +538,7 @@ fn infer_shader_stage_tag(bytes: &[u8], fallback_name: &str) -> &'static str {
 
 fn sanitize_tag(raw: &str) -> String {
     raw.chars()
+        .take(MAX_SANITIZED_TAG_BYTES)
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
                 c
@@ -579,7 +605,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AlError> {
     Ok(())
 }
 
-fn encode_pipeline_cache_blob(key: &PipelineCacheDeviceKey, payload: &[u8]) -> Vec<u8> {
+#[doc(hidden)]
+pub fn encode_pipeline_cache_blob(key: &PipelineCacheDeviceKey, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ALPC_HEADER_BYTES + payload.len() + TRAILER_SHA256_BYTES);
     out.extend_from_slice(&ALPC_MAGIC);
     out.extend_from_slice(&ALPC_VERSION.to_le_bytes());
@@ -594,8 +621,14 @@ fn encode_pipeline_cache_blob(key: &PipelineCacheDeviceKey, payload: &[u8]) -> V
     out
 }
 
-fn decode_pipeline_cache_blob(bytes: &[u8], expected: &PipelineCacheDeviceKey) -> Option<Vec<u8>> {
-    if bytes.len() < ALPC_HEADER_BYTES + TRAILER_SHA256_BYTES {
+#[doc(hidden)]
+pub fn decode_pipeline_cache_blob(
+    bytes: &[u8],
+    expected: &PipelineCacheDeviceKey,
+) -> Option<Vec<u8>> {
+    if bytes.len() < ALPC_HEADER_BYTES + TRAILER_SHA256_BYTES
+        || (bytes.len() as u64) > MAX_ALPC_FILE_BYTES
+    {
         return None;
     }
     let body_end = bytes.len() - TRAILER_SHA256_BYTES;
@@ -621,7 +654,7 @@ fn decode_pipeline_cache_blob(bytes: &[u8], expected: &PipelineCacheDeviceKey) -
     {
         return None;
     }
-    let payload_len = u64::from_le_bytes(body[36..44].try_into().ok()?) as usize;
+    let payload_len = usize::try_from(u64::from_le_bytes(body[36..44].try_into().ok()?)).ok()?;
     let payload = &body[ALPC_HEADER_BYTES..];
     if payload.len() != payload_len {
         return None;
@@ -761,6 +794,9 @@ fn read_sig_elements(body: &[u8], cur: &mut usize) -> Option<Vec<DxbcSignatureEl
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let name_len = read_u32(body, cur)? as usize;
+        if name_len > MAX_ALSP_SIG_NAME_BYTES {
+            return None;
+        }
         let name_bytes = read_slice(body, cur, name_len)?;
         let semantic_name = String::from_utf8(name_bytes.to_vec()).ok()?;
         let semantic_index = read_u32(body, cur)?;
@@ -802,7 +838,8 @@ fn read_slice<'a>(bytes: &'a [u8], cur: &mut usize, len: usize) -> Option<&'a [u
     Some(s)
 }
 
-fn encode_spirv_blob(
+#[doc(hidden)]
+pub fn encode_spirv_blob(
     key_digest: &[u8; 32],
     kind: D3d12ShaderContainerKind,
     compiled: &CompiledDxbcShader,
@@ -846,12 +883,14 @@ fn encode_spirv_blob(
     out
 }
 
-fn decode_spirv_blob(
+#[doc(hidden)]
+pub fn decode_spirv_blob(
     bytes: &[u8],
     expected_key: &[u8; 32],
     shader_name: &str,
 ) -> Option<(D3d12ShaderContainerKind, CompiledDxbcShader)> {
-    if bytes.len() < 4 + 4 + 32 + TRAILER_SHA256_BYTES {
+    if bytes.len() < 4 + 4 + 32 + TRAILER_SHA256_BYTES || (bytes.len() as u64) > MAX_ALSP_FILE_BYTES
+    {
         return None;
     }
     let body_end = bytes.len() - TRAILER_SHA256_BYTES;
@@ -881,7 +920,11 @@ fn decode_spirv_blob(
         1 => WaveTarget::Wave64,
         _ => return None,
     };
-    let has_dxil = read_u8(body, &mut cur)? != 0;
+    let has_dxil = match read_u8(body, &mut cur)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     let decoded_instruction_count = read_u32(body, &mut cur)? as usize;
     let lowered_ir_ops = read_u32(body, &mut cur)? as usize;
     let workgroup_size = [
@@ -911,6 +954,9 @@ fn decode_spirv_blob(
     let input_signature = read_sig_elements(body, &mut cur)?;
     let output_signature = read_sig_elements(body, &mut cur)?;
     let word_count = read_u32(body, &mut cur)? as usize;
+    if !(5..=MAX_ALSP_SPIRV_WORDS).contains(&word_count) {
+        return None;
+    }
     let word_bytes = read_slice(body, &mut cur, word_count.checked_mul(4)?)?;
     if cur != body.len() {
         return None;

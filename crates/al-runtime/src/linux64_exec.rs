@@ -737,9 +737,9 @@ impl DllTlsBlock {
         let total_size = tmpl
             .template_data
             .len()
-            .saturating_add(tmpl.zero_fill_bytes as usize)
+            .checked_add(tmpl.zero_fill_bytes as usize)?
             .max(1);
-        let align = tmpl.alignment.max(16).next_power_of_two();
+        let align = tmpl.alignment.max(16).checked_next_power_of_two()?;
         let layout = Layout::from_size_align(total_size, align).ok()?;
         let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw)?;
@@ -14444,7 +14444,9 @@ unsafe extern "win64" fn hle_crt_aligned_malloc(size: usize, align: usize) -> *m
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
     };
-    let eff_align = align.max(16).next_power_of_two();
+    let Some(eff_align) = align.max(16).checked_next_power_of_two() else {
+        return ptr::null_mut();
+    };
     let Ok(layout) = Layout::from_size_align(size.max(1), eff_align) else {
         return ptr::null_mut();
     };

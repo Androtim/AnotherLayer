@@ -151,7 +151,7 @@ mod os_timer {
                 return;
             }
             if !self.handle.is_null() {
-                let ticks_100ns = (dur.as_nanos() / 100) as i64;
+                let ticks_100ns = i64::try_from(dur.as_nanos() / 100).unwrap_or(i64::MAX);
                 if ticks_100ns > 0 {
                     let due_time = -ticks_100ns;
                     let ok = unsafe {
@@ -296,21 +296,27 @@ impl FramePacer {
 
         let mut slept_ns = 0u64;
         if before_wait < target_deadline {
-            let remaining = (target_deadline - before_wait).as_nanos() as u64;
+            let remaining =
+                u64::try_from((target_deadline - before_wait).as_nanos()).unwrap_or(u64::MAX);
             if remaining > self.spin_margin_ns {
                 let sleep_dur = Duration::from_nanos(remaining - self.spin_margin_ns);
                 let sleep_start = Instant::now();
                 self.timer.sleep_coarse(sleep_dur);
                 let after_sleep = Instant::now();
-                slept_ns = (after_sleep - sleep_start).as_nanos() as u64;
+                slept_ns =
+                    u64::try_from((after_sleep - sleep_start).as_nanos()).unwrap_or(u64::MAX);
 
                 // Closed-loop spin-margin adaptation based on actual sleep wake accuracy.
                 if after_sleep > target_deadline {
-                    let sleep_overshoot = (after_sleep - target_deadline).as_nanos() as u64;
-                    self.spin_margin_ns = (self.spin_margin_ns + sleep_overshoot.min(750_000))
+                    let sleep_overshoot = u64::try_from((after_sleep - target_deadline).as_nanos())
+                        .unwrap_or(u64::MAX);
+                    self.spin_margin_ns = self
+                        .spin_margin_ns
+                        .saturating_add(sleep_overshoot.min(750_000))
                         .min(MAX_SPIN_MARGIN_NS);
                 } else {
-                    let headroom = (target_deadline - after_sleep).as_nanos() as u64;
+                    let headroom = u64::try_from((target_deadline - after_sleep).as_nanos())
+                        .unwrap_or(u64::MAX);
                     if headroom > self.spin_margin_ns / 2
                         && self.spin_margin_ns > MIN_SPIN_MARGIN_NS
                     {
@@ -328,10 +334,14 @@ impl FramePacer {
             spin_loop();
         }
         let present = Instant::now();
-        let spun_ns = (present.saturating_duration_since(spin_start)).as_nanos() as u64;
-        let overshoot_ns = present
-            .saturating_duration_since(target_deadline)
-            .as_nanos() as u64;
+        let spun_ns = u64::try_from(present.saturating_duration_since(spin_start).as_nanos())
+            .unwrap_or(u64::MAX);
+        let overshoot_ns = u64::try_from(
+            present
+                .saturating_duration_since(target_deadline)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
 
         self.record_present_at(present, slept_ns, spun_ns, overshoot_ns, target_deadline)
     }
@@ -344,9 +354,12 @@ impl FramePacer {
         overshoot_ns: u64,
         target_deadline: Instant,
     ) -> PacedFrameSample {
-        let frametime_ns = present
-            .saturating_duration_since(self.last_present)
-            .as_nanos() as u64;
+        let frametime_ns = u64::try_from(
+            present
+                .saturating_duration_since(self.last_present)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
         let frametime_ms = (frametime_ns.max(1) as f64) / 1_000_000.0;
 
         if frametime_ns > MODAL_STALL_THRESHOLD_NS {
@@ -401,7 +414,12 @@ impl FramePacer {
     pub fn stats(&self) -> Result<FramePaceStats, AlError> {
         let bench = compute_frame_stats(&self.frame_times_ms)?;
         let jitter_pct = if bench.mean_frame_ms > 0.0 {
-            (bench.std_dev_ms / bench.mean_frame_ms) * 100.0
+            let pct = (bench.std_dev_ms / bench.mean_frame_ms) * 100.0;
+            if pct.is_finite() {
+                pct
+            } else {
+                0.0
+            }
         } else {
             0.0
         };

@@ -5,7 +5,10 @@
 //! noise-aware verdict (`SignificantGain`, `SignificantRegression`, `NoisyInconclusive`), and
 //! exports sanitized `OrviaKnowledge v0.1` benchmark records.
 
-use crate::{assert_valid_orvia_knowledge_json, escape_json, finite_or_zero};
+use crate::{
+    assert_valid_orvia_knowledge_json, escape_json, finite_or_zero, format_json_f64_compact,
+    write_json_f64,
+};
 use al_core::AlError;
 use std::fmt::Write as _;
 
@@ -186,18 +189,18 @@ impl AbbaReport {
             sanitize_slug(&format!("{run_id}-{}", self.config.benchmark_id))
         );
         let summary = format!(
-            "Paired ABBA (N={}) `{}` vs `{}` on {} ({}): median {:.4} -> {:.4} {} ({:+.2}%), IQR {:.4} vs {:.4}, verdict={}.",
+            "Paired ABBA (N={}) `{}` vs `{}` on {} ({}): median {} -> {} {} ({:+.2}%), IQR {} vs {}, verdict={}.",
             self.pairs_n,
             self.config.label_a,
             self.config.label_b,
             self.config.metric_name,
             hardware_label,
-            finite_or_zero(self.baseline_a.median),
-            finite_or_zero(self.candidate_b.median),
+            format_json_f64_compact(self.baseline_a.median),
+            format_json_f64_compact(self.candidate_b.median),
             self.config.metric_unit,
             finite_or_zero(self.relative_delta_pct),
-            finite_or_zero(self.baseline_a.iqr),
-            finite_or_zero(self.candidate_b.iqr),
+            format_json_f64_compact(self.baseline_a.iqr),
+            format_json_f64_compact(self.candidate_b.iqr),
             self.verdict.as_str()
         );
 
@@ -289,11 +292,12 @@ impl AbbaReport {
         out.push_str("  \"metrics\": [\n");
         for (idx, (name, m_unit, val)) in metrics.iter().enumerate() {
             let comma = if idx + 1 < metrics.len() { "," } else { "" };
-            let clean_val = finite_or_zero(*val);
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "    {{ \"name\": \"{name}\", \"unit\": \"{m_unit}\", \"value\": {clean_val:.6} }}{comma}"
+                "    {{ \"name\": \"{name}\", \"unit\": \"{m_unit}\", \"value\": "
             );
+            write_json_f64(&mut out, *val);
+            let _ = writeln!(out, " }}{comma}");
         }
         out.push_str("  ],\n");
 
@@ -343,19 +347,23 @@ pub fn evaluate_abba_pairs(
     pairs: &[AbbaPairObservation],
 ) -> Result<AbbaReport, AlError> {
     config.validate()?;
-    if pairs.len() < config.pairs_n {
+    if pairs.len() < config.pairs_n || pairs.len() > MAX_ABBA_PAIRS {
         return Err(AlError::invalid_input(
             "al-bench::abba",
             format!(
-                "expected at least {} pairs, got {}",
+                "expected {} <= pairs.len() <= {MAX_ABBA_PAIRS}, got {}",
                 config.pairs_n,
                 pairs.len()
             ),
         ));
     }
 
-    let mut a_samples = Vec::with_capacity(pairs.len() * 2);
-    let mut b_samples = Vec::with_capacity(pairs.len() * 2);
+    let sample_cap = pairs
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| AlError::invalid_input("al-bench::abba", "pair sample count overflow"))?;
+    let mut a_samples = Vec::with_capacity(sample_cap);
+    let mut b_samples = Vec::with_capacity(sample_cap);
     let mut pair_diffs = Vec::with_capacity(pairs.len());
 
     for (idx, p) in pairs.iter().enumerate() {
@@ -388,8 +396,13 @@ pub fn evaluate_abba_pairs(
     let (paired_diff_median, _q1, _q3, paired_diff_iqr) = exact_median_and_quartiles(&pair_diffs);
     if !median_delta.is_finite()
         || !relative_delta_pct.is_finite()
+        || !improvement_pct.is_finite()
         || !paired_diff_median.is_finite()
         || !paired_diff_iqr.is_finite()
+        || !baseline_a.mean.is_finite()
+        || !candidate_b.mean.is_finite()
+        || !baseline_a.one_percent_low.is_finite()
+        || !candidate_b.one_percent_low.is_finite()
         || !baseline_a.iqr.is_finite()
         || !candidate_b.iqr.is_finite()
     {

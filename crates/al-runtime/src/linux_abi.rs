@@ -282,16 +282,29 @@ impl GuestPeb {
         let mut image_w: Vec<u16> = image_path.encode_utf16().collect();
         image_w.push(0);
         let image_path_w = image_w.into_boxed_slice();
-        let image_bytes =
-            ((image_path_w.len().saturating_sub(1)) * 2).min(u16::MAX as usize) as u16;
-        let image_max_bytes = (image_path_w.len() * 2).min(u16::MAX as usize) as u16;
+        const MAX_UNICODE_STRING_BYTES: usize = (u16::MAX - 1) as usize;
+        let image_bytes = image_path_w
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(2)
+            .min(MAX_UNICODE_STRING_BYTES) as u16;
+        let image_max_bytes = image_path_w
+            .len()
+            .saturating_mul(2)
+            .min(MAX_UNICODE_STRING_BYTES) as u16;
 
         let mut cmd_w: Vec<u16> = command_line.encode_utf16().collect();
         cmd_w.push(0);
         let command_line_w = cmd_w.into_boxed_slice();
-        let cmd_bytes =
-            ((command_line_w.len().saturating_sub(1)) * 2).min(u16::MAX as usize) as u16;
-        let cmd_max_bytes = (command_line_w.len() * 2).min(u16::MAX as usize) as u16;
+        let cmd_bytes = command_line_w
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(2)
+            .min(MAX_UNICODE_STRING_BYTES) as u16;
+        let cmd_max_bytes = command_line_w
+            .len()
+            .saturating_mul(2)
+            .min(MAX_UNICODE_STRING_BYTES) as u16;
 
         let params = Box::new(RtlUserProcessParameters64 {
             maximum_length: std::mem::size_of::<RtlUserProcessParameters64>() as u32,
@@ -407,7 +420,7 @@ impl AlignedTlsBlock {
             .checked_add(tmpl.zero_fill_bytes as usize)
             .ok_or_else(|| backend_error("static TLS block size overflow"))?;
         let alloc_size = total.max(64);
-        let align = tmpl.alignment.max(64).next_power_of_two().min(PAGE_SIZE);
+        let align = tmpl.alignment.clamp(64, PAGE_SIZE).next_power_of_two();
         let layout = Layout::from_size_align(alloc_size, align)
             .map_err(|_| backend_error("invalid static TLS layout"))?;
         // SAFETY: `alloc_size >= 64` and `align` is a valid power-of-two alignment.
@@ -750,8 +763,15 @@ impl LinuxVmMapping {
         align: usize,
         prot: LinuxVmProt,
     ) -> Result<Self, AlError> {
-        let align = align.max(PAGE_SIZE).next_power_of_two();
-        let size = min_bytes.max(1).next_multiple_of(PAGE_SIZE);
+        let align = align
+            .max(PAGE_SIZE)
+            .checked_next_power_of_two()
+            .ok_or_else(|| backend_error("mmap alignment overflow"))?;
+        let size = min_bytes
+            .max(1)
+            .checked_add(PAGE_SIZE - 1)
+            .map(|v| v & !(PAGE_SIZE - 1))
+            .ok_or_else(|| backend_error("mmap size overflow"))?;
         let posix_prot = prot.to_posix();
         if let Some(pref) = preferred_addr.filter(|&a| a != 0 && (a as usize) % align == 0) {
             // SAFETY: anonymous mapping at non-clobbering fixed hint; MAP_FIXED_NOREPLACE never
@@ -829,8 +849,9 @@ impl LinuxVmMapping {
         let page_off = offset & !(PAGE_SIZE - 1);
         let end = offset
             .checked_add(len)
-            .ok_or_else(|| backend_error("mprotect range overflow"))?
-            .next_multiple_of(PAGE_SIZE);
+            .and_then(|v| v.checked_add(PAGE_SIZE - 1))
+            .map(|v| v & !(PAGE_SIZE - 1))
+            .ok_or_else(|| backend_error("mprotect range overflow"))?;
         if end > self.size {
             return Err(backend_error(format!(
                 "mprotect range 0x{page_off:x}..0x{end:x} exceeds mapping size 0x{:x}",

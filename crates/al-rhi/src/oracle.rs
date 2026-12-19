@@ -1005,11 +1005,14 @@ fn rasterize_textured_quad(
 
 #[inline]
 const fn align_up_u64(val: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return val;
+    }
     let rem = val % align;
     if rem == 0 {
         val
     } else {
-        val + (align - rem)
+        val.saturating_add(align - rem)
     }
 }
 
