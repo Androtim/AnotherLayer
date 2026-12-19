@@ -3,8 +3,10 @@
 //! `GetShaderIdentifier`, `DispatchRays`).
 
 use super::barriers::{direct_global_rw_stage_mask, transition_image_layout_for_queue};
-use super::descriptors::for_each_storage_image_id;
-use super::descriptors::CompiledPsoSetLayout;
+use super::descriptors::{
+    extract_storage_image_kinds_into, for_each_storage_image_id, CompiledPsoSetLayout,
+    DescriptorWriteScratch,
+};
 use super::ffi::{
     VK_ACCESS_SHADER_READ_BIT,
     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
@@ -37,6 +39,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr;
+use std::sync::Arc;
 
 pub(super) type VkAccelerationStructureKHR = u64;
 pub(super) type VkDeviceAddress = u64;
@@ -1227,11 +1230,16 @@ impl D3d12VkExecutor {
         for s in &spec.shaders {
             merged_bindings.extend_from_slice(&s.bindings);
         }
-        let layout = self.build_layout_for_bindings_opt(
+        let mut layout = self.build_layout_for_bindings_opt(
             &merged_bindings,
             VK_SHADER_STAGE_ALL_RT_KHR,
             false,
         )?;
+        let mut storage_kinds = BTreeMap::new();
+        for s in &spec.shaders {
+            extract_storage_image_kinds_into(&s.spirv, &mut storage_kinds);
+        }
+        layout.storage_image_kinds = Arc::new(storage_kinds);
 
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
@@ -1907,7 +1915,7 @@ impl D3d12VkExecutor {
         }
         *vk_barriers += 1;
 
-        let (pipe, pipe_layout, set_layout, binding_defs) = {
+        let (pipe, pipe_layout, set_layout, binding_defs, storage_image_kinds) = {
             let rp = self.rt_pipelines.get(&pso_id).ok_or_else(|| {
                 AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown RT PSO {pso_id}"))
             })?;
@@ -1916,13 +1924,18 @@ impl D3d12VkExecutor {
                 rp.layout.pipe_layout,
                 rp.layout.set_layout,
                 rp.layout.binding_defs.clone(),
+                rp.layout.storage_image_kinds.clone(),
             )
         };
-        let dset = self.allocate_and_write_descriptor_set(
+        let mut desc_scratch = DescriptorWriteScratch::default();
+        let dset = self.allocate_and_write_descriptor_set_cached(
             batch_pool,
             set_layout,
             &binding_defs,
             bindings,
+            Some(&storage_image_kinds),
+            &mut desc_scratch,
+            None,
         )?;
 
         let info = self.vk_dev.adapter_info();

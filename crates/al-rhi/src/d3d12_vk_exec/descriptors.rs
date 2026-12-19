@@ -45,6 +45,7 @@ use std::ptr;
 use std::sync::Arc;
 
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageBufferUpdateAfterBind-03009
+// Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageImageUpdateAfterBind-03008
 fn bindless_binding_flags(
     bindings: impl Iterator<Item = (u32, u32)>,
     any_bindless: bool,
@@ -52,6 +53,7 @@ fn bindless_binding_flags(
     partially_bound: bool,
     sampled_image_update_after_bind: bool,
     storage_buffer_update_after_bind: bool,
+    storage_image_update_after_bind: bool,
 ) -> Vec<crate::vulkan::VkFlags> {
     if !any_bindless || !descriptor_indexing || !partially_bound {
         return Vec::new();
@@ -64,6 +66,8 @@ fn bindless_binding_flags(
                 let mut f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
                 let allow_uab = if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER {
                     storage_buffer_update_after_bind
+                } else if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE {
+                    storage_image_update_after_bind
                 } else {
                     sampled_image_update_after_bind
                 };
@@ -74,6 +78,13 @@ fn bindless_binding_flags(
             }
         })
         .collect()
+}
+
+pub(super) const fn is_bindless_storage_image_spec(b: &D3d12ExecShaderBindingSpec) -> bool {
+    b.kind == 10
+        && b.register == 0
+        && b.space == 0
+        && b.spirv_binding == al_shader::SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -526,6 +537,14 @@ impl BatchDescriptorPoolBudget {
                 0 => self.ubo_cnt = self.ubo_cnt.saturating_add(1),
                 1 => self.img_cnt = self.img_cnt.saturating_add(1),
                 2 | 4 | 9 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
+                10 if s.spirv_binding == al_shader::SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY
+                    || matches!(s.payload, D3d12ExecResolvedBinding::DescriptorArray(_)) =>
+                {
+                    self.needs_update_after_bind = true;
+                    self.storage_img_cnt = self
+                        .storage_img_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
                 10 => self.storage_img_cnt = self.storage_img_cnt.saturating_add(1),
                 11 => self.as_cnt = self.as_cnt.saturating_add(1),
                 12 => self.utb_cnt = self.utb_cnt.saturating_add(1),
@@ -1008,6 +1027,17 @@ impl D3d12VkExecutor {
                 1 => (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1),
                 2 | 4 | 9 => (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1),
                 3 => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
+                10 if is_bindless_storage_image_spec(b) => {
+                    any_bindless = true;
+                    (
+                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                    )
+                }
                 10 => (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1),
                 11 => (VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1),
                 12 => (VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1),
@@ -1073,6 +1103,7 @@ impl D3d12VkExecutor {
             .collect();
         let caps = &self.vk_dev.adapter_info().capabilities;
         let ssbo_uab = self.vk_dev.supports_storage_buffer_update_after_bind();
+        let simg_uab = self.vk_dev.supports_storage_image_update_after_bind();
         let bind_flags = bindless_binding_flags(
             dsl_bindings
                 .iter()
@@ -1082,6 +1113,7 @@ impl D3d12VkExecutor {
             caps.partially_bound,
             caps.update_after_bind,
             ssbo_uab,
+            simg_uab,
         );
         let has_binding_flags = !bind_flags.is_empty();
         let any_uab_flag = bind_flags
@@ -1182,8 +1214,7 @@ impl D3d12VkExecutor {
                 "vkCreatePipelineLayout failed",
             ));
         }
-        let uses_update_after_bind =
-            has_binding_flags && self.vk_dev.adapter_info().capabilities.update_after_bind;
+        let uses_update_after_bind = any_uab_flag;
         let mut descriptor_counts = [0u32; 8];
         for &(_, ty, _, count) in &seen
             .iter()
@@ -1379,25 +1410,6 @@ impl D3d12VkExecutor {
             .next()
             .map(|a| a.handle)
             .unwrap_or(0)
-    }
-
-    pub(super) fn allocate_and_write_descriptor_set(
-        &mut self,
-        pool: VkDescriptorPool,
-        set_layout: VkDescriptorSetLayout,
-        binding_defs: &[(u32, u32, u32)],
-        provided: &[D3d12ExecBoundSlot],
-    ) -> Result<VkDescriptorSet, AlError> {
-        let mut scratch = DescriptorWriteScratch::default();
-        self.allocate_and_write_descriptor_set_cached(
-            pool,
-            set_layout,
-            binding_defs,
-            provided,
-            None,
-            &mut scratch,
-            None,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2160,6 +2172,7 @@ mod tests {
     use super::{
         bindless_binding_flags, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
 
     #[test]
@@ -2177,6 +2190,7 @@ mod tests {
                 true,
                 update,
                 update,
+                update,
             )
         };
         assert_eq!(flags(&[1], false), [0x00]);
@@ -2185,14 +2199,19 @@ mod tests {
         assert_eq!(flags(&[n, 1, n], true), [0x05, 0x00, 0x05]);
         assert_eq!(flags(&[1, n], false), [0x00, 0x04]);
 
-        // StorageBuffer must not set UPDATE_AFTER_BIND_BIT when ssbo_uab is false.
+        // StorageBuffer / StorageImage must not set UPDATE_AFTER_BIND_BIT when their feature bit is false.
         let mixed = [
             (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n),
             (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n),
+            (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n),
         ];
         assert_eq!(
-            bindless_binding_flags(mixed.into_iter(), true, true, true, true, false),
-            [0x05, 0x04]
+            bindless_binding_flags(mixed.into_iter(), true, true, true, true, false, false),
+            [0x05, 0x04, 0x04]
+        );
+        assert_eq!(
+            bindless_binding_flags(mixed.into_iter(), true, true, true, true, false, true),
+            [0x05, 0x04, 0x05]
         );
     }
 
@@ -2203,14 +2222,17 @@ mod tests {
             BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
         )];
         assert!(
-            bindless_binding_flags(counts.into_iter(), true, false, true, true, true).is_empty()
+            bindless_binding_flags(counts.into_iter(), true, false, true, true, true, true)
+                .is_empty()
         );
         assert!(
-            bindless_binding_flags(counts.into_iter(), true, true, false, true, true).is_empty()
+            bindless_binding_flags(counts.into_iter(), true, true, false, true, true, true)
+                .is_empty()
         );
         assert!(bindless_binding_flags(
             [(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1)].into_iter(),
             false,
+            true,
             true,
             true,
             true,

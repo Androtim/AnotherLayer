@@ -1,0 +1,79 @@
+{
+  "entry": 287,
+  "title": "M10/M11 End-to-End DXIL lib_6_6 to VK_KHR_ray_tracing_pipeline and SM 6.6 ResourceDescriptorHeap RWTexture2D (Binding 83) Live Lavapipe Verification",
+  "branch": "entry287-rhi-dxil-rt-lib-and-sm66-storage-img-e2e",
+  "base_commit": "205f9e2",
+  "scope": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/rt.rs",
+    "crates/al-rhi/tests/rt_pipeline_lavapipe_e2e.rs",
+    "crates/al-rhi/tests/sm66_dxil_bindless_wave_gpu.rs",
+    "progress/traces/entry287_rhi_dxil_rt_lib_and_sm66_storage_img_e2e.json"
+  ],
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "device": {
+    "name": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "vulkan_api_version": "1.4.335"
+  },
+  "changes": [
+    "Tracked storage_image_update_after_bind_enabled and exposed supports_storage_image_update_after_bind() in VulkanDevice so descriptor binding flag checks match VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageImageUpdateAfterBind-03008.",
+    "Wired Set 0 binding 83 (SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY, kind 10, register 0, space 0) into al-rhi bindless descriptor set layout creation, BatchDescriptorPoolBudget fallback sizing, and bindless_binding_flags with PARTIALLY_BOUND and feature-gated UPDATE_AFTER_BIND flags.",
+    "Aligned uses_update_after_bind with any_uab_flag in CompiledPsoSetLayout and widened the descriptor pool UPDATE_AFTER_BIND creation guard in mod.rs to include storage-buffer and storage-image update-after-bind support.",
+    "Populated layout.storage_image_kinds in ensure_rt_pso via extract_storage_image_kinds_into and passed it through allocate_and_write_descriptor_set_cached during record_trace_rays; removed the now-unused allocate_and_write_descriptor_set wrapper.",
+    "Added live Mesa Lavapipe E2E test e2e_dxil_lib66_all_stages_to_vk_rt_pipeline_live compiling a 5-stage DXIL lib_6_6 container (MyRayGen, MyMiss, MyClosestHit, MyAnyHit with IgnoreHit and AcceptHitAndEndSearch, MyCallable) through al-shader into VK_KHR_ray_tracing_pipeline with a non-opaque 1-triangle BLAS/TLAS and packed SBT.",
+    "Added live Mesa Lavapipe E2E test e2e_sm66_resource_descriptor_heap_rwtexture2d_write_then_sample_live compiling SM 6.6 DXIL compute shaders that write non-uniform ResourceDescriptorHeap RWTexture2D slots (binding 83), transition automatically from GENERAL to SHADER_READ_ONLY_OPTIMAL, and sample back via ResourceDescriptorHeap Texture2D (binding 80) and SamplerDescriptorHeap (binding 82)."
+  ],
+  "live_lavapipe_e2e": {
+    "dxil_lib66_rt_pipeline": {
+      "test": "e2e_dxil_lib66_all_stages_to_vk_rt_pipeline_live",
+      "file": "crates/al-rhi/tests/rt_pipeline_lavapipe_e2e.rs",
+      "status": "PASS",
+      "stages_executed": [
+        "RayGeneration",
+        "Miss",
+        "ClosestHit",
+        "AnyHit (AcceptHitAndEndSearch and IgnoreHit)",
+        "Callable"
+      ],
+      "geometry": "1 non-opaque triangle BLAS + TLAS at z = 1.0: (0,0,1), (2,0,1), (0,2,1)",
+      "dispatch_dimensions": [2, 2, 1],
+      "expected_pixels_f32": [9.0, 9.0, 12.0, 12.0],
+      "readback_pixels_f32": [9.0, 9.0, 12.0, 12.0]
+    },
+    "sm66_resource_descriptor_heap_rwtexture2d": {
+      "test": "e2e_sm66_resource_descriptor_heap_rwtexture2d_write_then_sample_live",
+      "file": "crates/al-rhi/tests/sm66_dxil_bindless_wave_gpu.rs",
+      "status": "PASS",
+      "bindings_verified": [80, 82, 83],
+      "image_format": "DXGI_FORMAT_R32G32B32A32_FLOAT (1x1)",
+      "non_uniform_indexing": true,
+      "expected_slot0_rgba": [0.25, 0.5, 0.75, 1.0],
+      "readback_slot0_rgba": [0.25, 0.5, 0.75, 1.0],
+      "expected_slot1_rgba": [0.75, 0.5, 0.25, 1.0],
+      "readback_slot1_rgba": [0.75, 0.5, 0.25, 1.0]
+    }
+  },
+  "verification": {
+    "wsl_clippy_al_rhi": "PASS (0 warnings)",
+    "wsl_test_al_rhi_total_passed": 334,
+    "wsl_test_al_rhi_failed": 0,
+    "wsl_test_breakdown": {
+      "lib": 289,
+      "al_gpu_probe": 18,
+      "d3d12_vk_bindless_sync_stress": 3,
+      "frame_arena_zero_alloc": 1,
+      "rhi_cpu_fuzz_hardening": 4,
+      "rhi_fuzz_hardening": 3,
+      "rt_pipeline_lavapipe_e2e": 2,
+      "sm5_dxil_lavapipe_e2e": 10,
+      "sm66_dxil_bindless_wave_gpu": 4
+    },
+    "windows_gnu_fmt_check": "PASS",
+    "windows_gnu_clippy_al_rhi": "PASS (0 code warnings)",
+    "xtask_policy": "PASS (650 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

@@ -2421,6 +2421,7 @@ pub struct VulkanDevice {
     dynamic_rendering_enabled: bool,
     occlusion_query_precise_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
+    storage_image_update_after_bind_enabled: bool,
     memory_priority_enabled: bool,
     enabled_instance_extensions: Vec<String>,
     swapchain_extension_enabled: bool,
@@ -2509,6 +2510,7 @@ struct InitializedDevice {
     swapchain_extension_enabled: bool,
     occlusion_query_precise_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
+    storage_image_update_after_bind_enabled: bool,
     memory_priority_enabled: bool,
 }
 
@@ -2663,6 +2665,7 @@ impl VulkanDevice {
             swapchain_extension_enabled,
             occlusion_query_precise_enabled,
             storage_buffer_update_after_bind_enabled,
+            storage_image_update_after_bind_enabled,
             memory_priority_enabled,
         } = initialized;
 
@@ -2738,6 +2741,7 @@ impl VulkanDevice {
             dynamic_rendering_enabled: dynamic_rendering,
             occlusion_query_precise_enabled,
             storage_buffer_update_after_bind_enabled,
+            storage_image_update_after_bind_enabled,
             memory_priority_enabled,
             enabled_instance_extensions,
             swapchain_extension_enabled,
@@ -3043,6 +3047,8 @@ impl VulkanDevice {
         let occlusion_query_precise_enabled = feats2_enable.features.features[23] != 0;
         let storage_buffer_update_after_bind_enabled =
             vk12_enable.descriptor_binding_storage_buffer_update_after_bind != 0;
+        let storage_image_update_after_bind_enabled =
+            vk12_enable.descriptor_binding_storage_image_update_after_bind != 0;
 
         let dev_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -3165,6 +3171,7 @@ impl VulkanDevice {
             swapchain_extension_enabled,
             occlusion_query_precise_enabled,
             storage_buffer_update_after_bind_enabled,
+            storage_image_update_after_bind_enabled,
             memory_priority_enabled,
         })
     }
@@ -3370,6 +3377,10 @@ impl VulkanDevice {
 
     pub(crate) const fn supports_storage_buffer_update_after_bind(&self) -> bool {
         self.storage_buffer_update_after_bind_enabled
+    }
+
+    pub(crate) const fn supports_storage_image_update_after_bind(&self) -> bool {
+        self.storage_image_update_after_bind_enabled
     }
 
     pub(crate) const fn memory_priority_enabled(&self) -> bool {

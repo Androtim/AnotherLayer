@@ -985,3 +985,780 @@ fn sm66_dxil_bindless_heap_textures_and_buffers_execute_live_on_vulkan_gpu() {
         f32::from_le_bytes(raw[48..52].try_into().unwrap()),
     );
 }
+
+/// Builds an SM 6.6 Compute Shader DXIL container (`[numthreads(2, 1, 1)]`) that obtains an
+/// `RWTexture2D<float4>` dynamically from `ResourceDescriptorHeap[tid.x]` (Set 0 binding 83,
+/// non-uniform) and writes distinct RGBA float values into texel `(0, 0)` of each image.
+fn build_sm66_rwtex2d_write_dxbc() -> Vec<u8> {
+    const FUNC_CODE_INST_CMP2: u32 = 28;
+    const FUNC_CODE_INST_VSELECT: u32 = 29;
+    const DXIL_RP_FLAG_IS_UAV: i64 = 1 << 12;
+    const DXOP_THREAD_ID: i64 = 93;
+    const DXOP_CREATE_HANDLE_FROM_HEAP: i64 = 218;
+    const DXOP_ANNOTATE_HANDLE: i64 = 216;
+    const DXOP_TEXTURE_STORE: i64 = 67;
+
+    let mut w = BitcodeWriter::new();
+    let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+    w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+    w.end_subblock(2, bi);
+
+    let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+    w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+    let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+    w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[12]);
+    w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0: void
+    w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1: f32
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2: i32
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 3: i1
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 4: i8
+    write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.Handle");
+    w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 4]); // 5: Handle
+    write_str_rec(
+        &mut w,
+        4,
+        TYPE_CODE_STRUCT_NAME,
+        "dx.types.ResourceProperties",
+    );
+    w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2, 2]); // 6: ResourceProperties
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 7: void ()
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 2, 2, 2]); // 8: threadId
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2, 2, 3, 3]); // 9: createHandleFromHeap
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2, 5, 6]); // 10: annotateHandle
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 5, 2, 2, 2, 1, 1, 1, 1, 4]); // 11: textureStore
+    w.end_subblock(4, tb);
+
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 0, 0]); // 0: main
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]); // 1: threadId
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]); // 2: createHandleFromHeap
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10, 0, 1, 0]); // 3: annotateHandle
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[11, 0, 1, 0]); // 4: textureStore
+
+    // Global constants (5..=9)
+    let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 5: i32 6
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 6: i32 0
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 7: i32 1
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 8: i32 2
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 9: i32 4 (numthreads tag)
+    w.end_subblock(4, mcb);
+
+    let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+    for (vid, name) in [
+        (0u64, "main"),
+        (1, "dx.op.threadId.i32"),
+        (2, "dx.op.createHandleFromHeap"),
+        (3, "dx.op.annotateHandle"),
+        (4, "dx.op.textureStore.f32"),
+    ] {
+        let mut ops = vec![vid];
+        ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+        w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+    }
+    w.end_subblock(4, vst);
+
+    let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+    write_str_rec(&mut w, 4, METADATA_STRING, "cs"); // md 0
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 5]); // md 1: i32 6
+    w.write_unabbrev(4, METADATA_NODE, &[1, 2, 2]); // md 2: {"cs", 6, 6}
+    write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+    w.write_unabbrev(4, METADATA_NAMED_NODE, &[2]);
+    write_str_rec(&mut w, 4, METADATA_STRING, "main"); // md 3
+    w.write_unabbrev(4, METADATA_VALUE, &[7, 0]); // md 4: fn main
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 7]); // md 5: i32 1
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 8]); // md 6: i32 2
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 9]); // md 7: i32 4
+    w.write_unabbrev(4, METADATA_NODE, &[7, 6, 6]); // md 8: {2, 1, 1}
+    w.write_unabbrev(4, METADATA_NODE, &[8, 9]); // md 9: props
+    w.write_unabbrev(4, METADATA_NODE, &[5, 4, 0, 0, 10]); // md 10: entry point
+    write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+    w.write_unabbrev(4, METADATA_NAMED_NODE, &[10]);
+    w.end_subblock(4, mdb);
+
+    let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+    w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+    let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+    let c_op_tid = 10usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(DXOP_THREAD_ID)]);
+    let c_op_heap = 11usize;
+    w.write_unabbrev(
+        4,
+        CST_CODE_INTEGER,
+        &[encode_signed_vbr(DXOP_CREATE_HANDLE_FROM_HEAP)],
+    );
+    let c_op_ann = 12usize;
+    w.write_unabbrev(
+        4,
+        CST_CODE_INTEGER,
+        &[encode_signed_vbr(DXOP_ANNOTATE_HANDLE)],
+    );
+    let c_op_tstore = 13usize;
+    w.write_unabbrev(
+        4,
+        CST_CODE_INTEGER,
+        &[encode_signed_vbr(DXOP_TEXTURE_STORE)],
+    );
+    let c_rp_rwtex_w0 = 14usize;
+    w.write_unabbrev(
+        4,
+        CST_CODE_INTEGER,
+        &[encode_signed_vbr(2 | DXIL_RP_FLAG_IS_UAV)],
+    );
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]); // i1
+    let c_b0 = 15usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+    let c_b1 = 16usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[4]); // i8
+    let c_mask = 17usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(15)]);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]); // f32
+    let c_f025 = 18usize;
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(0.25f32.to_bits())]);
+    let c_f05 = 19usize;
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(0.5f32.to_bits())]);
+    let c_f075 = 20usize;
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(0.75f32.to_bits())]);
+    let c_f1 = 21usize;
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(1.0f32.to_bits())]);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[6]); // ResourceProperties
+    let c_rp_rwtex = 22usize;
+    w.write_unabbrev(4, CST_CODE_AGGREGATE, &[c_rp_rwtex_w0 as u64, 6]); // {2 | IS_UAV, 0}
+    w.end_subblock(4, fcb);
+
+    let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+    let mut cur = 23usize;
+    // tid = threadId(93, 0)
+    let tid = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[0, 0, rel(cur, 1), rel(cur, c_op_tid), rel(cur, 6)],
+    );
+    cur += 1;
+    // raw_uav = createHandleFromHeap(218, tid, false, true)
+    let raw_uav = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 2),
+            rel(cur, c_op_heap),
+            rel(cur, tid),
+            rel(cur, c_b0),
+            rel(cur, c_b1),
+        ],
+    );
+    cur += 1;
+    // h_uav = annotateHandle(216, raw_uav, c_rp_rwtex)
+    let h_uav = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 3),
+            rel(cur, c_op_ann),
+            rel(cur, raw_uav),
+            rel(cur, c_rp_rwtex),
+        ],
+    );
+    cur += 1;
+    // is0 = icmp eq tid, 0
+    let is0 = cur;
+    w.write_unabbrev(4, FUNC_CODE_INST_CMP2, &[rel(cur, tid), rel(cur, 6), 32]);
+    cur += 1;
+    // r = is0 ? 0.25 : 0.75
+    let r = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_VSELECT,
+        &[rel(cur, c_f025), rel(cur, c_f075), rel(cur, is0)],
+    );
+    cur += 1;
+    // b = is0 ? 0.75 : 0.25
+    let b = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_VSELECT,
+        &[rel(cur, c_f075), rel(cur, c_f025), rel(cur, is0)],
+    );
+    cur += 1;
+    // textureStore(67, h_uav, 0, 0, 0, r, 0.5, b, 1.0, 0xF)
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 4),
+            rel(cur, c_op_tstore),
+            rel(cur, h_uav),
+            rel(cur, 6),
+            rel(cur, 6),
+            rel(cur, 6),
+            rel(cur, r),
+            rel(cur, c_f05),
+            rel(cur, b),
+            rel(cur, c_f1),
+            rel(cur, c_mask),
+        ],
+    );
+    w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+    w.end_subblock(4, fb);
+    w.end_subblock(2, mb);
+
+    let bitcode = w.finish();
+    let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &bitcode);
+    build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+}
+
+/// Builds an SM 6.6 Compute Shader DXIL container (`[numthreads(2, 1, 1)]`) that samples
+/// `ResourceDescriptorHeap[tid.x]` (`Texture2D`, binding 80, non-uniform) with
+/// `SamplerDescriptorHeap[0]` (binding 82) and writes all 4 RGBA floats to `u0`.
+fn build_sm66_heap_sample_to_buf_dxbc() -> Vec<u8> {
+    let mut w = BitcodeWriter::new();
+    let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+    w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+    w.end_subblock(2, bi);
+
+    let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+    w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+    let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+    w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[15]);
+    w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0: void
+    w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1: f32
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2: i32
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 3: i1
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 4: i8
+    write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.Handle");
+    w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 4]); // 5: Handle
+    write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.ResRet.f32");
+    w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 1, 1, 1, 1, 2]); // 6: ResRet.f32
+    write_str_rec(
+        &mut w,
+        4,
+        TYPE_CODE_STRUCT_NAME,
+        "dx.types.ResourceProperties",
+    );
+    w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2, 2]); // 7: ResourceProperties
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 8: void ()
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 2, 2, 2]); // 9: threadId
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2, 4, 2, 2, 3]); // 10: createHandle
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2, 2, 3, 3]); // 11: createHandleFromHeap
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2, 5, 7]); // 12: annotateHandle
+    w.write_unabbrev(
+        4,
+        TYPE_CODE_FUNCTION,
+        &[0, 6, 2, 5, 5, 1, 1, 1, 1, 2, 2, 2, 1],
+    ); // 13: sampleLevel
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 5, 2, 2, 1, 1, 1, 1, 4, 2]); // 14: rawBufferStore.f32
+    w.end_subblock(4, tb);
+
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 0, 0]); // 0: main
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]); // 1: threadId
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10, 0, 1, 0]); // 2: createHandle
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[11, 0, 1, 0]); // 3: createHandleFromHeap
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[12, 0, 1, 0]); // 4: annotateHandle
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[13, 0, 1, 0]); // 5: sampleLevel
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[14, 0, 1, 0]); // 6: rawBufferStore.f32
+
+    // Global constants (7..=11)
+    let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 7: i32 6
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 8: i32 0
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 9: i32 1
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 10: i32 2
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 11: i32 4
+    w.end_subblock(4, mcb);
+
+    let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+    for (vid, name) in [
+        (0u64, "main"),
+        (1, "dx.op.threadId.i32"),
+        (2, "dx.op.createHandle"),
+        (3, "dx.op.createHandleFromHeap"),
+        (4, "dx.op.annotateHandle"),
+        (5, "dx.op.sampleLevel.f32"),
+        (6, "dx.op.rawBufferStore.f32"),
+    ] {
+        let mut ops = vec![vid];
+        ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+        w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+    }
+    w.end_subblock(4, vst);
+
+    let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+    write_str_rec(&mut w, 4, METADATA_STRING, "cs"); // md 0
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 7]); // md 1: i32 6
+    w.write_unabbrev(4, METADATA_NODE, &[1, 2, 2]); // md 2: {"cs", 6, 6}
+    write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+    w.write_unabbrev(4, METADATA_NAMED_NODE, &[2]);
+    write_str_rec(&mut w, 4, METADATA_STRING, "main"); // md 3
+    w.write_unabbrev(4, METADATA_VALUE, &[8, 0]); // md 4: fn main
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 9]); // md 5: i32 1
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 10]); // md 6: i32 2
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 11]); // md 7: i32 4
+    w.write_unabbrev(4, METADATA_NODE, &[7, 6, 6]); // md 8: {2, 1, 1}
+    w.write_unabbrev(4, METADATA_NODE, &[8, 9]); // md 9: props
+    w.write_unabbrev(4, METADATA_NODE, &[5, 4, 0, 0, 10]); // md 10: entry point
+    write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+    w.write_unabbrev(4, METADATA_NAMED_NODE, &[10]);
+    w.end_subblock(4, mdb);
+
+    let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+    w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+    let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+    let c_op_create = 12usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(57)]);
+    let c_op_heap = 13usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(218)]);
+    let c_op_ann = 14usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(216)]);
+    let c_op_sample = 15usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(62)]);
+    let c_op_rbstore = 16usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(140)]);
+    let c_op_tid = 17usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(93)]);
+    let c_stride16 = 18usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(16)]);
+    let c_rp_tex = 19usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]);
+    let c_rp_smp = 20usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(14)]);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]); // i1
+    let c_b0 = 21usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+    let c_b1 = 22usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[4]); // i8
+    let c_uav_cls = 23usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+    let c_mask = 24usize;
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(15)]);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]); // f32
+    let c_f05 = 25usize;
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(0.5f32.to_bits())]);
+    let c_f0 = 26usize;
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(0.0f32.to_bits())]);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[7]); // ResourceProperties
+    let c_agg_tex = 27usize;
+    w.write_unabbrev(4, CST_CODE_AGGREGATE, &[c_rp_tex as u64, 8]);
+    let c_agg_smp = 28usize;
+    w.write_unabbrev(4, CST_CODE_AGGREGATE, &[c_rp_smp as u64, 8]);
+    w.end_subblock(4, fcb);
+
+    let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+    let mut cur = 29usize;
+    let tid = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[0, 0, rel(cur, 1), rel(cur, c_op_tid), rel(cur, 8)],
+    );
+    cur += 1;
+    let uav = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 2),
+            rel(cur, c_op_create),
+            rel(cur, c_uav_cls),
+            rel(cur, 8),
+            rel(cur, 8),
+            rel(cur, c_b0),
+        ],
+    );
+    cur += 1;
+    let raw_tex = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 3),
+            rel(cur, c_op_heap),
+            rel(cur, tid),
+            rel(cur, c_b0),
+            rel(cur, c_b1),
+        ],
+    );
+    cur += 1;
+    let h_tex = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 4),
+            rel(cur, c_op_ann),
+            rel(cur, raw_tex),
+            rel(cur, c_agg_tex),
+        ],
+    );
+    cur += 1;
+    let raw_smp = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 3),
+            rel(cur, c_op_heap),
+            rel(cur, 8),
+            rel(cur, c_b1),
+            rel(cur, c_b0),
+        ],
+    );
+    cur += 1;
+    let h_smp = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 4),
+            rel(cur, c_op_ann),
+            rel(cur, raw_smp),
+            rel(cur, c_agg_smp),
+        ],
+    );
+    cur += 1;
+    let smp_ret = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 5),
+            rel(cur, c_op_sample),
+            rel(cur, h_tex),
+            rel(cur, h_smp),
+            rel(cur, c_f05),
+            rel(cur, c_f05),
+            rel(cur, c_f0),
+            rel(cur, c_f0),
+            rel(cur, 8),
+            rel(cur, 8),
+            rel(cur, 8),
+            rel(cur, c_f0),
+        ],
+    );
+    cur += 1;
+    let mut rgba = [0usize; 4];
+    for (ch, slot) in rgba.iter_mut().enumerate() {
+        *slot = cur;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_EXTRACTVAL,
+            &[rel(cur, smp_ret), ch as u64],
+        );
+        cur += 1;
+    }
+    let byte_off = cur;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_BINOP,
+        &[rel(cur, tid), rel(cur, c_stride16), 2], // MUL
+    );
+    cur += 1;
+    w.write_unabbrev(
+        4,
+        FUNC_CODE_INST_CALL,
+        &[
+            0,
+            0,
+            rel(cur, 6),
+            rel(cur, c_op_rbstore),
+            rel(cur, uav),
+            rel(cur, byte_off),
+            rel(cur, 8),
+            rel(cur, rgba[0]),
+            rel(cur, rgba[1]),
+            rel(cur, rgba[2]),
+            rel(cur, rgba[3]),
+            rel(cur, c_mask),
+            rel(cur, 11), // align 4
+        ],
+    );
+    w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+    w.end_subblock(4, fb);
+    w.end_subblock(2, mb);
+
+    let bitcode = w.finish();
+    let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &bitcode);
+    build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+}
+
+#[test]
+fn e2e_sm66_resource_descriptor_heap_rwtexture2d_write_then_sample_live() {
+    let Ok(dev) = VulkanDevice::new_best_hardware(None) else {
+        eprintln!("[sm66_rwtex2d_gpu] skipped: no Vulkan device available");
+        return;
+    };
+    let info = dev.adapter_info().clone();
+    if !info.capabilities.descriptor_indexing
+        || !info.capabilities.runtime_descriptor_array
+        || !info.capabilities.partially_bound
+    {
+        eprintln!(
+            "[sm66_rwtex2d_gpu] skipped: `{}` lacks required descriptor indexing features",
+            info.device_name
+        );
+        return;
+    }
+
+    let write_dxbc = build_sm66_rwtex2d_write_dxbc();
+    let sample_dxbc = build_sm66_heap_sample_to_buf_dxbc();
+    let (_, write_spv, _) = compile_shader_container_to_spirv(
+        &write_dxbc,
+        "sm66_rwtex2d_write_cs",
+        WaveTarget::Wave32,
+        None,
+        (info.vendor_id, info.device_id, info.driver_version),
+        None,
+    )
+    .expect("compile SM 6.6 RWTexture2D heap writer DXIL");
+    let (_, sample_spv, _) = compile_shader_container_to_spirv(
+        &sample_dxbc,
+        "sm66_heap_sample_cs",
+        WaveTarget::Wave32,
+        None,
+        (info.vendor_id, info.device_id, info.driver_version),
+        None,
+    )
+    .expect("compile SM 6.6 Texture2D+Sampler heap reader DXIL");
+
+    assert!(
+        write_spv
+            .bindings
+            .iter()
+            .any(|b| b.spirv_binding == al_shader::SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY),
+        "writer must reflect binding 83 (SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY), got {:?}",
+        write_spv.bindings
+    );
+    assert!(
+        sample_spv
+            .bindings
+            .iter()
+            .any(|b| b.spirv_binding == al_shader::SPIRV_BINDING_BINDLESS_TEX_ARRAY),
+        "reader must reflect binding 80 (SPIRV_BINDING_BINDLESS_TEX_ARRAY), got {:?}",
+        sample_spv.bindings
+    );
+    assert!(
+        sample_spv
+            .bindings
+            .iter()
+            .any(|b| b.spirv_binding == al_shader::SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY),
+        "reader must reflect binding 82 (SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY), got {:?}",
+        sample_spv.bindings
+    );
+
+    const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+    let out_bytes = 32u64; // 2 * vec4<f32>
+    let resources = vec![
+        D3d12ExecResourceSpec {
+            id: 500,
+            kind: D3d12ExecResourceKind::Texture2D {
+                width: 1,
+                height: 1,
+                mip_levels: 1,
+                dxgi_format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                is_depth: false,
+                is_rtv: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 501,
+            kind: D3d12ExecResourceKind::Texture2D {
+                width: 1,
+                height: 1,
+                mip_levels: 1,
+                dxgi_format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                is_depth: false,
+                is_rtv: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 510,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: out_bytes,
+                is_upload: false,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 511,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: out_bytes,
+                is_upload: false,
+                is_readback: true,
+            },
+            placed_heap: None,
+        },
+    ];
+
+    let psos = vec![
+        D3d12ExecComputePsoSpec {
+            id: 28701,
+            cs_spirv: write_spv.spirv.words,
+            bindings: to_exec_bindings(&write_spv.bindings),
+        },
+        D3d12ExecComputePsoSpec {
+            id: 28702,
+            cs_spirv: sample_spv.spirv.words,
+            bindings: to_exec_bindings(&sample_spv.bindings),
+        },
+    ];
+
+    let cmds = vec![
+        // Pass 1: SM 6.6 ResourceDescriptorHeap RWTexture2D write (binding 83, non-uniform).
+        D3d12ExecCommand::Dispatch {
+            pso_id: 28701,
+            bindings: vec![D3d12ExecBoundSlot {
+                spirv_binding: al_shader::SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY,
+                kind: 10,
+                stages: 0x20,
+                payload: D3d12ExecResolvedBinding::DescriptorArray(vec![
+                    (
+                        0,
+                        D3d12ExecResolvedBinding::StorageImage {
+                            resource_id: 500,
+                            mip_slice: 0,
+                            first_array_slice: 0,
+                            array_size: 1,
+                            view_dimension: 4, // TEXTURE2D
+                        },
+                    ),
+                    (
+                        1,
+                        D3d12ExecResolvedBinding::StorageImage {
+                            resource_id: 501,
+                            mip_slice: 0,
+                            first_array_slice: 0,
+                            array_size: 1,
+                            view_dimension: 4,
+                        },
+                    ),
+                ]),
+            }],
+            x: 1,
+            y: 1,
+            z: 1,
+        },
+        // Pass 2: SM 6.6 ResourceDescriptorHeap Texture2D (binding 80) + SamplerDescriptorHeap (binding 82).
+        D3d12ExecCommand::Dispatch {
+            pso_id: 28702,
+            bindings: vec![
+                D3d12ExecBoundSlot {
+                    spirv_binding: al_shader::spirv_binding_for_uav(0),
+                    kind: 4,
+                    stages: 0x20,
+                    payload: D3d12ExecResolvedBinding::StorageBuffer {
+                        resource_id: 510,
+                        offset: 0,
+                        size: out_bytes,
+                    },
+                },
+                D3d12ExecBoundSlot {
+                    spirv_binding: al_shader::SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+                    kind: 5,
+                    stages: 0x20,
+                    payload: D3d12ExecResolvedBinding::DescriptorArray(vec![
+                        (0, D3d12ExecResolvedBinding::texture_srv_2d(500, 0, 1)),
+                        (1, D3d12ExecResolvedBinding::texture_srv_2d(501, 0, 1)),
+                    ]),
+                },
+                D3d12ExecBoundSlot {
+                    spirv_binding: al_shader::SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+                    kind: 7,
+                    stages: 0x20,
+                    payload: D3d12ExecResolvedBinding::DescriptorArray(vec![(
+                        0,
+                        D3d12ExecResolvedBinding::Sampler {
+                            filter: 0, // point filter so texel (0,0) samples cleanly
+                            address_u: 3,
+                            address_v: 3,
+                            address_w: 3,
+                            mip_lod_bias: 0.0,
+                            max_anisotropy: 1,
+                            comparison_func: 1,
+                            border_color: 0,
+                            custom_border_rgba: None,
+                            min_lod: 0.0,
+                            max_lod: 0.0,
+                        },
+                    )]),
+                },
+            ],
+            x: 1,
+            y: 1,
+            z: 1,
+        },
+        D3d12ExecCommand::CopyBufferRegion {
+            dst_id: 511,
+            dst_offset: 0,
+            src_id: 510,
+            src_offset: 0,
+            num_bytes: out_bytes,
+        },
+    ];
+
+    let mut exec = D3d12VkExecutor::new(dev).expect("executor init");
+    let batch = exec
+        .execute_batch(
+            &resources,
+            &[],
+            &[(511, out_bytes as usize)],
+            &[],
+            &psos,
+            &cmds,
+            None,
+        )
+        .expect("execute SM 6.6 RWTexture2D write -> Texture2D sample batch");
+
+    let (_, raw) = batch
+        .readback_buffers
+        .into_iter()
+        .next()
+        .expect("readback buffer");
+    assert_eq!(raw.len(), out_bytes as usize);
+    let read_vec4 = |idx: usize| -> [f32; 4] {
+        let base = idx * 16;
+        [
+            f32::from_le_bytes(raw[base..base + 4].try_into().unwrap()),
+            f32::from_le_bytes(raw[base + 4..base + 8].try_into().unwrap()),
+            f32::from_le_bytes(raw[base + 8..base + 12].try_into().unwrap()),
+            f32::from_le_bytes(raw[base + 12..base + 16].try_into().unwrap()),
+        ]
+    };
+    let p0 = read_vec4(0);
+    let p1 = read_vec4(1);
+    eprintln!(
+        "[sm66_rwtex2d_gpu] device=`{}` p0={p0:?} p1={p1:?}",
+        info.device_name
+    );
+    assert_eq!(p0, [0.25, 0.5, 0.75, 1.0], "slot 0 RGBA mismatch: {p0:?}");
+    assert_eq!(p1, [0.75, 0.5, 0.25, 1.0], "slot 1 RGBA mismatch: {p1:?}");
+}
