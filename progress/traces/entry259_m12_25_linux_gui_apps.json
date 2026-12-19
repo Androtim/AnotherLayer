@@ -1,0 +1,213 @@
+{
+  "schema_version": 1,
+  "entry": 259,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry259-m12-25-linux-gui-apps",
+  "title": "M12: 27 Live Unmodified Win64 Desktop GUI Apps on Linux (21 -> 27)",
+  "summary": "Added a pure-Rust Win64 HLE extension module (crates/al-hle/src/win64_os_ext/gui_apps_batch3.rs) providing 20 sandboxed exports across ucrtbase.dll, vcruntime140.dll, psapi.dll, user32.dll, kernel32.dll, and msvcp140.dll, and exposed set_last_error as pub(crate) in godot_user32_batch6.rs to reuse thread-local error tracking. Grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux from 21 to 27 (+6 diverse desktop apps: large file editor, package manager, Markdown viewer, image editor, C++/SDL2 pixel art editor, and 3D architectural floor plan editor). Also reduced unresolved Linux imports on tracy-profiler.exe v0.15.1 (BSD-3-Clause) from 63 to 60.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch3.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/godot_user32_batch6.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "MPL-2.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "verified_direct_license_headers": [
+      "Erkinbek/bigtext@v0.26.0/LICENSE (MIT)",
+      "rustyardorg/rustyard@v0.38.5/LICENSE (MIT)",
+      "aydiler/md-viewer@v0.3.22/LICENSE (MIT)",
+      "silverling/xuan@v0.3.0/LICENSE (MIT)",
+      "csprite/csprite@old-master-rev2/LICENSE (MIT)",
+      "3dneweraai/3d-new-era-ai@v3.13.1/LICENSE-APACHE (Apache-2.0)",
+      "wolfpld/tracy@v0.15.1/LICENSE (BSD-3-Clause)",
+      "Plutoberth/SonyHeadphonesClient@v1.3.2/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry259"
+  },
+  "exports_added_gui_apps_batch3": [
+    "ucrtbase.dll!_lrotl",
+    "ucrtbase.dll!_get_narrow_winmain_command_line",
+    "ucrtbase.dll!wcsrtombs",
+    "vcruntime140.dll!_set_purecall_handler",
+    "psapi.dll!GetModuleInformation",
+    "user32.dll!GetPointerPenInfoHistory",
+    "user32.dll!SkipPointerFrameMessages",
+    "user32.dll!CopyImage",
+    "user32.dll!SetPropA",
+    "user32.dll!GetPropA",
+    "kernel32.dll!GetDriveTypeA",
+    "kernel32.dll!GetLogicalDriveStringsA",
+    "msvcp140.dll!??0ios_base@std@@IEAA@XZ",
+    "msvcp140.dll!??1ios_base@std@@UEAA@XZ",
+    "msvcp140.dll!?fail@ios_base@std@@QEBA_NXZ",
+    "msvcp140.dll!?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z",
+    "msvcp140.dll!?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+    "msvcp140.dll!?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+    "msvcp140.dll!?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+    "msvcp140.dll!?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"
+  ],
+  "live_rendered_gui_apps_count": 27,
+  "live_rendered_gui_apps_prior_count": 21,
+  "new_live_rendered_gui_apps_entry259": [
+    {
+      "name": "bigtext.exe",
+      "repo": "https://github.com/Erkinbek/bigtext",
+      "version": "v0.26.0",
+      "spdx_license": "MIT",
+      "category": "Large file editor and log viewer",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "335/335 (hle=36, host=277, stub=22, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1216,
+        "height": 839,
+        "bytes": 3061809,
+        "nonzero_pixels": 1020224,
+        "total_pixels": 1020224,
+        "unique_colors": 341,
+        "visual_check": "Sharp BigText 0.26.0 desktop editor showing menu bar (File, Edit, Search, View, AI, Help), Untitled-1 tab, welcome card with Open/Compare buttons and keyboard shortcuts, update confirmation dialog, and status bar (Ln 1, Col 1, Offset 0 (0x0), UTF-8, 0 B)."
+      }
+    },
+    {
+      "name": "rustyard.exe",
+      "repo": "https://github.com/rustyardorg/rustyard",
+      "version": "v0.38.5",
+      "spdx_license": "MIT",
+      "category": "Desktop package manager and app catalog",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "GDI32 software framebuffer (AL_GDI_CAPTURE_PATH, frame #1)",
+      "linux_import_coverage": "329/329 (hle=34, host=290, stub=5, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "captured_frame": {
+        "width": 1180,
+        "height": 780,
+        "bytes": 2762258,
+        "nonzero_pixels": 920400,
+        "total_pixels": 920400,
+        "unique_colors": 486,
+        "visual_check": "Clean warm-cream Rustyard onboarding frame showing custom window controls, orange pill step indicator dots, decorative pixel accents, and Skip, just browse action."
+      }
+    },
+    {
+      "name": "md-viewer.exe",
+      "repo": "https://github.com/aydiler/md-viewer",
+      "version": "v0.3.22",
+      "spdx_license": "MIT",
+      "category": "Markdown viewer",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "402/402 runtime (static inspect 401/402; ucrtbase.dll!_lrotl added in Entry #259, vcruntime140.dll!__std_terminate resolved at runtime)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "runtime_blocker_closed": "Implemented ucrtbase.dll!_lrotl (32-bit Win64 unsigned long rotate left) in gui_apps_batch3.rs.",
+      "captured_frame": {
+        "width": 1072,
+        "height": 828,
+        "bytes": 2663944,
+        "nonzero_pixels": 887616,
+        "total_pixels": 887616,
+        "unique_colors": 320,
+        "visual_check": "Sharp dark-theme Markdown viewer showing File/Navigate/View toolbar, green LIVE status indicator, No file open tab, D:\\ sidebar with Sort: Name A-Z dropdown, and centered Open File... / Open Folder... welcome view."
+      }
+    },
+    {
+      "name": "xuan.exe",
+      "repo": "https://github.com/silverling/xuan",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "category": "Image editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "274/274 (hle=23, host=240, stub=11, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "runtime_blocker_closed": "Implemented user32.dll!GetPointerPenInfoHistory and user32.dll!SkipPointerFrameMessages in gui_apps_batch3.rs.",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921533,
+        "total_pixels": 921600,
+        "unique_colors": 1045,
+        "visual_check": "Sharp dark-theme Xuan image editor displaying full left vertical tool palette, centered New canvas dialog (1920 px x 1080 px, Transparent canvas, Open project, Import image, blue Create canvas button), right Layers panel (Blend Normal, Opacity 100%, No layers yet), and bottom status bar (Ready when you are)."
+      }
+    },
+    {
+      "name": "csprite.exe + SDL2.dll",
+      "repo": "https://github.com/csprite/csprite",
+      "version": "old-master-rev2",
+      "spdx_license": "MIT",
+      "category": "C++ MSVC + SDL2 pixel art editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe via sidecar SDL2.dll, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "169/239 static inspect (all 69 remaining are sidecar SDL2.dll imports resolved at runtime; SDL2.dll 272/272 after CopyImage; all 23/23 MSVCP140.dll imports resolved)",
+      "status": "ALIVE_AT_TIMEOUT(14s)",
+      "runtime_blocker_closed": "Implemented user32.dll!CopyImage (unblocking SDL2.dll), kernel32.dll!GetDriveTypeA, kernel32.dll!GetLogicalDriveStringsA, ucrtbase.dll!_get_narrow_winmain_command_line, ucrtbase.dll!wcsrtombs, and 8 msvcp140.dll ios_base/basic_ios/basic_istream/basic_streambuf exports in gui_apps_batch3.rs.",
+      "captured_frame": {
+        "width": 1344,
+        "height": 864,
+        "bytes": 3484845,
+        "nonzero_pixels": 927833,
+        "total_pixels": 1161216,
+        "unique_colors": 12485,
+        "visual_check": "Crisp C++/SDL2 pixel art editor displaying top menu bar (File, Edit, View, Help, Controls), HSV color picker and palette swatches with Add/Remove buttons, Circle Brush (Size: 1) readout, centered checkered canvas, New Layer panel (1.000 Alpha), checkered Preview window, and Zoom: 100% status bar."
+      }
+    },
+    {
+      "name": "newera-gui.exe",
+      "repo": "https://github.com/3dneweraai/3d-new-era-ai",
+      "version": "v3.13.1",
+      "spdx_license": "Apache-2.0",
+      "category": "3D home design and floor plan editor",
+      "args": "gui --no-server --demo",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, egui_wgpu GL, AL_WGL_CAPTURE_PATH, swap #5)",
+      "linux_import_coverage": "431/431 (hle=43, host=363, stub=25, unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(20s)",
+      "runtime_blocker_closed": "Implemented psapi.dll!GetModuleInformation (forwarding to K32GetModuleInformation) and vcruntime140.dll!_set_purecall_handler in gui_apps_batch3.rs.",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 5587,
+        "visual_check": "Crisp 3D New Era AI architectural CAD editor showing live 3D house model on textured grass lawn with sky horizon and axis gizmo, 2D floor plan grid above, full furniture/structure catalog sidebar (Casa demo 48 M2, 5 paredes, 2 comodos, 14 moveis), right assistant panel, and clean setup dialog modal."
+      }
+    }
+  ],
+  "other_probed_candidates_entry259": [
+    {
+      "name": "tracy-profiler.exe",
+      "repo": "https://github.com/wolfpld/tracy",
+      "version": "v0.15.1",
+      "spdx_license": "BSD-3-Clause",
+      "linux_import_coverage_before": "441/504 (unresolved=63)",
+      "linux_import_coverage_after": "444/504 (unresolved=60, closed user32.dll!SetPropA, user32.dll!GetPropA, and ucrtbase.dll!_get_narrow_winmain_command_line)",
+      "remaining_gaps": "17 WLDAP32.dll ordinals, 3 MSVCP140_ATOMIC_WAIT.dll exports, 29 MSVCP140.dll locale/facet/stream exports, VCRUNTIME140.dll!__RTtypeid, and 8 UCRT helpers."
+    },
+    {
+      "name": "SonyHeadphonesClient.exe",
+      "repo": "https://github.com/Plutoberth/SonyHeadphonesClient",
+      "version": "v1.3.2",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "191/235 (unresolved=44)",
+      "remaining_gaps": "d3d11.dll!D3D11CreateDeviceAndSwapChain, USER32.dll!GetCapture/IsChild, MSVCP140.dll Concurrency/ExceptionPtr/iostream exports, RPCRT4.dll!UuidFromStringA, and 6 bthprops.cpl Bluetooth exports."
+    }
+  ]
+}

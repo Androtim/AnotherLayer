@@ -3612,4 +3612,40 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("prntvpt.dll", "PTReleaseMemory"),
     ("windows.data.pdf.dll", "PdfCreateRenderer"),
     ("shcore.dll", "CreateRandomAccessStreamOnFile"),
+    // Entry #259: gui_apps_batch3 (M12 25+ live Win64 desktop GUI apps on Linux)
+    ("ucrtbase.dll", "_lrotl"),
+    ("ucrtbase.dll", "_get_narrow_winmain_command_line"),
+    ("ucrtbase.dll", "wcsrtombs"),
+    ("vcruntime140.dll", "_set_purecall_handler"),
+    ("psapi.dll", "GetModuleInformation"),
+    ("user32.dll", "GetPointerPenInfoHistory"),
+    ("user32.dll", "SkipPointerFrameMessages"),
+    ("user32.dll", "CopyImage"),
+    ("user32.dll", "SetPropA"),
+    ("user32.dll", "GetPropA"),
+    ("kernel32.dll", "GetDriveTypeA"),
+    ("kernel32.dll", "GetLogicalDriveStringsA"),
+    ("msvcp140.dll", "??0ios_base@std@@IEAA@XZ"),
+    ("msvcp140.dll", "??1ios_base@std@@UEAA@XZ"),
+    ("msvcp140.dll", "?fail@ios_base@std@@QEBA_NXZ"),
+    (
+        "msvcp140.dll",
+        "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+    ),
+    (
+        "msvcp140.dll",
+        "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+    ),
+    (
+        "msvcp140.dll",
+        "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+    ),
 ];
