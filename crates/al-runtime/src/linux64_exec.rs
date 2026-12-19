@@ -6207,6 +6207,42 @@ extern "C" {
     fn al_fiber_swap_context(old: *mut FiberCpuContext, new: *const FiberCpuContext);
 }
 
+/// Runs `XAudio2` playback as a guest worker, so voice callbacks have a TEB and exit waits for it.
+fn spawn_xaudio2_pump(pump: al_hle::xaudio2_com::LivePump) {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    *env.active_workers
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+    let worker_env = Arc::clone(&env);
+    let spawned = env.threading.spawn_thread(
+        "al-xaudio2-pump",
+        Box::new(move || {
+            let env = worker_env;
+            let _worker_guard = WorkerActiveGuard {
+                env: Arc::clone(&env),
+            };
+            let Ok(_teb) = GuestTeb::install_with_context(
+                Some(Arc::clone(&env.peb)),
+                env.tls_template.as_ref(),
+            ) else {
+                return 1;
+            };
+            let _guest_thread = GuestThreadGuard::enter(&env.input_runtime, false);
+            pump.run(&|| {
+                env.guest_exited.load(Ordering::Acquire) || env.input_runtime.output_closed()
+            });
+            0
+        }),
+        &env.recorder,
+    );
+    if spawned.is_err() {
+        drop(WorkerActiveGuard { env });
+    }
+}
+
 unsafe extern "C" fn al_fiber_trampoline_entry(start_addr: u64, param: u64) -> ! {
     if start_addr >= MIN_VALID_GUEST_ADDR {
         let entry: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(start_addr as usize);
@@ -19685,6 +19721,7 @@ pub(super) fn run_native_linux64(
     os_ext
         .xinput_ext
         .attach_linux_guest(Arc::clone(&env.audio_input_com), env.recorder.clone());
+    al_hle::xaudio2_com::set_live_pump_host(spawn_xaudio2_pump);
     os_ext.attach_last_error_setter(Some(set_last_error));
     os_ext
         .cli_batch_ext
