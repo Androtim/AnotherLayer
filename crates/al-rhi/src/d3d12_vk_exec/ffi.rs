@@ -933,7 +933,9 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
         f32::from_bits(color_bits[3]),
     ];
     let unorm8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    let snorm8 = |v: f32| -> u8 { ((v.clamp(-1.0, 1.0) * 127.0).round() as i8) as u8 };
     let unorm16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65535.0).round() as u16 };
+    let snorm16 = |v: f32| -> u16 { ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16) as u16 };
     match dxgi_format {
         2..=4 => color_bits.iter().flat_map(|w| w.to_le_bytes()).collect(),
         6..=8 => color_bits[..3]
@@ -945,10 +947,11 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect(),
         11 => f.iter().flat_map(|&v| unorm16(v).to_le_bytes()).collect(),
-        12..=14 => color_bits
+        12 | 14 => color_bits
             .iter()
             .flat_map(|&w| (w as u16).to_le_bytes())
             .collect(),
+        13 => f.iter().flat_map(|&v| snorm16(v).to_le_bytes()).collect(),
         16..=18 => color_bits[..2]
             .iter()
             .flat_map(|w| w.to_le_bytes())
@@ -963,12 +966,13 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
                 .to_vec()
         }
         28 | 29 => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
-        30 => vec![
+        30 | 32 => vec![
             color_bits[0] as u8,
             color_bits[1] as u8,
             color_bits[2] as u8,
             color_bits[3] as u8,
         ],
+        31 => vec![snorm8(f[0]), snorm8(f[1]), snorm8(f[2]), snorm8(f[3])],
         87 | 91 => vec![unorm8(f[2]), unorm8(f[1]), unorm8(f[0]), unorm8(f[3])],
         34 => f[..2]
             .iter()
@@ -978,14 +982,87 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             .iter()
             .flat_map(|&v| unorm16(v).to_le_bytes())
             .collect(),
+        36 | 38 => color_bits[..2]
+            .iter()
+            .flat_map(|&w| (w as u16).to_le_bytes())
+            .collect(),
+        37 => f[..2]
+            .iter()
+            .flat_map(|&v| snorm16(v).to_le_bytes())
+            .collect(),
         39..=45 => color_bits[0].to_le_bytes().to_vec(),
         49 => vec![unorm8(f[0]), unorm8(f[1])],
+        50 | 52 => vec![color_bits[0] as u8, color_bits[1] as u8],
+        51 => vec![snorm8(f[0]), snorm8(f[1])],
         54 => f32_to_f16_bits(f[0]).to_le_bytes().to_vec(),
         56 => unorm16(f[0]).to_le_bytes().to_vec(),
         57 | 59 => (color_bits[0] as u16).to_le_bytes().to_vec(),
+        58 => snorm16(f[0]).to_le_bytes().to_vec(),
         61 => vec![unorm8(f[0])],
         62 | 64 => vec![color_bits[0] as u8],
+        63 => vec![snorm8(f[0])],
         _ => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
+    }
+}
+
+/// Validates and translates D3D12 `SetPredication` parameters to Vulkan
+/// `VkConditionalRenderingBeginInfoEXT` `(offset, flags)`.
+///
+/// Per `VK_EXT_conditional_rendering`, `offset` must be 4-byte aligned and
+/// cover a 32-bit predicate value inside `buf_size`.
+/// D3D12 `EQUAL_ZERO` (0) skips when value == 0 (`flags = 0`);
+/// D3D12 `NOT_EQUAL_ZERO` (1) skips when value != 0 (`INVERTED`).
+#[inline]
+#[must_use]
+pub(super) const fn resolve_conditional_rendering_params(
+    offset: u64,
+    buf_size: u64,
+    op: u32,
+) -> Option<(u64, VkFlags)> {
+    if (offset & 3) != 0 {
+        return None;
+    }
+    match offset.checked_add(4) {
+        Some(end) if end <= buf_size => {
+            let flags = if op != 0 {
+                VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT
+            } else {
+                0
+            };
+            Some((offset, flags))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a uniform 32-bit fill word when a `FillBuffer` pattern can be
+/// expressed via `vkCmdFillBuffer`; returns `None` for non-uniform patterns
+/// (such as distinct 4-component `uint4` / `float4` UAV clears) so callers
+/// use the staging copy fallback instead.
+#[inline]
+#[must_use]
+pub(super) fn fill_buffer_uniform_word(pattern: &[u8]) -> Option<u32> {
+    match pattern.len() {
+        0 => Some(0u32),
+        1 => Some(u32::from_le_bytes([pattern[0]; 4])),
+        2 => Some(u32::from_le_bytes([
+            pattern[0], pattern[1], pattern[0], pattern[1],
+        ])),
+        4 => Some(u32::from_le_bytes([
+            pattern[0], pattern[1], pattern[2], pattern[3],
+        ])),
+        16 => {
+            let d0 = u32::from_le_bytes([pattern[0], pattern[1], pattern[2], pattern[3]]);
+            let d1 = u32::from_le_bytes([pattern[4], pattern[5], pattern[6], pattern[7]]);
+            let d2 = u32::from_le_bytes([pattern[8], pattern[9], pattern[10], pattern[11]]);
+            let d3 = u32::from_le_bytes([pattern[12], pattern[13], pattern[14], pattern[15]]);
+            if d0 == d1 && d1 == d2 && d2 == d3 {
+                Some(d0)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1434,5 +1511,111 @@ mod tests {
             std::mem::size_of::<VkPhysicalDeviceConservativeRasterizationPropertiesEXT>(),
             56
         );
+    }
+
+    #[test]
+    fn clear_texel_encodes_snorm_sint_and_uint_formats_accurately() {
+        let neg_one = (-1.0f32).to_bits();
+        let half = 0.5f32.to_bits();
+        let one = 1.0f32.to_bits();
+        let zero = 0.0f32.to_bits();
+
+        // DXGI 31: R8G8B8A8_SNORM
+        let sn8 = encode_dxgi_clear_texel(31, [neg_one, zero, one, half]);
+        assert_eq!(sn8, vec![(-127i8) as u8, 0, 127, 64]);
+
+        // DXGI 32: R8G8B8A8_SINT
+        let si8 = encode_dxgi_clear_texel(32, [(-5i32) as u32, 12, 0, 127]);
+        assert_eq!(si8, vec![(-5i8) as u8, 12, 0, 127]);
+
+        // DXGI 13: R16G16B16A16_SNORM
+        let sn16 = encode_dxgi_clear_texel(13, [neg_one, zero, one, zero]);
+        assert_eq!(sn16.len(), 8);
+        assert_eq!(i16::from_le_bytes([sn16[0], sn16[1]]), -32767);
+        assert_eq!(i16::from_le_bytes([sn16[2], sn16[3]]), 0);
+        assert_eq!(i16::from_le_bytes([sn16[4], sn16[5]]), 32767);
+
+        // DXGI 36 / 37: R16G16_UINT / R16G16_SNORM
+        assert_eq!(
+            encode_dxgi_clear_texel(36, [0x1234, 0xABCD, 0, 0]),
+            vec![0x34, 0x12, 0xCD, 0xAB]
+        );
+        let rg16_sn = encode_dxgi_clear_texel(37, [neg_one, one, 0, 0]);
+        assert_eq!(rg16_sn.len(), 4);
+        assert_eq!(i16::from_le_bytes([rg16_sn[0], rg16_sn[1]]), -32767);
+        assert_eq!(i16::from_le_bytes([rg16_sn[2], rg16_sn[3]]), 32767);
+
+        // DXGI 50 / 51 / 52: R8G8_UINT / SNORM / SINT
+        assert_eq!(
+            encode_dxgi_clear_texel(50, [0xAA, 0x55, 0, 0]),
+            vec![0xAA, 0x55]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(51, [neg_one, one, 0, 0]),
+            vec![(-127i8) as u8, 127]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(52, [(-12i32) as u32, 34, 0, 0]),
+            vec![(-12i8) as u8, 34]
+        );
+
+        // DXGI 58 / 63: R16_SNORM / R8_SNORM
+        let r16_sn = encode_dxgi_clear_texel(58, [neg_one, 0, 0, 0]);
+        assert_eq!(i16::from_le_bytes([r16_sn[0], r16_sn[1]]), -32767);
+        assert_eq!(
+            encode_dxgi_clear_texel(63, [neg_one, 0, 0, 0]),
+            vec![(-127i8) as u8]
+        );
+    }
+
+    #[test]
+    fn conditional_rendering_params_validate_alignment_bounds_and_op() {
+        // EQUAL_ZERO (0) -> flags = 0 (skip when predicate == 0).
+        assert_eq!(resolve_conditional_rendering_params(0, 16, 0), Some((0, 0)));
+        assert_eq!(
+            resolve_conditional_rendering_params(12, 16, 0),
+            Some((12, 0))
+        );
+        // NOT_EQUAL_ZERO (1) -> INVERTED bit (skip when predicate != 0).
+        assert_eq!(
+            resolve_conditional_rendering_params(8, 16, 1),
+            Some((8, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT))
+        );
+        // Unaligned offset rejected.
+        assert_eq!(resolve_conditional_rendering_params(2, 16, 0), None);
+        assert_eq!(resolve_conditional_rendering_params(5, 16, 1), None);
+        // Out-of-bounds or overflow rejected.
+        assert_eq!(resolve_conditional_rendering_params(16, 16, 0), None);
+        assert_eq!(resolve_conditional_rendering_params(14, 16, 0), None);
+        assert_eq!(
+            resolve_conditional_rendering_params(u64::MAX - 2, u64::MAX, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn fill_buffer_uniform_word_distinguishes_uniform_and_distinct_uint4() {
+        assert_eq!(fill_buffer_uniform_word(&[]), Some(0));
+        assert_eq!(fill_buffer_uniform_word(&[0xAB]), Some(0xABAB_ABAB));
+        assert_eq!(fill_buffer_uniform_word(&[0x34, 0x12]), Some(0x1234_1234));
+        assert_eq!(
+            fill_buffer_uniform_word(&0xDEAD_BEEFu32.to_le_bytes()),
+            Some(0xDEAD_BEEF)
+        );
+        let uniform_u4: Vec<u8> = [0xCAFE_BABEu32; 4]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(fill_buffer_uniform_word(&uniform_u4), Some(0xCAFE_BABE));
+        let distinct_u4: Vec<u8> = [0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(fill_buffer_uniform_word(&distinct_u4), None);
+        let distinct_f4: Vec<u8> = [1.25f32, -2.5f32, 3.75f32, 0.0625f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(fill_buffer_uniform_word(&distinct_f4), None);
     }
 }

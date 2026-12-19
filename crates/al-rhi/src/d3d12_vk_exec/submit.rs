@@ -10,12 +10,13 @@ use super::descriptors::{
     BatchDsetCache, DescriptorWriteScratch,
 };
 use super::ffi::{
-    encode_dxgi_clear_texel, vk_format_has_stencil, VkClearAttachment, VkClearDepthStencilValue,
-    VkClearRect, VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy, VkImageResolve,
-    VK_ATTACHMENT_LOAD_OP_LOAD, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT,
-    VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-    VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+    encode_dxgi_clear_texel, fill_buffer_uniform_word, resolve_conditional_rendering_params,
+    vk_format_has_stencil, VkClearAttachment, VkClearDepthStencilValue, VkClearRect,
+    VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy, VkImageResolve,
+    VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_ASPECT_STENCIL_BIT,
+    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::{GpuBufferRes, InlineUboChunk};
 use super::profile::{ProfBatchQueries, ProfBatchRecorder, ProfSpanKind, RhiProfiler};
@@ -3202,7 +3203,7 @@ impl D3d12VkExecutor {
                             }
                         }
                     }
-                    if !need_buf_bar {
+                    if !need_buf_bar && self.vk_dev.supports_conditional_rendering() {
                         if let Some((pred_id, _, _)) = cur_predication {
                             if self
                                 .buffers
@@ -3465,21 +3466,23 @@ impl D3d12VkExecutor {
                                     VkAccessFlags2::INDEX_READ_BIT,
                                 );
                             }
-                            if let Some((pred_id, _, _)) = cur_predication {
-                                self.queue_buffer_hazard_into_batch(
-                                    pass_batch,
-                                    pred_id,
-                                    VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
-                                    VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
-                                );
-                            }
-                            for &pred_id in &hoisted.preds {
-                                self.queue_buffer_hazard_into_batch(
-                                    pass_batch,
-                                    pred_id,
-                                    VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
-                                    VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
-                                );
+                            if self.vk_dev.supports_conditional_rendering() {
+                                if let Some((pred_id, _, _)) = cur_predication {
+                                    self.queue_buffer_hazard_into_batch(
+                                        pass_batch,
+                                        pred_id,
+                                        VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
+                                        VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
+                                    );
+                                }
+                                for &pred_id in &hoisted.preds {
+                                    self.queue_buffer_hazard_into_batch(
+                                        pass_batch,
+                                        pred_id,
+                                        VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
+                                        VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
+                                    );
+                                }
                             }
                             match command {
                                 D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. } => {
@@ -4036,19 +4039,25 @@ impl D3d12VkExecutor {
                         self.fns.cmd_end_conditional_rendering_ext,
                     ) {
                         if let Some(pred_buf) = self.buffers.get(&pred_buf_id) {
-                            let info = VkConditionalRenderingBeginInfoEXT {
-                                s_type: VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
-                                p_next: ptr::null(),
-                                buffer: pred_buf.buffer,
-                                offset: pred_off,
-                                flags: if pred_op != 0 {
-                                    VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT
-                                } else {
-                                    0
-                                },
-                            };
-                            unsafe { begin_cr(vk_cmd, &info) };
-                            Some(end_cr)
+                            if let Some((aligned_off, cr_flags)) =
+                                resolve_conditional_rendering_params(
+                                    pred_off,
+                                    pred_buf.size_bytes,
+                                    pred_op,
+                                )
+                            {
+                                let info = VkConditionalRenderingBeginInfoEXT {
+                                    s_type: VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+                                    p_next: ptr::null(),
+                                    buffer: pred_buf.buffer,
+                                    offset: aligned_off,
+                                    flags: cr_flags,
+                                };
+                                unsafe { begin_cr(vk_cmd, &info) };
+                                Some(end_cr)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -4590,28 +4599,7 @@ impl D3d12VkExecutor {
             VkAccessFlags2::TRANSFER_WRITE_BIT,
         );
         self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
-        let pat_word = match pattern.len() {
-            0 => Some(0u32),
-            1 => Some(u32::from_le_bytes([pattern[0]; 4])),
-            2 => Some(u32::from_le_bytes([
-                pattern[0], pattern[1], pattern[0], pattern[1],
-            ])),
-            4 => Some(u32::from_le_bytes([
-                pattern[0], pattern[1], pattern[2], pattern[3],
-            ])),
-            16 => {
-                let d0 = u32::from_le_bytes([pattern[0], pattern[1], pattern[2], pattern[3]]);
-                let d1 = u32::from_le_bytes([pattern[4], pattern[5], pattern[6], pattern[7]]);
-                let d2 = u32::from_le_bytes([pattern[8], pattern[9], pattern[10], pattern[11]]);
-                let d3 = u32::from_le_bytes([pattern[12], pattern[13], pattern[14], pattern[15]]);
-                if d0 == d1 && d1 == d2 && d2 == d3 {
-                    Some(d0)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
+        let pat_word = fill_buffer_uniform_word(pattern);
         if let Some(word) = pat_word {
             if queue_kind != D3d12ExecQueueKind::Copy && dst_offset % 4 == 0 && fill_len % 4 == 0 {
                 unsafe {
@@ -4716,13 +4704,7 @@ impl D3d12VkExecutor {
         self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
         if x == 0 && y == 0 && cw == mw && ch == mh && (!is_3d || (z == 0 && cd == md)) && !is_depth
         {
-            let floats = [
-                f32::from_bits(color_bits[0]),
-                f32::from_bits(color_bits[1]),
-                f32::from_bits(color_bits[2]),
-                f32::from_bits(color_bits[3]),
-            ];
-            let cv = VkClearColorValue { float32: floats };
+            let cv = VkClearColorValue { uint32: color_bits };
             let range = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                 base_mip_level: base,
@@ -4861,49 +4843,37 @@ impl D3d12VkExecutor {
             return;
         }
         if src_sc <= 1 || dst_sc > 1 {
-            let ext = if extent[0] > 0 && extent[1] > 0 {
-                Some([extent[0], extent[1], 1])
-            } else {
-                None
-            };
-            self.record_copy_image_region(
-                vk_cmd,
-                queue_kind,
-                pending_qfots,
-                vk_barriers,
-                dst_id,
-                dst_mip,
-                dst_array_slice,
-                [dst_offset[0], dst_offset[1], 0],
-                src_id,
-                src_mip,
-                src_array_slice,
-                [src_offset[0], src_offset[1], 0],
-                ext,
-                wrote_gpu_work,
-            );
+            if src_sc == dst_sc {
+                let ext = if extent[0] > 0 && extent[1] > 0 {
+                    Some([extent[0], extent[1], 1])
+                } else {
+                    None
+                };
+                self.record_copy_image_region(
+                    vk_cmd,
+                    queue_kind,
+                    pending_qfots,
+                    vk_barriers,
+                    dst_id,
+                    dst_mip,
+                    dst_array_slice,
+                    [dst_offset[0], dst_offset[1], 0],
+                    src_id,
+                    src_mip,
+                    src_array_slice,
+                    [src_offset[0], src_offset[1], 0],
+                    ext,
+                    wrote_gpu_work,
+                );
+            }
             return;
         }
-        let mut batch = TranslatedBarrierBatch::default();
-        self.queue_image_transition_into_batch(
-            &mut batch,
-            pending_qfots,
-            src_id,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            Some(VkPipelineStageFlags2::TRANSFER_BIT),
-            Some(VkAccessFlags2::TRANSFER_READ_BIT),
-            queue_kind,
-        );
-        self.queue_image_transition_into_batch(
-            &mut batch,
-            pending_qfots,
-            dst_id,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            Some(VkPipelineStageFlags2::TRANSFER_BIT),
-            Some(VkAccessFlags2::TRANSFER_WRITE_BIT),
-            queue_kind,
-        );
-        self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
+        if queue_kind != D3d12ExecQueueKind::Direct {
+            return;
+        }
+        if !matches!(src_sc, 2 | 4 | 8 | 16 | 32 | 64) {
+            return;
+        }
 
         let src_meta = {
             let s = self.images.get(&src_id).unwrap();
@@ -4914,6 +4884,7 @@ impl D3d12VkExecutor {
                 s.array_layers,
                 s.mip_levels,
                 s.is_depth,
+                s.vk_format,
             )
         };
         let dst_meta = {
@@ -4925,8 +4896,13 @@ impl D3d12VkExecutor {
                 d.array_layers,
                 d.mip_levels,
                 d.is_depth,
+                d.vk_format,
             )
         };
+        // vkCmdResolveImage requires identical VkFormat on src and dst.
+        if src_meta.6 != dst_meta.6 {
+            return;
+        }
         let sm = src_mip.min(src_meta.4.saturating_sub(1));
         let dm = dst_mip.min(dst_meta.4.saturating_sub(1));
         let src_layer = src_array_slice.min(src_meta.3.saturating_sub(1));
@@ -4948,6 +4924,29 @@ impl D3d12VkExecutor {
         if cw == 0 || ch == 0 {
             return;
         }
+
+        // Flush pending color-attachment writes (including RADV DCC) into RESOLVE read/write.
+        let mut batch = TranslatedBarrierBatch::default();
+        self.queue_image_transition_into_batch(
+            &mut batch,
+            pending_qfots,
+            src_id,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            Some(VkPipelineStageFlags2::RESOLVE_BIT),
+            Some(VkAccessFlags2::TRANSFER_READ_BIT),
+            queue_kind,
+        );
+        self.queue_image_transition_into_batch(
+            &mut batch,
+            pending_qfots,
+            dst_id,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            Some(VkPipelineStageFlags2::RESOLVE_BIT),
+            Some(VkAccessFlags2::TRANSFER_WRITE_BIT),
+            queue_kind,
+        );
+        self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
+
         let region = VkImageResolve {
             src_subresource: VkImageSubresourceLayers {
                 aspect_mask: if src_meta.5 {
@@ -4985,7 +4984,7 @@ impl D3d12VkExecutor {
             );
         }
         if let Some(d) = self.images.get_mut(&dst_id) {
-            d.pending_write_stage2 |= VkPipelineStageFlags2::TRANSFER_BIT.0;
+            d.pending_write_stage2 |= VkPipelineStageFlags2::RESOLVE_BIT.0;
             d.pending_write_access2 |= VkAccessFlags2::TRANSFER_WRITE_BIT.0;
         }
         *wrote_gpu_work = true;

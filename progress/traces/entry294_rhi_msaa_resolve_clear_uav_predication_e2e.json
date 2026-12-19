@@ -1,0 +1,56 @@
+{
+  "entry": 294,
+  "milestone": "M11/M14",
+  "branch": "entry294-rhi-msaa-resolve-clear-uav-predication-e2e",
+  "base_commit": "fe44483",
+  "scope": [
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/tests/msaa_resolve_clear_uav_predication_lavapipe_e2e.rs",
+    "progress/traces/entry294_rhi_msaa_resolve_clear_uav_predication_e2e.json"
+  ],
+  "hardening_changes": [
+    "submit.rs (record_resolve_subresource): guard vkCmdResolveImage to Direct queue, require matching sample_count on fallback vkCmdCopyImage, validate identical VkFormat, supported power-of-two sample count, and non-zero clamped extent before emitting transitions, and use VkPipelineStageFlags2::RESOLVE_BIT for pre-resolve COLOR_ATTACHMENT_WRITE -> TRANSFER_READ/TRANSFER_WRITE barriers and post-resolve pending write tracking.",
+    "submit.rs (record_clear_texture_region): pass VkClearColorValue { uint32: color_bits } verbatim to vkCmdClearColorImage to preserve integer and sNaN bit patterns without floating-point conversion.",
+    "ffi.rs (encode_dxgi_clear_texel): add exact SNORM, SINT, and UINT encodings for DXGI formats 13, 31, 32, 36, 37, 38, 50, 51, 52, 58, and 63 used by partial-box ClearTextureRegion staging clears.",
+    "ffi.rs (fill_buffer_uniform_word) and submit.rs (record_fill_buffer): extract reusable uniform-word helper separating vkCmdFillBuffer fast path from staging copy fallback for distinct 4-component uint4/float4 clears.",
+    "ffi.rs (resolve_conditional_rendering_params) and submit.rs (SetPredication): validate 4-byte offset alignment, buffer bounds, and EQUAL_ZERO/NOT_EQUAL_ZERO (INVERTED) polarity before vkCmdBeginConditionalRenderingEXT, and gate CONDITIONAL_RENDERING_BIT_EXT / CONDITIONAL_RENDERING_READ_BIT_EXT barriers on supports_conditional_rendering()."
+  ],
+  "e2e_lavapipe": {
+    "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "file": "crates/al-rhi/tests/msaa_resolve_clear_uav_predication_lavapipe_e2e.rs",
+    "tests": [
+      {
+        "name": "lavapipe_msaa4x_resolve_half_triangle_and_subregion",
+        "result": "pass",
+        "details": "4x MSAA diagonal half-covered triangle resolved to 1x RGBA8: interior=[0, 0, 255, 255], background=[255, 0, 0, 255], aa_count=8, sample=(0, 0, [128, 0, 128, 255]), sub-region [2,2,4,4] -> [1,1] preserved green border, mismatched format and out-of-bounds offset safely skipped."
+      },
+      {
+        "name": "lavapipe_clear_uav_uint_and_float_buffers_and_rwtexture2d",
+        "result": "pass",
+        "details": "Storage buffer cleared with distinct uint4 (incl. 0x7F80_0001), uniform uint (0xCAFE_BABE), and distinct float4; R32G32B32A32_UINT RWTexture2D cleared from GENERAL layout with bit-exact copy-back and post-clear compute imageLoad round-trip; R32G32B32A32_FLOAT RWTexture2D full + sub-box [1,1,0,2,2,1] verified byte-for-byte."
+      },
+      {
+        "name": "lavapipe_set_predication_equal_zero_and_inverted_modes",
+        "result": "pass",
+        "details": "VK_EXT_conditional_rendering verified for EQUAL_ZERO (pred=0 skips, pred=1 draws), NOT_EQUAL_ZERO/INVERTED (pred=1 skips, pred=0 draws), and in-batch FillBuffer(0) -> SetPredication hazard synchronization."
+      }
+    ]
+  },
+  "unit_tests_added": [
+    "d3d12_vk_exec::ffi::tests::clear_texel_encodes_snorm_sint_and_uint_formats_accurately",
+    "d3d12_vk_exec::ffi::tests::conditional_rendering_params_validate_alignment_bounds_and_op",
+    "d3d12_vk_exec::ffi::tests::fill_buffer_uniform_word_distinguishes_uniform_and_distinct_uint4"
+  ],
+  "verification": {
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 355,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_al_rhi_tests_ignored": 0,
+    "wsl_new_e2e_tests_passed": 3,
+    "rustfmt_check": "pass",
+    "windows_gnu_clippy": "pass",
+    "xtask_policy": "pass",
+    "xtask_devlog_check": "pass"
+  }
+}
