@@ -11004,12 +11004,22 @@ mod tests {
             assert_eq!(unreg_coll(factory, fake_coll_loader), S_OK);
             assert_eq!(unreg_coll(factory, fake_coll_loader), E_INVALIDARG);
 
-            // 2. Write synthetic SFNT to temp file and verify CreateCustomFontCollection + FontFileStream.
+            // 2. Write synthetic SFNT to a VFS-mounted temp dir and verify CreateCustomFontCollection + FontFileStream.
             let font_bytes = build_synthetic_ttf("Entry236 Mono", "Regular", 400, false);
-            let tmp_path =
-                std::env::temp_dir().join(format!("al_dwrite_entry236_{}.ttf", std::process::id()));
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "al_dwrite_entry236_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&tmp_dir).expect("create temp font dir");
+            let tmp_path = tmp_dir.join("entry236.ttf");
             std::fs::write(&tmp_path, &font_bytes).expect("write temp font");
-            let path_w = wide_z(&tmp_path.to_string_lossy());
+            let vfs = Arc::new(VfsRouter::default());
+            vfs.mount_root("W:\\", &tmp_dir).expect("mount W:\\");
+            default_os_ext().wic.attach_vfs(vfs);
+            let path_w = wide_z("W:\\entry236.ttf");
             let mut ff: *mut c_void = ptr::null_mut();
             assert_eq!(
                 create_file_ref(factory, path_w.as_ptr(), ptr::null(), &mut ff),
@@ -11199,7 +11209,7 @@ mod tests {
             assert_eq!(rel(face), 0);
             assert_eq!(rel(ff), 0);
             assert_eq!(rel(factory), 0);
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
         }
     }
 }
