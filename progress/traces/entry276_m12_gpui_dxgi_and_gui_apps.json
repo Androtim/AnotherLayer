@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "entry": 276,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry276-m12-gpui-dxgi-adapter-and-65-gui-apps",
+  "title": "M12: DXGI 1.4/1.6 Adapter Enumeration Fix, Zed GPUI Root-Cause Diagnosis, and 66 Live Unmodified Win64 Desktop GUI Apps on Linux (61 -> 66)",
+  "summary": "Audited and hardened DXGI adapter enumeration and descriptor reporting in crates/al-hle/src/d3d12_com.rs: added DxgiAdapterDesc3 (320 bytes, compile-time size assertion) and IDXGIAdapter4::GetDesc3 at vtable slot 18 (extending VTBL_DXGI_ADAPTER3 from 18 to 19 slots), implemented IDXGIFactory4::EnumWarpAdapter at slot 27 (returning a software-flagged adapter), split IDXGIFactory::EnumAdapters (slot 7), IDXGIFactory4::EnumAdapters1 (slot 12), and IDXGIFactory6::EnumAdapterByGpuPreference (slot 29) telemetry including DXGI_ERROR_NOT_FOUND EOF calls, synced EnumAdapterByLuid (slot 26) with live Vulkan adapter LUIDs, and hardened build_dxgi_adapter_desc1 to prefer the live Vulkan device name and guarantee non-zero dedicated_video_memory. Re-running Zed GPUI (GitHalo.exe v0.10.8, Apache-2.0) on Linux proved the exact cause of 0x887A0002 at gpui_windows/src/platform.rs:406:37: EnumAdapters(0) and GetDesc1 both succeed, d3d11.dll!D3D11CreateDevice returns the intentional DXGI_ERROR_UNSUPPORTED (0x887A0004) fallback in gui_apps_batch2.rs so dual-backend apps select OpenGL/Vulkan, and GPUI then calls EnumAdapters(1) which returns DXGI_ERROR_NOT_FOUND (0x887A0002). Added 6 sandboxed pure-Rust exports in gui_apps_batch2.rs (5 winspool.drv + CreateStreamOverRandomAccessStream) to bring fontcraft.exe to 433/433 (100.0%, 0 unresolved). Grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux (no Wine, no Proton) from 61 to 66 (+5 apps: LuminaCalc.exe, anicraft.exe, designcraft.exe, materialcraft.exe, and fontcraft.exe).",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "modules_added": [],
+  "modules_modified": [
+    "crates/al-hle/src/d3d12_com.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Unlicense"
+    ],
+    "verified_direct_license_headers": [
+      "chobitsX/githalo@v0.10.8/LICENSE (Apache-2.0)",
+      "H1rolce/LuminaCalc@main/LICENSE (MIT)",
+      "storytold/anicraft@v0.3.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/designcraft@v0.22.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/materialcraft@v0.5.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/fontcraft@v0.1.0/LICENSE-APACHE (Apache-2.0)",
+      "helord/rhex@main/LICENSE-APACHE (Apache-2.0)",
+      "Schrodinger71/copy-cat@v1.0.0/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry276"
+  },
+  "dxgi_adapter_enum_fix": {
+    "file": "crates/al-hle/src/d3d12_com.rs",
+    "changes": [
+      "Added DxgiAdapterDesc3 (320 bytes, compile-time size assertion) and dxgi_adapter_get_desc3_impl / dxgi_adapter_get_desc3.",
+      "Extended VTBL_DXGI_ADAPTER3 from 18 to 19 slots, wiring IDXGIAdapter4::GetDesc3 at slot 18 (previously supports_iid accepted IID_IDXGI_ADAPTER4 without slot 18).",
+      "Implemented IDXGIFactory4::EnumWarpAdapter at slot 27 (previously E_NOTIMPL), returning adapter id 2 with DXGI_ADAPTER_FLAG_SOFTWARE (2).",
+      "Split IDXGIFactory::EnumAdapters (slot 7), IDXGIFactory4::EnumAdapters1 (slot 12), and IDXGIFactory6::EnumAdapterByGpuPreference (slot 29) telemetry names and recorded DXGI_ERROR_NOT_FOUND EOF calls.",
+      "Updated IDXGIFactory4::EnumAdapterByLuid (slot 26) to compare against live Vulkan adapter_luid (with caps fallback) and record telemetry.",
+      "Hardened build_dxgi_adapter_desc1 to prefer live Vulkan device_name, fall back to caps.adapter_luid if live LUID is zero, and guarantee non-zero dedicated_video_memory (8 GiB fallback when driver reports 0).",
+      "Added unit test d3d12_com::tests::dxgi_factory_and_adapter4_enum_and_descs verifying slots 7, 12, 26, 27, 29, QI(IID_IDXGI_ADAPTER4), GetDesc1, GetDesc3, LUID matching, and WARP software flag."
+    ]
+  },
+  "gpui_diagnosis": {
+    "app": "GitHalo.exe",
+    "repo": "https://github.com/chobitsX/githalo",
+    "version": "v0.10.8",
+    "spdx_license": "Apache-2.0",
+    "static_imports": "408/408 (native=134, hle=263, stub=11, unresolved=0, covered=100.0%)",
+    "observed_dxgi_d3d_trace": {
+      "dxgi.dll!CreateDXGIFactory2": 1,
+      "dxgi.dll!IDXGIFactory::EnumAdapters": 2,
+      "dxgi.dll!IDXGIAdapter3::GetDesc1": 1,
+      "d3d11.dll!D3D11CreateDevice": 1,
+      "hle_calls_total": 885
+    },
+    "result": "Panic at crates/gpui_windows/src/platform.rs:406:37: 'failed to initialize DirectX: Creating DirectX devices: Getting DXGI adapter: Win32 error 0x887A0002. (0x887A0002)'.",
+    "root_cause": "Confirmed via live trace after splitting EnumAdapters telemetry: EnumAdapters(0) returns the llvmpipe Vulkan adapter (vendor_id=0x10005, dedicated_video_memory=26046.95 MiB, flags=0) and GetDesc1 succeeds. GPUI then calls d3d11.dll!D3D11CreateDevice to probe feature levels on adapter 0; gui_apps_batch2.rs intentionally returns DXGI_ERROR_UNSUPPORTED (0x887A0004) so dual-backend apps (wgpu, egui) select OpenGL/Vulkan. GPUI skips adapter 0, calls EnumAdapters(1) (the 2nd recorded call), receives DXGI_ERROR_NOT_FOUND (0x887A0002), and panics. Full Zed GPUI rendering on Linux requires a real D3D11-to-Vulkan/RHI device backend (and DirectComposition presentation) rather than a stub.",
+    "dual_backend_preserved": true
+  },
+  "exports_added_gui_apps_batch2": [
+    "winspool.drv!FindFirstPrinterChangeNotification",
+    "winspool.drv!FindNextPrinterChangeNotification",
+    "winspool.drv!FindClosePrinterChangeNotification",
+    "winspool.drv!FreePrinterNotifyInfo",
+    "winspool.drv!GetJobW",
+    "api-ms-win-shcore-stream-winrt-l1-1-0.dll!CreateStreamOverRandomAccessStream (routed via shcore.dll)"
+  ],
+  "live_rendered_gui_apps_count": 66,
+  "live_rendered_gui_apps_prior_count": 61,
+  "new_live_rendered_gui_apps_entry276": [
+    {
+      "name": "LuminaCalc.exe",
+      "repo": "https://github.com/H1rolce/LuminaCalc",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "category": "Scientific and notebook calculator",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "350/350 (native=121, hle=206, stub=23, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 11669504,
+      "pe_file_bytes": 11659264,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "ppm_bytes": 2764816,
+        "png_bytes": 95333,
+        "nonzero_pixels": 707200,
+        "total_pixels": 921600,
+        "unique_colors": 5550,
+        "visual_check": "Crisp dark-mode calculator window with Notebook/Scientific/Plotter/Programmer tabs, unit conversions (420 km, 33.33333333 m/s, 210 min), exact decimal math, geometry (78.53981634 cm^2, sin(30)+cos(60)=1), block aggregates (sum=1000, avg=333.33333333), programmer hex output (0xFFA), temperature conversion (71.6 F), variable chips, and Precision/Examples/Clear controls."
+      }
+    },
+    {
+      "name": "anicraft.exe",
+      "repo": "https://github.com/storytold/anicraft",
+      "version": "v0.3.0",
+      "spdx_license": "Apache-2.0",
+      "category": "2D animation studio",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "363/363 (native=73, hle=265, stub=25, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 58417152,
+      "pe_file_bytes": 58412400,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "ppm_bytes": 2764816,
+        "png_bytes": 44402,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 1442,
+        "visual_check": "Crisp dark-mode AniCraft start screen showing 1280x720 px, 24 fps, Create button, template thumbnails (Leaderboard banner, Rectangle banner, Social square, Storyboard 16:9, Character turnaround, Lip-sync mouth chart), and bottom hint bar."
+      }
+    },
+    {
+      "name": "designcraft.exe",
+      "repo": "https://github.com/storytold/designcraft",
+      "version": "v0.22.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Desktop page layout and publishing suite",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "381/381 (native=74, hle=284, stub=23, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 166121472,
+      "pe_file_bytes": 166109048,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "ppm_bytes": 2764816,
+        "png_bytes": 51662,
+        "nonzero_pixels": 921470,
+        "total_pixels": 921600,
+        "unique_colors": 932,
+        "visual_check": "Crisp dark-mode publishing workbench with full left tool rail, right inspector rail, New file/Open/Open sample magazine actions, community banner with Discord CTA, and document preset cards (Letter, Legal, Tabloid, Letter - Half, A0-A6, B5, Business Card, Postcard)."
+      }
+    },
+    {
+      "name": "materialcraft.exe",
+      "repo": "https://github.com/storytold/materialcraft",
+      "version": "v0.5.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Procedural PBR material and node editor",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "359/359 (native=70, hle=266, stub=23, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 128147456,
+      "pe_file_bytes": 128138624,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "ppm_bytes": 2764816,
+        "png_bytes": 98859,
+        "nonzero_pixels": 921593,
+        "total_pixels": 921600,
+        "unique_colors": 2028,
+        "visual_check": "Crisp dark-mode node studio showing Library sidebar (Favorites, Graph items, Atomic nodes, FxMap nodes, 2 Pi, 2Pow, 3D linear gradient, 3D Perlin noise), live 3D Rounded cube preview in ACES sRGB, Welcome to MaterialCraft modal with shaded 3D sphere template previews (Empty, Material outputs, Atomic sample, Function graph), and CPU (24 threads) status line."
+      }
+    },
+    {
+      "name": "fontcraft.exe",
+      "repo": "https://github.com/storytold/fontcraft",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Font manager and specimen viewer",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "433/433 (native=76, hle=332, stub=25, unresolved=0, covered=100.0%; closed 5 winspool.drv + CreateStreamOverRandomAccessStream)",
+      "size_of_image_bytes": 112889856,
+      "pe_file_bytes": 112880496,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "ppm_bytes": 2764816,
+        "png_bytes": 70044,
+        "nonzero_pixels": 872640,
+        "total_pixels": 921600,
+        "unique_colors": 1535,
+        "visual_check": "Crisp light-mode font manager showing Favourites/Collections/Smart Filters/Tags/Folders/Online (Google Fonts 0/2,040, Noto 0/30), Filters column (Source, Status, Category, Language), yellow info banner, toolbar (Filter/List/Grid/Compare), empty canvas ('No fonts here'), and bottom preview bar ('Type to preview...', Samples, 32 pt)."
+      }
+    }
+  ],
+  "other_probed_candidates_entry276": [
+    {
+      "name": "rhex.exe",
+      "repo": "https://github.com/helord/rhex",
+      "version": "v1.0.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Hex editor",
+      "linux_import_coverage": "343/343 (unresolved=0)",
+      "note": "Ran 1,004 HLE calls cleanly, exited with Wgpu(CreateSurfaceError(FailedToCreateSurfaceForAnyBackend({}))) because the prebuilt binary did not expose a usable WGL/OpenGL surface fallback on Linux."
+    },
+    {
+      "name": "copy-cat.exe",
+      "repo": "https://github.com/Schrodinger71/copy-cat",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "category": "Clipboard utility",
+      "linux_import_coverage": "325/325 (unresolved=0)",
+      "note": "Ran 5,177 HLE calls cleanly, panicked at src/main.rs:440:10 creating a Win32 system tray icon (Shell_NotifyIconW stub)."
+    }
+  ]
+}

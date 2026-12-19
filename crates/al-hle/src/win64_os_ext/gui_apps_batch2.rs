@@ -585,6 +585,56 @@ b2_abi_fn!(pub hle_document_properties_w(
     -1
 });
 
+b2_abi_fn!(pub hle_find_first_printer_change_notification(
+    h_printer: *mut c_void,
+    fdw_filter: u32,
+    fdw_options: u32,
+    p_printer_notify_options: *mut c_void,
+) -> *mut c_void {
+    let _ = (h_printer, fdw_filter, fdw_options, p_printer_notify_options);
+    // INVALID_HANDLE_VALUE: sandboxed runtime exposes no host print spooler.
+    (-1isize) as *mut c_void
+});
+
+b2_abi_fn!(pub hle_find_next_printer_change_notification(
+    h_change: *mut c_void,
+    pdw_change: *mut u32,
+    p_printer_notify_options: *mut c_void,
+    pp_printer_notify_info: *mut *mut c_void,
+) -> i32 {
+    let _ = (h_change, p_printer_notify_options);
+    if is_valid_mut_ptr(pdw_change) {
+        ptr::write_unaligned(pdw_change, 0);
+    }
+    if is_valid_mut_ptr(pp_printer_notify_info) {
+        ptr::write_unaligned(pp_printer_notify_info, ptr::null_mut());
+    }
+    0
+});
+
+b2_abi_fn!(pub hle_find_close_printer_change_notification(h_change: *mut c_void) -> i32 {
+    i32::from(!h_change.is_null() && h_change != (-1isize) as *mut c_void)
+});
+
+b2_abi_fn!(pub hle_free_printer_notify_info(p_printer_notify_info: *mut c_void) -> i32 {
+    i32::from(is_valid_mut_ptr(p_printer_notify_info))
+});
+
+b2_abi_fn!(pub hle_get_job_w(
+    h_printer: *mut c_void,
+    job_id: u32,
+    level: u32,
+    p_job: *mut u8,
+    cb_buf: u32,
+    pcb_needed: *mut u32,
+) -> i32 {
+    let _ = (h_printer, job_id, level, p_job, cb_buf);
+    if is_valid_mut_ptr(pcb_needed) {
+        ptr::write_unaligned(pcb_needed, 0);
+    }
+    0
+});
+
 // ---- prntvpt.dll ----
 
 b2_abi_fn!(pub hle_pt_open_provider(
@@ -696,6 +746,18 @@ b2_abi_fn!(pub hle_create_random_access_stream_on_file(
     E_NOTIMPL
 });
 
+b2_abi_fn!(pub hle_create_stream_over_random_access_stream(
+    random_access_stream: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    let _ = (random_access_stream, riid);
+    if is_valid_mut_ptr(ppv) {
+        ptr::write_unaligned(ppv, ptr::null_mut());
+    }
+    E_NOTIMPL
+});
+
 #[must_use]
 pub fn classify_export(canonical_dll: &str, name: &str) -> Option<ImportResolution> {
     if lookup_export(canonical_dll, name).is_some() {
@@ -783,6 +845,19 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("winspool.drv.dll", "DocumentPropertiesW") => {
             hle_document_properties_w as *const () as usize
         }
+        ("winspool.drv.dll", "FindFirstPrinterChangeNotification") => {
+            hle_find_first_printer_change_notification as *const () as usize
+        }
+        ("winspool.drv.dll", "FindNextPrinterChangeNotification") => {
+            hle_find_next_printer_change_notification as *const () as usize
+        }
+        ("winspool.drv.dll", "FindClosePrinterChangeNotification") => {
+            hle_find_close_printer_change_notification as *const () as usize
+        }
+        ("winspool.drv.dll", "FreePrinterNotifyInfo") => {
+            hle_free_printer_notify_info as *const () as usize
+        }
+        ("winspool.drv.dll", "GetJobW") => hle_get_job_w as *const () as usize,
         ("prntvpt.dll", "PTOpenProvider") => hle_pt_open_provider as *const () as usize,
         ("prntvpt.dll", "PTCloseProvider") => hle_pt_close_provider as *const () as usize,
         ("prntvpt.dll", "PTGetPrintCapabilities") => {
@@ -803,6 +878,9 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         ("shcore.dll", "CreateRandomAccessStreamOnFile") => {
             hle_create_random_access_stream_on_file as *const () as usize
+        }
+        ("shcore.dll", "CreateStreamOverRandomAccessStream") => {
+            hle_create_stream_over_random_access_stream as *const () as usize
         }
         _ => return None,
     };
@@ -849,6 +927,11 @@ mod tests {
             ("winspool.drv", "GetDefaultPrinterW"),
             ("winspool.drv", "EnumPrintersW"),
             ("winspool.drv", "DocumentPropertiesW"),
+            ("winspool.drv", "FindFirstPrinterChangeNotification"),
+            ("winspool.drv", "FindNextPrinterChangeNotification"),
+            ("winspool.drv", "FindClosePrinterChangeNotification"),
+            ("winspool.drv", "FreePrinterNotifyInfo"),
+            ("winspool.drv", "GetJobW"),
             ("prntvpt.dll", "PTOpenProvider"),
             ("prntvpt.dll", "PTCloseProvider"),
             ("prntvpt.dll", "PTGetPrintCapabilities"),
@@ -860,6 +943,10 @@ mod tests {
             (
                 "api-ms-win-shcore-stream-winrt-l1-1-0.dll",
                 "CreateRandomAccessStreamOnFile",
+            ),
+            (
+                "api-ms-win-shcore-stream-winrt-l1-1-0.dll",
+                "CreateStreamOverRandomAccessStream",
             ),
         ];
         for (dll, sym) in pairs {
@@ -927,6 +1014,45 @@ mod tests {
             );
             assert!(!tp_t.is_null());
             hle_close_threadpool_timer(tp_t);
+
+            assert_eq!(
+                hle_find_first_printer_change_notification(ptr::null_mut(), 0, 0, ptr::null_mut()),
+                (-1isize) as *mut c_void
+            );
+            let mut change: u32 = 99;
+            let mut notify_info: *mut c_void = 0x10000 as *mut c_void;
+            assert_eq!(
+                hle_find_next_printer_change_notification(
+                    ptr::null_mut(),
+                    &mut change,
+                    ptr::null_mut(),
+                    &mut notify_info
+                ),
+                0
+            );
+            assert_eq!(change, 0);
+            assert!(notify_info.is_null());
+            assert_eq!(
+                hle_find_close_printer_change_notification((-1isize) as *mut c_void),
+                0
+            );
+            assert_eq!(hle_free_printer_notify_info(ptr::null_mut()), 0);
+            let mut needed: u32 = 42;
+            assert_eq!(
+                hle_get_job_w(ptr::null_mut(), 1, 1, ptr::null_mut(), 0, &mut needed),
+                0
+            );
+            assert_eq!(needed, 0);
+            let mut stream: *mut c_void = 0x10000 as *mut c_void;
+            assert_eq!(
+                hle_create_stream_over_random_access_stream(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    &mut stream
+                ),
+                E_NOTIMPL
+            );
+            assert!(stream.is_null());
         }
     }
 }

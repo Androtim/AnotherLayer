@@ -71,6 +71,8 @@ pub const D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET: u32 = 1;
 pub const D3D12_RESIDENCY_PRIORITY_NORMAL: u32 = 0x7800_0000;
 
 pub const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+pub const DXGI_ADAPTER_FLAG_NONE: u32 = 0;
+pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
@@ -600,6 +602,25 @@ pub struct DxgiAdapterDesc2 {
 }
 
 const _: () = assert!(size_of::<DxgiAdapterDesc2>() == 320);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DxgiAdapterDesc3 {
+    pub description: [u16; 128],
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub sub_sys_id: u32,
+    pub revision: u32,
+    pub dedicated_video_memory: u64,
+    pub dedicated_system_memory: u64,
+    pub shared_system_memory: u64,
+    pub adapter_luid: DxgiLuid,
+    pub flags: u32,
+    pub graphics_preemption_granularity: u32,
+    pub compute_preemption_granularity: u32,
+}
+
+const _: () = assert!(size_of::<DxgiAdapterDesc3>() == 320);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -8473,10 +8494,27 @@ com_fn!(com_set_private_data_interface(this: *mut GuestComObject, g: *const Guid
 
 // ---- IDXGIFactory4 ----
 
-unsafe fn dxgi_factory_enum_adapters1_impl(
+fn active_adapter_luid(obj: &GuestComObject) -> [u8; 8] {
+    let vk_luid = obj
+        .bridge
+        .vk_exec
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|exec| exec.0.vulkan_device().adapter_info().adapter_luid);
+    let raw = vk_luid.unwrap_or(obj.bridge.caps.adapter_luid);
+    if raw == [0u8; 8] && obj.bridge.caps.adapter_luid != [0u8; 8] {
+        obj.bridge.caps.adapter_luid
+    } else {
+        raw
+    }
+}
+
+unsafe fn dxgi_factory_enum_adapters_named(
     this: *mut GuestComObject,
     adapter_idx: u32,
     pp_adapter: *mut *mut GuestComObject,
+    symbol_name: &'static str,
 ) -> i32 {
     if pp_adapter.is_null() {
         return E_POINTER;
@@ -8485,16 +8523,35 @@ unsafe fn dxgi_factory_enum_adapters1_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    obj.bridge
+        .recorder
+        .record_hle_call("dxgi.dll", symbol_name, HleCallDisposition::Handled);
     if adapter_idx > 0 {
         return DXGI_ERROR_NOT_FOUND;
     }
-    obj.bridge.recorder.record_hle_call(
-        "dxgi.dll",
-        "IDXGIFactory4::EnumAdapters1",
-        HleCallDisposition::Handled,
-    );
     *pp_adapter = obj.bridge.alloc_com(ComObjectKind::DxgiAdapter3, 1);
     S_OK
+}
+
+unsafe fn dxgi_factory_enum_adapters_impl(
+    this: *mut GuestComObject,
+    adapter_idx: u32,
+    pp_adapter: *mut *mut GuestComObject,
+) -> i32 {
+    dxgi_factory_enum_adapters_named(this, adapter_idx, pp_adapter, "IDXGIFactory::EnumAdapters")
+}
+
+unsafe fn dxgi_factory_enum_adapters1_impl(
+    this: *mut GuestComObject,
+    adapter_idx: u32,
+    pp_adapter: *mut *mut GuestComObject,
+) -> i32 {
+    dxgi_factory_enum_adapters_named(
+        this,
+        adapter_idx,
+        pp_adapter,
+        "IDXGIFactory4::EnumAdapters1",
+    )
 }
 
 unsafe fn dxgi_factory_enum_adapter_by_luid_impl(
@@ -8510,7 +8567,12 @@ unsafe fn dxgi_factory_enum_adapter_by_luid_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let expected = &obj.bridge.caps.adapter_luid;
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIFactory4::EnumAdapterByLuid",
+        HleCallDisposition::Handled,
+    );
+    let expected = active_adapter_luid(obj);
     let exp_lo = u32::from_le_bytes(expected[0..4].try_into().unwrap());
     let exp_hi = i32::from_le_bytes(expected[4..8].try_into().unwrap());
     if luid.low_part != exp_lo || luid.high_part != exp_hi {
@@ -8521,6 +8583,32 @@ unsafe fn dxgi_factory_enum_adapter_by_luid_impl(
         return E_NOINTERFACE;
     }
     *ppv_adapter = obj.bridge.alloc_com(ComObjectKind::DxgiAdapter3, 1);
+    S_OK
+}
+
+unsafe fn dxgi_factory_enum_warp_adapter_impl(
+    this: *mut GuestComObject,
+    riid: *const Guid,
+    ppv_adapter: *mut *mut GuestComObject,
+) -> i32 {
+    if ppv_adapter.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    *ppv_adapter = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let iid = ptr::read_unaligned(riid);
+    if !supports_iid(ComObjectKind::DxgiAdapter3, &iid) {
+        return E_NOINTERFACE;
+    }
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIFactory4::EnumWarpAdapter",
+        HleCallDisposition::Handled,
+    );
+    // Adapter id 2 marks the WARP/software view so GetDesc1/2/3 sets DXGI_ADAPTER_FLAG_SOFTWARE.
+    *ppv_adapter = obj.bridge.alloc_com(ComObjectKind::DxgiAdapter3, 2);
     S_OK
 }
 
@@ -8901,13 +8989,20 @@ unsafe fn dxgi_factory6_enum_adapter_by_gpu_preference_impl(
             return E_NOINTERFACE;
         }
     }
-    dxgi_factory_enum_adapters1_impl(this, adapter_idx, ppv_adapter)
+    dxgi_factory_enum_adapters_named(
+        this,
+        adapter_idx,
+        ppv_adapter,
+        "IDXGIFactory6::EnumAdapterByGpuPreference",
+    )
 }
 
+com_fn!(dxgi_factory_enum_adapters(this: *mut GuestComObject, idx: u32, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_enum_adapters_impl);
 com_fn!(dxgi_factory_enum_adapters1(this: *mut GuestComObject, idx: u32, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_enum_adapters1_impl);
 com_fn!(dxgi_factory_make_window_association(this: *mut GuestComObject, hwnd: u64, flags: u32) -> i32 => dxgi_factory_make_window_association_impl);
 com_fn!(dxgi_factory_get_window_association(this: *mut GuestComObject, p_hwnd: *mut u64) -> i32 => dxgi_factory_get_window_association_impl);
 com_fn!(dxgi_factory_enum_adapter_by_luid(this: *mut GuestComObject, luid: DxgiLuid, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_enum_adapter_by_luid_impl);
+com_fn!(dxgi_factory_enum_warp_adapter(this: *mut GuestComObject, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_enum_warp_adapter_impl);
 com_fn!(dxgi_factory_create_swapchain(this: *mut GuestComObject, dev: *mut GuestComObject, desc: *const DxgiSwapChainDesc, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_impl);
 com_fn!(dxgi_factory_create_swapchain_for_hwnd(this: *mut GuestComObject, dev: *mut GuestComObject, hwnd: u64, desc: *const DxgiSwapChainDesc1, fs: *const c_void, out: *mut c_void, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_for_hwnd_impl);
 com_fn!(dxgi_factory_create_swapchain_for_core_window(this: *mut GuestComObject, dev: *mut GuestComObject, win: *mut c_void, desc: *const DxgiSwapChainDesc1, out: *mut c_void, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_for_core_window_impl);
@@ -8917,7 +9012,8 @@ com_fn!(dxgi_factory6_enum_adapter_by_gpu_pref(this: *mut GuestComObject, idx: u
 // ---- IDXGIAdapter3 ----
 
 fn build_dxgi_adapter_desc1(obj: &GuestComObject) -> DxgiAdapterDesc1 {
-    let (vendor_id, device_id, budget_bytes, luid) = {
+    const FALLBACK_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    let (vendor_id, device_id, budget_bytes, luid, name_override) = {
         let vk_guard = obj
             .bridge
             .vk_exec
@@ -8927,11 +9023,21 @@ fn build_dxgi_adapter_desc1(obj: &GuestComObject) -> DxgiAdapterDesc1 {
             let vk = exec.0.vulkan_device();
             let info = vk.adapter_info();
             let mem = vk.query_memory_budget().ok();
+            let budget = mem
+                .map(|m| m.budget_bytes)
+                .filter(|&b| b > 0)
+                .unwrap_or(FALLBACK_VRAM_BYTES);
+            let name = if info.device_name.is_empty() {
+                None
+            } else {
+                Some(info.device_name.clone())
+            };
             (
                 info.vendor_id,
                 info.device_id,
-                mem.map_or(8 * 1024 * 1024 * 1024, |m| m.budget_bytes),
+                budget,
                 info.adapter_luid,
+                name,
             )
         } else {
             let st = obj
@@ -8939,12 +9045,12 @@ fn build_dxgi_adapter_desc1(obj: &GuestComObject) -> DxgiAdapterDesc1 {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                0x10DE,
-                0x2803,
-                st.fallback_budget.budget_bytes,
-                obj.bridge.caps.adapter_luid,
-            )
+            let budget = if st.fallback_budget.budget_bytes > 0 {
+                st.fallback_budget.budget_bytes
+            } else {
+                FALLBACK_VRAM_BYTES
+            };
+            (0x10DE, 0x2803, budget, obj.bridge.caps.adapter_luid, None)
         }
     };
     obj.bridge
@@ -8953,17 +9059,23 @@ fn build_dxgi_adapter_desc1(obj: &GuestComObject) -> DxgiAdapterDesc1 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .adapter_desc_queries += 1;
 
+    let display_name = name_override
+        .as_deref()
+        .unwrap_or(obj.bridge.caps.device_name.as_str());
     let mut desc_utf16 = [0u16; 128];
-    for (idx, u) in obj
-        .bridge
-        .caps
-        .device_name
-        .encode_utf16()
-        .take(127)
-        .enumerate()
-    {
+    for (idx, u) in display_name.encode_utf16().take(127).enumerate() {
         desc_utf16[idx] = u;
     }
+    let luid_bytes = if luid == [0u8; 8] && obj.bridge.caps.adapter_luid != [0u8; 8] {
+        obj.bridge.caps.adapter_luid
+    } else {
+        luid
+    };
+    let flags = if obj.id == 2 {
+        DXGI_ADAPTER_FLAG_SOFTWARE
+    } else {
+        DXGI_ADAPTER_FLAG_NONE
+    };
     DxgiAdapterDesc1 {
         description: desc_utf16,
         vendor_id,
@@ -8972,12 +9084,12 @@ fn build_dxgi_adapter_desc1(obj: &GuestComObject) -> DxgiAdapterDesc1 {
         revision: 0,
         dedicated_video_memory: budget_bytes,
         dedicated_system_memory: 0,
-        shared_system_memory: 8 * 1024 * 1024 * 1024,
+        shared_system_memory: FALLBACK_VRAM_BYTES,
         adapter_luid: DxgiLuid {
-            low_part: u32::from_le_bytes(luid[0..4].try_into().unwrap()),
-            high_part: i32::from_le_bytes(luid[4..8].try_into().unwrap()),
+            low_part: u32::from_le_bytes(luid_bytes[0..4].try_into().unwrap()),
+            high_part: i32::from_le_bytes(luid_bytes[4..8].try_into().unwrap()),
         },
-        flags: 0,
+        flags,
     }
 }
 
@@ -9061,6 +9173,40 @@ unsafe fn dxgi_adapter_get_desc2_impl(
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
         "IDXGIAdapter2::GetDesc2",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_adapter_get_desc3_impl(
+    this: *mut GuestComObject,
+    p_desc: *mut DxgiAdapterDesc3,
+) -> i32 {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let d1 = build_dxgi_adapter_desc1(obj);
+    let out = DxgiAdapterDesc3 {
+        description: d1.description,
+        vendor_id: d1.vendor_id,
+        device_id: d1.device_id,
+        sub_sys_id: d1.sub_sys_id,
+        revision: d1.revision,
+        dedicated_video_memory: d1.dedicated_video_memory,
+        dedicated_system_memory: d1.dedicated_system_memory,
+        shared_system_memory: d1.shared_system_memory,
+        adapter_luid: d1.adapter_luid,
+        flags: d1.flags,
+        graphics_preemption_granularity: 1, // DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY
+        compute_preemption_granularity: 1,  // DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY
+    };
+    ptr::write_unaligned(p_desc, out);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIAdapter4::GetDesc3",
         HleCallDisposition::Handled,
     );
     S_OK
@@ -9282,6 +9428,7 @@ com_fn!(dxgi_adapter_enum_outputs(this: *mut GuestComObject, idx: u32, pp: *mut 
 com_fn!(dxgi_adapter_get_desc(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc) -> i32 => dxgi_adapter_get_desc_impl);
 com_fn!(dxgi_adapter_get_desc1(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc1) -> i32 => dxgi_adapter_get_desc1_impl);
 com_fn!(dxgi_adapter_get_desc2(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc2) -> i32 => dxgi_adapter_get_desc2_impl);
+com_fn!(dxgi_adapter_get_desc3(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc3) -> i32 => dxgi_adapter_get_desc3_impl);
 com_fn!(dxgi_adapter_query_vram(this: *mut GuestComObject, node: u32, seg: u32, p_info: *mut DxgiQueryVideoMemoryInfo) -> i32 => dxgi_adapter_query_video_memory_info_impl);
 com_fn!(dxgi_adapter3_register_budget_notification(this: *mut GuestComObject, ev: *mut c_void, p_cookie: *mut u32) -> i32 => dxgi_adapter3_register_budget_notification_impl);
 com_fn!(dxgi_adapter3_unregister_budget_notification(this: *mut GuestComObject, cookie: u32) => dxgi_adapter3_unregister_budget_notification_impl);
@@ -18548,7 +18695,7 @@ static VTBL_DXGI_FACTORY4: ComVTable<32> = ComVTable([
     pd_set_iface(), // 4: SetPrivateDataInterface
     pd_get(),       // 5: GetPrivateData
     s_ni(),         // 6: GetParent
-    dxgi_factory_enum_adapters1 as *const () as *const c_void, // 7: EnumAdapters
+    dxgi_factory_enum_adapters as *const () as *const c_void, // 7: EnumAdapters
     dxgi_factory_make_window_association as *const () as *const c_void, // 8: MakeWindowAssociation
     dxgi_factory_get_window_association as *const () as *const c_void, // 9: GetWindowAssociation
     dxgi_factory_create_swapchain as *const () as *const c_void, // 10: CreateSwapChain
@@ -18568,14 +18715,14 @@ static VTBL_DXGI_FACTORY4: ComVTable<32> = ComVTable([
     s_ni(), // 24: CreateSwapChainForComposition
     s_hr(), // 25: GetCreationFlags
     dxgi_factory_enum_adapter_by_luid as *const () as *const c_void, // 26: EnumAdapterByLuid
-    s_ni(), // 27: EnumWarpAdapter
+    dxgi_factory_enum_warp_adapter as *const () as *const c_void, // 27: EnumWarpAdapter
     dxgi_factory5_check_feature_support as *const () as *const c_void, // 28: IDXGIFactory5::CheckFeatureSupport
     dxgi_factory6_enum_adapter_by_gpu_pref as *const () as *const c_void, // 29: IDXGIFactory6::EnumAdapterByGpuPreference
     s_hr(), // 30: IDXGIFactory7::RegisterAdaptersChangedEvent
     s_hr(), // 31: IDXGIFactory7::UnregisterAdaptersChangedEvent
 ]);
 
-static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
+static VTBL_DXGI_ADAPTER3: ComVTable<19> = ComVTable([
     qi(),                                                                       // 0: QueryInterface
     ar(),                                                                       // 1: AddRef
     rl(),                                                                       // 2: Release
@@ -18594,6 +18741,7 @@ static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
     s_hr(),         // 15: SetVideoMemoryReservation
     dxgi_adapter3_register_budget_notification as *const () as *const c_void, // 16: RegisterVideoMemoryBudgetChangeNotificationEvent
     dxgi_adapter3_unregister_budget_notification as *const () as *const c_void, // 17: UnregisterVideoMemoryBudgetChangeNotification
+    dxgi_adapter_get_desc3 as *const () as *const c_void, // 18: IDXGIAdapter4::GetDesc3
 ]);
 
 static VTBL_DXGI_OUTPUT6: ComVTable<29> = ComVTable([
@@ -26320,5 +26468,166 @@ mod tests {
         let _ = std::fs::remove_file(&guest_updated);
         let _ = std::fs::remove_file(&swapchain_explicit);
         let _ = std::fs::remove_file(&fallback_unwritten);
+    }
+
+    #[test]
+    fn dxgi_factory_and_adapter4_enum_and_descs() {
+        #[cfg(target_arch = "x86_64")]
+        type AbiEnumWarp = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiEnumWarp = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiEnumByLuid = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            DxgiLuid,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiEnumByLuid = unsafe extern "system" fn(
+            *mut GuestComObject,
+            DxgiLuid,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiEnumByPref = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiEnumByPref = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiGetDesc3 =
+            unsafe extern "win64" fn(*mut GuestComObject, *mut DxgiAdapterDesc3) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiGetDesc3 =
+            unsafe extern "system" fn(*mut GuestComObject, *mut DxgiAdapterDesc3) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 4 * 1024 * 1024 * 1024);
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "dxgi-adapter-enum-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec,
+        )
+        .unwrap();
+
+        unsafe {
+            let factory = bridge.create_dxgi_factory4();
+            let f_qi: AbiFnQI = vslot(factory, 0);
+            let f_rel: AbiRel = vslot(factory, 2);
+            let f_enum0: AbiFnEnumAdapters1 = vslot(factory, 7);
+            let f_enum1: AbiFnEnumAdapters1 = vslot(factory, 12);
+            let f_by_luid: AbiEnumByLuid = vslot(factory, 26);
+            let f_warp: AbiEnumWarp = vslot(factory, 27);
+            let f_by_pref: AbiEnumByPref = vslot(factory, 29);
+
+            // EnumAdapters (slot 7) and EnumAdapters1 (slot 12)
+            let mut ad0: *mut GuestComObject = ptr::null_mut();
+            let mut ad_eof: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_enum0(factory, 0, &mut ad0), S_OK);
+            assert!(!ad0.is_null());
+            assert_eq!(f_enum0(factory, 1, &mut ad_eof), DXGI_ERROR_NOT_FOUND);
+            assert!(ad_eof.is_null());
+            assert_eq!(f_rel(ad0), 0);
+
+            let mut ad1: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_enum1(factory, 0, &mut ad1), S_OK);
+            assert_eq!(f_enum1(factory, 1, &mut ad_eof), DXGI_ERROR_NOT_FOUND);
+
+            // QueryInterface -> IDXGIAdapter4 and GetDesc1/GetDesc3
+            let mut ad4_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(f_qi(ad1, &IID_IDXGI_ADAPTER4, &mut ad4_raw), S_OK);
+            let ad4 = ad4_raw.cast::<GuestComObject>();
+            let f_desc1: AbiFnGetDesc1 = vslot(ad4, 10);
+            let f_desc3: AbiGetDesc3 = vslot(ad4, 18);
+            let mut d1: DxgiAdapterDesc1 = std::mem::zeroed();
+            let mut d3: DxgiAdapterDesc3 = std::mem::zeroed();
+            assert_eq!(f_desc1(ad4, &mut d1), S_OK);
+            assert_eq!(f_desc3(ad4, &mut d3), S_OK);
+            assert!(d1.dedicated_video_memory > 0);
+            assert_eq!(d1.vendor_id, d3.vendor_id);
+            assert_eq!(d1.device_id, d3.device_id);
+            assert_eq!(d1.flags, DXGI_ADAPTER_FLAG_NONE);
+            assert_eq!(d3.flags, DXGI_ADAPTER_FLAG_NONE);
+            assert_eq!(d3.graphics_preemption_granularity, 1);
+            assert_eq!(d3.compute_preemption_granularity, 1);
+
+            // EnumAdapterByLuid matches the descriptor LUID and rejects unknown LUIDs.
+            let mut by_luid: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                f_by_luid(factory, d1.adapter_luid, &IID_IDXGI_ADAPTER4, &mut by_luid),
+                S_OK
+            );
+            assert!(!by_luid.is_null());
+            assert_eq!(f_rel(by_luid), 0);
+            let wrong_luid = DxgiLuid {
+                low_part: d1.adapter_luid.low_part.wrapping_add(1),
+                high_part: d1.adapter_luid.high_part,
+            };
+            assert_eq!(
+                f_by_luid(factory, wrong_luid, &IID_IDXGI_ADAPTER4, &mut by_luid),
+                DXGI_ERROR_NOT_FOUND
+            );
+
+            // EnumAdapterByGpuPreference (slot 29)
+            let mut by_pref: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                f_by_pref(factory, 0, 2, &IID_IDXGI_ADAPTER4, &mut by_pref),
+                S_OK
+            );
+            assert_eq!(f_rel(by_pref), 0);
+            assert_eq!(
+                f_by_pref(factory, 1, 2, &IID_IDXGI_ADAPTER4, &mut by_pref),
+                DXGI_ERROR_NOT_FOUND
+            );
+            assert_eq!(f_rel(ad4), 1);
+            assert_eq!(f_rel(ad1), 0);
+
+            // EnumWarpAdapter (slot 27) returns a valid adapter flagged as software.
+            let mut warp: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_warp(factory, &IID_IDXGI_ADAPTER4, &mut warp), S_OK);
+            let mut wd3: DxgiAdapterDesc3 = std::mem::zeroed();
+            assert_eq!(f_desc3(warp, &mut wd3), S_OK);
+            assert_eq!(wd3.flags, DXGI_ADAPTER_FLAG_SOFTWARE);
+            assert!(wd3.dedicated_video_memory > 0);
+            assert_eq!(f_rel(warp), 0);
+
+            // Bad IID rejected cleanly.
+            let bad_guid = Guid::new(0xDEAD_BEEF, 0, 0, [0; 8]);
+            assert_eq!(f_warp(factory, &bad_guid, &mut warp), E_NOINTERFACE);
+            assert_eq!(f_rel(factory), 0);
+        }
     }
 }
