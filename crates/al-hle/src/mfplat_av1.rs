@@ -28,12 +28,15 @@
 
 #[path = "mfplat_av1_ec.rs"]
 mod ec;
+#[path = "mfplat_av1_inter.rs"]
+mod inter;
 #[path = "mfplat_av1_tables.rs"]
 mod tables;
 
 use crate::mfplat_com::{MF_E_INVALIDMEDIATYPE, MF_E_UNSUPPORTED_BYTESTREAM_TYPE};
 pub use crate::mfplat_h264::DecodedVideoFrame;
 use ec::{floor_log2, read_leb128_slice, Av1BitReader, Av1SymbolDecoder};
+use inter::*;
 use tables::*;
 
 const MAX_AV1_WIDTH: u32 = 4096;
@@ -434,10 +437,46 @@ const H_FLIPADST: u8 = 15;
 const TX_SET_DCTONLY: u8 = 0;
 const TX_SET_INTRA_1: u8 = 1;
 const TX_SET_INTRA_2: u8 = 2;
+const TX_SET_INTER_1: u8 = 3;
+const TX_SET_INTER_2: u8 = 4;
+const TX_SET_INTER_3: u8 = 5;
 
 const TX_TYPE_INTRA_INV_SET1: [u8; 7] =
     [IDTX, DCT_DCT, V_DCT, H_DCT, ADST_ADST, ADST_DCT, DCT_ADST];
 const TX_TYPE_INTRA_INV_SET2: [u8; 5] = [IDTX, DCT_DCT, ADST_ADST, ADST_DCT, DCT_ADST];
+const TX_TYPE_INTER_INV_SET1: [u8; 16] = [
+    IDTX,
+    V_DCT,
+    H_DCT,
+    V_ADST,
+    H_ADST,
+    V_FLIPADST,
+    H_FLIPADST,
+    DCT_DCT,
+    ADST_DCT,
+    DCT_ADST,
+    FLIPADST_DCT,
+    DCT_FLIPADST,
+    ADST_ADST,
+    FLIPADST_FLIPADST,
+    ADST_FLIPADST,
+    FLIPADST_ADST,
+];
+const TX_TYPE_INTER_INV_SET2: [u8; 12] = [
+    IDTX,
+    V_DCT,
+    H_DCT,
+    DCT_DCT,
+    ADST_DCT,
+    DCT_ADST,
+    FLIPADST_DCT,
+    DCT_FLIPADST,
+    ADST_ADST,
+    FLIPADST_FLIPADST,
+    ADST_FLIPADST,
+    FLIPADST_ADST,
+];
+const TX_TYPE_INTER_INV_SET3: [u8; 2] = [IDTX, DCT_DCT];
 
 const TX_CLASS_2D: usize = 0;
 const TX_CLASS_HORIZ: usize = 1;
@@ -1342,10 +1381,32 @@ impl Av1SequenceHeader {
 #[derive(Debug, Clone)]
 pub struct Av1FrameHeader {
     pub show_existing_frame: bool,
+    pub frame_to_show_map_idx: usize,
     pub frame_type: u8,
+    pub frame_is_intra: bool,
     pub show_frame: bool,
+    pub showable_frame: bool,
+    pub error_resilient_mode: bool,
     pub disable_cdf_update: bool,
+    pub disable_frame_end_update_cdf: bool,
     pub allow_screen_content_tools: bool,
+    pub force_integer_mv: bool,
+    pub allow_high_precision_mv: bool,
+    pub current_frame_id: u32,
+    pub order_hint: u32,
+    pub primary_ref_frame: usize,
+    pub refresh_frame_flags: u8,
+    pub ref_frame_idx: [u8; REFS_PER_FRAME],
+    pub ref_order_hints: [u32; NUM_REF_FRAMES],
+    pub ref_frame_sign_bias: [u8; NUM_REF_FRAMES],
+    pub interpolation_filter: u8,
+    pub is_motion_mode_switchable: bool,
+    pub use_ref_frame_mvs: bool,
+    pub allow_warped_motion: bool,
+    pub reference_select: bool,
+    pub skip_mode_present: bool,
+    pub skip_mode_frame: [i8; 2],
+    pub gm_params: [GlobalMotionParams; NUM_REF_FRAMES],
     pub frame_width: u32,
     pub frame_height: u32,
     pub upscaled_width: u32,
@@ -1411,10 +1472,15 @@ impl Av1FrameHeader {
     /// Parses an uncompressed frame header from `data`, returning the header
     /// (with `header_bytes` pointing to the start of tile data if `OBU_FRAME`).
     pub fn parse(seq: &Av1SequenceHeader, data: &[u8]) -> Result<Self, i32> {
-        Self::parse_full(seq, data)
+        let empty = RefFrameStore::new();
+        Self::parse_with_refs(seq, data, &empty)
     }
 
-    fn parse_full(seq: &Av1SequenceHeader, data: &[u8]) -> Result<Self, i32> {
+    pub(crate) fn parse_with_refs(
+        seq: &Av1SequenceHeader,
+        data: &[u8],
+        refs: &RefFrameStore,
+    ) -> Result<Self, i32> {
         let mut br = Av1BitReader::new(data);
         let id_len = if seq.frame_id_numbers_present_flag {
             u32::from(seq.additional_frame_id_length_minus_1)
@@ -1426,73 +1492,240 @@ impl Av1FrameHeader {
         let all_frames = 255u8;
         let frame_type: u8;
         let show_frame: bool;
+        let mut showable_frame = false;
+        let error_resilient_mode;
         let mut frame_size_override_flag = false;
         let mut allow_intrabc = false;
+        let mut current_frame_id = 0u32;
+        let mut order_hint = 0u32;
+        let mut primary_ref_frame = 7usize;
+        let mut refresh_frame_flags = all_frames;
+        let mut ref_frame_idx = [0u8; REFS_PER_FRAME];
+        let mut force_integer_mv: bool;
+        let mut allow_high_precision_mv = false;
 
         if seq.reduced_still_picture_header {
             frame_type = KEY_FRAME;
             show_frame = true;
+            error_resilient_mode = false;
         } else {
             let show_existing_frame = br.read_bit()? != 0;
             if show_existing_frame {
-                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                let frame_to_show_map_idx = br.read_bits(3)? as usize;
+                let mut hdr = Self::empty_show_existing(frame_to_show_map_idx);
+                if seq.decoder_model_info_present_flag && !seq.timing_info_present_flag {
+                    // frame_presentation_time skipped if present
+                }
+                if seq.frame_id_numbers_present_flag {
+                    br.skip_bits(id_len as usize)?;
+                }
+                if let Some(slot) = refs.slots[frame_to_show_map_idx].as_ref() {
+                    if slot.frame_type == KEY_FRAME {
+                        hdr.refresh_frame_flags = all_frames;
+                        hdr.order_hint = slot.order_hint;
+                    } else {
+                        hdr.refresh_frame_flags = 0;
+                        hdr.order_hint = slot.order_hint;
+                    }
+                    hdr.frame_width = slot.frame_width;
+                    hdr.frame_height = slot.frame_height;
+                    hdr.upscaled_width = slot.upscaled_width;
+                    hdr.render_width = slot.render_width;
+                    hdr.render_height = slot.render_height;
+                }
+                hdr.header_bytes = br.bit_pos().div_ceil(8);
+                return Ok(hdr);
             }
             frame_type = br.read_bits(2)? as u8;
             show_frame = br.read_bit()? != 0;
-            if frame_type != KEY_FRAME && frame_type != INTRA_ONLY_FRAME {
-                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            if show_frame && seq.decoder_model_info_present_flag && !seq.timing_info_present_flag {
+                // frame_presentation_time not expected unless equal_picture_interval==0
             }
             if !show_frame {
-                let _showable_frame = br.read_bit()?;
+                showable_frame = br.read_bit()? != 0;
             }
-            if !(frame_type == KEY_FRAME && show_frame) {
-                let _error_resilient_mode = br.read_bit()? != 0;
+            if frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame) {
+                error_resilient_mode = true;
+            } else {
+                error_resilient_mode = br.read_bit()? != 0;
             }
         }
+        let frame_is_intra = frame_type == KEY_FRAME || frame_type == INTRA_ONLY_FRAME;
         let disable_cdf_update = br.read_bit()? != 0;
         let allow_screen_content_tools = if seq.seq_force_screen_content_tools == 2 {
             br.read_bit()? != 0
         } else {
             seq.seq_force_screen_content_tools != 0
         };
-        if allow_screen_content_tools && seq.seq_force_integer_mv == 2 {
-            let _force_integer_mv = br.read_bit()?;
+        if allow_screen_content_tools {
+            if seq.seq_force_integer_mv == 2 {
+                force_integer_mv = br.read_bit()? != 0;
+            } else {
+                force_integer_mv = seq.seq_force_integer_mv != 0;
+            }
+        } else {
+            force_integer_mv = false;
+        }
+        if frame_is_intra {
+            force_integer_mv = true;
         }
         if !seq.reduced_still_picture_header {
             if seq.frame_id_numbers_present_flag {
-                br.skip_bits(id_len as usize)?;
+                current_frame_id = br.read_bits(id_len)?;
             }
-            frame_size_override_flag = br.read_bit()? != 0;
+            if frame_type == SWITCH_FRAME {
+                frame_size_override_flag = true;
+            } else {
+                frame_size_override_flag = br.read_bit()? != 0;
+            }
             if seq.enable_order_hint {
-                br.skip_bits(seq.order_hint_bits as usize)?;
+                order_hint = br.read_bits(seq.order_hint_bits as u32)?;
+            }
+            if !frame_is_intra && !error_resilient_mode {
+                primary_ref_frame = br.read_bits(3)? as usize;
+            } else {
+                primary_ref_frame = 7;
             }
             if !(frame_type == KEY_FRAME && show_frame) {
-                let _refresh_frame_flags = br.read_bits(8)? as u8;
-                let _ = all_frames;
+                if frame_type == SWITCH_FRAME {
+                    refresh_frame_flags = all_frames;
+                } else {
+                    refresh_frame_flags = br.read_bits(8)? as u8;
+                }
+            }
+            if (!frame_is_intra || refresh_frame_flags != all_frames)
+                && error_resilient_mode
+                && seq.enable_order_hint
+            {
+                for _ in 0..NUM_REF_FRAMES {
+                    br.skip_bits(seq.order_hint_bits as usize)?;
+                }
             }
         }
 
-        // frame_size() & render_size() (for KEY_FRAME / INTRA_ONLY_FRAME)
+        // frame_size() / frame_size_with_refs() & render_size()
         let mut upscaled_width = seq.max_frame_width;
         let mut frame_height = seq.max_frame_height;
-        if frame_size_override_flag {
-            upscaled_width = br.read_bits(u32::from(seq.frame_width_bits_minus_1) + 1)? + 1;
-            frame_height = br.read_bits(u32::from(seq.frame_height_bits_minus_1) + 1)? + 1;
+        let frame_width;
+        let superres_denom;
+        let mut render_width;
+        let mut render_height;
+        let mut ref_order_hints = [0u32; NUM_REF_FRAMES];
+        let mut ref_frame_sign_bias = [0u8; NUM_REF_FRAMES];
+
+        if frame_is_intra {
+            if frame_size_override_flag {
+                upscaled_width = br.read_bits(u32::from(seq.frame_width_bits_minus_1) + 1)? + 1;
+                frame_height = br.read_bits(u32::from(seq.frame_height_bits_minus_1) + 1)? + 1;
+            }
+            superres_denom = parse_superres(&mut br, seq, upscaled_width)?;
+            frame_width = (upscaled_width * 8 + (superres_denom / 2)) / superres_denom;
+            let (rw, rh) = parse_render_size(&mut br, upscaled_width, frame_height)?;
+            render_width = rw;
+            render_height = rh;
+            if allow_screen_content_tools && upscaled_width == frame_width {
+                allow_intrabc = br.read_bit()? != 0;
+            }
+            if allow_intrabc {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+        } else {
+            let frame_refs_short_signaling = if seq.enable_order_hint {
+                br.read_bit()? != 0
+            } else {
+                false
+            };
+            if frame_refs_short_signaling {
+                let last_frame_idx = br.read_bits(3)? as usize;
+                let gold_frame_idx = br.read_bits(3)? as usize;
+                ref_frame_idx = find_short_signaling_refs(
+                    seq,
+                    refs,
+                    order_hint,
+                    last_frame_idx,
+                    gold_frame_idx,
+                );
+            }
+            for i in 0..REFS_PER_FRAME {
+                if !frame_refs_short_signaling {
+                    ref_frame_idx[i] = br.read_bits(3)? as u8;
+                }
+                if seq.frame_id_numbers_present_flag {
+                    let n = u32::from(seq.delta_frame_id_length_minus_2) + 2;
+                    let _delta_frame_id_minus_1 = br.read_bits(n)?;
+                }
+            }
+            for i in 0..REFS_PER_FRAME {
+                let slot = refs.slots[ref_frame_idx[i] as usize].as_ref();
+                let roh = slot.map(|s| s.order_hint).unwrap_or(0);
+                ref_order_hints[LAST_FRAME as usize + i] = roh;
+                if seq.enable_order_hint {
+                    ref_frame_sign_bias[LAST_FRAME as usize + i] =
+                        u8::from(get_relative_dist(seq, roh, order_hint) > 0);
+                }
+            }
+
+            if frame_size_override_flag && !error_resilient_mode {
+                let mut found_ref = false;
+                render_width = seq.max_frame_width;
+                render_height = seq.max_frame_height;
+                for i in 0..REFS_PER_FRAME {
+                    if br.read_bit()? != 0 {
+                        if let Some(slot) = refs.slots[ref_frame_idx[i] as usize].as_ref() {
+                            upscaled_width = slot.upscaled_width;
+                            frame_height = slot.frame_height;
+                            render_width = slot.render_width;
+                            render_height = slot.render_height;
+                        }
+                        found_ref = true;
+                        break;
+                    }
+                }
+                if !found_ref {
+                    upscaled_width = br.read_bits(u32::from(seq.frame_width_bits_minus_1) + 1)? + 1;
+                    frame_height = br.read_bits(u32::from(seq.frame_height_bits_minus_1) + 1)? + 1;
+                    superres_denom = parse_superres(&mut br, seq, upscaled_width)?;
+                    frame_width = (upscaled_width * 8 + (superres_denom / 2)) / superres_denom;
+                    let (rw, rh) = parse_render_size(&mut br, upscaled_width, frame_height)?;
+                    render_width = rw;
+                    render_height = rh;
+                } else {
+                    superres_denom = parse_superres(&mut br, seq, upscaled_width)?;
+                    frame_width = (upscaled_width * 8 + (superres_denom / 2)) / superres_denom;
+                }
+            } else {
+                if frame_size_override_flag {
+                    upscaled_width = br.read_bits(u32::from(seq.frame_width_bits_minus_1) + 1)? + 1;
+                    frame_height = br.read_bits(u32::from(seq.frame_height_bits_minus_1) + 1)? + 1;
+                }
+                superres_denom = parse_superres(&mut br, seq, upscaled_width)?;
+                frame_width = (upscaled_width * 8 + (superres_denom / 2)) / superres_denom;
+                let (rw, rh) = parse_render_size(&mut br, upscaled_width, frame_height)?;
+                render_width = rw;
+                render_height = rh;
+            }
+            if !force_integer_mv {
+                allow_high_precision_mv = br.read_bit()? != 0;
+            }
         }
-        let superres_denom = parse_superres(&mut br, seq, upscaled_width)?;
-        let frame_width = (upscaled_width * 8 + (superres_denom / 2)) / superres_denom;
-        let (render_width, render_height) =
-            parse_render_size(&mut br, upscaled_width, frame_height)?;
 
         if frame_width > MAX_AV1_WIDTH || frame_height > MAX_AV1_HEIGHT {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
 
-        if allow_screen_content_tools && upscaled_width == frame_width {
-            allow_intrabc = br.read_bit()? != 0;
-        }
-        if allow_intrabc {
-            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        let mut interpolation_filter = EIGHTTAP;
+        let mut is_motion_mode_switchable = false;
+        let mut use_ref_frame_mvs = false;
+        if !frame_is_intra {
+            if br.read_bit()? != 0 {
+                interpolation_filter = SWITCHABLE;
+            } else {
+                interpolation_filter = br.read_bits(2)? as u8;
+            }
+            is_motion_mode_switchable = br.read_bit()? != 0;
+            if !error_resilient_mode && seq.enable_ref_frame_mvs {
+                use_ref_frame_mvs = br.read_bit()? != 0;
+            }
         }
 
         let mi_cols = 2 * ((frame_width as usize + 7) >> 3);
@@ -1504,7 +1737,6 @@ impl Av1FrameHeader {
         } else {
             br.read_bit()? != 0
         };
-        let _ = disable_frame_end_update_cdf;
 
         // tile_info() (Section 5.9.15)
         let sb_cols = if seq.use_128x128_superblock {
@@ -1631,15 +1863,24 @@ impl Av1FrameHeader {
         // segmentation_params() (Section 5.9.14)
         let seg_enabled = br.read_bit()? != 0;
         let mut seg_update_map = false;
-        let seg_temporal_update = false;
+        let mut seg_temporal_update = false;
         let mut seg_update_data = false;
         let mut seg_feature_enabled = [[false; SEG_LVL_MAX]; 8];
         let mut seg_feature_data = [[0i32; SEG_LVL_MAX]; 8];
         let mut seg_id_pre_skip = false;
         let mut last_active_seg_id = 0usize;
         if seg_enabled {
-            seg_update_map = true;
-            seg_update_data = true;
+            if primary_ref_frame == 7 {
+                seg_update_map = true;
+                seg_temporal_update = false;
+                seg_update_data = true;
+            } else {
+                seg_update_map = br.read_bit()? != 0;
+                if seg_update_map {
+                    seg_temporal_update = br.read_bit()? != 0;
+                }
+                seg_update_data = br.read_bit()? != 0;
+            }
             if seg_update_data {
                 for i in 0..8 {
                     for j in 0..SEG_LVL_MAX {
@@ -1659,6 +1900,12 @@ impl Av1FrameHeader {
                         }
                     }
                 }
+            } else if primary_ref_frame < 7 {
+                let slot_idx = ref_frame_idx[primary_ref_frame] as usize;
+                if let Some(slot) = refs.slots[slot_idx].as_ref() {
+                    seg_feature_enabled = slot.saved_seg_feature_enabled;
+                    seg_feature_data = slot.saved_seg_feature_data;
+                }
             }
             for i in 0..8 {
                 for j in 0..SEG_LVL_MAX {
@@ -1671,7 +1918,6 @@ impl Av1FrameHeader {
                 }
             }
         }
-        let _ = seg_temporal_update;
 
         // delta_q_params() & delta_lf_params() (Section 5.9.17 / 5.9.18)
         let mut delta_q_present = false;
@@ -1725,6 +1971,13 @@ impl Av1FrameHeader {
         let mut loop_filter_delta_enabled = false;
         let mut loop_filter_ref_deltas = [1i32, 0, 0, 0, -1, 0, -1, -1];
         let mut loop_filter_mode_deltas = [0i32; 2];
+        if primary_ref_frame < 7 {
+            let slot_idx = ref_frame_idx[primary_ref_frame] as usize;
+            if let Some(slot) = refs.slots[slot_idx].as_ref() {
+                loop_filter_ref_deltas = slot.saved_lf_ref_deltas;
+                loop_filter_mode_deltas = slot.saved_lf_mode_deltas;
+            }
+        }
         if !(coded_lossless || allow_intrabc) {
             loop_filter_level[0] = br.read_bits(6)? as i32;
             loop_filter_level[1] = br.read_bits(6)? as i32;
@@ -1823,12 +2076,46 @@ impl Av1FrameHeader {
             TX_MODE_LARGEST
         };
 
-        // frame_reference_mode() -> always SINGLE_REFERENCE for intra
-        // skip_mode_params() -> disabled for intra
-        // allow_warped_motion -> disabled for intra
+        // frame_reference_mode() (Section 5.9.23)
+        let reference_select = if frame_is_intra {
+            false
+        } else {
+            br.read_bit()? != 0
+        };
+
+        // skip_mode_params() (Section 5.9.25) - computed below once header struct exists
+        let mut skip_mode_present = false;
+        let mut allow_warped_motion = false;
+        let mut temp_hdr = Self::empty_show_existing(0);
+        temp_hdr.frame_type = frame_type;
+        temp_hdr.reference_select = reference_select;
+        temp_hdr.order_hint = order_hint;
+        temp_hdr.ref_order_hints = ref_order_hints;
+        temp_hdr.allow_high_precision_mv = allow_high_precision_mv;
+        let (skip_mode_allowed, skip_mode_frame) = compute_skip_mode_frames(seq, &temp_hdr);
+        if skip_mode_allowed {
+            skip_mode_present = br.read_bit()? != 0;
+        }
+
+        // allow_warped_motion (Section 5.9.2)
+        if !(frame_is_intra || error_resilient_mode || !seq.enable_warped_motion) {
+            allow_warped_motion = br.read_bit()? != 0;
+        }
+
         let reduced_tx_set = br.read_bit()? != 0;
 
-        // global_motion_params() -> none for intra
+        // global_motion_params() (Section 5.9.24)
+        let prev_gm = if primary_ref_frame < 7 {
+            let slot_idx = ref_frame_idx[primary_ref_frame] as usize;
+            refs.slots[slot_idx]
+                .as_ref()
+                .map(|s| s.saved_gm_params)
+                .unwrap_or([GlobalMotionParams::identity(); NUM_REF_FRAMES])
+        } else {
+            [GlobalMotionParams::identity(); NUM_REF_FRAMES]
+        };
+        let gm_params = parse_global_motion_params(&mut br, &temp_hdr, &prev_gm)?;
+
         // film_grain_params() -> parse and skip if present
         if seq.film_grain_params_present && show_frame {
             parse_skip_film_grain(&mut br)?;
@@ -1840,10 +2127,32 @@ impl Av1FrameHeader {
 
         Ok(Self {
             show_existing_frame: false,
+            frame_to_show_map_idx: 0,
             frame_type,
+            frame_is_intra,
             show_frame,
+            showable_frame,
+            error_resilient_mode,
             disable_cdf_update,
+            disable_frame_end_update_cdf,
             allow_screen_content_tools,
+            force_integer_mv,
+            allow_high_precision_mv,
+            current_frame_id,
+            order_hint,
+            primary_ref_frame,
+            refresh_frame_flags,
+            ref_frame_idx,
+            ref_order_hints,
+            ref_frame_sign_bias,
+            interpolation_filter,
+            is_motion_mode_switchable,
+            use_ref_frame_mvs,
+            allow_warped_motion,
+            reference_select,
+            skip_mode_present,
+            skip_mode_frame,
+            gm_params,
             frame_width,
             frame_height,
             upscaled_width,
@@ -1904,6 +2213,97 @@ impl Av1FrameHeader {
             allow_intrabc,
             header_bytes,
         })
+    }
+
+    fn empty_show_existing(frame_to_show_map_idx: usize) -> Self {
+        Self {
+            show_existing_frame: true,
+            frame_to_show_map_idx,
+            frame_type: INTER_FRAME,
+            frame_is_intra: false,
+            show_frame: true,
+            showable_frame: false,
+            error_resilient_mode: false,
+            disable_cdf_update: true,
+            disable_frame_end_update_cdf: true,
+            allow_screen_content_tools: false,
+            force_integer_mv: false,
+            allow_high_precision_mv: false,
+            current_frame_id: 0,
+            order_hint: 0,
+            primary_ref_frame: 7,
+            refresh_frame_flags: 0,
+            ref_frame_idx: [0; REFS_PER_FRAME],
+            ref_order_hints: [0; NUM_REF_FRAMES],
+            ref_frame_sign_bias: [0; NUM_REF_FRAMES],
+            interpolation_filter: EIGHTTAP,
+            is_motion_mode_switchable: false,
+            use_ref_frame_mvs: false,
+            allow_warped_motion: false,
+            reference_select: false,
+            skip_mode_present: false,
+            skip_mode_frame: [REF_NONE; 2],
+            gm_params: [GlobalMotionParams::identity(); NUM_REF_FRAMES],
+            frame_width: 0,
+            frame_height: 0,
+            upscaled_width: 0,
+            render_width: 0,
+            render_height: 0,
+            superres_denom: 8,
+            mi_cols: 0,
+            mi_rows: 0,
+            tile_cols: 0,
+            tile_rows: 0,
+            tile_cols_log2: 0,
+            tile_rows_log2: 0,
+            mi_col_starts: Vec::new(),
+            mi_row_starts: Vec::new(),
+            context_update_tile_id: 0,
+            tile_size_bytes: 0,
+            base_q_idx: 0,
+            delta_q_y_dc: 0,
+            delta_q_u_dc: 0,
+            delta_q_u_ac: 0,
+            delta_q_v_dc: 0,
+            delta_q_v_ac: 0,
+            using_qmatrix: false,
+            seg_enabled: false,
+            seg_update_map: false,
+            seg_temporal_update: false,
+            seg_update_data: false,
+            seg_feature_enabled: [[false; SEG_LVL_MAX]; 8],
+            seg_feature_data: [[0; SEG_LVL_MAX]; 8],
+            seg_id_pre_skip: false,
+            last_active_seg_id: 0,
+            delta_q_present: false,
+            delta_q_res: 0,
+            delta_lf_present: false,
+            delta_lf_res: 0,
+            delta_lf_multi: false,
+            coded_lossless: false,
+            all_lossless: false,
+            lossless_array: [false; 8],
+            seg_qm_level: [[15; 8]; 3],
+            loop_filter_level: [0; 4],
+            loop_filter_sharpness: 0,
+            loop_filter_delta_enabled: false,
+            loop_filter_ref_deltas: [1, 0, 0, 0, -1, 0, -1, -1],
+            loop_filter_mode_deltas: [0; 2],
+            cdef_damping: 3,
+            cdef_bits: 0,
+            cdef_y_pri_strength: [0; 8],
+            cdef_y_sec_strength: [0; 8],
+            cdef_uv_pri_strength: [0; 8],
+            cdef_uv_sec_strength: [0; 8],
+            frame_restoration_type: [RESTORE_NONE; 3],
+            loop_restoration_size: [256; 3],
+            uses_lr: false,
+            uses_chroma_lr: false,
+            tx_mode: TX_MODE_LARGEST,
+            reduced_tx_set: false,
+            allow_intrabc: false,
+            header_bytes: 0,
+        }
     }
 
     #[inline]
@@ -2037,7 +2437,7 @@ fn parse_skip_film_grain(br: &mut Av1BitReader<'_>) -> Result<(), i32> {
 // ---- Per-tile CDF state (Section 9.3) ----
 
 #[derive(Clone)]
-struct Av1Cdfs {
+pub(crate) struct Av1Cdfs {
     intra_frame_y_mode: Box<[[[u16; 14]; 5]; 5]>,
     y_mode: [[u16; 14]; 4],
     uv_mode_cfl_not_allowed: [[u16; 14]; 13],
@@ -2098,6 +2498,43 @@ struct Av1Cdfs {
     coeff_base_eob: Box<[[[[u16; 4]; 4]; 2]; 5]>,
     coeff_base: Box<[[[[u16; 5]; 42]; 2]; 5]>,
     coeff_br: Box<[[[[u16; 5]; 21]; 2]; 5]>,
+    // Inter CDFs (Section 9.3)
+    segment_id_predicted: [[u16; 3]; 3],
+    skip_mode: [[u16; 3]; 3],
+    is_inter: [[u16; 3]; 4],
+    comp_mode: [[u16; 3]; 5],
+    comp_ref_type: [[u16; 3]; 5],
+    uni_comp_ref: [[[u16; 3]; 3]; 3],
+    comp_ref: [[[u16; 3]; 3]; 3],
+    comp_bwd_ref: [[[u16; 3]; 2]; 3],
+    single_ref: [[[u16; 3]; 6]; 3],
+    new_mv: [[u16; 3]; 6],
+    zero_mv: [[u16; 3]; 2],
+    ref_mv: [[u16; 3]; 6],
+    drl_mode: [[u16; 3]; 3],
+    compound_mode: [[u16; 9]; 8],
+    interp_filter: [[u16; 4]; 16],
+    motion_mode: [[u16; 4]; 22],
+    use_obmc: [[u16; 3]; 22],
+    inter_intra: [[u16; 3]; 3],
+    inter_intra_mode: [[u16; 5]; 3],
+    wedge_inter_intra: [[u16; 3]; 22],
+    comp_group_idx: [[u16; 3]; 6],
+    compound_idx: [[u16; 3]; 6],
+    compound_type: [[u16; 3]; 22],
+    wedge_index: [[u16; 17]; 22],
+    mv_joint: [u16; 5],
+    mv_class: [[u16; 12]; 2],
+    mv_class0_bit: [[u16; 3]; 2],
+    mv_class0_fr: [[[u16; 5]; 2]; 2],
+    mv_class0_hp: [[u16; 3]; 2],
+    mv_bit: [[[u16; 3]; 10]; 2],
+    mv_fr: [[u16; 5]; 2],
+    mv_hp: [[u16; 3]; 2],
+    mv_sign: [[u16; 3]; 2],
+    inter_tx_type_set1: [[u16; 17]; 2],
+    inter_tx_type_set2: [u16; 13],
+    inter_tx_type_set3: [[u16; 3]; 4],
 }
 
 impl Av1Cdfs {
@@ -2172,6 +2609,374 @@ impl Av1Cdfs {
             coeff_base_eob: Box::new(DEFAULT_COEFF_BASE_EOB_CDF[qctx]),
             coeff_base: Box::new(DEFAULT_COEFF_BASE_CDF[qctx]),
             coeff_br: Box::new(DEFAULT_COEFF_BR_CDF[qctx]),
+            segment_id_predicted: DEFAULT_SEGMENT_ID_PREDICTED_CDF,
+            skip_mode: DEFAULT_SKIP_MODE_CDF,
+            is_inter: DEFAULT_IS_INTER_CDF,
+            comp_mode: DEFAULT_COMP_MODE_CDF,
+            comp_ref_type: DEFAULT_COMP_REF_TYPE_CDF,
+            uni_comp_ref: DEFAULT_UNI_COMP_REF_CDF,
+            comp_ref: DEFAULT_COMP_REF_CDF,
+            comp_bwd_ref: DEFAULT_COMP_BWD_REF_CDF,
+            single_ref: DEFAULT_SINGLE_REF_CDF,
+            new_mv: DEFAULT_NEW_MV_CDF,
+            zero_mv: DEFAULT_ZERO_MV_CDF,
+            ref_mv: DEFAULT_REF_MV_CDF,
+            drl_mode: DEFAULT_DRL_MODE_CDF,
+            compound_mode: DEFAULT_COMPOUND_MODE_CDF,
+            interp_filter: DEFAULT_INTERP_FILTER_CDF,
+            motion_mode: DEFAULT_MOTION_MODE_CDF,
+            use_obmc: DEFAULT_USE_OBMC_CDF,
+            inter_intra: DEFAULT_INTER_INTRA_CDF,
+            inter_intra_mode: DEFAULT_INTER_INTRA_MODE_CDF,
+            wedge_inter_intra: DEFAULT_WEDGE_INTER_INTRA_CDF,
+            comp_group_idx: DEFAULT_COMP_GROUP_IDX_CDF,
+            compound_idx: DEFAULT_COMPOUND_IDX_CDF,
+            compound_type: DEFAULT_COMPOUND_TYPE_CDF,
+            wedge_index: DEFAULT_WEDGE_INDEX_CDF,
+            mv_joint: DEFAULT_MV_JOINT_CDF,
+            mv_class: DEFAULT_MV_CLASS_CDF,
+            mv_class0_bit: [DEFAULT_MV_CLASS0_BIT_CDF; 2],
+            mv_class0_fr: DEFAULT_MV_CLASS0_FR_CDF,
+            mv_class0_hp: [DEFAULT_MV_CLASS0_HP_CDF; 2],
+            mv_bit: [DEFAULT_MV_BIT_CDF; 2],
+            mv_fr: DEFAULT_MV_FR_CDF,
+            mv_hp: [DEFAULT_MV_HP_CDF; 2],
+            mv_sign: [DEFAULT_MV_SIGN_CDF; 2],
+            inter_tx_type_set1: DEFAULT_INTER_TX_TYPE_SET1_CDF,
+            inter_tx_type_set2: DEFAULT_INTER_TX_TYPE_SET2_CDF,
+            inter_tx_type_set3: DEFAULT_INTER_TX_TYPE_SET3_CDF,
+        }
+    }
+
+    /// Resets the adaptation symbol count (last element) of every CDF array to 0
+    /// per AV1 Spec Section 6.8.2 (`load_cdfs`).
+    fn reset_counts(&mut self) {
+        macro_rules! rc {
+            ($x:expr) => {
+                if let Some(last) = $x.last_mut() {
+                    *last = 0;
+                }
+            };
+        }
+        for a in self.intra_frame_y_mode.iter_mut() {
+            for b in a.iter_mut() {
+                rc!(b);
+            }
+        }
+        for b in &mut self.y_mode {
+            rc!(b);
+        }
+        for b in &mut self.uv_mode_cfl_not_allowed {
+            rc!(b);
+        }
+        for b in &mut self.uv_mode_cfl_allowed {
+            rc!(b);
+        }
+        for b in &mut self.angle_delta {
+            rc!(b);
+        }
+        for b in &mut self.partition_w8 {
+            rc!(b);
+        }
+        for b in &mut self.partition_w16 {
+            rc!(b);
+        }
+        for b in &mut self.partition_w32 {
+            rc!(b);
+        }
+        for b in &mut self.partition_w64 {
+            rc!(b);
+        }
+        for b in &mut self.partition_w128 {
+            rc!(b);
+        }
+        for b in &mut self.tx_8x8 {
+            rc!(b);
+        }
+        for b in &mut self.tx_16x16 {
+            rc!(b);
+        }
+        for b in &mut self.tx_32x32 {
+            rc!(b);
+        }
+        for b in &mut self.tx_64x64 {
+            rc!(b);
+        }
+        for b in &mut self.txfm_split {
+            rc!(b);
+        }
+        rc!(self.filter_intra_mode);
+        for b in &mut self.filter_intra {
+            rc!(b);
+        }
+        for b in &mut self.segment_id {
+            rc!(b);
+        }
+        for b in &mut self.skip {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_size {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_size {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_color_2 {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_color_3 {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_color_4 {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_color_5 {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_color_6 {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_color_7 {
+            rc!(b);
+        }
+        for b in &mut self.palette_y_color_8 {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_color_2 {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_color_3 {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_color_4 {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_color_5 {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_color_6 {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_color_7 {
+            rc!(b);
+        }
+        for b in &mut self.palette_uv_color_8 {
+            rc!(b);
+        }
+        for a in &mut self.palette_y_mode {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for b in &mut self.palette_uv_mode {
+            rc!(b);
+        }
+        rc!(self.delta_q);
+        rc!(self.delta_lf);
+        for b in &mut self.delta_lf_multi {
+            rc!(b);
+        }
+        for a in self.intra_tx_type_set1.iter_mut() {
+            for b in a.iter_mut() {
+                rc!(b);
+            }
+        }
+        for a in self.intra_tx_type_set2.iter_mut() {
+            for b in a.iter_mut() {
+                rc!(b);
+            }
+        }
+        rc!(self.cfl_sign);
+        for b in &mut self.cfl_alpha {
+            rc!(b);
+        }
+        rc!(self.use_wiener);
+        rc!(self.use_sgrproj);
+        rc!(self.restoration_type);
+        for a in self.txb_skip.iter_mut() {
+            for b in a.iter_mut() {
+                rc!(b);
+            }
+        }
+        for a in &mut self.eob_pt_16 {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in &mut self.eob_pt_32 {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in &mut self.eob_pt_64 {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in &mut self.eob_pt_128 {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in &mut self.eob_pt_256 {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for b in &mut self.eob_pt_512 {
+            rc!(b);
+        }
+        for b in &mut self.eob_pt_1024 {
+            rc!(b);
+        }
+        for a in self.eob_extra.iter_mut() {
+            for b in a.iter_mut() {
+                for c in b.iter_mut() {
+                    rc!(c);
+                }
+            }
+        }
+        for a in &mut self.dc_sign {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in self.coeff_base_eob.iter_mut() {
+            for b in a.iter_mut() {
+                for c in b.iter_mut() {
+                    rc!(c);
+                }
+            }
+        }
+        for a in self.coeff_base.iter_mut() {
+            for b in a.iter_mut() {
+                for c in b.iter_mut() {
+                    rc!(c);
+                }
+            }
+        }
+        for a in self.coeff_br.iter_mut() {
+            for b in a.iter_mut() {
+                for c in b.iter_mut() {
+                    rc!(c);
+                }
+            }
+        }
+        for b in &mut self.segment_id_predicted {
+            rc!(b);
+        }
+        for b in &mut self.skip_mode {
+            rc!(b);
+        }
+        for b in &mut self.is_inter {
+            rc!(b);
+        }
+        for b in &mut self.comp_mode {
+            rc!(b);
+        }
+        for b in &mut self.comp_ref_type {
+            rc!(b);
+        }
+        for a in &mut self.uni_comp_ref {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in &mut self.comp_ref {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in &mut self.comp_bwd_ref {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for a in &mut self.single_ref {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for b in &mut self.new_mv {
+            rc!(b);
+        }
+        for b in &mut self.zero_mv {
+            rc!(b);
+        }
+        for b in &mut self.ref_mv {
+            rc!(b);
+        }
+        for b in &mut self.drl_mode {
+            rc!(b);
+        }
+        for b in &mut self.compound_mode {
+            rc!(b);
+        }
+        for b in &mut self.interp_filter {
+            rc!(b);
+        }
+        for b in &mut self.motion_mode {
+            rc!(b);
+        }
+        for b in &mut self.use_obmc {
+            rc!(b);
+        }
+        for b in &mut self.inter_intra {
+            rc!(b);
+        }
+        for b in &mut self.inter_intra_mode {
+            rc!(b);
+        }
+        for b in &mut self.wedge_inter_intra {
+            rc!(b);
+        }
+        for b in &mut self.comp_group_idx {
+            rc!(b);
+        }
+        for b in &mut self.compound_idx {
+            rc!(b);
+        }
+        for b in &mut self.compound_type {
+            rc!(b);
+        }
+        for b in &mut self.wedge_index {
+            rc!(b);
+        }
+        rc!(self.mv_joint);
+        for b in &mut self.mv_class {
+            rc!(b);
+        }
+        for b in &mut self.mv_class0_bit {
+            rc!(b);
+        }
+        for a in &mut self.mv_class0_fr {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for b in &mut self.mv_class0_hp {
+            rc!(b);
+        }
+        for a in &mut self.mv_bit {
+            for b in a {
+                rc!(b);
+            }
+        }
+        for b in &mut self.mv_fr {
+            rc!(b);
+        }
+        for b in &mut self.mv_hp {
+            rc!(b);
+        }
+        for b in &mut self.mv_sign {
+            rc!(b);
+        }
+        for b in &mut self.inter_tx_type_set1 {
+            rc!(b);
+        }
+        rc!(self.inter_tx_type_set2);
+        for b in &mut self.inter_tx_type_set3 {
+            rc!(b);
         }
     }
 }
@@ -2234,6 +3039,19 @@ struct FrameState {
     left_level_ctx: [Vec<u8>; 3],
     above_dc_ctx: [Vec<u8>; 3],
     left_dc_ctx: [Vec<u8>; 3],
+    // Inter frame per-4x4 metadata & temporal motion field
+    is_inters: Vec<bool>,
+    skip_modes: Vec<bool>,
+    ref_frames: Vec<[i8; 2]>,
+    mvs: Vec<[MotionVector; 2]>,
+    interp_filters: Vec<[u8; 2]>,
+    prev_segment_ids: Vec<u8>,
+    above_seg_pred_ctx: Vec<bool>,
+    left_seg_pred_ctx: Vec<bool>,
+    comp_group_idxs: Vec<u8>,
+    compound_idxs: Vec<u8>,
+    mf_mvs: [Vec<MotionVector>; NUM_REF_FRAMES],
+    last_diffwtd_mask: Vec<u8>,
 }
 
 impl FrameState {
@@ -2314,6 +3132,26 @@ impl FrameState {
             left_level_ctx: [vec![0u8; mi_rows], vec![0u8; mi_rows], vec![0u8; mi_rows]],
             above_dc_ctx: [vec![0u8; mi_cols], vec![0u8; mi_cols], vec![0u8; mi_cols]],
             left_dc_ctx: [vec![0u8; mi_rows], vec![0u8; mi_rows], vec![0u8; mi_rows]],
+            is_inters: vec![false; mi_count],
+            skip_modes: vec![false; mi_count],
+            ref_frames: vec![[INTRA_FRAME, REF_NONE]; mi_count],
+            mvs: vec![[MotionVector::ZERO; 2]; mi_count],
+            interp_filters: vec![[EIGHTTAP; 2]; mi_count],
+            prev_segment_ids: vec![0u8; mi_count],
+            above_seg_pred_ctx: vec![false; mi_cols],
+            left_seg_pred_ctx: vec![false; mi_rows],
+            comp_group_idxs: vec![0u8; mi_count],
+            compound_idxs: vec![1u8; mi_count],
+            mf_mvs: std::array::from_fn(|_| {
+                vec![
+                    MotionVector {
+                        row: INVALID_MV,
+                        col: INVALID_MV,
+                    };
+                    (mi_cols >> 1) * (mi_rows >> 1)
+                ]
+            }),
+            last_diffwtd_mask: Vec::new(),
         }
     }
 
@@ -2372,6 +3210,7 @@ impl FrameState {
     }
 }
 
+#[derive(Clone)]
 struct TileCtx {
     mi_row_start: usize,
     mi_row_end: usize,
@@ -2408,6 +3247,24 @@ struct TileCtx {
     palette_colors_v: [u8; 8],
     palette_color_map_y: Vec<u8>,
     palette_color_map_uv: Vec<u8>,
+    // Inter block state
+    is_inter: bool,
+    skip_mode: bool,
+    seg_id_predicted: bool,
+    ref_frame: [i8; 2],
+    mv: [MotionVector; 2],
+    ref_mv_idx: usize,
+    interp_filter: [u8; 2],
+    motion_mode: u8,
+    compound_type: u8,
+    comp_group_idx: u8,
+    compound_idx: u8,
+    interintra: bool,
+    interintra_mode: u8,
+    wedge_interintra: bool,
+    wedge_index: u8,
+    wedge_sign: u8,
+    mask_type: u8,
     // Scratch buffers
     quant_buf: [i32; 1024],
     dequant_buf: [i32; 1024],
@@ -2458,6 +3315,23 @@ impl TileCtx {
             palette_colors_v: [0; 8],
             palette_color_map_y: Vec::new(),
             palette_color_map_uv: Vec::new(),
+            is_inter: false,
+            skip_mode: false,
+            seg_id_predicted: false,
+            ref_frame: [INTRA_FRAME, REF_NONE],
+            mv: [MotionVector::ZERO; 2],
+            ref_mv_idx: 0,
+            interp_filter: [EIGHTTAP; 2],
+            motion_mode: SIMPLE,
+            compound_type: COMPOUND_AVERAGE,
+            comp_group_idx: 0,
+            compound_idx: 1,
+            interintra: false,
+            interintra_mode: II_DC_PRED,
+            wedge_interintra: false,
+            wedge_index: 0,
+            wedge_sign: 0,
+            mask_type: 0,
             quant_buf: [0; 1024],
             dequant_buf: [0; 1024],
             residual_buf: [0; 4096],
@@ -2466,15 +3340,30 @@ impl TileCtx {
     }
 }
 
-/// Standalone stateful AV1 Main Profile (8-bit 4:2:0) keyframe decoder.
+/// Standalone stateful AV1 Main Profile (8-bit 4:2:0) decoder supporting
+/// keyframes, intra-only, switch, show-existing, and inter frames.
 #[derive(Debug, Default)]
 pub struct Av1Decoder {
     seq: Option<Av1SequenceHeader>,
+    refs: RefFrameStore,
 }
 
 impl Av1Decoder {
     pub fn new() -> Self {
-        Self { seq: None }
+        Self {
+            seq: None,
+            refs: RefFrameStore::new(),
+        }
+    }
+
+    /// Resets reference frame state for seeking or stream flush.
+    pub fn reset(&mut self) {
+        self.refs.clear();
+    }
+
+    /// Returns the active sequence header, if parsed.
+    pub fn sequence_header(&self) -> Option<&Av1SequenceHeader> {
+        self.seq.as_ref()
     }
 
     /// Sets or updates the active sequence header from `av1C` `config_obus`.
@@ -2488,29 +3377,38 @@ impl Av1Decoder {
     }
 
     /// Decodes a temporal unit (one or more length-delimited OBUs) and returns
-    /// any decoded keyframe / intra-only frames.
+    /// all displayed decoded frames (`show_frame` or `show_existing_frame`).
     pub fn decode_temporal_unit(&mut self, data: &[u8]) -> Result<Vec<DecodedVideoFrame>, i32> {
         let obus = parse_obus(data)?;
         let mut frames = Vec::new();
         let mut pending_hdr: Option<Av1FrameHeader> = None;
         let mut pending_tiles: Vec<u8> = Vec::new();
-        let mut expecting_last_tile = false;
 
         for obu in obus {
             match obu.obu_type {
                 OBU_TEMPORAL_DELIMITER | OBU_METADATA | OBU_PADDING => {}
                 OBU_SEQUENCE_HEADER => {
-                    self.seq = Some(Av1SequenceHeader::parse(obu.payload)?);
+                    let new_seq = Av1SequenceHeader::parse(obu.payload)?;
+                    self.seq = Some(new_seq);
                 }
                 OBU_FRAME_HEADER | OBU_REDUNDANT_FRAME_HEADER => {
                     if obu.obu_type == OBU_REDUNDANT_FRAME_HEADER && pending_hdr.is_some() {
                         continue;
                     }
-                    let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-                    let hdr = Av1FrameHeader::parse(seq, obu.payload)?;
-                    pending_hdr = Some(hdr);
-                    pending_tiles.clear();
-                    expecting_last_tile = false;
+                    let hdr = {
+                        let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                        Av1FrameHeader::parse_with_refs(seq, obu.payload, &self.refs)?
+                    };
+                    if hdr.show_existing_frame {
+                        if let Some(frame) = self.emit_show_existing(&hdr) {
+                            frames.push(frame);
+                        }
+                        pending_hdr = None;
+                        pending_tiles.clear();
+                    } else {
+                        pending_hdr = Some(hdr);
+                        pending_tiles.clear();
+                    }
                 }
                 OBU_TILE_GROUP => {
                     if pending_hdr.is_none() {
@@ -2521,35 +3419,117 @@ impl Av1Decoder {
                     let (_, _, is_last, body) = parse_tile_group_header(obu.payload, num_tiles)?;
                     pending_tiles.extend_from_slice(body);
                     if is_last {
-                        expecting_last_tile = true;
-                        let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-                        let frame = decode_frame_tiles(seq, hdr, &pending_tiles)?;
-                        frames.push(frame);
-                        pending_hdr = None;
+                        let (frame_opt, slot) = {
+                            let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                            decode_frame_tiles(seq, hdr, &self.refs, &pending_tiles)?
+                        };
+                        let hdr_clone = pending_hdr.take().unwrap();
+                        self.update_reference_frames(&hdr_clone, slot);
+                        if let Some(frame) = frame_opt {
+                            frames.push(frame);
+                        }
                         pending_tiles.clear();
                     }
                 }
                 OBU_FRAME => {
-                    let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-                    let hdr = Av1FrameHeader::parse(seq, obu.payload)?;
-                    let tile_data = if hdr.header_bytes <= obu.payload.len() {
-                        &obu.payload[hdr.header_bytes..]
-                    } else {
-                        &[]
+                    let hdr = {
+                        let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                        Av1FrameHeader::parse_with_refs(seq, obu.payload, &self.refs)?
                     };
-                    let num_tiles = hdr.tile_cols * hdr.tile_rows;
-                    let (_, _, _, body) = parse_tile_group_header(tile_data, num_tiles)?;
-                    let frame = decode_frame_tiles(seq, &hdr, body)?;
-                    frames.push(frame);
+                    if hdr.show_existing_frame {
+                        if let Some(frame) = self.emit_show_existing(&hdr) {
+                            frames.push(frame);
+                        }
+                    } else {
+                        let tile_data = if hdr.header_bytes <= obu.payload.len() {
+                            &obu.payload[hdr.header_bytes..]
+                        } else {
+                            &[]
+                        };
+                        let num_tiles = hdr.tile_cols * hdr.tile_rows;
+                        let (_, _, _, body) = parse_tile_group_header(tile_data, num_tiles)?;
+                        let (frame_opt, slot) = {
+                            let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                            decode_frame_tiles(seq, &hdr, &self.refs, body)?
+                        };
+                        self.update_reference_frames(&hdr, slot);
+                        if let Some(frame) = frame_opt {
+                            frames.push(frame);
+                        }
+                    }
                     pending_hdr = None;
                     pending_tiles.clear();
-                    expecting_last_tile = false;
                 }
                 _ => {}
             }
         }
-        let _ = expecting_last_tile;
         Ok(frames)
+    }
+
+    fn emit_show_existing(&mut self, hdr: &Av1FrameHeader) -> Option<DecodedVideoFrame> {
+        let slot_idx = hdr.frame_to_show_map_idx;
+        let slot = self.refs.slots[slot_idx].as_ref()?.clone();
+        let frame = slot_to_decoded_frame(&slot);
+        if slot.frame_type == KEY_FRAME {
+            for s in &mut self.refs.slots {
+                *s = Some(slot.clone());
+            }
+        }
+        Some(frame)
+    }
+
+    fn update_reference_frames(&mut self, hdr: &Av1FrameHeader, slot: RefFrameSlot) {
+        let mask = if hdr.frame_type == KEY_FRAME && hdr.show_frame {
+            0xFFu8
+        } else {
+            hdr.refresh_frame_flags
+        };
+        for i in 0..NUM_REF_FRAMES {
+            if (mask & (1 << i)) != 0 {
+                self.refs.slots[i] = Some(slot.clone());
+            }
+        }
+    }
+
+    /// Convenience helper: decodes all displayed frames from an IVF buffer.
+    pub fn decode_ivf_all_frames(data: &[u8]) -> Result<Vec<DecodedVideoFrame>, i32> {
+        let ivf = parse_ivf_frames(data)?;
+        let mut dec = Self::new();
+        let mut all = Vec::new();
+        for f in ivf.frames {
+            all.extend(dec.decode_temporal_unit(&f)?);
+        }
+        Ok(all)
+    }
+
+    /// Convenience helper: decodes all displayed frames from an MP4 (`av01`/`av1C`) buffer.
+    pub fn decode_mp4_all_frames(data: &[u8]) -> Result<Vec<DecodedVideoFrame>, i32> {
+        let (cfg, samples) = parse_mp4_av1_frames(data)?;
+        let mut dec = Self::new();
+        if !cfg.config_obus.is_empty() {
+            dec.set_config_obus(&cfg.config_obus)?;
+        }
+        let mut all = Vec::new();
+        for s in samples {
+            all.extend(dec.decode_temporal_unit(&s)?);
+        }
+        Ok(all)
+    }
+
+    /// Convenience helper: decodes all displayed frames from a WebM (`V_AV1`) buffer.
+    pub fn decode_webm_all_frames(data: &[u8]) -> Result<Vec<DecodedVideoFrame>, i32> {
+        let (cfg, samples) = parse_webm_av1_frames(data)?;
+        let mut dec = Self::new();
+        if let Some(c) = cfg {
+            if !c.config_obus.is_empty() {
+                dec.set_config_obus(&c.config_obus)?;
+            }
+        }
+        let mut all = Vec::new();
+        for s in samples {
+            all.extend(dec.decode_temporal_unit(&s)?);
+        }
+        Ok(all)
     }
 
     /// Convenience helper: decodes the first keyframe from an IVF buffer.
@@ -2600,6 +3580,36 @@ impl Av1Decoder {
     }
 }
 
+fn slot_to_decoded_frame(slot: &RefFrameSlot) -> DecodedVideoFrame {
+    let out_w = slot.upscaled_width as usize;
+    let out_h = slot.frame_height as usize;
+    let out_cw = (out_w + 1) >> 1;
+    let out_ch = (out_h + 1) >> 1;
+    let sy = slot.y_stride;
+    let suv = slot.uv_stride;
+    let mut y = Vec::with_capacity(out_w * out_h);
+    let mut u = Vec::with_capacity(out_cw * out_ch);
+    let mut v = Vec::with_capacity(out_cw * out_ch);
+    for r in 0..out_h {
+        let src = r * sy;
+        y.extend_from_slice(&slot.planes[0][src..src + out_w]);
+    }
+    for r in 0..out_ch {
+        let src = r * suv;
+        u.extend_from_slice(&slot.planes[1][src..src + out_cw]);
+        v.extend_from_slice(&slot.planes[2][src..src + out_cw]);
+    }
+    DecodedVideoFrame {
+        width: out_w as u32,
+        height: out_h as u32,
+        y,
+        u,
+        v,
+        full_range: slot.color_range,
+        matrix_coefficients: slot.matrix_coefficients,
+    }
+}
+
 fn parse_tile_group_header(
     data: &[u8],
     num_tiles: usize,
@@ -2627,9 +3637,42 @@ fn parse_tile_group_header(
 fn decode_frame_tiles(
     seq: &Av1SequenceHeader,
     hdr: &Av1FrameHeader,
+    refs: &RefFrameStore,
     tile_data: &[u8],
-) -> Result<DecodedVideoFrame, i32> {
+) -> Result<(Option<DecodedVideoFrame>, RefFrameSlot), i32> {
     let mut st = FrameState::new(hdr);
+    // Load previous segment_ids from primary_ref_frame when available (Section 7.2)
+    if hdr.primary_ref_frame < 7 {
+        let slot_idx = hdr.ref_frame_idx[hdr.primary_ref_frame] as usize;
+        if let Some(slot) = refs.slots[slot_idx].as_ref() {
+            if slot.mi_cols == hdr.mi_cols && slot.mi_rows == hdr.mi_rows {
+                st.prev_segment_ids.copy_from_slice(&slot.saved_segment_ids);
+            }
+        }
+    }
+    if !hdr.seg_update_map && hdr.seg_enabled {
+        st.segment_ids.copy_from_slice(&st.prev_segment_ids);
+    }
+
+    // Setup temporal motion field (Section 7.9)
+    if !hdr.frame_is_intra && hdr.use_ref_frame_mvs {
+        setup_motion_field(seq, hdr, refs, &mut st);
+    }
+
+    let base_cdfs = if hdr.primary_ref_frame < 7 {
+        let slot_idx = hdr.ref_frame_idx[hdr.primary_ref_frame] as usize;
+        if let Some(s) = refs.slots[slot_idx].as_ref() {
+            let mut c = s.saved_cdfs.clone();
+            c.reset_counts();
+            c
+        } else {
+            Av1Cdfs::from_defaults(hdr.base_q_idx)
+        }
+    } else {
+        Av1Cdfs::from_defaults(hdr.base_q_idx)
+    };
+    let mut saved_cdfs = base_cdfs.clone();
+
     let num_tiles = hdr.tile_cols * hdr.tile_rows;
     let mut pos = 0usize;
 
@@ -2657,7 +3700,7 @@ fn decode_frame_tiles(
         pos += sz;
 
         let mut sym = Av1SymbolDecoder::new(slice, hdr.disable_cdf_update);
-        let mut cdfs = Av1Cdfs::from_defaults(hdr.base_q_idx);
+        let mut cdfs = base_cdfs.clone();
         // Reset BlockDecoded availability for tile (Section 5.11.2)
         for p in 0..3 {
             let sub = if p == 0 { 0 } else { 1 };
@@ -2687,6 +3730,10 @@ fn decode_frame_tiles(
             hdr.mi_col_starts[tc],
             hdr.mi_col_starts[tc + 1],
         );
+        // Reset segment prediction context for tile
+        for c in tctx.mi_col_start..tctx.mi_col_end.min(st.above_seg_pred_ctx.len()) {
+            st.above_seg_pred_ctx[c] = false;
+        }
 
         let sb_step = if seq.use_128x128_superblock { 32 } else { 16 };
         let sb_size = if seq.use_128x128_superblock {
@@ -2698,6 +3745,9 @@ fn decode_frame_tiles(
         let mut mi_row = tctx.mi_row_start;
         while mi_row < tctx.mi_row_end {
             st.clear_left_context(mi_row, (mi_row + sb_step).min(hdr.mi_rows));
+            for r in mi_row..(mi_row + sb_step).min(st.left_seg_pred_ctx.len()) {
+                st.left_seg_pred_ctx[r] = false;
+            }
             let mut mi_col = tctx.mi_col_start;
             while mi_col < tctx.mi_col_end {
                 if mi_row == tctx.mi_row_start {
@@ -2726,13 +3776,17 @@ fn decode_frame_tiles(
                     );
                 }
                 decode_partition(
-                    seq, hdr, &mut st, &mut tctx, &mut sym, &mut cdfs, mi_row, mi_col, sb_size,
+                    seq, hdr, refs, &mut st, &mut tctx, &mut sym, &mut cdfs, mi_row, mi_col,
+                    sb_size,
                 );
                 mi_col += sb_step;
             }
             mi_row += sb_step;
         }
         sym.exit_symbol()?;
+        if !hdr.disable_frame_end_update_cdf && tile_num == hdr.context_update_tile_id {
+            saved_cdfs = cdfs;
+        }
     }
 
     // In-loop Deblocking Filter (Section 7.14)
@@ -2762,35 +3816,45 @@ fn decode_frame_tiles(
         apply_loop_restoration(hdr, &mut st, pre_cdef.as_ref());
     }
 
-    // Crop to frame_width / frame_height (upscaled_width x frame_height)
-    let out_w = hdr.upscaled_width as usize;
-    let out_h = hdr.frame_height as usize;
-    let out_cw = (out_w + 1) >> 1;
-    let out_ch = (out_h + 1) >> 1;
-    let sy = st.plane_stride(0);
-    let suv = st.plane_stride(1);
-    let mut y = Vec::with_capacity(out_w * out_h);
-    let mut u = Vec::with_capacity(out_cw * out_ch);
-    let mut v = Vec::with_capacity(out_cw * out_ch);
-    for r in 0..out_h {
-        let src = r * sy;
-        y.extend_from_slice(&st.planes[0][src..src + out_w]);
-    }
-    for r in 0..out_ch {
-        let src = r * suv;
-        u.extend_from_slice(&st.planes[1][src..src + out_cw]);
-        v.extend_from_slice(&st.planes[2][src..src + out_cw]);
-    }
-
-    Ok(DecodedVideoFrame {
-        width: out_w as u32,
-        height: out_h as u32,
-        y,
-        u,
-        v,
-        full_range: seq.color_range,
+    let (saved_ref_frames, saved_mvs) = compute_saved_mf_mvs(seq, hdr, &st.ref_frames, &st.mvs);
+    let slot = RefFrameSlot {
+        valid: true,
+        frame_type: hdr.frame_type,
+        frame_id: hdr.current_frame_id,
+        frame_width: hdr.frame_width,
+        frame_height: hdr.frame_height,
+        upscaled_width: hdr.upscaled_width,
+        render_width: hdr.render_width,
+        render_height: hdr.render_height,
+        mi_cols: hdr.mi_cols,
+        mi_rows: hdr.mi_rows,
+        y_stride: st.plane_stride(0),
+        y_h: st.plane_height(0),
+        uv_stride: st.plane_stride(1),
+        uv_h: st.plane_height(1),
+        planes: st.planes,
+        order_hint: hdr.order_hint,
+        ref_order_hints: hdr.ref_order_hints,
+        saved_cdfs,
+        saved_gm_params: hdr.gm_params,
+        saved_lf_ref_deltas: hdr.loop_filter_ref_deltas,
+        saved_lf_mode_deltas: hdr.loop_filter_mode_deltas,
+        saved_segment_ids: st.segment_ids,
+        saved_seg_feature_enabled: hdr.seg_feature_enabled,
+        saved_seg_feature_data: hdr.seg_feature_data,
+        saved_ref_frames,
+        saved_mvs,
+        color_range: seq.color_range,
         matrix_coefficients: seq.matrix_coefficients,
-    })
+    };
+
+    let frame = if hdr.show_frame {
+        Some(slot_to_decoded_frame(&slot))
+    } else {
+        None
+    };
+
+    Ok((frame, slot))
 }
 
 // ---- Loop restoration syntax reading (Section 5.11.57) ----
@@ -2915,6 +3979,7 @@ fn read_lr_unit(
 fn decode_partition(
     seq: &Av1SequenceHeader,
     hdr: &Av1FrameHeader,
+    refs: &RefFrameStore,
     st: &mut FrameState,
     tctx: &mut TileCtx,
     sym: &mut Av1SymbolDecoder<'_>,
@@ -2961,27 +4026,72 @@ fn decode_partition(
 
     match partition {
         PARTITION_NONE => {
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c, sub_size);
+            decode_block(seq, hdr, refs, st, tctx, sym, cdfs, r, c, sub_size);
         }
         PARTITION_HORZ => {
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c, sub_size);
+            decode_block(seq, hdr, refs, st, tctx, sym, cdfs, r, c, sub_size);
             if has_rows {
-                decode_block(seq, hdr, st, tctx, sym, cdfs, r + half_block, c, sub_size);
+                decode_block(
+                    seq,
+                    hdr,
+                    refs,
+                    st,
+                    tctx,
+                    sym,
+                    cdfs,
+                    r + half_block,
+                    c,
+                    sub_size,
+                );
             }
         }
         PARTITION_VERT => {
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c, sub_size);
+            decode_block(seq, hdr, refs, st, tctx, sym, cdfs, r, c, sub_size);
             if has_cols {
-                decode_block(seq, hdr, st, tctx, sym, cdfs, r, c + half_block, sub_size);
+                decode_block(
+                    seq,
+                    hdr,
+                    refs,
+                    st,
+                    tctx,
+                    sym,
+                    cdfs,
+                    r,
+                    c + half_block,
+                    sub_size,
+                );
             }
         }
         PARTITION_SPLIT => {
-            decode_partition(seq, hdr, st, tctx, sym, cdfs, r, c, sub_size);
-            decode_partition(seq, hdr, st, tctx, sym, cdfs, r, c + half_block, sub_size);
-            decode_partition(seq, hdr, st, tctx, sym, cdfs, r + half_block, c, sub_size);
+            decode_partition(seq, hdr, refs, st, tctx, sym, cdfs, r, c, sub_size);
             decode_partition(
                 seq,
                 hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r,
+                c + half_block,
+                sub_size,
+            );
+            decode_partition(
+                seq,
+                hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r + half_block,
+                c,
+                sub_size,
+            );
+            decode_partition(
+                seq,
+                hdr,
+                refs,
                 st,
                 tctx,
                 sym,
@@ -2992,16 +4102,50 @@ fn decode_partition(
             );
         }
         PARTITION_HORZ_A => {
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c, split_size);
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c + half_block, split_size);
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r + half_block, c, sub_size);
-        }
-        PARTITION_HORZ_B => {
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c, sub_size);
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r + half_block, c, split_size);
+            decode_block(seq, hdr, refs, st, tctx, sym, cdfs, r, c, split_size);
             decode_block(
                 seq,
                 hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r,
+                c + half_block,
+                split_size,
+            );
+            decode_block(
+                seq,
+                hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r + half_block,
+                c,
+                sub_size,
+            );
+        }
+        PARTITION_HORZ_B => {
+            decode_block(seq, hdr, refs, st, tctx, sym, cdfs, r, c, sub_size);
+            decode_block(
+                seq,
+                hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r + half_block,
+                c,
+                split_size,
+            );
+            decode_block(
+                seq,
+                hdr,
+                refs,
                 st,
                 tctx,
                 sym,
@@ -3012,16 +4156,50 @@ fn decode_partition(
             );
         }
         PARTITION_VERT_A => {
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c, split_size);
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r + half_block, c, split_size);
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c + half_block, sub_size);
-        }
-        PARTITION_VERT_B => {
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c, sub_size);
-            decode_block(seq, hdr, st, tctx, sym, cdfs, r, c + half_block, split_size);
+            decode_block(seq, hdr, refs, st, tctx, sym, cdfs, r, c, split_size);
             decode_block(
                 seq,
                 hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r + half_block,
+                c,
+                split_size,
+            );
+            decode_block(
+                seq,
+                hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r,
+                c + half_block,
+                sub_size,
+            );
+        }
+        PARTITION_VERT_B => {
+            decode_block(seq, hdr, refs, st, tctx, sym, cdfs, r, c, sub_size);
+            decode_block(
+                seq,
+                hdr,
+                refs,
+                st,
+                tctx,
+                sym,
+                cdfs,
+                r,
+                c + half_block,
+                split_size,
+            );
+            decode_block(
+                seq,
+                hdr,
+                refs,
                 st,
                 tctx,
                 sym,
@@ -3036,6 +4214,7 @@ fn decode_partition(
                 decode_block(
                     seq,
                     hdr,
+                    refs,
                     st,
                     tctx,
                     sym,
@@ -3051,6 +4230,7 @@ fn decode_partition(
                 decode_block(
                     seq,
                     hdr,
+                    refs,
                     st,
                     tctx,
                     sym,
@@ -3162,6 +4342,7 @@ fn read_split_or_vert(
 fn decode_block(
     seq: &Av1SequenceHeader,
     hdr: &Av1FrameHeader,
+    refs: &RefFrameStore,
     st: &mut FrameState,
     tctx: &mut TileCtx,
     sym: &mut Av1SymbolDecoder<'_>,
@@ -3175,36 +4356,81 @@ fn decode_block(
     }
     let bw4 = NUM_4X4_W[mi_size];
     let bh4 = NUM_4X4_H[mi_size];
+    let bw = bw4 * 4;
+    let bh = bh4 * 4;
     tctx.mi_row = mi_row;
     tctx.mi_col = mi_col;
     tctx.mi_size = mi_size;
     tctx.avail_u = mi_row > tctx.mi_row_start;
     tctx.avail_l = mi_col > tctx.mi_col_start;
+    tctx.is_inter = false;
+    tctx.skip_mode = false;
+    tctx.seg_id_predicted = false;
+    tctx.ref_frame = [INTRA_FRAME, REF_NONE];
+    tctx.mv = [MotionVector::ZERO; 2];
+    tctx.interp_filter = [EIGHTTAP; 2];
+    tctx.motion_mode = SIMPLE;
+    tctx.compound_type = COMPOUND_AVERAGE;
+    tctx.interintra = false;
+    tctx.wedge_interintra = false;
 
-    // 1. read_segment_id()
-    tctx.segment_id = if hdr.seg_enabled && hdr.seg_update_map && hdr.seg_id_pre_skip {
-        read_segment_id(hdr, st, tctx, sym, cdfs)
-    } else {
-        0
-    };
-    // 2. read_skip()
-    tctx.skip = if hdr.seg_enabled && hdr.seg_feature_enabled[tctx.segment_id][SEG_LVL_SKIP] {
-        true
-    } else {
-        let mut ctx = 0usize;
-        if tctx.avail_u && st.skips[st.mi_idx(mi_row - 1, mi_col)] {
-            ctx += 1;
-        }
-        if tctx.avail_l && st.skips[st.mi_idx(mi_row, mi_col - 1)] {
-            ctx += 1;
-        }
-        sym.read_symbol(&mut cdfs.skip[ctx]) != 0
-    };
-    if hdr.seg_enabled && hdr.seg_update_map && !hdr.seg_id_pre_skip {
-        if !tctx.skip {
-            tctx.segment_id = read_segment_id(hdr, st, tctx, sym, cdfs);
+    // 1. segment_id, skip_mode, skip (Section 5.11.5 / 5.11.10)
+    if hdr.frame_is_intra {
+        tctx.segment_id = if hdr.seg_enabled && hdr.seg_update_map && hdr.seg_id_pre_skip {
+            read_segment_id(hdr, st, tctx, sym, cdfs)
         } else {
-            tctx.segment_id = 0;
+            0
+        };
+        tctx.skip = if hdr.seg_enabled && hdr.seg_feature_enabled[tctx.segment_id][SEG_LVL_SKIP] {
+            true
+        } else {
+            let mut ctx = 0usize;
+            if tctx.avail_u && st.skips[st.mi_idx(mi_row - 1, mi_col)] {
+                ctx += 1;
+            }
+            if tctx.avail_l && st.skips[st.mi_idx(mi_row, mi_col - 1)] {
+                ctx += 1;
+            }
+            sym.read_symbol(&mut cdfs.skip[ctx]) != 0
+        };
+        if hdr.seg_enabled && hdr.seg_update_map && !hdr.seg_id_pre_skip {
+            if !tctx.skip {
+                tctx.segment_id = read_segment_id(hdr, st, tctx, sym, cdfs);
+            } else {
+                tctx.segment_id = 0;
+            }
+        }
+    } else {
+        read_inter_segment_id(hdr, st, tctx, sym, cdfs, true);
+        tctx.skip_mode = read_skip_mode(hdr, st, tctx, sym, cdfs);
+        tctx.skip = if tctx.skip_mode
+            || (hdr.seg_enabled && hdr.seg_feature_enabled[tctx.segment_id][SEG_LVL_SKIP])
+        {
+            true
+        } else {
+            let mut ctx = 0usize;
+            if tctx.avail_u && st.skips[st.mi_idx(mi_row - 1, mi_col)] {
+                ctx += 1;
+            }
+            if tctx.avail_l && st.skips[st.mi_idx(mi_row, mi_col - 1)] {
+                ctx += 1;
+            }
+            sym.read_symbol(&mut cdfs.skip[ctx]) != 0
+        };
+        if !hdr.seg_id_pre_skip {
+            read_inter_segment_id(hdr, st, tctx, sym, cdfs, false);
+        }
+        if hdr.seg_enabled && hdr.seg_update_map && hdr.seg_temporal_update {
+            for i in 0..bw4 {
+                if mi_col + i < st.above_seg_pred_ctx.len() {
+                    st.above_seg_pred_ctx[mi_col + i] = tctx.seg_id_predicted;
+                }
+            }
+            for i in 0..bh4 {
+                if mi_row + i < st.left_seg_pred_ctx.len() {
+                    st.left_seg_pred_ctx[mi_row + i] = tctx.seg_id_predicted;
+                }
+            }
         }
     }
     tctx.lossless = hdr.lossless_array[tctx.segment_id];
@@ -3280,20 +4506,9 @@ fn decode_block(
     // 5. has_chroma (AV1 Spec Section 5.11.4, 4:2:0)
     let has_chroma = !((bh4 == 1 && (mi_row & 1) == 0) || (bw4 == 1 && (mi_col & 1) == 0));
 
-    // 6. intra_frame_mode_info() (AV1 Spec Section 5.11.9)
-    let above_mode = if tctx.avail_u {
-        st.y_modes[st.mi_idx(mi_row - 1, mi_col)] as usize
-    } else {
-        DC_PRED as usize
-    };
-    let left_mode = if tctx.avail_l {
-        st.y_modes[st.mi_idx(mi_row, mi_col - 1)] as usize
-    } else {
-        DC_PRED as usize
-    };
-    let above_ctx = INTRA_MODE_CONTEXT[above_mode.min(12)];
-    let left_ctx = INTRA_MODE_CONTEXT[left_mode.min(12)];
-    tctx.y_mode = sym.read_symbol(&mut cdfs.intra_frame_y_mode[above_ctx][left_ctx]) as u8;
+    // 6. mode_info() (intra_frame_mode_info / inter_frame_mode_info)
+    let mut is_palette_y = false;
+    let mut is_palette_uv = false;
     tctx.use_filter_intra = false;
     tctx.filter_intra_mode = 0;
     tctx.angle_delta_y = 0;
@@ -3303,107 +4518,171 @@ fn decode_block(
     tctx.palette_size_y = 0;
     tctx.palette_size_uv = 0;
 
-    let bw = bw4 * 4;
-    let bh = bh4 * 4;
-
-    // intra_angle_info_y() (AV1 Spec Section 5.11.42: MiSize >= BLOCK_8X8)
-    if mi_size >= BLOCK_8X8 && is_directional(tctx.y_mode) {
-        let ad = sym.read_symbol(&mut cdfs.angle_delta[(tctx.y_mode - V_PRED) as usize]) as i32;
-        tctx.angle_delta_y = ad - 3;
+    if !hdr.frame_is_intra {
+        tctx.is_inter = read_is_inter(hdr, st, tctx, sym, cdfs);
     }
 
-    // uv_mode + cfl + intra_angle_info_uv()
-    if has_chroma {
-        let cfl_allowed = if tctx.lossless {
-            get_plane_residual_size(mi_size, 1) == BLOCK_4X4
+    if tctx.is_inter {
+        let _ = read_inter_block_mode_info(seq, hdr, st, tctx, sym, cdfs);
+    } else {
+        tctx.ref_frame = [INTRA_FRAME, REF_NONE];
+        tctx.mv = [MotionVector::ZERO; 2];
+        tctx.motion_mode = SIMPLE;
+        tctx.interintra = false;
+        tctx.wedge_interintra = false;
+        tctx.skip_mode = false;
+        tctx.compound_type = COMPOUND_AVERAGE;
+        tctx.comp_group_idx = 0;
+        tctx.compound_idx = 1;
+        tctx.interp_filter = [EIGHTTAP; 2];
+        if hdr.frame_is_intra {
+            let above_mode = if tctx.avail_u {
+                st.y_modes[st.mi_idx(mi_row - 1, mi_col)] as usize
+            } else {
+                DC_PRED as usize
+            };
+            let left_mode = if tctx.avail_l {
+                st.y_modes[st.mi_idx(mi_row, mi_col - 1)] as usize
+            } else {
+                DC_PRED as usize
+            };
+            let above_ctx = INTRA_MODE_CONTEXT[above_mode.min(12)];
+            let left_ctx = INTRA_MODE_CONTEXT[left_mode.min(12)];
+            tctx.y_mode = sym.read_symbol(&mut cdfs.intra_frame_y_mode[above_ctx][left_ctx]) as u8;
         } else {
-            bw.max(bh) <= 32
-        };
-        tctx.uv_mode = if cfl_allowed {
-            sym.read_symbol(&mut cdfs.uv_mode_cfl_allowed[tctx.y_mode as usize]) as u8
-        } else {
-            sym.read_symbol(&mut cdfs.uv_mode_cfl_not_allowed[tctx.y_mode as usize]) as u8
-        };
-        if tctx.uv_mode == UV_CFL_PRED {
-            read_cfl_alphas(tctx, sym, cdfs);
+            let sg = SIZE_GROUP[mi_size];
+            tctx.y_mode = sym.read_symbol(&mut cdfs.y_mode[sg]) as u8;
         }
-        if mi_size >= BLOCK_8X8 && is_directional(tctx.uv_mode) {
-            let ad =
-                sym.read_symbol(&mut cdfs.angle_delta[(tctx.uv_mode - V_PRED) as usize]) as i32;
-            tctx.angle_delta_uv = ad - 3;
-        }
-    }
 
-    // palette_mode_info() (AV1 Spec Section 5.11.41)
-    let mut is_palette_y = false;
-    let mut is_palette_uv = false;
-    if hdr.allow_screen_content_tools && mi_size >= BLOCK_8X8 && bw <= 64 && bh <= 64 {
-        let bsize_ctx =
-            ((MI_WIDTH_LOG2[mi_size] + MI_HEIGHT_LOG2[mi_size]) as usize).saturating_sub(2);
-        if tctx.y_mode == DC_PRED {
-            let mut ctx = 0usize;
-            if tctx.avail_u && st.palette_sizes_y[st.mi_idx(mi_row - 1, mi_col)] > 0 {
-                ctx += 1;
-            }
-            if tctx.avail_l && st.palette_sizes_y[st.mi_idx(mi_row, mi_col - 1)] > 0 {
-                ctx += 1;
-            }
-            if sym.read_symbol(&mut cdfs.palette_y_mode[bsize_ctx][ctx]) != 0 {
-                is_palette_y = true;
-                tctx.palette_size_y = sym.read_symbol(&mut cdfs.palette_y_size[bsize_ctx]) + 2;
-                read_palette_colors_y(st, tctx, sym);
-            }
+        // intra_angle_info_y() (AV1 Spec Section 5.11.42: MiSize >= BLOCK_8X8)
+        if mi_size >= BLOCK_8X8 && is_directional(tctx.y_mode) {
+            let ad = sym.read_symbol(&mut cdfs.angle_delta[(tctx.y_mode - V_PRED) as usize]) as i32;
+            tctx.angle_delta_y = ad - 3;
         }
-        if has_chroma && tctx.uv_mode == DC_PRED {
-            let pctx = usize::from(tctx.palette_size_y > 0);
-            if sym.read_symbol(&mut cdfs.palette_uv_mode[pctx]) != 0 {
-                is_palette_uv = true;
-                let sz_m2 = sym.read_symbol(&mut cdfs.palette_uv_size[bsize_ctx]);
-                tctx.palette_size_uv = sz_m2 + 2;
-                read_palette_colors_uv(st, tctx, sym);
-            }
-        }
-    }
 
-    // filter_intra_mode_info() (after palette_mode_info)
-    if seq.enable_filter_intra && tctx.y_mode == DC_PRED && !is_palette_y && bw <= 32 && bh <= 32 {
-        tctx.use_filter_intra = sym.read_symbol(&mut cdfs.filter_intra[mi_size]) != 0;
-        if tctx.use_filter_intra {
-            tctx.filter_intra_mode = sym.read_symbol(&mut cdfs.filter_intra_mode);
+        // uv_mode + cfl + intra_angle_info_uv()
+        if has_chroma {
+            let cfl_allowed = if tctx.lossless {
+                get_plane_residual_size(mi_size, 1) == BLOCK_4X4
+            } else {
+                bw.max(bh) <= 32
+            };
+            tctx.uv_mode = if cfl_allowed {
+                sym.read_symbol(&mut cdfs.uv_mode_cfl_allowed[tctx.y_mode as usize]) as u8
+            } else {
+                sym.read_symbol(&mut cdfs.uv_mode_cfl_not_allowed[tctx.y_mode as usize]) as u8
+            };
+            if tctx.uv_mode == UV_CFL_PRED {
+                read_cfl_alphas(tctx, sym, cdfs);
+            }
+            if mi_size >= BLOCK_8X8 && is_directional(tctx.uv_mode) {
+                let ad =
+                    sym.read_symbol(&mut cdfs.angle_delta[(tctx.uv_mode - V_PRED) as usize]) as i32;
+                tctx.angle_delta_uv = ad - 3;
+            }
         }
-    }
 
-    // palette_tokens()
-    if is_palette_y {
-        read_palette_color_map(hdr, tctx, sym, cdfs, 0, bw, bh, mi_row, mi_col);
-    }
-    if is_palette_uv {
-        read_palette_color_map(
-            hdr,
-            tctx,
-            sym,
-            cdfs,
-            1,
-            (bw >> 1).max(4),
-            (bh >> 1).max(4),
-            mi_row,
-            mi_col,
-        );
+        // palette_mode_info() (AV1 Spec Section 5.11.41)
+        if hdr.allow_screen_content_tools && mi_size >= BLOCK_8X8 && bw <= 64 && bh <= 64 {
+            let bsize_ctx =
+                ((MI_WIDTH_LOG2[mi_size] + MI_HEIGHT_LOG2[mi_size]) as usize).saturating_sub(2);
+            if tctx.y_mode == DC_PRED {
+                let mut ctx = 0usize;
+                if tctx.avail_u && st.palette_sizes_y[st.mi_idx(mi_row - 1, mi_col)] > 0 {
+                    ctx += 1;
+                }
+                if tctx.avail_l && st.palette_sizes_y[st.mi_idx(mi_row, mi_col - 1)] > 0 {
+                    ctx += 1;
+                }
+                if sym.read_symbol(&mut cdfs.palette_y_mode[bsize_ctx][ctx]) != 0 {
+                    is_palette_y = true;
+                    tctx.palette_size_y = sym.read_symbol(&mut cdfs.palette_y_size[bsize_ctx]) + 2;
+                    read_palette_colors_y(st, tctx, sym);
+                }
+            }
+            if has_chroma && tctx.uv_mode == DC_PRED {
+                let pctx = usize::from(tctx.palette_size_y > 0);
+                if sym.read_symbol(&mut cdfs.palette_uv_mode[pctx]) != 0 {
+                    is_palette_uv = true;
+                    let sz_m2 = sym.read_symbol(&mut cdfs.palette_uv_size[bsize_ctx]);
+                    tctx.palette_size_uv = sz_m2 + 2;
+                    read_palette_colors_uv(st, tctx, sym);
+                }
+            }
+        }
+
+        // filter_intra_mode_info() (after palette_mode_info)
+        if seq.enable_filter_intra
+            && tctx.y_mode == DC_PRED
+            && !is_palette_y
+            && bw <= 32
+            && bh <= 32
+        {
+            tctx.use_filter_intra = sym.read_symbol(&mut cdfs.filter_intra[mi_size]) != 0;
+            if tctx.use_filter_intra {
+                tctx.filter_intra_mode = sym.read_symbol(&mut cdfs.filter_intra_mode);
+            }
+        }
+
+        // palette_tokens()
+        if is_palette_y {
+            read_palette_color_map(hdr, tctx, sym, cdfs, 0, bw, bh, mi_row, mi_col);
+        }
+        if is_palette_uv {
+            read_palette_color_map(
+                hdr,
+                tctx,
+                sym,
+                cdfs,
+                1,
+                (bw >> 1).max(4),
+                (bh >> 1).max(4),
+                mi_row,
+                mi_col,
+            );
+        }
     }
 
     // 7. read_block_tx_size() (AFTER mode_info() and palette_tokens()!)
-    // AV1 Spec Section 5.11.4: read_tx_size(!skip || !is_inter); intra blocks always read tx_depth.
     let max_rect_tx = MAX_TX_SIZE_RECT[mi_size];
-    tctx.tx_size = if tctx.lossless {
-        TX_4X4
-    } else if mi_size > BLOCK_4X4 && hdr.tx_mode == TX_MODE_SELECT {
-        read_tx_size_intra(st, tctx, sym, cdfs, max_rect_tx, mi_size)
+    let use_var_tx = hdr.tx_mode == TX_MODE_SELECT
+        && !tctx.lossless
+        && tctx.is_inter
+        && !tctx.skip
+        && mi_size > BLOCK_4X4;
+    if use_var_tx {
+        let mut r_tx = max_rect_tx;
+        while TX_WIDTH[r_tx] > 64 || TX_HEIGHT[r_tx] > 64 {
+            r_tx = SPLIT_TX_SIZE[r_tx];
+        }
+        tctx.tx_size = r_tx;
+        let tw4 = TX_WIDTH[r_tx] >> 2;
+        let th4 = TX_HEIGHT[r_tx] >> 2;
+        let mut y4 = 0usize;
+        while y4 < bh4 && mi_row + y4 < hdr.mi_rows {
+            let mut x4 = 0usize;
+            while x4 < bw4 && mi_col + x4 < hdr.mi_cols {
+                read_var_tx_size(hdr, st, tctx, sym, cdfs, mi_row + y4, mi_col + x4, r_tx, 0);
+                x4 += tw4;
+            }
+            y4 += th4;
+        }
+    } else if tctx.lossless {
+        tctx.tx_size = TX_4X4;
+    } else if !tctx.is_inter && mi_size > BLOCK_4X4 && hdr.tx_mode == TX_MODE_SELECT {
+        tctx.tx_size = read_tx_size_intra(st, tctx, sym, cdfs, max_rect_tx, mi_size);
     } else {
-        max_rect_tx
-    };
+        tctx.tx_size = max_rect_tx;
+    }
     // Store per-MI metadata
     let qidx = hdr.get_qindex(false, tctx.segment_id, tctx.current_qindex);
-    let lf = compute_block_lf_levels(hdr, tctx.segment_id, &tctx.delta_lf);
+    let lf = compute_block_lf_levels_full(
+        hdr,
+        tctx.segment_id,
+        &tctx.delta_lf,
+        tctx.ref_frame[0],
+        tctx.y_mode,
+    );
     let end_r = (mi_row + bh4).min(hdr.mi_rows);
     let end_c = (mi_col + bw4).min(hdr.mi_cols);
     for r in mi_row..end_r {
@@ -3411,16 +4690,28 @@ fn decode_block(
             let idx = st.mi_idx(r, c);
             st.mi_sizes[idx] = mi_size as u8;
             st.skips[idx] = tctx.skip;
+            st.skip_modes[idx] = tctx.skip_mode;
+            st.is_inters[idx] = tctx.is_inter;
+            st.ref_frames[idx] = tctx.ref_frame;
+            st.mvs[idx] = tctx.mv;
+            st.interp_filters[idx] = tctx.interp_filter;
+            st.comp_group_idxs[idx] = tctx.comp_group_idx;
+            st.compound_idxs[idx] = tctx.compound_idx;
             st.segment_ids[idx] = tctx.segment_id as u8;
             st.y_modes[idx] = tctx.y_mode;
-            st.uv_modes[idx] = if has_chroma {
+            st.uv_modes[idx] = if has_chroma && !tctx.is_inter {
                 tctx.uv_mode
             } else {
                 st.uv_modes[idx]
             };
-            st.tx_sizes[idx] = tctx.tx_size as u8;
-            st.inter_tx_sizes[idx] = tctx.tx_size as u8;
-            st.lf_tx_sizes[0][idx] = tctx.tx_size as u8;
+            if !use_var_tx {
+                st.tx_sizes[idx] = tctx.tx_size as u8;
+                st.inter_tx_sizes[idx] = tctx.tx_size as u8;
+                st.lf_tx_sizes[0][idx] = tctx.tx_size as u8;
+            } else {
+                st.tx_sizes[idx] = st.inter_tx_sizes[idx];
+                st.lf_tx_sizes[0][idx] = st.inter_tx_sizes[idx];
+            }
             st.loop_filter_levels[idx] = lf;
             st.palette_sizes_y[idx] = tctx.palette_size_y as u8;
             st.palette_colors_cache[0][idx] = tctx.palette_colors_y;
@@ -3434,30 +4725,210 @@ fn decode_block(
 
     // 8. Reconstruct & decode residuals per plane (Section 5.11.35)
     let _ = qidx;
-    let tx_w4 = TX_WIDTH[tctx.tx_size] >> 2;
-    let tx_h4 = TX_HEIGHT[tctx.tx_size] >> 2;
-    let mut y4 = 0usize;
-    while y4 < bh4 && mi_row + y4 < hdr.mi_rows {
-        let mut x4 = 0usize;
-        while x4 < bw4 && mi_col + x4 < hdr.mi_cols {
-            reconstruct_tx_block(
+    if tctx.is_inter {
+        // Inter prediction first (for Y, and U/V if has_chroma)
+        if tctx.interintra {
+            let im = match tctx.interintra_mode {
+                II_V_PRED => V_PRED,
+                II_H_PRED => H_PRED,
+                II_SMOOTH_PRED => SMOOTH_PRED,
+                _ => DC_PRED,
+            };
+            predict_intra_block(
                 seq,
                 hdr,
                 st,
                 tctx,
-                sym,
-                cdfs,
                 0,
-                mi_row + y4,
-                mi_col + x4,
-                tctx.tx_size,
-                has_chroma,
-                y4 == 0 && x4 == 0,
-                is_palette_y,
+                mi_row * 4,
+                mi_col * 4,
+                bw,
+                bh,
+                im,
+                0,
+                false,
+                0,
             );
-            x4 += tx_w4;
+            if has_chroma {
+                let cw = (bw >> 1).max(4);
+                let ch = (bh >> 1).max(4);
+                let cx = (mi_col >> 1) * 4;
+                let cy = (mi_row >> 1) * 4;
+                for p in 1..3 {
+                    predict_intra_block(seq, hdr, st, tctx, p, cy, cx, cw, ch, im, 0, false, 0);
+                }
+            }
         }
-        y4 += tx_h4;
+        predict_inter_block(seq, hdr, refs, st, tctx, 0, mi_col * 4, mi_row * 4, bw, bh);
+        if has_chroma {
+            let cw = (bw >> 1).max(4);
+            let ch = (bh >> 1).max(4);
+            let cx = (mi_col >> 1) * 4;
+            let cy = (mi_row >> 1) * 4;
+            let (mut pred_w, mut pred_h) = (bw >> 1, bh >> 1);
+            let mut cand_r0 = mi_row & !1;
+            let mut cand_c0 = mi_col & !1;
+            let mut some_intra = false;
+            if pred_w < cw || pred_h < ch {
+                let c_nw = (cw >> 2) << 1;
+                let c_nh = (ch >> 2) << 1;
+                for rr in 0..c_nh {
+                    for cc in 0..c_nw {
+                        let r = (cand_r0 + rr).min(hdr.mi_rows - 1);
+                        let c = (cand_c0 + cc).min(hdr.mi_cols - 1);
+                        if st.ref_frames[st.mi_idx(r, c)][0] <= INTRA_FRAME {
+                            some_intra = true;
+                        }
+                    }
+                }
+                if some_intra {
+                    pred_w = cw;
+                    pred_h = ch;
+                    cand_r0 = mi_row;
+                    cand_c0 = mi_col;
+                }
+            } else {
+                cand_r0 = mi_row;
+                cand_c0 = mi_col;
+            }
+            for p in 1..3 {
+                let mut r_off = 0usize;
+                let mut y = 0usize;
+                while y < ch {
+                    let mut c_off = 0usize;
+                    let mut x = 0usize;
+                    while x < cw {
+                        let cr = (cand_r0 + r_off).min(hdr.mi_rows - 1);
+                        let cc = (cand_c0 + c_off).min(hdr.mi_cols - 1);
+                        if cr == mi_row && cc == mi_col && pred_w == cw && pred_h == ch {
+                            predict_inter_block(
+                                seq,
+                                hdr,
+                                refs,
+                                st,
+                                tctx,
+                                p,
+                                cx + x,
+                                cy + y,
+                                pred_w,
+                                pred_h,
+                            );
+                        } else {
+                            let idx = st.mi_idx(cr, cc);
+                            let mut sub_ctx = (*tctx).clone();
+                            sub_ctx.ref_frame = st.ref_frames[idx];
+                            sub_ctx.mv = st.mvs[idx];
+                            sub_ctx.y_mode = st.y_modes[idx];
+                            sub_ctx.interp_filter = st.interp_filters[idx];
+                            sub_ctx.motion_mode = SIMPLE;
+                            sub_ctx.interintra = false;
+                            sub_ctx.mi_row = cr;
+                            sub_ctx.mi_col = cc;
+                            predict_inter_block(
+                                seq,
+                                hdr,
+                                refs,
+                                st,
+                                &sub_ctx,
+                                p,
+                                cx + x,
+                                cy + y,
+                                pred_w,
+                                pred_h,
+                            );
+                        }
+                        c_off += 1;
+                        x += pred_w;
+                    }
+                    r_off += 1;
+                    y += pred_h;
+                }
+            }
+        }
+        // Decode luma residuals using exact AV1 Spec Section 5.11.37 transform_tree()
+        if use_var_tx {
+            let mut r_tx = max_rect_tx;
+            while TX_WIDTH[r_tx] > 64 || TX_HEIGHT[r_tx] > 64 {
+                r_tx = SPLIT_TX_SIZE[r_tx];
+            }
+            let chunk_w = TX_WIDTH[r_tx];
+            let chunk_h = TX_HEIGHT[r_tx];
+            let mut cy = 0usize;
+            while cy < bh && mi_row * 4 + cy < hdr.mi_rows * 4 {
+                let mut cx = 0usize;
+                while cx < bw && mi_col * 4 + cx < hdr.mi_cols * 4 {
+                    transform_tree(
+                        seq,
+                        hdr,
+                        st,
+                        tctx,
+                        sym,
+                        cdfs,
+                        mi_col * 4 + cx,
+                        mi_row * 4 + cy,
+                        chunk_w.min(bw - cx),
+                        chunk_h.min(bh - cy),
+                        has_chroma,
+                        mi_row,
+                        mi_col,
+                    );
+                    cx += chunk_w;
+                }
+                cy += chunk_h;
+            }
+        } else {
+            let tx_w4 = TX_WIDTH[tctx.tx_size] >> 2;
+            let tx_h4 = TX_HEIGHT[tctx.tx_size] >> 2;
+            let mut y4 = 0usize;
+            while y4 < bh4 && mi_row + y4 < hdr.mi_rows {
+                let mut x4 = 0usize;
+                while x4 < bw4 && mi_col + x4 < hdr.mi_cols {
+                    reconstruct_tx_block(
+                        seq,
+                        hdr,
+                        st,
+                        tctx,
+                        sym,
+                        cdfs,
+                        0,
+                        mi_row + y4,
+                        mi_col + x4,
+                        tctx.tx_size,
+                        has_chroma,
+                        y4 == 0 && x4 == 0,
+                        false,
+                    );
+                    x4 += tx_w4;
+                }
+                y4 += tx_h4;
+            }
+        }
+    } else {
+        let tx_w4 = TX_WIDTH[tctx.tx_size] >> 2;
+        let tx_h4 = TX_HEIGHT[tctx.tx_size] >> 2;
+        let mut y4 = 0usize;
+        while y4 < bh4 && mi_row + y4 < hdr.mi_rows {
+            let mut x4 = 0usize;
+            while x4 < bw4 && mi_col + x4 < hdr.mi_cols {
+                reconstruct_tx_block(
+                    seq,
+                    hdr,
+                    st,
+                    tctx,
+                    sym,
+                    cdfs,
+                    0,
+                    mi_row + y4,
+                    mi_col + x4,
+                    tctx.tx_size,
+                    has_chroma,
+                    y4 == 0 && x4 == 0,
+                    is_palette_y,
+                );
+                x4 += tx_w4;
+            }
+            y4 += tx_h4;
+        }
     }
 
     if has_chroma {
@@ -3482,7 +4953,7 @@ fn decode_block(
             }
         }
         // Prepare CfL luma AC if needed (align to 4:2:0 parent 8x8 luma origin)
-        if tctx.uv_mode == UV_CFL_PRED {
+        if !tctx.is_inter && tctx.uv_mode == UV_CFL_PRED {
             compute_cfl_luma(st, tctx, mi_row & !1, mi_col & !1, bw.max(8), bh.max(8));
         }
         for plane in 1..3 {
@@ -3508,6 +4979,274 @@ fn decode_block(
                     rx4 += u_tw4;
                 }
                 ry4 += u_th4;
+            }
+        }
+    }
+}
+
+fn get_above_tx_width(st: &FrameState, tctx: &TileCtx, row: usize, col: usize) -> usize {
+    if row == tctx.mi_row {
+        if !tctx.avail_u {
+            return 64;
+        }
+        let idx = st.mi_idx(row - 1, col);
+        if st.skips[idx] && st.is_inters[idx] {
+            return NUM_4X4_W[st.mi_sizes[idx] as usize] * 4;
+        }
+    }
+    if row == 0 {
+        return 64;
+    }
+    TX_WIDTH[st.inter_tx_sizes[st.mi_idx(row - 1, col)] as usize]
+}
+
+fn get_left_tx_height(st: &FrameState, tctx: &TileCtx, row: usize, col: usize) -> usize {
+    if col == tctx.mi_col {
+        if !tctx.avail_l {
+            return 64;
+        }
+        let idx = st.mi_idx(row, col - 1);
+        if st.skips[idx] && st.is_inters[idx] {
+            return NUM_4X4_H[st.mi_sizes[idx] as usize] * 4;
+        }
+    }
+    if col == 0 {
+        return 64;
+    }
+    TX_HEIGHT[st.inter_tx_sizes[st.mi_idx(row, col - 1)] as usize]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transform_tree(
+    seq: &Av1SequenceHeader,
+    hdr: &Av1FrameHeader,
+    st: &mut FrameState,
+    tctx: &mut TileCtx,
+    sym: &mut Av1SymbolDecoder<'_>,
+    cdfs: &mut Av1Cdfs,
+    start_x: usize,
+    start_y: usize,
+    w: usize,
+    h: usize,
+    has_chroma: bool,
+    blk_mi_row: usize,
+    blk_mi_col: usize,
+) {
+    let max_x = hdr.mi_cols * 4;
+    let max_y = hdr.mi_rows * 4;
+    if start_x >= max_x || start_y >= max_y {
+        return;
+    }
+    let row = start_y >> 2;
+    let col = start_x >> 2;
+    let luma_tx_sz = st.inter_tx_sizes[st.mi_idx(row, col)] as usize;
+    let luma_w = TX_WIDTH[luma_tx_sz];
+    let luma_h = TX_HEIGHT[luma_tx_sz];
+    if w <= luma_w && h <= luma_h {
+        reconstruct_tx_block(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            0,
+            row,
+            col,
+            luma_tx_sz,
+            has_chroma,
+            row == blk_mi_row && col == blk_mi_col,
+            false,
+        );
+    } else if w > h {
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x,
+            start_y,
+            w / 2,
+            h,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x + w / 2,
+            start_y,
+            w / 2,
+            h,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+    } else if w < h {
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x,
+            start_y,
+            w,
+            h / 2,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x,
+            start_y + h / 2,
+            w,
+            h / 2,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+    } else {
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x,
+            start_y,
+            w / 2,
+            h / 2,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x + w / 2,
+            start_y,
+            w / 2,
+            h / 2,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x,
+            start_y + h / 2,
+            w / 2,
+            h / 2,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+        transform_tree(
+            seq,
+            hdr,
+            st,
+            tctx,
+            sym,
+            cdfs,
+            start_x + w / 2,
+            start_y + h / 2,
+            w / 2,
+            h / 2,
+            has_chroma,
+            blk_mi_row,
+            blk_mi_col,
+        );
+    }
+}
+
+fn read_var_tx_size(
+    hdr: &Av1FrameHeader,
+    st: &mut FrameState,
+    tctx: &TileCtx,
+    sym: &mut Av1SymbolDecoder<'_>,
+    cdfs: &mut Av1Cdfs,
+    row: usize,
+    col: usize,
+    tx_sz: usize,
+    depth: usize,
+) {
+    if row >= hdr.mi_rows || col >= hdr.mi_cols {
+        return;
+    }
+    let split = if tx_sz == TX_4X4 || depth >= 2 {
+        false
+    } else {
+        let above = usize::from(get_above_tx_width(st, tctx, row, col) < TX_WIDTH[tx_sz]);
+        let left = usize::from(get_left_tx_height(st, tctx, row, col) < TX_HEIGHT[tx_sz]);
+        let bw = NUM_4X4_W[tctx.mi_size] * 4;
+        let bh = NUM_4X4_H[tctx.mi_size] * 4;
+        let size = 64usize.min(bw.max(bh));
+        let max_tx_sz = find_tx_size(size, size);
+        let tx_sz_sqr_up = TX_SIZE_SQR_UP[tx_sz];
+        let s_ctx = (usize::from(tx_sz_sqr_up != max_tx_sz) * 3
+            + 4usize.saturating_sub(max_tx_sz) * 6
+            + above
+            + left)
+            .min(20);
+        sym.read_symbol(&mut cdfs.txfm_split[s_ctx]) != 0
+    };
+    let w4 = TX_WIDTH[tx_sz] >> 2;
+    let h4 = TX_HEIGHT[tx_sz] >> 2;
+    if split {
+        let sub_tx = SPLIT_TX_SIZE[tx_sz];
+        let step_w = TX_WIDTH[sub_tx] >> 2;
+        let step_h = TX_HEIGHT[sub_tx] >> 2;
+        let mut i = 0usize;
+        while i < h4 {
+            let mut j = 0usize;
+            while j < w4 {
+                read_var_tx_size(
+                    hdr,
+                    st,
+                    tctx,
+                    sym,
+                    cdfs,
+                    row + i,
+                    col + j,
+                    sub_tx,
+                    depth + 1,
+                );
+                j += step_w;
+            }
+            i += step_h;
+        }
+    } else {
+        for i in 0..h4 {
+            for j in 0..w4 {
+                if row + i < hdr.mi_rows && col + j < hdr.mi_cols {
+                    let idx = st.mi_idx(row + i, col + j);
+                    st.inter_tx_sizes[idx] = tx_sz as u8;
+                }
             }
         }
     }
@@ -3561,13 +5300,17 @@ fn read_tx_size_intra(
     let max_tx_depth = MAX_TX_DEPTH_TABLE[mi_size];
     let max_w = TX_WIDTH[max_rect_tx];
     let max_h = TX_HEIGHT[max_rect_tx];
-    let above_w = if tctx.avail_u {
-        TX_WIDTH[st.inter_tx_sizes[st.mi_idx(tctx.mi_row - 1, tctx.mi_col)] as usize]
+    let above_w = if tctx.avail_u && st.is_inters[st.mi_idx(tctx.mi_row - 1, tctx.mi_col)] {
+        NUM_4X4_W[st.mi_sizes[st.mi_idx(tctx.mi_row - 1, tctx.mi_col)] as usize] * 4
+    } else if tctx.avail_u {
+        get_above_tx_width(st, tctx, tctx.mi_row, tctx.mi_col)
     } else {
         0
     };
-    let left_h = if tctx.avail_l {
-        TX_HEIGHT[st.inter_tx_sizes[st.mi_idx(tctx.mi_row, tctx.mi_col - 1)] as usize]
+    let left_h = if tctx.avail_l && st.is_inters[st.mi_idx(tctx.mi_row, tctx.mi_col - 1)] {
+        NUM_4X4_H[st.mi_sizes[st.mi_idx(tctx.mi_row, tctx.mi_col - 1)] as usize] * 4
+    } else if tctx.avail_l {
+        get_left_tx_height(st, tctx, tctx.mi_row, tctx.mi_col)
     } else {
         0
     };
@@ -3953,8 +5696,10 @@ fn reconstruct_tx_block(
     let py = y4 * 4;
     let stride = st.plane_stride(plane);
 
-    // 1. Intra prediction (fills st.planes[plane][py..py+h, px..px+w])
-    if is_palette {
+    // 1. Intra prediction (fills st.planes[plane][py..py+h, px..px+w]) for intra blocks only
+    if tctx.is_inter {
+        // Inter prediction already populated st.planes[plane]
+    } else if is_palette {
         let bw = NUM_4X4_W[tctx.mi_size] * 4;
         let bh = NUM_4X4_H[tctx.mi_size] * 4;
         let sub = if plane == 0 { 0 } else { 1 };
@@ -4176,10 +5921,21 @@ fn compute_cfl_luma(
     }
 }
 
-fn get_tx_set(hdr: &Av1FrameHeader, tx_sz: usize) -> u8 {
+fn get_tx_set(hdr: &Av1FrameHeader, tctx: &TileCtx, tx_sz: usize) -> u8 {
     let tx_sqr = TX_SIZE_SQR[tx_sz];
     let tx_sqr_up = TX_SIZE_SQR_UP[tx_sz];
-    if tx_sqr_up >= TX_32X32 {
+    if tx_sqr_up > TX_32X32 {
+        return TX_SET_DCTONLY;
+    }
+    if tctx.is_inter {
+        if hdr.reduced_tx_set || tx_sqr_up == TX_32X32 {
+            TX_SET_INTER_3
+        } else if tx_sqr == TX_16X16 {
+            TX_SET_INTER_2
+        } else {
+            TX_SET_INTER_1
+        }
+    } else if tx_sqr_up == TX_32X32 {
         TX_SET_DCTONLY
     } else if hdr.reduced_tx_set || tx_sqr == TX_16X16 {
         TX_SET_INTRA_2
@@ -4200,15 +5956,27 @@ fn compute_tx_type(
     if tctx.lossless || TX_SIZE_SQR_UP[tx_sz] > TX_32X32 {
         return DCT_DCT;
     }
-    let tx_set = get_tx_set(hdr, tx_sz);
+    let tx_set = get_tx_set(hdr, tctx, tx_sz);
     if plane == 0 {
         return st.tx_types[st.mi_idx(y4, x4)];
     }
-    let t = MODE_TO_TXFM[tctx.uv_mode as usize];
-    if TX_TYPE_IN_SET_INTRA[tx_set as usize][t as usize] == 0 {
-        DCT_DCT
+    if tctx.is_inter {
+        let tx_idx = (y4 << 1).max(tctx.mi_row).min(hdr.mi_rows - 1);
+        let cx_idx = (x4 << 1).max(tctx.mi_col).min(hdr.mi_cols - 1);
+        let t = st.tx_types[st.mi_idx(tx_idx, cx_idx)];
+        let iset = (tx_set.saturating_sub(TX_SET_INTER_1)) as usize;
+        if iset < 3 && TX_TYPE_IN_SET_INTER[iset + 1][t as usize] != 0 {
+            t
+        } else {
+            DCT_DCT
+        }
     } else {
-        t
+        let t = MODE_TO_TXFM[tctx.uv_mode as usize];
+        if TX_TYPE_IN_SET_INTRA[tx_set as usize][t as usize] == 0 {
+            DCT_DCT
+        } else {
+            t
+        }
     }
 }
 
@@ -4343,21 +6111,35 @@ fn read_coeffs(
 
     // 2. transform_type (luma only)
     if plane == 0 {
-        let set = get_tx_set(hdr, tx_sz);
+        let set = get_tx_set(hdr, tctx, tx_sz);
         let qidx = hdr.get_qindex(true, tctx.segment_id, tctx.current_qindex);
         let tx_type = if set > 0 && qidx > 0 {
-            let intra_dir = if tctx.use_filter_intra {
-                FILTER_INTRA_MODE_TO_INTRA_DIR[tctx.filter_intra_mode] as usize
+            if tctx.is_inter {
+                let sqr = TX_SIZE_SQR[tx_sz];
+                if set == TX_SET_INTER_1 {
+                    let s = sym.read_symbol(&mut cdfs.inter_tx_type_set1[sqr.min(1)]);
+                    TX_TYPE_INTER_INV_SET1[s]
+                } else if set == TX_SET_INTER_2 {
+                    let s = sym.read_symbol(&mut cdfs.inter_tx_type_set2);
+                    TX_TYPE_INTER_INV_SET2[s]
+                } else {
+                    let s = sym.read_symbol(&mut cdfs.inter_tx_type_set3[sqr.min(3)]);
+                    TX_TYPE_INTER_INV_SET3[s]
+                }
             } else {
-                tctx.y_mode as usize
-            };
-            let sqr = TX_SIZE_SQR[tx_sz];
-            if set == TX_SET_INTRA_1 {
-                let s = sym.read_symbol(&mut cdfs.intra_tx_type_set1[sqr.min(1)][intra_dir]);
-                TX_TYPE_INTRA_INV_SET1[s]
-            } else {
-                let s = sym.read_symbol(&mut cdfs.intra_tx_type_set2[sqr.min(2)][intra_dir]);
-                TX_TYPE_INTRA_INV_SET2[s]
+                let intra_dir = if tctx.use_filter_intra {
+                    FILTER_INTRA_MODE_TO_INTRA_DIR[tctx.filter_intra_mode] as usize
+                } else {
+                    tctx.y_mode as usize
+                };
+                let sqr = TX_SIZE_SQR[tx_sz];
+                if set == TX_SET_INTRA_1 {
+                    let s = sym.read_symbol(&mut cdfs.intra_tx_type_set1[sqr.min(1)][intra_dir]);
+                    TX_TYPE_INTRA_INV_SET1[s]
+                } else {
+                    let s = sym.read_symbol(&mut cdfs.intra_tx_type_set2[sqr.min(2)][intra_dir]);
+                    TX_TYPE_INTRA_INV_SET2[s]
+                }
             }
         } else {
             DCT_DCT
@@ -4409,6 +6191,7 @@ fn read_coeffs(
         }
     }
     let eob = eob.max(1).min(tw * th);
+    let _ = ();
     let qlen = tw * th;
     tctx.quant_buf[..qlen].fill(0);
 
@@ -4577,6 +6360,7 @@ fn read_coeffs(
             st.left_dc_ctx[plane][y4 + k] = dc_sign_val;
         }
     }
+    let _ = ();
     eob
 }
 
@@ -4605,7 +6389,7 @@ fn coeff_br_ctx(
         let rr = row as i32 + dr;
         let cc = col as i32 + dc;
         if rr >= 0 && cc >= 0 && (rr as usize) < th && (cc as usize) < tw {
-            mag += q[((rr as usize) << bwl) + cc as usize].abs().min(15);
+            mag += q[((rr as usize) << bwl) + cc as usize].abs().min(16);
         }
     }
     let mag = ((mag + 1) >> 1).min(6) as usize;
@@ -5718,8 +7502,13 @@ fn apply_loop_filter(hdr: &Av1FrameHeader, st: &mut FrameState) {
             while row < hdr.mi_rows {
                 let mut col = 0usize;
                 while col < hdr.mi_cols {
-                    let on_frame_edge = if is_vert { col == 0 } else { row == 0 };
-                    if !on_frame_edge {
+                    let lx = col * 4;
+                    let ly = row * 4;
+                    let on_screen = lx < hdr.frame_width as usize
+                        && ly < hdr.frame_height as usize
+                        && !(is_vert && lx == 0)
+                        && !(!is_vert && ly == 0);
+                    if on_screen {
                         let pr = row | sub;
                         let pc = col | sub;
                         let cur_idx = st.mi_idx(pr.min(hdr.mi_rows - 1), pc.min(hdr.mi_cols - 1));
@@ -5773,8 +7562,19 @@ fn apply_loop_filter(hdr: &Av1FrameHeader, st: &mut FrameState) {
                         } else {
                             (row >> sub) * 4
                         };
-                        // In intra frames, isIntra == 1 always, so applyFilter on every tx edge (Section 7.14.2)
-                        if edge_coord % tx_len_cur == 0 {
+                        // AV1 Spec Section 7.14.2: isBlockEdge, isTxEdge, applyFilter
+                        let plane_sz =
+                            get_plane_residual_size(st.mi_sizes[cur_idx] as usize, plane);
+                        let is_block_edge = if is_vert {
+                            edge_coord % (NUM_4X4_W[plane_sz] * 4) == 0
+                        } else {
+                            edge_coord % (NUM_4X4_H[plane_sz] * 4) == 0
+                        };
+                        let is_tx_edge = edge_coord % tx_len_cur == 0;
+                        let is_intra = st.ref_frames[cur_idx][0] <= INTRA_FRAME;
+                        let apply_filter =
+                            is_tx_edge && (is_block_edge || !st.skips[cur_idx] || is_intra);
+                        if apply_filter {
                             let dir_idx = if plane == 0 { pass } else { 1 + plane };
                             let mut lvl = st.loop_filter_levels[cur_idx][dir_idx];
                             if lvl == 0 {
@@ -6571,7 +8371,7 @@ fn sgr_box_filter(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -6595,6 +8395,695 @@ mod tests {
         assert_eq!(t[2], t[3]);
     }
 
+    // 8 real multi-frame AV1 Main Profile Inter streams (libaom-av1 and libsvtav1 across
+    // IVF, MP4 av01/av1C, and WebM V_AV1) covering Inter, alt-ref, show_existing_frame,
+    // compound, global motion, local warp, OBMC, and odd dimensions, verified byte-for-byte
+    // (0 diffs, max_err = 0) against ffmpeg 8.0.1.
+    type InterCase = (
+        &'static str,
+        &'static str,
+        u32,
+        u32,
+        usize,
+        usize,
+        u64,
+        &'static str,
+    );
+    const INTER_CASES: &[InterCase] = &[
+            (
+                "p_64_default.ivf",
+                "ivf",
+                64,
+                64,
+                8,
+                49152,
+                0x7f86f9793c40a0b2,
+                concat!(
+                    "444b49460000200041563031400040001e0000000100000008000000000000007502000000000000000000001200",
+                    "0a0a00000002afff9b5f200832e4041400256008200108000adc8528f5217d127cba2823fa0df4b083fffc6a1939",
+                    "44b056946e26a5c2734f413857247fb4cce26eef573d1b9908d85fafcb2e0325e5fd1bd4de6ede5dd46d3af93435",
+                    "c3b94049a0bce1f49d5b426609071b4632b4398aafa1548303df0716be41abb2ad22f519ef42fcd13ffb108fca24",
+                    "8b36f14117697b56d63a6bd4bb07700d989bf013bfd0d8481a3cb021d3225136af4f3c14f49e071023bc387c5d00",
+                    "c32968121849783bc4447f26db18c9d9f7f76ff1b25525e3624a453ce7e25ea98cc5f6ba75f971c8f5d32261e44d",
+                    "198d40ebb13f3d13d62bbfdbd0a3d1e59000dc16fa40f0ff33511e7bc0c099a9f21a6a981a5eae6ef848f2aae4b7",
+                    "9d1275cdb232471a999e2946011201fe038ae58169769b5136853642b598f55a4c66c5b1fb30c9410e173741178c",
+                    "40ea2d666c1d865528b0381bcb766e9ebf79fae04d27d85c06e30fad28ab67a7d43018ab1fda1253a5d66d0da91d",
+                    "8bc3e8680d47c3f21bbae2ae38d3f17e8d72516a625424865a812daeae156735db9b612eb90684263255b070ff74",
+                    "3949fc93066a4239fb434e0518c4bce63f447f38e231b6c17b8b185b514046365d15d9925a1bdbcdc87b9699209c",
+                    "de9dd16dd984e698cb12b91e2fd0025efa28e64a61c1a6ef95117ee9a4bc0184128780c9fbf2113bca3ad4bf820a",
+                    "ee181d785736bebd7e1ad2cbc5695f380c8f4245cf6a27d6e10e4a526d9890a45f3ab439c473ff7366162acf9e1b",
+                    "83684a8f1c439e840aee5582646d7fc693cc834139e69ded9fe4dab802968eedb1692b60f7e30b4805fe82d3d0ff",
+                    "a18d3927d8aaeea78ef4cec8fd17ad8aa1875bb9fe0707567952f9e3602100000001000000000000001200321d32",
+                    "01e0400000234c80000100401000d00ae591f72a6c1fa81664cc55aa370000000200000000000000120032333202",
+                    "00820000234dc0000105805000cd071447aa15d10db9732406c6168c9a188df5bdcbda52c31cc1dfff2cb22b21ae",
+                    "e8f64028000000030000000000000012003224320301044000234f40000100571000c9dfeba211654cd777ed9858",
+                    "a3231f316a143b85d72b0000000400000000000000120032273204e20688002350c0000120411000d0bfc2dc3af6",
+                    "a764093429a1121bef88477ee0cb6a75ff702300000005000000000000001200321f320504068c00235380000120",
+                    "401000c654ae5da4bb8eeb1d07beab891f29e02000000006000000000000001200321c3206080ad4042357c00001",
+                    "20401000c27233df68ea88223db7b78d901d0000000700000000000000120032193207100d5c08a35e0000012040",
+                    "1000bf05284008d5e4779e40",
+                ),
+            ),
+            (
+                "p_64_comp.ivf",
+                "ivf",
+                64,
+                64,
+                8,
+                49152,
+                0x70aca4ca0fb40ba6,
+                concat!(
+                    "444b49460000200041563031400040001e0000000100000008000000000000006103000000000000000000001200",
+                    "0a0a00000002afff9a5f000832d006140024e00618008add2b3a9dbbc401cef3fe3b5d8c5e13eb889fffa48e01a2",
+                    "3e0eb0d231fc880576fb7d866408e23925199040608fab4bbf726e178af21094ca57b7fb00e31553ec5f7db9ca05",
+                    "439a4024d9f1eb59fa17b6d28f4ff685bf75ffbb2eb8767589c48e99540e7e7b18e14af6a415b240b07cf6c9005d",
+                    "7666aa535c41a04e8167a3f5bd3cb7a249764c4d48dec7eecb6e01b4259eb91b26e3b06e15bd74f21f2d751983f6",
+                    "606ba04cfa249ee674eacc0a76a1f71c9078162489c18cdafc02c5d6f3e86380bcdea58224a7b0cc9d31176b6aa7",
+                    "dfa6d728a7451a705150e9a5bed87e20d289fa5e435a81323f3b02dae93342a13ec20bcd40f4c91029cbe4f9608c",
+                    "b6a43f2864aa86b2390730d1323929e779086e9f14ba0239861ea0d7d9ed5641dab95b24f56b59c599e5b1cd2c12",
+                    "53338a245fdb2d495b9b3f297383cecf06f2e8f93d9bf9b4983fea39af3e8495c59a6f27ecbd06b25860a2a74ff5",
+                    "ffb59d9d5adc504234fa2e68fc501247ff51739bd83ce03466a599e5ae629ecdbd6df1016a9de3f550b8f0f32112",
+                    "8cf20f847e6d58c0bc4d1ff44a8b2e160d8d6d7b15552998011698d3eef30a626c2649fb94dcec8809f8cd68c870",
+                    "a9057643d93fef4bad160a8a33e07fb83aa3c086d1555645df1c14d7ad86e537823ff77852e86d124a27ea84dea7",
+                    "8d16d6b54dbe6358afea90dc0a66d1564acb3b6128c7c75bb83d17108ace74dac4a56cd0315691869c2db9dc30bb",
+                    "71f9f9290f1a75ab7268769cd67b2eff4610de45e974db249ad9d81afd968c87dc48e5de3bb78dd8050f248e099a",
+                    "2b3d5982a6841ddc944f40c8fcbb0ad8d5087c990fa85baa95f1c6ba8cd447653451175c32dfa53b36419d9439a8",
+                    "861a0e9694b06169756473cfaab8d552fdc4564a13a3cfb259b6ffb6cea86b84f78ce99635a656f754cd102574e7",
+                    "2cb7aef83e3d96b3d8f6002ed9014e1ff154acb776612a8cb968b59db9e0737d18dede07bf6e1280a3570e0157be",
+                    "f255b12fa055bc92162b374c8449d6ab0db4719281a71cecace8480b891cee4fc4cc85e7c33a4df452b57a9206e5",
+                    "c18114994c8deb8d19349a4da22b1e6cfe3ae0afebc5d47f4bfe3c0780de958dea7b0799a021d95caf70fcb0abc7",
+                    "65fbe46c99ad9faa11571bc22cb49f9f730e46750f249cac1a77e44effaa72616f18c02e00000001000000000000",
+                    "001200322a3201e0400000214b400c30011000d00b21a1b5a6818392827f3452592fb915a3ed4b351cd3378a223a",
+                    "6f28000000020000000000000012003224320200820000214c8000014000cd0a116ada5773f11a86087c3e8abe18",
+                    "938e8fc4b000802d000000030000000000000012003229320301044000214d4000010000c9f1a9576fd4ae1242c0",
+                    "6ac2ee48732e2cf705c381e30bf547e52ab02d0000000400000000000000120032293204e2068800214f00000100",
+                    "00d0bff7a1300953ca6dea1042252dc685790bcdf7a04af6e8a96e3e532e00000005000000000000001200322a32",
+                    "0504068c0021510000010000cc1c6373a86de5a68e4cb08c7e93225e13afbfb003ee07f85ec3d8cc602500000006",
+                    "00000000000000120032213206080ad40421558000010000caa349074a386713aa56c7f743ff0b4f9e409e201700",
+                    "00000700000000000000120032133207100d5c08a15c0000014000bf5c1cfef040",
+                ),
+            ),
+            (
+                "p_64_altref.ivf",
+                "ivf",
+                64,
+                64,
+                10,
+                61440,
+                0xdd5d74f13b30c106,
+                concat!(
+                    "444b49460000200041563031400040001e000000010000000a000000000000002304000000000000000000001200",
+                    "0a0a00000002afff9b5f300832920814002a40082104090a483900b275a83cdda6b94ca1583e7c5fc4e38af2341d",
+                    "1077ba2b8add4ac6e36bada359bac6d7d3cfa2392887966d6ae657dfe228cdecd851c13030e73d009fa6c826d841",
+                    "fdb46f39dc033f98333a722195eeefa3e770a48aa3298d1d18764645f84e44831a162d1f84418c393a4dd9d04d52",
+                    "912fb1b4ec6169ea3287763561fb2fde1048dadf0c8bbc6b7e5df6cda940934e69046c8a0a9c16537aba79454348",
+                    "0dfd98003f6b221a51c7e660c432e2c36f1d1002f28ee223e6c23de749871593e572bdd1f09477429daccdcf31be",
+                    "c3d0ef1624699fe67b47719c65a09ef2f688be8e89325d48695c6c1bc9d1a94d72aef7a6ddef7adbefa2fbfd49fa",
+                    "ed406281da66b0b9be7b388d5096405f7a520f26b664590d2701f752abb43ea858a3f2e02c2a28610c9034a4ce0c",
+                    "dc46febfdd63ed618355c2fd525139eaed5dbac08e500fafa82e322408b458ac45d1fd28e605bec4e15106ce6b86",
+                    "17fcf2c25a0506b6bd5aea50e8feca8b5e4b55332cc023c3ea544c8be4ad91cd9fed80dc8a6577d0e460f1ff369e",
+                    "2cb8a6632c1c4d704c1e8afac8921fbd3910a2f361c28ee894f216d74fc57aa50938d1afd0829056a64bd153c251",
+                    "727210ace043559bd2eece8fb6d6b60090d18c182cb71c1dd45ec9d06e6b727378697f0806101d03e2de34e568e6",
+                    "0c097e9781adb53428a4f5d000ef30626203d016753e7c43fb0474601b59518aaaf4c75ed4d905a0385e9fe9cd30",
+                    "2ebaa3c128a48885c1bb6c0b8e7aa58cdfc2bd79e40ac8416ea2f71375bbe3246d989c7aea9de22a4256507d82fa",
+                    "8d590fb958ac2927970d9b282632b0c7d84a2a3240b328392214057f42026fdf5878ea802b1110b30581ec6c3026",
+                    "08b42864de6080983bc5be21eee5926bc9e7aa58a6dc4232177cb1a948bab38e625d1741d87c4454fce118acdf71",
+                    "be9ea43e3ec13cff43b81e8fcb52edf107e8c41b113124040b0cda16b86c3c32cd6548ca58b2f8a450acbe361a12",
+                    "1314214e4e642fa67f02dfc961c03d1dd579f99f26c36a941823af40e23ba2dddcab02247229a47f11437fe3cf98",
+                    "c39df72b62334d05b2cc697eab87a120d152184e215fb7b746c4f1d5bd24a61bb22493b90e63b59454fc58a5cc5b",
+                    "e7fc6a484f14535a0b80116c059b22d5f3722e64e64400aa652c2aa13b3cc3c8ad8b85452e4af943a17b2f0503a2",
+                    "46ea137dad0c75043c0bd34e359ae3c0b82ecf5895389a9f3cc03d4e6013ca0a2fcd0b02935f868311403e5c1a03",
+                    "9f676aa2fc335bafda67898326871c2167513ed48631bd74ae53961708913671bde199a0b9415be5564b23d62fa7",
+                    "4a188e5296e96db48d479b784dfccb6fd391057069ec9109bac9a82bba82cfb305eb634c920f389c5aa1ed729df7",
+                    "ff91e498f95d37e71d5da86c57e6401c9207b1e162d91a328e0656d2ffe7ddf6112dcfaf8efc29bb38f6d5254c55",
+                    "0400000100000000000000120032bd0329047020000011aa601041060912880a00dd8ab030aadf9ce81e31dc8d84",
+                    "8445fe537d77d08a0caa1fb4d8a43527e685dc09cff00023c1a7ee4f315abf36d6c6c66ed53b808240c7e21f0ea4",
+                    "3809e3f1a987d538a35c818b3dcf35a1425e8ce7edb05cb349fb8e4b92912f359318bc1daacd018b4cc3342fa406",
+                    "3198b8eb4b4793ed789a3052c4d013efe82bc43887f9f5c132d7ba23b71c2c217a97700347edd66181330bdb42c1",
+                    "af2784d189225aeaddecd89545227a4ac06498537bd0855e10d687253f6bcf38cefc36101b5944ea51094a2f5e44",
+                    "3657e7e0afebb94ce0bba37bd86c5ea6d7b6491853d8a16716407bb9f41d50bb5613d25c15cc3c88a864e7722e48",
+                    "d9f7f90a81f3931acf30b56a5c2a8691d853ec39c73463fd246fafa0a6d6101192fde4384a265d7e3f50912190c5",
+                    "760294d1dbfe2707a3953c0220c521be4c8d7e0f16fc80c196637c7635e8d4577ddb0212aa2c29185996c929f2da",
+                    "279c192d09ca01466502027d23da95b611ca39d76ac1029f94bbf5cc14cb66fd1dccb750870fed734537c25f4272",
+                    "09b36af4ed225e2e25f5e8ec92ccec7bab57b54e763d3bd5b6dc5423d4f249197c0126a2b6a2f9407ff4f1860aed",
+                    "80328b0229027040000051ac60082104090ae80700dc13f73862b0e7f04576ad967a0300d4eef906cb3af95f0fc6",
+                    "cecb5a763cbb60e7132b9bdf5a8af678c8d93c09f81db3a6380258097ba7b1dbec6138f70b2cf27091c34f071c67",
+                    "b4908d81299c4b3f17e60073abd7d6b5640ef751a3e8014778051d556f5f81e6f5699e0a4ca81641c0a79cfbf431",
+                    "8fa68fb1ceb40a2bb9a62bd5eb7a9ae371da46ab8d37a548b09209737298ac12d5908d6dec482d64f441d28a338b",
+                    "a6a808dd287324bd0f73611d10206983f2ec62d12ad161f8d63319738b65e7a567e7b12edd234d02df7132d85736",
+                    "7f681e2477a1c3f81e4cc9cb917590c46240e58cafc80cc829f508d6ac5d402e9d57e98d53a91f9ec032d8012901",
+                    "4080002051ac20082084090a000700dd688f76219b8bf9e071948fdb6a849d9d56eb25c18f8b46e1baa445e60d11",
+                    "c0c6c5712abcce48e77d92e13ab3cf2e73008b1e3dbbc659555767c0c38c0b6e19fd934278037b73d98ceb2dc17b",
+                    "37a041c287b0f618939a600eaedda3bc4244c156100e481b85271aa1089449bdd598ce334c2271d389ef38af2abd",
+                    "8997efc3ab8519b1e8a2a953fb2306e9260e5ac7e5b48804b905cafb58f4e74e2f5b0b61c21e601e7b541409b200",
+                    "72a2c2d70d6bce20aa5e1deace7a65aac287a4cb8933c5044c5acca4808032a7013201e2000068a35bc030c10812",
+                    "41100e00d4868c24e26b8708372d0d77376fedf0991d43ec2d00773267630f1312de77019094f3f4f43febf9b33a",
+                    "3d8906902e2951f6f25098e7cd8e2263a5a260f3daa653e6ba5d45aa27894a21d6aba49e24e7a8575792c0ae5898",
+                    "4448b304ff089068a11e6a4dc73e43ea4e21c32a7fc45c09dc11bd74d0d72b5fd6c6497fb944b4f0000f60f21e73",
+                    "387ead47a6ea3e42c9cbff1eb4f515d205000000020000000000000012001a01b8af000000030000000000000012",
+                    "0032aa01320324070040a35bc02082041205d00e00dddf300d15304e6a96ac2fc5d189790b8919023afe1ed629a4",
+                    "028953a24781dd5e87ce7ef026f4600e67861242cc1952609637fbce5141dba94e8c1772951d350e7f357caff2da",
+                    "73472f41301f98f5b25c9998c2b71bd461c54c1bba1305fe223e3f219d5943b4a9e3658e0b71e9f2bd3f785b8c46",
+                    "c9ac811a1e8f4f6af0a9a76ccf785ea3256f7c714e569fedbb1d9c78bc156cff4727778005000000040000000000",
+                    "000012001a01a8830100000500000000000000120032d50129032402ac4051ad600820820912280700dc8a611cd1",
+                    "8f802537160ada74f9e41e8bce729f8825803fa12d5dcd33db8dbf61bdb2d51e38ae556b7cabadc7e23007d05932",
+                    "85900c2ec7eec904de228db464b2b0548fccf8f2099aade3631086e7ef6349f09fbbb46b32e1031e05891e6b4cd0",
+                    "e7f858d8afdc6b2d78c609997df391dda2f1ff99d66a411e3aa729537c369491d17521e3b66530c823b7ee1ae0e4",
+                    "ad98a83331a34655438ec124cf069fd93b6df9ff25c8533eb1c770926d8892842f2afea0632d5187c2fefc4716d4",
+                    "fe53b3e7f541b032a6013205300558d0a35c0020830c1211d00e00d02971691a53f83d876689475ba4924d4cf37c",
+                    "2073bd1c455e10e74218d3a4592ff523d281b3d49c583a96b592b13af504655474f479d5299d8d58014cd8dd86d1",
+                    "b31a1aece641ec7934abb404adbe7aa542d81bd1d9a3501837e7cf40e168fafd678caa21c71e4aafd342e7af1290",
+                    "7383409f2f8af9e925eba604e9f6f018830916a0e1cb6a7c2b64472fbdd18f8728423e3a7b220500000006000000",
+                    "0000000012001a01e8a300000007000000000000001200329e013207220dd0aca35c002083081210101a00cd24cd",
+                    "64bee708f36644b8d9a5dfe2ff98d23c747acda5b2987042b34d8e6534a4f1487ae521de9d39fd35a6573f0fe4c7",
+                    "c0c3d31369f821fba9838616920eb4966d3c26b51b5d80b4871734ca18e8b1e299e5397402ef4284b8bd2bdf3e9f",
+                    "bc0f3116bded45233411340287bf041a79d5423bee436f92729add7ff6f6b5b0f7a50e9dfd02fa008e07335da902",
+                    "05000000080000000000000012001a0198d80000000900000000000000120032d30132098109b90aa35c00208108",
+                    "1214901400da33b1415d6c6cb6f0e908801ea38537c0849b87aa90b61bd20e7014da841e2bcd866cc27aff6c5781",
+                    "5322e80938e4d542123801686c7c1aa362cc6fef4634df05dab6a016b21e2d6c8b8b49760581186e8de099de6a70",
+                    "0db397909d5a0ccdc5398036636d49e391efa70afeb980770ebd065ff761b279e6fdfee9862ea5c295cbbf88c614",
+                    "d887439b942d8ceb36ce16448b0b3ea24470f4a4453f692940e2538193404df0232711902d3df8ac0bcaa01289df",
+                    "24a98ce5eb25d68dea474bcd0e2030",
+                ),
+            ),
+            (
+                "p_128_gm.ivf",
+                "ivf",
+                128,
+                128,
+                8,
+                196608,
+                0xc31036f6e1b07d92,
+                concat!(
+                    "444b49460000200041563031800080001e000000010000000800000000000000a20c000000000000000000001200",
+                    "0a0a0000000337ffe6d7cc02329119100086e0c2071871088450661c8621006a6c778bba496bd74cdaab857a2ba6",
+                    "142cad762e2164151487c80ee11a535c6525b5babcc2a813ef37e2de496c1ab24b29bffa6859e0086c297cd2274f",
+                    "c958e4480d8e793361a3be1c2d06cb25692066387f60436a66456646d69203a2b403d21c0f16478ede69f5d3779a",
+                    "d163ff4844c29c89fbc66dea9590a550e46f4a6cb43f21a7cdbadb801a4d4644334e5bd0d1fd6ae03d365069bd6f",
+                    "6177df0a2bf06f43640377cd0d52f7515c25ee01e9b89efd15f31e999a2a3783f8ca83d5a1a7c5cf70cbde35138d",
+                    "28f26d909bde99e4c527fbcb7a4f7319f22473f7c8d0eb0bf01a650c6aa6df88a95f9464384029fc8fa35672a0fe",
+                    "1822ce7b4c298a30bfa52e959abb9bad235d0bae167faa95678f1c9ec0cf72bc7f3bf8a9749296f7e4fe59443840",
+                    "271fbf93e03c0c0722b4ab81564951046f2ec53c6b55b631c1e8c8453628e74d4086778d22ba9cf04e0cad79682c",
+                    "484db582aca3dae576f6907642211bcffd036f92faa8985aced277fed9e7105eda6e4141808a1dc00c9a8d9f3c50",
+                    "e4b0cb5c477fb45e53cf8ef7801bc21bd519166e363df63ba9d9f30806e21d18837852cfadf84fe0a79567d11b19",
+                    "61b722409e1a890a8028e6f252dc842dae2c261bd89ab75b56bfb9ebda734d05af9c9b02fc2598c27475140069b3",
+                    "8a2d9c655fdb209980621b687a4069f7cb5b0a105b42c26567695f5042fbbc9171bd6c16ba5da2ffef5ba18ab2ea",
+                    "fc1cdc1bef07d2ee421a8c445807f9d156b4a7bee9ab38c7e62fce2c0065bcaf0f49951e242126fe036b7a520986",
+                    "b92ac6be5d2b62f9fc6375dfd83b9fb715c05cdef85e85f8022fb6e0f8089df00f72175a52fc6c77faec6f5c0362",
+                    "5a829825040db3172dd62d53c179ca77bce8b2018d356b40f1a0041cfd2d09e932878d968ee903ea95d34ec5d964",
+                    "e6549dcd7e6dcfb75ff9e447d935b6330f4ca1f2d2ff06b81bb18905931a668370ea9465cde8665f23ada92781a2",
+                    "d4b1128a8fe8eabb2ad4363a48a74a3cb465191dea3e0dc5b717d9bcfd1d019c98cc98e2325124a4083dba57a8b3",
+                    "808ea4352a535a68f0268ae19223a0c30cfadd47fa8d6690c269d503e3abc00f2812e7f23731fa04f9e024bcf057",
+                    "cf8fcfe0006dac8c0d72f83e027005c83bec997834a7a8c2c7646ffc36657a59934ddef64fdd6a244923985190ac",
+                    "1ac754cbafe93fb865f8efc7ccab4dcfe17e9862a8eeb156e0c5a060424a0806f414d7c1d318bfaf87b39fc0d499",
+                    "e26d2ae768cc12e0968efac0e9038ada6b9856543733fcfee0d3c902f2c539e015cb56c86d225437c4f00e8e0e37",
+                    "037b209670dde04224c491f47dcb2e37b84b934d9645867f988c89af4c00d425701615d0445ad64b345972047575",
+                    "9775df95ff9b5e98e4a68e7e9d25599b04ab17730f8658ad923b008b169a0507acc57fb6a059af55716664f26789",
+                    "928168c6d38244a09a5c8d34be9b38f061dd621f4456034911f392c725eb0af6c17ce3cb7131a49259de83a11d5c",
+                    "548cfb6c26e0f1390eb1955064277cba83072e05abc0e834a14e920c52594cff34b9ead6f0fc243b996bb0fbc0b8",
+                    "248b464c8ea22c7b2c157bcf1e0d3f77ccc6a27b449702ffddcf071839404086f74566074ec8070ab46490fe9aee",
+                    "1e39a00b0febea05254b8ce6ce14c9c8ddc6be860a694ca8718929013efa4783480959073493e9c8efa913cdbdb1",
+                    "ee07f299ac8db2f24ce91764c19184edbe933b23b4e863206ef12dd8bdd2edbda6190b0df8da04fa7d06b7a090ee",
+                    "35aa9db97f43ea49367e1effb9a404a091a36581190712e51597d49d4cffb06b5dadd98bd14e8463f0f7a99273b7",
+                    "ec282f8e41389a1c7d041991579aad2a7a7f9f73ff1dce86b7c2e6978984dea9778c911b6901b0301c8d04415b66",
+                    "8c767562b2cb0f83b20d998a6c26b2610d12b6626680ca82a79aea4ef65e7d4c7859f96d1a5f7ca332cecbac8645",
+                    "dd6099d755ded149eea10beba09d86774c503fe7d16474c0360977020c5ef9c845340b13380ed7ef9e910197d447",
+                    "f6bb062e5762bf1df64bdcc3f9ae13aeec1b90ec8af5fffe7932c6c5429f02da69b5327958b17cca24b39cfbf49a",
+                    "86e86611d0f0b42dad589018c073e4a633d562cfa12b8b24cc81c57af73bc06e88eb36a0a96d8f8c3f357305df38",
+                    "a430399134dba0ba0f5ab006fa1f631af8954af8a864934a70f4ffaddc9dc59826665a6eaa58f16c82b825409c9f",
+                    "7fad4f5a3bd342235058e30bd86e3dfd6e15f5bfb8a3444d4551f084f16622dbb5ef036afa3d4fb3c48f5ef48643",
+                    "f05b15c168fae464c7fed6eb31483411b72ce6cf850243717ba9a9faa17065a93e56997d886dd80a6bdbe42815ec",
+                    "f7e7309add16214d49ed23606fa0935dd0e9aabf4bbe6e99f72a0dfba5bd2b5ef82015cc6313aaeac469cab3fdb5",
+                    "edf23ab8cba34e004e54cdc19e3a9558d3fc97978963f62d022d9a1bfb274b7f406f19e78bcc624aa494a646bb96",
+                    "acb322ec906336ce122ef211995a1a9bede78c99dd2b1b91a2c848bc86ed2654a7de333a0b89018369b3c8b0be92",
+                    "b839c97cb30fea0877b4170b11ec3ee88d1afa9b2a01a087d15fab2f1da86ede0d2e98a5de12c0db58defc701561",
+                    "e33a0368f51f9e73b4f35978d51f7f5268df38b9da819fb39ae37b50b9ca832d802e7666f1e4166484897204f09a",
+                    "0bb574ba03fe9939b25b2762e96a51822535f1655a0b14de8238e788a4e569148f87f234463469d03ee8d5d0a37b",
+                    "5a96c3073d5fc4a493bcc0c4ec494339140b7e4207b0c05b409e6059696c6682cb3185f7091dfa698b324af5596d",
+                    "48d329eac2c4ab51802862e73060a379d8d74c6bc7c6aff6476413f30caa5dc215f3d1b6550e09ee45861615e140",
+                    "8ac0d20788abc8d8ff830a7baf7d354cd48cf669dadbb9e33f92d78201b14bb44614f214bd2ca8a9a18ae779a8b8",
+                    "9405b111a8e5730e95f76a46af9fc8324c82a6d4ae77cd43e7728cbf9aadd9a5a89947febea58fe41805d2c1d791",
+                    "e9be66507fa7415b12e2b91f67b8cfce86dc146b9d2bf8cbc1e0f0c8bf22cc2343c09ab973191a419dc433243b21",
+                    "bc4a74df5e220dd6d4bcdb038364ced2f1ccc6e7c3538f2ba3a6221836a447de0652ccf78d1139d4da314270976b",
+                    "7aef8c11463bf353a02b22c3a37e2ece6b1bc341477665b24d9dddd85eeeef91bcbae6baa6f679aac8923a7d3a80",
+                    "5b5d76cd892425e47830cc74fde5a6e2fd0f2b674a4d5db5de7d77ad3c143fc6d7858a38c8b31f5ceb6a1430ec1d",
+                    "86203107ef07de908b6294cb7613e8d05d25dac9c592545171585bde4e47258fd1d6ab5ecb546b4e0c9a1f012974",
+                    "66845ef0fe2bcecf141034f963990d973e3795487d1214abdffe0b35dbb312f2136c03bb345c6d33c0fd028376f5",
+                    "c35cdb14dcbbcec024733786fbfc960c66d9bbed53c1849e7d9dd848a6a96de43e1911755eea3daa1981c9204e66",
+                    "feeee21bcc9992917c12c8d7a788fb963dc2a248adfe8a696f945298c4b28453a0faea99d3aa780a4b94ceef0ec0",
+                    "a735ee256c08eaac14889e4d5e5813b4c60d91f1bf974ef5515f9deed2bbe3e5eb9b0590d5a59bc1e0cc48c165e7",
+                    "cd3715a4c60b4f6491aa43cfb09c16636ca9bdfa28608f55b674870ab7883f442dfa57760a780b54ac761dad9e71",
+                    "832fcdb29e09e1c22c64c744f3ab025b92ec4623aff7dc5baddee06d5b9b6b4fdfd296ffd2d7bbd4d8c3367be8ba",
+                    "f45d5865d27ede6ebf70d9bc275da4636f69fc32d2b2c563c793f5f22d96db53c965a0275114851e7cee46e82941",
+                    "c6ce97f11cad189e784b1fe87425229ca28a0467b306e1c3fa504f5a1dc1ca1125a8223fdf177152fd0e1312b534",
+                    "15141d1e219c211dff8e071bd6742e1ec5c0cdfe7d383d45788c625b99e17f0e36d2d3e01a5c2eeeb4ef0abaeb78",
+                    "5fba5e3e334da822a2652c5de565871d4a4e26e6627a107b34f9c50629f677ac9a0f641cb4c45c47007891b52318",
+                    "76810e83715b6b8003d1ca0a00295b481f36844316586398dee93a2e50f050d89a2191ec0a239437672413f9c232",
+                    "85e64fc6b22a47fa82a4030145bd23277c45029a6ffba14af9ec7353078ae33a4d01bed8efcba9459390c5f4123a",
+                    "91dc8f2790fe53c3526130e75346d7f5be550d5b1ed3a344648c7e81ac8702d8d55c2b4114f59df65a7ec3e0ebe8",
+                    "6a9cfdd7988517dcf81d001b28753b443e01c0eb7c754e834ec932e243fae20a38101efa59866e044747f58149d8",
+                    "b89f3085c8bc02ebb52962d0ecc18e5b6d05390fab1d16166cc1b113abdc3d89992a9d74f776dd3303fdcf5b14f7",
+                    "34d06433533cec750516654685b267345481501b9d767f5d7f362a5f31c00646c69be64a258669a06a996a6cddd8",
+                    "febcce4a61ceb2ac1a41c0ff36b6f00d130658e51fd55d5bcbc9e70693802a2573903111d0e141d5c75cfb77ae5d",
+                    "a695abaff7b0fc55728fdb5db0ed4a0445d01a60cba0ea45c565aee2948002dcda1d995cddf0abbd3899862e01ef",
+                    "d259bfec600a85dc107da616e30300000100000000000000120032c7042806e04000002346c061e59230900100af",
+                    "fe2676fc4df8c000d0b7f430217a4c7f7978c40f23de92bb3473cae533bfe0b3108f060a9189ace20f28fcf503f2",
+                    "b0b1d63588f62e17c5ebf00912b3c8855241d3d217ce818027e354866b43b77aac204888c6f7f3c0dac60da93541",
+                    "a9f03682407132507a6343ecd5134af3ba0f86a993bbe7eb36dd3f2241e3d970746b42b6f5da081ddd4c6c399da6",
+                    "afc662898029f826d838e5ee6db28e0269636cdf0d38911713189ea7c83c6fd8ff687a7370475498cb5a04f4f522",
+                    "f980481c6b196874fa3c4dd6128df9f598fd766440588844dde3b10f4b8c5ef1690f715b6b4e3c996976dd3d243a",
+                    "da317c2a296ff7228932fe8a8edd1c007280f88ff5cd6568cf0c77e96022ba920a470bb5f10376af8772ecc6ffac",
+                    "8bdaa8ebb14022ee6ab0859b8003af32c3285492a0cd2f3c2a136552be90aa5008bb169a9268788d33acf51f43f0",
+                    "a058eb848150656c319473b177b164b6cf7579a5f7a50a8bcf50381d10ef7e021720dde126fdd6f81230df746fda",
+                    "cb7aae10f7fad6da509e28d327acded24b36cbaf6f6ad066f61dcf1ddc4f6c9f9bc47be2a7147d3b4ae5ed70afd1",
+                    "9a792e22c2b408d939ecb6d25244d93d26ce3cd9e5d2ce75266d9e1e83910993978dd554a29c134618e508a05a24",
+                    "b58e3d29444f4f40029346df534de5ce06686c01acfb61fb04de63a5ac33619603f5f02645a292a21f83ba061e86",
+                    "4f11b1890035f4e579460f7e2d496375ea27620b8f2e4f7622cf0f5b73b2ccfb89d337b08670121e49e099af0ba7",
+                    "81fa8531006d9ab679c9dd58194632f7022803e08000008346800b2472c480b803bff073d4f71f0a00d0b7b4e0f1",
+                    "1e4988f0e79dc9845a76d57e5e430f77c9e26673730245be410e7629178bad519c316c1937235a4ee45a07e17b9f",
+                    "72ff91c48c4028ca8d602c26209ab62d428a3998576255a780aa23feae3debd78329657809f22b2ba2905c133a93",
+                    "5685c1a88e14e9d3f55fe866d5cb15ea8708df34fe3e4d71cbb755e9df8401e13fdb65c1c0dcdbd8293307dabb05",
+                    "e623f0208312c0a815e77f97ce6e2049234452b03da8e30015de48380079d2f2c8901040c9dd00e74c815137b442",
+                    "cf75fb018f727a0614d5d4ccbab07eceb05568f6ce30f24df92dc99dd41554033a035a9db4ffb07385f0c905f3cc",
+                    "cdfe360812e9b93781a7e59dd40d91bca1a1475d1d29c564ef97d953fb81641568451af12505bedd4628f4d4267f",
+                    "d0e9bb9ef1f18ebc991e56c30a7405d61b21bbd800e31681f0880b68a67864f9841a1f0d9043e087bbc5b47aed9e",
+                    "74f98641f42c9924fd1b907f3b23f92be8278213ed708e10321b3003c2000081068b60125065890000020ffc237a",
+                    "1f5ff0f09844075b0000000200000000000000120032573004040c0081068de00e60e70904a005009a1b159d82de",
+                    "f3b2da71611c4ad00f1cd763a33c85b52e63412734c8014c72ce60ec268ca28e23edfe8c782d9c37e1806e26b380",
+                    "265d00ae573059122a2950c36277b269169005000000030000000000000012001a01a86801000004000000000000",
+                    "00120032e3023008480a3001068d801668a58900180d00ce373281300f0195d078180eee134f498438fdff342f78",
+                    "bfb1000720b63dcf9ae073b644cab275bfc42f23bd442636a3049bd7ead115d4477243c5516d53835c763d3f6e2c",
+                    "4890909ea4a5d81a3def6c2f3dc82417ea36ed75a0a48dd4c815f563afa550d63d1e9fa88546480d350985471242",
+                    "e5772d498f3d9a873061decf0a72fe29b08263d064c38a865682067c31aa4cb6030400653b77dd98042aedc494eb",
+                    "2df0d39eff83010264cf6fc421348e96f65903e2080395628c38680180dd7ec9bd87f7e24a6f139489c64e202ee8",
+                    "a5bff575d855981f304a8ed3a392cf991eac482a7a6b9c948756f64730b77864268bca5a7cd9353ce30d7123a569",
+                    "9b880d0eaee7a8fda02a9be7822da215bf5f863743bcabd9f922372288bb19d86c29a164c41b06277d60796f7820",
+                    "3e29ac0f28a900409be75d0fc6868ea80852e47b366ce9bd48a7c4a3d065957caf0d59deb8e13014010000050000",
+                    "00000000001200328f02300a101540c1068e0010714209011c0500c4fbb75b7f4a28e70b7bf43a978588ed3db71b",
+                    "83eaf1f786bd8ab05afe22fdb5408b0b7068f2298adea2cdb45287ff9fc642f0e64c89fe43b4ce9ee4276562be29",
+                    "4255376712bed782d5ed57233f144547acbd5c213dda4266eff8baa209cb3cd2d0e774e9b1f9931cac6eac50f407",
+                    "6f48851c6885c528dc1a58a29befc876829726bf495f15b1eea5e673a8d6265198ef75fb756b87cad4f5efb42106",
+                    "93ae8dbd60153ae4dd008d97894454724ea579695f8f75032f5ec6548f8e9bf7ced253505986f23b52e52eee9a82",
+                    "9020324add2f9f6ccc5d336035fe6b58507905d21d5a311b875b821c9159ef1e8022a95b98f70ed49be3c973c708",
+                    "64de50ff8005000000060000000000000012001a0198b90100000700000000000000120032b403300f201aa22306",
+                    "8e001650430904140a00cd80c144ec53bcc13a33c54ec88a47fafe5dc2ad4d44643baa97fe618d1ee1fac8b370e4",
+                    "66859b4790b53f0ccff084d74221d2af15e91b9455bed86db521245b2219d7de3c687e7bed33eee30d666b3208b3",
+                    "084609858c88207292f9972cb2b52cca7f507373c818031dc98042b0f4d5f4396177d63d91d1cb8894bf1289d8c7",
+                    "d687de18890f7e50ab2f16c4cfc49a2eefe6d9c8e96a489531d5ac1d72f0b9752c3c8fd7ff055a6264747ebca58d",
+                    "0e7ab0224bc1d2941911d72466f023d634eacd2537f5a2d795b394dea4b17003d996839387ae1200be4fde825f6f",
+                    "ce0285cc6deb3f5cc08e177b48ab33588d51eab8d3823609e071a92532386d0517b3c993202ed9bd9705d77cf619",
+                    "388bbd16d9e821662954f2d25746f52e774be3bd8a571d672f8f030433e69de440d96403feaaacf17f0794044bc5",
+                    "cd724bb561cb5e142d48f6afabc4a478edf51a46d4c27512529e5db96e1a469760f856a1c327edb5241f768e5b77",
+                    "546c2e6ceeba37da88f0f61cd2cf79327cbb8d83546f9cf9cccf7422accc387971cc031cd7599f7c12cb4be377b1",
+                    "4b7aeb4a22b514967205689f726940",
+                ),
+            ),
+            (
+                "p_170x114_odd.ivf",
+                "ivf",
+                170,
+                114,
+                8,
+                232560,
+                0xd90dbba9759be511,
+                concat!(
+                    "444b49460000200041563031aa0072001e0000000100000008000000000000003907000000000000000000001200",
+                    "0a0a00000003b54f136be60132a80e140022c0305146184b1745246480ef9673c883cb0f0df6d262cf6644dd6d8c",
+                    "29f3943ada4aac507174b3b12b33f21d5cc3544857c5fa3c9dc8e3f70db7be7cc65217cdec7cbec77a3d6d6d47a6",
+                    "f02d8bbf52def0605bf1f71a29bf2741752ff3df9c73aa9ce0727a4fd8a3653f4f535bc2ac88c6be1b6b4481eca5",
+                    "bdb5dd5425baa208d2b1789b31fd869415772a9397877b2d02f688b3fa9934c4a7379d043737a8da00254a507abf",
+                    "7e3cfa3a1dce085ca4557dd53933a55287f9a3709621e4cbc1f987a6b6c2501e2c2ff346bb8ad310914f6efd8564",
+                    "83f7c010b3cfd22cf0a44816624201eae080aa8c8d2d569e1dbe2a9456149bc9c192f01cb12cf78ac70496bfbad6",
+                    "bf1f5a4ceb62886dddbb6662b28798c10ff0301afce1f13d849d5869429989401fc79c6b8693e72abe27db416345",
+                    "29d937e5b370e73e894be4ac91e00801649713bfb3849e940e69fa961781bd52003842129ccb3d3ad9387ca40e0e",
+                    "84e2e2e140271c593b38d42a019deff136dce707559cbfe6e9464961e106bdb5fc0c2b4cfd9c9a99d268a44bd39a",
+                    "20af4fe4ff513f791da95219da475a2278bd47eb5ea48971c147a1b79887ef3e4ab671023d350b878dcd244e6eae",
+                    "7985968f1e86e726fd333c17d0993cf5ed0c304bead5ae2a6cd3a58f9651e67ff967bfc7b4291e5eb1e306f2a824",
+                    "9089307a99f89d8795878d339d1331283a1e724bb26fa96318fbe09858c998f0332a23c92192ad6a0961ee60599c",
+                    "98affaad004e72a67d81a3f60bd3235cf763776700fcb98064031122f65e3f1d2545c17eb5b3ab64c08db4207e79",
+                    "061256adf6b24c23f66318ef7826b2d9fa57d96c411bd6dc5c8119d6ecb1ea06195395977480dacc92f34ba20dad",
+                    "49b4cd3db88b2b0ca62beb9cee7f9d2fe90c60153ae01865a9a74bbdc289dbaaf8ff4a0641092fa66b3881968906",
+                    "adc15f8e3974a788f2223d45e2fb0db7932ae5ce816dfa3018a1c8dee337ee35334756865953c659d980fd033f69",
+                    "d91ddb1e3f58bdc9157686c27c2c46d49165e8e09a9c6978eb0c276126e0cf96c14809e38c5fbda5c2f05a07ddf1",
+                    "53f2a720584a057576fe1d243b43b0e57e62aae41308b06bb6500c7be740c57b539104cc97b6ad0a996a50765294",
+                    "68dd5d167ace9f611fc0e7212fb823d91bbb9c2a072c02f9fa3c5ab7ddb6d1b90a91272bdca72fbc82b112e03570",
+                    "9dc16921e7f04dd683e5e7e3274d605bbb0fe88b54608a29367058f9e70191d873a720f77670fe4671966986d454",
+                    "fa7f175e85c07c8d5299c04493e2d90a0f6f69b6848d6efb8f8a16fb298753072585a4d2945f7c46fb8490b5e9d5",
+                    "7f414795c8713841e6fb13c585f3e2d85d3fe7e509ad103b4644cc473aa7f81310e8730ccb9e9f24545f9f19a31e",
+                    "c4fd5e38353db31baef735542311d58163ef387db358b397d9d77c98188e8116848c669966470d3540a8ee9347c0",
+                    "8d6e207e4c70d0ece57f076bdf8415435ae83942bc70bc58e6bc3b9ef8422812876ea63398638ded271fcd7bae11",
+                    "a67c7c8e650dad9c3c9d5431f91f0b855f9e54eba132f52a2ec93116f255ebc445bc0fcce603cd7a3be699d0acd0",
+                    "2515e4b96cb75a671feeabd2ba4b5284124c568b683c0b748c741242558b3f36f6f4220ad89ab63f89e8f97109c8",
+                    "27fee2f6c56f396beaa2d510130fff115ff6edd49454bba7cf04743ccb8ffd5abc125768229c0e18235ad4add372",
+                    "dea64cb4d605912584cb482f5653f37fe2c44ef7b93ad56c5c98365b91fffde6f1e93a4e31730cb7cf32bac21a5f",
+                    "ca3c26c409e6d1e0265311e2fe5848cdd2fdf58c85ddf9f8a8628830bcb0e461d62e89476c059d097e59fc1d203c",
+                    "7aed7ee5bda1aad2742a51cc05bd0a7f30e5a5e107ab25009c8ba35c956bd978e58268b5f060667c14eeec1a5afc",
+                    "2001391cd632ea8b1aff2ea244ef9908c26c1555ecff79592e6f8305d866775225d26bcdc550565b0758a11c117a",
+                    "1c662d70695479f6c8d3bbf122aa435d5074cce6897e1c1bbb7e4670c755801cca2b41b1f5fa5f02984c638174bd",
+                    "74433f043c52a273a771e7adc2bffa98fb1df21c140d61778d4b7a1cbea6b3057b1c43eb101c1febe4a21b2b0d54",
+                    "406ba8447261e6d4d9f4fc3b347c92f4ee61feb65c97bff4d6f272758d726fb0bad90be0dd10ef6d9d73e1f5b061",
+                    "e61556a1e9e94b38916d5f2f98a9f6a679776baf5a5217ce9c524b2eff941092a5a5ad330f432ae3217ff2344ddb",
+                    "ffd931f9ef6454b68c9a581b8f3375c866d8a53e6ab41f0daf7256734e8915bc4eae0a8cd8054d1d2ef4ab1100fb",
+                    "43b63dc4bf12edf7431bb5b128b9597800417114a2b8ed46b7f3e1109f7612cc380210dde24fabc26b7fd63bcb30",
+                    "a7d0f326012955bf753be058bea0d489fc7c7b4a3f1d05ad07ea1b8d85e2de61b9c5deec29fcd1df5280d72cc082",
+                    "2589584424cc1af0bfae2cd177696b5bd5efaad275e1c37fcc079952fca59b78aaaa799890453e6fd84f50d85378",
+                    "e7bf17aa21ddcb97aa66c4fca056b8bc1abf8024892841a8fdac75e3e693cc8960593e53918ca2ca555bea2b3c00",
+                    "ba2352aeea064a3d0600000100000000000000120032970621037020000011a34030514e384912405000dd6ce345",
+                    "a9c0971b8a6ab890d13b00cee8cf0153780bef0157c4156137e6d5aed68212724be6d839505f6ffe4d7a805fcd64",
+                    "c3c75da2bcc2c008c42dccafcd38bb6c3c145971fc01876b2ad314a818c1041e35ada661416ec10cb35de129618c",
+                    "b8b17969810bf47b5e75627c42eb99b942d10e808d94668008d2513095165107811eb09951b9c2a46dfc86c75cb6",
+                    "306e3c753997f7f60f9d40b312be537d9f9fc760e0e931cf2dc660f735161dfa59bead752331798cbf17f6bb9beb",
+                    "023890e3ba1f992741021ffe7d17517098e7d5f1eae3cf869360c2b849d0906b2e7745f038e6b26f56206669834f",
+                    "31d62ce501d3ca0c7ba70a3d0fc012d44120cf3e7cccd33388c5c04d0f9ce980065d4c47dd14be17ec2e0c528aa9",
+                    "690b07a85758bbaeb2aa73a7850fc4a6ca310a1bdb8a2d1f3980ab0234e9dfa7aa8f75fd5ad1a435d4f96f6ab23e",
+                    "581effbbac5e585001edc97d6613f8a123552444ccfc3c5a22d8eb790ba316f03dc04a9fcda4e9638b4fef4ac7aa",
+                    "8e158a54105333f9126065fb5bde56bc6b5e43b1eb19a1b224fceb910bb03cab526c752b1dd172ed7004c278594f",
+                    "5382bf2dafd91c57a48a9959ce3f86cc66a3632ed4553b3d3f00ce3fa2632581255f7f916107f1386b255db0ae1f",
+                    "c7afcda072f730c57fd64856a3d7f16bce08aae8411d44aaecc1ad45628880ca478497ea0bf7938d82f850f68d8f",
+                    "e8b50792a2aa0347648729cb8b58ce02e7ac9b604788f059c48480363deed83cfed8f31b2b1b9bdcdb959c8b3f36",
+                    "5c3aadc2b5c03800f468ffa35489334907841980193f6bb3cb8b585ec44fe8c27148dc39cf99005f29345921b52a",
+                    "1572e5218bf625374b22c7ff950298ac382b19fedf9567c8f7535a9ae537ff668f103c260f8e380df214b11ea5f6",
+                    "aeba184a12ec24b7e5674828428b5d7faaf46887d06ec8d7978650066dc4286aeeffadcb1b3ceb5fda8ca0a8b160",
+                    "3ba5faac9eb362139a1180d936b922ca7bf4ca9cd06229cbe7b7f1690993d013515dd845921760bb8457671b3175",
+                    "57a85ca27306590210cc2a78be1e646ce4f891a03541805844440dd0e83414d43a32ec032901f040000051a32030",
+                    "514a284894403800dda032f3d667ca220d634808e6a70df34a25e9a701ff805d18dfaa68dba7fc48bccd015d4a3b",
+                    "56f5713feff5145ef14a70f5830f0c1a24e3b20733123131dae63bd42df460004e2e4cfb36888d6fb1ddcee3cb23",
+                    "9e87206fbce661f72e334d5e47afb3f395c48d1b6cf831206445efa746c58df737d1e5cfe7cb0a45d1fac5839254",
+                    "fd9b4216dfcc61cd9e937244ae3e41bbd42ea0eb479ef1af0315f64d73f7fe6ab78c09806727be7157af92481bb8",
+                    "b3984abd40ccc3ca4fe5c16a83f3c2d561301ede449d58ba506cc97a28f53e3a985b6fb4a9c5ef0479c1b3a5d6bb",
+                    "026c259200d594a86dfbfe7ec0bb69703679aead66b3314affa84c96818df8f46b2df0fda24385c4e1871a43ed49",
+                    "d024ef4ae4567f52020269192720b39bf67091da2c142f689857b4b9cfab65c76d08ee1c7726c18461916e3eaf56",
+                    "aef03ec2194ce4ebc3243d17252f387b0460de4a0cc6d1d011bfe0dc911bdef7f5297705a299ecf8e29c10960fd7",
+                    "02661b45ad17794912fb0a41df7783070de01bda2ff9bd5f819abb0d3e7cc02101f55cbb1b4ea8ef22015931a35e",
+                    "451ecffb2042ea943d0d344d862912e8226ec4e342db85c86890812822fea2902b772ecef6d921674a0827c273f3",
+                    "c37cf485246fc747a4bcc3ab3fd52de04a45bde232aa32af023201e1000040a347400924a1849d04068000db3085",
+                    "27670e3f3939da79232004319ab287dfbfcf4a187a5600ebccfdeecfda6e7c48090ca6c6ff2f4b0b5864973d7617",
+                    "33467676907981af36b3b5e657408542a731d4e1d1b1e446e72cef068c081a88fc786eb5387e5752307bafec6c4d",
+                    "14331df68b98c340bbecf8579d158697373576b065959534ae1c4e123f1e1bf25a8e89f79eedf32d4e538aca0d69",
+                    "3d9503af6b93244b0a3bc78ce7fe074d807dd43776a7e3ec5ab1a50188df3de9b1d29d7727c2f70dc4a652db2bfc",
+                    "4dcabce6fdbba213bfb147e4e8f2ece55d07e02f0907dbe88e6851b5513a585911db3021a12623b7bd6b33455ea3",
+                    "d2f9d42a6696760cb460e176e80b68916513fe9019df6f31a0031162aae06543b1fe0f1b203bda3217e1712038cd",
+                    "219818888e401c01000002000000000000001200329702320202060040a34750010461848514078000dd10880760",
+                    "e9b3c5c23eadf9a31888eab921bb81177c45191fc2e3bbcc248a740513f528006708f9040ad1efe9fb120a7006ff",
+                    "1dbb9da06286cf99b8bd42819bf430824a562b63408d46dd6c82035f4f84f63b92d085217299d111b537e6306b14",
+                    "cb3115aebc83e377ec34c0e7ed599e73cafe4dc00fa8b4d0e12bb6d6158f2fbe56e27eafc8d4fe4123b66f9b70af",
+                    "3e313c43010e4f9c8c97303d00fb835e46281fcbfcd39620fb79d1146337b5e5dd21dfedc34e085c5bd9d0b93de7",
+                    "e26c6ff99677172721fea7ea01a7f6047e75957ec6e1b1f81b25d34826d46c3b3fd3a34b328d5e0e63c6cc132c0b",
+                    "cdafa2e0b28a3f0edb34bd410d8bc182d4a2a7952e58312c978005000000030000000000000012001a01a81c0100",
+                    "0004000000000000001200329702320424051800a347600514638491140500dc8a98645edcd280cc8151ce0b1ec2",
+                    "4a7509bfec5c01f22e73357085106a8477010a13bdcdd7826672ab2de642758c745e71fbaf0e7ed7218aa79d2706",
+                    "8c4c3fe65a3ae7533bf49bc2bf3101e37116ae3dbed71bfd6117690387c7a2320cd5456cb89c00b77bde21a03efe",
+                    "4ad3a218c283e51cbb6589e02653eba76f1ddb1ca3d6e7545bfc6a10e1f280cc2632d9fb6d480f38a0fb377975fa",
+                    "dd862cd6c296e4a00afba70bbb0e54ff398e719cc98abcfddd2f26acff9b6aa999d6ad50db9fca26dd120e614da9",
+                    "e73b8544a28661e1000958382761115a9b966d0b4f4a82073918b0bb5338792049a24a264e6b8f17ea662ce1b848",
+                    "aa06f213a7a21740f48a722fa41558bb21ec0000000500000000000000120032e7013205080aa060a347800514a1",
+                    "848470038000d17173a378e6682f5c7c88f95b5514e6cb525c8b57200e6cd422991f61ce8287955ac28caed3ca5b",
+                    "06a59c9b8a5e4f0896e8a421e0b41c74b9e80b59ecad4116cd10a7442ef1bfe83b2ff5f6de50fd97c2d280767f93",
+                    "c74a62e987136b2213b3d5cc1778fe948ff0b820e049922beb81acac7e0b9050f3d10c0dcef4e6d720dbbed47c7d",
+                    "407f7fd77cdcef551f7d53b146898b863c20ad5be076e85ead7b1d7841c21016ab301014b45a9502f826b6bcaaa8",
+                    "70ded099d7657e5d7135756ffb13baff9f37e81cb9a033144e4b548bb58f31b74580f01700000006000000000000",
+                    "00120032133206000d508ca34780092462848000010086294e0100000700000000000000120032c9023207900d51",
+                    "11a347800514a28485140500db09304896fdbf73a3c3c5d4ec530b1c49da75cbc64d030127209bcbf3d485f8619e",
+                    "ceb7ff265524e14b39cedcbec04a87c1b7d4684eb7683a0630a62c17c3d262f9cc8c9935e3d5cdc947df26c7f283",
+                    "29a00cf2b9d3b6fea146878a5796fafabe0b29ac1261ab427466101e9955f9f8475d40215aa609afc056672209bf",
+                    "743fcd8b5ef7b628d2b284e94d907abd1a2339944e3160d331351333a81a77d531ed2c447984345774e6f012703e",
+                    "304d9d70cdcb074ada9a4383d2a14d05583cf9e53ffab6f6309ea28514cc021e71e9f4e5d63a852406966bc2a306",
+                    "48f652304c11f921201de8607292ba5468886cee78593defce15b3dd30719821c6715451729cb61c93fb292814ab",
+                    "ffc61ddcb92386ba404caf4cf709ac7bfd617f73815a7238184a54a37d01ee27ba9119978bdd9f5a5ed68f643514",
+                    "9258",
+                ),
+            ),
+            (
+                "svt_128_ld.ivf",
+                "ivf",
+                128,
+                128,
+                8,
+                196608,
+                0xb3c64b2ef950579e,
+                concat!(
+                    "444b49460000200041563031800080001e0000000100000008000000000000000b09000000000000000000001200",
+                    "0a0a0000000337ffe257c80232fa111000848002080000fc004040d7fec25ffa61e8040b9b68c02ca4fadc15d4a9",
+                    "87e70b2f52578eb386c4b08d9ba45bf5e1743354043d5667c3732462d92ccb077ae6406ff4a519f76026345ca7b9",
+                    "194fa6b6aa62a57adeca240874ee1e34c2e8e83ee4e27ea20b8e921cd2ff19460d6f375f692452ecea809a9c736b",
+                    "9c54511f3dddd6b4602eb86db9eecc04f82cac2998b8c8c5a3ae1e53ba0b2fca39fa819930f6a6c1c1e24fa934ae",
+                    "51bab0dd26b4b336192c684e4b335e975c3c2202fca72a92f870b18cf61bc7e1752b529820262a7e8357b485d82c",
+                    "31e90ca347f5b7b6ad5c621bf20effaee28257fab9a4c6b89997b5459ef1f3f29db60bd88ca5d50ea517335f352d",
+                    "3477efcb0a156b29cda8b1272225ffffd1bb7bae7df27aaebbaee99def025f3ad36905c133d38db23333750bbf6a",
+                    "c13176d66f37b69157ca42e631d2e9fdc9a545dbf377a13e0eb62e6671b0e1650d0bd79c4392979570a853e690eb",
+                    "098fb041ef5d01cd7b5ee4270b4db6b5477fce44a50703ecb5521b588b012575630db71da6a7b84e25cde6ecd097",
+                    "b8292076a03245124492ea38bc2eb32a59e90156d166f55f98e5ffed5ebd7389577fb651bc80e0e7d017fce93c76",
+                    "9bce7c00d3616b3ca780051df9ad136faa4d6069c653f96024fc0ad9e5d5a813dd8e2c3dcf01b855e9c8d4a2c0bb",
+                    "199ca375e59bf207cc9cfdb438b8eae243f2f85ad8898da1b555e3346da01f18aaf35dab1e26b4b83fc3c619b5ae",
+                    "9a1f0a89e41f5235e6c9b35ebf5e8805293c0d00b06a6ab97386657716ff956ea6c92cda11c342bcd6e9b07420c9",
+                    "df743866e703b10892ff7ded3ebf175618ed8201a65bcd8cf797d8c7fedad4ddbbb1956e69f4953177612dc5c147",
+                    "e478c456965549c38a6ff3faf603107223b23fcb579a010849be5b89594739c6d2f960b751ae41a6fa116a5396ba",
+                    "3f44306e1aa1c9cf99b6e0dbaae0d8418dcb4db5786f7ac8a2344a7f91c27bf5042a29acfddc34067413f7223552",
+                    "9304ba09a2e7ba1245498d0aeae4da19dcc4764f3e7463c5a7dda963c3d04f06024ba332c70c5b2cc1ca540426f4",
+                    "bc497a95020d027dac12577ca38f2cf76b9c845784dabc103de8ac089d8f7dc56fdbdb0970efca934150b1560410",
+                    "9b17c63d9da40326c49b14c3d2df25197244ed94ee9a46ac7c48891b81161b64cc71559408167f511cbb9e4581b8",
+                    "689715c8b3d9e89d5982d0233c80d12ab2be64376c048bb1a44be0e61dfb036191bff9749d87afe7415c23754beb",
+                    "dffdc406f50e384e771d063268494927a1a5d75c2667b48d2348d22e47bd428e69e9e9ec06f1c72230ad46118461",
+                    "1a46cac9627909843d26eae43e6ed4845a39cd4e2ea740a4c41d5054e9cceb5d650ee9d96db1d14a18b669c2563e",
+                    "42874a2476c8930faf14eec838db2d62b58bafb8dc91c205040ebcc6b2217c6980045357805720bec09f26d70c73",
+                    "41ed792f24b2f66fd16bc9a868962b78916908796f9f630827cdcbb86e72390e533567a6756e120087294af7a8ba",
+                    "5cfbe7357b325fa1dd02463e41a91f55cc64e8fe01fe7c76830fc5da90b94e322af7252ca656caa92bb4ca887273",
+                    "1a4b28e36af42d663164f59381424f6e1ce955e56adefd025bc904de69fbc21d55bb70f7b8f289de15e681c6ec7d",
+                    "519166b9fa63f27a61b92581dd3b908e654d0e9f3869cffa583826e8e4e2f804ee801036d1ba927fd8d3cd92cfd2",
+                    "a91d4d5754787f571aca36b346c70ccfae4303eb709c4b0b52fa28ac351d10fdd533f948e5f16fabc8c8de48af8c",
+                    "989267ed0a0c7eec1b18051faaa6fdc9535ffb705ea31e2c35910052ba3a5625516be4bcdde6508463ab8b49ef4b",
+                    "5d09db4fc7bf309a53c532e4929f10c7d5c5d16c78b6893175623f6e0faaa8689ad0c05e861a6fb30c12bd4f09d2",
+                    "33ca08a675325b85cf7ea5bd524e4117c5962ab9f3bb05cd7a89c8aade7b90eb36789599b034ddda286f34556405",
+                    "f55abe3b66492f48869d2885f83da5d297d91395ae46e3e8364580776ada88b76929e01bbff24816d434881ffd69",
+                    "3bbcc89b41bb7acd7b1821328972d6499b523c9421ee9bef9446423d2f503a093fda23f976aae31ae2c0051a67cc",
+                    "7168c1187e36851632d6f97c6704467c297c297629099cbe2ed9cc9e415b4eb0f401dbda9b992154cb1537864521",
+                    "b389aec21ea7933d3bc9e4eb960873300bb77bb6a473978055498fe9e8067cd2fe278df82e3fbf95b4808f21debd",
+                    "a1ced5347dd559e41f4c966d3d6dc02d76b7d903b5cc5417b283629db79d68dee4b5fa4d37944967923d34471e97",
+                    "ad1e7df139e9925d22452945eb524ec18dce01a5b29388bd661bfe5f7e8a4b778f58aa42dd404ab2cebff11bf34c",
+                    "d1a768505c764fd835db98fd1bae34870041a7d07b781054212ef687a998512d5ae1528254fb62eb7d88f5d4a06b",
+                    "34826fbf3eb48a412f449a910af290725d219156ffac61fd4b93bc7635ce8eff0c8422f6e629f75743a7f974eb7a",
+                    "2b021de61104aee8a5a00d27f8a1caf738944d146ab05cb8e57b4c91d9120e0dc32742d93343828293c8b2cce940",
+                    "a52e2e75886c59574b364cd84bbbf019869c9007e65c9b9802d39f59b6bcfa5b6806eb13ed722055e2c4d99ad258",
+                    "a33483cc7b95e5aca801e81c4585478ee6eb6ed145e91315b26a95e43abb71f6595ffae8b77bd2a5e50ff0eac853",
+                    "0c67b1e17168d87a927f094583845643e5729506ee25b4bedfebba362667a8944467abb12e3113c1e65dd4066421",
+                    "e142f83e4fb02eb8eb3e4e96807ae23dc4b133e059f25f8786b5a1ded7d7bb8f6356d4e0fa5abc1f831bec79c4c7",
+                    "1ae94c2e2e1b4773bd4dd8f1f8fe3d10b50cb041baec4f42162695c04aa82818e960c736750955d179856ee8d7aa",
+                    "38e4c3ff90bd3f0ae082a576791f49ecbe725ee2e486d253784e9ac564e212beac02b5263fb60c3ed672a5df00ae",
+                    "ac5050419641345d7ae282a1c2995f86fb391fe4ea92948ff12578c49c410ff6b6dd32a9a5be812632473476a8ac",
+                    "432f486edcf5ac1efed3e8d71ad509f3f388720c52e75e23c03469d833525b18bac5d61faecd0dc27ce5a83a1fec",
+                    "26a7e7b05404ff9d38274d7182df2fc1915a73fbb2489fd041963232fbdb4e8283b97e70a55f804996067c7079a4",
+                    "fe2573fb8083f0a1b80c5a75c07b1fb539587ccea52c2e07f6b40d97e58dcb2660767d6310498cf7ed54d754d0e8",
+                    "ad2231d35a74ef96eb960d1e282300000001000000000000001200321f3002000000002a40000001100080009242",
+                    "f3d386eb693416b8b65c509a9b80550000000200000000000000120032513004008000006a350000009f00800092",
+                    "4326f17b37662e168098decfc6c07a3ce9abef8f89e0e2d1b980f9815900fa1d19e82ee2eca6934696b9a317364d",
+                    "0f34afbf85d8daef0bac646ec59514bcc36c80250000000300000000000000120032213006000492492a40000000",
+                    "80008000963497336dd8811bd2c34e193b4764899b907700000004000000000000001200327330083f4000006a20",
+                    "0020810409e0180092462bd61afb7767de6246d2b5db8643cdcc1af4b4ea6766ef0973e903e841a208360b911519",
+                    "959dcb6dfd27aebfbae75f4f6f3b3c02b86590b6fdba5744e2807cc2ef66e19868e7d27a9391ec5bbd790ce6493c",
+                    "a08e817395411a8a305aaf035396471c000000050000000000000012003218300a000000002a4000000080008000",
+                    "87cac57e1c440309be55000000060000000000000012003251300c008000006a350000008000800087cc6a74a059",
+                    "1f0867a96c36edf43702e8733ee1de426229632b3450a51932f236904d16ef61fd3c805f17b4f6e1389c9d5638ed",
+                    "46063aa7043678fab6d65b7f34602100000007000000000000001200321d300e000492492a40000000800080008b",
+                    "882e03ac9cd8795f6dc2296222",
+                ),
+            ),
+            (
+                "p_160x120.mp4",
+                "mp4",
+                160,
+                120,
+                8,
+                230400,
+                0xa9adf0f7010a08f1,
+                concat!(
+                    "000000206674797069736f6d0000020069736f6d6176303169736f326d703431000003366d6f6f760000006c6d76",
+                    "6864000000000000000000000000000003e80000010b000100000100000000000000000000000001000000000000",
+                    "00000000000000000001000000000000000000000000000040000000000000000000000000000000000000000000",
+                    "00000000000000000002000002617472616b0000005c746b68640000000300000000000000000000000100000000",
+                    "0000010b000000000000000000000000000000000001000000000000000000000000000000010000000000000000",
+                    "0000000000004000000000a000000078000000000024656474730000001c656c737400000000000000010000010b",
+                    "0000000000010000000001d96d646961000000206d64686400000000000000000000000000003c000000100055c4",
+                    "00000000002d68646c72000000000000000076696465000000000000000000000000566964656f48616e646c6572",
+                    "00000001846d696e6600000014766d68640000000100000000000000000000002464696e660000001c6472656600",
+                    "000000000000010000000c75726c2000000001000001447374626c000000ac737473640000000000000001000000",
+                    "9c6176303100000000000000010000000000000000000000000000000000a0007800480000004800000000000000",
+                    "01184c61766336322e31312e313030206c6962616f6d2d617631000000000000000018ffff000000186176314381",
+                    "000c000a0a00000003b4ff736be4010000000a6669656c0100000000107061737000000001000000010000001462",
+                    "747274000000000000a9b00000000000000018737474730000000000000001000000080000020000000014737473",
+                    "730000000000000001000000010000001c7374736300000000000000010000000100000008000000010000003473",
+                    "74737a00000000000000000000000800000418000001020000001600000003000000170000001500000017000000",
+                    "32000000147374636f0000000000000001000003660000006175647461000000596d657461000000000000002168",
+                    "646c7200000000000000006d6469726170706c0000000000000000000000002c696c737400000024a9746f6f0000",
+                    "001c6461746100000001000000004c61766636322e332e3130300000000866726565000005b06d6461740a0a0000",
+                    "0003b4ff736be4013289081400219830514630401050cde16225bb10cc583679325ebcaf0bdf9344e5b54de81f93",
+                    "a8ce7f76e79509d0873bf7c63e482847d60ec209ff5296bcc3ed79635fc0fac3c2b861297dd59d49ae0dbffffa07",
+                    "2d3631e5ae0561e36a505e262b10248dc7ed2ff0a6476820bc363894833219254e6fa882004937e68896ba7a9204",
+                    "a11eac3d326e1870a44b9439707b362b330a935236f32f9444ccf85e3dd67c9cb2135f70434209828d53c67d03d9",
+                    "a6bf515e840f6bc4deba813a9ed8699b2906165d18bf42bf371da6ab3d101f1b0a7fa2e77f01a3fb6dd357938992",
+                    "e5c00885cf5719a58138351902b1e54d36886f1d1d0b7ba024b78ce24492467d41c424cf8f95cff0effb3c07cda4",
+                    "a36bba2915ca8e80b9e87cb9f031a70c9f13602e83cd72bd3a1a1aa7a64c977e326c69eccb0faa22d63cdfe7e50f",
+                    "ed81fd931a9500801df0dc78ae06d9c55a256ea8ebaf3e984630cb12254f6362b4665c507996abde8fbb1f26257d",
+                    "c68bfd909ae89f245618910e8a299b367b67e2fd68f873bed11c2ec6ad56f8a50fb447f530b9a4c0805b1ddf30ed",
+                    "1a68ff11cb4a3e2f0394c928a50ae32e6fa61c5c88fe379e976fc4fbe49c8b7a8b3556ea045a63ba455c643e572c",
+                    "972cdbc1eb1f58ff1a5096413504e1af5f2ac0ab31b9f4bdfe7bec99644cb45290b062d5e92e202713823a2b88df",
+                    "491bb785712acce01273c65f6abc8f833fff9ec89a8872cb0bcd112e9c2a00142c3c1056d49e4575f14ef6e68db8",
+                    "36d84f9eec8035322e179793f2034a8933cdf5d95878220f0556651e1d56880787a56dbe1e19bfb6708b16ac1728",
+                    "ec988a4c8d2d65893d64decc09c0508d488f50b61b03398365f501f9b55ffcd308d76be63c7c46271cd8c4a71b8c",
+                    "e0620cfe9833008475eac867e8df0062157692a87eb5deebc226203cf5eb794cb9ff78f05fd559f064f1aa37c7b8",
+                    "980b678b19ace3239851564cfa1e41163b29048d640ff260aa0b2d185c55b3ad28733c85a01d0abb393ffa13fb80",
+                    "61621b0440b01a2a38c9c08b2e62d722fb71841318222072c3f3a2374dc7a852e87291bc7dcc991b650548823381",
+                    "480f0716ec8e49cfc5017163b5bc5151d27e4ef10066f041ea7043d5ca3974500f7dc296c77aad41a22756d981ca",
+                    "0b26652c74793cbb5983a22db60ec44e2d6e5aba1d41d77d8de774ae0ba43726084b2d123a550d4b96f2e1c545d7",
+                    "5231d3eb47ffff2d0d71de32cffdf6cc92455c4e881b645775cc5da549d6c17abc06447a28ee17d49d4370f343db",
+                    "99559c44108155b922852544e2824dc320043f4ee42b8ddc8783b782a946a1429f5ed35ab7f3f63bffa5a527f29a",
+                    "703b448709a5e6a1ab0b87324655af777df0ca6ca759ecb0e7e957441a029003ffc807ffdd730b25110c74c373f7",
+                    "a4b2e517b1ae3a2b46f3820cb7ff7dde6a0cda64d4dfb85149ff003e57da205632b90121037020000011a3703114",
+                    "4e3049705400992721ffdb14f0dc63286fe0c70b6d6b86d7077f78fb43f0b682ebf753e2de5edbfd5d81817c4804",
+                    "4a2d8815aced4ac442b0c0b27d3ce34e8495818d6f554a3f0a6f16ac4b7f2e16cd876df196bffd3986104f44fb80",
+                    "c93e585e6a346cb6e4093130428026d6f78cd69e0bc947d2e04d9dc9037653cf04214dc71b8cdc7417d6029517c6",
+                    "3db39ad19e0583b7ef5b7f43bb52a80ccfc0e5e2919bc6ae6a406d6523227634767c9c40322c2901f040000051a3",
+                    "2831144e3048101e009cf756e0d1e3c089771ae07611e6d422e9b31ceff232d7f0f89df432163201e1000040a347",
+                    "800d34e3048000e0009cf58da4c032143202020600408348000d34e3050000e000a529401a01a832153204240518",
+                    "00a347800d34e3048000e000abbbf49032133205080aa060a347e00d34e3048000e000b2b432153206000d508c83",
+                    "48000d34a30500004000c48d561032303207900d51118348000d34e305010440009835598aaf638f09172c9afaf9",
+                    "8028c966aefb3cadf54db303f42b1b8783d6",
+                ),
+            ),
+            (
+                "p_128_default.webm",
+                "webm",
+                128,
+                128,
+                8,
+                196608,
+                0xf3b8de7feb3351c5,
+                concat!(
+                    "1a45dfa39f4286810142f7810142f2810442f381084282847765626d428781024285810218538067010000000000",
+                    "08dd114d9b74ba4dbb8b53ab841549a96653ac81a14dbb8b53ab841654ae6b53ac81d64dbb8c53ab841254c36753",
+                    "ac8203154dbb8c53ab841c53bb6b53ac8208c7ec0100000000000059000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "000000000000000000000000000000000000000000000000001549a966b02ad7b1830f42404d808c4c6176663632",
+                    "2e332e31303057418c4c61766636322e332e3130304489884070a000000000001654ae6b4239ae01000000000002",
+                    "30d7810173c58893928f55711cebb39c810022b59c83756e648881008685565f41563183810123e3838401fca055",
+                    "e090b08180ba81809a810255b08455b9810163a29081000c000a0a0000000337ffe6d7c802ec01000000000001d5",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "0000000000000000001254c367407f73739f63c08067c89945a387454e434f44455244878c4c61766636322e332e",
+                    "3130307373da63c08b63c58893928f55711cebb367c8a545a387454e434f4445524487984c61766336322e31312e",
+                    "313030206c6962616f6d2d61763167c8a145a3884455524154494f4e44879330303a30303a30302e323636303030",
+                    "303030001f43b6754527e78100a343ec810000800a0a0000000337ffe6d7c80232d907140021480000200028d7fe",
+                    "621822413ed005cdf82a0f5960c1fb52c12f531dd9d827f846c9ba28a7212cfc5900bb0e3a7104558fba00f8ba19",
+                    "29bbbf07ffec042150359511e0342f448a836248862a0897d8f256dfe0760f09db839651f72fe11730478fd93da2",
+                    "8f2678eb69bcb7cc2db0c8f4b154019db0d21604e26f355ab5125bccd689832544093dfc5196613c046f3993a24e",
+                    "b3e9e24732433239e80d7d32d46c245d538af61b70fe756f3a159a2c6168848f28731afb9288575f8e40abe25de0",
+                    "17c4e9f0932606d716d2f81e87c576619c80488ebe8c9a673e0f2cf51776cd7e228976180674f6a9f159ea8df200",
+                    "51a183352fd5fe21b12b4432a1baf9d263950e1fbfcbc9d83d7ebb5603061d51c9bcd6b422f28e764363eb9592ce",
+                    "bea0b35e7babcad4cbef95eda1a29e44f33d5ef792343d03ea2057567dbe56cdf69aaa83eccba4bc38e54405c2dd",
+                    "5728041841951f546ef5665d95f0dd5477dcac83e5d1fd53f2e92d1c6a1ef3e50ae46ee492a6e9f83f07ee19f314",
+                    "9cbe3f260a411f89bcb2e84723d1c52a305b30effa9d9f42dca1f3c609a14f585ac74783de835e09f154b24e0de7",
+                    "b45bf9b02b7d4de13881ecd199c3e1ed53de937a5fce8cc1a480533da2b3d634981269396cbfbe08725ee247a7cd",
+                    "198fad439c5cc88e2004092b595cf0df80e8306a37a6033dab887bfe924c222b16121c86cdc109fa811b127c5473",
+                    "bfc0031a3828aaff17c298c8a27a82e741a6fd32cd1b7bb7037762ac9d6a9602f54b7e5a5733f4258a464e59d6d5",
+                    "362819c65983d314c759db4957c556d6ae6ba9b1f4979e0854248d0efe8ea76a0c1517fdda8fb619102da6e6c777",
+                    "c498b4aae8d4f1b541db82ae6e3b5be68436ec4ba0f5d7d0c706ddf7ac75ee4d2222b13a06f27a5b400c9edbffad",
+                    "021344d406ed6d68090142b81261d7fb69936f2d38762a9e90e2a5708ef57f71532beaafce1e0997658b283e33e6",
+                    "43182ba593b854f8ce2f9b1aa631fb10110ce53d6db714ae6012b83fc5e859864bf838080da560ab7fc8d32dac26",
+                    "cf7b5b6c87494c55ddce23be3bb28abd017d56f859915531f70a95889cbdebbfc9d1a0c96410cff26b5bab27c43d",
+                    "59278278a941b4b0a7ac571b44921bad3b8b3f4fff2823db5342846fb134f389015d8e0094184843699ad20c176c",
+                    "f34457e2dbc33227a63ab10d85cae4df378f52087838501f23a7e28382bc7d78044ede6bfbff31f0b9c95af312c8",
+                    "d9ae8e0905dc022b5df557e7b75157611fc961f3ba7522c7e426529b77be0faf8037e7a2e8e5f2a1753c0363bf09",
+                    "9e8301f7e6c3a4932693562533bfd6a23a95c5fa6332f360e3a9a95ddb63c5fefb5d6afbc8a8f36d8c72acb32209",
+                    "ede3f152059fd00ba3409b81002100325621037020000011a270300004960440009926a75fa3caf5ec8576dac37e",
+                    "7010eece9b22e8452f3fe2affa3e02b88896bc7ff21fff5ea6b52df58acd1540b18696f28420f0debd143aec980d",
+                    "c9267419e29af60d577b8a321f2901f040000051a2483000048000e0009cf54cc02d81ac47cba9ee91ed5ac0321c",
+                    "3201e1000040a34690000048000e009cf49f4a98eb2b656a5d601c68a398810043003212320202060040a3478000",
+                    "0048000e00962440a387810064001a01a8a398810085003212320424051800a345d0000048000e009c25e0a39881",
+                    "00a70032123205080aa060a34750000048000e00a28b40a3988100c80032123206000d508ca34780000048000400",
+                    "bd0ac0a3a48100e900321e3207900d5111a347800000480044009832c2349ce0df0707f5214d81a1301c53bb6b91",
+                    "bb8fb38100b78af78101f182039af08103",
+                ),
+            ),
+        ];
+    #[cfg(test)]
+    pub(crate) fn inter_fixture(target: &str) -> (Vec<u8>, u32, u32, usize, u64) {
+        for &(name, _kind, w, h, nf, _bytes, hash, hex_data) in INTER_CASES {
+            if name == target {
+                return (decode_hex(hex_data), w, h, nf, hash);
+            }
+        }
+        panic!("unknown inter fixture {target}");
+    }
+
+    #[test]
+    fn verify_embedded_inter_streams() {
+        for &(name, kind, exp_w, exp_h, exp_frames, exp_bytes, exp_hash, hex_data) in INTER_CASES {
+            let data = decode_hex(hex_data);
+            let mut frames = Vec::new();
+            match kind {
+                "ivf" => {
+                    let mut dec = Av1Decoder::new();
+                    let mut pos = 32usize;
+                    while pos + 12 <= data.len() {
+                        let sz =
+                            u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+                        pos += 12;
+                        let chunk = &data[pos..pos + sz];
+                        pos += sz;
+                        frames.extend(
+                            dec.decode_temporal_unit(chunk)
+                                .unwrap_or_else(|e| panic!("{name}: 0x{e:08x}")),
+                        );
+                    }
+                }
+                "mp4" => {
+                    let (cfg, samples) = parse_mp4_av1_frames(&data).expect(name);
+                    let mut dec = Av1Decoder::new();
+                    if !cfg.config_obus.is_empty() {
+                        dec.set_config_obus(&cfg.config_obus).expect(name);
+                    }
+                    for s in samples {
+                        frames.extend(
+                            dec.decode_temporal_unit(&s)
+                                .unwrap_or_else(|e| panic!("{name}: 0x{e:08x}")),
+                        );
+                    }
+                }
+                "webm" => {
+                    let (cfg, samples) = parse_webm_av1_frames(&data).expect(name);
+                    let mut dec = Av1Decoder::new();
+                    if let Some(c) = cfg {
+                        if !c.config_obus.is_empty() {
+                            dec.set_config_obus(&c.config_obus).expect(name);
+                        }
+                    }
+                    for s in samples {
+                        frames.extend(
+                            dec.decode_temporal_unit(&s)
+                                .unwrap_or_else(|e| panic!("{name}: 0x{e:08x}")),
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(frames.len(), exp_frames, "{name} frame count");
+            let mut yuv = Vec::with_capacity(exp_bytes);
+            for f in &frames {
+                assert_eq!((f.width, f.height), (exp_w, exp_h), "{name} dims");
+                yuv.extend_from_slice(&f.to_i420());
+            }
+            assert_eq!(yuv.len(), exp_bytes, "{name} yuv len");
+            assert_eq!(fnv1a64(&yuv), exp_hash, "{name} FNV-1a mismatch");
+        }
+    }
+
     fn decode_hex(s: &str) -> Vec<u8> {
         let b = s.as_bytes();
         let mut out = Vec::with_capacity(b.len() / 2);
@@ -6611,7 +9100,7 @@ mod tests {
         out
     }
 
-    fn fnv1a64(bytes: &[u8]) -> u64 {
+    pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for &b in bytes {
             h ^= u64::from(b);

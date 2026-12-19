@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "entry": 222,
+  "date": "2026-12-19",
+  "milestone": "M13",
+  "branch": "entry222-m13-av1-inter-mft-sourcereader",
+  "base_commit": "44ae197",
+  "title": "Built-from-scratch pure-Rust AV1 Main Profile decoder (Part 2: bit-exact Inter frames, MFT, and IMFSourceReader)",
+  "summary": "Extended our pure-std (zero external crates) AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0 with Errata 1 Main Profile (seq_profile == 0, 8-bit 4:2:0) decoder from keyframes-only (Entry #219) to full multi-frame Inter, alt-ref, show_existing_frame, compound prediction, global motion, local warp, OBMC, and InterIntra decoding. Registered CLSID_AL_AV1_DECODER_MFT in mfplat_mft.rs (accepting MF_VIDEO_FORMAT_AV01/AV1 and outputting I420, NV12, RGB32, ARGB32) and wired MP4 (av01/av1C) and WebM (V_AV1) end-to-end into IMFSourceReader with show_existing_frame handling and seek/flush reset. Verified 100% bit-exact (0 differing bytes, max_err = 0) against ffmpeg 8.0.1 YUV420p output across all 29 real multi-frame AV1 Inter streams (25 libaom-av1 + 4 libsvtav1 across IVF, MP4 av01/av1C, and WebM V_AV1; 228 frames; 5,137,776 bytes total), and embedded 8 representative multi-frame streams (23,355 bytes input, 66 frames, 1,212,528 bytes decoded I420) with exact 64-bit FNV-1a hashes plus end-to-end MFT and IMFSourceReader tests.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/mfplat_av1_inter.rs",
+      "description": "Implemented Section 5.9.24 global motion parsing, Section 5.9.25 skip_mode_params, Section 7.9 motion field storage/estimation/projection (MFMV), Section 7.10 find_mv_stack (spatial, temporal MFMV, outer scans, extra search, global MV substitution, DRL context), Section 5.11.10-5.11.30 inter block syntax and MV decoding, Section 7.10.4 find_warp_samples and Section 7.11.3.7 local warp least-squares estimation, Section 7.11.3.6 setup_shear and 64-bit resolve_divisor, Section 7.11.3 motion compensation (8-tap separable filters, affine warp_plane, OBMC overlap blending with AvailU BLOCK_8X8 guard, compound distance-weighted/wedge/diff-weighted/InterIntra blending)."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_av1.rs",
+      "description": "Extended frame decoding with Inter/Switch/show_existing_frame headers, 8-slot RefFrameStore (pixels, CDFs, order hints, sign biases, segmentation maps, loop filter deltas, saved motion fields), transform_tree Z-order recursion, intra-in-inter block state reset, chroma inter tx_type clamping, read_tx_size_intra inter-neighbor handling, coeff_br_ctx clamp, Loop Filter onScreen boundary check (FrameWidth/FrameHeight), and embedded multi-frame Inter unit tests (verify_embedded_inter_streams)."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_av1_tables.rs",
+      "description": "Added all 22 public AV1 Spec v1.0.0 inter CDF tables and regenerated all 193 rows of WARPED_FILTERS verbatim from the specification (fixing 81 missing minus signs; all rows sum to 128)."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_mft.rs",
+      "description": "Registered CLSID_AL_AV1_DECODER_MFT accepting MF_VIDEO_FORMAT_AV01/AV1 and outputting I420, NV12, RGB32, ARGB32; updated mft_enum_ex_and_enum_discover_builtin_transforms_and_reject_unsupported to assert AV1 discovery and VP9 rejection; added av1_decoder_mft_and_source_reader_end_to_end verifying all 4 output formats, show_existing_frame, MFT_MESSAGE_COMMAND_FLUSH, and MP4/WebM IMFSourceReader decoding with seek/flush reset."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_demux.rs",
+      "description": "Added MP4 av01/av1C sample entry parsing and Av1C payload exposure for IMFSourceReader."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_com.rs",
+      "description": "Wired MP4 av01 and WebM V_AV1 AV1 decoding into IMFSourceReader with show_existing_frame handling, seek/flush reset, and I420/NV12/RGB32/ARGB32 output conversion."
+    }
+  ],
+  "bugs_found_and_fixed_during_oracle_bringup": [
+    "Regenerated all 193 rows of WARPED_FILTERS verbatim from AV1 Spec v1.0.0 (fixed 81 missing negative signs).",
+    "Fixed compute_tx_type chroma inter neighbor clamping to .max(tctx.mi_row) / .max(tctx.mi_col) per spec, flipping 14 streams to bit-exact at once.",
+    "Implemented exact AV1 Spec Sections 7.9.1-7.9.4 and 7.10.2.5-7.10.2.6 motion field storage, estimation, projection, and temporal MV scanning.",
+    "Replaced var-tx raster loop with exact Section 5.11.37 Z-order transform_tree recursion.",
+    "Fixed intra-in-inter block state reset, read_tx_size_intra neighbor checks, coeff_br_ctx clamp (.min(16)), get_comp_ref_type_ctx derivation, COMPOUND_DIFFWTD mask formula, distance weight ordering, wedge mask orientation/flip_sign, and chroma useWarp gating.",
+    "Fixed apply_loop_filter onScreen guard to skip edges with x >= FrameWidth or y >= FrameHeight per Section 7.14.2 (fixed p_170x114_odd.ivf).",
+    "Fixed setup_global_mv to use block center (mi_col * 4 + bw / 2 - 1, mi_row * 4 + bh / 2 - 1) and Round2Signed with separate hp=true/hp=false shifts per Section 7.10.2.1.",
+    "Fixed add_ref_mv_candidate (Sections 7.10.2.8-7.10.2.9) to substitute GlobalMvs when neighbor mode is GLOBALMV/GLOBAL_GLOBALMV with GmType > TRANSLATION (large block for single pred) and invoke lower_mv_precision (fixed p_128_warp.ivf and eliminated p_128_gm.ivf exit_symbol failure).",
+    "Fixed apply_obmc AvailU pass to require plane residual size >= BLOCK_8X8 (w >= 8 && h >= 8) per Section 7.11.3.9 (fixed p_128_gm.ivf chroma diffs for final 29/29 pass)."
+  ],
+  "verification": {
+    "oracle_tool": "ffmpeg 8.0.1 (libaom-av1 and libsvtav1 Main Profile 4:2:0 8-bit multi-frame Inter)",
+    "oracle_summary": {
+      "libaom_streams": 25,
+      "libsvtav1_streams": 4,
+      "total_streams": 29,
+      "total_frames": 228,
+      "total_bytes": 5137776,
+      "differing_bytes": 0,
+      "max_error": 0,
+      "psnr": "inf"
+    },
+    "streams": [
+      { "name": "p_128_cdef_lr.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 6, "bytes": 147456, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_default.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 10, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_default.mp4", "encoder": "libaom-av1", "container": "mp4_av1c", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_default.webm", "encoder": "libaom-av1", "container": "webm_v_av1", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_full.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 10, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_gm.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_ii.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_lossless.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 5, "bytes": 122880, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_masked.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 10, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_min.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 6, "bytes": 147456, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_obmc.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_pal.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 6, "bytes": 147456, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_refmvs.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 10, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_128_warp.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_160x120.mp4", "encoder": "libaom-av1", "container": "mp4_av1c", "frames": 8, "bytes": 230400, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_160x120.webm", "encoder": "libaom-av1", "container": "webm_v_av1", "frames": 8, "bytes": 230400, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_160x120_full.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 10, "bytes": 288000, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_170x114_odd.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 8, "bytes": 232560, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_256x128_tiles.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 6, "bytes": 294912, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_64_altref.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 10, "bytes": 61440, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_64_comp.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 8, "bytes": 49152, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_64_default.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 8, "bytes": 49152, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_64_interp_sw.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 6, "bytes": 36864, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_64_min.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 5, "bytes": 30720, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_64_oh.ivf", "encoder": "libaom-av1", "container": "ivf", "frames": 6, "bytes": 36864, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128.webm", "encoder": "libsvtav1", "container": "webm_v_av1", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128_ld.ivf", "encoder": "libsvtav1", "container": "ivf", "frames": 8, "bytes": 196608, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128_ra.ivf", "encoder": "libsvtav1", "container": "ivf", "frames": 10, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_160x120.mp4", "encoder": "libsvtav1", "container": "mp4_av1c", "frames": 8, "bytes": 230400, "diff_bytes": 0, "max_err": 0 }
+    ],
+    "embedded_unit_test": {
+      "test_name": "mfplat_ebml::mfplat_av1::tests::verify_embedded_inter_streams",
+      "mft_and_sourcereader_test": "mfplat_mft::tests::av1_decoder_mft_and_source_reader_end_to_end",
+      "embedded_streams": 8,
+      "embedded_raw_bytes": 23355,
+      "embedded_frames": 66,
+      "embedded_yuv_bytes": 1212528,
+      "stream_fnv1a64": [
+        "0x7f86f9793c40a0b2",
+        "0x70aca4ca0fb40ba6",
+        "0xdd5d74f13b30c106",
+        "0xc31036f6e1b07d92",
+        "0xd90dbba9759be511",
+        "0xb3c64b2ef950579e",
+        "0xa9adf0f7010a08f1",
+        "0xf3b8de7feb3351c5"
+      ]
+    },
+    "external_crates_added": 0,
+    "cargo_lock_modified": false,
+    "temp_oracle_dir_removed": true
+  }
+}

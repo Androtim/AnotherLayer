@@ -46,6 +46,7 @@ pub enum DemuxStreamInfo {
         duration_100ns: u64,
         samples: Vec<DemuxedSample>,
         hvcc: Option<Vec<u8>>,
+        av1c: Option<Vec<u8>>,
         ctts_offsets_100ns: Vec<i64>,
     },
     Audio {
@@ -125,6 +126,15 @@ impl DemuxStreamInfo {
     pub fn hvcc_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Video { hvcc, .. } => hvcc.as_deref(),
+            Self::Audio { .. } => None,
+        }
+    }
+
+    /// Returns the raw `av1C` configuration payload if this is an MP4 AV1 video stream.
+    #[must_use]
+    pub fn av1c_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Video { av1c, .. } => av1c.as_deref(),
             Self::Audio { .. } => None,
         }
     }
@@ -470,6 +480,7 @@ enum SampleEntryMeta {
         width: u32,
         height: u32,
         hvcc: Option<Vec<u8>>,
+        av1c: Option<Vec<u8>>,
     },
     Audio {
         fourcc: [u8; 4],
@@ -556,11 +567,17 @@ fn parse_stsd(payload: &[u8], handler: [u8; 4]) -> Result<SampleEntryMeta, i32> 
             } else {
                 None
             };
+            let av1c = if &fourcc == b"av01" && entry.len() > 86 {
+                find_child_box_payload(&entry[86..], b"av1C").map(<[u8]>::to_vec)
+            } else {
+                None
+            };
             Ok(SampleEntryMeta::Video {
                 fourcc,
                 width,
                 height,
                 hvcc,
+                av1c,
             })
         }
         b"soun" => {
@@ -914,6 +931,7 @@ fn parse_trak(
             width,
             height,
             hvcc,
+            av1c,
         } => {
             let final_w = if width > 0 { width } else { tkhd_w };
             let final_h = if height > 0 { height } else { tkhd_h };
@@ -944,6 +962,7 @@ fn parse_trak(
                 duration_100ns,
                 samples,
                 hvcc,
+                av1c,
                 ctts_offsets_100ns,
             }
         }
