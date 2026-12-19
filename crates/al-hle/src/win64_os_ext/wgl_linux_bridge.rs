@@ -178,6 +178,8 @@ mod egl_consts {
 thread_local! {
     static THREAD_CURRENT_HGLRC: Cell<usize> = const { Cell::new(0) };
     static THREAD_CURRENT_HDC: Cell<usize> = const { Cell::new(0) };
+    #[cfg(target_os = "linux")]
+    static THREAD_CURRENT_USE_SURFACELESS: Cell<bool> = const { Cell::new(false) };
     static THREAD_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -297,6 +299,12 @@ mod linux_egl {
         egl_swap_interval: Option<EglSwapIntervalFn>,
         egl_get_proc_address: EglGetProcAddressFn,
         egl_get_error: Option<EglGetErrorFn>,
+        surfaceless_fallback: OnceLock<Option<Box<EglBackend>>>,
+        egl_get_display: EglGetDisplayFn,
+        egl_get_platform_display: Option<EglGetPlatformDisplayFn>,
+        egl_initialize: EglInitializeFn,
+        egl_query_string: EglQueryStringFn,
+        egl_choose_config: EglChooseConfigFn,
     }
 
     // SAFETY: EGL handles are process-global opaque pointers synchronized by the caller / EGL spec.
@@ -566,6 +574,77 @@ mod linux_egl {
                 egl_swap_interval,
                 egl_get_proc_address,
                 egl_get_error,
+                surfaceless_fallback: OnceLock::new(),
+                egl_get_display,
+                egl_get_platform_display,
+                egl_initialize,
+                egl_query_string,
+                egl_choose_config,
+            })
+        }
+
+        pub fn backend_for(&self, use_surfaceless: bool) -> &Self {
+            if !use_surfaceless || self.used_surfaceless {
+                return self;
+            }
+            self.surfaceless_backend().unwrap_or(self)
+        }
+
+        pub fn surfaceless_backend(&self) -> Option<&Self> {
+            if self.used_surfaceless {
+                return Some(self);
+            }
+            self.surfaceless_fallback
+                .get_or_init(|| self.init_surfaceless_fallback().map(Box::new))
+                .as_deref()
+        }
+
+        fn init_surfaceless_fallback(&self) -> Option<Self> {
+            let (dpy, maj, min, _wsi) = try_open_platform(
+                EglPlatform::Surfaceless,
+                self.egl_get_display,
+                self.egl_get_platform_display,
+                self.egl_initialize,
+                self.egl_get_proc_address,
+            )?;
+            if unsafe { (self.egl_bind_api)(EGL_OPENGL_API) } == EGL_FALSE {
+                return None;
+            }
+            let pb_cfg = choose_config_for_bits(self.egl_choose_config, dpy, EGL_PBUFFER_BIT)?;
+            let egl_vendor = unsafe { cstr_to_string((self.egl_query_string)(dpy, EGL_VENDOR)) };
+            let ver_raw = unsafe { cstr_to_string((self.egl_query_string)(dpy, EGL_VERSION)) };
+            let egl_version = if ver_raw.is_empty() {
+                format!("{maj}.{min}")
+            } else {
+                ver_raw
+            };
+            Some(Self {
+                libgl: self.libgl,
+                display: dpy as usize,
+                pbuffer_config: pb_cfg as usize,
+                window_config: pb_cfg as usize,
+                platform: EglPlatform::Surfaceless,
+                egl_version,
+                egl_vendor,
+                used_surfaceless: true,
+                native_wsi: None,
+                egl_create_pbuffer_surface: self.egl_create_pbuffer_surface,
+                egl_create_window_surface: self.egl_create_window_surface,
+                egl_destroy_surface: self.egl_destroy_surface,
+                egl_create_context: self.egl_create_context,
+                egl_destroy_context: self.egl_destroy_context,
+                egl_bind_api: self.egl_bind_api,
+                egl_make_current: self.egl_make_current,
+                egl_swap_buffers: self.egl_swap_buffers,
+                egl_swap_interval: self.egl_swap_interval,
+                egl_get_proc_address: self.egl_get_proc_address,
+                egl_get_error: self.egl_get_error,
+                surfaceless_fallback: OnceLock::new(),
+                egl_get_display: self.egl_get_display,
+                egl_get_platform_display: self.egl_get_platform_display,
+                egl_initialize: self.egl_initialize,
+                egl_query_string: self.egl_query_string,
+                egl_choose_config: self.egl_choose_config,
             })
         }
 
@@ -868,6 +947,7 @@ struct WglContextRecord {
     /// Actual allocated EGL surface width/height (always matches pbuffer or native window size).
     surface_w: i32,
     surface_h: i32,
+    use_surfaceless_backend: bool,
     _major: i32,
     _minor: i32,
     _profile_mask: i32,
@@ -884,6 +964,7 @@ struct WglContextRecord {
     _hdc: usize,
     surface_w: i32,
     surface_h: i32,
+    use_surfaceless_backend: bool,
     _major: i32,
     _minor: i32,
     _profile_mask: i32,
@@ -1435,14 +1516,14 @@ fn create_context_internal(
     #[cfg(target_os = "linux")]
     {
         let st = state();
-        let share_egl_ctx = if !share_hglrc.is_null() {
+        let (share_egl_ctx, share_use_surfaceless) = if !share_hglrc.is_null() {
             st.contexts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&(share_hglrc as usize))
-                .map_or(0, |r| r.egl_context)
+                .map_or((0, false), |r| (r.egl_context, r.use_surfaceless_backend))
         } else {
-            0
+            (0, false)
         };
         let hwnd = st
             .dc_to_hwnd
@@ -1463,19 +1544,42 @@ fn create_context_internal(
         let window_req = window_meta
             .as_ref()
             .map(|m| (hwnd, m.title.as_str(), m.width, m.height));
-        let Some(egl) = linux_egl::EglBackend::get() else {
+        let Some(egl_root) = linux_egl::EglBackend::get() else {
             set_last_error(ERROR_NOT_SUPPORTED);
             return ptr::null_mut();
         };
-        let Some((egl_context, egl_surface, width, height, native_win)) = egl
-            .create_context_with_surface(
-                share_egl_ctx,
-                major,
-                minor,
-                profile_mask,
-                flags,
-                window_req,
-            )
+        let primary_attempt = if share_use_surfaceless {
+            None
+        } else {
+            egl_root
+                .create_context_with_surface(
+                    share_egl_ctx,
+                    major,
+                    minor,
+                    profile_mask,
+                    flags,
+                    window_req,
+                )
+                .map(|res| (res, false, egl_root))
+        };
+        let attempt = primary_attempt.or_else(|| {
+            if egl_root.used_surfaceless && !share_use_surfaceless {
+                return None;
+            }
+            let sf = egl_root.surfaceless_backend()?;
+            let sf_share = if share_use_surfaceless {
+                share_egl_ctx
+            } else {
+                0
+            };
+            sf.create_context_with_surface(sf_share, major, minor, profile_mask, flags, None)
+                .map(|res| (res, true, sf))
+        });
+        let Some((
+            (egl_context, egl_surface, width, height, native_win),
+            use_surfaceless_backend,
+            egl,
+        )) = attempt
         else {
             set_last_error(ERROR_NOT_SUPPORTED);
             return ptr::null_mut();
@@ -1489,6 +1593,7 @@ fn create_context_internal(
             _hdc: hdc as usize,
             surface_w: width,
             surface_h: height,
+            use_surfaceless_backend,
             _major: major.unwrap_or(0),
             _minor: minor.unwrap_or(0),
             _profile_mask: profile_mask.unwrap_or(0),
@@ -1593,10 +1698,14 @@ wgl_abi_fn!(pub hle_wgl_delete_context(hglrc: *mut c_void) -> i32 {
     if THREAD_CURRENT_HGLRC.with(Cell::get) == key {
         #[cfg(target_os = "linux")]
         if let Some(egl) = linux_egl::EglBackend::get() {
-            let _ = egl.make_current(0, 0);
+            let _ = egl
+                .backend_for(rec.use_surfaceless_backend)
+                .make_current(0, 0);
         }
         THREAD_CURRENT_HGLRC.with(|c| c.set(0));
         THREAD_CURRENT_HDC.with(|c| c.set(0));
+        #[cfg(target_os = "linux")]
+        THREAD_CURRENT_USE_SURFACELESS.with(|c| c.set(false));
     }
     st.hdc_to_hglrc
         .lock()
@@ -1604,7 +1713,8 @@ wgl_abi_fn!(pub hle_wgl_delete_context(hglrc: *mut c_void) -> i32 {
         .retain(|_, v| *v != key);
     #[cfg(target_os = "linux")]
     if let Some(egl) = linux_egl::EglBackend::get() {
-        egl.destroy_context_and_surface(rec.egl_context, rec.egl_surface, rec.native_win);
+        egl.backend_for(rec.use_surfaceless_backend)
+            .destroy_context_and_surface(rec.egl_context, rec.egl_surface, rec.native_win);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = rec;
@@ -1618,10 +1728,13 @@ wgl_abi_fn!(pub hle_wgl_make_current(hdc: *mut c_void, hglrc: *mut c_void) -> i3
     if hglrc.is_null() {
         #[cfg(target_os = "linux")]
         if let Some(egl) = linux_egl::EglBackend::get() {
-            let _ = egl.make_current(0, 0);
+            let use_sf = THREAD_CURRENT_USE_SURFACELESS.with(Cell::get);
+            let _ = egl.backend_for(use_sf).make_current(0, 0);
         }
         THREAD_CURRENT_HGLRC.with(|c| c.set(0));
         THREAD_CURRENT_HDC.with(|c| c.set(0));
+        #[cfg(target_os = "linux")]
+        THREAD_CURRENT_USE_SURFACELESS.with(|c| c.set(false));
         set_last_error(ERROR_SUCCESS);
         return 1;
     }
@@ -1646,7 +1759,10 @@ wgl_abi_fn!(pub hle_wgl_make_current(hdc: *mut c_void, hglrc: *mut c_void) -> i3
             set_last_error(ERROR_NOT_SUPPORTED);
             return 0;
         };
-        if !egl.make_current(rec.egl_surface, rec.egl_context) {
+        if !egl
+            .backend_for(rec.use_surfaceless_backend)
+            .make_current(rec.egl_surface, rec.egl_context)
+        {
             set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         }
@@ -1656,6 +1772,8 @@ wgl_abi_fn!(pub hle_wgl_make_current(hdc: *mut c_void, hglrc: *mut c_void) -> i3
 
     THREAD_CURRENT_HGLRC.with(|c| c.set(key));
     THREAD_CURRENT_HDC.with(|c| c.set(hdc as usize));
+    #[cfg(target_os = "linux")]
+    THREAD_CURRENT_USE_SURFACELESS.with(|c| c.set(rec.use_surfaceless_backend));
     st.hdc_to_hglrc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2015,17 +2133,28 @@ wgl_abi_fn!(pub hle_wgl_swap_interval_ext(interval: i32) -> i32 {
     st.record_call(OPENGL32_DLL, "wglSwapIntervalEXT", HleCallDisposition::Handled);
     let cur = THREAD_CURRENT_HGLRC.with(Cell::get);
     if cur != 0 {
-        if let Some(rec) = st
-            .contexts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(&cur)
-        {
-            rec.swap_interval = interval;
-        }
+        let use_sf = {
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut flag = false;
+            if let Some(rec) = st
+                .contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(&cur)
+            {
+                rec.swap_interval = interval;
+                #[cfg(target_os = "linux")]
+                {
+                    flag = rec.use_surfaceless_backend;
+                }
+            }
+            flag
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = use_sf;
         #[cfg(target_os = "linux")]
         if let Some(egl) = linux_egl::EglBackend::get() {
-            let _ = egl.swap_interval(interval.max(0));
+            let _ = egl.backend_for(use_sf).swap_interval(interval.max(0));
         }
     }
     set_last_error(ERROR_SUCCESS);
@@ -2071,30 +2200,33 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
             .copied()
     };
     if let Some(hglrc) = target_hglrc {
-        let surf = st
+        let target = st
             .contexts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&hglrc)
-            .map_or(0, |r| r.egl_surface);
+            .map(|r| (r.egl_surface, r.use_surfaceless_backend));
         #[cfg(target_os = "linux")]
-        if surf != 0 {
-            if let Some(egl) = linux_egl::EglBackend::get() {
-                let _ = egl.swap_buffers(surf);
-                if !egl.used_surfaceless {
-                    let mut polled = Vec::new();
-                    egl.pump_events(&mut polled);
-                    if !polled.is_empty() {
-                        st.pending_window_events
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend(polled);
+        if let Some((surf, use_sf)) = target {
+            if surf != 0 {
+                if let Some(egl) = linux_egl::EglBackend::get() {
+                    let active_egl = egl.backend_for(use_sf);
+                    let _ = active_egl.swap_buffers(surf);
+                    if !active_egl.used_surfaceless {
+                        let mut polled = Vec::new();
+                        active_egl.pump_events(&mut polled);
+                        if !polled.is_empty() {
+                            st.pending_window_events
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .extend(polled);
+                        }
                     }
                 }
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = surf;
+        let _ = target;
         let swaps = st.swap_count.fetch_add(1, Ordering::Relaxed) + 1;
         if wgl_trace_enabled() && (swaps <= 5 || swaps % 60 == 0) {
             let resolved = st

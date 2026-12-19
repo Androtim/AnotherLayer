@@ -3071,6 +3071,7 @@ mod tests {
 
     #[test]
     fn keyboard_map_de_and_us_are_local() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let s = GodotUser32FinalAMState::new();
         s.register_keyboard_layout(GERMAN_HKL);
         s.activate_keyboard_layout(GERMAN_HKL as _, 0);
@@ -3086,6 +3087,7 @@ mod tests {
 
     #[test]
     fn keyboard_layout_and_map_virtual_key_ansi_and_ex_work() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let state = GodotUser32FinalAMState::new();
         let rec = Arc::new(test_recorder());
         state.attach_recorder(Arc::clone(&rec));
@@ -4152,6 +4154,7 @@ mod tests {
 
 #[test]
 fn keyboard_activate_known_layout_and_reset() {
+    let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
     let api = GodotUser32FinalAMState::new();
     assert_eq!(
         api.activate_keyboard_layout(GERMAN_HKL as _, 0) as usize,

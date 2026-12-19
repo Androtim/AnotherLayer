@@ -102,6 +102,10 @@ fn linux_create_window_dxgi_swapchain_resize_minimize_and_wm_quit_lifecycle() {
     };
     assert!(!hwnd_ptr.is_null());
     let hwnd = hwnd_ptr as usize as u64;
+    // Keep the Vulkan swapchain on the deterministic headless virtual-HWND bridge so
+    // live desktop compositors (Wayland tiling WMs or async X11 ConfigureNotify) cannot
+    // interfere during `cargo test --workspace`.
+    al_rhi::register_linux_virtual_hwnd(hwnd, "Entry174WsiWindow", 320, 180, false);
     assert_eq!(
         al_rhi::query_external_hwnd_client_extent(hwnd),
         Some((320, 180))
@@ -300,6 +304,10 @@ fn linux_set_window_pos_and_move_window_propagate_to_swapchain() {
     };
     assert!(!hwnd_ptr.is_null());
     let hwnd = hwnd_ptr as usize as u64;
+    // Keep the Vulkan swapchain on the deterministic headless virtual-HWND bridge so
+    // live desktop compositors (Wayland tiling WMs or async X11 ConfigureNotify) cannot
+    // override exact extent assertions during `cargo test --workspace`.
+    al_rhi::register_linux_virtual_hwnd(hwnd, "Entry181SetWindowPosWindow", 320, 180, false);
 
     let factory = env.d3d12_com.create_dxgi_factory4();
     let dev = env.d3d12_com.create_d3d12_device();

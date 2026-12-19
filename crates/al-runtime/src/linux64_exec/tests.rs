@@ -8097,6 +8097,32 @@ fn entry226_cli_batch22_hle_catalog_resolves_all_exports_and_thunks() {
 }
 
 #[test]
+fn entry239_cli_batch23_hle_catalog_resolves_all_exports_and_thunks() {
+    assert_hle_catalog_resolves(&[
+        ("ucrtbase.dll", "llabs"),
+        ("ucrtbase.dll", "qsort_s"),
+        ("ucrtbase.dll", "_rotl"),
+        ("ucrtbase.dll", "_rotr"),
+        ("ucrtbase.dll", "_byteswap_uint64"),
+        ("ucrtbase.dll", "_wcsdup"),
+        ("ucrtbase.dll", "_ftime64"),
+        ("ucrtbase.dll", "_invoke_watson"),
+        ("ucrtbase.dll", "_dtest"),
+        ("advapi32.dll", "SetNamedSecurityInfoW"),
+        (
+            "advapi32.dll",
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+        ),
+        ("kernel32.dll", "GetApplicationUserModelId"),
+        ("kernel32.dll", "GetPackageFullName"),
+        ("kernel32.dll", "GetPackageFamilyName"),
+        ("shlwapi.dll", "SHCreateStreamOnFileW"),
+        ("gdi32.dll", "GetObjectA"),
+        ("user32.dll", "DrawTextA"),
+    ]);
+}
+
+#[test]
 fn entry203_oleaut32_hle_catalog_resolves_to_oleaut32_com_and_preserves_existing() {
     assert_hle_catalog_resolves(&[
         // Existing 11 exports stay intact.
