@@ -218,12 +218,55 @@ pub const IID_IMF_SOURCE_READER: Guid = Guid::new(
     [0x89, 0x15, 0xbd, 0xcb, 0x40, 0x6b, 0x79, 0x93],
 );
 
+/// `MF_E_DXGI_DEVICE_NOT_INITIALIZED` (`0x80041000`).
+pub const MF_E_DXGI_DEVICE_NOT_INITIALIZED: i32 = 0x8004_1000u32 as i32;
+/// `MF_E_DXGI_NEW_VIDEO_DEVICE` (`0x80041001`).
+pub const MF_E_DXGI_NEW_VIDEO_DEVICE: i32 = 0x8004_1001u32 as i32;
+/// `MF_E_DXGI_VIDEO_DEVICE_LOCKED` (`0x80041002`).
+pub const MF_E_DXGI_VIDEO_DEVICE_LOCKED: i32 = 0x8004_1002u32 as i32;
+/// `E_HANDLE` (`0x80070006`).
+pub const E_HANDLE: i32 = 0x8007_0006u32 as i32;
+/// `WAIT_TIMEOUT` as HRESULT (`0x80070102`).
+pub const HRESULT_WAIT_TIMEOUT: i32 = 0x8007_0102u32 as i32;
+
 /// `IMFByteStream` (`ad4c1b00-4bf7-422f-9175-756693d9130d`).
 pub const IID_IMF_BYTE_STREAM: Guid = Guid::new(
     0xad4c_1b00,
     0x4bf7,
     0x422f,
     [0x91, 0x75, 0x75, 0x66, 0x93, 0xd9, 0x13, 0x0d],
+);
+
+/// `IMFDXGIDeviceManager` (`eb533d5d-2db6-40f8-97a9-494692014f07`).
+pub const IID_IMF_DXGI_DEVICE_MANAGER: Guid = Guid::new(
+    0xeb53_3d5d,
+    0x2db6,
+    0x40f8,
+    [0x97, 0xa9, 0x49, 0x46, 0x92, 0x01, 0x4f, 0x07],
+);
+
+/// `IMFDXGIBuffer` (`e7174cfa-1c9e-48b1-8866-626226bfc258`).
+pub const IID_IMF_DXGI_BUFFER: Guid = Guid::new(
+    0xe717_4cfa,
+    0x1c9e,
+    0x48b1,
+    [0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58],
+);
+
+/// `IMF2DBuffer` (`7dc9d5f9-9ed9-44ec-9bbf-0600bb589fbb`).
+pub const IID_IMF_2D_BUFFER: Guid = Guid::new(
+    0x7dc9_d5f9,
+    0x9ed9,
+    0x44ec,
+    [0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb],
+);
+
+/// `MF_SOURCE_READER_D3D_MANAGER` (`ec822da2-e1e9-4b29-a0d8-563c719f5269`).
+pub const MF_SOURCE_READER_D3D_MANAGER: Guid = Guid::new(
+    0xec82_2da2,
+    0xe1e9,
+    0x4b29,
+    [0xa0, 0xd8, 0x56, 0x3c, 0x71, 0x9f, 0x52, 0x69],
 );
 
 // ---- Standard Media Foundation Attribute & Format GUIDs (`mfapi.h`) ----
@@ -1849,6 +1892,25 @@ impl MfComTracker {
                     MfComPayload::Transform(mft) => mft.clear_all_forced(),
                     MfComPayload::SinkWriter(sw) => sw.clear_all_forced(),
                     MfComPayload::MediaSink(ms) => ms.clear_all_forced(),
+                    MfComPayload::DxgiSurfaceBuffer(buf)
+                    | MfComPayload::DxgiBuffer(buf)
+                    | MfComPayload::Buffer2D(buf) => {
+                        buf.unknowns
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
+                    }
+                    MfComPayload::DxgiDeviceManager(mgr) => {
+                        let mut g = mgr
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.device = None;
+                        g.handles.clear();
+                        g.locked_by = None;
+                        g.lock_depth = 0;
+                        mgr.lock_cv.notify_all();
+                    }
                     MfComPayload::MediaBuffer(_)
                     | MfComPayload::ByteStream(_)
                     | MfComPayload::SourceReader(_) => {}
@@ -2113,14 +2175,15 @@ impl MfPlatformState {
         S_OK
     }
 
-    /// Allocates an `IMFSourceReader` from raw container bytes (RIFF/WAVE PCM) tracked by
-    /// this platform state.
+    /// Allocates an `IMFSourceReader` from raw container bytes with an optional
+    /// `IMFDXGIDeviceManager` bound via `MF_SOURCE_READER_D3D_MANAGER`.
     ///
     /// # Safety
     /// `pp_source_reader` must be a valid writable pointer (`E_POINTER` if null).
-    pub unsafe fn create_source_reader_from_bytes(
+    pub unsafe fn create_source_reader_from_bytes_with_d3d_manager(
         &self,
         bytes: Vec<u8>,
+        d3d_manager: Option<Arc<MfDxgiDeviceManagerState>>,
         pp_source_reader: *mut *mut MfComObject,
     ) -> i32 {
         if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
@@ -2131,11 +2194,58 @@ impl MfPlatformState {
             Err(hr) => return hr,
         };
         let tracker = self.tracker_arc();
-        let reader = Arc::new(MfSourceReaderState::new(source, Some(Arc::clone(&tracker))));
+        let reader = Arc::new(MfSourceReaderState::new_with_d3d_manager(
+            source,
+            Some(Arc::clone(&tracker)),
+            d3d_manager,
+        ));
         let obj = alloc_mf_com(MfComPayload::SourceReader(reader), Some(tracker));
         // SAFETY: `pp_source_reader` was verified writable above.
         unsafe { ptr::write_unaligned(pp_source_reader, obj) };
         S_OK
+    }
+
+    /// Allocates an `IMFDXGIDeviceManager` COM object tracked by this platform state.
+    ///
+    /// # Safety
+    /// `p_reset_token` and `pp_device_manager` must be writable pointers (`E_POINTER` if null).
+    pub unsafe fn create_dxgi_device_manager(
+        &self,
+        p_reset_token: *mut u32,
+        pp_device_manager: *mut *mut MfComObject,
+    ) -> i32 {
+        if !is_valid_guest_mut_ptr(p_reset_token) {
+            return E_POINTER;
+        }
+        if unsafe { init_out_ptr(pp_device_manager) }.is_err() {
+            return E_POINTER;
+        }
+        let mgr = Arc::new(MfDxgiDeviceManagerState::new());
+        let token = mgr.reset_token();
+        let tracker = self.tracker_arc();
+        let obj = alloc_mf_com(MfComPayload::DxgiDeviceManager(mgr), Some(tracker));
+        // SAFETY: Both output pointers were validated writable above.
+        unsafe {
+            ptr::write_unaligned(p_reset_token, token);
+            ptr::write_unaligned(pp_device_manager, obj);
+        }
+        S_OK
+    }
+
+    /// Allocates an `IMFSourceReader` from raw container bytes (RIFF/WAVE PCM) tracked by
+    /// this platform state.
+    ///
+    /// # Safety
+    /// `pp_source_reader` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_source_reader_from_bytes(
+        &self,
+        bytes: Vec<u8>,
+        pp_source_reader: *mut *mut MfComObject,
+    ) -> i32 {
+        // SAFETY: Forwards validated pointers with no D3D manager attached.
+        unsafe {
+            self.create_source_reader_from_bytes_with_d3d_manager(bytes, None, pp_source_reader)
+        }
     }
 }
 
@@ -2754,6 +2864,65 @@ impl Av1StreamState {
 }
 
 #[derive(Debug)]
+struct H264StreamState {
+    decoder: crate::mfplat_h264::H264Decoder,
+    pending: std::collections::VecDeque<(Vec<u8>, i64, i64, bool)>,
+    pts_pool: Vec<(i64, i64, bool)>,
+    flushed: bool,
+}
+
+impl H264StreamState {
+    fn new(decoder: crate::mfplat_h264::H264Decoder) -> Self {
+        Self {
+            decoder,
+            pending: std::collections::VecDeque::new(),
+            pts_pool: Vec::new(),
+            flushed: false,
+        }
+    }
+
+    fn has_pending_output(&self) -> bool {
+        !self.pending.is_empty() || !self.flushed
+    }
+
+    fn next_pending_timestamp(&self) -> Option<i64> {
+        if let Some(front) = self.pending.front() {
+            return Some(front.1);
+        }
+        if !self.flushed {
+            return self.pts_pool.iter().map(|entry| entry.0).min();
+        }
+        None
+    }
+
+    fn pop_min_pts(&mut self, fallback_ts: i64, fallback_dur: i64) -> (i64, i64, bool) {
+        if let Some((min_idx, _)) = self
+            .pts_pool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.0)
+        {
+            self.pts_pool.swap_remove(min_idx)
+        } else {
+            (fallback_ts, fallback_dur, false)
+        }
+    }
+
+    fn push_decoded_frame(
+        &mut self,
+        frame: crate::mfplat_h264::DecodedVideoFrame,
+        fmt: crate::mfplat_h264::H264OutputFormat,
+        fallback_ts: i64,
+        fallback_dur: i64,
+    ) -> Result<(), i32> {
+        let encoded = frame.encode_as(fmt)?;
+        let (pts, dur, is_key) = self.pop_min_pts(fallback_ts, fallback_dur);
+        self.pending.push_back((encoded, pts, dur, is_key));
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 struct StreamCursor {
     selected: bool,
     cursor: usize,
@@ -2769,7 +2938,7 @@ struct StreamCursor {
     aac_decoder: Option<(usize, crate::mfplat_aac::AacDecoder)>,
     h264_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
     h264_config: Option<Result<crate::mfplat_h264::AvccConfig, i32>>,
-    h264_decoder: Option<crate::mfplat_h264::H264Decoder>,
+    h264_decoder: Option<H264StreamState>,
     hevc: Option<Box<HevcStreamState>>,
     av1: Option<Box<Av1StreamState>>,
     vp9: Option<Box<Vp9StreamState>>,
@@ -2796,9 +2965,14 @@ impl StreamCursor {
     }
 
     fn buffered_front_timestamp(&self) -> Option<i64> {
-        self.hevc
-            .as_deref()
+        self.h264_decoder
+            .as_ref()
             .and_then(|h| h.pending.front().map(|f| f.1))
+            .or_else(|| {
+                self.hevc
+                    .as_deref()
+                    .and_then(|h| h.pending.front().map(|f| f.1))
+            })
             .or_else(|| {
                 self.av1
                     .as_deref()
@@ -2812,9 +2986,14 @@ impl StreamCursor {
     }
 
     fn next_pending_timestamp(&self) -> Option<i64> {
-        self.hevc
-            .as_deref()
-            .and_then(HevcStreamState::next_pending_timestamp)
+        self.h264_decoder
+            .as_ref()
+            .and_then(H264StreamState::next_pending_timestamp)
+            .or_else(|| {
+                self.hevc
+                    .as_deref()
+                    .and_then(HevcStreamState::next_pending_timestamp)
+            })
             .or_else(|| {
                 self.av1
                     .as_deref()
@@ -2833,17 +3012,359 @@ struct SourceReaderInner {
     streams: Vec<StreamCursor>,
 }
 
+// ---- `IMFDXGIDeviceManager` & `IMFDXGIBuffer` / `IMF2DBuffer` State ----
+
+static NEXT_DXGI_RESET_TOKEN: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Debug)]
+struct DxgiDeviceManagerInner {
+    device: Option<ComUnknownRef>,
+    generation: u64,
+    handles: std::collections::HashMap<usize, u64>,
+    next_handle: usize,
+    locked_by: Option<usize>,
+    lock_depth: u32,
+}
+
+impl Default for DxgiDeviceManagerInner {
+    fn default() -> Self {
+        Self {
+            device: None,
+            generation: 0,
+            handles: std::collections::HashMap::new(),
+            next_handle: 0x444D_0001,
+            locked_by: None,
+            lock_depth: 0,
+        }
+    }
+}
+
+/// Thread-safe `IMFDXGIDeviceManager` state holding a refcounted Direct3D device
+/// and generation-tagged device handles.
+#[derive(Debug)]
+pub struct MfDxgiDeviceManagerState {
+    reset_token: u32,
+    inner: Mutex<DxgiDeviceManagerInner>,
+    lock_cv: std::sync::Condvar,
+}
+
+impl MfDxgiDeviceManagerState {
+    /// Creates an unbound device manager with a unique non-zero reset token.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut tok = NEXT_DXGI_RESET_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if tok == 0 {
+            tok = NEXT_DXGI_RESET_TOKEN.fetch_add(1, Ordering::Relaxed).max(1);
+        }
+        Self {
+            reset_token: tok,
+            inner: Mutex::new(DxgiDeviceManagerInner::default()),
+            lock_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Returns the reset token required by `ResetDevice`.
+    #[must_use]
+    pub const fn reset_token(&self) -> u32 {
+        self.reset_token
+    }
+
+    /// Returns a cloned refcounted handle to the currently bound device, if any.
+    fn current_device(&self) -> Option<ComUnknownRef> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .device
+            .clone()
+    }
+
+    /// Binds or replaces the underlying D3D device (`ResetDevice`).
+    fn reset_device(&self, device: Option<ComUnknownRef>, reset_token: u32) -> i32 {
+        if reset_token != self.reset_token {
+            return E_INVALIDARG;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.device = device;
+        guard.generation = guard.generation.wrapping_add(1).max(1);
+        guard.locked_by = None;
+        guard.lock_depth = 0;
+        self.lock_cv.notify_all();
+        S_OK
+    }
+
+    /// Opens a generation-tagged device handle (`OpenDeviceHandle`).
+    fn open_device_handle(&self) -> Result<usize, i32> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.device.is_none() {
+            return Err(MF_E_DXGI_DEVICE_NOT_INITIALIZED);
+        }
+        let h = guard.next_handle;
+        guard.next_handle = guard.next_handle.wrapping_add(1).max(0x444D_0001);
+        let generation = guard.generation;
+        guard.handles.insert(h, generation);
+        Ok(h)
+    }
+
+    /// Closes a previously opened device handle (`CloseDeviceHandle`).
+    fn close_device_handle(&self, handle: usize) -> i32 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.handles.remove(&handle).is_none() {
+            return E_HANDLE;
+        }
+        if guard.locked_by == Some(handle) {
+            guard.locked_by = None;
+            guard.lock_depth = 0;
+            self.lock_cv.notify_all();
+        }
+        S_OK
+    }
+
+    /// Validates whether `handle` matches the current device generation (`TestDevice`).
+    fn test_device(&self, handle: usize) -> i32 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&h_gen) = guard.handles.get(&handle) else {
+            return E_HANDLE;
+        };
+        if guard.device.is_none() {
+            return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
+        }
+        if h_gen != guard.generation {
+            return MF_E_DXGI_NEW_VIDEO_DEVICE;
+        }
+        S_OK
+    }
+
+    /// Acquires exclusive ownership of the bound device (`LockDevice`).
+    fn lock_device(
+        &self,
+        handle: usize,
+        riid: *const Guid,
+        pp_unk_device: *mut *mut c_void,
+        block: bool,
+    ) -> i32 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let acquired = loop {
+            let Some(&h_gen) = guard.handles.get(&handle) else {
+                return E_HANDLE;
+            };
+            if guard.device.is_none() {
+                return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
+            }
+            if h_gen != guard.generation {
+                return MF_E_DXGI_NEW_VIDEO_DEVICE;
+            }
+            match guard.locked_by {
+                None => {
+                    guard.locked_by = Some(handle);
+                    guard.lock_depth = 1;
+                    break true;
+                }
+                Some(owner) if owner == handle => {
+                    let Some(next) = guard.lock_depth.checked_add(1) else {
+                        return MF_E_INVALIDREQUEST;
+                    };
+                    guard.lock_depth = next;
+                    break true;
+                }
+                Some(_) if !block => return MF_E_DXGI_VIDEO_DEVICE_LOCKED,
+                Some(_) => {
+                    let (g, timeout) = self
+                        .lock_cv
+                        .wait_timeout(guard, std::time::Duration::from_secs(5))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = g;
+                    if timeout.timed_out() && guard.locked_by.is_some_and(|o| o != handle) {
+                        return HRESULT_WAIT_TIMEOUT;
+                    }
+                }
+            }
+        };
+        if !acquired {
+            return MF_E_DXGI_VIDEO_DEVICE_LOCKED;
+        }
+        let dev = guard.device.clone();
+        drop(guard);
+        let Some(dev) = dev else {
+            let _ = self.unlock_device(handle);
+            return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
+        };
+        let hr = dev.query_interface(riid, pp_unk_device);
+        if hr != S_OK {
+            let _ = self.unlock_device(handle);
+        }
+        hr
+    }
+
+    /// Releases one lock level held by `handle` (`UnlockDevice`).
+    fn unlock_device(&self, handle: usize) -> i32 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.handles.contains_key(&handle) {
+            return E_HANDLE;
+        }
+        if guard.locked_by != Some(handle) || guard.lock_depth == 0 {
+            return E_INVALIDARG;
+        }
+        guard.lock_depth -= 1;
+        if guard.lock_depth == 0 {
+            guard.locked_by = None;
+            self.lock_cv.notify_all();
+        }
+        S_OK
+    }
+
+    /// Queries a video service interface from the bound device (`GetVideoService`).
+    fn get_video_service(
+        &self,
+        handle: usize,
+        riid: *const Guid,
+        pp_service: *mut *mut c_void,
+    ) -> i32 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&h_gen) = guard.handles.get(&handle) else {
+            return E_HANDLE;
+        };
+        let Some(dev) = guard.device.clone() else {
+            return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
+        };
+        if h_gen != guard.generation {
+            return MF_E_DXGI_NEW_VIDEO_DEVICE;
+        }
+        drop(guard);
+        dev.query_interface(riid, pp_service)
+    }
+}
+
+impl Default for MfDxgiDeviceManagerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Thread-safe `IMFDXGIBuffer` + `IMF2DBuffer` + `IMFMediaBuffer` backing a DXGI
+/// surface with CPU-accessible 2D pitch readback.
+#[derive(Debug)]
+pub struct MfDxgiBufferState {
+    resource: Option<ComUnknownRef>,
+    subresource_index: u32,
+    bottom_up_when_linear: bool,
+    width: u32,
+    height: u32,
+    pitch: i32,
+    backing: Arc<MfMediaBufferState>,
+    unknowns: Mutex<std::collections::HashMap<GuidKey, ComUnknownRef>>,
+}
+
+impl MfDxgiBufferState {
+    /// Creates a new DXGI surface buffer wrapper backed by `backing`.
+    #[must_use]
+    pub(crate) fn new(
+        resource: Option<ComUnknownRef>,
+        subresource_index: u32,
+        bottom_up_when_linear: bool,
+        width: u32,
+        height: u32,
+        pitch: i32,
+        backing: Arc<MfMediaBufferState>,
+    ) -> Self {
+        Self {
+            resource,
+            subresource_index,
+            bottom_up_when_linear,
+            width,
+            height,
+            pitch,
+            backing,
+            unknowns: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Borrows the underlying `IMFMediaBuffer` backing store.
+    #[must_use]
+    pub fn backing(&self) -> &Arc<MfMediaBufferState> {
+        &self.backing
+    }
+
+    /// Returns the subresource index passed at creation.
+    #[must_use]
+    pub const fn subresource_index(&self) -> u32 {
+        self.subresource_index
+    }
+
+    /// Computes `(scanline0_ptr, signed_pitch)` for `IMF2DBuffer`.
+    fn scanline0_and_pitch(&self) -> (*mut u8, i32) {
+        let base = self.backing.ptr.as_ptr();
+        let abs_pitch = self.pitch.unsigned_abs() as usize;
+        if self.bottom_up_when_linear && self.height > 1 && abs_pitch > 0 {
+            let last_row_off = abs_pitch
+                .saturating_mul((self.height - 1) as usize)
+                .min(self.backing.max_len.saturating_sub(1));
+            // SAFETY: `last_row_off` is strictly clamped within the backing allocation.
+            let scan0 = unsafe { base.add(last_row_off) };
+            (scan0, -(abs_pitch as i32))
+        } else {
+            (base, self.pitch)
+        }
+    }
+
+    /// Returns whether the 2D layout is tightly packed with no row padding.
+    fn is_contiguous(&self) -> bool {
+        let expected = self.backing.current_length();
+        let abs_pitch = self.pitch.unsigned_abs() as usize;
+        if self.height == 0 || abs_pitch == 0 {
+            return expected == 0;
+        }
+        if self.bottom_up_when_linear {
+            return false;
+        }
+        let luma = abs_pitch.saturating_mul(self.height as usize);
+        let yuv420 = luma.saturating_add(luma / 2);
+        luma == expected || yuv420 == expected || (self.width == 0 && luma >= expected)
+    }
+
+    /// Returns `(width, height)` metadata stored on this 2D surface buffer.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
 /// Thread-safe `IMFSourceReader` state supporting WAV PCM, `YUV4MPEG2` (`.y4m`),
 /// and ISO BMFF (`.mp4`) containers.
 #[derive(Debug)]
 pub struct MfSourceReaderState {
     source: ParsedMediaSource,
     tracker: Option<Arc<MfComTracker>>,
+    d3d_manager: Option<Arc<MfDxgiDeviceManagerState>>,
     inner: Mutex<SourceReaderInner>,
 }
 
 impl MfSourceReaderState {
-    fn new(source: ParsedMediaSource, tracker: Option<Arc<MfComTracker>>) -> Self {
+    fn new_with_d3d_manager(
+        source: ParsedMediaSource,
+        tracker: Option<Arc<MfComTracker>>,
+        d3d_manager: Option<Arc<MfDxgiDeviceManagerState>>,
+    ) -> Self {
         let streams = match &source {
             ParsedMediaSource::Wav(wav) => vec![StreamCursor {
                 selected: true,
@@ -3256,6 +3777,7 @@ impl MfSourceReaderState {
         Self {
             source,
             tracker,
+            d3d_manager,
             inner: Mutex::new(SourceReaderInner { streams }),
         }
     }
@@ -4565,6 +5087,10 @@ pub(crate) enum MfComPayload {
     Attributes(Arc<MfAttributesStore>),
     MediaType(Arc<MfAttributesStore>),
     MediaBuffer(Arc<MfMediaBufferState>),
+    DxgiSurfaceBuffer(Arc<MfDxgiBufferState>),
+    DxgiBuffer(Arc<MfDxgiBufferState>),
+    Buffer2D(Arc<MfDxgiBufferState>),
+    DxgiDeviceManager(Arc<MfDxgiDeviceManagerState>),
     Sample(Arc<MfSampleState>),
     ByteStream(Arc<MfByteStreamState>),
     SourceReader(Arc<MfSourceReaderState>),
@@ -4607,6 +5133,10 @@ impl MfComObject {
             MfComPayload::Sample(s) => Some(s.attributes()),
             MfComPayload::Activate(a) => Some(a.attributes()),
             MfComPayload::MediaBuffer(_)
+            | MfComPayload::DxgiSurfaceBuffer(_)
+            | MfComPayload::DxgiBuffer(_)
+            | MfComPayload::Buffer2D(_)
+            | MfComPayload::DxgiDeviceManager(_)
             | MfComPayload::ByteStream(_)
             | MfComPayload::SourceReader(_)
             | MfComPayload::Transform(_)
@@ -4619,11 +5149,34 @@ impl MfComObject {
         &self.payload
     }
 
-    /// Borrows the underlying [`MfMediaBufferState`] for `IMFMediaBuffer`.
+    /// Borrows the underlying [`MfMediaBufferState`] for `IMFMediaBuffer` or DXGI surface buffer.
     #[must_use]
     pub fn as_media_buffer(&self) -> Option<&Arc<MfMediaBufferState>> {
         match &self.payload {
             MfComPayload::MediaBuffer(b) => Some(b),
+            MfComPayload::DxgiSurfaceBuffer(b)
+            | MfComPayload::DxgiBuffer(b)
+            | MfComPayload::Buffer2D(b) => Some(b.backing()),
+            _ => None,
+        }
+    }
+
+    /// Borrows the underlying [`MfDxgiBufferState`] for `IMFDXGIBuffer` / `IMF2DBuffer`.
+    #[must_use]
+    pub fn as_dxgi_buffer(&self) -> Option<&Arc<MfDxgiBufferState>> {
+        match &self.payload {
+            MfComPayload::DxgiSurfaceBuffer(b)
+            | MfComPayload::DxgiBuffer(b)
+            | MfComPayload::Buffer2D(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Borrows the underlying [`MfDxgiDeviceManagerState`] for `IMFDXGIDeviceManager`.
+    #[must_use]
+    pub fn as_dxgi_device_manager(&self) -> Option<&Arc<MfDxgiDeviceManagerState>> {
+        match &self.payload {
+            MfComPayload::DxgiDeviceManager(m) => Some(m),
             _ => None,
         }
     }
@@ -4667,7 +5220,12 @@ fn vtable_for_payload(payload: &MfComPayload) -> *const *const c_void {
     match payload {
         MfComPayload::Attributes(_) => VTBL_IMF_ATTRIBUTES.0.as_ptr(),
         MfComPayload::MediaType(_) => VTBL_IMF_MEDIA_TYPE.0.as_ptr(),
-        MfComPayload::MediaBuffer(_) => VTBL_IMF_MEDIA_BUFFER.0.as_ptr(),
+        MfComPayload::MediaBuffer(_) | MfComPayload::DxgiSurfaceBuffer(_) => {
+            VTBL_IMF_MEDIA_BUFFER.0.as_ptr()
+        }
+        MfComPayload::DxgiBuffer(_) => VTBL_IMF_DXGI_BUFFER.0.as_ptr(),
+        MfComPayload::Buffer2D(_) => VTBL_IMF_2D_BUFFER.0.as_ptr(),
+        MfComPayload::DxgiDeviceManager(_) => VTBL_IMF_DXGI_DEVICE_MANAGER.0.as_ptr(),
         MfComPayload::Sample(_) => VTBL_IMF_SAMPLE.0.as_ptr(),
         MfComPayload::ByteStream(_) => VTBL_IMF_BYTE_STREAM.0.as_ptr(),
         MfComPayload::SourceReader(_) => VTBL_IMF_SOURCE_READER.0.as_ptr(),
@@ -4716,6 +5274,12 @@ fn supports_mf_iid(payload: &MfComPayload, iid: &Guid) -> bool {
         MfComPayload::Attributes(_) => *iid == IID_IMF_ATTRIBUTES,
         MfComPayload::MediaType(_) => *iid == IID_IMF_ATTRIBUTES || *iid == IID_IMF_MEDIA_TYPE,
         MfComPayload::MediaBuffer(_) => *iid == IID_IMF_MEDIA_BUFFER,
+        MfComPayload::DxgiSurfaceBuffer(_)
+        | MfComPayload::DxgiBuffer(_)
+        | MfComPayload::Buffer2D(_) => {
+            *iid == IID_IMF_MEDIA_BUFFER || *iid == IID_IMF_DXGI_BUFFER || *iid == IID_IMF_2D_BUFFER
+        }
+        MfComPayload::DxgiDeviceManager(_) => *iid == IID_IMF_DXGI_DEVICE_MANAGER,
         MfComPayload::Sample(_) => *iid == IID_IMF_ATTRIBUTES || *iid == IID_IMF_SAMPLE,
         MfComPayload::ByteStream(_) => *iid == IID_IMF_BYTE_STREAM,
         MfComPayload::SourceReader(_) => *iid == IID_IMF_SOURCE_READER,
@@ -4740,6 +5304,27 @@ unsafe fn mf_qi_impl(this: *mut MfComObject, riid: *const Guid, ppv: *mut *mut c
     let Ok(iid) = (unsafe { read_guid_arg(riid) }) else {
         return E_INVALIDARG;
     };
+    if let Some(dxgi_buf) = obj.as_dxgi_buffer() {
+        let target_payload = if iid == IID_IMF_DXGI_BUFFER
+            && !matches!(obj.payload, MfComPayload::DxgiBuffer(_))
+        {
+            Some(MfComPayload::DxgiBuffer(Arc::clone(dxgi_buf)))
+        } else if iid == IID_IMF_2D_BUFFER && !matches!(obj.payload, MfComPayload::Buffer2D(_)) {
+            Some(MfComPayload::Buffer2D(Arc::clone(dxgi_buf)))
+        } else if iid == IID_IMF_MEDIA_BUFFER
+            && !matches!(obj.payload, MfComPayload::DxgiSurfaceBuffer(_))
+        {
+            Some(MfComPayload::DxgiSurfaceBuffer(Arc::clone(dxgi_buf)))
+        } else {
+            None
+        };
+        if let Some(payload) = target_payload {
+            let view = alloc_mf_com(payload, obj.tracker.clone());
+            // SAFETY: `ppv` was validated writable by `init_out_ptr`.
+            unsafe { ptr::write_unaligned(ppv, view.cast()) };
+            return S_OK;
+        }
+    }
     if supports_mf_iid(&obj.payload, &iid) {
         obj.ref_count.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `ppv` was validated writable by `init_out_ptr`.
@@ -6640,6 +7225,13 @@ unsafe fn mf_sr_read_sample_impl(
 
     let cursor = guard.streams[stream_idx].cursor;
     let is_drain = (dw_control_flags & MF_SOURCE_READER_CONTROLF_DRAIN) != 0;
+    let h264_has_pending = guard.streams[stream_idx]
+        .h264_fmt
+        .is_some_and(|f| f != crate::mfplat_h264::H264OutputFormat::NativeH264)
+        && guard.streams[stream_idx]
+            .h264_decoder
+            .as_ref()
+            .is_some_and(H264StreamState::has_pending_output);
     let hevc_has_pending = guard.streams[stream_idx]
         .hevc
         .as_deref()
@@ -6652,7 +7244,7 @@ unsafe fn mf_sr_read_sample_impl(
         .vp9
         .as_deref()
         .is_some_and(Vp9StreamState::has_pending_output);
-    let is_eos = if hevc_has_pending || av1_has_pending || vp9_has_pending {
+    let is_eos = if h264_has_pending || hevc_has_pending || av1_has_pending || vp9_has_pending {
         false
     } else {
         is_drain || sr.next_sample_timestamp(stream_idx, cursor).is_none()
@@ -6972,6 +7564,106 @@ unsafe fn mf_sr_read_sample_impl(
                     }
                     return S_OK;
                 }
+            } else if let Some((h264_fmt, h264_cfg)) = match stream {
+                crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. }
+                    if *subtype == MF_VIDEO_FORMAT_H264 =>
+                {
+                    guard.streams[stream_idx]
+                        .h264_fmt
+                        .filter(|f| *f != crate::mfplat_h264::H264OutputFormat::NativeH264)
+                        .map(|f| (f, guard.streams[stream_idx].h264_config.clone()))
+                }
+                _ => None,
+            } {
+                let avcc = match h264_cfg {
+                    Some(Ok(cfg)) => cfg,
+                    Some(Err(hr)) => return hr,
+                    None => return MF_E_TOPO_CODEC_NOT_FOUND,
+                };
+                let samples = stream.samples();
+                let mut cur = cursor;
+                let popped = {
+                    let h264_slot = &mut guard.streams[stream_idx].h264_decoder;
+                    loop {
+                        if let Some(st) = h264_slot.as_mut() {
+                            if let Some(ready) = st.pending.pop_front() {
+                                break Some(ready);
+                            }
+                        }
+                        if cur < samples.len() && !is_drain {
+                            let s = samples[cur];
+                            let pts_100ns =
+                                stream.sample_pts_100ns(cur).unwrap_or(s.timestamp_100ns);
+                            if h264_slot.is_none() {
+                                let dec =
+                                    match crate::mfplat_h264::H264Decoder::new_from_avcc(&avcc) {
+                                        Ok(d) => d,
+                                        Err(hr) => return hr,
+                                    };
+                                *h264_slot = Some(H264StreamState::new(dec));
+                            }
+                            let st = h264_slot.as_mut().expect("initialized above");
+                            st.pts_pool
+                                .push((pts_100ns, s.duration_100ns, s.is_keyframe));
+                            let frame = match st.decoder.decode_avcc_au(
+                                &mp4.data[s.offset..s.offset + s.size],
+                                avcc.nal_length_size,
+                            ) {
+                                Ok(f) => f,
+                                Err(hr) => return hr,
+                            };
+                            cur += 1;
+                            if let Some(frame) = frame {
+                                if let Err(hr) = st.push_decoded_frame(
+                                    frame,
+                                    h264_fmt,
+                                    pts_100ns,
+                                    s.duration_100ns,
+                                ) {
+                                    return hr;
+                                }
+                            }
+                        } else if let Some(st) = h264_slot.as_mut() {
+                            if !st.flushed {
+                                st.flushed = true;
+                                for frame in st.decoder.drain_output() {
+                                    if let Err(hr) = st.push_decoded_frame(frame, h264_fmt, 0, 0) {
+                                        return hr;
+                                    }
+                                }
+                            } else {
+                                break None;
+                            }
+                        } else {
+                            break None;
+                        }
+                    }
+                };
+                if let Some((bytes, ts, dur, is_key)) = popped {
+                    (std::borrow::Cow::Owned(bytes), ts, dur, Some(is_key), cur)
+                } else {
+                    guard.streams[stream_idx].cursor = cur;
+                    drop(guard);
+                    if !pdw_actual_stream_index.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32) };
+                    }
+                    if !pdw_stream_flags.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe {
+                            ptr::write_unaligned(pdw_stream_flags, MF_SOURCE_READERF_ENDOFSTREAM)
+                        };
+                    }
+                    if !pll_timestamp.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                    }
+                    if !pp_sample.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pp_sample, ptr::null_mut()) };
+                    }
+                    return S_OK;
+                }
             } else {
                 let smp = stream.samples()[cursor];
                 let out_fmt = guard.streams[stream_idx].aac_fmt;
@@ -7017,44 +7709,23 @@ unsafe fn mf_sr_read_sample_impl(
                     }
                 } else if let (
                     crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. },
-                    Some(h264_fmt),
+                    Some(_h264_fmt),
                 ) = (stream, guard.streams[stream_idx].h264_fmt)
                 {
-                    if *subtype == MF_VIDEO_FORMAT_H264
-                        && h264_fmt != crate::mfplat_h264::H264OutputFormat::NativeH264
-                    {
-                        let avcc = match &guard.streams[stream_idx].h264_config {
-                            Some(Ok(cfg)) => cfg.clone(),
-                            Some(Err(hr)) => return *hr,
-                            None => return MF_E_TOPO_CODEC_NOT_FOUND,
-                        };
-                        let decoded_bytes = match crate::mfplat_h264::decode_mp4_h264_sample(
-                            &mp4.data[smp.offset..smp.offset + smp.size],
-                            &avcc,
-                            h264_fmt,
-                            &mut guard.streams[stream_idx].h264_decoder,
-                        ) {
-                            Ok(b) => b,
-                            Err(hr) => return hr,
-                        };
-                        (
-                            std::borrow::Cow::Owned(decoded_bytes),
-                            smp.timestamp_100ns,
-                            smp.duration_100ns,
-                            Some(smp.is_keyframe),
-                            cursor + 1,
-                        )
+                    let ts = if *subtype == MF_VIDEO_FORMAT_H264 {
+                        stream
+                            .sample_pts_100ns(cursor)
+                            .unwrap_or(smp.timestamp_100ns)
                     } else {
-                        (
-                            std::borrow::Cow::Borrowed(
-                                &mp4.data[smp.offset..smp.offset + smp.size],
-                            ),
-                            smp.timestamp_100ns,
-                            smp.duration_100ns,
-                            Some(smp.is_keyframe),
-                            cursor + 1,
-                        )
-                    }
+                        smp.timestamp_100ns
+                    };
+                    (
+                        std::borrow::Cow::Borrowed(&mp4.data[smp.offset..smp.offset + smp.size]),
+                        ts,
+                        smp.duration_100ns,
+                        Some(smp.is_keyframe),
+                        cursor + 1,
+                    )
                 } else if let crate::mfplat_demux::DemuxStreamInfo::Video { subtype, .. } = stream {
                     let ts = if *subtype == MF_VIDEO_FORMAT_HEVC {
                         stream
@@ -7602,23 +8273,94 @@ unsafe fn mf_sr_read_sample_impl(
             let out_fmt = guard.streams[stream_idx]
                 .h264_fmt
                 .unwrap_or(crate::mfplat_h264::H264OutputFormat::NativeH264);
-            let au_meta = h264.access_units[cursor];
-            let frame_bytes = match crate::mfplat_h264::decode_annex_b_h264_frame(
-                h264,
-                cursor,
-                out_fmt,
-                &mut guard.streams[stream_idx].h264_decoder,
-            ) {
-                Ok(b) => b,
-                Err(hr) => return hr,
-            };
-            (
-                std::borrow::Cow::Owned(frame_bytes),
-                au_meta.timestamp_100ns,
-                au_meta.duration_100ns,
-                Some(au_meta.is_keyframe),
-                cursor + 1,
-            )
+            if out_fmt == crate::mfplat_h264::H264OutputFormat::NativeH264 {
+                let au_meta = h264.access_units[cursor];
+                let slice = &h264.data[au_meta.offset..au_meta.offset + au_meta.size];
+                (
+                    std::borrow::Cow::Borrowed(slice),
+                    au_meta.timestamp_100ns,
+                    au_meta.duration_100ns,
+                    Some(au_meta.is_keyframe),
+                    cursor + 1,
+                )
+            } else {
+                let mut cur = cursor;
+                let popped = {
+                    let h264_slot = &mut guard.streams[stream_idx].h264_decoder;
+                    loop {
+                        if let Some(st) = h264_slot.as_mut() {
+                            if let Some(ready) = st.pending.pop_front() {
+                                break Some(ready);
+                            }
+                        }
+                        if cur < h264.access_units.len() && !is_drain {
+                            let au_meta = h264.access_units[cur];
+                            let slice = &h264.data[au_meta.offset..au_meta.offset + au_meta.size];
+                            let st = h264_slot.get_or_insert_with(|| {
+                                H264StreamState::new(crate::mfplat_h264::H264Decoder::new())
+                            });
+                            st.pts_pool.push((
+                                au_meta.timestamp_100ns,
+                                au_meta.duration_100ns,
+                                au_meta.is_keyframe,
+                            ));
+                            let frame = match st.decoder.decode_annex_b_au(slice) {
+                                Ok(f) => f,
+                                Err(hr) => return hr,
+                            };
+                            cur += 1;
+                            if let Some(frame) = frame {
+                                if let Err(hr) = st.push_decoded_frame(
+                                    frame,
+                                    out_fmt,
+                                    au_meta.timestamp_100ns,
+                                    au_meta.duration_100ns,
+                                ) {
+                                    return hr;
+                                }
+                            }
+                        } else if let Some(st) = h264_slot.as_mut() {
+                            if !st.flushed {
+                                st.flushed = true;
+                                for frame in st.decoder.drain_output() {
+                                    if let Err(hr) = st.push_decoded_frame(frame, out_fmt, 0, 0) {
+                                        return hr;
+                                    }
+                                }
+                            } else {
+                                break None;
+                            }
+                        } else {
+                            break None;
+                        }
+                    }
+                };
+                if let Some((bytes, ts, dur, is_key)) = popped {
+                    (std::borrow::Cow::Owned(bytes), ts, dur, Some(is_key), cur)
+                } else {
+                    guard.streams[stream_idx].cursor = cur;
+                    drop(guard);
+                    if !pdw_actual_stream_index.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32) };
+                    }
+                    if !pdw_stream_flags.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe {
+                            ptr::write_unaligned(pdw_stream_flags, MF_SOURCE_READERF_ENDOFSTREAM)
+                        };
+                    }
+                    if !pll_timestamp.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                    }
+                    if !pp_sample.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pp_sample, ptr::null_mut()) };
+                    }
+                    return S_OK;
+                }
+            }
         }
     };
 
@@ -7631,10 +8373,95 @@ unsafe fn mf_sr_read_sample_impl(
         if write_hr != S_OK {
             return write_hr;
         }
-        let buf_obj = alloc_mf_com(
-            MfComPayload::MediaBuffer(Arc::new(buf_state)),
-            sr.tracker.clone(),
-        );
+        let buf_obj = if let Some(mgr) = sr.d3d_manager.as_ref() {
+            let st = &guard.streams[stream_idx];
+            let video_layout: Option<(u32, u32, i32)> = match &sr.source {
+                ParsedMediaSource::Y4m(y4m) => Some((y4m.width, y4m.height, y4m.width as i32)),
+                ParsedMediaSource::Mp4(mp4) => {
+                    let s = &mp4.streams[stream_idx];
+                    if s.is_video() {
+                        let (w, h) = match s {
+                            crate::mfplat_demux::DemuxStreamInfo::Video {
+                                width, height, ..
+                            } => (*width, *height),
+                            _ => (0, 0),
+                        };
+                        let fmt = st
+                            .h264_fmt
+                            .or_else(|| st.hevc.as_deref().and_then(|x| x.decoded_fmt))
+                            .or_else(|| st.av1.as_deref().and_then(|x| x.decoded_fmt))
+                            .or_else(|| st.vp9.as_deref().and_then(|x| x.decoded_fmt));
+                        let pitch = fmt
+                            .map_or(slice.len() as i32, |f| f.default_stride(w) as i32)
+                            .max(1);
+                        Some((w, h, pitch))
+                    } else {
+                        None
+                    }
+                }
+                ParsedMediaSource::Ebml(ebml) => {
+                    let s = &ebml.streams[stream_idx];
+                    if s.is_video() {
+                        let (w, h) = match s {
+                            crate::mfplat_ebml::EbmlStreamInfo::Video { width, height, .. } => {
+                                (*width, *height)
+                            }
+                            _ => (0, 0),
+                        };
+                        let fmt = st
+                            .h264_fmt
+                            .or_else(|| st.hevc.as_deref().and_then(|x| x.decoded_fmt))
+                            .or_else(|| st.av1.as_deref().and_then(|x| x.decoded_fmt))
+                            .or_else(|| st.vp9.as_deref().and_then(|x| x.decoded_fmt));
+                        let pitch = fmt
+                            .map_or(slice.len() as i32, |f| f.default_stride(w) as i32)
+                            .max(1);
+                        Some((w, h, pitch))
+                    } else {
+                        None
+                    }
+                }
+                ParsedMediaSource::Avi(avi) => match &avi.streams[stream_idx] {
+                    crate::mfplat_avi::AviStreamInfo::Video { width, height, .. } => {
+                        Some((*width, *height, slice.len().max(1) as i32))
+                    }
+                    _ => None,
+                },
+                ParsedMediaSource::AnnexBH264(h264) => {
+                    let pitch = st
+                        .h264_fmt
+                        .map_or(slice.len() as i32, |f| f.default_stride(h264.width) as i32)
+                        .max(1);
+                    Some((h264.width, h264.height, pitch))
+                }
+                _ => None,
+            };
+            if let Some((w, h, pitch)) = video_layout {
+                let dxgi_buf = Arc::new(MfDxgiBufferState::new(
+                    mgr.current_device(),
+                    0,
+                    false,
+                    w,
+                    h,
+                    pitch,
+                    Arc::new(buf_state),
+                ));
+                alloc_mf_com(
+                    MfComPayload::DxgiSurfaceBuffer(dxgi_buf),
+                    sr.tracker.clone(),
+                )
+            } else {
+                alloc_mf_com(
+                    MfComPayload::MediaBuffer(Arc::new(buf_state)),
+                    sr.tracker.clone(),
+                )
+            }
+        } else {
+            alloc_mf_com(
+                MfComPayload::MediaBuffer(Arc::new(buf_state)),
+                sr.tracker.clone(),
+            )
+        };
         let Ok(buf_ref) = ComUnknownRef::from_owned(buf_obj.cast()) else {
             return E_FAIL;
         };
@@ -7985,6 +8812,416 @@ static VTBL_IMF_SOURCE_READER: MfVTable<13> = MfVTable([
     mf_sr_get_pres_attr as *const () as *const c_void,
 ]);
 
+// ---- `IMFDXGIDeviceManager`, `IMFDXGIBuffer`, `IMF2DBuffer` COM Methods ----
+
+unsafe fn dxgi_mgr_of<'a>(
+    this: *mut MfComObject,
+) -> Result<&'a Arc<MfDxgiDeviceManagerState>, i32> {
+    let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
+        return Err(E_INVALIDARG);
+    };
+    obj.as_dxgi_device_manager().ok_or(E_NOINTERFACE)
+}
+
+unsafe fn dxgi_buf_of<'a>(this: *mut MfComObject) -> Result<&'a Arc<MfDxgiBufferState>, i32> {
+    let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
+        return Err(E_INVALIDARG);
+    };
+    obj.as_dxgi_buffer().ok_or(E_NOINTERFACE)
+}
+
+unsafe fn mf_dxgimgr_close_handle_impl(this: *mut MfComObject, h_device: *mut c_void) -> i32 {
+    let Ok(mgr) = (unsafe { dxgi_mgr_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    mgr.close_device_handle(h_device as usize)
+}
+
+unsafe fn mf_dxgimgr_get_video_service_impl(
+    this: *mut MfComObject,
+    h_device: *mut c_void,
+    riid: *const Guid,
+    pp_service: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_service) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(mgr) = (unsafe { dxgi_mgr_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if !is_valid_guest_ptr(riid) {
+        return E_INVALIDARG;
+    }
+    mgr.get_video_service(h_device as usize, riid, pp_service)
+}
+
+unsafe fn mf_dxgimgr_lock_device_impl(
+    this: *mut MfComObject,
+    h_device: *mut c_void,
+    riid: *const Guid,
+    pp_unk_device: *mut *mut c_void,
+    f_block: i32,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_unk_device) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(mgr) = (unsafe { dxgi_mgr_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if !is_valid_guest_ptr(riid) {
+        return E_INVALIDARG;
+    }
+    mgr.lock_device(h_device as usize, riid, pp_unk_device, f_block != 0)
+}
+
+unsafe fn mf_dxgimgr_open_handle_impl(this: *mut MfComObject, ph_device: *mut *mut c_void) -> i32 {
+    if unsafe { init_out_ptr(ph_device) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(mgr) = (unsafe { dxgi_mgr_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    match mgr.open_device_handle() {
+        Ok(h) => {
+            // SAFETY: `ph_device` was validated writable above.
+            unsafe { ptr::write_unaligned(ph_device, h as *mut c_void) };
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+unsafe fn mf_dxgimgr_reset_device_impl(
+    this: *mut MfComObject,
+    p_unk_device: *mut c_void,
+    reset_token: u32,
+) -> i32 {
+    let Ok(mgr) = (unsafe { dxgi_mgr_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let dev = if p_unk_device.is_null() {
+        None
+    } else {
+        match unsafe { ComUnknownRef::from_borrowed(p_unk_device) } {
+            Ok(r) => Some(r),
+            Err(hr) => return hr,
+        }
+    };
+    mgr.reset_device(dev, reset_token)
+}
+
+unsafe fn mf_dxgimgr_test_device_impl(this: *mut MfComObject, h_device: *mut c_void) -> i32 {
+    let Ok(mgr) = (unsafe { dxgi_mgr_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    mgr.test_device(h_device as usize)
+}
+
+unsafe fn mf_dxgimgr_unlock_device_impl(
+    this: *mut MfComObject,
+    h_device: *mut c_void,
+    _f_save_state: i32,
+) -> i32 {
+    let Ok(mgr) = (unsafe { dxgi_mgr_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    mgr.unlock_device(h_device as usize)
+}
+
+unsafe fn mf_dxgibuf_get_resource_impl(
+    this: *mut MfComObject,
+    riid: *const Guid,
+    ppv_object: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(ppv_object) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if !is_valid_guest_ptr(riid) {
+        return E_INVALIDARG;
+    }
+    let Some(res) = buf.resource.as_ref() else {
+        return E_NOINTERFACE;
+    };
+    res.query_interface(riid, ppv_object)
+}
+
+unsafe fn mf_dxgibuf_get_subresource_index_impl(
+    this: *mut MfComObject,
+    pu_subresource: *mut u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pu_subresource) {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: `pu_subresource` was validated writable above.
+    unsafe { ptr::write_unaligned(pu_subresource, buf.subresource_index) };
+    S_OK
+}
+
+unsafe fn mf_dxgibuf_get_unknown_impl(
+    this: *mut MfComObject,
+    guid: *const Guid,
+    riid: *const Guid,
+    ppv_object: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(ppv_object) }.is_err() {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let Ok(key) = (unsafe { read_guid_arg(guid) }) else {
+        return E_INVALIDARG;
+    };
+    if !is_valid_guest_ptr(riid) {
+        return E_INVALIDARG;
+    }
+    let unk = buf
+        .unknowns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&GuidKey::from(key))
+        .cloned();
+    let Some(unk) = unk else {
+        return MF_E_NOT_FOUND;
+    };
+    unk.query_interface(riid, ppv_object)
+}
+
+unsafe fn mf_dxgibuf_set_unknown_impl(
+    this: *mut MfComObject,
+    guid: *const Guid,
+    p_unk_data: *mut c_void,
+) -> i32 {
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let Ok(key) = (unsafe { read_guid_arg(guid) }) else {
+        return E_INVALIDARG;
+    };
+    let key = GuidKey::from(key);
+    let mut guard = buf
+        .unknowns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if p_unk_data.is_null() {
+        guard.remove(&key);
+        return S_OK;
+    }
+    let unk = match unsafe { ComUnknownRef::from_borrowed(p_unk_data) } {
+        Ok(u) => u,
+        Err(hr) => return hr,
+    };
+    guard.insert(key, unk);
+    S_OK
+}
+
+unsafe fn mf_buf2d_lock2d_impl(
+    this: *mut MfComObject,
+    ppb_scanline0: *mut *mut u8,
+    pl_pitch: *mut i32,
+) -> i32 {
+    if unsafe { init_out_ptr(ppb_scanline0) }.is_err() {
+        return E_POINTER;
+    }
+    if !is_valid_guest_mut_ptr(pl_pitch) {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    if let Err(hr) = buf.backing.lock() {
+        return hr;
+    }
+    let (scan0, pitch) = buf.scanline0_and_pitch();
+    // SAFETY: Both output pointers were validated writable above.
+    unsafe {
+        ptr::write_unaligned(ppb_scanline0, scan0);
+        ptr::write_unaligned(pl_pitch, pitch);
+    }
+    S_OK
+}
+
+unsafe fn mf_buf2d_unlock2d_impl(this: *mut MfComObject) -> i32 {
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    buf.backing.unlock()
+}
+
+unsafe fn mf_buf2d_get_scanline0_and_pitch_impl(
+    this: *mut MfComObject,
+    pb_scanline0: *mut *mut u8,
+    pl_pitch: *mut i32,
+) -> i32 {
+    if unsafe { init_out_ptr(pb_scanline0) }.is_err() {
+        return E_POINTER;
+    }
+    if !is_valid_guest_mut_ptr(pl_pitch) {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let (scan0, pitch) = buf.scanline0_and_pitch();
+    // SAFETY: Both output pointers were validated writable above.
+    unsafe {
+        ptr::write_unaligned(pb_scanline0, scan0);
+        ptr::write_unaligned(pl_pitch, pitch);
+    }
+    S_OK
+}
+
+unsafe fn mf_buf2d_is_contiguous_impl(this: *mut MfComObject, pf_is_contiguous: *mut i32) -> i32 {
+    if !is_valid_guest_mut_ptr(pf_is_contiguous) {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: Output pointer was validated writable above.
+    unsafe { ptr::write_unaligned(pf_is_contiguous, i32::from(buf.is_contiguous())) };
+    S_OK
+}
+
+unsafe fn mf_buf2d_get_contiguous_length_impl(this: *mut MfComObject, pcb_length: *mut u32) -> i32 {
+    if !is_valid_guest_mut_ptr(pcb_length) {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: Output pointer was validated writable above.
+    unsafe { ptr::write_unaligned(pcb_length, buf.backing.current_length() as u32) };
+    S_OK
+}
+
+unsafe fn mf_buf2d_contiguous_copy_to_impl(
+    this: *mut MfComObject,
+    pb_dest: *mut u8,
+    cb_dest: u32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pb_dest) {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let bytes = buf.backing.read_bytes();
+    if bytes.len() > cb_dest as usize {
+        return MF_E_BUFFERTOOSMALL;
+    }
+    if !bytes.is_empty() {
+        // SAFETY: `pb_dest` is non-null and `cb_dest >= bytes.len()`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), pb_dest, bytes.len()) };
+    }
+    S_OK
+}
+
+unsafe fn mf_buf2d_contiguous_copy_from_impl(
+    this: *mut MfComObject,
+    pb_src: *const u8,
+    cb_src: u32,
+) -> i32 {
+    if !is_valid_guest_ptr(pb_src) {
+        return E_POINTER;
+    }
+    let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
+        return E_INVALIDARG;
+    };
+    let len = cb_src as usize;
+    if len > buf.backing.max_length() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `pb_src` is valid for `len` bytes per caller contract.
+    let src = unsafe { std::slice::from_raw_parts(pb_src, len) };
+    buf.backing.write_bytes(src)
+}
+
+mf_com_fn!(mf_dxgimgr_close_handle(this: *mut MfComObject, h: *mut c_void) -> i32 => mf_dxgimgr_close_handle_impl);
+mf_com_fn!(mf_dxgimgr_get_video_service(this: *mut MfComObject, h: *mut c_void, r: *const Guid, p: *mut *mut c_void) -> i32 => mf_dxgimgr_get_video_service_impl);
+mf_com_fn!(mf_dxgimgr_lock_device(this: *mut MfComObject, h: *mut c_void, r: *const Guid, p: *mut *mut c_void, b: i32) -> i32 => mf_dxgimgr_lock_device_impl);
+mf_com_fn!(mf_dxgimgr_open_handle(this: *mut MfComObject, p: *mut *mut c_void) -> i32 => mf_dxgimgr_open_handle_impl);
+mf_com_fn!(mf_dxgimgr_reset_device(this: *mut MfComObject, d: *mut c_void, t: u32) -> i32 => mf_dxgimgr_reset_device_impl);
+mf_com_fn!(mf_dxgimgr_test_device(this: *mut MfComObject, h: *mut c_void) -> i32 => mf_dxgimgr_test_device_impl);
+mf_com_fn!(mf_dxgimgr_unlock_device(this: *mut MfComObject, h: *mut c_void, s: i32) -> i32 => mf_dxgimgr_unlock_device_impl);
+
+mf_com_fn!(mf_dxgibuf_get_resource(this: *mut MfComObject, r: *const Guid, p: *mut *mut c_void) -> i32 => mf_dxgibuf_get_resource_impl);
+mf_com_fn!(mf_dxgibuf_get_subresource_index(this: *mut MfComObject, p: *mut u32) -> i32 => mf_dxgibuf_get_subresource_index_impl);
+mf_com_fn!(mf_dxgibuf_get_unknown(this: *mut MfComObject, g: *const Guid, r: *const Guid, p: *mut *mut c_void) -> i32 => mf_dxgibuf_get_unknown_impl);
+mf_com_fn!(mf_dxgibuf_set_unknown(this: *mut MfComObject, g: *const Guid, u: *mut c_void) -> i32 => mf_dxgibuf_set_unknown_impl);
+
+mf_com_fn!(mf_buf2d_lock2d(this: *mut MfComObject, p: *mut *mut u8, l: *mut i32) -> i32 => mf_buf2d_lock2d_impl);
+mf_com_fn!(mf_buf2d_unlock2d(this: *mut MfComObject) -> i32 => mf_buf2d_unlock2d_impl);
+mf_com_fn!(mf_buf2d_get_scanline0_and_pitch(this: *mut MfComObject, p: *mut *mut u8, l: *mut i32) -> i32 => mf_buf2d_get_scanline0_and_pitch_impl);
+mf_com_fn!(mf_buf2d_is_contiguous(this: *mut MfComObject, p: *mut i32) -> i32 => mf_buf2d_is_contiguous_impl);
+mf_com_fn!(mf_buf2d_get_contiguous_length(this: *mut MfComObject, p: *mut u32) -> i32 => mf_buf2d_get_contiguous_length_impl);
+mf_com_fn!(mf_buf2d_contiguous_copy_to(this: *mut MfComObject, p: *mut u8, c: u32) -> i32 => mf_buf2d_contiguous_copy_to_impl);
+mf_com_fn!(mf_buf2d_contiguous_copy_from(this: *mut MfComObject, p: *const u8, c: u32) -> i32 => mf_buf2d_contiguous_copy_from_impl);
+
+static VTBL_IMF_DXGI_DEVICE_MANAGER: MfVTable<10> = MfVTable([
+    mf_qi as *const () as *const c_void,
+    mf_ar as *const () as *const c_void,
+    mf_rl as *const () as *const c_void,
+    mf_dxgimgr_close_handle as *const () as *const c_void,
+    mf_dxgimgr_get_video_service as *const () as *const c_void,
+    mf_dxgimgr_lock_device as *const () as *const c_void,
+    mf_dxgimgr_open_handle as *const () as *const c_void,
+    mf_dxgimgr_reset_device as *const () as *const c_void,
+    mf_dxgimgr_test_device as *const () as *const c_void,
+    mf_dxgimgr_unlock_device as *const () as *const c_void,
+]);
+
+static VTBL_IMF_DXGI_BUFFER: MfVTable<7> = MfVTable([
+    mf_qi as *const () as *const c_void,
+    mf_ar as *const () as *const c_void,
+    mf_rl as *const () as *const c_void,
+    mf_dxgibuf_get_resource as *const () as *const c_void,
+    mf_dxgibuf_get_subresource_index as *const () as *const c_void,
+    mf_dxgibuf_get_unknown as *const () as *const c_void,
+    mf_dxgibuf_set_unknown as *const () as *const c_void,
+]);
+
+static VTBL_IMF_2D_BUFFER: MfVTable<10> = MfVTable([
+    mf_qi as *const () as *const c_void,
+    mf_ar as *const () as *const c_void,
+    mf_rl as *const () as *const c_void,
+    mf_buf2d_lock2d as *const () as *const c_void,
+    mf_buf2d_unlock2d as *const () as *const c_void,
+    mf_buf2d_get_scanline0_and_pitch as *const () as *const c_void,
+    mf_buf2d_is_contiguous as *const () as *const c_void,
+    mf_buf2d_get_contiguous_length as *const () as *const c_void,
+    mf_buf2d_contiguous_copy_to as *const () as *const c_void,
+    mf_buf2d_contiguous_copy_from as *const () as *const c_void,
+]);
+
+unsafe fn extract_d3d_manager(
+    p_attributes: *mut MfComObject,
+) -> Option<Arc<MfDxgiDeviceManagerState>> {
+    let obj = unsafe { valid_mf_obj(p_attributes) }?;
+    let store = obj.as_attributes_store()?;
+    let Some(MfAttrValue::Unknown(Some(unk))) =
+        store.get_value_cloned(MF_SOURCE_READER_D3D_MANAGER)
+    else {
+        return None;
+    };
+    let mut mgr_ptr: *mut c_void = ptr::null_mut();
+    if unk.query_interface(&IID_IMF_DXGI_DEVICE_MANAGER, &mut mgr_ptr) != S_OK || mgr_ptr.is_null()
+    {
+        return None;
+    }
+    let res =
+        unsafe { valid_mf_obj(mgr_ptr.cast()) }.and_then(|o| o.as_dxgi_device_manager().cloned());
+    // SAFETY: Balance the `QueryInterface` refcount acquired above.
+    unsafe { com_release_raw(mgr_ptr) };
+    res
+}
+
 // ---- Factory, Lifecycle & SourceReader Implementations ----
 
 mf_pub_abi_fn!(
@@ -8203,7 +9440,7 @@ pub unsafe fn create_source_reader_from_url_with_platform(
     platform: &MfPlatformState,
     vfs: Option<&VfsRouter>,
     pwsz_url: *const u16,
-    _p_attributes: *mut MfComObject,
+    p_attributes: *mut MfComObject,
     pp_source_reader: *mut *mut c_void,
 ) -> i32 {
     if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
@@ -8234,8 +9471,15 @@ pub unsafe fn create_source_reader_from_url_with_platform(
     let Ok(bytes) = std::fs::read(&host_path) else {
         return HRESULT_FILE_NOT_FOUND;
     };
+    let d3d_manager = unsafe { extract_d3d_manager(p_attributes) };
     // SAFETY: `pp_source_reader` was validated writable above.
-    unsafe { platform.create_source_reader_from_bytes(bytes, pp_source_reader.cast()) }
+    unsafe {
+        platform.create_source_reader_from_bytes_with_d3d_manager(
+            bytes,
+            d3d_manager,
+            pp_source_reader.cast(),
+        )
+    }
 }
 
 /// Reads from `p_byte_stream` via COM `IMFByteStream` and creates a real `IMFSourceReader`
@@ -8246,7 +9490,7 @@ pub unsafe fn create_source_reader_from_url_with_platform(
 pub unsafe fn create_source_reader_from_byte_stream_with_platform(
     platform: &MfPlatformState,
     p_byte_stream: *mut c_void,
-    _p_attributes: *mut MfComObject,
+    p_attributes: *mut MfComObject,
     pp_source_reader: *mut *mut c_void,
 ) -> i32 {
     if unsafe { init_out_ptr(pp_source_reader) }.is_err() {
@@ -8256,8 +9500,15 @@ pub unsafe fn create_source_reader_from_byte_stream_with_platform(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    let d3d_manager = unsafe { extract_d3d_manager(p_attributes) };
     // SAFETY: `pp_source_reader` was validated writable above.
-    unsafe { platform.create_source_reader_from_bytes(bytes, pp_source_reader.cast()) }
+    unsafe {
+        platform.create_source_reader_from_bytes_with_d3d_manager(
+            bytes,
+            d3d_manager,
+            pp_source_reader.cast(),
+        )
+    }
 }
 
 mf_pub_abi_fn!(
@@ -8308,6 +9559,79 @@ mf_pub_abi_fn!(
     }
 );
 
+mf_pub_abi_fn!(
+    /// Creates an `IMFDXGIDeviceManager` COM object (`mfplat.dll!MFCreateDXGIDeviceManager`).
+    ///
+    /// # Safety
+    /// `p_reset_token` and `pp_device_manager` must be writable pointers (`E_POINTER` if null).
+    #[allow(non_snake_case)]
+    MFCreateDXGIDeviceManager(
+        p_reset_token: *mut u32,
+        pp_device_manager: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: Forwards validated pointers into platform helper.
+        unsafe {
+            default_mf_platform()
+                .create_dxgi_device_manager(p_reset_token, pp_device_manager.cast())
+        }
+    }
+);
+
+mf_pub_abi_fn!(
+    /// Creates an `IMFMediaBuffer` implementing `IMFDXGIBuffer` and `IMF2DBuffer`
+    /// (`mfplat.dll!MFCreateDXGISurfaceBuffer`).
+    ///
+    /// # Safety
+    /// `riid` must be readable and `pp_buffer` must be writable (`E_POINTER` if null).
+    #[allow(non_snake_case)]
+    MFCreateDXGISurfaceBuffer(
+        riid: *const Guid,
+        p_unk_surface: *mut c_void,
+        u_subresource_index: u32,
+        f_bottom_up_when_linear: i32,
+        pp_buffer: *mut *mut c_void,
+    ) -> i32 {
+        if unsafe { init_out_ptr(pp_buffer) }.is_err() {
+            return E_POINTER;
+        }
+        if !is_valid_guest_ptr(riid) {
+            return E_INVALIDARG;
+        }
+        let resource = if p_unk_surface.is_null() {
+            None
+        } else {
+            let mut queried: *mut c_void = ptr::null_mut();
+            // SAFETY: Caller supplies a live COM pointer supporting `QueryInterface`.
+            let hr = unsafe { com_query_interface_raw(p_unk_surface, riid, &mut queried) };
+            if hr != S_OK || queried.is_null() {
+                return hr;
+            }
+            match ComUnknownRef::from_owned(queried) {
+                Ok(r) => Some(r),
+                Err(e) => return e,
+            }
+        };
+        let backing = match MfMediaBufferState::new(0, 16) {
+            Ok(b) => Arc::new(b),
+            Err(hr) => return hr,
+        };
+        let dxgi_buf = Arc::new(MfDxgiBufferState::new(
+            resource,
+            u_subresource_index,
+            f_bottom_up_when_linear != 0,
+            0,
+            0,
+            0,
+            backing,
+        ));
+        let tracker = default_mf_platform().tracker_arc();
+        let obj = alloc_mf_com(MfComPayload::DxgiSurfaceBuffer(dxgi_buf), Some(tracker));
+        // SAFETY: `pp_buffer` was validated writable above.
+        unsafe { ptr::write_unaligned(pp_buffer, obj.cast()) };
+        S_OK
+    }
+);
+
 /// Looks up exported `mfplat.dll` function addresses implemented by this module.
 #[must_use]
 pub fn lookup_mfplat_export(sym: &str) -> Option<u64> {
@@ -8321,6 +9645,8 @@ pub fn lookup_mfplat_export(sym: &str) -> Option<u64> {
         "MFCreateMemoryBuffer" => mf_create_memory_buffer as *const () as usize,
         "MFCreateAlignedMemoryBuffer" => mf_create_aligned_memory_buffer as *const () as usize,
         "MFCreateSample" => mf_create_sample as *const () as usize,
+        "MFCreateDXGIDeviceManager" => MFCreateDXGIDeviceManager as *const () as usize,
+        "MFCreateDXGISurfaceBuffer" => MFCreateDXGISurfaceBuffer as *const () as usize,
         "MFTEnumEx" => crate::mfplat_mft::MFTEnumEx as *const () as usize,
         "MFTEnum" => crate::mfplat_mft::MFTEnum as *const () as usize,
         "MFCreateFile" => crate::mfplat_mft::MFCreateFile as *const () as usize,
@@ -12609,6 +13935,268 @@ mod tests {
                 assert_eq!(flush(sr, MF_SOURCE_READER_ALL_STREAMS), S_OK);
                 rel_sr(sr);
             }
+        }
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn dxgi_device_manager_and_dxgi_buffer_source_reader_round_trip() {
+        assert!(lookup_mfplat_export("MFCreateDXGIDeviceManager").is_some());
+        assert!(lookup_mfplat_export("MFCreateDXGISurfaceBuffer").is_some());
+
+        let platform = MfPlatformState::new();
+        unsafe {
+            // Stand-in D3D device & extra metadata object (reusing tracked IMFAttributes COM objects).
+            let mut fake_dev: *mut MfComObject = ptr::null_mut();
+            let mut fake_dev2: *mut MfComObject = ptr::null_mut();
+            let mut meta_unk: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_attributes(&mut fake_dev, 0), S_OK);
+            assert_eq!(platform.create_attributes(&mut fake_dev2, 0), S_OK);
+            assert_eq!(platform.create_attributes(&mut meta_unk, 0), S_OK);
+
+            // 1. MFCreateDXGIDeviceManager -> ResetDevice -> Open/Test/Lock/Unlock/GetVideoService/Close.
+            let mut reset_token = 0u32;
+            let mut mgr: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                platform.create_dxgi_device_manager(&mut reset_token, &mut mgr),
+                S_OK
+            );
+            assert_ne!(reset_token, 0);
+
+            let m_vt = (*mgr).lp_vtbl;
+            let close_h: abi_fn!(fn(*mut MfComObject, *mut c_void) -> i32) =
+                std::mem::transmute(*m_vt.add(3));
+            let get_svc: abi_fn!(
+                fn(*mut MfComObject, *mut c_void, *const Guid, *mut *mut c_void) -> i32
+            ) = std::mem::transmute(*m_vt.add(4));
+            let lock_dev: abi_fn!(
+                fn(*mut MfComObject, *mut c_void, *const Guid, *mut *mut c_void, i32) -> i32
+            ) = std::mem::transmute(*m_vt.add(5));
+            let open_h: abi_fn!(fn(*mut MfComObject, *mut *mut c_void) -> i32) =
+                std::mem::transmute(*m_vt.add(6));
+            let reset_dev: abi_fn!(fn(*mut MfComObject, *mut c_void, u32) -> i32) =
+                std::mem::transmute(*m_vt.add(7));
+            let test_dev: abi_fn!(fn(*mut MfComObject, *mut c_void) -> i32) =
+                std::mem::transmute(*m_vt.add(8));
+            let unlock_dev: abi_fn!(fn(*mut MfComObject, *mut c_void, i32) -> i32) =
+                std::mem::transmute(*m_vt.add(9));
+
+            // Uninitialized handle open fails cleanly.
+            let mut h1: *mut c_void = ptr::null_mut();
+            assert_eq!(open_h(mgr, &mut h1), MF_E_DXGI_DEVICE_NOT_INITIALIZED);
+            // Wrong reset token rejected.
+            assert_eq!(
+                reset_dev(mgr, fake_dev.cast(), reset_token.wrapping_add(1)),
+                E_INVALIDARG
+            );
+            // Valid reset succeeds.
+            assert_eq!(reset_dev(mgr, fake_dev.cast(), reset_token), S_OK);
+            assert_eq!(open_h(mgr, &mut h1), S_OK);
+            let mut h2: *mut c_void = ptr::null_mut();
+            assert_eq!(open_h(mgr, &mut h2), S_OK);
+            assert_eq!(test_dev(mgr, h1), S_OK);
+
+            // Lock h1, verify non-blocking h2 contention returns MF_E_DXGI_VIDEO_DEVICE_LOCKED.
+            let mut locked_dev: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                lock_dev(mgr, h1, &IID_IMF_ATTRIBUTES, &mut locked_dev, 0),
+                S_OK
+            );
+            assert_eq!(locked_dev, fake_dev.cast());
+            let mut contended: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                lock_dev(mgr, h2, &IID_IMF_ATTRIBUTES, &mut contended, 0),
+                MF_E_DXGI_VIDEO_DEVICE_LOCKED
+            );
+            assert!(contended.is_null());
+            assert_eq!(unlock_dev(mgr, h1, 0), S_OK);
+            com_release_raw(locked_dev);
+
+            // GetVideoService queries bound device.
+            let mut svc: *mut c_void = ptr::null_mut();
+            assert_eq!(get_svc(mgr, h1, &IID_IMF_ATTRIBUTES, &mut svc), S_OK);
+            assert_eq!(svc, fake_dev.cast());
+            com_release_raw(svc);
+
+            // ResetDevice invalidates stale handle h1/h2.
+            assert_eq!(reset_dev(mgr, fake_dev2.cast(), reset_token), S_OK);
+            assert_eq!(test_dev(mgr, h1), MF_E_DXGI_NEW_VIDEO_DEVICE);
+            assert_eq!(close_h(mgr, h1), S_OK);
+            assert_eq!(close_h(mgr, h1), E_HANDLE);
+            assert_eq!(close_h(mgr, h2), S_OK);
+
+            // 2. MFCreateDXGISurfaceBuffer -> QI(IID_IMF_DXGI_BUFFER) & QI(IID_IMF_2D_BUFFER).
+            let mut surf_buf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                MFCreateDXGISurfaceBuffer(
+                    &IID_IMF_ATTRIBUTES,
+                    fake_dev2.cast(),
+                    7,
+                    0,
+                    &mut surf_buf
+                ),
+                S_OK
+            );
+            let mut dxgi_if: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                com_query_interface_raw(surf_buf, &IID_IMF_DXGI_BUFFER, &mut dxgi_if),
+                S_OK
+            );
+            let db_vt = (*(dxgi_if as *mut MfComObject)).lp_vtbl;
+            let get_res: abi_fn!(fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32) =
+                std::mem::transmute(*db_vt.add(3));
+            let get_sub: abi_fn!(fn(*mut c_void, *mut u32) -> i32) =
+                std::mem::transmute(*db_vt.add(4));
+            let get_unk: abi_fn!(
+                fn(*mut c_void, *const Guid, *const Guid, *mut *mut c_void) -> i32
+            ) = std::mem::transmute(*db_vt.add(5));
+            let set_unk: abi_fn!(fn(*mut c_void, *const Guid, *mut c_void) -> i32) =
+                std::mem::transmute(*db_vt.add(6));
+
+            let mut sub_idx = 0u32;
+            assert_eq!(get_sub(dxgi_if, &mut sub_idx), S_OK);
+            assert_eq!(sub_idx, 7);
+            let mut got_res: *mut c_void = ptr::null_mut();
+            assert_eq!(get_res(dxgi_if, &IID_IMF_ATTRIBUTES, &mut got_res), S_OK);
+            assert_eq!(got_res, fake_dev2.cast());
+            com_release_raw(got_res);
+
+            let custom_guid = Guid::new(0x1111_2222, 0x3333, 0x4444, [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(set_unk(dxgi_if, &custom_guid, meta_unk.cast()), S_OK);
+            let mut got_unk: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                get_unk(dxgi_if, &custom_guid, &IID_IMF_ATTRIBUTES, &mut got_unk),
+                S_OK
+            );
+            assert_eq!(got_unk, meta_unk.cast());
+            com_release_raw(got_unk);
+            assert_eq!(set_unk(dxgi_if, &custom_guid, ptr::null_mut()), S_OK);
+            assert_eq!(
+                get_unk(dxgi_if, &custom_guid, &IID_IMF_ATTRIBUTES, &mut got_unk),
+                MF_E_NOT_FOUND
+            );
+            com_release_raw(dxgi_if);
+            com_release_raw(surf_buf);
+
+            // 3. IMFSourceReader configured with MF_SOURCE_READER_D3D_MANAGER yields DXGI buffers.
+            let mut y4m = b"YUV4MPEG2 W4 H4 F30:1 Ip A1:1 C420\nFRAME\n".to_vec();
+            let frame_data: Vec<u8> = (0..24u8)
+                .map(|i| i.wrapping_mul(9).wrapping_add(5))
+                .collect();
+            y4m.extend_from_slice(&frame_data);
+
+            let bs_obj = alloc_mf_com(
+                MfComPayload::ByteStream(Arc::new(MfByteStreamState::new(y4m))),
+                Some(platform.tracker_arc()),
+            );
+            let mut sr_attrs: *mut MfComObject = ptr::null_mut();
+            assert_eq!(platform.create_attributes(&mut sr_attrs, 1), S_OK);
+            let mgr_ref = ComUnknownRef::from_borrowed(mgr.cast()).unwrap();
+            assert_eq!(
+                (*sr_attrs).as_attributes_store().unwrap().set_value(
+                    MF_SOURCE_READER_D3D_MANAGER,
+                    MfAttrValue::Unknown(Some(mgr_ref))
+                ),
+                S_OK
+            );
+            let mut sr_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_source_reader_from_byte_stream_with_platform(
+                    &platform,
+                    bs_obj.cast(),
+                    sr_attrs,
+                    &mut sr_raw,
+                ),
+                S_OK
+            );
+            mf_release_impl(bs_obj);
+            mf_release_impl(sr_attrs);
+            let sr = sr_raw as *mut MfComObject;
+            let read_smp: abi_fn!(
+                fn(
+                    *mut MfComObject,
+                    u32,
+                    u32,
+                    *mut u32,
+                    *mut u32,
+                    *mut i64,
+                    *mut *mut MfComObject,
+                ) -> i32
+            ) = std::mem::transmute(*(*sr).lp_vtbl.add(9));
+            let (mut act, mut fl, mut ts) = (0u32, 0u32, 0i64);
+            let mut smp: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                read_smp(
+                    sr,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    0,
+                    &mut act,
+                    &mut fl,
+                    &mut ts,
+                    &mut smp
+                ),
+                S_OK
+            );
+            assert_eq!(fl & MF_SOURCE_READERF_ENDOFSTREAM, 0);
+            let mut buf: *mut MfComObject = ptr::null_mut();
+            let get_b: abi_fn!(fn(*mut MfComObject, u32, *mut *mut MfComObject) -> i32) =
+                std::mem::transmute(*(*smp).lp_vtbl.add(40));
+            assert_eq!(get_b(smp, 0, &mut buf), S_OK);
+
+            // QueryInterface(IID_IMF_DXGI_BUFFER) returns bound device (fake_dev2).
+            let mut s_dxgi: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                com_query_interface_raw(buf.cast(), &IID_IMF_DXGI_BUFFER, &mut s_dxgi),
+                S_OK
+            );
+            let s_get_res: abi_fn!(fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32) =
+                std::mem::transmute(*(*(s_dxgi as *mut MfComObject)).lp_vtbl.add(3));
+            let mut res_out: *mut c_void = ptr::null_mut();
+            assert_eq!(s_get_res(s_dxgi, &IID_IMF_ATTRIBUTES, &mut res_out), S_OK);
+            assert_eq!(res_out, fake_dev2.cast());
+            com_release_raw(res_out);
+            com_release_raw(s_dxgi);
+
+            // QueryInterface(IID_IMF_2D_BUFFER) -> Lock2D / GetContiguousLength / ContiguousCopyTo / Unlock2D.
+            let mut b2d: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                com_query_interface_raw(buf.cast(), &IID_IMF_2D_BUFFER, &mut b2d),
+                S_OK
+            );
+            let b2_vt = (*(b2d as *mut MfComObject)).lp_vtbl;
+            let lock2d: abi_fn!(fn(*mut c_void, *mut *mut u8, *mut i32) -> i32) =
+                std::mem::transmute(*b2_vt.add(3));
+            let unlock2d: abi_fn!(fn(*mut c_void) -> i32) = std::mem::transmute(*b2_vt.add(4));
+            let is_contig: abi_fn!(fn(*mut c_void, *mut i32) -> i32) =
+                std::mem::transmute(*b2_vt.add(6));
+            let get_clen: abi_fn!(fn(*mut c_void, *mut u32) -> i32) =
+                std::mem::transmute(*b2_vt.add(7));
+            let copy_to: abi_fn!(fn(*mut c_void, *mut u8, u32) -> i32) =
+                std::mem::transmute(*b2_vt.add(8));
+
+            let mut scan0: *mut u8 = ptr::null_mut();
+            let mut pitch = 0i32;
+            assert_eq!(lock2d(b2d, &mut scan0, &mut pitch), S_OK);
+            assert_eq!(pitch, 4);
+            let mut contig = 0i32;
+            assert_eq!(is_contig(b2d, &mut contig), S_OK);
+            assert_eq!(contig, 1);
+            let mut clen = 0u32;
+            assert_eq!(get_clen(b2d, &mut clen), S_OK);
+            assert_eq!(clen as usize, frame_data.len());
+            let mut copied = vec![0u8; frame_data.len()];
+            assert_eq!(copy_to(b2d, copied.as_mut_ptr(), copied.len() as u32), S_OK);
+            assert_eq!(copied, frame_data);
+            assert_eq!(unlock2d(b2d), S_OK);
+            com_release_raw(b2d);
+
+            mf_release_impl(buf);
+            mf_release_impl(smp);
+            mf_release_impl(sr);
+            mf_release_impl(mgr);
+            mf_release_impl(meta_unk);
+            mf_release_impl(fake_dev2);
+            mf_release_impl(fake_dev);
         }
         assert_eq!(platform.active_object_count(), 0);
     }

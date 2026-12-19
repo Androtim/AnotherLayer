@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "entry": 254,
+  "milestone": "M13",
+  "title": "10-bit H.264 High10 P010 decode, MFT output index 4, SourceReader B-frame reorder/drain, and IMFDXGIDeviceManager/IMFDXGIBuffer handoff",
+  "branch": "entry254-m13-h264-high10-and-mfdxgibuffer",
+  "date": "2026-12-19",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "modified_files": [
+    "crates/al-hle/src/mfplat_h264.rs",
+    "crates/al-hle/src/mfplat_mft.rs",
+    "crates/al-hle/src/mfplat_com.rs",
+    "progress/traces/entry254_m13_h264_high10_and_mfdxgibuffer.json"
+  ],
+  "h264_high10_10bit": {
+    "spec_basis": "ITU-T H.264 (AVC High10 profile_idc == 110, bit_depth_luma_minus8 == 2, bit_depth_chroma_minus8 == 2, YUV 4:2:0 10-bit, QpBdOffset == 12)",
+    "oracle_encoder": "ffmpeg 8.0.1 libx264 -profile:v high10 -pix_fmt yuv420p10le",
+    "internal_planes": "Unified u16 reference and active frame buffers parameterized by bit_depth_y and bit_depth_c supporting both 8-bit and 10-bit H.264 decode paths without duplicating prediction or loop filter logic.",
+    "key_changes": [
+      "Added Sps bit-depth and QP offset helpers (bit_depth_y, bit_depth_c, qp_bd_offset_y, qp_bd_offset_c) and enabled profile_idc == 110 with 10-bit 4:2:0 while keeping 12-bit and unsupported profiles rejected.",
+      "Allowed Pps::parse pic_init_qp_minus26 in -62..=25 (required for 10-bit negative QPY streams) with exact SPS qp_bd_offset_y validation for slice_qp_y.",
+      "Added update_qp_y (ITU-T H.264 Eq. 7-37) and updated chroma_qp plus all 24 CAVLC/CABAC QP wrapping and mod-6 sites to keep QPY/QPCb/QPCr distinct from QPY'/QPC' for dequantization and Hadamard scaling.",
+      "Extended 4x4 and 8x8 inverse transforms (i64 arithmetic), intra prediction, subpel motion compensation, weighted prediction offsets, I_PCM reading, and deblocking thresholds (alpha, beta, tc0 shifted by bd - 8 while keeping tc + 1 unshifted) to 10-bit.",
+      "Emitted DecodedVideoFrame::from_10bit for 10-bit decoded frames outputting MF_VIDEO_FORMAT_P010 (low 6 bits zero) plus rounded 8-bit NV12 and BGRA32.",
+      "Switched CLSID_AL_H264_DECODER_MFT to HEVC_AV1_DEC_OUTPUT_TYPES exposing MF_VIDEO_FORMAT_P010 at output index 4 with indices 0..3 unchanged (all four major codecs now support 10-bit P010).",
+      "Added B-frame pending queue and MFT_MESSAGE_COMMAND_DRAIN support on H.264 decoder MFT (h264_pending, h264_last_ts) and H264StreamState reorder/drain handling in IMFSourceReader for both MP4 and Annex B H.264 streams."
+    ],
+    "frames_verified_bit_exact": 33,
+    "clips_verified": [
+      { "name": "h10_i_cavlc", "frames": 5, "bit_exact": true, "features": "I-slices, CAVLC" },
+      { "name": "h10_ip_cavlc", "frames": 6, "bit_exact": true, "features": "I+P slices, CAVLC" },
+      { "name": "h10_ipb_cabac", "frames": 6, "bit_exact": true, "features": "I+P+B slices, CABAC, 8x8 DCT" },
+      { "name": "h10_deblock", "frames": 6, "bit_exact": true, "features": "qp=28, deblock=2,2, B-pyramid, weightp=2, weightb=1" },
+      { "name": "h10_qp6", "frames": 5, "bit_exact": true, "features": "low QP boundary qp=6" },
+      { "name": "h10_lowqp", "frames": 5, "bit_exact": true, "features": "qp=2, negative QPY" }
+    ],
+    "embedded_fixtures": [
+      {
+        "name": "h10_i_32.h264",
+        "bytes": 2408,
+        "resolution": "32x32",
+        "frames": 3,
+        "bit_exact": true,
+        "yuv420p10le_fnv1a64": [
+          "0x556772422db6ed48",
+          "0x10ca9edcbfd8ad52",
+          "0x03f18b637c9804c3"
+        ]
+      },
+      {
+        "name": "h10_ipb_32.h264_and_mp4",
+        "h264_bytes": 1921,
+        "mp4_bytes": 2836,
+        "resolution": "32x32",
+        "frames": 6,
+        "bit_exact": true,
+        "yuv420p10le_fnv1a64": [
+          "0xfb5feb55fa035bf0",
+          "0x454f0c85fb9c3334",
+          "0x9bd12a4ccfc51119",
+          "0x5c6cdc19a1cb7ae3",
+          "0xac818d8c4a41b244",
+          "0x751677067254fcad"
+        ]
+      }
+    ],
+    "safety": "High10 12-bit inputs, malformed 10-bit SPS/PPS/slices, and truncated streams are rejected cleanly with zero panics and bounded allocations."
+  },
+  "dxgi_device_manager_and_buffer": {
+    "spec_basis": "Microsoft Media Foundation IMFDXGIDeviceManager, IMFDXGIBuffer, IMF2DBuffer, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, and MF_SOURCE_READER_D3D_MANAGER documentation",
+    "interfaces_and_exports": [
+      "MFCreateDXGIDeviceManager",
+      "MFCreateDXGISurfaceBuffer",
+      "IMFDXGIDeviceManager (ResetDevice, OpenDeviceHandle, CloseDeviceHandle, TestDevice, LockDevice, UnlockDevice, GetVideoService)",
+      "IMFDXGIBuffer (GetResource, GetSubresourceIndex, GetUnknown, SetUnknown)",
+      "IMF2DBuffer (Lock2D, Unlock2D, GetScanline0AndPitch, IsContiguousFormat, GetContiguousLength, ContiguousCopyTo, ContiguousCopyFrom)",
+      "MF_SOURCE_READER_D3D_MANAGER wiring in IMFSourceReader byte-stream and URL constructors and ReadSample output wrapping"
+    ],
+    "key_fixes": [
+      "Fixed MfDxgiBufferState::is_contiguous to recognize tightly packed 4:2:0 planar/semi-planar buffers (luma + chroma = pitch * height * 3 / 2) in addition to packed RGB/luma layouts, while rejecting padded or bottom-up surfaces.",
+      "Implemented COM tear-off QueryInterface views across IMFMediaBuffer, IMFDXGIBuffer, and IMF2DBuffer sharing a single Arc<MfDxgiBufferState> with deterministic tracker cleanup (0 COM leaks)."
+    ]
+  },
+  "new_unit_tests": [
+    "mfplat_h264::tests::h264_high10_10bit_bit_exact_cavlc_and_cabac",
+    "mfplat_h264::tests::h264_high10_and_12bit_malformed_fuzz_safety",
+    "mfplat_mft::tests::h264_high10_mft_and_source_reader_p010_nv12_round_trip",
+    "mfplat_com::tests::dxgi_device_manager_and_dxgi_buffer_source_reader_round_trip"
+  ],
+  "verification": {
+    "wsl_linux": {
+      "target_dir": "/home/androtim/.cache/al-wsl-shared",
+      "rustc": "1.100.1",
+      "clippy_al_hle_all_targets_deny_warnings": "PASS (0 warnings, 0 errors)",
+      "al_hle_mfplat": "127 passed, 0 failed, 1 ignored (1.98s)"
+    },
+    "windows_gnu": {
+      "target_dir": "D:\\AnotherLayer-cache\\target-cpu",
+      "toolchain": "+1.98.1-x86_64-pc-windows-gnu",
+      "fmt_all_check": "PASS",
+      "clippy_al_hle_all_targets_deny_warnings": "PASS (0 warnings, 0 errors)",
+      "al_hle_mfplat": "127 passed, 0 failed, 1 ignored (1.63s)"
+    }
+  }
+}

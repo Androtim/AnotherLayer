@@ -11,6 +11,7 @@
 
 #[path = "mfplat_h264_cabac.rs"]
 mod cabac;
+#[allow(dead_code)]
 #[path = "mfplat_h264_high.rs"]
 mod high;
 #[path = "mfplat_hevc.rs"]
@@ -19,10 +20,7 @@ pub(crate) mod mfplat_hevc;
 mod tables;
 
 use cabac::{CabacBlockCat, CabacDecoder};
-use high::{
-    dequant_idct8x8_add, parse_scaling_list, predict_intra_8x8, RawScalingList,
-    ResolvedScalingMatrices,
-};
+use high::{parse_scaling_list, RawScalingList, ResolvedScalingMatrices};
 use std::collections::VecDeque;
 
 use crate::d3d12_com::{Guid, S_OK};
@@ -1316,12 +1314,44 @@ impl Sps {
         })
     }
 
-    /// Checks whether this SPS can be decoded by our Baseline / Main / High Profile decoder.
+    /// Returns luma bit depth (`BitDepthY = 8 + bit_depth_luma_minus8`).
+    #[inline]
+    pub const fn bit_depth_y(&self) -> u8 {
+        8 + self.bit_depth_luma_minus8
+    }
+
+    /// Returns chroma bit depth (`BitDepthC = 8 + bit_depth_chroma_minus8`).
+    #[inline]
+    pub const fn bit_depth_c(&self) -> u8 {
+        8 + self.bit_depth_chroma_minus8
+    }
+
+    /// Returns luma QP bit-depth offset (`QpBdOffsetY = 6 * bit_depth_luma_minus8`).
+    #[inline]
+    pub const fn qp_bd_offset_y(&self) -> i32 {
+        6 * (self.bit_depth_luma_minus8 as i32)
+    }
+
+    /// Returns chroma QP bit-depth offset (`QpBdOffsetC = 6 * bit_depth_chroma_minus8`).
+    #[inline]
+    pub const fn qp_bd_offset_c(&self) -> i32 {
+        6 * (self.bit_depth_chroma_minus8 as i32)
+    }
+
+    /// Checks whether this SPS can be decoded by our Baseline / Main / High / High10 decoder.
     pub fn validate_supported(&self) -> Result<(), i32> {
-        if !matches!(self.profile_idc, 66 | 77 | 88 | 100)
+        let bit_depth_ok = match self.profile_idc {
+            66 | 77 | 88 | 100 => {
+                self.bit_depth_luma_minus8 == 0 && self.bit_depth_chroma_minus8 == 0
+            }
+            110 => matches!(
+                (self.bit_depth_luma_minus8, self.bit_depth_chroma_minus8),
+                (0, 0) | (2, 2)
+            ),
+            _ => false,
+        };
+        if !bit_depth_ok
             || self.chroma_format_idc != 1
-            || self.bit_depth_luma_minus8 != 0
-            || self.bit_depth_chroma_minus8 != 0
             || self.qpprime_y_zero_transform_bypass_flag
             || !self.frame_mbs_only_flag
         {
@@ -1548,7 +1578,7 @@ impl Pps {
         let pic_init_qp_minus26 = br.read_se()?;
         let pic_init_qs_minus26 = br.read_se()?;
         let chroma_qp_index_offset = br.read_se()?;
-        if !(-26..=25).contains(&pic_init_qp_minus26)
+        if !(-62..=25).contains(&pic_init_qp_minus26)
             || !(-26..=25).contains(&pic_init_qs_minus26)
             || !(-12..=12).contains(&chroma_qp_index_offset)
         {
@@ -1922,8 +1952,12 @@ fn parse_slice_header(
     };
 
     let slice_qp_delta = br.read_se()?;
+    let qp_bd_offset_y = sps.qp_bd_offset_y();
+    if pps.pic_init_qp_minus26 < -(26 + qp_bd_offset_y) {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let slice_qp_y = 26 + pps.pic_init_qp_minus26 + slice_qp_delta;
-    if !(0..=51).contains(&slice_qp_y) {
+    if !(-qp_bd_offset_y..=51).contains(&slice_qp_y) {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
 
@@ -2169,9 +2203,16 @@ fn decode_cavlc_block_inner(
 
 // ---- Inverse Quantization & Integer Transforms (ITU-T H.264 8.5) ----
 
+/// Wraps `QPY` after applying `mb_qp_delta` per ITU-T H.264 Eq. 7-37 (`[-QpBdOffsetY, 51]`).
 #[inline]
-fn chroma_qp(qp_y: i32, offset: i32) -> i32 {
-    let qpi = (qp_y + offset).clamp(0, 51);
+fn update_qp_y(qp_y: i32, qp_delta: i32, qp_bd_offset_y: i32) -> i32 {
+    let range = 52 + qp_bd_offset_y;
+    (qp_y + qp_delta + 52 + 2 * qp_bd_offset_y).rem_euclid(range) - qp_bd_offset_y
+}
+
+#[inline]
+fn chroma_qp(qp_y: i32, offset: i32, qp_bd_offset_c: i32) -> i32 {
+    let qpi = (qp_y + offset).clamp(-qp_bd_offset_c, 51);
     if qpi < 30 {
         qpi
     } else {
@@ -2180,21 +2221,23 @@ fn chroma_qp(qp_y: i32, offset: i32) -> i32 {
 }
 
 /// 4x4 inverse Hadamard DC transform and scaling for `I_16x16` luma (ITU-T H.264 8.5.9 / 8.5.10).
-fn inv_hadamard_4x4_scale(coeffs: &[i32; 16], qp_y: i32, ls_dc: i32) -> [i32; 16] {
-    let mut tmp = [0i32; 16];
+/// Expects `qp_y_prime = QP_Y + QpBdOffset_Y` in `0..=63`.
+fn inv_hadamard_4x4_scale(coeffs: &[i32; 16], qp_y_prime: i32, ls_dc: i32) -> [i32; 16] {
+    let mut tmp = [0i64; 16];
     for r in 0..4 {
         let base = r * 4;
-        let t0 = coeffs[base] + coeffs[base + 3];
-        let t1 = coeffs[base + 1] + coeffs[base + 2];
-        let t2 = coeffs[base + 1] - coeffs[base + 2];
-        let t3 = coeffs[base] - coeffs[base + 3];
+        let t0 = i64::from(coeffs[base]) + i64::from(coeffs[base + 3]);
+        let t1 = i64::from(coeffs[base + 1]) + i64::from(coeffs[base + 2]);
+        let t2 = i64::from(coeffs[base + 1]) - i64::from(coeffs[base + 2]);
+        let t3 = i64::from(coeffs[base]) - i64::from(coeffs[base + 3]);
         tmp[base] = t0 + t1;
         tmp[base + 1] = t3 + t2;
         tmp[base + 2] = t0 - t1;
         tmp[base + 3] = t3 - t2;
     }
     let mut out = [0i32; 16];
-    let qp_div6 = qp_y / 6;
+    let qp_div6 = qp_y_prime / 6;
+    let ls = i64::from(ls_dc);
     for c in 0..4 {
         let t0 = tmp[c] + tmp[12 + c];
         let t1 = tmp[4 + c] + tmp[8 + c];
@@ -2202,119 +2245,257 @@ fn inv_hadamard_4x4_scale(coeffs: &[i32; 16], qp_y: i32, ls_dc: i32) -> [i32; 16
         let t3 = tmp[c] - tmp[12 + c];
         let vals = [t0 + t1, t3 + t2, t0 - t1, t3 - t2];
         for r in 0..4 {
-            let scaled = vals[r] * ls_dc;
-            out[r * 4 + c] = if qp_y >= 36 {
-                scaled << (qp_div6 - 6)
+            let scaled = vals[r].wrapping_mul(ls);
+            let res = if qp_y_prime >= 36 {
+                scaled.wrapping_shl((qp_div6 - 6) as u32)
             } else {
-                (scaled + (1 << (5 - qp_div6))) >> (6 - qp_div6)
+                (scaled.wrapping_add(1i64 << (5 - qp_div6))) >> (6 - qp_div6)
             };
+            out[r * 4 + c] = res.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         }
     }
     out
 }
 
 /// 2x2 inverse Hadamard DC transform and scaling for 4:2:0 chroma (ITU-T H.264 8.5.11).
-fn inv_hadamard_2x2_scale(coeffs: &[i32; 4], qp_c: i32, ls_dc: i32) -> [i32; 4] {
-    let g0 = coeffs[0] + coeffs[1];
-    let g1 = coeffs[0] - coeffs[1];
-    let g2 = coeffs[2] + coeffs[3];
-    let g3 = coeffs[2] - coeffs[3];
+/// Expects `qp_c_prime = QP_C + QpBdOffset_C` in `0..=51`.
+fn inv_hadamard_2x2_scale(coeffs: &[i32; 4], qp_c_prime: i32, ls_dc: i32) -> [i32; 4] {
+    let g0 = i64::from(coeffs[0]) + i64::from(coeffs[1]);
+    let g1 = i64::from(coeffs[0]) - i64::from(coeffs[1]);
+    let g2 = i64::from(coeffs[2]) + i64::from(coeffs[3]);
+    let g3 = i64::from(coeffs[2]) - i64::from(coeffs[3]);
     let f = [g0 + g2, g1 + g3, g0 - g2, g1 - g3];
-    let shift = qp_c / 6;
-    [
-        ((f[0] * ls_dc) << shift) >> 5,
-        ((f[1] * ls_dc) << shift) >> 5,
-        ((f[2] * ls_dc) << shift) >> 5,
-        ((f[3] * ls_dc) << shift) >> 5,
-    ]
+    let shift = (qp_c_prime / 6).max(0) as u32;
+    let ls = i64::from(ls_dc);
+    let scale = |v: i64| -> i32 {
+        (v.wrapping_mul(ls).wrapping_shl(shift) >> 5)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    [scale(f[0]), scale(f[1]), scale(f[2]), scale(f[3])]
 }
 
 /// Scales and runs the 4x4 inverse integer DCT, adding the residual onto a `stride`-spaced
 /// destination plane containing the predicted 4x4 block (ITU-T H.264 8.5.12).
+/// Expects `qp_prime = QP + QpBdOffset`.
 #[allow(clippy::too_many_arguments)]
 fn dequant_idct4x4_add(
     coeffs: &[i32; 16],
     dc_override: Option<i32>,
-    qp: i32,
+    qp_prime: i32,
     level_scale: &[i32; 16],
-    plane: &mut [u8],
+    plane: &mut [u16],
     stride: usize,
     px: usize,
     py: usize,
+    bit_depth: u8,
 ) {
-    let qp_div6 = qp / 6;
-    let mut d = [0i32; 16];
+    let max_val = (1i64 << bit_depth) - 1;
+    let qp_div6 = qp_prime / 6;
+    let mut d = [0i64; 16];
     for r in 0..4 {
         for c in 0..4 {
             let idx = r * 4 + c;
             if idx == 0 {
                 if let Some(dc) = dc_override {
-                    d[0] = dc;
+                    d[0] = i64::from(dc);
                     continue;
                 }
             }
-            let val = coeffs[idx];
+            let val = i64::from(coeffs[idx]);
             if val == 0 {
                 continue;
             }
-            let ls = level_scale[idx];
-            d[idx] = if qp >= 24 {
-                (val * ls) << (qp_div6 - 4)
+            let ls = i64::from(level_scale[idx]);
+            d[idx] = if qp_prime >= 24 {
+                val.wrapping_mul(ls).wrapping_shl((qp_div6 - 4) as u32)
             } else {
-                (val * ls + (1 << (3 - qp_div6))) >> (4 - qp_div6)
+                (val.wrapping_mul(ls).wrapping_add(1i64 << (3 - qp_div6))) >> (4 - qp_div6)
             };
         }
     }
 
     // Horizontal 1D inverse transform.
-    let mut f = [0i32; 16];
+    let mut f = [0i64; 16];
     for r in 0..4 {
         let base = r * 4;
-        let e0 = d[base] + d[base + 2];
-        let e1 = d[base] - d[base + 2];
-        let e2 = (d[base + 1] >> 1) - d[base + 3];
-        let e3 = d[base + 1] + (d[base + 3] >> 1);
-        f[base] = e0 + e3;
-        f[base + 1] = e1 + e2;
-        f[base + 2] = e1 - e2;
-        f[base + 3] = e0 - e3;
+        let e0 = d[base].wrapping_add(d[base + 2]);
+        let e1 = d[base].wrapping_sub(d[base + 2]);
+        let e2 = (d[base + 1] >> 1).wrapping_sub(d[base + 3]);
+        let e3 = d[base + 1].wrapping_add(d[base + 3] >> 1);
+        f[base] = e0.wrapping_add(e3);
+        f[base + 1] = e1.wrapping_add(e2);
+        f[base + 2] = e1.wrapping_sub(e2);
+        f[base + 3] = e0.wrapping_sub(e3);
     }
 
     // Vertical 1D inverse transform + round + add to prediction.
     for c in 0..4 {
-        let g0 = f[c] + f[8 + c];
-        let g1 = f[c] - f[8 + c];
-        let g2 = (f[4 + c] >> 1) - f[12 + c];
-        let g3 = f[4 + c] + (f[12 + c] >> 1);
-        let h = [g0 + g3, g1 + g2, g1 - g2, g0 - g3];
+        let g0 = f[c].wrapping_add(f[8 + c]);
+        let g1 = f[c].wrapping_sub(f[8 + c]);
+        let g2 = (f[4 + c] >> 1).wrapping_sub(f[12 + c]);
+        let g3 = f[4 + c].wrapping_add(f[12 + c] >> 1);
+        let h = [
+            g0.wrapping_add(g3),
+            g1.wrapping_add(g2),
+            g1.wrapping_sub(g2),
+            g0.wrapping_sub(g3),
+        ];
         for (r, &hr) in h.iter().enumerate() {
-            let res = (hr + 32) >> 6;
+            let res = hr.wrapping_add(32) >> 6;
             let off = (py + r) * stride + (px + c);
-            plane[off] = (i32::from(plane[off]) + res).clamp(0, 255) as u8;
+            plane[off] = (i64::from(plane[off]).wrapping_add(res)).clamp(0, max_val) as u16;
         }
     }
 }
 
 /// Fast DC-only residual add when all 15 AC coefficients are zero.
-fn add_dc_only_4x4(dc: i32, plane: &mut [u8], stride: usize, px: usize, py: usize) {
-    let res = (dc + 32) >> 6;
+fn add_dc_only_4x4(dc: i32, plane: &mut [u16], stride: usize, px: usize, py: usize, bit_depth: u8) {
+    let res = (i64::from(dc).wrapping_add(32)) >> 6;
     if res == 0 {
         return;
     }
+    let max_val = (1i64 << bit_depth) - 1;
     for r in 0..4 {
         let row_off = (py + r) * stride + px;
         for c in 0..4 {
-            plane[row_off + c] = (i32::from(plane[row_off + c]) + res).clamp(0, 255) as u8;
+            plane[row_off + c] =
+                (i64::from(plane[row_off + c]).wrapping_add(res)).clamp(0, max_val) as u16;
         }
     }
 }
 
-// ---- Intra Prediction (ITU-T H.264 Section 8.3) ----
-
-/// Predicts a single 4x4 luma block using one of the 9 `Intra_4x4` modes.
+/// Bit-depth-parameterized 8x8 inverse integer transform and dequantization
+/// (ITU-T H.264 8.5.12.1 & 8.5.12.2). Expects `qp_prime = QP_Y + QpBdOffset_Y`.
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-fn predict_intra_4x4(
-    plane: &mut [u8],
+fn dequant_idct8x8_add_bd(
+    coeffs: &[i32; 64],
+    qp_prime: i32,
+    level_scale: &[i32; 64],
+    plane: &mut [u16],
+    stride: usize,
+    px: usize,
+    py: usize,
+    bit_depth: u8,
+) {
+    let max_val = (1i64 << bit_depth) - 1;
+    let qp_div6 = qp_prime / 6;
+    let mut d = [0i64; 64];
+    for idx in 0..64usize {
+        let val = i64::from(coeffs[idx]);
+        if val == 0 {
+            continue;
+        }
+        let ls = i64::from(level_scale[idx]);
+        d[idx] = if qp_prime >= 36 {
+            val.wrapping_mul(ls).wrapping_shl((qp_div6 - 6) as u32)
+        } else {
+            (val.wrapping_mul(ls).wrapping_add(1i64 << (5 - qp_div6))) >> (6 - qp_div6)
+        };
+    }
+
+    let mut g = [0i64; 64];
+    for i in 0..8usize {
+        let base = i * 8;
+        let d0 = d[base];
+        let d1 = d[base + 1];
+        let d2 = d[base + 2];
+        let d3 = d[base + 3];
+        let d4 = d[base + 4];
+        let d5 = d[base + 5];
+        let d6 = d[base + 6];
+        let d7 = d[base + 7];
+
+        let e0 = d0.wrapping_add(d4);
+        let e1 = (-d3)
+            .wrapping_add(d5)
+            .wrapping_sub(d7)
+            .wrapping_sub(d7 >> 1);
+        let e2 = d0.wrapping_sub(d4);
+        let e3 = d1.wrapping_add(d7).wrapping_sub(d3).wrapping_sub(d3 >> 1);
+        let e4 = (d2 >> 1).wrapping_sub(d6);
+        let e5 = (-d1)
+            .wrapping_add(d7)
+            .wrapping_add(d5)
+            .wrapping_add(d5 >> 1);
+        let e6 = d2.wrapping_add(d6 >> 1);
+        let e7 = d3.wrapping_add(d5).wrapping_add(d1).wrapping_add(d1 >> 1);
+
+        let f0 = e0.wrapping_add(e6);
+        let f1 = e1.wrapping_add(e7 >> 2);
+        let f2 = e2.wrapping_add(e4);
+        let f3 = e3.wrapping_add(e5 >> 2);
+        let f4 = e2.wrapping_sub(e4);
+        let f5 = (e3 >> 2).wrapping_sub(e5);
+        let f6 = e0.wrapping_sub(e6);
+        let f7 = e7.wrapping_sub(e1 >> 2);
+
+        g[base] = f0.wrapping_add(f7);
+        g[base + 1] = f2.wrapping_add(f5);
+        g[base + 2] = f4.wrapping_add(f3);
+        g[base + 3] = f6.wrapping_add(f1);
+        g[base + 4] = f6.wrapping_sub(f1);
+        g[base + 5] = f4.wrapping_sub(f3);
+        g[base + 6] = f2.wrapping_sub(f5);
+        g[base + 7] = f0.wrapping_sub(f7);
+    }
+
+    for j in 0..8usize {
+        let g0 = g[j];
+        let g1 = g[8 + j];
+        let g2 = g[16 + j];
+        let g3 = g[24 + j];
+        let g4 = g[32 + j];
+        let g5 = g[40 + j];
+        let g6 = g[48 + j];
+        let g7 = g[56 + j];
+
+        let h0 = g0.wrapping_add(g4);
+        let h1 = (-g3)
+            .wrapping_add(g5)
+            .wrapping_sub(g7)
+            .wrapping_sub(g7 >> 1);
+        let h2 = g0.wrapping_sub(g4);
+        let h3 = g1.wrapping_add(g7).wrapping_sub(g3).wrapping_sub(g3 >> 1);
+        let h4 = (g2 >> 1).wrapping_sub(g6);
+        let h5 = (-g1)
+            .wrapping_add(g7)
+            .wrapping_add(g5)
+            .wrapping_add(g5 >> 1);
+        let h6 = g2.wrapping_add(g6 >> 1);
+        let h7 = g3.wrapping_add(g5).wrapping_add(g1).wrapping_add(g1 >> 1);
+
+        let k0 = h0.wrapping_add(h6);
+        let k1 = h1.wrapping_add(h7 >> 2);
+        let k2 = h2.wrapping_add(h4);
+        let k3 = h3.wrapping_add(h5 >> 2);
+        let k4 = h2.wrapping_sub(h4);
+        let k5 = (h3 >> 2).wrapping_sub(h5);
+        let k6 = h0.wrapping_sub(h6);
+        let k7 = h7.wrapping_sub(h1 >> 2);
+
+        let m = [
+            k0.wrapping_add(k7),
+            k2.wrapping_add(k5),
+            k4.wrapping_add(k3),
+            k6.wrapping_add(k1),
+            k6.wrapping_sub(k1),
+            k4.wrapping_sub(k3),
+            k2.wrapping_sub(k5),
+            k0.wrapping_sub(k7),
+        ];
+        for (i, &mi) in m.iter().enumerate() {
+            let res = mi.wrapping_add(32) >> 6;
+            let off = (py + i) * stride + (px + j);
+            plane[off] = (i64::from(plane[off]).wrapping_add(res)).clamp(0, max_val) as u16;
+        }
+    }
+}
+
+/// Bit-depth-parameterized `Intra_8x8` prediction with reference sample low-pass
+/// filtering (ITU-T H.264 8.3.2.2 & 8.3.2.2.1).
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn predict_intra_8x8_bd(
+    plane: &mut [u16],
     stride: usize,
     px: usize,
     py: usize,
@@ -2323,13 +2504,254 @@ fn predict_intra_4x4(
     avail_top: bool,
     avail_tl: bool,
     avail_tr: bool,
+    bit_depth: u8,
 ) {
-    let mut t = [128i32; 8];
-    let mut l = [128i32; 4];
+    let dc_def = 1i32 << (bit_depth - 1);
+    let mut raw_t = [dc_def; 16];
+    let mut raw_l = [dc_def; 8];
+    let raw_tl = if avail_tl {
+        i32::from(plane[(py - 1) * stride + (px - 1)])
+    } else {
+        dc_def
+    };
+    if avail_top {
+        for x in 0..8usize {
+            raw_t[x] = i32::from(plane[(py - 1) * stride + px + x]);
+        }
+        if avail_tr {
+            for x in 8..16usize {
+                raw_t[x] = i32::from(plane[(py - 1) * stride + px + x]);
+            }
+        } else {
+            for x in 8..16usize {
+                raw_t[x] = raw_t[7];
+            }
+        }
+    }
+    if avail_left {
+        for y in 0..8usize {
+            raw_l[y] = i32::from(plane[(py + y) * stride + (px - 1)]);
+        }
+    }
+
+    let mut t = [dc_def; 16];
+    let mut l = [dc_def; 8];
+    let tl = if avail_tl {
+        if avail_top && !avail_left {
+            (3 * raw_tl + raw_t[0] + 2) >> 2
+        } else if avail_left && !avail_top {
+            (3 * raw_tl + raw_l[0] + 2) >> 2
+        } else if avail_top && avail_left {
+            (raw_t[0] + 2 * raw_tl + raw_l[0] + 2) >> 2
+        } else {
+            raw_tl
+        }
+    } else {
+        dc_def
+    };
+    if avail_top {
+        t[0] = if avail_tl {
+            (raw_tl + 2 * raw_t[0] + raw_t[1] + 2) >> 2
+        } else {
+            (3 * raw_t[0] + raw_t[1] + 2) >> 2
+        };
+        for x in 1..15usize {
+            t[x] = (raw_t[x - 1] + 2 * raw_t[x] + raw_t[x + 1] + 2) >> 2;
+        }
+        t[15] = (raw_t[14] + 3 * raw_t[15] + 2) >> 2;
+    }
+    if avail_left {
+        l[0] = if avail_tl {
+            (raw_tl + 2 * raw_l[0] + raw_l[1] + 2) >> 2
+        } else {
+            (3 * raw_l[0] + raw_l[1] + 2) >> 2
+        };
+        for y in 1..7usize {
+            l[y] = (raw_l[y - 1] + 2 * raw_l[y] + raw_l[y + 1] + 2) >> 2;
+        }
+        l[7] = (raw_l[6] + 3 * raw_l[7] + 2) >> 2;
+    }
+
+    let p = |ix: isize, iy: isize| -> i32 {
+        if iy == -1 {
+            if ix == -1 {
+                tl
+            } else {
+                t[ix as usize]
+            }
+        } else {
+            l[iy as usize]
+        }
+    };
+
+    let mut pred = [[0u16; 8]; 8];
+    match mode {
+        0 => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    pred[y][x] = t[x] as u16;
+                }
+            }
+        }
+        1 => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    pred[y][x] = l[y] as u16;
+                }
+            }
+        }
+        2 => {
+            let dc = match (avail_left, avail_top) {
+                (true, true) => {
+                    let s: i32 = t[..8].iter().sum::<i32>() + l.iter().sum::<i32>();
+                    (s + 8) >> 4
+                }
+                (false, true) => {
+                    let s: i32 = t[..8].iter().sum();
+                    (s + 4) >> 3
+                }
+                (true, false) => {
+                    let s: i32 = l.iter().sum();
+                    (s + 4) >> 3
+                }
+                (false, false) => dc_def,
+            };
+            for row in &mut pred {
+                row.fill(dc as u16);
+            }
+        }
+        3 => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let v = if x == 7 && y == 7 {
+                        (t[14] + 3 * t[15] + 2) >> 2
+                    } else {
+                        let k = x + y;
+                        (t[k] + 2 * t[k + 1] + t[k + 2] + 2) >> 2
+                    };
+                    pred[y][x] = v as u16;
+                }
+            }
+        }
+        4 => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let v = if x > y {
+                        let k = (x - y) as isize;
+                        (p(k - 2, -1) + 2 * p(k - 1, -1) + p(k, -1) + 2) >> 2
+                    } else if x < y {
+                        let k = (y - x) as isize;
+                        (p(-1, k - 2) + 2 * p(-1, k - 1) + p(-1, k) + 2) >> 2
+                    } else {
+                        (t[0] + 2 * tl + l[0] + 2) >> 2
+                    };
+                    pred[y][x] = v as u16;
+                }
+            }
+        }
+        5 => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let z_vr = 2 * x as isize - y as isize;
+                    let v = if z_vr >= 0 && (z_vr & 1) == 0 {
+                        let i = x as isize - (y as isize >> 1);
+                        (p(i - 1, -1) + p(i, -1) + 1) >> 1
+                    } else if z_vr > 0 {
+                        let i = x as isize - (y as isize >> 1);
+                        (p(i - 2, -1) + 2 * p(i - 1, -1) + p(i, -1) + 2) >> 2
+                    } else if z_vr == -1 {
+                        (l[0] + 2 * tl + t[0] + 2) >> 2
+                    } else {
+                        let i = y as isize - 2 * x as isize;
+                        (p(-1, i - 1) + 2 * p(-1, i - 2) + p(-1, i - 3) + 2) >> 2
+                    };
+                    pred[y][x] = v as u16;
+                }
+            }
+        }
+        6 => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let z_hd = 2 * y as isize - x as isize;
+                    let v = if z_hd >= 0 && (z_hd & 1) == 0 {
+                        let i = y as isize - (x as isize >> 1);
+                        (p(-1, i - 1) + p(-1, i) + 1) >> 1
+                    } else if z_hd > 0 {
+                        let i = y as isize - (x as isize >> 1);
+                        (p(-1, i - 2) + 2 * p(-1, i - 1) + p(-1, i) + 2) >> 2
+                    } else if z_hd == -1 {
+                        (l[0] + 2 * tl + t[0] + 2) >> 2
+                    } else {
+                        let i = x as isize - 2 * y as isize;
+                        (p(i - 1, -1) + 2 * p(i - 2, -1) + p(i - 3, -1) + 2) >> 2
+                    };
+                    pred[y][x] = v as u16;
+                }
+            }
+        }
+        7 => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let k = x + (y >> 1);
+                    let v = if (y & 1) == 0 {
+                        (t[k] + t[k + 1] + 1) >> 1
+                    } else {
+                        (t[k] + 2 * t[k + 1] + t[k + 2] + 2) >> 2
+                    };
+                    pred[y][x] = v as u16;
+                }
+            }
+        }
+        _ => {
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let z_hu = x + 2 * y;
+                    let v = if z_hu > 13 {
+                        l[7]
+                    } else if z_hu == 13 {
+                        (l[6] + 3 * l[7] + 2) >> 2
+                    } else if (z_hu & 1) == 0 {
+                        let k = y + (x >> 1);
+                        (l[k] + l[k + 1] + 1) >> 1
+                    } else {
+                        let k = y + (x >> 1);
+                        (l[k] + 2 * l[k + 1] + l[k + 2] + 2) >> 2
+                    };
+                    pred[y][x] = v as u16;
+                }
+            }
+        }
+    }
+
+    for y in 0..8usize {
+        let row_off = (py + y) * stride + px;
+        plane[row_off..row_off + 8].copy_from_slice(&pred[y]);
+    }
+}
+
+// ---- Intra Prediction (ITU-T H.264 Section 8.3) ----
+
+/// Predicts a single 4x4 luma block using one of the 9 `Intra_4x4` modes.
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn predict_intra_4x4(
+    plane: &mut [u16],
+    stride: usize,
+    px: usize,
+    py: usize,
+    mode: u8,
+    avail_left: bool,
+    avail_top: bool,
+    avail_tl: bool,
+    avail_tr: bool,
+    bit_depth: u8,
+) {
+    let dc_def = 1i32 << (bit_depth - 1);
+    let mut t = [dc_def; 8];
+    let mut l = [dc_def; 4];
     let tl = if avail_tl {
         i32::from(plane[(py - 1) * stride + (px - 1)])
     } else {
-        128
+        dc_def
     };
     if avail_top {
         for x in 0..4 {
@@ -2352,13 +2774,13 @@ fn predict_intra_4x4(
         }
     }
 
-    let mut pred = [[0u8; 4]; 4];
+    let mut pred = [[0u16; 4]; 4];
     match mode {
         // Mode 0: Vertical
         0 => {
             for y in 0..4 {
                 for x in 0..4 {
-                    pred[y][x] = t[x] as u8;
+                    pred[y][x] = t[x] as u16;
                 }
             }
         }
@@ -2366,7 +2788,7 @@ fn predict_intra_4x4(
         1 => {
             for y in 0..4 {
                 for x in 0..4 {
-                    pred[y][x] = l[y] as u8;
+                    pred[y][x] = l[y] as u16;
                 }
             }
         }
@@ -2376,10 +2798,10 @@ fn predict_intra_4x4(
                 (true, true) => (t[0] + t[1] + t[2] + t[3] + l[0] + l[1] + l[2] + l[3] + 4) >> 3,
                 (false, true) => (t[0] + t[1] + t[2] + t[3] + 2) >> 2,
                 (true, false) => (l[0] + l[1] + l[2] + l[3] + 2) >> 2,
-                (false, false) => 128,
+                (false, false) => dc_def,
             };
             for row in &mut pred {
-                row.fill(dc as u8);
+                row.fill(dc as u16);
             }
         }
         // Mode 3: Diagonal Down-Left
@@ -2392,7 +2814,7 @@ fn predict_intra_4x4(
                         let k = x + y;
                         (t[k] + 2 * t[k + 1] + t[k + 2] + 2) >> 2
                     };
-                    pred[y][x] = v as u8;
+                    pred[y][x] = v as u16;
                 }
             }
         }
@@ -2420,7 +2842,7 @@ fn predict_intra_4x4(
                     } else {
                         (t[0] + 2 * tl + l[0] + 2) >> 2
                     };
-                    pred[y][x] = v as u8;
+                    pred[y][x] = v as u16;
                 }
             }
         }
@@ -2455,7 +2877,7 @@ fn predict_intra_4x4(
                             (p(-1, i) + 2 * p(-1, i - 1) + p(-1, i - 2) + 2) >> 2
                         }
                     };
-                    pred[y][x] = v as u8;
+                    pred[y][x] = v as u16;
                 }
             }
         }
@@ -2490,7 +2912,7 @@ fn predict_intra_4x4(
                             (p(i, -1) + 2 * p(i - 1, -1) + p(i - 2, -1) + 2) >> 2
                         }
                     };
-                    pred[y][x] = v as u8;
+                    pred[y][x] = v as u16;
                 }
             }
         }
@@ -2504,7 +2926,7 @@ fn predict_intra_4x4(
                     } else {
                         (t[k] + 2 * t[k + 1] + t[k + 2] + 2) >> 2
                     };
-                    pred[y][x] = v as u8;
+                    pred[y][x] = v as u16;
                 }
             }
         }
@@ -2524,7 +2946,7 @@ fn predict_intra_4x4(
                         let k = z_hu >> 1;
                         (l[k] + 2 * l[k + 1] + l[k + 2] + 2) >> 2
                     };
-                    pred[y][x] = v as u8;
+                    pred[y][x] = v as u16;
                 }
             }
         }
@@ -2539,7 +2961,7 @@ fn predict_intra_4x4(
 /// Predicts a 16x16 luma macroblock using one of the 4 `Intra_16x16` modes.
 #[allow(clippy::too_many_arguments)]
 fn predict_intra_16x16(
-    plane: &mut [u8],
+    plane: &mut [u16],
     stride: usize,
     px: usize,
     py: usize,
@@ -2547,7 +2969,10 @@ fn predict_intra_16x16(
     avail_left: bool,
     avail_top: bool,
     avail_tl: bool,
+    bit_depth: u8,
 ) {
+    let dc_def = 1i32 << (bit_depth - 1);
+    let max_val = (1i32 << bit_depth) - 1;
     match mode {
         // Vertical
         0 => {
@@ -2590,9 +3015,9 @@ fn predict_intra_16x16(
                     }
                     (sum + 8) >> 4
                 }
-                (false, false) => 128,
+                (false, false) => dc_def,
             };
-            let b = dc as u8;
+            let b = dc as u16;
             for y in 0..16 {
                 let row_off = (py + y) * stride + px;
                 plane[row_off..row_off + 16].fill(b);
@@ -2605,7 +3030,7 @@ fn predict_intra_16x16(
                     if avail_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
-                        128
+                        dc_def
                     }
                 } else {
                     i32::from(plane[(py - 1) * stride + (px + x as usize)])
@@ -2616,7 +3041,7 @@ fn predict_intra_16x16(
                     if avail_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
-                        128
+                        dc_def
                     }
                 } else {
                     i32::from(plane[(py + y as usize) * stride + (px - 1)])
@@ -2635,7 +3060,7 @@ fn predict_intra_16x16(
                 let row_off = (py + y as usize) * stride + px;
                 for x in 0..16i32 {
                     plane[row_off + x as usize] =
-                        ((a + b * (x - 7) + c * (y - 7) + 16) >> 5).clamp(0, 255) as u8;
+                        ((a + b * (x - 7) + c * (y - 7) + 16) >> 5).clamp(0, max_val) as u16;
                 }
             }
         }
@@ -2645,7 +3070,7 @@ fn predict_intra_16x16(
 /// Predicts an 8x8 chroma block using one of the 4 `Intra_Chroma` modes.
 #[allow(clippy::too_many_arguments)]
 fn predict_intra_chroma_8x8(
-    plane: &mut [u8],
+    plane: &mut [u16],
     stride: usize,
     px: usize,
     py: usize,
@@ -2653,7 +3078,10 @@ fn predict_intra_chroma_8x8(
     avail_left: bool,
     avail_top: bool,
     avail_tl: bool,
+    bit_depth: u8,
 ) {
+    let dc_def = 1i32 << (bit_depth - 1);
+    let max_val = (1i32 << bit_depth) - 1;
     match mode {
         // DC (per 4x4 subblock availability per ITU-T H.264 8.3.4.1)
         0 => {
@@ -2677,28 +3105,28 @@ fn predict_intra_chroma_8x8(
                 (true, true) => (sum_l0 + sum_t0 + 4) >> 3,
                 (true, false) => (sum_l0 + 2) >> 2,
                 (false, true) => (sum_t0 + 2) >> 2,
-                (false, false) => 128,
-            } as u8;
+                (false, false) => dc_def,
+            } as u16;
             let dc40 = if avail_top {
                 (sum_t1 + 2) >> 2
             } else if avail_left {
                 (sum_l0 + 2) >> 2
             } else {
-                128
-            } as u8;
+                dc_def
+            } as u16;
             let dc04 = if avail_left {
                 (sum_l1 + 2) >> 2
             } else if avail_top {
                 (sum_t0 + 2) >> 2
             } else {
-                128
-            } as u8;
+                dc_def
+            } as u16;
             let dc44 = match (avail_left, avail_top) {
                 (true, true) => (sum_l1 + sum_t1 + 4) >> 3,
                 (true, false) => (sum_l1 + 2) >> 2,
                 (false, true) => (sum_t1 + 2) >> 2,
-                (false, false) => 128,
-            } as u8;
+                (false, false) => dc_def,
+            } as u16;
             for y in 0..4 {
                 let r0 = (py + y) * stride + px;
                 plane[r0..r0 + 4].fill(dc00);
@@ -2731,7 +3159,7 @@ fn predict_intra_chroma_8x8(
                     if avail_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
-                        128
+                        dc_def
                     }
                 } else {
                     i32::from(plane[(py - 1) * stride + (px + x as usize)])
@@ -2742,7 +3170,7 @@ fn predict_intra_chroma_8x8(
                     if avail_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
-                        128
+                        dc_def
                     }
                 } else {
                     i32::from(plane[(py + y as usize) * stride + (px - 1)])
@@ -2761,7 +3189,7 @@ fn predict_intra_chroma_8x8(
                 let row_off = (py + y as usize) * stride + px;
                 for x in 0..8i32 {
                     plane[row_off + x as usize] =
-                        ((a + b * (x - 3) + c * (y - 3) + 16) >> 5).clamp(0, 255) as u8;
+                        ((a + b * (x - 3) + c * (y - 3) + 16) >> 5).clamp(0, max_val) as u16;
                 }
             }
         }
@@ -2798,15 +3226,18 @@ impl Default for MbDeblockMeta {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn filter_sample_luma(
-    plane: &mut [u8],
+    plane: &mut [u16],
     p3_idx: usize,
     step: isize,
     bs: u8,
     alpha: i32,
     beta: i32,
     tc0: i32,
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
     let idx = |k: isize| -> usize { (p3_idx as isize + k * step) as usize };
     let p3 = i32::from(plane[idx(0)]);
     let p2 = i32::from(plane[idx(1)]);
@@ -2828,47 +3259,50 @@ fn filter_sample_luma(
         let cond_p = ap < beta && (p0 - q0).abs() < ((alpha >> 2) + 2);
         let cond_q = aq < beta && (p0 - q0).abs() < ((alpha >> 2) + 2);
         if cond_p {
-            plane[idx(3)] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-            plane[idx(2)] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
-            plane[idx(1)] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+            plane[idx(3)] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u16;
+            plane[idx(2)] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u16;
+            plane[idx(1)] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u16;
         } else {
-            plane[idx(3)] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+            plane[idx(3)] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
         }
         if cond_q {
-            plane[idx(4)] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
-            plane[idx(5)] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
-            plane[idx(6)] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+            plane[idx(4)] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u16;
+            plane[idx(5)] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u16;
+            plane[idx(6)] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u16;
         } else {
-            plane[idx(4)] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+            plane[idx(4)] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
         }
     } else {
         let mut tc = tc0;
         if ap < beta {
             plane[idx(2)] = (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0))
-                .clamp(0, 255) as u8;
+                .clamp(0, max_val) as u16;
             tc += 1;
         }
         if aq < beta {
             plane[idx(5)] = (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0))
-                .clamp(0, 255) as u8;
+                .clamp(0, max_val) as u16;
             tc += 1;
         }
         let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-        plane[idx(3)] = (p0 + delta).clamp(0, 255) as u8;
-        plane[idx(4)] = (q0 - delta).clamp(0, 255) as u8;
+        plane[idx(3)] = (p0 + delta).clamp(0, max_val) as u16;
+        plane[idx(4)] = (q0 - delta).clamp(0, max_val) as u16;
     }
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn filter_sample_chroma(
-    plane: &mut [u8],
+    plane: &mut [u16],
     p1_idx: usize,
     step: isize,
     bs: u8,
     alpha: i32,
     beta: i32,
     tc0: i32,
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
     let idx = |k: isize| -> usize { (p1_idx as isize + k * step) as usize };
     let p1 = i32::from(plane[idx(0)]);
     let p0 = i32::from(plane[idx(1)]);
@@ -2880,27 +3314,38 @@ fn filter_sample_chroma(
     }
 
     if bs == 4 {
-        plane[idx(1)] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
-        plane[idx(2)] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+        plane[idx(1)] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
+        plane[idx(2)] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
     } else {
         let tc = tc0 + 1;
         let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-        plane[idx(1)] = (p0 + delta).clamp(0, 255) as u8;
-        plane[idx(2)] = (q0 - delta).clamp(0, 255) as u8;
+        plane[idx(1)] = (p0 + delta).clamp(0, max_val) as u16;
+        plane[idx(2)] = (q0 - delta).clamp(0, max_val) as u16;
     }
 }
 
 #[inline]
-fn deblock_thresholds(meta_q: MbDeblockMeta, qp_p: i32, qp_q: i32, bs: u8) -> (i32, i32, i32) {
+fn deblock_thresholds(
+    meta_q: MbDeblockMeta,
+    qp_p: i32,
+    qp_q: i32,
+    bs: u8,
+    bit_depth: u8,
+) -> (i32, i32, i32) {
+    let shift = bit_depth.saturating_sub(8);
     let qp_av = (qp_p + qp_q + 1) >> 1;
     let idx_a = (qp_av + meta_q.alpha_offset_div2 * 2).clamp(0, 51) as usize;
     let idx_b = (qp_av + meta_q.beta_offset_div2 * 2).clamp(0, 51) as usize;
     let tc0 = if (1..=3).contains(&bs) {
-        DEBLOCK_TC0[idx_a][(bs - 1) as usize]
+        DEBLOCK_TC0[idx_a][(bs - 1) as usize] << shift
     } else {
         0
     };
-    (DEBLOCK_ALPHA[idx_a], DEBLOCK_BETA[idx_b], tc0)
+    (
+        DEBLOCK_ALPHA[idx_a] << shift,
+        DEBLOCK_BETA[idx_b] << shift,
+        tc0,
+    )
 }
 
 #[inline]
@@ -2983,9 +3428,9 @@ fn compute_edge_bs(
 
 #[allow(clippy::too_many_arguments)]
 fn deblock_frame(
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [u16],
+    u_plane: &mut [u16],
+    v_plane: &mut [u16],
     mb_w: usize,
     mb_h: usize,
     meta: &[MbDeblockMeta],
@@ -2999,6 +3444,8 @@ fn deblock_frame(
     ref_uid_l1: &[u64],
     mv_l1_x: &[i32],
     mv_l1_y: &[i32],
+    bd_y: u8,
+    bd_c: u8,
 ) {
     let luma_stride = mb_w * 16;
     let chroma_stride = mb_w * 8;
@@ -3063,31 +3510,34 @@ fn deblock_frame(
                     if bs == 0 {
                         continue;
                     }
-                    let (alpha_y, beta_y, tc0_y) = deblock_thresholds(mq, mp.qp_y, mq.qp_y, bs);
+                    let (alpha_y, beta_y, tc0_y) =
+                        deblock_thresholds(mq, mp.qp_y, mq.qp_y, bs, bd_y);
                     if alpha_y > 0 && beta_y > 0 {
                         for dy in 0..4usize {
                             let p3_idx = (y0 + by * 4 + dy) * luma_stride + (ex - 4);
-                            filter_sample_luma(y_plane, p3_idx, 1, bs, alpha_y, beta_y, tc0_y);
+                            filter_sample_luma(
+                                y_plane, p3_idx, 1, bs, alpha_y, beta_y, tc0_y, bd_y,
+                            );
                         }
                     }
                     if (edge & 1) == 0 {
                         let (alpha_cb, beta_cb, tc0_cb) =
-                            deblock_thresholds(mq, mp.qp_cb, mq.qp_cb, bs);
+                            deblock_thresholds(mq, mp.qp_cb, mq.qp_cb, bs, bd_c);
                         if alpha_cb > 0 && beta_cb > 0 {
                             for dy in 0..2usize {
                                 let p1_idx = (cy0 + by * 2 + dy) * chroma_stride + (cex - 2);
                                 filter_sample_chroma(
-                                    u_plane, p1_idx, 1, bs, alpha_cb, beta_cb, tc0_cb,
+                                    u_plane, p1_idx, 1, bs, alpha_cb, beta_cb, tc0_cb, bd_c,
                                 );
                             }
                         }
                         let (alpha_cr, beta_cr, tc0_cr) =
-                            deblock_thresholds(mq, mp.qp_cr, mq.qp_cr, bs);
+                            deblock_thresholds(mq, mp.qp_cr, mq.qp_cr, bs, bd_c);
                         if alpha_cr > 0 && beta_cr > 0 {
                             for dy in 0..2usize {
                                 let p1_idx = (cy0 + by * 2 + dy) * chroma_stride + (cex - 2);
                                 filter_sample_chroma(
-                                    v_plane, p1_idx, 1, bs, alpha_cr, beta_cr, tc0_cr,
+                                    v_plane, p1_idx, 1, bs, alpha_cr, beta_cr, tc0_cr, bd_c,
                                 );
                             }
                         }
@@ -3142,7 +3592,8 @@ fn deblock_frame(
                     if bs == 0 {
                         continue;
                     }
-                    let (alpha_y, beta_y, tc0_y) = deblock_thresholds(mq, mp.qp_y, mq.qp_y, bs);
+                    let (alpha_y, beta_y, tc0_y) =
+                        deblock_thresholds(mq, mp.qp_y, mq.qp_y, bs, bd_y);
                     if alpha_y > 0 && beta_y > 0 {
                         for dx in 0..4usize {
                             let p3_idx = (ey - 4) * luma_stride + (x0 + bx * 4 + dx);
@@ -3154,12 +3605,13 @@ fn deblock_frame(
                                 alpha_y,
                                 beta_y,
                                 tc0_y,
+                                bd_y,
                             );
                         }
                     }
                     if (edge & 1) == 0 {
                         let (alpha_cb, beta_cb, tc0_cb) =
-                            deblock_thresholds(mq, mp.qp_cb, mq.qp_cb, bs);
+                            deblock_thresholds(mq, mp.qp_cb, mq.qp_cb, bs, bd_c);
                         if alpha_cb > 0 && beta_cb > 0 {
                             for dx in 0..2usize {
                                 let p1_idx = (cey - 2) * chroma_stride + (cx0 + bx * 2 + dx);
@@ -3171,11 +3623,12 @@ fn deblock_frame(
                                     alpha_cb,
                                     beta_cb,
                                     tc0_cb,
+                                    bd_c,
                                 );
                             }
                         }
                         let (alpha_cr, beta_cr, tc0_cr) =
-                            deblock_thresholds(mq, mp.qp_cr, mq.qp_cr, bs);
+                            deblock_thresholds(mq, mp.qp_cr, mq.qp_cr, bs, bd_c);
                         if alpha_cr > 0 && beta_cr > 0 {
                             for dx in 0..2usize {
                                 let p1_idx = (cey - 2) * chroma_stride + (cx0 + bx * 2 + dx);
@@ -3187,6 +3640,7 @@ fn deblock_frame(
                                     alpha_cr,
                                     beta_cr,
                                     tc0_cr,
+                                    bd_c,
                                 );
                             }
                         }
@@ -3206,9 +3660,9 @@ struct RefPic {
     is_long_term: bool,
     mb_w: usize,
     mb_h: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     // Collocated motion metadata for B-slice spatial/temporal Direct mode.
     mv_l0_x: Vec<i32>,
     mv_l0_y: Vec<i32>,
@@ -3644,7 +4098,7 @@ impl Dpb {
 // ---- Motion Compensation (ITU-T H.264 8.4.2.2) ----
 
 #[inline]
-fn sample_clamped(plane: &[u8], w: i32, h: i32, x: i32, y: i32) -> i32 {
+fn sample_clamped(plane: &[u16], w: i32, h: i32, x: i32, y: i32) -> i32 {
     let cx = x.clamp(0, w - 1) as usize;
     let cy = y.clamp(0, h - 1) as usize;
     i32::from(plane[cy * (w as usize) + cx])
@@ -3656,7 +4110,7 @@ fn fir6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
 }
 
 #[inline]
-fn hpel_h_raw(plane: &[u8], w: i32, h: i32, x: i32, y: i32) -> i32 {
+fn hpel_h_raw(plane: &[u16], w: i32, h: i32, x: i32, y: i32) -> i32 {
     fir6(
         sample_clamped(plane, w, h, x - 2, y),
         sample_clamped(plane, w, h, x - 1, y),
@@ -3668,7 +4122,7 @@ fn hpel_h_raw(plane: &[u8], w: i32, h: i32, x: i32, y: i32) -> i32 {
 }
 
 #[inline]
-fn hpel_v_raw(plane: &[u8], w: i32, h: i32, x: i32, y: i32) -> i32 {
+fn hpel_v_raw(plane: &[u16], w: i32, h: i32, x: i32, y: i32) -> i32 {
     fir6(
         sample_clamped(plane, w, h, x, y - 2),
         sample_clamped(plane, w, h, x, y - 1),
@@ -3680,19 +4134,19 @@ fn hpel_v_raw(plane: &[u8], w: i32, h: i32, x: i32, y: i32) -> i32 {
 }
 
 #[inline]
-fn clip_hpel(raw: i32) -> i32 {
-    ((raw + 16) >> 5).clamp(0, 255)
+fn clip_hpel(raw: i32, max_val: i32) -> i32 {
+    ((raw + 16) >> 5).clamp(0, max_val)
 }
 
 #[inline]
-fn clip_center_j(raw_j: i32) -> i32 {
-    ((raw_j + 512) >> 10).clamp(0, 255)
+fn clip_center_j(raw_j: i32, max_val: i32) -> i32 {
+    ((raw_j + 512) >> 10).clamp(0, max_val)
 }
 
 /// Predicts a `bw x bh` luma block using quarter-pel interpolation (ITU-T H.264 8.4.2.2.1).
 #[allow(clippy::too_many_arguments)]
 fn mc_luma_block(
-    dst: &mut [u8],
+    dst: &mut [u16],
     dst_stride: usize,
     dst_x: usize,
     dst_y: usize,
@@ -3701,7 +4155,9 @@ fn mc_luma_block(
     ref_pic: &RefPic,
     mv_x: i32,
     mv_y: i32,
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
     let rw = (ref_pic.mb_w * 16) as i32;
     let rh = (ref_pic.mb_h * 16) as i32;
     let src = &ref_pic.y;
@@ -3725,7 +4181,7 @@ fn mc_luma_block(
                 let d_off = (dst_y + r) * dst_stride + dst_x;
                 for c in 0..bw {
                     dst[d_off + c] =
-                        sample_clamped(src, rw, rh, ix + c as i32, iy + r as i32) as u8;
+                        sample_clamped(src, rw, rh, ix + c as i32, iy + r as i32) as u16;
                 }
             }
         }
@@ -3739,13 +4195,13 @@ fn mc_luma_block(
             let d_off = (dst_y + r) * dst_stride + dst_x;
             for c in 0..bw {
                 let x = ix + c as i32;
-                let b = clip_hpel(hpel_h_raw(src, rw, rh, x, y));
+                let b = clip_hpel(hpel_h_raw(src, rw, rh, x, y), max_val);
                 let val = match dx {
                     1 => (sample_clamped(src, rw, rh, x, y) + b + 1) >> 1,
                     2 => b,
                     _ => (b + sample_clamped(src, rw, rh, x + 1, y) + 1) >> 1,
                 };
-                dst[d_off + c] = val as u8;
+                dst[d_off + c] = val as u16;
             }
         }
         return;
@@ -3756,13 +4212,13 @@ fn mc_luma_block(
             let d_off = (dst_y + r) * dst_stride + dst_x;
             for c in 0..bw {
                 let x = ix + c as i32;
-                let h = clip_hpel(hpel_v_raw(src, rw, rh, x, y));
+                let h = clip_hpel(hpel_v_raw(src, rw, rh, x, y), max_val);
                 let val = match dy {
                     1 => (sample_clamped(src, rw, rh, x, y) + h + 1) >> 1,
                     2 => h,
                     _ => (h + sample_clamped(src, rw, rh, x, y + 1) + 1) >> 1,
                 };
-                dst[d_off + c] = val as u8;
+                dst[d_off + c] = val as u16;
             }
         }
         return;
@@ -3777,9 +4233,9 @@ fn mc_luma_block(
             let d_off = (dst_y + r) * dst_stride + dst_x;
             for c in 0..bw {
                 let x = ix + c as i32;
-                let horiz = clip_hpel(hpel_h_raw(src, rw, rh, x, y + y_off));
-                let vert = clip_hpel(hpel_v_raw(src, rw, rh, x + x_off, y));
-                dst[d_off + c] = ((horiz + vert + 1) >> 1) as u8;
+                let horiz = clip_hpel(hpel_h_raw(src, rw, rh, x, y + y_off), max_val);
+                let vert = clip_hpel(hpel_v_raw(src, rw, rh, x + x_off, y), max_val);
+                dst[d_off + c] = ((horiz + vert + 1) >> 1) as u16;
             }
         }
         return;
@@ -3809,15 +4265,15 @@ fn mc_luma_block(
                 hbuf[(r + 4) * bw + c],
                 hbuf[(r + 5) * bw + c],
             );
-            let j = clip_center_j(j_raw);
+            let j = clip_center_j(j_raw, max_val);
             let val = match (dx, dy) {
                 (2, 2) => j,
-                (2, 1) => (clip_hpel(hbuf[(r + 2) * bw + c]) + j + 1) >> 1,
-                (2, 3) => (j + clip_hpel(hbuf[(r + 3) * bw + c]) + 1) >> 1,
-                (1, 2) => (clip_hpel(hpel_v_raw(src, rw, rh, x, y)) + j + 1) >> 1,
-                _ => (j + clip_hpel(hpel_v_raw(src, rw, rh, x + 1, y)) + 1) >> 1,
+                (2, 1) => (clip_hpel(hbuf[(r + 2) * bw + c], max_val) + j + 1) >> 1,
+                (2, 3) => (j + clip_hpel(hbuf[(r + 3) * bw + c], max_val) + 1) >> 1,
+                (1, 2) => (clip_hpel(hpel_v_raw(src, rw, rh, x, y), max_val) + j + 1) >> 1,
+                _ => (j + clip_hpel(hpel_v_raw(src, rw, rh, x + 1, y), max_val) + 1) >> 1,
             };
-            dst[d_off + c] = val as u8;
+            dst[d_off + c] = val as u16;
         }
     }
 }
@@ -3826,11 +4282,11 @@ fn mc_luma_block(
 /// eighth-pel bilinear interpolation (ITU-T H.264 8.4.2.2.2).
 #[allow(clippy::too_many_arguments)]
 fn mc_chroma_2x2(
-    dst: &mut [u8],
+    dst: &mut [u16],
     dst_stride: usize,
     dst_cx: usize,
     dst_cy: usize,
-    ref_plane: &[u8],
+    ref_plane: &[u16],
     rw: i32,
     rh: i32,
     mv_x: i32,
@@ -3846,7 +4302,7 @@ fn mc_chroma_2x2(
             let d_off = (dst_cy + r) * dst_stride + dst_cx;
             for c in 0..2usize {
                 dst[d_off + c] =
-                    sample_clamped(ref_plane, rw, rh, ix + c as i32, iy + r as i32) as u8;
+                    sample_clamped(ref_plane, rw, rh, ix + c as i32, iy + r as i32) as u16;
             }
         }
         return;
@@ -3865,27 +4321,43 @@ fn mc_chroma_2x2(
             let b = sample_clamped(ref_plane, rw, rh, x + 1, y);
             let cc = sample_clamped(ref_plane, rw, rh, x, y + 1);
             let d = sample_clamped(ref_plane, rw, rh, x + 1, y + 1);
-            dst[d_off + c] = ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8;
+            dst[d_off + c] = ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u16;
         }
     }
 }
 
 /// Applies explicit uni-predictive weight/offset to a single sample (ITU-T H.264 Eq. 8-220).
 #[inline]
-fn apply_uni_weight(p: i32, w: i32, o: i32, log2_wd: u8) -> u8 {
+fn apply_uni_weight(p: i32, w: i32, o: i32, log2_wd: u8, bit_depth: u8) -> u16 {
+    let shift = bit_depth.saturating_sub(8);
+    let max_val = (1i32 << bit_depth) - 1;
+    let offset = o << shift;
     let val = if log2_wd >= 1 {
-        ((p * w + (1 << (log2_wd - 1))) >> log2_wd) + o
+        ((p * w + (1 << (log2_wd - 1))) >> log2_wd) + offset
     } else {
-        p * w + o
+        p * w + offset
     };
-    val.clamp(0, 255) as u8
+    val.clamp(0, max_val) as u16
 }
 
 /// Applies explicit or implicit bi-predictive weight/offset (ITU-T H.264 Eq. 8-221).
 #[inline]
-fn apply_bi_weight(p0: i32, p1: i32, w0: i32, w1: i32, o0: i32, o1: i32, log2_wd: u8) -> u8 {
-    let val = ((p0 * w0 + p1 * w1 + (1 << log2_wd)) >> (log2_wd + 1)) + ((o0 + o1 + 1) >> 1);
-    val.clamp(0, 255) as u8
+#[allow(clippy::too_many_arguments)]
+fn apply_bi_weight(
+    p0: i32,
+    p1: i32,
+    w0: i32,
+    w1: i32,
+    o0: i32,
+    o1: i32,
+    log2_wd: u8,
+    bit_depth: u8,
+) -> u16 {
+    let shift = bit_depth.saturating_sub(8);
+    let max_val = (1i32 << bit_depth) - 1;
+    let offset = ((o0 + o1 + 1) >> 1) << shift;
+    let val = ((p0 * w0 + p1 * w1 + (1 << log2_wd)) >> (log2_wd + 1)) + offset;
+    val.clamp(0, max_val) as u16
 }
 
 /// Computes implicit POC-based bi-prediction weights `(w0, w1)` (ITU-T H.264 8.4.2.3.2).
@@ -3921,17 +4393,19 @@ fn mc_macroblock_weighted(
     weighted_bipred_idc: u8,
     pwt: Option<&PredWeightTable>,
 ) -> Result<(), i32> {
+    let bd_y = frame.sps.bit_depth_y();
+    let bd_c = frame.sps.bit_depth_c();
     let luma_stride = frame.mb_w * 16;
     let chroma_stride = frame.mb_w * 8;
     let w4 = frame.mb_w * 4;
     let gx0 = mb_x * 4;
     let gy0 = mb_y * 4;
-    let mut y0 = [0u8; 16];
-    let mut y1 = [0u8; 16];
-    let mut u0 = [0u8; 4];
-    let mut u1 = [0u8; 4];
-    let mut v0 = [0u8; 4];
-    let mut v1 = [0u8; 4];
+    let mut y0 = [0u16; 16];
+    let mut y1 = [0u16; 16];
+    let mut u0 = [0u16; 4];
+    let mut u1 = [0u16; 4];
+    let mut v0 = [0u16; 4];
+    let mut v1 = [0u16; 4];
 
     for by in 0..4usize {
         for bx in 0..4usize {
@@ -3956,7 +4430,18 @@ fn mc_macroblock_weighted(
                 let rpic = &ref_list0[ridx0 as usize];
                 let mvx = frame.mv_x[idx];
                 let mvy = frame.mv_y[idx];
-                mc_luma_block(&mut frame.y, luma_stride, px, py, 4, 4, rpic, mvx, mvy);
+                mc_luma_block(
+                    &mut frame.y,
+                    luma_stride,
+                    px,
+                    py,
+                    4,
+                    4,
+                    rpic,
+                    mvx,
+                    mvy,
+                    bd_y,
+                );
                 let cw = (rpic.mb_w * 8) as i32;
                 let ch = (rpic.mb_h * 8) as i32;
                 mc_chroma_2x2(
@@ -3992,7 +4477,18 @@ fn mc_macroblock_weighted(
                 let rpic = &ref_list1[ridx1 as usize];
                 let mvx = frame.mv_l1_x[idx];
                 let mvy = frame.mv_l1_y[idx];
-                mc_luma_block(&mut frame.y, luma_stride, px, py, 4, 4, rpic, mvx, mvy);
+                mc_luma_block(
+                    &mut frame.y,
+                    luma_stride,
+                    px,
+                    py,
+                    4,
+                    4,
+                    rpic,
+                    mvx,
+                    mvy,
+                    bd_y,
+                );
                 let cw = (rpic.mb_w * 8) as i32;
                 let ch = (rpic.mb_h * 8) as i32;
                 mc_chroma_2x2(
@@ -4028,7 +4524,7 @@ fn mc_macroblock_weighted(
                 let rpic = &ref_list0[ridx0 as usize];
                 let mvx = frame.mv_x[idx];
                 let mvy = frame.mv_y[idx];
-                mc_luma_block_local(&mut y0, 4, px, py, 4, 4, rpic, mvx, mvy);
+                mc_luma_block_local(&mut y0, 4, px, py, 4, 4, rpic, mvx, mvy, bd_y);
                 let cw = (rpic.mb_w * 8) as i32;
                 let ch = (rpic.mb_h * 8) as i32;
                 mc_chroma_2x2_local(&mut u0, cx, cy, &rpic.u, cw, ch, mvx, mvy);
@@ -4041,7 +4537,7 @@ fn mc_macroblock_weighted(
                 let rpic = &ref_list1[ridx1 as usize];
                 let mvx = frame.mv_l1_x[idx];
                 let mvy = frame.mv_l1_y[idx];
-                mc_luma_block_local(&mut y1, 4, px, py, 4, 4, rpic, mvx, mvy);
+                mc_luma_block_local(&mut y1, 4, px, py, 4, 4, rpic, mvx, mvy, bd_y);
                 let cw = (rpic.mb_w * 8) as i32;
                 let ch = (rpic.mb_h * 8) as i32;
                 mc_chroma_2x2_local(&mut u1, cx, cy, &rpic.u, cw, ch, mvx, mvy);
@@ -4085,6 +4581,7 @@ fn mc_macroblock_weighted(
                             lo0,
                             lo1,
                             lwd,
+                            bd_y,
                         );
                     }
                 }
@@ -4099,6 +4596,7 @@ fn mc_macroblock_weighted(
                             co0[0],
                             co1[0],
                             cwd,
+                            bd_c,
                         );
                         frame.v[dst_off + c] = apply_bi_weight(
                             i32::from(v0[r * 2 + c]),
@@ -4108,6 +4606,7 @@ fn mc_macroblock_weighted(
                             co0[1],
                             co1[1],
                             cwd,
+                            bd_c,
                         );
                     }
                 }
@@ -4143,6 +4642,7 @@ fn mc_macroblock_weighted(
                             lw,
                             lo,
                             t.luma_log2_weight_denom,
+                            bd_y,
                         );
                     }
                 }
@@ -4154,12 +4654,14 @@ fn mc_macroblock_weighted(
                             cw[0],
                             co[0],
                             t.chroma_log2_weight_denom,
+                            bd_c,
                         );
                         frame.v[dst_off + c] = apply_uni_weight(
                             i32::from(vp[r * 2 + c]),
                             cw[1],
                             co[1],
                             t.chroma_log2_weight_denom,
+                            bd_c,
                         );
                     }
                 }
@@ -4172,7 +4674,7 @@ fn mc_macroblock_weighted(
 /// Wrapper running `mc_luma_block` into a tight local `bw x bh` buffer for reference coords `(src_x, src_y)`.
 #[allow(clippy::too_many_arguments)]
 fn mc_luma_block_local(
-    dst: &mut [u8; 16],
+    dst: &mut [u16; 16],
     dst_stride: usize,
     src_x: usize,
     src_y: usize,
@@ -4181,7 +4683,9 @@ fn mc_luma_block_local(
     ref_pic: &RefPic,
     mv_x: i32,
     mv_y: i32,
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
     let rw = (ref_pic.mb_w * 16) as i32;
     let rh = (ref_pic.mb_h * 16) as i32;
     let src = &ref_pic.y;
@@ -4194,7 +4698,7 @@ fn mc_luma_block_local(
         for r in 0..bh {
             for c in 0..bw {
                 dst[r * dst_stride + c] =
-                    sample_clamped(src, rw, rh, ix + c as i32, iy + r as i32) as u8;
+                    sample_clamped(src, rw, rh, ix + c as i32, iy + r as i32) as u16;
             }
         }
         return;
@@ -4204,13 +4708,13 @@ fn mc_luma_block_local(
             let y = iy + r as i32;
             for c in 0..bw {
                 let x = ix + c as i32;
-                let b = clip_hpel(hpel_h_raw(src, rw, rh, x, y));
+                let b = clip_hpel(hpel_h_raw(src, rw, rh, x, y), max_val);
                 let val = match dx {
                     1 => (sample_clamped(src, rw, rh, x, y) + b + 1) >> 1,
                     2 => b,
                     _ => (b + sample_clamped(src, rw, rh, x + 1, y) + 1) >> 1,
                 };
-                dst[r * dst_stride + c] = val as u8;
+                dst[r * dst_stride + c] = val as u16;
             }
         }
         return;
@@ -4220,13 +4724,13 @@ fn mc_luma_block_local(
             let y = iy + r as i32;
             for c in 0..bw {
                 let x = ix + c as i32;
-                let h = clip_hpel(hpel_v_raw(src, rw, rh, x, y));
+                let h = clip_hpel(hpel_v_raw(src, rw, rh, x, y), max_val);
                 let val = match dy {
                     1 => (sample_clamped(src, rw, rh, x, y) + h + 1) >> 1,
                     2 => h,
                     _ => (h + sample_clamped(src, rw, rh, x, y + 1) + 1) >> 1,
                 };
-                dst[r * dst_stride + c] = val as u8;
+                dst[r * dst_stride + c] = val as u16;
             }
         }
         return;
@@ -4238,9 +4742,9 @@ fn mc_luma_block_local(
             let y = iy + r as i32;
             for c in 0..bw {
                 let x = ix + c as i32;
-                let horiz = clip_hpel(hpel_h_raw(src, rw, rh, x, y + y_off));
-                let vert = clip_hpel(hpel_v_raw(src, rw, rh, x + x_off, y));
-                dst[r * dst_stride + c] = ((horiz + vert + 1) >> 1) as u8;
+                let horiz = clip_hpel(hpel_h_raw(src, rw, rh, x, y + y_off), max_val);
+                let vert = clip_hpel(hpel_v_raw(src, rw, rh, x + x_off, y), max_val);
+                dst[r * dst_stride + c] = ((horiz + vert + 1) >> 1) as u16;
             }
         }
         return;
@@ -4265,25 +4769,25 @@ fn mc_luma_block_local(
                 hbuf[(r + 4) * bw + c],
                 hbuf[(r + 5) * bw + c],
             );
-            let j = clip_center_j(j_raw);
+            let j = clip_center_j(j_raw, max_val);
             let val = match (dx, dy) {
                 (2, 2) => j,
-                (2, 1) => (clip_hpel(hbuf[(r + 2) * bw + c]) + j + 1) >> 1,
-                (2, 3) => (j + clip_hpel(hbuf[(r + 3) * bw + c]) + 1) >> 1,
-                (1, 2) => (clip_hpel(hpel_v_raw(src, rw, rh, x, y)) + j + 1) >> 1,
-                _ => (j + clip_hpel(hpel_v_raw(src, rw, rh, x + 1, y)) + 1) >> 1,
+                (2, 1) => (clip_hpel(hbuf[(r + 2) * bw + c], max_val) + j + 1) >> 1,
+                (2, 3) => (j + clip_hpel(hbuf[(r + 3) * bw + c], max_val) + 1) >> 1,
+                (1, 2) => (clip_hpel(hpel_v_raw(src, rw, rh, x, y), max_val) + j + 1) >> 1,
+                _ => (j + clip_hpel(hpel_v_raw(src, rw, rh, x + 1, y), max_val) + 1) >> 1,
             };
-            dst[r * dst_stride + c] = val as u8;
+            dst[r * dst_stride + c] = val as u16;
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn mc_chroma_2x2_local(
-    dst: &mut [u8; 4],
+    dst: &mut [u16; 4],
     src_cx: usize,
     src_cy: usize,
-    ref_plane: &[u8],
+    ref_plane: &[u16],
     rw: i32,
     rh: i32,
     mv_x: i32,
@@ -4297,7 +4801,7 @@ fn mc_chroma_2x2_local(
         for r in 0..2usize {
             for c in 0..2usize {
                 dst[r * 2 + c] =
-                    sample_clamped(ref_plane, rw, rh, ix + c as i32, iy + r as i32) as u8;
+                    sample_clamped(ref_plane, rw, rh, ix + c as i32, iy + r as i32) as u16;
             }
         }
         return;
@@ -4314,7 +4818,7 @@ fn mc_chroma_2x2_local(
             let b = sample_clamped(ref_plane, rw, rh, x + 1, y);
             let cc = sample_clamped(ref_plane, rw, rh, x, y + 1);
             let d = sample_clamped(ref_plane, rw, rh, x + 1, y + 1);
-            dst[r * 2 + c] = ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8;
+            dst[r * 2 + c] = ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u16;
         }
     }
 }
@@ -4839,9 +5343,9 @@ struct ActiveFrame {
     sps: Sps,
     mb_w: usize,
     mb_h: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     mb_slice_id: Vec<u32>,
     mb_is_intra: Vec<bool>,
     mb_deblock: Vec<MbDeblockMeta>,
@@ -4909,13 +5413,14 @@ impl ActiveFrame {
         let blk4_count = mb_w * 4 * mb_h * 4;
         let luma_len = mb_w * 16 * mb_h * 16;
         let chroma_len = mb_w * 8 * mb_h * 8;
+        let dc_c = 1u16 << (sps.bit_depth_c() - 1);
         Self {
             sps,
             mb_w,
             mb_h,
-            y: vec![0u8; luma_len],
-            u: vec![128u8; chroma_len],
-            v: vec![128u8; chroma_len],
+            y: vec![0u16; luma_len],
+            u: vec![dc_c; chroma_len],
+            v: vec![dc_c; chroma_len],
             mb_slice_id: vec![u32::MAX; mb_count],
             mb_is_intra: vec![false; mb_count],
             mb_deblock: vec![MbDeblockMeta::default(); mb_count],
@@ -5021,6 +5526,8 @@ impl ActiveFrame {
     }
 
     fn finalize(mut self, dpb: &mut Dpb) -> (i32, DecodedVideoFrame, bool, u32, i32, i32, i32) {
+        let bd_y = self.sps.bit_depth_y();
+        let bd_c = self.sps.bit_depth_c();
         deblock_frame(
             &mut self.y,
             &mut self.u,
@@ -5038,6 +5545,8 @@ impl ActiveFrame {
             &self.ref_uid_l1,
             &self.mv_l1_x,
             &self.mv_l1_y,
+            bd_y,
+            bd_c,
         );
 
         let coded_w = self.mb_w * 16;
@@ -5138,21 +5647,35 @@ impl ActiveFrame {
             (self.y, self.u, self.v)
         };
 
-        (
-            self.poc,
+        let decoded = if bd_y == 10 {
+            DecodedVideoFrame::from_10bit(
+                self.sps.display_width,
+                self.sps.display_height,
+                out_y,
+                out_u,
+                out_v,
+                self.sps.video_full_range_flag,
+                self.sps.matrix_coefficients,
+            )
+        } else {
             DecodedVideoFrame {
                 width: self.sps.display_width,
                 height: self.sps.display_height,
-                y: out_y,
-                u: out_u,
-                v: out_v,
+                y: out_y.into_iter().map(|s| s.min(255) as u8).collect(),
+                u: out_u.into_iter().map(|s| s.min(255) as u8).collect(),
+                v: out_v.into_iter().map(|s| s.min(255) as u8).collect(),
                 full_range: self.sps.video_full_range_flag,
                 matrix_coefficients: self.sps.matrix_coefficients,
                 bit_depth: 8,
                 y16: None,
                 u16: None,
                 v16: None,
-            },
+            }
+        };
+
+        (
+            self.poc,
+            decoded,
             mmco5,
             self.poc_lsb,
             self.poc_msb,
@@ -5700,8 +6223,12 @@ impl H264Decoder {
                     frame.mb_deblock[mb_addr] = MbDeblockMeta {
                         slice_id,
                         qp_y,
-                        qp_cb: chroma_qp(qp_y, pps.chroma_qp_index_offset),
-                        qp_cr: chroma_qp(qp_y, pps.second_chroma_qp_index_offset),
+                        qp_cb: chroma_qp(qp_y, pps.chroma_qp_index_offset, sps.qp_bd_offset_c()),
+                        qp_cr: chroma_qp(
+                            qp_y,
+                            pps.second_chroma_qp_index_offset,
+                            sps.qp_bd_offset_c(),
+                        ),
                         disable_idc: sh.disable_deblocking_filter_idc,
                         alpha_offset_div2: sh.slice_alpha_c0_offset_div2,
                         beta_offset_div2: sh.slice_beta_offset_div2,
@@ -5772,12 +6299,14 @@ impl H264Decoder {
                     frame.mb_transform_8x8[mb_addr] = transform_8x8;
                     if cbp_luma > 0 || cbp_chroma > 0 {
                         let qp_delta = br.read_se()?;
-                        qp_y = (qp_y + qp_delta).rem_euclid(52);
+                        qp_y = update_qp_y(qp_y, qp_delta, sps.qp_bd_offset_y());
                     }
 
                     let px0 = mb_x * 16;
                     let py0 = mb_y * 16;
-                    let qp_mod6 = (qp_y % 6) as usize;
+                    let bd_y = sps.bit_depth_y();
+                    let qp_y_prime = qp_y + sps.qp_bd_offset_y();
+                    let qp_mod6 = (qp_y_prime % 6) as usize;
                     if transform_8x8 {
                         for i8x8 in 0..4usize {
                             let bx8 = i8x8 & 1;
@@ -5807,14 +6336,15 @@ impl H264Decoder {
                                 }
                                 frame.blk8_nz[b8_idx] = any_nz;
                                 if any_nz {
-                                    dequant_idct8x8_add(
+                                    dequant_idct8x8_add_bd(
                                         &coeffs64,
-                                        qp_y,
+                                        qp_y_prime,
                                         &scaling.level_scale_8x8[1][qp_mod6],
                                         &mut frame.y,
                                         luma_stride,
                                         px0 + bx8 * 8,
                                         py0 + by8 * 8,
+                                        bd_y,
                                     );
                                 }
                             } else {
@@ -5843,12 +6373,13 @@ impl H264Decoder {
                                     dequant_idct4x4_add(
                                         &coeffs,
                                         None,
-                                        qp_y,
+                                        qp_y_prime,
                                         &scaling.level_scale_4x4[3][qp_mod6],
                                         &mut frame.y,
                                         luma_stride,
                                         px0 + bx * 4,
                                         py0 + by * 4,
+                                        bd_y,
                                     );
                                 }
                             } else {
@@ -5910,8 +6441,12 @@ impl H264Decoder {
             frame.mb_deblock[mb_addr] = MbDeblockMeta {
                 slice_id,
                 qp_y,
-                qp_cb: chroma_qp(qp_y, pps.chroma_qp_index_offset),
-                qp_cr: chroma_qp(qp_y, pps.second_chroma_qp_index_offset),
+                qp_cb: chroma_qp(qp_y, pps.chroma_qp_index_offset, sps.qp_bd_offset_c()),
+                qp_cr: chroma_qp(
+                    qp_y,
+                    pps.second_chroma_qp_index_offset,
+                    sps.qp_bd_offset_c(),
+                ),
                 disable_idc: sh.disable_deblocking_filter_idc,
                 alpha_offset_div2: sh.slice_alpha_c0_offset_div2,
                 beta_offset_div2: sh.slice_beta_offset_div2,
@@ -6552,7 +7087,7 @@ fn decode_slice_cabac(
 
                 if cbp_luma > 0 || cbp_chroma > 0 {
                     let qp_delta = cabac.decode_mb_qp_delta(prev_qp_delta_nz)?;
-                    qp_y = (qp_y + qp_delta).rem_euclid(52);
+                    qp_y = update_qp_y(qp_y, qp_delta, frame.sps.qp_bd_offset_y());
                     prev_qp_delta_nz = qp_delta != 0;
                 } else {
                     prev_qp_delta_nz = false;
@@ -6560,7 +7095,9 @@ fn decode_slice_cabac(
 
                 let px0 = mb_x * 16;
                 let py0 = mb_y * 16;
-                let qp_mod6 = (qp_y % 6) as usize;
+                let bd_y = frame.sps.bit_depth_y();
+                let qp_y_prime = qp_y + frame.sps.qp_bd_offset_y();
+                let qp_mod6 = (qp_y_prime % 6) as usize;
                 if transform_8x8 {
                     for i8x8 in 0..4usize {
                         let bx8 = i8x8 & 1;
@@ -6577,14 +7114,15 @@ fn decode_slice_cabac(
                                 frame.nz_luma[row..row + 2].fill(tc);
                             }
                             if tc > 0 {
-                                dequant_idct8x8_add(
+                                dequant_idct8x8_add_bd(
                                     &coeffs64,
-                                    qp_y,
+                                    qp_y_prime,
                                     &scaling.level_scale_8x8[1][qp_mod6],
                                     &mut frame.y,
                                     luma_stride,
                                     px0 + bx8 * 8,
                                     py0 + by8 * 8,
+                                    bd_y,
                                 );
                             }
                         } else {
@@ -6621,12 +7159,13 @@ fn decode_slice_cabac(
                                 dequant_idct4x4_add(
                                     &coeffs,
                                     None,
-                                    qp_y,
+                                    qp_y_prime,
                                     &scaling.level_scale_4x4[3][qp_mod6],
                                     &mut frame.y,
                                     luma_stride,
                                     px0 + bx * 4,
                                     py0 + by * 4,
+                                    bd_y,
                                 );
                             }
                         } else {
@@ -6644,8 +7183,12 @@ fn decode_slice_cabac(
         frame.mb_deblock[mb_addr] = MbDeblockMeta {
             slice_id,
             qp_y,
-            qp_cb: chroma_qp(qp_y, pps.chroma_qp_index_offset),
-            qp_cr: chroma_qp(qp_y, pps.second_chroma_qp_index_offset),
+            qp_cb: chroma_qp(qp_y, pps.chroma_qp_index_offset, frame.sps.qp_bd_offset_c()),
+            qp_cr: chroma_qp(
+                qp_y,
+                pps.second_chroma_qp_index_offset,
+                frame.sps.qp_bd_offset_c(),
+            ),
             disable_idc: sh.disable_deblocking_filter_idc,
             alpha_offset_div2: sh.slice_alpha_c0_offset_div2,
             beta_offset_div2: sh.slice_beta_offset_div2,
@@ -7485,15 +8028,19 @@ fn decode_cabac_intra_mb(
             frame.mb_cbp_luma[mb_addr] = cbp_luma;
             frame.mb_cbp_chroma[mb_addr] = cbp_chroma;
 
+            let bd_y = frame.sps.bit_depth_y();
+            let bd_c = frame.sps.bit_depth_c();
+            let qp_bd_y = frame.sps.qp_bd_offset_y();
             if cbp_luma > 0 || cbp_chroma > 0 {
                 let qp_delta = cabac.decode_mb_qp_delta(*prev_qp_delta_nz)?;
-                *qp_y = (*qp_y + qp_delta).rem_euclid(52);
+                *qp_y = update_qp_y(*qp_y, qp_delta, qp_bd_y);
                 *prev_qp_delta_nz = qp_delta != 0;
             } else {
                 *prev_qp_delta_nz = false;
             }
 
-            let qp_mod6 = (*qp_y % 6) as usize;
+            let qp_y_prime = *qp_y + qp_bd_y;
+            let qp_mod6 = (qp_y_prime % 6) as usize;
             for (i8x8, &mode) in modes.iter().enumerate() {
                 let bx8 = i8x8 & 1;
                 let by8 = i8x8 >> 1;
@@ -7517,7 +8064,7 @@ fn decode_cabac_intra_mb(
                     2 => true,
                     _ => false,
                 };
-                predict_intra_8x8(
+                predict_intra_8x8_bd(
                     &mut frame.y,
                     luma_stride,
                     px,
@@ -7527,6 +8074,7 @@ fn decode_cabac_intra_mb(
                     avail_top,
                     avail_tl,
                     avail_tr,
+                    bd_y,
                 );
 
                 if (cbp_luma & (1 << i8x8)) != 0 {
@@ -7538,14 +8086,15 @@ fn decode_cabac_intra_mb(
                         frame.nz_luma[row..row + 2].fill(tc);
                     }
                     if tc > 0 {
-                        dequant_idct8x8_add(
+                        dequant_idct8x8_add_bd(
                             &coeffs64,
-                            *qp_y,
+                            qp_y_prime,
                             &scaling.level_scale_8x8[0][qp_mod6],
                             &mut frame.y,
                             luma_stride,
                             px,
                             py,
+                            bd_y,
                         );
                     }
                 } else {
@@ -7565,6 +8114,7 @@ fn decode_cabac_intra_mb(
                 mb_has_left,
                 mb_has_top,
                 mb_has_tl,
+                bd_c,
             );
             predict_intra_chroma_8x8(
                 &mut frame.v,
@@ -7575,6 +8125,7 @@ fn decode_cabac_intra_mb(
                 mb_has_left,
                 mb_has_top,
                 mb_has_tl,
+                bd_c,
             );
             decode_cabac_chroma_residual(
                 cabac, frame, pps, scaling, mb_addr, mb_x, mb_y, slice_id, *qp_y, cbp_chroma, true,
@@ -7610,13 +8161,17 @@ fn decode_cabac_intra_mb(
         frame.mb_cbp_luma[mb_addr] = cbp_luma;
         frame.mb_cbp_chroma[mb_addr] = cbp_chroma;
 
+        let bd_y = frame.sps.bit_depth_y();
+        let bd_c = frame.sps.bit_depth_c();
+        let qp_bd_y = frame.sps.qp_bd_offset_y();
         if cbp_luma > 0 || cbp_chroma > 0 {
             let qp_delta = cabac.decode_mb_qp_delta(*prev_qp_delta_nz)?;
-            *qp_y = (*qp_y + qp_delta).rem_euclid(52);
+            *qp_y = update_qp_y(*qp_y, qp_delta, qp_bd_y);
             *prev_qp_delta_nz = qp_delta != 0;
         } else {
             *prev_qp_delta_nz = false;
         }
+        let qp_y_prime = *qp_y + qp_bd_y;
 
         for blk in 0..16usize {
             let i8x8 = blk >> 2;
@@ -7652,6 +8207,7 @@ fn decode_cabac_intra_mb(
                 avail_top,
                 avail_tl,
                 avail_tr,
+                bd_y,
             );
 
             if (cbp_luma & (1 << i8x8)) != 0 {
@@ -7668,16 +8224,17 @@ fn decode_cabac_intra_mb(
                 )?;
                 frame.nz_luma[gy * w4 + gx] = tc;
                 if tc > 0 {
-                    let qp_mod6 = (*qp_y % 6) as usize;
+                    let qp_mod6 = (qp_y_prime % 6) as usize;
                     dequant_idct4x4_add(
                         &coeffs,
                         None,
-                        *qp_y,
+                        qp_y_prime,
                         &scaling.level_scale_4x4[0][qp_mod6],
                         &mut frame.y,
                         luma_stride,
                         px,
                         py,
+                        bd_y,
                     );
                 }
             } else {
@@ -7693,6 +8250,7 @@ fn decode_cabac_intra_mb(
             mb_has_left,
             mb_has_top,
             mb_has_tl,
+            bd_c,
         );
         predict_intra_chroma_8x8(
             &mut frame.v,
@@ -7703,11 +8261,15 @@ fn decode_cabac_intra_mb(
             mb_has_left,
             mb_has_top,
             mb_has_tl,
+            bd_c,
         );
         decode_cabac_chroma_residual(
             cabac, frame, pps, scaling, mb_addr, mb_x, mb_y, slice_id, *qp_y, cbp_chroma, true,
         )?;
     } else if (1..=24).contains(&mb_type) {
+        let bd_y = frame.sps.bit_depth_y();
+        let bd_c = frame.sps.bit_depth_c();
+        let qp_bd_y = frame.sps.qp_bd_offset_y();
         frame.mb_is_i16x16[mb_addr] = true;
         let v = mb_type - 1;
         let pred_mode = (v % 4) as u8;
@@ -7720,8 +8282,9 @@ fn decode_cabac_intra_mb(
         frame.mb_chroma_pred_mode[mb_addr] = chroma_pred_mode;
 
         let qp_delta = cabac.decode_mb_qp_delta(*prev_qp_delta_nz)?;
-        *qp_y = (*qp_y + qp_delta).rem_euclid(52);
+        *qp_y = update_qp_y(*qp_y, qp_delta, qp_bd_y);
         *prev_qp_delta_nz = qp_delta != 0;
+        let qp_y_prime = *qp_y + qp_bd_y;
 
         for by in 0..4usize {
             let row = (mb_y * 4 + by) * w4 + mb_x * 4;
@@ -7758,8 +8321,8 @@ fn decode_cabac_intra_mb(
         frame.cbf_luma_dc[mb_addr] = dc_cbf;
         let dc_scaled = inv_hadamard_4x4_scale(
             &dc_coeffs,
-            *qp_y,
-            scaling.level_scale_4x4[0][(*qp_y % 6) as usize][0],
+            qp_y_prime,
+            scaling.level_scale_4x4[0][(qp_y_prime % 6) as usize][0],
         );
 
         predict_intra_16x16(
@@ -7771,6 +8334,7 @@ fn decode_cabac_intra_mb(
             mb_has_left,
             mb_has_top,
             mb_has_tl,
+            bd_y,
         );
 
         for blk in 0..16usize {
@@ -7798,19 +8362,20 @@ fn decode_cabac_intra_mb(
                     dequant_idct4x4_add(
                         &ac_coeffs,
                         Some(dc_val),
-                        *qp_y,
-                        &scaling.level_scale_4x4[0][(*qp_y % 6) as usize],
+                        qp_y_prime,
+                        &scaling.level_scale_4x4[0][(qp_y_prime % 6) as usize],
                         &mut frame.y,
                         luma_stride,
                         px,
                         py,
+                        bd_y,
                     );
                 } else {
-                    add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py);
+                    add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py, bd_y);
                 }
             } else {
                 frame.nz_luma[gy * w4 + gx] = 0;
-                add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py);
+                add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py, bd_y);
             }
         }
         predict_intra_chroma_8x8(
@@ -7822,6 +8387,7 @@ fn decode_cabac_intra_mb(
             mb_has_left,
             mb_has_top,
             mb_has_tl,
+            bd_c,
         );
         predict_intra_chroma_8x8(
             &mut frame.v,
@@ -7832,22 +8398,57 @@ fn decode_cabac_intra_mb(
             mb_has_left,
             mb_has_top,
             mb_has_tl,
+            bd_c,
         );
         decode_cabac_chroma_residual(
             cabac, frame, pps, scaling, mb_addr, mb_x, mb_y, slice_id, *qp_y, cbp_chroma, true,
         )?;
     } else if mb_type == 25 {
-        // I_PCM macroblock: copy 256 Y + 64 Cb + 64 Cr raw bytes, then re-init CABAC engine.
-        let mut raw = [0u8; 384];
-        cabac.read_ipcm_and_reinit(&mut raw)?;
-        for y in 0..16usize {
-            let off = (py0 + y) * luma_stride + px0;
-            frame.y[off..off + 16].copy_from_slice(&raw[y * 16..(y + 1) * 16]);
-        }
-        for y in 0..8usize {
-            let off = (cy0 + y) * chroma_stride + cx0;
-            frame.u[off..off + 8].copy_from_slice(&raw[256 + y * 8..256 + (y + 1) * 8]);
-            frame.v[off..off + 8].copy_from_slice(&raw[320 + y * 8..320 + (y + 1) * 8]);
+        // I_PCM macroblock: copy 256 Y + 64 Cb + 64 Cr raw samples at bit_depth bits, then re-init CABAC.
+        let bd_y = frame.sps.bit_depth_y();
+        let bd_c = frame.sps.bit_depth_c();
+        if bd_y == 8 && bd_c == 8 {
+            let mut raw = [0u8; 384];
+            cabac.read_ipcm_and_reinit(&mut raw)?;
+            for y in 0..16usize {
+                let off = (py0 + y) * luma_stride + px0;
+                for x in 0..16usize {
+                    frame.y[off + x] = u16::from(raw[y * 16 + x]);
+                }
+            }
+            for y in 0..8usize {
+                let off = (cy0 + y) * chroma_stride + cx0;
+                for x in 0..8usize {
+                    frame.u[off + x] = u16::from(raw[256 + y * 8 + x]);
+                    frame.v[off + x] = u16::from(raw[320 + y * 8 + x]);
+                }
+            }
+        } else {
+            let byte_count =
+                (256usize * usize::from(bd_y) + 128usize * usize::from(bd_c)).div_ceil(8);
+            let mut raw = vec![0u8; byte_count];
+            cabac.read_ipcm_and_reinit(&mut raw)?;
+            let mut pbr = H264BitReader::new(&raw);
+            let max_y = (1u32 << bd_y) - 1;
+            let max_c = (1u32 << bd_c) - 1;
+            for y in 0..16usize {
+                let off = (py0 + y) * luma_stride + px0;
+                for x in 0..16usize {
+                    frame.y[off + x] = (pbr.read_bits(bd_y)? & max_y) as u16;
+                }
+            }
+            for y in 0..8usize {
+                let off = (cy0 + y) * chroma_stride + cx0;
+                for x in 0..8usize {
+                    frame.u[off + x] = (pbr.read_bits(bd_c)? & max_c) as u16;
+                }
+            }
+            for y in 0..8usize {
+                let off = (cy0 + y) * chroma_stride + cx0;
+                for x in 0..8usize {
+                    frame.v[off + x] = (pbr.read_bits(bd_c)? & max_c) as u16;
+                }
+            }
         }
         frame.mb_is_ipcm[mb_addr] = true;
         frame.mb_cbp_luma[mb_addr] = 15;
@@ -7855,7 +8456,7 @@ fn decode_cabac_intra_mb(
         frame.cbf_luma_dc[mb_addr] = true;
         frame.cbf_cb_dc[mb_addr] = true;
         frame.cbf_cr_dc[mb_addr] = true;
-        *qp_y = 0;
+        *qp_y = -frame.sps.qp_bd_offset_y();
         *prev_qp_delta_nz = false;
         for by in 0..4usize {
             let row = (mb_y * 4 + by) * w4 + mb_x * 4;
@@ -7891,8 +8492,12 @@ fn decode_cabac_chroma_residual(
     let w2 = frame.mb_w * 2;
     let cx0 = mb_x * 8;
     let cy0 = mb_y * 8;
-    let qp_cb = chroma_qp(qp_y, pps.chroma_qp_index_offset);
-    let qp_cr = chroma_qp(qp_y, pps.second_chroma_qp_index_offset);
+    let bd_c = frame.sps.bit_depth_c();
+    let qp_bd_c = frame.sps.qp_bd_offset_c();
+    let qp_cb = chroma_qp(qp_y, pps.chroma_qp_index_offset, qp_bd_c);
+    let qp_cr = chroma_qp(qp_y, pps.second_chroma_qp_index_offset, qp_bd_c);
+    let qp_cb_prime = qp_cb + qp_bd_c;
+    let qp_cr_prime = qp_cr + qp_bd_c;
     let base_list = if cur_is_intra { 0usize } else { 3usize };
 
     let mut dc_cb = [0i32; 4];
@@ -7922,8 +8527,8 @@ fn decode_cabac_chroma_residual(
         frame.cbf_cb_dc[mb_addr] = cbf;
         dc_cb = inv_hadamard_2x2_scale(
             &[raw[0], raw[1], raw[2], raw[3]],
-            qp_cb,
-            scaling.level_scale_4x4[base_list + 1][(qp_cb % 6) as usize][0],
+            qp_cb_prime,
+            scaling.level_scale_4x4[base_list + 1][(qp_cb_prime % 6) as usize][0],
         );
 
         let ca_cr = cabac_cbf_cond_mb(
@@ -7950,15 +8555,15 @@ fn decode_cabac_chroma_residual(
         frame.cbf_cr_dc[mb_addr] = cbf;
         dc_cr = inv_hadamard_2x2_scale(
             &[raw[0], raw[1], raw[2], raw[3]],
-            qp_cr,
-            scaling.level_scale_4x4[base_list + 2][(qp_cr % 6) as usize][0],
+            qp_cr_prime,
+            scaling.level_scale_4x4[base_list + 2][(qp_cr_prime % 6) as usize][0],
         );
     }
 
     for is_cr in [false, true] {
-        let qp_c = if is_cr { qp_cr } else { qp_cb };
-        let ls =
-            &scaling.level_scale_4x4[base_list + if is_cr { 2 } else { 1 }][(qp_c % 6) as usize];
+        let qp_c_prime = if is_cr { qp_cr_prime } else { qp_cb_prime };
+        let ls = &scaling.level_scale_4x4[base_list + if is_cr { 2 } else { 1 }]
+            [(qp_c_prime % 6) as usize];
         let dc_vals = if is_cr { &dc_cr } else { &dc_cb };
         for (blk, &dc_val) in dc_vals.iter().enumerate() {
             let cbx = blk & 1;
@@ -7988,9 +8593,19 @@ fn decode_cabac_chroma_residual(
                 }
                 let plane = if is_cr { &mut frame.v } else { &mut frame.u };
                 if tc > 0 {
-                    dequant_idct4x4_add(&ac, Some(dc_val), qp_c, ls, plane, chroma_stride, px, py);
+                    dequant_idct4x4_add(
+                        &ac,
+                        Some(dc_val),
+                        qp_c_prime,
+                        ls,
+                        plane,
+                        chroma_stride,
+                        px,
+                        py,
+                        bd_c,
+                    );
                 } else {
-                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py);
+                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py, bd_c);
                 }
             } else {
                 if is_cr {
@@ -8000,7 +8615,7 @@ fn decode_cabac_chroma_residual(
                 }
                 if cbp_chroma >= 1 {
                     let plane = if is_cr { &mut frame.v } else { &mut frame.u };
-                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py);
+                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py, bd_c);
                 }
             }
         }
@@ -8243,11 +8858,14 @@ fn decode_intra_mb(
             let cbp = CBP_INTRA_4X4[cbp_code];
             let cbp_luma = cbp & 0x0F;
             let cbp_chroma = cbp >> 4;
+            let bd_y = frame.sps.bit_depth_y();
+            let qp_bd_y = frame.sps.qp_bd_offset_y();
             if cbp_luma > 0 || cbp_chroma > 0 {
                 let qp_delta = br.read_se()?;
-                *qp_y = (*qp_y + qp_delta).rem_euclid(52);
+                *qp_y = update_qp_y(*qp_y, qp_delta, qp_bd_y);
             }
-            let qp_mod6 = (*qp_y % 6) as usize;
+            let qp_y_prime = *qp_y + qp_bd_y;
+            let qp_mod6 = (qp_y_prime % 6) as usize;
             for (i8x8, &mode) in modes.iter().enumerate() {
                 let bx8 = i8x8 & 1;
                 let by8 = i8x8 >> 1;
@@ -8269,7 +8887,7 @@ fn decode_intra_mb(
                     2 => true,
                     _ => false,
                 };
-                predict_intra_8x8(
+                predict_intra_8x8_bd(
                     &mut frame.y,
                     luma_stride,
                     px,
@@ -8279,6 +8897,7 @@ fn decode_intra_mb(
                     avail_top,
                     avail_tl,
                     avail_tr,
+                    bd_y,
                 );
 
                 if (cbp_luma & (1 << i8x8)) != 0 {
@@ -8303,14 +8922,15 @@ fn decode_intra_mb(
                     }
                     frame.blk8_nz[b8_idx] = any_nz;
                     if any_nz {
-                        dequant_idct8x8_add(
+                        dequant_idct8x8_add_bd(
                             &coeffs64,
-                            *qp_y,
+                            qp_y_prime,
                             &scaling.level_scale_8x8[0][qp_mod6],
                             &mut frame.y,
                             luma_stride,
                             px,
                             py,
+                            bd_y,
                         );
                     }
                 } else {
@@ -8376,10 +8996,13 @@ fn decode_intra_mb(
         let cbp = CBP_INTRA_4X4[cbp_code];
         let cbp_luma = cbp & 0x0F;
         let cbp_chroma = cbp >> 4;
+        let bd_y = frame.sps.bit_depth_y();
+        let qp_bd_y = frame.sps.qp_bd_offset_y();
         if cbp_luma > 0 || cbp_chroma > 0 {
             let qp_delta = br.read_se()?;
-            *qp_y = (*qp_y + qp_delta).rem_euclid(52);
+            *qp_y = update_qp_y(*qp_y, qp_delta, qp_bd_y);
         }
+        let qp_y_prime = *qp_y + qp_bd_y;
 
         // Decode luma 4x4 residual blocks and reconstruct in Morton order.
         for blk in 0..16usize {
@@ -8416,6 +9039,7 @@ fn decode_intra_mb(
                 avail_top,
                 avail_tl,
                 avail_tr,
+                bd_y,
             );
 
             if (cbp_luma & (1 << i8x8)) != 0 {
@@ -8427,12 +9051,13 @@ fn decode_intra_mb(
                     dequant_idct4x4_add(
                         &coeffs,
                         None,
-                        *qp_y,
-                        &scaling.level_scale_4x4[0][(*qp_y % 6) as usize],
+                        qp_y_prime,
+                        &scaling.level_scale_4x4[0][(qp_y_prime % 6) as usize],
                         &mut frame.y,
                         luma_stride,
                         px,
                         py,
+                        bd_y,
                     );
                 }
             } else {
@@ -8466,8 +9091,11 @@ fn decode_intra_mb(
         if chroma_pred_mode > 3 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
+        let bd_y = frame.sps.bit_depth_y();
+        let qp_bd_y = frame.sps.qp_bd_offset_y();
         let qp_delta = br.read_se()?;
-        *qp_y = (*qp_y + qp_delta).rem_euclid(52);
+        *qp_y = update_qp_y(*qp_y, qp_delta, qp_bd_y);
+        let qp_y_prime = *qp_y + qp_bd_y;
 
         // Neighbors see mode 2 (DC) for MPM inside I_16x16 MBs.
         for by in 0..4usize {
@@ -8480,8 +9108,8 @@ fn decode_intra_mb(
         let _dc_tc = decode_cavlc_block(br, &mut dc_coeffs, 0, 16, dc_nc)?;
         let dc_scaled = inv_hadamard_4x4_scale(
             &dc_coeffs,
-            *qp_y,
-            scaling.level_scale_4x4[0][(*qp_y % 6) as usize][0],
+            qp_y_prime,
+            scaling.level_scale_4x4[0][(qp_y_prime % 6) as usize][0],
         );
 
         predict_intra_16x16(
@@ -8493,6 +9121,7 @@ fn decode_intra_mb(
             mb_has_left,
             mb_has_top,
             mb_has_tl,
+            bd_y,
         );
 
         for blk in 0..16usize {
@@ -8512,19 +9141,20 @@ fn decode_intra_mb(
                     dequant_idct4x4_add(
                         &ac_coeffs,
                         Some(dc_val),
-                        *qp_y,
-                        &scaling.level_scale_4x4[0][(*qp_y % 6) as usize],
+                        qp_y_prime,
+                        &scaling.level_scale_4x4[0][(qp_y_prime % 6) as usize],
                         &mut frame.y,
                         luma_stride,
                         px,
                         py,
+                        bd_y,
                     );
                 } else {
-                    add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py);
+                    add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py, bd_y);
                 }
             } else {
                 frame.nz_luma[gy * w4 + gx] = 0;
-                add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py);
+                add_dc_only_4x4(dc_val, &mut frame.y, luma_stride, px, py, bd_y);
             }
         }
 
@@ -8544,30 +9174,55 @@ fn decode_intra_mb(
             mb_has_tl,
         )?;
     } else if mb_type == 25 {
-        // I_PCM macroblock: byte-align, copy 256 Y + 64 Cb + 64 Cr raw bytes.
+        // I_PCM macroblock: byte-align, copy 256 Y + 64 Cb + 64 Cr raw samples.
+        let bd_y = frame.sps.bit_depth_y();
+        let bd_c = frame.sps.bit_depth_c();
         while !br.byte_aligned() {
             let _ = br.read_bit()?;
         }
-        for y in 0..16usize {
-            let off = (py0 + y) * luma_stride + px0;
-            for x in 0..16usize {
-                frame.y[off + x] = br.read_byte_aligned()?;
+        if bd_y == 8 && bd_c == 8 {
+            for y in 0..16usize {
+                let off = (py0 + y) * luma_stride + px0;
+                for x in 0..16usize {
+                    frame.y[off + x] = u16::from(br.read_byte_aligned()?);
+                }
+            }
+            for y in 0..8usize {
+                let off = (cy0 + y) * chroma_stride + cx0;
+                for x in 0..8usize {
+                    frame.u[off + x] = u16::from(br.read_byte_aligned()?);
+                }
+            }
+            for y in 0..8usize {
+                let off = (cy0 + y) * chroma_stride + cx0;
+                for x in 0..8usize {
+                    frame.v[off + x] = u16::from(br.read_byte_aligned()?);
+                }
+            }
+        } else {
+            let max_y = (1u32 << bd_y) - 1;
+            let max_c = (1u32 << bd_c) - 1;
+            for y in 0..16usize {
+                let off = (py0 + y) * luma_stride + px0;
+                for x in 0..16usize {
+                    frame.y[off + x] = (br.read_bits(bd_y)? & max_y) as u16;
+                }
+            }
+            for y in 0..8usize {
+                let off = (cy0 + y) * chroma_stride + cx0;
+                for x in 0..8usize {
+                    frame.u[off + x] = (br.read_bits(bd_c)? & max_c) as u16;
+                }
+            }
+            for y in 0..8usize {
+                let off = (cy0 + y) * chroma_stride + cx0;
+                for x in 0..8usize {
+                    frame.v[off + x] = (br.read_bits(bd_c)? & max_c) as u16;
+                }
             }
         }
-        for y in 0..8usize {
-            let off = (cy0 + y) * chroma_stride + cx0;
-            for x in 0..8usize {
-                frame.u[off + x] = br.read_byte_aligned()?;
-            }
-        }
-        for y in 0..8usize {
-            let off = (cy0 + y) * chroma_stride + cx0;
-            for x in 0..8usize {
-                frame.v[off + x] = br.read_byte_aligned()?;
-            }
-        }
-        // Per ITU-T H.264 7.3.5 / 8.5, I_PCM sets QP_Y = 0 and TotalCoeff = 16.
-        *qp_y = 0;
+        // Per ITU-T H.264 7.3.5 / 8.5, I_PCM sets QP'Y = 0 (QP_Y = -QpBdOffsetY) and TotalCoeff = 16.
+        *qp_y = -frame.sps.qp_bd_offset_y();
         for by in 0..4usize {
             let row = (mb_y * 4 + by) * w4 + mb_x * 4;
             frame.nz_luma[row..row + 4].fill(16);
@@ -8603,6 +9258,7 @@ fn decode_reconstruct_chroma(
     let chroma_stride = frame.mb_w * 8;
     let cx0 = mb_x * 8;
     let cy0 = mb_y * 8;
+    let bd_c = frame.sps.bit_depth_c();
     predict_intra_chroma_8x8(
         &mut frame.u,
         chroma_stride,
@@ -8612,6 +9268,7 @@ fn decode_reconstruct_chroma(
         mb_has_left,
         mb_has_top,
         mb_has_tl,
+        bd_c,
     );
     predict_intra_chroma_8x8(
         &mut frame.v,
@@ -8622,6 +9279,7 @@ fn decode_reconstruct_chroma(
         mb_has_left,
         mb_has_top,
         mb_has_tl,
+        bd_c,
     );
     decode_reconstruct_chroma_residual(
         br, frame, pps, scaling, mb_x, mb_y, slice_id, qp_y, cbp_chroma, true,
@@ -8645,8 +9303,12 @@ fn decode_reconstruct_chroma_residual(
     let w2 = frame.mb_w * 2;
     let cx0 = mb_x * 8;
     let cy0 = mb_y * 8;
-    let qp_cb = chroma_qp(qp_y, pps.chroma_qp_index_offset);
-    let qp_cr = chroma_qp(qp_y, pps.second_chroma_qp_index_offset);
+    let bd_c = frame.sps.bit_depth_c();
+    let qp_bd_c = frame.sps.qp_bd_offset_c();
+    let qp_cb = chroma_qp(qp_y, pps.chroma_qp_index_offset, qp_bd_c);
+    let qp_cr = chroma_qp(qp_y, pps.second_chroma_qp_index_offset, qp_bd_c);
+    let qp_cb_prime = qp_cb + qp_bd_c;
+    let qp_cr_prime = qp_cr + qp_bd_c;
     let base_list = if cur_is_intra { 0usize } else { 3usize };
 
     let mut dc_cb = [0i32; 4];
@@ -8656,22 +9318,22 @@ fn decode_reconstruct_chroma_residual(
         let _ = decode_cavlc_block(br, &mut raw, 0, 4, -1)?;
         dc_cb = inv_hadamard_2x2_scale(
             &[raw[0], raw[1], raw[2], raw[3]],
-            qp_cb,
-            scaling.level_scale_4x4[base_list + 1][(qp_cb % 6) as usize][0],
+            qp_cb_prime,
+            scaling.level_scale_4x4[base_list + 1][(qp_cb_prime % 6) as usize][0],
         );
         raw = [0i32; 16];
         let _ = decode_cavlc_block(br, &mut raw, 0, 4, -1)?;
         dc_cr = inv_hadamard_2x2_scale(
             &[raw[0], raw[1], raw[2], raw[3]],
-            qp_cr,
-            scaling.level_scale_4x4[base_list + 2][(qp_cr % 6) as usize][0],
+            qp_cr_prime,
+            scaling.level_scale_4x4[base_list + 2][(qp_cr_prime % 6) as usize][0],
         );
     }
 
     for is_cr in [false, true] {
-        let qp_c = if is_cr { qp_cr } else { qp_cb };
-        let ls =
-            &scaling.level_scale_4x4[base_list + if is_cr { 2 } else { 1 }][(qp_c % 6) as usize];
+        let qp_c_prime = if is_cr { qp_cr_prime } else { qp_cb_prime };
+        let ls = &scaling.level_scale_4x4[base_list + if is_cr { 2 } else { 1 }]
+            [(qp_c_prime % 6) as usize];
         let dc_vals = if is_cr { &dc_cr } else { &dc_cb };
         for (blk, &dc_val) in dc_vals.iter().enumerate() {
             let cbx = blk & 1;
@@ -8692,9 +9354,19 @@ fn decode_reconstruct_chroma_residual(
                 }
                 let plane = if is_cr { &mut frame.v } else { &mut frame.u };
                 if tc > 0 {
-                    dequant_idct4x4_add(&ac, Some(dc_val), qp_c, ls, plane, chroma_stride, px, py);
+                    dequant_idct4x4_add(
+                        &ac,
+                        Some(dc_val),
+                        qp_c_prime,
+                        ls,
+                        plane,
+                        chroma_stride,
+                        px,
+                        py,
+                        bd_c,
+                    );
                 } else if cbp_chroma >= 1 {
-                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py);
+                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py, bd_c);
                 }
             } else {
                 if is_cr {
@@ -8704,7 +9376,7 @@ fn decode_reconstruct_chroma_residual(
                 }
                 if cbp_chroma >= 1 {
                     let plane = if is_cr { &mut frame.v } else { &mut frame.u };
-                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py);
+                    add_dc_only_4x4(dc_val, plane, chroma_stride, px, py, bd_c);
                 }
             }
         }
@@ -9355,9 +10027,9 @@ mod tests {
         assert!(parsed_pps8.transform_8x8_mode_flag);
         assert_eq!(parsed_pps8.second_chroma_qp_index_offset, -2);
 
-        // Unsupported High 10 / 4:2:2 / 4:4:4 / monochrome / lossless SPS must fail cleanly.
+        // Unsupported 12-bit / 4:2:2 / 4:4:4 / monochrome / lossless SPS must fail cleanly.
         for (prof, cf, bdl, bdc, bypass) in [
-            (110u32, 1u32, 2u32, 2u32, 0u32), // High 10
+            (110u32, 1u32, 4u32, 4u32, 0u32), // High 10 12-bit
             (100, 0, 0, 0, 0),                // Monochrome
             (100, 2, 0, 0, 0),                // 4:2:2
             (100, 3, 0, 0, 0),                // 4:4:4
@@ -9971,9 +10643,9 @@ mod tests {
             is_long_term: false,
             mb_w: 1,
             mb_h: 1,
-            y: vec![137u8; 256],
-            u: vec![64u8; 64],
-            v: vec![192u8; 64],
+            y: vec![137u16; 256],
+            u: vec![64u16; 64],
+            v: vec![192u16; 64],
             mv_l0_x: vec![0i32; 16],
             mv_l0_y: vec![0i32; 16],
             ref_idx_l0: vec![-1i8; 16],
@@ -9985,8 +10657,8 @@ mod tests {
         };
         for dy in -4..=4 {
             for dx in -4..=4 {
-                let mut dst = vec![0u8; 256];
-                mc_luma_block(&mut dst, 16, 4, 4, 4, 4, &rpic, dx, dy);
+                let mut dst = vec![0u16; 256];
+                mc_luma_block(&mut dst, 16, 4, 4, 4, 4, &rpic, dx, dy, 8);
                 for r in 4..8 {
                     for c in 4..8 {
                         assert_eq!(dst[r * 16 + c], 137, "luma qpel ({dx},{dy})");
@@ -9995,33 +10667,44 @@ mod tests {
             }
         }
         // Test chroma eighth-pel bilinear exact midpoint.
-        let mut cplane = vec![10u8; 64];
+        let mut cplane = vec![10u16; 64];
         cplane[1] = 20;
         cplane[8] = 30;
         cplane[9] = 40;
-        let mut cdst = vec![0u8; 64];
+        let mut cdst = vec![0u16; 64];
         mc_chroma_2x2(&mut cdst, 8, 0, 0, &cplane, 8, 8, 4, 4);
         // (4*4*10 + 4*4*20 + 4*4*30 + 4*4*40 + 32) >> 6 = (1600 + 32) >> 6 = 25.
         assert_eq!(cdst[0], 25);
 
         // Test luma 6-tap horizontal half-pel exact impulse response [1,-5,20,20,-5,1].
-        let mut imp = vec![0u8; 256];
+        let mut imp = vec![0u16; 256];
         imp[4 * 16 + 4] = 100;
-        let mut out = vec![0u8; 256];
-        mc_luma_block(&mut out, 16, 4, 4, 1, 1, &rpic_with_y(imp.clone()), 2, 0);
+        let mut out = vec![0u16; 256];
+        mc_luma_block(&mut out, 16, 4, 4, 1, 1, &rpic_with_y(imp.clone()), 2, 0, 8);
         // (20 * 100 + 16) >> 5 = 2016 >> 5 = 63.
         assert_eq!(out[4 * 16 + 4], 63);
         // Vertical half-pel (0, 2) same result.
-        let mut out_v = vec![0u8; 256];
-        mc_luma_block(&mut out_v, 16, 4, 4, 1, 1, &rpic_with_y(imp.clone()), 0, 2);
+        let mut out_v = vec![0u16; 256];
+        mc_luma_block(
+            &mut out_v,
+            16,
+            4,
+            4,
+            1,
+            1,
+            &rpic_with_y(imp.clone()),
+            0,
+            2,
+            8,
+        );
         assert_eq!(out_v[4 * 16 + 4], 63);
         // Center half-pel j (2, 2): (20*20*100 + 512) >> 10 = 40512 >> 10 = 39.
-        let mut out_j = vec![0u8; 256];
-        mc_luma_block(&mut out_j, 16, 4, 4, 1, 1, &rpic_with_y(imp), 2, 2);
+        let mut out_j = vec![0u16; 256];
+        mc_luma_block(&mut out_j, 16, 4, 4, 1, 1, &rpic_with_y(imp), 2, 2, 8);
         assert_eq!(out_j[4 * 16 + 4], 39);
     }
 
-    fn rpic_with_y(y: Vec<u8>) -> RefPic {
+    fn rpic_with_y(y: Vec<u16>) -> RefPic {
         RefPic {
             uid: 1,
             poc: 0,
@@ -10029,8 +10712,8 @@ mod tests {
             mb_w: 1,
             mb_h: 1,
             y,
-            u: vec![128u8; 64],
-            v: vec![128u8; 64],
+            u: vec![128u16; 64],
+            v: vec![128u16; 64],
             mv_l0_x: vec![0i32; 16],
             mv_l0_y: vec![0i32; 16],
             ref_idx_l0: vec![-1i8; 16],
@@ -10043,6 +10726,307 @@ mod tests {
     }
 
     #[test]
+    fn h264_high10_10bit_bit_exact_cavlc_and_cabac() {
+        fn decode_hex(s: &str) -> Vec<u8> {
+            let b = s.as_bytes();
+            let mut out = Vec::with_capacity(b.len() / 2);
+            for chunk in b.chunks_exact(2) {
+                let hi = (chunk[0] as char).to_digit(16).expect("hex") as u8;
+                let lo = (chunk[1] as char).to_digit(16).expect("hex") as u8;
+                out.push((hi << 4) | lo);
+            }
+            out
+        }
+        fn fnv1a64(data: &[u8]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in data {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+
+        const H10_I_CAVLC_32_HEX: &str = concat!(
+            "00000001676e100aa6cb92d80880000003008000001e020000000168ce012cb22c0000010605",
+            "ffff2ddc45e9bde6d948b7962cd820d923eeef78323634202d20636f72652031363520723332",
+            "32332030343830636230202d20482e3236342f4d5045472d342041564320636f646563202d20",
+            "436f70796c65667420323030332d32303235202d20687474703a2f2f7777772e766964656f6c",
+            "616e2e6f72672f783236342e68746d6c202d206f7074696f6e733a2063616261633d30207265",
+            "663d31206465626c6f636b3d313a303a3020616e616c7973653d3078333a3078313133206d65",
+            "3d686578207375626d653d37207073793d31207073795f72643d312e30303a302e3030206d69",
+            "7865645f7265663d30206d655f72616e67653d3136206368726f6d615f6d653d31207472656c",
+            "6c69733d31203878386463743d312063716d3d3020646561647a6f6e653d32312c3131206661",
+            "73745f70736b69703d31206368726f6d615f71705f6f66667365743d2d322074687265616473",
+            "3d31206c6f6f6b61686561645f746872656164733d3120736c696365645f746872656164733d",
+            "30206e723d3020646563696d6174653d3120696e7465726c616365643d3020626c757261795f",
+            "636f6d7061743d3020636f6e73747261696e65645f696e7472613d3020626672616d65733d30",
+            "20776569676874703d30206b6579696e743d31206b6579696e745f6d696e3d31207363656e65",
+            "6375743d343020696e7472615f726566726573683d302072633d637170206d62747265653d30",
+            "2071703d32302069705f726174696f3d312e34302061713d3000800000016588843fe2c11d07",
+            "001000148b483808000862e0e0005400041178e0d361c00680008e11c074000438f070002bfd",
+            "31200021c890380a2a8310001063e0e0cb03100004654000579e2000083800009d1a07000400",
+            "040ed81c001000103b607000400040ed81c001000103b600e0002270000241800023cd2c3800",
+            "089c000090600008f34b1c001000103b323800200020766671607b333304d816068288700050",
+            "003a21e0d0001001000101443c3a00060002010c8a8288700050003a20400008060000805800",
+            "0807830560684418c279d05c553d5ef004000411000040289000107f142d16f4cb54e89d038d",
+            "857e703a00060002010c800100008000402c280af63a69a2f48caab36ba74b7e061492c6a69b",
+            "efaeab6a8897f7c000082200008051200021022c5e2be98e89a90b1f271fff188001c000100a",
+            "9040001195000139ea380020002076c0e000800081db0380020002076c0e000800081db1fd99",
+            "8182e8900010e2480701caa07e00020c7c1c19e0688000232a000273cbe38002000207664700",
+            "0400040ecc8e000800081d991c001000103b335b3b58d81ad23c0070002000100b0a02bd8e9a",
+            "68bd232aacdae9d2daf8000208800020144800083f8a168b7a65aa744e81c6d2bf830a49a2d5",
+            "e93268b66dba950224200060002014c830e8001800080532001c0008000402c280af63a69a2f",
+            "48caab36ba74bbe0c29268b57a4c9a2d9b6ea4c08f0000208800020144800083f8b178a7a63a",
+            "26842c3d1c7ffc830001d0001008a80c3a00060002014cb0e80018000805328000000001676e",
+            "100aa6cb92d80880000003008000001e020000000168ce012cb22c0000016588820ff8b04741",
+            "c0040004a8d20e02000218b83800150001045e3834d87001a0002384701d00010e3c1c000aff",
+            "4c48000872240e028aa0c4000418f83832c0c400011950001447880002574000254e81c00100",
+            "0103b607000400040ed81c001000103b607000400040ed807000115d000138e32380008ae800",
+            "09c7191c001000103b32380020002076667160d8199a76ac0d0510e000a0007443c1a0002002",
+            "000202887874000c000402190200004030000402c000403c182b034220c613ce82e299eaf208",
+            "c0701a000241f59c000082200008051200020fe305e2be98e89a10b1f471fff1080018000804",
+            "32c0070002000100b0a02bd8e9a68bd232aacdae9d2dcf800020880002014480008408a168b7",
+            "a65aa744e81c6d2bf818524d16af499345b36dd4a811210003000100c641874000c000402990",
+            "8000232a000273d47000400040ed81c001000103b607000400040ed81c001000103b63f35819",
+            "98199b3b3f81d0003000100a65f81d0003000100865e006558468289587400e0002018000201",
+            "6000201b2068b40d08c368e324cc3623ef7802000208800020144800083f8b168b7a63aa744e",
+            "81c6c2ba200008ca80009cf2f8e000800081d991c001000103b3238002000207664700040004",
+            "0eccd3606b4d983691c00100008000402c280af63a69a2f48caab36ba74bbe0c29268b57a4c9",
+            "a2d9b6ea5408f0000208800020144800083f8b178a7a63a26a42c7d1c7ffc4200060002014c8",
+            "30e8001800080532c3a00060002014cbc18524d16af4a9545b36dd498110c303a00060002014",
+            "ca1d0003000100a65874000c000402994000000001676e100aa6cb92d8088000000300800000",
+            "1e020000000168ce012cb22c0000016588843fe2c1c1c00400042ed20e02000218b838001500",
+            "01045e3834d87001a0002384701d00010e3c1c000aff4f779e00021c890380a2a8310001063e",
+            "0e0cb031000046540004a9e20000ba60000811207000400040ed81c001000103b60700040004",
+            "0ed81c001000103b601c001000103b32380020002076647000400040ecc8e000800081d99860",
+            "d1606b06d58704000400400040510002c000403000042640040001209c908ff06309e3e01c83",
+            "bb7dc1d0003000100a65e000080b85000103917027707857cb0f22159f1f1b90460380d00010",
+            "47ac20100010010001014401874000c000402990012000201801800041bc8001809da28a350e",
+            "ecb8bab87ff83e0000405c2800081c8b812b73d2be3b5dada32b2a7fc4200060002014ca1d00",
+            "03000100a65874000c0004029908000232a000273d47000400040ed81c001000103b60700040",
+            "0040ed81c001000103b63f35819acccc0c0d7de074000c0004029960048000806006000106f2",
+            "000602768a28d43bb2e2e6ddffe0e8001800080532f0000405c2800081c8b813b83c2be38791",
+            "0acf6f8dde074000c000402990012000201801800041bc8001809daa8a250f2cb8b9b77ff8c4",
+            "000e800080449c000080b85000103917027707a59c76bb5b465654ff884000c0004029922000",
+            "08ca80009cf2f8e000800081d991c001000103b32380020002076647000400040eccd686d666",
+            "f91c3c303a00060002010ca1d0003000100a65874000c000402997380195611a0a2561d0e800",
+            "1800080532f0e800180008053280",
+        );
+        const H10_IPB_CABAC_32_HEX: &str = concat!(
+            "00000001676e000aa6cd9496c044000003000400000300f03c4896580000000168eae0532c8b",
+            "0000010605ffff7bdc45e9bde6d948b7962cd820d923eeef78323634202d20636f7265203136",
+            "352072333232332030343830636230202d20482e3236342f4d5045472d342041564320636f64",
+            "6563202d20436f70796c65667420323030332d32303235202d20687474703a2f2f7777772e76",
+            "6964656f6c616e2e6f72672f783236342e68746d6c202d206f7074696f6e733a206361626163",
+            "3d31207265663d32206465626c6f636b3d313a313a3020616e616c7973653d3078333a307831",
+            "3133206d653d686578207375626d653d37207073793d31207073795f72643d312e30303a302e",
+            "3030206d697865645f7265663d31206d655f72616e67653d3136206368726f6d615f6d653d31",
+            "207472656c6c69733d31203878386463743d312063716d3d3020646561647a6f6e653d32312c",
+            "313120666173745f70736b69703d31206368726f6d615f71705f6f66667365743d2d32207468",
+            "72656164733d31206c6f6f6b61686561645f746872656164733d3120736c696365645f746872",
+            "656164733d30206e723d3020646563696d6174653d3120696e7465726c616365643d3020626c",
+            "757261795f636f6d7061743d3020636f6e73747261696e65645f696e7472613d302062667261",
+            "6d65733d3220625f707972616d69643d3220625f61646170743d3120625f626961733d302064",
+            "69726563743d3120776569676874623d31206f70656e5f676f703d3020776569676874703d32",
+            "206b6579696e743d323530206b6579696e745f6d696e3d3235207363656e656375743d343020",
+            "696e7472615f726566726573683d302072633d637170206d62747265653d302071703d313820",
+            "69705f726174696f3d312e34302070625f726174696f3d312e33302061713d30008000000165",
+            "888400ebf8e183526c93d3cdecc43fe8d956e07f55c48a1767cc9484ea2717fd3d221d595d63",
+            "bef5106ad167d21c97bf57f0504f5c9f383dc70249d40ab46dc175052750f03aeeffd23e5b09",
+            "ff3298ef67735a3eb2d8e1e7f1760a66a610b73cfe08b30c6c29593b0309af3943cfd0e479d0",
+            "a1e7afcd9aefa9f72c9ddb433513bf436e3fa9c43de31d6a66b91bd8eec07b3347adef325b4f",
+            "940758a9029d7578e49d33c7c6a7f5d07fe5d16626e06c5d83dc2193735662a1499b1f6732d4",
+            "dfa8cd26e4068193e3f7e2f024387b84b89b162ce339560804e9942924a98ed23a8d2f9fe265",
+            "995a6a68f6e704965831da1f9f6b1ca2c3b3febd8f6d1e0c2189ef50979b7c937b92a304f687",
+            "06fae904a158d1215ed9a14475fffa391b4f182a830200df280a473eb7cef50819abac64e3f0",
+            "ec9073a73ba8a2c0695558b912545794ab420b6ab9f8e24b9c5821b6619bb9f022333c4be11c",
+            "d2b9e751120c18fb9429503ca6d7756dbef5b834da400e8eb42b2c82840634baf2d4cd463e80",
+            "7268d6008ecf86bfa7e551bef0fba53831b29cb5b77e411486daa4d9d4bea750e84a6e15b225",
+            "53efa547ac16dfa9c0c84120cec1dd79919064d942f4858b5ac22cdea8424fec1fa2d57fe554",
+            "7cbea10a636ef7d821dbadea8e6ee3383900000001419a226c759b12305064dd47ffd0b7932c",
+            "97374e81975d31f0aa066b088028c019700d3e8ba61ef659ab39bf16b424b42ddc4c0dc35485",
+            "e41271d49093a402230dd78b4dadf042e2889b6a7d5fdff2e03ce1a03d360371509f061fde52",
+            "1af5f691a89ce4e37caac7d1164761282699f18000000001019e4179257ffefc45d702938f83",
+            "9fd5c66cffff3f97ff8149cabcd27b8ccacbec7a4913f313ea8ac686d5dfff2eb3e0441e87fb",
+            "8fb8c5dd865654a7eeddec1cf394ec5f23cd06212ee7c147e2df8972b292ff1f02ca5c9c434f",
+            "b3c55ce84ad877b57219e0aaf29fc1b4d7fffdf94e0bcd30173500000001419a44183affc65d",
+            "e4695e5dbfb8be5e95d291f8149d0c740bd596413323f9069fffe7f167f02991f0e69d945d6e",
+            "90f0d8002aa05d8f06f7abc6ecd20ffe2909a12a6e4855e0df88b081a3a77075d1d368376850",
+            "1174f125141a7955ce78388e6c8f1d7dec91c9d525f6cf10291ae990bebdcb4a834b5b78b932",
+            "17a82e5a845ed045b1cdbb3fbd6fffb0d6a335613b3767d708e78e3ae941f4421e9c20000000",
+            "01019e634495bd8feb435d1fe15ce4ffa17eb219e651cfe222e56f8bf898f89738d36f839e4c",
+            "d9fffe7ec3fc0a605399a505fb4ec698964b07848524aa88a2499976b371ea82a7d31bd5e053",
+            "f097adc66240a92afe0fce38e9e916f0d00dd0751bc8fd0474e35a9e03f1cae490ab3f8e10bd",
+            "1cf3f18714902c6ba30e48dcb8baa34d566371f57c71783348d6aaa619301fe9f01e0e13e113",
+            "7781ba8d2d00000001419a655f843274403aff9d9acbe3cc87ca6f629fbcc3a6a9c9e834ffff",
+            "3f8b7f814c8e3934ecf06b7487874881537fec7bf289a1d505ad42090fab32ad2dca69fe62d1",
+            "12dee4f0eb0f690d05f482cfb3873cd1813d72b023ea975371027d71d80835eaccca6fc10291",
+            "e33b40eac6c28539f5a141e8ffc73748b131d11732a2782e472bba3c21fed7ef14880a79b6d5",
+            "50ed9af0a94c61628276bf31bb40050bebb1f7bab5a9c2a11912d3132a8625f467c389bd8dda",
+            "7ed915ee0666c1f63049c5c52a4e96d11a9acb8389",
+        );
+        const H10_I_HASHES: &[u64] = &[
+            0x5567_7242_2db6_ed48,
+            0x10ca_9edc_bfd8_ad52,
+            0x03f1_8b63_7c98_04c3,
+        ];
+        const H10_IPB_HASHES: &[u64] = &[
+            0xfb5f_eb55_fa03_5bf0,
+            0x454f_0c85_fb9c_3334,
+            0x9bd1_2a4c_cfc5_1119,
+            0x5c6c_dc19_a1cb_7ae3,
+            0xac81_8d8c_4a41_b244,
+            0x7516_7706_7254_fcad,
+        ];
+
+        for (label, hex, expected) in [
+            ("cavlc_i", H10_I_CAVLC_32_HEX, H10_I_HASHES),
+            ("cabac_ipb", H10_IPB_CABAC_32_HEX, H10_IPB_HASHES),
+        ] {
+            let bs = decode_hex(hex);
+            let stream = parse_annex_b_h264(&bs).expect("parse High10 Annex B");
+            let mut dec = H264Decoder::new();
+            let mut frames = Vec::new();
+            for au in &stream.access_units {
+                if let Some(f) = dec
+                    .decode_annex_b_au(&bs[au.offset..au.offset + au.size])
+                    .expect("decode High10 AU")
+                {
+                    frames.push(f);
+                }
+            }
+            frames.extend(dec.drain_output());
+            assert_eq!(frames.len(), expected.len(), "{label} frame count");
+            for (i, (frame, &exp_h)) in frames.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(frame.bit_depth, 10, "{label} f{i} bit_depth");
+                assert_eq!(frame.width, 32);
+                assert_eq!(frame.height, 32);
+                let p10 = frame.to_yuv420p10le();
+                assert_eq!(fnv1a64(&p10), exp_h, "{label} f{i} yuv420p10le hash");
+                let p010 = frame.to_p010();
+                assert_eq!(p010.len(), p10.len());
+                for chunk in p010.chunks_exact(2) {
+                    let word = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    assert_eq!(word & 0x3F, 0, "P010 low 6 bits must be zero");
+                }
+                let nv12 = frame.to_nv12();
+                assert_eq!(nv12.len(), 32 * 32 + 16 * 16 * 2);
+                let y16 = frame.y16.as_ref().expect("y16");
+                for (j, &s) in y16.iter().enumerate() {
+                    let exp_y8 = ((u32::from(s.min(1023)) + 2) >> 2).min(255) as u8;
+                    assert_eq!(nv12[j], exp_y8, "{label} f{i} rounded NV12 Y[{j}]");
+                }
+                let bgra = frame.to_bgra32();
+                assert_eq!(bgra.len(), 32 * 32 * 4);
+                assert!(bgra.chunks_exact(4).all(|px| px[3] == 0xFF));
+            }
+        }
+    }
+
+    #[test]
+    fn h264_high10_and_12bit_malformed_fuzz_safety() {
+        let mut sps_base = Sps {
+            profile_idc: 110,
+            constraint_flags: 0,
+            level_idc: 30,
+            sps_id: 0,
+            chroma_format_idc: 1,
+            bit_depth_luma_minus8: 2,
+            bit_depth_chroma_minus8: 2,
+            qpprime_y_zero_transform_bypass_flag: false,
+            seq_scaling_matrix_present_flag: false,
+            seq_scaling_lists: std::array::from_fn(|_| RawScalingList::Absent),
+            log2_max_frame_num_minus4: 0,
+            pic_order_cnt_type: 0,
+            log2_max_pic_order_cnt_lsb_minus4: 0,
+            delta_pic_order_always_zero_flag: false,
+            offset_for_non_ref_pic: 0,
+            offset_for_top_to_bottom_field: 0,
+            offset_for_ref_frame: Vec::new(),
+            max_num_ref_frames: 1,
+            gaps_in_frame_num_value_allowed_flag: false,
+            pic_width_in_mbs: 2,
+            pic_height_in_map_units: 2,
+            frame_mbs_only_flag: true,
+            mb_adaptive_frame_field_flag: false,
+            direct_8x8_inference_flag: true,
+            crop_left: 0,
+            crop_right: 0,
+            crop_top: 0,
+            crop_bottom: 0,
+            coded_width: 32,
+            coded_height: 32,
+            display_width: 32,
+            display_height: 32,
+            video_full_range_flag: false,
+            matrix_coefficients: 1,
+            fps_num: 30,
+            fps_den: 1,
+            vui_max_num_reorder_frames: None,
+        };
+        assert_eq!(sps_base.validate_supported(), Ok(()));
+        // 12-bit (`minus8 = 4`) must be rejected cleanly.
+        sps_base.bit_depth_luma_minus8 = 4;
+        sps_base.bit_depth_chroma_minus8 = 4;
+        assert_eq!(
+            sps_base.validate_supported(),
+            Err(MF_E_TOPO_CODEC_NOT_FOUND)
+        );
+        // Mismatched luma/chroma bit depth must be rejected cleanly.
+        sps_base.bit_depth_luma_minus8 = 2;
+        sps_base.bit_depth_chroma_minus8 = 0;
+        assert_eq!(
+            sps_base.validate_supported(),
+            Err(MF_E_TOPO_CODEC_NOT_FOUND)
+        );
+        // High profile (100) with 10-bit must be rejected cleanly.
+        sps_base.profile_idc = 100;
+        sps_base.bit_depth_luma_minus8 = 2;
+        sps_base.bit_depth_chroma_minus8 = 2;
+        assert_eq!(
+            sps_base.validate_supported(),
+            Err(MF_E_TOPO_CODEC_NOT_FOUND)
+        );
+        // Max bit_depth_minus8 = 6 (14-bit) rejected cleanly.
+        sps_base.profile_idc = 110;
+        sps_base.bit_depth_luma_minus8 = 6;
+        sps_base.bit_depth_chroma_minus8 = 6;
+        assert_eq!(
+            sps_base.validate_supported(),
+            Err(MF_E_TOPO_CODEC_NOT_FOUND)
+        );
+
+        // Transform/QP wrapping safety for extreme negative and high QP values.
+        assert_eq!(update_qp_y(-12, -1, 12), 51);
+        assert_eq!(update_qp_y(51, 1, 12), -12);
+        assert_eq!(chroma_qp(-12, -12, 12), -12);
+        assert_eq!(chroma_qp(51, 12, 12), 39);
+        let mut plane = vec![512u16; 64];
+        let ls16 = [7395i32; 16];
+        let ls64 = [7395i32; 64];
+        dequant_idct4x4_add(&[2048; 16], None, 63, &ls16, &mut plane, 8, 0, 0, 10);
+        assert!(plane.iter().all(|&s| s <= 1023));
+        dequant_idct8x8_add_bd(&[-2048; 64], 63, &ls64, &mut plane, 8, 0, 0, 10);
+        assert!(plane.iter().all(|&s| s <= 1023));
+
+        // Truncated/corrupted High10 Annex B fuzz payloads must never panic.
+        let mut seed = 0x5EED_0254u64;
+        let mut next_byte = || -> u8 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as u8
+        };
+        let high10_sps = [0x00u8, 0x00, 0x00, 0x01, 0x67, 0x6e, 0x00, 0x0a, 0xa6, 0xcd];
+        for len in 1..=64usize {
+            let mut buf = high10_sps.to_vec();
+            buf.extend((0..len).map(|_| next_byte()));
+            let mut dec = H264Decoder::new();
+            let _ = dec.decode_annex_b_au(&buf);
+            let _ = dec.drain_output();
+            let _ = parse_annex_b_h264(&buf);
+        }
+    }
+
+    #[test]
     fn dpb_reset_on_idr_mmco_and_reordering() {
         let mut dpb = Dpb::default();
         let make_pic = |dpb: &mut Dpb, val: u8| RefPic {
@@ -10051,9 +11035,9 @@ mod tests {
             is_long_term: false,
             mb_w: 1,
             mb_h: 1,
-            y: vec![val; 256],
-            u: vec![128u8; 64],
-            v: vec![128u8; 64],
+            y: vec![u16::from(val); 256],
+            u: vec![128u16; 64],
+            v: vec![128u16; 64],
             mv_l0_x: vec![0i32; 16],
             mv_l0_y: vec![0i32; 16],
             ref_idx_l0: vec![-1i8; 16],
@@ -11016,13 +12000,13 @@ mod tests {
     #[test]
     fn poc_types_weighted_pred_and_bipred_deblock_bs() {
         // Explicit uni-pred and bi-pred weighted formulas (ITU-T H.264 8.4.2.3.1).
-        assert_eq!(apply_uni_weight(100, 64, 10, 6), 110);
-        assert_eq!(apply_uni_weight(250, 2, 0, 0), 255);
-        assert_eq!(apply_uni_weight(10, 1, -20, 0), 0);
+        assert_eq!(apply_uni_weight(100, 64, 10, 6, 8), 110);
+        assert_eq!(apply_uni_weight(250, 2, 0, 0, 8), 255);
+        assert_eq!(apply_uni_weight(10, 1, -20, 0, 8), 0);
         // Unweighted bi-pred average: (100 + 101 + 1) >> 1 = 101.
-        assert_eq!(apply_bi_weight(100, 101, 32, 32, 0, 0, 5), 101);
+        assert_eq!(apply_bi_weight(100, 101, 32, 32, 0, 0, 5, 8), 101);
         // Explicit weighted bi-pred: ((100*48 + 200*16 + 32) >> 6) + ((4 + 0 + 1) >> 1) = 125 + 2 = 127.
-        assert_eq!(apply_bi_weight(100, 200, 48, 16, 4, 0, 5), 127);
+        assert_eq!(apply_bi_weight(100, 200, 48, 16, 4, 0, 5, 8), 127);
 
         // Implicit POC-based bi-pred weights.
         let make_ref = |uid: u64, poc: i32, lt: bool| RefPic {
@@ -11584,8 +12568,8 @@ mod tests {
         );
 
         // Deblocking must skip internal 4x4 luma edges (x=4,12 and y=4,12) when transform_8x8 == true.
-        let mut y_t8 = vec![100u8; 256];
-        let mut y_t4 = vec![100u8; 256];
+        let mut y_t8 = vec![100u16; 256];
+        let mut y_t4 = vec![100u16; 256];
         // Create a sharp step across x=4 (internal 4x4 edge inside the top-left 8x8 block).
         // Step 50 < DEBLOCK_ALPHA[40] (80), so 4x4 filters while 8x8 skips the internal edge.
         for row in 0..8usize {
@@ -11594,10 +12578,10 @@ mod tests {
                 y_t4[row * 16 + col] = 150;
             }
         }
-        let mut u_a = vec![128u8; 64];
-        let mut v_a = vec![128u8; 64];
-        let mut u_b = vec![128u8; 64];
-        let mut v_b = vec![128u8; 64];
+        let mut u_a = vec![128u16; 64];
+        let mut v_a = vec![128u16; 64];
+        let mut u_b = vec![128u16; 64];
+        let mut v_b = vec![128u16; 64];
         // Also verify Cb (qp_cb=30 -> alpha=25) vs Cr (qp_cr=38 -> alpha=63) deblock independently.
         for row in 0..8usize {
             for col in 4..8usize {
@@ -11638,6 +12622,8 @@ mod tests {
             &[0u64; 16],
             &[0i32; 16],
             &[0i32; 16],
+            8,
+            8,
         );
         deblock_frame(
             &mut y_t4,
@@ -11656,6 +12642,8 @@ mod tests {
             &[0u64; 16],
             &[0i32; 16],
             &[0i32; 16],
+            8,
+            8,
         );
         // Edge x=4 must be untouched for transform_8x8 == true and filtered for transform_8x8 == false.
         assert_eq!(y_t8[3], 100);
