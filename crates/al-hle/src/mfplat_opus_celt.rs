@@ -417,8 +417,7 @@ fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool
 
 /// Exact inverse MDCT for CELT with `n` frequency bins -> `2*n` time samples,
 /// scaled by `1/2` (RFC 6716 Section 4.3.7).
-fn mdct_backward(input: &[f32], out: &mut [f32], stride: usize, overlap: usize) {
-    let n = input.len() / stride;
+fn mdct_backward(input: &[f32], n: usize, out: &mut [f32], stride: usize, overlap: usize) {
     let n2 = n << 1;
     let half_n = n >> 1;
     let inv_scale = 1.0f64;
@@ -965,7 +964,13 @@ impl CeltDecoder {
             for b in 0..short_blocks {
                 let mut block_time = vec![0.0f32; b_size * 2];
                 // Input for block `b` is interleaved with stride `short_blocks`
-                mdct_backward(&freq[ch][b..n], &mut block_time, short_blocks, OVERLAP);
+                mdct_backward(
+                    &freq[ch][b..n],
+                    b_size,
+                    &mut block_time,
+                    short_blocks,
+                    OVERLAP,
+                );
                 // Shift by (b_size - OVERLAP)/2 for CELT low-overlap alignment
                 let win_start = (b_size.saturating_sub(OVERLAP)) / 2;
                 let dst = b * b_size;
@@ -1081,8 +1086,8 @@ impl CeltDecoder {
         let mut tf_select = 0usize;
         let tbl = &TF_SELECT_TABLE[lm];
         let base = if is_transient { 4 } else { 0 };
-        let has_diff = tbl[base] != tbl[base + 2] || tbl[base + 1] != tbl[base + 3];
-        if has_diff && tf_changed != 0 && ec.tell() < budget {
+        let chg_any = usize::from(tf_changed != 0);
+        if tbl[base + chg_any] != tbl[base + 2 + chg_any] && ec.tell() < budget {
             tf_select = ec.dec_bit_logp(1) as usize;
         }
         let _ = budget;
@@ -1427,7 +1432,7 @@ impl CeltDecoder {
                     let mut side_ortho = false;
                     let bm_eff;
                     let bs_eff;
-                    if n == 2 && bm > 0 && bs_init > 0 {
+                    if n == 2 && bm > 0 && bs_init > 0 && b_after_theta >= (1 << BITRES) {
                         // RFC 6716 Section 4.3.4.4: for stereo N == 2, side is orthogonal to mid
                         // and coded with 1 raw sign bit.
                         side_ortho = true;
@@ -1461,7 +1466,7 @@ impl CeltDecoder {
                     let used_m = ec.tell_frac() - tell_m;
                     let rem_after_m = (max_bits - ec.tell_frac()).max(0);
                     let bs = if side_ortho {
-                        bs_eff
+                        bs_eff.min(rem_after_m)
                     } else if bs_eff > 0 {
                         (b_after_theta - used_m).clamp(0, rem_after_m)
                     } else {
@@ -2004,7 +2009,7 @@ mod tests {
                 spec[n / 2 + 7] = -0.15;
             }
             let mut fast = vec![0.0f32; 2 * n];
-            mdct_backward(&spec, &mut fast, 1, OVERLAP);
+            mdct_backward(&spec, n, &mut fast, 1, OVERLAP);
 
             let n_f = n as f64;
             let mut max_err = 0.0f64;
@@ -2141,6 +2146,131 @@ mod tests {
                     "non-finite sample for frame_size={frame_size} ch={channels}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tf_decode_reads_tf_select_on_transient_when_tf_changed_is_zero() {
+        let dec = CeltDecoder::new(1);
+
+        // lm=2, is_transient=true, tf_changed=0: TF_SELECT_TABLE[2][4]=2 != TF_SELECT_TABLE[2][6]=1,
+        // so tf_select bit must be read even when no tf_change flag fired.
+        let payload_sel0 = [0x00u8; 8];
+        let mut ec0 = EcDec::new(&payload_sel0);
+        let mut tf0 = [0i8; CELT_NUM_BANDS];
+        dec.tf_decode(&mut ec0, 0, 1, true, 2, 16, &mut tf0);
+
+        let payload_sel1 = [0x80u8; 8];
+        let mut ec1 = EcDec::new(&payload_sel1);
+        let mut tf1 = [0i8; CELT_NUM_BANDS];
+        dec.tf_decode(&mut ec1, 0, 1, true, 2, 16, &mut tf1);
+
+        // Reference coder that only reads the single tf_change bit (logp=2).
+        let mut ec_only_change = EcDec::new(&payload_sel0);
+        let chg = ec_only_change.dec_bit_logp(2);
+        assert_eq!(chg, 0);
+        assert!(
+            ec0.tell_frac() > ec_only_change.tell_frac(),
+            "expected tf_select bit to be consumed when tf_changed == 0 on transient lm=2"
+        );
+        assert_eq!(tf0[0], TF_SELECT_TABLE[2][4]);
+        assert_eq!(tf1[0], TF_SELECT_TABLE[2][6]);
+
+        // For non-transient lm=2 with tf_changed=0, TF_SELECT_TABLE[2][0] == TF_SELECT_TABLE[2][2],
+        // so tf_select must NOT be read.
+        let mut ec_nt = EcDec::new(&payload_sel0);
+        let mut tf_nt = [0i8; CELT_NUM_BANDS];
+        dec.tf_decode(&mut ec_nt, 0, 1, false, 2, 16, &mut tf_nt);
+        let mut ec_nt_ref = EcDec::new(&payload_sel0);
+        let _ = ec_nt_ref.dec_bit_logp(4);
+        assert_eq!(ec_nt.tell_frac(), ec_nt_ref.tell_frac());
+        assert_eq!(tf_nt[0], TF_SELECT_TABLE[2][0]);
+    }
+
+    #[test]
+    fn mdct_backward_explicit_n_matches_strided_transient_block() {
+        let b_size = 120usize;
+        let short_blocks = 4usize;
+        let total = b_size * short_blocks;
+        let mut freq = vec![0.0f32; total];
+        for (i, v) in freq.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.13).sin() * 0.5;
+        }
+        for b in [1usize, 2, 3] {
+            let mut strided_out = vec![0.0f32; b_size * 2];
+            mdct_backward(
+                &freq[b..total],
+                b_size,
+                &mut strided_out,
+                short_blocks,
+                OVERLAP,
+            );
+
+            let dense_in: Vec<f32> = (0..b_size).map(|k| freq[b + k * short_blocks]).collect();
+            let mut dense_out = vec![0.0f32; b_size * 2];
+            mdct_backward(&dense_in, b_size, &mut dense_out, 1, OVERLAP);
+
+            let max_err = strided_out
+                .iter()
+                .zip(dense_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "block b={b} explicit n={b_size} diverged from dense IMDCT: max_err={max_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_side_ortho_respects_remaining_bit_budget() {
+        let band = 0usize;
+        let lm = 1usize;
+        let n = (EBAND5MS[band + 1] - EBAND5MS[band]) << lm;
+        assert_eq!(n, 2, "expected stereo N == 2 band for side_ortho check");
+
+        for total_bits in 1..=6i32 {
+            let mut dec = CeltDecoder::new(2);
+            let payload = [0xAAu8; 16];
+            let mut ec = EcDec::new(&payload);
+            let tf_res = [0i8; CELT_NUM_BANDS];
+            let mut pulses = [0i32; CELT_NUM_BANDS];
+            pulses[0] = total_bits << BITRES;
+            let fine_quant = [0i32; CELT_NUM_BANDS];
+            let mut band_e = [[0.0f32; CELT_NUM_BANDS]; 2];
+            let mut norm_x = [[0.0f32; MAX_FRAME_SIZE]; 2];
+            let mut collapse_masks = [[0u8; CELT_NUM_BANDS]; 2];
+
+            dec.quant_all_bands(
+                &mut ec,
+                0,
+                1,
+                1,
+                2,
+                lm,
+                1,
+                0,
+                &tf_res,
+                &pulses,
+                &fine_quant,
+                1,
+                false,
+                &mut band_e,
+                &mut norm_x,
+                &mut collapse_masks,
+                total_bits,
+                0,
+            );
+            assert!(
+                norm_x[0][..n].iter().all(|v| v.is_finite())
+                    && norm_x[1][..n].iter().all(|v| v.is_finite()),
+                "non-finite stereo N==2 output for total_bits={total_bits}"
+            );
+            assert!(
+                ec.tell_frac() <= (total_bits << BITRES) + (1 << BITRES),
+                "stereo N==2 overran budget for total_bits={total_bits}: tell_frac={}",
+                ec.tell_frac()
+            );
         }
     }
 }

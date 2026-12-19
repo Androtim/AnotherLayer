@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "entry": 234,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "mfplat.dll",
+  "summary": "Landed three RFC 6716 correctness fixes in crates/al-hle/src/mfplat_opus_celt.rs (reading tf_select on transient lm>=2 frames even when tf_changed==0 per Section 4.3.4.5, passing explicit block size n to mdct_backward so strided transient short blocks with b>0 are not truncated per Section 4.3.7, and guarding stereo N==2 side_ortho with b_after_theta >= (1 << BITRES) and clamping bs to rem_after_m per Section 4.3.4.4), added three targeted unit tests locking down each fix, and removed all temporary diagnostics. Verified 107/107 mfplat unit tests passing (1 ignored), clippy -D warnings clean, rustfmt clean, and 36/36 exact sample counts with bit-identical correlation and SNR metrics across Windows and WSL Linux against black-box ffmpeg 8.0.1 libopus fixtures. Rejected speculative curve-fit fine_quant formulas and isolated two concrete root causes for Entry #235: an upstream fine_quant/compute_allocation mismatch across CELT bitrates and a 1280 Hz LTP loop resonance in Hybrid 10ms/20ms.",
+  "external_crates_added": 0,
+  "modules_modified": [
+    "crates/al-hle/src/mfplat_opus_celt.rs"
+  ],
+  "fixes_applied": [
+    "celt_tf_decode_reads_tf_select_on_transient_when_tf_changed_is_zero_rfc6716_4_3_4_5",
+    "celt_mdct_backward_explicit_n_prevents_strided_transient_block_truncation_rfc6716_4_3_7",
+    "celt_stereo_side_ortho_budget_guard_and_bs_clamp_rfc6716_4_3_4_4",
+    "unit_test_tf_decode_reads_tf_select_on_transient_when_tf_changed_is_zero",
+    "unit_test_mdct_backward_explicit_n_matches_strided_transient_block",
+    "unit_test_stereo_side_ortho_respects_remaining_bit_budget"
+  ],
+  "verification": {
+    "windows_gnu_1_98_1": {
+      "fmt_check": "PASS",
+      "mfplat_unit_tests": "107 passed; 0 failed; 1 ignored",
+      "clippy_all_targets_deny_warnings": "PASS",
+      "opus_oracle_sweep": "PASS (36/36 exact sample counts)"
+    },
+    "wsl_linux": {
+      "fmt_check": "PASS",
+      "mfplat_unit_tests": "107 passed; 0 failed; 1 ignored",
+      "clippy_all_targets_deny_warnings": "PASS",
+      "opus_oracle_sweep": "PASS (36/36 exact sample counts, bit-identical to Windows)"
+    }
+  },
+  "opus_black_box_oracle_results": {
+    "oracle_tool": "ffmpeg 8.0.1 libopus (strictly black-box, finite 0.4s 48kHz fixtures)",
+    "fixture_count": 36,
+    "exact_sample_counts": "36/36",
+    "metrics_by_stream": {
+      "celt_10ms_m_128k.opus": "got=19200 want=19200 lag0(r=-0.1685, snr=-0.86dB) best(lag=-152, r=+0.2265, snr=+0.18dB)",
+      "celt_10ms_m_64k.opus": "got=19200 want=19200 lag0(r=-0.2039, snr=-1.03dB) best(lag=+152, r=+0.2744, snr=+0.31dB)",
+      "celt_10ms_m_96k.opus": "got=19200 want=19200 lag0(r=+0.0626, snr=-0.17dB) best(lag=+11, r=+0.0769, snr=-0.14dB)",
+      "celt_10ms_rich_m.opus": "got=19200 want=19200 lag0(r=-0.2535, snr=-2.95dB) best(lag=+44, r=+0.3831, snr=+0.00dB)",
+      "celt_10ms_s_dual_128k.opus": "got=38400 want=38400 lag0(r=+0.0461, snr=-0.93dB) best(lag=-200, r=+0.1010, snr=-0.70dB)",
+      "celt_10ms_s_ms_96k.opus": "got=38400 want=38400 lag0(r=+0.2026, snr=-0.57dB) best(lag=-232, r=+0.2778, snr=-0.19dB)",
+      "celt_10ms_s_rich_128k.opus": "got=38400 want=38400 lag0(r=-0.0158, snr=-5.40dB) best(lag=-219, r=+0.0288, snr=-5.23dB)",
+      "celt_10ms_trans_m.opus": "got=19200 want=19200 lag0(r=+0.0722, snr=-2.28dB) best(lag=-96, r=+0.2103, snr=-1.58dB)",
+      "celt_20ms_audio_m_128k.opus": "got=19200 want=19200 lag0(r=+0.0917, snr=-0.87dB) best(lag=-212, r=+0.1039, snr=-0.83dB)",
+      "celt_20ms_chirp_m.opus": "got=19200 want=19200 lag0(r=-0.0163, snr=-2.90dB) best(lag=+72, r=+0.1598, snr=-2.08dB)",
+      "celt_20ms_m_128k.opus": "got=19200 want=19200 lag0(r=+0.0660, snr=-0.99dB) best(lag=+198, r=+0.1829, snr=-0.50dB)",
+      "celt_20ms_m_64k.opus": "got=19200 want=19200 lag0(r=+0.0075, snr=-2.07dB) best(lag=-191, r=+0.4176, snr=+0.15dB)",
+      "celt_20ms_m_96k.opus": "got=19200 want=19200 lag0(r=+0.2191, snr=-0.54dB) best(lag=+213, r=+0.2345, snr=-0.47dB)",
+      "celt_20ms_rich_m.opus": "got=19200 want=19200 lag0(r=+0.1751, snr=-0.76dB) best(lag=-219, r=+0.1880, snr=-0.70dB)",
+      "celt_20ms_s_dual_128k.opus": "got=38400 want=38400 lag0(r=+0.0504, snr=-0.60dB) best(lag=-150, r=+0.1488, snr=-0.25dB)",
+      "celt_20ms_s_ms_64k.opus": "got=38400 want=38400 lag0(r=+0.1235, snr=-0.95dB) best(lag=-105, r=+0.1292, snr=-0.93dB)",
+      "celt_20ms_s_ms_96k.opus": "got=38400 want=38400 lag0(r=-0.0916, snr=-2.35dB) best(lag=+181, r=+0.1281, snr=-1.41dB)",
+      "celt_20ms_s_rich_192k.opus": "got=38400 want=38400 lag0(r=+0.0329, snr=-1.68dB) best(lag=-102, r=+0.0616, snr=-1.55dB)",
+      "celt_20ms_s_trans_128k.opus": "got=38400 want=38400 lag0(r=-0.0885, snr=-3.94dB) best(lag=+209, r=+0.0517, snr=-3.43dB)",
+      "celt_20ms_trans_m.opus": "got=19200 want=19200 lag0(r=-0.2201, snr=-3.46dB) best(lag=+240, r=+0.0218, snr=-2.77dB)",
+      "celt_2p5ms_m_128k.opus": "got=19200 want=19200 lag0(r=+0.4443, snr=+0.95dB) best(lag=-203, r=+0.7815, snr=+2.71dB)",
+      "celt_2p5ms_m_64k.opus": "got=19200 want=19200 lag0(r=+0.9010, snr=+7.05dB) best(lag=-218, r=+0.9173, snr=+7.67dB)",
+      "celt_2p5ms_s_96k.opus": "got=38400 want=38400 lag0(r=-0.2848, snr=-3.33dB) best(lag=+180, r=+0.4131, snr=-0.01dB)",
+      "celt_5ms_m_128k.opus": "got=19200 want=19200 lag0(r=+0.8889, snr=+5.24dB) best(lag=-218, r=+0.8936, snr=+5.25dB)",
+      "celt_5ms_m_64k.opus": "got=19200 want=19200 lag0(r=+0.8955, snr=+5.53dB) best(lag=+1, r=+0.8956, snr=+5.53dB)",
+      "celt_5ms_m_96k.opus": "got=19200 want=19200 lag0(r=+0.9091, snr=+6.18dB) best(lag=-215, r=+0.9271, snr=+6.50dB)",
+      "celt_5ms_rich_m.opus": "got=19200 want=19200 lag0(r=+0.1269, snr=-1.01dB) best(lag=-122, r=+0.2381, snr=-0.47dB)",
+      "celt_5ms_s_dual_128k.opus": "got=38400 want=38400 lag0(r=+0.0056, snr=-1.19dB) best(lag=+98, r=+0.1540, snr=-0.60dB)",
+      "celt_5ms_s_ms_96k.opus": "got=38400 want=38400 lag0(r=-0.1088, snr=-1.85dB) best(lag=+173, r=+0.1244, snr=-0.94dB)",
+      "hybrid_10ms_fb_m_48k.opus": "got=19200 want=19200 lag0(r=+0.1629, snr=-6.09dB) best(lag=+114, r=+0.1991, snr=-5.96dB)",
+      "hybrid_20ms_fb_m_32k.opus": "got=19200 want=19200 lag0(r=+0.9407, snr=+9.39dB) best(lag=+219, r=+0.9439, snr=+9.62dB)",
+      "hybrid_20ms_fb_m_48k.opus": "got=19200 want=19200 lag0(r=+0.6004, snr=-0.04dB) best(lag=+1, r=+0.6043, snr=+0.01dB)",
+      "hybrid_20ms_fb_s_64k.opus": "got=38400 want=38400 lag0(r=+0.8762, snr=+6.31dB) best(lag=-107, r=+0.8797, snr=+6.42dB)",
+      "hybrid_20ms_swb_s_48k.opus": "got=38400 want=38400 lag0(r=+0.1119, snr=-1.49dB) best(lag=-193, r=+0.1265, snr=-1.40dB)",
+      "silk_20ms_wb_m_24k.opus": "got=19200 want=19200 lag0(r=+0.9994, snr=+28.90dB) best(lag=+1, r=+0.9996, snr=+30.85dB)",
+      "silk_20ms_wb_s_32k.opus": "got=38400 want=38400 lag0(r=+0.8289, snr=+4.99dB) best(lag=-1, r=+0.8323, snr=+5.06dB)"
+    }
+  },
+  "confirmed_findings_and_rejected_experiments": [
+    "Confirmed bits2pulses(band, 1, 72) == 39 (k=120, V=480, cb=72) matches celt_5ms_m_128k f2 (all four bands r=1.0) and celt_5ms_m_64k f2; q=40 breaks correlation.",
+    "Confirmed unquant_fine_energy is LSB-first (celt_5ms_m_128k f2 b0..b9 match to 0.0000); MSB-first failed and degraded celt_2p5ms_m_64k SNR (+7.05 -> +4.44 dB).",
+    "Confirmed compute_allocation trim_offset (alloc_trim - 5 - lm) is required; removing -lm broke celt_5ms_m_64k f3 b0 (1.0 -> -0.484).",
+    "Confirmed SILK_LSF_COS_Q12 table is accurate to <= 1 Q12 unit (0.11 Hz error at 1320 Hz).",
+    "Rejected SILK LTP offset change (lag + 2 - tap): regressed silk_20ms_wb_m_24k (+0.9994 -> +0.3978).",
+    "Rejected curve-fit fine_quant formulas (for example 16 - 0.75 * log2(N)) because no linear formula fits all 18 ground-truth frames and 16 - 0.75 * log2(N) dropped celt_2p5ms_m_64k from +0.9010 to +0.0920."
+  ],
+  "open_root_causes_for_entry235": [
+    "Systematic fine_quant sum discrepancy across frames and bitrates: celt_5ms_m_128k f2 (base=85, true=72, d=-13), f7..f9 (base=86..87, true=73..75, d=-11..-14); celt_5ms_m_96k f7..f9 (base=70..71, true=61..62, d=-9); celt_5ms_m_64k f7..f9 (base=52, true=46..47, d=-5..-6); celt_10ms_m_64k f3..f6 (base=82..84, raw tail alignment d=-16..-17). Indicates an upstream RFC 6716 compute_allocation/fine_quant/balance divergence (for example celt_5ms_m_96k f2/f6 b3 needs q=39, f5 b4 needs q=32, celt_5ms_m_64k f2 b0 needs q=34, celt_10ms_m_64k f3..f6 b0 needs 199..207 Q3 bits).",
+    "Hybrid 10ms/20ms SILK LTP loop resonance: fine DFT of hybrid_10ms_fb_m_48k (got - ref) isolates a single parasitic tone at 1280 Hz (amp=0.4109) beating against 1320 Hz while 440 Hz stays exact (0.39/0.40). lag=38 with ltp_q7=[3, 38, 84, 24, -25] has center delay 37.435 samples (3*16000/37.435 = 1282.2 Hz, |H_LTP|=1.0167, |1/(1-H_LTP)|=43.5). hybrid_20ms_fb_m_48k also exhibits amplitude collapse at frame 17.",
+    "Non-trivial CELT 5ms/10ms/20ms mono, stereo, and transient streams remain well below r=0.99 pending resolution of the compute_allocation/fine_quant and Hybrid LTP loop causes above."
+  ],
+  "temp_oracle_files_committed": false
+}
