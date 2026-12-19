@@ -65,6 +65,23 @@ const ICON_HANDLE_BASE: usize = 0x4943_0001;
 const FONT_HANDLE_BASE: usize = 0x464E_0001;
 const PEN_HANDLE_BASE: usize = 0x504E_0001;
 const FIND64_HANDLE_BASE: usize = 0x4636_0001;
+const ACCEL_HANDLE_BASE: usize = 0x4143_0001;
+const SCREEN_DC_HANDLE: usize = 0x0002_0001;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+const ERROR_INVALID_MENU_HANDLE: u32 = 1401;
+const ERROR_INVALID_ACCEL_HANDLE: u32 = 1404;
+const MF_GRAYED: u32 = 0x0001;
+const MF_DISABLED: u32 = 0x0002;
+const MF_BITMAP: u32 = 0x0004;
+const MF_CHECKED: u32 = 0x0008;
+const MF_POPUP: u32 = 0x0010;
+const MF_OWNERDRAW: u32 = 0x0100;
+const MF_SEPARATOR: u32 = 0x0800;
+const MFS_DISABLED: u32 = 0x0003;
+const MFS_CHECKED: u32 = 0x0008;
+const MENUBARINFO_SIZE: u32 = 48;
+const OBJID_MENU: i32 = -3;
+const OBJID_SYSMENU: i32 = -1;
 
 thread_local! {
     static THREAD_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
@@ -202,12 +219,15 @@ pub struct GuiAppsExtState {
     next_font: AtomicUsize,
     next_pen: AtomicUsize,
     next_find64: AtomicUsize,
+    next_accel: AtomicUsize,
     icons: Mutex<BTreeMap<usize, GuiIconRecord>>,
     fonts: Mutex<BTreeMap<usize, GuiFontRecord>>,
     pens: Mutex<BTreeMap<usize, GuiPenRecord>>,
     invalidated_hwnds: Mutex<BTreeMap<usize, Option<GuiRect>>>,
     dirty_all_hwnds: Mutex<BTreeSet<usize>>,
     find64_handles: Mutex<BTreeMap<usize, Find64Cursor>>,
+    window_menus: Mutex<BTreeMap<usize, usize>>,
+    accel_tables: Mutex<BTreeMap<usize, Vec<[u8; 6]>>>,
     draw_rect_calls: AtomicU64,
     ext_text_out_calls: AtomicU64,
     vfs: RwLock<Option<Arc<VfsRouter>>>,
@@ -230,12 +250,15 @@ impl GuiAppsExtState {
             next_font: AtomicUsize::new(FONT_HANDLE_BASE),
             next_pen: AtomicUsize::new(PEN_HANDLE_BASE),
             next_find64: AtomicUsize::new(FIND64_HANDLE_BASE),
+            next_accel: AtomicUsize::new(ACCEL_HANDLE_BASE),
             icons: Mutex::new(BTreeMap::new()),
             fonts: Mutex::new(BTreeMap::new()),
             pens: Mutex::new(BTreeMap::new()),
             invalidated_hwnds: Mutex::new(BTreeMap::new()),
             dirty_all_hwnds: Mutex::new(BTreeSet::new()),
             find64_handles: Mutex::new(BTreeMap::new()),
+            window_menus: Mutex::new(BTreeMap::new()),
+            accel_tables: Mutex::new(BTreeMap::new()),
             draw_rect_calls: AtomicU64::new(0),
             ext_text_out_calls: AtomicU64::new(0),
             vfs: RwLock::new(None),
@@ -295,6 +318,14 @@ impl GuiAppsExtState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.find64_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.window_menus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.accel_tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -1898,6 +1929,308 @@ win64_abi_fn!(hle_get_theme_sys_font(
 });
 
 // ============================================================================
+// Entry #245: Lapce / desktop GUI user32 menu, accelerator, icon, DC, and coord exports
+// ============================================================================
+
+/// Win32 `MENUBARINFO` layout (48 bytes on Win64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuiMenuBarInfo {
+    pub cb_size: u32,
+    pub rc_bar: GuiRect,
+    pub h_menu: usize,
+    pub hwnd_menu: usize,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GuiMenuBarInfo>() == MENUBARINFO_SIZE as usize);
+
+#[cfg(target_arch = "x86_64")]
+type CoordTransformFn = unsafe extern "win64" fn(*mut c_void, *mut [i32; 2]) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type CoordTransformFn = unsafe extern "system" fn(*mut c_void, *mut [i32; 2]) -> i32;
+
+win64_abi_fn!(hle_create_menu() -> *mut c_void {
+    let os = default_os_ext();
+    os.gui_apps_ext
+        .record_call(USER32_DLL, "CreateMenu", HleCallDisposition::Handled);
+    let h = os.godot_user32_final_a_m.create_popup_menu();
+    os.gui_apps_ext.set_last_error(ERROR_SUCCESS);
+    h
+});
+
+win64_abi_fn!(hle_append_menu_w(
+    h_menu: *mut c_void,
+    u_flags: u32,
+    u_id_new_item: usize,
+    lp_new_item: *const u16,
+) -> i32 {
+    let os = default_os_ext();
+    let st = &os.gui_apps_ext;
+    st.record_call(USER32_DLL, "AppendMenuW", HleCallDisposition::Handled);
+    if h_menu.is_null() {
+        st.set_last_error(ERROR_INVALID_MENU_HANDLE);
+        return 0;
+    }
+    let mut info = super::godot_user32_final_a_m::MenuItemInfoW {
+        f_mask: super::godot_user32_final_a_m::MIIM_FTYPE
+            | super::godot_user32_final_a_m::MIIM_STATE,
+        ..Default::default()
+    };
+    if (u_flags & MF_SEPARATOR) != 0 {
+        info.f_type |= super::godot_user32_final_a_m::MFT_SEPARATOR;
+    } else if (u_flags & MF_BITMAP) != 0 {
+        info.f_type |= super::godot_user32_final_a_m::MFT_BITMAP;
+    } else if (u_flags & MF_OWNERDRAW) != 0 {
+        info.f_type |= super::godot_user32_final_a_m::MFT_OWNERDRAW;
+    } else {
+        info.f_type |= super::godot_user32_final_a_m::MFT_STRING;
+        if is_valid_ptr(lp_new_item) {
+            info.f_mask |= super::godot_user32_final_a_m::MIIM_STRING;
+            info.dw_type_data = lp_new_item as *mut u16;
+        }
+    }
+    if (u_flags & (MF_GRAYED | MF_DISABLED)) != 0 {
+        info.f_state |= MFS_DISABLED;
+    }
+    if (u_flags & MF_CHECKED) != 0 {
+        info.f_state |= MFS_CHECKED;
+    }
+    if (u_flags & MF_POPUP) != 0 {
+        info.f_mask |= super::godot_user32_final_a_m::MIIM_SUBMENU;
+        info.h_sub_menu = u_id_new_item as *mut c_void;
+    } else {
+        info.f_mask |= super::godot_user32_final_a_m::MIIM_ID;
+        info.w_id = u_id_new_item as u32;
+    }
+    let ok = unsafe {
+        os.godot_user32_final_a_m
+            .insert_menu_item_w(h_menu, u32::MAX, 1, &info)
+    };
+    if ok == 0 {
+        st.set_last_error(ERROR_INVALID_MENU_HANDLE);
+    } else {
+        st.set_last_error(ERROR_SUCCESS);
+    }
+    ok
+});
+
+win64_abi_fn!(hle_set_menu(h_wnd: *mut c_void, h_menu: *mut c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "SetMenu", HleCallDisposition::Handled);
+    let hwnd = h_wnd as usize;
+    if hwnd == 0 {
+        st.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    let mut map = st
+        .window_menus
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if h_menu.is_null() {
+        map.remove(&hwnd);
+    } else {
+        map.insert(hwnd, h_menu as usize);
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+win64_abi_fn!(hle_draw_menu_bar(h_wnd: *mut c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "DrawMenuBar", HleCallDisposition::Handled);
+    let hwnd = h_wnd as usize;
+    if hwnd == 0 {
+        st.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    st.dirty_all_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hwnd);
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+win64_abi_fn!(hle_get_menu_bar_info(
+    h_wnd: *mut c_void,
+    id_object: i32,
+    _id_item: i32,
+    pmbi: *mut GuiMenuBarInfo,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "GetMenuBarInfo", HleCallDisposition::Handled);
+    let hwnd = h_wnd as usize;
+    if hwnd == 0 {
+        st.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    if !is_valid_mut_ptr(pmbi) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let cb = unsafe { ptr::read_unaligned(pmbi as *const u32) };
+    if cb != MENUBARINFO_SIZE {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if id_object != OBJID_MENU && id_object != OBJID_SYSMENU {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let h_menu = st
+        .window_menus
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&hwnd)
+        .copied()
+        .unwrap_or(0);
+    if h_menu == 0 && id_object == OBJID_MENU {
+        st.set_last_error(ERROR_INVALID_MENU_HANDLE);
+        return 0;
+    }
+    let out = GuiMenuBarInfo {
+        cb_size: MENUBARINFO_SIZE,
+        rc_bar: GuiRect::default(),
+        h_menu,
+        hwnd_menu: 0,
+        flags: 0,
+        _pad: 0,
+    };
+    unsafe { ptr::write_unaligned(pmbi, out) };
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+win64_abi_fn!(hle_create_accelerator_table_w(paccel: *const [u8; 6], c_accel: i32) -> *mut c_void {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        USER32_DLL,
+        "CreateAcceleratorTableW",
+        HleCallDisposition::Handled,
+    );
+    if c_accel < 0 || (c_accel > 0 && !is_valid_ptr(paccel)) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let count = (c_accel as usize).min(4096);
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        entries.push(unsafe { ptr::read_unaligned(paccel.add(i)) });
+    }
+    let handle = st.next_accel.fetch_add(1, Ordering::Relaxed);
+    st.accel_tables
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, entries);
+    st.set_last_error(ERROR_SUCCESS);
+    handle as *mut c_void
+});
+
+win64_abi_fn!(hle_destroy_accelerator_table(h_accel: *mut c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        USER32_DLL,
+        "DestroyAcceleratorTable",
+        HleCallDisposition::Handled,
+    );
+    let key = h_accel as usize;
+    let removed = st
+        .accel_tables
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key)
+        .is_some();
+    if removed {
+        st.set_last_error(ERROR_SUCCESS);
+        1
+    } else {
+        st.set_last_error(ERROR_INVALID_ACCEL_HANDLE);
+        0
+    }
+});
+
+win64_abi_fn!(hle_draw_icon_ex(
+    hdc: *mut c_void,
+    _x_left: i32,
+    _y_top: i32,
+    _h_icon: *mut c_void,
+    _cx_width: i32,
+    _cy_width: i32,
+    _istep_if_ani_cur: u32,
+    _hbr_flicker_free_draw: *mut c_void,
+    _di_flags: u32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "DrawIconEx", HleCallDisposition::Handled);
+    if hdc.is_null() {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+win64_abi_fn!(hle_get_window_dc(h_wnd: *mut c_void) -> *mut c_void {
+    let os = default_os_ext();
+    os.gui_apps_ext
+        .record_call(USER32_DLL, "GetWindowDC", HleCallDisposition::Handled);
+    let h = h_wnd as usize as u64;
+    if h == 0 {
+        os.gui_apps_ext.set_last_error(ERROR_SUCCESS);
+        return SCREEN_DC_HANDLE as *mut c_void;
+    }
+    let hdc = os.godot_user32_final_n_z.acquire_window_dc(h);
+    super::wgl_linux_bridge::register_dc_hwnd(hdc as usize, h);
+    os.gui_apps_ext.set_last_error(ERROR_SUCCESS);
+    hdc
+});
+
+win64_abi_fn!(hle_map_window_points(
+    h_wnd_from: *mut c_void,
+    h_wnd_to: *mut c_void,
+    lp_points: *mut [i32; 2],
+    c_points: u32,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "MapWindowPoints", HleCallDisposition::Handled);
+    if c_points == 0 {
+        st.set_last_error(ERROR_SUCCESS);
+        return 0;
+    }
+    if !is_valid_mut_ptr(lp_points) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut origin = [0i32; 2];
+    if !h_wnd_from.is_null() {
+        if let Some(addr) = lookup_win64_os_export(USER32_DLL, "ClientToScreen") {
+            let f: CoordTransformFn = unsafe { std::mem::transmute(addr as usize) };
+            let _ = unsafe { f(h_wnd_from, &mut origin) };
+        }
+    }
+    if !h_wnd_to.is_null() {
+        if let Some(addr) = lookup_win64_os_export(USER32_DLL, "ScreenToClient") {
+            let f: CoordTransformFn = unsafe { std::mem::transmute(addr as usize) };
+            let _ = unsafe { f(h_wnd_to, &mut origin) };
+        }
+    }
+    let dx = origin[0];
+    let dy = origin[1];
+    let count = (c_points as usize).min(65_536);
+    for i in 0..count {
+        let ptr_i = unsafe { lp_points.add(i) };
+        let mut pt = unsafe { ptr::read_unaligned(ptr_i) };
+        pt[0] = pt[0].wrapping_add(dx);
+        pt[1] = pt[1].wrapping_add(dy);
+        unsafe { ptr::write_unaligned(ptr_i, pt) };
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    ((dx as u16 as u32) | ((dy as u16 as u32) << 16)) as i32
+});
+
+// ============================================================================
 // Classification & Export Lookup
 // ============================================================================
 
@@ -1966,6 +2299,19 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             | "SetDefaultDllDirectories",
         )
         | (USER32_DLL, "SetKeyboardState")
+        | (
+            USER32_DLL,
+            "CreateMenu"
+            | "AppendMenuW"
+            | "SetMenu"
+            | "DrawMenuBar"
+            | "GetMenuBarInfo"
+            | "CreateAcceleratorTableW"
+            | "DestroyAcceleratorTable"
+            | "DrawIconEx"
+            | "GetWindowDC"
+            | "MapWindowPoints",
+        )
         | (GDI32_DLL, "GetFontData")
         | (UXTHEME_DLL, "GetThemeFont" | "GetThemeSysFont") => {
             Some(ImportResolution::HleImplemented)
@@ -2068,6 +2414,20 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
             hle_set_default_dll_directories as *const () as usize
         }
         (USER32_DLL, "SetKeyboardState") => hle_set_keyboard_state as *const () as usize,
+        (USER32_DLL, "CreateMenu") => hle_create_menu as *const () as usize,
+        (USER32_DLL, "AppendMenuW") => hle_append_menu_w as *const () as usize,
+        (USER32_DLL, "SetMenu") => hle_set_menu as *const () as usize,
+        (USER32_DLL, "DrawMenuBar") => hle_draw_menu_bar as *const () as usize,
+        (USER32_DLL, "GetMenuBarInfo") => hle_get_menu_bar_info as *const () as usize,
+        (USER32_DLL, "CreateAcceleratorTableW") => {
+            hle_create_accelerator_table_w as *const () as usize
+        }
+        (USER32_DLL, "DestroyAcceleratorTable") => {
+            hle_destroy_accelerator_table as *const () as usize
+        }
+        (USER32_DLL, "DrawIconEx") => hle_draw_icon_ex as *const () as usize,
+        (USER32_DLL, "GetWindowDC") => hle_get_window_dc as *const () as usize,
+        (USER32_DLL, "MapWindowPoints") => hle_map_window_points as *const () as usize,
         (GDI32_DLL, "GetFontData") => hle_get_font_data as *const () as usize,
         (UXTHEME_DLL, "GetThemeFont") => hle_get_theme_font as *const () as usize,
         (UXTHEME_DLL, "GetThemeSysFont") => hle_get_theme_sys_font as *const () as usize,
@@ -2491,8 +2851,18 @@ mod tests {
             ("gdi32.dll", "GetFontData"),
             ("uxtheme.dll", "GetThemeFont"),
             ("uxtheme.dll", "GetThemeSysFont"),
+            ("user32.dll", "CreateMenu"),
+            ("user32.dll", "AppendMenuW"),
+            ("user32.dll", "SetMenu"),
+            ("user32.dll", "DrawMenuBar"),
+            ("user32.dll", "GetMenuBarInfo"),
+            ("user32.dll", "CreateAcceleratorTableW"),
+            ("user32.dll", "DestroyAcceleratorTable"),
+            ("user32.dll", "DrawIconEx"),
+            ("user32.dll", "GetWindowDC"),
+            ("user32.dll", "MapWindowPoints"),
         ];
-        assert_eq!(all.len(), 65);
+        assert_eq!(all.len(), 75);
         for (dll, sym) in all {
             assert_eq!(
                 classify_export(dll, sym),
@@ -2578,6 +2948,72 @@ mod tests {
             );
             assert_eq!(i32::from_le_bytes(lf[0..4].try_into().unwrap()), -16);
             assert_eq!(i32::from_le_bytes(lf[16..20].try_into().unwrap()), 400);
+        }
+    }
+
+    #[test]
+    fn lapce_menu_accel_icon_dc_and_coord_exports_work() {
+        let _guard = DetachGuard::lock();
+        unsafe {
+            let menu = hle_create_menu();
+            assert!(!menu.is_null());
+            let sub = hle_create_menu();
+            let label: Vec<u16> = "&File\0".encode_utf16().collect();
+            assert_eq!(
+                hle_append_menu_w(menu, MF_POPUP, sub as usize, label.as_ptr()),
+                1
+            );
+            assert_eq!(hle_append_menu_w(menu, MF_SEPARATOR, 0, ptr::null()), 1);
+            let hwnd = 0x10_1234usize as *mut c_void;
+            assert_eq!(hle_set_menu(hwnd, menu), 1);
+            assert_eq!(hle_draw_menu_bar(hwnd), 1);
+
+            let mut mbi = GuiMenuBarInfo {
+                cb_size: MENUBARINFO_SIZE,
+                ..Default::default()
+            };
+            assert_eq!(hle_get_menu_bar_info(hwnd, OBJID_MENU, 0, &mut mbi), 1);
+            assert_eq!(mbi.h_menu, menu as usize);
+            assert_eq!(hle_set_menu(hwnd, ptr::null_mut()), 1);
+            assert_eq!(hle_get_menu_bar_info(hwnd, OBJID_MENU, 0, &mut mbi), 0);
+
+            assert_eq!(
+                default_os_ext().godot_user32_final_a_m.destroy_menu(menu),
+                1
+            );
+
+            let accels = [[0x09u8, 0, b'S', 0, 1, 0], [0x09u8, 0, b'Q', 0, 2, 0]];
+            let h_acc = hle_create_accelerator_table_w(accels.as_ptr(), 2);
+            assert!(!h_acc.is_null());
+            assert_eq!(hle_destroy_accelerator_table(h_acc), 1);
+            assert_eq!(hle_destroy_accelerator_table(h_acc), 0);
+
+            let dc = hle_get_window_dc(ptr::null_mut());
+            assert_eq!(dc as usize, SCREEN_DC_HANDLE);
+            assert_eq!(
+                hle_draw_icon_ex(
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    16,
+                    16,
+                    0,
+                    ptr::null_mut(),
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                hle_draw_icon_ex(dc, 0, 0, ptr::null_mut(), 16, 16, 0, ptr::null_mut(), 0),
+                1
+            );
+
+            let mut pts = [[10i32, 20], [30, 40]];
+            let delta =
+                hle_map_window_points(ptr::null_mut(), ptr::null_mut(), pts.as_mut_ptr(), 2);
+            assert_eq!(delta, 0);
+            assert_eq!(pts, [[10, 20], [30, 40]]);
         }
     }
 }

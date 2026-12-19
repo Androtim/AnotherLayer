@@ -1,0 +1,281 @@
+{
+  "schema_version": 1,
+  "entry": 245,
+  "date": "2026-12-19",
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "branch": "entry245-m12-m13-linux-gui-10-apps-lapce-conpty",
+  "title": "M12/M13: 10 Unmodified Permissive Win64 Desktop GUI Apps Live on Linux, Lapce Import Closure, and bcrypt CLI Retest",
+  "summary": "Expanded live pixel-verified unmodified strictly permissive Win64 desktop GUI apps rendering directly on Linux (zero Wine, zero Proton, zero external crates) from 7 to 10 by verifying rguiicons.exe (Zlib, raylib/WGL), eframe_template.exe (MIT/Apache-2.0, Rust egui/eframe OpenGL), and lite.exe + sidecar SDL2.dll (MIT/Zlib, GDI32), plus re-verifying Alacritty-v0.17.0-portable.exe (Apache-2.0) live ConPTY POSIX PTY rendering with colored ANSI blocks and crisp terminal glyphs. Closed all 10 remaining user32.dll menu, accelerator, icon, window DC, and coordinate-mapping exports for lapce.exe (Apache-2.0, 53 MB native Rust editor) in gui_apps_ext.rs and symbol_table.rs, reaching 478/478 resolved Linux PE64 imports (Lapce --version and --help exit cleanly with code 0; --wait runs 498,927 HLE calls with 0 errors and initializes EGL before ProxyRpcHandler hits sandboxed shell spawn os error 2). Retested all 4 previously bcrypt-blocked strictly permissive Windows CLI tools across prior traces after Entry #244 asymmetric CNG crypto landed: prj.exe, keifu.exe, intelli-shell.exe, and claude-code-statusline-pro.exe all pass cleanly with exit_code=0, hle_errors=0, and wx_violations=0, raising cumulative deduplicated verified live Linux CLI tools from 1,086 to 1,090.",
+  "external_crates_added": 0,
+  "modules_added": [],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "MPL-2.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "verified_direct_license_headers": [
+      "raysan5/rguiicons@4.0/LICENSE (Zlib)",
+      "emilk/eframe_template@main/LICENSE-MIT and LICENSE-APACHE (MIT OR Apache-2.0)",
+      "rxi/lite@v1.11/LICENSE (MIT)",
+      "lapce/lapce@v0.4.6/LICENSE (Apache-2.0)",
+      "pragtical/pragtical@v3.16.0/LICENSE (MIT)",
+      "wolfpld/tracy@v0.15.1/LICENSE (BSD-3-Clause)",
+      "dzfrias/projectable@1.3.2/LICENSE (MIT)",
+      "trasta298/keifu@v0.7.0/LICENSE (MIT)",
+      "lasantosr/intelli-shell@v4.0.0/LICENSE (Apache-2.0)",
+      "Wangnov/claude-code-statusline-pro@v4.1.2/LICENSE (MIT)"
+    ],
+    "rejected_and_deleted_candidates": [
+      {
+        "repo": "tpecholt/imrad",
+        "detected_license": "GPL-3.0",
+        "action": "Deleted immediately from /tmp/al_entry245 without executing or inspecting."
+      }
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry245"
+  },
+  "exports_added": [
+    "user32.dll!CreateMenu",
+    "user32.dll!AppendMenuW",
+    "user32.dll!SetMenu",
+    "user32.dll!DrawMenuBar",
+    "user32.dll!GetMenuBarInfo",
+    "user32.dll!CreateAcceleratorTableW",
+    "user32.dll!DestroyAcceleratorTable",
+    "user32.dll!DrawIconEx",
+    "user32.dll!GetWindowDC",
+    "user32.dll!MapWindowPoints"
+  ],
+  "live_rendered_gui_apps_count": 10,
+  "live_rendered_gui_apps_baseline_from_prior_entries": [
+    "neovide.exe (MIT, OpenGL/Skia/DirectWrite, Entry #237)",
+    "lite-xl.exe (MIT, GDI32/SDL2, Entry #236)",
+    "Alacritty-v0.17.0-portable.exe (Apache-2.0, OpenGL 3.3/DirectWrite/ConPTY, Entry #238, re-verified Entry #245)",
+    "rguilayout.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rguistyler.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "riconpacker.exe (Zlib, raylib/WGL, Entry #232/#235/#237)",
+    "rfxgen.exe (Zlib, raylib/WGL, Entry #232/#235/#237)"
+  ],
+  "new_live_rendered_gui_apps_entry245": [
+    {
+      "name": "rguiicons.exe",
+      "repo": "https://github.com/raysan5/rguiicons",
+      "version": "4.0",
+      "spdx_license": "Zlib",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "215/215 (unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(6s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 11,
+        "visual_check": "Sharp bottom-left anchored Genesis-theme icon editor showing toolbar, 16x16 icon grid, zoom slider, hex data row, and status bar (TOTAL ICONS: 512 [16384 bytes])."
+      }
+    },
+    {
+      "name": "eframe_template.exe",
+      "repo": "https://github.com/emilk/eframe_template",
+      "version": "new-main-tag",
+      "spdx_license": "MIT OR Apache-2.0",
+      "backend": "WGL/OpenGL (Rust egui/eframe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "287/287 (unresolved=0)",
+      "status": "ALIVE_AT_TIMEOUT(8s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 481,
+        "visual_check": "Crisp anti-aliased light-theme egui/eframe desktop UI showing File/Light/Dark menu bar, 'eframe template' heading, 'Hello World!' text field, 2.7 slider, Increment button, 'Source code.' link, and 'Powered by egui and eframe.' footer."
+      }
+    },
+    {
+      "name": "lite.exe + SDL2.dll",
+      "repo": "https://github.com/rxi/lite",
+      "version": "v1.11",
+      "spdx_license": "MIT (sidecar SDL2.dll Zlib)",
+      "backend": "GDI32 software framebuffer (AL_GDI_CAPTURE_PATH, frame #1 and #2)",
+      "linux_import_coverage": "148/183 static inspect (all 35 unresolved are sidecar SDL2.dll resolved at runtime)",
+      "status": "ALIVE_AT_TIMEOUT(8s)",
+      "captured_frame": {
+        "width": 1536,
+        "height": 864,
+        "bytes": 3982544,
+        "nonzero_pixels": 1327104,
+        "total_pixels": 1327104,
+        "unique_colors": 202,
+        "visual_check": "Clean dark-theme Lite v1.11 editor with centered 'lite | ctrl+shift+p to run a command / ctrl+p to open a file from the project' logo and bottom status bar (minor known cosmetic msvcrt sprintf float-format quirk shows '0.000000000000 / 0.000000000000 files')."
+      }
+    }
+  ],
+  "alacritty_conpty_reverification": {
+    "name": "Alacritty-v0.17.0-portable.exe",
+    "repo": "https://github.com/alacritty/alacritty",
+    "version": "v0.17.0",
+    "spdx_license": "Apache-2.0",
+    "command": "--command /bin/sh /tmp/al_entry245/hello.sh",
+    "status": "ALIVE_AT_TIMEOUT(8s)",
+    "captured_frame": {
+      "width": 1280,
+      "height": 720,
+      "bytes": 2765798,
+      "nonzero_pixels": 921600,
+      "total_pixels": 921600,
+      "unique_colors": 83,
+      "visual_check": "Live POSIX PTY rendering crisp bold green 'AnotherLayer Entry #245', bold yellow 'Alacritty ConPTY OK on POSIX PTY!', colored blue/green/red ANSI blocks ('LINUX', 'ZERO WINE', 'NATIVE'), '37 90' stty size output, and hollow cursor."
+    }
+  },
+  "lapce_bring_up": {
+    "name": "lapce.exe",
+    "repo": "https://github.com/lapce/lapce",
+    "version": "v0.4.6",
+    "spdx_license": "Apache-2.0",
+    "linux_import_coverage_before": "468/478 (10 user32 unresolved)",
+    "linux_import_coverage_after": "478/478 (unresolved=0)",
+    "cli_version": {
+      "args": "--version",
+      "exit_code": 0,
+      "output": "Lapce 0.4.6",
+      "hle_calls": 205,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "wall_ms": 161.83
+    },
+    "cli_help": {
+      "args": "--help",
+      "exit_code": 0,
+      "hle_calls": 707,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "wall_ms": 171.47
+    },
+    "gui_wait_run": {
+      "args": "--wait",
+      "exit_code": 3765269347,
+      "hle_calls": 498927,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "wall_ms": 323.14,
+      "per_dll_highlights": {
+        "crypt32.dll": 111,
+        "ole32.dll": 70,
+        "shell32.dll": 66,
+        "user32.dll": 90,
+        "ws2_32.dll": 21,
+        "ntdll.dll": 114,
+        "bcryptprimitives.dll": 13,
+        "dwmapi.dll": 1
+      },
+      "blocker": "Initializes libEGL and creates its Win32 window, then ProxyRpcHandler panics in alacritty_terminal windows conpty.rs:305 trying to spawn Windows cmd.exe/powershell.exe (os error 2 from safe CreateProcessW sandbox), which tears down guest execution before main spawns its next thread."
+    }
+  },
+  "other_probed_gui_candidates": [
+    {
+      "name": "pragtical.exe",
+      "repo": "https://github.com/pragtical/pragtical",
+      "version": "v3.16.0",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "411/411 (unresolved=0)",
+      "status": "exits with RaiseException 0xE24C4A02 (3796650498) after 10,238 HLE calls (0 hle_errors, 958 user32 calls, 46.62ms)."
+    },
+    {
+      "name": "tic80.exe",
+      "repo": "https://github.com/nesbox/TIC-80",
+      "version": "v1.4.1",
+      "spdx_license": "MIT",
+      "linux_import_coverage": "233/235 (unresolved=2: d3d11.dll!D3D11CreateDeviceAndSwapChain, XINPUT1_4.dll!#2)"
+    },
+    {
+      "name": "tracy-profiler.exe",
+      "repo": "https://github.com/wolfpld/tracy",
+      "version": "v0.15.1",
+      "spdx_license": "BSD-3-Clause",
+      "linux_import_coverage": "394/504 (107-110 unresolved, primarily WLDAP32.dll ordinals and MSVCP140 C++ ABI)"
+    }
+  ],
+  "bcrypt_cli_retest": {
+    "previous_cumulative_cli_count": 1086,
+    "newly_unlocked_unique_cli_tools": 4,
+    "new_cumulative_cli_count": 1090,
+    "deduplication_note": "edit.exe (microsoft/edit v2.0.0, MIT) also ran exit_code=0 (wall=4.85ms) but was already counted in Entry #201 so is excluded from the new count. lapce.exe --version/--help also exit_code=0 and are tracked under lapce_bring_up.",
+    "tools": [
+      {
+        "name": "prj.exe",
+        "repo": "https://github.com/dzfrias/projectable",
+        "version": "1.3.2",
+        "spdx_license": "MIT",
+        "previously_skipped_in": "entry226_m12_cli_batch22_500plus.json",
+        "args": "--version",
+        "output": "projectable 1.3.2",
+        "linux_import_coverage": "395/395 (unresolved=0)",
+        "exit_code": 0,
+        "hle_calls": 267,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 35.24
+      },
+      {
+        "name": "keifu.exe",
+        "repo": "https://github.com/trasta298/keifu",
+        "version": "v0.7.0",
+        "spdx_license": "MIT",
+        "previously_skipped_in": "entry226_m12_cli_batch22_500plus.json",
+        "args": "--version",
+        "output": "keifu 0.7.0",
+        "linux_import_coverage": "346/346 (unresolved=0)",
+        "exit_code": 0,
+        "hle_calls": 154,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 18.29
+      },
+      {
+        "name": "intelli-shell.exe",
+        "repo": "https://github.com/lasantosr/intelli-shell",
+        "version": "v4.0.0",
+        "spdx_license": "Apache-2.0",
+        "previously_skipped_in": "entry239_m12_cli_batch23_and_test_hygiene.json",
+        "args": "--version",
+        "output": "intelli-shell 4.0.0",
+        "linux_import_coverage": "485/485 runtime (static inspect 484/485: api-ms-win-crt-environment-l1-1-0.dll!getenv_s)",
+        "exit_code": 0,
+        "hle_calls": 5023,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 82.15
+      },
+      {
+        "name": "claude-code-statusline-pro.exe",
+        "repo": "https://github.com/Wangnov/claude-code-statusline-pro",
+        "version": "v4.1.2",
+        "spdx_license": "MIT",
+        "previously_skipped_in": "entry243_m12_cli_batch24_1000_tools.json",
+        "args": "--version",
+        "output": "claude-code-statusline-pro 4.1.2",
+        "linux_import_coverage": "264/264 (unresolved=0)",
+        "exit_code": 0,
+        "hle_calls": 1914,
+        "hle_errors": 0,
+        "wx_violations": 0,
+        "wall_ms": 39.19
+      }
+    ]
+  }
+}

@@ -3352,4 +3352,15 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("gdi32.dll", "GetFontData"),
     ("uxtheme.dll", "GetThemeFont"),
     ("uxtheme.dll", "GetThemeSysFont"),
+    // Entry #245: Lapce (Apache-2.0) user32 menu/accelerator/icon/DC/coord exports
+    ("user32.dll", "CreateMenu"),
+    ("user32.dll", "AppendMenuW"),
+    ("user32.dll", "SetMenu"),
+    ("user32.dll", "DrawMenuBar"),
+    ("user32.dll", "GetMenuBarInfo"),
+    ("user32.dll", "CreateAcceleratorTableW"),
+    ("user32.dll", "DestroyAcceleratorTable"),
+    ("user32.dll", "DrawIconEx"),
+    ("user32.dll", "GetWindowDC"),
+    ("user32.dll", "MapWindowPoints"),
 ];
