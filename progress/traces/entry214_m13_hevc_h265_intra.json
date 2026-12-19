@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "entry": 214,
+  "date": "2026-12-19",
+  "milestone": "M13",
+  "branch": "entry214-m13-hevc-h265-intra",
+  "base_commit": "40b4c87",
+  "title": "Built-from-scratch pure-Rust HEVC / H.265 Main Profile decoder (Part 1: bit-exact I-frames)",
+  "summary": "Added a standalone pure-std (zero external crates) ITU-T Rec. H.265 / ISO/IEC 23008-2 Main Profile (4:2:0 8-bit) Intra/IDR video decoder across three new modules in al-hle, declared with a single mod line inside mfplat_h264.rs to avoid any overlap with concurrent container and MFT work. Verified 100% bit-exact (0 differing bytes, max_err = 0, PSNR = inf) against ffmpeg 8.0.1 libx265 YUV420p output across 15 oracle streams (14 Annex B + 1 MP4 hvc1/hvcC, 43 frames, 1,366,584 bytes total), and embedded a 1,920-byte SEI-stripped 64x64 two-frame stream with exact FNV-1a 64-bit frame hashes in unit tests.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/mfplat_hevc.rs",
+      "description": "Implemented Annex B and MP4 hvc1/hvcC parsing, emulation-prevention unescaping with raw-to-RBSP offset mapping for WPP/tile entry points, VPS/SPS/PPS/SliceHeader parsing, CTU/CU/TU quadtree reconstruction with MPM derivation, all 35 Intra prediction modes with strong intra smoothing and boundary filtering, flat and default/custom scaling lists, 4x4 DST and 4x4/8x8/16x16/32x32 DCT-II integer inverse transforms, 4x4 transform_skip, WPP row context sync, in-loop deblocking filter, Sample Adaptive Offset (BO and EO_0/90/135/45 with merge left/up), conformance window cropping, NV12/I420/BGRA32 output, and unit tests including the embedded 64x64 stream."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_hevc_cabac.rs",
+      "description": "Implemented the ITU-T H.265 Section 9.3 CABAC binary arithmetic decoder, I-slice context initialization, bypass and terminate decoding, WPP context save/restore and reinit_with_ctx, SAO syntax, cu_qp_delta, last_sig_coeff_prefix/suffix, sig_coeff_ctx_idx, and truncated Rice + EG(k) coeff_abs_level_remaining."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_hevc_tables.rs",
+      "description": "Added public ITU-T H.265 tables for CABAC range/transition tables, I-slice context init values (including verified chroma sig_coeff_flag init values 27..=41), 4x4 context maps, scan orders, default scaling lists, chroma QP mapping, intra angular tables, DST/DCT matrices, deblocking tc/beta tables, and SAO edge offset tables."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_h264.rs",
+      "description": "Declared pub(crate) mod mfplat_hevc pointing to mfplat_hevc.rs (alphabetized before tables for rustfmt) so Part 1 does not touch lib.rs, mfplat_com.rs, mfplat_mft.rs, or mfplat_ebml.rs."
+    }
+  ],
+  "bugs_found_and_fixed_during_oracle_bringup": [
+    "Replaced copied luma values in INIT_SIG_COEFF_FLAG_I[27..=41] with the exact chroma initValue entries (4x4, 8x8, and 16x16+), verified against black-box libx265 single-coefficient probes.",
+    "Fixed an off-by-one write into ref_buf for negative-angle intra prediction (modes 11..=17 and 19..=25) that overwrote the corner reference sample at base - 1.",
+    "Fixed cu_qp_delta gating on 4x4 luma TUs (blk_idx < 3) to check cbf_luma || cbf_cb || cbf_cr per ITU-T H.265 Section 7.3.8.10.",
+    "Added WPP (entropy_coding_sync_enabled_flag) row-start CABAC context restore, arithmetic reinitialization, and quantization-group QP prediction reset.",
+    "Mapped WPP entry_point_offset_minus1 values through stripped emulation-prevention (0x00 0x00 0x03) byte offsets per ITU-T H.265 Section 7.4.7.1, fixing tskip_highqp frame 0 row 1."
+  ],
+  "verification": {
+    "oracle_tool": "ffmpeg 8.0.1 (libx265 all-intra Main Profile 4:2:0 8-bit)",
+    "oracle_summary": {
+      "annex_b_streams": 14,
+      "mp4_streams": 1,
+      "total_streams": 15,
+      "total_frames": 43,
+      "total_bytes": 1366584,
+      "differing_bytes": 0,
+      "max_error": 0,
+      "psnr": "inf"
+    },
+    "streams": [
+      { "name": "one_32x32_zero", "container": "annex_b", "frames": 1, "bytes": 1536, "diff_bytes": 0, "max_err": 0 },
+      { "name": "one_32x32", "container": "annex_b", "frames": 1, "bytes": 1536, "diff_bytes": 0, "max_err": 0 },
+      { "name": "dbg_gray_noqpd", "container": "annex_b", "frames": 1, "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "dbg_gray_64x64", "container": "annex_b", "frames": 1, "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "dbg_flat_64x64", "container": "annex_b", "frames": 1, "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "tiny_64x64", "container": "annex_b", "frames": 2, "bytes": 12288, "diff_bytes": 0, "max_err": 0 },
+      { "name": "default_160x128", "container": "annex_b", "frames": 4, "bytes": 122880, "diff_bytes": 0, "max_err": 0 },
+      { "name": "odd_170x114", "container": "annex_b", "frames": 4, "bytes": 116280, "diff_bytes": 0, "max_err": 0 },
+      { "name": "detail_testsrc2", "container": "annex_b", "frames": 4, "bytes": 294912, "diff_bytes": 0, "max_err": 0 },
+      { "name": "detail_mandelbrot", "container": "annex_b", "frames": 4, "bytes": 184320, "diff_bytes": 0, "max_err": 0 },
+      { "name": "raw_nodeb_nosao", "container": "annex_b", "frames": 4, "bytes": 122880, "diff_bytes": 0, "max_err": 0 },
+      { "name": "deb_only", "container": "annex_b", "frames": 4, "bytes": 122880, "diff_bytes": 0, "max_err": 0 },
+      { "name": "scaling_default", "container": "annex_b", "frames": 4, "bytes": 122880, "diff_bytes": 0, "max_err": 0 },
+      { "name": "tskip_highqp", "container": "annex_b", "frames": 4, "bytes": 122880, "diff_bytes": 0, "max_err": 0 },
+      { "name": "container_160x128.mp4", "container": "mp4_hvcc", "frames": 4, "bytes": 122880, "diff_bytes": 0, "max_err": 0 }
+    ],
+    "embedded_unit_test": {
+      "test_name": "mfplat_h264::mfplat_hevc::tests::hevc_embedded_64x64_bit_exact",
+      "bytes": 1920,
+      "resolution": "64x64",
+      "frames": 2,
+      "frame_fnv1a64": [
+        "0x2c17fad9ab013e4e",
+        "0x92d00db567961241"
+      ]
+    },
+    "external_crates_added": 0,
+    "cargo_lock_modified": false,
+    "temp_oracle_dir_removed": true
+  },
+  "part2_followup": "Wire Inter P/B-slices, DPB/POC reordering, IMFSourceReader, and CLSID_AL_HEVC_DECODER_MFT once concurrent Entry #212 merges."
+}

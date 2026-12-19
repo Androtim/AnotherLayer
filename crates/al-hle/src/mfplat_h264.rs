@@ -13,6 +13,8 @@
 mod cabac;
 #[path = "mfplat_h264_high.rs"]
 mod high;
+#[path = "mfplat_hevc.rs"]
+pub(crate) mod mfplat_hevc;
 #[path = "mfplat_h264_tables.rs"]
 mod tables;
 
