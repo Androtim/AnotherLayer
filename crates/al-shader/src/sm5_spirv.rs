@@ -127,6 +127,7 @@ const OP_BIT_COUNT: u16 = 205;
 const OP_DPDX: u16 = 207;
 const OP_DPDY: u16 = 208;
 const OP_CONTROL_BARRIER: u16 = 224;
+const OP_MEMORY_BARRIER: u16 = 225;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
 const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 const OP_ATOMIC_I_ADD: u16 = 234;
@@ -264,6 +265,9 @@ const BUILTIN_INSTANCE_INDEX: u32 = 43;
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SEMANTICS_RELAXED: u32 = 0;
+const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x0008;
+const SEMANTICS_UNIFORM_MEMORY: u32 = 0x0040;
+const SEMANTICS_WORKGROUP_MEMORY: u32 = 0x0100;
 const SEMANTICS_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x0108;
 
 const IMAGE_OPERAND_BIAS: u32 = 0x01;
@@ -5294,9 +5298,41 @@ impl<'a> LowerCtx<'a> {
 
             Sm5Opcode::Sync => {
                 self.flush_and_invalidate_reg_cache();
-                let sg = self.const_u32(SCOPE_WORKGROUP);
-                let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
-                self.emit_void(OP_CONTROL_BARRIER, &[sg, sg, sem]);
+                // D3D10_SB_OPCODE_SYNC flags live in bits [14:11]:
+                // 0x1 = threads (_t), 0x2 = TGSM (_g), 0x4 = UAV group (_ugroup), 0x8 = UAV global (_uglobal).
+                let flags = (insn.raw_words.first().copied().unwrap_or(0) >> 11) & 0xF;
+                if flags == 0 {
+                    let sg = self.const_u32(SCOPE_WORKGROUP);
+                    let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
+                    self.emit_void(OP_CONTROL_BARRIER, &[sg, sg, sem]);
+                } else {
+                    let sync_threads = (flags & 0x1) != 0;
+                    let sync_tgsm = (flags & 0x2) != 0;
+                    let sync_uav_group = (flags & 0x4) != 0;
+                    let sync_uav_global = (flags & 0x8) != 0;
+                    let mut sem_bits = 0u32;
+                    if sync_tgsm {
+                        sem_bits |= SEMANTICS_WORKGROUP_MEMORY;
+                    }
+                    if sync_uav_group || sync_uav_global {
+                        sem_bits |= SEMANTICS_UNIFORM_MEMORY;
+                    }
+                    if sem_bits != 0 {
+                        sem_bits |= SEMANTICS_ACQUIRE_RELEASE;
+                    }
+                    let mem_scope = self.const_u32(if sync_uav_global {
+                        SCOPE_DEVICE
+                    } else {
+                        SCOPE_WORKGROUP
+                    });
+                    let sem = self.const_u32(sem_bits);
+                    if sync_threads {
+                        let exec_scope = self.const_u32(SCOPE_WORKGROUP);
+                        self.emit_void(OP_CONTROL_BARRIER, &[exec_scope, mem_scope, sem]);
+                    } else if sem_bits != 0 {
+                        self.emit_void(OP_MEMORY_BARRIER, &[mem_scope, sem]);
+                    }
+                }
             }
 
             Sm5Opcode::Mov => {
@@ -10461,5 +10497,125 @@ mod tests {
         assert!(insts.iter().any(|&(op, a)| op == OP_DECORATE
             && a.get(1) == Some(&DEC_BUILTIN)
             && a.get(2) == Some(&BUILTIN_TESS_COORD)));
+    }
+
+    #[test]
+    fn entry293_sm5_tgsm_atomics_and_sync_flag_modes_validate() {
+        // cs_5_0 testing TGSM structured + raw, imm_atomic_iadd & imm_atomic_cmp_exch on g#,
+        // and sync_g (0x2 -> OpMemoryBarrier), sync_g_t (0x3 -> OpControlBarrier),
+        // and sync_uglobal_t (0x9 -> OpControlBarrier with Device memory scope + UniformMemory).
+        let body = [
+            // dcl_temps 2
+            0x0200_0068,
+            2,
+            // dcl_tgsm_structured g0, 4, 8
+            0x0500_00A0,
+            0x0011_F000,
+            0,
+            4,
+            8,
+            // dcl_thread_group 8, 1, 1
+            0x0400_009B,
+            8,
+            1,
+            1,
+            // imm_atomic_iadd r0.x, g0, l(0, 0, 0, 0), l(1)
+            0x0C00_00B4,
+            0x0010_0012,
+            0,
+            0x0011_F000,
+            0,
+            0x0000_4002,
+            0,
+            0,
+            0,
+            0,
+            0x0000_4001,
+            1,
+            // imm_atomic_cmp_exch r0.y, g0, l(0, 0, 0, 0), r0.x, l(7)
+            0x0C00_00B9,
+            0x0010_0022,
+            0,
+            0x0011_F000,
+            0,
+            0x0000_4002,
+            0,
+            0,
+            0,
+            0,
+            0x0010_000A,
+            0,
+            0x0000_4001,
+            7,
+            // sync_g (flags=0x2 -> OpMemoryBarrier(Workgroup, AcquireRelease|WorkgroupMemory))
+            0x0100_10BE,
+            // sync_g_t (flags=0x3 -> OpControlBarrier(Workgroup, Workgroup, AcquireRelease|WorkgroupMemory))
+            0x0100_18BE,
+            // sync_uglobal_t (flags=0x9 -> OpControlBarrier(Workgroup, Device, AcquireRelease|UniformMemory))
+            0x0100_48BE,
+            // ret
+            0x0100_003E,
+        ];
+        // Fix imm_atomic_cmp_exch length = 14 dwords (1 op + 2 r0.y + 2 g0 + 5 l(0,0,0,0) + 2 r0.x + 2 l(7))
+        let mut body = body.to_vec();
+        body[23] = 0x0E00_00B9;
+        let shex = pack_shex(0x0005_0050, &body);
+        let dxbc = build_dxbc_container(&[(b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse cs_5_0 TGSM atomics/sync");
+        let lowered = lower_dxbc_to_spirv(&container, "cs_main", WaveTarget::Wave32, None)
+            .expect("lower cs_5_0 TGSM atomics/sync");
+        crate::spirv::validate_spirv(&lowered.spirv.words)
+            .expect("cs_5_0 TGSM atomics/sync SPIR-V must validate");
+        let insts = spv_instructions(&lowered.spirv.words);
+        let const_u32_map: BTreeMap<u32, u32> = insts
+            .iter()
+            .filter(|&&(op, a)| op == OP_CONSTANT && a.len() >= 3)
+            .map(|(_, a)| (a[1], a[2]))
+            .collect();
+        let iadd = insts
+            .iter()
+            .find(|&&(op, _)| op == OP_ATOMIC_I_ADD)
+            .expect("expected OpAtomicIAdd on TGSM");
+        assert_eq!(const_u32_map.get(&iadd.1[3]), Some(&SCOPE_WORKGROUP));
+        let cas = insts
+            .iter()
+            .find(|&&(op, _)| op == OP_ATOMIC_COMPARE_EXCHANGE)
+            .expect("expected OpAtomicCompareExchange on TGSM");
+        assert_eq!(const_u32_map.get(&cas.1[3]), Some(&SCOPE_WORKGROUP));
+        let mem_barriers: Vec<(Option<u32>, Option<u32>)> = insts
+            .iter()
+            .filter(|&&(op, _)| op == OP_MEMORY_BARRIER)
+            .map(|(_, a)| {
+                (
+                    const_u32_map.get(&a[0]).copied(),
+                    const_u32_map.get(&a[1]).copied(),
+                )
+            })
+            .collect();
+        assert!(mem_barriers.contains(&(
+            Some(SCOPE_WORKGROUP),
+            Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_WORKGROUP_MEMORY),
+        )));
+        let ctrl_barriers: Vec<(Option<u32>, Option<u32>, Option<u32>)> = insts
+            .iter()
+            .filter(|&&(op, _)| op == OP_CONTROL_BARRIER)
+            .map(|(_, a)| {
+                (
+                    const_u32_map.get(&a[0]).copied(),
+                    const_u32_map.get(&a[1]).copied(),
+                    const_u32_map.get(&a[2]).copied(),
+                )
+            })
+            .collect();
+        assert!(ctrl_barriers.contains(&(
+            Some(SCOPE_WORKGROUP),
+            Some(SCOPE_WORKGROUP),
+            Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_WORKGROUP_MEMORY),
+        )));
+        assert!(ctrl_barriers.contains(&(
+            Some(SCOPE_WORKGROUP),
+            Some(SCOPE_DEVICE),
+            Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY),
+        )));
     }
 }

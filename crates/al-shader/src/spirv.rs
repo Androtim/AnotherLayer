@@ -58,6 +58,16 @@ const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
+const OP_FUNCTION_PARAMETER: u16 = 55;
+const OP_FUNCTION_CALL: u16 = 57;
+const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
+const OP_VECTOR_INSERT_DYNAMIC: u16 = 78;
+const OP_VECTOR_SHUFFLE: u16 = 79;
+const OP_COMPOSITE_INSERT: u16 = 82;
+const OP_COPY_OBJECT: u16 = 83;
+const OP_S_CONVERT: u16 = 114;
+const OP_F_CONVERT: u16 = 115;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
@@ -105,6 +115,10 @@ const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
 const OP_EMIT_VERTEX: u16 = 218;
 const OP_END_PRIMITIVE: u16 = 219;
+const OP_EMIT_STREAM_VERTEX: u16 = 220;
+const OP_END_STREAM_PRIMITIVE: u16 = 221;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_MEMORY_BARRIER: u16 = 225;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpAtomicIAdd
 const OP_ATOMIC_I_ADD: u16 = 234;
 const OP_PHI: u16 = 245;
@@ -201,6 +215,7 @@ const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
 // Capabilities & Storage Classes & Execution Models
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
+const CAP_GEOMETRY_STREAMS: u32 = 54;
 const CAP_TESSELLATION: u32 = 3;
 const CAP_INT64: u32 = 11;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
@@ -2949,6 +2964,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut defined_ids = BTreeSet::new();
     let mut has_shader_cap = false;
     let mut has_geometry_cap = false;
+    let mut has_geometry_streams_cap = false;
     let mut has_tessellation_cap = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
@@ -2987,6 +3003,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_output_primitives_ext = false;
     let mut has_mesh_output_topology = false;
     let mut uses_geometry_ops = false;
+    let mut uses_geometry_stream_ops = false;
     let mut uses_mesh_shader_ops = false;
     let mut uses_emit_mesh_tasks = false;
     let mut uses_set_mesh_outputs = false;
@@ -3005,6 +3022,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut in_block = false;
     let mut fn_labels = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
+    let mut pointer_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut id_types: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut pending_store_checks: Vec<(u32, u32)> = Vec::new();
 
     while idx < words.len() {
         let word0 = words[idx];
@@ -3038,6 +3058,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_shader_cap = true;
                     } else if cap == CAP_GEOMETRY {
                         has_geometry_cap = true;
+                    } else if cap == CAP_GEOMETRY_STREAMS {
+                        has_geometry_streams_cap = true;
                     } else if cap == CAP_TESSELLATION {
                         has_tessellation_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
@@ -3135,6 +3157,32 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     uses_tess_builtin = true;
                 }
             }
+            OP_TYPE_POINTER => {
+                if ops.len() >= 3 {
+                    pointer_types.insert(ops[0], (ops[1], ops[2]));
+                }
+            }
+            OP_STORE => {
+                if ops.len() >= 2 {
+                    pending_store_checks.push((ops[0], ops[1]));
+                }
+            }
+            OP_CONTROL_BARRIER => {
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpControlBarrier requires 3 operands (got {})", ops.len()),
+                    ));
+                }
+            }
+            OP_MEMORY_BARRIER => {
+                if ops.len() != 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpMemoryBarrier requires 2 operands (got {})", ops.len()),
+                    ));
+                }
+            }
             OP_VARIABLE => {
                 if ops.get(2).copied() == Some(SC_UNIFORM) {
                     uses_uniform_buffers = true;
@@ -3201,6 +3249,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_EMIT_VERTEX | OP_END_PRIMITIVE => {
                 uses_geometry_ops = true;
+            }
+            OP_EMIT_STREAM_VERTEX | OP_END_STREAM_PRIMITIVE => {
+                uses_geometry_ops = true;
+                uses_geometry_stream_ops = true;
+                if ops.len() != 1 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpEmitStreamVertex/OpEndStreamPrimitive require 1 stream operand (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
             }
             OP_EMIT_MESH_TASKS_EXT => {
                 uses_mesh_shader_ops = true;
@@ -3486,8 +3547,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 68 // OpArrayLength
             | OP_LOAD
             | OP_ACCESS_CHAIN
+            | OP_IN_BOUNDS_ACCESS_CHAIN
+            | OP_FUNCTION_PARAMETER
+            | OP_FUNCTION_CALL
+            | OP_VECTOR_EXTRACT_DYNAMIC
+            | OP_VECTOR_INSERT_DYNAMIC
+            | OP_VECTOR_SHUFFLE
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
+            | OP_COMPOSITE_INSERT
+            | OP_COPY_OBJECT
             | OP_SAMPLED_IMAGE
             | OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -3507,6 +3576,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 111 // OpConvertSToF
             | OP_CONVERT_U_TO_F
             | OP_U_CONVERT
+            | OP_S_CONVERT
+            | OP_F_CONVERT
             | OP_BITCAST
             | 126 // OpSNegate
             | 127 // OpFNegate
@@ -3642,6 +3713,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     "shader::spirv",
                     format!("duplicate SPIR-V result ID {id}"),
                 ));
+            }
+            if ops.len() >= 2 && ops[1] == id {
+                id_types.insert(id, ops[0]);
             }
         }
 
@@ -3874,6 +3948,36 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "Geometry OpEntryPoint requires OpCapability Geometry and OpExecutionMode OutputVertices",
         ));
+    }
+    if uses_geometry_stream_ops && !has_geometry_streams_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpEmitStreamVertex/OpEndStreamPrimitive require OpCapability GeometryStreams",
+        ));
+    }
+    for (ptr_id, val_id) in pending_store_checks {
+        let Some(&ptr_ty) = id_types.get(&ptr_id) else {
+            continue;
+        };
+        let Some(&(sc, pointee_ty)) = pointer_types.get(&ptr_ty) else {
+            continue;
+        };
+        let Some(&val_ty) = id_types.get(&val_id) else {
+            continue;
+        };
+        if pointee_ty != val_ty {
+            let ctx = if sc == SC_OUTPUT {
+                "Output variable"
+            } else {
+                "pointer"
+            };
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpStore type mismatch on {ctx} %{ptr_id}: pointer expects type %{pointee_ty}, value has type %{val_ty}"
+                ),
+            ));
+        }
     }
     let is_tess_model = matches!(
         execution_model,
@@ -9011,5 +9115,143 @@ mod tests {
             .unwrap_err()
             .message()
             .contains("Tessellation"));
+    }
+
+    #[test]
+    fn validate_spirv_rejects_mismatched_output_opstore_and_missing_geometry_streams_cap() {
+        // 1. Whole-array Output variable receiving a vec4 OpStore must be rejected (Entry #292 bug class).
+        let mut sw = SpirvWriter::new();
+        sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+        sw.emit(OP_CAPABILITY, &[CAP_TESSELLATION]);
+        sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+        let fn_id = sw.alloc_id();
+        let t_void = sw.alloc_id();
+        let t_fn = sw.alloc_id();
+        let t_u32 = sw.alloc_id();
+        let t_f32 = sw.alloc_id();
+        let t_v4 = sw.alloc_id();
+        let c4 = sw.alloc_id();
+        let t_arr4 = sw.alloc_id();
+        let ptr_out_arr4 = sw.alloc_id();
+        let ptr_out_v4 = sw.alloc_id();
+        let var_out = sw.alloc_id();
+        let val_v4 = sw.alloc_id();
+        let c0 = sw.alloc_id();
+        let entry_lbl = sw.alloc_id();
+        let mut ep = vec![EXEC_MODEL_TESSELLATION_CONTROL, fn_id];
+        ep.extend_from_slice(&encode_spirv_string("main"));
+        ep.push(var_out);
+        sw.emit(OP_ENTRY_POINT, &ep);
+        sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_OUTPUT_VERTICES, 4]);
+        sw.emit(OP_DECORATE, &[var_out, DEC_LOCATION, 0]);
+        sw.emit(OP_TYPE_VOID, &[t_void]);
+        sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        sw.emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+        sw.emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+        sw.emit(OP_TYPE_VECTOR, &[t_v4, t_f32, 4]);
+        sw.emit(OP_CONSTANT, &[t_u32, c4, 4]);
+        sw.emit(OP_CONSTANT, &[t_u32, c0, 0]);
+        sw.emit(OP_TYPE_ARRAY, &[t_arr4, t_v4, c4]);
+        sw.emit(OP_TYPE_POINTER, &[ptr_out_arr4, SC_OUTPUT, t_arr4]);
+        sw.emit(OP_TYPE_POINTER, &[ptr_out_v4, SC_OUTPUT, t_v4]);
+        sw.emit(OP_VARIABLE, &[ptr_out_arr4, var_out, SC_OUTPUT]);
+        sw.emit(OP_CONSTANT_NULL, &[t_v4, val_v4]);
+        sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        sw.emit(OP_LABEL, &[entry_lbl]);
+        sw.emit(OP_STORE, &[var_out, val_v4]);
+        sw.emit(OP_RETURN, &[]);
+        sw.emit(OP_FUNCTION_END, &[]);
+        let finish = |sw: SpirvWriter| {
+            let mut out = vec![SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, sw.next_id, 0];
+            out.extend_from_slice(&sw.words);
+            out
+        };
+        let err = validate_spirv(&finish(sw))
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(
+            err.contains("OpStore type mismatch") && err.contains("Output variable"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Indexed OpAccessChain store into the same arrayed Output must pass.
+        let mut sw_ok = SpirvWriter::new();
+        sw_ok.emit(OP_CAPABILITY, &[CAP_SHADER]);
+        sw_ok.emit(OP_CAPABILITY, &[CAP_TESSELLATION]);
+        sw_ok.emit(OP_MEMORY_MODEL, &[0, 1]);
+        let fn_id = sw_ok.alloc_id();
+        let t_void = sw_ok.alloc_id();
+        let t_fn = sw_ok.alloc_id();
+        let t_u32 = sw_ok.alloc_id();
+        let t_f32 = sw_ok.alloc_id();
+        let t_v4 = sw_ok.alloc_id();
+        let c4 = sw_ok.alloc_id();
+        let c0 = sw_ok.alloc_id();
+        let t_arr4 = sw_ok.alloc_id();
+        let ptr_out_arr4 = sw_ok.alloc_id();
+        let ptr_out_v4 = sw_ok.alloc_id();
+        let var_out = sw_ok.alloc_id();
+        let val_v4 = sw_ok.alloc_id();
+        let elem_ptr = sw_ok.alloc_id();
+        let entry_lbl = sw_ok.alloc_id();
+        let mut ep = vec![EXEC_MODEL_TESSELLATION_CONTROL, fn_id];
+        ep.extend_from_slice(&encode_spirv_string("main"));
+        ep.push(var_out);
+        sw_ok.emit(OP_ENTRY_POINT, &ep);
+        sw_ok.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_OUTPUT_VERTICES, 4]);
+        sw_ok.emit(OP_DECORATE, &[var_out, DEC_LOCATION, 0]);
+        sw_ok.emit(OP_TYPE_VOID, &[t_void]);
+        sw_ok.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        sw_ok.emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+        sw_ok.emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+        sw_ok.emit(OP_TYPE_VECTOR, &[t_v4, t_f32, 4]);
+        sw_ok.emit(OP_CONSTANT, &[t_u32, c4, 4]);
+        sw_ok.emit(OP_CONSTANT, &[t_u32, c0, 0]);
+        sw_ok.emit(OP_TYPE_ARRAY, &[t_arr4, t_v4, c4]);
+        sw_ok.emit(OP_TYPE_POINTER, &[ptr_out_arr4, SC_OUTPUT, t_arr4]);
+        sw_ok.emit(OP_TYPE_POINTER, &[ptr_out_v4, SC_OUTPUT, t_v4]);
+        sw_ok.emit(OP_VARIABLE, &[ptr_out_arr4, var_out, SC_OUTPUT]);
+        sw_ok.emit(OP_CONSTANT_NULL, &[t_v4, val_v4]);
+        sw_ok.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        sw_ok.emit(OP_LABEL, &[entry_lbl]);
+        sw_ok.emit(OP_ACCESS_CHAIN, &[ptr_out_v4, elem_ptr, var_out, c0]);
+        sw_ok.emit(OP_STORE, &[elem_ptr, val_v4]);
+        sw_ok.emit(OP_RETURN, &[]);
+        sw_ok.emit(OP_FUNCTION_END, &[]);
+        validate_spirv(&finish(sw_ok)).expect("indexed Output OpStore must pass");
+
+        // 3. OpEmitStreamVertex without OpCapability GeometryStreams must be rejected.
+        let mut sw_gs = SpirvWriter::new();
+        sw_gs.emit(OP_CAPABILITY, &[CAP_SHADER]);
+        sw_gs.emit(OP_CAPABILITY, &[CAP_GEOMETRY]);
+        sw_gs.emit(OP_MEMORY_MODEL, &[0, 1]);
+        let fn_id = sw_gs.alloc_id();
+        let t_void = sw_gs.alloc_id();
+        let t_fn = sw_gs.alloc_id();
+        let t_u32 = sw_gs.alloc_id();
+        let c0 = sw_gs.alloc_id();
+        let entry_lbl = sw_gs.alloc_id();
+        let mut ep = vec![EXEC_MODEL_GEOMETRY, fn_id];
+        ep.extend_from_slice(&encode_spirv_string("main"));
+        sw_gs.emit(OP_ENTRY_POINT, &ep);
+        sw_gs.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_OUTPUT_VERTICES, 4]);
+        sw_gs.emit(OP_TYPE_VOID, &[t_void]);
+        sw_gs.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        sw_gs.emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+        sw_gs.emit(OP_CONSTANT, &[t_u32, c0, 0]);
+        sw_gs.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        sw_gs.emit(OP_LABEL, &[entry_lbl]);
+        sw_gs.emit(OP_EMIT_STREAM_VERTEX, &[c0]);
+        sw_gs.emit(OP_RETURN, &[]);
+        sw_gs.emit(OP_FUNCTION_END, &[]);
+        let gs_err = validate_spirv(&finish(sw_gs))
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(
+            gs_err.contains("GeometryStreams"),
+            "unexpected error: {gs_err}"
+        );
     }
 }

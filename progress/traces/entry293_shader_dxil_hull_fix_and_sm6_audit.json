@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "entry": 293,
+  "title": "DXIL Hull output shadow fix, OpStore type validation, GS 6.0 multi-stream/instanced audit, and SM5/DXIL compute groupshared barrier and atomic hardening",
+  "branch": "entry293-shader-dxil-hull-fix-and-sm6-audit",
+  "base_commit": "fe44483",
+  "scope": "crates/al-shader and progress/traces/entry293_shader_dxil_hull_fix_and_sm6_audit.json only (zero external crates, zero runtime/rhi/hle edits)",
+  "changes": {
+    "dxil_hull_output_shadows_fix": {
+      "file": "crates/al-shader/src/dxil.rs",
+      "details": [
+        "Skipped non-arrayed vec4 out_shadows pre-allocation for ShaderStage::Hull (in addition to ShaderStage::Mesh)",
+        "Skipped flush_output_shadows() at Ret/Unreachable and CFG loop-merge return sites for ShaderStage::Hull",
+        "Added early stage guard inside flush_output_shadows() so Hull and Mesh can never emit whole-array OpStore instructions to arrayed Output variables",
+        "Preserved direct per-invocation OpAccessChain indexed stores for Hull outputs"
+      ]
+    },
+    "spirv_validation_hardening": {
+      "file": "crates/al-shader/src/spirv.rs",
+      "details": [
+        "Added OP_IN_BOUNDS_ACCESS_CHAIN, OP_EMIT_STREAM_VERTEX (220), OP_END_STREAM_PRIMITIVE (221), OP_CONTROL_BARRIER (224), OP_MEMORY_BARRIER (225), and CAP_GEOMETRY_STREAMS (54) tracking",
+        "Tracked pointer type storage classes/pointees and typed result IDs in validate_spirv to reject mismatched OpStore pointer-element vs value types (explicitly reporting Output variable mismatches)",
+        "Enforced OpCapability GeometryStreams when OpEmitStreamVertex or OpEndStreamPrimitive is emitted, plus operand counts for stream, control barrier, and memory barrier instructions"
+      ]
+    },
+    "dxil_gs60_hardening": {
+      "file": "crates/al-shader/src/dxil.rs",
+      "details": [
+        "Added DXOP_GS_INSTANCE_ID (100) and dx.op.gsInstanceID name mapping, declaring BuiltIn InvocationId for instanced geometry shaders or when gsInstanceID is called",
+        "Fixed DXOP_PRIMITIVE_ID (108) to read self.in_prim_id.or(self.in_primitive_id) and declared BuiltIn PrimitiveId for Geometry (and Fragment with OpCapability Geometry) when DXOP_PRIMITIVE_ID is used",
+        "Enabled OpCapability GeometryStreams and emitted OpEmitStreamVertex / OpEndStreamPrimitive with the stream constant when active_stream_mask enables streams > 0 or a non-zero stream ID is passed"
+      ]
+    },
+    "compute_groupshared_barriers_and_atomics": {
+      "files": [
+        "crates/al-shader/src/dxil.rs",
+        "crates/al-shader/src/sm5_spirv.rs"
+      ],
+      "details": [
+        "DXIL: Parsed LLVM 3.7 FUNC_CODE_INST_CMPXCHG (37) and FUNC_CODE_INST_CMPXCHG_OLD (36) into IrInstruction::AtomicCmpXchg and lowered to OpAtomicCompareExchange (Workgroup scope for SC_WORKGROUP, Device otherwise) plus OpIEqual returning { old, ok }",
+        "DXIL: Decoded dx.op.barrier (80) BarrierMode bits (0x1 SyncThreadGroup, 0x2 UAVFenceGlobal, 0x4 UAVFenceThreadGroup, 0x8 TGSMFence) into OpControlBarrier or OpMemoryBarrier with exact Workgroup/Device scope and WorkgroupMemory/UniformMemory/AcquireRelease semantics",
+        "SM5: Decoded D3D10_SB_OPCODE_SYNC flags in opcode token bits [14:11] (0x1 threads, 0x2 TGSM, 0x4 UAV group, 0x8 UAV global) into OpControlBarrier or OpMemoryBarrier with matching scope and memory semantics"
+      ]
+    }
+  },
+  "bugs_found_and_fixed": [
+    "dxil.rs: ShaderStage::Hull allocated non-arrayed vec4 out_shadows and flushed them into arrayed Output variables on return, emitting invalid whole-array OpStore rejected by Mesa Lavapipe (Entry #292 finding)",
+    "spirv.rs: validate_spirv previously did not check OpStore pointer-element vs value type compatibility or CAP_GEOMETRY_STREAMS",
+    "dxil.rs: DXOP_GS_INSTANCE_ID (100) was unmapped and unhandled, and Geometry shaders did not declare BuiltIn InvocationId",
+    "dxil.rs: DXOP_PRIMITIVE_ID (108) only checked self.in_prim_id, and BuiltIn PrimitiveId was only declared inside the raytracing branch (missing for Geometry and Fragment)",
+    "dxil.rs: DXOP_EMIT_STREAM / DXOP_CUT_STREAM / DXOP_EMIT_THEN_CUT_STREAM ignored stream IDs instead of emitting OpEmitStreamVertex / OpEndStreamPrimitive with GeometryStreams",
+    "dxil.rs: FUNC_CODE_INST_CMPXCHG (37) was silently skipped in bitcode parsing, risking value ID desync on groupshared InterlockedCompareExchange",
+    "dxil.rs and sm5_spirv.rs: Barriers ignored mode/flag bits, always emitting Workgroup-scoped OpControlBarrier with AcquireRelease|WorkgroupMemory instead of honoring Device/UniformMemory and pure OpMemoryBarrier"
+  ],
+  "new_tests": [
+    "spirv::tests::validate_spirv_rejects_mismatched_output_opstore_and_missing_geometry_streams_cap",
+    "dxil::tests::entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore",
+    "dxil::tests::entry293_dxil_gs_multistream_instanced_and_primitive_id_validate",
+    "dxil::tests::entry293_dxil_compute_groupshared_atomic_rmw_cmpxchg_and_barriers_validate",
+    "sm5_spirv::tests::entry293_sm5_tgsm_atomics_and_sync_flag_modes_validate"
+  ],
+  "verification": {
+    "windows_gnu": {
+      "fmt_check": "PASS",
+      "clippy": "PASS (-D warnings)",
+      "unit_tests_passed": 231,
+      "fuzz_integration_tests_passed": 10,
+      "unit_wall_seconds": 0.29,
+      "fuzz_wall_seconds": 1.51
+    },
+    "wsl_linux": {
+      "clippy": "PASS (-D warnings)",
+      "unit_tests_passed": 231,
+      "fuzz_integration_tests_passed": 10,
+      "unit_wall_seconds": 0.03,
+      "fuzz_wall_seconds": 1.03
+    },
+    "xtask_policy": "PASS (659 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

@@ -8852,5 +8852,464 @@ fn entry271_malformed_operands_rejected() {
     }
 }
 
+#[test]
+fn entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore() {
+    let types = vec![
+        LlvmType::Void,        // 0
+        LlvmType::Integer(32), // 1
+        LlvmType::Integer(8),  // 2
+        LlvmType::Float,       // 3
+        LlvmType::Function {
+            is_vararg: false,
+            ret: 0,
+            params: Vec::new(),
+        }, // 4
+    ];
+    let mut values = Vec::new();
+    let op_store = push_c_u32(&mut values, DXOP_STORE_OUTPUT);
+    let op_ocp = push_c_u32(&mut values, DXOP_OUTPUT_CONTROL_POINT_ID);
+    let c0 = push_c_u32(&mut values, 0);
+    let c1 = push_c_u32(&mut values, 1);
+    let c_one_f = values.len();
+    values.push(LlvmValue {
+        ty: 3,
+        name: None,
+        kind: LlvmValueKind::Constant {
+            ty: 3,
+            val: LlvmConstant::FloatBits(1.0f32.to_bits()),
+        },
+    });
+    let ocp_id = push_inst_val(&mut values, 1);
+    let module = ParsedDxilModule {
+        stage: ShaderStage::Hull,
+        sm_major: 6,
+        sm_minor: 0,
+        workgroup_size: [1, 1, 1],
+        gs_state: None,
+        hs_state: Some(DxilHsState {
+            input_cp_count: 4,
+            output_cp_count: 4,
+            domain: 3, // quad
+            partitioning: 1,
+            output_primitive: 3,
+            max_tess_factor: 64.0,
+            patch_const_fn_val_id: None,
+        }),
+        ds_state: None,
+        ms_state: None,
+        as_state: None,
+        types,
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        inputs: vec![DxilSigElem {
+            sig_id: 0,
+            semantic_name: "SV_POSITION".into(),
+            semantic_index: 0,
+            sys_val_kind: 1,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        }],
+        outputs: vec![
+            DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_POSITION".into(),
+                semantic_index: 0,
+                sys_val_kind: 1,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            },
+            DxilSigElem {
+                sig_id: 1,
+                semantic_name: "TEXCOORD".into(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 1,
+                start_col: 0,
+            },
+        ],
+        prim_outputs: Vec::new(),
+        resources: Vec::new(),
+        entry_function: Some(ParsedFunction {
+            fn_val_id: 0,
+            name: "hs_main".into(),
+            fn_ty: 4,
+            values,
+            blocks: vec![vec![
+                mk_call(
+                    Some(ocp_id),
+                    1,
+                    "dx.op.outputControlPointID.i32",
+                    vec![op_ocp],
+                ),
+                mk_call(
+                    None,
+                    0,
+                    "dx.op.storeOutput.f32",
+                    vec![op_store, c0, c0, c0, c_one_f],
+                ),
+                mk_call(
+                    None,
+                    0,
+                    "dx.op.storeOutput.f32",
+                    vec![op_store, c1, c0, c0, c_one_f],
+                ),
+                IrInstruction::Ret { val: None },
+            ]],
+        }),
+        patch_constant_function: None,
+    };
+    let mut ctx = DxilSpirvCtx::new(&module);
+    let func = module.entry_function.as_ref().unwrap();
+    ctx.lower_function(func).expect("lower hs_6_0");
+    assert!(
+        ctx.out_shadows.is_empty(),
+        "Hull stage must never allocate non-arrayed output shadows"
+    );
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("hs_6_0 SPIR-V must pass strict validate_spirv");
+    let insts = decode_spv_insts(&words);
+    // Collect array type IDs and Output variable IDs; assert no OpStore targets an arrayed Output var.
+    let mut arr_types = BTreeSet::new();
+    let mut ptr_to_pointee = BTreeMap::new();
+    let mut var_to_ty = BTreeMap::new();
+    for &(op, ref a) in &insts {
+        if op == OP_TYPE_ARRAY && !a.is_empty() {
+            arr_types.insert(a[0]);
+        } else if op == OP_TYPE_POINTER && a.len() >= 3 {
+            ptr_to_pointee.insert(a[0], a[2]);
+        } else if op == OP_VARIABLE && a.len() >= 3 && a[2] == SC_OUTPUT {
+            var_to_ty.insert(a[1], a[0]);
+        }
+    }
+    for &(op, ref a) in &insts {
+        if op == OP_STORE && !a.is_empty() {
+            if let Some(pt) = var_to_ty.get(&a[0]).and_then(|p| ptr_to_pointee.get(p)) {
+                assert!(
+                    !arr_types.contains(pt),
+                    "invalid whole-array OpStore emitted to Hull Output var %{}",
+                    a[0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn entry293_dxil_gs_multistream_instanced_and_primitive_id_validate() {
+    let types = vec![
+        LlvmType::Void,        // 0
+        LlvmType::Integer(32), // 1
+        LlvmType::Integer(8),  // 2
+        LlvmType::Float,       // 3
+        LlvmType::Function {
+            is_vararg: false,
+            ret: 0,
+            params: Vec::new(),
+        }, // 4
+    ];
+    let mut values = Vec::new();
+    let op_gs_inst = push_c_u32(&mut values, DXOP_GS_INSTANCE_ID);
+    let op_prim_id = push_c_u32(&mut values, DXOP_PRIMITIVE_ID);
+    let op_store = push_c_u32(&mut values, DXOP_STORE_OUTPUT);
+    let op_emit = push_c_u32(&mut values, DXOP_EMIT_STREAM);
+    let op_cut = push_c_u32(&mut values, DXOP_CUT_STREAM);
+    let op_emit_cut = push_c_u32(&mut values, DXOP_EMIT_THEN_CUT_STREAM);
+    let c0 = push_c_u32(&mut values, 0);
+    let c1 = push_c_u32(&mut values, 1);
+    let gsi = push_inst_val(&mut values, 1);
+    let pid = push_inst_val(&mut values, 1);
+    let sum = push_inst_val(&mut values, 1);
+    let fsum = push_inst_val(&mut values, 3);
+    let module = ParsedDxilModule {
+        stage: ShaderStage::Geometry,
+        sm_major: 6,
+        sm_minor: 0,
+        workgroup_size: [1, 1, 1],
+        gs_state: Some(DxilGsState {
+            input_primitive: 1, // point
+            max_vertex_count: 4,
+            active_stream_mask: 0x3, // streams 0 and 1
+            output_topology: 1,      // points (required for multi-stream GS)
+            instance_count: 2,
+        }),
+        hs_state: None,
+        ds_state: None,
+        ms_state: None,
+        as_state: None,
+        types,
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        inputs: Vec::new(),
+        outputs: vec![DxilSigElem {
+            sig_id: 0,
+            semantic_name: "SV_POSITION".into(),
+            semantic_index: 0,
+            sys_val_kind: 1,
+            comp_type: 3,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        }],
+        prim_outputs: Vec::new(),
+        resources: Vec::new(),
+        entry_function: Some(ParsedFunction {
+            fn_val_id: 0,
+            name: "gs_main".into(),
+            fn_ty: 4,
+            values,
+            blocks: vec![vec![
+                mk_call(Some(gsi), 1, "dx.op.gsInstanceID.i32", vec![op_gs_inst]),
+                mk_call(Some(pid), 1, "dx.op.primitiveID.i32", vec![op_prim_id]),
+                IrInstruction::BinOp {
+                    res_id: sum,
+                    ty: 1,
+                    op: 0,
+                    lhs: gsi,
+                    rhs: pid,
+                },
+                IrInstruction::Cast {
+                    res_id: fsum,
+                    val: sum,
+                    dst_ty: 3,
+                    op: 4, // UIToFP
+                },
+                mk_call(
+                    None,
+                    0,
+                    "dx.op.storeOutput.f32",
+                    vec![op_store, c0, c0, c0, fsum],
+                ),
+                mk_call(None, 0, "dx.op.emitStream", vec![op_emit, c0]),
+                mk_call(None, 0, "dx.op.cutStream", vec![op_cut, c0]),
+                mk_call(None, 0, "dx.op.emitThenCutStream", vec![op_emit_cut, c1]),
+                IrInstruction::Ret { val: None },
+            ]],
+        }),
+        patch_constant_function: None,
+    };
+    let mut ctx = DxilSpirvCtx::new(&module);
+    let func = module.entry_function.as_ref().unwrap();
+    ctx.lower_function(func).expect("lower multi-stream gs_6_0");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("multi-stream gs_6_0 SPIR-V must validate");
+    let insts = decode_spv_insts(&words);
+    assert!(insts
+        .iter()
+        .any(|&(op, ref a)| op == OP_CAPABILITY && a.first() == Some(&CAP_GEOMETRY_STREAMS)));
+    assert!(insts.iter().any(|&(op, ref a)| op == OP_EXECUTION_MODE
+        && a.get(1) == Some(&EXEC_MODE_INVOCATIONS)
+        && a.get(2) == Some(&2)));
+    assert!(insts.iter().any(|&(op, ref a)| op == OP_DECORATE
+        && a.get(1) == Some(&DEC_BUILTIN)
+        && a.get(2) == Some(&BUILTIN_INVOCATION_ID)));
+    assert!(insts.iter().any(|&(op, ref a)| op == OP_DECORATE
+        && a.get(1) == Some(&DEC_BUILTIN)
+        && a.get(2) == Some(&BUILTIN_PRIMITIVE_ID)));
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|&&(op, _)| op == OP_EMIT_STREAM_VERTEX)
+            .count(),
+        2
+    );
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|&&(op, _)| op == OP_END_STREAM_PRIMITIVE)
+            .count(),
+        2
+    );
+    assert!(!insts.iter().any(|&(op, _)| op == OP_EMIT_VERTEX));
+    assert!(!insts.iter().any(|&(op, _)| op == OP_END_PRIMITIVE));
+}
+
+#[test]
+fn entry293_dxil_compute_groupshared_atomic_rmw_cmpxchg_and_barriers_validate() {
+    let types = vec![
+        LlvmType::Void,                       // 0
+        LlvmType::Integer(32),                // 1
+        LlvmType::Integer(1),                 // 2
+        LlvmType::Array { len: 16, elem: 1 }, // 3: [16 x i32]
+        LlvmType::Pointer {
+            pointee: 3,
+            addr_space: 3,
+        }, // 4: [16 x i32] addrspace(3)*
+        LlvmType::Pointer {
+            pointee: 1,
+            addr_space: 3,
+        }, // 5: i32 addrspace(3)*
+        LlvmType::Struct {
+            name: None,
+            is_packed: false,
+            fields: vec![1, 2],
+        }, // 6: { i32, i1 }
+        LlvmType::Function {
+            is_vararg: false,
+            ret: 0,
+            params: Vec::new(),
+        }, // 7
+    ];
+    let mut values = Vec::new();
+    let g_arr = values.len();
+    values.push(LlvmValue {
+        ty: 4,
+        name: Some("g_shared".into()),
+        kind: LlvmValueKind::GlobalVar { ty: 4, init: None },
+    });
+    let c0 = push_c_u32(&mut values, 0);
+    let c1 = push_c_u32(&mut values, 1);
+    let c7 = push_c_u32(&mut values, 7);
+    let op_barrier = push_c_u32(&mut values, DXOP_BARRIER);
+    let m_tgsm_sync = push_c_u32(&mut values, 0x9); // TGSMFence | SyncThreadGroup
+    let m_uav_global_sync = push_c_u32(&mut values, 0x3); // UAVFenceGlobal | SyncThreadGroup
+    let m_all_mem = push_c_u32(&mut values, 0xA); // UAVFenceGlobal | TGSMFence
+    let elem_ptr = push_inst_val(&mut values, 5);
+    let rmw_old = push_inst_val(&mut values, 1);
+    let cas_res = push_inst_val(&mut values, 6);
+    let cas_old = push_inst_val(&mut values, 1);
+    let cas_ok = push_inst_val(&mut values, 2);
+    let module = ParsedDxilModule {
+        stage: ShaderStage::Compute,
+        sm_major: 6,
+        sm_minor: 0,
+        workgroup_size: [64, 1, 1],
+        gs_state: None,
+        hs_state: None,
+        ds_state: None,
+        ms_state: None,
+        as_state: None,
+        types,
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prim_outputs: Vec::new(),
+        resources: Vec::new(),
+        entry_function: Some(ParsedFunction {
+            fn_val_id: 0,
+            name: "cs_main".into(),
+            fn_ty: 7,
+            values,
+            blocks: vec![vec![
+                IrInstruction::Gep {
+                    res_id: elem_ptr,
+                    ptr_ty: 4,
+                    base: g_arr,
+                    indices: vec![c0, c1],
+                },
+                IrInstruction::AtomicRmw {
+                    res_id: rmw_old,
+                    ty: 1,
+                    op: 1, // add
+                    ptr: elem_ptr,
+                    val: c1,
+                },
+                IrInstruction::AtomicCmpXchg {
+                    res_id: cas_res,
+                    elem_ty: 1,
+                    ptr: elem_ptr,
+                    cmp: rmw_old,
+                    val: c7,
+                },
+                IrInstruction::ExtractVal {
+                    res_id: cas_old,
+                    ty: 1,
+                    agg: cas_res,
+                    indices: vec![0],
+                },
+                IrInstruction::ExtractVal {
+                    res_id: cas_ok,
+                    ty: 2,
+                    agg: cas_res,
+                    indices: vec![1],
+                },
+                mk_call(None, 0, "dx.op.barrier", vec![op_barrier, m_tgsm_sync]),
+                mk_call(
+                    None,
+                    0,
+                    "dx.op.barrier",
+                    vec![op_barrier, m_uav_global_sync],
+                ),
+                mk_call(None, 0, "dx.op.barrier", vec![op_barrier, m_all_mem]),
+                IrInstruction::Ret { val: None },
+            ]],
+        }),
+        patch_constant_function: None,
+    };
+    let mut ctx = DxilSpirvCtx::new(&module);
+    let func = module.entry_function.as_ref().unwrap();
+    ctx.lower_function(func)
+        .expect("lower compute groupshared atomics + barriers");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("compute groupshared SPIR-V must validate");
+    let insts = decode_spv_insts(&words);
+    assert!(insts
+        .iter()
+        .any(|&(op, ref a)| op == OP_VARIABLE && a.get(2) == Some(&SC_WORKGROUP)));
+    let const_u32_map: BTreeMap<u32, u32> = insts
+        .iter()
+        .filter(|&&(op, ref a)| op == OP_CONSTANT && a.len() >= 3)
+        .map(|(_, a)| (a[1], a[2]))
+        .collect();
+    let rmw = insts
+        .iter()
+        .find(|&&(op, _)| op == OP_ATOMIC_I_ADD)
+        .expect("expected OpAtomicIAdd on Workgroup pointer");
+    assert_eq!(const_u32_map.get(&rmw.1[3]), Some(&SCOPE_WORKGROUP));
+    let cas = insts
+        .iter()
+        .find(|&&(op, _)| op == OP_ATOMIC_COMPARE_EXCHANGE)
+        .expect("expected OpAtomicCompareExchange on Workgroup pointer");
+    assert_eq!(const_u32_map.get(&cas.1[3]), Some(&SCOPE_WORKGROUP));
+    let ctrl_barriers: Vec<(Option<u32>, Option<u32>, Option<u32>)> = insts
+        .iter()
+        .filter(|&&(op, _)| op == OP_CONTROL_BARRIER)
+        .map(|(_, a)| {
+            (
+                const_u32_map.get(&a[0]).copied(),
+                const_u32_map.get(&a[1]).copied(),
+                const_u32_map.get(&a[2]).copied(),
+            )
+        })
+        .collect();
+    assert!(ctrl_barriers.contains(&(
+        Some(SCOPE_WORKGROUP),
+        Some(SCOPE_WORKGROUP),
+        Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_WORKGROUP_MEMORY),
+    )));
+    assert!(ctrl_barriers.contains(&(
+        Some(SCOPE_WORKGROUP),
+        Some(SCOPE_DEVICE),
+        Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY),
+    )));
+    let mem_barriers: Vec<(Option<u32>, Option<u32>)> = insts
+        .iter()
+        .filter(|&&(op, _)| op == OP_MEMORY_BARRIER)
+        .map(|(_, a)| {
+            (
+                const_u32_map.get(&a[0]).copied(),
+                const_u32_map.get(&a[1]).copied(),
+            )
+        })
+        .collect();
+    assert!(mem_barriers.contains(&(
+        Some(SCOPE_DEVICE),
+        Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY | SEMANTICS_WORKGROUP_MEMORY),
+    )));
+}
+
 include!("dxil_mesh_sm66_tests.rs");
 include!("dxil_sm66_dxr_tests.rs");
