@@ -10938,6 +10938,7 @@ mod tests {
 
     #[test]
     fn dwrite_custom_loaders_and_font_file_stream_round_trip() {
+        let _os_ext_guard = lock_global_os_ext_for_test();
         #[cfg(target_arch = "x86_64")]
         macro_rules! abi_fn {
             (fn($($arg:ty),* $(,)?) -> $ret:ty) => { unsafe extern "win64" fn($($arg),*) -> $ret };
