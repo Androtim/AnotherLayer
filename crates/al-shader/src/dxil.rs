@@ -16850,12 +16850,11 @@ mod tests {
         w.finish()
     }
 
-    // Follow every SSBO pointer used by the requested instruction, evaluating its actual word offset.
-    fn buffer_access_words(words: &[u32], variant: &str, access: u16) -> Vec<(u32, u32)> {
+    // Map each SSBO pointer to its binding and evaluated word offset.
+    fn buffer_word_addresses(words: &[u32], variant: &str) -> BTreeMap<u32, (u32, u32)> {
         let mut bindings = BTreeMap::new();
         let mut values = BTreeMap::<u32, u32>::new();
         let mut addresses = BTreeMap::new();
-        let mut accesses = Vec::new();
         for (op, a) in decode_spv_insts(words) {
             let operand = |instruction: &str, id: u32| {
                 *values.get(&id).unwrap_or_else(|| {
@@ -16893,18 +16892,20 @@ mod tests {
                     addresses.insert(a[1], (binding, operand("OpAccessChain", a[4])));
                     continue;
                 }
-                OP_LOAD | OP_STORE if op == access => {
-                    let ptr = if op == OP_LOAD { a[2] } else { a[0] };
-                    accesses.push(*addresses.get(&ptr).unwrap_or_else(|| {
-                        panic!("{variant}, memory operation {op} missing OpAccessChain %{ptr}")
-                    }));
-                    continue;
-                }
                 _ => continue,
             };
             values.insert(a[1], value);
         }
-        accesses
+        addresses
+    }
+
+    fn buffer_load_words(words: &[u32], variant: &str) -> Vec<(u32, u32)> {
+        let addresses = buffer_word_addresses(words, variant);
+        decode_spv_insts(words)
+            .into_iter()
+            .filter(|(op, _)| *op == OP_LOAD)
+            .map(|(_, a)| addresses[&a[2]])
+            .collect()
     }
 
     #[test]
@@ -16975,7 +16976,9 @@ mod tests {
                 args: args.to_vec(),
             };
             let mut read = vec![ld, srv, c0, c1];
-            let mut write = vec![st, uav, c0, c1, one, four, zero, zero, write_mask];
+            let x = uav + 2;
+            let y = uav + 4;
+            let mut write = vec![st, uav, c0, c1, x, zero, zero, zero, write_mask];
             let (read_name, write_name) = if raw_ops {
                 read.extend([one, four]);
                 write.push(four);
@@ -16991,37 +16994,54 @@ mod tests {
                     &[create, class, zero, zero, zero],
                 )
             };
-            let mut read_uav = read.clone();
-            read_uav[1] = uav;
-            f.blocks = vec![vec![
+            let first_lane = |agg, res_id| IrInstruction::ExtractVal {
+                res_id,
+                ty: 1,
+                agg,
+                indices: vec![0],
+            };
+            let mut block = vec![
                 handle(srv, zero),
                 handle(uav, one),
                 call(Some(uav + 1), 8, read_name, &read),
-                call(Some(uav + 2), 8, read_name, &read_uav),
-                call(None, 0, write_name, &write),
-                IrInstruction::Ret { val: None },
-            ]];
+                first_lane(uav + 1, x),
+            ];
+            if mask == 3 {
+                read[1] = uav;
+                block.push(call(Some(uav + 3), 8, read_name, &read));
+                block.push(first_lane(uav + 3, y));
+                write[5] = y;
+            }
+            block.push(call(None, 0, write_name, &write));
+            block.push(IrInstruction::Ret { val: None });
+            f.blocks = vec![block];
             let mut ctx = DxilSpirvCtx::new(&module);
             ctx.lower_function(module.entry_function.as_ref().unwrap())
                 .unwrap();
             let words = ctx.spv.finish();
             validate_spirv(&words).unwrap();
             let variant = format!("shape={shape:?}, c0={index}, c1={offset}, op={load}/{store}");
-            let loads = buffer_access_words(&words, &variant, OP_LOAD);
-            let stores = buffer_access_words(&words, &variant, OP_STORE);
-            let read_words = word..word + if raw_ops { 1 } else { 4 };
-            let expected_loads = [16, 64]
-                .into_iter()
-                .flat_map(|binding| read_words.clone().map(move |w| (binding, w)))
-                .collect::<Vec<_>>();
-            let expected_stores = (word..word + mask.count_ones())
-                .map(|w| (64, w))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                (loads, stores),
-                (expected_loads, expected_stores),
-                "{variant}"
-            );
+            // Follow only values that reach a store. Unused legacy load lanes can disappear.
+            let addresses = buffer_word_addresses(&words, &variant);
+            let mut sources = BTreeMap::new();
+            let mut copies = Vec::new();
+            for (op, a) in decode_spv_insts(&words) {
+                match op {
+                    OP_LOAD => {
+                        sources.insert(a[1], addresses[&a[2]]);
+                    }
+                    OP_BITCAST if sources.contains_key(&a[2]) => {
+                        sources.insert(a[1], sources[&a[2]]);
+                    }
+                    OP_STORE => copies.push((sources[&a[1]], addresses[&a[0]])),
+                    _ => {}
+                }
+            }
+            let mut expected = vec![((16, word), (64, word))];
+            if mask == 3 {
+                expected.push(((64, word), (64, word + 1)));
+            }
+            assert_eq!(copies, expected, "{variant}");
         }
     }
 
@@ -17055,7 +17075,7 @@ mod tests {
             let words = &compiled.spirv.words;
             let variant = format!("annotate={annotate}");
             assert_eq!(
-                buffer_access_words(words, &variant, OP_LOAD),
+                buffer_load_words(words, &variant),
                 [(18, 5), (19, 5)],
                 "{variant}, OpLoad binding and word"
             );
@@ -17204,7 +17224,7 @@ mod tests {
             let words = ctx.spv.finish();
             validate_spirv(&words).unwrap();
             assert_eq!(
-                buffer_access_words(&words, &format!("legacy t{reg}, stride={stride}"), OP_LOAD),
+                buffer_load_words(&words, &format!("legacy t{reg}, stride={stride}")),
                 [(binding(0), stride / 4), (binding(1), 1)]
             );
         }
