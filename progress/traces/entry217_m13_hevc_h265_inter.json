@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "entry": 217,
+  "date": "2026-12-19",
+  "milestone": "M13",
+  "branch": "entry217-m13-hevc-h265-inter",
+  "base_commit": "c6960ac",
+  "title": "Built-from-scratch pure-Rust HEVC / H.265 Main Profile decoder (Part 2: bit-exact Inter P/B-slices, DPB reordering, and MFT wiring)",
+  "summary": "Extended the pure-std (zero external crates) ITU-T Rec. H.265 / ISO/IEC 23008-2 Main Profile (4:2:0 8-bit) decoder in al-hle from Intra-only (Entry #214) to full Inter P-slice and B-slice decoding with DPB/POC display-order reordering and registered CLSID_AL_HEVC_DECODER_MFT in mfplat_mft.rs. Verified 100% bit-exact (0 differing bytes, max_err = 0) against ffmpeg 8.0.1 libx265 YUV420p output across 23 real streams (22 Annex B + 1 MP4 hvc1/hvcC, 250 frames, 9,213,936 bytes total), and embedded self-contained 64x64 Annex B (6 frames I+P+B) and 160x128 MP4 hvc1/hvcC (12 frames P+B) tests with exact FNV-1a 64-bit hashes in both mfplat_hevc.rs and mfplat_mft.rs.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/mfplat_hevc.rs",
+      "description": "Implemented P/B-slice headers, short-term and long-term RPS, ref_pic_list_modification, mvd_l1_zero_flag, cabac_init_flag, collocated_from_l0_flag, collocated_ref_idx, five_minus_max_num_merge_cand, explicit pred_weight_table, DPB with POC derivation/reordering and flush(), Inter CU/PU decoding (cu_skip_flag, pred_mode_flag, part_mode including 2Nx2N/2NxN/Nx2N/NxN and AMP 2NxnU/2NxnD/nLx2N/nRx2N, merge_flag/idx, inter_pred_idc, ref_idx_l0/l1, mvd_coding, mvp_l0/l1_flag, rqt_root_cbf), Merge/AMVP/TMVP candidate list derivation with combined bi-pred and zero-MV candidates, 8-tap luma quarter-pel and 4-tap chroma eighth-pel FIR interpolation, default and explicit weighted prediction (14-bit intermediates), deblocking bS = 0/1/2 and SAO on inter slices. Added HevcDecoder::reset(), first_sps(), decode_annex_b_au(), Debug impl, and embedded self-contained I+P+B Annex B and MP4 hvc1/hvcC tests. Removed temporary debug prints and cleaned up dead_code warnings."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_hevc_cabac.rs",
+      "description": "Added P-slice and B-slice CABAC context initialization (initType = 1 and 2 respecting cabac_init_flag) and removed unused fields/helpers for warning-free clippy."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_hevc_tables.rs",
+      "description": "Added P-slice and B-slice CABAC initValue tables and fixed INIT_SIG_COEFF_FLAG[1][0] (155) and INIT_MERGE_FLAG[1] (154) per ITU-T H.265 tables."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_mft.rs",
+      "description": "Registered CLSID_AL_HEVC_DECODER_MFT accepting MF_VIDEO_FORMAT_HEVC and MF_VIDEO_FORMAT_HVC1 (hvc1/hvcC) and outputting NV12, I420, RGB32, and ARGB32 with a VecDeque pending output buffer for DPB display-order reordering, full MFT_MESSAGE_COMMAND_DRAIN draining, and MFT_MESSAGE_COMMAND_FLUSH reset. Updated MFT enumeration test (8 built-in MFTs; AV1 returns empty) and added end-to-end Annex B and MP4 hvc1/hvcC drain tests."
+    }
+  ],
+  "bugs_found_and_fixed_during_oracle_bringup": [
+    "Fixed P-slice luma DC sig_coeff_flag init value INIT_SIG_COEFF_FLAG[1][0] from 170 to 155.",
+    "Fixed B-slice merge_flag init value INIT_MERGE_FLAG[1] from 137 to 154 (ITU-T H.265 Table 9-15).",
+    "Updated pic.qpy_prev = cu_qp inside the cu_skip_flag branch of decode_coding_unit when cu_qp_delta_enabled is set, fixing QP drift across quantization groups.",
+    "Fixed derive_amvp_mvp per ITU-T H.265 Section 8.5.3.2.6: set is_scaled_flag from availability of any inter-coded A0/A1 neighbor (instead of mv_a.is_some()), and when is_scaled_flag is 0, copy unscaled B into A before searching B0/B1/B2 for a scaled candidate. This resolved the final 6 oracle streams (p_fade_weightp, p_ref4_multi, b_pyramid_raw, b_pyramid_full, b_tskip_pb, b_cip_pb) to 0 differing bytes."
+  ],
+  "verification": {
+    "oracle_tool": "ffmpeg 8.0.1 (libx265 Main Profile 4:2:0 8-bit)",
+    "oracle_summary": {
+      "annex_b_streams": 22,
+      "mp4_streams": 1,
+      "total_streams": 23,
+      "total_frames": 250,
+      "total_bytes": 9213936,
+      "differing_bytes": 0,
+      "max_error": 0,
+      "psnr": "inf"
+    },
+    "streams": [
+      { "name": "p_only_raw", "container": "annex_b", "frames": 8, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_only_deb_sao", "container": "annex_b", "frames": 8, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_weightp", "container": "annex_b", "frames": 8, "bytes": 245760, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_fade_weightp", "container": "annex_b", "frames": 12, "bytes": 368640, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_ref4_multi", "container": "annex_b", "frames": 12, "bytes": 368640, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_raw", "container": "annex_b", "frames": 10, "bytes": 307200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_pyramid_raw", "container": "annex_b", "frames": 12, "bytes": 368640, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_pyramid_tmvp", "container": "annex_b", "frames": 12, "bytes": 368640, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_pyramid_full", "container": "annex_b", "frames": 12, "bytes": 368640, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_weightb_fade", "container": "annex_b", "frames": 10, "bytes": 307200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_fade_weightb", "container": "annex_b", "frames": 12, "bytes": 368640, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_scaling_default", "container": "annex_b", "frames": 10, "bytes": 307200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_aq_qpdelta", "container": "annex_b", "frames": 10, "bytes": 307200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_tskip_pb", "container": "annex_b", "frames": 10, "bytes": 307200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "b_cip_pb", "container": "annex_b", "frames": 10, "bytes": 307200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_b_gop_idr", "container": "annex_b", "frames": 16, "bytes": 491520, "diff_bytes": 0, "max_err": 0 },
+      { "name": "p_b_mandelbrot", "container": "annex_b", "frames": 10, "bytes": 307200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "odd_170x114_pb", "container": "annex_b", "frames": 12, "bytes": 348840, "diff_bytes": 0, "max_err": 0 },
+      { "name": "odd_194x130_pb", "container": "annex_b", "frames": 12, "bytes": 453960, "diff_bytes": 0, "max_err": 0 },
+      { "name": "wpp_320x240_pb", "container": "annex_b", "frames": 12, "bytes": 1382400, "diff_bytes": 0, "max_err": 0 },
+      { "name": "default_256x192_pb", "container": "annex_b", "frames": 14, "bytes": 1032192, "diff_bytes": 0, "max_err": 0 },
+      { "name": "mini_64x64_pb", "container": "annex_b", "frames": 6, "bytes": 36864, "diff_bytes": 0, "max_err": 0 },
+      { "name": "container_pb_160x128.mp4", "container": "mp4_hvcc", "frames": 12, "bytes": 368640, "diff_bytes": 0, "max_err": 0 }
+    ],
+    "embedded_unit_tests": [
+      {
+        "test_name": "mfplat_h264::mfplat_hevc::tests::hevc_mini_64x64_pb_bit_exact",
+        "bytes": 4626,
+        "resolution": "64x64",
+        "frames": 6,
+        "frame_fnv1a64": [
+          "0x065b1c8d56037f23",
+          "0x4924465f2bbabb2b",
+          "0xb5f1dd8f6b4ca3bd",
+          "0xa20b55816d6e1fcd",
+          "0x0ae61d8c8a784f01",
+          "0x6cd392643b24cee5"
+        ]
+      },
+      {
+        "test_name": "mfplat_h264::mfplat_hevc::tests::hevc_mini_mp4_hvcc_pb_bit_exact",
+        "bytes": 10328,
+        "resolution": "160x128",
+        "frames": 12,
+        "frame_fnv1a64": [
+          "0x5f33b24ddb109386",
+          "0x0fa117e0841d9962",
+          "0xedc2d3e5e05d0a2e",
+          "0x8879d95a16d54882",
+          "0xb89de6b6b7029b46",
+          "0x53f24d61a9633e03",
+          "0x22eed91a277ccf93",
+          "0x6f7d23cb5ca4a812",
+          "0xc74ec45cb064e3f3",
+          "0x22e528b574e17282",
+          "0x19e0aae84582ff90",
+          "0xc54d3fd2e4c37fe0"
+        ]
+      },
+      {
+        "test_name": "mfplat_mft::tests::hevc_decoder_mft_annex_b_and_hvcc_drain_bit_exact",
+        "covers": "ProcessInput, ProcessOutput, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH on both Annex B and MP4 hvc1/hvcC streams"
+      }
+    ],
+    "external_crates_added": 0,
+    "cargo_lock_modified": false,
+    "temp_oracle_dir_removed": true
+  }
+}

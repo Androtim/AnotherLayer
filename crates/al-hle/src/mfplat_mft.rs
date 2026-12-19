@@ -34,6 +34,7 @@ use crate::mfplat_com::{
 use crate::mfplat_ebml::{
     MF_AUDIO_FORMAT_FLAC, MF_AUDIO_FORMAT_OPUS, MF_AUDIO_FORMAT_VORBIS, MF_VIDEO_FORMAT_VP80,
 };
+use crate::mfplat_h264::mfplat_hevc::{HevcDecoder, HvccConfig};
 use crate::mfplat_h264::{
     populate_h264_output_media_type, AvccConfig, H264Decoder, H264OutputFormat,
     MF_VIDEO_FORMAT_ARGB32,
@@ -51,6 +52,7 @@ use crate::mfplat_vorbis::{
 };
 use crate::vfs::VfsRouter;
 use crate::win64_os_ext::default_os_ext;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
@@ -223,6 +225,22 @@ pub const CLSID_AL_H264_DECODER_MFT: Guid = Guid::new(
     0x4832,
     0x3634,
     [0x80, 0x00, 0x41, 0x4c, 0x48, 0x32, 0x36, 0x34],
+);
+
+/// Windows Media Foundation video subtype for MP4 `hvc1` HEVC (`FCC('hvc1')`).
+pub const MF_VIDEO_FORMAT_HVC1: Guid = Guid::new(
+    0x3163_7668,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// Built-in CLSID for AnotherLayer HEVC / H.265 Main Profile Video Decoder MFT.
+pub const CLSID_AL_HEVC_DECODER_MFT: Guid = Guid::new(
+    0x414c_4d46,
+    0x4845,
+    0x5643,
+    [0x80, 0x00, 0x41, 0x4c, 0x48, 0x45, 0x56, 0x43],
 );
 
 // MFT Enum Flags (`mfapi.h`).
@@ -721,6 +739,7 @@ enum BuiltinMftKind {
     OpusDecoder,
     AacDecoder,
     H264Decoder,
+    HevcDecoder,
 }
 
 #[derive(Debug, Clone)]
@@ -780,6 +799,17 @@ const H264_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[MftRegisterTypeInfo {
     guid_major_type: MF_MEDIA_TYPE_VIDEO,
     guid_subtype: MF_VIDEO_FORMAT_H264,
 }];
+
+const HEVC_DEC_INPUT_TYPES: &[MftRegisterTypeInfo] = &[
+    MftRegisterTypeInfo {
+        guid_major_type: MF_MEDIA_TYPE_VIDEO,
+        guid_subtype: MF_VIDEO_FORMAT_HEVC,
+    },
+    MftRegisterTypeInfo {
+        guid_major_type: MF_MEDIA_TYPE_VIDEO,
+        guid_subtype: MF_VIDEO_FORMAT_HVC1,
+    },
+];
 
 const H264_DEC_OUTPUT_TYPES: &[MftRegisterTypeInfo] = &[
     MftRegisterTypeInfo {
@@ -862,6 +892,15 @@ const BUILTIN_MFTS: &[RegisteredMftEntry] = &[
         flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
         friendly_name: "AnotherLayer H.264 Baseline Video Decoder MFT",
         input_types: H264_DEC_INPUT_TYPES,
+        output_types: H264_DEC_OUTPUT_TYPES,
+    },
+    RegisteredMftEntry {
+        kind: BuiltinMftKind::HevcDecoder,
+        clsid: CLSID_AL_HEVC_DECODER_MFT,
+        category: MFT_CATEGORY_VIDEO_DECODER,
+        flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
+        friendly_name: "AnotherLayer HEVC Main Profile Video Decoder MFT",
+        input_types: HEVC_DEC_INPUT_TYPES,
         output_types: H264_DEC_OUTPUT_TYPES,
     },
 ];
@@ -1011,6 +1050,17 @@ struct H264MftInputFormat {
 }
 
 #[derive(Debug, Clone)]
+struct HevcMftInputFormat {
+    subtype: Guid,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    hvcc: Option<HvccConfig>,
+    user_data: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
 struct OpusMftInputFormat {
     channels: u16,
     pre_skip: u16,
@@ -1039,6 +1089,11 @@ struct TransformInner {
     h264_in: Option<H264MftInputFormat>,
     h264_out: Option<H264OutputFormat>,
     h264_decoder: Option<H264Decoder>,
+    hevc_in: Option<HevcMftInputFormat>,
+    hevc_out: Option<H264OutputFormat>,
+    hevc_decoder: Option<HevcDecoder>,
+    hevc_pending: VecDeque<(Vec<u8>, i64, i64)>,
+    hevc_last_ts: i64,
     queued: Option<QueuedMftSample>,
 }
 
@@ -1082,6 +1137,11 @@ impl MfTransformState {
                 h264_in: None,
                 h264_out: None,
                 h264_decoder: None,
+                hevc_in: None,
+                hevc_out: None,
+                hevc_decoder: None,
+                hevc_pending: VecDeque::new(),
+                hevc_last_ts: 0,
                 queued: None,
             }),
             tracker,
@@ -1112,6 +1172,11 @@ impl MfTransformState {
         if let Some(dec) = &mut guard.h264_decoder {
             dec.reset();
         }
+        if let Some(dec) = &mut guard.hevc_decoder {
+            dec.reset();
+        }
+        guard.hevc_pending.clear();
+        guard.hevc_last_ts = 0;
     }
 }
 
@@ -1199,6 +1264,109 @@ fn decode_h264_mft_packet(
     let dur = ((u128::from(in_fmt.fps_den.max(1)) * 10_000_000u128)
         / u128::from(in_fmt.fps_num.max(1))) as i64;
     Ok((out, dur))
+}
+
+fn parse_hevc_input_media_type(
+    store: &MfAttributesStore,
+) -> Result<(HevcMftInputFormat, Option<HevcDecoder>), i32> {
+    if store.get_guid(MF_MT_MAJOR_TYPE)? != MF_MEDIA_TYPE_VIDEO {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let subtype = store.get_guid(MF_MT_SUBTYPE)?;
+    if subtype != MF_VIDEO_FORMAT_HEVC && subtype != MF_VIDEO_FORMAT_HVC1 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let (mut width, mut height) = match store.get_u64(MF_MT_FRAME_SIZE) {
+        Ok(sz) => ((sz >> 32) as u32, (sz & 0xFFFF_FFFF) as u32),
+        Err(_) => (0, 0),
+    };
+    let (mut fps_num, mut fps_den) = match store.get_u64(MF_MT_FRAME_RATE) {
+        Ok(fr) => ((fr >> 32) as u32, (fr & 0xFFFF_FFFF) as u32),
+        Err(_) => (30, 1),
+    };
+    if fps_num == 0 {
+        fps_num = 30;
+    }
+    if fps_den == 0 {
+        fps_den = 1;
+    }
+    let user_data = store.get_blob(MF_MT_USER_DATA).ok();
+    let (hvcc, dec) = if let Some(ref ud) = user_data {
+        if ud.first() == Some(&1) && ud.len() >= 23 {
+            let cfg = HvccConfig::parse(ud)?;
+            let mut d = HevcDecoder::new();
+            d.configure_hvcc(&cfg)?;
+            if let Some(sps) = d.first_sps() {
+                let (cw, ch) = sps.cropped_dimensions();
+                if width == 0 {
+                    width = cw;
+                }
+                if height == 0 {
+                    height = ch;
+                }
+            }
+            (Some(cfg), Some(d))
+        } else {
+            (None, Some(HevcDecoder::new()))
+        }
+    } else {
+        (None, Some(HevcDecoder::new()))
+    };
+    Ok((
+        HevcMftInputFormat {
+            subtype,
+            width,
+            height,
+            fps_num,
+            fps_den,
+            hvcc,
+            user_data,
+        },
+        dec,
+    ))
+}
+
+fn hevc_default_dur(in_fmt: &HevcMftInputFormat) -> i64 {
+    ((u128::from(in_fmt.fps_den.max(1)) * 10_000_000u128) / u128::from(in_fmt.fps_num.max(1)))
+        as i64
+}
+
+fn decode_hevc_mft_packet(
+    bytes: &[u8],
+    dec_opt: &mut Option<HevcDecoder>,
+    in_fmt: &HevcMftInputFormat,
+    out_fmt: H264OutputFormat,
+    ts: i64,
+    in_dur: i64,
+) -> Result<Vec<(Vec<u8>, i64, i64)>, i32> {
+    if dec_opt.is_none() {
+        let mut d = HevcDecoder::new();
+        if let Some(cfg) = &in_fmt.hvcc {
+            d.configure_hvcc(cfg)?;
+        }
+        *dec_opt = Some(d);
+    }
+    let dec = dec_opt.as_mut().expect("initialized above");
+    let frames = if in_fmt.hvcc.is_some() {
+        dec.decode_mp4_sample(bytes)?
+    } else {
+        dec.decode_annex_b_au(bytes)?
+    };
+    let dur = if in_dur > 0 {
+        in_dur
+    } else {
+        hevc_default_dur(in_fmt)
+    };
+    let mut out = Vec::with_capacity(frames.len());
+    for (idx, frame) in frames.into_iter().enumerate() {
+        let encoded = frame.encode_as(out_fmt)?;
+        out.push((
+            encoded,
+            ts.saturating_add(dur.saturating_mul(idx as i64)),
+            dur,
+        ));
+    }
+    Ok(out)
 }
 
 fn parse_aac_input_media_type(
@@ -2343,6 +2511,22 @@ unsafe fn mf_mft_get_input_available_type_impl(
                 }
             }
         }
+        BuiltinMftKind::HevcDecoder => {
+            let subtype = match dw_type_index {
+                0 => MF_VIDEO_FORMAT_HEVC,
+                1 => MF_VIDEO_FORMAT_HVC1,
+                _ => return MF_E_NO_MORE_TYPES,
+            };
+            for hr in [
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO),
+                store.set_guid(MF_MT_SUBTYPE, subtype),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ] {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -2550,15 +2734,25 @@ unsafe fn mf_mft_get_output_available_type_impl(
                 return hr;
             }
         }
-        BuiltinMftKind::H264Decoder => {
-            let h264_in = {
+        BuiltinMftKind::H264Decoder | BuiltinMftKind::HevcDecoder => {
+            let vid_in = {
                 let guard = mft
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.h264_in.clone()
+                if mft.kind == BuiltinMftKind::H264Decoder {
+                    guard
+                        .h264_in
+                        .as_ref()
+                        .map(|f| (f.width, f.height, f.fps_num, f.fps_den))
+                } else {
+                    guard
+                        .hevc_in
+                        .as_ref()
+                        .map(|f| (f.width, f.height, f.fps_num, f.fps_den))
+                }
             };
-            let Some(in_fmt) = h264_in else {
+            let Some((width, height, fps_num, fps_den)) = vid_in else {
                 return MF_E_TRANSFORM_TYPE_NOT_SET;
             };
             let candidates = [
@@ -2571,13 +2765,7 @@ unsafe fn mf_mft_get_output_available_type_impl(
                 return MF_E_NO_MORE_TYPES;
             };
             let hr = populate_h264_output_media_type(
-                &store,
-                in_fmt.width,
-                in_fmt.height,
-                in_fmt.fps_num,
-                in_fmt.fps_den,
-                out_fmt,
-                None,
+                &store, width, height, fps_num, fps_den, out_fmt, None,
             );
             if hr != S_OK {
                 return hr;
@@ -2755,6 +2943,22 @@ unsafe fn mf_mft_set_input_type_impl(
                 guard.h264_decoder = dec;
             }
         }
+        BuiltinMftKind::HevcDecoder => {
+            let (fmt, dec) = match parse_hevc_input_media_type(store) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
+            if !test_only {
+                let mut guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.hevc_in = Some(fmt);
+                guard.hevc_decoder = dec;
+                guard.hevc_pending.clear();
+                guard.hevc_last_ts = 0;
+            }
+        }
     }
     S_OK
 }
@@ -2784,6 +2988,7 @@ unsafe fn mf_mft_set_output_type_impl(
             guard.vorbis_out = None;
             guard.aac_out = None;
             guard.h264_out = None;
+            guard.hevc_out = None;
         }
         return S_OK;
     }
@@ -2793,22 +2998,30 @@ unsafe fn mf_mft_set_output_type_impl(
     let Some(store) = type_obj.as_attributes_store() else {
         return E_INVALIDARG;
     };
-    if mft.kind == BuiltinMftKind::H264Decoder {
+    if mft.kind == BuiltinMftKind::H264Decoder || mft.kind == BuiltinMftKind::HevcDecoder {
         let mut guard = mft
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(in_fmt) = &guard.h264_in else {
+        let dims = if mft.kind == BuiltinMftKind::H264Decoder {
+            guard.h264_in.as_ref().map(|f| (f.width, f.height))
+        } else {
+            guard.hevc_in.as_ref().map(|f| (f.width, f.height))
+        };
+        let Some((width, height)) = dims else {
             return MF_E_TRANSFORM_TYPE_NOT_SET;
         };
-        let out_fmt =
-            match H264OutputFormat::validate_media_type(store, in_fmt.width, in_fmt.height) {
-                Ok(f) if f != H264OutputFormat::NativeH264 => f,
-                Ok(_) => return MF_E_INVALIDMEDIATYPE,
-                Err(hr) => return hr,
-            };
+        let out_fmt = match H264OutputFormat::validate_media_type(store, width, height) {
+            Ok(f) if f != H264OutputFormat::NativeH264 => f,
+            Ok(_) => return MF_E_INVALIDMEDIATYPE,
+            Err(hr) => return hr,
+        };
         if !test_only {
-            guard.h264_out = Some(out_fmt);
+            if mft.kind == BuiltinMftKind::H264Decoder {
+                guard.h264_out = Some(out_fmt);
+            } else {
+                guard.hevc_out = Some(out_fmt);
+            }
         }
         return S_OK;
     }
@@ -2881,7 +3094,9 @@ unsafe fn mf_mft_set_output_type_impl(
                 guard.aac_out = Some(fmt);
             }
         }
-        BuiltinMftKind::H264Decoder => return MF_E_INVALIDMEDIATYPE,
+        BuiltinMftKind::H264Decoder | BuiltinMftKind::HevcDecoder => {
+            return MF_E_INVALIDMEDIATYPE;
+        }
     }
     S_OK
 }
@@ -3031,6 +3246,36 @@ unsafe fn mf_mft_get_input_current_type_impl(
                 return hr;
             }
         }
+        BuiltinMftKind::HevcDecoder => {
+            let Some(fmt) = &guard.hevc_in else {
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            };
+            let mut hrs = vec![
+                store.set_guid(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO),
+                store.set_guid(MF_MT_SUBTYPE, fmt.subtype),
+                store.set_u32(MF_MT_COMPRESSED, 1),
+            ];
+            if fmt.width > 0 && fmt.height > 0 {
+                hrs.push(store.set_u64(
+                    MF_MT_FRAME_SIZE,
+                    (u64::from(fmt.width) << 32) | u64::from(fmt.height),
+                ));
+            }
+            if fmt.fps_num > 0 && fmt.fps_den > 0 {
+                hrs.push(store.set_u64(
+                    MF_MT_FRAME_RATE,
+                    (u64::from(fmt.fps_num) << 32) | u64::from(fmt.fps_den),
+                ));
+            }
+            if let Some(ud) = &fmt.user_data {
+                hrs.push(store.set_blob(MF_MT_USER_DATA, ud));
+            }
+            for hr in hrs {
+                if hr != S_OK {
+                    return hr;
+                }
+            }
+        }
     }
     let obj = alloc_mf_com(MfComPayload::MediaType(store), mft.tracker.clone());
     unsafe { ptr::write_unaligned(pp_type, obj) };
@@ -3056,23 +3301,27 @@ unsafe fn mf_mft_get_output_current_type_impl(
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if mft.kind == BuiltinMftKind::H264Decoder {
-            let Some(in_fmt) = guard.h264_in.clone() else {
-                return MF_E_TRANSFORM_TYPE_NOT_SET;
+        if mft.kind == BuiltinMftKind::H264Decoder || mft.kind == BuiltinMftKind::HevcDecoder {
+            let cur = if mft.kind == BuiltinMftKind::H264Decoder {
+                guard
+                    .h264_in
+                    .as_ref()
+                    .zip(guard.h264_out)
+                    .map(|(f, o)| (f.width, f.height, f.fps_num, f.fps_den, o))
+            } else {
+                guard
+                    .hevc_in
+                    .as_ref()
+                    .zip(guard.hevc_out)
+                    .map(|(f, o)| (f.width, f.height, f.fps_num, f.fps_den, o))
             };
-            let Some(out_fmt) = guard.h264_out else {
+            let Some((width, height, fps_num, fps_den, out_fmt)) = cur else {
                 return MF_E_TRANSFORM_TYPE_NOT_SET;
             };
             drop(guard);
             let store = Arc::new(MfAttributesStore::new());
             let hr = populate_h264_output_media_type(
-                &store,
-                in_fmt.width,
-                in_fmt.height,
-                in_fmt.fps_num,
-                in_fmt.fps_den,
-                out_fmt,
-                None,
+                &store, width, height, fps_num, fps_den, out_fmt, None,
             );
             if hr != S_OK {
                 return hr;
@@ -3088,7 +3337,7 @@ unsafe fn mf_mft_get_output_current_type_impl(
             BuiltinMftKind::VorbisDecoder => guard.vorbis_out,
             BuiltinMftKind::OpusDecoder => guard.opus_out,
             BuiltinMftKind::AacDecoder => guard.aac_out,
-            BuiltinMftKind::H264Decoder => None,
+            BuiltinMftKind::H264Decoder | BuiltinMftKind::HevcDecoder => None,
         }
     };
     let Some(fmt) = fmt_opt else {
@@ -3142,7 +3391,7 @@ unsafe fn mf_mft_get_output_status_impl(this: *mut MfComObject, pdw_flags: *mut 
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let flags = if guard.queued.is_some() {
+    let flags = if guard.queued.is_some() || !guard.hevc_pending.is_empty() {
         MFT_OUTPUT_STATUS_SAMPLE_READY
     } else {
         0
@@ -3198,10 +3447,58 @@ unsafe fn mf_mft_process_message_impl(
             if let Some(dec) = &mut guard.h264_decoder {
                 dec.reset();
             }
+            if let Some(dec) = &mut guard.hevc_decoder {
+                dec.reset();
+            }
+            guard.hevc_pending.clear();
+            guard.hevc_last_ts = 0;
             S_OK
         }
-        MFT_MESSAGE_COMMAND_DRAIN
-        | MFT_MESSAGE_NOTIFY_BEGIN_STREAMING
+        MFT_MESSAGE_COMMAND_DRAIN => {
+            if mft.kind == BuiltinMftKind::HevcDecoder {
+                let mut guard = mft
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let (Some(in_fmt), Some(out_fmt)) = (guard.hevc_in.clone(), guard.hevc_out) {
+                    if let Some(queued) = guard.queued.take() {
+                        match decode_hevc_mft_packet(
+                            &queued.bytes,
+                            &mut guard.hevc_decoder,
+                            &in_fmt,
+                            out_fmt,
+                            queued.timestamp_100ns,
+                            queued.duration_100ns,
+                        ) {
+                            Ok(frames) => {
+                                for f in frames {
+                                    guard.hevc_last_ts = f.1.saturating_add(f.2);
+                                    guard.hevc_pending.push_back(f);
+                                }
+                            }
+                            Err(hr) => return hr,
+                        }
+                    }
+                    if let Some(dec) = &mut guard.hevc_decoder {
+                        dec.flush();
+                        let remaining = dec.take_frames();
+                        let dur = hevc_default_dur(&in_fmt);
+                        let mut ts = guard.hevc_last_ts;
+                        for frame in remaining {
+                            let encoded = match frame.encode_as(out_fmt) {
+                                Ok(b) => b,
+                                Err(hr) => return hr,
+                            };
+                            guard.hevc_pending.push_back((encoded, ts, dur));
+                            ts = ts.saturating_add(dur);
+                        }
+                        guard.hevc_last_ts = ts;
+                    }
+                }
+            }
+            S_OK
+        }
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING
         | MFT_MESSAGE_NOTIFY_END_STREAMING
         | MFT_MESSAGE_NOTIFY_START_OF_STREAM
         | MFT_MESSAGE_NOTIFY_END_OF_STREAM => S_OK,
@@ -3237,6 +3534,7 @@ unsafe fn mf_mft_process_input_impl(
         BuiltinMftKind::OpusDecoder => guard.opus_in.is_some() && guard.opus_out.is_some(),
         BuiltinMftKind::AacDecoder => guard.aac_in.is_some() && guard.aac_out.is_some(),
         BuiltinMftKind::H264Decoder => guard.h264_in.is_some() && guard.h264_out.is_some(),
+        BuiltinMftKind::HevcDecoder => guard.hevc_in.is_some() && guard.hevc_out.is_some(),
     };
     if !types_set {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -3294,159 +3592,198 @@ unsafe fn mf_mft_process_output_impl(
             BuiltinMftKind::OpusDecoder => guard.opus_in.is_some() && guard.opus_out.is_some(),
             BuiltinMftKind::AacDecoder => guard.aac_in.is_some() && guard.aac_out.is_some(),
             BuiltinMftKind::H264Decoder => guard.h264_in.is_some() && guard.h264_out.is_some(),
+            BuiltinMftKind::HevcDecoder => guard.hevc_in.is_some() && guard.hevc_out.is_some(),
         };
         if !types_set {
             return MF_E_TRANSFORM_TYPE_NOT_SET;
         }
-        let Some(queued) = guard.queued.take() else {
-            return MF_E_TRANSFORM_NEED_MORE_INPUT;
-        };
-        match mft.kind {
-            BuiltinMftKind::PcmConverter => {
-                let src_fmt = guard.pcm_in.expect("checked above");
-                let dst_fmt = guard.pcm_out.expect("checked above");
-                match convert_pcm_bytes(&queued.bytes, src_fmt, dst_fmt) {
-                    Ok(out) => {
-                        let out_frames = out.len() / dst_fmt.block_align().max(1);
-                        let computed_dur = if queued.duration_100ns > 0 {
-                            queued.duration_100ns
-                        } else {
-                            ((out_frames as u128 * 10_000_000u128)
-                                / u128::from(dst_fmt.sample_rate))
-                                as i64
-                        };
-                        (out, queued.timestamp_100ns, computed_dur)
-                    }
-                    Err(hr) => return hr,
-                }
-            }
-            BuiltinMftKind::FlacDecoder => {
-                let in_fmt = guard.flac_in.clone().expect("checked above");
-                let out_fmt = guard.flac_out.expect("checked above");
-                match decode_flac_bytes_to_pcm(&queued.bytes, &in_fmt, out_fmt) {
-                    Ok((out, dec_dur)) => {
-                        let dur = if queued.duration_100ns > 0 {
-                            queued.duration_100ns
-                        } else {
-                            dec_dur
-                        };
-                        (out, queued.timestamp_100ns, dur)
-                    }
-                    Err(hr) => return hr,
-                }
-            }
-            BuiltinMftKind::Mp3Decoder => {
-                let in_fmt = guard.mp3_in.expect("checked above");
-                let out_fmt = guard.mp3_out.expect("checked above");
-                match decode_mp3_bytes_to_pcm(
+        if mft.kind == BuiltinMftKind::HevcDecoder {
+            if let Some(frame) = guard.hevc_pending.pop_front() {
+                frame
+            } else {
+                let Some(queued) = guard.queued.take() else {
+                    return MF_E_TRANSFORM_NEED_MORE_INPUT;
+                };
+                let in_fmt = guard.hevc_in.clone().expect("checked above");
+                let out_fmt = guard.hevc_out.expect("checked above");
+                match decode_hevc_mft_packet(
                     &queued.bytes,
-                    &mut guard.mp3_decoder,
-                    in_fmt,
-                    out_fmt,
-                ) {
-                    Ok((out, dec_dur)) => {
-                        let dur = if queued.duration_100ns > 0 {
-                            queued.duration_100ns
-                        } else {
-                            dec_dur
-                        };
-                        (out, queued.timestamp_100ns, dur)
-                    }
-                    Err(hr) => return hr,
-                }
-            }
-            BuiltinMftKind::VorbisDecoder => {
-                let in_fmt = guard.vorbis_in.clone().expect("checked above");
-                let out_fmt = guard.vorbis_out.expect("checked above");
-                match decode_vorbis_mft_packet(
-                    &queued.bytes,
-                    &mut guard.vorbis_state,
+                    &mut guard.hevc_decoder,
                     &in_fmt,
                     out_fmt,
+                    queued.timestamp_100ns,
+                    queued.duration_100ns,
                 ) {
-                    Ok((out, dec_dur)) => {
-                        let dur = if queued.duration_100ns > 0 {
-                            queued.duration_100ns
-                        } else {
-                            dec_dur
-                        };
-                        (out, queued.timestamp_100ns, dur)
+                    Ok(frames) => {
+                        for f in frames {
+                            guard.hevc_last_ts = f.1.saturating_add(f.2);
+                            guard.hevc_pending.push_back(f);
+                        }
                     }
                     Err(hr) => return hr,
+                }
+                match guard.hevc_pending.pop_front() {
+                    Some(frame) => frame,
+                    None => return MF_E_TRANSFORM_NEED_MORE_INPUT,
                 }
             }
-            BuiltinMftKind::OpusDecoder => {
-                let in_fmt = guard.opus_in.clone().expect("checked above");
-                let out_fmt = guard.opus_out.expect("checked above");
-                let dec = guard.opus_decoder.get_or_insert_with(|| {
-                    crate::mfplat_com::mfplat_opus::OpusDecoder::new(
-                        in_fmt.channels,
-                        in_fmt.pre_skip,
-                        0,
-                    )
-                });
-                match dec.decode_packet(&queued.bytes) {
-                    Ok(pcm) => {
-                        let ch = dec.channels as usize;
-                        let total_frames = pcm.len() / ch;
-                        let skip = guard.opus_pre_skip_rem.min(total_frames);
-                        guard.opus_pre_skip_rem -= skip;
-                        let sliced = &pcm[skip * ch..];
-                        let out_enc = match out_fmt.encoding {
-                            PcmSampleEncoding::F32 => {
-                                crate::mfplat_com::mfplat_opus::OpusOutputFormat::Float32
-                            }
-                            _ => crate::mfplat_com::mfplat_opus::OpusOutputFormat::Pcm16,
-                        };
-                        let bytes =
-                            crate::mfplat_com::mfplat_opus::encode_opus_pcm(sliced, out_enc);
-                        let out_frames = sliced.len() / ch;
-                        let dec_dur = ((out_frames as u128 * 10_000_000u128) / 48_000u128) as i64;
-                        let dur = if queued.duration_100ns > 0 {
-                            queued.duration_100ns
-                        } else {
-                            dec_dur
-                        };
-                        (bytes, queued.timestamp_100ns, dur)
+        } else {
+            let Some(queued) = guard.queued.take() else {
+                return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            };
+            match mft.kind {
+                BuiltinMftKind::PcmConverter => {
+                    let src_fmt = guard.pcm_in.expect("checked above");
+                    let dst_fmt = guard.pcm_out.expect("checked above");
+                    match convert_pcm_bytes(&queued.bytes, src_fmt, dst_fmt) {
+                        Ok(out) => {
+                            let out_frames = out.len() / dst_fmt.block_align().max(1);
+                            let computed_dur = if queued.duration_100ns > 0 {
+                                queued.duration_100ns
+                            } else {
+                                ((out_frames as u128 * 10_000_000u128)
+                                    / u128::from(dst_fmt.sample_rate))
+                                    as i64
+                            };
+                            (out, queued.timestamp_100ns, computed_dur)
+                        }
+                        Err(hr) => return hr,
                     }
-                    Err(hr) => return hr,
                 }
-            }
-            BuiltinMftKind::AacDecoder => {
-                let in_fmt = guard.aac_in.clone().expect("checked above");
-                let out_fmt = guard.aac_out.expect("checked above");
-                match decode_aac_mft_packet(&queued.bytes, &mut guard.aac_decoder, &in_fmt, out_fmt)
-                {
-                    Ok((out, dec_dur)) => {
-                        let dur = if queued.duration_100ns > 0 {
-                            queued.duration_100ns
-                        } else {
-                            dec_dur
-                        };
-                        (out, queued.timestamp_100ns, dur)
+                BuiltinMftKind::FlacDecoder => {
+                    let in_fmt = guard.flac_in.clone().expect("checked above");
+                    let out_fmt = guard.flac_out.expect("checked above");
+                    match decode_flac_bytes_to_pcm(&queued.bytes, &in_fmt, out_fmt) {
+                        Ok((out, dec_dur)) => {
+                            let dur = if queued.duration_100ns > 0 {
+                                queued.duration_100ns
+                            } else {
+                                dec_dur
+                            };
+                            (out, queued.timestamp_100ns, dur)
+                        }
+                        Err(hr) => return hr,
                     }
-                    Err(hr) => return hr,
                 }
-            }
-            BuiltinMftKind::H264Decoder => {
-                let in_fmt = guard.h264_in.clone().expect("checked above");
-                let out_fmt = guard.h264_out.expect("checked above");
-                match decode_h264_mft_packet(
-                    &queued.bytes,
-                    &mut guard.h264_decoder,
-                    &in_fmt,
-                    out_fmt,
-                ) {
-                    Ok((out, dec_dur)) => {
-                        let dur = if queued.duration_100ns > 0 {
-                            queued.duration_100ns
-                        } else {
-                            dec_dur
-                        };
-                        (out, queued.timestamp_100ns, dur)
+                BuiltinMftKind::Mp3Decoder => {
+                    let in_fmt = guard.mp3_in.expect("checked above");
+                    let out_fmt = guard.mp3_out.expect("checked above");
+                    match decode_mp3_bytes_to_pcm(
+                        &queued.bytes,
+                        &mut guard.mp3_decoder,
+                        in_fmt,
+                        out_fmt,
+                    ) {
+                        Ok((out, dec_dur)) => {
+                            let dur = if queued.duration_100ns > 0 {
+                                queued.duration_100ns
+                            } else {
+                                dec_dur
+                            };
+                            (out, queued.timestamp_100ns, dur)
+                        }
+                        Err(hr) => return hr,
                     }
-                    Err(hr) => return hr,
                 }
+                BuiltinMftKind::VorbisDecoder => {
+                    let in_fmt = guard.vorbis_in.clone().expect("checked above");
+                    let out_fmt = guard.vorbis_out.expect("checked above");
+                    match decode_vorbis_mft_packet(
+                        &queued.bytes,
+                        &mut guard.vorbis_state,
+                        &in_fmt,
+                        out_fmt,
+                    ) {
+                        Ok((out, dec_dur)) => {
+                            let dur = if queued.duration_100ns > 0 {
+                                queued.duration_100ns
+                            } else {
+                                dec_dur
+                            };
+                            (out, queued.timestamp_100ns, dur)
+                        }
+                        Err(hr) => return hr,
+                    }
+                }
+                BuiltinMftKind::OpusDecoder => {
+                    let in_fmt = guard.opus_in.clone().expect("checked above");
+                    let out_fmt = guard.opus_out.expect("checked above");
+                    let dec = guard.opus_decoder.get_or_insert_with(|| {
+                        crate::mfplat_com::mfplat_opus::OpusDecoder::new(
+                            in_fmt.channels,
+                            in_fmt.pre_skip,
+                            0,
+                        )
+                    });
+                    match dec.decode_packet(&queued.bytes) {
+                        Ok(pcm) => {
+                            let ch = dec.channels as usize;
+                            let total_frames = pcm.len() / ch;
+                            let skip = guard.opus_pre_skip_rem.min(total_frames);
+                            guard.opus_pre_skip_rem -= skip;
+                            let sliced = &pcm[skip * ch..];
+                            let out_enc = match out_fmt.encoding {
+                                PcmSampleEncoding::F32 => {
+                                    crate::mfplat_com::mfplat_opus::OpusOutputFormat::Float32
+                                }
+                                _ => crate::mfplat_com::mfplat_opus::OpusOutputFormat::Pcm16,
+                            };
+                            let bytes =
+                                crate::mfplat_com::mfplat_opus::encode_opus_pcm(sliced, out_enc);
+                            let out_frames = sliced.len() / ch;
+                            let dec_dur =
+                                ((out_frames as u128 * 10_000_000u128) / 48_000u128) as i64;
+                            let dur = if queued.duration_100ns > 0 {
+                                queued.duration_100ns
+                            } else {
+                                dec_dur
+                            };
+                            (bytes, queued.timestamp_100ns, dur)
+                        }
+                        Err(hr) => return hr,
+                    }
+                }
+                BuiltinMftKind::AacDecoder => {
+                    let in_fmt = guard.aac_in.clone().expect("checked above");
+                    let out_fmt = guard.aac_out.expect("checked above");
+                    match decode_aac_mft_packet(
+                        &queued.bytes,
+                        &mut guard.aac_decoder,
+                        &in_fmt,
+                        out_fmt,
+                    ) {
+                        Ok((out, dec_dur)) => {
+                            let dur = if queued.duration_100ns > 0 {
+                                queued.duration_100ns
+                            } else {
+                                dec_dur
+                            };
+                            (out, queued.timestamp_100ns, dur)
+                        }
+                        Err(hr) => return hr,
+                    }
+                }
+                BuiltinMftKind::H264Decoder => {
+                    let in_fmt = guard.h264_in.clone().expect("checked above");
+                    let out_fmt = guard.h264_out.expect("checked above");
+                    match decode_h264_mft_packet(
+                        &queued.bytes,
+                        &mut guard.h264_decoder,
+                        &in_fmt,
+                        out_fmt,
+                    ) {
+                        Ok((out, dec_dur)) => {
+                            let dur = if queued.duration_100ns > 0 {
+                                queued.duration_100ns
+                            } else {
+                                dec_dur
+                            };
+                            (out, queued.timestamp_100ns, dur)
+                        }
+                        Err(hr) => return hr,
+                    }
+                }
+                BuiltinMftKind::HevcDecoder => unreachable!("handled above"),
             }
         }
     };
@@ -4924,7 +5261,7 @@ mod tests {
             assert_eq!(rel_flac(act_flac), 0);
             mf_task_mem_free(flac_acts.cast());
 
-            // 3. Built-in H.264 decoder is discovered; unsupported codecs (HEVC / AV1) return empty list.
+            // 3. Built-in H.264 and HEVC decoders are discovered; unsupported codecs (AV1) return empty list.
             let h264_in = MftRegisterTypeInfo {
                 guid_major_type: MF_MEDIA_TYPE_VIDEO,
                 guid_subtype: MF_VIDEO_FORMAT_H264,
@@ -4960,6 +5297,37 @@ mod tests {
                 guid_major_type: MF_MEDIA_TYPE_VIDEO,
                 guid_subtype: MF_VIDEO_FORMAT_HEVC,
             };
+            let mut hevc_acts = ptr::null_mut();
+            let mut hevc_cnt = 0u32;
+            assert_eq!(
+                mft_enum_ex_with_platform(
+                    &plat,
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    &hevc_in,
+                    ptr::null(),
+                    &mut hevc_acts,
+                    &mut hevc_cnt,
+                ),
+                S_OK
+            );
+            assert_eq!(hevc_cnt, 1);
+            let act_hevc = *hevc_acts;
+            let get_guid_hevc: FnGetGuid = vslot(act_hevc, 10);
+            let mut hevc_clsid = ZERO_GUID;
+            assert_eq!(
+                get_guid_hevc(act_hevc, &MFT_TRANSFORM_CLSID_ATTRIBUTE, &mut hevc_clsid),
+                S_OK
+            );
+            assert_eq!(hevc_clsid, CLSID_AL_HEVC_DECODER_MFT);
+            let rel_hevc: FnRelease = vslot(act_hevc, 2);
+            assert_eq!(rel_hevc(act_hevc), 0);
+            mf_task_mem_free(hevc_acts.cast());
+
+            let av1_in = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_VIDEO,
+                guid_subtype: MF_VIDEO_FORMAT_AV01,
+            };
             let mut vid_acts = 1usize as *mut *mut MfComObject;
             let mut vid_cnt = 99u32;
             assert_eq!(
@@ -4967,7 +5335,7 @@ mod tests {
                     &plat,
                     MFT_CATEGORY_VIDEO_DECODER,
                     MFT_ENUM_FLAG_ALL,
-                    &hevc_in,
+                    &av1_in,
                     ptr::null(),
                     &mut vid_acts,
                     &mut vid_cnt,
@@ -4992,7 +5360,7 @@ mod tests {
                 ),
                 S_OK
             );
-            assert_eq!(n_clsids, 7);
+            assert_eq!(n_clsids, 8);
             let clsid_slice = std::slice::from_raw_parts(clsids, n_clsids as usize);
             assert!(clsid_slice.contains(&CLSID_AL_PCM_CONVERTER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_FLAC_DECODER_MFT));
@@ -5001,6 +5369,7 @@ mod tests {
             assert!(clsid_slice.contains(&CLSID_AL_OPUS_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_AAC_DECODER_MFT));
             assert!(clsid_slice.contains(&CLSID_AL_H264_DECODER_MFT));
+            assert!(clsid_slice.contains(&CLSID_AL_HEVC_DECODER_MFT));
             mf_task_mem_free(clsids.cast());
         }
         assert_eq!(plat.active_object_count(), 0);
@@ -6205,6 +6574,195 @@ mod tests {
                 rel(sr);
                 rel(bs);
             }
+        }
+        assert_eq!(plat.active_object_count(), 0);
+    }
+
+    #[test]
+    fn hevc_decoder_mft_annex_b_and_hvcc_drain_bit_exact() {
+        use crate::mfplat_h264::mfplat_hevc::{
+            extract_mp4_hevc_samples, extract_mp4_hvcc_configs,
+            tests::{MINI_64X64_PB, MINI_64X64_PB_HASHES, MP4_PB_160X128, MP4_PB_160X128_HASHES},
+        };
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+
+        let plat = MfPlatformState::new();
+        unsafe {
+            let rel = |obj: *mut MfComObject| {
+                let f: FnRelease = vslot(obj, 2);
+                f(obj);
+            };
+            let drain_outputs =
+                |mft: *mut MfComObject, proc_out: FnMftProcOut, out: &mut Vec<Vec<u8>>| loop {
+                    let mut obuf = MftOutputDataBuffer {
+                        dw_stream_id: 0,
+                        p_sample: ptr::null_mut(),
+                        dw_status: 0,
+                        p_events: ptr::null_mut(),
+                    };
+                    let mut status = 0u32;
+                    let hr = proc_out(mft, 0, 1, &mut obuf, &mut status);
+                    if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                        break;
+                    }
+                    assert_eq!(hr, S_OK, "ProcessOutput hr=0x{hr:08X}");
+                    assert!(!obuf.p_sample.is_null());
+                    out.push(read_sample_bytes(obuf.p_sample));
+                    rel(obuf.p_sample);
+                };
+
+            // 1. Annex B multi-frame I+P+B stream via MF_VIDEO_FORMAT_HEVC -> I420.
+            let hevc_in_info = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_VIDEO,
+                guid_subtype: MF_VIDEO_FORMAT_HEVC,
+            };
+            let mut acts = ptr::null_mut();
+            let mut cnt = 0u32;
+            assert_eq!(
+                mft_enum_ex_with_platform(
+                    &plat,
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    &hevc_in_info,
+                    ptr::null(),
+                    &mut acts,
+                    &mut cnt,
+                ),
+                S_OK
+            );
+            assert_eq!(cnt, 1);
+            let act = *acts;
+            let activate: FnActActivate = vslot(act, 33);
+            let mut mft_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(activate(act, &IID_IMF_TRANSFORM, &mut mft_raw), S_OK);
+            let mft: *mut MfComObject = mft_raw.cast();
+            rel(act);
+            mf_task_mem_free(acts.cast());
+
+            let set_in: FnMftSetType = vslot(mft, 15);
+            let avail_out: FnMftAvailType = vslot(mft, 14);
+            let set_out: FnMftSetType = vslot(mft, 16);
+            let proc_msg: FnMftProcMsg = vslot(mft, 23);
+            let proc_in: FnMftProcIn = vslot(mft, 24);
+            let proc_out: FnMftProcOut = vslot(mft, 25);
+
+            let mut in_mt = ptr::null_mut();
+            assert_eq!(plat.create_media_type(&mut in_mt), S_OK);
+            let sg: FnSetGuid = vslot(in_mt, 24);
+            let su64: FnSetU64 = vslot(in_mt, 22);
+            assert_eq!(sg(in_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+            assert_eq!(sg(in_mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_HEVC), S_OK);
+            assert_eq!(su64(in_mt, &MF_MT_FRAME_SIZE, (64u64 << 32) | 64u64), S_OK);
+            assert_eq!(set_in(mft, 0, in_mt, 0), S_OK);
+            rel(in_mt);
+
+            // Output type index 1 is I420.
+            let mut out_mt = ptr::null_mut();
+            assert_eq!(avail_out(mft, 0, 1, &mut out_mt), S_OK);
+            assert_eq!(set_out(mft, 0, out_mt, 0), S_OK);
+            rel(out_mt);
+
+            let smp = make_sample_with_bytes(&plat, MINI_64X64_PB, 0);
+            assert_eq!(proc_in(mft, 0, smp, 0), S_OK);
+            rel(smp);
+            let mut frames = Vec::new();
+            drain_outputs(mft, proc_out, &mut frames);
+            assert_eq!(proc_msg(mft, MFT_MESSAGE_COMMAND_DRAIN, 0), S_OK);
+            drain_outputs(mft, proc_out, &mut frames);
+            assert_eq!(frames.len(), MINI_64X64_PB_HASHES.len());
+            for (i, (raw, &exp_h)) in frames.iter().zip(MINI_64X64_PB_HASHES.iter()).enumerate() {
+                assert_eq!(raw.len(), 64 * 64 * 3 / 2);
+                assert_eq!(fnv1a64(raw), exp_h, "annex-b frame {i}");
+            }
+            assert_eq!(proc_msg(mft, MFT_MESSAGE_COMMAND_FLUSH, 0), S_OK);
+            rel(mft);
+
+            // 2. MP4 hvc1/hvcC sample-by-sample with DPB B-frame reordering + DRAIN.
+            let hvc1_in_info = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_VIDEO,
+                guid_subtype: MF_VIDEO_FORMAT_HVC1,
+            };
+            let mut acts2 = ptr::null_mut();
+            let mut cnt2 = 0u32;
+            assert_eq!(
+                mft_enum_ex_with_platform(
+                    &plat,
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    &hvc1_in_info,
+                    ptr::null(),
+                    &mut acts2,
+                    &mut cnt2,
+                ),
+                S_OK
+            );
+            assert_eq!(cnt2, 1);
+            let act2 = *acts2;
+            let activate2: FnActActivate = vslot(act2, 33);
+            let mut mft2_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(activate2(act2, &IID_IMF_TRANSFORM, &mut mft2_raw), S_OK);
+            let mft2: *mut MfComObject = mft2_raw.cast();
+            rel(act2);
+            mf_task_mem_free(acts2.cast());
+
+            let raw_hvcc = extract_mp4_hvcc_configs(MP4_PB_160X128);
+            let (_, samples) = extract_mp4_hevc_samples(MP4_PB_160X128).unwrap();
+            let set_in2: FnMftSetType = vslot(mft2, 15);
+            let avail_out2: FnMftAvailType = vslot(mft2, 14);
+            let set_out2: FnMftSetType = vslot(mft2, 16);
+            let proc_msg2: FnMftProcMsg = vslot(mft2, 23);
+            let proc_in2: FnMftProcIn = vslot(mft2, 24);
+            let proc_out2: FnMftProcOut = vslot(mft2, 25);
+
+            let mut in_mt2 = ptr::null_mut();
+            assert_eq!(plat.create_media_type(&mut in_mt2), S_OK);
+            let sg2: FnSetGuid = vslot(in_mt2, 24);
+            let sb2: FnSetBlob = vslot(in_mt2, 26);
+            assert_eq!(sg2(in_mt2, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+            assert_eq!(sg2(in_mt2, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_HVC1), S_OK);
+            assert_eq!(
+                sb2(
+                    in_mt2,
+                    &MF_MT_USER_DATA,
+                    raw_hvcc[0].as_ptr(),
+                    raw_hvcc[0].len() as u32
+                ),
+                S_OK
+            );
+            assert_eq!(set_in2(mft2, 0, in_mt2, 0), S_OK);
+            rel(in_mt2);
+
+            let mut out_mt2 = ptr::null_mut();
+            assert_eq!(avail_out2(mft2, 0, 1, &mut out_mt2), S_OK);
+            assert_eq!(set_out2(mft2, 0, out_mt2, 0), S_OK);
+            rel(out_mt2);
+
+            let mut mp4_frames = Vec::new();
+            for (si, s) in samples.iter().enumerate() {
+                let smp_s = make_sample_with_bytes(&plat, s, (si as i64) * 333_333);
+                assert_eq!(proc_in2(mft2, 0, smp_s, 0), S_OK);
+                rel(smp_s);
+                drain_outputs(mft2, proc_out2, &mut mp4_frames);
+            }
+            assert_eq!(proc_msg2(mft2, MFT_MESSAGE_COMMAND_DRAIN, 0), S_OK);
+            drain_outputs(mft2, proc_out2, &mut mp4_frames);
+            assert_eq!(mp4_frames.len(), MP4_PB_160X128_HASHES.len());
+            for (i, (raw, &exp_h)) in mp4_frames
+                .iter()
+                .zip(MP4_PB_160X128_HASHES.iter())
+                .enumerate()
+            {
+                assert_eq!(raw.len(), 160 * 128 * 3 / 2);
+                assert_eq!(fnv1a64(raw), exp_h, "mp4 hvc1 frame {i}");
+            }
+            rel(mft2);
         }
         assert_eq!(plat.active_object_count(), 0);
     }

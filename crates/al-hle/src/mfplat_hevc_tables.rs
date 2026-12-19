@@ -1,5 +1,5 @@
 //! Constant tables from the public ITU-T Rec. H.265 / ISO/IEC 23008-2
-//! specification (Main Profile, 4:2:0 8-bit Intra decoding).
+//! specification (Main Profile, 4:2:0 8-bit Intra and Inter P/B decoding).
 //!
 //! Written strictly from the published standard specification with zero
 //! external dependencies.
@@ -42,55 +42,6 @@ pub const TRANS_IDX_MPS: [u8; 64] = [
     33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
     49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63,
 ];
-
-// ITU-T H.265 CABAC `initValue` arrays for I-slices (`initType == 0`).
-pub const INIT_SAO_MERGE_FLAG_I: [u8; 1] = [153];
-pub const INIT_SAO_TYPE_IDX_I: [u8; 1] = [200];
-pub const INIT_SPLIT_CU_FLAG_I: [u8; 3] = [139, 141, 157];
-pub const INIT_CU_TRANSQUANT_BYPASS_FLAG_I: [u8; 1] = [154];
-pub const INIT_PART_MODE_I: [u8; 1] = [184];
-pub const INIT_PREV_INTRA_LUMA_PRED_FLAG_I: [u8; 1] = [184];
-pub const INIT_INTRA_CHROMA_PRED_MODE_I: [u8; 1] = [63];
-pub const INIT_CBF_LUMA_I: [u8; 2] = [111, 141];
-pub const INIT_CBF_CB_CR_I: [u8; 4] = [94, 138, 182, 154];
-pub const INIT_SPLIT_TRANSFORM_FLAG_I: [u8; 3] = [153, 138, 138];
-pub const INIT_CU_QP_DELTA_ABS_I: [u8; 2] = [154, 154];
-pub const INIT_TRANSFORM_SKIP_FLAG_I: [u8; 2] = [139, 139];
-
-#[rustfmt::skip]
-pub const INIT_LAST_SIG_COEFF_PREFIX_I: [u8; 18] = [
-    110, 110, 124, 125, 140, 153, 125, 127, 140,
-    109, 111, 143, 127, 111,  79, 108, 123,  63,
-];
-
-pub const INIT_CODED_SUB_BLOCK_FLAG_I: [u8; 4] = [91, 171, 134, 141];
-
-/// ITU-T H.265 `sig_coeff_flag` `initValue` for `initType == 0` (27 luma + 15 chroma).
-#[rustfmt::skip]
-pub const INIT_SIG_COEFF_FLAG_I: [u8; 42] = [
-    // Luma 4x4 (0..=8)
-    111, 111, 125, 110, 110,  94, 124, 108, 124,
-    // Luma 8x8 diag (9..=14)
-    107, 125, 141, 179, 153, 125,
-    // Luma 8x8 horiz/vert (15..=20)
-    107, 125, 141, 179, 153, 125,
-    // Luma 16x16 / 32x32 (21..=26)
-    107, 125, 141, 179, 153, 125,
-    // Chroma 4x4 (27..=35), 8x8 (36..=38), 16x16 (39..=41)
-    140, 139, 182, 182, 152, 136, 152, 136, 153,
-    136, 139, 111, 136, 139, 111,
-];
-
-/// ITU-T H.265 `coeff_abs_level_greater1_flag` `initValue` for `initType == 0` (16 luma + 8 chroma).
-#[rustfmt::skip]
-pub const INIT_COEFF_ABS_GREATER1_I: [u8; 24] = [
-    140,  92, 137, 138, 140, 152, 138, 139,
-    153,  74, 149,  92, 139, 107, 122, 152,
-    140, 179, 166, 182, 140, 227, 122, 197,
-];
-
-/// ITU-T H.265 `coeff_abs_level_greater2_flag` `initValue` for `initType == 0` (4 luma + 2 chroma).
-pub const INIT_COEFF_ABS_GREATER2_I: [u8; 6] = [138, 153, 136, 167, 152, 152];
 
 /// ITU-T H.265 Section 9.3.4.2.5: `ctxIdxMap` for 4x4 `sig_coeff_flag`.
 #[rustfmt::skip]
@@ -392,3 +343,147 @@ pub const SAO_EO_OFFSETS: [((i32, i32), (i32, i32)); 4] = [
 /// ITU-T H.265 Table 8-13: maps `edgeIdx` sum `sign(c - n0) + sign(c - n1) + 2` (`0..=4`) to `band/offsetIdx`.
 /// `0 -> category 1 (offset 0)`, `1 -> category 2 (offset 1)`, `2 -> 0`, `3 -> category 3 (offset 2)`, `4 -> category 4 (offset 3)`.
 pub const SAO_EDGE_IDX_TO_CAT: [u8; 5] = [1, 2, 0, 3, 4];
+
+// ITU-T H.265 CABAC `initValue` arrays indexed by `initType` (0 = I, 1 = P, 2 = B).
+// Tables 9-6 through 9-35.
+pub const INIT_SAO_MERGE_FLAG: [[u8; 1]; 3] = [[153], [153], [153]];
+pub const INIT_SAO_TYPE_IDX: [[u8; 1]; 3] = [[200], [185], [160]];
+pub const INIT_SPLIT_CU_FLAG: [[u8; 3]; 3] = [[139, 141, 157], [107, 139, 126], [107, 139, 126]];
+pub const INIT_CU_TRANSQUANT_BYPASS_FLAG: [[u8; 1]; 3] = [[154], [154], [154]];
+pub const INIT_CU_SKIP_FLAG: [[u8; 3]; 2] = [[197, 185, 201], [197, 185, 201]];
+pub const INIT_PRED_MODE_FLAG: [[u8; 1]; 2] = [[149], [134]];
+pub const INIT_PART_MODE: [[u8; 4]; 3] =
+    [[184, 0, 0, 0], [154, 139, 154, 154], [154, 139, 154, 154]];
+pub const INIT_PREV_INTRA_LUMA_PRED_FLAG: [[u8; 1]; 3] = [[184], [154], [183]];
+pub const INIT_INTRA_CHROMA_PRED_MODE: [[u8; 1]; 3] = [[63], [152], [152]];
+pub const INIT_RQT_ROOT_CBF: [[u8; 1]; 2] = [[79], [79]];
+pub const INIT_MERGE_FLAG: [[u8; 1]; 2] = [[110], [154]];
+pub const INIT_MERGE_IDX: [[u8; 1]; 2] = [[122], [137]];
+pub const INIT_INTER_PRED_IDC: [[u8; 5]; 2] = [[95, 79, 63, 31, 31], [95, 79, 63, 31, 31]];
+pub const INIT_REF_IDX: [[u8; 2]; 2] = [[153, 153], [153, 153]];
+pub const INIT_MVP_FLAG: [[u8; 1]; 2] = [[168], [168]];
+pub const INIT_SPLIT_TRANSFORM_FLAG: [[u8; 3]; 3] =
+    [[153, 138, 138], [224, 167, 122], [224, 167, 122]];
+pub const INIT_CBF_LUMA: [[u8; 2]; 3] = [[111, 141], [153, 111], [153, 111]];
+pub const INIT_CBF_CB_CR: [[u8; 4]; 3] = [
+    [94, 138, 182, 154],
+    [149, 107, 167, 154],
+    [149, 92, 167, 154],
+];
+pub const INIT_ABS_MVD_GREATER0: [[u8; 1]; 2] = [[140], [169]];
+pub const INIT_ABS_MVD_GREATER1: [[u8; 1]; 2] = [[198], [198]];
+pub const INIT_CU_QP_DELTA_ABS: [[u8; 2]; 3] = [[154, 154], [154, 154], [154, 154]];
+pub const INIT_TRANSFORM_SKIP_FLAG: [[u8; 2]; 3] = [[139, 139], [139, 139], [139, 139]];
+
+#[rustfmt::skip]
+pub const INIT_LAST_SIG_COEFF_PREFIX: [[u8; 18]; 3] = [
+    // initType == 0 (I)
+    [
+        110, 110, 124, 125, 140, 153, 125, 127, 140,
+        109, 111, 143, 127, 111,  79, 108, 123,  63,
+    ],
+    // initType == 1 (P)
+    [
+        125, 110,  94, 110,  95,  79, 125, 111, 110,
+         78, 110, 111, 111,  95,  94, 108, 123, 108,
+    ],
+    // initType == 2 (B)
+    [
+        125, 110, 124, 110,  95,  94, 125, 111, 111,
+         79, 125, 126, 111, 111,  79, 108, 123,  93,
+    ],
+];
+
+pub const INIT_CODED_SUB_BLOCK_FLAG: [[u8; 4]; 3] = [
+    [91, 171, 134, 141],
+    [121, 140, 61, 154],
+    [121, 140, 61, 154],
+];
+
+#[rustfmt::skip]
+pub const INIT_SIG_COEFF_FLAG: [[u8; 42]; 3] = [
+    // initType == 0 (I)
+    [
+        111, 111, 125, 110, 110,  94, 124, 108, 124,
+        107, 125, 141, 179, 153, 125,
+        107, 125, 141, 179, 153, 125,
+        107, 125, 141, 179, 153, 125,
+        140, 139, 182, 182, 152, 136, 152, 136, 153,
+        136, 139, 111, 136, 139, 111,
+    ],
+    // initType == 1 (P)
+    [
+        155, 154, 139, 153, 139, 123, 123,  63, 153,
+        166, 183, 140, 136, 153, 154,
+        166, 183, 140, 136, 153, 154,
+        166, 183, 140, 136, 153, 154,
+        170, 153, 123, 123, 107, 121, 107, 121, 167,
+        151, 183, 140, 151, 183, 140,
+    ],
+    // initType == 2 (B)
+    [
+        170, 154, 139, 153, 139, 123, 123,  63, 124,
+        166, 183, 140, 136, 153, 154,
+        166, 183, 140, 136, 153, 154,
+        166, 183, 140, 136, 153, 154,
+        170, 153, 138, 138, 122, 121, 122, 121, 167,
+        151, 183, 140, 151, 183, 140,
+    ],
+];
+
+#[rustfmt::skip]
+pub const INIT_COEFF_ABS_GREATER1: [[u8; 24]; 3] = [
+    // initType == 0 (I)
+    [
+        140,  92, 137, 138, 140, 152, 138, 139,
+        153,  74, 149,  92, 139, 107, 122, 152,
+        140, 179, 166, 182, 140, 227, 122, 197,
+    ],
+    // initType == 1 (P)
+    [
+        154, 196, 196, 167, 154, 152, 167, 182,
+        182, 134, 149, 136, 153, 121, 136, 137,
+        169, 194, 166, 167, 154, 167, 137, 182,
+    ],
+    // initType == 2 (B)
+    [
+        154, 196, 167, 167, 154, 152, 167, 182,
+        182, 134, 149, 136, 153, 121, 136, 122,
+        169, 208, 166, 167, 154, 152, 167, 182,
+    ],
+];
+
+pub const INIT_COEFF_ABS_GREATER2: [[u8; 6]; 3] = [
+    [138, 153, 136, 167, 152, 152],
+    [107, 167, 91, 122, 107, 167],
+    [107, 167, 91, 107, 107, 167],
+];
+
+/// ITU-T H.265 Table 8-6: luma quarter-pel 8-tap separable FIR filter coefficients.
+#[rustfmt::skip]
+pub const LUMA_INTERP_FILTER: [[i32; 8]; 4] = [
+    [ 0, 0,   0, 64,  0,   0, 0,  0],
+    [-1, 4, -10, 58, 17,  -5, 1,  0],
+    [-1, 4, -11, 40, 40, -11, 4, -1],
+    [ 0, 1,  -5, 17, 58, -10, 4, -1],
+];
+
+/// ITU-T H.265 Table 8-7: chroma eighth-pel 4-tap separable FIR filter coefficients.
+#[rustfmt::skip]
+pub const CHROMA_INTERP_FILTER: [[i32; 4]; 8] = [
+    [ 0, 64,  0,  0],
+    [-2, 58, 10, -2],
+    [-4, 54, 16, -2],
+    [-6, 46, 28, -4],
+    [-4, 36, 36, -4],
+    [-4, 28, 46, -6],
+    [-2, 16, 54, -4],
+    [-2, 10, 58, -2],
+];
+
+/// ITU-T H.265 Table 8-6 (merge): combined bi-predictive candidate `(l0CandIdx, l1CandIdx)` order.
+#[rustfmt::skip]
+pub const COMB_MERGE_IDX: [(usize, usize); 12] = [
+    (0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1),
+    (0, 3), (3, 0), (1, 3), (3, 1), (2, 3), (3, 2),
+];

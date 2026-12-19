@@ -1,15 +1,17 @@
 //! Pure-Rust ITU-T Rec. H.265 Section 9.3 CABAC binary arithmetic decoder
-//! and I-slice context initialization.
+//! and I/P/B-slice context initialization.
 //!
 //! Written strictly from the public ITU-T Rec. H.265 specification.
 
 use super::tables::{
-    CTX_IDX_MAP_4X4, INIT_CBF_CB_CR_I, INIT_CBF_LUMA_I, INIT_CODED_SUB_BLOCK_FLAG_I,
-    INIT_COEFF_ABS_GREATER1_I, INIT_COEFF_ABS_GREATER2_I, INIT_CU_QP_DELTA_ABS_I,
-    INIT_CU_TRANSQUANT_BYPASS_FLAG_I, INIT_INTRA_CHROMA_PRED_MODE_I, INIT_LAST_SIG_COEFF_PREFIX_I,
-    INIT_PART_MODE_I, INIT_PREV_INTRA_LUMA_PRED_FLAG_I, INIT_SAO_MERGE_FLAG_I, INIT_SAO_TYPE_IDX_I,
-    INIT_SIG_COEFF_FLAG_I, INIT_SPLIT_CU_FLAG_I, INIT_SPLIT_TRANSFORM_FLAG_I,
-    INIT_TRANSFORM_SKIP_FLAG_I, RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS,
+    CTX_IDX_MAP_4X4, INIT_ABS_MVD_GREATER0, INIT_ABS_MVD_GREATER1, INIT_CBF_CB_CR, INIT_CBF_LUMA,
+    INIT_CODED_SUB_BLOCK_FLAG, INIT_COEFF_ABS_GREATER1, INIT_COEFF_ABS_GREATER2,
+    INIT_CU_QP_DELTA_ABS, INIT_CU_SKIP_FLAG, INIT_CU_TRANSQUANT_BYPASS_FLAG, INIT_INTER_PRED_IDC,
+    INIT_INTRA_CHROMA_PRED_MODE, INIT_LAST_SIG_COEFF_PREFIX, INIT_MERGE_FLAG, INIT_MERGE_IDX,
+    INIT_MVP_FLAG, INIT_PART_MODE, INIT_PRED_MODE_FLAG, INIT_PREV_INTRA_LUMA_PRED_FLAG,
+    INIT_REF_IDX, INIT_RQT_ROOT_CBF, INIT_SAO_MERGE_FLAG, INIT_SAO_TYPE_IDX, INIT_SIG_COEFF_FLAG,
+    INIT_SPLIT_CU_FLAG, INIT_SPLIT_TRANSFORM_FLAG, INIT_TRANSFORM_SKIP_FLAG, RANGE_TAB_LPS,
+    TRANS_IDX_LPS, TRANS_IDX_MPS,
 };
 
 /// Single CABAC adaptive probability state (`pStateIdx` in `0..=63`, `valMps` in `0..=1`).
@@ -44,19 +46,29 @@ impl CabacState {
     }
 }
 
-/// All CABAC context models used for I-slice decoding (ITU-T H.265 Tables 9-6..9-35).
+/// All CABAC context models used for I/P/B-slice decoding (ITU-T H.265 Tables 9-6..9-35).
 #[derive(Debug, Clone)]
 pub struct CabacContexts {
     pub sao_merge_flag: [CabacState; 1],
     pub sao_type_idx: [CabacState; 1],
     pub split_cu_flag: [CabacState; 3],
     pub cu_transquant_bypass_flag: [CabacState; 1],
-    pub part_mode: [CabacState; 1],
+    pub cu_skip_flag: [CabacState; 3],
+    pub pred_mode_flag: [CabacState; 1],
+    pub part_mode: [CabacState; 4],
     pub prev_intra_luma_pred_flag: [CabacState; 1],
     pub intra_chroma_pred_mode: [CabacState; 1],
+    pub rqt_root_cbf: [CabacState; 1],
+    pub merge_flag: [CabacState; 1],
+    pub merge_idx: [CabacState; 1],
+    pub inter_pred_idc: [CabacState; 5],
+    pub ref_idx: [CabacState; 2],
+    pub mvp_flag: [CabacState; 1],
     pub cbf_luma: [CabacState; 2],
     pub cbf_cb_cr: [CabacState; 4],
     pub split_transform_flag: [CabacState; 3],
+    pub abs_mvd_greater0: [CabacState; 1],
+    pub abs_mvd_greater1: [CabacState; 1],
     pub cu_qp_delta_abs: [CabacState; 2],
     pub transform_skip_flag: [CabacState; 2],
     pub last_sig_coeff_x_prefix: [CabacState; 18],
@@ -68,8 +80,9 @@ pub struct CabacContexts {
 }
 
 impl CabacContexts {
-    /// Initializes all I-slice context variables (`initType == 0`) for `slice_qp_y`.
-    pub fn init_i_slice(slice_qp_y: i32) -> Self {
+    /// Initializes all context variables for `init_type` (`0 = I`, `1 = P`, `2 = B`)
+    /// and `slice_qp_y` (ITU-T H.265 Table 9-5 and Section 9.3.2.2).
+    pub fn init_slice(init_type: usize, slice_qp_y: i32) -> Self {
         fn init_arr<const N: usize>(vals: &[u8; N], qp: i32) -> [CabacState; N] {
             let mut out = [CabacState {
                 p_state_idx: 0,
@@ -80,25 +93,37 @@ impl CabacContexts {
             }
             out
         }
+        let it = init_type.min(2);
+        let inter_it = if it == 0 { 0 } else { it - 1 };
         Self {
-            sao_merge_flag: init_arr(&INIT_SAO_MERGE_FLAG_I, slice_qp_y),
-            sao_type_idx: init_arr(&INIT_SAO_TYPE_IDX_I, slice_qp_y),
-            split_cu_flag: init_arr(&INIT_SPLIT_CU_FLAG_I, slice_qp_y),
-            cu_transquant_bypass_flag: init_arr(&INIT_CU_TRANSQUANT_BYPASS_FLAG_I, slice_qp_y),
-            part_mode: init_arr(&INIT_PART_MODE_I, slice_qp_y),
-            prev_intra_luma_pred_flag: init_arr(&INIT_PREV_INTRA_LUMA_PRED_FLAG_I, slice_qp_y),
-            intra_chroma_pred_mode: init_arr(&INIT_INTRA_CHROMA_PRED_MODE_I, slice_qp_y),
-            cbf_luma: init_arr(&INIT_CBF_LUMA_I, slice_qp_y),
-            cbf_cb_cr: init_arr(&INIT_CBF_CB_CR_I, slice_qp_y),
-            split_transform_flag: init_arr(&INIT_SPLIT_TRANSFORM_FLAG_I, slice_qp_y),
-            cu_qp_delta_abs: init_arr(&INIT_CU_QP_DELTA_ABS_I, slice_qp_y),
-            transform_skip_flag: init_arr(&INIT_TRANSFORM_SKIP_FLAG_I, slice_qp_y),
-            last_sig_coeff_x_prefix: init_arr(&INIT_LAST_SIG_COEFF_PREFIX_I, slice_qp_y),
-            last_sig_coeff_y_prefix: init_arr(&INIT_LAST_SIG_COEFF_PREFIX_I, slice_qp_y),
-            coded_sub_block_flag: init_arr(&INIT_CODED_SUB_BLOCK_FLAG_I, slice_qp_y),
-            sig_coeff_flag: init_arr(&INIT_SIG_COEFF_FLAG_I, slice_qp_y),
-            coeff_abs_greater1: init_arr(&INIT_COEFF_ABS_GREATER1_I, slice_qp_y),
-            coeff_abs_greater2: init_arr(&INIT_COEFF_ABS_GREATER2_I, slice_qp_y),
+            sao_merge_flag: init_arr(&INIT_SAO_MERGE_FLAG[it], slice_qp_y),
+            sao_type_idx: init_arr(&INIT_SAO_TYPE_IDX[it], slice_qp_y),
+            split_cu_flag: init_arr(&INIT_SPLIT_CU_FLAG[it], slice_qp_y),
+            cu_transquant_bypass_flag: init_arr(&INIT_CU_TRANSQUANT_BYPASS_FLAG[it], slice_qp_y),
+            cu_skip_flag: init_arr(&INIT_CU_SKIP_FLAG[inter_it], slice_qp_y),
+            pred_mode_flag: init_arr(&INIT_PRED_MODE_FLAG[inter_it], slice_qp_y),
+            part_mode: init_arr(&INIT_PART_MODE[it], slice_qp_y),
+            prev_intra_luma_pred_flag: init_arr(&INIT_PREV_INTRA_LUMA_PRED_FLAG[it], slice_qp_y),
+            intra_chroma_pred_mode: init_arr(&INIT_INTRA_CHROMA_PRED_MODE[it], slice_qp_y),
+            rqt_root_cbf: init_arr(&INIT_RQT_ROOT_CBF[inter_it], slice_qp_y),
+            merge_flag: init_arr(&INIT_MERGE_FLAG[inter_it], slice_qp_y),
+            merge_idx: init_arr(&INIT_MERGE_IDX[inter_it], slice_qp_y),
+            inter_pred_idc: init_arr(&INIT_INTER_PRED_IDC[inter_it], slice_qp_y),
+            ref_idx: init_arr(&INIT_REF_IDX[inter_it], slice_qp_y),
+            mvp_flag: init_arr(&INIT_MVP_FLAG[inter_it], slice_qp_y),
+            cbf_luma: init_arr(&INIT_CBF_LUMA[it], slice_qp_y),
+            cbf_cb_cr: init_arr(&INIT_CBF_CB_CR[it], slice_qp_y),
+            split_transform_flag: init_arr(&INIT_SPLIT_TRANSFORM_FLAG[it], slice_qp_y),
+            abs_mvd_greater0: init_arr(&INIT_ABS_MVD_GREATER0[inter_it], slice_qp_y),
+            abs_mvd_greater1: init_arr(&INIT_ABS_MVD_GREATER1[inter_it], slice_qp_y),
+            cu_qp_delta_abs: init_arr(&INIT_CU_QP_DELTA_ABS[it], slice_qp_y),
+            transform_skip_flag: init_arr(&INIT_TRANSFORM_SKIP_FLAG[it], slice_qp_y),
+            last_sig_coeff_x_prefix: init_arr(&INIT_LAST_SIG_COEFF_PREFIX[it], slice_qp_y),
+            last_sig_coeff_y_prefix: init_arr(&INIT_LAST_SIG_COEFF_PREFIX[it], slice_qp_y),
+            coded_sub_block_flag: init_arr(&INIT_CODED_SUB_BLOCK_FLAG[it], slice_qp_y),
+            sig_coeff_flag: init_arr(&INIT_SIG_COEFF_FLAG[it], slice_qp_y),
+            coeff_abs_greater1: init_arr(&INIT_COEFF_ABS_GREATER1[it], slice_qp_y),
+            coeff_abs_greater2: init_arr(&INIT_COEFF_ABS_GREATER2[it], slice_qp_y),
         }
     }
 }
@@ -111,14 +136,16 @@ pub struct HevcCabacDecoder<'a> {
     ivl_curr_range: u32,
     ivl_offset: u32,
     pub ctx: CabacContexts,
-    /// Persistent `statCoeff[4]` for range extensions (unused in Main Profile 8-bit).
-    pub stat_coeff_unused: [u8; 4],
 }
 
 impl<'a> HevcCabacDecoder<'a> {
-    /// Initializes the arithmetic decoder at `(byte_pos, bit_pos)` (expected byte-aligned).
-    pub fn new(data: &'a [u8], byte_pos: usize, slice_qp_y: i32) -> Self {
-        Self::new_with_ctx(data, byte_pos, CabacContexts::init_i_slice(slice_qp_y))
+    /// Initializes the arithmetic decoder at byte-aligned `byte_pos` for `init_type` (`0 = I`, `1 = P`, `2 = B`).
+    pub fn new(data: &'a [u8], byte_pos: usize, init_type: usize, slice_qp_y: i32) -> Self {
+        Self::new_with_ctx(
+            data,
+            byte_pos,
+            CabacContexts::init_slice(init_type, slice_qp_y),
+        )
     }
 
     /// Initializes the arithmetic decoder at byte-aligned `byte_pos` with a saved context state
@@ -131,7 +158,6 @@ impl<'a> HevcCabacDecoder<'a> {
             ivl_curr_range: 510,
             ivl_offset: 0,
             ctx,
-            stat_coeff_unused: [0; 4],
         };
         let mut init_offset = 0u32;
         for _ in 0..9 {
@@ -398,6 +424,99 @@ impl<'a> HevcCabacDecoder<'a> {
             let suffix = self.decode_bypass_bins(count);
             ((2 + (prefix & 1)) << count) + suffix
         }
+    }
+
+    /// Decodes `merge_idx` using truncated unary (`cMax = max_num_merge_cand - 1`).
+    /// Bin 0 uses `merge_idx[0]`; subsequent bins are bypass (ITU-T H.265 Section 9.3.4.2).
+    pub fn decode_merge_idx(&mut self, max_num_merge_cand: usize) -> usize {
+        if max_num_merge_cand <= 1 {
+            return 0;
+        }
+        let c_max = max_num_merge_cand - 1;
+        if self.decode_bin(|c| &mut c.merge_idx[0]) == 0 {
+            return 0;
+        }
+        let mut idx = 1usize;
+        while idx < c_max {
+            if self.decode_bypass() == 0 {
+                break;
+            }
+            idx += 1;
+        }
+        idx
+    }
+
+    /// Decodes `ref_idx_l0` / `ref_idx_l1` using truncated unary (`cMax = num_ref_active - 1`).
+    /// Bins 0 and 1 use context models `ref_idx[0]` and `ref_idx[1]`; remaining bins are bypass.
+    pub fn decode_ref_idx(&mut self, num_ref_active: usize) -> usize {
+        if num_ref_active <= 1 {
+            return 0;
+        }
+        let c_max = num_ref_active - 1;
+        let mut idx = 0usize;
+        while idx < c_max {
+            let b = if idx == 0 {
+                self.decode_bin(|c| &mut c.ref_idx[0])
+            } else if idx == 1 {
+                self.decode_bin(|c| &mut c.ref_idx[1])
+            } else {
+                self.decode_bypass()
+            };
+            if b == 0 {
+                break;
+            }
+            idx += 1;
+        }
+        idx
+    }
+
+    /// Decodes `EG1` unsigned bypass integer (used for `abs_mvd_minus2`, Section 9.3.3.4).
+    fn decode_eg1(&mut self) -> i32 {
+        let mut k = 1u32;
+        let mut base = 0u32;
+        while k < 20 && self.decode_bypass() == 1 {
+            base += 1u32 << k;
+            k += 1;
+        }
+        let rem = self.decode_bypass_bins(k);
+        (base + rem) as i32
+    }
+
+    /// Decodes `mvd_coding` (ITU-T H.265 Section 7.3.8.7), returning `(mvd_x, mvd_y)`.
+    pub fn decode_mvd_coding(&mut self) -> (i32, i32) {
+        let g0_x = self.decode_bin(|c| &mut c.abs_mvd_greater0[0]) != 0;
+        let g0_y = self.decode_bin(|c| &mut c.abs_mvd_greater0[0]) != 0;
+        let g1_x = if g0_x {
+            self.decode_bin(|c| &mut c.abs_mvd_greater1[0]) != 0
+        } else {
+            false
+        };
+        let g1_y = if g0_y {
+            self.decode_bin(|c| &mut c.abs_mvd_greater1[0]) != 0
+        } else {
+            false
+        };
+        let mvd_x = if g0_x {
+            let abs_val = if g1_x { self.decode_eg1() + 2 } else { 1 };
+            if self.decode_bypass() != 0 {
+                -abs_val
+            } else {
+                abs_val
+            }
+        } else {
+            0
+        };
+        let mvd_y = if g0_y {
+            let abs_val = if g1_y { self.decode_eg1() + 2 } else { 1 };
+            if self.decode_bypass() != 0 {
+                -abs_val
+            } else {
+                abs_val
+            }
+        } else {
+            0
+        };
+        (mvd_x, mvd_y)
     }
 
     /// Decodes `coeff_abs_level_remaining` using truncated Rice + EG(k) (Section 9.3.3.11).
