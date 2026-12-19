@@ -284,6 +284,11 @@ pub const DWRITE_WORD_WRAPPING_CHARACTER: u32 = 4;
 
 pub const DWRITE_LINE_SPACING_METHOD_DEFAULT: u32 = 0;
 pub const DWRITE_LINE_SPACING_METHOD_UNIFORM: u32 = 1;
+pub const DWRITE_LINE_SPACING_METHOD_PROPORTIONAL: u32 = 2;
+
+pub const DWRITE_TRIMMING_GRANULARITY_NONE: u32 = 0;
+pub const DWRITE_TRIMMING_GRANULARITY_CHARACTER: u32 = 1;
+pub const DWRITE_TRIMMING_GRANULARITY_WORD: u32 = 2;
 
 pub const DWRITE_PIXEL_GEOMETRY_RGB: u32 = 1;
 pub const DWRITE_RENDERING_MODE_DEFAULT: u32 = 0;
@@ -2738,6 +2743,164 @@ fn system_font_collection(force_refresh: bool) -> Arc<FontCollectionData> {
 
 // ---- UTF-16 Text Layout Engine ----
 
+struct ComRefPtr(*mut c_void);
+
+unsafe impl Send for ComRefPtr {}
+unsafe impl Sync for ComRefPtr {}
+
+impl ComRefPtr {
+    unsafe fn from_raw_addref(ptr: *mut c_void) -> Option<Self> {
+        if !is_valid_guest_mut_ptr(ptr) {
+            return None;
+        }
+        let vtbl = unsafe { *ptr.cast::<*const *const c_void>() };
+        if !is_valid_guest_ptr(vtbl) {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        type AddRefFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AddRefFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        let add_ref: AddRefFn = unsafe { std::mem::transmute_copy(&*vtbl.add(1)) };
+        unsafe { add_ref(ptr) };
+        Some(Self(ptr))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for ComRefPtr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ComRefPtr").field(&self.0).finish()
+    }
+}
+
+impl PartialEq for ComRefPtr {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Clone for ComRefPtr {
+    fn clone(&self) -> Self {
+        unsafe { Self::from_raw_addref(self.0) }.expect("live COM pointer")
+    }
+}
+
+impl Drop for ComRefPtr {
+    fn drop(&mut self) {
+        if !is_valid_guest_mut_ptr(self.0) {
+            return;
+        }
+        let vtbl = unsafe { *self.0.cast::<*const *const c_void>() };
+        if !is_valid_guest_ptr(vtbl) {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        let release: ReleaseFn = unsafe { std::mem::transmute_copy(&*vtbl.add(2)) };
+        unsafe { release(self.0) };
+    }
+}
+
+unsafe fn query_inline_object_metrics(ptr: *mut c_void) -> Option<DwriteInlineObjectMetrics> {
+    if !is_valid_guest_mut_ptr(ptr) {
+        return None;
+    }
+    let vtbl = unsafe { *ptr.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(vtbl) {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    type GetMetricsFn =
+        unsafe extern "win64" fn(*mut c_void, *mut DwriteInlineObjectMetrics) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type GetMetricsFn =
+        unsafe extern "system" fn(*mut c_void, *mut DwriteInlineObjectMetrics) -> i32;
+    let get_metrics: GetMetricsFn = unsafe { std::mem::transmute_copy(&*vtbl.add(4)) };
+    let mut m = DwriteInlineObjectMetrics::default();
+    let hr = unsafe { get_metrics(ptr, &mut m) };
+    if hr < 0
+        || !m.width.is_finite()
+        || !m.height.is_finite()
+        || !m.baseline.is_finite()
+        || m.width < 0.0
+        || m.height < 0.0
+    {
+        return None;
+    }
+    Some(m)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn call_inline_object_draw(
+    ptr: *mut c_void,
+    ctx: *mut c_void,
+    renderer: *mut c_void,
+    origin_x: f32,
+    origin_y: f32,
+    is_sideways: i32,
+    is_rtl: i32,
+    effect: *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(ptr) {
+        return E_INVALIDARG;
+    }
+    let vtbl = unsafe { *ptr.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(vtbl) {
+        return E_INVALIDARG;
+    }
+    #[cfg(target_arch = "x86_64")]
+    type DrawFn = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        i32,
+        i32,
+        *mut c_void,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type DrawFn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        i32,
+        i32,
+        *mut c_void,
+    ) -> i32;
+    let draw: DrawFn = unsafe { std::mem::transmute_copy(&*vtbl.add(3)) };
+    unsafe {
+        draw(
+            ptr,
+            ctx,
+            renderer,
+            origin_x,
+            origin_y,
+            is_sideways,
+            is_rtl,
+            effect,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EllipsisSignInfo {
+    font: Arc<SfntFont>,
+    font_size: f32,
+    glyph_id: u16,
+    glyph_count: usize,
+    advance: f32,
+    fallback_char: Option<char>,
+}
+
 #[derive(Debug, Clone)]
 struct TextFormatState {
     font_family: String,
@@ -2754,6 +2917,8 @@ struct TextFormatState {
     flow_direction: u32,
     incremental_tab_stop: f32,
     trimming: DwriteTrimming,
+    trimming_sign: Option<ComRefPtr>,
+    trimming_sign_metrics: Option<DwriteInlineObjectMetrics>,
     line_spacing_method: u32,
     line_spacing: f32,
     baseline: f32,
@@ -2783,24 +2948,33 @@ struct TextRangeOverride {
     underline: Option<bool>,
     strikethrough: Option<bool>,
     locale_name: Option<String>,
+    inline_object: Option<ComRefPtr>,
+    inline_object_metrics: Option<DwriteInlineObjectMetrics>,
+    is_inline_clear: bool,
 }
 
 #[derive(Debug, Clone)]
 struct LayoutCluster {
     utf16_start: u32,
     utf16_len: u16,
+    codepoint: u32,
     glyph_id: u16,
     width: f32,
     is_whitespace: bool,
     is_newline: bool,
     can_wrap_after: bool,
     left: f32,
+    inline_object: Option<ComRefPtr>,
+    inline_metrics: Option<DwriteInlineObjectMetrics>,
 }
 
 #[derive(Debug, Clone)]
 struct LaidOutLine {
     cluster_start: usize,
     cluster_end: usize,
+    visible_cluster_end: usize,
+    trimmed_suffix_start: Option<usize>,
+    trimmed_suffix_x: f32,
     utf16_start: u32,
     utf16_len: u32,
     trailing_ws_utf16: u32,
@@ -2810,6 +2984,8 @@ struct LaidOutLine {
     top: f32,
     height: f32,
     baseline: f32,
+    is_trimmed: bool,
+    trimming_sign_x: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -2873,6 +3049,25 @@ impl TextLayoutState {
         )
     }
 
+    fn effective_inline_object_at(
+        &self,
+        pos: u32,
+    ) -> Option<(ComRefPtr, DwriteInlineObjectMetrics, u32)> {
+        let mut res: Option<(ComRefPtr, DwriteInlineObjectMetrics, u32)> = None;
+        for ov in &self.overrides {
+            if pos >= ov.start && pos < ov.end {
+                if ov.is_inline_clear {
+                    res = None;
+                } else if let (Some(ref obj), Some(metrics)) =
+                    (&ov.inline_object, ov.inline_object_metrics)
+                {
+                    res = Some((obj.clone(), metrics, ov.end));
+                }
+            }
+        }
+        res
+    }
+
     fn effective_decorations_at(&self, pos: u32) -> (bool, bool) {
         let mut underline = false;
         let mut strikethrough = false;
@@ -2925,22 +3120,46 @@ impl TextLayoutState {
         let default_asc = f32::from(base_font.metrics.ascent) * base_scale;
         let default_desc = f32::from(base_font.metrics.descent) * base_scale;
         let default_gap = f32::from(base_font.metrics.line_gap.max(0)) * base_scale;
-        let (line_height, line_baseline) =
-            if self.format.line_spacing_method == DWRITE_LINE_SPACING_METHOD_UNIFORM {
+        let natural_h = (default_asc + default_desc + default_gap).max(1.0);
+        let (base_line_height, base_line_baseline) = match self.format.line_spacing_method {
+            DWRITE_LINE_SPACING_METHOD_UNIFORM => {
                 (self.format.line_spacing.max(1.0), self.format.baseline)
-            } else {
-                (
-                    (default_asc + default_desc + default_gap).max(1.0),
-                    default_asc,
-                )
-            };
+            }
+            DWRITE_LINE_SPACING_METHOD_PROPORTIONAL => (
+                (natural_h * self.format.line_spacing).max(1.0),
+                default_asc * self.format.baseline,
+            ),
+            _ => (natural_h, default_asc),
+        };
 
-        // 1. Clusterize UTF-16 input into scalar codepoints & scaled advance widths.
+        // 1. Clusterize UTF-16 input into scalar codepoints, inline objects, & advance widths.
         let mut clusters = Vec::new();
         let mut i = 0usize;
         let units = &self.text_utf16;
+        let has_overrides = !self.overrides.is_empty();
         while i < units.len() {
             let start = i as u32;
+            if has_overrides {
+                if let Some((io_obj, io_metrics, ov_end)) = self.effective_inline_object_at(start) {
+                    let end = (ov_end as usize).min(units.len()).max(i + 1);
+                    let u_len = (end - i).min(u16::MAX as usize) as u16;
+                    i += usize::from(u_len);
+                    clusters.push(LayoutCluster {
+                        utf16_start: start,
+                        utf16_len: u_len,
+                        codepoint: 0xFFFC,
+                        glyph_id: 0,
+                        width: io_metrics.width.max(0.0),
+                        is_whitespace: false,
+                        is_newline: false,
+                        can_wrap_after: true,
+                        left: 0.0,
+                        inline_object: Some(io_obj),
+                        inline_metrics: Some(io_metrics),
+                    });
+                    continue;
+                }
+            }
             let u0 = units[i];
             let (cp, u_len) = if u0 == 0x000D && i + 1 < units.len() && units[i + 1] == 0x000A {
                 i += 2;
@@ -2966,7 +3185,7 @@ impl TextLayoutState {
 
             let (glyph_id, width) = if is_newline {
                 (0, 0.0)
-            } else if self.overrides.is_empty() {
+            } else if !has_overrides {
                 let gid = base_font.glyph_index(cp);
                 let (adv, _) = base_font.h_metric(gid);
                 (gid, f32::from(adv) * base_scale)
@@ -2980,12 +3199,15 @@ impl TextLayoutState {
             clusters.push(LayoutCluster {
                 utf16_start: start,
                 utf16_len: u_len,
+                codepoint: cp,
                 glyph_id,
                 width,
                 is_whitespace,
                 is_newline,
                 can_wrap_after: is_whitespace || is_newline,
                 left: 0.0,
+                inline_object: None,
+                inline_metrics: None,
             });
         }
 
@@ -3035,7 +3257,7 @@ impl TextLayoutState {
 
                     cur_w = next_w;
                     pos += 1;
-                    if clusters[pos - 1].is_whitespace {
+                    if clusters[pos - 1].can_wrap_after {
                         last_break = Some(pos);
                     }
                 }
@@ -3048,8 +3270,50 @@ impl TextLayoutState {
             }
         }
 
-        // 3. Compute line widths, alignment offsets, and `min_width`.
-        let total_height = (raw_lines.len() as f32) * line_height;
+        // 3. Compute per-line heights (accommodating inline objects under non-uniform spacing).
+        let is_uniform = self.format.line_spacing_method == DWRITE_LINE_SPACING_METHOD_UNIFORM;
+        let mut line_dims: Vec<(f32, f32)> = Vec::with_capacity(raw_lines.len());
+        let mut total_height = 0.0f32;
+        for &(c_start, c_end, _) in &raw_lines {
+            let (lh, lb) = if is_uniform {
+                (base_line_height, base_line_baseline)
+            } else {
+                let mut asc = base_line_baseline;
+                let mut desc = (base_line_height - base_line_baseline).max(0.0);
+                for c in &clusters[c_start..c_end] {
+                    if let Some(m) = c.inline_metrics {
+                        asc = asc.max(m.baseline.max(0.0));
+                        desc = desc.max((m.height - m.baseline).max(0.0));
+                    }
+                }
+                ((asc + desc).max(base_line_height), asc)
+            };
+            line_dims.push((lh, lb));
+            total_height += lh;
+        }
+
+        // Apply vertical trimming if granularity != NONE and max_height is finite.
+        let trim = self.format.trimming;
+        let trim_enabled = trim.granularity != DWRITE_TRIMMING_GRANULARITY_NONE;
+        let mut vertically_trimmed_last = false;
+        if trim_enabled && self.max_height.is_finite() && raw_lines.len() > 1 {
+            let mut acc_h = 0.0f32;
+            let mut keep_lines = raw_lines.len();
+            for (idx, &(lh, _)) in line_dims.iter().enumerate() {
+                if idx > 0 && acc_h + lh > self.max_height + 1e-4 {
+                    keep_lines = idx;
+                    vertically_trimmed_last = true;
+                    break;
+                }
+                acc_h += lh;
+            }
+            if keep_lines < raw_lines.len() {
+                raw_lines.truncate(keep_lines);
+                line_dims.truncate(keep_lines);
+                total_height = line_dims.iter().map(|d| d.0).sum();
+            }
+        }
+
         let top_offset = if self.max_height.is_finite() {
             match self.format.paragraph_alignment {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER => (self.max_height - total_height) * 0.5,
@@ -3060,13 +3324,24 @@ impl TextLayoutState {
             0.0
         };
 
+        let sign_w = self.format.trimming_sign_metrics.map_or(0.0, |m| {
+            if m.width.is_finite() {
+                m.width.max(0.0)
+            } else {
+                0.0
+            }
+        });
+
         let mut laid_lines = Vec::with_capacity(raw_lines.len());
         let mut max_trimmed_w = 0.0f32;
         let mut max_full_w = 0.0f32;
         let mut min_left = f32::INFINITY;
         let mut max_right = f32::NEG_INFINITY;
+        let mut cur_y = top_offset;
+        let last_line_idx = raw_lines.len().saturating_sub(1);
 
         for (line_idx, (c_start, c_end, nl_len)) in raw_lines.into_iter().enumerate() {
+            let (line_height, line_baseline) = line_dims[line_idx];
             let content_end = if nl_len > 0 && c_end > c_start {
                 c_end - 1
             } else {
@@ -3076,24 +3351,158 @@ impl TextLayoutState {
             while trimmed_end > c_start && clusters[trimmed_end - 1].is_whitespace {
                 trimmed_end -= 1;
             }
-            let full_width: f32 = clusters[c_start..content_end].iter().map(|c| c.width).sum();
-            let trimmed_width: f32 = clusters[c_start..trimmed_end].iter().map(|c| c.width).sum();
+            let raw_full_width: f32 = clusters[c_start..content_end].iter().map(|c| c.width).sum();
+            let raw_trimmed_width: f32 =
+                clusters[c_start..trimmed_end].iter().map(|c| c.width).sum();
+
+            // Determine horizontal trimming for this line.
+            let mut is_trimmed = vertically_trimmed_last && line_idx == last_line_idx;
+            let mut vis_end = content_end;
+            let mut suffix_start: Option<usize> = None;
+            let mut visible_trimmed_w = raw_trimmed_width;
+            let mut visible_full_w = raw_full_width;
+            let mut sign_rel_x = raw_trimmed_width;
+            let mut suffix_rel_x = 0.0f32;
+
+            if trim_enabled && max_w.is_finite() && raw_trimmed_width > max_w + 1e-4 {
+                is_trimmed = true;
+                let budget = (max_w - sign_w).max(0.0);
+
+                // Optional delimiter trimming (preserve tail starting at delimiter_count-th
+                // occurrence from the right).
+                let mut did_delim_trim = false;
+                if trim.delimiter != 0 && trim.delimiter_count > 0 {
+                    let mut seen = 0u32;
+                    let mut found_idx: Option<usize> = None;
+                    for k in (c_start..trimmed_end).rev() {
+                        if clusters[k].codepoint == trim.delimiter {
+                            seen += 1;
+                            if seen == trim.delimiter_count {
+                                found_idx = Some(k);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(s_start) = found_idx {
+                        let suf_w: f32 =
+                            clusters[s_start..trimmed_end].iter().map(|c| c.width).sum();
+                        if suf_w + sign_w <= max_w + 1e-4 {
+                            let prefix_budget = (max_w - sign_w - suf_w).max(0.0);
+                            let mut kept = c_start;
+                            let mut kw = 0.0f32;
+                            for (k, cluster) in
+                                clusters.iter().enumerate().take(s_start).skip(c_start)
+                            {
+                                let w = cluster.width;
+                                if kw + w <= prefix_budget + 1e-4 {
+                                    kw += w;
+                                    kept = k + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            vis_end = kept;
+                            suffix_start = Some(s_start);
+                            sign_rel_x = kw;
+                            suffix_rel_x = kw + sign_w;
+                            visible_trimmed_w = kw + sign_w + suf_w;
+                            visible_full_w = visible_trimmed_w;
+                            did_delim_trim = true;
+                        }
+                    }
+                }
+
+                if !did_delim_trim {
+                    let mut kept = c_start;
+                    let mut kw = 0.0f32;
+                    if trim.granularity == DWRITE_TRIMMING_GRANULARITY_WORD {
+                        let mut last_word_end = c_start;
+                        let mut last_word_w = 0.0f32;
+                        let mut run_w = 0.0f32;
+                        for k in c_start..trimmed_end {
+                            let w = clusters[k].width;
+                            if run_w + w > budget + 1e-4 {
+                                break;
+                            }
+                            run_w += w;
+                            if clusters[k].is_whitespace || clusters[k].can_wrap_after {
+                                // Trim trailing whitespace before the sign.
+                                let mut w_end = k + 1;
+                                while w_end > c_start && clusters[w_end - 1].is_whitespace {
+                                    w_end -= 1;
+                                }
+                                let ww: f32 =
+                                    clusters[c_start..w_end].iter().map(|c| c.width).sum();
+                                last_word_end = w_end;
+                                last_word_w = ww;
+                            } else if k + 1 == trimmed_end {
+                                last_word_end = k + 1;
+                                last_word_w = run_w;
+                            }
+                        }
+                        kept = last_word_end;
+                        kw = last_word_w;
+                    } else {
+                        for (k, cluster) in
+                            clusters.iter().enumerate().take(trimmed_end).skip(c_start)
+                        {
+                            let w = cluster.width;
+                            if kw + w <= budget + 1e-4 {
+                                kw += w;
+                                kept = k + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    vis_end = kept;
+                    sign_rel_x = kw;
+                    visible_trimmed_w = kw + sign_w;
+                    visible_full_w = visible_trimmed_w;
+                }
+            }
 
             let line_left = if self.max_width.is_finite() {
                 match self.format.text_alignment {
-                    DWRITE_TEXT_ALIGNMENT_CENTER => (self.max_width - trimmed_width) * 0.5,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING => self.max_width - trimmed_width,
+                    DWRITE_TEXT_ALIGNMENT_CENTER => (self.max_width - visible_trimmed_w) * 0.5,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING => self.max_width - visible_trimmed_w,
                     _ => 0.0,
                 }
             } else {
                 0.0
             };
-            let line_top = top_offset + (line_idx as f32) * line_height;
+            let line_top = cur_y;
+            cur_y += line_height;
 
+            // Position clusters (visible prefix, optional suffix, and remaining logical clusters).
             let mut pen_x = line_left;
-            for c in &mut clusters[c_start..c_end] {
-                c.left = pen_x;
-                pen_x += c.width;
+            if let Some(s_start) = suffix_start {
+                for c in &mut clusters[c_start..vis_end] {
+                    c.left = pen_x;
+                    pen_x += c.width;
+                }
+                let hidden_x = pen_x;
+                for c in &mut clusters[vis_end..s_start] {
+                    c.left = hidden_x;
+                }
+                let mut sp_x = line_left + suffix_rel_x;
+                for c in &mut clusters[s_start..c_end] {
+                    c.left = sp_x;
+                    sp_x += c.width;
+                }
+            } else {
+                for c in &mut clusters[c_start..vis_end] {
+                    c.left = pen_x;
+                    pen_x += c.width;
+                }
+                let hidden_x = if is_trimmed && vis_end < content_end {
+                    line_left + sign_rel_x + sign_w
+                } else {
+                    pen_x
+                };
+                for c in &mut clusters[vis_end..c_end] {
+                    c.left = hidden_x;
+                }
             }
 
             let utf16_start = if c_start < clusters.len() {
@@ -3110,23 +3519,28 @@ impl TextLayoutState {
                 .map(|c| u32::from(c.utf16_len))
                 .sum();
 
-            max_trimmed_w = max_trimmed_w.max(trimmed_width);
-            max_full_w = max_full_w.max(full_width);
+            max_trimmed_w = max_trimmed_w.max(visible_trimmed_w);
+            max_full_w = max_full_w.max(visible_full_w);
             min_left = min_left.min(line_left);
-            max_right = max_right.max(line_left + trimmed_width);
+            max_right = max_right.max(line_left + visible_trimmed_w);
 
             laid_lines.push(LaidOutLine {
                 cluster_start: c_start,
                 cluster_end: c_end,
+                visible_cluster_end: vis_end,
+                trimmed_suffix_start: suffix_start,
+                trimmed_suffix_x: line_left + suffix_rel_x,
                 utf16_start,
                 utf16_len,
                 trailing_ws_utf16,
                 newline_utf16: nl_len,
-                full_width,
+                full_width: visible_full_w,
                 left: line_left,
                 top: line_top,
                 height: line_height,
                 baseline: line_baseline,
+                is_trimmed,
+                trimming_sign_x: line_left + sign_rel_x,
             });
         }
 
@@ -3266,7 +3680,7 @@ enum DWritePayload {
     FontFace(Arc<SfntFont>),
     RenderingParams(Arc<RenderingParamsState>),
     Typography(Arc<Mutex<Vec<DwriteFontFeature>>>),
-    InlineObject(DwriteInlineObjectMetrics),
+    InlineObject(DwriteInlineObjectMetrics, Option<EllipsisSignInfo>),
     TextFormat(Arc<Mutex<TextFormatState>>),
     TextLayout(Arc<Mutex<TextLayoutState>>),
     GlyphRunAnalysis(Arc<glyph::GlyphBitmap>),
@@ -3297,7 +3711,7 @@ fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
         DWritePayload::FontFace(_) => font_face_vtable(),
         DWritePayload::RenderingParams(_) => rendering_params_vtable(),
         DWritePayload::Typography(_) => typography_vtable(),
-        DWritePayload::InlineObject(_) => inline_object_vtable(),
+        DWritePayload::InlineObject(..) => inline_object_vtable(),
         DWritePayload::TextFormat(_) => text_format_vtable(),
         DWritePayload::TextLayout(_) => text_layout_vtable(),
         DWritePayload::GlyphRunAnalysis(_) => glyph_run_analysis_vtable(),
@@ -3353,7 +3767,7 @@ fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
         DWritePayload::FontFace(_) => *iid == IID_IDWRITE_FONT_FACE,
         DWritePayload::RenderingParams(_) => *iid == IID_IDWRITE_RENDERING_PARAMS,
         DWritePayload::Typography(_) => *iid == IID_IDWRITE_TYPOGRAPHY,
-        DWritePayload::InlineObject(_) => *iid == IID_IDWRITE_INLINE_OBJECT,
+        DWritePayload::InlineObject(..) => *iid == IID_IDWRITE_INLINE_OBJECT,
         DWritePayload::TextFormat(_) => *iid == IID_IDWRITE_TEXT_FORMAT,
         DWritePayload::TextLayout(_) => {
             *iid == IID_IDWRITE_TEXT_FORMAT || *iid == IID_IDWRITE_TEXT_LAYOUT
@@ -3456,7 +3870,7 @@ unsafe fn dw_not_impl_impl(this: *mut c_void) -> i32 {
             DWritePayload::FontFace(_) => "FontFace",
             DWritePayload::RenderingParams(_) => "RenderingParams",
             DWritePayload::Typography(_) => "Typography",
-            DWritePayload::InlineObject(_) => "InlineObject",
+            DWritePayload::InlineObject(..) => "InlineObject",
             DWritePayload::TextFormat(_) => "TextFormat",
             DWritePayload::TextLayout(_) => "TextLayout",
             DWritePayload::GlyphRunAnalysis(_) => "GlyphRunAnalysis",
@@ -3822,6 +4236,8 @@ unsafe fn dw_factory_create_text_format_impl(
         flow_direction: 0,
         incremental_tab_stop: font_size * 4.0,
         trimming: DwriteTrimming::default(),
+        trimming_sign: None,
+        trimming_sign_metrics: None,
         line_spacing_method: DWRITE_LINE_SPACING_METHOD_DEFAULT,
         line_spacing: 0.0,
         baseline: 0.0,
@@ -3957,11 +4373,13 @@ unsafe fn dw_factory_create_ellipsis_impl(
     };
     let scale = size / f32::from(font.units_per_em);
     let gid = font.glyph_index(0x2026);
-    let width = if gid != 0 {
-        f32::from(font.h_metric(gid).0) * scale
+    let (width, use_gid, glyph_count, single_adv, fallback_char) = if gid != 0 {
+        let adv = f32::from(font.h_metric(gid).0) * scale;
+        (adv, gid, 1usize, adv, Some('\u{2026}'))
     } else {
         let dot = font.glyph_index(u32::from(b'.'));
-        f32::from(font.h_metric(dot).0) * scale * 3.0
+        let dot_adv = f32::from(font.h_metric(dot).0) * scale;
+        (dot_adv * 3.0, dot, 3usize, dot_adv, Some('.'))
     };
     let metrics = DwriteInlineObjectMetrics {
         width,
@@ -3969,7 +4387,15 @@ unsafe fn dw_factory_create_ellipsis_impl(
         baseline: f32::from(font.metrics.ascent) * scale,
         supports_sideways: 0,
     };
-    let obj = alloc_dwrite_com(DWritePayload::InlineObject(metrics));
+    let ellipsis = EllipsisSignInfo {
+        font,
+        font_size: size,
+        glyph_id: use_gid,
+        glyph_count,
+        advance: single_adv,
+        fallback_char,
+    };
+    let obj = alloc_dwrite_com(DWritePayload::InlineObject(metrics, Some(ellipsis)));
     unsafe { ptr::write_unaligned(pp_trimming_sign, obj.cast()) };
     S_OK
 }
@@ -5873,16 +6299,79 @@ dwrite_com_fn!(dw_typo_get_feature(this: *mut c_void, idx: u32, out: *mut Dwrite
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn dw_io_draw_impl(
-    _this: *mut c_void,
-    _ctx: *mut c_void,
-    _renderer: *mut c_void,
-    _x: f32,
-    _y: f32,
-    _sideways: i32,
+    this: *mut c_void,
+    ctx: *mut c_void,
+    renderer: *mut c_void,
+    x: f32,
+    y: f32,
+    sideways: i32,
     _rtl: i32,
-    _effect: *mut c_void,
+    effect: *mut c_void,
 ) -> i32 {
-    S_OK
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::InlineObject(metrics, Some(ref info)) = obj.payload else {
+        return S_OK;
+    };
+    if !is_valid_guest_mut_ptr(renderer) {
+        return E_INVALIDARG;
+    }
+    let r_vtbl = unsafe { *renderer.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(r_vtbl) {
+        return E_INVALIDARG;
+    }
+    #[cfg(target_arch = "x86_64")]
+    type FnDrawGlyphRun = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        u32,
+        *const DwriteGlyphRun,
+        *const DwriteGlyphRunDescription,
+        *mut c_void,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnDrawGlyphRun = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        u32,
+        *const DwriteGlyphRun,
+        *const DwriteGlyphRunDescription,
+        *mut c_void,
+    ) -> i32;
+    let draw_glyph_run: FnDrawGlyphRun = unsafe { std::mem::transmute_copy(&*r_vtbl.add(6)) };
+    let indices = vec![info.glyph_id; info.glyph_count];
+    let advances = vec![info.advance; info.glyph_count];
+    let offsets = vec![DwriteGlyphOffset::default(); info.glyph_count];
+    let face_obj = alloc_dwrite_com(DWritePayload::FontFace(Arc::clone(&info.font)));
+    let run = DwriteGlyphRun {
+        font_face: face_obj.cast(),
+        font_em_size: info.font_size,
+        glyph_count: indices.len() as u32,
+        glyph_indices: indices.as_ptr(),
+        glyph_advances: advances.as_ptr(),
+        glyph_offsets: offsets.as_ptr(),
+        is_sideways: sideways,
+        bidi_level: 0,
+    };
+    let hr = unsafe {
+        draw_glyph_run(
+            renderer,
+            ctx,
+            x,
+            y + metrics.baseline,
+            0,
+            &run,
+            ptr::null(),
+            effect,
+        )
+    };
+    unsafe { dw_release_impl(face_obj.cast()) };
+    hr
 }
 unsafe fn dw_io_get_metrics_impl(this: *mut c_void, out: *mut DwriteInlineObjectMetrics) -> i32 {
     if !is_valid_guest_mut_ptr(out) {
@@ -5891,7 +6380,7 @@ unsafe fn dw_io_get_metrics_impl(this: *mut c_void, out: *mut DwriteInlineObject
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
         return E_INVALIDARG;
     };
-    let DWritePayload::InlineObject(m) = obj.payload else {
+    let DWritePayload::InlineObject(m, _) = obj.payload else {
         return E_INVALIDARG;
     };
     unsafe { ptr::write_unaligned(out, m) };
@@ -5999,13 +6488,35 @@ unsafe fn dw_tf_set_tab_stop_impl(this: *mut c_void, val: f32) -> i32 {
 unsafe fn dw_tf_set_trimming_impl(
     this: *mut c_void,
     opts: *const DwriteTrimming,
-    _sign: *mut c_void,
+    sign: *mut c_void,
 ) -> i32 {
     if !is_valid_guest_ptr(opts) {
         return E_INVALIDARG;
     }
     let trim = unsafe { ptr::read_unaligned(opts) };
-    with_format_mut(this, |tf| tf.trimming = trim).map_or(E_INVALIDARG, |_| S_OK)
+    if trim.granularity > DWRITE_TRIMMING_GRANULARITY_WORD {
+        return E_INVALIDARG;
+    }
+    let (new_sign, new_metrics) = if sign.is_null() {
+        (None, None)
+    } else {
+        let Some(metrics) = (unsafe { query_inline_object_metrics(sign) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(s) = (unsafe { ComRefPtr::from_raw_addref(sign) }) else {
+            return E_INVALIDARG;
+        };
+        (Some(s), Some(metrics))
+    };
+    let mut old_sign: Option<ComRefPtr> = None;
+    let res = with_format_mut(this, |tf| {
+        tf.trimming = trim;
+        old_sign = std::mem::replace(&mut tf.trimming_sign, new_sign);
+        tf.trimming_sign_metrics = new_metrics;
+    });
+    // Drop previous trimming sign outside the mutex to prevent re-entrant deadlocks.
+    drop(old_sign);
+    res.map_or(E_INVALIDARG, |_| S_OK)
 }
 unsafe fn dw_tf_set_line_spacing_impl(
     this: *mut c_void,
@@ -6050,12 +6561,22 @@ unsafe fn dw_tf_get_trimming_impl(
     if !is_valid_guest_mut_ptr(opts) {
         return E_POINTER;
     }
-    let Some(trim) = with_format_ref(this, |tf| tf.trimming) else {
+    let Some((trim, sign_clone)) =
+        with_format_ref(this, |tf| (tf.trimming, tf.trimming_sign.clone()))
+    else {
         return E_INVALIDARG;
     };
     unsafe { ptr::write_unaligned(opts, trim) };
     if is_valid_guest_mut_ptr(sign) {
-        unsafe { ptr::write_unaligned(sign, ptr::null_mut()) };
+        let out_ptr = if let Some(s) = sign_clone {
+            let raw = s.as_ptr();
+            // Intentionally transfer the AddRef'd reference to the caller.
+            std::mem::forget(s);
+            raw
+        } else {
+            ptr::null_mut()
+        };
+        unsafe { ptr::write_unaligned(sign, out_ptr) };
     }
     S_OK
 }
@@ -6230,6 +6751,9 @@ unsafe fn dw_tl_set_font_collection_impl(
                 underline: None,
                 strikethrough: None,
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
@@ -6260,6 +6784,9 @@ unsafe fn dw_tl_set_family_name_impl(
                 underline: None,
                 strikethrough: None,
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
@@ -6283,6 +6810,9 @@ unsafe fn dw_tl_set_weight_impl(this: *mut c_void, w: u32, range: DwriteTextRang
                 underline: None,
                 strikethrough: None,
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
@@ -6305,6 +6835,9 @@ unsafe fn dw_tl_set_style_impl(this: *mut c_void, st: u32, range: DwriteTextRang
                 underline: None,
                 strikethrough: None,
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
@@ -6327,6 +6860,9 @@ unsafe fn dw_tl_set_stretch_impl(this: *mut c_void, sr: u32, range: DwriteTextRa
                 underline: None,
                 strikethrough: None,
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
@@ -6352,6 +6888,9 @@ unsafe fn dw_tl_set_size_impl(this: *mut c_void, sz: f32, range: DwriteTextRange
                 underline: None,
                 strikethrough: None,
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
@@ -6374,6 +6913,9 @@ unsafe fn dw_tl_set_underline_impl(this: *mut c_void, u: i32, range: DwriteTextR
                 underline: Some(u != 0),
                 strikethrough: None,
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
@@ -6396,6 +6938,49 @@ unsafe fn dw_tl_set_strikethrough_impl(this: *mut c_void, s: i32, range: DwriteT
                 underline: None,
                 strikethrough: Some(s != 0),
                 locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_inline_object_impl(
+    this: *mut c_void,
+    inline_obj: *mut c_void,
+    range: DwriteTextRange,
+) -> i32 {
+    let (obj_opt, metrics_opt, is_clear) = if inline_obj.is_null() {
+        (None, None, true)
+    } else {
+        let Some(metrics) = (unsafe { query_inline_object_metrics(inline_obj) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(r) = (unsafe { ComRefPtr::from_raw_addref(inline_obj) }) else {
+            return E_INVALIDARG;
+        };
+        (Some(r), Some(metrics), false)
+    };
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+                inline_object: obj_opt,
+                inline_object_metrics: metrics_opt,
+                is_inline_clear: is_clear,
             },
         );
     })
@@ -6432,10 +7017,44 @@ unsafe fn dw_tl_set_locale_impl(
                 underline: None,
                 strikethrough: None,
                 locale_name: Some(loc),
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
             },
         );
     })
     .map_or(E_INVALIDARG, |_| S_OK)
+}
+
+unsafe fn dw_tl_get_inline_object_impl(
+    this: *mut c_void,
+    pos: u32,
+    pp_obj: *mut *mut c_void,
+    text_range: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_obj) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_obj, ptr::null_mut()) };
+    let Some((found, range)) = with_layout(this, |tl| {
+        let cur = tl.effective_inline_object_at(pos);
+        let range = tl.contiguous_override_range(pos, |p| {
+            tl.effective_inline_object_at(p).map(|(o, _, _)| o.as_ptr())
+        });
+        let ret_obj = cur.map(|(o, _, _)| o);
+        (ret_obj, range)
+    }) else {
+        return E_INVALIDARG;
+    };
+    if let Some(s) = found {
+        let raw = s.as_ptr();
+        std::mem::forget(s);
+        unsafe { ptr::write_unaligned(pp_obj, raw) };
+    }
+    if is_valid_guest_mut_ptr(text_range) {
+        unsafe { ptr::write_unaligned(text_range, range) };
+    }
+    S_OK
 }
 
 unsafe fn dw_tl_get_max_width_impl(this: *mut c_void) -> f32 {
@@ -6807,7 +7426,25 @@ unsafe fn dw_tl_draw_impl(
 
     let draw_glyph_run: FnDrawGlyphRun = unsafe { std::mem::transmute_copy(&*r_vtbl.add(6)) };
 
-    let Some((font, font_size, locale, text_utf16, runs)) = with_layout(this, |tl| {
+    enum DrawItem {
+        GlyphRun {
+            bx: f32,
+            by: f32,
+            text_pos: u32,
+            str_len: u32,
+            indices: Vec<u16>,
+            advances: Vec<f32>,
+            offsets: Vec<DwriteGlyphOffset>,
+            cluster_map: Vec<u16>,
+        },
+        InlineObj {
+            obj: ComRefPtr,
+            x: f32,
+            y: f32,
+        },
+    }
+
+    let Some((font, font_size, locale, text_utf16, items)) = with_layout(this, |tl| {
         let font_size = tl.format.font_size;
         let locale: Vec<u16> = tl
             .format
@@ -6816,92 +7453,203 @@ unsafe fn dw_tl_draw_impl(
             .chain(std::iter::once(0))
             .collect();
         let text_utf16 = tl.text_utf16.clone();
+        let trim_sign = tl.format.trimming_sign.clone();
+        let trim_sign_baseline = tl.format.trimming_sign_metrics.map_or(0.0, |m| m.baseline);
         let computed = tl.ensure_computed().clone();
-        let mut runs = Vec::with_capacity(computed.lines.len());
-        for line in &computed.lines {
-            let mut indices = Vec::new();
-            let mut advances = Vec::new();
-            let mut offsets = Vec::new();
-            let mut cluster_map = Vec::new();
-            let mut str_len = 0u32;
-            for c in &computed.clusters[line.cluster_start..line.cluster_end] {
-                if c.is_newline {
-                    continue;
-                }
-                let g_idx = indices.len() as u16;
-                indices.push(c.glyph_id);
-                advances.push(c.width);
-                offsets.push(DwriteGlyphOffset::default());
-                for _ in 0..c.utf16_len {
-                    cluster_map.push(g_idx);
-                }
-                str_len += u32::from(c.utf16_len);
-            }
+        let mut items: Vec<DrawItem> = Vec::with_capacity(computed.lines.len());
+
+        let flush_run = |items: &mut Vec<DrawItem>,
+                         bx: f32,
+                         by: f32,
+                         start_pos: u32,
+                         str_len: u32,
+                         indices: &mut Vec<u16>,
+                         advances: &mut Vec<f32>,
+                         offsets: &mut Vec<DwriteGlyphOffset>,
+                         cluster_map: &mut Vec<u16>| {
             if !indices.is_empty() {
-                runs.push((
-                    origin_x + line.left,
-                    origin_y + line.top + line.baseline,
-                    line.utf16_start,
+                items.push(DrawItem::GlyphRun {
+                    bx,
+                    by,
+                    text_pos: start_pos,
                     str_len,
-                    indices,
-                    advances,
-                    offsets,
-                    cluster_map,
-                ));
+                    indices: std::mem::take(indices),
+                    advances: std::mem::take(advances),
+                    offsets: std::mem::take(offsets),
+                    cluster_map: std::mem::take(cluster_map),
+                });
+            }
+        };
+
+        for line in &computed.lines {
+            let base_y = origin_y + line.top + line.baseline;
+            let content_end = if line.newline_utf16 > 0 && line.cluster_end > line.cluster_start {
+                line.cluster_end - 1
+            } else {
+                line.cluster_end
+            };
+            let vis_end = line.visible_cluster_end.min(content_end);
+            let emit_clusters = |items: &mut Vec<DrawItem>, clusters_slice: &[LayoutCluster]| {
+                let mut indices = Vec::new();
+                let mut advances = Vec::new();
+                let mut offsets = Vec::new();
+                let mut cluster_map = Vec::new();
+                let mut str_len = 0u32;
+                let mut run_x = origin_x + line.left;
+                let mut run_start_pos = line.utf16_start;
+                for c in clusters_slice {
+                    if c.is_newline {
+                        continue;
+                    }
+                    if let Some(ref io_obj) = c.inline_object {
+                        flush_run(
+                            items,
+                            run_x,
+                            base_y,
+                            run_start_pos,
+                            str_len,
+                            &mut indices,
+                            &mut advances,
+                            &mut offsets,
+                            &mut cluster_map,
+                        );
+                        str_len = 0;
+                        let io_baseline = c.inline_metrics.map_or(0.0, |m| m.baseline);
+                        items.push(DrawItem::InlineObj {
+                            obj: io_obj.clone(),
+                            x: origin_x + c.left,
+                            y: base_y - io_baseline,
+                        });
+                        continue;
+                    }
+                    if indices.is_empty() {
+                        run_x = origin_x + c.left;
+                        run_start_pos = c.utf16_start;
+                    }
+                    let g_idx = indices.len() as u16;
+                    indices.push(c.glyph_id);
+                    advances.push(c.width);
+                    offsets.push(DwriteGlyphOffset::default());
+                    for _ in 0..c.utf16_len {
+                        cluster_map.push(g_idx);
+                    }
+                    str_len += u32::from(c.utf16_len);
+                }
+                flush_run(
+                    items,
+                    run_x,
+                    base_y,
+                    run_start_pos,
+                    str_len,
+                    &mut indices,
+                    &mut advances,
+                    &mut offsets,
+                    &mut cluster_map,
+                );
+            };
+
+            emit_clusters(&mut items, &computed.clusters[line.cluster_start..vis_end]);
+            if line.is_trimmed {
+                if let Some(ref sign) = trim_sign {
+                    items.push(DrawItem::InlineObj {
+                        obj: sign.clone(),
+                        x: origin_x + line.trimming_sign_x,
+                        y: base_y - trim_sign_baseline,
+                    });
+                }
+            }
+            if let Some(s_start) = line.trimmed_suffix_start {
+                if s_start < content_end {
+                    emit_clusters(&mut items, &computed.clusters[s_start..content_end]);
+                }
             }
         }
-        (computed.font, font_size, locale, text_utf16, runs)
+        (computed.font, font_size, locale, text_utf16, items)
     }) else {
         return E_INVALIDARG;
     };
 
-    if runs.is_empty() {
+    if items.is_empty() {
         return S_OK;
     }
 
-    let face_obj = alloc_dwrite_com(DWritePayload::FontFace(font));
+    let needs_face = items
+        .iter()
+        .any(|it| matches!(it, DrawItem::GlyphRun { .. }));
+    let face_obj = if needs_face {
+        alloc_dwrite_com(DWritePayload::FontFace(font))
+    } else {
+        ptr::null_mut()
+    };
     let mut final_hr = S_OK;
-    for (bx, by, text_pos, str_len, indices, advances, offsets, cluster_map) in &runs {
-        let run = DwriteGlyphRun {
-            font_face: face_obj.cast(),
-            font_em_size: font_size,
-            glyph_count: indices.len() as u32,
-            glyph_indices: indices.as_ptr(),
-            glyph_advances: advances.as_ptr(),
-            glyph_offsets: offsets.as_ptr(),
-            is_sideways: 0,
-            bidi_level: 0,
-        };
-        let str_ptr = if (*text_pos as usize) < text_utf16.len() {
-            unsafe { text_utf16.as_ptr().add(*text_pos as usize) }
-        } else {
-            text_utf16.as_ptr()
-        };
-        let desc = DwriteGlyphRunDescription {
-            locale_name: locale.as_ptr(),
-            string: str_ptr,
-            string_length: *str_len,
-            cluster_map: cluster_map.as_ptr(),
-            text_position: *text_pos,
-        };
-        let hr = unsafe {
-            draw_glyph_run(
-                renderer,
-                client_drawing_context,
-                *bx,
-                *by,
-                0,
-                &run,
-                &desc,
-                ptr::null_mut(),
-            )
+    for item in &items {
+        let hr = match item {
+            DrawItem::GlyphRun {
+                bx,
+                by,
+                text_pos,
+                str_len,
+                indices,
+                advances,
+                offsets,
+                cluster_map,
+            } => {
+                let run = DwriteGlyphRun {
+                    font_face: face_obj.cast(),
+                    font_em_size: font_size,
+                    glyph_count: indices.len() as u32,
+                    glyph_indices: indices.as_ptr(),
+                    glyph_advances: advances.as_ptr(),
+                    glyph_offsets: offsets.as_ptr(),
+                    is_sideways: 0,
+                    bidi_level: 0,
+                };
+                let str_ptr = if (*text_pos as usize) < text_utf16.len() {
+                    unsafe { text_utf16.as_ptr().add(*text_pos as usize) }
+                } else {
+                    text_utf16.as_ptr()
+                };
+                let desc = DwriteGlyphRunDescription {
+                    locale_name: locale.as_ptr(),
+                    string: str_ptr,
+                    string_length: *str_len,
+                    cluster_map: cluster_map.as_ptr(),
+                    text_position: *text_pos,
+                };
+                unsafe {
+                    draw_glyph_run(
+                        renderer,
+                        client_drawing_context,
+                        *bx,
+                        *by,
+                        0,
+                        &run,
+                        &desc,
+                        ptr::null_mut(),
+                    )
+                }
+            }
+            DrawItem::InlineObj { obj, x, y } => unsafe {
+                call_inline_object_draw(
+                    obj.as_ptr(),
+                    client_drawing_context,
+                    renderer,
+                    *x,
+                    *y,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                )
+            },
         };
         if hr < 0 {
             final_hr = hr;
             break;
         }
     }
-    unsafe { dw_release_impl(face_obj.cast()) };
+    if !face_obj.is_null() {
+        unsafe { dw_release_impl(face_obj.cast()) };
+    }
     final_hr
 }
 
@@ -6931,7 +7679,7 @@ unsafe fn dw_tl_get_line_metrics_impl(
                 newline_length: line.newline_utf16,
                 height: line.height,
                 baseline: line.baseline,
-                is_trimmed: 0,
+                is_trimmed: i32::from(line.is_trimmed),
             };
             unsafe { ptr::write_unaligned(line_metrics.add(idx), lm) };
         }
@@ -7064,23 +7812,33 @@ unsafe fn dw_tl_hit_test_point_impl(
                         height: line.height,
                         bidi_level: 0,
                         is_text: 1,
-                        is_trimmed: 0,
+                        is_trimmed: i32::from(line.is_trimmed),
                     },
                 );
             }
             return S_OK;
         }
 
-        let slice = &computed.clusters[line.cluster_start..non_nl_end];
-        let mut chosen = slice.len() - 1;
+        let vis_end = line.visible_cluster_end.min(non_nl_end);
+        let slice = if vis_end > line.cluster_start {
+            &computed.clusters[line.cluster_start..vis_end]
+        } else {
+            &computed.clusters[line.cluster_start..non_nl_end]
+        };
+        let mut chosen_idx = slice.len() - 1;
         for (i, c) in slice.iter().enumerate() {
             if point_x < c.left + c.width {
-                chosen = i;
+                chosen_idx = i;
                 break;
             }
         }
-        let c = &slice[chosen];
+        let c = &slice[chosen_idx];
         let trailing = point_x >= c.left + c.width * 0.5;
+        let is_trimmed_hit = line.is_trimmed
+            && (line.cluster_start + chosen_idx) >= line.visible_cluster_end
+            && line
+                .trimmed_suffix_start
+                .map_or(true, |s| (line.cluster_start + chosen_idx) < s);
         unsafe {
             ptr::write_unaligned(is_trailing_hit, i32::from(trailing));
             ptr::write_unaligned(
@@ -7093,8 +7851,8 @@ unsafe fn dw_tl_hit_test_point_impl(
                     width: c.width,
                     height: line.height,
                     bidi_level: 0,
-                    is_text: 1,
-                    is_trimmed: 0,
+                    is_text: i32::from(c.inline_object.is_none()),
+                    is_trimmed: i32::from(is_trimmed_hit || line.is_trimmed),
                 },
             );
         }
@@ -7145,9 +7903,16 @@ unsafe fn dw_tl_hit_test_text_pos_impl(
         }
 
         for line in &computed.lines {
-            for c in &computed.clusters[line.cluster_start..line.cluster_end] {
+            for (rel_i, c) in computed.clusters[line.cluster_start..line.cluster_end]
+                .iter()
+                .enumerate()
+            {
                 let c_end = c.utf16_start + u32::from(c.utf16_len);
                 if text_position >= c.utf16_start && text_position < c_end {
+                    let abs_i = line.cluster_start + rel_i;
+                    let is_trimmed_pos = line.is_trimmed
+                        && abs_i >= line.visible_cluster_end
+                        && line.trimmed_suffix_start.map_or(true, |s| abs_i < s);
                     let x = if is_trailing_hit != 0 {
                         c.left + c.width
                     } else {
@@ -7166,8 +7931,8 @@ unsafe fn dw_tl_hit_test_text_pos_impl(
                                 width: c.width,
                                 height: line.height,
                                 bidi_level: 0,
-                                is_text: 1,
-                                is_trimmed: 0,
+                                is_text: i32::from(c.inline_object.is_none()),
+                                is_trimmed: i32::from(is_trimmed_pos),
                             },
                         );
                     }
@@ -7283,6 +8048,7 @@ dwrite_com_fn!(dw_tl_set_stretch(this: *mut c_void, sr: u32, r: DwriteTextRange)
 dwrite_com_fn!(dw_tl_set_size(this: *mut c_void, sz: f32, r: DwriteTextRange) -> i32 => dw_tl_set_size_impl);
 dwrite_com_fn!(dw_tl_set_underline(this: *mut c_void, u: i32, r: DwriteTextRange) -> i32 => dw_tl_set_underline_impl);
 dwrite_com_fn!(dw_tl_set_strikethrough(this: *mut c_void, s: i32, r: DwriteTextRange) -> i32 => dw_tl_set_strikethrough_impl);
+dwrite_com_fn!(dw_tl_set_inline_object(this: *mut c_void, o: *mut c_void, r: DwriteTextRange) -> i32 => dw_tl_set_inline_object_impl);
 dwrite_com_fn!(dw_tl_set_noop_obj(this: *mut c_void, o: *mut c_void, r: DwriteTextRange) -> i32 => dw_tl_set_noop_obj_impl);
 dwrite_com_fn!(dw_tl_set_locale(this: *mut c_void, n: *const u16, r: DwriteTextRange) -> i32 => dw_tl_set_locale_impl);
 dwrite_com_fn!(dw_tl_get_max_width(this: *mut c_void) -> f32 => dw_tl_get_max_width_impl);
@@ -7296,6 +8062,7 @@ dwrite_com_fn!(dw_tl_get_stretch(this: *mut c_void, p: u32, o: *mut u32, r: *mut
 dwrite_com_fn!(dw_tl_get_size(this: *mut c_void, p: u32, o: *mut f32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_size_impl);
 dwrite_com_fn!(dw_tl_get_underline(this: *mut c_void, p: u32, o: *mut i32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_underline_impl);
 dwrite_com_fn!(dw_tl_get_strikethrough(this: *mut c_void, p: u32, o: *mut i32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_strikethrough_impl);
+dwrite_com_fn!(dw_tl_get_inline_object(this: *mut c_void, p: u32, pp: *mut *mut c_void, r: *mut DwriteTextRange) -> i32 => dw_tl_get_inline_object_impl);
 dwrite_com_fn!(dw_tl_get_null_obj(this: *mut c_void, p: u32, pp: *mut *mut c_void, r: *mut DwriteTextRange) -> i32 => dw_tl_get_null_obj_impl);
 dwrite_com_fn!(dw_tl_get_locale_len(this: *mut c_void, p: u32, l: *mut u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_locale_len_impl);
 dwrite_com_fn!(dw_tl_get_locale_name(this: *mut c_void, p: u32, b: *mut u16, s: u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_locale_name_impl);
@@ -7910,76 +8677,134 @@ fn extract_layout_from_state(
 ) -> ExtractedTextLayout {
     let has_overrides = !tl.overrides.is_empty();
     let default_size = tl.format.font_size;
+    let ellipsis_info = tl.format.trimming_sign.as_ref().and_then(|s| {
+        let obj = unsafe { valid_dwrite_obj(s.as_ptr()) }?;
+        if let DWritePayload::InlineObject(_, Some(ref info)) = obj.payload {
+            Some(info.clone())
+        } else {
+            None
+        }
+    });
     let computed = tl.ensure_computed().clone();
     let mut runs = Vec::new();
     let mut decorations = Vec::new();
 
     for line in &computed.lines {
         let base_y = origin_y + line.top + line.baseline;
-        let mut cur_x = origin_x + line.left;
-        let mut current: Option<ExtractedGlyphRun> = None;
+        let content_end = if line.newline_utf16 > 0 && line.cluster_end > line.cluster_start {
+            line.cluster_end - 1
+        } else {
+            line.cluster_end
+        };
+        let vis_end = line.visible_cluster_end.min(content_end);
+        let emit_slice = |runs: &mut Vec<ExtractedGlyphRun>,
+                          decorations: &mut Vec<ExtractedTextDecoration>,
+                          clusters_slice: &[LayoutCluster],
+                          start_x: f32| {
+            let mut cur_x = start_x;
+            let mut current: Option<ExtractedGlyphRun> = None;
 
-        for c in &computed.clusters[line.cluster_start..line.cluster_end] {
-            if c.is_newline {
-                continue;
+            for c in clusters_slice {
+                if c.is_newline {
+                    continue;
+                }
+                if c.inline_object.is_some() {
+                    if let Some(prev) = current.take() {
+                        runs.push(prev);
+                    }
+                    cur_x += c.width;
+                    continue;
+                }
+                let (font, em_size) = if has_overrides {
+                    tl.effective_style_at(c.utf16_start)
+                } else {
+                    (Arc::clone(&computed.font), default_size)
+                };
+                let (underline, strikethrough) = if has_overrides {
+                    tl.effective_decorations_at(c.utf16_start)
+                } else {
+                    (false, false)
+                };
+                if underline || strikethrough {
+                    let scale = em_size / f32::from(font.units_per_em);
+                    if underline {
+                        let uy = base_y - f32::from(font.metrics.underline_position) * scale;
+                        let ut = (f32::from(font.metrics.underline_thickness) * scale).max(1.0);
+                        push_or_extend_decoration(decorations, cur_x, uy, c.width, ut);
+                    }
+                    if strikethrough {
+                        let sy = base_y - f32::from(font.metrics.strikethrough_position) * scale;
+                        let st = (f32::from(font.metrics.strikethrough_thickness) * scale).max(1.0);
+                        push_or_extend_decoration(decorations, cur_x, sy, c.width, st);
+                    }
+                }
+                let ch = decode_utf16_cluster(
+                    &tl.text_utf16,
+                    c.utf16_start as usize,
+                    usize::from(c.utf16_len),
+                );
+                let same_run = current.as_ref().is_some_and(|r| {
+                    Arc::ptr_eq(&r.font, &font) && (r.font_em_size - em_size).abs() < 1e-4
+                });
+                if !same_run {
+                    if let Some(prev) = current.take() {
+                        runs.push(prev);
+                    }
+                    current = Some(ExtractedGlyphRun {
+                        font,
+                        font_em_size: em_size,
+                        baseline_x: cur_x,
+                        baseline_y: base_y,
+                        glyph_indices: Vec::new(),
+                        glyph_advances: Vec::new(),
+                        glyph_offsets: Vec::new(),
+                        fallback_chars: Vec::new(),
+                        is_sideways: false,
+                    });
+                }
+                if let Some(ref mut r) = current {
+                    r.glyph_indices.push(c.glyph_id);
+                    r.glyph_advances.push(c.width);
+                    r.glyph_offsets.push(DwriteGlyphOffset::default());
+                    r.fallback_chars.push(ch);
+                }
+                cur_x += c.width;
             }
-            let (font, em_size) = if has_overrides {
-                tl.effective_style_at(c.utf16_start)
-            } else {
-                (Arc::clone(&computed.font), default_size)
-            };
-            let (underline, strikethrough) = if has_overrides {
-                tl.effective_decorations_at(c.utf16_start)
-            } else {
-                (false, false)
-            };
-            if underline || strikethrough {
-                let scale = em_size / f32::from(font.units_per_em);
-                if underline {
-                    let uy = base_y - f32::from(font.metrics.underline_position) * scale;
-                    let ut = (f32::from(font.metrics.underline_thickness) * scale).max(1.0);
-                    push_or_extend_decoration(&mut decorations, cur_x, uy, c.width, ut);
-                }
-                if strikethrough {
-                    let sy = base_y - f32::from(font.metrics.strikethrough_position) * scale;
-                    let st = (f32::from(font.metrics.strikethrough_thickness) * scale).max(1.0);
-                    push_or_extend_decoration(&mut decorations, cur_x, sy, c.width, st);
-                }
+            if let Some(last) = current.take() {
+                runs.push(last);
             }
-            let ch = decode_utf16_cluster(
-                &tl.text_utf16,
-                c.utf16_start as usize,
-                usize::from(c.utf16_len),
-            );
-            let same_run = current.as_ref().is_some_and(|r| {
-                Arc::ptr_eq(&r.font, &font) && (r.font_em_size - em_size).abs() < 1e-4
-            });
-            if !same_run {
-                if let Some(prev) = current.take() {
-                    runs.push(prev);
-                }
-                current = Some(ExtractedGlyphRun {
-                    font,
-                    font_em_size: em_size,
-                    baseline_x: cur_x,
+        };
+
+        emit_slice(
+            &mut runs,
+            &mut decorations,
+            &computed.clusters[line.cluster_start..vis_end],
+            origin_x + line.left,
+        );
+        if line.is_trimmed {
+            if let Some(ref info) = ellipsis_info {
+                runs.push(ExtractedGlyphRun {
+                    font: Arc::clone(&info.font),
+                    font_em_size: info.font_size,
+                    baseline_x: origin_x + line.trimming_sign_x,
                     baseline_y: base_y,
-                    glyph_indices: Vec::new(),
-                    glyph_advances: Vec::new(),
-                    glyph_offsets: Vec::new(),
-                    fallback_chars: Vec::new(),
+                    glyph_indices: vec![info.glyph_id; info.glyph_count],
+                    glyph_advances: vec![info.advance; info.glyph_count],
+                    glyph_offsets: vec![DwriteGlyphOffset::default(); info.glyph_count],
+                    fallback_chars: vec![info.fallback_char; info.glyph_count],
                     is_sideways: false,
                 });
             }
-            if let Some(ref mut r) = current {
-                r.glyph_indices.push(c.glyph_id);
-                r.glyph_advances.push(c.width);
-                r.glyph_offsets.push(DwriteGlyphOffset::default());
-                r.fallback_chars.push(ch);
-            }
-            cur_x += c.width;
         }
-        if let Some(last) = current.take() {
-            runs.push(last);
+        if let Some(s_start) = line.trimmed_suffix_start {
+            if s_start < content_end {
+                emit_slice(
+                    &mut runs,
+                    &mut decorations,
+                    &computed.clusters[s_start..content_end],
+                    origin_x + line.trimmed_suffix_x,
+                );
+            }
         }
     }
 
@@ -8118,7 +8943,7 @@ fn text_layout_vtable() -> *const *const c_void {
         t[36] = dw_tl_set_underline as *const () as usize; // 36 SetUnderline
         t[37] = dw_tl_set_strikethrough as *const () as usize; // 37 SetStrikethrough
         t[38] = dw_tl_set_noop_obj as *const () as usize; // 38 SetDrawingEffect
-        t[39] = dw_tl_set_noop_obj as *const () as usize; // 39 SetInlineObject
+        t[39] = dw_tl_set_inline_object as *const () as usize; // 39 SetInlineObject
         t[40] = dw_tl_set_noop_obj as *const () as usize; // 40 SetTypography
         t[41] = dw_tl_set_locale as *const () as usize; // 41 SetLocaleName
         t[42] = dw_tl_get_max_width as *const () as usize; // 42 GetMaxWidth
@@ -8133,7 +8958,7 @@ fn text_layout_vtable() -> *const *const c_void {
         t[51] = dw_tl_get_underline as *const () as usize; // 51 GetUnderline
         t[52] = dw_tl_get_strikethrough as *const () as usize; // 52 GetStrikethrough
         t[53] = dw_tl_get_null_obj as *const () as usize; // 53 GetDrawingEffect
-        t[54] = dw_tl_get_null_obj as *const () as usize; // 54 GetInlineObject
+        t[54] = dw_tl_get_inline_object as *const () as usize; // 54 GetInlineObject
         t[55] = dw_tl_get_null_obj as *const () as usize; // 55 GetTypography
         t[56] = dw_tl_get_locale_len as *const () as usize; // 56 GetLocaleNameLength
         t[57] = dw_tl_get_locale_name as *const () as usize; // 57 GetLocaleName
@@ -11390,5 +12215,1015 @@ mod tests {
         };
         let comp = glyph::composite_glyph_bitmaps(&[bad_a, bad_b]);
         assert!(comp.width <= 4096 && comp.height <= 2048);
+    }
+
+    #[test]
+    fn trimming_character_word_delimiter_and_ellipsis_sign_draw() {
+        let base_live = global_tracker().count();
+        #[cfg(target_arch = "x86_64")]
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+        #[cfg(target_arch = "x86_64")]
+        type FnCreateTextFormat = unsafe extern "win64" fn(
+            *mut c_void,
+            *const u16,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            f32,
+            *const u16,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnCreateTextFormat = unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            f32,
+            *const u16,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnCreateTextLayout = unsafe extern "win64" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnCreateTextLayout = unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnCreateEllipsis =
+            unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnCreateEllipsis =
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnSetTrim =
+            unsafe extern "win64" fn(*mut c_void, *const DwriteTrimming, *mut c_void) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnSetTrim =
+            unsafe extern "system" fn(*mut c_void, *const DwriteTrimming, *mut c_void) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetTrim =
+            unsafe extern "win64" fn(*mut c_void, *mut DwriteTrimming, *mut *mut c_void) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetTrim =
+            unsafe extern "system" fn(*mut c_void, *mut DwriteTrimming, *mut *mut c_void) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnSetWrap = unsafe extern "win64" fn(*mut c_void, u32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnSetWrap = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetLineMetrics =
+            unsafe extern "win64" fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetLineMetrics =
+            unsafe extern "system" fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetMetrics = unsafe extern "win64" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetMetrics = unsafe extern "system" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnDraw =
+            unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnDraw =
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32;
+
+        // Recording mock IDWriteTextRenderer capturing DrawGlyphRun calls.
+        #[repr(C)]
+        struct MockRenderer {
+            lp_vtbl: *const *const c_void,
+            runs: Mutex<Vec<(f32, f32, u32)>>,
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn mock_qi(
+            _: *mut c_void,
+            _: *const Guid,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            if !out.is_null() {
+                unsafe { ptr::write_unaligned(out, ptr::null_mut()) };
+            }
+            E_NOINTERFACE
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn mock_qi(
+            _: *mut c_void,
+            _: *const Guid,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            if !out.is_null() {
+                unsafe { ptr::write_unaligned(out, ptr::null_mut()) };
+            }
+            E_NOINTERFACE
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn mock_ref(_: *mut c_void) -> u32 {
+            1
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn mock_ref(_: *mut c_void) -> u32 {
+            1
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn mock_draw_run(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            bx: f32,
+            by: f32,
+            _mm: u32,
+            run: *const DwriteGlyphRun,
+            _desc: *const DwriteGlyphRunDescription,
+            _ef: *mut c_void,
+        ) -> i32 {
+            let r = unsafe { &*this.cast::<MockRenderer>() };
+            let gc = unsafe { (*run).glyph_count };
+            r.runs.lock().unwrap().push((bx, by, gc));
+            S_OK
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn mock_draw_run(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            bx: f32,
+            by: f32,
+            _mm: u32,
+            run: *const DwriteGlyphRun,
+            _desc: *const DwriteGlyphRunDescription,
+            _ef: *mut c_void,
+        ) -> i32 {
+            let r = unsafe { &*this.cast::<MockRenderer>() };
+            let gc = unsafe { (*run).glyph_count };
+            r.runs.lock().unwrap().push((bx, by, gc));
+            S_OK
+        }
+        let r_vtbl: [usize; 10] = [
+            mock_qi as *const () as usize,
+            mock_ref as *const () as usize,
+            mock_ref as *const () as usize,
+            0,
+            0,
+            0,
+            mock_draw_run as *const () as usize,
+            0,
+            0,
+            0,
+        ];
+        let mut renderer = MockRenderer {
+            lp_vtbl: r_vtbl.as_ptr().cast(),
+            runs: Mutex::new(Vec::new()),
+        };
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut fac) },
+            S_OK
+        );
+        let create_tf: FnCreateTextFormat = unsafe { vslot(fac, 15) };
+        let create_tl: FnCreateTextLayout = unsafe { vslot(fac, 18) };
+        let create_ellipsis: FnCreateEllipsis = unsafe { vslot(fac, 20) };
+        let fam = wide_z("TestTrim");
+        let loc = wide_z("en-US");
+        let mut tf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tf(
+                    fac,
+                    fam.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    16.0,
+                    loc.as_ptr(),
+                    &mut tf,
+                )
+            },
+            S_OK
+        );
+        let mut ellipsis: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_ellipsis(fac, tf, &mut ellipsis) }, S_OK);
+        let set_wrap: FnSetWrap = unsafe { vslot(tf, 5) };
+        let set_trim: FnSetTrim = unsafe { vslot(tf, 9) };
+        let get_trim: FnGetTrim = unsafe { vslot(tf, 17) };
+        let release: FnRelease = unsafe { vslot(fac, 2) };
+
+        assert_eq!(unsafe { set_wrap(tf, DWRITE_WORD_WRAPPING_NO_WRAP) }, S_OK);
+        let char_trim = DwriteTrimming {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiter_count: 0,
+        };
+        assert_eq!(unsafe { set_trim(tf, &char_trim, ellipsis) }, S_OK);
+
+        // Invalid granularity is rejected cleanly.
+        let bad_trim = DwriteTrimming {
+            granularity: 99,
+            delimiter: 0,
+            delimiter_count: 0,
+        };
+        assert_eq!(
+            unsafe { set_trim(tf, &bad_trim, ptr::null_mut()) },
+            E_INVALIDARG
+        );
+
+        // Verify GetTrimming round-trip + AddRef ownership.
+        let mut got_trim = DwriteTrimming::default();
+        let mut got_sign: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { get_trim(tf, &mut got_trim, &mut got_sign) }, S_OK);
+        assert_eq!(got_trim, char_trim);
+        assert_eq!(got_sign, ellipsis);
+        unsafe { release(got_sign) };
+
+        // 1. Character trimming inherits from TextFormat into TextLayout.
+        let long_text = wide_z("AAAAAAAAAA");
+        let mut tl_char: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tl(
+                    fac,
+                    long_text.as_ptr(),
+                    long_text.len() as u32 - 1,
+                    tf,
+                    45.0,
+                    40.0,
+                    &mut tl_char,
+                )
+            },
+            S_OK
+        );
+        let get_lm: FnGetLineMetrics = unsafe { vslot(tl_char, 59) };
+        let get_tm: FnGetMetrics = unsafe { vslot(tl_char, 60) };
+        let draw_tl: FnDraw = unsafe { vslot(tl_char, 58) };
+        let mut lm = [DwriteLineMetrics::default(); 2];
+        let mut actual_lines = 0u32;
+        assert_eq!(
+            unsafe { get_lm(tl_char, lm.as_mut_ptr(), 2, &mut actual_lines) },
+            S_OK
+        );
+        assert_eq!(actual_lines, 1);
+        assert_eq!(lm[0].is_trimmed, 1);
+        let mut tm = DwriteTextMetrics::default();
+        assert_eq!(unsafe { get_tm(tl_char, &mut tm) }, S_OK);
+        assert!(
+            tm.width <= 45.1,
+            "trimmed width {} should fit max_width 45.0",
+            tm.width
+        );
+
+        // Draw emits both truncated text run AND ellipsis trimming sign run.
+        renderer.runs.lock().unwrap().clear();
+        assert_eq!(
+            unsafe {
+                draw_tl(
+                    tl_char,
+                    ptr::null_mut(),
+                    (&mut renderer as *mut MockRenderer).cast(),
+                    0.0,
+                    0.0,
+                )
+            },
+            S_OK
+        );
+        assert!(
+            renderer.runs.lock().unwrap().len() >= 2,
+            "expected text run plus ellipsis sign run"
+        );
+        let extracted = unsafe { extract_text_layout_runs(tl_char, 0.0, 0.0) }.unwrap();
+        assert!(
+            extracted.runs.len() >= 2,
+            "Direct2D extraction should include ellipsis sign run"
+        );
+
+        // 2. Word trimming on TextLayout directly.
+        let word_text = wide_z("AA BBB CCCC");
+        let mut tl_word: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tl(
+                    fac,
+                    word_text.as_ptr(),
+                    word_text.len() as u32 - 1,
+                    tf,
+                    52.0,
+                    40.0,
+                    &mut tl_word,
+                )
+            },
+            S_OK
+        );
+        let tl_set_trim: FnSetTrim = unsafe { vslot(tl_word, 9) };
+        let word_trim = DwriteTrimming {
+            granularity: DWRITE_TRIMMING_GRANULARITY_WORD,
+            delimiter: 0,
+            delimiter_count: 0,
+        };
+        assert_eq!(unsafe { tl_set_trim(tl_word, &word_trim, ellipsis) }, S_OK);
+        let mut w_lm = [DwriteLineMetrics::default(); 2];
+        assert_eq!(
+            unsafe { get_lm(tl_word, w_lm.as_mut_ptr(), 2, &mut actual_lines) },
+            S_OK
+        );
+        assert_eq!(w_lm[0].is_trimmed, 1);
+        let w_ext = unsafe { extract_text_layout_runs(tl_word, 0.0, 0.0) }.unwrap();
+        assert!(w_ext.runs.len() >= 2);
+        // Word-trimmed prefix must contain fewer glyphs than raw string before ellipsis.
+        let prefix_glyphs: usize = w_ext.runs[0].glyph_indices.len();
+        assert!(
+            prefix_glyphs < 11,
+            "word trimming must drop overflowing words, got {prefix_glyphs}"
+        );
+
+        // 3. Delimiter trimming (path-style preservation of suffix after '/').
+        let path_text = wide_z("AAAA/BBBB/C");
+        let mut tl_delim: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tl(
+                    fac,
+                    path_text.as_ptr(),
+                    path_text.len() as u32 - 1,
+                    tf,
+                    65.0,
+                    40.0,
+                    &mut tl_delim,
+                )
+            },
+            S_OK
+        );
+        let delim_trim = DwriteTrimming {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: u32::from(b'/'),
+            delimiter_count: 1,
+        };
+        assert_eq!(
+            unsafe { tl_set_trim(tl_delim, &delim_trim, ellipsis) },
+            S_OK
+        );
+        let mut d_lm = [DwriteLineMetrics::default(); 2];
+        assert_eq!(
+            unsafe { get_lm(tl_delim, d_lm.as_mut_ptr(), 2, &mut actual_lines) },
+            S_OK
+        );
+        assert_eq!(d_lm[0].is_trimmed, 1);
+        let d_ext = unsafe { extract_text_layout_runs(tl_delim, 0.0, 0.0) }.unwrap();
+        assert!(
+            d_ext.runs.len() >= 3,
+            "delimiter trimming should emit prefix, ellipsis, and suffix"
+        );
+
+        unsafe {
+            assert_eq!(release(tl_delim), 0);
+            assert_eq!(release(tl_word), 0);
+            assert_eq!(release(tl_char), 0);
+            assert_eq!(release(ellipsis), 1); // still held by tf
+            assert_eq!(release(tf), 0); // drops ellipsis ref too!
+            assert_eq!(release(fac), 0);
+        }
+        {
+            let live = global_tracker()
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for p in [tl_delim, tl_word, tl_char, ellipsis, tf, fac] {
+                assert!(
+                    !live.contains(&(p as usize)),
+                    "COM object {p:p} leaked in global tracker"
+                );
+            }
+        }
+        let _ = base_live;
+    }
+
+    #[test]
+    fn line_spacing_uniform_and_proportional_drive_metrics_and_hit_testing() {
+        let base_live = global_tracker().count();
+        #[cfg(target_arch = "x86_64")]
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+        #[cfg(target_arch = "x86_64")]
+        type FnCreateTextFormat = unsafe extern "win64" fn(
+            *mut c_void,
+            *const u16,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            f32,
+            *const u16,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnCreateTextFormat = unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            f32,
+            *const u16,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnCreateTextLayout = unsafe extern "win64" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnCreateTextLayout = unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnSetLineSpacing = unsafe extern "win64" fn(*mut c_void, u32, f32, f32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnSetLineSpacing = unsafe extern "system" fn(*mut c_void, u32, f32, f32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetLineSpacing =
+            unsafe extern "win64" fn(*mut c_void, *mut u32, *mut f32, *mut f32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetLineSpacing =
+            unsafe extern "system" fn(*mut c_void, *mut u32, *mut f32, *mut f32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetLineMetrics =
+            unsafe extern "win64" fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetLineMetrics =
+            unsafe extern "system" fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetMetrics = unsafe extern "win64" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetMetrics = unsafe extern "system" fn(*mut c_void, *mut DwriteTextMetrics) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnHitTestPoint = unsafe extern "win64" fn(
+            *mut c_void,
+            f32,
+            f32,
+            *mut i32,
+            *mut i32,
+            *mut DwriteHitTestMetrics,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnHitTestPoint = unsafe extern "system" fn(
+            *mut c_void,
+            f32,
+            f32,
+            *mut i32,
+            *mut i32,
+            *mut DwriteHitTestMetrics,
+        ) -> i32;
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut fac) },
+            S_OK
+        );
+        let create_tf: FnCreateTextFormat = unsafe { vslot(fac, 15) };
+        let create_tl: FnCreateTextLayout = unsafe { vslot(fac, 18) };
+        let release: FnRelease = unsafe { vslot(fac, 2) };
+        let fam = wide_z("TestSpace");
+        let loc = wide_z("en-US");
+        let mut tf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tf(
+                    fac,
+                    fam.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    16.0,
+                    loc.as_ptr(),
+                    &mut tf,
+                )
+            },
+            S_OK
+        );
+        let text = wide_z("Line1\nLine2\nLine3");
+        let mut tl: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tl(
+                    fac,
+                    text.as_ptr(),
+                    text.len() as u32 - 1,
+                    tf,
+                    400.0,
+                    400.0,
+                    &mut tl,
+                )
+            },
+            S_OK
+        );
+        let set_ls: FnSetLineSpacing = unsafe { vslot(tl, 10) };
+        let get_ls: FnGetLineSpacing = unsafe { vslot(tl, 18) };
+        let get_lm: FnGetLineMetrics = unsafe { vslot(tl, 59) };
+        let get_tm: FnGetMetrics = unsafe { vslot(tl, 60) };
+        let hit_pt: FnHitTestPoint = unsafe { vslot(tl, 64) };
+
+        // Default baseline line height.
+        let mut lm = [DwriteLineMetrics::default(); 3];
+        let mut actual = 0u32;
+        assert_eq!(unsafe { get_lm(tl, lm.as_mut_ptr(), 3, &mut actual) }, S_OK);
+        let default_h = lm[0].height;
+        let default_b = lm[0].baseline;
+
+        // Invalid NaN/method rejected cleanly.
+        assert_eq!(unsafe { set_ls(tl, 5, 30.0, 20.0) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe { set_ls(tl, DWRITE_LINE_SPACING_METHOD_UNIFORM, f32::NAN, 20.0) },
+            E_INVALIDARG
+        );
+
+        // Uniform line spacing: exact 32.0 height, 24.0 baseline.
+        assert_eq!(
+            unsafe { set_ls(tl, DWRITE_LINE_SPACING_METHOD_UNIFORM, 32.0, 24.0) },
+            S_OK
+        );
+        let (mut m, mut ls, mut bl) = (0u32, 0.0f32, 0.0f32);
+        assert_eq!(unsafe { get_ls(tl, &mut m, &mut ls, &mut bl) }, S_OK);
+        assert_eq!(
+            (m, ls, bl),
+            (DWRITE_LINE_SPACING_METHOD_UNIFORM, 32.0, 24.0)
+        );
+        assert_eq!(unsafe { get_lm(tl, lm.as_mut_ptr(), 3, &mut actual) }, S_OK);
+        assert!((lm[0].height - 32.0).abs() < 1e-3 && (lm[0].baseline - 24.0).abs() < 1e-3);
+        let mut tm = DwriteTextMetrics::default();
+        assert_eq!(unsafe { get_tm(tl, &mut tm) }, S_OK);
+        assert!(
+            (tm.height - 96.0).abs() < 1e-3,
+            "3 uniform lines of 32.0 = 96.0, got {}",
+            tm.height
+        );
+
+        // HitTestPoint at y=40.0 lands on line 1 (top=32.0, height=32.0).
+        let (mut trailing, mut inside) = (0i32, 0i32);
+        let mut hm = DwriteHitTestMetrics::default();
+        assert_eq!(
+            unsafe { hit_pt(tl, 2.0, 40.0, &mut trailing, &mut inside, &mut hm) },
+            S_OK
+        );
+        assert!((hm.top - 32.0).abs() < 1e-3 && hm.text_position >= 6);
+
+        // Proportional line spacing: 1.5x natural height, 1.25x natural baseline.
+        assert_eq!(
+            unsafe { set_ls(tl, DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, 1.5, 1.25) },
+            S_OK
+        );
+        assert_eq!(unsafe { get_lm(tl, lm.as_mut_ptr(), 3, &mut actual) }, S_OK);
+        assert!((lm[0].height - default_h * 1.5).abs() < 1e-2);
+        assert!((lm[0].baseline - default_b * 1.25).abs() < 1e-2);
+
+        unsafe {
+            assert_eq!(release(tl), 0);
+            assert_eq!(release(tf), 0);
+            assert_eq!(release(fac), 0);
+        }
+        {
+            let live = global_tracker()
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for p in [tl, tf, fac] {
+                assert!(
+                    !live.contains(&(p as usize)),
+                    "COM object {p:p} leaked in global tracker"
+                );
+            }
+        }
+        let _ = base_live;
+    }
+
+    #[test]
+    fn inline_object_metrics_wrapping_hit_testing_and_draw_callback() {
+        let base_live = global_tracker().count();
+
+        #[repr(C)]
+        struct MockInlineObj {
+            lp_vtbl: *const *const c_void,
+            refs: AtomicU32,
+            metrics: DwriteInlineObjectMetrics,
+            draws: Mutex<Vec<(f32, f32)>>,
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn io_qi(
+            _: *mut c_void,
+            _: *const Guid,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            if !out.is_null() {
+                unsafe { ptr::write_unaligned(out, ptr::null_mut()) };
+            }
+            E_NOINTERFACE
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn io_qi(
+            _: *mut c_void,
+            _: *const Guid,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            if !out.is_null() {
+                unsafe { ptr::write_unaligned(out, ptr::null_mut()) };
+            }
+            E_NOINTERFACE
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn io_add_ref(this: *mut c_void) -> u32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            o.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn io_add_ref(this: *mut c_void) -> u32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            o.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn io_release(this: *mut c_void) -> u32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            o.refs.fetch_sub(1, Ordering::Relaxed) - 1
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn io_release(this: *mut c_void) -> u32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            o.refs.fetch_sub(1, Ordering::Relaxed) - 1
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn io_draw(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            _renderer: *mut c_void,
+            ox: f32,
+            oy: f32,
+            _sw: i32,
+            _rtl: i32,
+            _ef: *mut c_void,
+        ) -> i32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            o.draws.lock().unwrap().push((ox, oy));
+            S_OK
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn io_draw(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            _renderer: *mut c_void,
+            ox: f32,
+            oy: f32,
+            _sw: i32,
+            _rtl: i32,
+            _ef: *mut c_void,
+        ) -> i32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            o.draws.lock().unwrap().push((ox, oy));
+            S_OK
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn io_get_metrics(
+            this: *mut c_void,
+            out: *mut DwriteInlineObjectMetrics,
+        ) -> i32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            unsafe { ptr::write_unaligned(out, o.metrics) };
+            S_OK
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn io_get_metrics(
+            this: *mut c_void,
+            out: *mut DwriteInlineObjectMetrics,
+        ) -> i32 {
+            let o = unsafe { &*this.cast::<MockInlineObj>() };
+            unsafe { ptr::write_unaligned(out, o.metrics) };
+            S_OK
+        }
+        let io_vtbl: [usize; 7] = [
+            io_qi as *const () as usize,
+            io_add_ref as *const () as usize,
+            io_release as *const () as usize,
+            io_draw as *const () as usize,
+            io_get_metrics as *const () as usize,
+            0,
+            0,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn noop_draw_run(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: f32,
+            _: f32,
+            _: u32,
+            _: *const DwriteGlyphRun,
+            _: *const DwriteGlyphRunDescription,
+            _: *mut c_void,
+        ) -> i32 {
+            S_OK
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn noop_draw_run(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: f32,
+            _: f32,
+            _: u32,
+            _: *const DwriteGlyphRun,
+            _: *const DwriteGlyphRunDescription,
+            _: *mut c_void,
+        ) -> i32 {
+            S_OK
+        }
+        let r_vtbl: [usize; 10] = [
+            io_qi as *const () as usize,
+            io_add_ref as *const () as usize,
+            io_release as *const () as usize,
+            0,
+            0,
+            0,
+            noop_draw_run as *const () as usize,
+            0,
+            0,
+            0,
+        ];
+        #[repr(C)]
+        struct NoopRenderer {
+            lp_vtbl: *const *const c_void,
+        }
+        let mut renderer = NoopRenderer {
+            lp_vtbl: r_vtbl.as_ptr().cast(),
+        };
+        let mut mock_io = MockInlineObj {
+            lp_vtbl: io_vtbl.as_ptr().cast(),
+            refs: AtomicU32::new(1),
+            metrics: DwriteInlineObjectMetrics {
+                width: 40.0,
+                height: 36.0,
+                baseline: 30.0,
+                supports_sideways: 0,
+            },
+            draws: Mutex::new(Vec::new()),
+        };
+
+        #[cfg(target_arch = "x86_64")]
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+        #[cfg(target_arch = "x86_64")]
+        type FnCreateTextFormat = unsafe extern "win64" fn(
+            *mut c_void,
+            *const u16,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            f32,
+            *const u16,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnCreateTextFormat = unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            f32,
+            *const u16,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnCreateTextLayout = unsafe extern "win64" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnCreateTextLayout = unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnSetInline =
+            unsafe extern "win64" fn(*mut c_void, *mut c_void, DwriteTextRange) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnSetInline =
+            unsafe extern "system" fn(*mut c_void, *mut c_void, DwriteTextRange) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetInline = unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *mut *mut c_void,
+            *mut DwriteTextRange,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetInline = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut *mut c_void,
+            *mut DwriteTextRange,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnGetLineMetrics =
+            unsafe extern "win64" fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnGetLineMetrics =
+            unsafe extern "system" fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnHitTestPos = unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            i32,
+            *mut f32,
+            *mut f32,
+            *mut DwriteHitTestMetrics,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnHitTestPos = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            i32,
+            *mut f32,
+            *mut f32,
+            *mut DwriteHitTestMetrics,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type FnDraw =
+            unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type FnDraw =
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32;
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut fac) },
+            S_OK
+        );
+        let create_tf: FnCreateTextFormat = unsafe { vslot(fac, 15) };
+        let create_tl: FnCreateTextLayout = unsafe { vslot(fac, 18) };
+        let release: FnRelease = unsafe { vslot(fac, 2) };
+        let fam = wide_z("TestIO");
+        let loc = wide_z("en-US");
+        let mut tf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tf(
+                    fac,
+                    fam.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    16.0,
+                    loc.as_ptr(),
+                    &mut tf,
+                )
+            },
+            S_OK
+        );
+        let text = wide_z("A*B");
+        let mut tl: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tl(
+                    fac,
+                    text.as_ptr(),
+                    text.len() as u32 - 1,
+                    tf,
+                    300.0,
+                    200.0,
+                    &mut tl,
+                )
+            },
+            S_OK
+        );
+        let set_inline: FnSetInline = unsafe { vslot(tl, 39) };
+        let get_inline: FnGetInline = unsafe { vslot(tl, 54) };
+        let get_lm: FnGetLineMetrics = unsafe { vslot(tl, 59) };
+        let hit_pos: FnHitTestPos = unsafe { vslot(tl, 65) };
+        let draw_tl: FnDraw = unsafe { vslot(tl, 58) };
+
+        let range = DwriteTextRange {
+            start_position: 1,
+            length: 1,
+        };
+        let io_ptr: *mut c_void = (&mut mock_io as *mut MockInlineObj).cast();
+        assert_eq!(unsafe { set_inline(tl, io_ptr, range) }, S_OK);
+        assert_eq!(mock_io.refs.load(Ordering::Relaxed), 2);
+
+        // GetInlineObject round-trip returns AddRef'd object & exact range.
+        let mut got_io: *mut c_void = ptr::null_mut();
+        let mut got_range = DwriteTextRange::default();
+        assert_eq!(
+            unsafe { get_inline(tl, 1, &mut got_io, &mut got_range) },
+            S_OK
+        );
+        assert_eq!(got_io, io_ptr);
+        assert_eq!(got_range, range);
+        assert_eq!(unsafe { io_release(got_io) }, 2);
+
+        // Tall inline object (height 36, baseline 30) expands line height under DEFAULT spacing.
+        let mut lm = [DwriteLineMetrics::default(); 2];
+        let mut actual = 0u32;
+        assert_eq!(unsafe { get_lm(tl, lm.as_mut_ptr(), 2, &mut actual) }, S_OK);
+        assert!(lm[0].height >= 36.0 && (lm[0].baseline - 30.0).abs() < 1e-3);
+
+        // Caret hit-testing reports is_text == 0 and exact inline object width 40.0.
+        let (mut px, mut py) = (0.0f32, 0.0f32);
+        let mut hm = DwriteHitTestMetrics::default();
+        assert_eq!(
+            unsafe { hit_pos(tl, 1, 0, &mut px, &mut py, &mut hm) },
+            S_OK
+        );
+        assert_eq!(hm.is_text, 0);
+        assert!((hm.width - 40.0).abs() < 1e-3);
+        assert!(px > 0.0);
+
+        // Draw invokes inline object's Draw callback with top-of-object Y (baseline - obj_baseline).
+        assert_eq!(
+            unsafe {
+                draw_tl(
+                    tl,
+                    ptr::null_mut(),
+                    (&mut renderer as *mut NoopRenderer).cast(),
+                    10.0,
+                    5.0,
+                )
+            },
+            S_OK
+        );
+        let draws = mock_io.draws.lock().unwrap().clone();
+        assert_eq!(draws.len(), 1);
+        assert!((draws[0].0 - (10.0 + px)).abs() < 1e-3);
+        assert!((draws[0].1 - (5.0 + lm[0].baseline - 30.0)).abs() < 1e-3);
+
+        // Clearing inline object restores is_text == 1 cleanly.
+        assert_eq!(unsafe { set_inline(tl, ptr::null_mut(), range) }, S_OK);
+        assert_eq!(
+            unsafe { hit_pos(tl, 1, 0, &mut px, &mut py, &mut hm) },
+            S_OK
+        );
+        assert_eq!(hm.is_text, 1);
+
+        unsafe {
+            assert_eq!(release(tl), 0);
+            assert_eq!(release(tf), 0);
+            assert_eq!(release(fac), 0);
+        }
+        assert_eq!(
+            mock_io.refs.load(Ordering::Relaxed),
+            1,
+            "mock inline object refs balanced"
+        );
+        {
+            let live = global_tracker()
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for p in [tl, tf, fac] {
+                assert!(
+                    !live.contains(&(p as usize)),
+                    "COM object {p:p} leaked in global tracker"
+                );
+            }
+        }
+        let _ = base_live;
     }
 }

@@ -37,6 +37,19 @@ const D2D1_MAX_GLYPHS_PER_RUN: usize = 4096;
 const D2D1_MAX_GEOMETRY_DEPTH: usize = 32;
 const D2D1_MAX_GEOMETRY_FIGURES: usize = 4096;
 const D2D1_MAX_PATH_POINTS: usize = 65_536;
+const D2D1_MAX_LAYER_DEPTH: usize = 32;
+const D2D1_MAX_LAYER_DIM: u32 = 4096;
+const D2D1_MAX_LAYER_BYTES: usize = 64 * 1024 * 1024;
+
+pub const D2D1_ANTIALIAS_MODE_PER_PRIMITIVE: u32 = 0;
+pub const D2D1_ANTIALIAS_MODE_ALIASED: u32 = 1;
+
+pub const D2D1_LAYER_OPTIONS_NONE: u32 = 0;
+pub const D2D1_LAYER_OPTIONS_INITIALIZE_FOR_CLEARTYPE: u32 = 1;
+
+pub const D2D1_OPACITY_MASK_CONTENT_GRAPHICS: u32 = 0;
+pub const D2D1_OPACITY_MASK_CONTENT_TEXT_NATURAL: u32 = 1;
+pub const D2D1_OPACITY_MASK_CONTENT_TEXT_GDI_COMPATIBLE: u32 = 2;
 
 // ---- HRESULT / DXGI / Direct2D Constants (`d2d1.h` / `d2derror.h`) ----
 
@@ -142,6 +155,13 @@ pub const IID_ID2D1_IMAGE: Guid = Guid::new(
     0x8da2,
     0x497c,
     [0xb3, 0x2c, 0xdf, 0xa3, 0x4e, 0x48, 0xed, 0xe6],
+);
+/// `IID_ID2D1Layer` (`2cd9069b-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_LAYER: Guid = Guid::new(
+    0x2cd9_069b,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
 );
 /// `IID_ID2D1Bitmap` (`a2296057-ea42-4099-983b-539fb6505426`).
 pub const IID_ID2D1_BITMAP: Guid = Guid::new(
@@ -719,8 +739,42 @@ fn u8_to_f32(v: u8) -> f32 {
 
 // ---- CPU Pixel Surface & Blending ----
 
+/// `D2D1_LAYER_PARAMETERS` (`d2d1.h`, 72 bytes on Win64).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct D2d1LayerParameters {
+    pub content_bounds: D2d1RectF,
+    pub geometric_mask: *mut c_void,
+    pub mask_antialias_mode: u32,
+    pub mask_transform: D2d1Matrix3x2F,
+    pub opacity: f32,
+    pub opacity_brush: *mut c_void,
+    pub layer_options: u32,
+}
+
+impl Default for D2d1LayerParameters {
+    fn default() -> Self {
+        Self {
+            content_bounds: D2d1RectF {
+                left: f32::NEG_INFINITY,
+                top: f32::NEG_INFINITY,
+                right: f32::INFINITY,
+                bottom: f32::INFINITY,
+            },
+            geometric_mask: ptr::null_mut(),
+            mask_antialias_mode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            mask_transform: D2d1Matrix3x2F::identity(),
+            opacity: 1.0,
+            opacity_brush: ptr::null_mut(),
+            layer_options: D2D1_LAYER_OPTIONS_NONE,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PixelSurface {
+    origin_x: u32,
+    origin_y: u32,
     width: u32,
     height: u32,
     format: D2d1PixelFormat,
@@ -737,8 +791,22 @@ impl PixelSurface {
         dpi_x: f32,
         dpi_y: f32,
     ) -> Option<Self> {
+        Self::new_at_origin(0, 0, width, height, format, dpi_x, dpi_y)
+    }
+
+    fn new_at_origin(
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        format: D2d1PixelFormat,
+        dpi_x: f32,
+        dpi_y: f32,
+    ) -> Option<Self> {
         let len = checked_surface_len(width, height)?;
         Some(Self {
+            origin_x,
+            origin_y,
             width,
             height,
             format,
@@ -753,7 +821,16 @@ impl PixelSurface {
     }
 
     fn read_pixel_premul(&self, x: u32, y: u32) -> [f32; 4] {
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let Some(lx) = x.checked_sub(self.origin_x) else {
+            return [0.0; 4];
+        };
+        let Some(ly) = y.checked_sub(self.origin_y) else {
+            return [0.0; 4];
+        };
+        if lx >= self.width || ly >= self.height {
+            return [0.0; 4];
+        }
+        let idx = ((ly as usize) * (self.width as usize) + (lx as usize)) * 4;
         let p = &self.pixels[idx..idx + 4];
         let (r, g, b, a) = if self.format.format == DXGI_FORMAT_R8G8B8A8_UNORM {
             (
@@ -778,7 +855,16 @@ impl PixelSurface {
     }
 
     fn write_pixel_premul(&mut self, x: u32, y: u32, pr: f32, pg: f32, pb: f32, a: f32) {
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let Some(lx) = x.checked_sub(self.origin_x) else {
+            return;
+        };
+        let Some(ly) = y.checked_sub(self.origin_y) else {
+            return;
+        };
+        if lx >= self.width || ly >= self.height {
+            return;
+        }
+        let idx = ((ly as usize) * (self.width as usize) + (lx as usize)) * 4;
         let a_clamped = a.clamp(0.0, 1.0);
         let (r, g, b, out_a) = match self.format.alpha_mode {
             D2D1_ALPHA_MODE_PREMULTIPLIED => (pr, pg, pb, a_clamped),
@@ -1582,6 +1668,91 @@ fn rasterize_fill_scanline(
     }
 }
 
+fn rasterize_mask_coverage(
+    edges: &[ScanEdge],
+    fill_mode: u32,
+    bounds: (u32, u32, u32, u32),
+    antialiased: bool,
+) -> Vec<f32> {
+    let (cx0, cy0, cx1, cy1) = bounds;
+    let w = cx1.saturating_sub(cx0) as usize;
+    let h = cy1.saturating_sub(cy0) as usize;
+    let total = w.saturating_mul(h);
+    if edges.is_empty() || total == 0 {
+        return vec![0.0; total];
+    }
+    let mut out = vec![0.0f32; total];
+    let base_x = cx0 as f32;
+    let samples: u32 = if antialiased { 4 } else { 1 };
+    let inv_samples = 1.0 / ((samples * samples) as f32);
+    let mut row_cov = vec![0u16; w];
+    let mut crossings: Vec<(f32, i32)> = Vec::with_capacity(edges.len());
+    let use_winding = fill_mode == D2D1_FILL_MODE_WINDING;
+
+    for row_idx in 0..h {
+        let y = cy0 + row_idx as u32;
+        row_cov.fill(0);
+        for sr in 0..samples {
+            let sy = y as f32 + (sr as f32 + 0.5) / (samples as f32);
+            crossings.clear();
+            for e in edges {
+                if sy >= e.y_lo && sy < e.y_hi {
+                    let t = (sy - e.y0) * e.inv_dy;
+                    let ix = e.x0 + (e.x1 - e.x0) * t;
+                    crossings.push((ix, e.dir));
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut acc = 0i32;
+            let mut inside = false;
+            let mut span_start = 0.0f32;
+            for &(cx, dir) in &crossings {
+                let prev_inside = inside;
+                if use_winding {
+                    acc += dir;
+                    inside = acc != 0;
+                } else {
+                    acc ^= 1;
+                    inside = acc != 0;
+                }
+                if !prev_inside && inside {
+                    span_start = cx;
+                } else if prev_inside && !inside {
+                    let span_end = cx;
+                    if span_start.is_finite() && span_end.is_finite() && span_end > span_start {
+                        let sf = samples as f32;
+                        let max_sc = (w as isize) * (samples as isize) - 1;
+                        let max_scf = max_sc as f32;
+                        let lo = ((span_start - base_x) * sf - 0.5)
+                            .ceil()
+                            .clamp(0.0, max_scf) as isize;
+                        let hi =
+                            ((span_end - base_x) * sf - 0.5).floor().clamp(0.0, max_scf) as isize;
+                        for sc in lo..=hi {
+                            let sx = base_x + (sc as f32 + 0.5) / sf;
+                            if sx >= span_start && sx < span_end {
+                                let px = (sc as usize) / (samples as usize);
+                                row_cov[px] = row_cov[px].saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let row_off = row_idx * w;
+        for (px, &c) in row_cov.iter().enumerate() {
+            if c > 0 {
+                out[row_off + px] = ((c as f32) * inv_samples).clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
+
 fn ellipse_sdf(pt: D2d1Point2F, e: &D2d1Ellipse) -> f32 {
     let rx = e.radius_x.abs();
     let ry = e.radius_y.abs();
@@ -2057,6 +2228,24 @@ enum RenderTargetKind {
 }
 
 #[derive(Debug)]
+struct LayerObjectState {
+    size: D2d1SizeF,
+}
+
+#[derive(Debug)]
+struct LayerFrame {
+    bounds: (u32, u32, u32, u32),
+    surface: Option<Arc<Mutex<PixelSurface>>>,
+    opacity: f32,
+    geometric_mask: Option<Arc<GeometryData>>,
+    mask_to_device: D2d1Matrix3x2F,
+    mask_antialiased: bool,
+    opacity_brush: Option<BrushSnapshot>,
+    inv_world_to_device: D2d1Matrix3x2F,
+    saved_clip_len: usize,
+}
+
+#[derive(Debug)]
 struct RenderTargetState {
     kind: RenderTargetKind,
     hwnd: *mut c_void,
@@ -2069,12 +2258,22 @@ struct RenderTargetState {
     tag1: u64,
     tag2: u64,
     clip_stack: Vec<(u32, u32, u32, u32)>,
+    layer_stack: Vec<LayerFrame>,
+    layer_overflow_depth: usize,
     in_draw: bool,
 }
 
 unsafe impl Send for RenderTargetState {}
 
 impl RenderTargetState {
+    fn active_surface(&self) -> Option<Arc<Mutex<PixelSurface>>> {
+        if let Some(layer) = self.layer_stack.last() {
+            layer.surface.as_ref().map(Arc::clone)
+        } else {
+            Some(Arc::clone(&self.surface))
+        }
+    }
+
     fn surface_size(&self) -> (u32, u32, f32, f32) {
         let s = self
             .surface
@@ -2099,12 +2298,62 @@ impl RenderTargetState {
     }
 
     fn active_clip(&self) -> (u32, u32, u32, u32) {
-        let (w, h, _, _) = self.surface_size();
-        if let Some(&c) = self.clip_stack.last() {
-            (c.0.min(w), c.1.min(h), c.2.min(w), c.3.min(h))
+        let base = if let Some(layer) = self.layer_stack.last() {
+            layer.bounds
         } else {
+            let (w, h, _, _) = self.surface_size();
             (0, 0, w, h)
+        };
+        if let Some(&c) = self.clip_stack.last() {
+            let x0 = c.0.max(base.0).min(base.2);
+            let y0 = c.1.max(base.1).min(base.3);
+            let x1 = c.2.max(x0).min(base.2);
+            let y1 = c.3.max(y0).min(base.3);
+            (x0, y0, x1, y1)
+        } else {
+            base
         }
+    }
+
+    fn transformed_layer_bounds(&self, rect: &D2d1RectF) -> (u32, u32, u32, u32) {
+        let parent = self.active_clip();
+        if rect.left.is_nan()
+            || rect.top.is_nan()
+            || rect.right.is_nan()
+            || rect.bottom.is_nan()
+            || rect.left >= rect.right
+            || rect.top >= rect.bottom
+        {
+            return (parent.0, parent.1, parent.0, parent.1);
+        }
+        // Handle Direct2D InfiniteRect (-f32::MAX..f32::MAX or -inf..inf) cleanly.
+        let is_infinite = (!rect.left.is_finite() && rect.left < 0.0)
+            || (!rect.top.is_finite() && rect.top < 0.0)
+            || (!rect.right.is_finite() && rect.right > 0.0)
+            || (!rect.bottom.is_finite() && rect.bottom > 0.0)
+            || (rect.left <= -1e20
+                && rect.right >= 1e20
+                && rect.top <= -1e20
+                && rect.bottom >= 1e20);
+        if is_infinite {
+            return parent;
+        }
+        if !rect.left.is_finite()
+            || !rect.top.is_finite()
+            || !rect.right.is_finite()
+            || !rect.bottom.is_finite()
+        {
+            return (parent.0, parent.1, parent.0, parent.1);
+        }
+        let b = self.transformed_clip_bounds(rect);
+        let w = b.2.saturating_sub(b.0);
+        let h = b.3.saturating_sub(b.1);
+        if w > D2D1_MAX_LAYER_DIM || h > D2D1_MAX_LAYER_DIM {
+            let cw = w.min(D2D1_MAX_LAYER_DIM);
+            let ch = h.min(D2D1_MAX_LAYER_DIM);
+            return (b.0, b.1, b.0 + cw, b.1 + ch);
+        }
+        b
     }
 
     fn transformed_clip_bounds(&self, rect: &D2d1RectF) -> (u32, u32, u32, u32) {
@@ -2480,6 +2729,10 @@ enum D2d1Payload {
         factory: Arc<D2d1FactoryState>,
         surface: Arc<Mutex<PixelSurface>>,
     },
+    Layer {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<Mutex<LayerObjectState>>,
+    },
     Geometry(Arc<GeometryData>),
     GeometrySink {
         path: Arc<Mutex<PathGeometryState>>,
@@ -2546,6 +2799,7 @@ fn factory_of(payload: &D2d1Payload) -> Option<Arc<D2d1FactoryState>> {
         | D2d1Payload::StrokeStyle { factory, .. }
         | D2d1Payload::DrawingStateBlock { factory, .. }
         | D2d1Payload::Bitmap { factory, .. }
+        | D2d1Payload::Layer { factory, .. }
         | D2d1Payload::RenderTarget { factory, .. } => Some(Arc::clone(factory)),
         D2d1Payload::Geometry(g) => Some(Arc::clone(&g.factory)),
         D2d1Payload::GeometrySink { .. } => None,
@@ -2563,6 +2817,7 @@ fn vtable_for(payload: &D2d1Payload) -> *const *const c_void {
         D2d1Payload::StrokeStyle { .. } => stroke_style_vtable(),
         D2d1Payload::DrawingStateBlock { .. } => drawing_state_block_vtable(),
         D2d1Payload::Bitmap { .. } => bitmap_vtable(),
+        D2d1Payload::Layer { .. } => layer_vtable(),
         D2d1Payload::Geometry(g) => match g.kind {
             GeometryKind::Rectangle(_) => rect_geometry_vtable(),
             GeometryKind::RoundedRectangle(_) => rounded_rect_geometry_vtable(),
@@ -2641,6 +2896,7 @@ fn supports_iid(payload: &D2d1Payload, iid: &Guid) -> bool {
         D2d1Payload::Bitmap { .. } => {
             *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_IMAGE || *iid == IID_ID2D1_BITMAP
         }
+        D2d1Payload::Layer { .. } => *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_LAYER,
         D2d1Payload::Geometry(g) => {
             *iid == IID_ID2D1_RESOURCE
                 || *iid == IID_ID2D1_GEOMETRY
@@ -3476,6 +3732,26 @@ d2d1_com_fn!(dsb_get_desc(this: *mut c_void, out: *mut D2d1DrawingStateDescripti
 d2d1_com_fn!(dsb_set_desc(this: *mut c_void, desc: *const D2d1DrawingStateDescription) => dsb_set_desc_impl);
 d2d1_com_fn!(dsb_set_trp(this: *mut c_void, trp: *mut c_void) => dsb_set_trp_impl);
 d2d1_com_fn!(dsb_get_trp(this: *mut c_void, out: *mut *mut c_void) => dsb_get_trp_impl);
+
+// ---- ID2D1Layer ----
+
+unsafe fn layer_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF {
+    let sz = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::Layer { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .size
+        }
+        _ => D2d1SizeF::default(),
+    };
+    if is_valid_mut_ptr(out) {
+        unsafe { ptr::write_unaligned(out, sz) };
+    }
+    out
+}
+
+d2d1_com_fn!(layer_get_size(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF => layer_get_size_impl);
 
 // ---- ID2D1Bitmap ----
 
@@ -5313,6 +5589,8 @@ unsafe fn rt_create_compatible_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            layer_stack: Vec::new(),
+            layer_overflow_depth: 0,
             in_draw: false,
         })),
     });
@@ -5321,14 +5599,32 @@ unsafe fn rt_create_compatible_rt_impl(
 }
 
 unsafe fn rt_create_layer_impl(
-    _this: *mut c_void,
-    _size: *const D2d1SizeF,
+    this: *mut c_void,
+    size_ptr: *const D2d1SizeF,
     pp_layer: *mut *mut c_void,
 ) -> i32 {
-    if is_valid_mut_ptr(pp_layer) {
-        unsafe { ptr::write_unaligned(pp_layer, ptr::null_mut()) };
+    if !is_valid_mut_ptr(pp_layer) {
+        return E_POINTER;
     }
-    E_NOTIMPL
+    unsafe { ptr::write_unaligned(pp_layer, ptr::null_mut()) };
+    let Some((factory, _)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let size = if is_valid_ptr(size_ptr) {
+        let s = unsafe { ptr::read_unaligned(size_ptr) };
+        if !s.width.is_finite() || !s.height.is_finite() || s.width < 0.0 || s.height < 0.0 {
+            return E_INVALIDARG;
+        }
+        s
+    } else {
+        D2d1SizeF::default()
+    };
+    let layer = alloc_d2d1_com(D2d1Payload::Layer {
+        factory,
+        state: Arc::new(Mutex::new(LayerObjectState { size })),
+    });
+    unsafe { ptr::write_unaligned(pp_layer, layer.cast()) };
+    S_OK
 }
 
 unsafe fn rt_create_mesh_impl(_this: *mut c_void, pp_mesh: *mut *mut c_void) -> i32 {
@@ -5370,8 +5666,10 @@ unsafe fn rt_draw_line_impl(
     let y0 = ((d0.y.min(d1.y) - pad).floor() as i64).clamp(clip.1 as i64, clip.3 as i64) as u32;
     let x1 = ((d0.x.max(d1.x) + pad).ceil() as i64).clamp(clip.0 as i64, clip.2 as i64) as u32;
     let y1 = ((d0.y.max(d1.y) + pad).ceil() as i64).clamp(clip.1 as i64, clip.3 as i64) as u32;
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(ref st) = style {
@@ -5451,8 +5749,10 @@ unsafe fn rt_draw_rect_impl(
     };
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
     let corners = flatten_rect_points(&r);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(ref st) = style {
@@ -5510,8 +5810,10 @@ unsafe fn rt_fill_rect_impl(this: *mut c_void, rect_ptr: *const D2d1RectF, brush
     let m = g.world_to_device();
     let Some(inv) = m.invert() else { return };
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&r);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for y in y0..y1 {
@@ -5561,8 +5863,10 @@ unsafe fn rt_draw_rrect_impl(
     let antialiased = g.antialias_mode == 0;
     let wpp = world_per_device_pixel(&inv);
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(ref st) = style {
@@ -5635,8 +5939,10 @@ unsafe fn rt_fill_rrect_impl(
     let antialiased = g.antialias_mode == 0;
     let wpp = world_per_device_pixel(&inv);
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for y in y0..y1 {
@@ -5692,8 +5998,10 @@ unsafe fn rt_draw_ellipse_impl(
     let antialiased = g.antialias_mode == 0;
     let wpp = world_per_device_pixel(&inv);
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(ref st) = style {
@@ -5766,8 +6074,10 @@ unsafe fn rt_fill_ellipse_impl(
     let antialiased = g.antialias_mode == 0;
     let wpp = world_per_device_pixel(&inv);
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&r);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for y in y0..y1 {
@@ -5826,8 +6136,10 @@ unsafe fn rt_draw_geometry_impl(
     let antialiased = g.antialias_mode == 0;
     let wpp = world_per_device_pixel(&inv);
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&bounds);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(ref st) = style {
@@ -5906,8 +6218,10 @@ unsafe fn rt_fill_geometry_impl(
     let x1 = (dev_bounds.right.ceil() as i64).clamp(active.0 as i64, active.2 as i64) as u32;
     let y1 = (dev_bounds.bottom.ceil() as i64).clamp(active.1 as i64, active.3 as i64) as u32;
     let edges = build_scan_edges(&dev_figs);
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     rasterize_fill_scanline(
@@ -5924,13 +6238,123 @@ unsafe fn rt_fill_geometry_impl(
 unsafe fn rt_fill_mesh_impl(_this: *mut c_void, _mesh: *mut c_void, _brush: *mut c_void) {}
 
 unsafe fn rt_fill_opacity_mask_impl(
-    _this: *mut c_void,
-    _mask: *mut c_void,
-    _brush: *mut c_void,
+    this: *mut c_void,
+    mask_ptr: *mut c_void,
+    brush_ptr: *mut c_void,
     _content: u32,
-    _dst: *const D2d1RectF,
-    _src: *const D2d1RectF,
+    dst_ptr: *const D2d1RectF,
+    src_ptr: *const D2d1RectF,
 ) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let Some(D2d1Payload::Bitmap {
+        surface: mask_surface,
+        ..
+    }) = (unsafe { valid_d2d1_obj(mask_ptr) }).map(|o| &o.payload)
+    else {
+        return;
+    };
+    let Some(brush) = snapshot_brush(brush_ptr) else {
+        return;
+    };
+    let mask_surf = mask_surface
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if mask_surf.width == 0 || mask_surf.height == 0 {
+        return;
+    }
+    let dpi_x = if mask_surf.dpi_x.is_finite() && mask_surf.dpi_x > 0.0 {
+        mask_surf.dpi_x
+    } else {
+        D2D1_DEFAULT_DPI
+    };
+    let dpi_y = if mask_surf.dpi_y.is_finite() && mask_surf.dpi_y > 0.0 {
+        mask_surf.dpi_y
+    } else {
+        D2D1_DEFAULT_DPI
+    };
+    let dip_w = (mask_surf.width as f32) * D2D1_DEFAULT_DPI / dpi_x;
+    let dip_h = (mask_surf.height as f32) * D2D1_DEFAULT_DPI / dpi_y;
+    let sr = if is_valid_ptr(src_ptr) {
+        unsafe { ptr::read_unaligned(src_ptr) }
+    } else {
+        D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: dip_w,
+            bottom: dip_h,
+        }
+    };
+    if !sr.left.is_finite()
+        || !sr.top.is_finite()
+        || !sr.right.is_finite()
+        || !sr.bottom.is_finite()
+        || sr.right <= sr.left
+        || sr.bottom <= sr.top
+    {
+        return;
+    }
+    let dr = if is_valid_ptr(dst_ptr) {
+        unsafe { ptr::read_unaligned(dst_ptr) }
+    } else {
+        D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: (sr.right - sr.left).max(0.0),
+            bottom: (sr.bottom - sr.top).max(0.0),
+        }
+    };
+    if !dr.left.is_finite()
+        || !dr.top.is_finite()
+        || !dr.right.is_finite()
+        || !dr.bottom.is_finite()
+    {
+        return;
+    }
+    let dw = dr.right - dr.left;
+    let dh = dr.bottom - dr.top;
+    if dw <= 1e-6 || dh <= 1e-6 {
+        return;
+    }
+    let sx_scale = dpi_x / D2D1_DEFAULT_DPI;
+    let sy_scale = dpi_y / D2D1_DEFAULT_DPI;
+    let g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.world_to_device();
+    let Some(inv) = m.invert() else { return };
+    let (x0, y0, x1, y1) = g.transformed_clip_bounds(&dr);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut dst_surf = surf_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            if wp.x < dr.left || wp.x > dr.right || wp.y < dr.top || wp.y > dr.bottom {
+                continue;
+            }
+            let tx = (wp.x - dr.left) / dw;
+            let ty = (wp.y - dr.top) / dh;
+            let su = (sr.left + tx * (sr.right - sr.left)) * sx_scale;
+            let sv = (sr.top + ty * (sr.bottom - sr.top)) * sy_scale;
+            let mask_alpha = mask_surf.sample_premul_linear(su, sv)[3].clamp(0.0, 1.0);
+            if mask_alpha <= 0.0 {
+                continue;
+            }
+            dst_surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), mask_alpha);
+        }
+    }
 }
 
 unsafe fn rt_draw_bitmap_impl(
@@ -6027,8 +6451,10 @@ unsafe fn rt_draw_bitmap_impl(
     let m = g.world_to_device();
     let Some(inv) = m.invert() else { return };
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&dr);
-    let mut dst_surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut dst_surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for y in y0..y1 {
@@ -6080,8 +6506,10 @@ fn composite_extracted_glyph_runs(
     if cx0 >= cx1 || cy0 >= cy1 {
         return;
     }
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
@@ -6555,8 +6983,190 @@ unsafe fn rt_get_tags_impl(this: *mut c_void, tag1: *mut u64, tag2: *mut u64) {
     }
 }
 
-unsafe fn rt_push_layer_impl(_this: *mut c_void, _params: *const c_void, _layer: *mut c_void) {}
-unsafe fn rt_pop_layer_impl(_this: *mut c_void) {}
+unsafe fn rt_push_layer_impl(this: *mut c_void, params_ptr: *const c_void, layer_ptr: *mut c_void) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    if !is_valid_ptr(params_ptr) {
+        return;
+    }
+    if !layer_ptr.is_null() {
+        let valid_layer = matches!(
+            (unsafe { valid_d2d1_obj(layer_ptr) }).map(|o| &o.payload),
+            Some(D2d1Payload::Layer { .. })
+        );
+        if !valid_layer {
+            return;
+        }
+    }
+    let params = unsafe { ptr::read_unaligned(params_ptr.cast::<D2d1LayerParameters>()) };
+    let opacity = if params.opacity.is_finite() {
+        params.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let geometric_mask = if params.geometric_mask.is_null() {
+        None
+    } else {
+        geometry_data(params.geometric_mask)
+    };
+    let opacity_brush = if params.opacity_brush.is_null() {
+        None
+    } else {
+        snapshot_brush(params.opacity_brush)
+    };
+    let mask_antialiased = params.mask_antialias_mode == D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+
+    let mut g = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.layer_stack.len() >= D2D1_MAX_LAYER_DEPTH {
+        g.layer_overflow_depth = g.layer_overflow_depth.saturating_add(1);
+        return;
+    }
+
+    let bounds = g.transformed_layer_bounds(&params.content_bounds);
+    let w2d = g.world_to_device();
+    let inv_world_to_device = w2d.invert().unwrap_or_else(D2d1Matrix3x2F::identity);
+    let mask_tx = if params.mask_transform.m11.is_finite()
+        && params.mask_transform.m12.is_finite()
+        && params.mask_transform.m21.is_finite()
+        && params.mask_transform.m22.is_finite()
+        && params.mask_transform.dx.is_finite()
+        && params.mask_transform.dy.is_finite()
+    {
+        params.mask_transform
+    } else {
+        D2d1Matrix3x2F::identity()
+    };
+    let mask_to_device = mask_tx.multiply(&w2d);
+
+    let lw = bounds.2.saturating_sub(bounds.0);
+    let lh = bounds.3.saturating_sub(bounds.1);
+    let layer_surface = if lw > 0 && lh > 0 {
+        let (fmt_code, dpi_x, dpi_y) = {
+            let s = g
+                .surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.format.format, s.dpi_x, s.dpi_y)
+        };
+        let layer_fmt = D2d1PixelFormat {
+            format: fmt_code,
+            alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
+        let byte_len = (lw as usize)
+            .checked_mul(lh as usize)
+            .and_then(|px| px.checked_mul(4));
+        if byte_len.is_some_and(|n| n <= D2D1_MAX_LAYER_BYTES) {
+            PixelSurface::new_at_origin(bounds.0, bounds.1, lw, lh, layer_fmt, dpi_x, dpi_y)
+                .map(|surf| Arc::new(Mutex::new(surf)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let saved_clip_len = g.clip_stack.len();
+    g.layer_stack.push(LayerFrame {
+        bounds: if layer_surface.is_some() {
+            bounds
+        } else {
+            (bounds.0, bounds.1, bounds.0, bounds.1)
+        },
+        surface: layer_surface,
+        opacity,
+        geometric_mask,
+        mask_to_device,
+        mask_antialiased,
+        opacity_brush,
+        inv_world_to_device,
+        saved_clip_len,
+    });
+}
+
+unsafe fn rt_pop_layer_impl(this: *mut c_void) {
+    let Some((_, state)) = rt_parts(this) else {
+        return;
+    };
+    let (frame, parent_surf_opt) = {
+        let mut g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.layer_overflow_depth > 0 {
+            g.layer_overflow_depth -= 1;
+            return;
+        }
+        let Some(frame) = g.layer_stack.pop() else {
+            return;
+        };
+        g.clip_stack.truncate(frame.saved_clip_len);
+        (frame, g.active_surface())
+    };
+
+    let (Some(layer_surf_arc), Some(parent_surf_arc)) = (frame.surface, parent_surf_opt) else {
+        return;
+    };
+    if frame.opacity <= 0.0 {
+        return;
+    }
+
+    let (lx0, ly0, lx1, ly1) = frame.bounds;
+    let lw = lx1.saturating_sub(lx0) as usize;
+    let lh = ly1.saturating_sub(ly0) as usize;
+    if lw == 0 || lh == 0 {
+        return;
+    }
+
+    let mask_cov = frame.geometric_mask.as_ref().map(|geo| {
+        let (fill_mode, dev_figs) = flatten_geometry(geo, &frame.mask_to_device);
+        let edges = build_scan_edges(&dev_figs);
+        rasterize_mask_coverage(&edges, fill_mode, frame.bounds, frame.mask_antialiased)
+    });
+
+    let layer_surf = layer_surf_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut parent_surf = parent_surf_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for row in 0..lh {
+        let y = ly0 + row as u32;
+        let row_off = row * lw;
+        for col in 0..lw {
+            let x = lx0 + col as u32;
+            let [pr, pg, pb, a] = layer_surf.read_pixel_premul(x, y);
+            if a <= 0.0 {
+                continue;
+            }
+            let mut factor = frame.opacity;
+            if let Some(ref cov_buf) = mask_cov {
+                let mc = cov_buf[row_off + col];
+                if mc <= 0.0 {
+                    continue;
+                }
+                factor *= mc;
+            }
+            if let Some(ref brush) = frame.opacity_brush {
+                let wp = frame.inv_world_to_device.transform_point(D2d1Point2F {
+                    x: x as f32 + 0.5,
+                    y: y as f32 + 0.5,
+                });
+                let ba = brush.sample_world_premul(wp)[3].clamp(0.0, 1.0);
+                if ba <= 0.0 {
+                    continue;
+                }
+                factor *= ba;
+            }
+            if factor <= 0.0 {
+                continue;
+            }
+            parent_surf.blend_pixel_premul(x, y, pr * factor, pg * factor, pb * factor, a * factor);
+        }
+    }
+}
 
 unsafe fn rt_flush_impl(this: *mut c_void, tag1: *mut u64, tag2: *mut u64) -> i32 {
     let Some((_, state)) = rt_parts(this) else {
@@ -6638,11 +7248,13 @@ unsafe fn rt_push_clip_impl(this: *mut c_void, clip_rect: *const D2d1RectF, _aa:
 
 unsafe fn rt_pop_clip_impl(this: *mut c_void) {
     if let Some((_, state)) = rt_parts(this) {
-        state
+        let mut g = state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clip_stack
-            .pop();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let min_len = g.layer_stack.last().map_or(0, |l| l.saved_clip_len);
+        if g.clip_stack.len() > min_len {
+            g.clip_stack.pop();
+        }
     }
 }
 
@@ -6659,8 +7271,10 @@ unsafe fn rt_clear_impl(this: *mut c_void, color_ptr: *const D2d1ColorF) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let clip = g.active_clip();
-    let mut surf = g
-        .surface
+    let Some(surf_arc) = g.active_surface() else {
+        return;
+    };
+    let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     surf.clear_region(clip, color);
@@ -7229,6 +7843,8 @@ unsafe fn fac_create_wic_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            layer_stack: Vec::new(),
+            layer_overflow_depth: 0,
             in_draw: false,
         })),
     });
@@ -7281,6 +7897,8 @@ unsafe fn fac_create_hwnd_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            layer_stack: Vec::new(),
+            layer_overflow_depth: 0,
             in_draw: false,
         })),
     });
@@ -7327,6 +7945,8 @@ unsafe fn fac_create_dxgi_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            layer_stack: Vec::new(),
+            layer_overflow_depth: 0,
             in_draw: false,
         })),
     });
@@ -7372,6 +7992,8 @@ unsafe fn fac_create_dc_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            layer_stack: Vec::new(),
+            layer_overflow_depth: 0,
             in_draw: false,
         })),
     });
@@ -7594,6 +8216,19 @@ vtable_fn!(
         dsb_set_desc,
         dsb_set_trp,
         dsb_get_trp,
+    ]
+);
+
+// ID2D1Layer (5 slots)
+vtable_fn!(
+    layer_vtable,
+    5,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        layer_get_size,
     ]
 );
 
@@ -10245,6 +10880,8 @@ mod tests {
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            layer_stack: Vec::new(),
+            layer_overflow_depth: 0,
             in_draw: false,
         };
         let nan_clip = rt_state.transformed_clip_bounds(&D2d1RectF {
@@ -10885,6 +11522,815 @@ mod tests {
             release(ss_custom);
             release(ss_dash);
             release(brush);
+            release(rt);
+            release(fac);
+        }
+    }
+
+    #[test]
+    fn d2d1_layer_parameters_abi_and_create_layer_lifecycle() {
+        assert_eq!(std::mem::size_of::<D2d1LayerParameters>(), 72);
+        assert_eq!(std::mem::offset_of!(D2d1LayerParameters, content_bounds), 0);
+        assert_eq!(
+            std::mem::offset_of!(D2d1LayerParameters, geometric_mask),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(D2d1LayerParameters, mask_antialias_mode),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(D2d1LayerParameters, mask_transform),
+            28
+        );
+        assert_eq!(std::mem::offset_of!(D2d1LayerParameters, opacity), 52);
+        assert_eq!(std::mem::offset_of!(D2d1LayerParameters, opacity_brush), 56);
+        assert_eq!(std::mem::offset_of!(D2d1LayerParameters, layer_options), 64);
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_d2d1_create_factory(0, &IID_ID2D1_FACTORY, ptr::null(), &mut fac) },
+            S_OK
+        );
+        let create_hwnd_rt: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let rt_props = D2d1RenderTargetProperties::default();
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: ptr::null_mut(),
+            pixel_size: D2d1SizeU {
+                width: 64,
+                height: 64,
+            },
+            present_options: 0,
+        };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_hwnd_rt(fac, &rt_props, &hwnd_props, &mut rt) },
+            S_OK
+        );
+
+        let create_layer: abi!(fn(*mut c_void, *const D2d1SizeF, *mut *mut c_void) -> i32) =
+            unsafe { vslot(rt, 13) };
+        let mut layer_default: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_layer(rt, ptr::null(), &mut layer_default) },
+            S_OK
+        );
+        let layer_get_size: abi!(fn(*mut c_void, *mut D2d1SizeF) -> *mut D2d1SizeF) =
+            unsafe { vslot(layer_default, 4) };
+        let mut sz = D2d1SizeF {
+            width: 99.0,
+            height: 99.0,
+        };
+        unsafe { layer_get_size(layer_default, &mut sz) };
+        assert_eq!(sz, D2d1SizeF::default());
+
+        let want = D2d1SizeF {
+            width: 48.0,
+            height: 24.0,
+        };
+        let mut layer_sized: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_layer(rt, &want, &mut layer_sized) }, S_OK);
+        unsafe { layer_get_size(layer_sized, &mut sz) };
+        assert_eq!(sz, want);
+
+        // QueryInterface for IID_ID2D1_LAYER succeeds and preserves refcount.
+        let qi: abi!(fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32) =
+            unsafe { vslot(layer_sized, 0) };
+        let release: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(layer_sized, 2) };
+        let mut queried: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { qi(layer_sized, &IID_ID2D1_LAYER, &mut queried) },
+            S_OK
+        );
+        assert_eq!(queried, layer_sized);
+        assert_eq!(unsafe { release(queried) }, 1);
+
+        // Invalid NaN/negative layer sizes are rejected cleanly.
+        let bad_size = D2d1SizeF {
+            width: -1.0,
+            height: 10.0,
+        };
+        let mut bad_layer: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_layer(rt, &bad_size, &mut bad_layer) },
+            E_INVALIDARG
+        );
+        let nan_size = D2d1SizeF {
+            width: f32::NAN,
+            height: 10.0,
+        };
+        assert_eq!(
+            unsafe { create_layer(rt, &nan_size, &mut bad_layer) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { create_layer(rt, ptr::null(), ptr::null_mut()) },
+            E_POINTER
+        );
+
+        unsafe {
+            assert_eq!(release(layer_sized), 0);
+            assert_eq!(release(layer_default), 0);
+            assert_eq!(release(rt), 0);
+            assert_eq!(release(fac), 0);
+        }
+    }
+
+    #[test]
+    fn nested_push_pop_layer_opacity_geometric_mask_and_opacity_brush() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_d2d1_create_factory(0, &IID_ID2D1_FACTORY, ptr::null(), &mut fac) },
+            S_OK
+        );
+        let create_rect_geo: abi!(fn(*mut c_void, *const D2d1RectF, *mut *mut c_void) -> i32) =
+            unsafe { vslot(fac, 5) };
+        let create_hwnd_rt: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+
+        let rt_props = D2d1RenderTargetProperties {
+            pixel_format: D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            ..Default::default()
+        };
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: ptr::null_mut(),
+            pixel_size: D2d1SizeU {
+                width: 64,
+                height: 64,
+            },
+            present_options: 0,
+        };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_hwnd_rt(fac, &rt_props, &hwnd_props, &mut rt) },
+            S_OK
+        );
+
+        let create_bitmap: abi!(
+            fn(
+                *mut c_void,
+                D2d1SizeU,
+                *const c_void,
+                u32,
+                *const D2d1BitmapProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 4) };
+        let create_bmp_brush: abi!(
+            fn(
+                *mut c_void,
+                *mut c_void,
+                *const D2d1BitmapBrushProperties,
+                *const D2d1BrushProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 7) };
+        let create_solid: abi!(
+            fn(*mut c_void, *const D2d1ColorF, *const D2d1BrushProperties, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 8) };
+        let create_stops: abi!(
+            fn(*mut c_void, *const D2d1GradientStop, u32, u32, u32, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 9) };
+        let create_linear: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1LinearGradientBrushProperties,
+                *const D2d1BrushProperties,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 10) };
+        let create_radial: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RadialGradientBrushProperties,
+                *const D2d1BrushProperties,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 11) };
+        let create_layer: abi!(fn(*mut c_void, *const D2d1SizeF, *mut *mut c_void) -> i32) =
+            unsafe { vslot(rt, 13) };
+        let fill_rect: abi!(fn(*mut c_void, *const D2d1RectF, *mut c_void)) =
+            unsafe { vslot(rt, 17) };
+        let push_layer: abi!(fn(*mut c_void, *const c_void, *mut c_void)) =
+            unsafe { vslot(rt, 40) };
+        let pop_layer: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 41) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let begin_draw: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let end_draw: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+        let release: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(rt, 2) };
+
+        let transparent = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let red = D2d1ColorF {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let blue = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let green_half = D2d1ColorF {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 0.5,
+        };
+        let mut red_brush: *mut c_void = ptr::null_mut();
+        let mut blue_brush: *mut c_void = ptr::null_mut();
+        let mut solid_opacity_brush: *mut c_void = ptr::null_mut();
+        let mut layer1: *mut c_void = ptr::null_mut();
+        let mut layer2: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(create_solid(rt, &red, ptr::null(), &mut red_brush), S_OK);
+            assert_eq!(create_solid(rt, &blue, ptr::null(), &mut blue_brush), S_OK);
+            assert_eq!(
+                create_solid(rt, &green_half, ptr::null(), &mut solid_opacity_brush),
+                S_OK
+            );
+            assert_eq!(create_layer(rt, ptr::null(), &mut layer1), S_OK);
+            assert_eq!(create_layer(rt, ptr::null(), &mut layer2), S_OK);
+        }
+
+        // 1. Nested PushLayer/PopLayer with opacity and contentBounds clipping.
+        let full = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 64.0,
+            bottom: 64.0,
+        };
+        let inner_bounds = D2d1RectF {
+            left: 8.0,
+            top: 8.0,
+            right: 32.0,
+            bottom: 32.0,
+        };
+        let outer_params = D2d1LayerParameters {
+            opacity: 0.5,
+            ..Default::default()
+        };
+        let inner_params = D2d1LayerParameters {
+            content_bounds: inner_bounds,
+            opacity: 0.5,
+            ..Default::default()
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            push_layer(
+                rt,
+                (&outer_params as *const D2d1LayerParameters).cast(),
+                layer1,
+            );
+            push_layer(
+                rt,
+                (&inner_params as *const D2d1LayerParameters).cast(),
+                layer2,
+            );
+            fill_rect(rt, &full, red_brush);
+            pop_layer(rt);
+            pop_layer(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_nested) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        let inside = pixel_at(&px_nested, 64, 16, 16);
+        let outside = pixel_at(&px_nested, 64, 4, 4);
+        assert!(
+            (inside[3] as i32 - 64).abs() <= 2 && (inside[2] as i32 - 64).abs() <= 2,
+            "nested 0.5*0.5 opacity should yield ~64 premul red/alpha, got {inside:?}"
+        );
+        assert_eq!(
+            outside,
+            [0, 0, 0, 0],
+            "contentBounds should clip outer area"
+        );
+
+        // 2. Geometric mask + maskTransform (shifted 10x10 rect moved to [20..30, 12..22]).
+        let base_mask_rect = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 10.0,
+            bottom: 10.0,
+        };
+        let mut mask_geo: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_rect_geo(fac, &base_mask_rect, &mut mask_geo) },
+            S_OK
+        );
+        let geo_params = D2d1LayerParameters {
+            geometric_mask: mask_geo,
+            mask_antialias_mode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            mask_transform: D2d1Matrix3x2F {
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                dx: 20.0,
+                dy: 12.0,
+            },
+            opacity: 1.0,
+            ..Default::default()
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            push_layer(
+                rt,
+                (&geo_params as *const D2d1LayerParameters).cast(),
+                layer1,
+            );
+            fill_rect(rt, &full, blue_brush);
+            pop_layer(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_geo) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        assert_eq!(pixel_at(&px_geo, 64, 25, 17), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&px_geo, 64, 5, 5), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&px_geo, 64, 35, 17), [0, 0, 0, 0]);
+
+        // 3. Opacity brush: solid, linear gradient, radial gradient, and bitmap brush!
+        let stops = [
+            D2d1GradientStop {
+                position: 0.0,
+                color: D2d1ColorF {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.0,
+                },
+            },
+            D2d1GradientStop {
+                position: 1.0,
+                color: D2d1ColorF {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            },
+        ];
+        let mut gsc: *mut c_void = ptr::null_mut();
+        let mut lin_op: *mut c_void = ptr::null_mut();
+        let mut rad_op: *mut c_void = ptr::null_mut();
+        let lgp = D2d1LinearGradientBrushProperties {
+            start_point: D2d1Point2F { x: 0.0, y: 0.0 },
+            end_point: D2d1Point2F { x: 64.0, y: 0.0 },
+        };
+        let rgp = D2d1RadialGradientBrushProperties {
+            center: D2d1Point2F { x: 32.0, y: 32.0 },
+            gradient_origin_offset: D2d1Point2F { x: 0.0, y: 0.0 },
+            radius_x: 32.0,
+            radius_y: 32.0,
+        };
+        let mut bmp_mask: *mut c_void = ptr::null_mut();
+        let mut bmp_op: *mut c_void = ptr::null_mut();
+        // 2x1 bitmap: left pixel alpha=0, right pixel alpha=255.
+        let mask_pixels: [u8; 8] = [0, 0, 0, 0, 255, 255, 255, 255];
+        let bmp_props = D2d1BitmapProperties {
+            pixel_format: D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+        };
+        unsafe {
+            assert_eq!(create_stops(rt, stops.as_ptr(), 2, 0, 0, &mut gsc), S_OK);
+            assert_eq!(create_linear(rt, &lgp, ptr::null(), gsc, &mut lin_op), S_OK);
+            assert_eq!(create_radial(rt, &rgp, ptr::null(), gsc, &mut rad_op), S_OK);
+            assert_eq!(
+                create_bitmap(
+                    rt,
+                    D2d1SizeU {
+                        width: 2,
+                        height: 1
+                    },
+                    mask_pixels.as_ptr().cast(),
+                    8,
+                    &bmp_props,
+                    &mut bmp_mask
+                ),
+                S_OK
+            );
+            let bb_props = D2d1BitmapBrushProperties {
+                extend_mode_x: D2D1_EXTEND_MODE_WRAP,
+                extend_mode_y: D2D1_EXTEND_MODE_WRAP,
+                interpolation_mode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            };
+            assert_eq!(
+                create_bmp_brush(rt, bmp_mask, &bb_props, ptr::null(), &mut bmp_op),
+                S_OK
+            );
+        }
+
+        // Solid opacity brush (alpha=0.5).
+        let solid_params = D2d1LayerParameters {
+            opacity: 1.0,
+            opacity_brush: solid_opacity_brush,
+            ..Default::default()
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            push_layer(
+                rt,
+                (&solid_params as *const D2d1LayerParameters).cast(),
+                layer1,
+            );
+            fill_rect(rt, &full, red_brush);
+            pop_layer(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_solid) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        let sp = pixel_at(&px_solid, 64, 10, 10);
+        assert!(
+            (sp[3] as i32 - 128).abs() <= 2,
+            "solid opacity brush 0.5 should yield ~128 alpha, got {sp:?}"
+        );
+
+        // Linear gradient opacity brush (left transparent, right opaque).
+        let lin_params = D2d1LayerParameters {
+            opacity: 1.0,
+            opacity_brush: lin_op,
+            ..Default::default()
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            push_layer(
+                rt,
+                (&lin_params as *const D2d1LayerParameters).cast(),
+                layer1,
+            );
+            fill_rect(rt, &full, red_brush);
+            pop_layer(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_lin) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        assert!(pixel_at(&px_lin, 64, 2, 10)[3] < 20);
+        assert!(pixel_at(&px_lin, 64, 32, 10)[3] > 100 && pixel_at(&px_lin, 64, 32, 10)[3] < 160);
+        assert!(pixel_at(&px_lin, 64, 62, 10)[3] > 235);
+
+        // Radial gradient opacity brush (center transparent, edge opaque).
+        let rad_params = D2d1LayerParameters {
+            opacity: 1.0,
+            opacity_brush: rad_op,
+            ..Default::default()
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            push_layer(
+                rt,
+                (&rad_params as *const D2d1LayerParameters).cast(),
+                layer1,
+            );
+            fill_rect(rt, &full, red_brush);
+            pop_layer(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_rad) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        assert!(pixel_at(&px_rad, 64, 32, 32)[3] < 15);
+        assert!(pixel_at(&px_rad, 64, 2, 32)[3] > 220);
+
+        // Bitmap opacity brush (alternating transparent/opaque columns).
+        let bmp_params = D2d1LayerParameters {
+            opacity: 1.0,
+            opacity_brush: bmp_op,
+            ..Default::default()
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            push_layer(
+                rt,
+                (&bmp_params as *const D2d1LayerParameters).cast(),
+                layer1,
+            );
+            fill_rect(rt, &full, red_brush);
+            pop_layer(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_bmp) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        assert_eq!(pixel_at(&px_bmp, 64, 0, 5)[3], 0);
+        assert_eq!(pixel_at(&px_bmp, 64, 1, 5)[3], 255);
+        assert_eq!(pixel_at(&px_bmp, 64, 2, 5)[3], 0);
+        assert_eq!(pixel_at(&px_bmp, 64, 3, 5)[3], 255);
+
+        // 4. Depth cap (>32), NaN/oversized bounds, and unbalanced PopLayer fuzz safety.
+        let nan_params = D2d1LayerParameters {
+            content_bounds: D2d1RectF {
+                left: f32::NAN,
+                top: 0.0,
+                right: 10.0,
+                bottom: 10.0,
+            },
+            opacity: f32::NAN,
+            ..Default::default()
+        };
+        let huge_params = D2d1LayerParameters {
+            content_bounds: D2d1RectF {
+                left: -1e38,
+                top: -1e38,
+                right: 1e38,
+                bottom: 1e38,
+            },
+            opacity: 1.0,
+            ..Default::default()
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            for _ in 0..40 {
+                push_layer(
+                    rt,
+                    (&huge_params as *const D2d1LayerParameters).cast(),
+                    ptr::null_mut(),
+                );
+            }
+            push_layer(
+                rt,
+                (&nan_params as *const D2d1LayerParameters).cast(),
+                ptr::null_mut(),
+            );
+            fill_rect(rt, &full, red_brush);
+            for _ in 0..50 {
+                pop_layer(rt);
+            }
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+            release(bmp_op);
+            release(bmp_mask);
+            release(rad_op);
+            release(lin_op);
+            release(gsc);
+            release(mask_geo);
+            release(layer2);
+            release(layer1);
+            release(solid_opacity_brush);
+            release(blue_brush);
+            release(red_brush);
+            release(rt);
+            release(fac);
+        }
+    }
+
+    #[test]
+    fn fill_opacity_mask_with_gradient_and_bitmap_brush() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_d2d1_create_factory(0, &IID_ID2D1_FACTORY, ptr::null(), &mut fac) },
+            S_OK
+        );
+        let create_hwnd_rt: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let rt_props = D2d1RenderTargetProperties {
+            pixel_format: D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            ..Default::default()
+        };
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: ptr::null_mut(),
+            pixel_size: D2d1SizeU {
+                width: 64,
+                height: 32,
+            },
+            present_options: 0,
+        };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_hwnd_rt(fac, &rt_props, &hwnd_props, &mut rt) },
+            S_OK
+        );
+
+        let create_bitmap: abi!(
+            fn(
+                *mut c_void,
+                D2d1SizeU,
+                *const c_void,
+                u32,
+                *const D2d1BitmapProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 4) };
+        let create_bmp_brush: abi!(
+            fn(
+                *mut c_void,
+                *mut c_void,
+                *const D2d1BitmapBrushProperties,
+                *const D2d1BrushProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 7) };
+        let create_stops: abi!(
+            fn(*mut c_void, *const D2d1GradientStop, u32, u32, u32, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 9) };
+        let create_linear: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1LinearGradientBrushProperties,
+                *const D2d1BrushProperties,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 10) };
+        let fill_opacity_mask: abi!(
+            fn(*mut c_void, *mut c_void, *mut c_void, u32, *const D2d1RectF, *const D2d1RectF)
+        ) = unsafe { vslot(rt, 25) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let begin_draw: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let end_draw: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+        let release: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(rt, 2) };
+
+        let bmp_props = D2d1BitmapProperties {
+            pixel_format: D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+        };
+        // 4x1 alpha mask: 0, 128, 255, 0.
+        let mask_px: [u8; 16] = [
+            0, 0, 0, 0, // x=0: alpha 0
+            0, 0, 0, 128, // x=1: alpha ~0.5
+            0, 0, 0, 255, // x=2: alpha 1.0
+            0, 0, 0, 0, // x=3: alpha 0
+        ];
+        // 1x1 solid green bitmap for BitmapBrush.
+        let green_px: [u8; 4] = [0, 255, 0, 255];
+        let mut mask_bmp: *mut c_void = ptr::null_mut();
+        let mut green_bmp: *mut c_void = ptr::null_mut();
+        let mut green_brush: *mut c_void = ptr::null_mut();
+        let mut gsc: *mut c_void = ptr::null_mut();
+        let mut lin_brush: *mut c_void = ptr::null_mut();
+        let stops = [
+            D2d1GradientStop {
+                position: 0.0,
+                color: D2d1ColorF {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            },
+            D2d1GradientStop {
+                position: 1.0,
+                color: D2d1ColorF {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            },
+        ];
+        let lgp = D2d1LinearGradientBrushProperties {
+            start_point: D2d1Point2F { x: 0.0, y: 0.0 },
+            end_point: D2d1Point2F { x: 64.0, y: 0.0 },
+        };
+        unsafe {
+            assert_eq!(
+                create_bitmap(
+                    rt,
+                    D2d1SizeU {
+                        width: 4,
+                        height: 1
+                    },
+                    mask_px.as_ptr().cast(),
+                    16,
+                    &bmp_props,
+                    &mut mask_bmp
+                ),
+                S_OK
+            );
+            assert_eq!(
+                create_bitmap(
+                    rt,
+                    D2d1SizeU {
+                        width: 1,
+                        height: 1
+                    },
+                    green_px.as_ptr().cast(),
+                    4,
+                    &bmp_props,
+                    &mut green_bmp
+                ),
+                S_OK
+            );
+            assert_eq!(
+                create_bmp_brush(rt, green_bmp, ptr::null(), ptr::null(), &mut green_brush),
+                S_OK
+            );
+            assert_eq!(create_stops(rt, stops.as_ptr(), 2, 0, 0, &mut gsc), S_OK);
+            assert_eq!(
+                create_linear(rt, &lgp, ptr::null(), gsc, &mut lin_brush),
+                S_OK
+            );
+        }
+
+        let transparent = D2d1ColorF::default();
+        let dst = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 64.0,
+            bottom: 32.0,
+        };
+        // Linear gradient brush modulated by alpha mask.
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            fill_opacity_mask(
+                rt,
+                mask_bmp,
+                lin_brush,
+                D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                &dst,
+                ptr::null(),
+            );
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_lin) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        assert_eq!(pixel_at(&px_lin, 64, 2, 16)[3], 0);
+        let p_mid = pixel_at(&px_lin, 64, 32, 16);
+        assert!(
+            p_mid[3] > 120 && p_mid[3] < 255,
+            "expected modulated alpha at mid, got {p_mid:?}"
+        );
+        assert_eq!(pixel_at(&px_lin, 64, 62, 16)[3], 0);
+
+        // Bitmap brush modulated by alpha mask + NaN rect safety.
+        let nan_rect = D2d1RectF {
+            left: f32::NAN,
+            top: 0.0,
+            right: 10.0,
+            bottom: 10.0,
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            fill_opacity_mask(
+                rt,
+                mask_bmp,
+                green_brush,
+                D2D1_OPACITY_MASK_CONTENT_TEXT_NATURAL,
+                &dst,
+                ptr::null(),
+            );
+            fill_opacity_mask(
+                rt,
+                mask_bmp,
+                green_brush,
+                D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                &nan_rect,
+                ptr::null(),
+            );
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, px_bmp) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        let g_mid = pixel_at(&px_bmp, 64, 40, 16);
+        assert!(
+            g_mid[1] > 200 && g_mid[0] == 0 && g_mid[2] == 0,
+            "expected green bitmap brush output, got {g_mid:?}"
+        );
+
+        unsafe {
+            release(lin_brush);
+            release(gsc);
+            release(green_brush);
+            release(green_bmp);
+            release(mask_bmp);
             release(rt);
             release(fac);
         }

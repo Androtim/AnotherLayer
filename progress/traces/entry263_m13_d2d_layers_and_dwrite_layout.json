@@ -1,0 +1,49 @@
+{
+  "entry": 263,
+  "milestone": "M13",
+  "title": "Direct2D offscreen layers, FillOpacityMask, and DirectWrite trimming, line spacing, and inline objects",
+  "branch": "entry263-m13-d2d-layers-and-dwrite-layout",
+  "files_changed": [
+    "crates/al-hle/src/d2d1_com.rs",
+    "crates/al-hle/src/dwrite_com.rs",
+    "progress/traces/entry263_m13_d2d_layers_and_dwrite_layout.json"
+  ],
+  "external_crates_added": 0,
+  "features": {
+    "direct2d": [
+      "ID2D1Layer COM interface (IID_ID2D1_LAYER, GetFactory, GetSize) and RenderTarget::CreateLayer with size validation and E_POINTER/E_INVALIDARG checks",
+      "D2d1LayerParameters (72-byte Win64 ABI verified) with contentBounds (including InfiniteRect handling), geometricMask, maskAntialiasMode, maskTransform, opacity, opacityBrush, and layerOptions",
+      "Bounded offscreen premultiplied-alpha layer stack via PushLayer/PopLayer (depth capped at 32 with overflow tracking, dim capped at 4096, byte cap 64 MiB) using origin-offset PixelSurface so all existing draw calls, clip stacks, and glyph compositing redirect seamlessly",
+      "PopLayer compositing applying layer opacity, anti-aliased/aliased geometricMask coverage with maskTransform, and per-pixel opacityBrush alpha modulation (solid, linear gradient, radial gradient, and bitmap brushes)",
+      "ID2D1RenderTarget::FillOpacityMask modulating any brush by the opacity bitmap alpha channel with DPI scaling, clip bounds, layer redirection, and NaN/bounds safety"
+    ],
+    "directwrite": [
+      "IDWriteTextFormat::SetTrimming/GetTrimming (inherited by IDWriteTextLayout) with DWRITE_TRIMMING_GRANULARITY_NONE/CHARACTER/WORD, delimiter/delimiterCount path-style suffix preservation, and AddRef/Release tracked trimming sign COM objects",
+      "Ellipsis trimming sign storing glyph info so both IDWriteInlineObject::Draw callbacks and Direct2D layout extraction render the ellipsis glyph while DWRITE_LINE_METRICS reports isTrimmed = TRUE",
+      "Vertical trimming when max_height is finite and trimming granularity is enabled",
+      "SetLineSpacing/GetLineSpacing supporting DEFAULT, UNIFORM, and PROPORTIONAL methods driving per-line vertical advancement, GetMetrics, GetLineMetrics, HitTestPoint, HitTestTextPosition, and Draw",
+      "IDWriteTextLayout::SetInlineObject/GetInlineObject with ComRefPtr reference counting, GetMetrics validation, multi-unit range collapsing, line wrapping and line height expansion (under non-uniform spacing), HitTest isText = FALSE reporting, and Draw callback invocation with top-of-object originY"
+    ]
+  },
+  "tests_added": {
+    "d2d1_com": [
+      "d2d1_layer_parameters_abi_and_create_layer_lifecycle",
+      "nested_push_pop_layer_opacity_geometric_mask_and_opacity_brush",
+      "fill_opacity_mask_with_gradient_and_bitmap_brush"
+    ],
+    "dwrite_com": [
+      "trimming_character_word_delimiter_and_ellipsis_sign_draw",
+      "line_spacing_uniform_and_proportional_drive_metrics_and_hit_testing",
+      "inline_object_metrics_wrapping_hit_testing_and_draw_callback"
+    ]
+  },
+  "verification": {
+    "windows_gnu_fmt_check": "pass",
+    "windows_gnu_clippy_al_hle_all_targets": "pass",
+    "windows_gnu_test_d2d1": "16 passed, 0 failed",
+    "windows_gnu_test_dwrite": "15 passed, 0 failed",
+    "wsl_linux_clippy_al_hle_all_targets": "pass",
+    "wsl_linux_test_d2d1": "16 passed, 0 failed",
+    "wsl_linux_test_dwrite": "15 passed, 0 failed"
+  }
+}
