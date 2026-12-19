@@ -9,10 +9,10 @@
       "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity."
     },
     "launcher": {
-      "version": "0.1.2-alpha.1",
-      "tag": "v0.1.2-alpha.1",
-      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.2-alpha.1",
-      "notes": "Fixes Windows TLS banners, launches maximized with 1080p/1440p/4K scaling, and adds 1-click SHA-256 installs."
+      "version": "0.1.3-alpha.1",
+      "tag": "v0.1.3-alpha.1",
+      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.3-alpha.1",
+      "notes": "Adds Run App working-directory fix, live stdout/stderr launch logs with Stop/Copy buttons, dynamic Build 3 headers, 1-click SHA-256 installs, and fixed Windows TLS banners."
     },
     "layerbench": {
       "version": "0.4.1",
@@ -25,8 +25,8 @@
       "id": "build3-launch-2026-12",
       "enabled": true,
       "severity": "info",
-      "title": "Build 3 & Launcher v0.1.2 Out Now",
-      "message": "AnotherLayer Build 3 adds H.264 High, Opus, lossy WebP, Linux keyboard + 3D parity, and 397 live Linux tools. Click Install Latest to upgrade!",
+      "title": "Build 3 & Launcher v0.1.3 Out Now",
+      "message": "AnotherLayer Build 3 adds H.264 High, Opus, lossy WebP, Linux keyboard + 3D parity, and 397 live Linux tools. Launcher v0.1.3 adds Run App live logs and working-directory fixes!",
       "cta_label": "Build 3 Release Notes",
       "cta_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
       "dismissible": true,

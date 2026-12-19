@@ -2880,7 +2880,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Build 3 & Launcher v0.1.2 are out now! Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 397 unmodified Windows tools now run live on Linux (Batches 1-21), native Linux 3D passes 26/26 bgfx demos, LayerBench 102/102, D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader), and Godot 4.8 D3D12 on llvmpipe, @Duty188 landed full Wayland/X11/XWayland keyboard and Unicode text input (PRs #75-#77, 64 merged community PRs total), built-from-scratch H.264 Baseline/Main/High video, Opus (RFC 6716 / Ogg + WebM), AAC-LC, XAudio2, lossy + lossless WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified.";
+      "Build 3 & Launcher v0.1.3 are out now! Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 397 unmodified Windows tools now run live on Linux (Batches 1-21), native Linux 3D passes 26/26 bgfx demos, LayerBench 102/102, D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader), and Godot 4.8 D3D12 on llvmpipe, @Duty188 landed full Wayland/X11/XWayland keyboard and Unicode text input (PRs #75-#77, 64 merged community PRs total), built-from-scratch H.264 Baseline/Main/High video, Opus (RFC 6716 / Ogg + WebM), AAC-LC, XAudio2, lossy + lossless WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -3037,7 +3037,7 @@
       title: "First Public Beta",
       status: "pending",
       badgeText: "Upcoming",
-      desc: "Our first broadly usable beta release, now backed by AnotherLayer Launcher v0.1.2 (1-click SHA-256 installs, maximized launch, fixed Windows TLS banners), an opt-in plugin system, live catalog (/launcher/catalog.json), inline Engineering Handbook (/handbook/), beginner hardware testing guide, and 14 verified GPUs (including Intel Arc B580 and B390 handheld).",
+      desc: "Our first broadly usable beta release, now backed by AnotherLayer Launcher v0.1.3 (Run App live logs & working-directory support, 1-click SHA-256 installs, maximized launch, fixed Windows TLS banners), an opt-in plugin system, live catalog (/launcher/catalog.json), inline Engineering Handbook (/handbook/), beginner hardware testing guide, and 14 verified GPUs (including Intel Arc B580 and B390 handheld).",
     },
   ];
 
