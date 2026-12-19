@@ -68,7 +68,8 @@ const SM5_OP_INEG: u16 = 0x28;
 const SM5_OP_ISHL: u16 = 0x29;
 const SM5_OP_ISHR: u16 = 0x2A;
 const SM5_OP_ITOF: u16 = 0x2B;
-const SM5_OP_LD: u16 = 0x2D;
+// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld--sm4---asm-
+pub(crate) const SM5_OP_LD: u16 = 0x2D;
 const SM5_OP_LOG: u16 = 0x2F;
 const SM5_OP_LOOP: u16 = 0x30;
 const SM5_OP_LT: u16 = 0x31;
