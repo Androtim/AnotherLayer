@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "entry": 219,
+  "date": "2026-12-19",
+  "milestone": "M13",
+  "branch": "entry219-m13-av1-intra",
+  "base_commit": "bfebbf8",
+  "title": "Built-from-scratch pure-Rust AV1 Main Profile decoder (Part 1: bit-exact keyframes)",
+  "summary": "Added a standalone pure-std (zero external crates) AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0 with Errata 1 Main Profile (seq_profile == 0, 8-bit 4:2:0) keyframe/intra video decoder across three new modules in al-hle, declared via a single mod line inside mfplat_ebml.rs to avoid any overlap with concurrent Entry #217. Verified 100% bit-exact (0 differing bytes, max_err = 0, PSNR = inf) against ffmpeg 8.0.1 YUV420p output across 39 real streams (33 libaom-av1 + 6 libsvtav1 across IVF, MP4 av01/av1C, and WebM V_AV1; 39 keyframes; 810,126 bytes total), and embedded 14 representative streams (18,111 bytes input, 412,686 bytes decoded I420) with exact 64-bit FNV-1a frame hashes inside mfplat_av1.rs unit tests.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/mfplat_av1.rs",
+      "description": "Implemented LEB128 OBU framing, IVF/MP4 (av01/av1C)/WebM (V_AV1) container parsing, Sequence Header and Uncompressed Frame Header decoding (tile info, quantization params, segmentation, delta-Q/delta-LF, loop filter, CDEF, loop restoration, tx_mode, lossless), superblock partition recursion (64x64 and 128x128 down to 4x4 including HORZ_A/B, VERT_A/B, HORZ_4, VERT_4), all 13 intra modes with directional angle deltas, CfL, Filter Intra, Intra Edge Filter, palette mode, transform block recursion and exact 1D/2D inverse transforms (DCT/ADST/FLIPADST/IDTX from 4x4 through 64x64 plus rectangular sizes), dequantization, Deblocking Loop Filter (Section 7.14), CDEF (Section 7.15), Loop Restoration (Wiener and Self-Guided SGR, Section 7.17), NV12/I420/BGRA32 output, and embedded byte-exact unit tests."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_av1_ec.rs",
+      "description": "Implemented the AV1 Section 4.10 MSB-first bitstream reader (f, su, uvlc, le, ns, leb128, subexp) and Section 8.2 15-bit multi-symbol arithmetic range coder (read_symbol, read_symbol_no_update, read_bool, read_literal, read_ns, exit_symbol, update_cdf, disable_cdf_update)."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_av1_tables.rs",
+      "description": "Added all 75 public AV1 Spec v1.0.0 default intra CDF and lookup tables (verified 0 mismatches against the specification text)."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_ebml.rs",
+      "description": "Declared pub(crate) mod mfplat_av1 pointing to mfplat_av1.rs so Part 1 does not touch lib.rs, mfplat_mft.rs, mfplat_h264*.rs, or mfplat_hevc*.rs."
+    }
+  ],
+  "bugs_found_and_fixed_during_oracle_bringup": [
+    "Updated read_cdef to populate all 64x64 sub-blocks covered by (mi_row, mi_col, w4, h4) for 128x128, 128x64, and 64x128 coding blocks (AV1 Spec Section 5.11.5).",
+    "Fixed clear_cdef bounds check from flat index < len to separate rr < cdef_rows && cc < cdef_cols, preventing row wrap-around overwrite when sb128=1 and width is not a multiple of 128 (fixed lr_320x240.ivf).",
+    "Fixed intra_angle_info_y and intra_angle_info_uv gating from bw.min(bh) >= 8 to mi_size >= BLOCK_8X8 per AV1 Spec Section 5.11.42 so BLOCK_16X4/4X16/32X8/8X32 read angle deltas (fixed 6 libaom-av1 streams).",
+    "Fixed apply_cdef boundary check to use padded mi_cols * 4 and mi_rows * 4 instead of cropped frame_width and frame_height per Section 7.15.3 (fixed odd_170x114.ivf).",
+    "Fixed get_filter_type in intra edge filtering to inspect coding-block neighbors (tctx.mi_row, tctx.mi_col) with chroma subsampling parity offset instead of tx-block coordinates per Section 7.11.2.8 (fixed mandel_128.ivf and mandel_256.ivf).",
+    "Fixed apply_cdef luma direction gating to check unadjusted cdef_y_pri_strength[idx] == 0 before variance scaling per Section 7.15.1 (fixed odd_160x120.ivf).",
+    "Fixed read_block_tx_size to read tx_depth on intra blocks even when skip == 1 per AV1 Spec Section 5.11.4 read_tx_size(!skip || !is_inter), fixing all 6 libsvtav1 streams at once."
+  ],
+  "verification": {
+    "oracle_tool": "ffmpeg 8.0.1 (libaom-av1 and libsvtav1 Main Profile 4:2:0 8-bit keyframes)",
+    "oracle_summary": {
+      "libaom_streams": 33,
+      "libsvtav1_streams": 6,
+      "total_streams": 39,
+      "total_frames": 39,
+      "total_bytes": 810126,
+      "differing_bytes": 0,
+      "max_error": 0,
+      "psnr": "inf"
+    },
+    "streams": [
+      { "name": "flat_64.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "flat_color_64.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "grad_64_simple.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_base.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_rect_p.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_ab_p.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_rect_tx.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_tx64.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_angle.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_smooth.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_cfl.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_fi.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_cdef.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_lr.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "iso_pal.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_64_min.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_64_cdef.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_64_lr.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_64_full.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_128_full.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "mandel_128.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "odd_160x120.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 28800, "diff_bytes": 0, "max_err": 0 },
+      { "name": "odd_170x114.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 29070, "diff_bytes": 0, "max_err": 0 },
+      { "name": "lossless_64.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "tiles_256x128.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 49152, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128.ivf", "encoder": "libsvtav1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128_noscm.ivf", "encoder": "libsvtav1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128_min.ivf", "encoder": "libsvtav1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_64_min.ivf", "encoder": "libsvtav1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128_dq.ivf", "encoder": "libsvtav1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "svt_128_cdef.ivf", "encoder": "libsvtav1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_64.mp4", "encoder": "libaom-av1", "container": "mp4_av1c", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_128.webm", "encoder": "libaom-av1", "container": "webm_v_av1", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_64_nopal.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 6144, "diff_bytes": 0, "max_err": 0 },
+      { "name": "testsrc_128_nopal.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 24576, "diff_bytes": 0, "max_err": 0 },
+      { "name": "odd_160x120_nopal.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 28800, "diff_bytes": 0, "max_err": 0 },
+      { "name": "lr_256.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 98304, "diff_bytes": 0, "max_err": 0 },
+      { "name": "lr_320x240.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 115200, "diff_bytes": 0, "max_err": 0 },
+      { "name": "mandel_256.ivf", "encoder": "libaom-av1", "container": "ivf", "bytes": 98304, "diff_bytes": 0, "max_err": 0 }
+    ],
+    "embedded_unit_test": {
+      "test_name": "mfplat_ebml::mfplat_av1::tests::verify_embedded_ffmpeg_streams",
+      "embedded_streams": 14,
+      "embedded_raw_bytes": 18111,
+      "embedded_yuv_bytes": 412686,
+      "frame_fnv1a64": [
+        "0xb4acb28144e70325",
+        "0xfdbc2e0da92e3602",
+        "0x4983c44bad8b0d0b",
+        "0xfe1422a36d126b3d",
+        "0xf67e190e99f2b4a1",
+        "0x00777df2217ccb41",
+        "0x345df8e473a9a085",
+        "0x32d9df93fd865ac0",
+        "0x1e7277efd8c97115",
+        "0xaf721d5112a080bb",
+        "0x95cae02de94b95ac",
+        "0xa1d02b56ad64b289",
+        "0x4983c44bad8b0d0b",
+        "0x6093ae2da90d51ec"
+      ]
+    },
+    "external_crates_added": 0,
+    "cargo_lock_modified": false,
+    "temp_oracle_dir_removed": true
+  },
+  "part2_followup": "Wire Inter frames, reference frame management/refresh, motion vectors, compound prediction, IMFSourceReader, and AV1 MFT registration once concurrent Entry #217 merges."
+}

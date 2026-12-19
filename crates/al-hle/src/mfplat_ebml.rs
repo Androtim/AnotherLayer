@@ -18,6 +18,9 @@ use crate::mfplat_com::{
 use crate::mfplat_demux::DemuxedSample;
 use std::sync::Arc;
 
+#[path = "mfplat_av1.rs"]
+pub(crate) mod mfplat_av1;
+
 const MAX_EBML_DEPTH: usize = 16;
 const MAX_EBML_SAMPLES_PER_TRACK: usize = 1_000_000;
 const MAX_EBML_TRACKS: usize = 64;
