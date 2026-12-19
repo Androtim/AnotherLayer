@@ -1297,6 +1297,10 @@ mod tests {
             "dwmapi.dll",
             "uxtheme.dll",
             "winhttp.dll",
+            "comctl32.dll",
+            "comdlg32.dll",
+            "imm32.dll",
+            "user32.dll",
         ] {
             hle.synthetic_dlls.insert(dll.to_owned());
         }
@@ -1349,6 +1353,24 @@ mod tests {
             ("winhttp.dll", "WinHttpSendRequest"),
             ("winhttp.dll", "WinHttpReceiveResponse"),
             ("winhttp.dll", "WinHttpQueryHeaders"),
+            ("comctl32.dll", "InitCommonControlsEx"),
+            ("comctl32.dll", "SetWindowSubclass"),
+            ("comctl32.dll", "ImageList_Create"),
+            ("comctl32.dll", "TaskDialogIndirect"),
+            ("comctl32.dll", "DllGetVersion"),
+            ("comdlg32.dll", "GetOpenFileNameW"),
+            ("comdlg32.dll", "ChooseColorW"),
+            ("comdlg32.dll", "PrintDlgExW"),
+            ("comdlg32.dll", "CommDlgExtendedError"),
+            ("imm32.dll", "ImmCreateContext"),
+            ("imm32.dll", "ImmGetCompositionStringA"),
+            ("imm32.dll", "ImmGetDefaultIMEWnd"),
+            ("imm32.dll", "ImmIsIME"),
+            ("user32.dll", "GetClipboardOwner"),
+            ("user32.dll", "GetClipboardFormatNameW"),
+            ("user32.dll", "CountClipboardFormats"),
+            ("user32.dll", "GetPriorityClipboardFormat"),
+            ("user32.dll", "AddClipboardFormatListener"),
         ];
 
         for (dll, sym) in cases {

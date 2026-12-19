@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "entry": 227,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "comctl32.dll + comdlg32.dll + imm32.dll + user32.dll clipboard",
+  "summary": "Implemented pure-Rust std-only Win64 desktop GUI controls, sandboxed common dialogs, IME context lifecycle, and multi-format clipboard synthesis across comctl32.dll, comdlg32.dll, imm32.dll, and user32.dll, authored from public Microsoft Win32 SDK documentation (commctrl.h, commdlg.h, imm.h, winuser.h). Added comctl_comdlg_imm_ext.rs with InitCommonControls/InitCommonControlsEx (dwSize==8 validation), real per-HWND subclass stack (SetWindowSubclass, GetWindowSubclass, RemoveWindowSubclass, DefSubclassProc with dwRefData round-trip and panic-safe chain cursor), real ImageList_* handle lifecycle manager, non-blocking headless-safe TaskDialog/TaskDialogIndirect, LoadIconMetric, LoadIconWithScaleDown, DrawShadowText, and DllGetVersion (reporting ComCtl32 v6.16); comdlg32.dll dialogs (GetOpenFileNameA/W, GetSaveFileNameA/W, ChooseColorA/W, ChooseFontA/W, FindTextA/W, ReplaceTextA/W, PrintDlgA/W, PrintDlgExW, PageSetupDlgW) with x64 lStructSize validation, thread-local CommDlgExtendedError (CDERR_STRUCTSIZE 0x0001), clean headless cancellation, and optional sandboxed test response provider; unified per-HWND/per-HIMC imm32.dll lifecycle (ImmCreateContext, ImmDestroyContext, ImmGetContext, ImmReleaseContext, ImmAssociateContext, ImmAssociateContextEx, open/conversion status, composition/candidate windows, LOGFONTW/A, two-pass GCS_COMPSTR/GCS_RESULTSTR/GCS_CURSORPOS composition buffers, ImmNotifyIME, ImmGetDefaultIMEWnd, ImmIsIME); and unified sandboxed user32.dll multi-format clipboard with automatic CF_TEXT <-> CF_UNICODETEXT synthesis, case-insensitive 0xC000..=0xFFFF custom format dedup, owner/open-window tracking, listener registration, full format enumeration, count, priority lookup, and live sequence numbering.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/comctl_comdlg_imm_ext.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/godot_batch3.rs",
+    "crates/al-hle/src/win64_os_ext/godot_user32_final_a_m.rs",
+    "crates/al-hle/src/win64_os_ext/godot_user32_final_n_z.rs",
+    "crates/al-hle/src/win64_os_ext/sdl3_raylib_wgpu.rs",
+    "crates/al-hle/src/win64_os_ext/godot_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/alacritty_ext.rs",
+    "crates/al-hle/src/win64_os_ext/engine_ui_sys.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-runtime/src/export_forwarder.rs"
+  ],
+  "exports": {
+    "comctl32_dll_new_implemented": 24,
+    "comdlg32_dll_new_implemented": 15,
+    "comdlg32_dll_upgraded_from_stubbed": 2,
+    "imm32_dll_new_implemented": 11,
+    "imm32_dll_upgraded_from_stubbed": 12,
+    "user32_dll_clipboard_new_implemented": 7,
+    "total_new_exports": 57,
+    "total_upgraded_from_stubbed": 14
+  },
+  "standards_verified": [
+    "Windows SDK commctrl.h InitCommonControlsEx (dwSize==8), SetWindowSubclass/GetWindowSubclass/RemoveWindowSubclass/DefSubclassProc stack, ImageList_* handle lifecycle, TaskDialog/TaskDialogIndirect packed 160-byte x64 layout, LoadIconMetric/LoadIconWithScaleDown, DrawShadowText, DllGetVersion v6.16",
+    "Windows SDK commdlg.h OPENFILENAME (152/136), CHOOSECOLOR (72), CHOOSEFONT (104), FINDREPLACE (80), PRINTDLG (120), PRINTDLGEX (136), PAGESETUPDLG (128) validation with thread-local CommDlgExtendedError and CDERR_STRUCTSIZE (0x0001)",
+    "Windows SDK imm.h per-HWND HIMC table, composition/candidate forms, LOGFONTW/LOGFONTA round-trip, ImmGetCompositionStringA/W two-pass byte sizing (GCS_COMPSTR, GCS_RESULTSTR, GCS_CURSORPOS), ImmNotifyIME CPS_COMPLETE/CPS_CANCEL, ImmGetDefaultIMEWnd, ImmIsIME",
+    "Windows SDK winuser.h sandboxed multi-format clipboard with automatic CF_TEXT (1) <-> CF_UNICODETEXT (13) synthesis, case-insensitive RegisterClipboardFormatA/W (0xC000..=0xFFFF), GetClipboardFormatNameA/W, EnumClipboardFormats, CountClipboardFormats, GetPriorityClipboardFormat, GetClipboardSequenceNumber, GetClipboardOwner, GetOpenClipboardWindow, and Add/RemoveClipboardFormatListener"
+  ]
+}

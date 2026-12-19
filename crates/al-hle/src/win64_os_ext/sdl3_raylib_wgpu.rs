@@ -374,7 +374,6 @@ pub struct Sdl3RaylibWgpuState {
     win_msg_atoms: Mutex<BTreeMap<String, u32>>,
     next_icon_handle: AtomicUsize,
     loaded_icons: Mutex<BTreeSet<usize>>,
-    clipboard_seq: AtomicU32,
     standalone_windows: Mutex<BTreeSet<u64>>,
     standalone_classes: Mutex<BTreeMap<String, (u16, usize)>>,
 }
@@ -412,7 +411,6 @@ impl Sdl3RaylibWgpuState {
             win_msg_atoms: Mutex::new(BTreeMap::new()),
             next_icon_handle: AtomicUsize::new(ICON_HANDLE_BASE),
             loaded_icons: Mutex::new(BTreeSet::new()),
-            clipboard_seq: AtomicU32::new(1),
             standalone_windows: Mutex::new(BTreeSet::new()),
             standalone_classes: Mutex::new(BTreeMap::new()),
         }
@@ -894,19 +892,17 @@ win64_abi_fn!(hle_cm_get_device_id_list_w(
 
 win64_abi_fn!(hle_imm_set_composition_string_w(
     h_imc: *mut c_void,
-    _dw_index: u32,
-    _lp_comp: *const c_void,
-    _dw_comp_len: u32,
-    _lp_read: *const c_void,
-    _dw_read_len: u32,
+    dw_index: u32,
+    lp_comp: *const c_void,
+    dw_comp_len: u32,
+    lp_read: *const c_void,
+    dw_read_len: u32,
 ) -> i32 {
-    let st = &default_os_ext().sdl3_raylib_wgpu;
-    st.record_call(
-        IMM32_DLL,
-        "ImmSetCompositionStringW",
-        HleCallDisposition::Stubbed,
-    );
-    i32::from(!h_imc.is_null())
+    unsafe {
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_set_composition_string_w(h_imc, dw_index, lp_comp, dw_comp_len, lp_read, dw_read_len)
+    }
 });
 
 win64_abi_fn!(hle_imm_get_candidate_list_w(
@@ -929,27 +925,11 @@ win64_abi_fn!(hle_imm_get_candidate_list_w(
 });
 
 win64_abi_fn!(hle_imm_get_composition_font_w(h_imc: *mut c_void, lplf: *mut u8) -> i32 {
-    let st = &default_os_ext().sdl3_raylib_wgpu;
-    st.record_call(
-        IMM32_DLL,
-        "ImmGetCompositionFontW",
-        HleCallDisposition::Stubbed,
-    );
-    if h_imc.is_null() || !is_valid_guest_mut_ptr(lplf) {
-        return 0;
+    unsafe {
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_get_composition_font_w(h_imc, lplf)
     }
-    // `LOGFONTW`: 92 bytes (`lfHeight` @ 0, `lfWeight` @ 16, `lfCharSet` @ 23, `lfFaceName` @ 28).
-    let mut lf = [0u8; 92];
-    lf[0..4].copy_from_slice(&(-16i32).to_le_bytes());
-    lf[16..20].copy_from_slice(&400i32.to_le_bytes());
-    lf[23] = 1; // DEFAULT_CHARSET
-    for (i, u) in "Segoe UI".encode_utf16().enumerate() {
-        let off = 28 + i * 2;
-        lf[off..off + 2].copy_from_slice(&u.to_le_bytes());
-    }
-    // SAFETY: Validated writable `LOGFONTW` destination (92 bytes).
-    unsafe { ptr::copy_nonoverlapping(lf.as_ptr(), lplf, lf.len()) };
-    1
 });
 
 win64_abi_fn!(hle_imm_get_ime_file_name_a(
@@ -2957,14 +2937,9 @@ win64_abi_fn!(hle_register_clipboard_format_w(lpsz_format: *const u16) -> u32 {
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let mut ansi = name.into_bytes();
-    ansi.push(0);
-    // SAFETY: `ansi` is NUL-terminated.
-    unsafe {
-        default_os_ext()
-            .godot_user32_final_n_z
-            .register_clipboard_format_a(ansi.as_ptr())
-    }
+    default_os_ext()
+        .godot_user32_final_n_z
+        .register_clipboard_format_name(&name)
 });
 
 win64_abi_fn!(hle_get_clipboard_format_name_a(
@@ -3007,26 +2982,22 @@ win64_abi_fn!(hle_enum_clipboard_formats(format: u32) -> u32 {
         "EnumClipboardFormats",
         HleCallDisposition::Handled,
     );
-    const STANDARD_FORMATS: &[u32] = &[1, 7, 8, 13];
-    let g_am = &default_os_ext().godot_user32_final_a_m;
-    let g_b3 = &default_os_ext().godot_batch3;
-    let mut found_cur = format == 0;
-    for &fmt in STANDARD_FORMATS {
-        let avail = g_am.is_clipboard_format_available(fmt) != 0
-            || !g_b3.get_clipboard_data(fmt).is_null();
-        if !avail {
-            continue;
-        }
-        if found_cur {
-            st.set_last_error(ERROR_SUCCESS);
-            return fmt;
-        }
-        if fmt == format {
-            found_cur = true;
-        }
+    let mut all: BTreeSet<u32> = default_os_ext()
+        .godot_batch3
+        .clipboard_available_formats()
+        .into_iter()
+        .collect();
+    for fmt in default_os_ext()
+        .godot_user32_final_a_m
+        .clipboard_available_format_flags()
+    {
+        all.insert(fmt);
     }
     st.set_last_error(ERROR_SUCCESS);
-    0
+    if format == 0 {
+        return all.into_iter().next().unwrap_or(0);
+    }
+    all.into_iter().find(|&f| f > format).unwrap_or(0)
 });
 
 win64_abi_fn!(hle_get_clipboard_sequence_number() -> u32 {
@@ -3036,7 +3007,7 @@ win64_abi_fn!(hle_get_clipboard_sequence_number() -> u32 {
         "GetClipboardSequenceNumber",
         HleCallDisposition::Handled,
     );
-    st.clipboard_seq.load(Ordering::Acquire)
+    default_os_ext().godot_batch3.clipboard_sequence_number()
 });
 
 win64_abi_fn!(hle_get_menu(hwnd: *mut c_void) -> *mut c_void {
@@ -3532,13 +3503,12 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "CM_Get_Parent"
             | "CM_Get_Device_IDA",
         ) => Some(ImportResolution::HleStubbed),
-        (
-            IMM32_DLL,
-            "ImmSetCompositionStringW"
-            | "ImmGetCandidateListW"
-            | "ImmGetCompositionFontW"
-            | "ImmGetIMEFileNameA",
-        ) => Some(ImportResolution::HleStubbed),
+        (IMM32_DLL, "ImmSetCompositionStringW" | "ImmGetCompositionFontW") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        (IMM32_DLL, "ImmGetCandidateListW" | "ImmGetIMEFileNameA") => {
+            Some(ImportResolution::HleStubbed)
+        }
         (OLE32_DLL, "CLSIDFromString") => Some(ImportResolution::HleImplemented),
         (
             SHELL32_DLL,

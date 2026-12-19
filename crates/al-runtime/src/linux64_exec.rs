@@ -19008,6 +19008,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "shlwapi.dll",
         "shcore.dll",
         "dwmapi.dll",
+        "comctl32.dll",
         "comdlg32.dll",
         "uiautomationcore.dll",
         "winmm.dll",

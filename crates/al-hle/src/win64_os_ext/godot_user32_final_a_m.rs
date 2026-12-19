@@ -896,6 +896,25 @@ impl GodotUser32FinalAMState {
         }
     }
 
+    /// Returns all format IDs explicitly marked available in this state.
+    pub(crate) fn clipboard_available_format_flags(&self) -> Vec<u32> {
+        self.clipboard_formats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Clears test format availability flags.
+    #[cfg(test)]
+    pub(crate) fn clear_clipboard_format_flags_for_test(&self) {
+        self.clipboard_formats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// Registers a synthetic pointer type (and optional pen info) for `GetPointerType` / `GetPointerPenInfo`.
     pub fn register_pointer(
         &self,
@@ -2867,9 +2886,14 @@ win64_abi_fn!(hle_insert_menu_item_w(
 });
 
 win64_abi_fn!(hle_is_clipboard_format_available(format: u32) -> i32 {
-    default_os_ext()
+    if default_os_ext()
         .godot_user32_final_a_m
         .is_clipboard_format_available(format)
+        != 0
+    {
+        return 1;
+    }
+    i32::from(default_os_ext().godot_batch3.clipboard_has_format(format))
 });
 
 win64_abi_fn!(hle_logical_to_physical_point_for_per_monitor_dpi(

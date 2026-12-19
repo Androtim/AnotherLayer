@@ -1265,7 +1265,7 @@ win64_abi_fn!(hle_imm_associate_context_ex(
     st.record_call(
         IMM32_DLL,
         "ImmAssociateContextEx",
-        HleCallDisposition::Stubbed,
+        HleCallDisposition::Handled,
     );
     let h = hwnd as usize as u64;
     if !st.is_known_window(h) {
@@ -1280,6 +1280,9 @@ win64_abi_fn!(hle_imm_associate_context_ex(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(h, h_imc as usize);
+    default_os_ext()
+        .comctl_comdlg_imm
+        .imm_associate_context_ex(hwnd, h_imc, dw_flags);
     st.set_last_error(ERROR_SUCCESS);
     1
 });
@@ -1333,7 +1336,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "GetSystemMenu"
             | "InvalidateRgn",
         ) => Some(ImportResolution::HleImplemented),
-        (IMM32_DLL, "ImmAssociateContextEx") => Some(ImportResolution::HleStubbed),
+        (IMM32_DLL, "ImmAssociateContextEx") => Some(ImportResolution::HleImplemented),
         (UCRTBASE_DLL | MSVCRT_DLL, "_hypotf") => Some(ImportResolution::HleImplemented),
         _ => None,
     }
@@ -1551,7 +1554,7 @@ mod tests {
             (
                 "imm32.dll",
                 "ImmAssociateContextEx",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "api-ms-win-crt-math-l1-1-0.dll",

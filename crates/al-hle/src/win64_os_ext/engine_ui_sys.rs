@@ -2297,8 +2297,8 @@ mod tests {
             (
                 "comdlg32.dll",
                 &[
-                    ("GetOpenFileNameA", ImportResolution::HleStubbed),
-                    ("GetSaveFileNameA", ImportResolution::HleStubbed),
+                    ("GetOpenFileNameA", ImportResolution::HleImplemented),
+                    ("GetSaveFileNameA", ImportResolution::HleImplemented),
                 ],
             ),
             (

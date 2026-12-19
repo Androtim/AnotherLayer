@@ -1280,7 +1280,16 @@ impl GodotUser32FinalNZState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        let key = name.to_ascii_lowercase();
+        self.register_clipboard_format_name(&name)
+    }
+
+    /// Registers a custom clipboard format name (`0xC000..=0xFFFF`) with case-insensitive dedup.
+    pub(crate) fn register_clipboard_format_name(&self, name: &str) -> u32 {
+        if name.is_empty() {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let key = name.to_lowercase();
         let mut formats = self
             .clipboard_formats
             .lock()
@@ -1300,9 +1309,24 @@ impl GodotUser32FinalNZState {
         self.clipboard_format_names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, name);
+            .insert(id, name.to_owned());
         self.set_last_error(0);
         id
+    }
+
+    /// Clears custom clipboard format registrations (for isolated unit tests).
+    #[cfg(test)]
+    pub(crate) fn clear_clipboard_formats_for_test(&self) {
+        self.clipboard_formats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.clipboard_format_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.next_clipboard_format
+            .store(CLIPBOARD_CUSTOM_FORMAT_BASE, Ordering::Release);
     }
 
     // ---- 4 & 5. RegisterDeviceNotificationW / UnregisterDeviceNotification ----

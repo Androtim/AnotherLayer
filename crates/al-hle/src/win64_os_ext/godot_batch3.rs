@@ -16,7 +16,7 @@ use crate::vfs::{VfsHandle, VfsRouter};
 use crate::window::WindowRuntime;
 use al_core::{FlightRecorder, HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind};
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
@@ -266,7 +266,10 @@ struct ClipboardState {
     is_open: bool,
     owner_hwnd: u64,
     sequence_number: u32,
-    formats: BTreeMap<u32, ClipboardEntry>,
+    formats: BTreeMap<u32, Option<ClipboardEntry>>,
+    synthesized: BTreeMap<u32, ClipboardEntry>,
+    listeners: BTreeSet<usize>,
+    listener_updates: u64,
 }
 
 #[derive(Debug, Default)]
@@ -1423,15 +1426,20 @@ impl GodotBatch3State {
             return 0;
         }
         cb.formats.clear();
+        cb.synthesized.clear();
         cb.sequence_number = cb.sequence_number.wrapping_add(1);
+        if !cb.listeners.is_empty() {
+            cb.listener_updates = cb.listener_updates.wrapping_add(1);
+        }
         self.set_last_error(0);
         1
     }
 
-    /// `GetClipboardData` retrieving a pinned pointer for `u_format` from the in-memory clipboard.
+    /// `GetClipboardData` retrieving a pinned pointer for `u_format` from the in-memory clipboard,
+    /// with automatic ANSI <-> UTF-16 synthesis between `CF_TEXT` (1) and `CF_UNICODETEXT` (13).
     pub fn get_clipboard_data(&self, u_format: u32) -> *mut c_void {
         self.record_call(USER32_DLL, "GetClipboardData", HleCallDisposition::Handled);
-        let cb = self
+        let mut cb = self
             .clipboard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1439,13 +1447,39 @@ impl GodotBatch3State {
             self.set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
             return std::ptr::null_mut();
         }
-        if let Some(entry) = cb.formats.get(&u_format) {
+        if let Some(entry_opt) = cb.formats.get(&u_format) {
             self.set_last_error(0);
-            entry.pinned.as_ptr() as *mut c_void
-        } else {
-            self.set_last_error(0);
-            std::ptr::null_mut()
+            return entry_opt
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |e| e.pinned.as_ptr() as *mut c_void);
         }
+        if let Some(synth) = cb.synthesized.get(&u_format) {
+            self.set_last_error(0);
+            return synth.pinned.as_ptr() as *mut c_void;
+        }
+        // Automatic CF_TEXT <-> CF_UNICODETEXT synthesis.
+        let synth_bytes = match u_format {
+            CF_TEXT => cb
+                .formats
+                .get(&CF_UNICODETEXT)
+                .and_then(|e| e.as_ref())
+                .map(|e| utf16le_bytes_to_ansi_z(&e.pinned)),
+            CF_UNICODETEXT => cb
+                .formats
+                .get(&CF_TEXT)
+                .and_then(|e| e.as_ref())
+                .map(|e| ansi_bytes_to_utf16le_z(&e.pinned)),
+            _ => None,
+        };
+        if let Some(bytes) = synth_bytes {
+            let pinned = Pin::new(bytes.into_boxed_slice());
+            let ptr = pinned.as_ptr() as *mut c_void;
+            cb.synthesized.insert(u_format, ClipboardEntry { pinned });
+            self.set_last_error(0);
+            return ptr;
+        }
+        self.set_last_error(0);
+        std::ptr::null_mut()
     }
 
     /// `SetClipboardData` copying guest data for `u_format` into the isolated in-memory clipboard.
@@ -1454,7 +1488,29 @@ impl GodotBatch3State {
     /// Caller must provide a valid `h_mem` pointer matching `u_format` or a `GlobalAlloc` block.
     pub unsafe fn set_clipboard_data(&self, u_format: u32, h_mem: *mut c_void) -> *mut c_void {
         self.record_call(USER32_DLL, "SetClipboardData", HleCallDisposition::Handled);
-        if u_format == 0 || !is_valid_guest_ptr(h_mem) {
+        if u_format == 0 {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        if h_mem.is_null() {
+            let mut cb = self
+                .clipboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !cb.is_open {
+                self.set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+                return std::ptr::null_mut();
+            }
+            cb.formats.insert(u_format, None);
+            cb.synthesized.clear();
+            cb.sequence_number = cb.sequence_number.wrapping_add(1);
+            if !cb.listeners.is_empty() {
+                cb.listener_updates = cb.listener_updates.wrapping_add(1);
+            }
+            self.set_last_error(0);
+            return std::ptr::null_mut();
+        }
+        if !is_valid_guest_ptr(h_mem) {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return std::ptr::null_mut();
         }
@@ -1471,10 +1527,155 @@ impl GodotBatch3State {
             return std::ptr::null_mut();
         }
         let pinned = Pin::new(bytes.into_boxed_slice());
-        cb.formats.insert(u_format, ClipboardEntry { pinned });
+        cb.formats.insert(u_format, Some(ClipboardEntry { pinned }));
+        if u_format == CF_TEXT || u_format == CF_UNICODETEXT {
+            cb.synthesized.remove(&CF_TEXT);
+            cb.synthesized.remove(&CF_UNICODETEXT);
+        }
         cb.sequence_number = cb.sequence_number.wrapping_add(1);
+        if !cb.listeners.is_empty() {
+            cb.listener_updates = cb.listener_updates.wrapping_add(1);
+        }
         self.set_last_error(0);
         h_mem
+    }
+
+    /// `GetClipboardOwner` returning the HWND that owns the current clipboard contents.
+    pub fn get_clipboard_owner(&self) -> *mut c_void {
+        self.record_call(USER32_DLL, "GetClipboardOwner", HleCallDisposition::Handled);
+        let cb = self
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cb.owner_hwnd as usize as *mut c_void
+    }
+
+    /// `GetOpenClipboardWindow` returning the HWND that currently holds the clipboard open.
+    pub fn get_open_clipboard_window(&self) -> *mut c_void {
+        self.record_call(
+            USER32_DLL,
+            "GetOpenClipboardWindow",
+            HleCallDisposition::Handled,
+        );
+        let cb = self
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cb.is_open {
+            cb.owner_hwnd as usize as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    /// `AddClipboardFormatListener` registering an HWND for clipboard update notifications.
+    pub fn add_clipboard_format_listener(&self, hwnd: *mut c_void) -> i32 {
+        self.record_call(
+            USER32_DLL,
+            "AddClipboardFormatListener",
+            HleCallDisposition::Handled,
+        );
+        if hwnd.is_null() {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut cb = self
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cb.listeners.insert(hwnd as usize) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.set_last_error(0);
+        1
+    }
+
+    /// `RemoveClipboardFormatListener` unregistering an HWND from clipboard notifications.
+    pub fn remove_clipboard_format_listener(&self, hwnd: *mut c_void) -> i32 {
+        self.record_call(
+            USER32_DLL,
+            "RemoveClipboardFormatListener",
+            HleCallDisposition::Handled,
+        );
+        if hwnd.is_null() {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut cb = self
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cb.listeners.remove(&(hwnd as usize)) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        self.set_last_error(0);
+        1
+    }
+
+    /// Returns the unified clipboard sequence number.
+    #[must_use]
+    pub fn clipboard_sequence_number(&self) -> u32 {
+        self.clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sequence_number
+    }
+
+    /// Returns whether `format` is available directly or via `CF_TEXT` <-> `CF_UNICODETEXT` synthesis.
+    #[must_use]
+    pub fn clipboard_has_format(&self, format: u32) -> bool {
+        if format == 0 {
+            return false;
+        }
+        let cb = self
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cb.formats.contains_key(&format) {
+            return true;
+        }
+        match format {
+            CF_TEXT => cb.formats.contains_key(&CF_UNICODETEXT),
+            CF_UNICODETEXT => cb.formats.contains_key(&CF_TEXT),
+            _ => false,
+        }
+    }
+
+    /// Returns all sorted clipboard formats available directly or via synthesis.
+    #[must_use]
+    pub fn clipboard_available_formats(&self) -> Vec<u32> {
+        let cb = self
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut set: BTreeSet<u32> = cb.formats.keys().copied().collect();
+        if set.contains(&CF_UNICODETEXT) {
+            set.insert(CF_TEXT);
+        }
+        if set.contains(&CF_TEXT) {
+            set.insert(CF_UNICODETEXT);
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns the number of update notifications recorded for registered listeners.
+    #[must_use]
+    pub fn clipboard_listener_updates(&self) -> u64 {
+        self.clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .listener_updates
+    }
+
+    /// Resets clipboard state for isolated unit tests.
+    #[cfg(test)]
+    pub(crate) fn reset_clipboard_for_test(&self) {
+        *self
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ClipboardState::default();
     }
 
     /// `LoadCursorW` mapping system resource IDs and named cursor strings to deterministic handles.
@@ -2163,8 +2364,46 @@ unsafe fn read_clipboard_payload(u_format: u32, h_mem: *mut c_void) -> Option<Ve
             }
             Some(out)
         }
+        0xC000..=0xFFFF => {
+            let mut out = Vec::new();
+            let p = h_mem.cast::<u8>();
+            for i in 0..(1024 * 1024) {
+                let b = unsafe { ptr::read_unaligned(p.add(i)) };
+                out.push(b);
+                if b == 0 {
+                    return Some(out);
+                }
+            }
+            None
+        }
         _ => None,
     }
+}
+
+fn utf16le_bytes_to_ansi_z(src: &[u8]) -> Vec<u8> {
+    let mut units = Vec::with_capacity(src.len() / 2);
+    for chunk in src.chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let text = String::from_utf16_lossy(&units);
+    let mut out = text.into_bytes();
+    out.push(0);
+    out
+}
+
+fn ansi_bytes_to_utf16le_z(src: &[u8]) -> Vec<u8> {
+    let nul = src.iter().position(|&b| b == 0).unwrap_or(src.len());
+    let text = String::from_utf8_lossy(&src[..nul]);
+    let mut out = Vec::with_capacity((text.len() + 1) * 2);
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 #[derive(Clone, Copy)]

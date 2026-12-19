@@ -50,6 +50,7 @@ pub mod cli_batch7_ext;
 pub mod cli_batch8_ext;
 pub mod cli_batch9_ext;
 pub mod cli_batch_ext;
+pub mod comctl_comdlg_imm_ext;
 pub mod crt_gdi_ext;
 pub mod crypt32_ext;
 pub mod d3dcompiler_ext;
@@ -140,6 +141,7 @@ pub struct Win64OsExtContext {
     pub com: ole32::ComRuntimeState,
     pub shell: shell32::ShellSandboxState,
     pub dwm_uxtheme: dwm_uxtheme_ext::DwmUxThemeState,
+    pub comctl_comdlg_imm: comctl_comdlg_imm_ext::ComctlComdlgImmState,
     pub mfplat: mfplat::MfPlatState,
     pub wic: crate::wic_com::WicState,
     pub engine_ui: engine_ui_sys::EngineUiSysState,
@@ -212,6 +214,7 @@ impl Win64OsExtContext {
             com: ole32::ComRuntimeState::new(),
             shell: shell32::ShellSandboxState::new(),
             dwm_uxtheme: dwm_uxtheme_ext::DwmUxThemeState::new(),
+            comctl_comdlg_imm: comctl_comdlg_imm_ext::ComctlComdlgImmState::new(),
             mfplat: mfplat::MfPlatState::new(),
             wic: crate::wic_com::WicState::new(),
             engine_ui: engine_ui_sys::EngineUiSysState::new(),
@@ -738,9 +741,53 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("x3daudio1_7.dll", "X3DAudioInitialize" | "X3DAudioCalculate") => {
             Some(ImportResolution::HleImplemented)
         }
-        ("comdlg32.dll", "GetOpenFileNameA" | "GetSaveFileNameA") => {
-            Some(ImportResolution::HleStubbed)
-        }
+        (
+            "comctl32.dll",
+            "InitCommonControls"
+            | "InitCommonControlsEx"
+            | "SetWindowSubclass"
+            | "GetWindowSubclass"
+            | "RemoveWindowSubclass"
+            | "DefSubclassProc"
+            | "ImageList_Create"
+            | "ImageList_Destroy"
+            | "ImageList_GetImageCount"
+            | "ImageList_SetImageCount"
+            | "ImageList_GetIconSize"
+            | "ImageList_SetIconSize"
+            | "ImageList_Add"
+            | "ImageList_AddMasked"
+            | "ImageList_ReplaceIcon"
+            | "ImageList_Remove"
+            | "ImageList_SetBkColor"
+            | "ImageList_GetBkColor"
+            | "TaskDialog"
+            | "TaskDialogIndirect"
+            | "LoadIconMetric"
+            | "LoadIconWithScaleDown"
+            | "DrawShadowText"
+            | "DllGetVersion",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "comdlg32.dll",
+            "GetOpenFileNameA"
+            | "GetOpenFileNameW"
+            | "GetSaveFileNameA"
+            | "GetSaveFileNameW"
+            | "ChooseColorA"
+            | "ChooseColorW"
+            | "ChooseFontA"
+            | "ChooseFontW"
+            | "FindTextA"
+            | "FindTextW"
+            | "ReplaceTextA"
+            | "ReplaceTextW"
+            | "PrintDlgA"
+            | "PrintDlgW"
+            | "PrintDlgExW"
+            | "PageSetupDlgW"
+            | "CommDlgExtendedError",
+        ) => Some(ImportResolution::HleImplemented),
         (
             "uiautomationcore.dll",
             "UiaHostProviderFromHwnd"
@@ -837,16 +884,30 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ) => Some(ImportResolution::HleStubbed),
         (
             "imm32.dll",
-            "ImmGetContext"
+            "ImmCreateContext"
+            | "ImmDestroyContext"
+            | "ImmGetContext"
             | "ImmReleaseContext"
             | "ImmAssociateContext"
-            | "ImmGetCompositionStringW"
+            | "ImmAssociateContextEx"
+            | "ImmGetOpenStatus"
+            | "ImmSetOpenStatus"
+            | "ImmGetConversionStatus"
+            | "ImmSetConversionStatus"
+            | "ImmGetCompositionWindow"
             | "ImmSetCompositionWindow"
+            | "ImmGetCandidateWindow"
             | "ImmSetCandidateWindow"
+            | "ImmGetCompositionFontW"
             | "ImmSetCompositionFontA"
             | "ImmSetCompositionFontW"
-            | "ImmNotifyIME",
-        ) => Some(ImportResolution::HleStubbed),
+            | "ImmGetCompositionStringA"
+            | "ImmGetCompositionStringW"
+            | "ImmSetCompositionStringW"
+            | "ImmNotifyIME"
+            | "ImmGetDefaultIMEWnd"
+            | "ImmIsIME",
+        ) => Some(ImportResolution::HleImplemented),
         (
             "crypt32.dll",
             "CryptBinaryToStringA"
@@ -1038,6 +1099,13 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "PhysicalToLogicalPointForPerMonitorDPI"
             | "PostThreadMessageW"
             | "RegisterClipboardFormatA"
+            | "GetClipboardOwner"
+            | "GetOpenClipboardWindow"
+            | "GetClipboardFormatNameW"
+            | "CountClipboardFormats"
+            | "GetPriorityClipboardFormat"
+            | "AddClipboardFormatListener"
+            | "RemoveClipboardFormatListener"
             | "RegisterDeviceNotificationW"
             | "RegisterTouchWindow"
             | "RemoveMenu"
@@ -1557,9 +1625,10 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "x3daudio1_7.dll" => {
             crate::xaudio2_com::lookup_x3daudio_export(sym_name).map(|addr| addr as u64)
         }
-        "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
-            engine_ui_sys::lookup_export(&canonical, sym_name)
-        }
+        "comctl32.dll" => comctl_comdlg_imm_ext::lookup_export(&canonical, sym_name),
+        "comdlg32.dll" => comctl_comdlg_imm_ext::lookup_export(&canonical, sym_name)
+            .or_else(|| engine_ui_sys::lookup_export(&canonical, sym_name)),
+        "uiautomationcore.dll" | "shcore.dll" => engine_ui_sys::lookup_export(&canonical, sym_name),
         "dwmapi.dll" => engine_ui_sys::lookup_export(&canonical, sym_name)
             .or_else(|| dwm_uxtheme_ext::lookup_export(&canonical, sym_name))
             .or_else(|| godot_batch5::lookup_export(&canonical, sym_name)),
@@ -1570,6 +1639,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| crate::oleaut32_com::lookup_export(sym_name)),
         "user32.dll" | "kernel32.dll" | "kernelbase.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
+                .or_else(|| comctl_comdlg_imm_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_user32_batch6::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_user32_final_a_m::lookup_export(&canonical, sym_name))
@@ -1617,6 +1687,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name),
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "hid.dll" | "avrt.dll" | "iphlpapi.dll"
         | "uxtheme.dll" => dwm_uxtheme_ext::lookup_export(&canonical, sym_name)
+            .or_else(|| comctl_comdlg_imm_ext::lookup_export(&canonical, sym_name))
             .or_else(|| godot_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name))
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))

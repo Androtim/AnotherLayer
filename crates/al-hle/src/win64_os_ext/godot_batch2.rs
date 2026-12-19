@@ -82,8 +82,8 @@ const IMAGEHLP_MODULE64_MIN_SIZE: u32 = 584;
 
 // ---- Imm32 constants ----
 
+#[cfg(test)]
 const DEFAULT_HIMC: usize = 0x494D_0001;
-const IMM_ERROR_GENERAL: i32 = -2;
 
 // ---- Crypt32 constants ----
 
@@ -166,9 +166,6 @@ pub struct GodotBatch2State {
     midi_handles: Mutex<BTreeSet<usize>>,
     sym_options: AtomicU32,
     sym_processes: Mutex<BTreeMap<usize, Vec<LoadedSymModule>>>,
-    imm_hwnd_contexts: Mutex<BTreeMap<usize, usize>>,
-    imm_comp_windows: Mutex<BTreeMap<usize, [u8; 32]>>,
-    imm_cand_windows: Mutex<BTreeMap<usize, [u8; 32]>>,
     cert_stores: Mutex<BTreeMap<usize, String>>,
     cert_store_refs: Mutex<BTreeMap<usize, usize>>,
     next_cert_store: AtomicUsize,
@@ -195,9 +192,6 @@ impl GodotBatch2State {
             midi_handles: Mutex::new(BTreeSet::new()),
             sym_options: AtomicU32::new(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS),
             sym_processes: Mutex::new(BTreeMap::new()),
-            imm_hwnd_contexts: Mutex::new(BTreeMap::new()),
-            imm_comp_windows: Mutex::new(BTreeMap::new()),
-            imm_cand_windows: Mutex::new(BTreeMap::new()),
             cert_stores: Mutex::new(BTreeMap::new()),
             cert_store_refs: Mutex::new(BTreeMap::new()),
             next_cert_store: AtomicUsize::new(CERT_STORE_HANDLE_BASE),
@@ -237,7 +231,7 @@ impl GodotBatch2State {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    fn set_last_error(&self, code: u32) {
+    pub(super) fn set_last_error(&self, code: u32) {
         self.last_error_fallback.store(code, Ordering::Release);
         THREAD_LAST_ERROR.with(|c| c.set(code));
         if let Some(hook) = *self
@@ -255,7 +249,7 @@ impl GodotBatch2State {
         self.last_error_fallback.load(Ordering::Acquire)
     }
 
-    fn record_call(&self, dll: &str, symbol: &str, disp: HleCallDisposition) {
+    pub(super) fn record_call(&self, dll: &str, symbol: &str, disp: HleCallDisposition) {
         if let Some(rec) = self
             .attached_recorder
             .read()
@@ -444,39 +438,14 @@ impl GodotBatch2State {
 
     /// `imm32.dll!ImmGetContext`.
     pub fn imm_get_context(&self, hwnd: *mut c_void) -> *mut c_void {
-        self.record_call(IMM32_DLL, "ImmGetContext", HleCallDisposition::Stubbed);
-        if hwnd.is_null() {
-            return std::ptr::null_mut();
-        }
-        let contexts = self
-            .imm_hwnd_contexts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let himc = contexts
-            .get(&(hwnd as usize))
-            .copied()
-            .unwrap_or(DEFAULT_HIMC);
-        himc as *mut c_void
+        default_os_ext().comctl_comdlg_imm.imm_get_context(hwnd)
     }
 
     /// `imm32.dll!ImmAssociateContext`.
     pub fn imm_associate_context(&self, hwnd: *mut c_void, himc: *mut c_void) -> *mut c_void {
-        self.record_call(
-            IMM32_DLL,
-            "ImmAssociateContext",
-            HleCallDisposition::Stubbed,
-        );
-        if hwnd.is_null() {
-            return std::ptr::null_mut();
-        }
-        let mut contexts = self
-            .imm_hwnd_contexts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = contexts
-            .insert(hwnd as usize, himc as usize)
-            .unwrap_or(DEFAULT_HIMC);
-        prev as *mut c_void
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_associate_context(hwnd, himc)
     }
 
     // ---- 6. avrt.dll ----
@@ -1189,123 +1158,87 @@ win64_abi_fn!(hle_mini_dump_write_dump(
 // ---- Win64 ABI Exports: 3. imm32.dll ----
 
 win64_abi_fn!(hle_imm_get_context(hwnd: *mut c_void) -> *mut c_void {
-    default_os_ext().godot_batch2.imm_get_context(hwnd)
+    default_os_ext().comctl_comdlg_imm.imm_get_context(hwnd)
 });
 
 win64_abi_fn!(hle_imm_release_context(hwnd: *mut c_void, himc: *mut c_void) -> i32 {
     default_os_ext()
-        .godot_batch2
-        .record_call(IMM32_DLL, "ImmReleaseContext", HleCallDisposition::Stubbed);
-    i32::from(!hwnd.is_null() && !himc.is_null())
+        .comctl_comdlg_imm
+        .imm_release_context(hwnd, himc)
 });
 
 win64_abi_fn!(hle_imm_associate_context(hwnd: *mut c_void, himc: *mut c_void) -> *mut c_void {
     default_os_ext()
-        .godot_batch2
+        .comctl_comdlg_imm
         .imm_associate_context(hwnd, himc)
 });
 
 win64_abi_fn!(hle_imm_get_composition_string_w(
     himc: *mut c_void,
-    _dw_index: u32,
-    _lp_buf: *mut c_void,
-    _dw_buf_len: u32,
+    dw_index: u32,
+    lp_buf: *mut c_void,
+    dw_buf_len: u32,
 ) -> i32 {
-    default_os_ext().godot_batch2.record_call(
-        IMM32_DLL,
-        "ImmGetCompositionStringW",
-        HleCallDisposition::Stubbed,
-    );
-    if himc.is_null() {
-        return IMM_ERROR_GENERAL;
+    unsafe {
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_get_composition_string_w(himc, dw_index, lp_buf, dw_buf_len)
     }
-    0
 });
 
 win64_abi_fn!(hle_imm_set_composition_window(
     himc: *mut c_void,
     lp_comp_form: *const c_void,
 ) -> i32 {
-    let st = &default_os_ext().godot_batch2;
-    st.record_call(
-        IMM32_DLL,
-        "ImmSetCompositionWindow",
-        HleCallDisposition::Stubbed,
-    );
-    if himc.is_null() || !is_valid_guest_ptr(lp_comp_form) {
-        return 0;
-    }
-    let mut form = [0u8; 32];
-    // SAFETY: `COMPOSITIONFORM` is 28 bytes (32 with x64 tail padding); caller passes valid struct ptr.
     unsafe {
-        std::ptr::copy_nonoverlapping(lp_comp_form.cast::<u8>(), form.as_mut_ptr(), 28);
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_set_composition_window(himc, lp_comp_form.cast())
     }
-    st.imm_comp_windows
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(himc as usize, form);
-    1
 });
 
 win64_abi_fn!(hle_imm_set_candidate_window(
     himc: *mut c_void,
     lp_candidate: *const c_void,
 ) -> i32 {
-    let st = &default_os_ext().godot_batch2;
-    st.record_call(
-        IMM32_DLL,
-        "ImmSetCandidateWindow",
-        HleCallDisposition::Stubbed,
-    );
-    if himc.is_null() || !is_valid_guest_ptr(lp_candidate) {
-        return 0;
-    }
-    let mut cand = [0u8; 32];
-    // SAFETY: `CANDIDATEFORM` is 32 bytes (`dwIndex`, `dwStyle`, `POINT`, `RECT`).
     unsafe {
-        std::ptr::copy_nonoverlapping(lp_candidate.cast::<u8>(), cand.as_mut_ptr(), 32);
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_set_candidate_window(himc, lp_candidate.cast())
     }
-    st.imm_cand_windows
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(himc as usize, cand);
-    1
 });
 
 win64_abi_fn!(hle_imm_set_composition_font_a(
     himc: *mut c_void,
     lplf: *const c_void,
 ) -> i32 {
-    default_os_ext().godot_batch2.record_call(
-        IMM32_DLL,
-        "ImmSetCompositionFontA",
-        HleCallDisposition::Stubbed,
-    );
-    i32::from(!himc.is_null() && is_valid_guest_ptr(lplf))
+    unsafe {
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_set_composition_font_a(himc, lplf.cast())
+    }
 });
 
 win64_abi_fn!(hle_imm_set_composition_font_w(
     himc: *mut c_void,
     lplf: *const c_void,
 ) -> i32 {
-    default_os_ext().godot_batch2.record_call(
-        IMM32_DLL,
-        "ImmSetCompositionFontW",
-        HleCallDisposition::Stubbed,
-    );
-    i32::from(!himc.is_null() && is_valid_guest_ptr(lplf))
+    unsafe {
+        default_os_ext()
+            .comctl_comdlg_imm
+            .imm_set_composition_font_w(himc, lplf.cast())
+    }
 });
 
 win64_abi_fn!(hle_imm_notify_ime(
     himc: *mut c_void,
-    _dw_action: u32,
-    _dw_index: u32,
-    _dw_value: u32,
+    dw_action: u32,
+    dw_index: u32,
+    dw_value: u32,
 ) -> i32 {
     default_os_ext()
-        .godot_batch2
-        .record_call(IMM32_DLL, "ImmNotifyIME", HleCallDisposition::Stubbed);
-    i32::from(!himc.is_null())
+        .comctl_comdlg_imm
+        .imm_notify_ime(himc, dw_action, dw_index, dw_value)
 });
 
 // ---- Win64 ABI Exports: 4. crypt32.dll ----
@@ -2378,43 +2311,51 @@ mod tests {
                 ImportResolution::HleStubbed,
             ),
             // 3. imm32.dll (9)
-            ("imm32.dll", "ImmGetContext", ImportResolution::HleStubbed),
+            (
+                "imm32.dll",
+                "ImmGetContext",
+                ImportResolution::HleImplemented,
+            ),
             (
                 "imm32.dll",
                 "ImmReleaseContext",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "imm32.dll",
                 "ImmAssociateContext",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "imm32.dll",
                 "ImmGetCompositionStringW",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "imm32.dll",
                 "ImmSetCompositionWindow",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "imm32.dll",
                 "ImmSetCandidateWindow",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "imm32.dll",
                 "ImmSetCompositionFontA",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
             (
                 "imm32.dll",
                 "ImmSetCompositionFontW",
-                ImportResolution::HleStubbed,
+                ImportResolution::HleImplemented,
             ),
-            ("imm32.dll", "ImmNotifyIME", ImportResolution::HleStubbed),
+            (
+                "imm32.dll",
+                "ImmNotifyIME",
+                ImportResolution::HleImplemented,
+            ),
             // 4. crypt32.dll (8)
             (
                 "crypt32.dll",
