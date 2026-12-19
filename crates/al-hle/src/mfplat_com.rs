@@ -6116,6 +6116,7 @@ unsafe fn mf_sr_read_sample_impl(
                         codec_private,
                         *channels,
                         0,
+                        None,
                         out_fmt,
                         &mut guard.streams[stream_idx].opus_decoder,
                     ) {
@@ -6187,6 +6188,7 @@ unsafe fn mf_sr_read_sample_impl(
                 channels,
                 pre_skip,
                 header_data,
+                duration_100ns,
                 samples,
                 ..
             } if *subtype == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS => {
@@ -6205,6 +6207,8 @@ unsafe fn mf_sr_read_sample_impl(
                         cursor + 1,
                     )
                 } else {
+                    let max_frames = (*duration_100ns > 0)
+                        .then(|| mfplat_opus::ogg_duration_100ns_to_samples_48k(*duration_100ns));
                     match mfplat_opus::decode_demuxed_opus_sample(
                         &ogg.packet_arena,
                         samples,
@@ -6212,6 +6216,7 @@ unsafe fn mf_sr_read_sample_impl(
                         header_data,
                         *channels,
                         *pre_skip,
+                        max_frames,
                         out_fmt,
                         &mut guard.streams[stream_idx].opus_decoder,
                     ) {

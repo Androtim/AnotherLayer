@@ -1082,11 +1082,24 @@ impl OpusDecoder {
     }
 }
 
+/// Converts an Ogg Opus `duration_100ns` (floor-divided from `granule_position - pre_skip`)
+/// back to the exact 48 kHz sample count per RFC 7845 Section 4.
+#[must_use]
+pub const fn ogg_duration_100ns_to_samples_48k(duration_100ns: u64) -> u64 {
+    if duration_100ns == 0 {
+        0
+    } else {
+        (duration_100ns as u128 * (OPUS_SAMPLE_RATE as u128)).div_ceil(10_000_000u128) as u64
+    }
+}
+
 /// Cursor-tracking decoder wrapper used by `IMFSourceReader` for Ogg Opus and WebM `A_OPUS`.
 #[derive(Debug, Clone)]
 pub struct OpusDecoderState {
     pub decoder: OpusDecoder,
     pub pre_skip_remaining: usize,
+    pub max_output_frames: Option<u64>,
+    pub emitted_frames: u64,
     pub last_cursor: Option<usize>,
 }
 
@@ -1100,18 +1113,28 @@ impl OpusDecoderState {
         Self {
             decoder,
             pre_skip_remaining,
+            max_output_frames: None,
+            emitted_frames: 0,
             last_cursor: None,
         }
     }
 
-    /// Resets decoder state and pre-skip tracking (called on seek or format change).
+    /// Sets the RFC 7845 Section 4 container EOF limit (in 48 kHz samples per channel,
+    /// after `pre_skip` removal) derived from the final Ogg page `granule_position`.
+    pub fn set_max_output_frames(&mut self, max_frames: Option<u64>) {
+        self.max_output_frames = max_frames;
+    }
+
+    /// Resets decoder state, pre-skip tracking, and emitted frame counter (called on seek or format change).
     pub fn reset(&mut self) {
         self.decoder.reset();
         self.pre_skip_remaining = usize::from(self.decoder.pre_skip);
+        self.emitted_frames = 0;
         self.last_cursor = None;
     }
 
-    /// Decodes a packet and trims any remaining RFC 7845 `pre_skip` samples cleanly.
+    /// Decodes a packet and trims any remaining RFC 7845 `pre_skip` samples and
+    /// trailing samples beyond `max_output_frames` cleanly.
     pub fn decode_next_packet(
         &mut self,
         cursor: usize,
@@ -1136,7 +1159,17 @@ impl OpusDecoderState {
         let total_frames = pcm.len() / ch;
         let skip = self.pre_skip_remaining.min(total_frames);
         self.pre_skip_remaining -= skip;
-        let sliced = &pcm[skip * ch..];
+        let mut sliced = &pcm[skip * ch..];
+        if let Some(limit) = self.max_output_frames {
+            let remaining = limit.saturating_sub(self.emitted_frames) as usize;
+            let keep = (sliced.len() / ch).min(remaining);
+            sliced = &sliced[..keep * ch];
+            self.emitted_frames = self.emitted_frames.saturating_add(keep as u64);
+        } else {
+            self.emitted_frames = self
+                .emitted_frames
+                .saturating_add((sliced.len() / ch) as u64);
+        }
         let encoded = encode_opus_pcm(sliced, out_fmt);
         Ok((encoded, skip))
     }
@@ -1151,6 +1184,7 @@ pub fn decode_demuxed_opus_sample(
     header_data: &[u8],
     channels: u16,
     pre_skip_hint: u16,
+    max_output_frames: Option<u64>,
     out_fmt: OpusOutputFormat,
     state: &mut Option<OpusDecoderState>,
 ) -> Result<(Vec<u8>, i64, i64, usize), i32> {
@@ -1169,11 +1203,18 @@ pub fn decode_demuxed_opus_sample(
     let st = state.get_or_insert_with(|| {
         OpusDecoderState::from_header_or_channels(header_data, channels, pre_skip_hint)
     });
+    st.set_max_output_frames(max_output_frames);
     let ch = st.decoder.channels as usize;
     let bps = out_fmt.bits_per_sample() as usize / 8;
     let frame_bytes = ch * bps;
     while cursor < samples.len() {
         let smp = samples[cursor];
+        // On non-sequential seeks into the middle of an Ogg stream, realign emitted_frames
+        // to the packet timestamp so granule end-trimming remains accurate.
+        if cursor > 0 && st.last_cursor.is_some_and(|prev| cursor != prev + 1) {
+            st.emitted_frames =
+                ogg_duration_100ns_to_samples_48k(smp.timestamp_100ns.max(0) as u64);
+        }
         let pkt = &packet_source[smp.offset..smp.offset + smp.size];
         let (bytes, skipped) = st.decode_next_packet(cursor, pkt, out_fmt)?;
         if !bytes.is_empty() {
@@ -1567,6 +1608,7 @@ pub(crate) mod tests {
                     codec_private,
                     *channels,
                     0,
+                    None,
                     OpusOutputFormat::Float32,
                     &mut state,
                 )
@@ -1581,6 +1623,58 @@ pub(crate) mod tests {
                 assert!(f32s.iter().any(|&v| v.abs() > 0.01));
             }
             _ => panic!("expected WebM A_OPUS audio stream"),
+        }
+    }
+
+    #[test]
+    fn ogg_granule_position_end_trim_exact() {
+        assert_eq!(ogg_duration_100ns_to_samples_48k(0), 0);
+        assert_eq!(ogg_duration_100ns_to_samples_48k(5_000_000), 24_000);
+        assert_eq!(ogg_duration_100ns_to_samples_48k(4_000_000), 19_200);
+        assert_eq!(ogg_duration_100ns_to_samples_48k(8_000_000), 38_400);
+        assert_eq!(ogg_duration_100ns_to_samples_48k(10_000_000), 48_000);
+
+        for (label, data) in [
+            ("SILK WB", SILK_WB_OPUS),
+            ("Hybrid FB", HYBRID_FB_OPUS),
+            ("CELT FB", CELT_FB_OPUS),
+        ] {
+            let parsed = crate::mfplat_ogg_flac::parse_ogg(data).unwrap();
+            match &parsed.streams[0] {
+                crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
+                    channels,
+                    pre_skip,
+                    header_data,
+                    samples,
+                    duration_100ns,
+                    ..
+                } => {
+                    let expected_frames = ogg_duration_100ns_to_samples_48k(*duration_100ns);
+                    let mut state = None;
+                    let mut total_frames = 0u64;
+                    for i in 0..samples.len() {
+                        let (bytes, _ts, _dur, _next) = decode_demuxed_opus_sample(
+                            &parsed.packet_arena,
+                            samples,
+                            i,
+                            header_data,
+                            *channels,
+                            *pre_skip,
+                            (expected_frames > 0).then_some(expected_frames),
+                            OpusOutputFormat::Float32,
+                            &mut state,
+                        )
+                        .unwrap();
+                        total_frames += (bytes.len() / (4 * (*channels as usize))) as u64;
+                    }
+                    assert!(expected_frames > 0, "{label}: expected non-zero duration");
+                    assert_eq!(
+                        total_frames, expected_frames,
+                        "{label}: Ogg granule_position trim mismatch"
+                    );
+                }
+                _ => panic!("expected Opus Ogg audio stream"),
+            }
         }
     }
 }

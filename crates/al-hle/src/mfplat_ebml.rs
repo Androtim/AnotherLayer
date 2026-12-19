@@ -1807,6 +1807,7 @@ mod tests {
             );
             assert_eq!(set_g(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
             assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_PCM), S_OK);
+            // WebM A_OPUS now has a built-in pure-Rust Opus decoder, so PCM decode succeeds.
             assert_eq!(
                 set_cur(
                     sr,
@@ -1814,7 +1815,18 @@ mod tests {
                     ptr::null_mut(),
                     dec_mt
                 ),
-                MF_E_TOPO_CODEC_NOT_FOUND
+                S_OK
+            );
+            // Reset back to native Opus passthrough so the interleaved read check below receives raw packets.
+            assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_OPUS), S_OK);
+            assert_eq!(
+                set_cur(
+                    sr,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    ptr::null_mut(),
+                    dec_mt
+                ),
+                S_OK
             );
             assert_eq!(rel_mt(dec_mt), 0);
 

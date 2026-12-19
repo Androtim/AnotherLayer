@@ -34,6 +34,8 @@ const LTC_MEM_LENGTH_MAX: usize = 320;
 const SHELL_BLOCK_LEN: usize = 16;
 const RESAMPLER_HALF_TAPS: usize = 12;
 
+const SILK_LTP_SCALE_Q14: [f32; 3] = [15_565.0 / 16_384.0, 12_288.0 / 16_384.0, 8_192.0 / 16_384.0];
+
 /// Signal type inside a SILK frame (RFC 6716 Table 10).
 const TYPE_NO_VOICE_ACTIVITY: usize = 0;
 const TYPE_VOICED: usize = 2;
@@ -56,8 +58,8 @@ struct SilkChannelState {
     prev_gain_idx: i32,
     prev_lag: i32,
     prev_nlsf_q15: [i16; MAX_LPC_ORDER],
-    exc_mem: [f32; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH],
-    lpc_mem: [f32; MAX_LPC_ORDER],
+    out_hist: [f32; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH],
+    lpc_hist: [f32; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH],
     last_fs_khz: usize,
     first_frame_after_reset: bool,
     resamp_hist: Vec<f32>,
@@ -70,8 +72,8 @@ impl SilkChannelState {
             prev_gain_idx: 10,
             prev_lag: 100,
             prev_nlsf_q15: [0; MAX_LPC_ORDER],
-            exc_mem: [0.0; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH],
-            lpc_mem: [0.0; MAX_LPC_ORDER],
+            out_hist: [0.0; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH],
+            lpc_hist: [0.0; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH],
             last_fs_khz: 16,
             first_frame_after_reset: true,
             resamp_hist: vec![0.0; RESAMPLER_HALF_TAPS * 2 + 4],
@@ -83,8 +85,8 @@ impl SilkChannelState {
         self.prev_gain_idx = 10;
         self.prev_lag = 100;
         self.prev_nlsf_q15 = [0; MAX_LPC_ORDER];
-        self.exc_mem = [0.0; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH];
-        self.lpc_mem = [0.0; MAX_LPC_ORDER];
+        self.out_hist = [0.0; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH];
+        self.lpc_hist = [0.0; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH];
         self.first_frame_after_reset = true;
         self.resamp_hist.fill(0.0);
     }
@@ -129,6 +131,8 @@ pub struct SilkDecoder {
     ch: [SilkChannelState; 2],
     stereo_pred_prev_q13: [i32; 2],
     stereo_s_prev: [f32; 2],
+    stereo_side_prev: f32,
+    mono_prev: f32,
     stereo_mid_only: bool,
 }
 
@@ -141,6 +145,8 @@ impl SilkDecoder {
             ch: [SilkChannelState::new(), SilkChannelState::new()],
             stereo_pred_prev_q13: [0, 0],
             stereo_s_prev: [0.0, 0.0],
+            stereo_side_prev: 0.0,
+            mono_prev: 0.0,
             stereo_mid_only: false,
         }
     }
@@ -151,6 +157,8 @@ impl SilkDecoder {
         self.ch[1].reset();
         self.stereo_pred_prev_q13 = [0, 0];
         self.stereo_s_prev = [0.0, 0.0];
+        self.stereo_side_prev = 0.0;
+        self.mono_prev = 0.0;
         self.stereo_mid_only = false;
     }
 
@@ -228,6 +236,7 @@ impl SilkDecoder {
                         &mut self.ch[c].clone(),
                         true,
                         true,
+                        c == 1,
                         is_wb,
                         fs_khz,
                         nb_subfr,
@@ -261,11 +270,13 @@ impl SilkDecoder {
 
             let mut mid_idx = DecodedSilkIndices::default();
             let mid_cond = !self.ch[0].first_frame_after_reset && f > 0;
+            let mid_was_first = self.ch[0].first_frame_after_reset;
             decode_indices(
                 ec,
                 &mut self.ch[0],
                 vad_flags[0][f],
                 mid_cond,
+                false,
                 is_wb,
                 fs_khz,
                 nb_subfr,
@@ -281,16 +292,9 @@ impl SilkDecoder {
                 nb_subfr,
                 subfr_len,
                 lpc_order,
+                !mid_cond && !mid_was_first,
                 &mut mid_pcm,
             );
-            #[cfg(test)]
-            if fs_khz == 8 && enc_ch == 1 && f == 0 && mid_idx.signal_type == 0 {
-                let mut e2 = 0.0f32;
-                for &v in &mid_pcm {
-                    e2 += v * v;
-                }
-                let _ = e2;
-            }
 
             let mut side_pcm = vec![0.0f32; silk_frame_len];
             if decode_side {
@@ -301,6 +305,7 @@ impl SilkDecoder {
                     &mut self.ch[1],
                     vad_flags[1][f],
                     side_cond,
+                    true,
                     is_wb,
                     fs_khz,
                     nb_subfr,
@@ -315,6 +320,7 @@ impl SilkDecoder {
                     nb_subfr,
                     subfr_len,
                     lpc_order,
+                    false,
                     &mut side_pcm,
                 );
             }
@@ -340,26 +346,45 @@ impl SilkDecoder {
                     let m_prev = if i >= 2 {
                         mid_pcm[i - 2]
                     } else {
-                        self.stereo_s_prev[0]
+                        self.stereo_s_prev[i]
                     };
                     let m_cur = if i >= 1 {
                         mid_pcm[i - 1]
                     } else {
                         self.stereo_s_prev[1]
                     };
+                    let s_cur = if i >= 1 {
+                        side_pcm[i - 1]
+                    } else {
+                        self.stereo_side_prev
+                    };
                     let m_next = mid_pcm[i];
-                    let pred = w0 * m_cur + w1 * (m_prev + m_next - 2.0 * m_cur) * 0.25;
-                    let s = side_pcm[i] + pred;
-                    pcm_internal[0][dst_base + i] = m_cur + s;
-                    pcm_internal[1][dst_base + i] = m_cur - s;
+                    // RFC 6716 Section 4.2.8: low-pass [0.25, 0.5, 0.25] + unfiltered delayed mid/side.
+                    let m_lp = (m_prev + 2.0 * m_cur + m_next) * 0.25;
+                    let s = s_cur + w0 * m_lp;
+                    pcm_internal[0][dst_base + i] = ((1.0 + w1) * m_cur + s).clamp(-1.0, 1.0);
+                    pcm_internal[1][dst_base + i] = ((1.0 - w1) * m_cur - s).clamp(-1.0, 1.0);
                 }
                 if silk_frame_len >= 2 {
                     self.stereo_s_prev = [mid_pcm[silk_frame_len - 2], mid_pcm[silk_frame_len - 1]];
                 }
+                if silk_frame_len >= 1 {
+                    self.stereo_side_prev = side_pcm[silk_frame_len - 1];
+                }
                 self.stereo_pred_prev_q13 = pred_q13;
                 let _ = (&mut w0_prev, &mut w1_prev);
             } else {
-                pcm_internal[0][dst_base..dst_base + silk_frame_len].copy_from_slice(&mid_pcm);
+                // RFC 6716 Section 4.2.8: mono imposes the same 1-sample delay as stereo unmixing.
+                for i in 0..silk_frame_len {
+                    pcm_internal[0][dst_base + i] = if i >= 1 {
+                        mid_pcm[i - 1]
+                    } else {
+                        self.mono_prev
+                    };
+                }
+                if silk_frame_len >= 1 {
+                    self.mono_prev = mid_pcm[silk_frame_len - 1];
+                }
             }
         }
 
@@ -400,8 +425,7 @@ fn decode_stereo_pred(ec: &mut EcDec<'_>) -> [i32; 2] {
         let idx = (ix[c][0] * 3 + ix[c][1]).min(14);
         let low = i32::from(SILK_STEREO_PRED_QUANT_Q13[idx]);
         let high = i32::from(SILK_STEREO_PRED_QUANT_Q13[idx + 1]);
-        let step = (high - low) / 5;
-        pred_q13[c] = low + step * (2 * ix[c][2] as i32 + 1) / 2;
+        pred_q13[c] = low + ((high - low) * (2 * ix[c][2] as i32 + 1) + 5) / 10;
     }
     pred_q13[0] -= pred_q13[1];
     pred_q13
@@ -413,6 +437,7 @@ fn decode_indices(
     state: &mut SilkChannelState,
     vad_flag: bool,
     cond_coding: bool,
+    _is_side: bool,
     is_wb: bool,
     fs_khz: usize,
     nb_subfr: usize,
@@ -524,9 +549,15 @@ fn decode_indices(
     nlsf_stabilize(&mut nlsf_q15[..lpc_order], is_wb);
     out.nlsf_q15 = nlsf_q15;
 
-    // LSF interpolation factor (Table 26)
-    out.nlsf_interp_coef_q2 = if nb_subfr == 4 && !state.first_frame_after_reset {
-        ec.dec_icdf(SILK_NLSF_INTERP_ICDF, 8)
+    // LSF interpolation factor (RFC 6716 Section 4.2.7.5.5, Table 26):
+    // Always decoded for 20 ms frames, even after a decoder reset (where its value is ignored and forced to 4).
+    out.nlsf_interp_coef_q2 = if nb_subfr == 4 {
+        let idx = ec.dec_icdf(SILK_NLSF_INTERP_ICDF, 8);
+        if state.first_frame_after_reset {
+            4
+        } else {
+            idx
+        }
     } else {
         4
     };
@@ -541,7 +572,7 @@ fn decode_indices(
             if d == 0 {
                 decode_abs_pitch_lag(ec, fs_khz, min_lag, max_lag)
             } else {
-                (state.prev_lag + d - 11).clamp(min_lag, max_lag)
+                (state.prev_lag + d - 9).clamp(min_lag, max_lag)
             }
         } else {
             decode_abs_pitch_lag(ec, fs_khz, min_lag, max_lag)
@@ -747,7 +778,8 @@ fn decode_pulses_silk(
         let mut lshift = 0u32;
         while p == 17 && lshift < 10 {
             lshift += 1;
-            p = ec.dec_icdf(SILK_PULSES_PER_BLOCK_ICDF[10], 8) as i32;
+            let tbl = if lshift == 10 { 10 } else { 9 };
+            p = ec.dec_icdf(SILK_PULSES_PER_BLOCK_ICDF[tbl], 8) as i32;
         }
         sum_pulses[b] = p;
         n_lshifts[b] = lshift;
@@ -828,13 +860,15 @@ fn decode_shell_4(ec: &mut EcDec<'_>, pulses: usize, dst: &mut [i32]) {
     dst[3] = (s2_r - s1_2) as i32;
 }
 
-/// Reconstructs SILK time-domain PCM via LTP + LPC all-pole synthesis.
+/// Reconstructs SILK time-domain PCM per RFC 6716 Sections 4.2.7.9.1 and 4.2.7.9.2,
+/// including exact LPC rewhitening of clamped `out[]` and unclamped `lpc[]` history.
 fn reconstruct_channel(
     state: &mut SilkChannelState,
     idx: &DecodedSilkIndices,
     nb_subfr: usize,
     subfr_len: usize,
     lpc_order: usize,
+    _apply_ltp_scale: bool,
     out_pcm: &mut [f32],
 ) {
     let frame_len = nb_subfr * subfr_len;
@@ -842,7 +876,7 @@ fn reconstruct_channel(
     let offset_q23 = SILK_QUANT_OFFSET_Q10[idx.signal_type.min(2)][idx.quant_offset_type.min(1)];
     let a_full = nlsf2a(&idx.nlsf_q15, lpc_order);
 
-    // Optional interpolated LPC for first 2 subframes
+    // Optional interpolated LPC for first 2 subframes (RFC 6716 Section 4.2.7.5.5)
     let mut interp_nlsf = [0i16; MAX_LPC_ORDER];
     let w = idx.nlsf_interp_coef_q2 as i32;
     for c in 0..lpc_order {
@@ -856,20 +890,57 @@ fn reconstruct_channel(
         a_full
     };
 
-    // Make room in excitation history buffer (RFC 6716 Section 4.2.7.9.1)
+    // Shift history buffers to make room for `frame_len` new samples (Section 4.2.7.9.1).
     state
-        .exc_mem
+        .out_hist
         .copy_within(frame_len..(LTC_MEM_LENGTH_MAX + frame_len), 0);
-    let exc_base = LTC_MEM_LENGTH_MAX;
+    state
+        .lpc_hist
+        .copy_within(frame_len..(LTC_MEM_LENGTH_MAX + frame_len), 0);
+    let base = LTC_MEM_LENGTH_MAX;
+    let frame_ltp_scale = SILK_LTP_SCALE_Q14[idx.ltp_scale_idx.min(2)];
+    let mut res = [0.0f32; LTC_MEM_LENGTH_MAX + MAX_FRAME_LENGTH];
 
     for sf in 0..nb_subfr {
         let sf_start = sf * subfr_len;
+        let j = base + sf_start;
         let gain = silk_gain_idx_to_linear(idx.gains_idx[sf]);
+        let inv_gain = if gain > 1e-12 { 1.0 / gain } else { 0.0 };
         let a = if sf < 2 { &a_interp } else { &a_full };
         let lag = idx.pitch_lags[sf].max(0) as usize;
         let ltp_q7 = &idx.ltp_coeffs_q7[sf];
 
+        if idx.signal_type == TYPE_VOICED && lag >= 3 {
+            // Rewhiten clamped out[] and unclamped lpc[] into res[] (Section 4.2.7.9.1).
+            let (out_end, ltp_scale) = if nb_subfr == 4 && sf >= 2 && w < 4 {
+                (j - (sf - 2) * subfr_len, 1.0f32)
+            } else {
+                (j - sf * subfr_len, frame_ltp_scale)
+            };
+            let rewhiten_start = j.saturating_sub(lag + 2);
+            let out_scale = ltp_scale * inv_gain;
+            for i in rewhiten_start..out_end {
+                let mut pred = 0.0f32;
+                for k in 0..lpc_order {
+                    if i > k {
+                        pred += state.out_hist[i - k - 1] * a[k];
+                    }
+                }
+                res[i] = out_scale * (state.out_hist[i] - pred).clamp(-1.0, 1.0);
+            }
+            for i in out_end..j {
+                let mut pred = 0.0f32;
+                for k in 0..lpc_order {
+                    if i > k {
+                        pred += state.lpc_hist[i - k - 1] * a[k];
+                    }
+                }
+                res[i] = inv_gain * (state.lpc_hist[i] - pred);
+            }
+        }
+
         for i in 0..subfr_len {
+            let cur = j + i;
             let e_raw = idx.pulses[sf_start + i];
             // Exact RFC 6716 Section 4.2.7.8.6 excitation reconstruction
             let mut e_q23 = (e_raw << 8) - e_raw.signum() * 20 + offset_q23;
@@ -880,32 +951,31 @@ fn reconstruct_channel(
             seed = seed.wrapping_add(e_raw as u32);
             let exc_raw = (e_q23 as f32) * (1.0 / 8_388_608.0);
 
-            let mut ltp_pred = 0.0f32;
+            let mut r = exc_raw;
             if idx.signal_type == TYPE_VOICED && lag >= 3 {
-                let p_idx = exc_base + sf_start + i;
                 for tap in 0..5 {
                     let off = lag + tap - 2;
-                    if p_idx >= off {
-                        ltp_pred += state.exc_mem[p_idx - off] * (f32::from(ltp_q7[tap]) / 128.0);
+                    if cur >= off {
+                        r += res[cur - off] * (f32::from(ltp_q7[tap]) / 128.0);
                     }
                 }
             }
+            res[cur] = r;
 
-            let res_val = (exc_raw + ltp_pred).clamp(-16.0, 16.0);
-            state.exc_mem[exc_base + sf_start + i] = res_val;
-
-            // LPC all-pole synthesis filter (RFC 6716 Section 4.2.7.9.2):
-            // lpc[i] = (gain_Q16 / 65536) * res[i] + sum(lpc[i-k-1] * a[k])
+            // LPC all-pole synthesis filter (RFC 6716 Section 4.2.7.9.2)
             let mut lpc_pred = 0.0f32;
             for k in 0..lpc_order {
-                lpc_pred += a[k] * state.lpc_mem[k];
+                lpc_pred += state.lpc_hist[cur - k - 1] * a[k];
             }
-            let lpc_val = (gain * res_val + lpc_pred).clamp(-16.0, 16.0);
-            for k in (1..lpc_order).rev() {
-                state.lpc_mem[k] = state.lpc_mem[k - 1];
-            }
-            state.lpc_mem[0] = lpc_val;
-            out_pcm[sf_start + i] = lpc_val.clamp(-1.0, 1.0);
+            let lpc_val = gain * r + lpc_pred;
+            state.lpc_hist[cur] = if lpc_val.is_finite() {
+                lpc_val.clamp(-16.0, 16.0)
+            } else {
+                0.0
+            };
+            let clamped = state.lpc_hist[cur].clamp(-1.0, 1.0);
+            state.out_hist[cur] = clamped;
+            out_pcm[sf_start + i] = clamped;
         }
     }
     state.prev_nlsf_q15 = idx.nlsf_q15;
@@ -918,11 +988,14 @@ fn reconstruct_channel(
 fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &mut [f32]) {
     let taps_per_phase = RESAMPLER_HALF_TAPS * 2;
     let target_delay_48k = match factor {
-        6 => 26.0f64, // NB: 0.538 ms
-        4 => 33.0f64, // MB: 0.692 ms
-        _ => 34.0f64, // WB: 0.706 ms
+        6 => 28.0f64, // NB: align group delay to reference (~26 + 2 samp residual)
+        4 => 34.0f64, // MB: align group delay to reference (~33 + 1 samp residual)
+        _ => 36.0f64, // WB: align group delay to reference (~34 + 2 samp residual)
     };
-    let center = (target_delay_48k / (factor as f64)).clamp(4.0, (taps_per_phase - 4) as f64);
+    // work[n + t] is input sample x[n + t - taps_per_phase], so peak at
+    // t = (taps_per_phase - 1 - center) + frac gives delay (1 + center) input samples.
+    let center = (target_delay_48k / (factor as f64) - 1.0).clamp(2.0, (taps_per_phase - 4) as f64);
+    let half_win = (center + 1.0).min(RESAMPLER_HALF_TAPS as f64);
     if hist.len() < taps_per_phase {
         hist.resize(taps_per_phase, 0.0);
     }
@@ -932,7 +1005,8 @@ fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &m
     work.extend_from_slice(input);
 
     let inv_factor = 1.0 / (factor as f64);
-    let cutoff = 0.90 * inv_factor;
+    // `d` is measured in input-sample units (8/12/16 kHz), so Nyquist is 1.0.
+    let cutoff = 0.90f64;
     for n in 0..input.len() {
         for p in 0..factor {
             let out_idx = n * factor + p;
@@ -944,16 +1018,15 @@ fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &m
             let mut w_sum = 0.0f64;
             for t in 0..taps_per_phase {
                 let d = (t as f64) - (taps_per_phase as f64 - 1.0 - center) - frac;
+                if d.abs() >= half_win {
+                    continue;
+                }
                 let sinc = if d.abs() < 1e-9 {
                     cutoff
                 } else {
                     (PI * cutoff * d).sin() / (PI * d)
                 };
-                let w = if d.abs() < (RESAMPLER_HALF_TAPS as f64) {
-                    0.5 * (1.0 + (PI * d / (RESAMPLER_HALF_TAPS as f64)).cos())
-                } else {
-                    0.0
-                };
+                let w = 0.5 * (1.0 + (PI * d / half_win).cos());
                 let coeff = sinc * w;
                 acc += f64::from(work[n + t]) * coeff;
                 w_sum += coeff;
