@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "entry": 233,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "dwrite_com.rs (DirectWrite system font discovery, lightweight SFNT header scanning, lazy loading, cross-platform family aliasing, and IDWriteFontFallback)",
+  "summary": "Replaced eager whole-file system font loading with bounded SFNT header-only scanning across Linux and Windows font directories (plus AL_FONT_DIRS override, XDG_DATA_HOME, and LOCALAPPDATA), lazy cmap and full-font loading with shared TTC file bytes, combined ID 1 and ID 16 family indexing sorted by (weight, stretch, style), Windows-to-Linux family aliasing across sans/monospace/serif categories, consistent GetFirstMatchingFont/GetMatchingFonts distance matching, exact dwrite.h GetInformationalStrings IDs (11/12/13/14/16), lock-free refresh scanning outside SYS_COLLECTION mutex, and IDWriteFactory2::GetSystemFontFallback with IDWriteFontFallback::MapCharacters.",
+  "external_crates_added": 0,
+  "modules_modified": [
+    "crates/al-hle/src/dwrite_com.rs"
+  ],
+  "discovery_limits": {
+    "max_system_font_files": 1024,
+    "max_system_font_depth": 6,
+    "max_name_table_bytes": 262144,
+    "max_lazy_cmap_bytes": 8388608,
+    "max_ttc_discovery_faces": 64
+  },
+  "font_dirs": {
+    "override_env": "AL_FONT_DIRS (colon/semicolon separated, Windows drive-letter aware)",
+    "windows": [
+      "%WINDIR%\\Fonts (fallback C:\\Windows\\Fonts)",
+      "%LOCALAPPDATA%\\Microsoft\\Windows\\Fonts"
+    ],
+    "linux": [
+      "/usr/share/fonts",
+      "/usr/local/share/fonts",
+      "$XDG_DATA_HOME/fonts",
+      "$HOME/.local/share/fonts"
+    ]
+  },
+  "host_scan_results": {
+    "windows": {
+      "dirs": [
+        "C:\\WINDOWS\\Fonts",
+        "C:\\Users\\Androtim\\AppData\\Local\\Microsoft\\Windows\\Fonts"
+      ],
+      "files_discovered": 326,
+      "families_discovered": 145,
+      "faces_discovered": 349,
+      "scan_ms_final": 82.54,
+      "aliases_verified": {
+        "Segoe UI": "Segoe UI",
+        "Consolas": "Consolas",
+        "Cascadia Mono": "Cascadia Mono",
+        "Arial": "Arial",
+        "Courier New": "Courier New",
+        "Times New Roman": "Times New Roman",
+        "Calibri": "Calibri"
+      }
+    },
+    "linux_wsl": {
+      "dirs": [
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/home/androtim/.local/share/fonts"
+      ],
+      "files_discovered": 30,
+      "families_discovered": 7,
+      "faces_discovered": 30,
+      "scan_ms_cold": 23.96,
+      "scan_ms_warm": 2.92,
+      "aliases_verified": {
+        "Segoe UI": "DejaVu Sans",
+        "Consolas": "DejaVu Sans Mono",
+        "Cascadia Mono": "DejaVu Sans Mono",
+        "Arial": "DejaVu Sans",
+        "Courier New": "DejaVu Sans Mono",
+        "Times New Roman": "DejaVu Serif",
+        "Calibri": "DejaVu Sans"
+      }
+    }
+  },
+  "verification": {
+    "windows": {
+      "fmt_check": "pass",
+      "test_cmd": "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-hle --lib -- d2d1 dwrite",
+      "tests_passed": 20,
+      "tests_failed": 0,
+      "test_wall_s": 0.19,
+      "clippy_all_targets_deny_warnings": "pass"
+    },
+    "linux_wsl": {
+      "fmt_check": "pass",
+      "test_cmd": "cargo test -p al-hle --lib -- d2d1 dwrite",
+      "tests_passed": 20,
+      "tests_failed": 0,
+      "test_wall_s": 0.01,
+      "clippy_all_targets_deny_warnings": "pass"
+    }
+  },
+  "new_tests": [
+    "dwrite_com::tests::entry233_real_system_font_discovery_and_rasterization",
+    "dwrite_com::tests::entry233_ttc_multiface_aliases_and_matching",
+    "dwrite_com::tests::entry233_al_font_dirs_split_and_fallback_map_characters",
+    "dwrite_com::tests::entry233_text_layout_auto_resolves_system_font"
+  ],
+  "parallel_safety_fix": "Replaced process-global active_dwrite_object_count() comparisons in dwrite_com::tests with exact per-object Release() == 0 refcount checks so all 20 d2d1/dwrite tests pass deterministically under default parallel test execution."
+}

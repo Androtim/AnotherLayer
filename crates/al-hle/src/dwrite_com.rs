@@ -15,6 +15,7 @@ use crate::d3d12_com::{
 use crate::win64_os_ext::{default_os_ext, read_guid_unaligned, read_wstr_bounded};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -39,9 +40,15 @@ pub const DWRITE_MAX_CMAP_SEGMENTS: usize = 65_536;
 /// Maximum UTF-16 code units accepted by `CreateTextLayout`.
 pub const DWRITE_MAX_TEXT_UNITS: usize = 1_048_576;
 /// Maximum font files scanned during system font discovery.
-const MAX_SYSTEM_FONT_FILES: usize = 512;
+const MAX_SYSTEM_FONT_FILES: usize = 1024;
 /// Maximum directory recursion depth during system font discovery.
 const MAX_SYSTEM_FONT_DEPTH: usize = 6;
+/// Maximum `name` table size read during lightweight header scanning (256 KiB).
+const MAX_SYSTEM_FONT_NAME_TABLE_BYTES: usize = 256 * 1024;
+/// Maximum `cmap` table size read lazily for `HasCharacter` checks (8 MiB).
+const MAX_SYSTEM_FONT_CMAP_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum faces indexed from a single `.ttc` collection during discovery.
+const MAX_TTC_DISCOVERY_FACES: u32 = 64;
 
 // ---- HRESULT Constants (`winerror.h` / `dwrite.h`) ----
 
@@ -181,6 +188,13 @@ pub const IID_IDWRITE_GLYPH_RUN_ANALYSIS: Guid = Guid::new(
     0xe085,
     0x42d4,
     [0x81, 0xe3, 0x6a, 0x88, 0x3b, 0xde, 0xd1, 0x18],
+);
+/// `IID_IDWriteFontFallback` (`efa008f9-f7a1-48bf-b05c-f224713cc0ff`).
+pub const IID_IDWRITE_FONT_FALLBACK: Guid = Guid::new(
+    0xefa0_08f9,
+    0xf7a1,
+    0x48bf,
+    [0xb0, 0x5c, 0xf2, 0x24, 0x71, 0x3c, 0xc0, 0xff],
 );
 
 pub const DWRITE_TEXTURE_ALIASED_1X1: u32 = 0;
@@ -691,6 +705,8 @@ pub struct SfntFont {
     pub stretch: u32,
     pub style: u32,
     pub is_symbol: bool,
+    pub is_fixed_pitch: bool,
+    pub is_serif: bool,
     pub metrics: DwriteFontMetrics,
     pub family_names: Vec<(String, String)>,
     pub face_names: Vec<(String, String)>,
@@ -913,6 +929,8 @@ pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont,
     let mut os2_cap_height: Option<u16> = None;
     let mut os2_strike_size: Option<u16> = None;
     let mut os2_strike_pos: Option<i16> = None;
+    let mut os2_serif_hint = false;
+    let mut os2_mono_hint = false;
 
     if let Some(os2) = table_slice(b"OS/2") {
         if os2.len() >= 78 {
@@ -931,6 +949,13 @@ pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont,
             if strike_sz > 0 {
                 os2_strike_size = Some(strike_sz as u16);
                 os2_strike_pos = Some(strike_pos);
+            }
+            let family_class_major = (or.u16(30)? >> 8) as u8;
+            if matches!(family_class_major, 1..=5 | 7) {
+                os2_serif_hint = true;
+            }
+            if os2.len() >= 36 && os2[32] == 2 && os2[35] == 9 {
+                os2_mono_hint = true;
             }
             let fs_selection = or.u16(62)?;
             if (fs_selection & 0x0001) != 0 {
@@ -963,6 +988,7 @@ pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont,
     // 5. `post` (optional)
     let mut underline_position = -((i32::from(units_per_em) / 10).max(1)) as i16;
     let mut underline_thickness = (units_per_em / 20).max(1);
+    let mut is_fixed_pitch = os2_mono_hint;
     if let Some(post) = table_slice(b"post") {
         if post.len() >= 12 {
             let pr = BeReader::new(post);
@@ -970,6 +996,12 @@ pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont,
             let ut = pr.i16(10)?;
             if ut > 0 {
                 underline_thickness = ut as u16;
+            }
+        }
+        if post.len() >= 16 {
+            let fp = u32::from_be_bytes([post[12], post[13], post[14], post[15]]);
+            if fp != 0 {
+                is_fixed_pitch = true;
             }
         }
     }
@@ -1071,6 +1103,8 @@ pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont,
         stretch,
         style,
         is_symbol,
+        is_fixed_pitch,
+        is_serif: os2_serif_hint,
         metrics,
         family_names,
         face_names,
@@ -1124,23 +1158,46 @@ fn locale_tag_for(platform_id: u16, language_id: u16) -> String {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_name_table(
-    name: &[u8],
-) -> (
-    Vec<(String, String)>,
-    Vec<(String, String)>,
-    Vec<(String, String)>,
-) {
+struct ParsedNameTable {
+    family_names: Vec<(String, String)>,
+    win32_family_names: Vec<(String, String)>,
+    win32_subfamily_names: Vec<(String, String)>,
+    all_family_aliases: Vec<String>,
+    face_names: Vec<(String, String)>,
+    full_names: Vec<(String, String)>,
+}
+
+fn parse_name_table_full(name: &[u8]) -> ParsedNameTable {
     if name.len() < 6 {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return ParsedNameTable {
+            family_names: Vec::new(),
+            win32_family_names: Vec::new(),
+            win32_subfamily_names: Vec::new(),
+            all_family_aliases: Vec::new(),
+            face_names: Vec::new(),
+            full_names: Vec::new(),
+        };
     }
     let r = BeReader::new(name);
     let Ok(count) = r.u16(2) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return ParsedNameTable {
+            family_names: Vec::new(),
+            win32_family_names: Vec::new(),
+            win32_subfamily_names: Vec::new(),
+            all_family_aliases: Vec::new(),
+            face_names: Vec::new(),
+            full_names: Vec::new(),
+        };
     };
     let Ok(storage_off) = r.u16(4) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return ParsedNameTable {
+            family_names: Vec::new(),
+            win32_family_names: Vec::new(),
+            win32_subfamily_names: Vec::new(),
+            all_family_aliases: Vec::new(),
+            face_names: Vec::new(),
+            full_names: Vec::new(),
+        };
     };
     let count = count.min(DWRITE_MAX_NAME_RECORDS);
     let storage_off = usize::from(storage_off);
@@ -1201,18 +1258,55 @@ fn parse_name_table(
         out
     };
 
-    let families = if !fam16.is_empty() {
-        finalize(fam16)
+    let win32_family_names = finalize(fam1);
+    let typographic_family_names = finalize(fam16);
+    let win32_subfamily_names = finalize(sub2);
+    let typographic_subfamily_names = finalize(sub17);
+    let full_names = finalize(full4);
+
+    let mut alias_seen = BTreeSet::new();
+    let mut all_family_aliases = Vec::new();
+    for (_, s) in typographic_family_names
+        .iter()
+        .chain(win32_family_names.iter())
+    {
+        let key = s.to_ascii_lowercase();
+        if alias_seen.insert(key) {
+            all_family_aliases.push(s.clone());
+        }
+    }
+
+    let family_names = if !typographic_family_names.is_empty() {
+        typographic_family_names
     } else {
-        finalize(fam1)
+        win32_family_names.clone()
     };
-    let faces = if !sub17.is_empty() {
-        finalize(sub17)
+    let face_names = if !typographic_subfamily_names.is_empty() {
+        typographic_subfamily_names
     } else {
-        finalize(sub2)
+        win32_subfamily_names.clone()
     };
-    let fulls = finalize(full4);
-    (families, faces, fulls)
+
+    ParsedNameTable {
+        family_names,
+        win32_family_names,
+        win32_subfamily_names,
+        all_family_aliases,
+        face_names,
+        full_names,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_name_table(
+    name: &[u8],
+) -> (
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+) {
+    let parsed = parse_name_table_full(name);
+    (parsed.family_names, parsed.face_names, parsed.full_names)
 }
 
 fn parse_cmap_table(cmap: &[u8]) -> Result<(Option<CmapMapping>, bool), i32> {
@@ -1497,57 +1591,424 @@ fn fallback_font() -> Arc<SfntFont> {
 
 // ---- Font Collection & System Font Discovery ----
 
+#[derive(Debug, Clone)]
+struct FontFaceMeta {
+    num_glyphs: u16,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+    is_symbol: bool,
+    is_fixed_pitch: bool,
+    is_serif: bool,
+    metrics: DwriteFontMetrics,
+    family_names: Vec<(String, String)>,
+    win32_family_names: Vec<(String, String)>,
+    win32_subfamily_names: Vec<(String, String)>,
+    family_aliases: Vec<String>,
+    face_names: Vec<(String, String)>,
+    full_names: Vec<(String, String)>,
+}
+
+impl FontFaceMeta {
+    fn primary_family_name(&self) -> &str {
+        self.family_names
+            .first()
+            .map_or("AnotherLayer Sans", |(_, s)| s.as_str())
+    }
+}
+
+#[derive(Debug)]
+enum FontFaceSource {
+    Memory(Arc<SfntFont>),
+    File {
+        path: PathBuf,
+        file_bytes: Arc<OnceLock<Option<Arc<Vec<u8>>>>>,
+        face_index: u32,
+        cmap_loc: Option<(u64, usize)>,
+        cmap_cache: OnceLock<Option<CmapMapping>>,
+        font_cache: OnceLock<Option<Arc<SfntFont>>>,
+    },
+}
+
+/// Discovered font face entry storing lightweight parsed SFNT metadata up front
+/// and lazily reading `cmap` / full font bytes on demand.
+#[derive(Debug)]
+struct SystemFontEntry {
+    meta: FontFaceMeta,
+    source: FontFaceSource,
+}
+
+impl SystemFontEntry {
+    fn from_sfnt(font: Arc<SfntFont>) -> Arc<Self> {
+        let primary = font.primary_family_name().to_owned();
+        let meta = FontFaceMeta {
+            num_glyphs: font.num_glyphs,
+            weight: font.weight,
+            stretch: font.stretch,
+            style: font.style,
+            is_symbol: font.is_symbol,
+            is_fixed_pitch: font.is_fixed_pitch,
+            is_serif: font.is_serif,
+            metrics: font.metrics,
+            family_names: font.family_names.clone(),
+            win32_family_names: font.family_names.clone(),
+            win32_subfamily_names: font.face_names.clone(),
+            family_aliases: vec![primary],
+            face_names: font.face_names.clone(),
+            full_names: font.full_names.clone(),
+        };
+        Arc::new(Self {
+            meta,
+            source: FontFaceSource::Memory(font),
+        })
+    }
+
+    fn primary_family_name(&self) -> &str {
+        self.meta.primary_family_name()
+    }
+
+    fn has_char(&self, codepoint: u32) -> bool {
+        match &self.source {
+            FontFaceSource::Memory(font) => font.glyph_index(codepoint) != 0,
+            FontFaceSource::File {
+                path,
+                cmap_loc,
+                cmap_cache,
+                font_cache,
+                ..
+            } => {
+                if let Some(Some(font)) = font_cache.get() {
+                    return font.glyph_index(codepoint) != 0;
+                }
+                let cached = cmap_cache.get_or_init(|| {
+                    let &(off, len) = cmap_loc.as_ref()?;
+                    if len == 0 || len > MAX_SYSTEM_FONT_CMAP_BYTES {
+                        return None;
+                    }
+                    let mut file = std::fs::File::open(path).ok()?;
+                    let file_len = file.metadata().ok()?.len();
+                    let raw = read_exact_at(&mut file, off, len, file_len)?;
+                    let (cmap, _) = parse_cmap_table(&raw).ok()?;
+                    cmap
+                });
+                cached
+                    .as_ref()
+                    .is_some_and(|m| m.map_codepoint(codepoint, self.meta.num_glyphs) != 0)
+            }
+        }
+    }
+
+    fn load_sfnt(&self) -> Option<Arc<SfntFont>> {
+        match &self.source {
+            FontFaceSource::Memory(font) => Some(Arc::clone(font)),
+            FontFaceSource::File {
+                path,
+                file_bytes,
+                face_index,
+                font_cache,
+                ..
+            } => font_cache
+                .get_or_init(|| {
+                    let raw_arc = file_bytes
+                        .get_or_init(|| {
+                            let meta = std::fs::metadata(path).ok()?;
+                            if meta.len() == 0 || meta.len() > DWRITE_MAX_FONT_BYTES as u64 {
+                                return None;
+                            }
+                            let raw = std::fs::read(path).ok()?;
+                            Some(Arc::new(raw))
+                        })
+                        .as_ref()?;
+                    let font = parse_sfnt_font(Arc::clone(raw_arc), *face_index).ok()?;
+                    Some(Arc::new(font))
+                })
+                .clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontCategory {
+    Sans,
+    Monospace,
+    Serif,
+}
+
+fn classify_family_name(name: &str) -> Option<FontCategory> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "consolas" | "cascadia code" | "cascadia mono" | "courier new" | "courier"
+        | "lucida console" | "dejavu sans mono" | "liberation mono" | "ubuntu mono"
+        | "ubuntu sans mono" | "noto sans mono" | "monospace" | "ui-monospace"
+        | "jetbrains mono" | "fira code" | "hack" | "source code pro" | "inconsolata"
+        | "freemono" | "cousine" => Some(FontCategory::Monospace),
+        "times new roman" | "times" | "georgia" | "cambria" | "palatino" | "palatino linotype"
+        | "book antiqua" | "garamond" | "dejavu serif" | "liberation serif" | "noto serif"
+        | "serif" | "ui-serif" | "freeserif" | "charter" | "bitstream charter" => {
+            Some(FontCategory::Serif)
+        }
+        "segoe ui"
+        | "arial"
+        | "helvetica"
+        | "calibri"
+        | "tahoma"
+        | "verdana"
+        | "microsoft sans serif"
+        | "trebuchet ms"
+        | "candara"
+        | "corbel"
+        | "dejavu sans"
+        | "liberation sans"
+        | "ubuntu"
+        | "ubuntu sans"
+        | "noto sans"
+        | "roboto"
+        | "inter"
+        | "cantarell"
+        | "open sans"
+        | "sans-serif"
+        | "system-ui"
+        | "ui-sans-serif"
+        | "freesans"
+        | "arimo" => Some(FontCategory::Sans),
+        _ => None,
+    }
+}
+
+fn preferred_families_for(category: FontCategory) -> &'static [&'static str] {
+    match category {
+        FontCategory::Monospace => &[
+            "consolas",
+            "cascadia mono",
+            "cascadia code",
+            "dejavu sans mono",
+            "liberation mono",
+            "ubuntu sans mono",
+            "ubuntu mono",
+            "noto sans mono",
+            "jetbrains mono",
+            "fira code",
+            "hack",
+            "source code pro",
+            "inconsolata",
+            "cousine",
+            "courier new",
+            "freemono",
+        ],
+        FontCategory::Serif => &[
+            "times new roman",
+            "liberation serif",
+            "dejavu serif",
+            "noto serif",
+            "georgia",
+            "cambria",
+            "freeserif",
+            "garamond",
+            "palatino linotype",
+            "charter",
+            "bitstream charter",
+        ],
+        FontCategory::Sans => &[
+            "segoe ui",
+            "liberation sans",
+            "dejavu sans",
+            "ubuntu sans",
+            "ubuntu",
+            "noto sans",
+            "inter",
+            "roboto",
+            "arial",
+            "helvetica",
+            "calibri",
+            "tahoma",
+            "verdana",
+            "cantarell",
+            "open sans",
+            "freesans",
+            "arimo",
+        ],
+    }
+}
+
 #[derive(Debug)]
 struct FontFamilyData {
     names: Vec<(String, String)>,
-    fonts: Vec<Arc<SfntFont>>,
+    fonts: Vec<Arc<SystemFontEntry>>,
+    is_fixed_pitch: bool,
+    is_serif: bool,
+    is_symbol: bool,
 }
 
 #[derive(Debug)]
 struct FontCollectionData {
     families: Vec<Arc<FontFamilyData>>,
-    /// Map from lowercase family name to index in `families`.
+    /// Map from lowercase primary family name or alias (ID 1 / ID 16) to index in `families`.
     by_name: BTreeMap<String, usize>,
 }
 
-type FamilyGroupMap = BTreeMap<String, (Vec<(String, String)>, Vec<Arc<SfntFont>>)>;
+type FamilyGroupMap = BTreeMap<
+    String,
+    (
+        Vec<(String, String)>,
+        Vec<String>,
+        Vec<Arc<SystemFontEntry>>,
+    ),
+>;
 
 impl FontCollectionData {
-    fn from_fonts(fonts: Vec<Arc<SfntFont>>) -> Arc<Self> {
+    fn from_entries(entries: Vec<Arc<SystemFontEntry>>) -> Arc<Self> {
         let mut grouped: FamilyGroupMap = BTreeMap::new();
-        for font in fonts {
-            let fam = font.primary_family_name().to_owned();
+        for entry in entries {
+            let fam = entry.primary_family_name().to_owned();
             let key = fam.to_ascii_lowercase();
-            let entry = grouped.entry(key).or_insert_with(|| {
-                let names = if font.family_names.is_empty() {
+            let slot = grouped.entry(key).or_insert_with(|| {
+                let names = if entry.meta.family_names.is_empty() {
                     vec![("en-us".to_owned(), fam)]
                 } else {
-                    font.family_names.clone()
+                    entry.meta.family_names.clone()
                 };
-                (names, Vec::new())
+                (names, Vec::new(), Vec::new())
             });
-            entry.1.push(font);
+            for alias in &entry.meta.family_aliases {
+                slot.1.push(alias.clone());
+            }
+            slot.2.push(entry);
         }
 
         if grouped.is_empty() {
-            let fb = fallback_font();
+            let fb = SystemFontEntry::from_sfnt(fallback_font());
             grouped.insert(
                 fb.primary_family_name().to_ascii_lowercase(),
-                (fb.family_names.clone(), vec![fb]),
+                (
+                    fb.meta.family_names.clone(),
+                    fb.meta.family_aliases.clone(),
+                    vec![fb],
+                ),
             );
         }
 
         let mut families = Vec::with_capacity(grouped.len());
         let mut by_name = BTreeMap::new();
-        for (idx, (key, (names, fonts))) in grouped.into_iter().enumerate() {
+        let mut secondary_aliases: Vec<(String, usize)> = Vec::new();
+        for (idx, (key, (names, aliases, mut fonts))) in grouped.into_iter().enumerate() {
+            fonts.sort_by_key(|f| (f.meta.weight, f.meta.stretch, f.meta.style));
+            let is_symbol = fonts.iter().all(|f| f.meta.is_symbol);
+            let name_lower = key.as_str();
+            let is_fixed_pitch = fonts.iter().any(|f| f.meta.is_fixed_pitch)
+                || name_lower.contains("mono")
+                || name_lower.contains("courier")
+                || name_lower.contains("consolas");
+            let is_serif = !is_fixed_pitch
+                && (fonts.iter().any(|f| f.meta.is_serif) || name_lower.contains("serif"));
             by_name.insert(key, idx);
-            families.push(Arc::new(FontFamilyData { names, fonts }));
+            for alias in aliases {
+                let a_key = alias.to_ascii_lowercase();
+                if !a_key.is_empty() {
+                    secondary_aliases.push((a_key, idx));
+                }
+            }
+            families.push(Arc::new(FontFamilyData {
+                names,
+                fonts,
+                is_fixed_pitch,
+                is_serif,
+                is_symbol,
+            }));
+        }
+        for (a_key, idx) in secondary_aliases {
+            by_name.entry(a_key).or_insert(idx);
         }
         Arc::new(Self { families, by_name })
     }
 
+    #[cfg(test)]
+    fn from_fonts(fonts: Vec<Arc<SfntFont>>) -> Arc<Self> {
+        let entries = fonts.into_iter().map(SystemFontEntry::from_sfnt).collect();
+        Self::from_entries(entries)
+    }
+
+    fn find_exact_family(&self, name: &str) -> Option<usize> {
+        self.by_name.get(&name.trim().to_ascii_lowercase()).copied()
+    }
+
+    fn best_family_for_category(&self, category: FontCategory) -> Option<usize> {
+        for &pref in preferred_families_for(category) {
+            if let Some(&idx) = self.by_name.get(pref) {
+                if !self.families[idx].is_symbol {
+                    return Some(idx);
+                }
+            }
+        }
+        match category {
+            FontCategory::Monospace => {
+                if let Some(idx) = self
+                    .families
+                    .iter()
+                    .position(|f| !f.is_symbol && f.is_fixed_pitch)
+                {
+                    return Some(idx);
+                }
+            }
+            FontCategory::Serif => {
+                if let Some(idx) = self
+                    .families
+                    .iter()
+                    .position(|f| !f.is_symbol && f.is_serif)
+                {
+                    return Some(idx);
+                }
+            }
+            FontCategory::Sans => {
+                if let Some(idx) = self
+                    .families
+                    .iter()
+                    .position(|f| !f.is_symbol && !f.is_fixed_pitch && !f.is_serif)
+                {
+                    return Some(idx);
+                }
+            }
+        }
+        self.families
+            .iter()
+            .position(|f| !f.is_symbol)
+            .or_else(|| (!self.families.is_empty()).then_some(0))
+    }
+
     fn find_family(&self, name: &str) -> Option<usize> {
-        self.by_name.get(&name.to_ascii_lowercase()).copied()
+        if let Some(idx) = self.find_exact_family(name) {
+            return Some(idx);
+        }
+        let category = classify_family_name(name)?;
+        self.best_family_for_category(category)
+    }
+
+    fn resolve_entry_or_fallback(
+        &self,
+        family_name: &str,
+        weight: u32,
+        stretch: u32,
+        style: u32,
+    ) -> Option<Arc<SystemFontEntry>> {
+        if let Some(idx) = self.find_family(family_name) {
+            return Some(match_font_in_family(
+                &self.families[idx],
+                weight,
+                stretch,
+                style,
+            ));
+        }
+        let cat = classify_family_name(family_name).unwrap_or(FontCategory::Sans);
+        if let Some(idx) = self.best_family_for_category(cat) {
+            return Some(match_font_in_family(
+                &self.families[idx],
+                weight,
+                stretch,
+                style,
+            ));
+        }
+        self.families
+            .first()
+            .map(|first| match_font_in_family(first, weight, stretch, style))
     }
 
     fn resolve_font_or_fallback(
@@ -1557,14 +2018,43 @@ impl FontCollectionData {
         stretch: u32,
         style: u32,
     ) -> Arc<SfntFont> {
-        if let Some(idx) = self.find_family(family_name) {
-            return match_font_in_family(&self.families[idx], weight, stretch, style);
-        }
-        if let Some(first) = self.families.first() {
-            return match_font_in_family(first, weight, stretch, style);
+        if let Some(entry) = self.resolve_entry_or_fallback(family_name, weight, stretch, style) {
+            if let Some(font) = entry.load_sfnt() {
+                return font;
+            }
         }
         fallback_font()
     }
+}
+
+fn font_match_key(
+    weight: u32,
+    stretch: u32,
+    style: u32,
+    target_weight: u32,
+    target_stretch: u32,
+    target_style: u32,
+) -> (i32, i32, i32) {
+    let norm_stretch = if target_stretch == 0 {
+        DWRITE_FONT_STRETCH_NORMAL
+    } else {
+        target_stretch
+    };
+    let norm_weight = if target_weight == 0 {
+        DWRITE_FONT_WEIGHT_NORMAL
+    } else {
+        target_weight
+    };
+    let stretch_d = (stretch as i32 - norm_stretch as i32).abs();
+    let style_d = if style == target_style {
+        0
+    } else if style != DWRITE_FONT_STYLE_NORMAL && target_style != DWRITE_FONT_STYLE_NORMAL {
+        1
+    } else {
+        2
+    };
+    let weight_d = (weight as i32 - norm_weight as i32).abs();
+    (stretch_d, style_d, weight_d)
 }
 
 fn match_font_in_family(
@@ -1572,44 +2062,506 @@ fn match_font_in_family(
     weight: u32,
     stretch: u32,
     style: u32,
-) -> Arc<SfntFont> {
-    let target_stretch = if stretch == 0 {
-        DWRITE_FONT_STRETCH_NORMAL
-    } else {
-        stretch
-    };
-    let target_weight = if weight == 0 {
-        DWRITE_FONT_WEIGHT_NORMAL
-    } else {
-        weight
-    };
+) -> Arc<SystemFontEntry> {
     let best = family
         .fonts
         .iter()
         .min_by_key(|f| {
-            let stretch_d = (f.stretch as i32 - target_stretch as i32).abs();
-            let style_d = if f.style == style {
-                0
-            } else if f.style != DWRITE_FONT_STYLE_NORMAL && style != DWRITE_FONT_STYLE_NORMAL {
-                1
-            } else {
-                2
-            };
-            let weight_d = (f.weight as i32 - target_weight as i32).abs();
-            (stretch_d, style_d, weight_d)
+            font_match_key(
+                f.meta.weight,
+                f.meta.stretch,
+                f.meta.style,
+                weight,
+                stretch,
+                style,
+            )
         })
         .expect("family always contains at least one font");
     Arc::clone(best)
+}
+
+fn map_fallback_for_text(
+    coll: &FontCollectionData,
+    base_coll: Option<&FontCollectionData>,
+    text_utf16: &[u16],
+    base_family: &str,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+) -> (
+    u32,
+    Option<Arc<FontFamilyData>>,
+    Option<Arc<SystemFontEntry>>,
+) {
+    if text_utf16.is_empty() {
+        return (0, None, None);
+    }
+    let decode_one = |slice: &[u16]| -> (u32, usize) {
+        let u0 = slice[0];
+        if (0xD800..=0xDBFF).contains(&u0) && slice.len() >= 2 {
+            let u1 = slice[1];
+            if (0xDC00..=0xDFFF).contains(&u1) {
+                let cp = 0x10000 + (((u32::from(u0) - 0xD800) << 10) | (u32::from(u1) - 0xDC00));
+                return (cp, 2);
+            }
+        }
+        (u32::from(u0), 1)
+    };
+
+    let (first_cp, first_len) = decode_one(text_utf16);
+    let mut chosen: Option<(Arc<FontFamilyData>, Arc<SystemFontEntry>)> = None;
+
+    let primary_coll = base_coll.unwrap_or(coll);
+    if !base_family.is_empty() {
+        if let Some(fam_idx) = primary_coll.find_family(base_family) {
+            let fam = &primary_coll.families[fam_idx];
+            let entry = match_font_in_family(fam, weight, stretch, style);
+            if entry.has_char(first_cp) {
+                chosen = Some((Arc::clone(fam), entry));
+            }
+        }
+    }
+
+    if chosen.is_none() {
+        let desired_cat = classify_family_name(base_family).unwrap_or(FontCategory::Sans);
+        let mut order: Vec<usize> = (0..coll.families.len()).collect();
+        order.sort_by_key(|&idx| {
+            let fam = &coll.families[idx];
+            let cat_rank = if fam.is_symbol {
+                3u8
+            } else {
+                match desired_cat {
+                    FontCategory::Monospace if fam.is_fixed_pitch => 0,
+                    FontCategory::Serif if fam.is_serif => 0,
+                    FontCategory::Sans if !fam.is_fixed_pitch && !fam.is_serif => 0,
+                    _ => 1,
+                }
+            };
+            (cat_rank, idx)
+        });
+        for idx in order {
+            let fam = &coll.families[idx];
+            let entry = match_font_in_family(fam, weight, stretch, style);
+            if entry.has_char(first_cp) {
+                chosen = Some((Arc::clone(fam), entry));
+                break;
+            }
+        }
+    }
+
+    let Some((fam, entry)) = chosen else {
+        return (first_len as u32, None, None);
+    };
+    let mut mapped_len = first_len;
+    while mapped_len < text_utf16.len() {
+        let (cp, step) = decode_one(&text_utf16[mapped_len..]);
+        if !entry.has_char(cp) {
+            break;
+        }
+        mapped_len += step;
+    }
+    (mapped_len as u32, Some(fam), Some(entry))
+}
+
+fn read_exact_at(
+    file: &mut std::fs::File,
+    offset: u64,
+    len: usize,
+    file_len: u64,
+) -> Option<Vec<u8>> {
+    let end = offset.checked_add(len as u64)?;
+    if end > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn scan_sfnt_face_header(
+    file: &mut std::fs::File,
+    file_len: u64,
+    path: &Path,
+    file_bytes: &Arc<OnceLock<Option<Arc<Vec<u8>>>>>,
+    sfnt_offset: u64,
+    face_index: u32,
+) -> Option<Arc<SystemFontEntry>> {
+    let sfnt_hdr = read_exact_at(file, sfnt_offset, 12, file_len)?;
+    let sfnt_tag = &sfnt_hdr[0..4];
+    if sfnt_tag != b"OTTO" && sfnt_tag != [0x00, 0x01, 0x00, 0x00] && sfnt_tag != b"true" {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([sfnt_hdr[4], sfnt_hdr[5]]);
+    if num_tables == 0 || num_tables > DWRITE_MAX_SFNT_TABLES {
+        return None;
+    }
+    let dir = read_exact_at(
+        file,
+        sfnt_offset.checked_add(12)?,
+        usize::from(num_tables) * 16,
+        file_len,
+    )?;
+
+    let mut head_loc = None;
+    let mut hhea_loc = None;
+    let mut maxp_loc = None;
+    let mut hmtx_present = false;
+    let mut os2_loc = None;
+    let mut post_loc = None;
+    let mut name_loc = None;
+    let mut cmap_loc: Option<(u64, usize)> = None;
+
+    for i in 0..usize::from(num_tables) {
+        let rec = &dir[i * 16..i * 16 + 16];
+        let tag = [rec[0], rec[1], rec[2], rec[3]];
+        let tbl_off = u64::from(u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]));
+        let tbl_len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+        if tbl_off.checked_add(tbl_len as u64)? > file_len {
+            return None;
+        }
+        match &tag {
+            b"head" => head_loc = Some((tbl_off, tbl_len)),
+            b"hhea" => hhea_loc = Some((tbl_off, tbl_len)),
+            b"maxp" => maxp_loc = Some((tbl_off, tbl_len)),
+            b"hmtx" => hmtx_present = tbl_len > 0,
+            b"OS/2" => os2_loc = Some((tbl_off, tbl_len)),
+            b"post" => post_loc = Some((tbl_off, tbl_len)),
+            b"name" => name_loc = Some((tbl_off, tbl_len)),
+            b"cmap" => cmap_loc = Some((tbl_off, tbl_len)),
+            _ => {}
+        }
+    }
+
+    let (head_off, head_len) = head_loc?;
+    let (hhea_off, hhea_len) = hhea_loc?;
+    let (maxp_off, maxp_len) = maxp_loc?;
+    let (name_off, name_len) = name_loc?;
+    if !hmtx_present
+        || head_len < 54
+        || hhea_len < 36
+        || maxp_len < 6
+        || !(6..=MAX_SYSTEM_FONT_NAME_TABLE_BYTES).contains(&name_len)
+    {
+        return None;
+    }
+
+    let head = read_exact_at(file, head_off, 54, file_len)?;
+    let hr = BeReader::new(&head);
+    let units_per_em = hr.u16(18).ok()?;
+    if !(16..=16384).contains(&units_per_em) {
+        return None;
+    }
+    let mac_style = hr.u16(44).ok()?;
+
+    let maxp = read_exact_at(file, maxp_off, 6, file_len)?;
+    let num_glyphs = BeReader::new(&maxp).u16(4).ok()?;
+    if num_glyphs == 0 {
+        return None;
+    }
+
+    let hhea = read_exact_at(file, hhea_off, 36, file_len)?;
+    let hh = BeReader::new(&hhea);
+    let hhea_ascender = hh.i16(4).ok()?;
+    let hhea_descender = hh.i16(6).ok()?;
+    let hhea_line_gap = hh.i16(8).ok()?;
+    let number_of_h_metrics = hh.u16(34).ok()?;
+    if number_of_h_metrics == 0 || number_of_h_metrics > num_glyphs {
+        return None;
+    }
+
+    let mut weight = if (mac_style & 1) != 0 {
+        DWRITE_FONT_WEIGHT_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    let mut stretch = DWRITE_FONT_STRETCH_NORMAL;
+    let mut style = if (mac_style & 2) != 0 {
+        DWRITE_FONT_STYLE_ITALIC
+    } else {
+        DWRITE_FONT_STYLE_NORMAL
+    };
+    let mut os2_typo_metrics = false;
+    let mut os2_typo_ascender: i16 = 0;
+    let mut os2_typo_descender: i16 = 0;
+    let mut os2_typo_line_gap: i16 = 0;
+    let mut os2_win_ascent: u16 = 0;
+    let mut os2_win_descent: u16 = 0;
+    let mut os2_x_height: Option<u16> = None;
+    let mut os2_cap_height: Option<u16> = None;
+    let mut os2_strike_size: Option<u16> = None;
+    let mut os2_strike_pos: Option<i16> = None;
+    let mut is_serif = false;
+    let mut is_fixed_pitch = false;
+
+    if let Some((os2_off, os2_len)) = os2_loc {
+        if os2_len >= 78 {
+            if let Some(os2) = read_exact_at(file, os2_off, os2_len.min(96), file_len) {
+                let or = BeReader::new(&os2);
+                if let (
+                    Ok(version),
+                    Ok(us_weight),
+                    Ok(us_width),
+                    Ok(strike_sz),
+                    Ok(strike_pos),
+                    Ok(family_class),
+                    Ok(fs_selection),
+                    Ok(typo_asc),
+                    Ok(typo_desc),
+                    Ok(typo_gap),
+                    Ok(win_asc),
+                    Ok(win_desc),
+                ) = (
+                    or.u16(0),
+                    or.u16(4),
+                    or.u16(6),
+                    or.i16(26),
+                    or.i16(28),
+                    or.u16(30),
+                    or.u16(62),
+                    or.i16(68),
+                    or.i16(70),
+                    or.i16(72),
+                    or.u16(74),
+                    or.u16(76),
+                ) {
+                    if (1..=1000).contains(&us_weight) {
+                        weight = u32::from(us_weight);
+                    }
+                    if (1..=9).contains(&us_width) {
+                        stretch = u32::from(us_width);
+                    }
+                    if strike_sz > 0 {
+                        os2_strike_size = Some(strike_sz as u16);
+                        os2_strike_pos = Some(strike_pos);
+                    }
+                    let family_class_major = (family_class >> 8) as u8;
+                    if matches!(family_class_major, 1..=5 | 7) {
+                        is_serif = true;
+                    }
+                    if os2.len() >= 36 && os2[32] == 2 && os2[35] == 9 {
+                        is_fixed_pitch = true;
+                    }
+                    if (fs_selection & 0x0001) != 0 {
+                        style = DWRITE_FONT_STYLE_ITALIC;
+                    } else if (fs_selection & 0x0200) != 0 {
+                        style = DWRITE_FONT_STYLE_OBLIQUE;
+                    }
+                    if (fs_selection & 0x0020) != 0 && weight < DWRITE_FONT_WEIGHT_BOLD {
+                        weight = DWRITE_FONT_WEIGHT_BOLD;
+                    }
+                    os2_typo_metrics = (fs_selection & 0x0080) != 0;
+                    os2_typo_ascender = typo_asc;
+                    os2_typo_descender = typo_desc;
+                    os2_typo_line_gap = typo_gap;
+                    os2_win_ascent = win_asc;
+                    os2_win_descent = win_desc;
+                    if version >= 2 && os2.len() >= 96 {
+                        if let (Ok(xh), Ok(ch)) = (or.i16(86), or.i16(88)) {
+                            if xh > 0 {
+                                os2_x_height = Some(xh as u16);
+                            }
+                            if ch > 0 {
+                                os2_cap_height = Some(ch as u16);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut underline_position = -((i32::from(units_per_em) / 10).max(1)) as i16;
+    let mut underline_thickness = (units_per_em / 20).max(1);
+    if let Some((post_off, post_len)) = post_loc {
+        if post_len >= 12 {
+            if let Some(post) = read_exact_at(file, post_off, post_len.min(32), file_len) {
+                let pr = BeReader::new(&post);
+                if let (Ok(up), Ok(ut)) = (pr.i16(8), pr.i16(10)) {
+                    underline_position = up;
+                    if ut > 0 {
+                        underline_thickness = ut as u16;
+                    }
+                }
+                if post.len() >= 16 {
+                    let fp = u32::from_be_bytes([post[12], post[13], post[14], post[15]]);
+                    if fp != 0 {
+                        is_fixed_pitch = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let ascent = if os2_typo_metrics && os2_typo_ascender > 0 {
+        os2_typo_ascender as u16
+    } else if os2_win_ascent > 0 {
+        os2_win_ascent
+    } else if hhea_ascender > 0 {
+        hhea_ascender as u16
+    } else {
+        (units_per_em * 4) / 5
+    };
+    let descent = if os2_typo_metrics && os2_typo_descender != 0 {
+        os2_typo_descender.unsigned_abs()
+    } else if os2_win_descent > 0 {
+        os2_win_descent
+    } else if hhea_descender != 0 {
+        hhea_descender.unsigned_abs()
+    } else {
+        units_per_em / 5
+    };
+    let line_gap = if os2_typo_metrics {
+        os2_typo_line_gap
+    } else {
+        hhea_line_gap
+    };
+    let cap_height = os2_cap_height.unwrap_or_else(|| ((u32::from(ascent) * 7) / 10) as u16);
+    let x_height = os2_x_height.unwrap_or_else(|| (ascent / 2).max(1));
+    let strikethrough_thickness = os2_strike_size.unwrap_or(underline_thickness);
+    let strikethrough_position = os2_strike_pos.unwrap_or((x_height as i16) / 2);
+
+    let metrics = DwriteFontMetrics {
+        design_units_per_em: units_per_em,
+        ascent,
+        descent,
+        line_gap,
+        cap_height,
+        x_height,
+        underline_position,
+        underline_thickness,
+        strikethrough_position,
+        strikethrough_thickness,
+    };
+
+    // Inspect only the small `cmap` header directory to detect symbol encoding (3, 0).
+    let mut is_symbol = false;
+    if let Some((cmap_off, cmap_len)) = cmap_loc {
+        if cmap_len >= 4 {
+            if let Some(cmap_hdr) = read_exact_at(file, cmap_off, 4, file_len) {
+                let n = u16::from_be_bytes([cmap_hdr[2], cmap_hdr[3]]).min(64);
+                let dir_bytes = usize::from(n) * 8;
+                if cmap_len >= 4 + dir_bytes {
+                    if let Some(cmap_dir) = read_exact_at(file, cmap_off + 4, dir_bytes, file_len) {
+                        for i in 0..usize::from(n) {
+                            let rec = &cmap_dir[i * 8..i * 8 + 8];
+                            let plat = u16::from_be_bytes([rec[0], rec[1]]);
+                            let enc = u16::from_be_bytes([rec[2], rec[3]]);
+                            if plat == 3 && enc == 0 {
+                                is_symbol = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let name_bytes = read_exact_at(file, name_off, name_len, file_len)?;
+    let parsed_names = parse_name_table_full(&name_bytes);
+    if parsed_names.family_names.is_empty() {
+        return None;
+    }
+
+    Some(Arc::new(SystemFontEntry {
+        meta: FontFaceMeta {
+            num_glyphs,
+            weight,
+            stretch,
+            style,
+            is_symbol,
+            is_fixed_pitch,
+            is_serif,
+            metrics,
+            family_names: parsed_names.family_names,
+            win32_family_names: parsed_names.win32_family_names,
+            win32_subfamily_names: parsed_names.win32_subfamily_names,
+            family_aliases: parsed_names.all_family_aliases,
+            face_names: parsed_names.face_names,
+            full_names: parsed_names.full_names,
+        },
+        source: FontFaceSource::File {
+            path: path.to_path_buf(),
+            file_bytes: Arc::clone(file_bytes),
+            face_index,
+            cmap_loc,
+            cmap_cache: OnceLock::new(),
+            font_cache: OnceLock::new(),
+        },
+    }))
+}
+
+fn scan_font_file_headers(path: &Path) -> Vec<Arc<SystemFontEntry>> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    if file_len < 12 || file_len > DWRITE_MAX_FONT_BYTES as u64 {
+        return Vec::new();
+    }
+    let Some(hdr) = read_exact_at(&mut file, 0, 12, file_len) else {
+        return Vec::new();
+    };
+    let file_bytes = Arc::new(OnceLock::new());
+    let tag = &hdr[0..4];
+    let face_offsets: Vec<u64> = if tag == b"ttcf" {
+        let major = u16::from_be_bytes([hdr[4], hdr[5]]);
+        if major != 1 && major != 2 {
+            return Vec::new();
+        }
+        let num_faces = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        if num_faces == 0 || num_faces > DWRITE_MAX_TTC_FACES {
+            return Vec::new();
+        }
+        let scan_faces = num_faces.min(MAX_TTC_DISCOVERY_FACES);
+        let Some(off_buf) = read_exact_at(&mut file, 12, (scan_faces as usize) * 4, file_len)
+        else {
+            return Vec::new();
+        };
+        off_buf
+            .chunks_exact(4)
+            .map(|c| u64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+            .collect()
+    } else if tag == b"OTTO" || tag == [0x00, 0x01, 0x00, 0x00] || tag == b"true" {
+        vec![0u64]
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(face_offsets.len());
+    for (face_idx, sfnt_off) in face_offsets.into_iter().enumerate() {
+        if let Some(entry) = scan_sfnt_face_header(
+            &mut file,
+            file_len,
+            path,
+            &file_bytes,
+            sfnt_off,
+            face_idx as u32,
+        ) {
+            out.push(entry);
+        }
+    }
+    out
 }
 
 fn collect_font_files_recursive(
     dir: &Path,
     depth: usize,
     out: &mut Vec<PathBuf>,
+    visited_dirs: &mut BTreeSet<PathBuf>,
     max_files: usize,
 ) {
     if depth > MAX_SYSTEM_FONT_DEPTH || out.len() >= max_files {
         return;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if !visited_dirs.insert(canon) {
+            return;
+        }
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1621,7 +2573,7 @@ fn collect_font_files_recursive(
             break;
         }
         if path.is_dir() {
-            collect_font_files_recursive(&path, depth + 1, out, max_files);
+            collect_font_files_recursive(&path, depth + 1, out, visited_dirs, max_files);
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             if ext.eq_ignore_ascii_case("ttf")
                 || ext.eq_ignore_ascii_case("otf")
@@ -1633,7 +2585,42 @@ fn collect_font_files_recursive(
     }
 }
 
+fn split_font_dirs(raw: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = String::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        let is_drive_colon = ch == ':'
+            && cur.len() == 1
+            && cur.as_bytes()[0].is_ascii_alphabetic()
+            && bytes.get(i + 1).is_some_and(|&b| b == b'\\' || b == b'/');
+        if ch == ';' || (ch == ':' && !is_drive_colon) {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                dirs.push(PathBuf::from(trimmed));
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        dirs.push(PathBuf::from(trimmed));
+    }
+    dirs
+}
+
 fn default_system_font_dirs() -> Vec<PathBuf> {
+    if let Ok(override_raw) = std::env::var("AL_FONT_DIRS") {
+        let custom = split_font_dirs(&override_raw);
+        if !custom.is_empty() {
+            return custom;
+        }
+    }
     let mut dirs = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -1642,64 +2629,70 @@ fn default_system_font_dirs() -> Vec<PathBuf> {
         } else {
             dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
         }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(
+                PathBuf::from(local_app_data)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME") {
+            if !xdg_data.is_empty() {
+                dirs.push(PathBuf::from(xdg_data).join("fonts"));
+            }
+        }
         if let Some(home) = std::env::var_os("HOME") {
-            dirs.push(PathBuf::from(home).join(".local/share/fonts"));
+            let p = PathBuf::from(home).join(".local/share/fonts");
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
         }
     }
     dirs
 }
 
-/// Scans `dirs` for `.ttf` / `.otf` / `.ttc` files and builds a [`FontCollectionData`],
-/// falling back to the built-in font when no valid font files are found.
+/// Scans `dirs` for `.ttf` / `.otf` / `.ttc` files using bounded SFNT header reads
+/// and builds a [`FontCollectionData`], falling back to the built-in font when empty.
 fn build_collection_from_dirs(dirs: &[PathBuf]) -> Arc<FontCollectionData> {
     let mut files = Vec::new();
+    let mut visited_dirs = BTreeSet::new();
     for dir in dirs {
-        collect_font_files_recursive(dir, 0, &mut files, MAX_SYSTEM_FONT_FILES);
+        collect_font_files_recursive(dir, 0, &mut files, &mut visited_dirs, MAX_SYSTEM_FONT_FILES);
     }
 
-    let mut parsed_fonts = Vec::new();
+    let mut entries = Vec::new();
     for path in files {
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > DWRITE_MAX_FONT_BYTES as u64 {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(&path) else {
-            continue;
-        };
-        let bytes = Arc::new(raw);
-        let Ok((_, _, num_faces)) = analyze_sfnt_header(&bytes) else {
-            continue;
-        };
-        let max_faces = num_faces.min(8);
-        for face_idx in 0..max_faces {
-            if let Ok(font) = parse_sfnt_font(Arc::clone(&bytes), face_idx) {
-                if !font.family_names.is_empty() {
-                    parsed_fonts.push(Arc::new(font));
-                }
-            }
-        }
+        let mut faces = scan_font_file_headers(&path);
+        entries.append(&mut faces);
     }
 
-    FontCollectionData::from_fonts(parsed_fonts)
+    FontCollectionData::from_entries(entries)
 }
 
 fn system_font_collection(force_refresh: bool) -> Arc<FontCollectionData> {
     static SYS_COLLECTION: OnceLock<Mutex<Option<Arc<FontCollectionData>>>> = OnceLock::new();
     let lock = SYS_COLLECTION.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+    }
+    // Scan the filesystem outside the mutex to prevent contention and re-entrancy.
+    let built = build_collection_from_dirs(&default_system_font_dirs());
     let mut guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if force_refresh || guard.is_none() {
-        *guard = Some(build_collection_from_dirs(&default_system_font_dirs()));
-    }
-    Arc::clone(guard.as_ref().expect("system font collection initialized"))
+    *guard = Some(Arc::clone(&built));
+    built
 }
 
 // ---- UTF-16 Text Layout Engine ----
@@ -2217,9 +3210,14 @@ struct RenderingParamsState {
 enum DWritePayload {
     Factory,
     FontCollection(Arc<FontCollectionData>),
-    FontList(Arc<FontCollectionData>, Vec<Arc<SfntFont>>),
+    FontList(Arc<FontCollectionData>, Vec<Arc<SystemFontEntry>>),
     FontFamily(Arc<FontCollectionData>, Arc<FontFamilyData>),
-    Font(Arc<FontCollectionData>, Arc<FontFamilyData>, Arc<SfntFont>),
+    Font(
+        Arc<FontCollectionData>,
+        Arc<FontFamilyData>,
+        Arc<SystemFontEntry>,
+    ),
+    FontFallback(Arc<FontCollectionData>),
     LocalizedStrings(Vec<(String, String)>),
     FontFile(Arc<FontFileState>),
     LocalFontFileLoader,
@@ -2249,6 +3247,7 @@ fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
         DWritePayload::FontList(_, _) => font_list_vtable(),
         DWritePayload::FontFamily(_, _) => font_family_vtable(),
         DWritePayload::Font(_, _, _) => font_vtable(),
+        DWritePayload::FontFallback(_) => font_fallback_vtable(),
         DWritePayload::LocalizedStrings(_) => localized_strings_vtable(),
         DWritePayload::FontFile(_) => font_file_vtable(),
         DWritePayload::LocalFontFileLoader => font_file_loader_vtable(),
@@ -2301,6 +3300,7 @@ fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
             *iid == IID_IDWRITE_FONT_LIST || *iid == IID_IDWRITE_FONT_FAMILY
         }
         DWritePayload::Font(_, _, _) => *iid == IID_IDWRITE_FONT,
+        DWritePayload::FontFallback(_) => *iid == IID_IDWRITE_FONT_FALLBACK,
         DWritePayload::LocalizedStrings(_) => *iid == IID_IDWRITE_LOCALIZED_STRINGS,
         DWritePayload::FontFile(_) => *iid == IID_IDWRITE_FONT_FILE,
         DWritePayload::LocalFontFileLoader => *iid == IID_IDWRITE_FONT_FILE_LOADER,
@@ -2909,6 +3909,144 @@ unsafe fn dw_factory3_get_sys_collection_impl(
     unsafe { dw_factory_get_sys_collection_impl(this, pp_coll, check_for_updates) }
 }
 
+unsafe fn dw_factory2_get_sys_font_fallback_impl(
+    this: *mut c_void,
+    pp_fallback: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_fallback) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_fallback, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    let coll = system_font_collection(false);
+    let obj = alloc_dwrite_com(DWritePayload::FontFallback(coll));
+    unsafe { ptr::write_unaligned(pp_fallback, obj.cast()) };
+    S_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_fallback_map_characters_impl(
+    this: *mut c_void,
+    analysis_source: *mut c_void,
+    text_position: u32,
+    text_length: u32,
+    base_font_collection: *mut c_void,
+    base_family_name: *const u16,
+    base_weight: u32,
+    base_style: u32,
+    base_stretch: u32,
+    mapped_length: *mut u32,
+    mapped_font: *mut *mut c_void,
+    scale: *mut f32,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(mapped_length)
+        || !is_valid_guest_mut_ptr(mapped_font)
+        || !is_valid_guest_mut_ptr(scale)
+    {
+        return E_POINTER;
+    }
+    unsafe {
+        ptr::write_unaligned(mapped_length, 0);
+        ptr::write_unaligned(mapped_font, ptr::null_mut());
+        ptr::write_unaligned(scale, 1.0);
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFallback(ref sys_coll) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    if text_length == 0 {
+        return S_OK;
+    }
+    if !is_valid_guest_mut_ptr(analysis_source) {
+        return E_INVALIDARG;
+    }
+    let src_vtbl = unsafe { *analysis_source.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(src_vtbl) {
+        return E_INVALIDARG;
+    }
+    #[cfg(target_arch = "x86_64")]
+    type FnGetTextAtPos =
+        unsafe extern "win64" fn(*mut c_void, u32, *mut *const u16, *mut u32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnGetTextAtPos =
+        unsafe extern "system" fn(*mut c_void, u32, *mut *const u16, *mut u32) -> i32;
+    let get_text: FnGetTextAtPos = unsafe { std::mem::transmute_copy(&*src_vtbl.add(3)) };
+
+    let mut text_ptr: *const u16 = ptr::null();
+    let mut avail_len: u32 = 0;
+    let hr = unsafe {
+        get_text(
+            analysis_source,
+            text_position,
+            &mut text_ptr,
+            &mut avail_len,
+        )
+    };
+    if hr < 0 {
+        return hr;
+    }
+    let clamped_len = avail_len.min(text_length).min(DWRITE_MAX_TEXT_UNITS as u32) as usize;
+    if clamped_len == 0 || !is_valid_guest_ptr(text_ptr) {
+        return S_OK;
+    }
+    let mut utf16 = Vec::with_capacity(clamped_len);
+    for i in 0..clamped_len {
+        utf16.push(unsafe { ptr::read_unaligned(text_ptr.add(i)) });
+    }
+
+    let base_coll_owned = if is_valid_guest_mut_ptr(base_font_collection) {
+        let Some(fc_obj) = (unsafe { valid_dwrite_obj(base_font_collection) }) else {
+            return E_INVALIDARG;
+        };
+        let DWritePayload::FontCollection(ref c) = fc_obj.payload else {
+            return E_INVALIDARG;
+        };
+        Some(Arc::clone(c))
+    } else {
+        None
+    };
+
+    let base_family = unsafe { read_wstr_bounded(base_family_name, 1024) }.unwrap_or_default();
+    let (m_len, fam_opt, entry_opt) = map_fallback_for_text(
+        sys_coll,
+        base_coll_owned.as_deref(),
+        &utf16,
+        &base_family,
+        base_weight,
+        base_stretch,
+        base_style,
+    );
+    unsafe { ptr::write_unaligned(mapped_length, m_len) };
+    if let (Some(fam), Some(entry)) = (fam_opt, entry_opt) {
+        let out_coll = base_coll_owned
+            .filter(|c| c.find_exact_family(entry.primary_family_name()).is_some())
+            .unwrap_or_else(|| Arc::clone(sys_coll));
+        let f_obj = alloc_dwrite_com(DWritePayload::Font(out_coll, fam, entry));
+        unsafe { ptr::write_unaligned(mapped_font, f_obj.cast()) };
+    }
+    S_OK
+}
+
+dwrite_com_fn!(dw_factory2_get_sys_font_fallback(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_factory2_get_sys_font_fallback_impl);
+dwrite_com_fn!(dw_fallback_map_characters(
+    this: *mut c_void,
+    src: *mut c_void,
+    pos: u32,
+    len: u32,
+    base_coll: *mut c_void,
+    base_fam: *const u16,
+    w: u32,
+    st: u32,
+    sr: u32,
+    mapped_len: *mut u32,
+    mapped_font: *mut *mut c_void,
+    scale: *mut f32
+) -> i32 => dw_fallback_map_characters_impl);
+
 unsafe fn rasterize_glyph_run_to_bitmap(
     glyph_run: *const DwriteGlyphRun,
     pixels_per_dip: f32,
@@ -3383,20 +4521,26 @@ unsafe fn dw_fl_get_font_impl(this: *mut c_void, index: u32, pp_font: *mut *mut 
             S_OK
         }
         DWritePayload::FontList(coll, fonts) => {
-            let Some(sfnt) = fonts.get(index as usize) else {
+            let Some(entry) = fonts.get(index as usize) else {
                 return E_INVALIDARG;
             };
             let fam = coll
-                .find_family(sfnt.primary_family_name())
+                .find_exact_family(entry.primary_family_name())
                 .map(|i| Arc::clone(&coll.families[i]))
                 .unwrap_or_else(|| {
                     Arc::new(FontFamilyData {
-                        names: sfnt.family_names.clone(),
-                        fonts: vec![Arc::clone(sfnt)],
+                        names: entry.meta.family_names.clone(),
+                        fonts: vec![Arc::clone(entry)],
+                        is_fixed_pitch: entry.meta.is_fixed_pitch,
+                        is_serif: entry.meta.is_serif,
+                        is_symbol: entry.meta.is_symbol,
                     })
                 });
-            let f_obj =
-                alloc_dwrite_com(DWritePayload::Font(Arc::clone(coll), fam, Arc::clone(sfnt)));
+            let f_obj = alloc_dwrite_com(DWritePayload::Font(
+                Arc::clone(coll),
+                fam,
+                Arc::clone(entry),
+            ));
             unsafe { ptr::write_unaligned(pp_font, f_obj.cast()) };
             S_OK
         }
@@ -3466,10 +4610,13 @@ unsafe fn dw_fam_get_matching_fonts_impl(
     };
     let mut sorted = fam.fonts.clone();
     sorted.sort_by_key(|f| {
-        (
-            (f.stretch as i32 - stretch as i32).abs(),
-            i32::from(f.style != style),
-            (f.weight as i32 - weight as i32).abs(),
+        font_match_key(
+            f.meta.weight,
+            f.meta.stretch,
+            f.meta.style,
+            weight,
+            stretch,
+            style,
         )
     });
     let l_obj = alloc_dwrite_com(DWritePayload::FontList(Arc::clone(coll), sorted));
@@ -3509,7 +4656,7 @@ unsafe fn dw_font_get_weight_impl(this: *mut c_void) -> u32 {
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return DWRITE_FONT_WEIGHT_NORMAL;
     };
-    f.weight
+    f.meta.weight
 }
 
 unsafe fn dw_font_get_stretch_impl(this: *mut c_void) -> u32 {
@@ -3519,7 +4666,7 @@ unsafe fn dw_font_get_stretch_impl(this: *mut c_void) -> u32 {
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return DWRITE_FONT_STRETCH_NORMAL;
     };
-    f.stretch
+    f.meta.stretch
 }
 
 unsafe fn dw_font_get_style_impl(this: *mut c_void) -> u32 {
@@ -3529,7 +4676,7 @@ unsafe fn dw_font_get_style_impl(this: *mut c_void) -> u32 {
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return DWRITE_FONT_STYLE_NORMAL;
     };
-    f.style
+    f.meta.style
 }
 
 unsafe fn dw_font_is_symbol_impl(this: *mut c_void) -> i32 {
@@ -3539,7 +4686,7 @@ unsafe fn dw_font_is_symbol_impl(this: *mut c_void) -> i32 {
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return 0;
     };
-    i32::from(f.is_symbol)
+    i32::from(f.meta.is_symbol)
 }
 
 unsafe fn dw_font_get_face_names_impl(this: *mut c_void, pp_names: *mut *mut c_void) -> i32 {
@@ -3553,10 +4700,10 @@ unsafe fn dw_font_get_face_names_impl(this: *mut c_void, pp_names: *mut *mut c_v
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return E_INVALIDARG;
     };
-    let names = if f.face_names.is_empty() {
+    let names = if f.meta.face_names.is_empty() {
         vec![("en-us".to_owned(), "Regular".to_owned())]
     } else {
-        f.face_names.clone()
+        f.meta.face_names.clone()
     };
     let n_obj = alloc_dwrite_com(DWritePayload::LocalizedStrings(names));
     unsafe { ptr::write_unaligned(pp_names, n_obj.cast()) };
@@ -3582,9 +4729,19 @@ unsafe fn dw_font_get_info_strings_impl(
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return E_INVALIDARG;
     };
-    // ID 13 = FULL_NAME
-    if info_id == 13 && !f.full_names.is_empty() {
-        let s_obj = alloc_dwrite_com(DWritePayload::LocalizedStrings(f.full_names.clone()));
+    // Per dwrite.h DWRITE_INFORMATIONAL_STRING_ID:
+    // 11 = WIN32_FAMILY_NAMES, 12 = WIN32_SUBFAMILY_NAMES,
+    // 13 = PREFERRED_FAMILY_NAMES, 14 = PREFERRED_SUBFAMILY_NAMES, 16 = FULL_NAME.
+    let strings = match info_id {
+        11 => &f.meta.win32_family_names,
+        12 => &f.meta.win32_subfamily_names,
+        13 => &f.meta.family_names,
+        14 => &f.meta.face_names,
+        16 => &f.meta.full_names,
+        _ => return S_OK,
+    };
+    if !strings.is_empty() {
+        let s_obj = alloc_dwrite_com(DWritePayload::LocalizedStrings(strings.clone()));
         unsafe {
             ptr::write_unaligned(pp_strings, s_obj.cast());
             ptr::write_unaligned(exists, 1);
@@ -3607,7 +4764,7 @@ unsafe fn dw_font_get_metrics_impl(this: *mut c_void, out_metrics: *mut DwriteFo
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return;
     };
-    unsafe { ptr::write_unaligned(out_metrics, f.metrics) };
+    unsafe { ptr::write_unaligned(out_metrics, f.meta.metrics) };
 }
 
 unsafe fn dw_font_has_character_impl(
@@ -3624,7 +4781,7 @@ unsafe fn dw_font_has_character_impl(
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return E_INVALIDARG;
     };
-    let has = f.glyph_index(unicode_value) != 0;
+    let has = f.has_char(unicode_value);
     unsafe { ptr::write_unaligned(exists, i32::from(has)) };
     S_OK
 }
@@ -3640,7 +4797,10 @@ unsafe fn dw_font_create_font_face_impl(this: *mut c_void, pp_face: *mut *mut c_
     let DWritePayload::Font(_, _, ref f) = obj.payload else {
         return E_INVALIDARG;
     };
-    let face_obj = alloc_dwrite_com(DWritePayload::FontFace(Arc::clone(f)));
+    let Some(sfnt) = f.load_sfnt() else {
+        return DWRITE_E_FILENOTFOUND;
+    };
+    let face_obj = alloc_dwrite_com(DWritePayload::FontFace(sfnt));
     unsafe { ptr::write_unaligned(pp_face, face_obj.cast()) };
     S_OK
 }
@@ -5900,7 +7060,7 @@ fn factory_vtable() -> *const *const c_void {
             dw_factory_create_glyph_run_analysis as *const () as usize, // 23 CreateGlyphRunAnalysis
             ni,                                               // 24 Factory1::GetEudcFontCollection
             ni, // 25 Factory1::CreateCustomRenderingParams
-            ni, // 26 Factory2::GetSystemFontFallback
+            dw_factory2_get_sys_font_fallback as *const () as usize, // 26 Factory2::GetSystemFontFallback
             ni, // 27 Factory2::CreateFontFallbackBuilder
             ni, // 28 Factory2::TranslateColorGlyphRun
             ni, // 29 Factory2::CreateCustomRenderingParams
@@ -5914,6 +7074,19 @@ fn factory_vtable() -> *const *const c_void {
             ni, // 37 Factory3::CreateFontCollectionFromFontSet
             dw_factory3_get_sys_collection as *const () as usize, // 38 Factory3::GetSystemFontCollection
             ni, // 39 Factory3::GetFontDownloadQueue
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_fallback_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 4]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,         // 0
+            dw_add_ref as *const () as usize,                 // 1
+            dw_release as *const () as usize,                 // 2
+            dw_fallback_map_characters as *const () as usize, // 3 MapCharacters
         ]
     });
     table.as_ptr().cast()
@@ -6747,7 +7920,7 @@ mod tests {
         vfs.mount_root("W:\\", &tmp_dir).expect("mount W:\\");
         default_os_ext().wic.attach_vfs(vfs);
 
-        let initial_live = active_dwrite_object_count();
+        let _ = active_dwrite_object_count();
 
         unsafe {
             #[cfg(target_arch = "x86_64")]
@@ -6918,7 +8091,7 @@ mod tests {
                 ),
                 S_OK
             );
-            let _ = rel_obj(font_file);
+            assert_eq!(rel_obj(font_file), 0);
 
             #[cfg(target_arch = "x86_64")]
             type FnGetGlyphIndices =
@@ -7006,7 +8179,7 @@ mod tests {
             assert_eq!(tsz, 54);
             assert!(!tptr.is_null());
             rel_tbl(font_face, tctx);
-            let _ = rel_obj(font_face);
+            assert_eq!(rel_obj(font_face), 0);
 
             // 2. Live GetSystemFontCollection -> family -> FindFamilyName -> GetFirstMatchingFont -> IDWriteLocalizedStrings
             let mut sys_coll: *mut c_void = ptr::null_mut();
@@ -7081,10 +8254,10 @@ mod tests {
             let mut matched_font: *mut c_void = ptr::null_mut();
             assert_eq!(get_first_match(fam0, 400, 5, 0, &mut matched_font), S_OK);
             assert!(!matched_font.is_null());
-            let _ = rel_obj(matched_font);
-            let _ = rel_obj(lstr);
-            let _ = rel_obj(fam0);
-            let _ = rel_obj(sys_coll);
+            assert_eq!(rel_obj(matched_font), 0);
+            assert_eq!(rel_obj(lstr), 0);
+            assert_eq!(rel_obj(fam0), 0);
+            assert_eq!(rel_obj(sys_coll), 0);
 
             // Empty directory fallback collection test
             let fb_coll_data = build_collection_from_dirs(std::slice::from_ref(&empty_dir));
@@ -7098,7 +8271,7 @@ mod tests {
                 S_OK
             );
             assert_eq!((fb_idx, fb_ex), (0, 1));
-            let _ = rel_obj(fb_coll);
+            assert_eq!(rel_obj(fb_coll), 0);
 
             // 3. Synthetic collection -> TextFormat + TextLayout wrapping, newlines, DetermineMinWidth, HitTest
             let synth_font = Arc::new(parse_sfnt_font(Arc::new(ttf_bytes), 0).unwrap());
@@ -7259,21 +8432,20 @@ mod tests {
             assert!((hx - 0.0).abs() < 1e-3);
             assert!((hy - 120.0).abs() < 1e-3);
 
-            let _ = rel_obj(tl);
-            let _ = rel_obj(tf);
-            let _ = rel_obj(synth_coll);
-            let _ = rel_obj(factory);
+            assert_eq!(rel_obj(tl), 0);
+            assert_eq!(rel_obj(tf), 0);
+            assert_eq!(rel_obj(synth_coll), 0);
+            assert_eq!(rel_obj(factory), 0);
         }
 
         default_os_ext().wic.detach_runtime_hooks();
-        assert_eq!(active_dwrite_object_count(), initial_live);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
     fn dwrite_ttc_collection_and_text_layout_draw_and_clusters() {
         let _os_ext_guard = lock_global_os_ext_for_test();
-        let initial_live = active_dwrite_object_count();
+        let _ = active_dwrite_object_count();
 
         // Build a 2-face TrueType Collection (`ttcf`) with file-relative table offsets.
         let mut f0 = build_synthetic_ttf("TtcFamily", "Regular", 400, false);
@@ -7579,12 +8751,11 @@ mod tests {
             assert_eq!(mock.glyph_runs, 1);
             assert_eq!(mock.total_glyphs, 3);
 
-            let _ = rel(tl);
-            let _ = rel(tf);
-            let _ = rel(synth_coll);
-            let _ = rel(factory);
+            assert_eq!(rel(tl), 0);
+            assert_eq!(rel(tf), 0);
+            assert_eq!(rel(synth_coll), 0);
+            assert_eq!(rel(factory), 0);
         }
-        assert_eq!(active_dwrite_object_count(), initial_live);
     }
 
     fn encode_simple_glyph(contours: &[&[(i16, i16, bool)]]) -> Vec<u8> {
@@ -7948,7 +9119,7 @@ mod tests {
             closed: 0,
         };
 
-        let initial_live = active_dwrite_object_count();
+        let _ = active_dwrite_object_count();
         unsafe {
             let mut factory: *mut c_void = ptr::null_mut();
             assert_eq!(
@@ -8075,17 +9246,16 @@ mod tests {
 
             type FnRel = unsafe extern "win64" fn(*mut c_void) -> u32;
             let rel: FnRel = vslot(factory, 2);
-            let _ = rel(gra);
-            let _ = rel(face);
-            let _ = rel(factory);
+            assert_eq!(rel(gra), 0);
+            assert_eq!(rel(face), 0);
+            assert_eq!(rel(factory), 0);
         }
-        assert_eq!(active_dwrite_object_count(), initial_live);
     }
 
     #[test]
     fn dwrite_desktop_ui_wrapping_alignment_ranges_and_hit_testing() {
         let _os_ext_guard = lock_global_os_ext_for_test();
-        let initial_live = active_dwrite_object_count();
+        let _ = active_dwrite_object_count();
 
         #[cfg(target_arch = "x86_64")]
         macro_rules! abi {
@@ -8370,11 +9540,938 @@ mod tests {
                 extracted.decorations
             );
 
-            let _ = rel(tl);
-            let _ = rel(tf);
-            let _ = rel(synth_coll);
-            let _ = rel(factory);
+            assert_eq!(rel(tl), 0);
+            assert_eq!(rel(tf), 0);
+            assert_eq!(rel(synth_coll), 0);
+            assert_eq!(rel(factory), 0);
         }
-        assert_eq!(active_dwrite_object_count(), initial_live);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_custom_ttf_entry233(
+        family_id1: &str,
+        family_id16: Option<&str>,
+        subfamily: &str,
+        weight: u16,
+        stretch: u16,
+        style_bits: u16,
+        is_fixed_pitch: bool,
+        cmap_ranges: &[(u16, u16, u16)],
+    ) -> Vec<u8> {
+        let num_glyphs: u16 = 16;
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&0i16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+        head[40..42].copy_from_slice(&600i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[8..10].copy_from_slice(&150i16.to_be_bytes());
+        hhea[10..12].copy_from_slice(&600u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[6..8].copy_from_slice(&stretch.to_be_bytes());
+        os2[62..64].copy_from_slice(&style_bits.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[72..74].copy_from_slice(&150i16.to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+        os2[86..88].copy_from_slice(&500i16.to_be_bytes());
+        os2[88..90].copy_from_slice(&700i16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        post[8..10].copy_from_slice(&(-100i16).to_be_bytes());
+        post[10..12].copy_from_slice(&50i16.to_be_bytes());
+        if is_fixed_pitch {
+            post[12..16].copy_from_slice(&1u32.to_be_bytes());
+        }
+
+        let mut hmtx = Vec::with_capacity(usize::from(num_glyphs) * 4);
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&600u16.to_be_bytes());
+            hmtx.extend_from_slice(&50i16.to_be_bytes());
+        }
+
+        // Encode `name` records: ID 1, ID 2, optional ID 16, optional ID 17, ID 4 (full name).
+        let full_name = format!("{family_id1} {subfamily}");
+        let mut entries: Vec<(u16, String)> = vec![
+            (1, family_id1.to_owned()),
+            (2, subfamily.to_owned()),
+            (4, full_name),
+        ];
+        if let Some(f16) = family_id16 {
+            entries.push((16, f16.to_owned()));
+            entries.push((17, subfamily.to_owned()));
+        }
+        let mut str_blob = Vec::new();
+        let mut records = Vec::new();
+        for (nid, text) in &entries {
+            let utf16: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+            let off = str_blob.len() as u16;
+            str_blob.extend_from_slice(&utf16);
+            for v in [3u16, 1, 0x0409, *nid, utf16.len() as u16, off] {
+                records.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        name.extend_from_slice(&((6 + records.len()) as u16).to_be_bytes());
+        name.extend_from_slice(&records);
+        name.extend_from_slice(&str_blob);
+
+        // Encode Format 4 `cmap` from `(start_cp, end_cp, first_gid)` sorted segments.
+        let seg_count = (cmap_ranges.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let sub_len = 14 + usize::from(seg_count_x2) * 4 + 2;
+        let mut sub4 = Vec::new();
+        sub4.extend_from_slice(&4u16.to_be_bytes());
+        sub4.extend_from_slice(&(sub_len as u16).to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        sub4.extend_from_slice(&seg_count_x2.to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        for &(_, end_c, _) in cmap_ranges {
+            sub4.extend_from_slice(&end_c.to_be_bytes());
+        }
+        sub4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        for &(start_c, _, _) in cmap_ranges {
+            sub4.extend_from_slice(&start_c.to_be_bytes());
+        }
+        sub4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &(start_c, _, first_gid) in cmap_ranges {
+            let delta = (first_gid as i32 - start_c as i32) as i16;
+            sub4.extend_from_slice(&delta.to_be_bytes());
+        }
+        sub4.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            sub4.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&sub4);
+
+        assemble_sfnt_tables(&[
+            (*b"OS/2", &os2),
+            (*b"cmap", &cmap),
+            (*b"head", &head),
+            (*b"hhea", &hhea),
+            (*b"hmtx", &hmtx),
+            (*b"maxp", &maxp),
+            (*b"name", &name),
+            (*b"post", &post),
+        ])
+        .as_ref()
+        .clone()
+    }
+
+    fn build_ttc_container(faces: &[Vec<u8>]) -> Vec<u8> {
+        let mut offsets = Vec::with_capacity(faces.len());
+        let header_len = 12 + faces.len() * 4;
+        let mut cur = header_len;
+        for f in faces {
+            offsets.push(cur as u32);
+            cur += f.len();
+        }
+        let mut out = Vec::with_capacity(cur);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+        out.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        for off in &offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+        // Relocate each face's table directory offsets relative to the TTC start.
+        for (face_bytes, &base_off) in faces.iter().zip(offsets.iter()) {
+            let mut relocated = face_bytes.clone();
+            let num_tables = u16::from_be_bytes([relocated[4], relocated[5]]);
+            for i in 0..usize::from(num_tables) {
+                let rec = 12 + i * 16;
+                let old_off = u32::from_be_bytes([
+                    relocated[rec + 8],
+                    relocated[rec + 9],
+                    relocated[rec + 10],
+                    relocated[rec + 11],
+                ]);
+                let new_off = old_off + base_off;
+                relocated[rec + 8..rec + 12].copy_from_slice(&new_off.to_be_bytes());
+            }
+            out.extend_from_slice(&relocated);
+        }
+        out
+    }
+
+    #[test]
+    fn entry233_real_system_font_discovery_and_rasterization() {
+        // Check every COM object returned to this test releases to refcount 0 (parallel-safe).
+        let dirs = default_system_font_dirs();
+        let mut files = Vec::new();
+        let mut visited = BTreeSet::new();
+        for dir in &dirs {
+            collect_font_files_recursive(dir, 0, &mut files, &mut visited, MAX_SYSTEM_FONT_FILES);
+        }
+        let t0 = std::time::Instant::now();
+        let coll_data = build_collection_from_dirs(&dirs);
+        let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_faces: usize = coll_data.families.iter().map(|f| f.fonts.len()).sum();
+        println!(
+            "entry233 host font scan: dirs={:?} files={} families={} faces={} scan_ms={:.2}",
+            dirs,
+            files.len(),
+            coll_data.families.len(),
+            total_faces,
+            scan_ms
+        );
+        assert!(!coll_data.families.is_empty());
+        assert!(
+            scan_ms < 5000.0,
+            "system font scan too slow: {scan_ms:.2} ms"
+        );
+
+        unsafe {
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_dwrite_create_factory(
+                    DWRITE_FACTORY_TYPE_SHARED,
+                    &IID_IDWRITE_FACTORY2,
+                    &mut factory
+                ),
+                S_OK
+            );
+            #[cfg(target_arch = "x86_64")]
+            type FnRel = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnRel = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetSysColl = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetSysColl =
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void, i32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnFindFam =
+                unsafe extern "win64" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnFindFam =
+                unsafe extern "system" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetFam = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetFam = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetFamCount = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetFamCount = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetNames = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetNames = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnFirstMatch =
+                unsafe extern "win64" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnFirstMatch =
+                unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetU32 = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetU32 = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetMetrics = unsafe extern "win64" fn(*mut c_void, *mut DwriteFontMetrics);
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetMetrics = unsafe extern "system" fn(*mut c_void, *mut DwriteFontMetrics);
+            #[cfg(target_arch = "x86_64")]
+            type FnHasChar = unsafe extern "win64" fn(*mut c_void, u32, *mut i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnHasChar = unsafe extern "system" fn(*mut c_void, u32, *mut i32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateFace = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateFace = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnLsLen = unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnLsLen = unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnLsStr = unsafe extern "win64" fn(*mut c_void, u32, *mut u16, u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnLsStr = unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> i32;
+
+            let rel: FnRel = vslot(factory, 2);
+            let get_sys_coll: FnGetSysColl = vslot(factory, 3);
+            let mut coll: *mut c_void = ptr::null_mut();
+            assert_eq!(get_sys_coll(factory, &mut coll, 0), S_OK);
+            let get_fam_cnt: FnGetFamCount = vslot(coll, 3);
+            let get_fam: FnGetFam = vslot(coll, 4);
+            let find_fam: FnFindFam = vslot(coll, 5);
+            assert!(get_fam_cnt(coll) >= 1);
+
+            // Verify Windows-to-Linux family aliasing via FindFamilyName.
+            for alias in [
+                "Segoe UI",
+                "Consolas",
+                "Cascadia Mono",
+                "Arial",
+                "Courier New",
+                "Times New Roman",
+                "Calibri",
+            ] {
+                let q = wide_z(alias);
+                let (mut idx, mut ex) = (u32::MAX, 0i32);
+                assert_eq!(find_fam(coll, q.as_ptr(), &mut idx, &mut ex), S_OK);
+                assert_eq!(ex, 1, "expected alias '{alias}' to resolve");
+                let mut fam: *mut c_void = ptr::null_mut();
+                assert_eq!(get_fam(coll, idx, &mut fam), S_OK);
+                let get_names: FnGetNames = vslot(fam, 6);
+                let mut lstr: *mut c_void = ptr::null_mut();
+                assert_eq!(get_names(fam, &mut lstr), S_OK);
+                let ls_len: FnLsLen = vslot(lstr, 7);
+                let ls_str: FnLsStr = vslot(lstr, 8);
+                let mut nlen = 0u32;
+                assert_eq!(ls_len(lstr, 0, &mut nlen), S_OK);
+                let mut buf = vec![0u16; nlen as usize + 1];
+                assert_eq!(ls_str(lstr, 0, buf.as_mut_ptr(), buf.len() as u32), S_OK);
+                let resolved = read_wide_z(&buf);
+                println!("  alias '{alias}' -> '{resolved}' (idx={idx})");
+                assert!(!resolved.is_empty());
+
+                // Inspect font metadata, HasCharacter('A'), CreateFontFace, and rasterize 'A'.
+                if alias == "Segoe UI" || alias == "Consolas" || alias == "Times New Roman" {
+                    let first_match: FnFirstMatch = vslot(fam, 7);
+                    let mut font: *mut c_void = ptr::null_mut();
+                    assert_eq!(
+                        first_match(
+                            fam,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            &mut font
+                        ),
+                        S_OK
+                    );
+                    let get_w: FnGetU32 = vslot(font, 4);
+                    let get_sr: FnGetU32 = vslot(font, 5);
+                    let get_face_names: FnGetNames = vslot(font, 8);
+                    let get_metrics: FnGetMetrics = vslot(font, 11);
+                    let has_char: FnHasChar = vslot(font, 12);
+                    let create_face: FnCreateFace = vslot(font, 13);
+                    assert!(get_w(font) >= 100);
+                    assert!(get_sr(font) >= 1);
+                    let mut fnames: *mut c_void = ptr::null_mut();
+                    assert_eq!(get_face_names(font, &mut fnames), S_OK);
+                    assert_eq!(rel(fnames), 0);
+                    let mut fm = DwriteFontMetrics::default();
+                    get_metrics(font, &mut fm);
+                    assert!(fm.design_units_per_em > 0);
+                    assert!(fm.ascent > 0);
+                    let mut has_a = 0i32;
+                    assert_eq!(has_char(font, u32::from(b'A'), &mut has_a), S_OK);
+                    assert_eq!(has_a, 1, "expected '{resolved}' to contain 'A'");
+                    let mut face: *mut c_void = ptr::null_mut();
+                    assert_eq!(create_face(font, &mut face), S_OK);
+                    let sfnt = font_face_sfnt(face).expect("face sfnt");
+                    let gid = sfnt.glyph_index(u32::from(b'A'));
+                    assert_ne!(gid, 0);
+                    let outline = sfnt.glyph_outline(gid, Some('A'));
+                    assert!(!outline.contours.is_empty());
+                    let scale = 32.0 / f32::from(sfnt.units_per_em);
+                    let xform = glyph::GlyphTransform {
+                        m11: scale,
+                        m12: 0.0,
+                        m21: 0.0,
+                        m22: -scale,
+                        dx: 2.0,
+                        dy: 30.0,
+                    };
+                    let bmp = glyph::rasterize_outline_matrix(&outline, xform);
+                    let nonzero = bmp.alpha.iter().filter(|&&a| a > 0).count();
+                    assert!(
+                        nonzero > 0,
+                        "expected real rasterized pixels for '{resolved}' 'A'"
+                    );
+                    assert_eq!(rel(face), 0);
+                    assert_eq!(rel(font), 0);
+                }
+
+                assert_eq!(rel(lstr), 0);
+                assert_eq!(rel(fam), 0);
+            }
+
+            // Verify checkForUpdates=1 refreshes cleanly without deadlocking.
+            let mut coll2: *mut c_void = ptr::null_mut();
+            assert_eq!(get_sys_coll(factory, &mut coll2, 1), S_OK);
+            assert!(get_fam_cnt(coll2) >= 1);
+            assert_eq!(rel(coll2), 0);
+            assert_eq!(rel(coll), 0);
+            assert_eq!(rel(factory), 0);
+        }
+    }
+
+    #[test]
+    fn entry233_ttc_multiface_aliases_and_matching() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("al_dwrite_entry233_ttc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let face0 = build_custom_ttf_entry233(
+            "Studio Sans Alt",
+            Some("Studio Sans"),
+            "Regular",
+            400,
+            5,
+            0x00C0,
+            false,
+            &[(0x0041, 0x0044, 1)],
+        );
+        let face1 = build_custom_ttf_entry233(
+            "Studio Sans Bold",
+            Some("Studio Sans"),
+            "Bold Italic",
+            700,
+            5,
+            0x00A1, // BOLD + ITALIC + USE_TYPO_METRICS
+            false,
+            &[(0x0041, 0x0044, 1)],
+        );
+        let face2 = build_custom_ttf_entry233(
+            "Studio Mono",
+            None,
+            "Regular",
+            400,
+            5,
+            0x00C0,
+            true,
+            &[(0x0041, 0x0044, 1)],
+        );
+        let ttc = build_ttc_container(&[face0, face1, face2]);
+        std::fs::write(tmp_dir.join("studio_bundle.ttc"), &ttc).unwrap();
+
+        let sym_ttf = build_custom_ttf_entry233(
+            "Studio Symbols",
+            None,
+            "Regular",
+            400,
+            5,
+            0x00C0,
+            false,
+            &[(0x03A9, 0x03A9, 1)],
+        );
+        std::fs::write(tmp_dir.join("studio_symbols.ttf"), &sym_ttf).unwrap();
+
+        let coll_data = build_collection_from_dirs(std::slice::from_ref(&tmp_dir));
+        let coll = alloc_dwrite_com(DWritePayload::FontCollection(coll_data)).cast::<c_void>();
+
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type FnRel = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnRel = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnFindFam =
+                unsafe extern "win64" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnFindFam =
+                unsafe extern "system" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetFam = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetFam = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetU32 = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetU32 = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetFont = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetFont = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnMatch =
+                unsafe extern "win64" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnMatch =
+                unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetInfo =
+                unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void, *mut i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetInfo =
+                unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut i32) -> i32;
+
+            let rel: FnRel = vslot(coll, 2);
+            let get_fam_cnt: FnGetU32 = vslot(coll, 3);
+            let get_fam: FnGetFam = vslot(coll, 4);
+            let find_fam: FnFindFam = vslot(coll, 5);
+            assert_eq!(get_fam_cnt(coll), 3);
+
+            // Both ID 16 ("Studio Sans") and legacy ID 1 ("Studio Sans Alt", "Studio Sans Bold") resolve.
+            let mut sans_idx = u32::MAX;
+            for name in ["Studio Sans", "Studio Sans Alt", "studio sans bold"] {
+                let q = wide_z(name);
+                let (mut idx, mut ex) = (u32::MAX, 0i32);
+                assert_eq!(find_fam(coll, q.as_ptr(), &mut idx, &mut ex), S_OK);
+                assert_eq!(ex, 1, "expected '{name}' to resolve");
+                if name == "Studio Sans" {
+                    sans_idx = idx;
+                } else {
+                    assert_eq!(idx, sans_idx);
+                }
+            }
+
+            // Windows-to-Linux aliasing resolves to matching category families.
+            let q_mono = wide_z("Consolas");
+            let (mut mono_idx, mut mono_ex) = (u32::MAX, 0i32);
+            assert_eq!(
+                find_fam(coll, q_mono.as_ptr(), &mut mono_idx, &mut mono_ex),
+                S_OK
+            );
+            assert_eq!(mono_ex, 1);
+            let q_segoe = wide_z("Segoe UI");
+            let (mut seg_idx, mut seg_ex) = (u32::MAX, 0i32);
+            assert_eq!(
+                find_fam(coll, q_segoe.as_ptr(), &mut seg_idx, &mut seg_ex),
+                S_OK
+            );
+            assert_eq!((seg_idx, seg_ex), (sans_idx, 1));
+            assert_ne!(mono_idx, sans_idx);
+
+            // GetFirstMatchingFont / GetMatchingFonts on TTC family sorted by (weight, stretch, style).
+            let mut fam: *mut c_void = ptr::null_mut();
+            assert_eq!(get_fam(coll, sans_idx, &mut fam), S_OK);
+            let get_fcnt: FnGetU32 = vslot(fam, 4);
+            let get_first: FnMatch = vslot(fam, 7);
+            let get_matching: FnMatch = vslot(fam, 8);
+            assert_eq!(get_fcnt(fam), 2);
+
+            let mut f_bold_it: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                get_first(fam, 700, 5, DWRITE_FONT_STYLE_ITALIC, &mut f_bold_it),
+                S_OK
+            );
+            let get_w: FnGetU32 = vslot(f_bold_it, 4);
+            let get_st: FnGetU32 = vslot(f_bold_it, 6);
+            assert_eq!(
+                (get_w(f_bold_it), get_st(f_bold_it)),
+                (700, DWRITE_FONT_STYLE_ITALIC)
+            );
+
+            // Oblique (1) prefers Italic (2) over Normal (0).
+            let mut f_oblique: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                get_first(fam, 0, 0, DWRITE_FONT_STYLE_OBLIQUE, &mut f_oblique),
+                S_OK
+            );
+            assert_eq!(get_st(f_oblique), DWRITE_FONT_STYLE_ITALIC);
+
+            // Informational strings IDs 11, 12, 13, 14, 16 all exist.
+            let get_info: FnGetInfo = vslot(f_bold_it, 9);
+            for info_id in [11u32, 12, 13, 14, 16] {
+                let mut ls: *mut c_void = ptr::null_mut();
+                let mut ex = 0i32;
+                assert_eq!(get_info(f_bold_it, info_id, &mut ls, &mut ex), S_OK);
+                assert_eq!(ex, 1, "expected info string ID {info_id} to exist");
+                assert!(!ls.is_null());
+                assert_eq!(rel(ls), 0);
+            }
+
+            let mut list: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                get_matching(fam, 400, 5, DWRITE_FONT_STYLE_NORMAL, &mut list),
+                S_OK
+            );
+            let list_cnt: FnGetU32 = vslot(list, 4);
+            let list_get: FnGetFont = vslot(list, 5);
+            assert_eq!(list_cnt(list), 2);
+            let mut first: *mut c_void = ptr::null_mut();
+            assert_eq!(list_get(list, 0, &mut first), S_OK);
+            assert_eq!(get_w(first), 400);
+
+            assert_eq!(rel(first), 0);
+            assert_eq!(rel(list), 0);
+            assert_eq!(rel(f_oblique), 0);
+            assert_eq!(rel(f_bold_it), 0);
+            assert_eq!(rel(fam), 0);
+            assert_eq!(rel(coll), 0);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn entry233_al_font_dirs_split_and_fallback_map_characters() {
+        assert_eq!(
+            split_font_dirs("/usr/share/fonts:/usr/local/share/fonts"),
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts")
+            ]
+        );
+        assert_eq!(
+            split_font_dirs(r"C:\Windows\Fonts;D:\Custom\Fonts;"),
+            vec![
+                PathBuf::from(r"C:\Windows\Fonts"),
+                PathBuf::from(r"D:\Custom\Fonts")
+            ]
+        );
+        assert_eq!(
+            split_font_dirs(r"C:\Fonts:D:/MoreFonts"),
+            vec![PathBuf::from(r"C:\Fonts"), PathBuf::from(r"D:/MoreFonts")]
+        );
+
+        let base_font = Arc::new(
+            parse_sfnt_font(
+                Arc::new(build_custom_ttf_entry233(
+                    "Base Mono",
+                    None,
+                    "Regular",
+                    400,
+                    5,
+                    0x00C0,
+                    true,
+                    &[(0x0041, 0x0042, 1)],
+                )),
+                0,
+            )
+            .unwrap(),
+        );
+        let sym_font = Arc::new(
+            parse_sfnt_font(
+                Arc::new(build_custom_ttf_entry233(
+                    "Fallback Omega",
+                    None,
+                    "Regular",
+                    400,
+                    5,
+                    0x00C0,
+                    false,
+                    &[(0x03A9, 0x03A9, 1)],
+                )),
+                0,
+            )
+            .unwrap(),
+        );
+        let coll_data = FontCollectionData::from_fonts(vec![base_font, sym_font]);
+        let fb_obj =
+            alloc_dwrite_com(DWritePayload::FontFallback(Arc::clone(&coll_data))).cast::<c_void>();
+        let base_coll_obj =
+            alloc_dwrite_com(DWritePayload::FontCollection(coll_data)).cast::<c_void>();
+
+        #[repr(C)]
+        struct MockTextSource {
+            vtbl: *const *const c_void,
+            text: Vec<u16>,
+        }
+        unsafe extern "system" fn mock_get_text_sys(
+            this: *mut c_void,
+            pos: u32,
+            out_ptr: *mut *const u16,
+            out_len: *mut u32,
+        ) -> i32 {
+            let src = unsafe { &*this.cast::<MockTextSource>() };
+            let start = (pos as usize).min(src.text.len());
+            unsafe {
+                ptr::write_unaligned(out_ptr, src.text.as_ptr().add(start));
+                ptr::write_unaligned(out_len, (src.text.len() - start) as u32);
+            }
+            S_OK
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn mock_get_text_win(
+            this: *mut c_void,
+            pos: u32,
+            out_ptr: *mut *const u16,
+            out_len: *mut u32,
+        ) -> i32 {
+            unsafe { mock_get_text_sys(this, pos, out_ptr, out_len) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        let mock_fn = mock_get_text_win as *const () as usize;
+        #[cfg(not(target_arch = "x86_64"))]
+        let mock_fn = mock_get_text_sys as *const () as usize;
+        let mock_vtbl = [0usize, 0usize, 0usize, mock_fn];
+        let mut mock_src = MockTextSource {
+            vtbl: mock_vtbl.as_ptr().cast(),
+            text: "AB\u{03A9}".encode_utf16().collect(),
+        };
+
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type FnRel = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnRel = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnQi = unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnQi =
+                unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnGetSysFb = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnGetSysFb = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnMapChars = unsafe extern "win64" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                *mut c_void,
+                *const u16,
+                u32,
+                u32,
+                u32,
+                *mut u32,
+                *mut *mut c_void,
+                *mut f32,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnMapChars = unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                *mut c_void,
+                *const u16,
+                u32,
+                u32,
+                u32,
+                *mut u32,
+                *mut *mut c_void,
+                *mut f32,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnHasChar = unsafe extern "win64" fn(*mut c_void, u32, *mut i32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnHasChar = unsafe extern "system" fn(*mut c_void, u32, *mut i32) -> i32;
+
+            // Verify IDWriteFactory2::GetSystemFontFallback (slot 26) returns a valid object.
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_dwrite_create_factory(
+                    DWRITE_FACTORY_TYPE_SHARED,
+                    &IID_IDWRITE_FACTORY2,
+                    &mut factory
+                ),
+                S_OK
+            );
+            let get_sys_fb: FnGetSysFb = vslot(factory, 26);
+            let mut sys_fb: *mut c_void = ptr::null_mut();
+            assert_eq!(get_sys_fb(factory, &mut sys_fb), S_OK);
+            let qi: FnQi = vslot(sys_fb, 0);
+            let mut sys_fb_qi: *mut c_void = ptr::null_mut();
+            assert_eq!(qi(sys_fb, &IID_IDWRITE_FONT_FALLBACK, &mut sys_fb_qi), S_OK);
+            let rel: FnRel = vslot(sys_fb, 2);
+            assert_eq!(rel(sys_fb_qi), 1);
+            assert_eq!(rel(sys_fb), 0);
+            assert_eq!(rel(factory), 0);
+
+            let map_chars: FnMapChars = vslot(fb_obj, 3);
+            let base_fam = wide_z("Base Mono");
+
+            // Position 0 ("AB"): mapped to Base Mono, length 2.
+            let (mut m_len, mut m_scale) = (0u32, 0.0f32);
+            let mut m_font: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                map_chars(
+                    fb_obj,
+                    (&mut mock_src as *mut MockTextSource).cast(),
+                    0,
+                    3,
+                    base_coll_obj,
+                    base_fam.as_ptr(),
+                    400,
+                    0,
+                    5,
+                    &mut m_len,
+                    &mut m_font,
+                    &mut m_scale
+                ),
+                S_OK
+            );
+            assert_eq!(m_len, 2);
+            assert!((m_scale - 1.0).abs() < 1e-6);
+            assert!(!m_font.is_null());
+            assert_eq!(rel(m_font), 0);
+
+            // Position 2 (U+03A9): Base Mono lacks Omega, so falls back to Fallback Omega.
+            let (mut f_len, mut f_scale) = (0u32, 0.0f32);
+            let mut f_font: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                map_chars(
+                    fb_obj,
+                    (&mut mock_src as *mut MockTextSource).cast(),
+                    2,
+                    1,
+                    base_coll_obj,
+                    base_fam.as_ptr(),
+                    400,
+                    0,
+                    5,
+                    &mut f_len,
+                    &mut f_font,
+                    &mut f_scale
+                ),
+                S_OK
+            );
+            assert_eq!(f_len, 1);
+            assert!((f_scale - 1.0).abs() < 1e-6);
+            assert!(!f_font.is_null());
+            let has_char: FnHasChar = vslot(f_font, 12);
+            let mut has_omega = 0i32;
+            assert_eq!(has_char(f_font, 0x03A9, &mut has_omega), S_OK);
+            assert_eq!(has_omega, 1);
+            assert_eq!(rel(f_font), 0);
+
+            assert_eq!(rel(base_coll_obj), 0);
+            assert_eq!(rel(fb_obj), 0);
+        }
+    }
+
+    #[test]
+    fn entry233_text_layout_auto_resolves_system_font() {
+        unsafe {
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_dwrite_create_factory(
+                    DWRITE_FACTORY_TYPE_SHARED,
+                    &IID_IDWRITE_FACTORY,
+                    &mut factory
+                ),
+                S_OK
+            );
+            #[cfg(target_arch = "x86_64")]
+            type FnRel = unsafe extern "win64" fn(*mut c_void) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnRel = unsafe extern "system" fn(*mut c_void) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateTf = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateTf = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type FnCreateTl = unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut c_void,
+                f32,
+                f32,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type FnCreateTl = unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *mut c_void,
+                f32,
+                f32,
+                *mut *mut c_void,
+            ) -> i32;
+
+            let rel: FnRel = vslot(factory, 2);
+            let create_tf: FnCreateTf = vslot(factory, 15);
+            let create_tl: FnCreateTl = vslot(factory, 18);
+
+            let fam = wide_z("Segoe UI");
+            let loc = wide_z("en-us");
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tf(
+                    factory,
+                    fam.as_ptr(),
+                    ptr::null_mut(), // auto-resolve from system font collection
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    24.0,
+                    loc.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+            let txt: Vec<u16> = "Hi!".encode_utf16().collect();
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    factory,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    200.0,
+                    60.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+
+            let extracted = extract_text_layout_runs(tl, 4.0, 4.0).expect("extract layout runs");
+            assert!(!extracted.runs.is_empty());
+            let run = &extracted.runs[0];
+            assert!(!run.glyph_indices.is_empty());
+            let scale = run.font_em_size / f32::from(run.font.units_per_em);
+            let mut total_nonzero = 0usize;
+            for &gid in &run.glyph_indices {
+                let outline = run.font.glyph_outline(gid, None);
+                let bmp = glyph::rasterize_outline_matrix(
+                    &outline,
+                    glyph::GlyphTransform {
+                        m11: scale,
+                        m12: 0.0,
+                        m21: 0.0,
+                        m22: -scale,
+                        dx: 2.0,
+                        dy: 24.0,
+                    },
+                );
+                total_nonzero += bmp.alpha.iter().filter(|&&a| a > 0).count();
+            }
+            assert!(
+                total_nonzero > 0,
+                "expected non-zero rasterized glyph pixels from auto-resolved system font '{}'",
+                run.font.primary_family_name()
+            );
+
+            assert_eq!(rel(tl), 0);
+            assert_eq!(rel(tf), 0);
+            assert_eq!(rel(factory), 0);
+        }
     }
 }
