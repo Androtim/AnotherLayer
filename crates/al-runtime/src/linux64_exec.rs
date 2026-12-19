@@ -4965,6 +4965,17 @@ unsafe extern "win64" fn hle_create_event_a(
     hle_create_event_w(attrs, manual_reset, initial_state, ptr::null())
 }
 
+unsafe extern "win64" fn hle_create_event_ex_w(
+    attrs: *mut c_void,
+    name: *const u16,
+    flags: u32,
+    _desired_access: u32,
+) -> *mut c_void {
+    let manual_reset = i32::from((flags & 0x1) != 0);
+    let initial_state = i32::from((flags & 0x2) != 0);
+    hle_create_event_w(attrs, manual_reset, initial_state, name)
+}
+
 unsafe extern "win64" fn hle_set_event(h_event: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
@@ -20270,6 +20281,7 @@ pub(super) fn run_native_linux64(
             os_ext.cli_batch21_ext.reset();
             os_ext.cli_batch22_ext.reset();
             os_ext.cli_batch23_ext.reset();
+            os_ext.cli_batch24_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -20300,6 +20312,7 @@ pub(super) fn run_native_linux64(
     os_ext.cli_batch21_ext.reset();
     os_ext.cli_batch22_ext.reset();
     os_ext.cli_batch23_ext.reset();
+    os_ext.cli_batch24_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));

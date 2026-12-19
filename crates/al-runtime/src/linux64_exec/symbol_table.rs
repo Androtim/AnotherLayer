@@ -1358,9 +1358,12 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "ucrtbase.dll", "_endthreadex") => {
             hle_crt_endthreadex as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "CreateEventExW") => {
+            hle_create_event_ex_w as *const () as usize
+        }
         (
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
-            "_setjmp" | "__intrinsic_setjmp",
+            "_setjmp" | "__intrinsic_setjmp" | "__intrinsic_setjmpex",
         ) => hle_crt_setjmp as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "longjmp") => {
             hle_crt_longjmp as *const () as usize
@@ -3166,6 +3169,55 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("shlwapi.dll", "SHCreateStreamOnFileW"),
     ("gdi32.dll", "GetObjectA"),
     ("user32.dll", "DrawTextA"),
+    // Entry #243: cli_batch24_ext (CLI Batch 24 -> 1,000+ live Linux tools)
+    ("ucrtbase.dll", "iswalnum"),
+    ("ucrtbase.dll", "iswalpha"),
+    ("ucrtbase.dll", "iswblank"),
+    ("ucrtbase.dll", "iswdigit"),
+    ("ucrtbase.dll", "iswlower"),
+    ("ucrtbase.dll", "iswpunct"),
+    ("ucrtbase.dll", "iswspace"),
+    ("ucrtbase.dll", "iswupper"),
+    ("ucrtbase.dll", "iswxdigit"),
+    ("ucrtbase.dll", "_isctype"),
+    ("ucrtbase.dll", "wcsncpy"),
+    ("ucrtbase.dll", "atoll"),
+    ("ucrtbase.dll", "wcstod"),
+    ("ucrtbase.dll", "wcstof"),
+    ("ucrtbase.dll", "wcstoll"),
+    ("ucrtbase.dll", "wcstoull"),
+    ("ucrtbase.dll", "_ultow_s"),
+    ("ucrtbase.dll", "lrintf"),
+    ("ucrtbase.dll", "_get_timezone"),
+    ("ucrtbase.dll", "_putenv_s"),
+    ("ucrtbase.dll", "_getcwd"),
+    ("ucrtbase.dll", "fputws"),
+    ("ucrtbase.dll", "_vsnwprintf"),
+    ("ucrtbase.dll", "__stdio_common_vswprintf_s"),
+    ("ucrtbase.dll", "__intrinsic_setjmpex"),
+    (
+        "msvcp140.dll",
+        "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA",
+    ),
+    ("kernel32.dll", "GetSystemWindowsDirectoryW"),
+    ("kernel32.dll", "IsWow64Process2"),
+    ("kernel32.dll", "CreateEventExW"),
+    ("kernel32.dll", "GetProcessMitigationPolicy"),
+    ("kernel32.dll", "OpenFileById"),
+    ("ntdll.dll", "NtYieldExecution"),
+    ("ntdll.dll", "NtQueryInformationByName"),
+    ("user32.dll", "GetShellWindow"),
+    ("user32.dll", "SetMenuDefaultItem"),
+    ("user32.dll", "RegisterHotKey"),
+    ("user32.dll", "UnregisterHotKey"),
+    ("user32.dll", "GetAncestor"),
+    ("user32.dll", "IsWindowEnabled"),
+    ("advapi32.dll", "SetEntriesInAclW"),
+    ("advapi32.dll", "ImpersonateNamedPipeClient"),
+    ("advapi32.dll", "SetThreadToken"),
+    ("iphlpapi.dll", "SendARP"),
+    ("shell32.dll", "SHOpenFolderAndSelectItems"),
+    ("shell32.dll", "SHAppBarMessage"),
     // Entry #227: comctl_comdlg_imm_ext (M13 Desktop GUI Controls, Common Dialogs, IME & Clipboard)
     ("comctl32.dll", "InitCommonControls"),
     ("comctl32.dll", "InitCommonControlsEx"),
