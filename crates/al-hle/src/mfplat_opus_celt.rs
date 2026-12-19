@@ -1591,7 +1591,7 @@ impl CeltDecoder {
         b: i32,
         short_blocks: usize,
         spread: usize,
-        tf_change: i8,
+        _tf_change: i8,
         collapse_mask: &mut u8,
         _is_split: bool,
     ) -> i32 {
@@ -1687,7 +1687,7 @@ impl CeltDecoder {
                 b1,
                 sub_sb,
                 spread,
-                tf_change,
+                _tf_change,
                 &mut cm1,
                 true,
             );
@@ -1714,7 +1714,7 @@ impl CeltDecoder {
                 b2,
                 sub_sb,
                 spread,
-                tf_change,
+                _tf_change,
                 &mut cm2,
                 true,
             );
