@@ -682,11 +682,17 @@ mod tests {
 
     #[test]
     fn texture2d_load_rejects_unsupported_calls() {
-        for (element, args, code) in [
-            ("float4", "", "X3013"),
-            ("float4", "int3(0,0,0), int2(1,1)", "X3013"),
-            ("uint4", "int3(0,0,0)", "X3017"),
-            ("float", "int3(0,0,0)", "X3017"),
+        for (element, args, code, expected) in [
+            ("float4", "", "X3013", "expects 1 argument"),
+            (
+                "float4",
+                "int3(0,0,0), int2(1,1)",
+                "X3013",
+                "expects 1 argument",
+            ),
+            ("float4", "int2(1,0)", "X3017", "int3(x, y, mip)"),
+            ("uint4", "int3(0,0,0)", "X3017", "Texture2D<float4>"),
+            ("float", "int3(0,0,0)", "X3017", "Texture2D<float4>"),
         ] {
             let source = format!(
                 "Texture2D<{element}> tex : register(t0);
@@ -704,7 +710,9 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                error.message.contains(code) && error.message.contains("Texture2D.Load"),
+                error.message.contains(code)
+                    && error.message.contains("Texture2D.Load")
+                    && error.message.contains(expected),
                 "{error}"
             );
         }

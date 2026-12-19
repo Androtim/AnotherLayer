@@ -3284,9 +3284,15 @@ pub(crate) fn eval_method_call(
                 let coord = if location.ty == int3 {
                     location
                 } else {
-                    let converted = l.cast_val(&location, &int3, span)?;
+                    let converted = l.cast_val(&location, &int3, args[0].span);
                     l.free_val(&location);
-                    converted
+                    converted.map_err(|_| {
+                        l.err(
+                            args[0].span,
+                            "X3017",
+                            "Texture2D.Load expects int3(x, y, mip)",
+                        )
+                    })?
                 };
                 let dst = l.alloc_temp();
                 // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-load
