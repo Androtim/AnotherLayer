@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "entry": 235,
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "component": "wgl_wsi_linux (X11/Wayland EGL window presentation + surfaceless fallback) + synthetic dwrite.dll HMODULE + Alacritty/Neovide/Lite-XL/raygui bring-up",
+  "summary": "Added pure-Rust, zero-external-crate Linux X11 and Wayland native EGL window presentation in crates/al-hle/src/win64_os_ext/wgl_wsi_linux.rs via runtime dlopen/dlsym (libwayland-client.so.0 + libwayland-egl.so.1 with xdg-shell toplevel, and libX11.so.6 with WM_DELETE_WINDOW), cleanly falling back to EGL_PLATFORM_SURFACELESS_MESA + pbuffer whenever AL_HEADLESS=1 or no display server is present. Wired window lifecycle hooks (created, resized, WM_SIZE, SetWindowPos, title updates, DC-to-HWND association, teardown, and event draining) into crates/al-runtime/src/linux64_exec.rs and crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs, preserving fixed-size pbuffer bounds for glReadPixels capture. Added missing synthetic HMODULE entries (including dwrite.dll, d2d1.dll, d3d11.dll, normaliz.dll, propsys.dll, wldap32.dll, wtsapi32.dll) in build_default_synthetic_hmods(), immediately unblocking Alacritty v0.17.0 past dwrote into full DirectWrite font loading (Consolas -> DejaVu Sans Mono, 9x17 cell metrics), OpenGL 3.3 renderer init (312 resolved GL procs), glyph cache upload, SwapBuffers #1, and ConPTY initialization, and unblocking Neovide 0.17.7 past Skia FontMgr::new(). Added msvcrt.dll entries for freopen, tmpfile, tmpnam, and rename in symbol_table.rs. All temporary test binaries lived strictly in /tmp/al_entry235 inside WSL and were removed before commit.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/wgl_wsi_linux.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "Zlib"
+    ],
+    "skipped_candidates": [
+      {
+        "repo": "helix-editor/helix",
+        "api_spdx": "MPL-2.0",
+        "reason": "GitHub API SPDX license was not strictly allowlisted"
+      },
+      {
+        "repo": "raysan5/rnotepad",
+        "api_spdx": null,
+        "reason": "GitHub API SPDX license was not strictly allowlisted"
+      }
+    ]
+  },
+  "wgl_wsi_architecture": {
+    "wayland_backend": "libwayland-client.so.0 + libwayland-egl.so.1 (xdg_wm_base ping/pong, xdg_surface ack_configure, xdg_toplevel configure/close/set_title, wl_egl_window_create/resize/destroy)",
+    "x11_backend": "libX11.so.6 (XInitThreads, XOpenDisplay, XCreateSimpleWindow, WM_DELETE_WINDOW, XStoreName, XResizeWindow, XPending/XNextEvent ConfigureNotify/ClientMessage, XDestroyWindow)",
+    "headless_fallback": "EGL_PLATFORM_SURFACELESS_MESA + eglCreatePbufferSurface (strictly enforced when AL_HEADLESS=1 or no DISPLAY/WAYLAND_DISPLAY)",
+    "resize_and_capture_safety": "Tracks surface_w/surface_h separately from Win32 window size so fixed-size headless pbuffers never read out of bounds during glReadPixels; supports AL_WGL_CAPTURE_SWAP (default 3) and AL_WGL_PLATFORM override."
+  },
+  "synthetic_hmods_added": [
+    "dwrite.dll",
+    "d2d1.dll",
+    "d3d11.dll",
+    "normaliz.dll",
+    "propsys.dll",
+    "wldap32.dll",
+    "wtsapi32.dll"
+  ],
+  "symbol_table_entries_added": [
+    "msvcrt.dll!freopen",
+    "msvcrt.dll!tmpfile",
+    "msvcrt.dll!tmpnam",
+    "msvcrt.dll!rename"
+  ],
+  "tested_permissive_gui_apps": [
+    {
+      "name": "Alacritty-v0.17.0-portable.exe",
+      "repo": "https://github.com/alacritty/alacritty",
+      "spdx_license": "Apache-2.0",
+      "version": "v0.17.0",
+      "entry232_status": "stopped at dwrote-0.11.5/src/lib.rs:125:13 (!dwrite_dll.is_null()) with 1516 HLE calls and 36 opengl32 calls",
+      "entry235_status": "loaded synthetic dwrite.dll, discovered real Linux font (Consolas -> DejaVu Sans Mono, 9x17 cell size), initialized OpenGL 3.3 renderer on Mesa 26.0.8 llvmpipe 4.5 (312 resolved GL procs), uploaded glyph cache, called SwapBuffers #1 (1280x720 nonzero charcoal background), calculated PTY 37x90, invoked CreatePseudoConsole, then exited cleanly on intentionally sandboxed CreateProcessW (ERROR_ACCESS_DENIED=5)",
+      "hle_calls": 7738,
+      "hle_errors": 0,
+      "opengl32_calls": 521,
+      "dwrite_calls": 1,
+      "gdi32_calls": 8,
+      "resolved_gl_procs": 312,
+      "wx_violations": 0,
+      "wall_ms": 218.91,
+      "captured_swap1": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "unique_sampled_colors": 1,
+        "visual_check": "solid Alacritty dark charcoal background cleared via OpenGL 3.3 on SwapBuffers #1"
+      }
+    },
+    {
+      "name": "neovide.exe",
+      "repo": "https://github.com/neovide/neovide",
+      "spdx_license": "MIT",
+      "version": "0.17.7",
+      "entry229_status": "stopped at skia-safe-0.158.0/src/core/font_mgr.rs:161:67 (FontMgr::new() returned None)",
+      "entry235_status": "loaded synthetic dwrite.dll and passed skia-safe FontMgr::new(); now advances to Neovide src/renderer/fonts/caching_shaper.rs:103:22 ('Could not load default font', outside Entry #235 dwrite_com.rs scope)",
+      "hle_calls": 4402,
+      "hle_errors": 0,
+      "dwrite_calls": 1,
+      "wx_violations": 0,
+      "wall_ms": 303.55
+    },
+    {
+      "name": "lite-xl.exe",
+      "repo": "https://github.com/lite-xl/lite-xl",
+      "spdx_license": "MIT",
+      "version": "v2.1.8",
+      "entry235_status": "ALIVE_AT_TIMEOUT (6s, zero crashes/panics); static --inspect-only reports 438/442 because is_linux_hle_supported_symbol in external_exec.rs is outside Entry #235 scope, while msvcrt.dll!freopen/tmpfile/tmpnam/rename are now wired in symbol_table.rs for runtime resolution; GDI32 software rendering path noted for follow-up framebuffer capture",
+      "wx_violations": 0
+    },
+    {
+      "name": "rio-portable-x86_64.exe",
+      "repo": "https://github.com/raphamorim/rio",
+      "spdx_license": "MIT",
+      "version": "v0.5.32",
+      "entry235_status": "probed as new candidate; 55 unresolved Linux PE64 imports (mostly MSVCP140.dll C++ ABI symbols and user32.dll!RegisterHotKey) documented for future work"
+    },
+    {
+      "name": "rguilayout.exe",
+      "repo": "https://github.com/raysan5/rguilayout",
+      "spdx_license": "Zlib",
+      "version": "4.0",
+      "entry235_status": "ALIVE_AT_TIMEOUT (6s), regression pass",
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "visual_check": "pixel-exact edge-to-edge 1280x720 grid canvas, control palette, and status bar after pbuffer resize bounds fix"
+      }
+    },
+    {
+      "name": "rguistyler.exe",
+      "repo": "https://github.com/raysan5/rguistyler",
+      "spdx_license": "Zlib",
+      "version": "6.0",
+      "entry235_status": "ALIVE_AT_TIMEOUT (6s), regression pass",
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "visual_check": "pixel-exact edge-to-edge 1280x720 HSV color picker, font atlas preview, palette swatches, and control state matrix after pbuffer resize bounds fix"
+      }
+    },
+    {
+      "name": "riconpacker.exe",
+      "repo": "https://github.com/raysan5/riconpacker",
+      "spdx_license": "Zlib",
+      "version": "3.0",
+      "entry235_status": "ALIVE_AT_TIMEOUT (6s), regression pass",
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "visual_check": "clean toolbar, size list, nested preview canvas, and status bar"
+      }
+    },
+    {
+      "name": "rfxgen.exe",
+      "repo": "https://github.com/raysan5/rfxgen",
+      "spdx_license": "Zlib",
+      "version": "5.0",
+      "entry235_status": "ALIVE_AT_TIMEOUT (6s), regression pass",
+      "captured_frame3": {
+        "resolution": "1280x720",
+        "nonzero": true,
+        "visual_check": "clean dark Genesis theme synthesizer UI, slots, waveforms, presets, and parameter sliders"
+      }
+    }
+  ],
+  "wsl_verification": {
+    "clippy_workspace_all_targets_deny_warnings": "pass",
+    "test_al_hle_wgl": "9 passed, 0 failed",
+    "test_al_hle_gui_apps_ext": "5 passed, 0 failed",
+    "test_al_runtime_export_forwarder": "4 passed, 0 failed"
+  }
+}

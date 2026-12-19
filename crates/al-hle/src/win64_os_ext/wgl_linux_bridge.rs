@@ -21,6 +21,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use super::wgl_wsi_linux::WglWindowEvent;
 use super::{
     default_os_ext, read_cstr_bounded, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
 };
@@ -158,6 +159,7 @@ mod egl_consts {
     pub const EGL_SURFACE_TYPE: i32 = 0x3033;
     pub const EGL_RENDERABLE_TYPE: i32 = 0x3040;
     pub const EGL_PBUFFER_BIT: i32 = 0x0001;
+    pub const EGL_WINDOW_BIT: i32 = 0x0004;
     pub const EGL_OPENGL_BIT: i32 = 0x0008;
     pub const EGL_WIDTH: i32 = 0x3057;
     pub const EGL_HEIGHT: i32 = 0x3056;
@@ -171,7 +173,6 @@ mod egl_consts {
     pub const EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT: i32 = 0x0002;
     pub const EGL_CONTEXT_OPENGL_DEBUG: i32 = 0x31B0;
     pub const EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE: i32 = 0x31B1;
-    pub const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
 }
 
 thread_local! {
@@ -203,6 +204,14 @@ fn wgl_trace_capture_enabled() -> Option<std::path::PathBuf> {
     std::env::var_os("AL_WGL_CAPTURE_PPM").map(std::path::PathBuf::from)
 }
 
+fn wgl_trace_capture_swap_index() -> u64 {
+    std::env::var("AL_WGL_CAPTURE_SWAP")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(3)
+}
+
 fn is_valid_host_fn(addr: usize) -> bool {
     addr >= MIN_VALID_HOST_FN && addr != usize::MAX
 }
@@ -221,6 +230,13 @@ fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
 
 #[cfg(target_os = "linux")]
 mod linux_egl {
+    use super::super::wgl_wsi_linux::imp::{
+        NativeWindowHandle, NativeWsi, WaylandBackend, X11Backend,
+    };
+    use super::super::wgl_wsi_linux::{
+        env_has_wayland, env_has_x11, env_prefers_headless, select_platform_order, EglPlatform,
+        WglWindowEvent,
+    };
     use super::egl_consts::*;
     use super::{is_valid_host_fn, DEFAULT_PBUFFER_HEIGHT, DEFAULT_PBUFFER_WIDTH};
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -245,6 +261,8 @@ mod linux_egl {
         unsafe extern "C" fn(*mut c_void, *const i32, *mut *mut c_void, i32, *mut i32) -> i32;
     type EglCreatePbufferSurfaceFn =
         unsafe extern "C" fn(*mut c_void, *mut c_void, *const i32) -> *mut c_void;
+    type EglCreateWindowSurfaceFn =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const i32) -> *mut c_void;
     type EglDestroySurfaceFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
     type EglCreateContextFn =
         unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const i32) -> *mut c_void;
@@ -259,11 +277,15 @@ mod linux_egl {
     pub struct EglBackend {
         libgl: usize,
         pub display: usize,
-        pub config: usize,
+        pub pbuffer_config: usize,
+        pub window_config: usize,
+        pub platform: EglPlatform,
         pub egl_version: String,
         pub egl_vendor: String,
         pub used_surfaceless: bool,
+        native_wsi: Option<NativeWsi>,
         egl_create_pbuffer_surface: EglCreatePbufferSurfaceFn,
+        egl_create_window_surface: Option<EglCreateWindowSurfaceFn>,
         egl_destroy_surface: EglDestroySurfaceFn,
         egl_create_context: EglCreateContextFn,
         egl_destroy_context: EglDestroyContextFn,
@@ -295,37 +317,118 @@ mod linux_egl {
             .into_owned()
     }
 
-    fn prefer_headless() -> bool {
-        match std::env::var("AL_HEADLESS") {
-            Ok(v) => !matches!(v.trim(), "" | "0" | "false" | "FALSE"),
-            Err(_) => {
-                std::env::var_os("DISPLAY").is_none()
-                    && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    fn resolve_platform_display_fn(
+        egl_get_platform_display: Option<EglGetPlatformDisplayFn>,
+        egl_get_proc_address: EglGetProcAddressFn,
+    ) -> Option<EglGetPlatformDisplayFn> {
+        egl_get_platform_display.or_else(|| {
+            let p = unsafe { egl_get_proc_address(c"eglGetPlatformDisplayEXT".as_ptr()) };
+            if is_valid_host_fn(p as usize) {
+                Some(unsafe {
+                    std::mem::transmute_copy::<*mut c_void, EglGetPlatformDisplayFn>(&p)
+                })
+            } else {
+                None
             }
-        }
+        })
     }
 
-    fn try_open_display(
+    fn choose_config_for_bits(
+        egl_choose_config: EglChooseConfigFn,
+        dpy: *mut c_void,
+        surface_bits: i32,
+    ) -> Option<*mut c_void> {
+        let primary: [i32; 17] = [
+            EGL_SURFACE_TYPE,
+            surface_bits,
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_BIT,
+            EGL_RED_SIZE,
+            8,
+            EGL_GREEN_SIZE,
+            8,
+            EGL_BLUE_SIZE,
+            8,
+            EGL_ALPHA_SIZE,
+            8,
+            EGL_DEPTH_SIZE,
+            24,
+            EGL_STENCIL_SIZE,
+            8,
+            EGL_NONE,
+        ];
+        let fallback: [i32; 13] = [
+            EGL_SURFACE_TYPE,
+            surface_bits,
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_BIT,
+            EGL_RED_SIZE,
+            8,
+            EGL_GREEN_SIZE,
+            8,
+            EGL_BLUE_SIZE,
+            8,
+            EGL_ALPHA_SIZE,
+            8,
+            EGL_NONE,
+        ];
+        let mut config: *mut c_void = ptr::null_mut();
+        let mut num_configs = 0i32;
+        if unsafe { egl_choose_config(dpy, primary.as_ptr(), &mut config, 1, &mut num_configs) }
+            != EGL_FALSE
+            && num_configs > 0
+            && !config.is_null()
+        {
+            return Some(config);
+        }
+        if unsafe { egl_choose_config(dpy, fallback.as_ptr(), &mut config, 1, &mut num_configs) }
+            != EGL_FALSE
+            && num_configs > 0
+            && !config.is_null()
+        {
+            return Some(config);
+        }
+        None
+    }
+
+    fn try_open_platform(
+        platform: EglPlatform,
         egl_get_display: EglGetDisplayFn,
         egl_get_platform_display: Option<EglGetPlatformDisplayFn>,
         egl_initialize: EglInitializeFn,
         egl_get_proc_address: EglGetProcAddressFn,
-        surfaceless: bool,
-    ) -> Option<(*mut c_void, i32, i32)> {
-        let dpy = if surfaceless {
-            let platform_fn = egl_get_platform_display.or_else(|| {
-                let p = unsafe { egl_get_proc_address(c"eglGetPlatformDisplayEXT".as_ptr()) };
-                if is_valid_host_fn(p as usize) {
-                    Some(unsafe {
-                        std::mem::transmute_copy::<*mut c_void, EglGetPlatformDisplayFn>(&p)
-                    })
+    ) -> Option<(*mut c_void, i32, i32, Option<NativeWsi>)> {
+        let platform_fn =
+            resolve_platform_display_fn(egl_get_platform_display, egl_get_proc_address);
+        let (dpy, native_wsi) = match platform {
+            EglPlatform::Wayland => {
+                let wl = WaylandBackend::open()?;
+                let native_dpy = wl.native_display_ptr();
+                let dpy = if let Some(pf) = platform_fn {
+                    unsafe { pf(platform.egl_enum(), native_dpy, ptr::null()) }
                 } else {
-                    None
-                }
-            })?;
-            unsafe { platform_fn(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null()) }
-        } else {
-            unsafe { egl_get_display(ptr::null_mut()) }
+                    unsafe { egl_get_display(native_dpy) }
+                };
+                (dpy, Some(NativeWsi::Wayland(wl)))
+            }
+            EglPlatform::X11 => {
+                let x11 = X11Backend::open()?;
+                let native_dpy = x11.native_display_ptr();
+                let dpy = if let Some(pf) = platform_fn {
+                    unsafe { pf(platform.egl_enum(), native_dpy, ptr::null()) }
+                } else {
+                    unsafe { egl_get_display(native_dpy) }
+                };
+                (dpy, Some(NativeWsi::X11(x11)))
+            }
+            EglPlatform::Surfaceless => {
+                let dpy = if let Some(pf) = platform_fn {
+                    unsafe { pf(platform.egl_enum(), ptr::null_mut(), ptr::null()) }
+                } else {
+                    unsafe { egl_get_display(ptr::null_mut()) }
+                };
+                (dpy, None)
+            }
         };
         if dpy.is_null() {
             return None;
@@ -335,7 +438,7 @@ mod linux_egl {
         if unsafe { egl_initialize(dpy, &mut major, &mut minor) } == EGL_FALSE {
             return None;
         }
-        Some((dpy, major, minor))
+        Some((dpy, major, minor, native_wsi))
     }
 
     impl EglBackend {
@@ -368,6 +471,8 @@ mod linux_egl {
                 unsafe { load_sym(libegl, c"eglChooseConfig")? };
             let egl_create_pbuffer_surface: EglCreatePbufferSurfaceFn =
                 unsafe { load_sym(libegl, c"eglCreatePbufferSurface")? };
+            let egl_create_window_surface: Option<EglCreateWindowSurfaceFn> =
+                unsafe { load_sym(libegl, c"eglCreateWindowSurface") };
             let egl_destroy_surface: EglDestroySurfaceFn =
                 unsafe { load_sym(libegl, c"eglDestroySurface")? };
             let egl_create_context: EglCreateContextFn =
@@ -384,91 +489,49 @@ mod linux_egl {
                 unsafe { load_sym(libegl, c"eglGetProcAddress")? };
             let egl_get_error: Option<EglGetErrorFn> = unsafe { load_sym(libegl, c"eglGetError") };
 
-            let headless = prefer_headless();
-            let first = try_open_display(
-                egl_get_display,
-                egl_get_platform_display,
-                egl_initialize,
-                egl_get_proc_address,
-                headless,
+            let pref = std::env::var("AL_WGL_PLATFORM").ok();
+            let order = select_platform_order(
+                env_prefers_headless(),
+                pref.as_deref(),
+                env_has_wayland(),
+                env_has_x11(),
             );
-            let (dpy, maj, min, used_surfaceless) = if let Some((d, mj, mn)) = first {
-                (d, mj, mn, headless)
-            } else {
-                let (d, mj, mn) = try_open_display(
+
+            let mut opened = None;
+            for plat in order {
+                if let Some((dpy, mj, mn, wsi)) = try_open_platform(
+                    plat,
                     egl_get_display,
                     egl_get_platform_display,
                     egl_initialize,
                     egl_get_proc_address,
-                    !headless,
-                )?;
-                (d, mj, mn, !headless)
-            };
+                ) {
+                    opened = Some((plat, dpy, mj, mn, wsi));
+                    break;
+                }
+            }
+            let (platform, dpy, maj, min, native_wsi) = opened?;
 
             if unsafe { egl_bind_api(EGL_OPENGL_API) } == EGL_FALSE {
                 return None;
             }
 
-            let config_attribs_primary: [i32; 17] = [
-                EGL_SURFACE_TYPE,
-                EGL_PBUFFER_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_ALPHA_SIZE,
-                8,
-                EGL_DEPTH_SIZE,
-                24,
-                EGL_STENCIL_SIZE,
-                8,
-                EGL_NONE,
-            ];
-            let config_attribs_fallback: [i32; 13] = [
-                EGL_SURFACE_TYPE,
-                EGL_PBUFFER_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_ALPHA_SIZE,
-                8,
-                EGL_NONE,
-            ];
-
-            let mut config: *mut c_void = ptr::null_mut();
-            let mut num_configs = 0i32;
-            let ok = unsafe {
-                egl_choose_config(
+            let (window_config, pbuffer_config) = if native_wsi.is_some() {
+                let both = choose_config_for_bits(
+                    egl_choose_config,
                     dpy,
-                    config_attribs_primary.as_ptr(),
-                    &mut config,
-                    1,
-                    &mut num_configs,
-                )
+                    EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+                );
+                let win_cfg = both
+                    .or_else(|| choose_config_for_bits(egl_choose_config, dpy, EGL_WINDOW_BIT))?;
+                let pb_cfg = both
+                    .or_else(|| choose_config_for_bits(egl_choose_config, dpy, EGL_PBUFFER_BIT))
+                    .unwrap_or(win_cfg);
+                (win_cfg, pb_cfg)
+            } else {
+                let pb_cfg = choose_config_for_bits(egl_choose_config, dpy, EGL_PBUFFER_BIT)?;
+                (pb_cfg, pb_cfg)
             };
-            if ok == EGL_FALSE || num_configs == 0 || config.is_null() {
-                let ok2 = unsafe {
-                    egl_choose_config(
-                        dpy,
-                        config_attribs_fallback.as_ptr(),
-                        &mut config,
-                        1,
-                        &mut num_configs,
-                    )
-                };
-                if ok2 == EGL_FALSE || num_configs == 0 || config.is_null() {
-                    return None;
-                }
-            }
 
             let egl_vendor = unsafe { cstr_to_string(egl_query_string(dpy, EGL_VENDOR)) };
             let ver_raw = unsafe { cstr_to_string(egl_query_string(dpy, EGL_VERSION)) };
@@ -477,15 +540,20 @@ mod linux_egl {
             } else {
                 ver_raw
             };
+            let used_surfaceless = platform == EglPlatform::Surfaceless;
 
             Some(Self {
                 libgl: libgl as usize,
                 display: dpy as usize,
-                config: config as usize,
+                pbuffer_config: pbuffer_config as usize,
+                window_config: window_config as usize,
+                platform,
                 egl_version,
                 egl_vendor,
                 used_surfaceless,
+                native_wsi,
                 egl_create_pbuffer_surface,
+                egl_create_window_surface,
                 egl_destroy_surface,
                 egl_create_context,
                 egl_destroy_context,
@@ -513,36 +581,48 @@ mod linux_egl {
             }
         }
 
-        pub fn create_pbuffer_context(
+        pub fn create_context_with_surface(
             &self,
             share_egl_ctx: usize,
             major: Option<i32>,
             minor: Option<i32>,
             profile_mask: Option<i32>,
             flags: i32,
-        ) -> Option<(usize, usize, i32, i32)> {
-            let width = std::env::var("AL_WGL_WIDTH")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&w| w > 0 && w <= 16384)
-                .unwrap_or(DEFAULT_PBUFFER_WIDTH);
-            let height = std::env::var("AL_WGL_HEIGHT")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&h| h > 0 && h <= 16384)
-                .unwrap_or(DEFAULT_PBUFFER_HEIGHT);
-
-            let surf_attribs: [i32; 5] = [EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE];
-            let surf = unsafe {
-                (self.egl_create_pbuffer_surface)(
-                    self.display as *mut c_void,
-                    self.config as *mut c_void,
-                    surf_attribs.as_ptr(),
-                )
-            };
-            if surf.is_null() {
-                return None;
-            }
+            window_req: Option<(u64, &str, u32, u32)>,
+        ) -> Option<(usize, usize, i32, i32, Option<NativeWindowHandle>)> {
+            let mut native_win = None;
+            let (surf, cfg, width, height) =
+                if let (Some(wsi), Some(create_win_surf), Some((hwnd, title, w, h))) = (
+                    self.native_wsi.as_ref(),
+                    self.egl_create_window_surface,
+                    window_req,
+                ) {
+                    if w >= 16 && h >= 16 {
+                        if let Some(handle) = wsi.create_window(hwnd, title, w, h) {
+                            let ws = unsafe {
+                                create_win_surf(
+                                    self.display as *mut c_void,
+                                    self.window_config as *mut c_void,
+                                    handle.egl_native_window_ptr(),
+                                    ptr::null(),
+                                )
+                            };
+                            if !ws.is_null() {
+                                native_win = Some(handle);
+                                (ws, self.window_config, w as i32, h as i32)
+                            } else {
+                                wsi.destroy_window(handle);
+                                self.create_pbuffer_surface_fallback()?
+                            }
+                        } else {
+                            self.create_pbuffer_surface_fallback()?
+                        }
+                    } else {
+                        self.create_pbuffer_surface_fallback()?
+                    }
+                } else {
+                    self.create_pbuffer_surface_fallback()?
+                };
 
             let share = share_egl_ctx as *mut c_void;
             let mut candidates: Vec<Vec<i32>> = Vec::new();
@@ -577,8 +657,6 @@ mod linux_egl {
                 attrs.push(EGL_NONE);
                 candidates.push(attrs);
             } else {
-                // Default wglCreateContext: request Compatibility profile so both
-                // OpenGL 1.1 fixed-function and 3.3+ shader calls succeed on Mesa.
                 candidates.push(vec![
                     EGL_CONTEXT_MAJOR_VERSION,
                     4,
@@ -605,7 +683,7 @@ mod linux_egl {
                 let c = unsafe {
                     (self.egl_create_context)(
                         self.display as *mut c_void,
-                        self.config as *mut c_void,
+                        cfg as *mut c_void,
                         share,
                         attrs.as_ptr(),
                     )
@@ -615,13 +693,12 @@ mod linux_egl {
                     break;
                 }
             }
-            // Retry without share context if sharing failed due to profile mismatch.
             if ctx.is_null() && !share.is_null() {
                 for attrs in &candidates {
                     let c = unsafe {
                         (self.egl_create_context)(
                             self.display as *mut c_void,
-                            self.config as *mut c_void,
+                            cfg as *mut c_void,
                             ptr::null_mut(),
                             attrs.as_ptr(),
                         )
@@ -635,9 +712,55 @@ mod linux_egl {
 
             if ctx.is_null() {
                 let _ = unsafe { (self.egl_destroy_surface)(self.display as *mut c_void, surf) };
+                if let (Some(wsi), Some(handle)) = (self.native_wsi.as_ref(), native_win) {
+                    wsi.destroy_window(handle);
+                }
                 return None;
             }
-            Some((ctx as usize, surf as usize, width, height))
+            Some((ctx as usize, surf as usize, width, height, native_win))
+        }
+
+        fn create_pbuffer_surface_fallback(&self) -> Option<(*mut c_void, usize, i32, i32)> {
+            let width = std::env::var("AL_WGL_WIDTH")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&w| w > 0 && w <= 16384)
+                .unwrap_or(DEFAULT_PBUFFER_WIDTH);
+            let height = std::env::var("AL_WGL_HEIGHT")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&h| h > 0 && h <= 16384)
+                .unwrap_or(DEFAULT_PBUFFER_HEIGHT);
+            let surf_attribs: [i32; 5] = [EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE];
+            let surf = unsafe {
+                (self.egl_create_pbuffer_surface)(
+                    self.display as *mut c_void,
+                    self.pbuffer_config as *mut c_void,
+                    surf_attribs.as_ptr(),
+                )
+            };
+            if surf.is_null() {
+                return None;
+            }
+            Some((surf, self.pbuffer_config, width, height))
+        }
+
+        pub fn resize_native_window(&self, handle: NativeWindowHandle, width: u32, height: u32) {
+            if let Some(wsi) = self.native_wsi.as_ref() {
+                wsi.resize_window(handle, width, height);
+            }
+        }
+
+        pub fn set_native_window_title(&self, handle: NativeWindowHandle, title: &str) {
+            if let Some(wsi) = self.native_wsi.as_ref() {
+                wsi.set_title(handle, title);
+            }
+        }
+
+        pub fn pump_events(&self, out: &mut Vec<WglWindowEvent>) {
+            if let Some(wsi) = self.native_wsi.as_ref() {
+                wsi.pump_events(out);
+            }
         }
 
         pub fn make_current(&self, surface: usize, context: usize) -> bool {
@@ -668,17 +791,33 @@ mod linux_egl {
             unsafe { f(self.display as *mut c_void, interval) != EGL_FALSE }
         }
 
-        pub fn destroy_context_and_surface(&self, context: usize, surface: usize) {
-            if context != 0 {
-                let _ = unsafe {
-                    (self.egl_destroy_context)(self.display as *mut c_void, context as *mut c_void)
-                };
-            }
+        pub fn destroy_surface_and_native(
+            &self,
+            surface: usize,
+            native_win: Option<NativeWindowHandle>,
+        ) {
             if surface != 0 {
                 let _ = unsafe {
                     (self.egl_destroy_surface)(self.display as *mut c_void, surface as *mut c_void)
                 };
             }
+            if let (Some(wsi), Some(handle)) = (self.native_wsi.as_ref(), native_win) {
+                wsi.destroy_window(handle);
+            }
+        }
+
+        pub fn destroy_context_and_surface(
+            &self,
+            context: usize,
+            surface: usize,
+            native_win: Option<NativeWindowHandle>,
+        ) {
+            if context != 0 {
+                let _ = unsafe {
+                    (self.egl_destroy_context)(self.display as *mut c_void, context as *mut c_void)
+                };
+            }
+            self.destroy_surface_and_native(surface, native_win);
         }
 
         #[allow(dead_code)]
@@ -704,12 +843,23 @@ fn resolve_host_gl_symbol(name: &str) -> usize {
 // =========================================================================
 
 #[derive(Debug, Clone)]
+struct WindowMeta {
+    title: String,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
 struct WglContextRecord {
     egl_context: usize,
     egl_surface: usize,
+    hwnd: u64,
+    native_win: Option<linux_egl_native::NativeWindowHandle>,
     _hdc: usize,
-    _width: i32,
-    _height: i32,
+    /// Actual allocated EGL surface width/height (always matches pbuffer or native window size).
+    surface_w: i32,
+    surface_h: i32,
     _major: i32,
     _minor: i32,
     _profile_mask: i32,
@@ -717,11 +867,31 @@ struct WglContextRecord {
     swap_interval: i32,
 }
 
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone)]
+struct WglContextRecord {
+    egl_context: usize,
+    egl_surface: usize,
+    hwnd: u64,
+    _hdc: usize,
+    surface_w: i32,
+    surface_h: i32,
+    _major: i32,
+    _minor: i32,
+    _profile_mask: i32,
+    share_group: usize,
+    swap_interval: i32,
+}
+
+#[cfg(target_os = "linux")]
+use super::wgl_wsi_linux::imp as linux_egl_native;
+
 /// Snapshot of WGL-to-EGL bridge runtime telemetry and active GL strings.
 #[derive(Debug, Clone, Default)]
 pub struct WglDiagnostics {
     pub egl_available: bool,
     pub used_surfaceless: bool,
+    pub egl_platform: String,
     pub egl_vendor: String,
     pub egl_version: String,
     pub gl_vendor: String,
@@ -740,6 +910,9 @@ pub struct WglBridgeState {
     next_hglrc: AtomicUsize,
     contexts: Mutex<BTreeMap<usize, WglContextRecord>>,
     hdc_to_hglrc: Mutex<BTreeMap<usize, usize>>,
+    dc_to_hwnd: Mutex<BTreeMap<usize, u64>>,
+    windows: Mutex<BTreeMap<u64, WindowMeta>>,
+    pending_window_events: Mutex<Vec<WglWindowEvent>>,
     resolved_procs: Mutex<BTreeSet<String>>,
     unresolved_procs: Mutex<BTreeSet<String>>,
     gl_strings: Mutex<(String, String, String)>,
@@ -762,6 +935,9 @@ impl WglBridgeState {
             next_hglrc: AtomicUsize::new(HGLRC_BASE),
             contexts: Mutex::new(BTreeMap::new()),
             hdc_to_hglrc: Mutex::new(BTreeMap::new()),
+            dc_to_hwnd: Mutex::new(BTreeMap::new()),
+            windows: Mutex::new(BTreeMap::new()),
+            pending_window_events: Mutex::new(Vec::new()),
             resolved_procs: Mutex::new(BTreeSet::new()),
             unresolved_procs: Mutex::new(BTreeSet::new()),
             gl_strings: Mutex::new((String::new(), String::new(), String::new())),
@@ -861,24 +1037,26 @@ impl WglBridgeState {
             .collect();
 
         #[cfg(target_os = "linux")]
-        let (egl_available, used_surfaceless, egl_vendor, egl_version) =
+        let (egl_available, used_surfaceless, egl_platform, egl_vendor, egl_version) =
             if let Some(egl) = linux_egl::EglBackend::get() {
                 (
                     true,
                     egl.used_surfaceless,
+                    egl.platform.as_str().to_owned(),
                     egl.egl_vendor.clone(),
                     egl.egl_version.clone(),
                 )
             } else {
-                (false, false, String::new(), String::new())
+                (false, false, String::new(), String::new(), String::new())
             };
         #[cfg(not(target_os = "linux"))]
-        let (egl_available, used_surfaceless, egl_vendor, egl_version) =
-            (false, false, String::new(), String::new());
+        let (egl_available, used_surfaceless, egl_platform, egl_vendor, egl_version) =
+            (false, false, String::new(), String::new(), String::new());
 
         WglDiagnostics {
             egl_available,
             used_surfaceless,
+            egl_platform,
             egl_vendor,
             egl_version,
             gl_vendor,
@@ -901,6 +1079,207 @@ fn state() -> &'static WglBridgeState {
 #[must_use]
 pub fn diagnostics_snapshot() -> WglDiagnostics {
     state().diagnostics()
+}
+
+/// Records metadata for a newly created guest `HWND` so WGL can create a live
+/// X11 or Wayland window surface when not running in headless mode.
+pub fn notify_window_created(hwnd: u64, title: &str, width: u32, height: u32) {
+    if hwnd == 0 {
+        return;
+    }
+    state()
+        .windows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            hwnd,
+            WindowMeta {
+                title: title.to_owned(),
+                width: width.max(1),
+                height: height.max(1),
+            },
+        );
+}
+
+/// Records an `HDC -> HWND` association acquired via `GetDC` / `BeginPaint`.
+pub fn register_dc_hwnd(hdc: usize, hwnd: u64) {
+    if hdc == 0 || hwnd == 0 {
+        return;
+    }
+    state()
+        .dc_to_hwnd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hdc, hwnd);
+}
+
+/// Removes an `HDC` mapping released via `ReleaseDC`.
+pub fn release_dc(hdc: usize) {
+    if hdc == 0 {
+        return;
+    }
+    state()
+        .dc_to_hwnd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&hdc);
+}
+
+/// Updates the stored title and any live X11/Wayland WGL window title for `hwnd`.
+pub fn notify_window_title(hwnd: u64, title: &str) {
+    if hwnd == 0 {
+        return;
+    }
+    let st = state();
+    if let Some(meta) = st
+        .windows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&hwnd)
+    {
+        meta.title = title.to_owned();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let handles: Vec<linux_egl_native::NativeWindowHandle> = st
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|r| r.hwnd == hwnd)
+            .filter_map(|r| r.native_win)
+            .collect();
+        if let Some(egl) = linux_egl::EglBackend::get() {
+            for h in handles {
+                egl.set_native_window_title(h, title);
+            }
+        }
+    }
+}
+
+/// Propagates a Win32 resize (`WM_SIZE`, `SetWindowPos`, `MoveWindow`) to any
+/// live X11/Wayland EGL surface backing `hwnd`.
+pub fn notify_window_resized(hwnd: u64, width: u32, height: u32) {
+    if hwnd == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let st = state();
+    if let Some(meta) = st
+        .windows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&hwnd)
+    {
+        meta.width = width;
+        meta.height = height;
+    }
+    #[cfg(target_os = "linux")]
+    let mut to_resize = Vec::new();
+    {
+        let mut ctxs = st
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rec in ctxs.values_mut() {
+            if rec.hwnd == hwnd {
+                // Only update readback/surface dimensions for live resizable native
+                // windows. Fixed-size headless pbuffers keep their allocated bounds so
+                // glReadPixels never reads past the pbuffer edge.
+                #[cfg(target_os = "linux")]
+                if let Some(nw) = rec.native_win {
+                    rec.surface_w = width as i32;
+                    rec.surface_h = height as i32;
+                    to_resize.push(nw);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !to_resize.is_empty() {
+        if let Some(egl) = linux_egl::EglBackend::get() {
+            for nw in to_resize {
+                egl.resize_native_window(nw, width, height);
+            }
+        }
+    }
+}
+
+/// Tears down any live X11/Wayland EGL surfaces bound to `hwnd` before the
+/// guest window is destroyed.
+pub fn notify_window_destroyed(hwnd: u64) {
+    if hwnd == 0 {
+        return;
+    }
+    let st = state();
+    st.windows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&hwnd);
+    st.dc_to_hwnd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|_, v| *v != hwnd);
+
+    #[cfg(target_os = "linux")]
+    let mut detached = Vec::new();
+    {
+        let mut ctxs = st
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = THREAD_CURRENT_HGLRC.with(Cell::get);
+        for (hglrc, rec) in ctxs.iter_mut() {
+            if rec.hwnd == hwnd {
+                #[cfg(target_os = "linux")]
+                if rec.native_win.is_some() {
+                    if *hglrc == cur {
+                        if let Some(egl) = linux_egl::EglBackend::get() {
+                            let _ = egl.make_current(0, 0);
+                        }
+                        THREAD_CURRENT_HGLRC.with(|c| c.set(0));
+                        THREAD_CURRENT_HDC.with(|c| c.set(0));
+                    }
+                    detached.push((rec.egl_surface, rec.native_win.take()));
+                    rec.egl_surface = 0;
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (hglrc, cur);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !detached.is_empty() {
+        if let Some(egl) = linux_egl::EglBackend::get() {
+            for (surf, nw) in detached {
+                egl.destroy_surface_and_native(surf, nw);
+            }
+        }
+    }
+}
+
+/// Drains resize and close events emitted by live X11/Wayland WGL windows.
+#[must_use]
+pub fn drain_window_events() -> Vec<WglWindowEvent> {
+    let st = state();
+    #[cfg(target_os = "linux")]
+    if let Some(egl) = linux_egl::EglBackend::get() {
+        if !egl.used_surfaceless {
+            let mut polled = Vec::new();
+            egl.pump_events(&mut polled);
+            if !polled.is_empty() {
+                st.pending_window_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(polled);
+            }
+        }
+    }
+    std::mem::take(
+        &mut *st
+            .pending_window_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
 }
 
 /// Reads back an RGBA8 rectangle from the currently bound OpenGL framebuffer.
@@ -1043,12 +1422,38 @@ fn create_context_internal(
         } else {
             0
         };
+        let hwnd = st
+            .dc_to_hwnd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(hdc as usize))
+            .copied()
+            .unwrap_or(0);
+        let window_meta = if hwnd != 0 {
+            st.windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&hwnd)
+                .cloned()
+        } else {
+            None
+        };
+        let window_req = window_meta
+            .as_ref()
+            .map(|m| (hwnd, m.title.as_str(), m.width, m.height));
         let Some(egl) = linux_egl::EglBackend::get() else {
             set_last_error(ERROR_NOT_SUPPORTED);
             return ptr::null_mut();
         };
-        let Some((egl_context, egl_surface, width, height)) =
-            egl.create_pbuffer_context(share_egl_ctx, major, minor, profile_mask, flags)
+        let Some((egl_context, egl_surface, width, height, native_win)) = egl
+            .create_context_with_surface(
+                share_egl_ctx,
+                major,
+                minor,
+                profile_mask,
+                flags,
+                window_req,
+            )
         else {
             set_last_error(ERROR_NOT_SUPPORTED);
             return ptr::null_mut();
@@ -1057,9 +1462,11 @@ fn create_context_internal(
         let rec = WglContextRecord {
             egl_context,
             egl_surface,
+            hwnd,
+            native_win,
             _hdc: hdc as usize,
-            _width: width,
-            _height: height,
+            surface_w: width,
+            surface_h: height,
             _major: major.unwrap_or(0),
             _minor: minor.unwrap_or(0),
             _profile_mask: profile_mask.unwrap_or(0),
@@ -1077,10 +1484,12 @@ fn create_context_internal(
         st.contexts_created.fetch_add(1, Ordering::Relaxed);
         if wgl_trace_enabled() {
             eprintln!(
-                "[wgl] create_context hglrc=0x{hglrc:x} hdc=0x{:x} egl_ver=\"{}\" surfaceless={} ver={:?}.{:?} profile={:?} size={}x{}",
+                "[wgl] create_context hglrc=0x{hglrc:x} hdc=0x{:x} hwnd=0x{hwnd:x} plat={} egl_ver=\"{}\" surfaceless={} native_win={} ver={:?}.{:?} profile={:?} size={}x{}",
                 hdc as usize,
+                egl.platform.as_str(),
                 egl.egl_version,
                 egl.used_surfaceless,
+                native_win.is_some(),
                 major,
                 minor,
                 profile_mask,
@@ -1173,7 +1582,7 @@ wgl_abi_fn!(pub hle_wgl_delete_context(hglrc: *mut c_void) -> i32 {
         .retain(|_, v| *v != key);
     #[cfg(target_os = "linux")]
     if let Some(egl) = linux_egl::EglBackend::get() {
-        egl.destroy_context_and_surface(rec.egl_context, rec.egl_surface);
+        egl.destroy_context_and_surface(rec.egl_context, rec.egl_surface, rec.native_win);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = rec;
@@ -1650,12 +2059,21 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
         if surf != 0 {
             if let Some(egl) = linux_egl::EglBackend::get() {
                 let _ = egl.swap_buffers(surf);
+                if !egl.used_surfaceless {
+                    let mut polled = Vec::new();
+                    egl.pump_events(&mut polled);
+                    if !polled.is_empty() {
+                        st.pending_window_events
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(polled);
+                    }
+                }
             }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = surf;
-        st.swap_count.fetch_add(1, Ordering::Relaxed);
-        let swaps = st.swap_count.load(Ordering::Relaxed);
+        let swaps = st.swap_count.fetch_add(1, Ordering::Relaxed) + 1;
         if wgl_trace_enabled() && (swaps <= 5 || swaps % 60 == 0) {
             let resolved = st
                 .resolved_procs
@@ -1674,14 +2092,14 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
                 hdc as usize
             );
         }
-        if swaps == 3 {
+        if swaps == wgl_trace_capture_swap_index() {
             if let Some(ppm_path) = wgl_trace_capture_enabled() {
                 let dims = st
                     .contexts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&hglrc)
-                    .map(|r| (r._width, r._height));
+                    .map(|r| (r.surface_w, r.surface_h));
                 if let Some((w, h)) = dims {
                     if let Some(rgba) = read_current_framebuffer_rgba(w, h) {
                         let non_zero = rgba.iter().any(|&b| b != 0);
@@ -2883,10 +3301,57 @@ mod tests {
 
         let diag = diagnostics_snapshot();
         assert!(diag.egl_available);
+        assert!(!diag.egl_platform.is_empty());
         assert!(!diag.gl_version.is_empty());
         assert!(!diag.gl_renderer.is_empty());
         assert!(diag.contexts_created >= 2);
         assert!(diag.swap_count >= 1);
         assert!(diag.resolved_gl_procs >= 20);
+    }
+
+    #[test]
+    fn wgl_window_lifecycle_hooks_track_and_clean_up() {
+        let hwnd = 0xDEAD_BEEF_0001u64;
+        let hdc = 0x0002_9999usize;
+        notify_window_created(hwnd, "Test Win", 800, 600);
+        register_dc_hwnd(hdc, hwnd);
+        notify_window_title(hwnd, "Renamed Win");
+        notify_window_resized(hwnd, 1024, 768);
+        {
+            let st = state();
+            let meta = st
+                .windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&hwnd)
+                .cloned()
+                .expect("window tracked");
+            assert_eq!(meta.title, "Renamed Win");
+            assert_eq!((meta.width, meta.height), (1024, 768));
+            assert_eq!(
+                st.dc_to_hwnd
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&hdc)
+                    .copied(),
+                Some(hwnd)
+            );
+        }
+        let _ = drain_window_events();
+        release_dc(hdc);
+        notify_window_destroyed(hwnd);
+        {
+            let st = state();
+            assert!(!st
+                .windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&hwnd));
+            assert!(!st
+                .dc_to_hwnd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&hdc));
+        }
     }
 }

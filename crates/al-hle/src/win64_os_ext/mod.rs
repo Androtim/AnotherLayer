@@ -80,6 +80,7 @@ pub mod userenv_net_ext;
 pub mod uv_ext;
 pub mod version_rsrc;
 pub mod wgl_linux_bridge;
+pub mod wgl_wsi_linux;
 pub mod winhttp_ext;
 pub mod wininet_ext;
 pub mod wintrust_ext;

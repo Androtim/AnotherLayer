@@ -157,6 +157,7 @@ const STATUS_NOT_A_DIRECTORY_NT: i32 = 0xC000_0103u32 as i32;
 const STATUS_UNSUCCESSFUL_NT: i32 = 0xC000_0001u32 as i32;
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
 const WM_NCCREATE: u32 = 0x0081;
@@ -11388,6 +11389,7 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
                 let _ = env.windows.post_message(hwnd, WM_CLOSE, 0, 0);
             }
             VirtualWindowEvent::Resized { width, height } => {
+                al_hle::win64_os_ext::wgl_linux_bridge::notify_window_resized(hwnd, width, height);
                 let _ = env
                     .windows
                     .resize_window(hwnd, width, height, &env.recorder);
@@ -11425,6 +11427,23 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
         }
     }
     drop(hwnds);
+    for ev in al_hle::win64_os_ext::wgl_linux_bridge::drain_window_events() {
+        match ev {
+            al_hle::win64_os_ext::wgl_wsi_linux::WglWindowEvent::Resized {
+                hwnd,
+                width,
+                height,
+            } => {
+                al_hle::win64_os_ext::wgl_linux_bridge::notify_window_resized(hwnd, width, height);
+                let _ = env
+                    .windows
+                    .resize_window(hwnd, width, height, &env.recorder);
+            }
+            al_hle::win64_os_ext::wgl_wsi_linux::WglWindowEvent::CloseRequested { hwnd } => {
+                let _ = env.windows.post_message(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
     env.sync_pointer_lock();
 }
 
@@ -11615,6 +11634,7 @@ unsafe fn create_window_common(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(hwnd);
     register_linux_virtual_hwnd(hwnd, &title, eff_w, eff_h, env.live_gpu);
+    al_hle::win64_os_ext::wgl_linux_bridge::notify_window_created(hwnd, &title, eff_w, eff_h);
     al_rhi::wsi_presenter::set_linux_virtual_hwnd_keyboard_visible(
         hwnd,
         eff_visible && !state.as_ref().is_some_and(|st| st.minimized),
@@ -11810,6 +11830,7 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
     unregister_linux_virtual_hwnd(h);
+    al_hle::win64_os_ext::wgl_linux_bridge::notify_window_destroyed(h);
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
         .note_window_destroyed(h);
@@ -11884,6 +11905,7 @@ unsafe extern "win64" fn hle_set_window_text_w(hwnd: *mut c_void, text: *const u
     if let Some(title) = read_wstr(text) {
         let h = hwnd as usize as u64;
         update_linux_virtual_hwnd_title(h, &title);
+        al_hle::win64_os_ext::wgl_linux_bridge::notify_window_title(h, &title);
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_batch6
             .note_window_text(h, &title);
@@ -11895,6 +11917,7 @@ unsafe extern "win64" fn hle_set_window_text_a(hwnd: *mut c_void, text: *const u
     if let Some(title) = read_cstr(text) {
         let h = hwnd as usize as u64;
         update_linux_virtual_hwnd_title(h, &title);
+        al_hle::win64_os_ext::wgl_linux_bridge::notify_window_title(h, &title);
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_batch6
             .note_window_text(h, &title);
@@ -12165,6 +12188,13 @@ unsafe extern "win64" fn hle_def_window_proc_w(
             env.windows.finish_raw_input(hwnd as u64, lparam as u64);
         }
         return 0;
+    }
+    if msg == WM_SIZE {
+        let w = (lparam as u32) & 0xFFFF;
+        let h = ((lparam as u32) >> 16) & 0xFFFF;
+        if w > 0 && h > 0 {
+            al_hle::win64_os_ext::wgl_linux_bridge::notify_window_resized(hwnd as u64, w, h);
+        }
     }
     if msg == WM_CLOSE {
         let _ = hle_destroy_window(hwnd);
@@ -12476,6 +12506,9 @@ unsafe extern "win64" fn hle_set_window_pos(
                 .request_client_resize(h, cx as u32, cy as u32, &env.recorder)
             {
                 al_rhi::update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
+                al_hle::win64_os_ext::wgl_linux_bridge::notify_window_resized(
+                    h, cx as u32, cy as u32,
+                );
             }
         }
     }
@@ -12725,12 +12758,15 @@ unsafe extern "win64" fn hle_get_dc(hwnd: *mut c_void) -> *mut c_void {
     if h == 0 {
         return 0x0002_0001usize as *mut c_void;
     }
-    al_hle::win64_os_ext::default_os_ext()
+    let hdc = al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
-        .acquire_window_dc(h)
+        .acquire_window_dc(h);
+    al_hle::win64_os_ext::wgl_linux_bridge::register_dc_hwnd(hdc as usize, h);
+    hdc
 }
 
 unsafe extern "win64" fn hle_release_dc(_hwnd: *mut c_void, hdc: *mut c_void) -> i32 {
+    al_hle::win64_os_ext::wgl_linux_bridge::release_dc(hdc as usize);
     let _ = al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
         .release_window_dc(hdc);
@@ -12748,9 +12784,11 @@ unsafe extern "win64" fn hle_begin_paint(hwnd: *mut c_void, ps: *mut u8) -> *mut
     let hdc = if h == 0 {
         0x0002_0001usize as *mut c_void
     } else {
-        al_hle::win64_os_ext::default_os_ext()
+        let dc = al_hle::win64_os_ext::default_os_ext()
             .godot_user32_final_n_z
-            .acquire_window_dc(h)
+            .acquire_window_dc(h);
+        al_hle::win64_os_ext::wgl_linux_bridge::register_dc_hwnd(dc as usize, h);
+        dc
     };
     if !ps.is_null() {
         std::slice::from_raw_parts_mut(ps, 72).fill(0);
@@ -19051,6 +19089,9 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "d3d12_xs.dll",
         "dxgi.dll",
         "dcomp.dll",
+        "dwrite.dll",
+        "d2d1.dll",
+        "d3d11.dll",
         "d3dcompiler_47.dll",
         "d3dcompiler_46.dll",
         "d3dcompiler_43.dll",
@@ -19078,6 +19119,10 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "userenv.dll",
         "netapi32.dll",
         "dnsapi.dll",
+        "normaliz.dll",
+        "propsys.dll",
+        "wldap32.dll",
+        "wtsapi32.dll",
         "wintrust.dll",
         "imagehlp.dll",
         "rstrtmgr.dll",

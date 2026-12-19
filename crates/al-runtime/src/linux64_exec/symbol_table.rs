@@ -3022,6 +3022,10 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "tmpfile"),
     ("ucrtbase.dll", "tmpnam"),
     ("ucrtbase.dll", "rename"),
+    ("msvcrt.dll", "freopen"),
+    ("msvcrt.dll", "tmpfile"),
+    ("msvcrt.dll", "tmpnam"),
+    ("msvcrt.dll", "rename"),
     // Entry #185: cli_batch15_ext (actionlint, cargo-deny, cargo-nextest, chezmoi, cue, dbmate, fend, git-cliff, grpcurl, lefthook, lf, opa, oxlint, shfmt, stern, usql, vale, wasm-tools, yj)
     ("kernel32.dll", "GetMaximumProcessorCount"),
     ("kernel32.dll", "GetMaximumProcessorGroupCount"),
