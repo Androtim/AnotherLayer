@@ -1021,6 +1021,9 @@ fn emit_frexp_ieee(
         super::lower::LValue::Regs { ty, .. }
         | super::lower::LValue::StructBuf { ty, .. }
         | super::lower::LValue::DynArray { elem_ty: ty, .. } => ty.clone(),
+        super::lower::LValue::UavTyped { .. } => {
+            return Err(l.err(span, "X3025", "frexp output cannot be a UAV texel"));
+        }
     };
     let mask = ty_mask(&ft);
     let xr = fx.regs[0];
@@ -1286,6 +1289,15 @@ pub(crate) fn eval_builtin_call(
                 regs: Vec::new(),
             })
         }
+        "InterlockedAdd"
+        | "InterlockedAnd"
+        | "InterlockedOr"
+        | "InterlockedXor"
+        | "InterlockedMin"
+        | "InterlockedMax"
+        | "InterlockedExchange"
+        | "InterlockedCompareStore"
+        | "InterlockedCompareExchange" => emit_interlocked(l, name, args, span),
         "abs" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
@@ -3137,6 +3149,815 @@ fn resolve_sampler_by_expr(
     ))
 }
 
+fn eval_const_i32_scalar(expr: &Expr) -> Option<i32> {
+    match &expr.kind {
+        ExprKind::IntLit(v) => Some(*v as i32),
+        ExprKind::UintLit(v) => Some(*v as i32),
+        ExprKind::Unary(UnaryOp::Neg, inner) => {
+            eval_const_i32_scalar(inner).map(|v| v.wrapping_neg())
+        }
+        ExprKind::Unary(UnaryOp::Pos, inner) => eval_const_i32_scalar(inner),
+        ExprKind::Cast(Ty::Scalar(ScalarTy::Int | ScalarTy::Uint), inner) => {
+            eval_const_i32_scalar(inner)
+        }
+        _ => None,
+    }
+}
+
+fn try_const_ivec_offset(expr: &Expr, comps: usize) -> Option<[i32; 3]> {
+    match &expr.kind {
+        ExprKind::Construct(Ty::Vec(ScalarTy::Int | ScalarTy::Uint, _), elems) => {
+            let mut out = [0i32; 3];
+            let mut vals = Vec::new();
+            for e in elems {
+                match &e.kind {
+                    ExprKind::Construct(Ty::Vec(ScalarTy::Int | ScalarTy::Uint, _), sub) => {
+                        for s in sub {
+                            vals.push(eval_const_i32_scalar(s)?);
+                        }
+                    }
+                    _ => vals.push(eval_const_i32_scalar(e)?),
+                }
+            }
+            if vals.len() == 1 {
+                for slot in out.iter_mut().take(comps) {
+                    *slot = vals[0];
+                }
+                return Some(out);
+            }
+            if vals.len() < comps {
+                return None;
+            }
+            out[..comps].copy_from_slice(&vals[..comps]);
+            Some(out)
+        }
+        ExprKind::IntLit(_) | ExprKind::UintLit(_) | ExprKind::Unary(_, _) => {
+            let v = eval_const_i32_scalar(expr)?;
+            let mut out = [0i32; 3];
+            for slot in out.iter_mut().take(comps) {
+                *slot = v;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn validate_tex_elem_ty(
+    l: &Lowerer<'_>,
+    elem: &Ty,
+    ctx: &str,
+    span: Span,
+) -> Result<(), HlslCompileError> {
+    match elem {
+        Ty::Scalar(ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint)
+        | Ty::Vec(ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint, 1..=4) => Ok(()),
+        _ => Err(l.err(
+            span,
+            "X3017",
+            format!("{ctx} only supports scalar/vector float, int, or uint elements"),
+        )),
+    }
+}
+
+fn write_u32_out_arg(
+    l: &mut Lowerer<'_>,
+    arg: &Expr,
+    src_reg: u32,
+    src_lane: u8,
+    span: Span,
+) -> Result<(), HlslCompileError> {
+    let lv = l.resolve_lvalue(arg)?;
+    let target_ty = match &lv {
+        super::lower::LValue::Regs { ty, .. }
+        | super::lower::LValue::StructBuf { ty, .. }
+        | super::lower::LValue::DynArray { elem_ty: ty, .. }
+        | super::lower::LValue::UavTyped { elem_ty: ty, .. } => ty.clone(),
+    };
+    let tmp = l.alloc_temp();
+    l.sm5.emit_body(
+        OP_MOV,
+        false,
+        false,
+        &[Op::dst_r(tmp, 0x1), Op::src_r(src_reg, [src_lane; 4])],
+    );
+    let raw_val = Val {
+        ty: Ty::Scalar(ScalarTy::Uint),
+        regs: vec![tmp],
+    };
+    let cast_val = l.cast_val(&raw_val, &target_ty, span)?;
+    l.free_val(&raw_val);
+    l.write_lvalue(lv, &cast_val, span)?;
+    l.free_val(&cast_val);
+    Ok(())
+}
+
+fn emit_interlocked(
+    l: &mut Lowerer<'_>,
+    name: &str,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let is_cmp_store = name == "InterlockedCompareStore";
+    let is_cmp_exch = name == "InterlockedCompareExchange";
+    let is_exch = name == "InterlockedExchange";
+    let has_orig = if is_cmp_store {
+        expect_arg_count(l, name, args, 3, span)?;
+        false
+    } else if is_cmp_exch {
+        expect_arg_count(l, name, args, 4, span)?;
+        true
+    } else if is_exch {
+        expect_arg_count(l, name, args, 3, span)?;
+        true
+    } else {
+        if args.len() != 2 && args.len() != 3 {
+            return Err(l.err(
+                span,
+                "X3013",
+                format!("`{name}` expects 2 or 3 argument(s), got {}", args.len()),
+            ));
+        }
+        args.len() == 3
+    };
+
+    let dest_lv = l.resolve_lvalue(&args[0])?;
+    let (res_op, addr_reg, free_addr, elem_ty) = match dest_lv {
+        super::lower::LValue::StructBuf {
+            is_uav: _,
+            is_tgsm,
+            sym_id,
+            slot,
+            idx_reg,
+            byte_off,
+            ty,
+        } => {
+            let addr = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(addr, 0x1), Op::src_r(idx_reg, [0, 0, 0, 0])],
+            );
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(addr, 0x2), Op::imm1(byte_off)],
+            );
+            l.free_regs(&[idx_reg]);
+            let op = if is_tgsm {
+                Op::res_g_dst(slot, 0x1)
+            } else {
+                l.op_u_dst(sym_id, slot, 0x1)
+            };
+            (op, addr, true, ty)
+        }
+        super::lower::LValue::UavTyped {
+            sym_id,
+            slot,
+            coord_reg,
+            elem_ty,
+        } => (l.op_u_dst(sym_id, slot, 0x1), coord_reg, true, elem_ty),
+        _ => {
+            return Err(l.err(
+                args[0].span,
+                "X3025",
+                format!("`{name}` destination must be a RWStructuredBuffer, groupshared array, or RWTexture2D element"),
+            ));
+        }
+    };
+
+    let is_signed = elem_ty.scalar_kind() == Some(ScalarTy::Int);
+    let val_ty = if is_signed {
+        Ty::Scalar(ScalarTy::Int)
+    } else {
+        Ty::Scalar(ScalarTy::Uint)
+    };
+    let v0_raw = l.eval_expr(&args[1])?;
+    let v0 = l.cast_val(&v0_raw, &val_ty, args[1].span)?;
+    l.free_val(&v0_raw);
+
+    let v1_opt = if is_cmp_store || is_cmp_exch {
+        let v1_raw = l.eval_expr(&args[2])?;
+        let v1 = l.cast_val(&v1_raw, &val_ty, args[2].span)?;
+        l.free_val(&v1_raw);
+        Some(v1)
+    } else {
+        None
+    };
+
+    if has_orig {
+        let op = match (name, is_signed) {
+            ("InterlockedAdd", _) => OP_IMM_ATOMIC_IADD,
+            ("InterlockedAnd", _) => OP_IMM_ATOMIC_AND,
+            ("InterlockedOr", _) => OP_IMM_ATOMIC_OR,
+            ("InterlockedXor", _) => OP_IMM_ATOMIC_XOR,
+            ("InterlockedExchange", _) => OP_IMM_ATOMIC_EXCH,
+            ("InterlockedCompareExchange", _) => OP_IMM_ATOMIC_CMP_EXCH,
+            ("InterlockedMin", true) => OP_IMM_ATOMIC_IMIN,
+            ("InterlockedMin", false) => OP_IMM_ATOMIC_UMIN,
+            ("InterlockedMax", true) => OP_IMM_ATOMIC_IMAX,
+            ("InterlockedMax", false) => OP_IMM_ATOMIC_UMAX,
+            _ => unreachable!(),
+        };
+        let orig_tmp = l.alloc_temp();
+        if let Some(ref v1) = v1_opt {
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[
+                    Op::dst_r(orig_tmp, 0x1),
+                    res_op,
+                    Op::src_r(addr_reg, [0, 1, 2, 3]),
+                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(v1.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+        } else {
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[
+                    Op::dst_r(orig_tmp, 0x1),
+                    res_op,
+                    Op::src_r(addr_reg, [0, 1, 2, 3]),
+                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+        }
+        let orig_idx = if is_cmp_exch { 3 } else { 2 };
+        let orig_lv = l.resolve_lvalue(&args[orig_idx])?;
+        let orig_val = Val {
+            ty: val_ty,
+            regs: vec![orig_tmp],
+        };
+        l.write_lvalue(orig_lv, &orig_val, args[orig_idx].span)?;
+        l.free_val(&orig_val);
+    } else {
+        let op = match (name, is_signed) {
+            ("InterlockedAdd", _) => OP_ATOMIC_IADD,
+            ("InterlockedAnd", _) => OP_ATOMIC_AND,
+            ("InterlockedOr", _) => OP_ATOMIC_OR,
+            ("InterlockedXor", _) => OP_ATOMIC_XOR,
+            ("InterlockedCompareStore", _) => OP_ATOMIC_CMP_STORE,
+            ("InterlockedMin", true) => OP_ATOMIC_IMIN,
+            ("InterlockedMin", false) => OP_ATOMIC_UMIN,
+            ("InterlockedMax", true) => OP_ATOMIC_IMAX,
+            ("InterlockedMax", false) => OP_ATOMIC_UMAX,
+            _ => unreachable!(),
+        };
+        if let Some(ref v1) = v1_opt {
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[
+                    res_op,
+                    Op::src_r(addr_reg, [0, 1, 2, 3]),
+                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(v1.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+        } else {
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[
+                    res_op,
+                    Op::src_r(addr_reg, [0, 1, 2, 3]),
+                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+        }
+    }
+
+    l.free_val(&v0);
+    if let Some(v1) = v1_opt {
+        l.free_val(&v1);
+    }
+    if free_addr {
+        l.free_regs(&[addr_reg]);
+    }
+    Ok(Val {
+        ty: Ty::Scalar(ScalarTy::Void),
+        regs: Vec::new(),
+    })
+}
+
+struct ResTarget<'a> {
+    label: &'a str,
+    sym_id: u32,
+    slot: u32,
+    coord_comps: u8,
+    is_uav: bool,
+}
+
+fn emit_texture_sample(
+    l: &mut Lowerer<'_>,
+    tgt: &ResTarget<'_>,
+    method: &str,
+    supports_cmp: bool,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let res_label = tgt.label;
+    let coord_comps = tgt.coord_comps;
+    let t_sym_id = tgt.sym_id;
+    let t_slot = tgt.slot;
+    if matches!(method, "SampleCmp" | "SampleCmpLevelZero") && !supports_cmp {
+        return Err(l.err(
+            span,
+            "X3020",
+            format!("`{res_label}.{method}` is not supported"),
+        ));
+    }
+    if args.len() < 2 {
+        return Err(l.err(
+            span,
+            "X3013",
+            format!("`{res_label}.{method}` requires >= 2 args"),
+        ));
+    }
+    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) = resolve_sampler_by_expr(l, &args[0], span)?;
+    let uv_v = l.eval_expr(&args[1])?;
+    let uv_ty = if coord_comps == 1 {
+        Ty::Scalar(ScalarTy::Float)
+    } else {
+        Ty::Vec(ScalarTy::Float, coord_comps)
+    };
+    let uv = l.cast_val(&uv_v, &uv_ty, span)?;
+    l.free_val(&uv_v);
+    let dst = l.alloc_temp();
+    let coord_swz = match coord_comps {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 0],
+        _ => [0, 1, 2, 3],
+    };
+
+    match method {
+        "Sample" => {
+            l.sm5.emit_body(
+                OP_SAMPLE,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                ],
+            );
+        }
+        "SampleGrad" => {
+            if args.len() < 4 {
+                if let Some(sv) = &s_tmp_val {
+                    l.free_val(sv);
+                }
+                l.free_val(&uv);
+                l.free_regs(&[dst]);
+                return Err(l.err(
+                    span,
+                    "X3013",
+                    format!("`{res_label}.SampleGrad` requires 4 args"),
+                ));
+            }
+            let grad_comps = if res_label == "Texture2DArray" {
+                2
+            } else {
+                coord_comps
+            };
+            let grad_ty = Ty::Vec(ScalarTy::Float, grad_comps);
+            let grad_swz = if grad_comps == 2 {
+                [0, 1, 0, 0]
+            } else {
+                [0, 1, 2, 3]
+            };
+            let ddx_v = l.eval_expr(&args[2])?;
+            let ddx_f = l.cast_val(&ddx_v, &grad_ty, span)?;
+            l.free_val(&ddx_v);
+            let ddy_v = l.eval_expr(&args[3])?;
+            let ddy_f = l.cast_val(&ddy_v, &grad_ty, span)?;
+            l.free_val(&ddy_v);
+            l.sm5.emit_body(
+                OP_SAMPLE_D,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    Op::src_r(ddx_f.regs[0], grad_swz),
+                    Op::src_r(ddy_f.regs[0], grad_swz),
+                ],
+            );
+            l.free_val(&ddx_f);
+            l.free_val(&ddy_f);
+        }
+        "SampleLevel" | "SampleBias" | "SampleCmp" | "SampleCmpLevelZero" => {
+            if args.len() < 3 {
+                if let Some(sv) = &s_tmp_val {
+                    l.free_val(sv);
+                }
+                l.free_val(&uv);
+                l.free_regs(&[dst]);
+                return Err(l.err(
+                    span,
+                    "X3013",
+                    format!("`{res_label}.{method}` requires 3 args"),
+                ));
+            }
+            let third_v = l.eval_expr(&args[2])?;
+            let f1 = l.cast_val(&third_v, &Ty::Scalar(ScalarTy::Float), span)?;
+            l.free_val(&third_v);
+            let (op, mask) = match method {
+                "SampleLevel" => (OP_SAMPLE_L, 0xF),
+                "SampleBias" => (OP_SAMPLE_B, 0xF),
+                "SampleCmp" => (OP_SAMPLE_C, 0x1),
+                _ => (OP_SAMPLE_C_LZ, 0x1),
+            };
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, mask),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    Op::src_r(f1.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+            l.free_val(&f1);
+            if matches!(method, "SampleCmp" | "SampleCmpLevelZero") {
+                if let Some(sv) = &s_tmp_val {
+                    l.free_val(sv);
+                }
+                l.free_val(&uv);
+                return Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Float),
+                    regs: vec![dst],
+                });
+            }
+        }
+        _ => unreachable!(),
+    }
+    if let Some(sv) = &s_tmp_val {
+        l.free_val(sv);
+    }
+    l.free_val(&uv);
+    Ok(Val {
+        ty: Ty::Vec(ScalarTy::Float, 4),
+        regs: vec![dst],
+    })
+}
+
+fn emit_texture_gather(
+    l: &mut Lowerer<'_>,
+    tgt: &ResTarget<'_>,
+    method: &str,
+    elem: &Ty,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let res_label = tgt.label;
+    let coord_comps = tgt.coord_comps;
+    let t_sym_id = tgt.sym_id;
+    let t_slot = tgt.slot;
+    let is_cmp = method == "GatherCmp";
+    let comp = match method {
+        "Gather" | "GatherRed" | "GatherCmp" => 0u8,
+        "GatherGreen" => 1,
+        "GatherBlue" => 2,
+        "GatherAlpha" => 3,
+        _ => unreachable!(),
+    };
+    let min_args = if is_cmp { 3 } else { 2 };
+    let max_args = min_args + 1;
+    if args.len() < min_args || args.len() > max_args {
+        return Err(l.err(
+            span,
+            "X3013",
+            format!(
+                "`{res_label}.{method}` expects {min_args}..={max_args} argument(s), got {}",
+                args.len()
+            ),
+        ));
+    }
+    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) = resolve_sampler_by_expr(l, &args[0], span)?;
+    let uv_v = l.eval_expr(&args[1])?;
+    let uv_ty = Ty::Vec(ScalarTy::Float, coord_comps);
+    let uv = l.cast_val(&uv_v, &uv_ty, args[1].span)?;
+    l.free_val(&uv_v);
+    let coord_swz = if coord_comps == 2 {
+        [0, 1, 0, 0]
+    } else {
+        [0, 1, 2, 3]
+    };
+
+    let ref_val = if is_cmp {
+        let rv = l.eval_expr(&args[2])?;
+        let rf = l.cast_val(&rv, &Ty::Scalar(ScalarTy::Float), args[2].span)?;
+        l.free_val(&rv);
+        Some(rf)
+    } else {
+        None
+    };
+
+    let off_arg = args.get(min_args);
+    let const_off = off_arg.and_then(|e| try_const_ivec_offset(e, 2));
+    let dyn_off = if let Some(oe) = off_arg {
+        if const_off.is_none() {
+            let ov = l.eval_expr(oe)?;
+            let oi2 = l.cast_val(&ov, &Ty::Vec(ScalarTy::Int, 2), oe.span)?;
+            l.free_val(&ov);
+            Some(oi2)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let dst = l.alloc_temp();
+    let t_op = l.op_t(t_sym_id, t_slot, [comp, comp, comp, comp]);
+    let s_op = l.op_s_rel(s_sym_id, s_slot, s_rel_reg);
+    if let Some(ref dv) = dyn_off {
+        if let Some(ref rv) = ref_val {
+            l.sm5.emit_body(
+                OP_GATHER4_PO_C,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    Op::src_r(dv.regs[0], [0, 1, 0, 0]),
+                    t_op,
+                    s_op,
+                    Op::src_r(rv.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+        } else {
+            l.sm5.emit_body(
+                OP_GATHER4_PO,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    Op::src_r(dv.regs[0], [0, 1, 0, 0]),
+                    t_op,
+                    s_op,
+                ],
+            );
+        }
+    } else if let Some(ref rv) = ref_val {
+        l.sm5.emit_body_ext(
+            OP_GATHER4_C,
+            0,
+            false,
+            false,
+            const_off,
+            &[
+                Op::dst_r(dst, 0xF),
+                Op::src_r(uv.regs[0], coord_swz),
+                t_op,
+                s_op,
+                Op::src_r(rv.regs[0], [0, 0, 0, 0]),
+            ],
+        );
+    } else {
+        l.sm5.emit_body_ext(
+            OP_GATHER4,
+            0,
+            false,
+            false,
+            const_off,
+            &[
+                Op::dst_r(dst, 0xF),
+                Op::src_r(uv.regs[0], coord_swz),
+                t_op,
+                s_op,
+            ],
+        );
+    }
+
+    if let Some(sv) = &s_tmp_val {
+        l.free_val(sv);
+    }
+    if let Some(rv) = &ref_val {
+        l.free_val(rv);
+    }
+    if let Some(dv) = &dyn_off {
+        l.free_val(dv);
+    }
+    l.free_val(&uv);
+    let out_scalar = if is_cmp {
+        ScalarTy::Float
+    } else {
+        elem.scalar_kind().unwrap_or(ScalarTy::Float)
+    };
+    Ok(Val {
+        ty: Ty::Vec(out_scalar, 4),
+        regs: vec![dst],
+    })
+}
+
+fn emit_texture_lod(
+    l: &mut Lowerer<'_>,
+    tgt: &ResTarget<'_>,
+    method: &str,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let res_label = tgt.label;
+    let coord_comps = tgt.coord_comps;
+    let t_sym_id = tgt.sym_id;
+    let t_slot = tgt.slot;
+    expect_arg_count(l, &format!("{res_label}.{method}"), args, 2, span)?;
+    if l.target.stage != super::ShaderStageKind::Pixel {
+        return Err(l.err(
+            span,
+            "X3020",
+            format!("`{res_label}.{method}` is only valid in pixel shaders"),
+        ));
+    }
+    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) = resolve_sampler_by_expr(l, &args[0], span)?;
+    let uv_v = l.eval_expr(&args[1])?;
+    let uv_ty = Ty::Vec(ScalarTy::Float, coord_comps);
+    let uv = l.cast_val(&uv_v, &uv_ty, args[1].span)?;
+    l.free_val(&uv_v);
+    let coord_swz = if coord_comps == 2 {
+        [0, 1, 0, 0]
+    } else {
+        [0, 1, 2, 3]
+    };
+    let lane = if method == "CalculateLevelOfDetail" {
+        0u8
+    } else {
+        1u8
+    };
+    let dst = l.alloc_temp();
+    l.sm5.emit_body(
+        OP_LOD,
+        false,
+        false,
+        &[
+            Op::dst_r(dst, 0x1),
+            Op::src_r(uv.regs[0], coord_swz),
+            l.op_t(t_sym_id, t_slot, [lane; 4]),
+            l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+        ],
+    );
+    if let Some(sv) = &s_tmp_val {
+        l.free_val(sv);
+    }
+    l.free_val(&uv);
+    Ok(Val {
+        ty: Ty::Scalar(ScalarTy::Float),
+        regs: vec![dst],
+    })
+}
+
+fn emit_resinfo_get_dimensions(
+    l: &mut Lowerer<'_>,
+    tgt: &ResTarget<'_>,
+    args: &[Expr],
+    output_lanes: &[u8],
+    allow_mip_overload: bool,
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let res_label = tgt.label;
+    let is_uav = tgt.is_uav;
+    let t_sym_id = tgt.sym_id;
+    let t_slot = tgt.slot;
+    let basic_arity = output_lanes.len();
+    let mip_arity = basic_arity + 2; // (mipLevel, outputs..., numberOfLevels)
+    let has_mip = if args.len() == basic_arity {
+        false
+    } else if allow_mip_overload && args.len() == mip_arity {
+        true
+    } else {
+        return Err(l.err(
+            span,
+            "X3013",
+            if allow_mip_overload {
+                format!(
+                    "`{res_label}.GetDimensions` expects {basic_arity} or {mip_arity} argument(s), got {}",
+                    args.len()
+                )
+            } else {
+                format!(
+                    "`{res_label}.GetDimensions` expects {basic_arity} argument(s), got {}",
+                    args.len()
+                )
+            },
+        ));
+    };
+
+    let mip_reg_opt = if has_mip {
+        let mv = l.eval_expr(&args[0])?;
+        let mu = l.cast_val(&mv, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+        l.free_val(&mv);
+        Some(mu)
+    } else {
+        None
+    };
+
+    let info_r = l.alloc_temp();
+    let res_op = if is_uav {
+        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3])
+    } else {
+        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3])
+    };
+    let mip_op = match &mip_reg_opt {
+        Some(mu) => Op::src_r(mu.regs[0], [0, 0, 0, 0]),
+        None => Op::imm1(0),
+    };
+    // resinfo_uint control bits: 2 << 11 = 0x1000
+    l.sm5.emit_body_ext(
+        OP_RESINFO,
+        2 << 11,
+        false,
+        false,
+        None,
+        &[Op::dst_r(info_r, 0xF), mip_op, res_op],
+    );
+    if let Some(mu) = mip_reg_opt {
+        l.free_val(&mu);
+    }
+
+    let arg_offset = usize::from(has_mip);
+    for (i, &lane) in output_lanes.iter().enumerate() {
+        write_u32_out_arg(
+            l,
+            &args[arg_offset + i],
+            info_r,
+            lane,
+            args[arg_offset + i].span,
+        )?;
+    }
+    if has_mip {
+        let lv_idx = arg_offset + basic_arity;
+        write_u32_out_arg(l, &args[lv_idx], info_r, 3, args[lv_idx].span)?;
+    }
+    l.free_regs(&[info_r]);
+    Ok(Val {
+        ty: Ty::Scalar(ScalarTy::Void),
+        regs: Vec::new(),
+    })
+}
+
+fn emit_bufinfo_get_dimensions(
+    l: &mut Lowerer<'_>,
+    tgt: &ResTarget<'_>,
+    stride_opt: Option<u32>,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let res_label = tgt.label;
+    let is_uav = tgt.is_uav;
+    let t_sym_id = tgt.sym_id;
+    let t_slot = tgt.slot;
+    let expected = if stride_opt.is_some() { 2 } else { 1 };
+    expect_arg_count(
+        l,
+        &format!("{res_label}.GetDimensions"),
+        args,
+        expected,
+        span,
+    )?;
+    let count_r = l.alloc_temp();
+    let res_op = if is_uav {
+        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3])
+    } else {
+        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3])
+    };
+    l.sm5
+        .emit_body(OP_BUFINFO, false, false, &[Op::dst_r(count_r, 0x1), res_op]);
+    write_u32_out_arg(l, &args[0], count_r, 0, args[0].span)?;
+    l.free_regs(&[count_r]);
+    if let Some(stride_bytes) = stride_opt {
+        let stride_r = l.alloc_temp();
+        l.sm5.emit_body(
+            OP_MOV,
+            false,
+            false,
+            &[Op::dst_r(stride_r, 0x1), Op::imm1(stride_bytes)],
+        );
+        write_u32_out_arg(l, &args[1], stride_r, 0, args[1].span)?;
+        l.free_regs(&[stride_r]);
+    }
+    Ok(Val {
+        ty: Ty::Scalar(ScalarTy::Void),
+        regs: Vec::new(),
+    })
+}
+
 pub(crate) fn eval_method_call(
     l: &mut Lowerer<'_>,
     obj: &Expr,
@@ -3146,166 +3967,355 @@ pub(crate) fn eval_method_call(
 ) -> Result<Val, HlslCompileError> {
     let (res_ty, t_slot, t_sym_id) = resolve_resource_by_expr(l, obj, span)?;
     match res_ty {
-        Ty::Texture2D(elem) => match method {
-            "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
-            | "SampleCmpLevelZero" => {
-                if args.len() < 2 {
+        Ty::Texture2D(elem) => {
+            let tgt = ResTarget {
+                label: "Texture2D",
+                sym_id: t_sym_id,
+                slot: t_slot,
+                coord_comps: 2,
+                is_uav: false,
+            };
+            match method {
+                "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
+                | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
+                "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
+                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
+                    emit_texture_lod(l, &tgt, method, args, span)
+                }
+                "GetDimensions" => emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1], true, span),
+                "Load" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(l.err(
+                            span,
+                            "X3013",
+                            format!(
+                                "`Texture2D.Load` expects 1 or 2 argument(s), got {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    validate_tex_elem_ty(l, &elem, "Texture2D.Load", span)?;
+                    let location = l.eval_expr(&args[0])?;
+                    let int3 = Ty::Vec(ScalarTy::Int, 3);
+                    let coord = if location.ty == int3 {
+                        location
+                    } else {
+                        let converted = l.cast_val(&location, &int3, args[0].span);
+                        l.free_val(&location);
+                        converted.map_err(|_| {
+                            l.err(
+                                args[0].span,
+                                "X3017",
+                                "Texture2D.Load expects int3(x, y, mip)",
+                            )
+                        })?
+                    };
+                    let aoffimmi = if let Some(off_expr) = args.get(1) {
+                        Some(try_const_ivec_offset(off_expr, 2).ok_or_else(|| {
+                            l.err(
+                                off_expr.span,
+                                "X3017",
+                                "Texture2D.Load offset must be a constant int2",
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    let dst = l.alloc_temp();
+                    let mask = ty_mask(&elem);
+                    l.sm5.emit_body_ext(
+                        crate::dxbc::SM5_OP_LD,
+                        0,
+                        false,
+                        false,
+                        aoffimmi,
+                        &[
+                            Op::dst_r(dst, mask),
+                            Op::src_r(coord.regs[0], [0, 1, 2, 2]),
+                            l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        ],
+                    );
+                    l.free_val(&coord);
+                    Ok(Val {
+                        ty: *elem,
+                        regs: vec![dst],
+                    })
+                }
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported Texture2D method `{method}`"),
+                )),
+            }
+        }
+        Ty::Texture2DArray(elem) => {
+            let tgt = ResTarget {
+                label: "Texture2DArray",
+                sym_id: t_sym_id,
+                slot: t_slot,
+                coord_comps: 3,
+                is_uav: false,
+            };
+            match method {
+                "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
+                | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
+                "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
+                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                "GetDimensions" => {
+                    emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
+                }
+                "Load" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(l.err(
+                            span,
+                            "X3013",
+                            format!(
+                                "`Texture2DArray.Load` expects 1 or 2 argument(s), got {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    validate_tex_elem_ty(l, &elem, "Texture2DArray.Load", span)?;
+                    let location = l.eval_expr(&args[0])?;
+                    let int4 = Ty::Vec(ScalarTy::Int, 4);
+                    let coord = if location.ty == int4 {
+                        location
+                    } else {
+                        let converted = l.cast_val(&location, &int4, args[0].span);
+                        l.free_val(&location);
+                        converted.map_err(|_| {
+                            l.err(
+                                args[0].span,
+                                "X3017",
+                                "Texture2DArray.Load expects int4(x, y, slice, mip)",
+                            )
+                        })?
+                    };
+                    let aoffimmi = if let Some(off_expr) = args.get(1) {
+                        Some(try_const_ivec_offset(off_expr, 2).ok_or_else(|| {
+                            l.err(
+                                off_expr.span,
+                                "X3017",
+                                "Texture2DArray.Load offset must be a constant int2",
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    let dst = l.alloc_temp();
+                    l.sm5.emit_body_ext(
+                        crate::dxbc::SM5_OP_LD,
+                        0,
+                        false,
+                        false,
+                        aoffimmi,
+                        &[
+                            Op::dst_r(dst, ty_mask(&elem)),
+                            Op::src_r(coord.regs[0], [0, 1, 2, 3]),
+                            l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        ],
+                    );
+                    l.free_val(&coord);
+                    Ok(Val {
+                        ty: *elem,
+                        regs: vec![dst],
+                    })
+                }
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported Texture2DArray method `{method}`"),
+                )),
+            }
+        }
+        Ty::Texture3D(elem) => {
+            let tgt = ResTarget {
+                label: "Texture3D",
+                sym_id: t_sym_id,
+                slot: t_slot,
+                coord_comps: 3,
+                is_uav: false,
+            };
+            match method {
+                "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" => {
+                    emit_texture_sample(l, &tgt, method, false, args, span)
+                }
+                "GetDimensions" => {
+                    emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
+                }
+                "Load" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(l.err(
+                            span,
+                            "X3013",
+                            format!(
+                                "`Texture3D.Load` expects 1 or 2 argument(s), got {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    validate_tex_elem_ty(l, &elem, "Texture3D.Load", span)?;
+                    let location = l.eval_expr(&args[0])?;
+                    let int4 = Ty::Vec(ScalarTy::Int, 4);
+                    let coord = if location.ty == int4 {
+                        location
+                    } else {
+                        let converted = l.cast_val(&location, &int4, args[0].span);
+                        l.free_val(&location);
+                        converted.map_err(|_| {
+                            l.err(
+                                args[0].span,
+                                "X3017",
+                                "Texture3D.Load expects int4(x, y, z, mip)",
+                            )
+                        })?
+                    };
+                    let aoffimmi = if let Some(off_expr) = args.get(1) {
+                        Some(try_const_ivec_offset(off_expr, 3).ok_or_else(|| {
+                            l.err(
+                                off_expr.span,
+                                "X3017",
+                                "Texture3D.Load offset must be a constant int3",
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    let dst = l.alloc_temp();
+                    l.sm5.emit_body_ext(
+                        crate::dxbc::SM5_OP_LD,
+                        0,
+                        false,
+                        false,
+                        aoffimmi,
+                        &[
+                            Op::dst_r(dst, ty_mask(&elem)),
+                            Op::src_r(coord.regs[0], [0, 1, 2, 3]),
+                            l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        ],
+                    );
+                    l.free_val(&coord);
+                    Ok(Val {
+                        ty: *elem,
+                        regs: vec![dst],
+                    })
+                }
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported Texture3D method `{method}`"),
+                )),
+            }
+        }
+        Ty::TextureCube(elem) => {
+            let tgt = ResTarget {
+                label: "TextureCube",
+                sym_id: t_sym_id,
+                slot: t_slot,
+                coord_comps: 3,
+                is_uav: false,
+            };
+            match method {
+                "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
+                | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
+                "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
+                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                "GetDimensions" => emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1], true, span),
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported TextureCube method `{method}`"),
+                )),
+            }
+        }
+        Ty::Texture2DMS(elem) => match method {
+            "Load" => {
+                if args.len() < 2 || args.len() > 3 {
                     return Err(l.err(
                         span,
                         "X3013",
-                        format!("`Texture2D.{method}` requires >= 2 args"),
+                        format!(
+                            "`Texture2DMS.Load` expects 2 or 3 argument(s), got {}",
+                            args.len()
+                        ),
                     ));
                 }
-                let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) =
-                    resolve_sampler_by_expr(l, &args[0], span)?;
-                let uv_v = l.eval_expr(&args[1])?;
-                let f2 = l.cast_val(&uv_v, &Ty::Vec(ScalarTy::Float, 2), span)?;
-                l.free_val(&uv_v);
+                validate_tex_elem_ty(l, &elem, "Texture2DMS.Load", span)?;
+                let cv = l.eval_expr(&args[0])?;
+                let coord = l.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), args[0].span)?;
+                l.free_val(&cv);
+                let sv = l.eval_expr(&args[1])?;
+                let sample_idx = l.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), args[1].span)?;
+                l.free_val(&sv);
+                let aoffimmi = if let Some(off_expr) = args.get(2) {
+                    Some(try_const_ivec_offset(off_expr, 2).ok_or_else(|| {
+                        l.err(
+                            off_expr.span,
+                            "X3017",
+                            "Texture2DMS.Load offset must be a constant int2",
+                        )
+                    })?)
+                } else {
+                    None
+                };
                 let dst = l.alloc_temp();
-
-                match method {
-                    "Sample" => {
-                        l.sm5.emit_body(
-                            OP_SAMPLE,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(dst, 0xF),
-                                Op::src_r(f2.regs[0], [0, 1, 0, 0]),
-                                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
-                                l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                            ],
-                        );
-                    }
-                    "SampleGrad" => {
-                        if args.len() < 4 {
-                            if let Some(sv) = &s_tmp_val {
-                                l.free_val(sv);
-                            }
-                            l.free_val(&f2);
-                            l.free_regs(&[dst]);
-                            return Err(l.err(
-                                span,
-                                "X3013",
-                                "`Texture2D.SampleGrad` requires 4 args",
-                            ));
-                        }
-                        let ddx_v = l.eval_expr(&args[2])?;
-                        let ddx_f2 = l.cast_val(&ddx_v, &Ty::Vec(ScalarTy::Float, 2), span)?;
-                        l.free_val(&ddx_v);
-                        let ddy_v = l.eval_expr(&args[3])?;
-                        let ddy_f2 = l.cast_val(&ddy_v, &Ty::Vec(ScalarTy::Float, 2), span)?;
-                        l.free_val(&ddy_v);
-                        l.sm5.emit_body(
-                            OP_SAMPLE_D,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(dst, 0xF),
-                                Op::src_r(f2.regs[0], [0, 1, 0, 0]),
-                                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
-                                l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                                Op::src_r(ddx_f2.regs[0], [0, 1, 0, 0]),
-                                Op::src_r(ddy_f2.regs[0], [0, 1, 0, 0]),
-                            ],
-                        );
-                        l.free_val(&ddx_f2);
-                        l.free_val(&ddy_f2);
-                    }
-                    "SampleLevel" | "SampleBias" | "SampleCmp" | "SampleCmpLevelZero" => {
-                        if args.len() < 3 {
-                            if let Some(sv) = &s_tmp_val {
-                                l.free_val(sv);
-                            }
-                            l.free_val(&f2);
-                            l.free_regs(&[dst]);
-                            return Err(l.err(
-                                span,
-                                "X3013",
-                                format!("`Texture2D.{method}` requires 3 args"),
-                            ));
-                        }
-                        let third_v = l.eval_expr(&args[2])?;
-                        let f1 = l.cast_val(&third_v, &Ty::Scalar(ScalarTy::Float), span)?;
-                        l.free_val(&third_v);
-                        let (op, mask) = match method {
-                            "SampleLevel" => (OP_SAMPLE_L, 0xF),
-                            "SampleBias" => (OP_SAMPLE_B, 0xF),
-                            "SampleCmp" => (OP_SAMPLE_C, 0x1),
-                            _ => (OP_SAMPLE_C_LZ, 0x1),
-                        };
-                        l.sm5.emit_body(
-                            op,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(dst, mask),
-                                Op::src_r(f2.regs[0], [0, 1, 0, 0]),
-                                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
-                                l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                                Op::src_r(f1.regs[0], [0, 0, 0, 0]),
-                            ],
-                        );
-                        l.free_val(&f1);
-                        if matches!(method, "SampleCmp" | "SampleCmpLevelZero") {
-                            if let Some(sv) = &s_tmp_val {
-                                l.free_val(sv);
-                            }
-                            l.free_val(&f2);
-                            return Ok(Val {
-                                ty: Ty::Scalar(ScalarTy::Float),
-                                regs: vec![dst],
-                            });
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-                if let Some(sv) = &s_tmp_val {
-                    l.free_val(sv);
-                }
-                l.free_val(&f2);
+                l.sm5.emit_body_ext(
+                    OP_LD_MS,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, ty_mask(&elem)),
+                        Op::src_r(coord.regs[0], [0, 1, 0, 0]),
+                        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        Op::src_r(sample_idx.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+                l.free_val(&coord);
+                l.free_val(&sample_idx);
                 Ok(Val {
-                    ty: Ty::Vec(ScalarTy::Float, 4),
+                    ty: *elem,
                     regs: vec![dst],
                 })
             }
+            "GetDimensions" => emit_resinfo_get_dimensions(
+                l,
+                &ResTarget {
+                    label: "Texture2DMS",
+                    sym_id: t_sym_id,
+                    slot: t_slot,
+                    coord_comps: 2,
+                    is_uav: false,
+                },
+                args,
+                &[0, 1, 3],
+                false,
+                span,
+            ),
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported Texture2DMS method `{method}`"),
+            )),
+        },
+        Ty::RwTexture2D(elem) => match method {
             "Load" => {
-                expect_arg_count(l, "Texture2D.Load", args, 1, span)?;
-                // The resource declaration currently describes four float components.
-                if *elem != Ty::Vec(ScalarTy::Float, 4) {
-                    return Err(l.err(
-                        span,
-                        "X3017",
-                        "Texture2D.Load only supports Texture2D<float4>",
-                    ));
-                }
-                let location = l.eval_expr(&args[0])?;
-                let int3 = Ty::Vec(ScalarTy::Int, 3);
-                let coord = if location.ty == int3 {
-                    location
-                } else {
-                    let converted = l.cast_val(&location, &int3, args[0].span);
-                    l.free_val(&location);
-                    converted.map_err(|_| {
-                        l.err(
-                            args[0].span,
-                            "X3017",
-                            "Texture2D.Load expects int3(x, y, mip)",
-                        )
-                    })?
-                };
+                expect_arg_count(l, "RWTexture2D.Load", args, 1, span)?;
+                validate_tex_elem_ty(l, &elem, "RWTexture2D.Load", span)?;
+                let cv = l.eval_expr(&args[0])?;
+                let coord = l.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), args[0].span)?;
+                l.free_val(&cv);
                 let dst = l.alloc_temp();
-                // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-load
-                // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld--sm4---asm-
-                // HLSL puts the mip in z. For a 2D texture, ld ignores z and reads the mip from w.
                 l.sm5.emit_body(
-                    crate::dxbc::SM5_OP_LD,
+                    OP_LD_UAV_TYPED,
                     false,
                     false,
                     &[
-                        Op::dst_r(dst, 0xF),
-                        Op::src_r(coord.regs[0], [0, 1, 2, 2]),
-                        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        Op::dst_r(dst, ty_mask(&elem)),
+                        Op::src_r(coord.regs[0], [0, 1, 0, 0]),
+                        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3]),
                     ],
                 );
                 l.free_val(&coord);
@@ -3314,56 +4324,145 @@ pub(crate) fn eval_method_call(
                     regs: vec![dst],
                 })
             }
+            "GetDimensions" => emit_resinfo_get_dimensions(
+                l,
+                &ResTarget {
+                    label: "RWTexture2D",
+                    sym_id: t_sym_id,
+                    slot: t_slot,
+                    coord_comps: 2,
+                    is_uav: true,
+                },
+                args,
+                &[0, 1],
+                false,
+                span,
+            ),
             _ => Err(l.err(
                 span,
                 "X3020",
-                format!("unsupported Texture2D method `{method}`"),
+                format!("unsupported RWTexture2D method `{method}`"),
+            )),
+        },
+        Ty::Buffer(elem) => match method {
+            "Load" => {
+                expect_arg_count(l, "Buffer.Load", args, 1, span)?;
+                validate_tex_elem_ty(l, &elem, "Buffer.Load", span)?;
+                let idx_v = l.eval_expr(&args[0])?;
+                let idx_i = l.cast_val(&idx_v, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+                l.free_val(&idx_v);
+                let dst = l.alloc_temp();
+                l.sm5.emit_body(
+                    crate::dxbc::SM5_OP_LD,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, ty_mask(&elem)),
+                        Op::src_r(idx_i.regs[0], [0, 0, 0, 0]),
+                        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    ],
+                );
+                l.free_val(&idx_i);
+                Ok(Val {
+                    ty: *elem,
+                    regs: vec![dst],
+                })
+            }
+            "GetDimensions" => emit_resinfo_get_dimensions(
+                l,
+                &ResTarget {
+                    label: "Buffer",
+                    sym_id: t_sym_id,
+                    slot: t_slot,
+                    coord_comps: 1,
+                    is_uav: false,
+                },
+                args,
+                &[0],
+                false,
+                span,
+            ),
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported Buffer method `{method}`"),
+            )),
+        },
+        Ty::StructuredBuffer(elem) => match method {
+            "GetDimensions" => {
+                let stride = l.byte_size_for(&elem).max(4);
+                emit_bufinfo_get_dimensions(
+                    l,
+                    &ResTarget {
+                        label: "StructuredBuffer",
+                        sym_id: t_sym_id,
+                        slot: t_slot,
+                        coord_comps: 1,
+                        is_uav: false,
+                    },
+                    Some(stride),
+                    args,
+                    span,
+                )
+            }
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported StructuredBuffer method `{method}`"),
+            )),
+        },
+        Ty::RwStructuredBuffer(elem) => match method {
+            "GetDimensions" => {
+                let stride = l.byte_size_for(&elem).max(4);
+                emit_bufinfo_get_dimensions(
+                    l,
+                    &ResTarget {
+                        label: "RWStructuredBuffer",
+                        sym_id: t_sym_id,
+                        slot: t_slot,
+                        coord_comps: 1,
+                        is_uav: true,
+                    },
+                    Some(stride),
+                    args,
+                    span,
+                )
+            }
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported RWStructuredBuffer method `{method}`"),
             )),
         },
         Ty::ByteAddressBuffer { rw } => {
-            let count = match method {
-                "Load" => 1u8,
-                "Load2" => 2,
-                "Load3" => 3,
-                "Load4" => 4,
-                "Store" if rw => {
-                    expect_arg_count(l, "RWByteAddressBuffer.Store", args, 2, span)?;
-                    let addr = l.eval_expr(&args[0])?;
-                    let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), span)?;
-                    l.free_val(&addr);
-                    let val = l.eval_expr(&args[1])?;
-                    let val_u = l.cast_val(&val, &Ty::Scalar(ScalarTy::Uint), span)?;
-                    l.free_val(&val);
-                    let word_idx = l.alloc_temp();
-                    l.sm5.emit_body(
-                        OP_USHR,
-                        false,
-                        false,
-                        &[
-                            Op::dst_r(word_idx, 0x1),
-                            Op::src_r(addr_u.regs[0], [0, 0, 0, 0]),
-                            Op::imm1(2),
-                        ],
-                    );
-                    l.sm5.emit_body(
-                        OP_STORE_STRUCTURED,
-                        false,
-                        false,
-                        &[
-                            l.op_u_dst(t_sym_id, t_slot, 0x1),
-                            Op::src_r(word_idx, [0, 0, 0, 0]),
-                            Op::imm1(0),
-                            Op::src_r(val_u.regs[0], [0, 0, 0, 0]),
-                        ],
-                    );
-                    l.free_val(&addr_u);
-                    l.free_val(&val_u);
-                    l.free_regs(&[word_idx]);
-                    return Ok(Val {
-                        ty: Ty::Scalar(ScalarTy::Void),
-                        regs: Vec::new(),
-                    });
-                }
+            if method == "GetDimensions" {
+                return emit_bufinfo_get_dimensions(
+                    l,
+                    &ResTarget {
+                        label: if rw {
+                            "RWByteAddressBuffer"
+                        } else {
+                            "ByteAddressBuffer"
+                        },
+                        sym_id: t_sym_id,
+                        slot: t_slot,
+                        coord_comps: 1,
+                        is_uav: rw,
+                    },
+                    None,
+                    args,
+                    span,
+                );
+            }
+            let (is_store, count) = match method {
+                "Load" => (false, 1u8),
+                "Load2" => (false, 2),
+                "Load3" => (false, 3),
+                "Load4" => (false, 4),
+                "Store" if rw => (true, 1),
+                "Store2" if rw => (true, 2),
+                "Store3" if rw => (true, 3),
+                "Store4" if rw => (true, 4),
                 _ => {
                     return Err(l.err(
                         span,
@@ -3372,77 +4471,60 @@ pub(crate) fn eval_method_call(
                     ));
                 }
             };
-            expect_arg_count(l, "ByteAddressBuffer.Load", args, 1, span)?;
-            let addr = l.eval_expr(&args[0])?;
-            let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), span)?;
-            l.free_val(&addr);
-            let out_ty = if count == 1 {
+            let mask = (1u8 << count) - 1;
+            let val_ty = if count == 1 {
                 Ty::Scalar(ScalarTy::Uint)
             } else {
                 Ty::Vec(ScalarTy::Uint, count)
             };
+            if is_store {
+                expect_arg_count(l, &format!("RWByteAddressBuffer.{method}"), args, 2, span)?;
+                let addr = l.eval_expr(&args[0])?;
+                let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                l.free_val(&addr);
+                let val = l.eval_expr(&args[1])?;
+                let val_u = l.cast_val(&val, &val_ty, args[1].span)?;
+                l.free_val(&val);
+                l.sm5.emit_body(
+                    OP_STORE_RAW,
+                    false,
+                    false,
+                    &[
+                        l.op_u_dst(t_sym_id, t_slot, mask),
+                        Op::src_r(addr_u.regs[0], [0, 0, 0, 0]),
+                        Op::src_r(val_u.regs[0], [0, 1, 2, 3]),
+                    ],
+                );
+                l.free_val(&addr_u);
+                l.free_val(&val_u);
+                return Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Void),
+                    regs: Vec::new(),
+                });
+            }
+            expect_arg_count(l, &format!("ByteAddressBuffer.{method}"), args, 1, span)?;
+            let addr = l.eval_expr(&args[0])?;
+            let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+            l.free_val(&addr);
             let dst = l.alloc_temp();
             let src_res = if rw {
                 l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3])
             } else {
                 l.op_t(t_sym_id, t_slot, [0, 1, 2, 3])
             };
-            let word_idx = l.alloc_temp();
             l.sm5.emit_body(
-                OP_USHR,
+                OP_LD_RAW,
                 false,
                 false,
                 &[
-                    Op::dst_r(word_idx, 0x1),
+                    Op::dst_r(dst, mask),
                     Op::src_r(addr_u.regs[0], [0, 0, 0, 0]),
-                    Op::imm1(2),
+                    src_res,
                 ],
             );
-            for lane in 0..count {
-                let w = l.alloc_temp();
-                if lane > 0 {
-                    l.sm5.emit_body(
-                        OP_IADD,
-                        false,
-                        false,
-                        &[
-                            Op::dst_r(w, 0x1),
-                            Op::src_r(word_idx, [0, 0, 0, 0]),
-                            Op::imm1(u32::from(lane)),
-                        ],
-                    );
-                } else {
-                    l.sm5.emit_body(
-                        OP_MOV,
-                        false,
-                        false,
-                        &[Op::dst_r(w, 0x1), Op::src_r(word_idx, [0, 0, 0, 0])],
-                    );
-                }
-                let ld = l.alloc_temp();
-                l.sm5.emit_body(
-                    OP_LD_STRUCTURED,
-                    false,
-                    false,
-                    &[
-                        Op::dst_r(ld, 0x1),
-                        Op::src_r(w, [0, 0, 0, 0]),
-                        Op::imm1(0),
-                        src_res,
-                    ],
-                );
-                l.sm5.emit_body(
-                    OP_MOV,
-                    false,
-                    false,
-                    &[Op::dst_r(dst, 1 << lane), Op::src_r(ld, [0, 0, 0, 0])],
-                );
-                l.free_regs(&[w, ld]);
-            }
             l.free_val(&addr_u);
-            l.free_regs(&[word_idx]);
             Ok(Val {
-                ty: out_ty,
+                ty: val_ty,
                 regs: vec![dst],
             })
         }

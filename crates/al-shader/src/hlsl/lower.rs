@@ -89,6 +89,22 @@ pub(crate) enum LValue {
         all_regs: Vec<u32>,
         idx_reg: u32,
     },
+    UavTyped {
+        sym_id: u32,
+        slot: u32,
+        coord_reg: u32,
+        elem_ty: Ty,
+    },
+}
+
+pub(crate) fn sm5_res_ret_info(elem_ty: &Ty) -> (u32, u32) {
+    let code = match elem_ty.scalar_kind().unwrap_or(ScalarTy::Float) {
+        ScalarTy::Int => 3u32,
+        ScalarTy::Uint => 4u32,
+        _ => 5u32,
+    };
+    let word = code | (code << 4) | (code << 8) | (code << 12);
+    (code, word)
 }
 
 #[derive(Debug, Clone)]
@@ -502,6 +518,11 @@ impl<'a> Lowerer<'a> {
                 (_, Some(reg)) => (reg.slot, reg.space),
                 (
                     Ty::Texture2D(_)
+                    | Ty::Texture2DArray(_)
+                    | Ty::Texture3D(_)
+                    | Ty::TextureCube(_)
+                    | Ty::Texture2DMS(_)
+                    | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
                     | Ty::ByteAddressBuffer { rw: false },
                     None,
@@ -519,7 +540,12 @@ impl<'a> Lowerer<'a> {
                     used_s.insert(next_s);
                     (next_s, 0)
                 }
-                (Ty::RwStructuredBuffer(_) | Ty::ByteAddressBuffer { rw: true }, None) => {
+                (
+                    Ty::RwTexture2D(_)
+                    | Ty::RwStructuredBuffer(_)
+                    | Ty::ByteAddressBuffer { rw: true },
+                    None,
+                ) => {
                     while used_u.contains(&next_u) {
                         next_u += 1;
                     }
@@ -779,6 +805,11 @@ impl<'a> Lowerer<'a> {
                 }
                 match &res.ty {
                     Ty::Texture2D(_)
+                    | Ty::Texture2DArray(_)
+                    | Ty::Texture3D(_)
+                    | Ty::TextureCube(_)
+                    | Ty::Texture2DMS(_)
+                    | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
                     | Ty::ByteAddressBuffer { rw: false } => {
                         res.sym_id = next_t;
@@ -788,7 +819,9 @@ impl<'a> Lowerer<'a> {
                         res.sym_id = next_s;
                         next_s += 1;
                     }
-                    Ty::RwStructuredBuffer(_) | Ty::ByteAddressBuffer { rw: true } => {
+                    Ty::RwTexture2D(_)
+                    | Ty::RwStructuredBuffer(_)
+                    | Ty::ByteAddressBuffer { rw: true } => {
                         res.sym_id = next_u;
                         next_u += 1;
                     }
@@ -826,23 +859,59 @@ impl<'a> Lowerer<'a> {
         for rname in res_names {
             let res = self.resources[&rname].clone();
             match &res.ty {
-                Ty::Texture2D(_) => {
+                Ty::Texture2D(elem)
+                | Ty::Texture2DArray(elem)
+                | Ty::Texture3D(elem)
+                | Ty::TextureCube(elem)
+                | Ty::Texture2DMS(elem)
+                | Ty::Buffer(elem) => {
+                    let dim_code = match &res.ty {
+                        Ty::Buffer(_) => 1u32,
+                        Ty::Texture2D(_) => 3,
+                        Ty::Texture2DMS(_) => 4,
+                        Ty::Texture3D(_) => 5,
+                        Ty::TextureCube(_) => 6,
+                        Ty::Texture2DArray(_) => 8,
+                        _ => 3,
+                    };
+                    let (_, ret_word) = sm5_res_ret_info(elem);
                     if is_sm51 {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_RESOURCE) | (3 << 11),
+                            u32::from(OP_DCL_RESOURCE) | (dim_code << 11),
                             &[Op::sm51_decl_range(
                                 Reg::Resource,
                                 res.sym_id,
                                 res.slot,
                                 res.slot,
                             )],
-                            &[0x0000_5555, res.space],
+                            &[ret_word, res.space],
                         );
                     } else {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_RESOURCE) | (3 << 11),
+                            u32::from(OP_DCL_RESOURCE) | (dim_code << 11),
                             &[Op::res_t(res.slot, [0, 0, 0, 0]).with_swizzle_raw_0()],
-                            &[0x0000_5555],
+                            &[ret_word],
+                        );
+                    }
+                }
+                Ty::RwTexture2D(elem) => {
+                    let (_, ret_word) = sm5_res_ret_info(elem);
+                    if is_sm51 {
+                        self.sm5.emit_decl_words(
+                            u32::from(OP_DCL_UAV_TYPED) | (3 << 11),
+                            &[Op::sm51_decl_range(
+                                Reg::Uav,
+                                res.sym_id,
+                                res.slot,
+                                res.slot,
+                            )],
+                            &[ret_word, res.space],
+                        );
+                    } else {
+                        self.sm5.emit_decl_words(
+                            u32::from(OP_DCL_UAV_TYPED) | (3 << 11),
+                            &[Op::res_u_dst(res.slot, 0)],
+                            &[ret_word],
                         );
                     }
                 }
@@ -910,40 +979,40 @@ impl<'a> Lowerer<'a> {
                 Ty::ByteAddressBuffer { rw: false } => {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_RESOURCE_STRUCTURED),
+                            u32::from(OP_DCL_RESOURCE_RAW),
                             &[Op::sm51_decl_range(
                                 Reg::Resource,
                                 res.sym_id,
                                 res.slot,
                                 res.slot,
                             )],
-                            &[4, res.space],
+                            &[res.space],
                         );
                     } else {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_RESOURCE_STRUCTURED),
+                            u32::from(OP_DCL_RESOURCE_RAW),
                             &[Op::res_t(res.slot, [0, 0, 0, 0]).with_swizzle_raw_0()],
-                            &[4],
+                            &[],
                         );
                     }
                 }
                 Ty::ByteAddressBuffer { rw: true } => {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_STRUCTURED),
+                            u32::from(OP_DCL_UAV_RAW),
                             &[Op::sm51_decl_range(
                                 Reg::Uav,
                                 res.sym_id,
                                 res.slot,
                                 res.slot,
                             )],
-                            &[4, res.space],
+                            &[res.space],
                         );
                     } else {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_STRUCTURED),
+                            u32::from(OP_DCL_UAV_RAW),
                             &[Op::res_u_dst(res.slot, 0)],
-                            &[4],
+                            &[],
                         );
                     }
                 }
@@ -2530,6 +2599,28 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Val, HlslCompileError> {
         if let ExprKind::Ident(name) = &base.kind {
             if let Some(res) = self.resources.get(name).cloned() {
+                if let Ty::RwTexture2D(elem) = &res.ty {
+                    self.used_resources.insert(name.clone());
+                    let cv = self.eval_expr(idx_expr)?;
+                    let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), span)?;
+                    self.free_val(&cv);
+                    let dst = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_LD_UAV_TYPED,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0xF),
+                            Op::src_r(ci2.regs[0], [0, 1, 0, 0]),
+                            self.op_u_src(res.sym_id, res.slot, [0, 1, 2, 3]),
+                        ],
+                    );
+                    self.free_val(&ci2);
+                    return Ok(Val {
+                        ty: (**elem).clone(),
+                        regs: vec![dst],
+                    });
+                }
                 let iv = self.eval_expr(idx_expr)?;
                 let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
                 self.free_val(&iv);
@@ -2540,6 +2631,24 @@ impl<'a> Lowerer<'a> {
                     Ty::RwStructuredBuffer(elem) => self.load_from_structured(
                         true, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
                     )?,
+                    Ty::Buffer(elem) => {
+                        self.used_resources.insert(name.clone());
+                        let dst = self.alloc_temp();
+                        self.sm5.emit_body(
+                            crate::dxbc::SM5_OP_LD,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst, 0xF),
+                                Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                                self.op_t(res.sym_id, res.slot, [0, 1, 2, 3]),
+                            ],
+                        );
+                        Val {
+                            ty: (**elem).clone(),
+                            regs: vec![dst],
+                        }
+                    }
                     Ty::SamplerState { .. } => {
                         let idx_reg = iu.regs[0];
                         self.sampler_dyn_sources
@@ -2752,6 +2861,18 @@ impl<'a> Lowerer<'a> {
                                 ty: (**elem).clone(),
                             });
                         }
+                        if let Ty::RwTexture2D(elem) = &res.ty {
+                            self.used_resources.insert(rname.clone());
+                            let cv = self.eval_expr(idx_expr)?;
+                            let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), expr.span)?;
+                            self.free_val(&cv);
+                            return Ok(LValue::UavTyped {
+                                sym_id: res.sym_id,
+                                slot: res.slot,
+                                coord_reg: ci2.regs[0],
+                                elem_ty: (**elem).clone(),
+                            });
+                        }
                     }
                     if let Some(tg) = self.tgsms.get(rname).cloned() {
                         let iv = self.eval_expr(idx_expr)?;
@@ -2897,6 +3018,28 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(res)
             }
+            LValue::UavTyped {
+                sym_id,
+                slot,
+                coord_reg,
+                elem_ty,
+            } => {
+                let dst = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_LD_UAV_TYPED,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::src_r(*coord_reg, [0, 1, 0, 0]),
+                        self.op_u_src(*sym_id, *slot, [0, 1, 2, 3]),
+                    ],
+                );
+                Ok(Val {
+                    ty: elem_ty.clone(),
+                    regs: vec![dst],
+                })
+            }
         }
     }
 
@@ -2959,6 +3102,27 @@ impl<'a> Lowerer<'a> {
                 self.store_to_structured(is_tgsm, sym_id, slot, idx_reg, byte_off, &cv, span)?;
                 self.free_val(&cv);
                 self.free_regs(&[idx_reg]);
+                Ok(())
+            }
+            LValue::UavTyped {
+                sym_id,
+                slot,
+                coord_reg,
+                elem_ty,
+            } => {
+                let cv = self.cast_val(val, &elem_ty, span)?;
+                self.sm5.emit_body(
+                    OP_STORE_UAV_TYPED,
+                    false,
+                    false,
+                    &[
+                        self.op_u_dst(sym_id, slot, 0xF),
+                        Op::src_r(coord_reg, [0, 1, 0, 0]),
+                        Op::src_r(cv.regs[0], [0, 1, 2, 3]),
+                    ],
+                );
+                self.free_val(&cv);
+                self.free_regs(&[coord_reg]);
                 Ok(())
             }
             LValue::DynArray {
@@ -4017,10 +4181,18 @@ impl<'a> Lowerer<'a> {
         for rname in &l.used_resources {
             let res = &l.resources[rname];
             let (sit, ret, dim) = match &res.ty {
-                Ty::Texture2D(_) => (2, 5, 4),
+                Ty::Buffer(elem) => (2, sm5_res_ret_info(elem).0, 1),
+                Ty::Texture2D(elem) => (2, sm5_res_ret_info(elem).0, 4),
+                Ty::Texture2DMS(elem) => (2, sm5_res_ret_info(elem).0, 6),
+                Ty::Texture2DArray(elem) => (2, sm5_res_ret_info(elem).0, 5),
+                Ty::Texture3D(elem) => (2, sm5_res_ret_info(elem).0, 8),
+                Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem).0, 9),
+                Ty::RwTexture2D(elem) => (4, sm5_res_ret_info(elem).0, 4),
                 Ty::SamplerState { .. } => (3, 0, 0),
-                Ty::StructuredBuffer(_) | Ty::ByteAddressBuffer { rw: false } => (5, 0, 9),
-                Ty::RwStructuredBuffer(_) | Ty::ByteAddressBuffer { rw: true } => (6, 0, 9),
+                Ty::StructuredBuffer(_) => (5, 0, 9),
+                Ty::ByteAddressBuffer { rw: false } => (7, 0, 11),
+                Ty::RwStructuredBuffer(_) => (6, 0, 9),
+                Ty::ByteAddressBuffer { rw: true } => (8, 0, 11),
                 _ => (2, 5, 4),
             };
             rdef_rbs_with_space.push((

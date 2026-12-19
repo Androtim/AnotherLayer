@@ -684,16 +684,14 @@ mod tests {
     #[test]
     fn texture2d_load_rejects_unsupported_calls() {
         for (element, args, code, expected) in [
-            ("float4", "", "X3013", "expects 1 argument"),
+            ("float4", "", "X3013", "expects 1 or 2 argument"),
             (
                 "float4",
-                "int3(0,0,0), int2(1,1)",
+                "int3(0,0,0), int2(1,1), int2(0,0)",
                 "X3013",
-                "expects 1 argument",
+                "expects 1 or 2 argument",
             ),
             ("float4", "int2(1,0)", "X3017", "int3(x, y, mip)"),
-            ("uint4", "int3(0,0,0)", "X3017", "Texture2D<float4>"),
-            ("float", "int3(0,0,0)", "X3017", "Texture2D<float4>"),
         ] {
             let source = format!(
                 "Texture2D<{element}> tex : register(t0);
@@ -717,6 +715,28 @@ mod tests {
                 "{error}"
             );
         }
+        // Non-constant offset must fail cleanly with X3017
+        let dyn_off_src = "
+            Texture2D<float4> tex : register(t0);
+            float4 main(float4 pos : SV_Position) : SV_Target {
+                int2 off = int2((int)pos.x, (int)pos.y);
+                return tex.Load(int3(0, 0, 0), off);
+            }";
+        let err = compile_hlsl_to_dxbc(
+            dyn_off_src,
+            &HlslCompileOptions {
+                source_name: "load_off.hlsl",
+                entry_point: "main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("X3017") && err.message.contains("constant int2"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1060,5 +1080,368 @@ mod tests {
             "missing StructuredSrv index array t1: {:?}",
             compiled.bindings
         );
+    }
+
+    fn spv_ops(words: &[u32]) -> Vec<u16> {
+        let mut out = Vec::new();
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let wc = (words[idx] >> 16) as usize;
+            let op = (words[idx] & 0xFFFF) as u16;
+            out.push(op);
+            idx += wc.max(1);
+        }
+        out
+    }
+
+    #[test]
+    fn texture_load_variants_and_offsets_emit_ld_and_ld_ms_to_spirv() {
+        let ps_hlsl = r#"
+            Texture2D<uint4> texU : register(t0);
+            Texture2D<float> texF : register(t1);
+            Texture2DArray<float4> texArr : register(t2);
+            Texture3D<float4> tex3D : register(t3);
+            Texture2DMS<float4, 4> texMs : register(t4);
+            Buffer<float4> buf : register(t5);
+            RWTexture2D<float4> rwTex : register(u0);
+
+            float4 main(float4 pos : SV_Position) : SV_Target {
+                uint4 u = texU.Load(int3(1, 2, 0), int2(1, -1));
+                float f = texF.Load(int3(2, 3, 0));
+                float4 a = texArr.Load(int4(1, 2, 3, 0), int2(0, 1));
+                float4 v = tex3D.Load(int4(1, 2, 3, 0), int3(1, 0, -1));
+                float4 m = texMs.Load(int2(1, 2), 2);
+                float4 b = buf.Load(3);
+                float4 r = rwTex.Load(int2(4, 5));
+                return float4(u) * 0.01 + float4(f, f, f, f) + a + v + m + b + r;
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            ps_hlsl,
+            &HlslCompileOptions {
+                source_name: "tex_load_variants.hlsl",
+                entry_point: "main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile texture load variants");
+        let parsed = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse DXBC");
+        let prog = parsed.sm5_program.as_ref().expect("SHEX");
+        let ld_count = prog
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::Ld)
+            .count();
+        let ld_ms_count = prog
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::LdMs)
+            .count();
+        let ld_uav_count = prog
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::LdUavTyped)
+            .count();
+        assert_eq!(ld_count, 5, "expected 5 ld ops");
+        assert_eq!(ld_ms_count, 1, "expected 1 ld_ms op");
+        assert_eq!(ld_uav_count, 1, "expected 1 ld_uav_typed op");
+
+        let spv = compile_and_validate_spirv(ps_hlsl, "main", "ps_5_0", &[]);
+        let ops = spv_ops(&spv.spirv.words);
+        assert!(
+            ops.iter().filter(|&&o| o == 95).count() >= 6,
+            "expected >= 6 OpImageFetch (95)"
+        );
+        assert!(ops.contains(&98), "expected OpImageRead (98)");
+    }
+
+    #[test]
+    fn get_dimensions_across_textures_and_buffers_emit_resinfo_bufinfo_and_spirv() {
+        let cs_hlsl = r#"
+            Texture2D<float4> t2d : register(t0);
+            Texture2DArray<float4> t2da : register(t1);
+            Texture3D<float4> t3d : register(t2);
+            TextureCube<float4> tcube : register(t3);
+            Texture2DMS<float4, 4> tms : register(t4);
+            Buffer<float4> tbuf : register(t5);
+            StructuredBuffer<float4> sbuf : register(t6);
+            ByteAddressBuffer rbuf : register(t7);
+            RWTexture2D<float4> rw2d : register(u0);
+            RWStructuredBuffer<uint> outBuf : register(u1);
+            RWByteAddressBuffer rwraw : register(u2);
+
+            [numthreads(1, 1, 1)]
+            void main() {
+                uint w = 0u;
+                uint h = 0u;
+                uint d = 0u;
+                uint lv = 0u;
+                uint sc = 0u;
+                uint stride = 0u;
+                t2d.GetDimensions(0u, w, h, lv);
+                outBuf[0] = w + h + lv;
+                t2da.GetDimensions(0u, w, h, d, lv);
+                outBuf[1] = w + h + d + lv;
+                t3d.GetDimensions(0u, w, h, d, lv);
+                outBuf[2] = w + h + d + lv;
+                tcube.GetDimensions(0u, w, h, lv);
+                outBuf[3] = w + h + lv;
+                tms.GetDimensions(w, h, sc);
+                outBuf[4] = w + h + sc;
+                tbuf.GetDimensions(w);
+                outBuf[5] = w;
+                rw2d.GetDimensions(w, h);
+                outBuf[6] = w + h;
+                sbuf.GetDimensions(w, stride);
+                outBuf[7] = w + stride;
+                outBuf.GetDimensions(w, stride);
+                outBuf[8] = w + stride;
+                rbuf.GetDimensions(w);
+                outBuf[9] = w;
+                rwraw.GetDimensions(w);
+                outBuf[10] = w;
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            cs_hlsl,
+            &HlslCompileOptions {
+                source_name: "getdims.hlsl",
+                entry_point: "main",
+                target: "cs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile GetDimensions shader");
+        let parsed = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse DXBC");
+        let prog = parsed.sm5_program.as_ref().expect("SHEX");
+        let resinfo_n = prog
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::Resinfo)
+            .count();
+        let bufinfo_n = prog
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::Bufinfo)
+            .count();
+        assert_eq!(resinfo_n, 7, "expected 7 resinfo instructions");
+        assert_eq!(bufinfo_n, 4, "expected 4 bufinfo instructions");
+
+        let spv = compile_and_validate_spirv(cs_hlsl, "main", "cs_5_0", &[]);
+        let ops = spv_ops(&spv.spirv.words);
+        assert!(ops.contains(&103), "expected OpImageQuerySizeLod (103)");
+        assert!(ops.contains(&104), "expected OpImageQuerySize (104)");
+        assert!(ops.contains(&106), "expected OpImageQueryLevels (106)");
+        assert!(ops.contains(&107), "expected OpImageQuerySamples (107)");
+        assert!(ops.contains(&68), "expected OpArrayLength (68)");
+    }
+
+    #[test]
+    fn gather_and_lod_intrinsics_emit_gather4_lod_and_spirv() {
+        let ps_hlsl = r#"
+            Texture2D<float4> tex : register(t0);
+            Texture2DArray<float4> texArr : register(t1);
+            TextureCube<float4> texCube : register(t2);
+            SamplerState samp : register(s0);
+            SamplerComparisonState cmpSamp : register(s1);
+
+            float4 main(float4 pos : SV_Position) : SV_Target {
+                float2 uv = pos.xy * 0.01;
+                int2 dynOff = int2((int)pos.x & 3, (int)pos.y & 3);
+                float4 g0 = tex.Gather(samp, uv);
+                float4 gr = tex.GatherRed(samp, uv, int2(1, 0));
+                float4 gg = tex.GatherGreen(samp, uv);
+                float4 gb = tex.GatherBlue(samp, uv, dynOff);
+                float4 ga = tex.GatherAlpha(samp, uv);
+                float4 gc = tex.GatherCmp(cmpSamp, uv, 0.5, int2(0, 1));
+                float4 gArr = texArr.GatherRed(samp, float3(uv, 1.0));
+                float4 gCube = texCube.GatherGreen(samp, float3(uv, 1.0));
+                float lodC = tex.CalculateLevelOfDetail(samp, uv);
+                float lodU = tex.CalculateLevelOfDetailUnclamped(samp, uv);
+                return g0 + gr + gg + gb + ga + gc + gArr + gCube + float4(lodC, lodU, 0.0, 1.0);
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            ps_hlsl,
+            &HlslCompileOptions {
+                source_name: "gather_lod.hlsl",
+                entry_point: "main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile Gather/LOD shader");
+        let parsed = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse DXBC");
+        let prog = parsed.sm5_program.as_ref().expect("SHEX");
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == crate::dxbc::Sm5Opcode::Gather4));
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == crate::dxbc::Sm5Opcode::Gather4Po));
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == crate::dxbc::Sm5Opcode::Gather4C));
+        assert_eq!(
+            prog.instructions
+                .iter()
+                .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::Lod)
+                .count(),
+            2
+        );
+
+        let spv = compile_and_validate_spirv(ps_hlsl, "main", "ps_5_0", &[]);
+        let ops = spv_ops(&spv.spirv.words);
+        assert!(ops.contains(&96), "expected OpImageGather (96)");
+        assert!(ops.contains(&97), "expected OpImageDrefGather (97)");
+        assert!(ops.contains(&105), "expected OpImageQueryLod (105)");
+    }
+
+    #[test]
+    fn raw_buffer_load_store_and_interlocked_atomics_emit_valid_spirv() {
+        let cs_hlsl = r#"
+            ByteAddressBuffer rawSrc : register(t0);
+            RWByteAddressBuffer rawDst : register(u0);
+            RWStructuredBuffer<uint> uBuf : register(u1);
+            RWStructuredBuffer<int> sBuf : register(u2);
+            groupshared uint gWords[16];
+
+            [numthreads(4, 1, 1)]
+            void main(uint3 tid : SV_DispatchThreadID) {
+                uint a = tid.x * 16u;
+                uint v1 = rawSrc.Load(a);
+                uint2 v2 = rawSrc.Load2(a);
+                uint3 v3 = rawSrc.Load3(a);
+                uint4 v4 = rawSrc.Load4(a);
+                rawDst.Store(a, v1);
+                rawDst.Store2(a + 16u, v2);
+                rawDst.Store3(a + 32u, v3);
+                rawDst.Store4(a + 48u, v4);
+
+                uint orig = 0u;
+                InterlockedAdd(uBuf[0], 1u, orig);
+                InterlockedAnd(uBuf[1], 0xFFu);
+                InterlockedOr(uBuf[2], 0x10u);
+                InterlockedXor(uBuf[3], 0x05u);
+                InterlockedMin(uBuf[4], v1);
+                InterlockedMax(uBuf[5], orig);
+                InterlockedExchange(uBuf[6], v1, orig);
+                InterlockedCompareStore(uBuf[7], 0u, 1u);
+                InterlockedCompareExchange(uBuf[8], 0u, 2u, orig);
+
+                int sOrig = 0;
+                InterlockedMin(sBuf[0], -5, sOrig);
+                InterlockedMax(sBuf[1], 10);
+
+                InterlockedAdd(gWords[tid.x], v1, orig);
+                GroupMemoryBarrierWithGroupSync();
+                uBuf[9] = orig + gWords[0];
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            cs_hlsl,
+            &HlslCompileOptions {
+                source_name: "raw_atomics.hlsl",
+                entry_point: "main",
+                target: "cs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile raw + atomics shader");
+        let parsed = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse DXBC");
+        let prog = parsed.sm5_program.as_ref().expect("SHEX");
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == crate::dxbc::Sm5Opcode::DclResourceRaw));
+        assert!(prog
+            .instructions
+            .iter()
+            .any(|i| i.opcode == crate::dxbc::Sm5Opcode::DclUavRaw));
+        assert_eq!(
+            prog.instructions
+                .iter()
+                .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::LdRaw)
+                .count(),
+            4
+        );
+        assert_eq!(
+            prog.instructions
+                .iter()
+                .filter(|i| i.opcode == crate::dxbc::Sm5Opcode::StoreRaw)
+                .count(),
+            4
+        );
+
+        let spv = compile_and_validate_spirv(cs_hlsl, "main", "cs_5_0", &[]);
+        let ops = spv_ops(&spv.spirv.words);
+        for &(label, op) in &[
+            ("OpAtomicExchange", 229u16),
+            ("OpAtomicCompareExchange", 230),
+            ("OpAtomicIAdd", 234),
+            ("OpAtomicSMin", 236),
+            ("OpAtomicUMin", 237),
+            ("OpAtomicSMax", 238),
+            ("OpAtomicUMax", 239),
+            ("OpAtomicAnd", 240),
+            ("OpAtomicOr", 241),
+            ("OpAtomicXor", 242),
+        ] {
+            assert!(ops.contains(&op), "expected {label} ({op}) in SPIR-V");
+        }
+    }
+
+    #[test]
+    fn resource_intrinsic_diagnostics_reject_bad_arity_and_types() {
+        let cases = [
+            (
+                "ps_5_0",
+                "Texture2D<float4> t : register(t0); SamplerState s : register(s0);
+                 float4 main() : SV_Target { return t.GatherCmp(s, float2(0.5, 0.5)); }",
+                "X3013",
+            ),
+            (
+                "cs_5_0",
+                "Texture2D<float4> t : register(t0); SamplerState s : register(s0);
+                 [numthreads(1,1,1)] void main() { float l = t.CalculateLevelOfDetail(s, float2(0.5, 0.5)); }",
+                "X3020",
+            ),
+            (
+                "cs_5_0",
+                "[numthreads(1,1,1)] void main() { uint x = 0u; InterlockedAdd(x, 1u); }",
+                "X3025",
+            ),
+            (
+                "cs_5_0",
+                "ByteAddressBuffer b : register(t0);
+                 [numthreads(1,1,1)] void main() { uint w = 0u; uint h = 0u; b.GetDimensions(w, h); }",
+                "X3013",
+            ),
+        ];
+        for (target, src, code) in cases {
+            let err = compile_hlsl_to_dxbc(
+                src,
+                &HlslCompileOptions {
+                    source_name: "diag.hlsl",
+                    entry_point: "main",
+                    target,
+                    defines: &[],
+                    flags: 0,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.message.contains(code),
+                "expected {code} for `{target}`, got: {err}"
+            );
+        }
     }
 }

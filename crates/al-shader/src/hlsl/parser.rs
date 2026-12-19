@@ -447,6 +447,12 @@ impl<'a> Parser<'a> {
             || matches!(
                 name,
                 "Texture2D"
+                    | "Texture2DArray"
+                    | "Texture3D"
+                    | "TextureCube"
+                    | "Texture2DMS"
+                    | "RWTexture2D"
+                    | "Buffer"
                     | "StructuredBuffer"
                     | "RWStructuredBuffer"
                     | "ConstantBuffer"
@@ -516,15 +522,34 @@ impl<'a> Parser<'a> {
             return Ok(ty.with_row_major(row_major));
         }
         match name.as_str() {
-            "Texture2D" => {
+            "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube" | "Texture2DMS"
+            | "RWTexture2D" | "Buffer" => {
                 let elem = if self.eat(&TokKind::Lt) {
                     let t = self.parse_type()?;
+                    if self.eat(&TokKind::Comma) {
+                        // Optional constant sample count on Texture2DMS<T, N>
+                        // (advance without calling parse_expr(), which would consume `>` as a comparison op).
+                        if matches!(
+                            self.cur().kind,
+                            TokKind::IntLit(_) | TokKind::UintLit(_) | TokKind::Ident(_)
+                        ) {
+                            self.pos += 1;
+                        }
+                    }
                     self.expect(&TokKind::Gt, "`>`")?;
                     t
                 } else {
                     Ty::Vec(ScalarTy::Float, 4)
                 };
-                Ok(Ty::Texture2D(Box::new(elem)))
+                Ok(match name.as_str() {
+                    "Texture2D" => Ty::Texture2D(Box::new(elem)),
+                    "Texture2DArray" => Ty::Texture2DArray(Box::new(elem)),
+                    "Texture3D" => Ty::Texture3D(Box::new(elem)),
+                    "TextureCube" => Ty::TextureCube(Box::new(elem)),
+                    "Texture2DMS" => Ty::Texture2DMS(Box::new(elem)),
+                    "RWTexture2D" => Ty::RwTexture2D(Box::new(elem)),
+                    _ => Ty::Buffer(Box::new(elem)),
+                })
             }
             "StructuredBuffer" => {
                 self.expect(&TokKind::Lt, "`<`")?;
@@ -695,6 +720,12 @@ impl<'a> Parser<'a> {
                         && matches!(
                             ty,
                             Ty::Texture2D(_)
+                                | Ty::Texture2DArray(_)
+                                | Ty::Texture3D(_)
+                                | Ty::TextureCube(_)
+                                | Ty::Texture2DMS(_)
+                                | Ty::RwTexture2D(_)
+                                | Ty::Buffer(_)
                                 | Ty::SamplerState { .. }
                                 | Ty::StructuredBuffer(_)
                                 | Ty::RwStructuredBuffer(_)

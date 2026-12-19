@@ -70,6 +70,8 @@ const SM5_OP_ISHR: u16 = 0x2A;
 const SM5_OP_ITOF: u16 = 0x2B;
 // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld--sm4---asm-
 pub(crate) const SM5_OP_LD: u16 = 0x2D;
+// Spec: D3D10_1_SB_OPCODE_LD_MS = 0x2E
+pub(crate) const SM5_OP_LD_MS: u16 = 0x2E;
 const SM5_OP_LOG: u16 = 0x2F;
 const SM5_OP_LOOP: u16 = 0x30;
 const SM5_OP_LT: u16 = 0x31;
@@ -82,6 +84,8 @@ const SM5_OP_MUL: u16 = 0x38;
 const SM5_OP_NE: u16 = 0x39;
 const SM5_OP_NOT: u16 = 0x3B;
 const SM5_OP_OR: u16 = 0x3C;
+// Spec: D3D10_SB_OPCODE_RESINFO = 0x3D
+pub(crate) const SM5_OP_RESINFO: u16 = 0x3D;
 const SM5_OP_RET: u16 = 0x3E;
 const SM5_OP_ROUND_NE: u16 = 0x40;
 const SM5_OP_ROUND_NI: u16 = 0x41;
@@ -124,6 +128,9 @@ const SM5_OP_DCL_OUTPUT_SIV: u16 = 0x67;
 const SM5_OP_DCL_TEMPS: u16 = 0x68;
 const SM5_OP_DCL_INDEX_RANGE: u16 = 0x69;
 const SM5_OP_DCL_GLOBAL_FLAGS: u16 = 0x6A;
+// Spec: D3D10_1_SB_OPCODE_LOD = 0x6C, D3D10_1_SB_OPCODE_GATHER4 = 0x6D
+pub(crate) const SM5_OP_LOD: u16 = 0x6C;
+pub(crate) const SM5_OP_GATHER4: u16 = 0x6D;
 const SM5_OP_HS_DECLS: u16 = 0x71;
 const SM5_OP_HS_CONTROL_POINT_PHASE: u16 = 0x72;
 const SM5_OP_HS_FORK_PHASE: u16 = 0x73;
@@ -131,10 +138,16 @@ const SM5_OP_HS_JOIN_PHASE: u16 = 0x74;
 const SM5_OP_EMIT_STREAM: u16 = 0x75;
 const SM5_OP_CUT_STREAM: u16 = 0x76;
 const SM5_OP_EMIT_THEN_CUT_STREAM: u16 = 0x77;
+// Spec: D3D11_SB_OPCODE_BUFINFO = 0x79
+pub(crate) const SM5_OP_BUFINFO: u16 = 0x79;
 const SM5_OP_DERIV_RTX_COARSE: u16 = 0x7A;
 const SM5_OP_DERIV_RTX_FINE: u16 = 0x7B;
 const SM5_OP_DERIV_RTY_COARSE: u16 = 0x7C;
 const SM5_OP_DERIV_RTY_FINE: u16 = 0x7D;
+// Spec: D3D11_SB_OPCODE_GATHER4_C / PO / PO_C = 0x7E..=0x80
+pub(crate) const SM5_OP_GATHER4_C: u16 = 0x7E;
+pub(crate) const SM5_OP_GATHER4_PO: u16 = 0x7F;
+pub(crate) const SM5_OP_GATHER4_PO_C: u16 = 0x80;
 const SM5_OP_RCP: u16 = 0x81;
 const SM5_OP_COUNTBITS: u16 = 0x86;
 const SM5_OP_FIRSTBIT_HI: u16 = 0x87;
@@ -154,13 +167,42 @@ const SM5_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT: u16 = 0x99;
 const SM5_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT: u16 = 0x9A;
 const SM5_OP_DCL_THREAD_GROUP: u16 = 0x9B;
 const SM5_OP_DCL_UAV_TYPED: u16 = 0x9C;
+// Spec: D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW = 0x9D
+pub(crate) const SM5_OP_DCL_UAV_RAW: u16 = 0x9D;
 const SM5_OP_DCL_UAV_STRUCTURED: u16 = 0x9E;
+// Spec: D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW = 0x9F
+pub(crate) const SM5_OP_DCL_TGSM_RAW: u16 = 0x9F;
 const SM5_OP_DCL_TGSM_STRUCTURED: u16 = 0xA0;
+// Spec: D3D11_SB_OPCODE_DCL_RESOURCE_RAW = 0xA1
+pub(crate) const SM5_OP_DCL_RESOURCE_RAW: u16 = 0xA1;
 const SM5_OP_DCL_RESOURCE_STRUCTURED: u16 = 0xA2;
-const SM5_OP_LD_UAV_TYPED: u16 = 0xA3;
-const SM5_OP_STORE_UAV_TYPED: u16 = 0xA4;
+pub(crate) const SM5_OP_LD_UAV_TYPED: u16 = 0xA3;
+pub(crate) const SM5_OP_STORE_UAV_TYPED: u16 = 0xA4;
+// Spec: D3D11_SB_OPCODE_LD_RAW = 0xA5, STORE_RAW = 0xA6
+pub(crate) const SM5_OP_LD_RAW: u16 = 0xA5;
+pub(crate) const SM5_OP_STORE_RAW: u16 = 0xA6;
 const SM5_OP_LD_STRUCTURED: u16 = 0xA7;
 const SM5_OP_STORE_STRUCTURED: u16 = 0xA8;
+// Spec: D3D11_SB_OPCODE_ATOMIC_* = 0xA9..=0xB1, IMM_ATOMIC_* = 0xB4..=0xBD
+pub(crate) const SM5_OP_ATOMIC_AND: u16 = 0xA9;
+pub(crate) const SM5_OP_ATOMIC_OR: u16 = 0xAA;
+pub(crate) const SM5_OP_ATOMIC_XOR: u16 = 0xAB;
+pub(crate) const SM5_OP_ATOMIC_CMP_STORE: u16 = 0xAC;
+pub(crate) const SM5_OP_ATOMIC_IADD: u16 = 0xAD;
+pub(crate) const SM5_OP_ATOMIC_IMAX: u16 = 0xAE;
+pub(crate) const SM5_OP_ATOMIC_IMIN: u16 = 0xAF;
+pub(crate) const SM5_OP_ATOMIC_UMAX: u16 = 0xB0;
+pub(crate) const SM5_OP_ATOMIC_UMIN: u16 = 0xB1;
+pub(crate) const SM5_OP_IMM_ATOMIC_IADD: u16 = 0xB4;
+pub(crate) const SM5_OP_IMM_ATOMIC_AND: u16 = 0xB5;
+pub(crate) const SM5_OP_IMM_ATOMIC_OR: u16 = 0xB6;
+pub(crate) const SM5_OP_IMM_ATOMIC_XOR: u16 = 0xB7;
+pub(crate) const SM5_OP_IMM_ATOMIC_EXCH: u16 = 0xB8;
+pub(crate) const SM5_OP_IMM_ATOMIC_CMP_EXCH: u16 = 0xB9;
+pub(crate) const SM5_OP_IMM_ATOMIC_IMAX: u16 = 0xBA;
+pub(crate) const SM5_OP_IMM_ATOMIC_IMIN: u16 = 0xBB;
+pub(crate) const SM5_OP_IMM_ATOMIC_UMAX: u16 = 0xBC;
+pub(crate) const SM5_OP_IMM_ATOMIC_UMIN: u16 = 0xBD;
 const SM5_OP_SYNC: u16 = 0xBE;
 // Spec: https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp#L300-L368
 // 0x90 is reserved for DCL_FUNCTION_BODY.
@@ -436,9 +478,12 @@ pub enum Sm5Opcode {
     DclGlobalFlags,
     DclConstantBuffer,
     DclResource,
+    DclResourceRaw,
     DclResourceStructured,
     DclUavTyped,
+    DclUavRaw,
     DclUavStructured,
+    DclTgsmRaw,
     DclTgsmStructured,
     DclSampler,
     DclInput,
@@ -554,15 +599,44 @@ pub enum Sm5Opcode {
     SampleL,
     SampleD,
     SampleB,
+    Gather4,
+    Gather4C,
+    Gather4Po,
+    Gather4PoC,
+    Lod,
+    Resinfo,
+    Bufinfo,
     Ld,
+    LdMs,
     LdUavTyped,
     StoreUavTyped,
+    LdRaw,
+    StoreRaw,
     DerivRtxCoarse,
     DerivRtxFine,
     DerivRtyCoarse,
     DerivRtyFine,
     LdStructured,
     StoreStructured,
+    AtomicAnd,
+    AtomicOr,
+    AtomicXor,
+    AtomicCmpStore,
+    AtomicIadd,
+    AtomicImax,
+    AtomicImin,
+    AtomicUmax,
+    AtomicUmin,
+    ImmAtomicIadd,
+    ImmAtomicAnd,
+    ImmAtomicOr,
+    ImmAtomicXor,
+    ImmAtomicExch,
+    ImmAtomicCmpExch,
+    ImmAtomicImax,
+    ImmAtomicImin,
+    ImmAtomicUmax,
+    ImmAtomicUmin,
     Ret,
     Unknown(u16),
 }
@@ -1314,6 +1388,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_ISHR => Sm5Opcode::Ishr,
         SM5_OP_ITOF => Sm5Opcode::Itof,
         SM5_OP_LD => Sm5Opcode::Ld,
+        SM5_OP_LD_MS => Sm5Opcode::LdMs,
         SM5_OP_LOG => Sm5Opcode::Log,
         SM5_OP_LOOP => Sm5Opcode::Loop,
         SM5_OP_LT => Sm5Opcode::Lt,
@@ -1326,6 +1401,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_NE => Sm5Opcode::Ne,
         SM5_OP_NOT => Sm5Opcode::Not,
         SM5_OP_OR => Sm5Opcode::Or,
+        SM5_OP_RESINFO => Sm5Opcode::Resinfo,
         SM5_OP_RET => Sm5Opcode::Ret,
         SM5_OP_ROUND_NE => Sm5Opcode::RoundNe,
         SM5_OP_ROUND_NI => Sm5Opcode::RoundNi,
@@ -1380,6 +1456,12 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_DCL_TEMPS => Sm5Opcode::DclTemps,
         SM5_OP_DCL_INDEX_RANGE => Sm5Opcode::DclIndexRange,
         SM5_OP_DCL_GLOBAL_FLAGS => Sm5Opcode::DclGlobalFlags,
+        SM5_OP_LOD => Sm5Opcode::Lod,
+        SM5_OP_GATHER4 => Sm5Opcode::Gather4,
+        SM5_OP_GATHER4_C => Sm5Opcode::Gather4C,
+        SM5_OP_GATHER4_PO => Sm5Opcode::Gather4Po,
+        SM5_OP_GATHER4_PO_C => Sm5Opcode::Gather4PoC,
+        SM5_OP_BUFINFO => Sm5Opcode::Bufinfo,
         SM5_OP_HS_DECLS => Sm5Opcode::HsDecls,
         SM5_OP_HS_CONTROL_POINT_PHASE => Sm5Opcode::HsControlPointPhase,
         SM5_OP_HS_FORK_PHASE => Sm5Opcode::HsForkPhase,
@@ -1402,13 +1484,37 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_BFREV => Sm5Opcode::Bfrev,
         SM5_OP_DCL_THREAD_GROUP => Sm5Opcode::DclThreadGroup,
         SM5_OP_DCL_UAV_TYPED => Sm5Opcode::DclUavTyped,
+        SM5_OP_DCL_UAV_RAW => Sm5Opcode::DclUavRaw,
         SM5_OP_DCL_UAV_STRUCTURED => Sm5Opcode::DclUavStructured,
+        SM5_OP_DCL_TGSM_RAW => Sm5Opcode::DclTgsmRaw,
         SM5_OP_DCL_TGSM_STRUCTURED => Sm5Opcode::DclTgsmStructured,
+        SM5_OP_DCL_RESOURCE_RAW => Sm5Opcode::DclResourceRaw,
         SM5_OP_DCL_RESOURCE_STRUCTURED => Sm5Opcode::DclResourceStructured,
         SM5_OP_LD_UAV_TYPED => Sm5Opcode::LdUavTyped,
         SM5_OP_STORE_UAV_TYPED => Sm5Opcode::StoreUavTyped,
+        SM5_OP_LD_RAW => Sm5Opcode::LdRaw,
+        SM5_OP_STORE_RAW => Sm5Opcode::StoreRaw,
         SM5_OP_LD_STRUCTURED => Sm5Opcode::LdStructured,
         SM5_OP_STORE_STRUCTURED => Sm5Opcode::StoreStructured,
+        SM5_OP_ATOMIC_AND => Sm5Opcode::AtomicAnd,
+        SM5_OP_ATOMIC_OR => Sm5Opcode::AtomicOr,
+        SM5_OP_ATOMIC_XOR => Sm5Opcode::AtomicXor,
+        SM5_OP_ATOMIC_CMP_STORE => Sm5Opcode::AtomicCmpStore,
+        SM5_OP_ATOMIC_IADD => Sm5Opcode::AtomicIadd,
+        SM5_OP_ATOMIC_IMAX => Sm5Opcode::AtomicImax,
+        SM5_OP_ATOMIC_IMIN => Sm5Opcode::AtomicImin,
+        SM5_OP_ATOMIC_UMAX => Sm5Opcode::AtomicUmax,
+        SM5_OP_ATOMIC_UMIN => Sm5Opcode::AtomicUmin,
+        SM5_OP_IMM_ATOMIC_IADD => Sm5Opcode::ImmAtomicIadd,
+        SM5_OP_IMM_ATOMIC_AND => Sm5Opcode::ImmAtomicAnd,
+        SM5_OP_IMM_ATOMIC_OR => Sm5Opcode::ImmAtomicOr,
+        SM5_OP_IMM_ATOMIC_XOR => Sm5Opcode::ImmAtomicXor,
+        SM5_OP_IMM_ATOMIC_EXCH => Sm5Opcode::ImmAtomicExch,
+        SM5_OP_IMM_ATOMIC_CMP_EXCH => Sm5Opcode::ImmAtomicCmpExch,
+        SM5_OP_IMM_ATOMIC_IMAX => Sm5Opcode::ImmAtomicImax,
+        SM5_OP_IMM_ATOMIC_IMIN => Sm5Opcode::ImmAtomicImin,
+        SM5_OP_IMM_ATOMIC_UMAX => Sm5Opcode::ImmAtomicUmax,
+        SM5_OP_IMM_ATOMIC_UMIN => Sm5Opcode::ImmAtomicUmin,
         SM5_OP_SYNC => Sm5Opcode::Sync,
         other => Sm5Opcode::Unknown(other),
     }
@@ -1717,7 +1823,10 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
                     cursor += 1;
                 }
             }
-            Sm5Opcode::DclResourceStructured
+            Sm5Opcode::DclResourceRaw
+            | Sm5Opcode::DclUavRaw
+            | Sm5Opcode::DclTgsmRaw
+            | Sm5Opcode::DclResourceStructured
             | Sm5Opcode::DclUavStructured
             | Sm5Opcode::DclTgsmStructured => {
                 if cursor < inst_end {

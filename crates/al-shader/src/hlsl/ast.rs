@@ -34,6 +34,12 @@ pub(crate) enum Ty {
     Struct(String),
     Array(Box<Ty>, usize),
     Texture2D(Box<Ty>),
+    Texture2DArray(Box<Ty>),
+    Texture3D(Box<Ty>),
+    TextureCube(Box<Ty>),
+    Texture2DMS(Box<Ty>),
+    RwTexture2D(Box<Ty>),
+    Buffer(Box<Ty>),
     SamplerState {
         comparison: bool,
     },

@@ -3165,7 +3165,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
-            | OP_IMAGE_GATHER => {
+            | OP_IMAGE_GATHER
+            | 97 // OpImageDrefGather
+            | 105 // OpImageQueryLod
+            | 106 // OpImageQueryLevels
+            | 107 // OpImageQuerySamples
+            => {
                 uses_image_sampling = true;
             }
             OP_SELECTION_MERGE => {
@@ -3239,7 +3244,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 98 // OpImageRead
             | 103 // OpImageQuerySizeLod
             | 104 // OpImageQuerySize
+            | 105 // OpImageQueryLod
             | 106 // OpImageQueryLevels
+            | 107 // OpImageQuerySamples
             | OP_CONVERT_F_TO_U
             | 110 // OpConvertFToS
             | 111 // OpConvertSToF
@@ -3311,6 +3318,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 213 // OpDPdxCoarse
             | 214 // OpDPdyCoarse
             | 229 // OpAtomicExchange
+            | 230 // OpAtomicCompareExchange
             | OP_ATOMIC_I_ADD
             | 235 // OpAtomicISub
             | 236 // OpAtomicSMin

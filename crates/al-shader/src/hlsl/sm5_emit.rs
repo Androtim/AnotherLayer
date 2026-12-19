@@ -531,17 +531,41 @@ impl Sm5Builder {
     }
 
     pub fn emit_body(&mut self, raw_op: u16, saturate: bool, test_nz: bool, ops: &[Op]) {
+        self.emit_body_ext(raw_op, 0, saturate, test_nz, None, ops);
+    }
+
+    /// Emits a body instruction with optional opcode control bits (bits `[11..23]`)
+    /// and optional `aoffimmi(u, v, w)` extended opcode token.
+    pub fn emit_body_ext(
+        &mut self,
+        raw_op: u16,
+        ctrl_bits: u32,
+        saturate: bool,
+        test_nz: bool,
+        aoffimmi: Option<[i32; 3]>,
+        ops: &[Op],
+    ) {
         let mut buf = vec![0u32];
+        let ext_tok = aoffimmi.map(|[u, v, w]| {
+            let enc = |c: i32| ((c.clamp(-8, 7)) as u32) & 0xF;
+            1u32 | (enc(u) << 9) | (enc(v) << 13) | (enc(w) << 17)
+        });
+        if let Some(et) = ext_tok {
+            buf.push(et);
+        }
         for o in ops {
             o.encode(&mut buf);
         }
         let len = buf.len() as u32;
-        let mut op_tok = u32::from(raw_op) | (len << 24);
+        let mut op_tok = u32::from(raw_op) | (ctrl_bits & 0x00FF_F800) | (len << 24);
         if saturate {
             op_tok |= 1 << 13;
         }
         if test_nz {
             op_tok |= 1 << 18;
+        }
+        if ext_tok.is_some() {
+            op_tok |= 1 << 31;
         }
         buf[0] = op_tok;
         self.body.extend_from_slice(&buf);
@@ -610,6 +634,7 @@ pub(crate) const OP_INEG: u16 = 0x28;
 pub(crate) const OP_ISHL: u16 = 0x29;
 pub(crate) const OP_ISHR: u16 = 0x2A;
 pub(crate) const OP_ITOF: u16 = 0x2B;
+pub(crate) const OP_LD_MS: u16 = 0x2E;
 pub(crate) const OP_LOG: u16 = 0x2F;
 pub(crate) const OP_LOOP: u16 = 0x30;
 pub(crate) const OP_LT: u16 = 0x31;
@@ -622,6 +647,7 @@ pub(crate) const OP_MUL: u16 = 0x38;
 pub(crate) const OP_NE: u16 = 0x39;
 pub(crate) const OP_NOT: u16 = 0x3B;
 pub(crate) const OP_OR: u16 = 0x3C;
+pub(crate) const OP_RESINFO: u16 = 0x3D;
 pub(crate) const OP_RET: u16 = 0x3E;
 pub(crate) const OP_ROUND_NE: u16 = 0x40;
 pub(crate) const OP_ROUND_NI: u16 = 0x41;
@@ -655,10 +681,16 @@ pub(crate) const OP_DCL_INPUT_PS: u16 = 0x62;
 pub(crate) const OP_DCL_INPUT_PS_SIV: u16 = 0x64;
 pub(crate) const OP_DCL_OUTPUT: u16 = 0x65;
 pub(crate) const OP_DCL_OUTPUT_SIV: u16 = 0x67;
+pub(crate) const OP_LOD: u16 = 0x6C;
+pub(crate) const OP_GATHER4: u16 = 0x6D;
+pub(crate) const OP_BUFINFO: u16 = 0x79;
 pub(crate) const OP_DERIV_RTX_COARSE: u16 = 0x7A;
 pub(crate) const OP_DERIV_RTX_FINE: u16 = 0x7B;
 pub(crate) const OP_DERIV_RTY_COARSE: u16 = 0x7C;
 pub(crate) const OP_DERIV_RTY_FINE: u16 = 0x7D;
+pub(crate) const OP_GATHER4_C: u16 = 0x7E;
+pub(crate) const OP_GATHER4_PO: u16 = 0x7F;
+pub(crate) const OP_GATHER4_PO_C: u16 = 0x80;
 pub(crate) const OP_RCP: u16 = 0x81;
 pub(crate) const OP_COUNTBITS: u16 = 0x86;
 pub(crate) const OP_FIRSTBIT_HI: u16 = 0x87;
@@ -671,8 +703,34 @@ pub(crate) const OP_IBFE: u16 = 0x8B;
 pub(crate) const OP_BFI: u16 = 0x8C;
 pub(crate) const OP_BFREV: u16 = 0x8D;
 pub(crate) const OP_DCL_THREAD_GROUP: u16 = 0x9B;
+pub(crate) const OP_DCL_UAV_TYPED: u16 = 0x9C;
+pub(crate) const OP_DCL_UAV_RAW: u16 = 0x9D;
 pub(crate) const OP_DCL_UAV_STRUCTURED: u16 = 0x9E;
 pub(crate) const OP_DCL_TGSM_STRUCTURED: u16 = 0xA0;
+pub(crate) const OP_DCL_RESOURCE_RAW: u16 = 0xA1;
 pub(crate) const OP_DCL_RESOURCE_STRUCTURED: u16 = 0xA2;
+pub(crate) const OP_LD_UAV_TYPED: u16 = 0xA3;
+pub(crate) const OP_STORE_UAV_TYPED: u16 = 0xA4;
+pub(crate) const OP_LD_RAW: u16 = 0xA5;
+pub(crate) const OP_STORE_RAW: u16 = 0xA6;
 pub(crate) const OP_LD_STRUCTURED: u16 = 0xA7;
 pub(crate) const OP_STORE_STRUCTURED: u16 = 0xA8;
+pub(crate) const OP_ATOMIC_AND: u16 = 0xA9;
+pub(crate) const OP_ATOMIC_OR: u16 = 0xAA;
+pub(crate) const OP_ATOMIC_XOR: u16 = 0xAB;
+pub(crate) const OP_ATOMIC_CMP_STORE: u16 = 0xAC;
+pub(crate) const OP_ATOMIC_IADD: u16 = 0xAD;
+pub(crate) const OP_ATOMIC_IMAX: u16 = 0xAE;
+pub(crate) const OP_ATOMIC_IMIN: u16 = 0xAF;
+pub(crate) const OP_ATOMIC_UMAX: u16 = 0xB0;
+pub(crate) const OP_ATOMIC_UMIN: u16 = 0xB1;
+pub(crate) const OP_IMM_ATOMIC_IADD: u16 = 0xB4;
+pub(crate) const OP_IMM_ATOMIC_AND: u16 = 0xB5;
+pub(crate) const OP_IMM_ATOMIC_OR: u16 = 0xB6;
+pub(crate) const OP_IMM_ATOMIC_XOR: u16 = 0xB7;
+pub(crate) const OP_IMM_ATOMIC_EXCH: u16 = 0xB8;
+pub(crate) const OP_IMM_ATOMIC_CMP_EXCH: u16 = 0xB9;
+pub(crate) const OP_IMM_ATOMIC_IMAX: u16 = 0xBA;
+pub(crate) const OP_IMM_ATOMIC_IMIN: u16 = 0xBB;
+pub(crate) const OP_IMM_ATOMIC_UMAX: u16 = 0xBC;
+pub(crate) const OP_IMM_ATOMIC_UMIN: u16 = 0xBD;

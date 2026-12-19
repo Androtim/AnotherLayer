@@ -1,0 +1,124 @@
+{
+  "entry": 269,
+  "title": "Shader Compiler HLSL Resource, Texture, Gather, GetDimensions & Atomic Intrinsics Parity",
+  "branch": "entry269-shader-hlsl-intrinsics-parity",
+  "scope": [
+    "crates/al-shader/src/dxbc.rs",
+    "crates/al-shader/src/spirv.rs",
+    "crates/al-shader/src/sm5_spirv.rs",
+    "crates/al-shader/src/hlsl/ast.rs",
+    "crates/al-shader/src/hlsl/parser.rs",
+    "crates/al-shader/src/hlsl/sm5_emit.rs",
+    "crates/al-shader/src/hlsl/lower.rs",
+    "crates/al-shader/src/hlsl/intrinsics.rs",
+    "crates/al-shader/src/hlsl/mod.rs",
+    "progress/traces/entry269_shader_hlsl_intrinsics_parity.json"
+  ],
+  "external_crates_added": 0,
+  "spirv_val_available_in_wsl": false,
+  "replaced_or_added_intrinsics": [
+    {
+      "category": "Texture & Buffer Load",
+      "hlsl": [
+        "Texture2D<T>.Load(coord [, constInt2Offset])",
+        "Texture2DArray<T>.Load(coord [, constInt2Offset])",
+        "Texture3D<T>.Load(coord [, constInt3Offset])",
+        "Texture2DMS<T>.Load(coord, sampleIndex [, constInt2Offset])",
+        "RWTexture2D<T>.Load(coord) and RWTexture2D[coord]",
+        "Buffer<T>.Load(index) and Buffer[index]"
+      ],
+      "sm5_opcodes": ["ld", "ld_ms", "ld_uav_typed", "store_uav_typed"],
+      "spirv_opcodes": ["OpImageFetch (95)", "OpImageRead (98)", "OpImageWrite (99)"]
+    },
+    {
+      "category": "GetDimensions",
+      "hlsl": [
+        "Texture2D.GetDimensions(w, h) / (mip, w, h, levels)",
+        "Texture2DArray.GetDimensions(w, h, elements) / (mip, w, h, elements, levels)",
+        "Texture3D.GetDimensions(w, h, d) / (mip, w, h, d, levels)",
+        "TextureCube.GetDimensions(w, h) / (mip, w, h, levels)",
+        "Texture2DMS.GetDimensions(w, h, samples)",
+        "RWTexture2D.GetDimensions(w, h)",
+        "Buffer.GetDimensions(dim)",
+        "StructuredBuffer.GetDimensions(numStructs, stride)",
+        "RWStructuredBuffer.GetDimensions(numStructs, stride)",
+        "ByteAddressBuffer.GetDimensions(byteSize)",
+        "RWByteAddressBuffer.GetDimensions(byteSize)"
+      ],
+      "sm5_opcodes": ["resinfo", "bufinfo"],
+      "spirv_opcodes": [
+        "OpImageQuerySizeLod (103)",
+        "OpImageQuerySize (104)",
+        "OpImageQueryLevels (106)",
+        "OpImageQuerySamples (107)",
+        "OpArrayLength (68)"
+      ]
+    },
+    {
+      "category": "Gather & LOD",
+      "hlsl": [
+        "Texture2D/Texture2DArray/TextureCube.Gather/GatherRed/GatherGreen/GatherBlue/GatherAlpha (const or dynamic offset)",
+        "Texture2D/Texture2DArray/TextureCube.GatherCmp (const or dynamic offset)",
+        "Texture2D.CalculateLevelOfDetail",
+        "Texture2D.CalculateLevelOfDetailUnclamped"
+      ],
+      "sm5_opcodes": ["gather4", "gather4_c", "gather4_po", "gather4_po_c", "lod"],
+      "spirv_opcodes": ["OpImageGather (96)", "OpImageDrefGather (97)", "OpImageQueryLod (105)"]
+    },
+    {
+      "category": "Raw ByteAddressBuffer",
+      "hlsl": [
+        "ByteAddressBuffer.Load/Load2/Load3/Load4",
+        "RWByteAddressBuffer.Load/Load2/Load3/Load4",
+        "RWByteAddressBuffer.Store/Store2/Store3/Store4"
+      ],
+      "sm5_opcodes": ["dcl_resource_raw", "dcl_uav_raw", "ld_raw", "store_raw"],
+      "spirv_opcodes": ["OpAccessChain (65)", "OpLoad (61)", "OpStore (62)", "OpShiftRightLogical (194)"]
+    },
+    {
+      "category": "Atomics",
+      "hlsl": [
+        "InterlockedAdd",
+        "InterlockedAnd",
+        "InterlockedOr",
+        "InterlockedXor",
+        "InterlockedMin (signed/unsigned)",
+        "InterlockedMax (signed/unsigned)",
+        "InterlockedExchange",
+        "InterlockedCompareStore",
+        "InterlockedCompareExchange"
+      ],
+      "sm5_opcodes": [
+        "atomic_and", "atomic_or", "atomic_xor", "atomic_cmp_store",
+        "atomic_iadd", "atomic_imax", "atomic_imin", "atomic_umax", "atomic_umin",
+        "imm_atomic_iadd", "imm_atomic_and", "imm_atomic_or", "imm_atomic_xor",
+        "imm_atomic_exch", "imm_atomic_cmp_exch",
+        "imm_atomic_imax", "imm_atomic_imin", "imm_atomic_umax", "imm_atomic_umin"
+      ],
+      "spirv_opcodes": [
+        "OpAtomicExchange (229)",
+        "OpAtomicCompareExchange (230)",
+        "OpAtomicIAdd (234)",
+        "OpAtomicSMin (236)",
+        "OpAtomicUMin (237)",
+        "OpAtomicSMax (238)",
+        "OpAtomicUMax (239)",
+        "OpAtomicAnd (240)",
+        "OpAtomicOr (241)",
+        "OpAtomicXor (242)",
+        "OpImageTexelPointer (60)"
+      ]
+    }
+  ],
+  "notes": [
+    "Replaced ByteAddressBuffer fake structured-buffer lowering with real SM5 dcl_resource_raw/dcl_uav_raw and ld_raw/store_raw.",
+    "Added dynamic SM5 resource return-type encoding (float/int/uint) instead of hardcoded 0x5555.",
+    "Fixed Texture2DMS<T, N> sample-count parsing so `>` closes the template argument list instead of parsing as a comparison operator.",
+    "Added reverse-dependency operand-tracing tests verifying query/gather/lod/raw/atomic outputs are never silently replaced by zero constants."
+  ],
+  "tests": {
+    "unit_tests_passed": 198,
+    "integration_fuzz_tests_passed": 7,
+    "doc_tests_passed": 0
+  }
+}
