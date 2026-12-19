@@ -214,7 +214,7 @@ pub fn set_runtime_hooks(hooks: Option<&'static CliBatch7RuntimeHooks>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
 }
 
-fn active_hooks() -> Option<&'static CliBatch7RuntimeHooks> {
+pub(crate) fn active_hooks() -> Option<&'static CliBatch7RuntimeHooks> {
     *ACTIVE_RUNTIME_HOOKS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
