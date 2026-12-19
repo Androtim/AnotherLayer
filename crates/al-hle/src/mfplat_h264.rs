@@ -32,7 +32,7 @@ use crate::mfplat_com::{
     MF_MT_COMPRESSED, MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VIDEO_FORMAT_H264, MF_VIDEO_FORMAT_I420,
-    MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_RGB32,
+    MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_P010, MF_VIDEO_FORMAT_RGB32,
 };
 use std::sync::Arc;
 use tables::{
@@ -91,6 +91,7 @@ pub enum H264OutputFormat {
     #[default]
     Nv12,
     I420,
+    P010,
     Rgb32,
     Argb32,
     NativeH264,
@@ -103,6 +104,7 @@ impl H264OutputFormat {
         match self {
             Self::Nv12 => MF_VIDEO_FORMAT_NV12,
             Self::I420 => MF_VIDEO_FORMAT_I420,
+            Self::P010 => MF_VIDEO_FORMAT_P010,
             Self::Rgb32 => MF_VIDEO_FORMAT_RGB32,
             Self::Argb32 => MF_VIDEO_FORMAT_ARGB32,
             Self::NativeH264 => MF_VIDEO_FORMAT_H264,
@@ -116,6 +118,8 @@ impl H264OutputFormat {
             Some(Self::Nv12)
         } else if subtype == MF_VIDEO_FORMAT_I420 {
             Some(Self::I420)
+        } else if subtype == MF_VIDEO_FORMAT_P010 {
+            Some(Self::P010)
         } else if subtype == MF_VIDEO_FORMAT_RGB32 {
             Some(Self::Rgb32)
         } else if subtype == MF_VIDEO_FORMAT_ARGB32 {
@@ -132,6 +136,7 @@ impl H264OutputFormat {
     pub const fn default_stride(self, width: u32) -> u32 {
         match self {
             Self::Nv12 | Self::I420 => width,
+            Self::P010 => width.saturating_mul(2),
             Self::Rgb32 | Self::Argb32 => width.saturating_mul(4),
             Self::NativeH264 => 0,
         }
@@ -149,6 +154,13 @@ impl H264OutputFormat {
                 let uv_h = h.div_ceil(2);
                 let uv = uv_w.checked_mul(uv_h)?.checked_mul(2)?;
                 y.checked_add(uv)
+            }
+            Self::P010 => {
+                let y = w.checked_mul(h)?;
+                let uv_w = w.div_ceil(2);
+                let uv_h = h.div_ceil(2);
+                let uv = uv_w.checked_mul(uv_h)?.checked_mul(2)?;
+                y.checked_add(uv)?.checked_mul(2)
             }
             Self::Rgb32 | Self::Argb32 => w.checked_mul(h)?.checked_mul(4),
             Self::NativeH264 => Some(0),
@@ -249,6 +261,10 @@ pub fn populate_h264_output_media_type(
 // ---- Decoded Frame & Pixel Format Conversions ----
 
 /// Decoded planar 4:2:0 video frame with SPS `frame_cropping` already applied.
+///
+/// For 10-bit streams (`bit_depth == 10`), `y16`, `u16`, and `v16` contain the
+/// exact decoded samples in `0..=1023`, while `y`, `u`, and `v` hold rounded
+/// 10-to-8-bit planes (`(s + 2) >> 2`) so 8-bit callers stay seamless.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedVideoFrame {
     pub width: u32,
@@ -258,9 +274,48 @@ pub struct DecodedVideoFrame {
     pub v: Vec<u8>,
     pub full_range: bool,
     pub matrix_coefficients: u8,
+    pub bit_depth: u8,
+    pub y16: Option<Vec<u16>>,
+    pub u16: Option<Vec<u16>>,
+    pub v16: Option<Vec<u16>>,
 }
 
 impl DecodedVideoFrame {
+    /// Builds a 10-bit frame from exact `0..=1023` planes, populating rounded
+    /// 8-bit `y`/`u`/`v` fallbacks via `(s + 2) >> 2` clamped to `0..=255`.
+    #[must_use]
+    pub fn from_10bit(
+        width: u32,
+        height: u32,
+        y16: Vec<u16>,
+        u16: Vec<u16>,
+        v16: Vec<u16>,
+        full_range: bool,
+        matrix_coefficients: u8,
+    ) -> Self {
+        let down = |p: &[u16]| -> Vec<u8> {
+            p.iter()
+                .map(|&s| ((u32::from(s.min(1023)) + 2) >> 2).min(255) as u8)
+                .collect()
+        };
+        let y = down(&y16);
+        let u = down(&u16);
+        let v = down(&v16);
+        Self {
+            width,
+            height,
+            y,
+            u,
+            v,
+            full_range,
+            matrix_coefficients,
+            bit_depth: 10,
+            y16: Some(y16),
+            u16: Some(u16),
+            v16: Some(v16),
+        }
+    }
+
     /// Packs the planar 4:2:0 frame into contiguous `I420` (`Y`, then `U`, then `V`).
     #[must_use]
     pub fn to_i420(&self) -> Vec<u8> {
@@ -284,6 +339,57 @@ impl DecodedVideoFrame {
         out
     }
 
+    /// Packs the planar 4:2:0 frame into Media Foundation semi-planar `P010`
+    /// (16-bit LE words, significant bits placed in the most-significant positions:
+    /// `sample << 6` for 10-bit or `sample << 8` for 8-bit, low bits zero).
+    #[must_use]
+    pub fn to_p010(&self) -> Vec<u8> {
+        if let (Some(y16), Some(u16), Some(v16)) = (&self.y16, &self.u16, &self.v16) {
+            let uv_len = u16.len().min(v16.len());
+            let mut out = Vec::with_capacity((y16.len() + uv_len * 2) * 2);
+            let shift = 16u32.saturating_sub(u32::from(self.bit_depth.clamp(8, 16)));
+            let mask = (1u32 << u32::from(self.bit_depth.clamp(8, 16))) - 1;
+            for &s in y16 {
+                let word = ((u32::from(s) & mask) << shift) as u16;
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            for i in 0..uv_len {
+                let uw = ((u32::from(u16[i]) & mask) << shift) as u16;
+                let vw = ((u32::from(v16[i]) & mask) << shift) as u16;
+                out.extend_from_slice(&uw.to_le_bytes());
+                out.extend_from_slice(&vw.to_le_bytes());
+            }
+            return out;
+        }
+        let uv_len = self.u.len().min(self.v.len());
+        let mut out = Vec::with_capacity((self.y.len() + uv_len * 2) * 2);
+        for &s in &self.y {
+            out.extend_from_slice(&(u16::from(s) << 8).to_le_bytes());
+        }
+        for i in 0..uv_len {
+            out.extend_from_slice(&(u16::from(self.u[i]) << 8).to_le_bytes());
+            out.extend_from_slice(&(u16::from(self.v[i]) << 8).to_le_bytes());
+        }
+        out
+    }
+
+    /// Packs the planar 4:2:0 frame into contiguous `YUV420P10LE` (low 10 bits per u16 LE).
+    #[must_use]
+    pub fn to_yuv420p10le(&self) -> Vec<u8> {
+        if let (Some(y16), Some(u16), Some(v16)) = (&self.y16, &self.u16, &self.v16) {
+            let mut out = Vec::with_capacity((y16.len() + u16.len() + v16.len()) * 2);
+            for &s in y16.iter().chain(u16.iter()).chain(v16.iter()) {
+                out.extend_from_slice(&s.min(1023).to_le_bytes());
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity((self.y.len() + self.u.len() + self.v.len()) * 2);
+        for &s in self.y.iter().chain(self.u.iter()).chain(self.v.iter()) {
+            out.extend_from_slice(&(u16::from(s) << 2).to_le_bytes());
+        }
+        out
+    }
+
     /// Converts the planar 4:2:0 frame into top-down `BGRA32` / `RGB32` (`alpha = 0xFF`).
     #[must_use]
     pub fn to_bgra32(&self) -> Vec<u8> {
@@ -292,6 +398,24 @@ impl DecodedVideoFrame {
         let cw = w.div_ceil(2);
         let mut out = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
         let is_bt709 = self.matrix_coefficients == 1;
+        if let (Some(y16), Some(u16), Some(v16)) = (&self.y16, &self.u16, &self.v16) {
+            for row in 0..h {
+                let cy = (row / 2).min(self.height.div_ceil(2).saturating_sub(1) as usize);
+                for col in 0..w {
+                    let cx = (col / 2).min(cw.saturating_sub(1));
+                    let y_val = i32::from(y16[row * w + col]);
+                    let cb_val = i32::from(u16[cy * cw + cx]) - 512;
+                    let cr_val = i32::from(v16[cy * cw + cx]) - 512;
+                    let (r, g, b) = yuv10_to_rgb(y_val, cb_val, cr_val, self.full_range, is_bt709);
+                    let dst = (row * w + col) * 4;
+                    out[dst] = b;
+                    out[dst + 1] = g;
+                    out[dst + 2] = r;
+                    out[dst + 3] = 0xFF;
+                }
+            }
+            return out;
+        }
         for row in 0..h {
             let cy = (row / 2).min(self.height.div_ceil(2).saturating_sub(1) as usize);
             for col in 0..w {
@@ -315,10 +439,52 @@ impl DecodedVideoFrame {
         match fmt {
             H264OutputFormat::Nv12 => Ok(self.to_nv12()),
             H264OutputFormat::I420 => Ok(self.to_i420()),
+            H264OutputFormat::P010 => Ok(self.to_p010()),
             H264OutputFormat::Rgb32 | H264OutputFormat::Argb32 => Ok(self.to_bgra32()),
             H264OutputFormat::NativeH264 => Err(MF_E_INVALIDMEDIATYPE),
         }
     }
+}
+
+#[inline]
+fn yuv10_to_rgb(y: i32, cb: i32, cr: i32, full_range: bool, bt709: bool) -> (u8, u8, u8) {
+    // 10-bit input (0..1023, chroma centered at 0) converted directly to 8-bit RGB (Q16).
+    let (r, g, b) = if full_range {
+        if bt709 {
+            let yy = y << 14;
+            (
+                (yy + 25_802 * cr + 32_768) >> 16,
+                (yy - 3_069 * cb - 7_670 * cr + 32_768) >> 16,
+                (yy + 30_402 * cb + 32_768) >> 16,
+            )
+        } else {
+            let yy = y << 14;
+            (
+                (yy + 22_970 * cr + 32_768) >> 16,
+                (yy - 5_639 * cb - 11_701 * cr + 32_768) >> 16,
+                (yy + 29_033 * cb + 32_768) >> 16,
+            )
+        }
+    } else if bt709 {
+        let c = (y - 64).max(0) * 19_077;
+        (
+            (c + 29_372 * cr + 32_768) >> 16,
+            (c - 3_494 * cb - 8_731 * cr + 32_768) >> 16,
+            (c + 34_610 * cb + 32_768) >> 16,
+        )
+    } else {
+        let c = (y - 64).max(0) * 19_077;
+        (
+            (c + 26_149 * cr + 32_768) >> 16,
+            (c - 6_419 * cb - 13_320 * cr + 32_768) >> 16,
+            (c + 33_050 * cb + 32_768) >> 16,
+        )
+    };
+    (
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+    )
 }
 
 #[inline]
@@ -4982,6 +5148,10 @@ impl ActiveFrame {
                 v: out_v,
                 full_range: self.sps.video_full_range_flag,
                 matrix_coefficients: self.sps.matrix_coefficients,
+                bit_depth: 8,
+                y16: None,
+                u16: None,
+                v16: None,
             },
             mmco5,
             self.poc_lsb,

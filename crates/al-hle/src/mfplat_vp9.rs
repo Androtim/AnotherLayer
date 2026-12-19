@@ -3839,6 +3839,10 @@ impl Vp9Decoder {
             v,
             full_range,
             matrix_coefficients: mc,
+            bit_depth: 8,
+            y16: None,
+            u16: None,
+            v16: None,
         }
     }
 
@@ -3852,6 +3856,10 @@ impl Vp9Decoder {
             v: slot.v.clone(),
             full_range,
             matrix_coefficients: mc,
+            bit_depth: 8,
+            y16: None,
+            u16: None,
+            v16: None,
         }
     }
 

@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "entry": 251,
+  "milestone": "M13",
+  "title": "10-bit HEVC Main10 and 10-bit AV1 Profile 0 decode, P010/NV12 MFT output, and XAudio2 Clippy hygiene",
+  "branch": "entry251-m13-10bit-hevc-av1-and-clippy",
+  "date": "2026-12-19",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "restricted_files_untouched": [
+    "crates/al-hle/src/mfplat_opus.rs",
+    "crates/al-hle/src/mfplat_opus_celt.rs"
+  ],
+  "pixel_format_support": {
+    "MFVideoFormat_P010": {
+      "guid": "30313050-0000-0010-8000-00aa00389b71",
+      "packing": "16-bit little-endian semi-planar Y + interleaved UV with 10-bit value in upper 10 bits (sample << 6, low 6 bits zero)",
+      "mft_output_type_index": 4,
+      "supported_decoders": [
+        "CLSID_AL_HEVC_DECODER_MFT",
+        "CLSID_AL_AV1_DECODER_MFT"
+      ],
+      "supported_source_reader_streams": [
+        "HEVC (hvc1/hvcC, Annex B)",
+        "AV1 (av01/av1C, IVF, WebM)"
+      ]
+    },
+    "downconversion_10_to_8": {
+      "NV12": "rounded ((sample + 2) >> 2) clamped to 0..=255",
+      "I420": "rounded ((sample + 2) >> 2) clamped to 0..=255",
+      "BGRA32_RGB32": "direct 10-bit BT.601/BT.709 Q16 conversion to 8-bit RGB with alpha 0xFF"
+    }
+  },
+  "hevc_main10": {
+    "spec_basis": "ITU-T H.265 Main10 (bit_depth_luma_minus8 == 2, bit_depth_chroma_minus8 == 2, bit_depth == 10)",
+    "oracle_encoder": "ffmpeg 8.0.1 libx265 -profile:v main10 -pix_fmt yuv420p10le",
+    "frames_verified_bit_exact": 33,
+    "clips": [
+      {
+        "name": "hevc10_i.h265",
+        "resolution": "64x64",
+        "frames": 1,
+        "low2_nonzero_pct": 71.1,
+        "bit_exact": true,
+        "yuv420p10le_fnv1a64": ["0xed1d816f9d37aeeb"]
+      },
+      {
+        "name": "hevc10_grad.h265",
+        "resolution": "64x64",
+        "frames": 4,
+        "low2_nonzero_pct": 72.1,
+        "bit_exact": true,
+        "yuv420p10le_fnv1a64": [
+          "0x7d63de4f40ca8785",
+          "0x7d63de4f40ca8785",
+          "0x7d63de4f40ca8785",
+          "0x7d63de4f40ca8785"
+        ]
+      },
+      {
+        "name": "hevc10_wp.h265",
+        "resolution": "64x64",
+        "frames": 4,
+        "features": "weighted-P fade, SAO, Annex B",
+        "low2_nonzero_pct": 8.3,
+        "bit_exact": true,
+        "embedded_unit_test": true,
+        "yuv420p10le_fnv1a64": [
+          "0xbe390a8681f42325",
+          "0x2601e6a3b3a40325",
+          "0xaabbf470b514db25",
+          "0xf3732bd4af828b25"
+        ]
+      },
+      {
+        "name": "hevc10_ipb.h265_and_mp4",
+        "resolution": "64x64",
+        "frames": 6,
+        "features": "I/P/B with bframes=2, ref=2, DPB reordering, SAO, hvc1/hvcC MP4",
+        "low2_nonzero_pct": 78.0,
+        "bit_exact": true,
+        "embedded_unit_test": true,
+        "yuv420p10le_fnv1a64": [
+          "0x8c5d40b1b89ccb35",
+          "0xf8b8061f418e33a0",
+          "0xea658ac1b6bbed09",
+          "0xfa3df8d5e32ce0d2",
+          "0x6a4d8797ebd9519d",
+          "0xa3420a765ce5b767"
+        ]
+      },
+      {
+        "name": "hevc10_full.h265_and_mp4",
+        "resolution": "128x128",
+        "frames": 6,
+        "features": "I/P/B with deblock, SAO, weightp, weightb, transform_skip, hvc1/hvcC MP4",
+        "low2_nonzero_pct": 69.8,
+        "bit_exact": true,
+        "yuv420p10le_fnv1a64": [
+          "0x360f94cf4b3e0938",
+          "0x51835bec6c6ea8b7",
+          "0x60d299bdb233bdd0",
+          "0xa25fff550f020e50",
+          "0x307984b3127c8c10",
+          "0x183b432516636a82"
+        ]
+      }
+    ],
+    "sao_fix": "Corrected SAO band-offset shift to bit_depth - 5 (3 for 8-bit, 5 for 10-bit) and cMax to (1 << (min(bit_depth, 10) - 5)) - 1 (7 for 8-bit, 31 for 10-bit)."
+  },
+  "av1_10bit": {
+    "spec_basis": "AOMedia AV1 Bitstream Specification v1.0.0 Profile 0 (high_bitdepth == 1, twelve_bit == 0, bit_depth == 10)",
+    "oracle_encoder": "ffmpeg 8.0.1 libaom-av1 -pix_fmt yuv420p10le",
+    "frames_verified_bit_exact": 21,
+    "clips": [
+      {
+        "name": "av1_10_i.ivf",
+        "resolution": "64x64",
+        "frames": 1,
+        "low2_nonzero_pct": 44.5,
+        "bit_exact": true,
+        "yuv420p10le_fnv1a64": ["0xdf23eef8cba90e4e"]
+      },
+      {
+        "name": "av1_10_grad.ivf",
+        "resolution": "64x64",
+        "frames": 4,
+        "low2_nonzero_pct": 78.1,
+        "bit_exact": true,
+        "yuv420p10le_fnv1a64": [
+          "0xa81cbca37bbd7ecc",
+          "0xa81cbca37bbd7ecc",
+          "0xa81cbca37bbd7ecc",
+          "0xa81cbca37bbd7ecc"
+        ]
+      },
+      {
+        "name": "av1_10_ip.ivf_and_mp4",
+        "resolution": "64x64",
+        "frames": 6,
+        "features": "inter prediction, CDEF, loop filter, av01/av1C MP4",
+        "low2_nonzero_pct": 30.2,
+        "bit_exact": true,
+        "embedded_unit_test": true,
+        "yuv420p10le_fnv1a64": [
+          "0x6ee211f75ba6279b",
+          "0x3c40c87214be4f3c",
+          "0xe71fc269adf81580",
+          "0xf637c70a6712bb8d",
+          "0x875b4f8f5cf0f659",
+          "0x2e2dc9c532e39027"
+        ]
+      },
+      {
+        "name": "av1_10_lr.ivf",
+        "resolution": "128x128",
+        "frames": 4,
+        "features": "inter prediction, CDEF, loop filter, loop restoration (Wiener/SGR)",
+        "low2_nonzero_pct": 21.7,
+        "bit_exact": true,
+        "embedded_unit_test": true,
+        "yuv420p10le_fnv1a64": [
+          "0xc180f77891b9b6f2",
+          "0x2158f3f75b753410",
+          "0x19a1d3b865ece8cc",
+          "0xd5887c58c6975234"
+        ]
+      }
+    ],
+    "safety": "12-bit sequences and av1C twelve_bit flags are rejected safely with MF_E_UNSUPPORTED_BYTESTREAM_TYPE; truncation and deterministic bit-flip fuzz tests pass with zero panics."
+  },
+  "clippy_hygiene": {
+    "file": "crates/al-hle/src/xaudio2_com.rs",
+    "line": 1672,
+    "lint": "clippy::manual_range_contains",
+    "change": "Replaced manual range comparison with !(1.0..=XAUDIO2_MAX_FREQ_RATIO).contains(&max_frequency_ratio)"
+  },
+  "verification": {
+    "wsl_linux": {
+      "target_dir": "/home/androtim/.cache/al-wsl-cli",
+      "rustc": "1.100.1",
+      "pre_emit_hle_catalog": "1 passed, 0 failed",
+      "clippy_workspace_all_targets_deny_warnings": "PASS (0 warnings, 0 errors)",
+      "al_hle_mfplat": "117 passed, 0 failed, 1 ignored",
+      "al_hle_xaudio2": "10 passed, 0 failed"
+    },
+    "windows_gnu": {
+      "target_dir": "D:\\AnotherLayer-cache\\target-cli",
+      "toolchain": "+1.98.1-x86_64-pc-windows-gnu",
+      "fmt_all_check": "PASS",
+      "clippy_workspace_all_targets_deny_warnings": "PASS (0 warnings, 0 errors)",
+      "al_hle_mfplat": "117 passed, 0 failed, 1 ignored"
+    }
+  }
+}

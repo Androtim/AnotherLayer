@@ -329,10 +329,11 @@ impl<'a> HevcCabacDecoder<'a> {
         }
     }
 
-    /// Decodes `sao_offset_abs` (truncated unary with `cMax = 7` for 8-bit).
-    pub fn decode_sao_offset_abs(&mut self) -> i32 {
+    /// Decodes `sao_offset_abs` (truncated unary with `cMax = (1 << (min(bd, 10) - 5)) - 1`).
+    pub fn decode_sao_offset_abs(&mut self, bit_depth: u8) -> i32 {
+        let c_max = (1i32 << (bit_depth.min(10).saturating_sub(5))) - 1;
         let mut val = 0i32;
-        while val < 7 && self.decode_bypass() == 1 {
+        while val < c_max && self.decode_bypass() == 1 {
             val += 1;
         }
         val

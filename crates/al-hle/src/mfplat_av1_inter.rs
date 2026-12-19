@@ -194,7 +194,8 @@ pub(crate) struct RefFrameSlot {
     pub(crate) y_h: usize,
     pub(crate) uv_stride: usize,
     pub(crate) uv_h: usize,
-    pub(crate) planes: [Vec<u8>; 3],
+    pub(crate) planes: [Vec<u16>; 3],
+    pub(crate) bit_depth: u8,
     pub(crate) order_hint: u32,
     pub(crate) ref_order_hints: [u32; NUM_REF_FRAMES],
     pub(crate) saved_cdfs: Av1Cdfs,
@@ -2947,7 +2948,8 @@ pub(crate) fn predict_inter_block(
         let rf = tctx.ref_frame[ref_list];
         let slot_idx = hdr.ref_frame_idx[(rf - 1) as usize] as usize;
         let Some(ref_slot) = refs.slots[slot_idx].as_ref() else {
-            preds[ref_list].fill(128 << inter_post_round);
+            let mid = 1i32 << (seq.bit_depth - 1);
+            preds[ref_list].fill(mid << inter_post_round);
             continue;
         };
         let mv = tctx.mv[ref_list];
@@ -3045,6 +3047,7 @@ pub(crate) fn predict_inter_block(
         }
     }
 
+    let bd = seq.bit_depth;
     let stride = st.plane_stride(plane);
     if !is_compound && !is_interintra {
         for r in 0..h {
@@ -3055,7 +3058,7 @@ pub(crate) fn predict_inter_block(
                 if px + c >= stride {
                     break;
                 }
-                st.planes[plane][(py + r) * stride + (px + c)] = clip1(preds[0][r * w + c]);
+                st.planes[plane][(py + r) * stride + (px + c)] = clip1(preds[0][r * w + c], bd);
             }
         }
         if tctx.motion_mode == OBMC && plane <= 2 {
@@ -3075,11 +3078,11 @@ pub(crate) fn predict_inter_block(
                 if px + c >= stride {
                     break;
                 }
-                let p0 = clip1(round2(preds[0][r * w + c], inter_post_round)) as i32;
+                let p0 = i32::from(clip1(round2(preds[0][r * w + c], inter_post_round), bd));
                 let p1 = i32::from(st.planes[plane][(py + r) * stride + (px + c)]);
                 let m = i32::from(mask[r * w + c]);
                 st.planes[plane][(py + r) * stride + (px + c)] =
-                    clip1(round2(m * p1 + (64 - m) * p0, 6));
+                    clip1(round2(m * p1 + (64 - m) * p0, 6), bd);
             }
         }
         return;
@@ -3100,7 +3103,7 @@ pub(crate) fn predict_inter_block(
                         preds[0][r * w + c] + preds[1][r * w + c],
                         1 + inter_post_round,
                     );
-                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v);
+                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v, bd);
                 }
             }
         }
@@ -3119,7 +3122,7 @@ pub(crate) fn predict_inter_block(
                         fwd_w * preds[0][r * w + c] + bck_w * preds[1][r * w + c],
                         4 + inter_post_round,
                     );
-                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v);
+                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v, bd);
                 }
             }
         }
@@ -3151,16 +3154,17 @@ pub(crate) fn predict_inter_block(
                         m * preds[0][r * w + c] + (64 - m) * preds[1][r * w + c],
                         6 + inter_post_round,
                     );
-                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v);
+                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v, bd);
                 }
             }
         }
         COMPOUND_DIFFWTD => {
             if plane == 0 {
                 st.last_diffwtd_mask.resize(w * h, 0);
+                let diff_shift = inter_post_round + u32::from(bd.saturating_sub(8));
                 for i in 0..(w * h) {
                     let diff = (preds[0][i] - preds[1][i]).abs();
-                    let diff = round2(diff, inter_post_round);
+                    let diff = round2(diff, diff_shift);
                     let m = clip3(0, 64, 38 + diff / 16);
                     st.last_diffwtd_mask[i] = if tctx.mask_type != 0 {
                         (64 - m) as u8
@@ -3194,7 +3198,7 @@ pub(crate) fn predict_inter_block(
                         m * preds[0][r * w + c] + (64 - m) * preds[1][r * w + c],
                         6 + inter_post_round,
                     );
-                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v);
+                    st.planes[plane][(py + r) * stride + (px + c)] = clip1(v, bd);
                 }
             }
         }
@@ -3203,7 +3207,7 @@ pub(crate) fn predict_inter_block(
 }
 
 fn inter_convolve_2d(
-    src: &[u8],
+    src: &[u16],
     stride: usize,
     rw: i32,
     rh: i32,
@@ -3276,7 +3280,7 @@ fn inter_convolve_2d(
 }
 
 fn warp_plane(
-    src: &[u8],
+    src: &[u16],
     stride: usize,
     rw: i32,
     rh: i32,
@@ -3622,8 +3626,9 @@ fn apply_obmc(
                                 break;
                             }
                             let dst = &mut st.planes[plane][(py + r) * stride + (x0 + c)];
-                            let np = i32::from(clip1(nb_pred[r * seg_w + c]));
-                            *dst = clip1(round2(m * i32::from(*dst) + (64 - m) * np, 6));
+                            let np = i32::from(clip1(nb_pred[r * seg_w + c], st.bit_depth));
+                            *dst =
+                                clip1(round2(m * i32::from(*dst) + (64 - m) * np, 6), st.bit_depth);
                         }
                     }
                 }
@@ -3701,8 +3706,9 @@ fn apply_obmc(
                             }
                             let m = i32::from(mask[c.min(mask.len() - 1)]);
                             let dst = &mut st.planes[plane][(y0 + r) * stride + (px + c)];
-                            let np = i32::from(clip1(nb_pred[r * ov_w + c]));
-                            *dst = clip1(round2(m * i32::from(*dst) + (64 - m) * np, 6));
+                            let np = i32::from(clip1(nb_pred[r * ov_w + c], st.bit_depth));
+                            *dst =
+                                clip1(round2(m * i32::from(*dst) + (64 - m) * np, 6), st.bit_depth);
                         }
                     }
                 }

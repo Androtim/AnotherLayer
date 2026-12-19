@@ -1669,10 +1669,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
         Ok(f) => f,
         Err(hr) => return hr,
     };
-    let max_ratio = if !max_frequency_ratio.is_finite()
-        || max_frequency_ratio < 1.0
-        || max_frequency_ratio > XAUDIO2_MAX_FREQ_RATIO
-    {
+    let max_ratio = if !(1.0..=XAUDIO2_MAX_FREQ_RATIO).contains(&max_frequency_ratio) {
         return XAUDIO2_E_INVALID_CALL;
     } else {
         max_frequency_ratio

@@ -372,6 +372,14 @@ pub const MF_VIDEO_FORMAT_NV12: Guid = Guid::new(
     [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
 );
 
+/// `MFVideoFormat_P010` (`30313050-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_P010: Guid = Guid::new(
+    0x3031_3050,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
 /// `MFVideoFormat_RGB32` (`00000016-0000-0010-8000-00aa00389b71`).
 pub const MF_VIDEO_FORMAT_RGB32: Guid = Guid::new(
     0x0000_0016,

@@ -1063,9 +1063,13 @@ impl Sps {
         }
         let bit_depth_luma_minus8 = br.read_ue()?;
         let bit_depth_chroma_minus8 = br.read_ue()?;
-        if bit_depth_luma_minus8 != 0 || bit_depth_chroma_minus8 != 0 {
+        if !matches!(bit_depth_luma_minus8, 0 | 2)
+            || bit_depth_chroma_minus8 != bit_depth_luma_minus8
+        {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
+        let bit_depth_luma = (bit_depth_luma_minus8 + 8) as u8;
+        let bit_depth_chroma = (bit_depth_chroma_minus8 + 8) as u8;
         let log2_max_poc_lsb = (br.read_ue()? + 4) as u8;
         let sub_layer_ordering = br.read_bool()?;
         let start = if sub_layer_ordering {
@@ -1177,8 +1181,8 @@ impl Sps {
             conf_win_right_offset: wr,
             conf_win_top_offset: wt,
             conf_win_bottom_offset: wb,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
+            bit_depth_luma,
+            bit_depth_chroma,
             log2_max_pic_order_cnt_lsb: log2_max_poc_lsb,
             max_dec_pic_buffering_minus1,
             max_num_reorder_pics,
@@ -1422,10 +1426,14 @@ fn parse_pred_weight_list(
     num_ref_active: usize,
     luma_wd: i32,
     chroma_wd: i32,
+    bit_depth_y: u8,
+    bit_depth_c: u8,
 ) -> Result<WeightList, i32> {
     let n = num_ref_active.min(16);
     let default_lw = 1i32 << luma_wd;
     let default_cw = 1i32 << chroma_wd;
+    let wp_shift_y = u32::from(bit_depth_y.saturating_sub(8));
+    let wp_shift_c = u32::from(bit_depth_c.saturating_sub(8));
     let mut wl = WeightList {
         luma_weight: [default_lw; 16],
         luma_offset: [0; 16],
@@ -1444,7 +1452,7 @@ fn parse_pred_weight_list(
         if luma_flag[i] {
             let delta_lw = br.read_se()?;
             wl.luma_weight[i] = default_lw + delta_lw;
-            wl.luma_offset[i] = br.read_se()?;
+            wl.luma_offset[i] = br.read_se()?.clamp(-128, 127) << wp_shift_y;
         }
         if chroma_flag[i] {
             for j in 0..2 {
@@ -1452,9 +1460,9 @@ fn parse_pred_weight_list(
                 let delta_co = br.read_se()?;
                 let cw = default_cw + delta_cw;
                 wl.chroma_weight[i][j] = cw;
-                // ITU-T H.265 Eq. (7-56) for 8-bit (offset = 128).
+                // ITU-T H.265 Eq. (7-56) with Main/Main10 wp_offset_bd_shift_c.
                 wl.chroma_offset[i][j] =
-                    (128 + delta_co - ((128 * cw) >> chroma_wd)).clamp(-128, 127);
+                    (128 + delta_co - ((128 * cw) >> chroma_wd)).clamp(-128, 127) << wp_shift_c;
             }
         }
     }
@@ -1466,13 +1474,15 @@ fn parse_pred_weight_table(
     slice_type: u32,
     num_ref_l0: usize,
     num_ref_l1: usize,
+    bit_depth_y: u8,
+    bit_depth_c: u8,
 ) -> Result<PredWeightTable, i32> {
     let luma_wd = (br.read_ue()? as i32).clamp(0, 7);
     let delta_chroma_wd = br.read_se()?;
     let chroma_wd = (luma_wd + delta_chroma_wd).clamp(0, 7);
-    let l0 = parse_pred_weight_list(br, num_ref_l0, luma_wd, chroma_wd)?;
+    let l0 = parse_pred_weight_list(br, num_ref_l0, luma_wd, chroma_wd, bit_depth_y, bit_depth_c)?;
     let l1 = if slice_type == SLICE_TYPE_B {
-        parse_pred_weight_list(br, num_ref_l1, luma_wd, chroma_wd)?
+        parse_pred_weight_list(br, num_ref_l1, luma_wd, chroma_wd, bit_depth_y, bit_depth_c)?
     } else {
         WeightList::default()
     };
@@ -1794,6 +1804,8 @@ impl SliceHeader {
                         slice_type,
                         out.num_ref_idx_l0_active,
                         out.num_ref_idx_l1_active,
+                        sps.bit_depth_luma,
+                        sps.bit_depth_chroma,
                     )?);
                 }
                 let five_minus = br.read_ue()? as usize;
@@ -1923,9 +1935,9 @@ struct RefPicture {
     c_height: usize,
     w4: usize,
     h4: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     motion: Vec<MotionInfo>,
     frame: DecodedVideoFrame,
 }
@@ -1997,13 +2009,15 @@ struct SaoParams {
     type_idx: u8, // 0 = OFF, 1 = BO, 2 = EO
     band_position: u8,
     eo_class: u8,
-    offsets: [i8; 4],
+    offsets: [i16; 4],
 }
 
 /// Active picture reconstruction state and metadata grid.
 struct HevcPicture {
     poc: i32,
     pic_output_flag: bool,
+    bit_depth_y: u8,
+    bit_depth_c: u8,
     width: usize,
     height: usize,
     c_width: usize,
@@ -2015,9 +2029,9 @@ struct HevcPicture {
     h4: usize,
     w8: usize,
     h8: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     /// Tracks which 4x4 luma blocks have already been reconstructed (for neighbor availability).
     decoded_4x4: Vec<bool>,
     /// Luma intra prediction mode on a 4x4 grid (`0..=34`, `255` for inter).
@@ -2135,6 +2149,8 @@ impl HevcPicture {
         Self {
             poc,
             pic_output_flag: sh.pic_output_flag,
+            bit_depth_y: sps.bit_depth_luma,
+            bit_depth_c: sps.bit_depth_chroma,
             width,
             height,
             c_width,
@@ -2146,9 +2162,9 @@ impl HevcPicture {
             h4,
             w8,
             h8,
-            y: vec![128u8; width * height],
-            u: vec![128u8; c_width * c_height],
-            v: vec![128u8; c_width * c_height],
+            y: vec![1u16 << (sps.bit_depth_luma - 1); width * height],
+            u: vec![1u16 << (sps.bit_depth_chroma - 1); c_width * c_height],
+            v: vec![1u16 << (sps.bit_depth_chroma - 1); c_width * c_height],
             decoded_4x4: vec![false; w4 * h4],
             pred_mode_y: vec![255u8; w4 * h4],
             motion_4x4: vec![MotionInfo::default(); w4 * h4],
@@ -2523,18 +2539,31 @@ impl HevcPicture {
         mode: u8,
         strong_intra_smoothing: bool,
     ) -> (i32, [i32; 64], [i32; 64]) {
-        let (plane, pw, ph, scale) = match c_idx {
-            0 => (&self.y, self.width, self.height, 1usize),
-            1 => (&self.u, self.c_width, self.c_height, 2usize),
-            _ => (&self.v, self.c_width, self.c_height, 2usize),
+        let (plane, pw, ph, scale, bd) = match c_idx {
+            0 => (&self.y, self.width, self.height, 1usize, self.bit_depth_y),
+            1 => (
+                &self.u,
+                self.c_width,
+                self.c_height,
+                2usize,
+                self.bit_depth_c,
+            ),
+            _ => (
+                &self.v,
+                self.c_width,
+                self.c_height,
+                2usize,
+                self.bit_depth_c,
+            ),
         };
+        let mid = 1i32 << (bd - 1);
         let x0_i = x0 as i32;
         let y0_i = y0 as i32;
-        let mut top = [128i32; 64];
+        let mut top = [mid; 64];
         let mut top_avail = [false; 64];
-        let mut left = [128i32; 64];
+        let mut left = [mid; 64];
         let mut left_avail = [false; 64];
-        let mut corner = 128i32;
+        let mut corner = mid;
         let mut corner_avail = false;
 
         let sample_avail = |px: i32, py: i32| -> bool {
@@ -2578,7 +2607,7 @@ impl HevcPicture {
 
         // Reference sample substitution (Section 8.4.4.2.2) walking clockwise from left[2n-1] to top[2n-1].
         let total = 4 * n + 1;
-        let mut ring = vec![128i32; total];
+        let mut ring = vec![mid; total];
         let mut avail = vec![false; total];
         let mut any_avail = false;
         let mut first_avail = 0usize;
@@ -2638,10 +2667,11 @@ impl HevcPicture {
                 _ => 0,
             };
             if mode == 0 || min_dist > thresh {
+                let bi_thresh = 1i32 << (bd - 5);
                 let bi_int = strong_intra_smoothing
                     && n == 32
-                    && (corner + top[63] - 2 * top[31]).abs() < 8
-                    && (corner + left[63] - 2 * left[31]).abs() < 8;
+                    && (corner + top[63] - 2 * top[31]).abs() < bi_thresh
+                    && (corner + left[63] - 2 * left[31]).abs() < bi_thresh;
                 if bi_int {
                     let p_tl = corner;
                     let p_tr = top[63];
@@ -2683,12 +2713,13 @@ impl HevcPicture {
         let log2_n = n.ilog2();
         let (corner, top, left) =
             self.build_intra_ref(c_idx, x0, y0, n, mode, strong_intra_smoothing);
-        let (plane, pw, ph) = match c_idx {
-            0 => (&mut self.y, self.width, self.height),
-            1 => (&mut self.u, self.c_width, self.c_height),
-            _ => (&mut self.v, self.c_width, self.c_height),
+        let (plane, pw, ph, bd) = match c_idx {
+            0 => (&mut self.y, self.width, self.height, self.bit_depth_y),
+            1 => (&mut self.u, self.c_width, self.c_height, self.bit_depth_c),
+            _ => (&mut self.v, self.c_width, self.c_height, self.bit_depth_c),
         };
-        let mut pred = vec![0u8; n * n];
+        let max_val = (1i32 << bd) - 1;
+        let mut pred = vec![0u16; n * n];
 
         if mode == 0 {
             // Planar (Section 8.4.4.2.4).
@@ -2704,7 +2735,7 @@ impl HevcPicture {
                         + (y_i + 1) * left[n]
                         + n_i)
                         >> shift;
-                    pred[y * n + x] = val.clamp(0, 255) as u8;
+                    pred[y * n + x] = val.clamp(0, max_val) as u16;
                 }
             }
         } else if mode == 1 {
@@ -2714,14 +2745,14 @@ impl HevcPicture {
                 sum += top[i] + left[i];
             }
             let dc = sum >> (log2_n + 1);
-            pred.fill(dc.clamp(0, 255) as u8);
+            pred.fill(dc.clamp(0, max_val) as u16);
             if c_idx == 0 && n < 32 {
-                pred[0] = ((left[0] + 2 * dc + top[0] + 2) >> 2).clamp(0, 255) as u8;
+                pred[0] = ((left[0] + 2 * dc + top[0] + 2) >> 2).clamp(0, max_val) as u16;
                 for x in 1..n {
-                    pred[x] = ((top[x] + 3 * dc + 2) >> 2).clamp(0, 255) as u8;
+                    pred[x] = ((top[x] + 3 * dc + 2) >> 2).clamp(0, max_val) as u16;
                 }
                 for y in 1..n {
-                    pred[y * n] = ((left[y] + 3 * dc + 2) >> 2).clamp(0, 255) as u8;
+                    pred[y * n] = ((left[y] + 3 * dc + 2) >> 2).clamp(0, max_val) as u16;
                 }
             }
         } else {
@@ -2763,12 +2794,12 @@ impl HevcPicture {
                         } else {
                             ref_buf[r0]
                         };
-                        pred[y * n + x] = val.clamp(0, 255) as u8;
+                        pred[y * n + x] = val.clamp(0, max_val) as u16;
                     }
                 }
                 if mode == 26 && c_idx == 0 && n < 32 {
                     for y in 0..n {
-                        pred[y * n] = (top[0] + ((left[y] - corner) >> 1)).clamp(0, 255) as u8;
+                        pred[y * n] = (top[0] + ((left[y] - corner) >> 1)).clamp(0, max_val) as u16;
                     }
                 }
             } else {
@@ -2804,12 +2835,12 @@ impl HevcPicture {
                         } else {
                             ref_buf[r0]
                         };
-                        pred[y * n + x] = val.clamp(0, 255) as u8;
+                        pred[y * n + x] = val.clamp(0, max_val) as u16;
                     }
                 }
                 if mode == 10 && c_idx == 0 && n < 32 {
                     for x in 0..n {
-                        pred[x] = (left[0] + ((top[x] - corner) >> 1)).clamp(0, 255) as u8;
+                        pred[x] = (left[0] + ((top[x] - corner) >> 1)).clamp(0, max_val) as u16;
                     }
                 }
             }
@@ -2931,14 +2962,27 @@ impl HevcPicture {
                 let qp_p = self.qp_y_8x8[(y >> 3) * self.w8 + (x8 - 1)];
                 let qp_q = self.qp_y_8x8[(y >> 3) * self.w8 + x8];
                 let qp = (qp_p + qp_q + 1) >> 1;
-                let beta =
-                    DEBLOCK_BETA_TABLE[(qp + (self.beta_offset_div2 << 1)).clamp(0, 51) as usize];
+                let beta = DEBLOCK_BETA_TABLE
+                    [(qp + (self.beta_offset_div2 << 1)).clamp(0, 51) as usize]
+                    << (self.bit_depth_y - 8);
                 let tc = DEBLOCK_TC_TABLE
-                    [(qp + 2 * (bs - 1) + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize];
+                    [(qp + 2 * (bs - 1) + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize]
+                    << (self.bit_depth_y - 8);
                 if beta == 0 && tc == 0 {
                     continue;
                 }
-                deblock_luma_edge(&mut self.y, self.width, x, y, true, beta, tc, tq_p, tq_q);
+                deblock_luma_edge(
+                    &mut self.y,
+                    self.width,
+                    x,
+                    y,
+                    true,
+                    beta,
+                    tc,
+                    tq_p,
+                    tq_q,
+                    self.bit_depth_y,
+                );
             }
         }
         let cw8 = self.c_width.div_ceil(8);
@@ -2975,14 +3019,36 @@ impl HevcPicture {
                 let qpc_cb = CHROMA_QP_TABLE[(qp_avg + self.cb_qp_offset).clamp(0, 57) as usize];
                 let qpc_cr = CHROMA_QP_TABLE[(qp_avg + self.cr_qp_offset).clamp(0, 57) as usize];
                 let tc_cb = DEBLOCK_TC_TABLE
-                    [(qpc_cb + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize];
+                    [(qpc_cb + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize]
+                    << (self.bit_depth_c - 8);
                 let tc_cr = DEBLOCK_TC_TABLE
-                    [(qpc_cr + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize];
+                    [(qpc_cr + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize]
+                    << (self.bit_depth_c - 8);
                 if tc_cb > 0 {
-                    deblock_chroma_edge(&mut self.u, self.c_width, xc, yc, true, tc_cb, tq_p, tq_q);
+                    deblock_chroma_edge(
+                        &mut self.u,
+                        self.c_width,
+                        xc,
+                        yc,
+                        true,
+                        tc_cb,
+                        tq_p,
+                        tq_q,
+                        self.bit_depth_c,
+                    );
                 }
                 if tc_cr > 0 {
-                    deblock_chroma_edge(&mut self.v, self.c_width, xc, yc, true, tc_cr, tq_p, tq_q);
+                    deblock_chroma_edge(
+                        &mut self.v,
+                        self.c_width,
+                        xc,
+                        yc,
+                        true,
+                        tc_cr,
+                        tq_p,
+                        tq_q,
+                        self.bit_depth_c,
+                    );
                 }
             }
         }
@@ -3017,14 +3083,27 @@ impl HevcPicture {
                 let qp_p = self.qp_y_8x8[(y8 - 1) * self.w8 + (x >> 3)];
                 let qp_q = self.qp_y_8x8[y8 * self.w8 + (x >> 3)];
                 let qp = (qp_p + qp_q + 1) >> 1;
-                let beta =
-                    DEBLOCK_BETA_TABLE[(qp + (self.beta_offset_div2 << 1)).clamp(0, 51) as usize];
+                let beta = DEBLOCK_BETA_TABLE
+                    [(qp + (self.beta_offset_div2 << 1)).clamp(0, 51) as usize]
+                    << (self.bit_depth_y - 8);
                 let tc = DEBLOCK_TC_TABLE
-                    [(qp + 2 * (bs - 1) + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize];
+                    [(qp + 2 * (bs - 1) + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize]
+                    << (self.bit_depth_y - 8);
                 if beta == 0 && tc == 0 {
                     continue;
                 }
-                deblock_luma_edge(&mut self.y, self.width, x, y, false, beta, tc, tq_p, tq_q);
+                deblock_luma_edge(
+                    &mut self.y,
+                    self.width,
+                    x,
+                    y,
+                    false,
+                    beta,
+                    tc,
+                    tq_p,
+                    tq_q,
+                    self.bit_depth_y,
+                );
             }
         }
         for yc8 in 1..ch8 {
@@ -3059,9 +3138,11 @@ impl HevcPicture {
                 let qpc_cb = CHROMA_QP_TABLE[(qp_avg + self.cb_qp_offset).clamp(0, 57) as usize];
                 let qpc_cr = CHROMA_QP_TABLE[(qp_avg + self.cr_qp_offset).clamp(0, 57) as usize];
                 let tc_cb = DEBLOCK_TC_TABLE
-                    [(qpc_cb + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize];
+                    [(qpc_cb + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize]
+                    << (self.bit_depth_c - 8);
                 let tc_cr = DEBLOCK_TC_TABLE
-                    [(qpc_cr + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize];
+                    [(qpc_cr + 2 + (self.tc_offset_div2 << 1)).clamp(0, 53) as usize]
+                    << (self.bit_depth_c - 8);
                 if tc_cb > 0 {
                     deblock_chroma_edge(
                         &mut self.u,
@@ -3072,6 +3153,7 @@ impl HevcPicture {
                         tc_cb,
                         tq_p,
                         tq_q,
+                        self.bit_depth_c,
                     );
                 }
                 if tc_cr > 0 {
@@ -3084,6 +3166,7 @@ impl HevcPicture {
                         tc_cr,
                         tq_p,
                         tq_q,
+                        self.bit_depth_c,
                     );
                 }
             }
@@ -3126,6 +3209,7 @@ impl HevcPicture {
                 self.loop_filter_across_tiles,
                 &self.slice_id_ctu,
                 &self.tile_id_ctu,
+                self.bit_depth_y,
             );
         }
         if self.sao_chroma_flag {
@@ -3145,6 +3229,7 @@ impl HevcPicture {
                 self.loop_filter_across_tiles,
                 &self.slice_id_ctu,
                 &self.tile_id_ctu,
+                self.bit_depth_c,
             );
             apply_sao_plane(
                 &src_v,
@@ -3159,6 +3244,7 @@ impl HevcPicture {
                 self.loop_filter_across_tiles,
                 &self.slice_id_ctu,
                 &self.tile_id_ctu,
+                self.bit_depth_c,
             );
         }
     }
@@ -3170,17 +3256,46 @@ impl HevcPicture {
         let out_ch = out_h / 2;
         let cl = self.conf_left / 2;
         let ct = self.conf_top / 2;
+        if self.bit_depth_y > 8 || self.bit_depth_c > 8 {
+            let mut y16 = Vec::with_capacity(out_w * out_h);
+            let mut u16 = Vec::with_capacity(out_cw * out_ch);
+            let mut v16 = Vec::with_capacity(out_cw * out_ch);
+            for row in 0..out_h {
+                let off = (self.conf_top + row) * self.width + self.conf_left;
+                y16.extend_from_slice(&self.y[off..off + out_w]);
+            }
+            for row in 0..out_ch {
+                let off = (ct + row) * self.c_width + cl;
+                u16.extend_from_slice(&self.u[off..off + out_cw]);
+                v16.extend_from_slice(&self.v[off..off + out_cw]);
+            }
+            return DecodedVideoFrame::from_10bit(
+                out_w as u32,
+                out_h as u32,
+                y16,
+                u16,
+                v16,
+                self.full_range,
+                self.matrix_coefficients,
+            );
+        }
         let mut y = Vec::with_capacity(out_w * out_h);
         let mut u = Vec::with_capacity(out_cw * out_ch);
         let mut v = Vec::with_capacity(out_cw * out_ch);
         for row in 0..out_h {
             let off = (self.conf_top + row) * self.width + self.conf_left;
-            y.extend_from_slice(&self.y[off..off + out_w]);
+            for &s in &self.y[off..off + out_w] {
+                y.push(s as u8);
+            }
         }
         for row in 0..out_ch {
             let off = (ct + row) * self.c_width + cl;
-            u.extend_from_slice(&self.u[off..off + out_cw]);
-            v.extend_from_slice(&self.v[off..off + out_cw]);
+            for &s in &self.u[off..off + out_cw] {
+                u.push(s as u8);
+            }
+            for &s in &self.v[off..off + out_cw] {
+                v.push(s as u8);
+            }
         }
         DecodedVideoFrame {
             width: out_w as u32,
@@ -3190,13 +3305,17 @@ impl HevcPicture {
             v,
             full_range: self.full_range,
             matrix_coefficients: self.matrix_coefficients,
+            bit_depth: 8,
+            y16: None,
+            u16: None,
+            v16: None,
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn deblock_luma_edge(
-    plane: &mut [u8],
+    plane: &mut [u16],
     stride: usize,
     x: usize,
     y: usize,
@@ -3205,16 +3324,18 @@ fn deblock_luma_edge(
     tc: i32,
     tq_p: bool,
     tq_q: bool,
+    bit_depth: u8,
 ) {
-    let get = |p: &[u8], k: usize, idx: i32| -> i32 {
+    let max_val = (1i32 << bit_depth) - 1;
+    let get = |p: &[u16], k: usize, idx: i32| -> i32 {
         if vertical {
             i32::from(p[(y + k) * stride + (x as i32 + idx) as usize])
         } else {
             i32::from(p[(y as i32 + idx) as usize * stride + (x + k)])
         }
     };
-    let set = |p: &mut [u8], k: usize, idx: i32, val: i32| {
-        let clamped = val.clamp(0, 255) as u8;
+    let set = |p: &mut [u16], k: usize, idx: i32, val: i32| {
+        let clamped = val.clamp(0, max_val) as u16;
         if vertical {
             p[(y + k) * stride + (x as i32 + idx) as usize] = clamped;
         } else {
@@ -3349,7 +3470,7 @@ fn deblock_luma_edge(
 
 #[allow(clippy::too_many_arguments)]
 fn deblock_chroma_edge(
-    plane: &mut [u8],
+    plane: &mut [u16],
     stride: usize,
     x: usize,
     y: usize,
@@ -3357,7 +3478,9 @@ fn deblock_chroma_edge(
     tc: i32,
     tq_p: bool,
     tq_q: bool,
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
     for k in 0..4 {
         let (p1, p0, q0, q1) = if vertical {
             (
@@ -3377,17 +3500,17 @@ fn deblock_chroma_edge(
         let delta = ((((q0 - p0) << 2) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
         if vertical {
             if !tq_p {
-                plane[(y + k) * stride + x - 1] = (p0 + delta).clamp(0, 255) as u8;
+                plane[(y + k) * stride + x - 1] = (p0 + delta).clamp(0, max_val) as u16;
             }
             if !tq_q {
-                plane[(y + k) * stride + x] = (q0 - delta).clamp(0, 255) as u8;
+                plane[(y + k) * stride + x] = (q0 - delta).clamp(0, max_val) as u16;
             }
         } else {
             if !tq_p {
-                plane[(y - 1) * stride + x + k] = (p0 + delta).clamp(0, 255) as u8;
+                plane[(y - 1) * stride + x + k] = (p0 + delta).clamp(0, max_val) as u16;
             }
             if !tq_q {
-                plane[y * stride + x + k] = (q0 - delta).clamp(0, 255) as u8;
+                plane[y * stride + x + k] = (q0 - delta).clamp(0, max_val) as u16;
             }
         }
     }
@@ -3395,8 +3518,8 @@ fn deblock_chroma_edge(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_sao_plane(
-    src: &[u8],
-    dst: &mut [u8],
+    src: &[u16],
+    dst: &mut [u16],
     w: usize,
     h: usize,
     ctb_size: usize,
@@ -3407,7 +3530,10 @@ fn apply_sao_plane(
     across_tiles: bool,
     slice_id: &[u32],
     tile_id: &[u32],
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
+    let band_shift = u32::from(bit_depth - 5);
     let ctbs_h = h.div_ceil(ctb_size);
     for ry in 0..ctbs_h {
         let y0 = ry * ctb_size;
@@ -3431,8 +3557,8 @@ fn apply_sao_plane(
                     let row = y * w;
                     for x in x0..x1 {
                         let c = i32::from(src[row + x]);
-                        let off = band_lut[(c as usize) >> 3];
-                        dst[row + x] = (c + off).clamp(0, 255) as u8;
+                        let off = band_lut[((c as usize) >> band_shift) & 31];
+                        dst[row + x] = (c + off).clamp(0, max_val) as u16;
                     }
                 }
             } else {
@@ -3483,7 +3609,7 @@ fn apply_sao_plane(
                         let cat = SAO_EDGE_IDX_TO_CAT[edge_idx];
                         if cat > 0 {
                             let off = i32::from(p.offsets[(cat - 1) as usize]);
-                            dst[row + x] = (c + off).clamp(0, 255) as u8;
+                            dst[row + x] = (c + off).clamp(0, max_val) as u16;
                         }
                     }
                 }
@@ -3522,7 +3648,7 @@ fn idct_1d(n: usize, src: &[i32], dst: &mut [i32], shift: u32) {
 /// Interpolates a luma block into 14-bit signed intermediate samples (ITU-T H.265 Section 8.5.3.3.3.2).
 #[allow(clippy::too_many_arguments)]
 fn mc_luma_plane(
-    ref_y: &[u8],
+    ref_y: &[u16],
     rw: usize,
     rh: usize,
     x0: usize,
@@ -3530,8 +3656,11 @@ fn mc_luma_plane(
     pw: usize,
     ph: usize,
     mv: Mv,
+    bit_depth: u8,
     dst: &mut [i32],
 ) {
+    let shift1 = u32::from(bit_depth - 8);
+    let int_shift = u32::from(14 - bit_depth);
     let x_frac = (mv.x & 3) as usize;
     let y_frac = (mv.y & 3) as usize;
     let x_base = x0 as i32 + (mv.x >> 2);
@@ -3550,7 +3679,7 @@ fn mc_luma_plane(
             let row = cy * rw;
             for dx in 0..pw {
                 let cx = (x_base + dx as i32).clamp(0, rw_max) as usize;
-                dst[dy * pw + dx] = i32::from(ref_y[row + cx]) << 6;
+                dst[dy * pw + dx] = i32::from(ref_y[row + cx]) << int_shift;
             }
         }
     } else if y_frac == 0 {
@@ -3563,7 +3692,7 @@ fn mc_luma_plane(
                 for (t, &c) in f.iter().enumerate() {
                     sum += c * sample(x + t as i32 - 3, y);
                 }
-                dst[dy * pw + dx] = sum;
+                dst[dy * pw + dx] = sum >> shift1;
             }
         }
     } else if x_frac == 0 {
@@ -3576,7 +3705,7 @@ fn mc_luma_plane(
                 for (t, &c) in f.iter().enumerate() {
                     sum += c * sample(x, y + t as i32 - 3);
                 }
-                dst[dy * pw + dx] = sum;
+                dst[dy * pw + dx] = sum >> shift1;
             }
         }
     } else {
@@ -3592,7 +3721,7 @@ fn mc_luma_plane(
                 for (t, &c) in fx.iter().enumerate() {
                     sum += c * sample(x + t as i32 - 3, y);
                 }
-                tmp[dy * pw + dx] = sum;
+                tmp[dy * pw + dx] = sum >> shift1;
             }
         }
         for dy in 0..ph {
@@ -3610,7 +3739,7 @@ fn mc_luma_plane(
 /// Interpolates a chroma block into 14-bit signed intermediate samples (ITU-T H.265 Section 8.5.3.3.3.3).
 #[allow(clippy::too_many_arguments)]
 fn mc_chroma_plane(
-    ref_c: &[u8],
+    ref_c: &[u16],
     rw: usize,
     rh: usize,
     xc0: usize,
@@ -3618,8 +3747,11 @@ fn mc_chroma_plane(
     pw: usize,
     ph: usize,
     mv: Mv,
+    bit_depth: u8,
     dst: &mut [i32],
 ) {
+    let shift1 = u32::from(bit_depth - 8);
+    let int_shift = u32::from(14 - bit_depth);
     let x_frac = (mv.x & 7) as usize;
     let y_frac = (mv.y & 7) as usize;
     let x_base = xc0 as i32 + (mv.x >> 3);
@@ -3638,7 +3770,7 @@ fn mc_chroma_plane(
             let row = cy * rw;
             for dx in 0..pw {
                 let cx = (x_base + dx as i32).clamp(0, rw_max) as usize;
-                dst[dy * pw + dx] = i32::from(ref_c[row + cx]) << 6;
+                dst[dy * pw + dx] = i32::from(ref_c[row + cx]) << int_shift;
             }
         }
     } else if y_frac == 0 {
@@ -3651,7 +3783,7 @@ fn mc_chroma_plane(
                 for (t, &c) in f.iter().enumerate() {
                     sum += c * sample(x + t as i32 - 1, y);
                 }
-                dst[dy * pw + dx] = sum;
+                dst[dy * pw + dx] = sum >> shift1;
             }
         }
     } else if x_frac == 0 {
@@ -3664,7 +3796,7 @@ fn mc_chroma_plane(
                 for (t, &c) in f.iter().enumerate() {
                     sum += c * sample(x, y + t as i32 - 1);
                 }
-                dst[dy * pw + dx] = sum;
+                dst[dy * pw + dx] = sum >> shift1;
             }
         }
     } else {
@@ -3680,7 +3812,7 @@ fn mc_chroma_plane(
                 for (t, &c) in fx.iter().enumerate() {
                     sum += c * sample(x + t as i32 - 1, y);
                 }
-                tmp[dy * pw + dx] = sum;
+                tmp[dy * pw + dx] = sum >> shift1;
             }
         }
         for dy in 0..ph {
@@ -3695,10 +3827,10 @@ fn mc_chroma_plane(
     }
 }
 
-/// Applies default or explicit weighted prediction (ITU-T H.265 Section 8.5.3.3.4, 8-bit).
+/// Applies default or explicit weighted prediction (ITU-T H.265 Section 8.5.3.3.4, 8/10-bit).
 #[allow(clippy::too_many_arguments)]
 fn combine_mc_samples(
-    dst: &mut [u8],
+    dst: &mut [u16],
     stride: usize,
     x0: usize,
     y0: usize,
@@ -3711,7 +3843,13 @@ fn combine_mc_samples(
     o0: i32,
     w1: i32,
     o1: i32,
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
+    let shift1 = i32::from(14 - bit_depth);
+    let off1 = 1i32 << (shift1 - 1);
+    let shift2 = shift1 + 1;
+    let off2 = 1i32 << (shift2 - 1);
     let max_h = dst.len() / stride;
     match (pred0, pred1, weight_denom) {
         (Some(p0), Some(p1), None) => {
@@ -3725,14 +3863,14 @@ fn combine_mc_samples(
                     if px >= stride {
                         break;
                     }
-                    let v = (p0[dy * pw + dx] + p1[dy * pw + dx] + 64) >> 7;
-                    dst[py * stride + px] = v.clamp(0, 255) as u8;
+                    let v = (p0[dy * pw + dx] + p1[dy * pw + dx] + off2) >> shift2;
+                    dst[py * stride + px] = v.clamp(0, max_val) as u16;
                 }
             }
         }
         (Some(p0), Some(p1), Some(wd)) => {
-            let log2_wd = wd + 7;
-            let off = (o0 + o1 + 1) << (wd + 6);
+            let log2_wd = wd + shift2;
+            let off = (o0 + o1 + 1) << (wd + shift1);
             for dy in 0..ph {
                 let py = y0 + dy;
                 if py >= max_h {
@@ -3744,7 +3882,7 @@ fn combine_mc_samples(
                         break;
                     }
                     let v = (p0[dy * pw + dx] * w0 + p1[dy * pw + dx] * w1 + off) >> log2_wd;
-                    dst[py * stride + px] = v.clamp(0, 255) as u8;
+                    dst[py * stride + px] = v.clamp(0, max_val) as u16;
                 }
             }
         }
@@ -3759,13 +3897,13 @@ fn combine_mc_samples(
                     if px >= stride {
                         break;
                     }
-                    let v = (p0[dy * pw + dx] + 32) >> 6;
-                    dst[py * stride + px] = v.clamp(0, 255) as u8;
+                    let v = (p0[dy * pw + dx] + off1) >> shift1;
+                    dst[py * stride + px] = v.clamp(0, max_val) as u16;
                 }
             }
         }
         (Some(p0), None, Some(wd)) => {
-            let log2_wd = wd + 6;
+            let log2_wd = wd + shift1;
             let off = 1i32 << (log2_wd - 1);
             for dy in 0..ph {
                 let py = y0 + dy;
@@ -3778,7 +3916,7 @@ fn combine_mc_samples(
                         break;
                     }
                     let v = ((p0[dy * pw + dx] * w0 + off) >> log2_wd) + o0;
-                    dst[py * stride + px] = v.clamp(0, 255) as u8;
+                    dst[py * stride + px] = v.clamp(0, max_val) as u16;
                 }
             }
         }
@@ -3793,13 +3931,13 @@ fn combine_mc_samples(
                     if px >= stride {
                         break;
                     }
-                    let v = (p1[dy * pw + dx] + 32) >> 6;
-                    dst[py * stride + px] = v.clamp(0, 255) as u8;
+                    let v = (p1[dy * pw + dx] + off1) >> shift1;
+                    dst[py * stride + px] = v.clamp(0, max_val) as u16;
                 }
             }
         }
         (None, Some(p1), Some(wd)) => {
-            let log2_wd = wd + 6;
+            let log2_wd = wd + shift1;
             let off = 1i32 << (log2_wd - 1);
             for dy in 0..ph {
                 let py = y0 + dy;
@@ -3812,7 +3950,7 @@ fn combine_mc_samples(
                         break;
                     }
                     let v = ((p1[dy * pw + dx] * w1 + off) >> log2_wd) + o1;
-                    dst[py * stride + px] = v.clamp(0, 255) as u8;
+                    dst[py * stride + px] = v.clamp(0, max_val) as u16;
                 }
             }
         }
@@ -3824,7 +3962,7 @@ fn combine_mc_samples(
 /// adding the result onto `plane[y0..y0+n, x0..x0+n]`.
 #[allow(clippy::too_many_arguments)]
 fn dequant_itransform_add(
-    plane: &mut [u8],
+    plane: &mut [u16],
     pw: usize,
     ph: usize,
     x0: usize,
@@ -3838,7 +3976,9 @@ fn dequant_itransform_add(
     scaling: &ScalingLists,
     transform_skip: bool,
     tq_bypass: bool,
+    bit_depth: u8,
 ) {
+    let max_val = (1i32 << bit_depth) - 1;
     if tq_bypass {
         for y in 0..n {
             let py = y0 + y;
@@ -3851,16 +3991,16 @@ fn dequant_itransform_add(
                     break;
                 }
                 let p = i32::from(plane[py * pw + px]);
-                plane[py * pw + px] = (p + coeffs[y * n + x]).clamp(0, 255) as u8;
+                plane[py * pw + px] = (p + coeffs[y * n + x]).clamp(0, max_val) as u16;
             }
         }
         return;
     }
 
-    // Dequantize (ITU-T H.265 Section 8.6.3, 8-bit).
+    // Dequantize (ITU-T H.265 Section 8.6.3, 8/10-bit).
     let size_id = usize::from(log2_n - 2);
     let matrix_id = c_idx + if is_inter { 3 } else { 0 }; // 0..2 Intra, 3..5 Inter.
-    let bd_shift = u32::from(log2_n + 3); // 8 + log2_n - 5
+    let bd_shift = u32::from(bit_depth) + u32::from(log2_n) - 5;
     let bd_offset = 1i32 << (bd_shift - 1);
     let q_div = qp.div_euclid(6);
     let q_rem = qp.rem_euclid(6) as usize;
@@ -3885,7 +4025,10 @@ fn dequant_itransform_add(
     }
 
     if transform_skip {
-        // 8-bit 4x4 transform_skip (Section 8.6.4.1 Eq. 8-302): ((d << 7) + 2048) >> 12 == (d + 16) >> 5.
+        // 4x4 transform_skip (Section 8.6.4.1 Eq. 8-302):
+        // shift = 13 - bit_depth (5 for 8-bit, 3 for 10-bit).
+        let ts_shift = u32::from(13 - bit_depth);
+        let ts_add = 1i32 << (ts_shift - 1);
         for y in 0..n {
             let py = y0 + y;
             if py >= ph {
@@ -3896,16 +4039,17 @@ fn dequant_itransform_add(
                 if px >= pw {
                     break;
                 }
-                let r = (d[y * n + x] + 16) >> 5;
+                let r = (d[y * n + x] + ts_add) >> ts_shift;
                 let p = i32::from(plane[py * pw + px]);
-                plane[py * pw + px] = (p + r).clamp(0, 255) as u8;
+                plane[py * pw + px] = (p + r).clamp(0, max_val) as u16;
             }
         }
         return;
     }
 
-    // 2D Inverse Transform (Section 8.6.4.2): stage 1 shift 7, clip to i16; stage 2 shift 12.
+    // 2D Inverse Transform (Section 8.6.4.2): stage 1 shift 7, clip to i16; stage 2 shift (20 - bit_depth).
     // 4x4 DST-VII is used ONLY for Intra luma; Inter 4x4 always uses DCT-II.
+    let shift2 = u32::from(20 - bit_depth);
     let use_dst4 = n == 4 && c_idx == 0 && !is_inter;
     let mut g = vec![0i32; n * n];
     if use_dst4 {
@@ -3930,14 +4074,14 @@ fn dequant_itransform_add(
             for x in 0..4 {
                 row_in[x] = g[y * 4 + x];
             }
-            idst4_1d(&row_in, &mut row_out, 12);
+            idst4_1d(&row_in, &mut row_out, shift2);
             for (x, &ro) in row_out.iter().enumerate() {
                 let px = x0 + x;
                 if px >= pw {
                     break;
                 }
                 let p = i32::from(plane[py * pw + px]);
-                plane[py * pw + px] = (p + ro).clamp(0, 255) as u8;
+                plane[py * pw + px] = (p + ro).clamp(0, max_val) as u16;
             }
         }
     } else {
@@ -3970,14 +4114,14 @@ fn dequant_itransform_add(
             if row.iter().all(|&v| v == 0) {
                 continue;
             }
-            idct_1d(n, row, &mut row_out, 12);
+            idct_1d(n, row, &mut row_out, shift2);
             for (x, &ro) in row_out.iter().enumerate().take(n) {
                 let px = x0 + x;
                 if px >= pw {
                     break;
                 }
                 let p = i32::from(plane[py * pw + px]);
-                plane[py * pw + px] = (p + ro).clamp(0, 255) as u8;
+                plane[py * pw + px] = (p + ro).clamp(0, max_val) as u16;
             }
         }
     }
@@ -4576,9 +4720,14 @@ impl HevcDecoder {
                 ..SaoParams::default()
             };
             if type_idx != 0 {
+                let bd = if c_idx == 0 {
+                    pic.bit_depth_y
+                } else {
+                    pic.bit_depth_c
+                };
                 let mut offsets = [0i32; 4];
                 for off in &mut offsets {
-                    *off = cabac.decode_sao_offset_abs();
+                    *off = cabac.decode_sao_offset_abs(bd);
                 }
                 if type_idx == 1 {
                     for off in &mut offsets {
@@ -4597,7 +4746,7 @@ impl HevcDecoder {
                     offsets[3] = -offsets[3];
                 }
                 for (dst, &off) in sp.offsets.iter_mut().zip(&offsets) {
-                    *dst = off as i8;
+                    *dst = off as i16;
                 }
             }
             pic.sao[ctu_idx][c_idx] = sp;
@@ -5336,6 +5485,7 @@ impl HevcDecoder {
                 pw,
                 ph,
                 mi.mv_l0,
+                pic.bit_depth_y,
                 &mut p0_y,
             );
         }
@@ -5349,6 +5499,7 @@ impl HevcDecoder {
                 pw,
                 ph,
                 mi.mv_l1,
+                pic.bit_depth_y,
                 &mut p1_y,
             );
         }
@@ -5366,6 +5517,7 @@ impl HevcDecoder {
             lo0,
             lw1,
             lo1,
+            pic.bit_depth_y,
         );
 
         // Chroma (4:2:0).
@@ -5397,6 +5549,7 @@ impl HevcDecoder {
                 cpw,
                 cph,
                 mi.mv_l0,
+                pic.bit_depth_c,
                 &mut p0_c,
             );
         }
@@ -5410,6 +5563,7 @@ impl HevcDecoder {
                 cpw,
                 cph,
                 mi.mv_l1,
+                pic.bit_depth_c,
                 &mut p1_c,
             );
         }
@@ -5427,6 +5581,7 @@ impl HevcDecoder {
             co0[0],
             cw1[0],
             co1[0],
+            pic.bit_depth_c,
         );
         // Cr.
         if let Some(e0) = r0 {
@@ -5439,6 +5594,7 @@ impl HevcDecoder {
                 cpw,
                 cph,
                 mi.mv_l0,
+                pic.bit_depth_c,
                 &mut p0_c,
             );
         }
@@ -5452,6 +5608,7 @@ impl HevcDecoder {
                 cpw,
                 cph,
                 mi.mv_l1,
+                pic.bit_depth_c,
                 &mut p1_c,
             );
         }
@@ -5469,6 +5626,7 @@ impl HevcDecoder {
             co0[1],
             cw1[1],
             co1[1],
+            pic.bit_depth_c,
         );
     }
 
@@ -5505,8 +5663,10 @@ impl HevcDecoder {
             pic.qg_qp_pred = pic.qpy_pred(x_qg, y_qg);
         }
         let qp_pred = pic.qg_qp_pred;
+        let qp_bd_off_y = 6 * i32::from(sps.bit_depth_luma - 8);
+        let qp_mod = 52 + qp_bd_off_y;
         let mut cu_qp = if pps.cu_qp_delta_enabled {
-            (qp_pred + pic.cu_qp_delta_val + 52) % 52
+            (qp_pred + pic.cu_qp_delta_val + 52 + 2 * qp_bd_off_y).rem_euclid(qp_mod) - qp_bd_off_y
         } else {
             sh.slice_qp_y
         };
@@ -5901,10 +6061,12 @@ impl HevcDecoder {
                 && pps.cu_qp_delta_enabled
                 && !pic.is_cu_qp_delta_coded
             {
+                let qp_bd_off_y = 6 * i32::from(pic.bit_depth_y - 8);
+                let qp_mod = 52 + qp_bd_off_y;
                 let delta = cabac.decode_cu_qp_delta();
                 pic.cu_qp_delta_val = delta;
                 pic.is_cu_qp_delta_coded = true;
-                *cu_qp = (qp_pred + delta + 52) % 52;
+                *cu_qp = (qp_pred + delta + 52 + 2 * qp_bd_off_y).rem_euclid(qp_mod) - qp_bd_off_y;
                 pic.qpy_prev = *cu_qp;
             }
 
@@ -5933,6 +6095,7 @@ impl HevcDecoder {
                     luma_mode,
                     tq_bypass,
                 );
+                let qp_bd_off_y = 6 * i32::from(pic.bit_depth_y - 8);
                 dequant_itransform_add(
                     &mut pic.y,
                     pic.width,
@@ -5944,10 +6107,11 @@ impl HevcDecoder {
                     0,
                     is_inter,
                     &coeffs,
-                    *cu_qp,
+                    *cu_qp + qp_bd_off_y,
                     scaling,
                     tskip,
                     tq_bypass,
+                    pic.bit_depth_y,
                 );
                 pic.set_cbf_luma_rect(x0, y0, tu_size, true);
             }
@@ -5964,8 +6128,19 @@ impl HevcDecoder {
                     (x0 >> 1, y0 >> 1, log2_trafo_size - 1)
                 };
                 let c_size = 1usize << c_log2;
-                let qpc_cb = CHROMA_QP_TABLE[(*cu_qp + pic.cb_qp_offset).clamp(0, 57) as usize];
-                let qpc_cr = CHROMA_QP_TABLE[(*cu_qp + pic.cr_qp_offset).clamp(0, 57) as usize];
+                let qp_bd_off_c = 6 * i32::from(pic.bit_depth_c - 8);
+                let qpi_cb = (*cu_qp + pic.cb_qp_offset).clamp(-qp_bd_off_c, 57);
+                let qpi_cr = (*cu_qp + pic.cr_qp_offset).clamp(-qp_bd_off_c, 57);
+                let qpc_cb = if qpi_cb < 30 {
+                    qpi_cb
+                } else {
+                    CHROMA_QP_TABLE[qpi_cb as usize]
+                } + qp_bd_off_c;
+                let qpc_cr = if qpi_cr < 30 {
+                    qpi_cr
+                } else {
+                    CHROMA_QP_TABLE[qpi_cr as usize]
+                } + qp_bd_off_c;
 
                 if !is_inter {
                     pic.predict_intra_block(1, cx, cy, c_size, chroma_mode, false);
@@ -5995,6 +6170,7 @@ impl HevcDecoder {
                         scaling,
                         tskip,
                         tq_bypass,
+                        pic.bit_depth_c,
                     );
                 }
 
@@ -6026,6 +6202,7 @@ impl HevcDecoder {
                         scaling,
                         tskip,
                         tq_bypass,
+                        pic.bit_depth_c,
                     );
                 }
                 pic.set_tu_edges_c(cx, cy, c_size);
@@ -7655,6 +7832,303 @@ pub(crate) mod tests {
         for (i, (f, &exp_hash)) in frames.iter().zip(MP4_PB_160X128_HASHES.iter()).enumerate() {
             assert_eq!((f.width, f.height), (160, 128), "mp4 frame {i} dims");
             assert_eq!(test_fnv1a64(&f.to_i420()), exp_hash, "mp4 frame {i} hash");
+        }
+    }
+
+    /// Embedded 64x64 HEVC Main10 (`yuv420p10le`, `hvc1`) I+P+B MP4 clip (6 frames, `libx265`).
+    pub(crate) const HEVC10_IPB_MP4_HEX: &str = concat!(
+        "0000001c6674797069736f6d0000020069736f6d69736f326d7034310000000866726565000012606d646174000009154e01",
+        "05ffffffffffffffffff102ca2de09b51747dbbb55a4fe7fc2fc4e7832363520286275696c642032313529202d20342e312b",
+        "3231312d3965353531613939343a5b57696e646f77735d5b4743432031352e322e305d5b3634206269745d20313062697420",
+        "2d20482e3236352f4845564320636f646563202d20436f7079726967687420323031332d3230313820286329204d756c7469",
+        "636f7265776172652c20496e63202d20687474703a2f2f783236352e6f7267202d206f7074696f6e733a2063707569643d31",
+        "313131303339206672616d652d746872656164733d31206e756d612d706f6f6c733d3234206e6f2d777070206e6f2d706d6f",
+        "6465206e6f2d706d65206e6f2d70736e72206e6f2d7373696d206c6f672d6c6576656c3d302062697464657074683d313020",
+        "696e7075742d6373703d31206670733d33302f3120696e7075742d7265733d363478363420696e7465726c6163653d302074",
+        "6f74616c2d6672616d65733d30206c6576656c2d6964633d3020686967682d746965723d31207568642d62643d3020726566",
+        "3d32206e6f2d616c6c6f772d6e6f6e2d636f6e666f726d616e6365207265706561742d6865616465727320616e6e65786220",
+        "6e6f2d617564206e6f2d656f62206e6f2d656f73206e6f2d68726420696e666f20686173683d302074656d706f72616c2d6c",
+        "61796572733d30206f70656e2d676f70206d696e2d6b6579696e743d33206b6579696e743d333020676f702d6c6f6f6b6168",
+        "6561643d3020626672616d65733d3220622d61646170743d3020622d707972616d696420626672616d652d626961733d3020",
+        "72632d6c6f6f6b61686561643d3130206c6f6f6b61686561642d736c696365733d30207363656e656375743d3430206e6f2d",
+        "686973742d7363656e65637574207261646c3d30206e6f2d73706c696365206e6f2d696e7472612d72656672657368206374",
+        "753d3634206d696e2d63752d73697a653d38206e6f2d72656374206e6f2d616d70206d61782d74752d73697a653d33322074",
+        "752d696e7465722d64657074683d312074752d696e7472612d64657074683d31206c696d69742d74753d302072646f712d6c",
+        "6576656c3d302064796e616d69632d72643d302e3030206e6f2d7373696d2d7264207369676e68696465206e6f2d74736b69",
+        "70206e722d696e7472613d30206e722d696e7465723d30206e6f2d636f6e73747261696e65642d696e747261207374726f6e",
+        "672d696e7472612d736d6f6f7468696e67206d61782d6d657267653d33206c696d69742d726566733d31206e6f2d6c696d69",
+        "742d6d6f646573206d653d31207375626d653d32206d6572616e67653d35372074656d706f72616c2d6d7670206e6f2d6672",
+        "616d652d647570206e6f2d686d65206e6f2d77656967687470206e6f2d77656967687462206e6f2d616e616c797a652d7372",
+        "632d70696373206465626c6f636b3d303a302073616f206e6f2d73616f2d6e6f6e2d6465626c6f636b2072643d332073656c",
+        "6563746976652d73616f3d34206561726c792d736b69702072736b6970206e6f2d666173742d696e747261206e6f2d74736b",
+        "69702d66617374206e6f2d63752d6c6f73736c65737320622d696e747261206e6f2d73706c697472642d736b697020726470",
+        "656e616c74793d30207073792d72643d322e3030207073792d72646f713d302e3030206e6f2d72642d726566696e65206e6f",
+        "2d6c6f73736c65737320636271706f6666733d3020637271706f6666733d302072633d637266206372663d32322e30207163",
+        "6f6d703d302e3630207170737465703d342073746174732d77726974653d302073746174732d726561643d30206970726174",
+        "696f3d312e3430207062726174696f3d312e33302061712d6d6f64653d312061712d737472656e6774683d302e3030206375",
+        "74726565207a6f6e652d636f756e743d30206e6f2d7374726963742d6362722071672d73697a653d3332206e6f2d72632d67",
+        "7261696e2071706d61783d36392071706d696e3d30206e6f2d636f6e73742d766276207361723d31206f7665727363616e3d",
+        "3020766964656f666f726d61743d352072616e67653d3020636f6c6f727072696d3d32207472616e736665723d3220636f6c",
+        "6f726d61747269783d32206368726f6d616c6f633d3020646973706c61792d77696e646f773d3020636c6c3d302c30206d69",
+        "6e2d6c756d613d30206d61782d6c756d613d31303233206c6f67322d6d61782d706f632d6c73623d38207675692d74696d69",
+        "6e672d696e666f207675692d6872642d696e666f20736c696365733d31206e6f2d6f70742d71702d707073206e6f2d6f7074",
+        "2d7265662d6c6973742d6c656e6774682d707073206e6f2d6d756c74692d706173732d6f70742d727073207363656e656375",
+        "742d626961733d302e3035206e6f2d6f70742d63752d64656c74612d7170206e6f2d61712d6d6f74696f6e206e6f2d686472",
+        "3130206e6f2d68647231302d6f7074206e6f2d6468647231302d6f7074206e6f2d6964722d7265636f766572792d73656920",
+        "616e616c797369732d72657573652d6c6576656c3d3020616e616c797369732d736176652d72657573652d6c6576656c3d30",
+        "20616e616c797369732d6c6f61642d72657573652d6c6576656c3d30207363616c652d666163746f723d3020726566696e65",
+        "2d696e7472613d3020726566696e652d696e7465723d3020726566696e652d6d763d3120726566696e652d6374752d646973",
+        "746f7274696f6e3d30206e6f2d6c696d69742d73616f206374752d696e666f3d30206e6f2d6c6f77706173732d6463742072",
+        "6566696e652d616e616c797369732d747970653d3020636f70792d7069633d31206d61782d617573697a652d666163746f72",
+        "3d312e30206e6f2d64796e616d69632d726566696e65206e6f2d73696e676c652d736569206e6f2d686576632d6171206e6f",
+        "2d737674206e6f2d6669656c642071702d61646170746174696f6e2d72616e67653d312e3030207363656e656375742d6177",
+        "6172652d71703d30636f6e666f726d616e63652d77696e646f772d6f6666736574732072696768743d3020626f74746f6d3d",
+        "30206465636f6465722d6d61782d726174653d30206e6f2d7662762d6c6976652d6d756c74692d70617373206e6f2d6d6373",
+        "7466206e6f2d73627263206e6f2d6672616d652d726380000004fd2801af26b5a8ddc2d464e4774793e2c83ef1021c4b1ed8",
+        "9008e76507f9a344cffef1afd2021c7056d0c1bd2909d95fda39045428301a67443c0c24dcacc436b14f57e362e864d28cf3",
+        "9e1ac856d4e65a608ca64caab629bfffbeeff69254e7575ba0a3c92e1d3d827a116eca077725b1db295ebc54e7ed62274716",
+        "6fabb9c1eb2d5a9f8849b3a944bc1bf3af02b1af9f6f8b418db901c1c60c18c1ec0490dd4de625b9717f3700e240d31dfe2b",
+        "70ccadcb26556a3f59ad061b499de7dd68f0cb2395271b48d779a93b697c876e1adee78fe0854d6e143048a2b1bcc13054b8",
+        "987626015942475eb5d0a36bd3456bba265f67b5b8e6e416b5ed406566d2d3626540d9fcbf9de49e2e8c1545400e26952a4b",
+        "7031e541695191553ae343caf534835f20eedd61d75e045eee0f36ab6f14bd7551f84294006d4b51f30406137dbe62d20046",
+        "369f6e100ecf2d3a6a458e32f3f30577b086fe615e516aeaaff034b852bc1ad649f4f71a6314d98f77702982db654eaad49c",
+        "71a0faf1d3a2f99d79d2a165aa79931bdc5f75122fb48142fe26aacb105f1413cbe82107d961c851dc3d3ca9c260a1767d81",
+        "6a03b268a9795c87353e939e30fd6568226e6399df15601eba3331d832956cb73fbafc3104ce79b13e210f0a0d444e9d0301",
+        "e7a305472111f2b91bd73d08805c04aa72e28955b3838682f2c8d1863b1370b9b0bc04959f4614514c6f967d4e2a46880f13",
+        "9c508b8b4475f173513bef84ade33a063b4cd94b55968c29ad2b5301b7d6a73fd3d992fb2b49b158f003d00a067e0bf769ab",
+        "7e3fd74b687eb6caba220e0b5847f1ca4d105a453286befd82a527944e0091ff94d8888ca2a1b3c2217da482e24f06ba3a4c",
+        "0bb28f72c281535c8ceac3df2f33dc9666b93ba1ff22f1caa20f47472d46079d950d6325fa1768339fd3db9e44ccfb5a24bf",
+        "b5af541c782c0440772ca1bf2cc4177e4020967a12d5f38fa1c07964dbbb1993ad82aa37ecbaa237206653cfb48bbc466eb5",
+        "302e52f1f1df81e108cdb2805817620a6259ba311df4fd3713d4525b9c0889e2912d9c246e2e222f0f7029138e1ec028b9f5",
+        "26b47116a05f88f4c3ff910602107b183492c83a76a8c9dd7c3ca8630bf7401319027f0dc898532cb834efad13048ca05fe1",
+        "44cefa96799fffbe38d5fe48dac11def45730b559c6ab427f697e40abcd028bf9c4ca98f98cd0cc96d7b897255959db38112",
+        "95c62ce15eda3063e7cb63358de743df85a97a717ef46e95d7795b6690ed8c58d2069ca1acdee78557e8b740b4d66b81c04f",
+        "d6015891d3a7b1e2f638aa61bea3d14015fc47f0af0860f055344eb37f53b919c464b395930a967bd18e27bcdbbaf464ab60",
+        "8fa379bb959f7a9caed85d8b9ace2b374bb1bad485d9ca9bb470f3281892f7eb6ce1b26f28abce6c2211647ea5f3fb89cf70",
+        "debf0e919e94b09d3cf578bf9215ac3a30c13e26844950491d92d1dc6c3dc09c42fd3bb4097a69fb13091dffc96036001315",
+        "8f743280e53565ef136871a90c947ca95952afe1f0bf72371b7eb08f81521441d9f458ac83d7aa8a94cfff17af9aaf517704",
+        "f33945913c5f8c0b919485dfd536f05f1ce4810a32249e893254a862426815150926c3cb7cd31b43e2c637acec0dea18db57",
+        "ea5951befe00d7119e3efa67e0664ac2abcf80bcca541f790e7960c7be733afdb22219ee56b49e681c40936533aafc58ea20",
+        "bdae48be06862f30646c707f181e39a466798b1d50319f8873854d30b43825d0ebffa3e592fcb7e534f2041885218502b844",
+        "06a49f800000014a0201d0195f991059f626b0cb8e3efd467f09829098db9357ef5b7d33d22418d74555817769520f9c899f",
+        "f69f7277473feb940166e46ef637f48335ae853831fa34fad096587137dde25458dfb62b5165cc4c479d11da619c3a12a83e",
+        "19fea7d5ca045d2a64779acaa89583a45e07d02d6c23e6aef41f695c7006520a8844b9fa79d32eb69fa8892e42c44b857515",
+        "c7cc07c86609041391935070b7b258a47a15f307461ce4c16ffda7f51bb6f65ff0fd6d4f11ec8c4b1468bdd8b504478247e8",
+        "a2a5d5b71096fe03a1da34ee7d77af422e7c25bc7aeda245a970484e7a4b67f596e563ee162a4bb31b9f58eb10b95d3891f0",
+        "95c4630165691beaa3d3a708a5ffefb6b123505cc50ad9efa60930b07a8706037c56e15f2243d4761c6097890decbeddbf77",
+        "3fcf8c11fce6a57b855635e35c4efdbae8602413330a9172a73f21c1c2da52e4bdefed07942a000000940201e04497e199fe",
+        "e0404f86cb27cc7a28cb63b0e355fafea4f73cdb26a10b7dfdf42d5c571262252341593e37fe31ee240f2325504bcd159ae6",
+        "c1de97fafa5a3e99e5ca9bafe921bde8e854e8fbdbfe145b3401c1ee946ce9d8c7fa5d2ec2b50836ee3f8badd410d22680e4",
+        "d2f0047b74afab76a75976fff3a0869c33fb236dd8ff406491bfc6dfcf1f89e1f9ea2700466bee9c000000860001e024fffa",
+        "2c46e4b3186ba001e8075caad708387fa049b1d0ba661e8edb16289f589eeb45d98ea6e1b57e15217b9685c52e7752353afe",
+        "b94c33653776cbe6418f97623819fc817695b917e5d2dc7aac9a7eecc89ed5dc9178d38a369b4f107048b3824efb2c2177c6",
+        "11a185660ce65c9bd77bd679ec3a4ec9685cf240fb7c9c4627545460000001240201d02895d7d591af02331f1bcf317a0796",
+        "eb8fed34f12467432b43c9c3cfff7c218ad6fadb456dd8991242b8a02b2297252371314b0295f5813f5086219d3aa4e67c33",
+        "030a4811c99505eb5af94248cc7f9c9c2a26afbeb20d1bfcc395f37a5512177f2f7a19fedee4a5e672a295fac3d3ae7203ff",
+        "d4b9e2bd59a09de19447f0df70ddc95e28b077ccafbcf2c9b9df1ac1a12c17ef27b8ed47a92e4d0053ff99fb179ad9831035",
+        "1fc1587965c2ee0d2299a0cf61a3b94c7d67a2895365b3829981cf3a9b9c61954703c49fe5c2f00c659b2e625cfb9f9f3434",
+        "578703fd6dc286479b6fe0ee2f6c5df617ca0a415190ecef6fbc1b02c2a672d352e9d1567be77bf81508b4411a2e2074ce06",
+        "fa1c6ce87cb91e29d6c24a39b7f63bf238eb20739bfb0280000000a20001e0822f5fd46230fac7f80c34ffe8ed30db61500a",
+        "3de87de28b2680fc08e25bf1adb71cc1f2794d5645eaba9052cb6fd75d6da606f2b8eae15e1520402b8adfff974e7f54f824",
+        "ce13a31b3baa2c985c2f64c7f685241345e914d778638313c5294129c54bb101950c8f387d4a3a29b8887e6908510a416e6d",
+        "53ea556fb8896882a99d19f3d12bec6d69ac3e9a5621d697e9e58968439a8817a4c82e92adfda57e000003a36d6f6f760000",
+        "006c6d766864000000000000000000000000000003e800000078000100000100000000000000000000000001000000000000",
+        "0000000000000000000100000000000000000000000000004000000000000000000000000000000000000000000000000000",
+        "000000000002000002ce7472616b0000005c746b686400000003000000000000000000000001000000000000007800000000",
+        "0000000000000000000000000001000000000000000000000000000000010000000000000000000000000000400000000040",
+        "00000040000000000024656474730000001c656c73740000000000000001000000780001770000010000000002466d646961",
+        "000000206d64686400000000000000000000000000124f800003a97e55c400000000002d68646c7200000000000000007669",
+        "6465000000000000000000000000566964656f48616e646c657200000001f16d696e6600000014766d686400000001000000",
+        "00000000000000002464696e660000001c6472656600000000000000010000000c75726c2000000001000001b17374626c00",
+        "000101737473640000000000000001000000f168766331000000000000000100000000000000000000000000000000004000",
+        "40004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ff",
+        "ff00000077687663430102200000009000000000001ef000fcfdfafa00000f03a00001001840010c01ffff02200000030090",
+        "000003000003001e959009a10001002a42010102200000030090000003000003001ea0208104d96564924caf016808000003",
+        "000800000300f040a2000100074401c172b02240000000107061737000000001000000010000001462747274000000000002",
+        "ddc10002ddc1000000387374747300000000000000050000000100009c400000000100009c3f0000000100009c4000000001",
+        "00009c3f0000000200009c4000000014737473730000000000000001000000010000001c7374736300000000000000010000",
+        "000100000006000000010000002c7374737a00000000000000000000000600000e1a0000014e000000980000008a00000128",
+        "000000a6000000147374636f00000000000000010000002c0000006175647461000000596d65746100000000000000216864",
+        "6c7200000000000000006d6469726170706c0000000000000000000000002c696c737400000024a9746f6f0000001c646174",
+        "6100000001000000004c61766636322e332e313030",
+    );
+
+    /// Exact FNV-1a 64-bit hashes for each YUV420P10LE frame of `HEVC10_IPB_MP4_HEX`.
+    pub(crate) const HEVC10_IPB_MP4_HASHES: &[u64] = &[
+        0x8c5d40b1b89ccb35,
+        0xf8b8061f418e33a0,
+        0xea658ac1b6bbed09,
+        0xfa3df8d5e32ce0d2,
+        0x6a4d8797ebd9519d,
+        0xa3420a765ce5b767,
+    ];
+
+    /// Embedded 64x64 HEVC Main10 Annex B weighted-P fade clip (4 frames, `libx265`).
+    const HEVC10_WP_H265_HEX: &str = concat!(
+        "0000000140010c01ffff02200000030090000003000003001e9280900000000142010102200000030090000003000003001e",
+        "a0208104d964a924caf0168080000003008000000f04000000014401c171a1120000014e0105ffffffffffffffffd32ca2de",
+        "09b51747dbbb55a4fe7fc2fc4e7832363520286275696c642032313529202d20342e312b3231312d3965353531613939343a",
+        "5b57696e646f77735d5b4743432031352e322e305d5b3634206269745d203130626974202d20482e3236352f484556432063",
+        "6f646563202d20436f7079726967687420323031332d3230313820286329204d756c7469636f7265776172652c20496e6320",
+        "2d20687474703a2f2f783236352e6f7267202d206f7074696f6e733a2063707569643d31313131303339206672616d652d74",
+        "6872656164733d31206e756d612d706f6f6c733d3234206e6f2d777070206e6f2d706d6f6465206e6f2d706d65206e6f2d70",
+        "736e72206e6f2d7373696d206c6f672d6c6576656c3d302062697464657074683d313020696e7075742d6373703d31206670",
+        "733d33302f3120696e7075742d7265733d363478363420696e7465726c6163653d3020746f74616c2d6672616d65733d3020",
+        "6c6576656c2d6964633d3020686967682d746965723d31207568642d62643d30207265663d33206e6f2d616c6c6f772d6e6f",
+        "6e2d636f6e666f726d616e6365207265706561742d6865616465727320616e6e657862206e6f2d617564206e6f2d656f6220",
+        "6e6f2d656f73206e6f2d68726420696e666f20686173683d302074656d706f72616c2d6c61796572733d30206f70656e2d67",
+        "6f70206d696e2d6b6579696e743d33206b6579696e743d333020676f702d6c6f6f6b61686561643d3020626672616d65733d",
+        "3020622d61646170743d32206e6f2d622d707972616d696420626672616d652d626961733d302072632d6c6f6f6b61686561",
+        "643d3230206c6f6f6b61686561642d736c696365733d30207363656e656375743d3430206e6f2d686973742d7363656e6563",
+        "7574207261646c3d30206e6f2d73706c696365206e6f2d696e7472612d72656672657368206374753d3634206d696e2d6375",
+        "2d73697a653d38206e6f2d72656374206e6f2d616d70206d61782d74752d73697a653d33322074752d696e7465722d646570",
+        "74683d312074752d696e7472612d64657074683d31206c696d69742d74753d302072646f712d6c6576656c3d302064796e61",
+        "6d69632d72643d302e3030206e6f2d7373696d2d7264207369676e68696465206e6f2d74736b6970206e722d696e7472613d",
+        "30206e722d696e7465723d30206e6f2d636f6e73747261696e65642d696e747261207374726f6e672d696e7472612d736d6f",
+        "6f7468696e67206d61782d6d657267653d33206c696d69742d726566733d31206e6f2d6c696d69742d6d6f646573206d653d",
+        "31207375626d653d32206d6572616e67653d35372074656d706f72616c2d6d7670206e6f2d6672616d652d647570206e6f2d",
+        "686d652077656967687470206e6f2d77656967687462206e6f2d616e616c797a652d7372632d70696373206465626c6f636b",
+        "3d303a302073616f206e6f2d73616f2d6e6f6e2d6465626c6f636b2072643d332073656c6563746976652d73616f3d342065",
+        "61726c792d736b69702072736b6970206e6f2d666173742d696e747261206e6f2d74736b69702d66617374206e6f2d63752d",
+        "6c6f73736c65737320622d696e747261206e6f2d73706c697472642d736b697020726470656e616c74793d30207073792d72",
+        "643d322e3030207073792d72646f713d302e3030206e6f2d72642d726566696e65206e6f2d6c6f73736c6573732063627170",
+        "6f6666733d3020637271706f6666733d302072633d6371702071703d3232206970726174696f3d312e34302061712d6d6f64",
+        "653d302061712d737472656e6774683d302e3030206e6f2d637574726565207a6f6e652d636f756e743d30206e6f2d737472",
+        "6963742d6362722071672d73697a653d3634206e6f2d72632d677261696e2071706d61783d36392071706d696e3d30206e6f",
+        "2d636f6e73742d766276207361723d31206f7665727363616e3d3020766964656f666f726d61743d352072616e67653d3020",
+        "636f6c6f727072696d3d32207472616e736665723d3220636f6c6f726d61747269783d32206368726f6d616c6f633d302064",
+        "6973706c61792d77696e646f773d3020636c6c3d302c30206d696e2d6c756d613d30206d61782d6c756d613d31303233206c",
+        "6f67322d6d61782d706f632d6c73623d38207675692d74696d696e672d696e666f207675692d6872642d696e666f20736c69",
+        "6365733d31206e6f2d6f70742d71702d707073206e6f2d6f70742d7265662d6c6973742d6c656e6774682d707073206e6f2d",
+        "6d756c74692d706173732d6f70742d727073207363656e656375742d626961733d302e3035206e6f2d6f70742d63752d6465",
+        "6c74612d7170206e6f2d61712d6d6f74696f6e206e6f2d6864723130206e6f2d68647231302d6f7074206e6f2d6468647231",
+        "302d6f7074206e6f2d6964722d7265636f766572792d73656920616e616c797369732d72657573652d6c6576656c3d302061",
+        "6e616c797369732d736176652d72657573652d6c6576656c3d3020616e616c797369732d6c6f61642d72657573652d6c6576",
+        "656c3d30207363616c652d666163746f723d3020726566696e652d696e7472613d3020726566696e652d696e7465723d3020",
+        "726566696e652d6d763d3120726566696e652d6374752d646973746f7274696f6e3d30206e6f2d6c696d69742d73616f2063",
+        "74752d696e666f3d30206e6f2d6c6f77706173732d64637420726566696e652d616e616c797369732d747970653d3020636f",
+        "70792d7069633d31206d61782d617573697a652d666163746f723d312e30206e6f2d64796e616d69632d726566696e65206e",
+        "6f2d73696e676c652d736569206e6f2d686576632d6171206e6f2d737674206e6f2d6669656c642071702d61646170746174",
+        "696f6e2d72616e67653d312e3030207363656e656375742d61776172652d71703d30636f6e666f726d616e63652d77696e64",
+        "6f772d6f6666736574732072696768743d3020626f74746f6d3d30206465636f6465722d6d61782d726174653d30206e6f2d",
+        "7662762d6c6976652d6d756c74692d70617373206e6f2d6d63737466206e6f2d73627263206e6f2d6672616d652d72638000",
+        "00012801af1f80e0eb5fff11df7bfa7fe0000000010201d0097e29361420a29d89c0f43a000000010201d011ffd632a1230c",
+        "29d894f43a000000010201d0189ffdca491852299d8940f43a",
+    );
+
+    const HEVC10_WP_HASHES: &[u64] = &[
+        0xbe390a8681f42325,
+        0x2601e6a3b3a40325,
+        0xaabbf470b514db25,
+        0xf3732bd4af828b25,
+    ];
+
+    pub(crate) fn decode_hex_bytes(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() / 2);
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i + 1 < b.len() {
+            let hi = (b[i] as char).to_digit(16).expect("hex") as u8;
+            let lo = (b[i + 1] as char).to_digit(16).expect("hex") as u8;
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        out
+    }
+
+    #[test]
+    fn hevc_main10_embedded_bit_exact_p010_and_nv12() {
+        let mp4 = decode_hex_bytes(HEVC10_IPB_MP4_HEX);
+        let (hvcc, samples) = extract_mp4_hevc_samples(&mp4).unwrap();
+        let mut dec = HevcDecoder::new();
+        dec.configure_hvcc(&hvcc).unwrap();
+        let sps = dec.first_sps().unwrap();
+        assert_eq!((sps.bit_depth_luma, sps.bit_depth_chroma), (10, 10));
+        assert_eq!(sps.cropped_dimensions(), (64, 64));
+        let mut frames = Vec::new();
+        for s in &samples {
+            frames.extend(dec.decode_mp4_sample(s).unwrap());
+        }
+        dec.flush();
+        frames.extend(dec.take_frames());
+        assert_eq!(frames.len(), HEVC10_IPB_MP4_HASHES.len());
+        let mut saw_low2_nonzero = false;
+        for (i, (f, &exp_hash)) in frames.iter().zip(HEVC10_IPB_MP4_HASHES.iter()).enumerate() {
+            assert_eq!(f.bit_depth, 10);
+            let p10 = f.to_yuv420p10le();
+            assert_eq!(test_fnv1a64(&p10), exp_hash, "hevc10 mp4 f{i}");
+            // Verify P010 packs the exact 10-bit value into the upper 10 bits (low 6 bits zero).
+            let p010 = f.to_p010();
+            assert_eq!(p010.len(), 64 * 64 * 3);
+            let y16 = f.y16.as_ref().unwrap();
+            let u16p = f.u16.as_ref().unwrap();
+            let v16p = f.v16.as_ref().unwrap();
+            for (idx, &sample) in y16.iter().enumerate() {
+                if (sample & 3) != 0 {
+                    saw_low2_nonzero = true;
+                }
+                let word = u16::from_le_bytes([p010[idx * 2], p010[idx * 2 + 1]]);
+                assert_eq!(word & 0x3F, 0);
+                assert_eq!(word >> 6, sample);
+            }
+            let uv_off = y16.len() * 2;
+            for idx in 0..u16p.len() {
+                let uw = u16::from_le_bytes([p010[uv_off + idx * 4], p010[uv_off + idx * 4 + 1]]);
+                let vw =
+                    u16::from_le_bytes([p010[uv_off + idx * 4 + 2], p010[uv_off + idx * 4 + 3]]);
+                assert_eq!(uw, u16p[idx] << 6);
+                assert_eq!(vw, v16p[idx] << 6);
+            }
+            // Verify rounded 10->8 NV12 and direct 10-bit BGRA32 output.
+            let nv12 = f.to_nv12();
+            assert_eq!(nv12.len(), 64 * 64 * 3 / 2);
+            assert_eq!(nv12[0], ((u32::from(y16[0]) + 2) >> 2).min(255) as u8);
+            let bgra = f.to_bgra32();
+            assert_eq!(bgra.len(), 64 * 64 * 4);
+            assert_eq!(bgra[3], 0xFF);
+        }
+        assert!(
+            saw_low2_nonzero,
+            "fixture must exercise non-zero low 2 bits"
+        );
+
+        // Weighted-P Main10 Annex B clip (4 frames).
+        let wp = decode_hex_bytes(HEVC10_WP_H265_HEX);
+        let mut wp_dec = HevcDecoder::new();
+        let wp_frames = wp_dec.decode_annex_b(&wp).unwrap();
+        assert_eq!(wp_frames.len(), HEVC10_WP_HASHES.len());
+        for (i, (f, &exp_hash)) in wp_frames.iter().zip(HEVC10_WP_HASHES.iter()).enumerate() {
+            assert_eq!(f.bit_depth, 10);
+            assert_eq!(
+                test_fnv1a64(&f.to_yuv420p10le()),
+                exp_hash,
+                "hevc10 wp f{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn hevc_main10_malformed_and_truncated_fuzz_safe() {
+        let wp = decode_hex_bytes(HEVC10_WP_H265_HEX);
+        for cut in (0..wp.len()).step_by(37) {
+            let mut dec = HevcDecoder::new();
+            let _ = dec.decode_annex_b(&wp[..cut]);
+            dec.flush();
+            let _ = dec.take_frames();
+        }
+        // Flip bytes across the SPS and slice payloads to ensure zero panics.
+        let mut state = 0x2510_cafe_u64;
+        for _ in 0..64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut mutated = wp.clone();
+            let idx = (state as usize) % mutated.len();
+            mutated[idx] ^= ((state >> 24) as u8) | 1;
+            let mut dec = HevcDecoder::new();
+            let _ = dec.decode_annex_b(&mutated);
+            dec.flush();
+            let _ = dec.take_frames();
         }
     }
 }
