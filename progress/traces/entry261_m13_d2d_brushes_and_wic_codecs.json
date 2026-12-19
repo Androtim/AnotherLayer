@@ -1,0 +1,107 @@
+{
+  "entry": 261,
+  "milestone": "M13",
+  "title": "Direct2D BitmapBrush, dashed StrokeStyle, bilinear DrawBitmap hardening, and WIC GIF/ICO/WebP audit + CLSID_WICGifDecoder",
+  "branch": "entry261-m13-d2d-brushes-and-wic-codecs",
+  "strict_scope_files": [
+    "crates/al-hle/src/d2d1_com.rs",
+    "crates/al-hle/src/wic_com.rs",
+    "progress/traces/entry261_m13_d2d_brushes_and_wic_codecs.json"
+  ],
+  "external_crates_added": 0,
+  "direct2d": {
+    "bitmap_brush": {
+      "iid": "2cd906aa-12e2-11dc-9fed-001143a055f9",
+      "vtable_slots": 16,
+      "methods": [
+        "SetExtendModeX/GetExtendModeX (CLAMP, WRAP, MIRROR)",
+        "SetExtendModeY/GetExtendModeY (CLAMP, WRAP, MIRROR)",
+        "SetInterpolationMode/GetInterpolationMode (NEAREST_NEIGHBOR, LINEAR)",
+        "SetBitmap/GetBitmap (refcounted ID2D1Bitmap with NULL support)",
+        "SetOpacity/GetOpacity",
+        "SetTransform/GetTransform"
+      ],
+      "wired_targets": [
+        "FillRectangle",
+        "DrawRectangle",
+        "FillRoundedRectangle",
+        "DrawRoundedRectangle",
+        "FillEllipse",
+        "DrawEllipse",
+        "DrawLine",
+        "DrawGeometry",
+        "FillGeometry (scanline)",
+        "DrawText / DrawTextLayout glyph runs and decorations"
+      ],
+      "premultiplied_alpha_pipeline": "Upgraded all brush draw sites to sample_world_premul + blend_pixel_premul_cov and removed unused straight-alpha blend helpers."
+    },
+    "stroke_style": {
+      "dash_styles": [
+        "D2D1_DASH_STYLE_SOLID",
+        "D2D1_DASH_STYLE_DASH",
+        "D2D1_DASH_STYLE_DOT",
+        "D2D1_DASH_STYLE_DASH_DOT",
+        "D2D1_DASH_STYLE_DASH_DOT_DOT",
+        "D2D1_DASH_STYLE_CUSTOM (with odd-length array repetition)"
+      ],
+      "dash_offset": true,
+      "cap_styles": [
+        "FLAT",
+        "SQUARE",
+        "ROUND",
+        "TRIANGLE"
+      ],
+      "line_joins": [
+        "MITER",
+        "BEVEL",
+        "ROUND",
+        "MITER_OR_BEVEL"
+      ],
+      "wired_targets": [
+        "DrawLine",
+        "DrawRectangle",
+        "DrawRoundedRectangle",
+        "DrawEllipse",
+        "DrawGeometry",
+        "ID2D1Geometry::StrokeContainsPoint"
+      ],
+      "segment_cap": 16384
+    },
+    "draw_bitmap": {
+      "interpolation_modes": [
+        "D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR",
+        "D2D1_BITMAP_INTERPOLATION_MODE_LINEAR"
+      ],
+      "hardening": [
+        "Sanitizes zero/negative/non-finite bitmap DPI to 96.0",
+        "Rejects non-finite or inverted source/destination rects and non-finite opacity",
+        "Preserves active 2D transform matrix, opacity, and checked clip bounds"
+      ]
+    }
+  },
+  "wic": {
+    "audit_summary": "Verified existing pure-Rust GIF87a/GIF89a (wic_gif.rs), Windows ICO/CUR (wic_ico_tiff.rs), and WebP Lossless VP8L/VP8/ALPH/ANMF (wic_webp.rs) decoders already exist and are wired into decode_image_frames_with_dpi, CreateDecoderFromFilename, and CreateDecoderFromStream.",
+    "added_clsid": {
+      "name": "CLSID_WICGifDecoder",
+      "guid": "381DDA3C-9CE9-4834-A23E-1F98F8FC52BE",
+      "routed_in": "try_co_create_wic_factory"
+    },
+    "added_tests": [
+      "wic_com_gif_clsid_and_codec_fuzz_safety (CLSID_WICGifDecoder routing, GIF89a transparency, GetFrameCount/GetFrame bounds, active object leak check, deterministic malformed-input fuzz sweep across GIF/ICO/WebP prefixes and bit mutations)"
+    ]
+  },
+  "verification": {
+    "wsl_linux": {
+      "clippy_al_hle_all_targets_deny_warnings": "pass",
+      "test_d2d1": "13 passed, 0 failed",
+      "test_wic": "28 passed, 0 failed"
+    },
+    "windows_gnu": {
+      "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+      "fmt_check": "pass",
+      "clippy_al_hle_all_targets_deny_warnings": "pass",
+      "test_d2d1": "13 passed, 0 failed",
+      "test_wic": "28 passed, 0 failed"
+    }
+  }
+}

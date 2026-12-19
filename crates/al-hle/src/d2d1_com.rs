@@ -76,6 +76,25 @@ pub const D2D1_WINDOW_STATE_NONE: u32 = 0;
 pub const D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR: u32 = 0;
 pub const D2D1_BITMAP_INTERPOLATION_MODE_LINEAR: u32 = 1;
 
+pub const D2D1_CAP_STYLE_FLAT: u32 = 0;
+pub const D2D1_CAP_STYLE_SQUARE: u32 = 1;
+pub const D2D1_CAP_STYLE_ROUND: u32 = 2;
+pub const D2D1_CAP_STYLE_TRIANGLE: u32 = 3;
+
+pub const D2D1_LINE_JOIN_MITER: u32 = 0;
+pub const D2D1_LINE_JOIN_BEVEL: u32 = 1;
+pub const D2D1_LINE_JOIN_ROUND: u32 = 2;
+pub const D2D1_LINE_JOIN_MITER_OR_BEVEL: u32 = 3;
+
+pub const D2D1_DASH_STYLE_SOLID: u32 = 0;
+pub const D2D1_DASH_STYLE_DASH: u32 = 1;
+pub const D2D1_DASH_STYLE_DOT: u32 = 2;
+pub const D2D1_DASH_STYLE_DASH_DOT: u32 = 3;
+pub const D2D1_DASH_STYLE_DASH_DOT_DOT: u32 = 4;
+pub const D2D1_DASH_STYLE_CUSTOM: u32 = 5;
+
+const D2D1_MAX_DASH_SEGMENTS: usize = 16_384;
+
 pub const D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE: u32 = 0;
 pub const D2D1_ARC_SIZE_LARGE: u32 = 1;
 
@@ -141,6 +160,13 @@ pub const IID_ID2D1_BRUSH: Guid = Guid::new(
 /// `IID_ID2D1SolidColorBrush` (`2cd906a9-12e2-11dc-9fed-001143a055f9`).
 pub const IID_ID2D1_SOLID_COLOR_BRUSH: Guid = Guid::new(
     0x2cd9_06a9,
+    0x12e2,
+    0x11dc,
+    [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+);
+/// `IID_ID2D1BitmapBrush` (`2cd906aa-12e2-11dc-9fed-001143a055f9`).
+pub const IID_ID2D1_BITMAP_BRUSH: Guid = Guid::new(
+    0x2cd9_06aa,
     0x12e2,
     0x11dc,
     [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
@@ -509,6 +535,24 @@ pub struct D2d1RadialGradientBrushProperties {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
+pub struct D2d1BitmapBrushProperties {
+    pub extend_mode_x: u32,
+    pub extend_mode_y: u32,
+    pub interpolation_mode: u32,
+}
+
+impl Default for D2d1BitmapBrushProperties {
+    fn default() -> Self {
+        Self {
+            extend_mode_x: D2D1_EXTEND_MODE_CLAMP,
+            extend_mode_y: D2D1_EXTEND_MODE_CLAMP,
+            interpolation_mode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
 pub struct D2d1BitmapProperties {
     pub pixel_format: D2d1PixelFormat,
     pub dpi_x: f32,
@@ -761,36 +805,6 @@ impl PixelSurface {
         }
     }
 
-    fn blend_pixel_straight(&mut self, x: u32, y: u32, color: D2d1ColorF) {
-        let sa = color.a.clamp(0.0, 1.0);
-        if sa <= 0.0 {
-            return;
-        }
-        let spr = color.r.clamp(0.0, 1.0) * sa;
-        let spg = color.g.clamp(0.0, 1.0) * sa;
-        let spb = color.b.clamp(0.0, 1.0) * sa;
-        let [dpr, dpg, dpb, da] = self.read_pixel_premul(x, y);
-        let inv = 1.0 - sa;
-        self.write_pixel_premul(
-            x,
-            y,
-            spr + dpr * inv,
-            spg + dpg * inv,
-            spb + dpb * inv,
-            sa + da * inv,
-        );
-    }
-
-    #[inline]
-    fn blend_pixel_straight_cov(&mut self, x: u32, y: u32, mut color: D2d1ColorF, cov: f32) {
-        let c = cov.clamp(0.0, 1.0);
-        if c <= 0.0 {
-            return;
-        }
-        color.a *= c;
-        self.blend_pixel_straight(x, y, color);
-    }
-
     fn blend_pixel_premul(&mut self, x: u32, y: u32, spr: f32, spg: f32, spb: f32, sa: f32) {
         let sa = sa.clamp(0.0, 1.0);
         if sa <= 0.0 {
@@ -808,6 +822,22 @@ impl PixelSurface {
         );
     }
 
+    #[inline]
+    fn blend_pixel_premul_cov(&mut self, x: u32, y: u32, premul: [f32; 4], cov: f32) {
+        let c = cov.clamp(0.0, 1.0);
+        if c <= 0.0 {
+            return;
+        }
+        self.blend_pixel_premul(
+            x,
+            y,
+            premul[0] * c,
+            premul[1] * c,
+            premul[2] * c,
+            premul[3] * c,
+        );
+    }
+
     fn clear_region(&mut self, clip: (u32, u32, u32, u32), color: D2d1ColorF) {
         let a = color.a.clamp(0.0, 1.0);
         let pr = color.r.clamp(0.0, 1.0) * a;
@@ -820,21 +850,57 @@ impl PixelSurface {
         }
     }
 
+    #[inline]
+    fn wrap_coord_i(idx: i64, size: u32, mode: u32) -> u32 {
+        let s = size as i64;
+        if s <= 1 {
+            return 0;
+        }
+        match mode {
+            D2D1_EXTEND_MODE_WRAP => idx.rem_euclid(s) as u32,
+            D2D1_EXTEND_MODE_MIRROR => {
+                let m = idx.rem_euclid(2 * s);
+                (if m >= s { 2 * s - 1 - m } else { m }) as u32
+            }
+            _ => idx.clamp(0, s - 1) as u32,
+        }
+    }
+
     fn sample_premul_nearest(&self, u: f32, v: f32) -> [f32; 4] {
-        let x = (u.floor() as i64).clamp(0, self.width as i64 - 1) as u32;
-        let y = (v.floor() as i64).clamp(0, self.height as i64 - 1) as u32;
+        self.sample_premul_nearest_extend(u, v, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP)
+    }
+
+    fn sample_premul_nearest_extend(
+        &self,
+        u: f32,
+        v: f32,
+        extend_x: u32,
+        extend_y: u32,
+    ) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 || !u.is_finite() || !v.is_finite() {
+            return [0.0; 4];
+        }
+        let x = Self::wrap_coord_i(u.floor() as i64, self.width, extend_x);
+        let y = Self::wrap_coord_i(v.floor() as i64, self.height, extend_y);
         self.read_pixel_premul(x, y)
     }
 
     fn sample_premul_linear(&self, u: f32, v: f32) -> [f32; 4] {
-        let fx = (u - 0.5).clamp(0.0, (self.width - 1) as f32);
-        let fy = (v - 0.5).clamp(0.0, (self.height - 1) as f32);
-        let x0 = fx.floor() as u32;
-        let y0 = fy.floor() as u32;
-        let x1 = (x0 + 1).min(self.width - 1);
-        let y1 = (y0 + 1).min(self.height - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
+        self.sample_premul_linear_extend(u, v, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP)
+    }
+
+    fn sample_premul_linear_extend(
+        &self,
+        u: f32,
+        v: f32,
+        extend_x: u32,
+        extend_y: u32,
+    ) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 || !u.is_finite() || !v.is_finite() {
+            return [0.0; 4];
+        }
+        let (x0, x1, tx) = Self::linear_axis(u, self.width, extend_x);
+        let (y0, y1, ty) = Self::linear_axis(v, self.height, extend_y);
         let c00 = self.read_pixel_premul(x0, y0);
         let c10 = self.read_pixel_premul(x1, y0);
         let c01 = self.read_pixel_premul(x0, y1);
@@ -846,6 +912,24 @@ impl PixelSurface {
             out[i] = top * (1.0 - ty) + bot * ty;
         }
         out
+    }
+
+    #[inline]
+    fn linear_axis(coord: f32, size: u32, mode: u32) -> (u32, u32, f32) {
+        if size <= 1 {
+            return (0, 0, 0.0);
+        }
+        let fx = if matches!(mode, D2D1_EXTEND_MODE_WRAP | D2D1_EXTEND_MODE_MIRROR) {
+            coord - 0.5
+        } else {
+            (coord - 0.5).clamp(0.0, (size - 1) as f32)
+        };
+        let fl = fx.floor();
+        let i0 = fl as i64;
+        let t = (fx - fl).clamp(0.0, 1.0);
+        let p0 = Self::wrap_coord_i(i0, size, mode);
+        let p1 = Self::wrap_coord_i(i0 + 1, size, mode);
+        (p0, p1, t)
     }
 
     fn copy_from_memory(
@@ -1493,7 +1577,7 @@ fn rasterize_fill_scanline(
                 x: x as f32 + 0.5,
                 y: y as f32 + 0.5,
             });
-            surf.blend_pixel_straight_cov(x, y, brush.sample_world(wp), cov);
+            surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
         }
     }
 }
@@ -1669,6 +1753,19 @@ struct RadialGradientBrushState {
     stops: Arc<GradientStopCollectionState>,
 }
 
+#[derive(Debug)]
+struct BitmapBrushState {
+    bitmap_obj: *mut c_void,
+    surface: Option<Arc<Mutex<PixelSurface>>>,
+    extend_mode_x: u32,
+    extend_mode_y: u32,
+    interpolation_mode: u32,
+    opacity: f32,
+    transform: D2d1Matrix3x2F,
+}
+
+unsafe impl Send for BitmapBrushState {}
+
 #[derive(Debug, Clone)]
 enum BrushSnapshot {
     Solid {
@@ -1690,11 +1787,83 @@ enum BrushSnapshot {
         inv_transform: D2d1Matrix3x2F,
         stops: Arc<GradientStopCollectionState>,
     },
+    Bitmap {
+        surface: PixelSurface,
+        extend_mode_x: u32,
+        extend_mode_y: u32,
+        interpolation_mode: u32,
+        opacity: f32,
+        inv_transform: D2d1Matrix3x2F,
+    },
+    Empty,
 }
 
 impl BrushSnapshot {
+    fn sample_world_premul(&self, p: D2d1Point2F) -> [f32; 4] {
+        match self {
+            BrushSnapshot::Empty => [0.0; 4],
+            BrushSnapshot::Bitmap {
+                surface,
+                extend_mode_x,
+                extend_mode_y,
+                interpolation_mode,
+                opacity,
+                inv_transform,
+            } => {
+                if surface.width == 0 || surface.height == 0 || *opacity <= 0.0 {
+                    return [0.0; 4];
+                }
+                let q = inv_transform.transform_point(p);
+                let dpi_x = if surface.dpi_x.is_finite() && surface.dpi_x > 0.0 {
+                    surface.dpi_x
+                } else {
+                    D2D1_DEFAULT_DPI
+                };
+                let dpi_y = if surface.dpi_y.is_finite() && surface.dpi_y > 0.0 {
+                    surface.dpi_y
+                } else {
+                    D2D1_DEFAULT_DPI
+                };
+                let u = q.x * (dpi_x / D2D1_DEFAULT_DPI);
+                let v = q.y * (dpi_y / D2D1_DEFAULT_DPI);
+                let [pr, pg, pb, a] =
+                    if *interpolation_mode == D2D1_BITMAP_INTERPOLATION_MODE_LINEAR {
+                        surface.sample_premul_linear_extend(u, v, *extend_mode_x, *extend_mode_y)
+                    } else {
+                        surface.sample_premul_nearest_extend(u, v, *extend_mode_x, *extend_mode_y)
+                    };
+                let op = opacity.clamp(0.0, 1.0);
+                [pr * op, pg * op, pb * op, a * op]
+            }
+            other => {
+                let c = other.sample_world(p);
+                let a = c.a.clamp(0.0, 1.0);
+                [
+                    c.r.clamp(0.0, 1.0) * a,
+                    c.g.clamp(0.0, 1.0) * a,
+                    c.b.clamp(0.0, 1.0) * a,
+                    a,
+                ]
+            }
+        }
+    }
+
     fn sample_world(&self, p: D2d1Point2F) -> D2d1ColorF {
         match self {
+            BrushSnapshot::Empty => D2d1ColorF::default(),
+            BrushSnapshot::Bitmap { .. } => {
+                let [pr, pg, pb, a] = self.sample_world_premul(p);
+                if a <= 1e-6 {
+                    D2d1ColorF::default()
+                } else {
+                    D2d1ColorF {
+                        r: (pr / a).clamp(0.0, 1.0),
+                        g: (pg / a).clamp(0.0, 1.0),
+                        b: (pb / a).clamp(0.0, 1.0),
+                        a: a.clamp(0.0, 1.0),
+                    }
+                }
+            }
             BrushSnapshot::Solid { color } => *color,
             BrushSnapshot::Linear {
                 start,
@@ -1813,6 +1982,45 @@ fn snapshot_brush(ptr: *mut c_void) -> Option<BrushSnapshot> {
                 opacity: g.opacity.clamp(0.0, 1.0),
                 inv_transform: inv,
                 stops: Arc::clone(&g.stops),
+            })
+        }
+        D2d1Payload::BitmapBrush { state, .. } => {
+            let (surf_arc, ex, ey, interp, op, inv) = {
+                let g = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let inv = g
+                    .transform
+                    .invert()
+                    .unwrap_or_else(D2d1Matrix3x2F::identity);
+                let op = if g.opacity.is_finite() {
+                    g.opacity.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                (
+                    g.surface.as_ref().map(Arc::clone),
+                    g.extend_mode_x,
+                    g.extend_mode_y,
+                    g.interpolation_mode,
+                    op,
+                    inv,
+                )
+            };
+            let Some(surf_arc) = surf_arc else {
+                return Some(BrushSnapshot::Empty);
+            };
+            let surface = surf_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Some(BrushSnapshot::Bitmap {
+                surface,
+                extend_mode_x: ex,
+                extend_mode_y: ey,
+                interpolation_mode: interp,
+                opacity: op,
+                inv_transform: inv,
             })
         }
         _ => None,
@@ -2256,6 +2464,10 @@ enum D2d1Payload {
         factory: Arc<D2d1FactoryState>,
         state: Arc<Mutex<RadialGradientBrushState>>,
     },
+    BitmapBrush {
+        factory: Arc<D2d1FactoryState>,
+        state: Arc<Mutex<BitmapBrushState>>,
+    },
     StrokeStyle {
         factory: Arc<D2d1FactoryState>,
         state: Arc<StrokeStyleState>,
@@ -2301,6 +2513,15 @@ impl Drop for D2d1Payload {
             if let Some(p) = g.text_rendering_params.take() {
                 unsafe { com_release_raw(p) };
             }
+        } else if let D2d1Payload::BitmapBrush { state, .. } = self {
+            let mut g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !g.bitmap_obj.is_null() {
+                let bmp = g.bitmap_obj;
+                g.bitmap_obj = ptr::null_mut();
+                unsafe { com_release_raw(bmp) };
+            }
         }
     }
 }
@@ -2321,6 +2542,7 @@ fn factory_of(payload: &D2d1Payload) -> Option<Arc<D2d1FactoryState>> {
         | D2d1Payload::GradientStopCollection { factory, .. }
         | D2d1Payload::LinearGradientBrush { factory, .. }
         | D2d1Payload::RadialGradientBrush { factory, .. }
+        | D2d1Payload::BitmapBrush { factory, .. }
         | D2d1Payload::StrokeStyle { factory, .. }
         | D2d1Payload::DrawingStateBlock { factory, .. }
         | D2d1Payload::Bitmap { factory, .. }
@@ -2337,6 +2559,7 @@ fn vtable_for(payload: &D2d1Payload) -> *const *const c_void {
         D2d1Payload::GradientStopCollection { .. } => gradient_stop_collection_vtable(),
         D2d1Payload::LinearGradientBrush { .. } => linear_gradient_brush_vtable(),
         D2d1Payload::RadialGradientBrush { .. } => radial_gradient_brush_vtable(),
+        D2d1Payload::BitmapBrush { .. } => bitmap_brush_vtable(),
         D2d1Payload::StrokeStyle { .. } => stroke_style_vtable(),
         D2d1Payload::DrawingStateBlock { .. } => drawing_state_block_vtable(),
         D2d1Payload::Bitmap { .. } => bitmap_vtable(),
@@ -2405,6 +2628,9 @@ fn supports_iid(payload: &D2d1Payload, iid: &Guid) -> bool {
             *iid == IID_ID2D1_RESOURCE
                 || *iid == IID_ID2D1_BRUSH
                 || *iid == IID_ID2D1_RADIAL_GRADIENT_BRUSH
+        }
+        D2d1Payload::BitmapBrush { .. } => {
+            *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_BRUSH || *iid == IID_ID2D1_BITMAP_BRUSH
         }
         D2d1Payload::StrokeStyle { .. } => {
             *iid == IID_ID2D1_RESOURCE || *iid == IID_ID2D1_STROKE_STYLE
@@ -2591,6 +2817,12 @@ unsafe fn brush_set_opacity_impl(this: *mut c_void, opacity: f32) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .opacity = opacity;
         }
+        D2d1Payload::BitmapBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .opacity = opacity;
+        }
         _ => {}
     }
 }
@@ -2617,6 +2849,12 @@ unsafe fn brush_set_transform_impl(this: *mut c_void, transform: *const D2d1Matr
                 .transform = m;
         }
         D2d1Payload::RadialGradientBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transform = m;
+        }
+        D2d1Payload::BitmapBrush { state, .. } => {
             state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2649,6 +2887,12 @@ unsafe fn brush_get_opacity_impl(this: *mut c_void) -> f32 {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .opacity
         }
+        D2d1Payload::BitmapBrush { state, .. } => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .opacity
+        }
         _ => 1.0,
     }
 }
@@ -2671,6 +2915,12 @@ unsafe fn brush_get_transform_impl(this: *mut c_void, out: *mut D2d1Matrix3x2F) 
                 .transform
         }
         Some(D2d1Payload::RadialGradientBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transform
+        }
+        Some(D2d1Payload::BitmapBrush { state, .. }) => {
             state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2968,6 +3218,136 @@ d2d1_com_fn!(rgb_get_origin_offset(this: *mut c_void, out: *mut D2d1Point2F) -> 
 d2d1_com_fn!(rgb_get_radius_x(this: *mut c_void) -> f32 => rgb_get_radius_x_impl);
 d2d1_com_fn!(rgb_get_radius_y(this: *mut c_void) -> f32 => rgb_get_radius_y_impl);
 d2d1_com_fn!(rgb_get_stops(this: *mut c_void, pp_stops: *mut *mut c_void) => rgb_get_stops_impl);
+
+// ---- ID2D1BitmapBrush ----
+
+unsafe fn bb_set_extend_mode_x_impl(this: *mut c_void, mode: u32) {
+    if let Some(D2d1Payload::BitmapBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_mode_x = mode;
+    }
+}
+
+unsafe fn bb_set_extend_mode_y_impl(this: *mut c_void, mode: u32) {
+    if let Some(D2d1Payload::BitmapBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_mode_y = mode;
+    }
+}
+
+unsafe fn bb_set_interpolation_mode_impl(this: *mut c_void, mode: u32) {
+    if let Some(D2d1Payload::BitmapBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .interpolation_mode = mode;
+    }
+}
+
+unsafe fn bb_set_bitmap_impl(this: *mut c_void, bitmap: *mut c_void) {
+    let Some(D2d1Payload::BitmapBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    else {
+        return;
+    };
+    let (new_ptr, new_surf) = if bitmap.is_null() {
+        (ptr::null_mut(), None)
+    } else {
+        let Some(D2d1Payload::Bitmap { surface, .. }) =
+            (unsafe { valid_d2d1_obj(bitmap) }).map(|o| &o.payload)
+        else {
+            return;
+        };
+        unsafe { com_add_ref_raw(bitmap) };
+        (bitmap, Some(Arc::clone(surface)))
+    };
+    let old_ptr = {
+        let mut g = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = g.bitmap_obj;
+        g.bitmap_obj = new_ptr;
+        g.surface = new_surf;
+        prev
+    };
+    if !old_ptr.is_null() {
+        unsafe { com_release_raw(old_ptr) };
+    }
+}
+
+unsafe fn bb_get_extend_mode_x_impl(this: *mut c_void) -> u32 {
+    match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::BitmapBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_mode_x
+        }
+        _ => D2D1_EXTEND_MODE_CLAMP,
+    }
+}
+
+unsafe fn bb_get_extend_mode_y_impl(this: *mut c_void) -> u32 {
+    match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::BitmapBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_mode_y
+        }
+        _ => D2D1_EXTEND_MODE_CLAMP,
+    }
+}
+
+unsafe fn bb_get_interpolation_mode_impl(this: *mut c_void) -> u32 {
+    match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
+        Some(D2d1Payload::BitmapBrush { state, .. }) => {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .interpolation_mode
+        }
+        _ => D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    }
+}
+
+unsafe fn bb_get_bitmap_impl(this: *mut c_void, pp_bitmap: *mut *mut c_void) {
+    if !is_valid_mut_ptr(pp_bitmap) {
+        return;
+    }
+    unsafe { ptr::write_unaligned(pp_bitmap, ptr::null_mut()) };
+    if let Some(D2d1Payload::BitmapBrush { state, .. }) =
+        (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload)
+    {
+        let bmp = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bitmap_obj;
+        if !bmp.is_null() {
+            unsafe { com_add_ref_raw(bmp) };
+            unsafe { ptr::write_unaligned(pp_bitmap, bmp) };
+        }
+    }
+}
+
+d2d1_com_fn!(bb_set_extend_mode_x(this: *mut c_void, mode: u32) => bb_set_extend_mode_x_impl);
+d2d1_com_fn!(bb_set_extend_mode_y(this: *mut c_void, mode: u32) => bb_set_extend_mode_y_impl);
+d2d1_com_fn!(bb_set_interpolation_mode(this: *mut c_void, mode: u32) => bb_set_interpolation_mode_impl);
+d2d1_com_fn!(bb_set_bitmap(this: *mut c_void, bitmap: *mut c_void) => bb_set_bitmap_impl);
+d2d1_com_fn!(bb_get_extend_mode_x(this: *mut c_void) -> u32 => bb_get_extend_mode_x_impl);
+d2d1_com_fn!(bb_get_extend_mode_y(this: *mut c_void) -> u32 => bb_get_extend_mode_y_impl);
+d2d1_com_fn!(bb_get_interpolation_mode(this: *mut c_void) -> u32 => bb_get_interpolation_mode_impl);
+d2d1_com_fn!(bb_get_bitmap(this: *mut c_void, pp_bitmap: *mut *mut c_void) => bb_get_bitmap_impl);
 
 // ---- ID2D1StrokeStyle ----
 
@@ -3342,11 +3722,571 @@ unsafe fn geo_get_widened_bounds_impl(
     S_OK
 }
 
+fn snapshot_stroke_style(ptr: *mut c_void) -> Option<StrokeStyleState> {
+    if ptr.is_null() {
+        return None;
+    }
+    match (unsafe { valid_d2d1_obj(ptr) }).map(|o| &o.payload) {
+        Some(D2d1Payload::StrokeStyle { state, .. }) => Some((**state).clone()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DashSegment {
+    a: D2d1Point2F,
+    b: D2d1Point2F,
+    dir: D2d1Point2F,
+    len: f32,
+    cap_a: u32,
+    cap_b: u32,
+}
+
+#[derive(Clone, Copy)]
+struct StrokeJoint {
+    prev_dir: D2d1Point2F,
+    corner: D2d1Point2F,
+    next_dir: D2d1Point2F,
+}
+
+fn resolve_dash_pattern(style: &StrokeStyleState, sw: f32) -> Option<(Vec<f32>, f32, f32)> {
+    let raw: Vec<f32> = match style.props.dash_style {
+        D2D1_DASH_STYLE_SOLID => return None,
+        D2D1_DASH_STYLE_DASH => vec![2.0, 2.0],
+        D2D1_DASH_STYLE_DOT => vec![0.0, 2.0],
+        D2D1_DASH_STYLE_DASH_DOT => vec![2.0, 2.0, 0.0, 2.0],
+        D2D1_DASH_STYLE_DASH_DOT_DOT => vec![2.0, 2.0, 0.0, 2.0, 0.0, 2.0],
+        D2D1_DASH_STYLE_CUSTOM => {
+            if style.dashes.is_empty() {
+                return None;
+            }
+            let mut v: Vec<f32> = style
+                .dashes
+                .iter()
+                .map(|&d| if d.is_finite() && d > 0.0 { d } else { 0.0 })
+                .collect();
+            if v.len() % 2 == 1 {
+                // Direct2D repeats an odd-length custom dash array once so dash/gap pairs balance.
+                let clone = v.clone();
+                v.extend(clone);
+            }
+            v
+        }
+        _ => return None,
+    };
+    let scaled: Vec<f32> = raw.into_iter().map(|d| d * sw).collect();
+    let period: f32 = scaled.iter().sum();
+    if !period.is_finite() || period <= 1e-6 {
+        return None;
+    }
+    let raw_off = if style.props.dash_offset.is_finite() {
+        style.props.dash_offset * sw
+    } else {
+        0.0
+    };
+    let phase = raw_off.rem_euclid(period);
+    Some((scaled, period, phase))
+}
+
+fn build_dash_geometry(
+    points: &[D2d1Point2F],
+    closed: bool,
+    stroke_width: f32,
+    style: &StrokeStyleState,
+    segments: &mut Vec<DashSegment>,
+    joints: &mut Vec<StrokeJoint>,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let sw = stroke_width.abs().max(0.5);
+    let start_cap = style.props.start_cap;
+    let end_cap = style.props.end_cap;
+    let dash_cap = style.props.dash_cap;
+    let n = points.len();
+    let edge_count = if closed { n } else { n - 1 };
+
+    let mut edges: Vec<(D2d1Point2F, D2d1Point2F, D2d1Point2F, f32)> =
+        Vec::with_capacity(edge_count);
+    for i in 0..edge_count {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+            continue;
+        }
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len > 1e-6 {
+            edges.push((
+                a,
+                b,
+                D2d1Point2F {
+                    x: dx / len,
+                    y: dy / len,
+                },
+                len,
+            ));
+        }
+    }
+    if edges.is_empty() {
+        return;
+    }
+
+    let Some((pattern, _period, phase)) = resolve_dash_pattern(style, sw) else {
+        // Solid stroke honoring start/end caps and line joins.
+        let total = edges.len();
+        for (i, &(a, b, dir, len)) in edges.iter().enumerate() {
+            if segments.len() >= D2D1_MAX_DASH_SEGMENTS {
+                break;
+            }
+            let cap_a = if !closed && i == 0 {
+                start_cap
+            } else {
+                D2D1_CAP_STYLE_FLAT
+            };
+            let cap_b = if !closed && i + 1 == total {
+                end_cap
+            } else {
+                D2D1_CAP_STYLE_FLAT
+            };
+            segments.push(DashSegment {
+                a,
+                b,
+                dir,
+                len,
+                cap_a,
+                cap_b,
+            });
+            if i + 1 < total || closed {
+                let next = edges[(i + 1) % total];
+                joints.push(StrokeJoint {
+                    prev_dir: dir,
+                    corner: b,
+                    next_dir: next.2,
+                });
+            }
+        }
+        return;
+    };
+
+    // Locate initial dash/gap entry from phase.
+    let mut pat_idx = 0usize;
+    let mut rem_phase = phase;
+    while pat_idx + 1 < pattern.len() && rem_phase >= pattern[pat_idx] {
+        rem_phase -= pattern[pat_idx];
+        pat_idx += 1;
+    }
+    let mut is_dash = (pat_idx & 1) == 0;
+    let mut remaining = (pattern[pat_idx] - rem_phase).max(0.0);
+
+    let total = edges.len();
+    let mut prev_ended_in_dash: Option<D2d1Point2F> = None;
+    for (ei, &(p0, p1, dir, edge_len)) in edges.iter().enumerate() {
+        let mut edge_pos = 0.0f32;
+        let mut first_on_edge = true;
+        let mut edge_ended_in_dash = false;
+        let mut zero_run_guard = 0usize;
+
+        while edge_pos < edge_len - 1e-6 && segments.len() < D2D1_MAX_DASH_SEGMENTS {
+            if remaining <= 1e-6 {
+                zero_run_guard += 1;
+                if zero_run_guard > pattern.len() + 2 {
+                    break;
+                }
+                if is_dash {
+                    // Emit zero-length dot (visible with ROUND/SQUARE/TRIANGLE dash caps).
+                    let t = edge_pos / edge_len;
+                    let pt = D2d1Point2F {
+                        x: p0.x + (p1.x - p0.x) * t,
+                        y: p0.y + (p1.y - p0.y) * t,
+                    };
+                    segments.push(DashSegment {
+                        a: pt,
+                        b: pt,
+                        dir,
+                        len: 0.0,
+                        cap_a: dash_cap,
+                        cap_b: dash_cap,
+                    });
+                }
+                pat_idx = (pat_idx + 1) % pattern.len();
+                is_dash = (pat_idx & 1) == 0;
+                remaining = pattern[pat_idx];
+                continue;
+            }
+            zero_run_guard = 0;
+
+            let step = remaining.min(edge_len - edge_pos);
+            let at_edge_start = first_on_edge;
+            let at_edge_end = edge_pos + step >= edge_len - 1e-6;
+            first_on_edge = false;
+
+            if is_dash {
+                let t0 = edge_pos / edge_len;
+                let t1 = (edge_pos + step) / edge_len;
+                let a = D2d1Point2F {
+                    x: p0.x + (p1.x - p0.x) * t0,
+                    y: p0.y + (p1.y - p0.y) * t0,
+                };
+                let b = D2d1Point2F {
+                    x: p0.x + (p1.x - p0.x) * t1,
+                    y: p0.y + (p1.y - p0.y) * t1,
+                };
+                let continued_start = at_edge_start && prev_ended_in_dash.is_some();
+                if continued_start {
+                    if let Some(prev_dir) = prev_ended_in_dash {
+                        joints.push(StrokeJoint {
+                            prev_dir,
+                            corner: a,
+                            next_dir: dir,
+                        });
+                    }
+                }
+                let cap_a = if !closed && ei == 0 && at_edge_start {
+                    start_cap
+                } else if continued_start {
+                    D2D1_CAP_STYLE_FLAT
+                } else {
+                    dash_cap
+                };
+                let continues_end =
+                    at_edge_end && (ei + 1 < total || closed) && remaining - step > 1e-6;
+                let cap_b = if !closed && ei + 1 == total && at_edge_end {
+                    end_cap
+                } else if continues_end {
+                    D2D1_CAP_STYLE_FLAT
+                } else {
+                    dash_cap
+                };
+                segments.push(DashSegment {
+                    a,
+                    b,
+                    dir,
+                    len: step,
+                    cap_a,
+                    cap_b,
+                });
+                edge_ended_in_dash = continues_end;
+            } else {
+                edge_ended_in_dash = false;
+            }
+
+            edge_pos += step;
+            remaining -= step;
+            if remaining <= 1e-6 {
+                pat_idx = (pat_idx + 1) % pattern.len();
+                is_dash = (pat_idx & 1) == 0;
+                remaining = pattern[pat_idx];
+            }
+        }
+
+        prev_ended_in_dash = if edge_ended_in_dash { Some(dir) } else { None };
+    }
+}
+
+#[inline]
+fn dist_to_dash_segment(pt: D2d1Point2F, seg: &DashSegment, hw: f32) -> f32 {
+    let rx = pt.x - seg.a.x;
+    let ry = pt.y - seg.a.y;
+    let u = rx * seg.dir.x + ry * seg.dir.y;
+    let v = -rx * seg.dir.y + ry * seg.dir.x;
+    let av = v.abs();
+
+    if seg.len <= 1e-6 {
+        return match seg.cap_a {
+            D2D1_CAP_STYLE_ROUND => rx.hypot(ry) - hw,
+            D2D1_CAP_STYLE_SQUARE => u.abs().max(av) - hw,
+            D2D1_CAP_STYLE_TRIANGLE => (u.abs() + av - hw) * std::f32::consts::FRAC_1_SQRT_2,
+            _ => f32::INFINITY,
+        };
+    }
+
+    if u < 0.0 {
+        return match seg.cap_a {
+            D2D1_CAP_STYLE_ROUND => rx.hypot(ry) - hw,
+            D2D1_CAP_STYLE_SQUARE => {
+                let dx = -u - hw;
+                let dy = av - hw;
+                dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)
+            }
+            D2D1_CAP_STYLE_TRIANGLE => {
+                let over = -u;
+                if over > hw {
+                    (over - hw).hypot(av)
+                } else {
+                    (over + av - hw) * std::f32::consts::FRAC_1_SQRT_2
+                }
+            }
+            _ => {
+                let dx = -u;
+                let dy = av - hw;
+                dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)
+            }
+        };
+    }
+    if u > seg.len {
+        let ex = u - seg.len;
+        return match seg.cap_b {
+            D2D1_CAP_STYLE_ROUND => {
+                let dx = pt.x - seg.b.x;
+                let dy = pt.y - seg.b.y;
+                dx.hypot(dy) - hw
+            }
+            D2D1_CAP_STYLE_SQUARE => {
+                let dx = ex - hw;
+                let dy = av - hw;
+                dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)
+            }
+            D2D1_CAP_STYLE_TRIANGLE => {
+                if ex > hw {
+                    (ex - hw).hypot(av)
+                } else {
+                    (ex + av - hw) * std::f32::consts::FRAC_1_SQRT_2
+                }
+            }
+            _ => {
+                let dx = ex;
+                let dy = av - hw;
+                dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)
+            }
+        };
+    }
+    av - hw
+}
+
+#[inline]
+fn dist_to_joint(
+    pt: D2d1Point2F,
+    j: &StrokeJoint,
+    hw: f32,
+    line_join: u32,
+    miter_limit: f32,
+) -> f32 {
+    let rx = pt.x - j.corner.x;
+    let ry = pt.y - j.corner.y;
+    let dist_c = rx.hypot(ry);
+    if dist_c > hw * miter_limit.max(1.0) + hw + 1.0 {
+        return f32::INFINITY;
+    }
+    let cross = j.prev_dir.x * j.next_dir.y - j.prev_dir.y * j.next_dir.x;
+    if cross.abs() <= 1e-4 {
+        return dist_c - hw;
+    }
+    let sign = if cross > 0.0 { -1.0 } else { 1.0 };
+    let n1 = D2d1Point2F {
+        x: -j.prev_dir.y * sign,
+        y: j.prev_dir.x * sign,
+    };
+    let n2 = D2d1Point2F {
+        x: -j.next_dir.y * sign,
+        y: j.next_dir.x * sign,
+    };
+    match line_join {
+        D2D1_LINE_JOIN_ROUND => dist_c - hw,
+        D2D1_LINE_JOIN_BEVEL => {
+            let mut bx = n1.x + n2.x;
+            let mut by = n1.y + n2.y;
+            let blen = bx.hypot(by);
+            if blen <= 1e-5 {
+                return f32::INFINITY;
+            }
+            bx /= blen;
+            by /= blen;
+            let bevel_lim = (n1.x * bx + n1.y * by) * hw;
+            let side1 = rx * n1.x + ry * n1.y;
+            let side2 = rx * n2.x + ry * n2.y;
+            if side1 >= 0.0 && side2 >= 0.0 {
+                (rx * bx + ry * by - bevel_lim).max((side1 - hw).max(side2 - hw))
+            } else {
+                f32::INFINITY
+            }
+        }
+        _ => {
+            // MITER / MITER_OR_BEVEL.
+            let dot = (-j.prev_dir.x * j.next_dir.x - j.prev_dir.y * j.next_dir.y).clamp(-1.0, 1.0);
+            let half_sin = ((1.0 - dot) * 0.5).max(0.0).sqrt();
+            let ratio = if half_sin <= 1e-5 {
+                f32::INFINITY
+            } else {
+                1.0 / half_sin
+            };
+            let limit = miter_limit.max(1.0);
+            let side1 = rx * n1.x + ry * n1.y - hw;
+            let side2 = rx * n2.x + ry * n2.y - hw;
+            let d_miter = side1.max(side2);
+            if ratio <= limit {
+                if rx * j.prev_dir.x + ry * j.prev_dir.y >= -hw
+                    && rx * (-j.next_dir.x) + ry * (-j.next_dir.y) >= -hw
+                {
+                    d_miter
+                } else {
+                    f32::INFINITY
+                }
+            } else {
+                let mut bx = n1.x + n2.x;
+                let mut by = n1.y + n2.y;
+                let blen = bx.hypot(by);
+                if blen <= 1e-5 {
+                    return f32::INFINITY;
+                }
+                bx /= blen;
+                by /= blen;
+                let lim_dist = if line_join == D2D1_LINE_JOIN_MITER_OR_BEVEL {
+                    (n1.x * bx + n1.y * by) * hw
+                } else {
+                    hw * limit
+                };
+                d_miter.max(rx * bx + ry * by - lim_dist)
+            }
+        }
+    }
+}
+
+fn min_signed_dist_styled(
+    pt: D2d1Point2F,
+    hw: f32,
+    segments: &[DashSegment],
+    joints: &[StrokeJoint],
+    line_join: u32,
+    miter_limit: f32,
+) -> f32 {
+    let mut best = f32::INFINITY;
+    for seg in segments {
+        let d = dist_to_dash_segment(pt, seg, hw);
+        if d < best {
+            best = d;
+        }
+    }
+    for j in joints {
+        let d = dist_to_joint(pt, j, hw, line_join, miter_limit);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn flatten_rect_points(r: &D2d1RectF) -> [D2d1Point2F; 4] {
+    [
+        D2d1Point2F {
+            x: r.left,
+            y: r.top,
+        },
+        D2d1Point2F {
+            x: r.right,
+            y: r.top,
+        },
+        D2d1Point2F {
+            x: r.right,
+            y: r.bottom,
+        },
+        D2d1Point2F {
+            x: r.left,
+            y: r.bottom,
+        },
+    ]
+}
+
+fn flatten_rounded_rect_points(rr: &D2d1RoundedRect) -> Vec<D2d1Point2F> {
+    let r = rr.rect;
+    let hw = ((r.right - r.left) * 0.5).max(0.0);
+    let hh = ((r.bottom - r.top) * 0.5).max(0.0);
+    let rx = rr.radius_x.abs().min(hw);
+    let ry = rr.radius_y.abs().min(hh);
+    if rx <= 1e-4 || ry <= 1e-4 {
+        return flatten_rect_points(&r).to_vec();
+    }
+    const SEG: usize = 12;
+    let mut pts = Vec::with_capacity(SEG * 4 + 4);
+    let corners = [
+        (r.right - rx, r.top + ry, -std::f32::consts::FRAC_PI_2, 0.0),
+        (
+            r.right - rx,
+            r.bottom - ry,
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            r.left + rx,
+            r.bottom - ry,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            r.left + rx,
+            r.top + ry,
+            std::f32::consts::PI,
+            3.0 * std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    for (cx, cy, a0, a1) in corners {
+        for i in 0..=SEG {
+            let t = (i as f32) / (SEG as f32);
+            let a = a0 + (a1 - a0) * t;
+            pts.push(D2d1Point2F {
+                x: cx + rx * a.cos(),
+                y: cy + ry * a.sin(),
+            });
+        }
+    }
+    pts
+}
+
+fn flatten_ellipse_points(e: &D2d1Ellipse) -> Vec<D2d1Point2F> {
+    let rx = e.radius_x.abs();
+    let ry = e.radius_y.abs();
+    let segs = ((rx.max(ry) * 2.0).clamp(32.0, 128.0)) as usize;
+    let mut pts = Vec::with_capacity(segs);
+    for i in 0..segs {
+        let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
+        pts.push(D2d1Point2F {
+            x: e.point.x + rx * a.cos(),
+            y: e.point.y + ry * a.sin(),
+        });
+    }
+    pts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_styled_stroke(
+    surf: &mut PixelSurface,
+    bounds: (u32, u32, u32, u32),
+    inv: &D2d1Matrix3x2F,
+    brush: &BrushSnapshot,
+    hw: f32,
+    antialiased: bool,
+    wpp: f32,
+    segments: &[DashSegment],
+    joints: &[StrokeJoint],
+    line_join: u32,
+    miter_limit: f32,
+) {
+    let (x0, y0, x1, y1) = bounds;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let wp = inv.transform_point(D2d1Point2F {
+                x: x as f32 + 0.5,
+                y: y as f32 + 0.5,
+            });
+            let d = min_signed_dist_styled(wp, hw, segments, joints, line_join, miter_limit);
+            if antialiased {
+                let cov = (0.5 - d / wpp).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
+                }
+            } else if d <= 0.0 {
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
+            }
+        }
+    }
+}
+
 unsafe fn geo_stroke_contains_point_impl(
     this: *mut c_void,
     point: D2d1Point2F,
     stroke_width: f32,
-    _stroke_style: *mut c_void,
+    stroke_style: *mut c_void,
     world_transform: *const D2d1Matrix3x2F,
     _flattening_tolerance: f32,
     contains: *mut i32,
@@ -3359,7 +4299,31 @@ unsafe fn geo_stroke_contains_point_impl(
     };
     let m = unsafe { read_opt_matrix(world_transform) };
     let (_, figs) = flatten_geometry(&g, &m);
-    let hit = min_dist_to_stroke(point, &figs) <= stroke_width.abs() * 0.5;
+    let hw = stroke_width.abs() * 0.5;
+    let hit = if let Some(style) = snapshot_stroke_style(stroke_style) {
+        let mut segs = Vec::new();
+        let mut joints = Vec::new();
+        for fig in &figs {
+            build_dash_geometry(
+                &fig.points,
+                fig.closed,
+                stroke_width,
+                &style,
+                &mut segs,
+                &mut joints,
+            );
+        }
+        min_signed_dist_styled(
+            point,
+            hw,
+            &segs,
+            &joints,
+            style.props.line_join,
+            style.props.miter_limit,
+        ) <= 0.0
+    } else {
+        min_dist_to_stroke(point, &figs) <= hw
+    };
     unsafe { ptr::write_unaligned(contains, i32::from(hit)) };
     S_OK
 }
@@ -4082,16 +5046,54 @@ unsafe fn rt_create_shared_bitmap_impl(
 }
 
 unsafe fn rt_create_bitmap_brush_impl(
-    _this: *mut c_void,
-    _bitmap: *mut c_void,
-    _bbp: *const c_void,
-    _bp: *const D2d1BrushProperties,
+    this: *mut c_void,
+    bitmap: *mut c_void,
+    bbp_ptr: *const D2d1BitmapBrushProperties,
+    bp_ptr: *const D2d1BrushProperties,
     pp_brush: *mut *mut c_void,
 ) -> i32 {
-    if is_valid_mut_ptr(pp_brush) {
-        unsafe { ptr::write_unaligned(pp_brush, ptr::null_mut()) };
+    if !is_valid_mut_ptr(pp_brush) {
+        return E_POINTER;
     }
-    E_NOTIMPL
+    unsafe { ptr::write_unaligned(pp_brush, ptr::null_mut()) };
+    let Some((factory, _)) = rt_parts(this) else {
+        return E_INVALIDARG;
+    };
+    let (bitmap_obj, surface) = if bitmap.is_null() {
+        (ptr::null_mut(), None)
+    } else {
+        let Some(D2d1Payload::Bitmap { surface, .. }) =
+            (unsafe { valid_d2d1_obj(bitmap) }).map(|o| &o.payload)
+        else {
+            return E_INVALIDARG;
+        };
+        unsafe { com_add_ref_raw(bitmap) };
+        (bitmap, Some(Arc::clone(surface)))
+    };
+    let bbp = if is_valid_ptr(bbp_ptr) {
+        unsafe { ptr::read_unaligned(bbp_ptr) }
+    } else {
+        D2d1BitmapBrushProperties::default()
+    };
+    let bp = if is_valid_ptr(bp_ptr) {
+        unsafe { ptr::read_unaligned(bp_ptr) }
+    } else {
+        D2d1BrushProperties::default()
+    };
+    let brush = alloc_d2d1_com(D2d1Payload::BitmapBrush {
+        factory,
+        state: Arc::new(Mutex::new(BitmapBrushState {
+            bitmap_obj,
+            surface,
+            extend_mode_x: bbp.extend_mode_x,
+            extend_mode_y: bbp.extend_mode_y,
+            interpolation_mode: bbp.interpolation_mode,
+            opacity: bp.opacity,
+            transform: bp.transform,
+        })),
+    });
+    unsafe { ptr::write_unaligned(pp_brush, brush.cast()) };
+    S_OK
 }
 
 unsafe fn rt_create_solid_brush_impl(
@@ -4342,7 +5344,7 @@ unsafe fn rt_draw_line_impl(
     p1: D2d1Point2F,
     brush_ptr: *mut c_void,
     stroke_width: f32,
-    _stroke_style: *mut c_void,
+    stroke_style: *mut c_void,
 ) {
     let Some((_, state)) = rt_parts(this) else {
         return;
@@ -4351,6 +5353,7 @@ unsafe fn rt_draw_line_impl(
         return;
     };
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let style = snapshot_stroke_style(stroke_style);
     let g = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4362,7 +5365,7 @@ unsafe fn rt_draw_line_impl(
     let d0 = m.transform_point(p0);
     let d1 = m.transform_point(p1);
     let scale = (m.m11.hypot(m.m12)).max(m.m21.hypot(m.m22)).max(1.0);
-    let pad = hw * scale + 2.0;
+    let pad = hw * scale * 2.0 + 2.0;
     let x0 = ((d0.x.min(d1.x) - pad).floor() as i64).clamp(clip.0 as i64, clip.2 as i64) as u32;
     let y0 = ((d0.y.min(d1.y) - pad).floor() as i64).clamp(clip.1 as i64, clip.3 as i64) as u32;
     let x1 = ((d0.x.max(d1.x) + pad).ceil() as i64).clamp(clip.0 as i64, clip.2 as i64) as u32;
@@ -4371,6 +5374,25 @@ unsafe fn rt_draw_line_impl(
         .surface
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ref st) = style {
+        let mut segs = Vec::new();
+        let mut joints = Vec::new();
+        build_dash_geometry(&[p0, p1], false, stroke_width, st, &mut segs, &mut joints);
+        rasterize_styled_stroke(
+            &mut surf,
+            (x0, y0, x1, y1),
+            &inv,
+            &brush,
+            hw,
+            antialiased,
+            wpp,
+            &segs,
+            &joints,
+            st.props.line_join,
+            st.props.miter_limit,
+        );
+        return;
+    }
     for y in y0..y1 {
         for x in x0..x1 {
             let wp = inv.transform_point(D2d1Point2F {
@@ -4381,10 +5403,10 @@ unsafe fn rt_draw_line_impl(
             if antialiased {
                 let cov = (0.5 - d / wpp).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    surf.blend_pixel_straight_cov(x, y, brush.sample_world(wp), cov);
+                    surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
                 }
             } else if d <= 0.0 {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4395,7 +5417,7 @@ unsafe fn rt_draw_rect_impl(
     rect_ptr: *const D2d1RectF,
     brush_ptr: *mut c_void,
     stroke_width: f32,
-    _stroke_style: *mut c_void,
+    stroke_style: *mut c_void,
 ) {
     if !is_valid_ptr(rect_ptr) {
         return;
@@ -4408,64 +5430,56 @@ unsafe fn rt_draw_rect_impl(
     };
     let r = unsafe { ptr::read_unaligned(rect_ptr) };
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let style = snapshot_stroke_style(stroke_style);
     let g = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let m = g.world_to_device();
     let Some(inv) = m.invert() else { return };
+    let antialiased = g.antialias_mode == 0;
+    let wpp = world_per_device_pixel(&inv);
+    let pad = hw
+        * style
+            .as_ref()
+            .map_or(1.0, |s| s.props.miter_limit.clamp(1.0, 16.0))
+        + 2.0;
     let expanded = D2d1RectF {
-        left: r.left - hw - 1.0,
-        top: r.top - hw - 1.0,
-        right: r.right + hw + 1.0,
-        bottom: r.bottom + hw + 1.0,
+        left: r.left - pad,
+        top: r.top - pad,
+        right: r.right + pad,
+        bottom: r.bottom + pad,
     };
     let (x0, y0, x1, y1) = g.transformed_clip_bounds(&expanded);
-    let edges = [
-        (
-            D2d1Point2F {
-                x: r.left,
-                y: r.top,
-            },
-            D2d1Point2F {
-                x: r.right,
-                y: r.top,
-            },
-        ),
-        (
-            D2d1Point2F {
-                x: r.right,
-                y: r.top,
-            },
-            D2d1Point2F {
-                x: r.right,
-                y: r.bottom,
-            },
-        ),
-        (
-            D2d1Point2F {
-                x: r.right,
-                y: r.bottom,
-            },
-            D2d1Point2F {
-                x: r.left,
-                y: r.bottom,
-            },
-        ),
-        (
-            D2d1Point2F {
-                x: r.left,
-                y: r.bottom,
-            },
-            D2d1Point2F {
-                x: r.left,
-                y: r.top,
-            },
-        ),
-    ];
+    let corners = flatten_rect_points(&r);
     let mut surf = g
         .surface
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ref st) = style {
+        let mut segs = Vec::new();
+        let mut joints = Vec::new();
+        build_dash_geometry(&corners, true, stroke_width, st, &mut segs, &mut joints);
+        rasterize_styled_stroke(
+            &mut surf,
+            (x0, y0, x1, y1),
+            &inv,
+            &brush,
+            hw,
+            antialiased,
+            wpp,
+            &segs,
+            &joints,
+            st.props.line_join,
+            st.props.miter_limit,
+        );
+        return;
+    }
+    let edges = [
+        (corners[0], corners[1]),
+        (corners[1], corners[2]),
+        (corners[2], corners[3]),
+        (corners[3], corners[0]),
+    ];
     for y in y0..y1 {
         for x in x0..x1 {
             let wp = inv.transform_point(D2d1Point2F {
@@ -4473,7 +5487,7 @@ unsafe fn rt_draw_rect_impl(
                 y: y as f32 + 0.5,
             });
             if edges.iter().any(|&(a, b)| dist_to_segment(wp, a, b) <= hw) {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4507,7 +5521,7 @@ unsafe fn rt_fill_rect_impl(this: *mut c_void, rect_ptr: *const D2d1RectF, brush
                 y: y as f32 + 0.5,
             });
             if wp.x >= r.left && wp.x <= r.right && wp.y >= r.top && wp.y <= r.bottom {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4518,7 +5532,7 @@ unsafe fn rt_draw_rrect_impl(
     rr_ptr: *const D2d1RoundedRect,
     brush_ptr: *mut c_void,
     stroke_width: f32,
-    _stroke_style: *mut c_void,
+    stroke_style: *mut c_void,
 ) {
     if !is_valid_ptr(rr_ptr) {
         return;
@@ -4531,11 +5545,13 @@ unsafe fn rt_draw_rrect_impl(
     };
     let rr = unsafe { ptr::read_unaligned(rr_ptr) };
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let style = snapshot_stroke_style(stroke_style);
+    let pad = hw * 2.0 + 2.0;
     let expanded = D2d1RectF {
-        left: rr.rect.left - hw - 1.0,
-        top: rr.rect.top - hw - 1.0,
-        right: rr.rect.right + hw + 1.0,
-        bottom: rr.rect.bottom + hw + 1.0,
+        left: rr.rect.left - pad,
+        top: rr.rect.top - pad,
+        right: rr.rect.right + pad,
+        bottom: rr.rect.bottom + pad,
     };
     let g = state
         .lock()
@@ -4549,6 +5565,28 @@ unsafe fn rt_draw_rrect_impl(
         .surface
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ref st) = style {
+        if st.props.dash_style != D2D1_DASH_STYLE_SOLID {
+            let pts = flatten_rounded_rect_points(&rr);
+            let mut segs = Vec::new();
+            let mut joints = Vec::new();
+            build_dash_geometry(&pts, true, stroke_width, st, &mut segs, &mut joints);
+            rasterize_styled_stroke(
+                &mut surf,
+                (x0, y0, x1, y1),
+                &inv,
+                &brush,
+                hw,
+                antialiased,
+                wpp,
+                &segs,
+                &joints,
+                st.props.line_join,
+                st.props.miter_limit,
+            );
+            return;
+        }
+    }
     for y in y0..y1 {
         for x in x0..x1 {
             let wp = inv.transform_point(D2d1Point2F {
@@ -4559,10 +5597,10 @@ unsafe fn rt_draw_rrect_impl(
             if antialiased {
                 let cov = (0.5 - d / wpp).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    surf.blend_pixel_straight_cov(x, y, brush.sample_world(wp), cov);
+                    surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
                 }
             } else if d <= 0.0 {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4611,10 +5649,10 @@ unsafe fn rt_fill_rrect_impl(
             if antialiased {
                 let cov = (0.5 - d / wpp).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    surf.blend_pixel_straight_cov(x, y, brush.sample_world(wp), cov);
+                    surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
                 }
             } else if d <= 0.0 {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4625,7 +5663,7 @@ unsafe fn rt_draw_ellipse_impl(
     e_ptr: *const D2d1Ellipse,
     brush_ptr: *mut c_void,
     stroke_width: f32,
-    _stroke_style: *mut c_void,
+    stroke_style: *mut c_void,
 ) {
     if !is_valid_ptr(e_ptr) {
         return;
@@ -4638,11 +5676,13 @@ unsafe fn rt_draw_ellipse_impl(
     };
     let e = unsafe { ptr::read_unaligned(e_ptr) };
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let style = snapshot_stroke_style(stroke_style);
+    let pad = hw * 2.0 + 2.0;
     let expanded = D2d1RectF {
-        left: e.point.x - e.radius_x.abs() - hw - 1.0,
-        top: e.point.y - e.radius_y.abs() - hw - 1.0,
-        right: e.point.x + e.radius_x.abs() + hw + 1.0,
-        bottom: e.point.y + e.radius_y.abs() + hw + 1.0,
+        left: e.point.x - e.radius_x.abs() - pad,
+        top: e.point.y - e.radius_y.abs() - pad,
+        right: e.point.x + e.radius_x.abs() + pad,
+        bottom: e.point.y + e.radius_y.abs() + pad,
     };
     let g = state
         .lock()
@@ -4656,6 +5696,28 @@ unsafe fn rt_draw_ellipse_impl(
         .surface
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ref st) = style {
+        if st.props.dash_style != D2D1_DASH_STYLE_SOLID {
+            let pts = flatten_ellipse_points(&e);
+            let mut segs = Vec::new();
+            let mut joints = Vec::new();
+            build_dash_geometry(&pts, true, stroke_width, st, &mut segs, &mut joints);
+            rasterize_styled_stroke(
+                &mut surf,
+                (x0, y0, x1, y1),
+                &inv,
+                &brush,
+                hw,
+                antialiased,
+                wpp,
+                &segs,
+                &joints,
+                st.props.line_join,
+                st.props.miter_limit,
+            );
+            return;
+        }
+    }
     for y in y0..y1 {
         for x in x0..x1 {
             let wp = inv.transform_point(D2d1Point2F {
@@ -4666,10 +5728,10 @@ unsafe fn rt_draw_ellipse_impl(
             if antialiased {
                 let cov = (0.5 - d / wpp).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    surf.blend_pixel_straight_cov(x, y, brush.sample_world(wp), cov);
+                    surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
                 }
             } else if d <= 0.0 {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4718,10 +5780,10 @@ unsafe fn rt_fill_ellipse_impl(
                 let d = ellipse_sdf(wp, &e);
                 let cov = (0.5 - d / wpp).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    surf.blend_pixel_straight_cov(x, y, brush.sample_world(wp), cov);
+                    surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
                 }
             } else if ellipse_contains(wp, &e) {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4732,7 +5794,7 @@ unsafe fn rt_draw_geometry_impl(
     geo_ptr: *mut c_void,
     brush_ptr: *mut c_void,
     stroke_width: f32,
-    _stroke_style: *mut c_void,
+    stroke_style: *mut c_void,
 ) {
     let Some((_, state)) = rt_parts(this) else {
         return;
@@ -4744,12 +5806,18 @@ unsafe fn rt_draw_geometry_impl(
         return;
     };
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
+    let style = snapshot_stroke_style(stroke_style);
     let (_, world_figs) = flatten_geometry(&geo, &D2d1Matrix3x2F::identity());
     let mut bounds = figures_bounds(&world_figs);
-    bounds.left -= hw + 1.0;
-    bounds.top -= hw + 1.0;
-    bounds.right += hw + 1.0;
-    bounds.bottom += hw + 1.0;
+    let pad = hw
+        * style
+            .as_ref()
+            .map_or(1.0, |s| s.props.miter_limit.clamp(1.0, 16.0))
+        + 2.0;
+    bounds.left -= pad;
+    bounds.top -= pad;
+    bounds.right += pad;
+    bounds.bottom += pad;
     let g = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4762,6 +5830,34 @@ unsafe fn rt_draw_geometry_impl(
         .surface
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ref st) = style {
+        let mut segs = Vec::new();
+        let mut joints = Vec::new();
+        for fig in &world_figs {
+            build_dash_geometry(
+                &fig.points,
+                fig.closed,
+                stroke_width,
+                st,
+                &mut segs,
+                &mut joints,
+            );
+        }
+        rasterize_styled_stroke(
+            &mut surf,
+            (x0, y0, x1, y1),
+            &inv,
+            &brush,
+            hw,
+            antialiased,
+            wpp,
+            &segs,
+            &joints,
+            st.props.line_join,
+            st.props.miter_limit,
+        );
+        return;
+    }
     for y in y0..y1 {
         for x in x0..x1 {
             let wp = inv.transform_point(D2d1Point2F {
@@ -4772,10 +5868,10 @@ unsafe fn rt_draw_geometry_impl(
             if antialiased {
                 let cov = (0.5 - d / wpp).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    surf.blend_pixel_straight_cov(x, y, brush.sample_world(wp), cov);
+                    surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), cov);
                 }
             } else if d <= 0.0 {
-                surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
             }
         }
     }
@@ -4855,7 +5951,11 @@ unsafe fn rt_draw_bitmap_impl(
     else {
         return;
     };
-    let op = opacity.clamp(0.0, 1.0);
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        return;
+    };
     if op <= 0.0 {
         return;
     }
@@ -4866,8 +5966,18 @@ unsafe fn rt_draw_bitmap_impl(
     if src_surf.width == 0 || src_surf.height == 0 {
         return;
     }
-    let dip_w = (src_surf.width as f32) * D2D1_DEFAULT_DPI / src_surf.dpi_x;
-    let dip_h = (src_surf.height as f32) * D2D1_DEFAULT_DPI / src_surf.dpi_y;
+    let dpi_x = if src_surf.dpi_x.is_finite() && src_surf.dpi_x > 0.0 {
+        src_surf.dpi_x
+    } else {
+        D2D1_DEFAULT_DPI
+    };
+    let dpi_y = if src_surf.dpi_y.is_finite() && src_surf.dpi_y > 0.0 {
+        src_surf.dpi_y
+    } else {
+        D2D1_DEFAULT_DPI
+    };
+    let dip_w = (src_surf.width as f32) * D2D1_DEFAULT_DPI / dpi_x;
+    let dip_h = (src_surf.height as f32) * D2D1_DEFAULT_DPI / dpi_y;
     let sr = if is_valid_ptr(src_ptr) {
         unsafe { ptr::read_unaligned(src_ptr) }
     } else {
@@ -4878,6 +5988,15 @@ unsafe fn rt_draw_bitmap_impl(
             bottom: dip_h,
         }
     };
+    if !sr.left.is_finite()
+        || !sr.top.is_finite()
+        || !sr.right.is_finite()
+        || !sr.bottom.is_finite()
+        || sr.right <= sr.left
+        || sr.bottom <= sr.top
+    {
+        return;
+    }
     let dr = if is_valid_ptr(dst_ptr) {
         unsafe { ptr::read_unaligned(dst_ptr) }
     } else {
@@ -4888,13 +6007,20 @@ unsafe fn rt_draw_bitmap_impl(
             bottom: (sr.bottom - sr.top).max(0.0),
         }
     };
+    if !dr.left.is_finite()
+        || !dr.top.is_finite()
+        || !dr.right.is_finite()
+        || !dr.bottom.is_finite()
+    {
+        return;
+    }
     let dw = dr.right - dr.left;
     let dh = dr.bottom - dr.top;
     if dw <= 1e-6 || dh <= 1e-6 {
         return;
     }
-    let sx_scale = src_surf.dpi_x / D2D1_DEFAULT_DPI;
-    let sy_scale = src_surf.dpi_y / D2D1_DEFAULT_DPI;
+    let sx_scale = dpi_x / D2D1_DEFAULT_DPI;
+    let sy_scale = dpi_y / D2D1_DEFAULT_DPI;
     let g = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5042,9 +6168,12 @@ fn composite_extracted_glyph_runs(
                                     continue;
                                 }
                             }
-                            let mut col = brush.sample_world(wp);
-                            col.a *= f32::from(cov) / 255.0;
-                            surf.blend_pixel_straight(dx as u32, dy as u32, col);
+                            surf.blend_pixel_premul_cov(
+                                dx as u32,
+                                dy as u32,
+                                brush.sample_world_premul(wp),
+                                f32::from(cov) / 255.0,
+                            );
                         }
                     }
                 }
@@ -5115,7 +6244,7 @@ fn composite_extracted_glyph_runs(
                                 continue;
                             }
                         }
-                        surf.blend_pixel_straight(x, y, brush.sample_world(wp));
+                        surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
                     }
                 }
             }
@@ -5757,7 +6886,7 @@ unsafe fn dc_rt_bind_dc_impl(
 d2d1_com_fn!(rt_create_bitmap(this: *mut c_void, sz: D2d1SizeU, data: *const c_void, pitch: u32, props: *const D2d1BitmapProperties, out: *mut *mut c_void) -> i32 => rt_create_bitmap_impl);
 d2d1_com_fn!(rt_create_bitmap_from_wic(this: *mut c_void, src: *mut c_void, props: *const D2d1BitmapProperties, out: *mut *mut c_void) -> i32 => rt_create_bitmap_from_wic_impl);
 d2d1_com_fn!(rt_create_shared_bitmap(this: *mut c_void, riid: *const Guid, data: *mut c_void, props: *const D2d1BitmapProperties, out: *mut *mut c_void) -> i32 => rt_create_shared_bitmap_impl);
-d2d1_com_fn!(rt_create_bitmap_brush(this: *mut c_void, bmp: *mut c_void, bbp: *const c_void, bp: *const D2d1BrushProperties, out: *mut *mut c_void) -> i32 => rt_create_bitmap_brush_impl);
+d2d1_com_fn!(rt_create_bitmap_brush(this: *mut c_void, bmp: *mut c_void, bbp: *const D2d1BitmapBrushProperties, bp: *const D2d1BrushProperties, out: *mut *mut c_void) -> i32 => rt_create_bitmap_brush_impl);
 d2d1_com_fn!(rt_create_solid_brush(this: *mut c_void, color: *const D2d1ColorF, bp: *const D2d1BrushProperties, out: *mut *mut c_void) -> i32 => rt_create_solid_brush_impl);
 d2d1_com_fn!(rt_create_gradient_stops(this: *mut c_void, stops: *const D2d1GradientStop, count: u32, gamma: u32, ext: u32, out: *mut *mut c_void) -> i32 => rt_create_gradient_stops_impl);
 d2d1_com_fn!(rt_create_linear_gradient_brush(this: *mut c_void, lgp: *const D2d1LinearGradientBrushProperties, bp: *const D2d1BrushProperties, gsc: *mut c_void, out: *mut *mut c_void) -> i32 => rt_create_linear_gradient_brush_impl);
@@ -6342,6 +7471,30 @@ vtable_fn!(
         brush_get_transform,
         solid_brush_set_color,
         solid_brush_get_color,
+    ]
+);
+
+// ID2D1BitmapBrush (16 slots)
+vtable_fn!(
+    bitmap_brush_vtable,
+    16,
+    [
+        unk_qi,
+        unk_add_ref,
+        unk_release,
+        res_get_factory,
+        brush_set_opacity,
+        brush_set_transform,
+        brush_get_opacity,
+        brush_get_transform,
+        bb_set_extend_mode_x,
+        bb_set_extend_mode_y,
+        bb_set_interpolation_mode,
+        bb_set_bitmap,
+        bb_get_extend_mode_x,
+        bb_get_extend_mode_y,
+        bb_get_interpolation_mode,
+        bb_get_bitmap,
     ]
 );
 
@@ -9108,5 +10261,632 @@ mod tests {
             bottom: 1e30,
         });
         assert_eq!(huge_clip, (0, 0, 16, 16));
+    }
+
+    #[test]
+    fn bitmap_brush_extend_modes_opacity_transform_and_shapes() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        let rt_props = D2d1RenderTargetProperties {
+            rt_type: 0,
+            pixel_format: D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+            usage: 0,
+            min_level: 0,
+        };
+        let mut rt: *mut c_void = ptr::null_mut();
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: 0x2610usize as *mut c_void,
+            pixel_size: D2d1SizeU {
+                width: 16,
+                height: 8,
+            },
+            present_options: 0,
+        };
+        let create_hwnd: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        assert_eq!(
+            unsafe { create_hwnd(fac, &rt_props, &hwnd_props, &mut rt) },
+            S_OK
+        );
+
+        // Build a 2x1 BGRA bitmap: x=0 Red [0,0,255,255], x=1 Blue [255,0,0,255].
+        let bmp_px: [u8; 8] = [0, 0, 255, 255, 255, 0, 0, 255];
+        let bmp_props = D2d1BitmapProperties::default();
+        let create_bmp: abi!(
+            fn(
+                *mut c_void,
+                D2d1SizeU,
+                *const c_void,
+                u32,
+                *const D2d1BitmapProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 4) };
+        let mut bmp: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_bmp(
+                    rt,
+                    D2d1SizeU {
+                        width: 2,
+                        height: 1,
+                    },
+                    bmp_px.as_ptr().cast(),
+                    8,
+                    &bmp_props,
+                    &mut bmp,
+                )
+            },
+            S_OK
+        );
+
+        let create_bb: abi!(
+            fn(
+                *mut c_void,
+                *mut c_void,
+                *const D2d1BitmapBrushProperties,
+                *const D2d1BrushProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 7) };
+        let bbp = D2d1BitmapBrushProperties {
+            extend_mode_x: D2D1_EXTEND_MODE_WRAP,
+            extend_mode_y: D2D1_EXTEND_MODE_CLAMP,
+            interpolation_mode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        };
+        let bp = D2d1BrushProperties::default();
+        let mut bb: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_bb(rt, bmp, &bbp, &bp, &mut bb) }, S_OK);
+
+        // Verify QI and getters/setters.
+        let qi: abi!(fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32) =
+            unsafe { vslot(bb, 0) };
+        let mut qi_out: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { qi(bb, &IID_ID2D1_BITMAP_BRUSH, &mut qi_out) },
+            S_OK
+        );
+        assert_eq!(qi_out, bb);
+        unsafe { release(qi_out) };
+
+        let get_ex: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(bb, 12) };
+        let get_ey: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(bb, 13) };
+        let get_interp: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(bb, 14) };
+        let get_bmp: abi!(fn(*mut c_void, *mut *mut c_void)) = unsafe { vslot(bb, 15) };
+        let set_ex: abi!(fn(*mut c_void, u32)) = unsafe { vslot(bb, 8) };
+        let set_op: abi!(fn(*mut c_void, f32)) = unsafe { vslot(bb, 4) };
+        let set_tx: abi!(fn(*mut c_void, *const D2d1Matrix3x2F)) = unsafe { vslot(bb, 5) };
+        let set_bmp: abi!(fn(*mut c_void, *mut c_void)) = unsafe { vslot(bb, 11) };
+
+        assert_eq!(unsafe { get_ex(bb) }, D2D1_EXTEND_MODE_WRAP);
+        assert_eq!(unsafe { get_ey(bb) }, D2D1_EXTEND_MODE_CLAMP);
+        assert_eq!(
+            unsafe { get_interp(bb) },
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        );
+        let mut got_bmp: *mut c_void = ptr::null_mut();
+        unsafe { get_bmp(bb, &mut got_bmp) };
+        assert_eq!(got_bmp, bmp);
+        unsafe { release(got_bmp) };
+
+        let begin_draw: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let fill_rect: abi!(fn(*mut c_void, *const D2d1RectF, *mut c_void)) =
+            unsafe { vslot(rt, 17) };
+        let fill_rrect: abi!(fn(*mut c_void, *const D2d1RoundedRect, *mut c_void)) =
+            unsafe { vslot(rt, 19) };
+        let fill_ellipse: abi!(fn(*mut c_void, *const D2d1Ellipse, *mut c_void)) =
+            unsafe { vslot(rt, 21) };
+        let fill_geo: abi!(fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void)) =
+            unsafe { vslot(rt, 23) };
+        let end_draw: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+
+        let rect_full = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 6.0,
+            bottom: 1.0,
+        };
+        let transparent = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        // WRAP mode: R, B, R, B, R, B.
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            fill_rect(rt, &rect_full, bb);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, wrap_px) = unsafe { read_render_target_pixels(rt) }.expect("wrap px");
+        assert_eq!(pixel_at(&wrap_px, 16, 0, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&wrap_px, 16, 1, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&wrap_px, 16, 2, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&wrap_px, 16, 3, 0), [255, 0, 0, 255]);
+
+        // MIRROR mode: R, B, B, R, R, B.
+        unsafe {
+            set_ex(bb, D2D1_EXTEND_MODE_MIRROR);
+            begin_draw(rt);
+            clear(rt, &transparent);
+            fill_rect(rt, &rect_full, bb);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, mirror_px) = unsafe { read_render_target_pixels(rt) }.expect("mirror px");
+        assert_eq!(pixel_at(&mirror_px, 16, 0, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&mirror_px, 16, 1, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&mirror_px, 16, 2, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&mirror_px, 16, 3, 0), [0, 0, 255, 255]);
+
+        // CLAMP mode: R, B, B, B, B, B.
+        unsafe {
+            set_ex(bb, D2D1_EXTEND_MODE_CLAMP);
+            begin_draw(rt);
+            clear(rt, &transparent);
+            fill_rect(rt, &rect_full, bb);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, clamp_px) = unsafe { read_render_target_pixels(rt) }.expect("clamp px");
+        assert_eq!(pixel_at(&clamp_px, 16, 0, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&clamp_px, 16, 3, 0), [255, 0, 0, 255]);
+
+        // Transform (+1 in X) + Opacity (0.5) on FillRoundedRectangle, FillEllipse, and scanline FillGeometry.
+        let shift = D2d1Matrix3x2F {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            dx: 1.0,
+            dy: 0.0,
+        };
+        let create_rect_geo: abi!(fn(*mut c_void, *const D2d1RectF, *mut *mut c_void) -> i32) =
+            unsafe { vslot(fac, 5) };
+        let mut rgeo: *mut c_void = ptr::null_mut();
+        let geo_rect = D2d1RectF {
+            left: 0.0,
+            top: 4.0,
+            right: 4.0,
+            bottom: 6.0,
+        };
+        assert_eq!(unsafe { create_rect_geo(fac, &geo_rect, &mut rgeo) }, S_OK);
+        unsafe {
+            set_ex(bb, D2D1_EXTEND_MODE_WRAP);
+            set_tx(bb, &shift);
+            set_op(bb, 0.5);
+            begin_draw(rt);
+            clear(rt, &transparent);
+            let rr = D2d1RoundedRect {
+                rect: D2d1RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 4.0,
+                    bottom: 4.0,
+                },
+                radius_x: 0.0,
+                radius_y: 0.0,
+            };
+            fill_rrect(rt, &rr, bb);
+            let ell = D2d1Ellipse {
+                point: D2d1Point2F { x: 10.0, y: 4.0 },
+                radius_x: 3.0,
+                radius_y: 3.0,
+            };
+            fill_ellipse(rt, &ell, bb);
+            fill_geo(rt, rgeo, bb, ptr::null_mut());
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, shape_px) = unsafe { read_render_target_pixels(rt) }.expect("shape px");
+        // Shifted by +1 so world x=0 samples u=-1 which wraps to x=1 (Blue) at 50% opacity.
+        let p_geo = pixel_at(&shape_px, 16, 0, 5);
+        assert!(
+            p_geo[0] >= 125 && p_geo[0] <= 130,
+            "expected half blue, got {p_geo:?}"
+        );
+        assert!(
+            p_geo[3] >= 125 && p_geo[3] <= 130,
+            "expected half alpha, got {p_geo:?}"
+        );
+        assert!(pixel_at(&shape_px, 16, 10, 4)[3] >= 125);
+        assert!(pixel_at(&shape_px, 16, 1, 1)[3] >= 125);
+
+        // SetBitmap(NULL) clears bitmap safely without crashing on draw.
+        unsafe {
+            set_bmp(bb, ptr::null_mut());
+            begin_draw(rt);
+            fill_rect(rt, &rect_full, bb);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+            release(rgeo);
+            release(bb);
+            release(bmp);
+            release(rt);
+            release(fac);
+        }
+    }
+
+    #[test]
+    fn stroke_style_dashes_caps_and_bilinear_draw_bitmap() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        let rt_props = D2d1RenderTargetProperties {
+            rt_type: 0,
+            pixel_format: D2d1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+            usage: 0,
+            min_level: 0,
+        };
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: 0x2611usize as *mut c_void,
+            pixel_size: D2d1SizeU {
+                width: 48,
+                height: 24,
+            },
+            present_options: 0,
+        };
+        let create_hwnd: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_hwnd(fac, &rt_props, &hwnd_props, &mut rt) },
+            S_OK
+        );
+
+        let create_solid: abi!(
+            fn(*mut c_void, *const D2d1ColorF, *const D2d1BrushProperties, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 8) };
+        let white = D2d1ColorF {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let mut brush: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_solid(rt, &white, ptr::null(), &mut brush) },
+            S_OK
+        );
+
+        let create_ss: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1StrokeStyleProperties,
+                *const f32,
+                u32,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 11) };
+        let dash_props = D2d1StrokeStyleProperties {
+            start_cap: D2D1_CAP_STYLE_FLAT,
+            end_cap: D2D1_CAP_STYLE_FLAT,
+            dash_cap: D2D1_CAP_STYLE_FLAT,
+            line_join: D2D1_LINE_JOIN_MITER,
+            miter_limit: 10.0,
+            dash_style: D2D1_DASH_STYLE_DASH,
+            dash_offset: 0.0,
+        };
+        let mut ss_dash: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_ss(fac, &dash_props, ptr::null(), 0, &mut ss_dash) },
+            S_OK
+        );
+        let custom_props = D2d1StrokeStyleProperties {
+            dash_style: D2D1_DASH_STYLE_CUSTOM,
+            dash_offset: 2.0,
+            ..dash_props
+        };
+        let custom_dashes = [3.0f32, 2.0f32, 1.0f32]; // odd length -> repeats!
+        let mut ss_custom: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_ss(
+                    fac,
+                    &custom_props,
+                    custom_dashes.as_ptr(),
+                    custom_dashes.len() as u32,
+                    &mut ss_custom,
+                )
+            },
+            S_OK
+        );
+        let dot_props = D2d1StrokeStyleProperties {
+            start_cap: D2D1_CAP_STYLE_ROUND,
+            end_cap: D2D1_CAP_STYLE_ROUND,
+            dash_cap: D2D1_CAP_STYLE_ROUND,
+            line_join: D2D1_LINE_JOIN_ROUND,
+            miter_limit: 10.0,
+            dash_style: D2D1_DASH_STYLE_DOT,
+            dash_offset: 0.0,
+        };
+        let mut ss_dot: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_ss(fac, &dot_props, ptr::null(), 0, &mut ss_dot) },
+            S_OK
+        );
+
+        let begin_draw: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let draw_line: abi!(
+            fn(*mut c_void, D2d1Point2F, D2d1Point2F, *mut c_void, f32, *mut c_void)
+        ) = unsafe { vslot(rt, 15) };
+        let draw_rect: abi!(fn(*mut c_void, *const D2d1RectF, *mut c_void, f32, *mut c_void)) =
+            unsafe { vslot(rt, 16) };
+        let draw_rrect: abi!(
+            fn(*mut c_void, *const D2d1RoundedRect, *mut c_void, f32, *mut c_void)
+        ) = unsafe { vslot(rt, 18) };
+        let draw_ellipse: abi!(fn(*mut c_void, *const D2d1Ellipse, *mut c_void, f32, *mut c_void)) =
+            unsafe { vslot(rt, 20) };
+        let draw_bitmap: abi!(
+            fn(*mut c_void, *mut c_void, *const D2d1RectF, f32, u32, *const D2d1RectF)
+        ) = unsafe { vslot(rt, 26) };
+        let set_tx: abi!(fn(*mut c_void, *const D2d1Matrix3x2F)) = unsafe { vslot(rt, 30) };
+        let end_draw: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+
+        // 1. Dashed line (stroke_width=2 -> pattern [4px dash, 4px gap, ...]) and dashed rect/rrect/ellipse.
+        let transparent = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            draw_line(
+                rt,
+                D2d1Point2F { x: 0.0, y: 4.5 },
+                D2d1Point2F { x: 24.0, y: 4.5 },
+                brush,
+                2.0,
+                ss_dash,
+            );
+            let box_r = D2d1RectF {
+                left: 2.0,
+                top: 10.0,
+                right: 30.0,
+                bottom: 20.0,
+            };
+            draw_rect(rt, &box_r, brush, 2.0, ss_custom);
+            let rr = D2d1RoundedRect {
+                rect: D2d1RectF {
+                    left: 34.0,
+                    top: 2.0,
+                    right: 46.0,
+                    bottom: 10.0,
+                },
+                radius_x: 2.0,
+                radius_y: 2.0,
+            };
+            draw_rrect(rt, &rr, brush, 2.0, ss_dot);
+            let ell = D2d1Ellipse {
+                point: D2d1Point2F { x: 40.0, y: 17.0 },
+                radius_x: 5.0,
+                radius_y: 4.0,
+            };
+            draw_ellipse(rt, &ell, brush, 2.0, ss_dash);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, dash_px) = unsafe { read_render_target_pixels(rt) }.expect("dash px");
+        let a_at = |x: u32, y: u32| pixel_at(&dash_px, 48, x, y)[3];
+        // Dash covers x=0..4, gap covers x=4..8, dash covers x=8..12.
+        assert!(a_at(1, 4) > 200, "expected dash pixel at x=1");
+        assert_eq!(a_at(6, 4), 0, "expected gap pixel at x=6");
+        assert!(a_at(10, 4) > 200, "expected dash pixel at x=10");
+        // Verify dashed rectangle border has both lit pixels and gaps along its top edge.
+        let mut lit = 0usize;
+        let mut gaps = 0usize;
+        for x in 3..29 {
+            if a_at(x, 10) > 128 {
+                lit += 1;
+            } else if a_at(x, 10) == 0 {
+                gaps += 1;
+            }
+        }
+        assert!(
+            lit > 0 && gaps > 0,
+            "expected dashed rect border (lit={lit}, gaps={gaps})"
+        );
+        // Verify dotted rounded rect emitted at least one visible dot pixel.
+        let dot_lit = (34..46).any(|x| a_at(x, 2) > 100);
+        assert!(
+            dot_lit,
+            "expected dotted rounded rect pixels with ROUND cap"
+        );
+
+        // Verify StrokeContainsPoint honors dash gaps on a rectangle geometry.
+        let create_rect_geo: abi!(fn(*mut c_void, *const D2d1RectF, *mut *mut c_void) -> i32) =
+            unsafe { vslot(fac, 5) };
+        let geo_r = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 24.0,
+            bottom: 10.0,
+        };
+        let mut rgeo: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_rect_geo(fac, &geo_r, &mut rgeo) }, S_OK);
+        let stroke_contains: abi!(
+            fn(
+                *mut c_void,
+                D2d1Point2F,
+                f32,
+                *mut c_void,
+                *const D2d1Matrix3x2F,
+                f32,
+                *mut i32,
+            ) -> i32
+        ) = unsafe { vslot(rgeo, 6) };
+        let mut hit_dash = 0i32;
+        let mut hit_gap = 1i32;
+        assert_eq!(
+            unsafe {
+                stroke_contains(
+                    rgeo,
+                    D2d1Point2F { x: 1.0, y: 0.0 },
+                    2.0,
+                    ss_dash,
+                    ptr::null(),
+                    0.25,
+                    &mut hit_dash,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(
+            unsafe {
+                stroke_contains(
+                    rgeo,
+                    D2d1Point2F { x: 6.0, y: 0.0 },
+                    2.0,
+                    ss_dash,
+                    ptr::null(),
+                    0.25,
+                    &mut hit_gap,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(hit_dash, 1);
+        assert_eq!(hit_gap, 0);
+
+        // 2. Verify bilinear DrawBitmap produces smooth intermediate values between black and white.
+        let bw_px: [u8; 8] = [0, 0, 0, 255, 255, 255, 255, 255];
+        let create_bmp: abi!(
+            fn(
+                *mut c_void,
+                D2d1SizeU,
+                *const c_void,
+                u32,
+                *const D2d1BitmapProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 4) };
+        let bmp_props = D2d1BitmapProperties::default();
+        let mut bw_bmp: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_bmp(
+                    rt,
+                    D2d1SizeU {
+                        width: 2,
+                        height: 1,
+                    },
+                    bw_px.as_ptr().cast(),
+                    8,
+                    &bmp_props,
+                    &mut bw_bmp,
+                )
+            },
+            S_OK
+        );
+        let dst_r = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 8.0,
+            bottom: 2.0,
+        };
+        let src_r = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 2.0,
+            bottom: 1.0,
+        };
+        let tx = D2d1Matrix3x2F {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            dx: 4.0,
+            dy: 2.0,
+        };
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &transparent);
+            set_tx(rt, &tx);
+            draw_bitmap(
+                rt,
+                bw_bmp,
+                &dst_r,
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                &src_r,
+            );
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (_, _, _, lin_px) = unsafe { read_render_target_pixels(rt) }.expect("linear px");
+        let mid_r = pixel_at(&lin_px, 48, 7, 2)[2];
+        let mid_r2 = pixel_at(&lin_px, 48, 8, 2)[2];
+        assert!(
+            mid_r > 30 && mid_r < 225 && mid_r2 > mid_r,
+            "expected smooth bilinear gradient across translated dst, got {mid_r} -> {mid_r2}"
+        );
+        // NaN rect safety check.
+        let nan_r = D2d1RectF {
+            left: f32::NAN,
+            top: 0.0,
+            right: 2.0,
+            bottom: 1.0,
+        };
+        unsafe {
+            begin_draw(rt);
+            draw_bitmap(
+                rt,
+                bw_bmp,
+                &dst_r,
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                &nan_r,
+            );
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+            release(bw_bmp);
+            release(rgeo);
+            release(ss_dot);
+            release(ss_custom);
+            release(ss_dash);
+            release(brush);
+            release(rt);
+            release(fac);
+        }
     }
 }

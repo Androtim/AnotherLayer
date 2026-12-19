@@ -71,6 +71,13 @@ pub const CLSID_WIC_IMAGING_FACTORY2: Guid = Guid::new(
     0x433D,
     [0xBD, 0x73, 0x7A, 0xF0, 0x74, 0xF1, 0x64, 0xE5],
 );
+/// `CLSID_WICGifDecoder` (`381DDA3C-9CE9-4834-A23E-1F98F8FC52BE`).
+pub const CLSID_WIC_GIF_DECODER: Guid = Guid::new(
+    0x381D_DA3C,
+    0x9CE9,
+    0x4834,
+    [0xA2, 0x3E, 0x1F, 0x98, 0xF8, 0xFC, 0x52, 0xBE],
+);
 /// `CLSID_WICIcoDecoder` (`C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE`).
 pub const CLSID_WIC_ICO_DECODER: Guid = Guid::new(
     0xC61B_FCDF,
@@ -3144,7 +3151,8 @@ fn frame_encode_vtable() -> *const *const c_void {
 // ---- `CoCreateInstance` & `windowscodecs.dll` Win64 Exports ----
 
 /// Routes `CoCreateInstance` for `CLSID_WICImagingFactory`, `CLSID_WICImagingFactory2`,
-/// `CLSID_WICIcoDecoder`, `CLSID_WICTiffDecoder`, and `CLSID_WICWebpDecoder`.
+/// `CLSID_WICGifDecoder`, `CLSID_WICIcoDecoder`, `CLSID_WICTiffDecoder`, and
+/// `CLSID_WICWebpDecoder`.
 ///
 /// Returns `Some(hr)` when `clsid` matches a registered WIC CLSID, or `None` otherwise.
 ///
@@ -3156,7 +3164,8 @@ pub unsafe fn try_co_create_wic_factory(
     riid: &Guid,
     ppv: *mut *mut c_void,
 ) -> Option<i32> {
-    if *clsid == CLSID_WIC_ICO_DECODER
+    if *clsid == CLSID_WIC_GIF_DECODER
+        || *clsid == CLSID_WIC_ICO_DECODER
         || *clsid == CLSID_WIC_TIFF_DECODER
         || *clsid == CLSID_WIC_WEBP_DECODER
     {
@@ -3170,7 +3179,12 @@ pub unsafe fn try_co_create_wic_factory(
         if *riid != IID_IUNKNOWN && *riid != IID_IWIC_BITMAP_DECODER {
             return Some(E_NOINTERFACE);
         }
-        let (container, label) = if *clsid == CLSID_WIC_ICO_DECODER {
+        let (container, label) = if *clsid == CLSID_WIC_GIF_DECODER {
+            (
+                GUID_CONTAINER_FORMAT_GIF,
+                "CoCreateInstance(CLSID_WICGifDecoder)",
+            )
+        } else if *clsid == CLSID_WIC_ICO_DECODER {
             (
                 GUID_CONTAINER_FORMAT_ICO,
                 "CoCreateInstance(CLSID_WICIcoDecoder)",
@@ -4513,6 +4527,137 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn wic_com_gif_clsid_and_codec_fuzz_safety() {
+        let _global_guard = lock_global_os_ext_for_test();
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+        let create_stream_on_hglobal: unsafe extern "win64" fn(
+            *mut c_void,
+            i32,
+            *mut *mut c_void,
+        ) -> i32 = unsafe {
+            let addr =
+                crate::win64_os_ext::lookup_win64_os_export("ole32.dll", "CreateStreamOnHGlobal")
+                    .expect("CreateStreamOnHGlobal");
+            std::mem::transmute(addr)
+        };
+        let make_stream = |bytes: &[u8]| -> *mut c_void {
+            let mut stm: *mut c_void = ptr::null_mut();
+            unsafe {
+                assert_eq!(create_stream_on_hglobal(ptr::null_mut(), 1, &mut stm), S_OK);
+                let stm_write: unsafe extern "win64" fn(
+                    *mut c_void,
+                    *const u8,
+                    u32,
+                    *mut u32,
+                ) -> i32 = vslot(stm, 4);
+                let mut written = 0u32;
+                assert_eq!(
+                    stm_write(stm, bytes.as_ptr(), bytes.len() as u32, &mut written),
+                    S_OK
+                );
+            }
+            stm
+        };
+
+        // 1. Minimal valid 2x1 GIF89a with transparency and verify CLSID_WICGifDecoder routing.
+        // LZW min_code_size=2 (3-bit LSB-first codes: clear=4 (100), 0 (000), 1 (001), eoi=5 (101)).
+        // Packed 12 bits: 0b1010_0100_0100 = 0x0A44 => bytes [0x44, 0x0A].
+        let gif_valid: Vec<u8> = vec![
+            b'G', b'I', b'F', b'8', b'9', b'a', 2, 0, 1, 0, 0x80, 0, 0, // LSD + 2-color GCT
+            255, 0, 0, 0, 0, 255, // color 0 = red, color 1 = blue
+            0x21, 0xF9, 4, 0x05, 0, 0, 1, 0, // GCE: disposal=1, transparent=1
+            0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0, // Image Descriptor
+            2, 2, 0x44, 0x0A, 0, // LZW data sub-block + terminator
+            0x3B,
+        ];
+
+        unsafe {
+            let mut dec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                try_co_create_wic_factory(
+                    &CLSID_WIC_GIF_DECODER,
+                    ptr::null_mut(),
+                    &IID_IWIC_BITMAP_DECODER,
+                    &mut dec,
+                ),
+                Some(S_OK)
+            );
+            type FnDecInit = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> i32;
+            type FnDecCount = unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32;
+            type FnDecFrame = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            type FnRel = unsafe extern "win64" fn(*mut c_void) -> u32;
+            type FnCopyPx =
+                unsafe extern "win64" fn(*mut c_void, *const WicRect, u32, u32, *mut u8) -> i32;
+
+            let dec_init: FnDecInit = vslot(dec, 4);
+            let dec_count: FnDecCount = vslot(dec, 12);
+            let dec_frame: FnDecFrame = vslot(dec, 13);
+            let rel: FnRel = vslot(dec, 2);
+
+            let stm = make_stream(&gif_valid);
+            let rel_stm: FnRel = vslot(stm, 2);
+            assert_eq!(dec_init(dec, stm, 0), S_OK);
+            let mut nframes = 0u32;
+            assert_eq!(dec_count(dec, &mut nframes), S_OK);
+            assert_eq!(nframes, 1);
+
+            let mut frame: *mut c_void = ptr::null_mut();
+            assert_eq!(dec_frame(dec, 0, &mut frame), S_OK);
+            let copy_px: FnCopyPx = vslot(frame, 7);
+            let mut rgba = [0u8; 8];
+            assert_eq!(copy_px(frame, ptr::null(), 8, 8, rgba.as_mut_ptr()), S_OK);
+            assert_eq!(rgba, [255, 0, 0, 255, 0, 0, 0, 0]);
+            let mut missing: *mut c_void = ptr::null_mut();
+            assert_eq!(dec_frame(dec, 1, &mut missing), WINCODEC_ERR_FRAMEMISSING);
+            assert!(missing.is_null());
+
+            assert_eq!(rel(frame), 0);
+            assert_eq!(rel_stm(stm), 0);
+            assert_eq!(rel(dec), 0);
+        }
+
+        // 2. Deterministic malformed-input fuzz sweep for GIF, ICO, and WebP VP8L (zero panics).
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u8
+        };
+
+        let prefixes: &[&[u8]] = &[
+            b"GIF87a",
+            b"GIF89a",
+            &[0, 0, 1, 0, 1, 0],
+            &[0, 0, 2, 0, 1, 0],
+            b"RIFF\x20\x00\x00\x00WEBPVP8L\x14\x00\x00\x00\x2F",
+            b"RIFF\x00\x00\x00\x00WEBPVP8 ",
+        ];
+        for &prefix in prefixes {
+            for case in 0..64usize {
+                let tail_len = (case * 7) % 96;
+                let mut buf = prefix.to_vec();
+                for _ in 0..tail_len {
+                    buf.push(next_u8());
+                }
+                let _ = decode_image_frames_with_dpi(&buf);
+            }
+        }
+        // Single-byte mutations on valid GIF89a header/body.
+        for i in 0..gif_valid.len() {
+            let mut mut_gif = gif_valid.clone();
+            mut_gif[i] ^= 0xFF;
+            let _ = decode_image_frames_with_dpi(&mut_gif);
+        }
+        // Empty and tiny buffers.
+        for len in 0..16usize {
+            let buf = vec![0xAAu8; len];
+            let _ = decode_image_frames_with_dpi(&buf);
+        }
         assert_eq!(default_os_ext().wic.active_object_count(), 0);
     }
 }
