@@ -5,9 +5,10 @@
 //! external crates, zero `std::net`, and zero host registry/credential escapes.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/
 
+use super::conpty_linux::LinuxPty;
 use super::{
     default_os_ext, engine_ui_sys, lookup_win64_os_export, ERROR_ACCESS_DENIED,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, E_INVALIDARG,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, E_FAIL, E_INVALIDARG,
     NTSTATUS_INVALID_PARAMETER, NTSTATUS_SUCCESS, S_OK,
 };
 use crate::resolver::ImportResolution;
@@ -100,14 +101,18 @@ struct WaitRegistration {
     flags: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct PseudoConsoleEntry {
     cols: i16,
     rows: i16,
     h_input: usize,
     h_output: usize,
     flags: u32,
+    pty: Option<Arc<LinuxPty>>,
 }
+
+/// Callback installed by the runtime to wire Win32 pipe handles to a live [`LinuxPty`].
+pub type StartConPtyBridgeFn = fn(usize, usize, usize, Arc<LinuxPty>);
 
 /// Runtime hooks supplied by `al-runtime` (`linux64_exec`) while executing an external PE64 guest.
 #[derive(Clone, Copy)]
@@ -120,6 +125,8 @@ pub struct AlacrittyExtRuntimeHooks {
     pub get_last_error: fn() -> u32,
     pub open_existing_file: fn(&str, u32) -> Result<u64, u32>,
     pub create_named_pipe: fn(&str) -> Option<u64>,
+    pub start_conpty_bridge: Option<StartConPtyBridgeFn>,
+    pub stop_conpty_bridge: Option<fn(usize)>,
 }
 
 static RUNTIME_HOOKS: AtomicPtr<AlacrittyExtRuntimeHooks> = AtomicPtr::new(ptr::null_mut());
@@ -243,10 +250,23 @@ impl AlacrittyExtState {
             .clear();
         self.next_hpcon_handle
             .store(HPCON_HANDLE_BASE, Ordering::Release);
-        self.pseudo_consoles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let removed_pcs: Vec<(usize, PseudoConsoleEntry)> = {
+            let mut guard = self
+                .pseudo_consoles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entries = std::mem::take(&mut *guard);
+            entries.into_iter().collect()
+        };
+        let stop_hook = active_hooks().and_then(|h| h.stop_conpty_bridge);
+        for (hpcon, entry) in removed_pcs {
+            if let Some(stop) = stop_hook {
+                stop(hpcon);
+            }
+            if let Some(pty) = entry.pty {
+                pty.close();
+            }
+        }
         self.next_pipe_handle
             .store(PIPE_HANDLE_BASE, Ordering::Release);
         self.named_pipes
@@ -333,6 +353,26 @@ impl AlacrittyExtState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&hpcon)
             .map(|entry| (entry.cols, entry.rows))
+    }
+
+    /// Returns the live [`LinuxPty`] associated with `hpcon`, if any.
+    #[must_use]
+    pub fn pseudo_console_pty(&self, hpcon: usize) -> Option<Arc<LinuxPty>> {
+        self.pseudo_consoles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hpcon)
+            .and_then(|entry| entry.pty.clone())
+    }
+
+    /// Returns the raw `(h_input, h_output, flags)` recorded for a tracked pseudoconsole.
+    #[must_use]
+    pub fn pseudo_console_pipes(&self, hpcon: usize) -> Option<(usize, usize, u32)> {
+        self.pseudo_consoles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hpcon)
+            .map(|entry| (entry.h_input, entry.h_output, entry.flags))
     }
 
     /// Registers a standalone window handle and class name for unit testing.
@@ -850,9 +890,13 @@ win64_abi_fn!(hle_create_pseudo_console(
     // SAFETY: `ph_pc` passed `is_valid_guest_mut_ptr`.
     unsafe { ptr::write_unaligned(ph_pc, ptr::null_mut()) };
     let (cols, rows) = decode_coord(size);
+    let known_flags = super::conpty_linux::PSEUDOCONSOLE_INHERIT_CURSOR
+        | super::conpty_linux::PSEUDOCONSOLE_RESIZE_QUIRK
+        | super::conpty_linux::PSEUDOCONSOLE_WIN32_INPUT_MODE
+        | super::conpty_linux::PSEUDOCONSOLE_PASSTHROUGH_MODE;
     if cols <= 0
         || rows <= 0
-        || (dw_flags & !1) != 0
+        || (dw_flags & !known_flags) != 0
         || h_input.is_null()
         || h_input as usize == INVALID_HANDLE_VAL
         || h_output.is_null()
@@ -860,6 +904,13 @@ win64_abi_fn!(hle_create_pseudo_console(
     {
         return E_INVALIDARG;
     }
+    let pty = match LinuxPty::open(cols, rows) {
+        Ok(p) => Some(Arc::new(p)),
+        Err(_) => {
+            st.set_last_error(ERROR_ACCESS_DENIED);
+            return E_FAIL;
+        }
+    };
     let handle = st.next_hpcon_handle.fetch_add(1, Ordering::Relaxed);
     st.pseudo_consoles
         .lock()
@@ -872,8 +923,14 @@ win64_abi_fn!(hle_create_pseudo_console(
                 h_input: h_input as usize,
                 h_output: h_output as usize,
                 flags: dw_flags,
+                pty: pty.clone(),
             },
         );
+    if let (Some(hooks), Some(pty_arc)) = (active_hooks(), pty) {
+        if let Some(start) = hooks.start_conpty_bridge {
+            start(handle, h_input as usize, h_output as usize, pty_arc);
+        }
+    }
     // SAFETY: `ph_pc` passed `is_valid_guest_mut_ptr`.
     unsafe { ptr::write_unaligned(ph_pc, handle as *mut c_void) };
     st.set_last_error(ERROR_SUCCESS);
@@ -894,15 +951,23 @@ win64_abi_fn!(hle_resize_pseudo_console(h_pc: *mut c_void, size: u32) -> i32 {
     if h_pc.is_null() {
         return E_HANDLE;
     }
-    let mut pcs = st
-        .pseudo_consoles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(entry) = pcs.get_mut(&(h_pc as usize)) else {
-        return E_HANDLE;
+    let pty = {
+        let mut pcs = st
+            .pseudo_consoles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = pcs.get_mut(&(h_pc as usize)) else {
+            return E_HANDLE;
+        };
+        entry.cols = cols;
+        entry.rows = rows;
+        entry.pty.clone()
     };
-    entry.cols = cols;
-    entry.rows = rows;
+    if let Some(pty) = pty {
+        if pty.resize(cols, rows).is_err() {
+            return E_FAIL;
+        }
+    }
     st.set_last_error(ERROR_SUCCESS);
     S_OK
 });
@@ -915,10 +980,20 @@ win64_abi_fn!(hle_close_pseudo_console(h_pc: *mut c_void) -> () {
         HleCallDisposition::Handled,
     );
     if !h_pc.is_null() {
-        st.pseudo_consoles
+        let hpcon = h_pc as usize;
+        let removed = st
+            .pseudo_consoles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(h_pc as usize));
+            .remove(&hpcon);
+        if let Some(entry) = removed {
+            if let Some(stop) = active_hooks().and_then(|h| h.stop_conpty_bridge) {
+                stop(hpcon);
+            }
+            if let Some(pty) = entry.pty {
+                pty.close();
+            }
+        }
     }
 });
 

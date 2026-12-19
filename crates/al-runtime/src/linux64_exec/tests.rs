@@ -1186,6 +1186,66 @@ fn seh_unwind_ex_thunks_catalog_lookup_capture_and_synthetic_frame() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
+fn rtl_unwind_status_longjump_restores_jump_buffer() {
+    let f_unwind: unsafe extern "win64" fn(u64, u64, *mut u8, u64) = unsafe {
+        std::mem::transmute(hle_target_addr_for_symbol("ntdll.dll", "RtlUnwind").unwrap() as usize)
+    };
+    let f_unwind_ex: unsafe extern "win64" fn(u64, u64, *mut u8, u64, *mut u8, *mut u8) = unsafe {
+        std::mem::transmute(
+            hle_target_addr_for_symbol("ntdll.dll", "RtlUnwindEx").unwrap() as usize,
+        )
+    };
+
+    // Test RtlUnwind with STATUS_LONGJUMP (0x8000_0026).
+    let mut jmp_buf = [0u8; 0x100];
+    let mut exc_rec = [0u8; 0x98];
+    let r = unsafe { hle_crt_setjmp(jmp_buf.as_mut_ptr(), std::ptr::null_mut()) };
+    if r == 0 {
+        exc_rec[0..4].copy_from_slice(&STATUS_LONGJUMP.to_le_bytes());
+        exc_rec[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+        exc_rec[0x20..0x28].copy_from_slice(&(jmp_buf.as_ptr() as usize as u64).to_le_bytes());
+        let target_ip = u64::from_le_bytes(jmp_buf[0x50..0x58].try_into().unwrap());
+        unsafe { f_unwind(0, target_ip, exc_rec.as_mut_ptr(), 42) };
+        panic!("RtlUnwind(STATUS_LONGJUMP) must not return");
+    }
+    assert_eq!(r, 42);
+
+    // Test RtlUnwindEx with STATUS_LONGJUMP (0x8000_0026) and zero return_value -> normalized to 1.
+    let mut jmp_buf2 = [0u8; 0x100];
+    let mut exc_rec2 = [0u8; 0x98];
+    let r2 = unsafe { hle_crt_setjmp(jmp_buf2.as_mut_ptr(), std::ptr::null_mut()) };
+    if r2 == 0 {
+        exc_rec2[0..4].copy_from_slice(&STATUS_LONGJUMP.to_le_bytes());
+        exc_rec2[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+        exc_rec2[0x20..0x28].copy_from_slice(&(jmp_buf2.as_ptr() as usize as u64).to_le_bytes());
+        let target_ip2 = u64::from_le_bytes(jmp_buf2[0x50..0x58].try_into().unwrap());
+        unsafe {
+            f_unwind_ex(
+                0,
+                target_ip2,
+                exc_rec2.as_mut_ptr(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        panic!("RtlUnwindEx(STATUS_LONGJUMP) must not return");
+    }
+    assert_eq!(r2, 1);
+
+    // Guard: non-executable rip in JUMP_BUFFER must be rejected instead of jumping.
+    let mut bad_buf = [0u8; 0x100];
+    bad_buf[0x50..0x58].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut bad_exc = [0u8; 0x98];
+    bad_exc[0..4].copy_from_slice(&STATUS_LONGJUMP.to_le_bytes());
+    bad_exc[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+    bad_exc[0x20..0x28].copy_from_slice(&(bad_buf.as_ptr() as usize as u64).to_le_bytes());
+    let mem = LinuxExecMem::new();
+    assert!(extract_longjmp_target(&mem, bad_exc.as_mut_ptr()).is_none());
+}
+
+#[test]
 fn move_and_replace_host_file_semantics_and_guards() {
     let dir = std::env::temp_dir().join(format!(
         "al_entry97_move_replace_test_{}",
@@ -1855,6 +1915,8 @@ fn forwarder_load_library_get_proc_address_and_debug_id() {
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -2309,6 +2371,8 @@ pub(super) fn xinput_catalog_fixture(
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -2857,6 +2921,8 @@ fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -3488,6 +3554,8 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -3894,6 +3962,8 @@ fn linux64_wininet_resolves_thunks_and_invokes_offline_lifecycle() {
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -4315,6 +4385,8 @@ fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -4755,6 +4827,8 @@ fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecyc
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -5205,6 +5279,8 @@ fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -6476,6 +6552,8 @@ fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
         named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),

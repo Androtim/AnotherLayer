@@ -51,6 +51,7 @@ pub mod cli_batch8_ext;
 pub mod cli_batch9_ext;
 pub mod cli_batch_ext;
 pub mod comctl_comdlg_imm_ext;
+pub mod conpty_linux;
 pub mod crt_gdi_ext;
 pub mod crypt32_ext;
 pub mod d3dcompiler_ext;

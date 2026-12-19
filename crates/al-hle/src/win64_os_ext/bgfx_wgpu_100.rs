@@ -159,6 +159,27 @@ pub struct RuntimeWindowClassMeta {
     pub class_name: String,
 }
 
+/// Parameters extracted from `CreateProcessW` when `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` is set.
+#[derive(Debug, Clone)]
+pub struct ConPtySpawnRequest {
+    pub hpcon: usize,
+    pub app_name: Option<String>,
+    pub cmd_line: Option<String>,
+    pub current_dir: Option<String>,
+}
+
+/// Win32 `PROCESS_INFORMATION` handles and IDs returned by a ConPTY runtime spawn hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConPtySpawnResult {
+    pub h_process: usize,
+    pub h_thread: usize,
+    pub process_id: u32,
+    pub thread_id: u32,
+}
+
+/// Callback installed by the runtime to spawn a ConPTY child process on Linux.
+pub type SpawnConPtyProcessFn = fn(&ConPtySpawnRequest) -> Result<ConPtySpawnResult, u32>;
+
 /// Runtime hooks bridging `bgfx_wgpu_100` with an active `al-runtime` Linux PE64 execution.
 pub struct BgfxWgpuRuntimeHooks {
     pub set_errno: fn(code: i32),
@@ -168,6 +189,8 @@ pub struct BgfxWgpuRuntimeHooks {
     pub module_base_name: fn(h_module: *mut c_void) -> Option<String>,
     pub mapped_file_guest_path: fn(addr: usize) -> Option<String>,
     pub lookup_window_class: fn(key: Result<&str, u16>) -> Option<RuntimeWindowClassMeta>,
+    pub spawn_conpty_process: Option<SpawnConPtyProcessFn>,
+    pub get_exit_code_process: Option<fn(usize) -> Option<u32>>,
 }
 
 static ACTIVE_RUNTIME_HOOKS: RwLock<Option<&'static BgfxWgpuRuntimeHooks>> = RwLock::new(None);
@@ -1197,18 +1220,118 @@ bw_abi_fn!(pub hle_create_process_a(
     unsafe { sandbox_create_process_denied("CreateProcessA", lp_process_information) }
 });
 
+unsafe fn extract_pseudoconsole_from_startupinfoex(
+    dw_creation_flags: u32,
+    lp_startup_info: *mut c_void,
+) -> Option<usize> {
+    if (dw_creation_flags & super::conpty_linux::EXTENDED_STARTUPINFO_PRESENT) == 0
+        || !is_valid_guest_ptr(lp_startup_info)
+    {
+        return None;
+    }
+    let si_base = lp_startup_info.cast::<u8>();
+    // STARTUPINFOEXW.StartupInfo.cb is at offset 0; lpAttributeList is at offset 104 (sizeof = 112).
+    // SAFETY: Caller supplied a valid `STARTUPINFOEXW` pointer.
+    let cb = unsafe { ptr::read_unaligned(si_base.cast::<u32>()) };
+    if cb < 112 {
+        return None;
+    }
+    // SAFETY: `cb >= 112`, so offset 104..112 is within bounds.
+    let attr_list = unsafe { ptr::read_unaligned(si_base.add(104).cast::<usize>()) };
+    if attr_list == 0 || !is_valid_guest_ptr(attr_list as *const c_void) {
+        return None;
+    }
+    let base = attr_list as *const u8;
+    // SAFETY: Checking header magic written by `InitializeProcThreadAttributeList`.
+    let magic = unsafe { ptr::read_unaligned(base.cast::<u64>()) };
+    if magic != PROC_THREAD_ATTR_MAGIC {
+        return None;
+    }
+    // SAFETY: Reading attribute count from header offset 12.
+    let count = unsafe { ptr::read_unaligned(base.add(12).cast::<u32>()) };
+    let max_count = count.min(PROC_THREAD_ATTR_MAX_COUNT);
+    for idx in 0..max_count {
+        let slot_off =
+            PROC_THREAD_ATTR_HEADER_BYTES + (idx as usize) * PROC_THREAD_ATTR_ENTRY_BYTES;
+        // SAFETY: `UpdateProcThreadAttribute` populated `count` entries of 24 bytes each.
+        let attribute = unsafe { ptr::read_unaligned(base.add(slot_off).cast::<usize>()) };
+        let cb_size = unsafe { ptr::read_unaligned(base.add(slot_off + 8).cast::<usize>()) };
+        let lp_value = unsafe { ptr::read_unaligned(base.add(slot_off + 16).cast::<usize>()) };
+        if attribute == super::conpty_linux::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+            && cb_size >= 4
+            && lp_value != 0
+        {
+            return Some(lp_value);
+        }
+    }
+    None
+}
+
 bw_abi_fn!(pub hle_create_process_w(
-    _lp_application_name: *const u16,
-    _lp_command_line: *mut u16,
+    lp_application_name: *const u16,
+    lp_command_line: *mut u16,
     _lp_process_attributes: *mut c_void,
     _lp_thread_attributes: *mut c_void,
     _b_inherit_handles: i32,
-    _dw_creation_flags: u32,
+    dw_creation_flags: u32,
     _lp_environment: *mut c_void,
-    _lp_current_directory: *const u16,
-    _lp_startup_info: *mut c_void,
+    lp_current_directory: *const u16,
+    lp_startup_info: *mut c_void,
     lp_process_information: *mut c_void,
 ) -> i32 {
+    // SAFETY: `lp_startup_info` is pointer-validated before reading `STARTUPINFOEXW`.
+    if let Some(hpcon) =
+        unsafe { extract_pseudoconsole_from_startupinfoex(dw_creation_flags, lp_startup_info) }
+    {
+        if let Some(spawn_fn) = active_hooks().and_then(|h| h.spawn_conpty_process) {
+            let st = &default_os_ext().bgfx_wgpu;
+            st.record_call(KERNEL32_DLL, "CreateProcessW", HleCallDisposition::Handled);
+            let app_name = (!lp_application_name.is_null()
+                && is_valid_guest_ptr(lp_application_name))
+            .then(|| unsafe { read_wstr_bounded(lp_application_name, 32768) })
+            .flatten();
+            let cmd_line = (!lp_command_line.is_null()
+                && is_valid_guest_ptr(lp_command_line.cast_const()))
+            .then(|| unsafe { read_wstr_bounded(lp_command_line.cast_const(), 32768) })
+            .flatten();
+            let current_dir = (!lp_current_directory.is_null()
+                && is_valid_guest_ptr(lp_current_directory))
+            .then(|| unsafe { read_wstr_bounded(lp_current_directory, 32768) })
+            .flatten();
+            let req = ConPtySpawnRequest {
+                hpcon,
+                app_name,
+                cmd_line,
+                current_dir,
+            };
+            match spawn_fn(&req) {
+                Ok(res) => {
+                    if is_valid_guest_mut_ptr(lp_process_information) {
+                        let out = lp_process_information.cast::<u8>();
+                        // SAFETY: Caller supplied writable 24-byte `PROCESS_INFORMATION` buffer.
+                        unsafe {
+                            ptr::write_unaligned(out.cast::<usize>(), res.h_process);
+                            ptr::write_unaligned(out.add(8).cast::<usize>(), res.h_thread);
+                            ptr::write_unaligned(out.add(16).cast::<u32>(), res.process_id);
+                            ptr::write_unaligned(out.add(20).cast::<u32>(), res.thread_id);
+                        }
+                    }
+                    st.set_last_error(ERROR_SUCCESS);
+                    return 1;
+                }
+                Err(win32_err) => {
+                    if is_valid_guest_mut_ptr(lp_process_information) {
+                        // SAFETY: Caller provided writable 24-byte `PROCESS_INFORMATION` buffer.
+                        unsafe {
+                            ptr::write_bytes(lp_process_information.cast::<u8>(), 0, PROCESS_INFO_BYTES)
+                        };
+                    }
+                    st.set_last_error(win32_err);
+                    return 0;
+                }
+            }
+        }
+    }
     // SAFETY: `lp_process_information` is pointer-validated before zeroing.
     unsafe { sandbox_create_process_denied("CreateProcessW", lp_process_information) }
 });
@@ -1238,6 +1361,11 @@ bw_abi_fn!(pub hle_get_exit_code_process(
         .copied()
     {
         entry.unwrap_or(STILL_ACTIVE)
+    } else if let Some(code) = active_hooks()
+        .and_then(|h| h.get_exit_code_process)
+        .and_then(|f| f(val))
+    {
+        code
     } else {
         st.set_last_error(ERROR_INVALID_HANDLE);
         return 0;

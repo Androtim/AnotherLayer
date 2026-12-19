@@ -658,6 +658,7 @@ impl AsyncIoManager {
                 &req,
                 port_state.as_ref().map(|(p, k)| (p, *k)),
                 &self.threading,
+                &self.active_requests,
                 OverlappedIoStatus::Canceled,
                 ERROR_OPERATION_ABORTED,
                 Vec::new(),
@@ -905,6 +906,7 @@ fn finalize_request(
     req: &Arc<OverlappedRequestState>,
     port: Option<(&Arc<IocpPortState>, u64)>,
     threading: &ThreadingRuntime,
+    active_requests: &AtomicUsize,
     new_status: OverlappedIoStatus,
     error_code: u32,
     data: Vec<u8>,
@@ -917,6 +919,10 @@ fn finalize_request(
         if !matches!(inner.status, OverlappedIoStatus::Pending) {
             return false;
         }
+        // Decrement active count BEFORE publishing terminal status, signaling the event,
+        // or pushing the IOCP completion packet so callers woken by completion never see
+        // a stale non-zero active_request_count.
+        active_requests.fetch_sub(1, Ordering::AcqRel);
         let bytes_transferred = u32::try_from(data.len()).unwrap_or(u32::MAX);
         inner.status = new_status;
         inner.bytes_transferred = bytes_transferred;
@@ -951,13 +957,18 @@ fn finalize_request(
     true
 }
 
-fn execute_read_task(task: AsyncReadTask, threading: &ThreadingRuntime) {
+fn execute_read_task(
+    task: AsyncReadTask,
+    threading: &ThreadingRuntime,
+    active_requests: &AtomicUsize,
+) {
     let start = Instant::now();
     if task.request.canceled.load(Ordering::Acquire) {
         let _ = finalize_request(
             &task.request,
             task.port.as_ref().map(|(p, k)| (p, *k)),
             threading,
+            active_requests,
             OverlappedIoStatus::Canceled,
             ERROR_OPERATION_ABORTED,
             Vec::new(),
@@ -999,6 +1010,7 @@ fn execute_read_task(task: AsyncReadTask, threading: &ThreadingRuntime) {
                     &task.request,
                     task.port.as_ref().map(|(p, k)| (p, *k)),
                     threading,
+                    active_requests,
                     OverlappedIoStatus::Canceled,
                     ERROR_OPERATION_ABORTED,
                     Vec::new(),
@@ -1007,6 +1019,7 @@ fn execute_read_task(task: AsyncReadTask, threading: &ThreadingRuntime) {
                 &task.request,
                 task.port.as_ref().map(|(p, k)| (p, *k)),
                 threading,
+                active_requests,
                 OverlappedIoStatus::Completed,
                 ERROR_SUCCESS,
                 bytes,
@@ -1031,6 +1044,7 @@ fn execute_read_task(task: AsyncReadTask, threading: &ThreadingRuntime) {
                 &task.request,
                 task.port.as_ref().map(|(p, k)| (p, *k)),
                 threading,
+                active_requests,
                 OverlappedIoStatus::Canceled,
                 ERROR_OPERATION_ABORTED,
                 Vec::new(),
@@ -1043,6 +1057,7 @@ fn execute_read_task(task: AsyncReadTask, threading: &ThreadingRuntime) {
                 &task.request,
                 task.port.as_ref().map(|(p, k)| (p, *k)),
                 threading,
+                active_requests,
                 OverlappedIoStatus::Failed,
                 ERROR_HANDLE_EOF,
                 Vec::new(),
@@ -1075,8 +1090,7 @@ fn worker_loop(
             }
         };
 
-        execute_read_task(task, &threading);
-        active_requests.fetch_sub(1, Ordering::AcqRel);
+        execute_read_task(task, &threading, &active_requests);
     }
     live_workers.fetch_sub(1, Ordering::AcqRel);
 }

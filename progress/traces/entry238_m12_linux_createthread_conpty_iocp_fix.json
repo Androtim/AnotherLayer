@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "entry": 238,
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "component": "linux64_exec (RtlUnwind/RtlUnwindEx STATUS_LONGJUMP restoration + named_pipes MutexGuard deadlock fix + pending overlapped pipe read queue) + conpty_linux (pure-Rust POSIX PTY bridge) + async_io (IOCP active_requests completion ordering fix)",
+  "summary": "Root-caused the Entry #237 wezterm-gui.exe SignalFault (0xC0000005) under gdb on Linux: embedded Lua triggered a normal syntax error caught via setjmpex/longjmp, and MSVC __longjmp_internal invoked ntdll!RtlUnwind with STATUS_LONGJUMP (0x80000026) and ExceptionInformation[0] pointing to the Win64 _JUMP_BUFFER. Because hle_rtl_unwind and hle_rtl_unwind_ex returned instead of restoring the jump buffer, execution looped back into MSVC's non-returning unwind loop with a clobbered rcx (0x7ff82ffe2214) and faulted at mov 0x50(%rcx), %rdx. Added extract_longjmp_target and hle_crt_longjmp completion in both hle_rtl_unwind_inner and hle_rtl_unwind_ex (dropping host Arcs/guards before jumping and validating RIP executability), plus a targeted regression test. Implemented a zero-crate pure-Rust Linux ConPTY bridge (conpty_linux.rs) using raw POSIX PTY declarations (posix_openpt, grantpt, unlockpt, ptsname_r, ioctl TIOCSWINSZ/TIOCGWINSZ/TIOCSCTTY, setsid, dup2, poll), wired into alacritty_ext.rs (CreatePseudoConsole/ResizePseudoConsole/ClosePseudoConsole with full 0x0F flag support), bgfx_wgpu_100.rs (STARTUPINFOEXW PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE dispatch in CreateProcessW and live child exit polling in GetExitCodeProcess), and linux64_exec.rs (reader/writer pump threads, child lifecycle/reaping, pending overlapped pipe read completion). Fixed a Rust 2021 if-let temporary MutexGuard self-deadlock on env.named_pipes in hle_read_file, hle_write_file, and hle_close_handle that stalled blocking anonymous pipe reads. Unmodified Alacritty-v0.17.0-portable.exe now spawns /bin/sh on a live Linux /dev/pts/* PTY and renders crisp colored ANSI blocks and anti-aliased terminal glyphs. Fixed the CI timing flake in async_io.rs by decrementing active_requests inside finalize_request before publishing terminal state, signaling events, or pushing IOCP completion packets.",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/conpty_linux.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/async_io.rs",
+    "crates/al-hle/src/win64_os_ext/alacritty_ext.rs",
+    "crates/al-hle/src/win64_os_ext/bgfx_wgpu_100.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/tests.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "Zlib"
+    ],
+    "test_binaries_location": "/tmp/al_entry238 (WSL only, removed before commit)"
+  },
+  "wezterm_sigsegv_root_cause": {
+    "binary": "wezterm-gui.exe 20240203-110809-5046fc22 (MIT)",
+    "repro_command": "wezterm-gui.exe show-keys",
+    "faulting_thread": "al-linux-pe64-m (main thread)",
+    "fault_rva": "0x1edf05d (mov 0x50(%rcx), %rdx)",
+    "exception_code": "0xC0000005 (3221225477)",
+    "bad_register_state": "rcx=0x7ff82ffe2214, si_addr=0x7ff82ffe2264",
+    "root_cause": "hle_rtl_unwind returned to MSVC __longjmp_internal after STATUS_LONGJUMP (0x80000026) instead of restoring the validated _JUMP_BUFFER from ExceptionInformation[0]",
+    "fix": "Validate STATUS_LONGJUMP ExceptionRecord and executable _JUMP_BUFFER.Rip via extract_longjmp_target, run disp.rtl_unwind/rtl_unwind_ex inside a scoped block to drop host Arcs/guards, then restore registers via hle_crt_longjmp",
+    "after_fix_show_keys": "exit_code=0 (ExitProcess), 137173 hle_calls, 0 hle_errors, 0 wx_violations, 0 live_com_leaked, 798.64ms wall time, full Default/CopyMode/Mouse key tables printed",
+    "after_fix_start_default": "exit_code=1 (ExitProcess), 137776 hle_calls, 0 hle_errors, 0 wx_violations, no SignalFault; after ConPTY flag fix passes CreatePseudoConsole and reaches portable_pty CreateProcessW cmd.exe (os error 2 from safe host-path resolver)"
+  },
+  "linux_conpty_bridge": {
+    "module": "crates/al-hle/src/win64_os_ext/conpty_linux.rs",
+    "external_crates": 0,
+    "posix_apis": [
+      "posix_openpt(O_RDWR|O_NOCTTY)",
+      "fcntl(F_SETFD, FD_CLOEXEC)",
+      "grantpt",
+      "unlockpt",
+      "ptsname_r",
+      "ioctl(TIOCSWINSZ/TIOCGWINSZ/TIOCSCTTY)",
+      "setsid",
+      "dup2",
+      "poll",
+      "read/write/close"
+    ],
+    "pipe_deadlock_fix": "Bound env.named_pipes.lock() results to local variables before entering if let Some(pipe) in hle_read_file, hle_write_file, and hle_close_handle so the MutexGuard drops before re-locking inside the blocking read loop or drain_pending_pipe_reads",
+    "alacritty_live_result": {
+      "binary": "Alacritty-v0.17.0-portable.exe (Apache-2.0)",
+      "before": "Error: Os { code: 5, kind: PermissionDenied, message: \"Access is denied.\" } (uniform #181818 swap #1)",
+      "after": "spawns /bin/sh on /dev/pts/3 (stty size 37x90), SwapBuffers #2 captured at 1280x720 non_zero=true non_uniform=true showing crisp ANSI GREEN/BLUE/RED background blocks, bold yellow 'AnotherLayer Linux ConPTY OK!', white 'Hello from /bin/sh on POSIX PTY!', and hollow cursor"
+    },
+    "wezterm_start_with_host_sh": {
+      "command": "wezterm-gui.exe start -- /tmp/al_entry238/hello.sh",
+      "result": "passes CreatePseudoConsole and CreateProcessW, spawns host script, then hits Rust panic in downstream startup (873.72ms, 137613 hle_calls, 0 hle_errors)"
+    }
+  },
+  "iocp_flake_fix": {
+    "test": "tests::hle_dispatch_shared_iocp_overlapped_read_cancel_and_close",
+    "file": "crates/al-hle/src/async_io.rs",
+    "root_cause": "worker_loop decremented active_requests after execute_read_task returned, creating a race window where GetQueuedCompletionStatus, GetOverlappedResult, or CloseHandle could observe active_request_count() == 1",
+    "fix": "Moved active_requests.fetch_sub(1, Ordering::AcqRel) inside finalize_request under req.inner lock on the single Pending -> terminal transition, strictly before updating status, notifying req.cv, signaling the event, or pushing the IOCP completion packet"
+  },
+  "verification": {
+    "windows_fmt_check": "pass",
+    "windows_clippy_workspace_all_targets_deny_warnings": "pass",
+    "windows_iocp_stress_50x": "50/50 passed",
+    "windows_test_al_hle_conpty": "2 passed, 0 failed",
+    "windows_test_al_runtime_export_forwarder": "4 passed, 0 failed",
+    "wsl_fmt_check": "pass",
+    "wsl_clippy_workspace_all_targets_deny_warnings": "pass",
+    "wsl_iocp_stress_20x": "20/20 passed",
+    "wsl_test_al_hle_conpty": "3 passed, 0 failed",
+    "wsl_test_al_runtime_export_forwarder": "4 passed, 0 failed",
+    "wsl_test_al_runtime_rtl_unwind_status_longjump": "1 passed, 0 failed",
+    "xtask_policy": "pass",
+    "xtask_devlog_check": "pass"
+  }
+}
