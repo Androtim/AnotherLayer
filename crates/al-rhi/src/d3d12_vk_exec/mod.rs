@@ -632,6 +632,7 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndirect { bindings, .. }
                 | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
                 | D3d12ExecCommand::DispatchMesh { bindings, .. }
+                | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. }
                 | D3d12ExecCommand::TraceRays { bindings, .. } => {
                     descriptors::for_each_storage_image_id(bindings, |id| {
                         let newly_seen = self.uav_image_ids.insert(id);
@@ -738,6 +739,9 @@ impl D3d12VkExecutor {
                     pso_id, bindings, ..
                 }
                 | D3d12ExecCommand::DispatchMesh {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchMeshIndirect {
                     pso_id, bindings, ..
                 } => {
                     if let Some(pso) = self.gfx_pso_data.get(pso_id) {

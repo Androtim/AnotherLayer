@@ -1,0 +1,140 @@
+{
+  "entry": 277,
+  "title": "Live Mesa Lavapipe E2E Verification Part 2: DXIL Gather/LOD/MSAA/Atomics/RayQuery & Indirect Mesh Draw",
+  "branch": "entry277-lavapipe-e2e-dxil-rayquery-indirect-mesh",
+  "scope": [
+    "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mesh.rs",
+    "crates/al-rhi/tests/sm5_dxil_lavapipe_e2e.rs",
+    "progress/traces/entry277_lavapipe_e2e_dxil_rayquery_indirect_mesh.json"
+  ],
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "device": "llvmpipe (LLVM 21.1.8, 256 bits)",
+  "mesa_extensions_verified": [
+    "VK_EXT_mesh_shader",
+    "VK_KHR_ray_query",
+    "VK_KHR_acceleration_structure",
+    "VK_KHR_buffer_device_address",
+    "VK_KHR_deferred_host_operations"
+  ],
+  "rhi_wiring_changes": [
+    "Added D3d12ExecCommand::DispatchMeshIndirect and wired it through D3d12VkExecutor batch preparation, indirect buffer hazard barriers (DRAW_INDIRECT_BIT / INDIRECT_COMMAND_READ_BIT), mesh/task shader stage barriers, and super::mesh::record_draw_mesh_tasks_indirect (vkCmdDrawMeshTasksIndirectEXT)."
+  ],
+  "bugs_caught_and_fixed": [],
+  "live_lavapipe_cases": [
+    {
+      "test": "e2e_dxil_sm60_gather_dyn_offset_calc_lod_getdimensions",
+      "entries_verified": [271],
+      "status": "PASS",
+      "checks": [
+        "OpCapability ImageGatherExtended (25) emitted for dynamic CBV offset",
+        "TextureGather (73) dynamic offset (1, 1) on 4x4 mipmapped R32G32B32A32_FLOAT texture",
+        "CalculateLOD (81) clamped, unclamped, and dynamic flag via CBV",
+        "GetDimensions (72) mip 0 and mip 1"
+      ],
+      "readback": {
+        "gather_dyn_offset_1_1": [31.0, 32.0, 22.0, 21.0],
+        "lod_clamped_unclamped_dyn_w": [0.0, -1.0, -1.0, 1.0],
+        "get_dimensions_mip0": [4.0, 4.0, 3.0, 1.0],
+        "get_dimensions_mip1": [2.0, 2.0, 3.0, 1.0]
+      }
+    },
+    {
+      "test": "e2e_dxil_sm60_msaa_sample_count_and_sample_positions",
+      "entries_verified": [271, 274],
+      "status": "PASS",
+      "checks": [
+        "RenderTargetGetSampleCount (77) via OpSpecConstant SpecId 0 on 1x and 4x MSAA PSOs",
+        "RenderTargetGetSamplePosition (76) D3D12 standard sample offsets for 1x and 4x (samples 0..3)",
+        "Texture2DMSGetSamplePosition (75) and GetDimensions sample count on 4x MSAA Texture2DMS SRV"
+      ],
+      "readback": {
+        "rt_1x_sample0": [0.0, 0.0, 1.0, 1.0],
+        "rt_and_tex2dms_4x_offsets": [
+          [-0.125, -0.375],
+          [0.375, -0.125],
+          [-0.375, 0.125],
+          [0.125, 0.375]
+        ],
+        "rt_and_tex2dms_4x_sample_count": 4.0
+      }
+    },
+    {
+      "test": "e2e_dxil_sm60_atomic_cas_and_binops_buffer_and_typed_uav",
+      "entries_verified": [271],
+      "status": "PASS",
+      "threads": 64,
+      "readback": {
+        "buf_add_sum_1_to_64": 2080,
+        "buf_add_unique_orig_values": 64,
+        "buf_and": "0x0",
+        "buf_or": "0xffffffff",
+        "buf_xor": "0xaaaa5555",
+        "buf_imin": -32,
+        "buf_imax": 31,
+        "buf_umin": 937,
+        "buf_umax": 189,
+        "buf_cas_winner": 100,
+        "buf_cas_zero_count": 1,
+        "typed_rwtexture2d_r32uint_add": 2080,
+        "typed_rwtexture2d_r32uint_cas_winner": 100,
+        "typed_rwtexture2d_r32uint_cas_zero_count": 1
+      }
+    },
+    {
+      "test": "e2e_dxil_sm65_indirect_mesh_draw_live",
+      "entries_verified": [272, 274],
+      "status": "PASS",
+      "pipeline": "DXIL as_6_5 -> ms_6_5 -> ps_6_5 via D3d12ExecCommand::DispatchMeshIndirect (vkCmdDrawMeshTasksIndirectEXT)",
+      "indirect_args": {
+        "slot0_offset_0_dead": [0, 0, 0],
+        "slot1_offset_16_live": [1, 1, 1],
+        "stride_bytes": 16
+      },
+      "readback": {
+        "framebuffer_size": "4x4 RGBA8_UNORM",
+        "all_pixels_rgba": [230, 115, 25, 255]
+      }
+    },
+    {
+      "test": "e2e_dxil_sm65_ray_query_inline_live",
+      "entries_verified": [271],
+      "status": "PASS",
+      "mode": "live_ray_query_on_lavapipe_blas_tlas",
+      "scene": {
+        "triangle": [[0.0, 0.0, 1.0], [2.0, 0.0, 1.0], [0.0, 2.0, 1.0]],
+        "ray_origin": [0.5, 0.5, 0.0],
+        "ray_direction": [0.0, 0.0, 1.0],
+        "instance_custom_index": "0x42"
+      },
+      "readback": {
+        "committed_status": 1,
+        "committed_instance_id": "0x42",
+        "committed_barycentrics": [0.25, 0.25],
+        "committed_ray_t": 1.0
+      }
+    }
+  ],
+  "verification": {
+    "wsl_clippy_al_shader_al_rhi": "passed (0 warnings, -D warnings)",
+    "wsl_al_shader_tests": { "unit": 210, "integration": 7, "doc": 0, "failed": 0 },
+    "wsl_sm5_dxil_lavapipe_e2e": { "passed": 10, "failed": 0 },
+    "wsl_al_rhi_full_lavapipe": {
+      "lib_unit_tests": 282,
+      "al_gpu_probe_bin_tests": 18,
+      "d3d12_vk_bindless_sync_stress": 3,
+      "frame_arena_zero_alloc": 1,
+      "rhi_cpu_fuzz_hardening": 4,
+      "rhi_fuzz_hardening": 3,
+      "sm5_dxil_lavapipe_e2e": 10,
+      "sm66_dxil_bindless_wave_gpu": 3,
+      "doc_tests": 0,
+      "total_passed": 324,
+      "failed": 0,
+      "ignored": 0
+    }
+  }
+}

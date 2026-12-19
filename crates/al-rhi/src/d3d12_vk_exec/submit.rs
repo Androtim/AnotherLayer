@@ -3001,6 +3001,9 @@ impl D3d12VkExecutor {
                 }
                 | D3d12ExecCommand::DispatchMesh {
                     pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchMeshIndirect {
+                    pso_id, bindings, ..
                 } => {
                     srv_ids_scratch.clear();
                     for_each_srv_texture_id(bindings, |id| srv_ids_scratch.push(id));
@@ -3088,7 +3091,13 @@ impl D3d12VkExecutor {
                             .get(&id)
                             .is_some_and(|b| b.pending_write_stage2 != 0)
                     });
-                    if !need_buf_bar && !matches!(command, D3d12ExecCommand::DispatchMesh { .. }) {
+                    if !need_buf_bar
+                        && !matches!(
+                            command,
+                            D3d12ExecCommand::DispatchMesh { .. }
+                                | D3d12ExecCommand::DispatchMeshIndirect { .. }
+                        )
+                    {
                         need_buf_bar = cur_vbs.values().any(|&(vb_id, _, _)| {
                             self.buffers
                                 .get(&vb_id)
@@ -3119,6 +3128,14 @@ impl D3d12VkExecutor {
                     }
                     if !need_buf_bar {
                         match command {
+                            D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. }
+                                if self
+                                    .buffers
+                                    .get(arg_buf_id)
+                                    .is_some_and(|b| b.pending_write_stage2 != 0) =>
+                            {
+                                need_buf_bar = true;
+                            }
                             D3d12ExecCommand::DrawIndirect {
                                 arg_buf_id,
                                 count_buf_id,
@@ -3280,8 +3297,11 @@ impl D3d12VkExecutor {
                             );
                         }
                         if need_buf_bar || !hoisted.bufs_empty() {
-                            let is_mesh_draw =
-                                matches!(command, D3d12ExecCommand::DispatchMesh { .. });
+                            let is_mesh_draw = matches!(
+                                command,
+                                D3d12ExecCommand::DispatchMesh { .. }
+                                    | D3d12ExecCommand::DispatchMeshIndirect { .. }
+                            );
                             let mut shader_dst_stage = VkPipelineStageFlags2::VERTEX_SHADER_BIT
                                 | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT;
                             if is_mesh_draw && self.vk_dev.supports_mesh_shader() {
@@ -3315,7 +3335,11 @@ impl D3d12VkExecutor {
                                         | VkAccessFlags2::UNIFORM_READ_BIT,
                                 );
                             }
-                            if !matches!(command, D3d12ExecCommand::DispatchMesh { .. }) {
+                            if !matches!(
+                                command,
+                                D3d12ExecCommand::DispatchMesh { .. }
+                                    | D3d12ExecCommand::DispatchMeshIndirect { .. }
+                            ) {
                                 for &(vb_id, _, _) in cur_vbs.values() {
                                     self.queue_buffer_hazard_into_batch(
                                         &mut pass_batch,
@@ -3366,6 +3390,14 @@ impl D3d12VkExecutor {
                                 );
                             }
                             match command {
+                                D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. } => {
+                                    self.queue_buffer_hazard_into_batch(
+                                        &mut pass_batch,
+                                        *arg_buf_id,
+                                        VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
+                                        VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
+                                    );
+                                }
                                 D3d12ExecCommand::DrawIndirect {
                                     arg_buf_id,
                                     count_buf_id,
@@ -3894,7 +3926,11 @@ impl D3d12VkExecutor {
                         }
                     }
 
-                    if !matches!(command, D3d12ExecCommand::DispatchMesh { .. }) {
+                    if !matches!(
+                        command,
+                        D3d12ExecCommand::DispatchMesh { .. }
+                            | D3d12ExecCommand::DispatchMeshIndirect { .. }
+                    ) {
                         for (&slot, &(vb_id, vb_off, _)) in &cur_vbs {
                             if let Some(buf) = self.buffers.get(&vb_id) {
                                 if let Some(prof) = self.profiler.as_mut() {
@@ -4052,6 +4088,22 @@ impl D3d12VkExecutor {
                         }
                         D3d12ExecCommand::DispatchMesh { x, y, z, .. } => {
                             super::mesh::record_draw_mesh_tasks(self, vk_cmd, *x, *y, *z)?;
+                        }
+                        D3d12ExecCommand::DispatchMeshIndirect {
+                            arg_buf_id,
+                            arg_offset,
+                            draw_count,
+                            stride,
+                            ..
+                        } => {
+                            super::mesh::record_draw_mesh_tasks_indirect(
+                                self,
+                                vk_cmd,
+                                *arg_buf_id,
+                                *arg_offset,
+                                *draw_count,
+                                *stride,
+                            )?;
                         }
                         _ => unreachable!(),
                     }
@@ -5053,7 +5105,8 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
                 | D3d12ExecCommand::DrawIndirect { bindings, .. }
                 | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
-                | D3d12ExecCommand::DispatchMesh { bindings, .. } => {
+                | D3d12ExecCommand::DispatchMesh { bindings, .. }
+                | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. } => {
                     let mut has_uav = false;
                     for_each_storage_image_id(bindings, |_| has_uav = true);
                     for_each_srv_and_uav_buffer_ids(bindings, |_, is_uav| {
@@ -5072,6 +5125,19 @@ impl D3d12VkExecutor {
                     });
                     if srv_conflict {
                         break;
+                    }
+                    if let D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. } = cmd {
+                        if rt_ids.contains(arg_buf_id) {
+                            break;
+                        }
+                        if touched_ids.insert(*arg_buf_id)
+                            && self
+                                .buffers
+                                .get(arg_buf_id)
+                                .is_some_and(|b| b.pending_write_stage2 != 0)
+                        {
+                            out.ind_bufs.push(*arg_buf_id);
+                        }
                     }
                     if let D3d12ExecCommand::DrawIndirect {
                         arg_buf_id,

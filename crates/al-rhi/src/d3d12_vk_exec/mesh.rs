@@ -99,7 +99,6 @@ pub(super) fn append_mesh_shader_stages(
 
 /// Records `vkCmdDrawMeshTasksIndirectEXT` with alignment and bounds checks, or returns
 /// `ErrorKind::Unsupported` if the Vulkan device lacks `VK_EXT_mesh_shader`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn record_draw_mesh_tasks_indirect(
     exec: &D3d12VkExecutor,
     vk_cmd: VkCommandBuffer,

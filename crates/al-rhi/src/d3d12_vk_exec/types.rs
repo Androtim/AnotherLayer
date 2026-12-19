@@ -1213,6 +1213,14 @@ pub enum D3d12ExecCommand {
         y: u32,
         z: u32,
     },
+    DispatchMeshIndirect {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        arg_buf_id: u64,
+        arg_offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
     AliasingBarrier {
         before_id: u64,
         after_id: u64,
