@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "entry": 224,
+  "date": "2026-12-19",
+  "milestone": "M13",
+  "branch": "entry224-m13-vp9-decoder-mft-sourcereader",
+  "base_commit": "af1d584",
+  "title": "Built-from-scratch pure-Rust VP9 Profile 0 decoder (Intra + Inter, CLSID_AL_VP9_DECODER_MFT, and WebM/MP4 IMFSourceReader)",
+  "summary": "Implemented a complete pure-std (zero external crates) VP9 Profile 0 (8-bit 4:2:0) Intra + Inter video decoder authored strictly from the public VP9 Bitstream & Decoding Process Specification v0.6 (Google/WebM Project, March 31, 2016) and public WebM (V_VP9) / ISOBMFF (vp09/vpcC) container specifications. Registered CLSID_AL_VP9_DECODER_MFT in mfplat_mft.rs (accepting MF_VIDEO_FORMAT_VP90 and outputting I420, NV12, RGB32, ARGB32) and wired WebM V_VP9 and MP4 vp09/vpcC end-to-end into IMFSourceReader with superframe unpacking, show_existing_frame support, seek, and flush. Verified 100% bit-exact (0 differing bytes, max_err = 0) against ffmpeg 8.0.1 libvpx-vp9 YUV420p output across 35 test cases (32 distinct streams: 28 IVF + 2 WebM + 2 MP4; 309 frames; 23,412,628 bytes total across all 35 runs; 15,118,228 distinct bytes across 285 distinct frames). Embedded 9 compact self-contained libvpx-vp9 vectors (36,508 bytes raw across 7 IVF + 1 WebM + 1 MP4; 64 frames; 1,551,930 bytes decoded I420) with exact 64-bit FNV-1a hashes plus MV_BORDER = 128 regression coverage.",
+  "changes": [
+    {
+      "area": "crates/al-hle/src/mfplat_vp9_tables.rs",
+      "description": "Generated all public VP9 v0.6 syntax trees, conversion tables, INV_MAP_TABLE, SUBPEL_FILTERS, DC_QLOOKUP_8BIT, AC_QLOOKUP_8BIT, COS64_LOOKUP, 4x4/8x8/16x16/32x32 scan tables, PARETO_TABLE, fixed keyframe probabilities, and default probabilities including DEFAULT_COEF_PROBS."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_vp9.rs",
+      "description": "Implemented full pure-Rust Profile 0 decoder: Vp9VpcCConfig and FullBox v1 vpcC parser, Annex B superframe index parser, Section 9.2 Boolean Arithmetic Decoder with compressed header updates, backward probability adaptation, and 4 frame context slots, 64x64 superblock partition recursion down to 4x4, all 10 intra prediction modes including sub-8x8 luma modes, full inter prediction (single/compound LAST/GOLDEN/ALTREF, NEARESTMV/NEARMV/ZEROMV/NEWMV, find_mv_refs, find_best_ref_mvs, append_sub8x8_mvs, read_mv, 8-tap Regular/Smooth/Sharp/Bilinear sub-pel interpolation, compound averaging, show_existing_frame), 4x4..32x32 inverse DCT/ADST plus lossless 4x4 WHT, Section 8.8 deblocking loop filter (4/8/16-wide luma and chroma), and self-contained embedded unit tests plus MV_BORDER = 128 clamp regression test."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_ebml.rs",
+      "description": "Declared #[path = \"mfplat_vp9.rs\"] pub(crate) mod mfplat_vp9; and updated ebml_webm_multitrack_vp9_opus_blockgroup_seek_and_codec_not_found so requesting NV12 on WebM V_VP9 now succeeds (S_OK) before resetting back to passthrough."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_demux.rs",
+      "description": "Added vpcc: Option<Vec<u8>> metadata extraction for ISO BMFF vp09/vpcC sample entries and exposed vpcc_bytes() for IMFSourceReader."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_mft.rs",
+      "description": "Registered CLSID_AL_VP9_DECODER_MFT (10th built-in MFT) accepting MF_VIDEO_FORMAT_VP90 and outputting I420, NV12, RGB32, ARGB32 with flush and superframe/show_existing_frame queueing. Updated built-in MFT enumeration test from 9 to 10 transforms (using MF_VIDEO_FORMAT_VP80 for unsupported rejection) and added self-contained vp9_decoder_mft_and_source_reader_end_to_end."
+    },
+    {
+      "area": "crates/al-hle/src/mfplat_com.rs",
+      "description": "Wired Vp9StreamState into StreamCursor for both WebM (V_VP9) and MP4 (vp09/vpcC) IMFSourceReader paths with MF_MT_USER_DATA propagation, SetCurrentMediaType decode selection, seek/flush reset, and pending multi-frame superframe output handling."
+    }
+  ],
+  "bugs_found_and_fixed_during_oracle_bringup": [
+    "Corrected COUNTER_TO_CONTEXT enum order (NEW_PLUS_NON_INTRA=3, BOTH_NEW=4, INTRA_PLUS_NON_INTRA=5) during table generation.",
+    "Handled VP9 v0.6 PDF errata: Section 9.3.2 partition uses KF_PARTITION_PROBS when frame_is_intra is true; Section 8.8.1 initializes lvl_lookup from lvl_seg unconditionally before optional delta updates.",
+    "Padded working Y/U/V frame buffers to superblock dimensions (sb64_cols*64 x sb64_rows*64 for Y, sb64_cols*32 x sb64_rows*32 for UV) so overhanging blocks on odd-sized frames (such as 170x114 and 171x115) never panic on write.",
+    "Fixed MV_BORDER from (BORDER_IN_PIXELS - 16) << 3 (1152) to the VP9 v0.6 spec constant 128; this fixed bottom-edge BLOCK_64X64 MV clamping on 640x360 frames (mi_rows=45, mi_row=40 -> bottom+128=-64) and flipped all 6 remaining 640x360 test streams immediately to 0 differing bytes."
+  ],
+  "verification": {
+    "oracle_tool": "ffmpeg 8.0.1 (libvpx-vp9 Profile 0 8-bit 4:2:0)",
+    "oracle_summary": {
+      "total_test_cases": 35,
+      "distinct_streams": 32,
+      "ivf_test_cases": 31,
+      "ivf_distinct_streams": 28,
+      "webm_streams": 2,
+      "mp4_streams": 2,
+      "total_frames_verified": 309,
+      "total_bytes_verified": 23412628,
+      "differing_bytes": 0,
+      "max_error": 0,
+      "note": "Among the 31 IVF test cases, t640_tc0/t640_par/t640_rm0 produced identical 37,671-byte payloads and stress_640x360/t640_lag0 produced identical 37,702-byte payloads under ffmpeg libvpx-vp9; all 35 runs passed with 0 differing bytes."
+    },
+    "streams": [
+      { "name": "flat_intra.ivf", "container": "ivf", "dims": "64x64", "frames": 1, "bytes": 6144, "diff_bytes": 0, "fnv1a64": "0xcbdb18638c262725" },
+      { "name": "grad_intra.ivf", "container": "ivf", "dims": "64x64", "frames": 1, "bytes": 6144, "diff_bytes": 0, "fnv1a64": "0xa716b79423ef3072" },
+      { "name": "odd_intra.ivf", "container": "ivf", "dims": "170x114", "frames": 1, "bytes": 29070, "diff_bytes": 0, "fnv1a64": "0x29b8460ce64787a4" },
+      { "name": "mandel_intra.ivf", "container": "ivf", "dims": "160x120", "frames": 1, "bytes": 28800, "diff_bytes": 0, "fnv1a64": "0xb2dbd831e6febb46" },
+      { "name": "lossless_intra.ivf", "container": "ivf", "dims": "128x96", "frames": 1, "bytes": 18432, "diff_bytes": 0, "fnv1a64": "0x7fd05d36fa43b5c6" },
+      { "name": "inter_p.ivf", "container": "ivf", "dims": "128x96", "frames": 12, "bytes": 221184, "diff_bytes": 0, "fnv1a64": "0x2a5a86cf8dacc73d" },
+      { "name": "inter_altref.ivf", "container": "ivf", "dims": "160x120", "frames": 20, "bytes": 576000, "diff_bytes": 0, "fnv1a64": "0x6f6a35e44a29a460" },
+      { "name": "inter_seg_tiles.ivf", "container": "ivf", "dims": "512x128", "frames": 8, "bytes": 786432, "diff_bytes": 0, "fnv1a64": "0x67162fd20960a943" },
+      { "name": "inter_odd_altref.ivf", "container": "ivf", "dims": "170x114", "frames": 10, "bytes": 290700, "diff_bytes": 0, "fnv1a64": "0x6ffc5be2f34910e8" },
+      { "name": "inter_lossless.ivf", "container": "ivf", "dims": "96x64", "frames": 8, "bytes": 73728, "diff_bytes": 0, "fnv1a64": "0xf5f89b7cd5db7104" },
+      { "name": "inter_row_tiles.ivf", "container": "ivf", "dims": "256x256", "frames": 6, "bytes": 589824, "diff_bytes": 0, "fnv1a64": "0x86d988620e845ead" },
+      { "name": "inter_tiny.ivf", "container": "ivf", "dims": "32x24", "frames": 6, "bytes": 6912, "diff_bytes": 0, "fnv1a64": "0x35ab297c8fe05b7d" },
+      { "name": "inter_high_q.ivf", "container": "ivf", "dims": "128x96", "frames": 10, "bytes": 184320, "diff_bytes": 0, "fnv1a64": "0x59ce8ef650e4e1a8" },
+      { "name": "inter_par.ivf", "container": "ivf", "dims": "128x96", "frames": 10, "bytes": 184320, "diff_bytes": 0, "fnv1a64": "0xd52f21de2474db48" },
+      { "name": "inter_err_res.ivf", "container": "ivf", "dims": "128x96", "frames": 10, "bytes": 184320, "diff_bytes": 0, "fnv1a64": "0x3edfe3ed3c85c203" },
+      { "name": "inter_sharp_lf.ivf", "container": "ivf", "dims": "128x96", "frames": 10, "bytes": 184320, "diff_bytes": 0, "fnv1a64": "0xb0597afc0a37cca4" },
+      { "name": "inter_kf_mid.ivf", "container": "ivf", "dims": "128x96", "frames": 12, "bytes": 221184, "diff_bytes": 0, "fnv1a64": "0xb4b3602bba107c3b" },
+      { "name": "inter_scale.ivf", "container": "ivf", "dims": "128x96", "frames": 8, "bytes": 147456, "diff_bytes": 0, "fnv1a64": "0xc0ef29f225ff4a85" },
+      { "name": "stress_odd171.ivf", "container": "ivf", "dims": "171x115", "frames": 10, "bytes": 296410, "diff_bytes": 0, "fnv1a64": "0x17ebfd52c8964a97" },
+      { "name": "stress_cat6_hq.ivf", "container": "ivf", "dims": "160x120", "frames": 8, "bytes": 230400, "diff_bytes": 0, "fnv1a64": "0x7f6319871ef2470e" },
+      { "name": "stress_best_aq2.ivf", "container": "ivf", "dims": "192x144", "frames": 16, "bytes": 663552, "diff_bytes": 0, "fnv1a64": "0x9b55beb819295d78" },
+      { "name": "stress_sharp7.ivf", "container": "ivf", "dims": "128x96", "frames": 10, "bytes": 184320, "diff_bytes": 0, "fnv1a64": "0x6f2e5ffc9b84728d" },
+      { "name": "stress_640x360.ivf", "container": "ivf", "dims": "640x360", "frames": 8, "bytes": 2764800, "diff_bytes": 0, "fnv1a64": "0xca6c2b06fc08e46b" },
+      { "name": "t640_tc0.ivf", "container": "ivf", "dims": "640x360", "frames": 8, "bytes": 2764800, "diff_bytes": 0, "fnv1a64": "0xe1dfc18e76bbf0c0" },
+      { "name": "t640_lag0.ivf", "container": "ivf", "dims": "640x360", "frames": 8, "bytes": 2764800, "diff_bytes": 0, "fnv1a64": "0xca6c2b06fc08e46b" },
+      { "name": "t640_er.ivf", "container": "ivf", "dims": "640x360", "frames": 8, "bytes": 2764800, "diff_bytes": 0, "fnv1a64": "0x457bacf8bd127e67" },
+      { "name": "t640_par.ivf", "container": "ivf", "dims": "640x360", "frames": 8, "bytes": 2764800, "diff_bytes": 0, "fnv1a64": "0xe1dfc18e76bbf0c0" },
+      { "name": "t640_rm0.ivf", "container": "ivf", "dims": "640x360", "frames": 8, "bytes": 2764800, "diff_bytes": 0, "fnv1a64": "0xe1dfc18e76bbf0c0" },
+      { "name": "stress_16x16.ivf", "container": "ivf", "dims": "16x16", "frames": 6, "bytes": 2304, "diff_bytes": 0, "fnv1a64": "0x125c071b57096d49" },
+      { "name": "stress_17x19.ivf", "container": "ivf", "dims": "16x18", "frames": 6, "bytes": 2592, "diff_bytes": 0, "fnv1a64": "0xc528472525aae061" },
+      { "name": "stress_mono_full.ivf", "container": "ivf", "dims": "128x96", "frames": 6, "bytes": 110592, "diff_bytes": 0, "fnv1a64": "0xe7d4e1c722bbe95f" },
+      { "name": "inter_webm.webm", "container": "webm_v_vp9", "dims": "128x96", "frames": 12, "bytes": 221184, "diff_bytes": 0, "fnv1a64": "0x2a5a86cf8dacc73d" },
+      { "name": "inter_mp4.mp4", "container": "mp4_vpcc", "dims": "128x96", "frames": 12, "bytes": 221184, "diff_bytes": 0, "fnv1a64": "0x2a5a86cf8dacc73d" },
+      { "name": "stress_webm_20.webm", "container": "webm_v_vp9", "dims": "160x120", "frames": 20, "bytes": 576000, "diff_bytes": 0, "fnv1a64": "0x03807c48fdbaabcc" },
+      { "name": "stress_mp4_20.mp4", "container": "mp4_vpcc", "dims": "160x120", "frames": 20, "bytes": 576000, "diff_bytes": 0, "fnv1a64": "0x03807c48fdbaabcc" }
+    ],
+    "embedded_unit_tests": {
+      "decoder_test": "mfplat_ebml::mfplat_vp9::tests::verify_embedded_vp9_streams",
+      "mv_border_test": "mfplat_ebml::mfplat_vp9::tests::clamp_mv_ref_uses_spec_mv_border_128",
+      "mft_and_sourcereader_test": "mfplat_mft::tests::vp9_decoder_mft_and_source_reader_end_to_end",
+      "embedded_streams": 9,
+      "embedded_raw_bytes": 36508,
+      "embedded_frames": 64,
+      "embedded_yuv_bytes": 1551930
+    },
+    "external_crates_added": 0,
+    "cargo_lock_modified": false,
+    "temp_oracle_files_removed": true
+  }
+}

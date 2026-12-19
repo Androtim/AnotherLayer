@@ -21,6 +21,9 @@ use std::sync::Arc;
 #[path = "mfplat_av1.rs"]
 pub(crate) mod mfplat_av1;
 
+#[path = "mfplat_vp9.rs"]
+pub(crate) mod mfplat_vp9;
+
 const MAX_EBML_DEPTH: usize = 16;
 const MAX_EBML_SAMPLES_PER_TRACK: usize = 1_000_000;
 const MAX_EBML_TRACKS: usize = 64;
@@ -1384,10 +1387,10 @@ mod tests {
     use crate::d3d12_com::S_OK;
     use crate::mfplat_com::{
         create_source_reader_from_url_with_platform, MfComObject, MfPlatformState, MfPropVariant,
-        MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_COMPRESSED, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-        MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_PD_DURATION, MF_SAMPLE_EXTENSION_CLEAN_POINT,
-        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
+        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+        MF_MT_COMPRESSED, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA,
+        MF_PD_DURATION, MF_SAMPLE_EXTENSION_CLEAN_POINT, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
         MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         MF_VIDEO_FORMAT_NV12, VT_UI8,
     };
@@ -1852,6 +1855,7 @@ mod tests {
             let set_g: FnSetGuid = vslot(dec_mt, 24);
             assert_eq!(set_g(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
             assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+            // WebM V_VP9 now has a built-in pure-Rust VP9 decoder, so NV12 decode succeeds.
             assert_eq!(
                 set_cur(
                     sr,
@@ -1859,7 +1863,18 @@ mod tests {
                     ptr::null_mut(),
                     dec_mt
                 ),
-                MF_E_TOPO_CODEC_NOT_FOUND
+                S_OK
+            );
+            // Reset back to native VP9 passthrough so the interleaved read check below receives raw packets.
+            assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_VP90), S_OK);
+            assert_eq!(
+                set_cur(
+                    sr,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    ptr::null_mut(),
+                    dec_mt
+                ),
+                S_OK
             );
             assert_eq!(set_g(dec_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
             assert_eq!(set_g(dec_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_PCM), S_OK);

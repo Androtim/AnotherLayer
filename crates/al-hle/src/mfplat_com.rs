@@ -2660,6 +2660,49 @@ impl HevcStreamState {
 }
 
 #[derive(Debug)]
+struct Vp9StreamState {
+    decoded_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
+    raw_vpcc: Option<Vec<u8>>,
+    decoder: Option<crate::mfplat_ebml::mfplat_vp9::Vp9Decoder>,
+    pending: std::collections::VecDeque<(Vec<u8>, i64, i64, bool)>,
+}
+
+impl Vp9StreamState {
+    fn reset_decoder(&mut self) {
+        self.decoder = None;
+        self.pending.clear();
+    }
+
+    fn has_pending_output(&self) -> bool {
+        self.decoded_fmt.is_some() && !self.pending.is_empty()
+    }
+
+    fn next_pending_timestamp(&self) -> Option<i64> {
+        self.pending.front().map(|f| f.1)
+    }
+
+    fn push_decoded_frames(
+        &mut self,
+        frames: Vec<crate::mfplat_h264::DecodedVideoFrame>,
+        fmt: crate::mfplat_h264::H264OutputFormat,
+        ts: i64,
+        dur: i64,
+        is_key: bool,
+    ) -> Result<(), i32> {
+        for (i, frame) in frames.into_iter().enumerate() {
+            let encoded = frame.encode_as(fmt)?;
+            self.pending.push_back((
+                encoded,
+                ts.saturating_add(dur.saturating_mul(i as i64)),
+                dur,
+                is_key && i == 0,
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 struct Av1StreamState {
     decoded_fmt: Option<crate::mfplat_h264::H264OutputFormat>,
     raw_av1c: Option<Vec<u8>>,
@@ -2721,6 +2764,7 @@ struct StreamCursor {
     h264_decoder: Option<crate::mfplat_h264::H264Decoder>,
     hevc: Option<Box<HevcStreamState>>,
     av1: Option<Box<Av1StreamState>>,
+    vp9: Option<Box<Vp9StreamState>>,
     opus_fmt: Option<mfplat_opus::OpusOutputFormat>,
     opus_decoder: Option<mfplat_opus::OpusDecoderState>,
 }
@@ -2760,6 +2804,7 @@ impl MfSourceReaderState {
                 h264_decoder: None,
                 hevc: None,
                 av1: None,
+                vp9: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2781,6 +2826,7 @@ impl MfSourceReaderState {
                 h264_decoder: None,
                 hevc: None,
                 av1: None,
+                vp9: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2802,6 +2848,7 @@ impl MfSourceReaderState {
                 h264_decoder: None,
                 hevc: None,
                 av1: None,
+                vp9: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -2878,6 +2925,19 @@ impl MfSourceReaderState {
                             }
                             _ => None,
                         };
+                        let vp9 = match st {
+                            crate::mfplat_demux::DemuxStreamInfo::Video {
+                                subtype, vpcc, ..
+                            } if *subtype == MF_VIDEO_FORMAT_VP90 => {
+                                Some(Box::new(Vp9StreamState {
+                                    decoded_fmt: None,
+                                    raw_vpcc: vpcc.clone(),
+                                    decoder: None,
+                                    pending: std::collections::VecDeque::new(),
+                                }))
+                            }
+                            _ => None,
+                        };
                         StreamCursor {
                             selected: true,
                             cursor: 0,
@@ -2896,6 +2956,7 @@ impl MfSourceReaderState {
                             h264_decoder: None,
                             hevc,
                             av1,
+                            vp9,
                             opus_fmt: None,
                             opus_decoder: None,
                         }
@@ -2939,6 +3000,23 @@ impl MfSourceReaderState {
                         })),
                         _ => None,
                     },
+                    vp9: match st {
+                        crate::mfplat_ebml::EbmlStreamInfo::Video {
+                            subtype,
+                            codec_private,
+                            ..
+                        } if *subtype == MF_VIDEO_FORMAT_VP90 => Some(Box::new(Vp9StreamState {
+                            decoded_fmt: None,
+                            raw_vpcc: if codec_private.is_empty() {
+                                None
+                            } else {
+                                Some(codec_private.clone())
+                            },
+                            decoder: None,
+                            pending: std::collections::VecDeque::new(),
+                        })),
+                        _ => None,
+                    },
                     opus_fmt: if st.subtype() == crate::mfplat_ebml::MF_AUDIO_FORMAT_OPUS {
                         Some(mfplat_opus::OpusOutputFormat::NativeOpus)
                     } else {
@@ -2967,6 +3045,7 @@ impl MfSourceReaderState {
                 h264_decoder: None,
                 hevc: None,
                 av1: None,
+                vp9: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -3003,6 +3082,7 @@ impl MfSourceReaderState {
                     h264_decoder: None,
                     hevc: None,
                     av1: None,
+                    vp9: None,
                     opus_fmt: match st {
                         crate::mfplat_ogg_flac::OggStreamInfo::CompressedAudio {
                             subtype, ..
@@ -3042,6 +3122,7 @@ impl MfSourceReaderState {
                     h264_decoder: None,
                     hevc: None,
                     av1: None,
+                    vp9: None,
                     opus_fmt: None,
                     opus_decoder: None,
                 })
@@ -3064,6 +3145,7 @@ impl MfSourceReaderState {
                 h264_decoder: None,
                 hevc: None,
                 av1: None,
+                vp9: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -3085,6 +3167,7 @@ impl MfSourceReaderState {
                 h264_decoder: None,
                 hevc: None,
                 av1: None,
+                vp9: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -3106,6 +3189,7 @@ impl MfSourceReaderState {
                 h264_decoder: None,
                 hevc: None,
                 av1: None,
+                vp9: None,
                 opus_fmt: None,
                 opus_decoder: None,
             }],
@@ -3304,6 +3388,7 @@ impl MfSourceReaderState {
             h264_user_data,
             hevc_media_info,
             av1_media_info,
+            vp9_media_info,
             current_opus_fmt,
         ) = {
             let guard = self
@@ -3334,6 +3419,13 @@ impl MfSourceReaderState {
                     (None, a.raw_av1c.clone())
                 }
             });
+            let vp9_info = guard.streams[stream_idx].vp9.as_ref().map(|v| {
+                if use_current {
+                    (v.decoded_fmt, v.raw_vpcc.clone())
+                } else {
+                    (None, v.raw_vpcc.clone())
+                }
+            });
             if use_current {
                 (
                     guard.streams[stream_idx].flac_fmt,
@@ -3346,12 +3438,13 @@ impl MfSourceReaderState {
                     avcc_bytes,
                     hevc_info,
                     av1_info,
+                    vp9_info,
                     guard.streams[stream_idx].opus_fmt,
                 )
             } else {
                 (
                     None, None, None, None, None, asc_bytes, None, avcc_bytes, hevc_info, av1_info,
-                    None,
+                    vp9_info, None,
                 )
             }
         };
@@ -3482,6 +3575,31 @@ impl MfSourceReaderState {
                             hr
                         }
                     }
+                    crate::mfplat_demux::DemuxStreamInfo::Video {
+                        subtype,
+                        width,
+                        height,
+                        fps_num,
+                        fps_den,
+                        ..
+                    } if subtype == MF_VIDEO_FORMAT_VP90 => {
+                        let (decoded_fmt, raw_vpcc) = vp9_media_info.unwrap_or((None, None));
+                        if let Some(fmt) = decoded_fmt {
+                            crate::mfplat_h264::populate_h264_output_media_type(
+                                &store, width, height, fps_num, fps_den, fmt, None,
+                            )
+                        } else {
+                            let mut hr = st.populate_media_type(&store);
+                            if hr == S_OK {
+                                if let Some(blob) = raw_vpcc.as_deref() {
+                                    if !blob.is_empty() {
+                                        hr = store.set_blob(MF_MT_USER_DATA, blob);
+                                    }
+                                }
+                            }
+                            hr
+                        }
+                    }
                     _ => st.populate_media_type(&store),
                 }
             }
@@ -3518,6 +3636,31 @@ impl MfSourceReaderState {
                             let mut hr = st.populate_media_type(&store);
                             if hr == S_OK {
                                 if let Some(blob) = raw_av1c.as_deref() {
+                                    if !blob.is_empty() {
+                                        hr = store.set_blob(MF_MT_USER_DATA, blob);
+                                    }
+                                }
+                            }
+                            hr
+                        }
+                    }
+                    crate::mfplat_ebml::EbmlStreamInfo::Video {
+                        subtype,
+                        width,
+                        height,
+                        fps_num,
+                        fps_den,
+                        ..
+                    } if *subtype == MF_VIDEO_FORMAT_VP90 => {
+                        let (decoded_fmt, raw_vpcc) = vp9_media_info.unwrap_or((None, None));
+                        if let Some(fmt) = decoded_fmt {
+                            crate::mfplat_h264::populate_h264_output_media_type(
+                                &store, *width, *height, *fps_num, *fps_den, fmt, None,
+                            )
+                        } else {
+                            let mut hr = st.populate_media_type(&store);
+                            if hr == S_OK {
+                                if let Some(blob) = raw_vpcc.as_deref() {
                                     if !blob.is_empty() {
                                         hr = store.set_blob(MF_MT_USER_DATA, blob);
                                     }
@@ -3806,6 +3949,46 @@ impl MfSourceReaderState {
                         av1.reset_decoder();
                         return S_OK;
                     }
+                    if subtype == MF_VIDEO_FORMAT_VP90 {
+                        if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+                            if major != MF_MEDIA_TYPE_VIDEO {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                        if width > 0 && height > 0 {
+                            if let Ok(sz) = store.get_u64(MF_MT_FRAME_SIZE) {
+                                let expected = (u64::from(width) << 32) | u64::from(height);
+                                if sz != expected {
+                                    return MF_E_INVALIDMEDIATYPE;
+                                }
+                            }
+                        }
+                        let req_sub = store
+                            .get_guid(MF_MT_SUBTYPE)
+                            .unwrap_or(MF_VIDEO_FORMAT_NV12);
+                        let decoded_fmt = if req_sub == MF_VIDEO_FORMAT_VP90 {
+                            None
+                        } else if let Some(f) =
+                            crate::mfplat_h264::H264OutputFormat::from_subtype(req_sub)
+                        {
+                            if f == crate::mfplat_h264::H264OutputFormat::NativeH264 {
+                                return MF_E_TOPO_CODEC_NOT_FOUND;
+                            }
+                            Some(f)
+                        } else {
+                            return MF_E_TOPO_CODEC_NOT_FOUND;
+                        };
+                        let mut g = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(vp9) = g.streams[stream_idx].vp9.as_deref_mut() else {
+                            return MF_E_TOPO_CODEC_NOT_FOUND;
+                        };
+                        vp9.decoded_fmt = decoded_fmt;
+                        vp9.reset_decoder();
+                        return S_OK;
+                    }
                     if subtype == MF_VIDEO_FORMAT_H264 {
                         let fmt = crate::mfplat_h264::H264OutputFormat::validate_media_type(
                             store, width, height,
@@ -3938,6 +4121,46 @@ impl MfSourceReaderState {
                         };
                         av1.decoded_fmt = decoded_fmt;
                         av1.reset_decoder();
+                        return S_OK;
+                    }
+                    if subtype == MF_VIDEO_FORMAT_VP90 {
+                        if let Ok(major) = store.get_guid(MF_MT_MAJOR_TYPE) {
+                            if major != MF_MEDIA_TYPE_VIDEO {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
+                        }
+                        if width > 0 && height > 0 {
+                            if let Ok(sz) = store.get_u64(MF_MT_FRAME_SIZE) {
+                                let expected = (u64::from(width) << 32) | u64::from(height);
+                                if sz != expected {
+                                    return MF_E_INVALIDMEDIATYPE;
+                                }
+                            }
+                        }
+                        let req_sub = store
+                            .get_guid(MF_MT_SUBTYPE)
+                            .unwrap_or(MF_VIDEO_FORMAT_NV12);
+                        let decoded_fmt = if req_sub == MF_VIDEO_FORMAT_VP90 {
+                            None
+                        } else if let Some(f) =
+                            crate::mfplat_h264::H264OutputFormat::from_subtype(req_sub)
+                        {
+                            if f == crate::mfplat_h264::H264OutputFormat::NativeH264 {
+                                return MF_E_TOPO_CODEC_NOT_FOUND;
+                            }
+                            Some(f)
+                        } else {
+                            return MF_E_TOPO_CODEC_NOT_FOUND;
+                        };
+                        let mut g = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(vp9) = g.streams[stream_idx].vp9.as_deref_mut() else {
+                            return MF_E_TOPO_CODEC_NOT_FOUND;
+                        };
+                        vp9.decoded_fmt = decoded_fmt;
+                        vp9.reset_decoder();
                         return S_OK;
                     }
                 }
@@ -4178,6 +4401,9 @@ impl MfSourceReaderState {
                     if let Some(av1) = guard.streams[idx].av1.as_deref_mut() {
                         av1.reset_decoder();
                     }
+                    if let Some(vp9) = guard.streams[idx].vp9.as_deref_mut() {
+                        vp9.reset_decoder();
+                    }
                 }
             }
             ParsedMediaSource::Ebml(ebml) => {
@@ -4201,6 +4427,9 @@ impl MfSourceReaderState {
                     guard.streams[idx].opus_decoder = None;
                     if let Some(av1) = guard.streams[idx].av1.as_deref_mut() {
                         av1.reset_decoder();
+                    }
+                    if let Some(vp9) = guard.streams[idx].vp9.as_deref_mut() {
+                        vp9.reset_decoder();
                     }
                 }
             }
@@ -6335,6 +6564,11 @@ unsafe fn mf_sr_read_sample_impl(
                         .as_deref()
                         .and_then(Av1StreamState::next_pending_timestamp)
                 })
+                .or_else(|| {
+                    st.vp9
+                        .as_deref()
+                        .and_then(Vp9StreamState::next_pending_timestamp)
+                })
             {
                 if best.map_or(true, |(_, best_ts)| ts < best_ts) {
                     best = Some((idx, ts));
@@ -6375,7 +6609,11 @@ unsafe fn mf_sr_read_sample_impl(
         .av1
         .as_deref()
         .is_some_and(Av1StreamState::has_pending_output);
-    let is_eos = if hevc_has_pending || av1_has_pending {
+    let vp9_has_pending = guard.streams[stream_idx]
+        .vp9
+        .as_deref()
+        .is_some_and(Vp9StreamState::has_pending_output);
+    let is_eos = if hevc_has_pending || av1_has_pending || vp9_has_pending {
         false
     } else {
         is_drain || sr.next_sample_timestamp(stream_idx, cursor).is_none()
@@ -6450,7 +6688,80 @@ unsafe fn mf_sr_read_sample_impl(
         }
         ParsedMediaSource::Mp4(mp4) => {
             let stream = &mp4.streams[stream_idx];
-            if let Some(av1_fmt) = guard.streams[stream_idx]
+            if let Some(vp9_fmt) = guard.streams[stream_idx]
+                .vp9
+                .as_deref()
+                .and_then(|v| v.decoded_fmt)
+            {
+                let samples = stream.samples();
+                let mut cur = cursor;
+                let popped = {
+                    let vp9 = guard.streams[stream_idx]
+                        .vp9
+                        .as_deref_mut()
+                        .expect("vp9 state initialized");
+                    loop {
+                        if let Some(ready) = vp9.pending.pop_front() {
+                            break Some(ready);
+                        }
+                        if cur < samples.len() && !is_drain {
+                            let s = samples[cur];
+                            let pts_100ns =
+                                stream.sample_pts_100ns(cur).unwrap_or(s.timestamp_100ns);
+                            if vp9.decoder.is_none() {
+                                let mut dec = crate::mfplat_ebml::mfplat_vp9::Vp9Decoder::new();
+                                if let Some(raw) = vp9.raw_vpcc.as_deref() {
+                                    if let Ok(cfg) =
+                                        crate::mfplat_ebml::mfplat_vp9::parse_vpcc_config(raw)
+                                    {
+                                        dec.set_vpcc_config(cfg);
+                                    }
+                                }
+                                vp9.decoder = Some(dec);
+                            }
+                            let dec = vp9.decoder.as_mut().expect("initialized above");
+                            let frames =
+                                match dec.decode_packet(&mp4.data[s.offset..s.offset + s.size]) {
+                                    Ok(f) => f,
+                                    Err(hr) => return hr,
+                                };
+                            cur += 1;
+                            if let Err(hr) = vp9.push_decoded_frames(
+                                frames,
+                                vp9_fmt,
+                                pts_100ns,
+                                s.duration_100ns,
+                                s.is_keyframe,
+                            ) {
+                                return hr;
+                            }
+                        } else {
+                            break None;
+                        }
+                    }
+                };
+                if let Some((bytes, ts, dur, is_key)) = popped {
+                    (std::borrow::Cow::Owned(bytes), ts, dur, Some(is_key), cur)
+                } else {
+                    guard.streams[stream_idx].cursor = cur;
+                    drop(guard);
+                    if !pdw_actual_stream_index.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32) };
+                    }
+                    if !pdw_stream_flags.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe {
+                            ptr::write_unaligned(pdw_stream_flags, MF_SOURCE_READERF_ENDOFSTREAM)
+                        };
+                    }
+                    if !pll_timestamp.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                    }
+                    return S_OK;
+                }
+            } else if let Some(av1_fmt) = guard.streams[stream_idx]
                 .av1
                 .as_deref()
                 .and_then(|a| a.decoded_fmt)
@@ -6800,6 +7111,86 @@ unsafe fn mf_sr_read_sample_impl(
                             return S_OK;
                         }
                     }
+                }
+            }
+            crate::mfplat_ebml::EbmlStreamInfo::Video {
+                subtype, samples, ..
+            } if *subtype == MF_VIDEO_FORMAT_VP90
+                && guard.streams[stream_idx]
+                    .vp9
+                    .as_deref()
+                    .and_then(|v| v.decoded_fmt)
+                    .is_some() =>
+            {
+                let vp9_fmt = guard.streams[stream_idx]
+                    .vp9
+                    .as_deref()
+                    .and_then(|v| v.decoded_fmt)
+                    .expect("checked above");
+                let mut cur = cursor;
+                let popped = {
+                    let vp9 = guard.streams[stream_idx]
+                        .vp9
+                        .as_deref_mut()
+                        .expect("vp9 state initialized");
+                    loop {
+                        if let Some(ready) = vp9.pending.pop_front() {
+                            break Some(ready);
+                        }
+                        if cur < samples.len() && !is_drain {
+                            let s = samples[cur];
+                            if vp9.decoder.is_none() {
+                                let mut dec = crate::mfplat_ebml::mfplat_vp9::Vp9Decoder::new();
+                                if let Some(raw) = vp9.raw_vpcc.as_deref() {
+                                    if let Ok(cfg) =
+                                        crate::mfplat_ebml::mfplat_vp9::parse_vpcc_config(raw)
+                                    {
+                                        dec.set_vpcc_config(cfg);
+                                    }
+                                }
+                                vp9.decoder = Some(dec);
+                            }
+                            let dec = vp9.decoder.as_mut().expect("initialized above");
+                            let frames =
+                                match dec.decode_packet(&ebml.data[s.offset..s.offset + s.size]) {
+                                    Ok(f) => f,
+                                    Err(hr) => return hr,
+                                };
+                            cur += 1;
+                            if let Err(hr) = vp9.push_decoded_frames(
+                                frames,
+                                vp9_fmt,
+                                s.timestamp_100ns,
+                                s.duration_100ns,
+                                s.is_keyframe,
+                            ) {
+                                return hr;
+                            }
+                        } else {
+                            break None;
+                        }
+                    }
+                };
+                if let Some((bytes, ts, dur, is_key)) = popped {
+                    (std::borrow::Cow::Owned(bytes), ts, dur, Some(is_key), cur)
+                } else {
+                    guard.streams[stream_idx].cursor = cur;
+                    drop(guard);
+                    if !pdw_actual_stream_index.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pdw_actual_stream_index, stream_idx as u32) };
+                    }
+                    if !pdw_stream_flags.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe {
+                            ptr::write_unaligned(pdw_stream_flags, MF_SOURCE_READERF_ENDOFSTREAM)
+                        };
+                    }
+                    if !pll_timestamp.is_null() {
+                        // SAFETY: Validated writable above.
+                        unsafe { ptr::write_unaligned(pll_timestamp, 0) };
+                    }
+                    return S_OK;
                 }
             }
             crate::mfplat_ebml::EbmlStreamInfo::Video {
@@ -7236,6 +7627,9 @@ unsafe fn mf_sr_flush_impl(this: *mut MfComObject, dw_stream_index: u32) -> i32 
             if let Some(av1) = st.av1.as_deref_mut() {
                 av1.reset_decoder();
             }
+            if let Some(vp9) = st.vp9.as_deref_mut() {
+                vp9.reset_decoder();
+            }
         }
         return S_OK;
     }
@@ -7247,6 +7641,9 @@ unsafe fn mf_sr_flush_impl(this: *mut MfComObject, dw_stream_index: u32) -> i32 
     }
     if let Some(av1) = guard.streams[idx].av1.as_deref_mut() {
         av1.reset_decoder();
+    }
+    if let Some(vp9) = guard.streams[idx].vp9.as_deref_mut() {
+        vp9.reset_decoder();
     }
     S_OK
 }
