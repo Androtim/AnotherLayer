@@ -973,9 +973,9 @@ const BUILTIN_MFTS: &[RegisteredMftEntry] = &[
         clsid: CLSID_AL_VP9_DECODER_MFT,
         category: MFT_CATEGORY_VIDEO_DECODER,
         flags: MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
-        friendly_name: "AnotherLayer VP9 Profile 0 Video Decoder MFT",
+        friendly_name: "AnotherLayer VP9 Profile 0/2 Video Decoder MFT",
         input_types: VP9_DEC_INPUT_TYPES,
-        output_types: H264_DEC_OUTPUT_TYPES,
+        output_types: HEVC_AV1_DEC_OUTPUT_TYPES,
     },
 ];
 
@@ -3117,9 +3117,12 @@ unsafe fn mf_mft_get_output_available_type_impl(
             let Some((width, height, fps_num, fps_den)) = vid_in else {
                 return MF_E_TRANSFORM_TYPE_NOT_SET;
             };
-            let candidates: &[H264OutputFormat] = if mft.kind == BuiltinMftKind::HevcDecoder
-                || mft.kind == BuiltinMftKind::Av1Decoder
-            {
+            let candidates: &[H264OutputFormat] = if matches!(
+                mft.kind,
+                BuiltinMftKind::HevcDecoder
+                    | BuiltinMftKind::Av1Decoder
+                    | BuiltinMftKind::Vp9Decoder
+            ) {
                 &[
                     H264OutputFormat::Nv12,
                     H264OutputFormat::I420,
@@ -8683,6 +8686,455 @@ mod tests {
             let rel_act: FnRelease = vslot(act, 2);
             rel_act(act);
             mf_task_mem_free(acts.cast());
+        }
+        assert_eq!(plat.active_object_count(), 0);
+    }
+
+    #[test]
+    fn vp9_profile2_10bit_mft_and_source_reader_p010_nv12_round_trip() {
+        use crate::mfplat_ebml::mfplat_vp9::tests::{
+            decode_hex, fnv1a64, parse_ivf_packets, VP9_10_IP_HASHES, VP9_10_IP_IVF_HEX,
+        };
+
+        const VP9_10_IP_MP4_HEX: &str = concat!(
+        "0000001c6674797069736f6d0000020069736f6d69736f326d703431000000086672656500000eff6d6461749249",
+        "83420001f801fb021c120e0c180002c87cbfb3df85f8fe36efe8de8b76fa6f55e93d67aae91e93767abc59e9fa31",
+        "375f6ff9feebe97ad7fe41d977d72a9c1b87de3de9ba37d6fde13bf77a6e8bbbc1b7d283e07be169a38a1c73acdf",
+        "57d133261defe19bb002ce40007fc27cceab709ace26c92b6c8c40f917a18ca893eee1e164597ad91003d3ff639d",
+        "ef1244968a57039787b7875b4c0e179358ed98bade99b5942b9ce85767debf907afde0e5a9b1854233cd742a196c",
+        "9dbf5b9a4c4c3e48037207a82993fba8556fa41c72fdc83f24805b4e5278cd4b55143961af5f54cc08e5ff3cdc97",
+        "bfcdd3f352cbbfe71b0863cb0cf50857dfae6db6355199cb5c8d00353da397284a28668bf80a2aeaf256e3c17a1d",
+        "ef8bc71a6f0bcf1ea693596770d0773554b8b33a44de586bfd2a27997fe92e1525fb52eaf118bc537abccb367066",
+        "6d3f1ba63c4d77196a324d4d6c8a0cbc18bedee40a6ed5504c6dbd4e36e898f91e43d5103c10e4205f114246a28c",
+        "836f4230edafd1edf6654dcd6abbd791451f11ed85af0b8e2e85fe90b71afc17ffa33c09d7f1daee797ae74ba05c",
+        "d999adf63da1db5f4d0366cc1adbee6c7f5229fd79d7fce9a9d55c14a8f75e6b7510b68954d307f4dd13538bff99",
+        "395dc28cd60cea15b2ece3dedc4851180b46fab0c9511d96c583702dcf355c07f891fb2f5918796be6ec81dfcf05",
+        "43e83badd4b2552d9e18ad6eb3e75e022a75265fd1d7698cb39355b1ce812e36d8a1dac35bf79bf7d4ec19ada02c",
+        "f54f61ace8c7491a500977235ba670797807ff3184c78c4ee5b79eeba6dbb2b6c4e51455c6f910df152bbcdc746b",
+        "52a6c0211a0cab4605a3cdda91767687134ccc014e3ef173fb2093e1d05f14f4245b9f8b59c8551871998ff8f321",
+        "ddc824074161f09cad5d9ebbadd6c7d000794338cf6fd985ea98d32fe6004800b21b61cd61650bd4eff3ddd2f78c",
+        "59cc22b31d0ca66a60dbe92e6a2ce667991e45b7e74efaa88d7e41cd761934ca5332cdb4fa2bc638337b1f977ad0",
+        "1fe18ca8a259e0ec611be05df499e1034b5dc9cbfe3c976d75837417597eb732f1bc7ad5c55eb4e96f101bbcd322",
+        "7ffef26ffe22611930dc02934a1794dda6a006941d5e20a60b653003d9a2c9dde6df914449fd970b06c76856bbdf",
+        "90bc17bf7859f6459c1d7f73f8123b618495501b7b980195c9c0338847e07b35b3056458c313203eb7a31771921e",
+        "e631446a4b51905132c6c4b10db16e5da351ec9d63806173c2c1eed18026e38e48344efdb9b7f791d948e3477c69",
+        "e28290f1f9cbabaddf80b72fd6b9c2a5eae1c5c3783f63703d1336d0b18ca09f919f4ce7e43df1b84ce5ab700ce5",
+        "795747a9652f88d1e988b6840e62f558edb26baa6b114c61df957cf95dde5cbe443b723de019cf03b2ddf43f798f",
+        "0fbfc045e40621d7e0ece2477135ab8bf68b5ea5aa812e099665b29b965c2464c20c177df53ef446a67076d0372e",
+        "022db1fe5261813fbbe8ae2c6a75ed3f148f9a0e3a4cc1376cca3cf9eff4bef97521a3709448002b383a3d2e0ee7",
+        "16402cf02bd1938fa1d5dff2a722df8768044bcec86b297dd7be9a435fbb0dcadbbb1ff02d2953a93dc83d85517c",
+        "599f0db55c89ad13d3e64f15c50ce278b3cf869328377e407bbf2be0ddb14fd7f237804d8d88fd34d48ffeac43ad",
+        "95fbc9d7cb8abb1eaa83710c683a5ab5223d1701571d70fc4a1c8bcd144a36449f82bf35325d34258d4f3fea4ac4",
+        "9913a5313354239ea8900bb75e8e4d3c551ae20880c622e1e11ef011f270ad144d5b67b621e92bb78b8a22757ddd",
+        "79372432de5fe63cece3653e1bd5b57d848239eddfb1a4ba3739ea54a383cfe1b30a76f3c224d0bcc475dffef550",
+        "688b0b14f3b14e859236af19ea969099b260ed83c2f7b714e219129d5136f2221347c137cd3c1b0fb5cc0867d33d",
+        "87618a96b40991c82d87941276c65ebf4a161d6ab68cbcbc364b3be3126debca76fec297be6b04900953976de996",
+        "d5fc320fd86946f1ddbbfa79962619252afed0c3f7137dad27d404f6f70f4195530eaa5703d7fd67eaaa47441cac",
+        "5cae4daebffac2060363a75c2b1aeb5fa608f3ff16d535fec2d5a3edd3075ba9d9adb2c332489c2276b851c9c013",
+        "378d9ea9a6f138c08a7b17171c6761ab4ea6b23ad98d342209832e174b0daa6e905096c203fe435ad9e761ff91e0",
+        "e8d9f2fffd8a234f3883539721c0c9faef76fd7ed60b08e720818a928c254a9f94d71aee629696ffc57756e7be83",
+        "dd97c475bdf98df3c3b24620bc868e8a730878575a392413b10369c20751737a9d61577cb410c8128adfb000d61a",
+        "dc5814f170f2dae97fedf3957a6d76cbdd7924fbc8f2812180a7616f3701b5fd4e2d59eca3196cb3dcf7e728deb4",
+        "785712bfed8b98d330e999857d976af463e741daeb29794cab0bd0767ad6e6f334e3d84a48d3d4d340d1595352f0",
+        "d04b85413e22c0e93da1b8d57db72bf45e513761894980faa7683e6081698adca906c9b13dbbb83e1069d22b50ab",
+        "52d2a199134e3e21634c7b9266b4b29c292229c5e1b57c01751fb37702777b5e9e4bd736d12467de2a2a0a8646da",
+        "b002eb386a0a74b581b4f4821109b739ff26566c19a4791135aa9da533b99b65c2ab7252918ff3367736a773b7df",
+        "1babe627fa97b747d561c7c816968d17356638bdc620e22c17967db360ff4eb27163d75f9a69fd140bb7dfd07486",
+        "fca5166346092e61bac517ae0adfca28ab28045f6a2c1d6ef850d273b93995eb020ab50845a9844bcfe4709c6410",
+        "e04320749ce1fe321e1e98bfe2cbeb12774bca996712a7dd6178e9b44be9d487f5dd49a4e58837b895644450e3b5",
+        "47fb632fe8bd76f4a8476f585b8fe0985198b96ff10f995fd18df3d1f6146069df2d0c1f2007ea4ac2ce34767b1f",
+        "135dee7f820a1e1cd8f730428b8096004092f0512800001470cd8000007f3cfff345746c1a89a06d18ba13114a15",
+        "6e9aa667980c673206e5d652877eb7abdcdd2b08abef0d5b4600d106b1968e8fe6c71e195b6310aa709ceef00de1",
+        "972a947523a29f432dbe94fa1383610666e5d64a577e22f7e84710e245af15eabf6b30845227f695ce1495b4bbe5",
+        "11dbc7050bc5defad20e4b644d3f3516378fd1d79daf8f75226ce2b1a6f058f625f2c0148f6e14fc03efd990d47c",
+        "b9233572739d50b3b3444c144e697d8e172351a4ab41a9f37035902ed17927eb98f3f59c94e62fc1eaa38d7b43dc",
+        "546c752ff8afd42b3273b6bc05a1122ce9b9686ce10131874958e6402332e5952e052715f6811878d32e79b5100f",
+        "adb8a0b723fe72f7caa4a9d656f385b746cec2724f3f7876ec6c8af23dddaaaaeb3b5fc81e1c5168f3731c69b188",
+        "674d0096004092f0412280000c7000007f80c2e78c3d51574cd088ce51bf3001c5a17534f4b7fbf8269cc54c9e3a",
+        "f6e081c4ab3a3830b7e273aa237936a7d5e987d18704e9a9aede7460fdd3ca04130277a0278c6443118ccd7df5fa",
+        "a31e864492e1f832d81e952498144bb5a5459d35930d8938e43939db4a8fd17b42ba291bdb8dfd061b079303615c",
+        "d5996ac7a02c43ea90b7b4edef71c3822d4d9dfe0604fd78321c3755176e5548ddcd65475c5f0031b350217afdfa",
+        "50a77114b24b5157bdc1be1289dcaffe88eb09a54b7f450867f01519376d9d9792de26fbf141fe32957c4f5ab0d4",
+        "88f2020040dda2b34c96f0cd66c482822b7c8840bfc03162d80cd919c54359088fc1ac0f0985829d438cb79e93e8",
+        "0e961dc02427f5b0b8842b8e2eeee1c1fc06ee795cd9c8c610939bc43a3679aa054d0b59d994d4304c5586a8eeed",
+        "e01a2da5e26bb07b7c50f8af398bc163d5f16ce94e1927f1437c9f820096004092f0612800002476861ff5c09820",
+        "00007fb10d88be1a5b62ff9f938926f8c0c4c3b632f4eec742988f74d0ed5c4ee5ea39fdf6c53fc4288115f58cd1",
+        "69df37331af47aa598561d10d630ef9f5dcd0a10fafcacbf79780c6e54ef1ca900d1e127f946323b9701c73fedbe",
+        "ea51da7a6f6524625a955bf99dcf37e847a0ebcc37e7b13ce7c52cacdf288d37d68fca25239d579191de02bfcad5",
+        "c82623da9852241dc23525efc9e070711673e4a0cc1017a8bbfc385474e36b9ac084027ca04022d6d6eb8d9f235d",
+        "d11c826ca5b05a64d6df214915420e8216a4a70350ff0ddbf9cebe5afd290e9eb206b50f3edb600393ecd1d0df15",
+        "0096004092f0311d000040776b6f7ef34400f876b00ee6377e00007fa68eee31bb80624c2d5f1f3a95ef1631d27e",
+        "e3a7f73a9760e7ae2a91a09c8b4eae5e337e4fe2976ff8d4a6df01e6544fd01b641742747f8967cfb66eae630721",
+        "1b206539d142e16c4f39fb625d8d9e874e4b29884a4a5c20bf5bbda51cc701410d6cf9de1ea43026a0fe3a8fcc22",
+        "741d6d047296d8a6d681ab30054fb4c257d81b16b748910be0ac6097a458a003a1f1307d552d929c0b7396a717df",
+        "2bd3743174e03636e2d884d01b69cef44052ba16a90844255a1781b3c02c8197bbb1341a43db3ffbfadfa8ad426a",
+        "e99b6d46f645c4e599e2e797f09db31ba0edb6fdec8d68ad1f3e1c3e8075ecd1d6649232aa0532fa09dd2d4cd4ed",
+        "bfff14d5337bf3d6ac0f16546b0a9a12033455c99eaa6ef0c73f66d700d2c2b8ddbce34fa4fe02349f1b591c82d3",
+        "a71fa95ed09049a9ecef68feb4cba8d6d21de851b743ed4dc822da653373c8ec236e56e9a1cb571f211b8d271dc1",
+        "83ef1cb9f7ac54a54d8fb84e3931f000a0aa0e25a2cb9b8ec6bb372595fb02235a451fb532be91dbd229affe02c6",
+        "9fd63fc7e52bb1e0fc65efa42a90967955229c2a40540473b29bba0e4668b4ef62439d9c384911f6f4f4ba784712",
+        "50faa05c87c27324a2d0636583baa27dae0888e93d1600c06ca3af1934674d00960040929c184a0000097a6d00bf",
+        "c0123f80007da682dad7678a9b8f61ffb656da063c33e182f7c22fea95f2dab04cfd87fbd6cfabb0d861a1dbc5b2",
+        "eca08e073f92036fbe806c19911e828c48fd3c34772cc4ba744dd2057f1c398483bc34c2b8fdb842adb099658ab8",
+        "528e140c2740cffe3a9c4d035110c0885498ca704948305334e11873f4075daea223fab15e50182c3a61f93e2564",
+        "c95fbe272c87accaf2cecba35d2989b7fcbb3fe65ecda40b99bed2c2dc706d16c8626647dccd03897680bb79b2d7",
+        "3190656187003ce6cfab6cbed08a7cf7e888f5980553b6aee1f5ecf66a252147e3038a89d38c39da2dc2abdab23b",
+        "60960dacef60ee279a90054262b3520863057e28500679b3d43867999194a61906c2ebd51384371cb329275d16d7",
+        "7159fe75e8b4d74a96f09f9a496bfe5dafa376bd54021bab519b25f668db70e6d8ba68fb70ba236550ba3887fdd7",
+        "fd05d0e8861a651fe270000000032a6d6f6f760000006c6d766864000000000000000000000000000003e8000000",
+        "c8000100000100000000000000000000000001000000000000000000000000000000010000000000000000000000",
+        "0000004000000000000000000000000000000000000000000000000000000000000002000002557472616b000000",
+        "5c746b68640000000300000000000000000000000100000000000000c80000000000000000000000000000000000",
+        "01000000000000000000000000000000010000000000000000000000000000400000000040000000400000000000",
+        "24656474730000001c656c73740000000000000001000000c80000000000010000000001cd6d646961000000206d",
+        "64686400000000000000000000000000003c0000000c0055c400000000002d68646c720000000000000000766964",
+        "65000000000000000000000000566964656f48616e646c657200000001786d696e6600000014766d686400000001",
+        "00000000000000000000002464696e660000001c6472656600000000000000010000000c75726c20000000010000",
+        "01387374626c000000a8737473640000000000000001000000987670303900000000000000010000000000000000",
+        "0000000000000000004000400048000000480000000000000001184c61766336322e31312e313030206c69627670",
+        "782d767039000000000000000018ffff000000147670634301000000020aa202020200000000000a6669656c0100",
+        "00000010706173700000000100000001000000146274727400000000000256980000000000000018737474730000",
+        "000000000001000000060000020000000014737473730000000000000001000000010000001c7374736300000000",
+        "000000010000000100000006000000010000002c7374737a00000000000000000000000600000826000001370000",
+        "015c000000f8000001eb0000015b000000147374636f00000000000000010000002c000000617564746100000059",
+        "6d657461000000000000002168646c7200000000000000006d6469726170706c0000000000000000000000002c69",
+        "6c737400000024a9746f6f0000001c6461746100000001000000004c61766636322e332e313030",
+    );
+        const VP9_10_IP_WEBM_HEX: &str = concat!(
+        "1a45dfa39f4286810142f7810142f2810442f381084282847765626d428781024285810218538067010000000000",
+        "10e8114d9b74ba4dbb8b53ab841549a96653ac81a14dbb8b53ab841654ae6b53ac81d64dbb8c53ab841254c36753",
+        "ac8201234dbb8c53ab841c53bb6b53ac8210d2ec0100000000000059000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000001549a966b02ad7b1830f42404d808c4c6176663632",
+        "2e332e31303057418c4c61766636322e332e31303044898840690000000000001654ae6bc8ae010000000000003f",
+        "d7810173c588322231a21070185b9c810022b59c83756e648881008685565f56503983810123e3838401fca055e0",
+        "90b08140ba81409a810255b08455b981011254c367407f73739f63c08067c89945a387454e434f44455244878c4c",
+        "61766636322e332e3130307373da63c08b63c588322231a21070185b67c8a545a387454e434f4445524487984c61",
+        "766336322e31312e313030206c69627670782d76703967c8a145a3884455524154494f4e44879330303a30303a30",
+        "302e323030303030303030001f43b6754f24e78100a3482a81000080924983420001f801fb021c120e0c180002c8",
+        "7cbfb3df85f8fe36efe8de8b76fa6f55e93d67aae91e93767abc59e9fa31375f6ff9feebe97ad7fe41d977d72a9c",
+        "1b87de3de9ba37d6fde13bf77a6e8bbbc1b7d283e07be169a38a1c73acdf57d133261defe19bb002ce40007fc27c",
+        "ceab709ace26c92b6c8c40f917a18ca893eee1e164597ad91003d3ff639def1244968a57039787b7875b4c0e1793",
+        "58ed98bade99b5942b9ce85767debf907afde0e5a9b1854233cd742a196c9dbf5b9a4c4c3e48037207a82993fba8",
+        "556fa41c72fdc83f24805b4e5278cd4b55143961af5f54cc08e5ff3cdc97bfcdd3f352cbbfe71b0863cb0cf50857",
+        "dfae6db6355199cb5c8d00353da397284a28668bf80a2aeaf256e3c17a1def8bc71a6f0bcf1ea693596770d07735",
+        "54b8b33a44de586bfd2a27997fe92e1525fb52eaf118bc537abccb3670666d3f1ba63c4d77196a324d4d6c8a0cbc",
+        "18bedee40a6ed5504c6dbd4e36e898f91e43d5103c10e4205f114246a28c836f4230edafd1edf6654dcd6abbd791",
+        "451f11ed85af0b8e2e85fe90b71afc17ffa33c09d7f1daee797ae74ba05cd999adf63da1db5f4d0366cc1adbee6c",
+        "7f5229fd79d7fce9a9d55c14a8f75e6b7510b68954d307f4dd13538bff99395dc28cd60cea15b2ece3dedc485118",
+        "0b46fab0c9511d96c583702dcf355c07f891fb2f5918796be6ec81dfcf0543e83badd4b2552d9e18ad6eb3e75e02",
+        "2a75265fd1d7698cb39355b1ce812e36d8a1dac35bf79bf7d4ec19ada02cf54f61ace8c7491a500977235ba67079",
+        "7807ff3184c78c4ee5b79eeba6dbb2b6c4e51455c6f910df152bbcdc746b52a6c0211a0cab4605a3cdda91767687",
+        "134ccc014e3ef173fb2093e1d05f14f4245b9f8b59c8551871998ff8f321ddc824074161f09cad5d9ebbadd6c7d0",
+        "00794338cf6fd985ea98d32fe6004800b21b61cd61650bd4eff3ddd2f78c59cc22b31d0ca66a60dbe92e6a2ce667",
+        "991e45b7e74efaa88d7e41cd761934ca5332cdb4fa2bc638337b1f977ad01fe18ca8a259e0ec611be05df499e103",
+        "4b5dc9cbfe3c976d75837417597eb732f1bc7ad5c55eb4e96f101bbcd3227ffef26ffe22611930dc02934a1794dd",
+        "a6a006941d5e20a60b653003d9a2c9dde6df914449fd970b06c76856bbdf90bc17bf7859f6459c1d7f73f8123b61",
+        "8495501b7b980195c9c0338847e07b35b3056458c313203eb7a31771921ee631446a4b51905132c6c4b10db16e5d",
+        "a351ec9d63806173c2c1eed18026e38e48344efdb9b7f791d948e3477c69e28290f1f9cbabaddf80b72fd6b9c2a5",
+        "eae1c5c3783f63703d1336d0b18ca09f919f4ce7e43df1b84ce5ab700ce5795747a9652f88d1e988b6840e62f558",
+        "edb26baa6b114c61df957cf95dde5cbe443b723de019cf03b2ddf43f798f0fbfc045e40621d7e0ece2477135ab8b",
+        "f68b5ea5aa812e099665b29b965c2464c20c177df53ef446a67076d0372e022db1fe5261813fbbe8ae2c6a75ed3f",
+        "148f9a0e3a4cc1376cca3cf9eff4bef97521a3709448002b383a3d2e0ee716402cf02bd1938fa1d5dff2a722df87",
+        "68044bcec86b297dd7be9a435fbb0dcadbbb1ff02d2953a93dc83d85517c599f0db55c89ad13d3e64f15c50ce278",
+        "b3cf869328377e407bbf2be0ddb14fd7f237804d8d88fd34d48ffeac43ad95fbc9d7cb8abb1eaa83710c683a5ab5",
+        "223d1701571d70fc4a1c8bcd144a36449f82bf35325d34258d4f3fea4ac49913a5313354239ea8900bb75e8e4d3c",
+        "551ae20880c622e1e11ef011f270ad144d5b67b621e92bb78b8a22757ddd79372432de5fe63cece3653e1bd5b57d",
+        "848239eddfb1a4ba3739ea54a383cfe1b30a76f3c224d0bcc475dffef550688b0b14f3b14e859236af19ea969099",
+        "b260ed83c2f7b714e219129d5136f2221347c137cd3c1b0fb5cc0867d33d87618a96b40991c82d87941276c65ebf",
+        "4a161d6ab68cbcbc364b3be3126debca76fec297be6b04900953976de996d5fc320fd86946f1ddbbfa7996261925",
+        "2afed0c3f7137dad27d404f6f70f4195530eaa5703d7fd67eaaa47441cac5cae4daebffac2060363a75c2b1aeb5f",
+        "a608f3ff16d535fec2d5a3edd3075ba9d9adb2c332489c2276b851c9c013378d9ea9a6f138c08a7b17171c6761ab",
+        "4ea6b23ad98d342209832e174b0daa6e905096c203fe435ad9e761ff91e0e8d9f2fffd8a234f3883539721c0c9fa",
+        "ef76fd7ed60b08e720818a928c254a9f94d71aee629696ffc57756e7be83dd97c475bdf98df3c3b24620bc868e8a",
+        "730878575a392413b10369c20751737a9d61577cb410c8128adfb000d61adc5814f170f2dae97fedf3957a6d76cb",
+        "dd7924fbc8f2812180a7616f3701b5fd4e2d59eca3196cb3dcf7e728deb4785712bfed8b98d330e999857d976af4",
+        "63e741daeb29794cab0bd0767ad6e6f334e3d84a48d3d4d340d1595352f0d04b85413e22c0e93da1b8d57db72bf4",
+        "5e513761894980faa7683e6081698adca906c9b13dbbb83e1069d22b50ab52d2a199134e3e21634c7b9266b4b29c",
+        "292229c5e1b57c01751fb37702777b5e9e4bd736d12467de2a2a0a8646dab002eb386a0a74b581b4f4821109b739",
+        "ff26566c19a4791135aa9da533b99b65c2ab7252918ff3367736a773b7df1babe627fa97b747d561c7c816968d17",
+        "356638bdc620e22c17967db360ff4eb27163d75f9a69fd140bb7dfd07486fca5166346092e61bac517ae0adfca28",
+        "ab28045f6a2c1d6ef850d273b93995eb020ab50845a9844bcfe4709c6410e04320749ce1fe321e1e98bfe2cbeb12",
+        "774bca996712a7dd6178e9b44be9d487f5dd49a4e58837b895644450e3b547fb632fe8bd76f4a8476f585b8fe098",
+        "5198b96ff10f995fd18df3d1f6146069df2d0c1f2007ea4ac2ce34767b1f135dee7f820a1e1cd8f730428b80a341",
+        "3b8100210096004092f0512800001470cd8000007f3cfff345746c1a89a06d18ba13114a156e9aa667980c673206",
+        "e5d652877eb7abdcdd2b08abef0d5b4600d106b1968e8fe6c71e195b6310aa709ceef00de1972a947523a29f432d",
+        "be94fa1383610666e5d64a577e22f7e84710e245af15eabf6b30845227f695ce1495b4bbe511dbc7050bc5defad2",
+        "0e4b644d3f3516378fd1d79daf8f75226ce2b1a6f058f625f2c0148f6e14fc03efd990d47cb9233572739d50b3b3",
+        "444c144e697d8e172351a4ab41a9f37035902ed17927eb98f3f59c94e62fc1eaa38d7b43dc546c752ff8afd42b32",
+        "73b6bc05a1122ce9b9686ce10131874958e6402332e5952e052715f6811878d32e79b5100fadb8a0b723fe72f7ca",
+        "a4a9d656f385b746cec2724f3f7876ec6c8af23dddaaaaeb3b5fc81e1c5168f3731c69b188674d00a34160810043",
+        "0096004092f0412280000c7000007f80c2e78c3d51574cd088ce51bf3001c5a17534f4b7fbf8269cc54c9e3af6e0",
+        "81c4ab3a3830b7e273aa237936a7d5e987d18704e9a9aede7460fdd3ca04130277a0278c6443118ccd7df5faa31e",
+        "864492e1f832d81e952498144bb5a5459d35930d8938e43939db4a8fd17b42ba291bdb8dfd061b079303615cd599",
+        "6ac7a02c43ea90b7b4edef71c3822d4d9dfe0604fd78321c3755176e5548ddcd65475c5f0031b350217afdfa50a7",
+        "7114b24b5157bdc1be1289dcaffe88eb09a54b7f450867f01519376d9d9792de26fbf141fe32957c4f5ab0d488f2",
+        "020040dda2b34c96f0cd66c482822b7c8840bfc03162d80cd919c54359088fc1ac0f0985829d438cb79e93e80e96",
+        "1dc02427f5b0b8842b8e2eeee1c1fc06ee795cd9c8c610939bc43a3679aa054d0b59d994d4304c5586a8eeede01a",
+        "2da5e26bb07b7c50f8af398bc163d5f16ce94e1927f1437c9f8200a340fc8100640096004092f061280000247686",
+        "1ff5c0982000007fb10d88be1a5b62ff9f938926f8c0c4c3b632f4eec742988f74d0ed5c4ee5ea39fdf6c53fc428",
+        "8115f58cd169df37331af47aa598561d10d630ef9f5dcd0a10fafcacbf79780c6e54ef1ca900d1e127f946323b97",
+        "01c73fedbeea51da7a6f6524625a955bf99dcf37e847a0ebcc37e7b13ce7c52cacdf288d37d68fca25239d579191",
+        "de02bfcad5c82623da9852241dc23525efc9e070711673e4a0cc1017a8bbfc385474e36b9ac084027ca04022d6d6",
+        "eb8d9f235dd11c826ca5b05a64d6df214915420e8216a4a70350ff0ddbf9cebe5afd290e9eb206b50f3edb600393",
+        "ecd1d0df1500a341ef8100850096004092f0311d000040776b6f7ef34400f876b00ee6377e00007fa68eee31bb80",
+        "624c2d5f1f3a95ef1631d27ee3a7f73a9760e7ae2a91a09c8b4eae5e337e4fe2976ff8d4a6df01e6544fd01b6417",
+        "42747f8967cfb66eae6307211b206539d142e16c4f39fb625d8d9e874e4b29884a4a5c20bf5bbda51cc701410d6c",
+        "f9de1ea43026a0fe3a8fcc22741d6d047296d8a6d681ab30054fb4c257d81b16b748910be0ac6097a458a003a1f1",
+        "307d552d929c0b7396a717df2bd3743174e03636e2d884d01b69cef44052ba16a90844255a1781b3c02c8197bbb1",
+        "341a43db3ffbfadfa8ad426ae99b6d46f645c4e599e2e797f09db31ba0edb6fdec8d68ad1f3e1c3e8075ecd1d664",
+        "9232aa0532fa09dd2d4cd4edbfff14d5337bf3d6ac0f16546b0a9a12033455c99eaa6ef0c73f66d700d2c2b8ddbc",
+        "e34fa4fe02349f1b591c82d3a71fa95ed09049a9ecef68feb4cba8d6d21de851b743ed4dc822da653373c8ec236e",
+        "56e9a1cb571f211b8d271dc183ef1cb9f7ac54a54d8fb84e3931f000a0aa0e25a2cb9b8ec6bb372595fb02235a45",
+        "1fb532be91dbd229affe02c69fd63fc7e52bb1e0fc65efa42a90967955229c2a40540473b29bba0e4668b4ef6243",
+        "9d9c384911f6f4f4ba78471250faa05c87c27324a2d0636583baa27dae0888e93d1600c06ca3af1934674d00a341",
+        "5f8100a700960040929c184a0000097a6d00bfc0123f80007da682dad7678a9b8f61ffb656da063c33e182f7c22f",
+        "ea95f2dab04cfd87fbd6cfabb0d861a1dbc5b2eca08e073f92036fbe806c19911e828c48fd3c34772cc4ba744dd2",
+        "057f1c398483bc34c2b8fdb842adb099658ab8528e140c2740cffe3a9c4d035110c0885498ca704948305334e118",
+        "73f4075daea223fab15e50182c3a61f93e2564c95fbe272c87accaf2cecba35d2989b7fcbb3fe65ecda40b99bed2",
+        "c2dc706d16c8626647dccd03897680bb79b2d73190656187003ce6cfab6cbed08a7cf7e888f5980553b6aee1f5ec",
+        "f66a252147e3038a89d38c39da2dc2abdab23b60960dacef60ee279a90054262b3520863057e28500679b3d43867",
+        "999194a61906c2ebd51384371cb329275d16d77159fe75e8b4d74a96f09f9a496bfe5dafa376bd54021bab519b25",
+        "f668db70e6d8ba68fb70ba236550ba3887fdd7fd05d0e8861a651fe270001c53bb6b91bb8fb38100b78af78101f1",
+        "8201a8f08103",
+    );
+
+        let p010_to_yuv420p10le = |p010: &[u8], w: usize, h: usize| -> Vec<u8> {
+            let y_cnt = w * h;
+            let uv_cnt = w.div_ceil(2) * h.div_ceil(2);
+            assert_eq!(p010.len(), (y_cnt + uv_cnt * 2) * 2);
+            let mut y_out = Vec::with_capacity(y_cnt * 2);
+            let mut u_out = Vec::with_capacity(uv_cnt * 2);
+            let mut v_out = Vec::with_capacity(uv_cnt * 2);
+            for i in 0..y_cnt {
+                let word = u16::from_le_bytes([p010[i * 2], p010[i * 2 + 1]]);
+                assert_eq!(word & 0x3F, 0, "P010 Y low 6 bits must be zero");
+                y_out.extend_from_slice(&(word >> 6).to_le_bytes());
+            }
+            let uv_off = y_cnt * 2;
+            for i in 0..uv_cnt {
+                let uw = u16::from_le_bytes([p010[uv_off + i * 4], p010[uv_off + i * 4 + 1]]);
+                let vw = u16::from_le_bytes([p010[uv_off + i * 4 + 2], p010[uv_off + i * 4 + 3]]);
+                assert_eq!(uw & 0x3F, 0, "P010 U low 6 bits must be zero");
+                assert_eq!(vw & 0x3F, 0, "P010 V low 6 bits must be zero");
+                u_out.extend_from_slice(&(uw >> 6).to_le_bytes());
+                v_out.extend_from_slice(&(vw >> 6).to_le_bytes());
+            }
+            y_out.extend_from_slice(&u_out);
+            y_out.extend_from_slice(&v_out);
+            y_out
+        };
+
+        let plat = Arc::new(MfPlatformState::new());
+        let vp9_mp4 = decode_hex(VP9_10_IP_MP4_HEX);
+        let vp9_webm = decode_hex(VP9_10_IP_WEBM_HEX);
+
+        let read_sr_all = |bytes: &[u8], out_subtype: Guid| -> Vec<Vec<u8>> {
+            unsafe {
+                let mut sr = ptr::null_mut();
+                assert_eq!(
+                    plat.create_source_reader_from_bytes(bytes.to_vec(), &mut sr),
+                    S_OK
+                );
+                let set_cur: abi_fn!(fn(*mut MfComObject, u32, *mut u32, *mut MfComObject) -> i32) =
+                    vslot(sr, 7);
+                let read_smp: abi_fn!(
+                    fn(
+                        *mut MfComObject,
+                        u32,
+                        u32,
+                        *mut u32,
+                        *mut u32,
+                        *mut i64,
+                        *mut *mut MfComObject,
+                    ) -> i32
+                ) = vslot(sr, 9);
+                let rel_sr: FnRelease = vslot(sr, 2);
+
+                let mut mt = ptr::null_mut();
+                assert_eq!(plat.create_media_type(&mut mt), S_OK);
+                let sgm: FnSetGuid = vslot(mt, 24);
+                assert_eq!(sgm(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+                assert_eq!(sgm(mt, &MF_MT_SUBTYPE, &out_subtype), S_OK);
+                assert_eq!(
+                    set_cur(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, ptr::null_mut(), mt),
+                    S_OK
+                );
+                let rel_mt: FnRelease = vslot(mt, 2);
+                rel_mt(mt);
+
+                let mut out = Vec::new();
+                loop {
+                    let (mut actual, mut flags, mut ts) = (0u32, 0u32, 0i64);
+                    let mut smp = ptr::null_mut();
+                    assert_eq!(
+                        read_smp(
+                            sr,
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                            0,
+                            &mut actual,
+                            &mut flags,
+                            &mut ts,
+                            &mut smp,
+                        ),
+                        S_OK
+                    );
+                    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                        break;
+                    }
+                    if !smp.is_null() {
+                        out.push(read_sample_bytes(smp));
+                        let rs: FnRelease = vslot(smp, 2);
+                        rs(smp);
+                    }
+                }
+                rel_sr(sr);
+                out
+            }
+        };
+
+        // 1. IMFSourceReader P010 + NV12 + RGB32 on VP9 Profile 2 MP4 (vp09/vpcC) and WebM.
+        for (label, container) in [("mp4", vp9_mp4.as_slice()), ("webm", vp9_webm.as_slice())] {
+            let p010_frames = read_sr_all(container, MF_VIDEO_FORMAT_P010);
+            assert_eq!(p010_frames.len(), VP9_10_IP_HASHES.len(), "{label} count");
+            for (i, (raw, &exp_h)) in p010_frames.iter().zip(VP9_10_IP_HASHES.iter()).enumerate() {
+                assert_eq!(
+                    fnv1a64(&p010_to_yuv420p10le(raw, 64, 64)),
+                    exp_h,
+                    "vp9 10bit {label} SR P010 f{i}"
+                );
+            }
+            let nv12_frames = read_sr_all(container, MF_VIDEO_FORMAT_NV12);
+            assert_eq!(nv12_frames.len(), VP9_10_IP_HASHES.len());
+            assert!(nv12_frames.iter().all(|f| f.len() == 64 * 64 * 3 / 2));
+            let rgb_frames = read_sr_all(container, MF_VIDEO_FORMAT_RGB32);
+            assert_eq!(rgb_frames.len(), VP9_10_IP_HASHES.len());
+            assert!(rgb_frames.iter().all(|f| f.len() == 64 * 64 * 4));
+        }
+
+        // 2. Direct CLSID_AL_VP9_DECODER_MFT P010 test: indices 0..=3 unchanged, index 4 == P010.
+        unsafe {
+            let vp9_in = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_VIDEO,
+                guid_subtype: MF_VIDEO_FORMAT_VP90,
+            };
+            let p010_out = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_VIDEO,
+                guid_subtype: MF_VIDEO_FORMAT_P010,
+            };
+            let mut acts = ptr::null_mut();
+            let mut cnt = 0u32;
+            assert_eq!(
+                mft_enum_ex_with_platform(
+                    &plat,
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    &vp9_in,
+                    &p010_out,
+                    &mut acts,
+                    &mut cnt,
+                ),
+                S_OK
+            );
+            assert_eq!(cnt, 1);
+            let act = *acts;
+            let get_guid: FnGetGuid = vslot(act, 10);
+            let mut clsid = ZERO_GUID;
+            assert_eq!(
+                get_guid(act, &MFT_TRANSFORM_CLSID_ATTRIBUTE, &mut clsid),
+                S_OK
+            );
+            assert_eq!(clsid, CLSID_AL_VP9_DECODER_MFT);
+
+            let act_fn: FnActActivate = vslot(act, 33);
+            let mut mft_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(act_fn(act, &IID_IMF_TRANSFORM, &mut mft_raw), S_OK);
+            let mft: *mut MfComObject = mft_raw.cast();
+            let rel_act: FnRelease = vslot(act, 2);
+            rel_act(act);
+            mf_task_mem_free(acts.cast());
+
+            let avail_out: abi_fn!(fn(*mut MfComObject, u32, u32, *mut *mut MfComObject) -> i32) =
+                vslot(mft, 14);
+            let set_in: abi_fn!(fn(*mut MfComObject, u32, *mut MfComObject, u32) -> i32) =
+                vslot(mft, 15);
+            let set_out: abi_fn!(fn(*mut MfComObject, u32, *mut MfComObject, u32) -> i32) =
+                vslot(mft, 16);
+            let proc_msg: abi_fn!(fn(*mut MfComObject, u32, usize) -> i32) = vslot(mft, 23);
+            let proc_in: abi_fn!(fn(*mut MfComObject, u32, *mut MfComObject, u32) -> i32) =
+                vslot(mft, 24);
+            let proc_out: abi_fn!(
+                fn(*mut MfComObject, u32, u32, *mut MftOutputDataBuffer, *mut u32) -> i32
+            ) = vslot(mft, 25);
+            let rel: FnRelease = vslot(mft, 2);
+
+            let mut in_mt = ptr::null_mut();
+            assert_eq!(plat.create_media_type(&mut in_mt), S_OK);
+            let sg: FnSetGuid = vslot(in_mt, 24);
+            let su64: FnSetU64 = vslot(in_mt, 22);
+            assert_eq!(sg(in_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+            assert_eq!(sg(in_mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_VP90), S_OK);
+            assert_eq!(su64(in_mt, &MF_MT_FRAME_SIZE, (64u64 << 32) | 64u64), S_OK);
+            assert_eq!(set_in(mft, 0, in_mt, 0), S_OK);
+            rel(in_mt);
+
+            let expected_subtypes = [
+                MF_VIDEO_FORMAT_NV12,
+                MF_VIDEO_FORMAT_I420,
+                MF_VIDEO_FORMAT_RGB32,
+                MF_VIDEO_FORMAT_ARGB32,
+                MF_VIDEO_FORMAT_P010,
+            ];
+            for (idx, exp_sub) in expected_subtypes.iter().enumerate() {
+                let mut mt = ptr::null_mut();
+                assert_eq!(avail_out(mft, 0, idx as u32, &mut mt), S_OK);
+                let gg: FnGetGuid = vslot(mt, 10);
+                let mut sub = ZERO_GUID;
+                assert_eq!(gg(mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+                assert_eq!(sub, *exp_sub, "output type index {idx}");
+                if idx == 4 {
+                    assert_eq!(set_out(mft, 0, mt, 0), S_OK);
+                }
+                rel(mt);
+            }
+            let mut extra = ptr::null_mut();
+            assert_eq!(avail_out(mft, 0, 5, &mut extra), MF_E_NO_MORE_TYPES);
+
+            let (_, _, pkts) = parse_ivf_packets(&decode_hex(VP9_10_IP_IVF_HEX));
+            let mut mft_frames = Vec::new();
+            let drain = |out: &mut Vec<Vec<u8>>| loop {
+                let mut odb = MftOutputDataBuffer {
+                    dw_stream_id: 0,
+                    p_sample: ptr::null_mut(),
+                    dw_status: 0,
+                    p_events: ptr::null_mut(),
+                };
+                let mut status = 0u32;
+                let hr = proc_out(mft, 0, 1, &mut odb, &mut status);
+                if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    break;
+                }
+                assert_eq!(hr, S_OK);
+                out.push(read_sample_bytes(odb.p_sample));
+                rel(odb.p_sample);
+            };
+            for (si, pkt) in pkts.iter().enumerate() {
+                let smp = make_sample_with_bytes(&plat, pkt, (si as i64) * 333_333);
+                assert_eq!(proc_in(mft, 0, smp, 0), S_OK);
+                rel(smp);
+                drain(&mut mft_frames);
+            }
+            assert_eq!(proc_msg(mft, MFT_MESSAGE_COMMAND_DRAIN, 0), S_OK);
+            drain(&mut mft_frames);
+            assert_eq!(mft_frames.len(), VP9_10_IP_HASHES.len());
+            for (i, (raw, &exp_h)) in mft_frames.iter().zip(VP9_10_IP_HASHES.iter()).enumerate() {
+                assert_eq!(
+                    fnv1a64(&p010_to_yuv420p10le(raw, 64, 64)),
+                    exp_h,
+                    "vp9 10bit MFT P010 f{i}"
+                );
+            }
+            rel(mft);
         }
         assert_eq!(plat.active_object_count(), 0);
     }

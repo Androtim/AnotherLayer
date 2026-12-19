@@ -1,5 +1,5 @@
-//! Pure-Rust VP9 Profile 0 (8-bit 4:2:0) Intra + Inter video decoder for Media
-//! Foundation `IMFTransform` and `IMFSourceReader`.
+//! Pure-Rust VP9 Profile 0 (8-bit 4:2:0) and Profile 2 (10-bit 4:2:0) Intra +
+//! Inter video decoder for Media Foundation `IMFTransform` and `IMFSourceReader`.
 //!
 //! Written strictly from the public VP9 Bitstream & Decoding Process
 //! Specification v0.6 (Google/WebM Project, March 31, 2016) and the public
@@ -26,6 +26,43 @@ const SUBPEL_SHIFTS: i32 = 1 << SUBPEL_BITS;
 const SUBPEL_MASK: i32 = SUBPEL_SHIFTS - 1;
 const MAX_LOOP_FILTER: i32 = 63;
 
+// VP9 Spec v0.6 Section 8.6.1 10-bit dequantization tables (dc_qlookup[1], ac_qlookup[1]).
+const DC_QLOOKUP_10BIT: [i32; 256] = [
+    4, 9, 10, 13, 15, 17, 20, 22, 25, 28, 31, 34, 37, 40, 43, 47, 50, 53, 57, 60, 64, 68, 71, 75,
+    78, 82, 86, 90, 93, 97, 101, 105, 109, 113, 116, 120, 124, 128, 132, 136, 140, 143, 147, 151,
+    155, 159, 163, 166, 170, 174, 178, 182, 185, 189, 193, 197, 200, 204, 208, 212, 215, 219, 223,
+    226, 230, 233, 237, 241, 244, 248, 251, 255, 259, 262, 266, 269, 273, 276, 280, 283, 287, 290,
+    293, 297, 300, 304, 307, 310, 314, 317, 321, 324, 327, 331, 334, 337, 343, 350, 356, 362, 369,
+    375, 381, 387, 394, 400, 406, 412, 418, 424, 430, 436, 442, 448, 454, 460, 466, 472, 478, 484,
+    490, 499, 507, 516, 525, 533, 542, 550, 559, 567, 576, 584, 592, 601, 609, 617, 625, 634, 644,
+    655, 666, 676, 687, 698, 708, 718, 729, 739, 749, 759, 770, 782, 795, 807, 819, 831, 844, 856,
+    868, 880, 891, 906, 920, 933, 947, 961, 975, 988, 1001, 1015, 1030, 1045, 1061, 1076, 1090,
+    1105, 1120, 1137, 1153, 1170, 1186, 1202, 1218, 1236, 1253, 1271, 1288, 1306, 1323, 1342, 1361,
+    1379, 1398, 1416, 1436, 1456, 1476, 1496, 1516, 1537, 1559, 1580, 1601, 1624, 1647, 1670, 1692,
+    1717, 1741, 1766, 1791, 1817, 1844, 1871, 1900, 1929, 1958, 1990, 2021, 2054, 2088, 2123, 2159,
+    2197, 2236, 2276, 2319, 2363, 2410, 2458, 2508, 2561, 2616, 2675, 2737, 2802, 2871, 2944, 3020,
+    3102, 3188, 3280, 3375, 3478, 3586, 3702, 3823, 3953, 4089, 4236, 4394, 4559, 4737, 4929, 5130,
+    5347,
+];
+
+const AC_QLOOKUP_10BIT: [i32; 256] = [
+    4, 9, 11, 13, 16, 18, 21, 24, 27, 30, 33, 37, 40, 44, 48, 51, 55, 59, 63, 67, 71, 75, 79, 83,
+    88, 92, 96, 100, 105, 109, 114, 118, 122, 127, 131, 136, 140, 145, 149, 154, 158, 163, 168,
+    172, 177, 181, 186, 190, 195, 199, 204, 208, 213, 217, 222, 226, 231, 235, 240, 244, 249, 253,
+    258, 262, 267, 271, 275, 280, 284, 289, 293, 297, 302, 306, 311, 315, 319, 324, 328, 332, 337,
+    341, 345, 349, 354, 358, 362, 367, 371, 375, 379, 384, 388, 392, 396, 401, 409, 417, 425, 433,
+    441, 449, 458, 466, 474, 482, 490, 498, 506, 514, 523, 531, 539, 547, 555, 563, 571, 579, 588,
+    596, 604, 616, 628, 640, 652, 664, 676, 688, 700, 713, 725, 737, 749, 761, 773, 785, 797, 809,
+    825, 841, 857, 873, 889, 905, 922, 938, 954, 970, 986, 1002, 1018, 1038, 1058, 1078, 1098,
+    1118, 1138, 1158, 1178, 1198, 1218, 1242, 1266, 1290, 1314, 1338, 1362, 1386, 1411, 1435, 1463,
+    1491, 1519, 1547, 1575, 1603, 1631, 1663, 1695, 1727, 1759, 1791, 1823, 1859, 1895, 1931, 1967,
+    2003, 2039, 2079, 2119, 2159, 2199, 2239, 2283, 2327, 2371, 2415, 2459, 2507, 2555, 2603, 2651,
+    2703, 2755, 2807, 2859, 2915, 2971, 3027, 3083, 3143, 3203, 3263, 3327, 3391, 3455, 3523, 3591,
+    3659, 3731, 3803, 3876, 3952, 4028, 4104, 4184, 4264, 4348, 4432, 4516, 4604, 4692, 4784, 4876,
+    4972, 5068, 5168, 5268, 5372, 5476, 5584, 5692, 5804, 5916, 6032, 6148, 6268, 6388, 6512, 6640,
+    6768, 6900, 7036, 7172, 7312,
+];
+
 /// Parsed ISOBMFF `vpcC` (`VPCodecConfigurationRecord`) payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vp9VpcCConfig {
@@ -50,7 +87,7 @@ pub fn parse_vpcc_config(data: &[u8]) -> Result<Vp9VpcCConfig, i32> {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let profile = data[4];
-    if profile != 0 {
+    if profile != 0 && profile != 2 {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let level = data[5];
@@ -58,7 +95,7 @@ pub fn parse_vpcc_config(data: &[u8]) -> Result<Vp9VpcCConfig, i32> {
     let bit_depth = packed >> 4;
     let chroma_subsampling = (packed >> 1) & 0x07;
     let full_range = (packed & 1) != 0;
-    if bit_depth != 8 {
+    if (profile == 0 && bit_depth != 8) || (profile == 2 && bit_depth != 10) {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let color_primaries = data[7];
@@ -138,8 +175,15 @@ fn round2_i32(x: i32, n: u32) -> i32 {
 }
 
 #[inline]
-fn clip1(x: i32) -> u8 {
-    x.clamp(0, 255) as u8
+fn clip1_bd(x: i32, bit_depth: u8) -> u16 {
+    let max_val = (1i32 << bit_depth) - 1;
+    x.clamp(0, max_val) as u16
+}
+
+#[inline]
+fn clip1_bd_i64(x: i64, bit_depth: u8) -> u16 {
+    let max_val = (1i64 << bit_depth) - 1;
+    x.clamp(0, max_val) as u16
 }
 
 #[inline]
@@ -638,9 +682,10 @@ fn adapt_probs(tree: &[i8], probs: &mut [u8], counts: &[u32]) {
 struct RefSlot {
     width: u32,
     height: u32,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    bit_depth: u8,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     color_space: u8,
     full_range: bool,
 }
@@ -655,7 +700,7 @@ fn color_space_to_matrix(cs: u8) -> u8 {
     }
 }
 
-/// Pure-Rust VP9 Profile 0 (8-bit 4:2:0) decoder state machine.
+/// Pure-Rust VP9 Profile 0 (8-bit 4:2:0) and Profile 2 (10-bit 4:2:0) decoder state machine.
 #[derive(Debug)]
 pub struct Vp9Decoder {
     refs: [Option<RefSlot>; 8],
@@ -670,6 +715,7 @@ pub struct Vp9Decoder {
     has_decoded_frame: bool,
     prev_width: u32,
     prev_height: u32,
+    bit_depth: u8,
     color_space: u8,
     full_range: bool,
 
@@ -735,9 +781,9 @@ pub struct Vp9Decoder {
     lossless: bool,
 
     // Per-frame pixel buffers (sized to mi_cols*8 x mi_rows*8)
-    curr_y: Vec<u8>,
-    curr_u: Vec<u8>,
-    curr_v: Vec<u8>,
+    curr_y: Vec<u16>,
+    curr_u: Vec<u16>,
+    curr_v: Vec<u16>,
 
     // Per-MI (8x8) maps
     skips: Vec<bool>,
@@ -800,7 +846,7 @@ impl Default for Vp9Decoder {
 }
 
 impl Vp9Decoder {
-    /// Creates a new VP9 Profile 0 decoder with empty reference slots.
+    /// Creates a new VP9 Profile 0/2 decoder with empty reference slots.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -819,6 +865,7 @@ impl Vp9Decoder {
             has_decoded_frame: false,
             prev_width: 0,
             prev_height: 0,
+            bit_depth: 8,
             color_space: 0,
             full_range: false,
             loop_filter_level: 0,
@@ -938,6 +985,7 @@ impl Vp9Decoder {
         self.has_decoded_frame = false;
         self.prev_width = 0;
         self.prev_height = 0;
+        self.bit_depth = 8;
         self.prev_segment_ids.clear();
         self.prev_ref_frames.clear();
         self.prev_mvs.clear();
@@ -975,7 +1023,7 @@ impl Vp9Decoder {
         let profile_low = br.f(1)?;
         let profile_high = br.f(1)?;
         let profile = (profile_high << 1) | profile_low;
-        if profile != 0 {
+        if profile != 0 && profile != 2 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let show_existing_frame = br.f(1)?;
@@ -998,7 +1046,7 @@ impl Vp9Decoder {
         let mut reset_frame_context = 0u32;
         if frame_type == 0 {
             self.read_frame_sync(&mut br)?;
-            self.read_color_config(&mut br)?;
+            self.read_color_config(profile, &mut br)?;
             let (w, h) = self.read_frame_size(&mut br)?;
             self.compute_image_size(w, h);
             self.skip_render_size(&mut br)?;
@@ -1018,13 +1066,22 @@ impl Vp9Decoder {
             };
             if intra_only {
                 self.read_frame_sync(&mut br)?;
-                self.color_space = 1; // CS_BT_601
-                self.full_range = false;
+                if profile > 0 {
+                    self.read_color_config(profile, &mut br)?;
+                } else {
+                    self.bit_depth = 8;
+                    self.color_space = 1; // CS_BT_601
+                    self.full_range = false;
+                }
                 self.refresh_frame_flags = br.f(8)? as u8;
                 let (w, h) = self.read_frame_size(&mut br)?;
                 self.compute_image_size(w, h);
                 self.skip_render_size(&mut br)?;
             } else {
+                let expected_bd = if profile == 2 { 10 } else { 8 };
+                if !self.has_decoded_frame || self.bit_depth != expected_bd {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
                 self.refresh_frame_flags = br.f(8)? as u8;
                 for i in 0..3 {
                     self.ref_frame_idx[i] = br.f(3)? as usize;
@@ -1144,10 +1201,20 @@ impl Vp9Decoder {
         Ok(())
     }
 
-    fn read_color_config(&mut self, br: &mut BitReader<'_>) -> Result<(), i32> {
+    fn read_color_config(&mut self, profile: u32, br: &mut BitReader<'_>) -> Result<(), i32> {
+        if profile >= 2 {
+            let ten_or_twelve_bit = br.f(1)?;
+            if ten_or_twelve_bit != 0 {
+                // 12-bit VP9 is unsupported.
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            self.bit_depth = 10;
+        } else {
+            self.bit_depth = 8;
+        }
         let cs = br.f(3)? as u8;
         if cs == 7 {
-            // CS_RGB is invalid for Profile 0.
+            // CS_RGB is invalid for Profile 0 and Profile 2.
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let color_range = br.f(1)? != 0;
@@ -2907,8 +2974,15 @@ impl Vp9Decoder {
         }
     }
 
-    fn read_coef(bc: &mut BoolDecoder<'_>, token: usize) -> i32 {
+    fn read_coef(bc: &mut BoolDecoder<'_>, token: usize, bit_depth: u8) -> i32 {
         let (cat, num_extra, mut coef) = EXTRA_BITS[token];
+        if token == DCT_VAL_CATEGORY6 && bit_depth > 8 {
+            let extra_bd = (bit_depth - 8) as usize;
+            for e in 0..extra_bd {
+                let high_bit = bc.read_bool(255) as i32;
+                coef += high_bit << (5 + bit_depth as usize - e);
+            }
+        }
         for (e, &p) in CAT_PROBS[cat].iter().enumerate().take(num_extra) {
             let bit = bc.read_bool(p) as i32;
             coef += bit << (num_extra - 1 - e);
@@ -2995,7 +3069,7 @@ impl Vp9Decoder {
                 self.tokens[pos] = 0;
                 check_eob = false;
             } else {
-                let coef = Self::read_coef(bc, token);
+                let coef = Self::read_coef(bc, token, self.bit_depth);
                 let sign = bc.read_literal(1);
                 self.tokens[pos] = if sign != 0 { -coef } else { coef };
                 check_eob = true;
@@ -3011,7 +3085,7 @@ impl Vp9Decoder {
     }
 
     #[inline]
-    fn plane_buf(&self, plane: usize) -> (&[u8], usize) {
+    fn plane_buf(&self, plane: usize) -> (&[u16], usize) {
         match plane {
             0 => (&self.curr_y, self.y_stride),
             1 => (&self.curr_u, self.uv_stride),
@@ -3020,7 +3094,7 @@ impl Vp9Decoder {
     }
 
     #[inline]
-    fn plane_buf_mut(&mut self, plane: usize) -> (&mut [u8], usize) {
+    fn plane_buf_mut(&mut self, plane: usize) -> (&mut [u16], usize) {
         match plane {
             0 => (&mut self.curr_y, self.y_stride),
             1 => (&mut self.curr_u, self.uv_stride),
@@ -3053,6 +3127,8 @@ impl Vp9Decoder {
         let max_x = ((self.mi_cols * 8) >> sub) - 1;
         let max_y = ((self.mi_rows * 8) >> sub) - 1;
 
+        let bd = self.bit_depth;
+        let half = 1i32 << (bd - 1);
         let mut above = [0i32; 65]; // index 0 = above[-1], index 1+i = above[i]
         let mut left = [0i32; 32];
         {
@@ -3061,7 +3137,7 @@ impl Vp9Decoder {
                 above[1 + i] = if have_above {
                     buf[(y - 1) * stride + (x + i).min(max_x)] as i32
                 } else {
-                    127
+                    half - 1
                 };
             }
             for i in size..2 * size {
@@ -3074,45 +3150,45 @@ impl Vp9Decoder {
             above[0] = if have_above && have_left {
                 buf[(y - 1) * stride + (x - 1).min(max_x)] as i32
             } else if have_above {
-                129
+                half + 1
             } else {
-                127
+                half - 1
             };
             for i in 0..size {
                 left[i] = if have_left {
                     buf[(y + i).min(max_y) * stride + (x - 1)] as i32
                 } else {
-                    129
+                    half + 1
                 };
             }
         }
 
-        let mut pred = [[0u8; 32]; 32];
+        let mut pred = [[0u16; 32]; 32];
         match mode {
             V_PRED => {
                 for row in pred.iter_mut().take(size) {
                     for (j, cell) in row.iter_mut().enumerate().take(size) {
-                        *cell = above[1 + j] as u8;
+                        *cell = above[1 + j] as u16;
                     }
                 }
             }
             H_PRED => {
                 for (i, row) in pred.iter_mut().enumerate().take(size) {
-                    let v = left[i] as u8;
+                    let v = left[i] as u16;
                     row[..size].fill(v);
                 }
             }
             D207_PRED => {
                 for cell in pred[size - 1].iter_mut().take(size) {
-                    *cell = left[size - 1] as u8;
+                    *cell = left[size - 1] as u16;
                 }
                 for i in 0..size - 1 {
-                    pred[i][0] = round2_i32(left[i] + left[i + 1], 1) as u8;
+                    pred[i][0] = round2_i32(left[i] + left[i + 1], 1) as u16;
                 }
                 for i in 0..size - 2 {
-                    pred[i][1] = round2_i32(left[i] + 2 * left[i + 1] + left[i + 2], 2) as u8;
+                    pred[i][1] = round2_i32(left[i] + 2 * left[i + 1] + left[i + 2], 2) as u16;
                 }
-                pred[size - 2][1] = round2_i32(left[size - 2] + 3 * left[size - 1], 2) as u8;
+                pred[size - 2][1] = round2_i32(left[size - 2] + 3 * left[size - 1], 2) as u16;
                 for i in (0..=size - 2).rev() {
                     for j in 2..size {
                         pred[i][j] = pred[i + 1][j - 2];
@@ -3126,9 +3202,9 @@ impl Vp9Decoder {
                             round2_i32(
                                 above[1 + i + j] + 2 * above[1 + i + j + 1] + above[1 + i + j + 2],
                                 2,
-                            ) as u8
+                            ) as u16
                         } else {
-                            above[2 * size] as u8
+                            above[2 * size] as u16
                         };
                     }
                 }
@@ -3141,24 +3217,24 @@ impl Vp9Decoder {
                             round2_i32(
                                 above[1 + base] + 2 * above[1 + base + 1] + above[1 + base + 2],
                                 2,
-                            ) as u8
+                            ) as u16
                         } else {
-                            round2_i32(above[1 + base] + above[1 + base + 1], 1) as u8
+                            round2_i32(above[1 + base] + above[1 + base + 1], 1) as u16
                         };
                     }
                 }
             }
             D117_PRED => {
                 for j in 0..size {
-                    pred[0][j] = round2_i32(above[j] + above[1 + j], 1) as u8;
+                    pred[0][j] = round2_i32(above[j] + above[1 + j], 1) as u16;
                 }
-                pred[1][0] = round2_i32(left[0] + 2 * above[0] + above[1], 2) as u8;
+                pred[1][0] = round2_i32(left[0] + 2 * above[0] + above[1], 2) as u16;
                 for j in 1..size {
-                    pred[1][j] = round2_i32(above[j - 1] + 2 * above[j] + above[1 + j], 2) as u8;
+                    pred[1][j] = round2_i32(above[j - 1] + 2 * above[j] + above[1 + j], 2) as u16;
                 }
-                pred[2][0] = round2_i32(above[0] + 2 * left[0] + left[1], 2) as u8;
+                pred[2][0] = round2_i32(above[0] + 2 * left[0] + left[1], 2) as u16;
                 for i in 3..size {
-                    pred[i][0] = round2_i32(left[i - 3] + 2 * left[i - 2] + left[i - 1], 2) as u8;
+                    pred[i][0] = round2_i32(left[i - 3] + 2 * left[i - 2] + left[i - 1], 2) as u16;
                 }
                 for i in 2..size {
                     for j in 1..size {
@@ -3167,13 +3243,13 @@ impl Vp9Decoder {
                 }
             }
             D135_PRED => {
-                pred[0][0] = round2_i32(left[0] + 2 * above[0] + above[1], 2) as u8;
+                pred[0][0] = round2_i32(left[0] + 2 * above[0] + above[1], 2) as u16;
                 for j in 1..size {
-                    pred[0][j] = round2_i32(above[j - 1] + 2 * above[j] + above[1 + j], 2) as u8;
+                    pred[0][j] = round2_i32(above[j - 1] + 2 * above[j] + above[1 + j], 2) as u16;
                 }
-                pred[1][0] = round2_i32(above[0] + 2 * left[0] + left[1], 2) as u8;
+                pred[1][0] = round2_i32(above[0] + 2 * left[0] + left[1], 2) as u16;
                 for i in 2..size {
-                    pred[i][0] = round2_i32(left[i - 2] + 2 * left[i - 1] + left[i], 2) as u8;
+                    pred[i][0] = round2_i32(left[i - 2] + 2 * left[i - 1] + left[i], 2) as u16;
                 }
                 for i in 1..size {
                     for j in 1..size {
@@ -3182,17 +3258,17 @@ impl Vp9Decoder {
                 }
             }
             D153_PRED => {
-                pred[0][0] = round2_i32(left[0] + above[0], 1) as u8;
+                pred[0][0] = round2_i32(left[0] + above[0], 1) as u16;
                 for i in 1..size {
-                    pred[i][0] = round2_i32(left[i - 1] + left[i], 1) as u8;
+                    pred[i][0] = round2_i32(left[i - 1] + left[i], 1) as u16;
                 }
-                pred[0][1] = round2_i32(left[0] + 2 * above[0] + above[1], 2) as u8;
-                pred[1][1] = round2_i32(above[0] + 2 * left[0] + left[1], 2) as u8;
+                pred[0][1] = round2_i32(left[0] + 2 * above[0] + above[1], 2) as u16;
+                pred[1][1] = round2_i32(above[0] + 2 * left[0] + left[1], 2) as u16;
                 for i in 2..size {
-                    pred[i][1] = round2_i32(left[i - 2] + 2 * left[i - 1] + left[i], 2) as u8;
+                    pred[i][1] = round2_i32(left[i - 2] + 2 * left[i - 1] + left[i], 2) as u16;
                 }
                 for j in 2..size {
-                    pred[0][j] = round2_i32(above[j - 2] + 2 * above[j - 1] + above[j], 2) as u8;
+                    pred[0][j] = round2_i32(above[j - 2] + 2 * above[j - 1] + above[j], 2) as u16;
                 }
                 for i in 1..size {
                     for j in 2..size {
@@ -3204,7 +3280,7 @@ impl Vp9Decoder {
                 let top_left = above[0];
                 for i in 0..size {
                     for j in 0..size {
-                        pred[i][j] = clip1(above[1 + j] + left[i] - top_left);
+                        pred[i][j] = clip1_bd(above[1 + j] + left[i] - top_left, bd);
                     }
                 }
             }
@@ -3215,15 +3291,15 @@ impl Vp9Decoder {
                     for k in 0..size {
                         sum += left[k] + above[1 + k];
                     }
-                    ((sum + size as i32) >> (log2_size + 1)) as u8
+                    ((sum + size as i32) >> (log2_size + 1)) as u16
                 } else if have_left {
                     let sum: i32 = left.iter().take(size).sum();
-                    ((sum + (1i32 << (log2_size - 1))) >> log2_size) as u8
+                    ((sum + (1i32 << (log2_size - 1))) >> log2_size) as u16
                 } else if have_above {
                     let sum: i32 = above[1..1 + size].iter().sum();
-                    ((sum + (1i32 << (log2_size - 1))) >> log2_size) as u8
+                    ((sum + (1i32 << (log2_size - 1))) >> log2_size) as u16
                 } else {
-                    128u8
+                    half as u16
                 };
                 for row in pred.iter_mut().take(size) {
                     row[..size].fill(dc);
@@ -3247,9 +3323,10 @@ impl Vp9Decoder {
         h: usize,
         block_idx: usize,
     ) -> Result<(), i32> {
+        let bd = self.bit_depth;
         let is_compound = self.ref_frame[1] != NONE_FRAME && self.ref_frame[1] != INTRA_FRAME;
         let n_refs = usize::from(is_compound) + 1;
-        let mut preds: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        let mut preds: [Vec<u16>; 2] = [Vec::new(), Vec::new()];
         let sub = usize::from(plane > 0);
         let bh = NUM_8X8_H[self.mi_size] as i32;
         let bw = NUM_8X8_W[self.mi_size] as i32;
@@ -3296,6 +3373,9 @@ impl Vp9Decoder {
             let slot = self.refs[ref_idx]
                 .as_ref()
                 .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            if slot.bit_depth != bd {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             let rw = slot.width as i32;
             let rh = slot.height as i32;
             let x_scale = (rw << REF_SCALE_SHIFT) / fw;
@@ -3324,7 +3404,7 @@ impl Vp9Decoder {
             let last_y = ref_h - 1;
             let inter_h = (((h as i32 - 1) * step_y + 15) >> 4) + 8;
 
-            let mut intermediate = vec![0u8; (inter_h as usize) * w];
+            let mut intermediate = vec![0u16; (inter_h as usize) * w];
             let base_iy = start_y >> 4;
             for r in 0..inter_h {
                 let ry = clip3(0, last_y, base_iy + r - 3) as usize * ref_w as usize;
@@ -3343,12 +3423,12 @@ impl Vp9Decoder {
                             let rx = clip3(0, last_x, px + t as i32) as usize;
                             s += tap * ref_plane[ry + rx] as i32;
                         }
-                        intermediate[row_dst + c] = clip1(round2_i32(s, 7));
+                        intermediate[row_dst + c] = clip1_bd(round2_i32(s, 7), bd);
                     }
                 }
             }
 
-            let mut pred = vec![0u8; h * w];
+            let mut pred = vec![0u16; h * w];
             let fy = start_y & 15;
             for r in 0..h {
                 let p = fy + step_y * r as i32;
@@ -3365,7 +3445,7 @@ impl Vp9Decoder {
                         for t in 0..8 {
                             s += taps[t] * intermediate[(row_base + t) * w + c] as i32;
                         }
-                        pred[dst + c] = clip1(round2_i32(s, 7));
+                        pred[dst + c] = clip1_bd(round2_i32(s, 7), bd);
                     }
                 }
             }
@@ -3379,8 +3459,8 @@ impl Vp9Decoder {
             if is_compound {
                 for c in 0..w {
                     buf[dst_off + c] =
-                        ((preds[0][src_off + c] as u16 + preds[1][src_off + c] as u16 + 1) >> 1)
-                            as u8;
+                        ((preds[0][src_off + c] as u32 + preds[1][src_off + c] as u32 + 1) >> 1)
+                            as u16;
                 }
             } else {
                 buf[dst_off..dst_off + w].copy_from_slice(&preds[0][src_off..src_off + w]);
@@ -3409,20 +3489,25 @@ impl Vp9Decoder {
         let n = 2 + tx_sz;
         let n0 = 1usize << n;
         let qi = self.get_qindex();
-        let dc_q = DC_QLOOKUP_8BIT[(qi
+        let bd = self.bit_depth;
+        let dc_idx = (qi
             + if plane == 0 {
                 self.delta_q_y_dc
             } else {
                 self.delta_q_uv_dc
             })
-        .clamp(0, 255) as usize];
-        let ac_q = AC_QLOOKUP_8BIT
-            [(qi + if plane == 0 { 0 } else { self.delta_q_uv_ac }).clamp(0, 255) as usize];
+        .clamp(0, 255) as usize;
+        let ac_idx = (qi + if plane == 0 { 0 } else { self.delta_q_uv_ac }).clamp(0, 255) as usize;
+        let (dc_q, ac_q) = if bd == 10 {
+            (DC_QLOOKUP_10BIT[dc_idx], AC_QLOOKUP_10BIT[ac_idx])
+        } else {
+            (DC_QLOOKUP_8BIT[dc_idx], AC_QLOOKUP_8BIT[ac_idx])
+        };
 
         let mut dq = [0i64; 1024];
         for (i, d) in dq.iter_mut().enumerate().take(n0 * n0) {
             let q = if i == 0 { dc_q } else { ac_q };
-            *d = ((self.tokens[i] * q) / dq_denom) as i64;
+            *d = (self.tokens[i] as i64 * q as i64) / dq_denom as i64;
         }
 
         // Row transforms
@@ -3467,8 +3552,8 @@ impl Vp9Decoder {
         for i in 0..n0 {
             let row_off = (y + i) * stride + x;
             for j in 0..n0 {
-                let s = buf[row_off + j] as i32 + dq[i * n0 + j] as i32;
-                buf[row_off + j] = clip1(s);
+                let s = buf[row_off + j] as i64 + dq[i * n0 + j];
+                buf[row_off + j] = clip1_bd_i64(s, bd);
             }
         }
     }
@@ -3752,6 +3837,7 @@ impl Vp9Decoder {
                                 let thresh = lvl >> 4;
                                 let px = (lx >> sub) as isize;
                                 let py = (ly >> sub) as isize;
+                                let bd = self.bit_depth;
                                 let (buf, stride) = self.plane_buf_mut(plane);
                                 filter_sample(
                                     buf,
@@ -3764,6 +3850,7 @@ impl Vp9Decoder {
                                     blimit,
                                     thresh,
                                     filter_size,
+                                    bd,
                                 );
                             }
                         }
@@ -3801,6 +3888,7 @@ impl Vp9Decoder {
                     copy_slot = Some(RefSlot {
                         width: self.frame_width,
                         height: self.frame_height,
+                        bit_depth: self.bit_depth,
                         y,
                         u,
                         v,
@@ -3820,17 +3908,50 @@ impl Vp9Decoder {
         let h = self.frame_height as usize;
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
+        let (full_range, mc) = self.resolve_color(self.color_space, self.full_range);
+        if self.bit_depth > 8 {
+            let mut y16 = Vec::with_capacity(w * h);
+            for r in 0..h {
+                y16.extend_from_slice(&self.curr_y[r * self.y_stride..r * self.y_stride + w]);
+            }
+            let mut u16 = Vec::with_capacity(cw * ch);
+            let mut v16 = Vec::with_capacity(cw * ch);
+            for r in 0..ch {
+                u16.extend_from_slice(&self.curr_u[r * self.uv_stride..r * self.uv_stride + cw]);
+                v16.extend_from_slice(&self.curr_v[r * self.uv_stride..r * self.uv_stride + cw]);
+            }
+            return DecodedVideoFrame::from_10bit(
+                self.frame_width,
+                self.frame_height,
+                y16,
+                u16,
+                v16,
+                full_range,
+                mc,
+            );
+        }
         let mut y = Vec::with_capacity(w * h);
         for r in 0..h {
-            y.extend_from_slice(&self.curr_y[r * self.y_stride..r * self.y_stride + w]);
+            y.extend(
+                self.curr_y[r * self.y_stride..r * self.y_stride + w]
+                    .iter()
+                    .map(|&s| s as u8),
+            );
         }
         let mut u = Vec::with_capacity(cw * ch);
         let mut v = Vec::with_capacity(cw * ch);
         for r in 0..ch {
-            u.extend_from_slice(&self.curr_u[r * self.uv_stride..r * self.uv_stride + cw]);
-            v.extend_from_slice(&self.curr_v[r * self.uv_stride..r * self.uv_stride + cw]);
+            u.extend(
+                self.curr_u[r * self.uv_stride..r * self.uv_stride + cw]
+                    .iter()
+                    .map(|&s| s as u8),
+            );
+            v.extend(
+                self.curr_v[r * self.uv_stride..r * self.uv_stride + cw]
+                    .iter()
+                    .map(|&s| s as u8),
+            );
         }
-        let (full_range, mc) = self.resolve_color(self.color_space, self.full_range);
         DecodedVideoFrame {
             width: self.frame_width,
             height: self.frame_height,
@@ -3848,12 +3969,23 @@ impl Vp9Decoder {
 
     fn slot_to_output(&self, slot: &RefSlot) -> DecodedVideoFrame {
         let (full_range, mc) = self.resolve_color(slot.color_space, slot.full_range);
+        if slot.bit_depth > 8 {
+            return DecodedVideoFrame::from_10bit(
+                slot.width,
+                slot.height,
+                slot.y.clone(),
+                slot.u.clone(),
+                slot.v.clone(),
+                full_range,
+                mc,
+            );
+        }
         DecodedVideoFrame {
             width: slot.width,
             height: slot.height,
-            y: slot.y.clone(),
-            u: slot.u.clone(),
-            v: slot.v.clone(),
+            y: slot.y.iter().map(|&s| s as u8).collect(),
+            u: slot.u.iter().map(|&s| s as u8).collect(),
+            v: slot.v.iter().map(|&s| s as u8).collect(),
             full_range,
             matrix_coefficients: mc,
             bit_depth: 8,
@@ -4193,13 +4325,15 @@ fn iwht4(t: &mut [i64], shift: u32) {
 // ---- Section 8.8.5 Sample Deblocking Filters ----
 
 #[inline]
-fn filter4_clamp(v: i32) -> i32 {
-    v.clamp(-128, 127)
+fn filter4_clamp_bd(v: i32, bit_depth: u8) -> i32 {
+    let hi = (1i32 << (bit_depth - 1)) - 1;
+    let lo = -(1i32 << (bit_depth - 1));
+    v.clamp(lo, hi)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn filter_sample(
-    buf: &mut [u8],
+    buf: &mut [u16],
     stride: isize,
     x: isize,
     y: isize,
@@ -4209,7 +4343,15 @@ fn filter_sample(
     blimit: i32,
     thresh: i32,
     filter_size: usize,
+    bit_depth: u8,
 ) {
+    let bd_shift = (bit_depth - 8) as u32;
+    let limit_bd = limit << bd_shift;
+    let blimit_bd = blimit << bd_shift;
+    let thresh_bd = thresh << bd_shift;
+    let flat_thresh = 1i32 << bd_shift;
+    let mid = 0x80i32 << bd_shift;
+
     let idx = |off: isize| -> usize { ((y + off * dy) * stride + (x + off * dx)) as usize };
     let q0 = buf[idx(0)] as i32;
     let q1 = buf[idx(1)] as i32;
@@ -4220,41 +4362,45 @@ fn filter_sample(
     let p2 = buf[idx(-3)] as i32;
     let p3 = buf[idx(-4)] as i32;
 
-    let filter_mask = (p3 - p2).abs() <= limit
-        && (p2 - p1).abs() <= limit
-        && (p1 - p0).abs() <= limit
-        && (q1 - q0).abs() <= limit
-        && (q2 - q1).abs() <= limit
-        && (q3 - q2).abs() <= limit
-        && ((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2) <= blimit;
+    let filter_mask = (p3 - p2).abs() <= limit_bd
+        && (p2 - p1).abs() <= limit_bd
+        && (p1 - p0).abs() <= limit_bd
+        && (q1 - q0).abs() <= limit_bd
+        && (q2 - q1).abs() <= limit_bd
+        && (q3 - q2).abs() <= limit_bd
+        && ((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2) <= blimit_bd;
     if !filter_mask {
         return;
     }
 
     let flat_mask = filter_size >= TX_8X8
-        && (p1 - p0).abs() <= 1
-        && (q1 - q0).abs() <= 1
-        && (p2 - p0).abs() <= 1
-        && (q2 - q0).abs() <= 1
-        && (p3 - p0).abs() <= 1
-        && (q3 - q0).abs() <= 1;
+        && (p1 - p0).abs() <= flat_thresh
+        && (q1 - q0).abs() <= flat_thresh
+        && (p2 - p0).abs() <= flat_thresh
+        && (q2 - q0).abs() <= flat_thresh
+        && (p3 - p0).abs() <= flat_thresh
+        && (q3 - q0).abs() <= flat_thresh;
 
     if filter_size == TX_4X4 || !flat_mask {
-        let hev = (p1 - p0).abs() > thresh || (q1 - q0).abs() > thresh;
-        let ps1 = p1 - 128;
-        let ps0 = p0 - 128;
-        let qs0 = q0 - 128;
-        let qs1 = q1 - 128;
-        let mut f = if hev { filter4_clamp(ps1 - qs1) } else { 0 };
-        f = filter4_clamp(f + 3 * (qs0 - ps0));
-        let f1 = filter4_clamp(f + 4) >> 3;
-        let f2 = filter4_clamp(f + 3) >> 3;
-        buf[idx(0)] = (filter4_clamp(qs0 - f1) + 128) as u8;
-        buf[idx(-1)] = (filter4_clamp(ps0 + f2) + 128) as u8;
+        let hev = (p1 - p0).abs() > thresh_bd || (q1 - q0).abs() > thresh_bd;
+        let ps1 = p1 - mid;
+        let ps0 = p0 - mid;
+        let qs0 = q0 - mid;
+        let qs1 = q1 - mid;
+        let mut f = if hev {
+            filter4_clamp_bd(ps1 - qs1, bit_depth)
+        } else {
+            0
+        };
+        f = filter4_clamp_bd(f + 3 * (qs0 - ps0), bit_depth);
+        let f1 = filter4_clamp_bd(f + 4, bit_depth) >> 3;
+        let f2 = filter4_clamp_bd(f + 3, bit_depth) >> 3;
+        buf[idx(0)] = (filter4_clamp_bd(qs0 - f1, bit_depth) + mid) as u16;
+        buf[idx(-1)] = (filter4_clamp_bd(ps0 + f2, bit_depth) + mid) as u16;
         if !hev {
             let f_outer = round2_i32(f1, 1);
-            buf[idx(1)] = (filter4_clamp(qs1 - f_outer) + 128) as u8;
-            buf[idx(-2)] = (filter4_clamp(ps1 + f_outer) + 128) as u8;
+            buf[idx(1)] = (filter4_clamp_bd(qs1 - f_outer, bit_depth) + mid) as u16;
+            buf[idx(-2)] = (filter4_clamp_bd(ps1 + f_outer, bit_depth) + mid) as u16;
         }
         return;
     }
@@ -4268,14 +4414,14 @@ fn filter_sample(
         let p5 = buf[idx(-6)] as i32;
         let p6 = buf[idx(-7)] as i32;
         let p7 = buf[idx(-8)] as i32;
-        (p7 - p0).abs() <= 1
-            && (q7 - q0).abs() <= 1
-            && (p6 - p0).abs() <= 1
-            && (q6 - q0).abs() <= 1
-            && (p5 - p0).abs() <= 1
-            && (q5 - q0).abs() <= 1
-            && (p4 - p0).abs() <= 1
-            && (q4 - q0).abs() <= 1
+        (p7 - p0).abs() <= flat_thresh
+            && (q7 - q0).abs() <= flat_thresh
+            && (p6 - p0).abs() <= flat_thresh
+            && (q6 - q0).abs() <= flat_thresh
+            && (p5 - p0).abs() <= flat_thresh
+            && (q5 - q0).abs() <= flat_thresh
+            && (p4 - p0).abs() <= flat_thresh
+            && (q4 - q0).abs() <= flat_thresh
     } else {
         false
     };
@@ -4286,14 +4432,14 @@ fn filter_sample(
         4
     };
     let n: isize = (1 << (log2_sz - 1)) - 1;
-    let mut out = [0u8; 16];
+    let mut out = [0u16; 16];
     for i in -n..n {
         let mut sum = buf[idx(i)] as i32;
         for j in -n..=n {
             let p = (i + j).clamp(-(n + 1), n);
             sum += buf[idx(p)] as i32;
         }
-        out[(i + n) as usize] = round2_i32(sum, log2_sz) as u8;
+        out[(i + n) as usize] = round2_i32(sum, log2_sz) as u16;
     }
     for i in -n..n {
         buf[idx(i)] = out[(i + n) as usize];
@@ -4842,4 +4988,399 @@ pub(crate) mod tests {
         "df4c68fc012335f0b63c0bbc227362824f0b112b11ddf6ee669eb6ed18f6603a6b4f1b015bee13291a24c6d5dcc6",
         "dffea94e505c9f860b6d505a0088cbc397602c0009de055e0362f8ab8b8d40",
     );
+
+    pub(crate) const VP9_10_IP_HASHES: [u64; 6] = [
+        0xde6d_efdd_0a76_32d0,
+        0x7791_9e16_0781_5f4a,
+        0x4bfd_c62e_7436_e678,
+        0x554e_88f9_67fc_7511,
+        0x8032_033d_c25d_c493,
+        0x02be_63b6_68b4_e0c6,
+    ];
+    const VP9_10_ALTREF_HASHES: [u64; 8] = [
+        0x3f54_a67d_dae0_afc4,
+        0xb4b8_f5c9_a054_5500,
+        0xb4b8_f5c9_a054_5500,
+        0xea97_75d3_cdab_ab0a,
+        0x2591_bf60_2a67_1613,
+        0x42cb_3250_ce11_0009,
+        0x3317_94ac_9bcf_4836,
+        0xb629_4d06_ade0_8b11,
+    ];
+    const VP9_10_GRAD_LOSSLESS_HASHES: [u64; 2] = [0xb0c5_134b_c836_0108, 0x8f8b_748d_9283_1fca];
+
+    pub(crate) const VP9_10_IP_IVF_HEX: &str = concat!(
+        "444b49460000200056503930400040001e0000000100000006000000000000002608000000000000000000009249",
+        "83420001f801fb021c120e0c180002c87cbfb3df85f8fe36efe8de8b76fa6f55e93d67aae91e93767abc59e9fa31",
+        "375f6ff9feebe97ad7fe41d977d72a9c1b87de3de9ba37d6fde13bf77a6e8bbbc1b7d283e07be169a38a1c73acdf",
+        "57d133261defe19bb002ce40007fc27cceab709ace26c92b6c8c40f917a18ca893eee1e164597ad91003d3ff639d",
+        "ef1244968a57039787b7875b4c0e179358ed98bade99b5942b9ce85767debf907afde0e5a9b1854233cd742a196c",
+        "9dbf5b9a4c4c3e48037207a82993fba8556fa41c72fdc83f24805b4e5278cd4b55143961af5f54cc08e5ff3cdc97",
+        "bfcdd3f352cbbfe71b0863cb0cf50857dfae6db6355199cb5c8d00353da397284a28668bf80a2aeaf256e3c17a1d",
+        "ef8bc71a6f0bcf1ea693596770d0773554b8b33a44de586bfd2a27997fe92e1525fb52eaf118bc537abccb367066",
+        "6d3f1ba63c4d77196a324d4d6c8a0cbc18bedee40a6ed5504c6dbd4e36e898f91e43d5103c10e4205f114246a28c",
+        "836f4230edafd1edf6654dcd6abbd791451f11ed85af0b8e2e85fe90b71afc17ffa33c09d7f1daee797ae74ba05c",
+        "d999adf63da1db5f4d0366cc1adbee6c7f5229fd79d7fce9a9d55c14a8f75e6b7510b68954d307f4dd13538bff99",
+        "395dc28cd60cea15b2ece3dedc4851180b46fab0c9511d96c583702dcf355c07f891fb2f5918796be6ec81dfcf05",
+        "43e83badd4b2552d9e18ad6eb3e75e022a75265fd1d7698cb39355b1ce812e36d8a1dac35bf79bf7d4ec19ada02c",
+        "f54f61ace8c7491a500977235ba670797807ff3184c78c4ee5b79eeba6dbb2b6c4e51455c6f910df152bbcdc746b",
+        "52a6c0211a0cab4605a3cdda91767687134ccc014e3ef173fb2093e1d05f14f4245b9f8b59c8551871998ff8f321",
+        "ddc824074161f09cad5d9ebbadd6c7d000794338cf6fd985ea98d32fe6004800b21b61cd61650bd4eff3ddd2f78c",
+        "59cc22b31d0ca66a60dbe92e6a2ce667991e45b7e74efaa88d7e41cd761934ca5332cdb4fa2bc638337b1f977ad0",
+        "1fe18ca8a259e0ec611be05df499e1034b5dc9cbfe3c976d75837417597eb732f1bc7ad5c55eb4e96f101bbcd322",
+        "7ffef26ffe22611930dc02934a1794dda6a006941d5e20a60b653003d9a2c9dde6df914449fd970b06c76856bbdf",
+        "90bc17bf7859f6459c1d7f73f8123b618495501b7b980195c9c0338847e07b35b3056458c313203eb7a31771921e",
+        "e631446a4b51905132c6c4b10db16e5da351ec9d63806173c2c1eed18026e38e48344efdb9b7f791d948e3477c69",
+        "e28290f1f9cbabaddf80b72fd6b9c2a5eae1c5c3783f63703d1336d0b18ca09f919f4ce7e43df1b84ce5ab700ce5",
+        "795747a9652f88d1e988b6840e62f558edb26baa6b114c61df957cf95dde5cbe443b723de019cf03b2ddf43f798f",
+        "0fbfc045e40621d7e0ece2477135ab8bf68b5ea5aa812e099665b29b965c2464c20c177df53ef446a67076d0372e",
+        "022db1fe5261813fbbe8ae2c6a75ed3f148f9a0e3a4cc1376cca3cf9eff4bef97521a3709448002b383a3d2e0ee7",
+        "16402cf02bd1938fa1d5dff2a722df8768044bcec86b297dd7be9a435fbb0dcadbbb1ff02d2953a93dc83d85517c",
+        "599f0db55c89ad13d3e64f15c50ce278b3cf869328377e407bbf2be0ddb14fd7f237804d8d88fd34d48ffeac43ad",
+        "95fbc9d7cb8abb1eaa83710c683a5ab5223d1701571d70fc4a1c8bcd144a36449f82bf35325d34258d4f3fea4ac4",
+        "9913a5313354239ea8900bb75e8e4d3c551ae20880c622e1e11ef011f270ad144d5b67b621e92bb78b8a22757ddd",
+        "79372432de5fe63cece3653e1bd5b57d848239eddfb1a4ba3739ea54a383cfe1b30a76f3c224d0bcc475dffef550",
+        "688b0b14f3b14e859236af19ea969099b260ed83c2f7b714e219129d5136f2221347c137cd3c1b0fb5cc0867d33d",
+        "87618a96b40991c82d87941276c65ebf4a161d6ab68cbcbc364b3be3126debca76fec297be6b04900953976de996",
+        "d5fc320fd86946f1ddbbfa79962619252afed0c3f7137dad27d404f6f70f4195530eaa5703d7fd67eaaa47441cac",
+        "5cae4daebffac2060363a75c2b1aeb5fa608f3ff16d535fec2d5a3edd3075ba9d9adb2c332489c2276b851c9c013",
+        "378d9ea9a6f138c08a7b17171c6761ab4ea6b23ad98d342209832e174b0daa6e905096c203fe435ad9e761ff91e0",
+        "e8d9f2fffd8a234f3883539721c0c9faef76fd7ed60b08e720818a928c254a9f94d71aee629696ffc57756e7be83",
+        "dd97c475bdf98df3c3b24620bc868e8a730878575a392413b10369c20751737a9d61577cb410c8128adfb000d61a",
+        "dc5814f170f2dae97fedf3957a6d76cbdd7924fbc8f2812180a7616f3701b5fd4e2d59eca3196cb3dcf7e728deb4",
+        "785712bfed8b98d330e999857d976af463e741daeb29794cab0bd0767ad6e6f334e3d84a48d3d4d340d1595352f0",
+        "d04b85413e22c0e93da1b8d57db72bf45e513761894980faa7683e6081698adca906c9b13dbbb83e1069d22b50ab",
+        "52d2a199134e3e21634c7b9266b4b29c292229c5e1b57c01751fb37702777b5e9e4bd736d12467de2a2a0a8646da",
+        "b002eb386a0a74b581b4f4821109b739ff26566c19a4791135aa9da533b99b65c2ab7252918ff3367736a773b7df",
+        "1babe627fa97b747d561c7c816968d17356638bdc620e22c17967db360ff4eb27163d75f9a69fd140bb7dfd07486",
+        "fca5166346092e61bac517ae0adfca28ab28045f6a2c1d6ef850d273b93995eb020ab50845a9844bcfe4709c6410",
+        "e04320749ce1fe321e1e98bfe2cbeb12774bca996712a7dd6178e9b44be9d487f5dd49a4e58837b895644450e3b5",
+        "47fb632fe8bd76f4a8476f585b8fe0985198b96ff10f995fd18df3d1f6146069df2d0c1f2007ea4ac2ce34767b1f",
+        "135dee7f820a1e1cd8f730428b8037010000010000000000000096004092f0512800001470cd8000007f3cfff345",
+        "746c1a89a06d18ba13114a156e9aa667980c673206e5d652877eb7abdcdd2b08abef0d5b4600d106b1968e8fe6c7",
+        "1e195b6310aa709ceef00de1972a947523a29f432dbe94fa1383610666e5d64a577e22f7e84710e245af15eabf6b",
+        "30845227f695ce1495b4bbe511dbc7050bc5defad20e4b644d3f3516378fd1d79daf8f75226ce2b1a6f058f625f2",
+        "c0148f6e14fc03efd990d47cb9233572739d50b3b3444c144e697d8e172351a4ab41a9f37035902ed17927eb98f3",
+        "f59c94e62fc1eaa38d7b43dc546c752ff8afd42b3273b6bc05a1122ce9b9686ce10131874958e6402332e5952e05",
+        "2715f6811878d32e79b5100fadb8a0b723fe72f7caa4a9d656f385b746cec2724f3f7876ec6c8af23dddaaaaeb3b",
+        "5fc81e1c5168f3731c69b188674d005c010000020000000000000096004092f0412280000c7000007f80c2e78c3d",
+        "51574cd088ce51bf3001c5a17534f4b7fbf8269cc54c9e3af6e081c4ab3a3830b7e273aa237936a7d5e987d18704",
+        "e9a9aede7460fdd3ca04130277a0278c6443118ccd7df5faa31e864492e1f832d81e952498144bb5a5459d35930d",
+        "8938e43939db4a8fd17b42ba291bdb8dfd061b079303615cd5996ac7a02c43ea90b7b4edef71c3822d4d9dfe0604",
+        "fd78321c3755176e5548ddcd65475c5f0031b350217afdfa50a77114b24b5157bdc1be1289dcaffe88eb09a54b7f",
+        "450867f01519376d9d9792de26fbf141fe32957c4f5ab0d488f2020040dda2b34c96f0cd66c482822b7c8840bfc0",
+        "3162d80cd919c54359088fc1ac0f0985829d438cb79e93e80e961dc02427f5b0b8842b8e2eeee1c1fc06ee795cd9",
+        "c8c610939bc43a3679aa054d0b59d994d4304c5586a8eeede01a2da5e26bb07b7c50f8af398bc163d5f16ce94e19",
+        "27f1437c9f8200f8000000030000000000000096004092f0612800002476861ff5c0982000007fb10d88be1a5b62",
+        "ff9f938926f8c0c4c3b632f4eec742988f74d0ed5c4ee5ea39fdf6c53fc4288115f58cd169df37331af47aa59856",
+        "1d10d630ef9f5dcd0a10fafcacbf79780c6e54ef1ca900d1e127f946323b9701c73fedbeea51da7a6f6524625a95",
+        "5bf99dcf37e847a0ebcc37e7b13ce7c52cacdf288d37d68fca25239d579191de02bfcad5c82623da9852241dc235",
+        "25efc9e070711673e4a0cc1017a8bbfc385474e36b9ac084027ca04022d6d6eb8d9f235dd11c826ca5b05a64d6df",
+        "214915420e8216a4a70350ff0ddbf9cebe5afd290e9eb206b50f3edb600393ecd1d0df1500eb0100000400000000",
+        "00000096004092f0311d000040776b6f7ef34400f876b00ee6377e00007fa68eee31bb80624c2d5f1f3a95ef1631",
+        "d27ee3a7f73a9760e7ae2a91a09c8b4eae5e337e4fe2976ff8d4a6df01e6544fd01b641742747f8967cfb66eae63",
+        "07211b206539d142e16c4f39fb625d8d9e874e4b29884a4a5c20bf5bbda51cc701410d6cf9de1ea43026a0fe3a8f",
+        "cc22741d6d047296d8a6d681ab30054fb4c257d81b16b748910be0ac6097a458a003a1f1307d552d929c0b7396a7",
+        "17df2bd3743174e03636e2d884d01b69cef44052ba16a90844255a1781b3c02c8197bbb1341a43db3ffbfadfa8ad",
+        "426ae99b6d46f645c4e599e2e797f09db31ba0edb6fdec8d68ad1f3e1c3e8075ecd1d6649232aa0532fa09dd2d4c",
+        "d4edbfff14d5337bf3d6ac0f16546b0a9a12033455c99eaa6ef0c73f66d700d2c2b8ddbce34fa4fe02349f1b591c",
+        "82d3a71fa95ed09049a9ecef68feb4cba8d6d21de851b743ed4dc822da653373c8ec236e56e9a1cb571f211b8d27",
+        "1dc183ef1cb9f7ac54a54d8fb84e3931f000a0aa0e25a2cb9b8ec6bb372595fb02235a451fb532be91dbd229affe",
+        "02c69fd63fc7e52bb1e0fc65efa42a90967955229c2a40540473b29bba0e4668b4ef62439d9c384911f6f4f4ba78",
+        "471250faa05c87c27324a2d0636583baa27dae0888e93d1600c06ca3af1934674d005b0100000500000000000000",
+        "960040929c184a0000097a6d00bfc0123f80007da682dad7678a9b8f61ffb656da063c33e182f7c22fea95f2dab0",
+        "4cfd87fbd6cfabb0d861a1dbc5b2eca08e073f92036fbe806c19911e828c48fd3c34772cc4ba744dd2057f1c3984",
+        "83bc34c2b8fdb842adb099658ab8528e140c2740cffe3a9c4d035110c0885498ca704948305334e11873f4075dae",
+        "a223fab15e50182c3a61f93e2564c95fbe272c87accaf2cecba35d2989b7fcbb3fe65ecda40b99bed2c2dc706d16",
+        "c8626647dccd03897680bb79b2d73190656187003ce6cfab6cbed08a7cf7e888f5980553b6aee1f5ecf66a252147",
+        "e3038a89d38c39da2dc2abdab23b60960dacef60ee279a90054262b3520863057e28500679b3d43867999194a619",
+        "06c2ebd51384371cb329275d16d77159fe75e8b4d74a96f09f9a496bfe5dafa376bd54021bab519b25f668db70e6",
+        "d8ba68fb70ba236550ba3887fdd7fd05d0e8861a651fe27000",
+    );
+    const VP9_10_ALTREF_IVF_HEX: &str = concat!(
+        "444b49460000200056503930420032001e0000000100000008000000000000007905000000000000000000009249",
+        "8342000208018b021c120e0c1a0002287cbfebdf33e9b477a8f45b9fd8bd57a4f61ddde9aea931af06f271ffa0f6",
+        "0f57bbfd7fa8d19eafd37a2f55d2fd5fa6d1fea2ebbbc99c79d3ec0de2f62e9da45eb7d60000007fd22bd4e704d6",
+        "dffee11c49c19fb28c7fb61aad70ffad93a537c9666ae1d81f22a73d3b68746b6553a7d9c7073a5c8bb0251ce340",
+        "dae42a7b593c18eb6ffdce8eaf281d7cedba188a8204bc70b16d577c1c4dcef75255af29dca6ba81ac836436c217",
+        "0e4cfd61424f6bdeec4ad354a5ffb3b7b0da1cf1da2da334c6d1d4c9732d73bf8b2697cb0a9e933ba21c0f2995d7",
+        "bf9cc145bfc32b6b623cbf2079b766f1b17a358fd4f3caa8dde8deede1fd356e63f3f5ff6e7f17b480799c7ede98",
+        "254c01df9fc87db40fad8878c9f88f1a682f8863411feca00f6c216672f0e393ebd06fc5509bbcb7d6682c688e16",
+        "635e9c296d350d0e91f159ab490e7d56f9e3f39288d9477183333ccf911fd52d6a2633e1ab94ae359487e2cea9eb",
+        "423eb5b67bb3061ed1b23d9ee126e9a64633ffd6c83e5fcdcb7984955178c25fbf7eaf535108a9e0b81c6e81abdb",
+        "dab77f55fabae73cfc03215dab0e570578758b4a3ddfe5b43d2d6e2598eaf8e4b4cb64cf2db326a0d80d7c409e9f",
+        "d6dd512cfb3667e9e3d75c83d495bc2181e1efca93952f5cde0d11a808fec8a4da8e48c79561f834f93f3f6045f0",
+        "73a5bd2544c54b085b6bbf30ab87a73a249f6e7907c9d972bf685d3d2579ea7d2b7c1c8c5895b6639fc32285d43a",
+        "a2e25b9f925b766901ccb78e195bcade4c335595b7ca7fba1d1d5e840d0bd5b07fc47d6b44dd4e16e48e6d053ccf",
+        "fe8bbbfbcbbdef9aebc86405caac9297de0558b3ff6412d69ffea88dc7b07e41120cf5716613f7d87dc26461fdf7",
+        "6756b8d80b1046d797fe3994b02ac1b168c68f8c899f75fd406d016a53b3977e9eb58291ef07a8863cebfe044468",
+        "8369e3e3dc97e5fc2829111df3e33ae3e2ed0582abe7bcf87db37360b0b7455075da385717c093166b9bf31d3c3d",
+        "2f13fbe24429dcde6613003f2dab56daddfb601d3b5f32b74ee74a8bf13d31689faf6ae595fccf4afab1fad595bb",
+        "d50c8a5444de07504c6fa9f7cd11f78592197aeb1d92a61def3f16f6ef1ff8c4d8e24774cab815816d132762fff7",
+        "588bfa89f9b57e47213d32105d5915864d8d9f8e7977a34d902d9efcdf16047f48a7a3d1e1d2ffe52f7dae780f43",
+        "0668b7fa5a247eac9e3c64ee55dbcefb291615a2cd3ad155ae04a88aca079a06e68958ead5b349c1fb7fdf39d073",
+        "e7c5f8a5723d83264995113ffe8b685cd1e41fbac8d237fff6b37044e51169446e4e68105c9d873efef7de458289",
+        "be99d445cb45301341d1490d7b56d71d8db7e9de5383b7782a29b13e8f06a370308d9ffae86aef9c489ea296cbb5",
+        "fd4e883a4ec6b2c3e1820c037c7e6fc6ca4dd34570556e2372861e4925a1b570ffffe5eafe4b2ff05cda374dee26",
+        "4b9b9325c5e4c081ec4ffed68f427d703c8666f81ad37ebe1940bfbf781dc2bf33ceec9a2f407952a1482ea39d0c",
+        "ed5f09dc0017b42a9351400c752c1532a044d0bff092f23efffcfeb42687f3ee50b9d2ad6aecfa21a9e52cd1d5d6",
+        "13f9a6569fdc9a584a0ee31db4ca16d266f2f1ec266a34ca209cb1e950cca02a2d062d029ce92fcafeb10d5f695d",
+        "5fcde875915d02c7f1e2523bf70f185a2d22b247e51ea861f490c956df590386faee763880ad58003378f18c2f5f",
+        "ad1ca25ffdbf2a0222e4e75e09048eeb2497547abf26434f13dde8e71265271952f3fefe8777f4c502f17060e88c",
+        "5ad3bf531985886ee7271fef68dcbdfa2da5d00891396a019dbcc4befc6909144a8f50cb16145d508066c9ab6f3d",
+        "d0e211ef9f0989570128d9a522d1fb39706d280934501f458503d4151111630f13238d2000b27ee61991748798be",
+        "0bf66da58873e7bd178dcbfb0cd952dfd7b200100000000100000000000000960040929c184b00000320000056a2",
+        "20100000000200000000000000960040929c004980000320000056a220320000000300000000000000960040929c",
+        "104b0000032000007fb754bfffffe20abb5723ffffac085571d87f9ea96965742a3c1fcf0a7fffe4291b24704049",
+        "0000000400000000000000960040929c1047e000032000007fb8a77a3fffff4881cac90d0cc54365f9fffc6703d8",
+        "e0ebc778eb103e66753eb9a6963bdd48091ef3900c6293614bd49cf9a05c5cdd9cb0ae7bb8001000000005000000",
+        "00000000960040929c104b00000320000056a220100000000600000000000000960040929c104980000320000056",
+        "a220290000000700000000000000960040929c004b0000036000007db855803c3367c4be8a869f97277342892445",
+        "95d82bda3bc24d6680",
+    );
+    const VP9_10_GRAD_LOSSLESS_IVF_HEX: &str = concat!(
+        "444b49460000200056503930400040001e000000010000000200000000000000db03000000000000000000009249",
+        "83420001f801fb001c120e0c000001307dffbec7ef8bbca6bba26aeba7d2f743a0e694328e298e83f63b4d7f27d9",
+        "a6aefafb97b980007f9a0f0ffdc81c1e6b48b60461bb29388cf77ff83d352885b9293ffce6a9d9e7c2acbf963787",
+        "d8cc162f87d8662cc3d9ff35656f22b33b5cc003ba3186fdeceeca4e242f16b4eed466f61283400f0527118fa112",
+        "b064fa82700cb6fe3ecd33535e21c4e314c0114841f6a01a773ff80ff7effbaf316cdaa7ff20a636ce7cdbc3ec66",
+        "0b17c3f150373ad7b25a68503d82c4ac1934c5e490594783a2400bea62f87e2a06e75af9f1cdbc3ec660b17c3ebc",
+        "b8fd19b2cc6cb35bf444e88964c6463231918c539f2e92f2ccbdfe2dd75661ed0f0ea71caf30048cb28f07377ca9",
+        "08a612e9e4d7c77f5456a286b02cf00594d5270e6887d5cdc2c346081fbccc1d60101d42a8ea4c608a612e9e4d7c",
+        "77f5456a286b02cf00594d5270e833fb0f676e5c3576e450e7a5a7ce9037a10c2a95ef42f4606e1d93ee721be06a",
+        "a255f95dca7ad29d54a7566fd113a225931918c8c646314e7cba4bcb32f7f8b56f6cf3de2ee1b2cfe8a71c55fbaf",
+        "c4947262d72b31a9f520a7afd942a0cab9ae655868a3890e4d4e42291c188b0b01b166408e43b5d3c82e40e4629e",
+        "97974c0341dfa290e90dd0412f7bc1c3111cd7cbd59fbb42abc98d7b44971b05ea9a907d277d75f974f4ec26c46d",
+        "7b450dd7d5130b3190d39a83d6eceab1fdc3ea381ea0079391fe5088ad1cac241b90f8de6b0238b197bde25c4379",
+        "8925b4c4218393d0babc0b17691d39c4514c5d142a380010b4001dd18bc9c15f291d423f026cb35bf444e88964c6",
+        "463231918c539f2e92f2ccbdfe2d5bdb3cf78bb86cb3fa29c7157eebf1251c98b5cacc6a7d4829ebf650a832ae6b",
+        "99561a28e2439353908a470622c2c06c59902390ed74f20b903918a7a5e5d300d077e8a43a4374104bdef070c447",
+        "35f2f567eed0aaf2635ed125c6c17aa6a41ef62ffe03fdfbfeebc9bd7a47508fc09b2cd6fd113a225931918c8c64",
+        "6314e7cba4bcb32f7f8b584c6af0c7420e961e2cdd0948b023e191d8972f4ff0e1001ed9a08f10f962a56928402d",
+        "3980448176bcc1ef3a2a4d60c3596fce70250dca4df09f2c3fedf38cdf4e08711ea0079391fe5088ad1cac241b90",
+        "f8de6b0238b197bde25c43798925b4c421839526b19b8fa8ca7bcd46230ef05202e2adcffb11182454e1f210b707",
+        "3c3cb1b9e66054c4d5bf1dca0ec752cd87954f8ae8e4f4637d364a98eeadcdc9d840cfd24486bfb989101bf2e9e9",
+        "d84d88daf68a1bafaa26166321a73507add9d563fb87d4703d400f2723fca1115a3958483721f1bcd60471632f7b",
+        "c4b886f3124b6988430727a17577d78f90cc00630a00000100000000000000960040929c00400000020000759bff",
+        "ffff5ce4fffffffd7393fffffff5ce4fffffffd7393fffffff5ce4fffffffd7393fffffff5ce4fffffffd7393fff",
+        "ffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4fffffffd7393ff",
+        "fffd7393fffffd7393fffffd7393fffffd7393fffffd7393fffffd7393fffffd7393fffffff5ce4ffffff5ce4fff",
+        "fff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4fffffffd7393fffffd7393fffffd7393fff",
+        "ffd7393fffffd7393fffffd7393fffffd7393fffffd7393fffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffff",
+        "ff5ce4ffffff5ce4ffffff5ce4ffffff5ce4fffffffd7393fffffd7393fffffd7393fffffd7393fffffd7393ffff",
+        "fd7393fffffd7393fffffd7393fffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4ffffff5ce4fffff",
+        "f5ce4ffffff5ce4fffffffff9348ffffffff9348ffffffff9348ffffffff9348ffffffff9348ffffffe4d23fffff",
+        "f9348ffffffe4d23fffffffe4d23ffffff9348ffffffe4d23ffffff9348ffffffff9348ffffffe4d23ffffff9348",
+        "ffffffe4d23ffffffffeb523fffffffeb523fffffffeb523fffffffeb523fffffffeb523ffffffad48ffffffeb52",
+        "3ffffffad48ffffffffad48ffffffeb523ffffffad48ffffffeb523fffffffeb523ffffffad48ffffffeb523ffff",
+        "ffad480215d91955d0a624f06fe78f580d22d811846183cd6916c08c230c1e6b48b604611860f35a45b02308c307",
+        "9ad22d811846183cd6916c089b8ef55ddc47fd3721fcb87c1c323b1231544798a2dd302670916fb399aa28102394",
+        "c8b51ce8a0408e5322d473a28102394c8b51ce8a0408e5322d473a28102394c8b51ce8a0408d2f81992ca45811fd",
+        "30e5c3e0e191d8918aa23cc516e9813385640bd0f150f166e75a40e1070c8ec4b97a7f86ea01f6c4647887cb4b06",
+        "53d0a52d6cb22305d53884ae830d519f9e43b2ba0c35467e790ecae830d519f9e43b2ba0c34eae8874efe9b91011",
+        "1e97bbba632184e23dc16b83c099ba60ab502f43c543c59b9d6903841c323b12e5e9fe1ba807db1191e21f2d2c19",
+        "4f4294b5b2c88c1754e212ba0c35467e790ecae830d519f9e43b2ba0c35467e790ecae830d3aba21d3bfa6e44044",
+        "7a5eeee98c861388f705ae0f0266e982ad40bd0f150f166e75a40e1070c8ec4b97a7f86ea01f6c4647887cb4b065",
+        "3d0a52d6cb22305d53884ae830d519f9e43b2ba0c35467e790ecae830d519f9e43b2ba0c34eae8874efe9b910111",
+        "e97bbba632184e23dc16b83c099ba60ab502f43c543c59b9d6903841c323b12e5e9fe1ba807db1191e21f2d2c194",
+        "f4294b5b2c88c1754e212ba0c35467e790ecae830d519f9e43b2ba0c35467e790ecae830d3aba21d3bfa6e440447",
+        "a5eeee98c861388f705ae0f0266e982ad40bd0f150f166e75a40e1070c8ec4b97a7f86ea01f6c4647887cb4b0653",
+        "d0a52d6cb22305d53884ae830d519f9e43b2ba0c35467e790ecae830d519f9e43b2ba0c34eae8874efe9b910111e",
+        "97bbba632184e23dc16b83c099ba60ab502f43c543c59b9d6903841c323b12e5e9fe1ba807db1191e21f2d2c194f",
+        "4294b5b2c88c1754e212ba0c35467e790ecae830d519f9e43b2ba0c35467e790ecae830d3aba21d3bfa6e440447a",
+        "5eeee98c861388f705ae0f0266e982ad40bd0f150f166e75a40e1070c8ec4b97a7f86ea01f6c4647887cb4b0653d",
+        "0a52d6cb22305d53884ae830d519f9e43b2ba0c35467e790ecae830d519f9e43b2ba0c35467e790ecae830d3173b",
+        "dfcd45987b43c3a9c730618a961b1fa03377533535e38c5e49059478390001ddd91955d0a624f078d53351ce8a04",
+        "08e5322d473a28102394c8b51ce8a0408e5322d473a28102394c8b51ce8a0408e5322d473a2810234be0664b2916",
+        "047f4c3970f83864762462a88f3145ba604ce0dd53351ce8a0408e5322d473a28102394c8b51ce8a0408e5322d47",
+        "3a28102394c8b51ce8a0408e5322d473a2810234be0664b2916047f4c3970f83864762462a88f3145ba604ce1590",
+        "2f43c543c59b9d6903841c323b12e5e9fe1ba807db1191e21f2d1ee895a6d996e495fe800674a5ad964460baa710",
+        "95d061aa33f3c876574186a8cfcf21d95d061a757443a77f4dc88088f4bdddd3190c2711ee0b5c1e04cdd3055a81",
+        "7a1e2a1e2cdceb481c20e191d8972f4ff0dd403ed88c8f10f96960ca7a14a5ad9642e40033a52d6cb22305d53884",
+        "ae830d519f9e43b2ba0c35467e790ecae830d3aba21d3bfa6e440447a5eeee98c861388f705ae0f0266e982ad40b",
+        "d0f150f166e75a40e1070c8ec4b97a7f86ea01f6c4647887cb4b0653d0a52d6cb22305d53884ae830d27b31d3725",
+        "ad964460baa71095d061aa33f3c8765741869d5d10e9dfd37220223d2f7774c64309c47b82d707813374c156a05e",
+        "878a878b373ad2070838647625cbd3fc37500fb62323c43e5a58329e85296b6591182ea9c42574186a8cfcf21d95",
+        "d061a4f663a6e4b5b2c88c1754e212ba0c34eae8874efe9b910111e97bbba632184e23dc16b83c099ba60ab502f4",
+        "3c543c59b9d6903841c323b12e5e9fe1ba807db1191e21f2d2c194f4294b5b2c88c1754e212ba0c35467e790ecae",
+        "830d519f9e43b2ba0c349ecc74dc96b6590e83bc3a77f4dc88088f4bdddd3190c2711ee0b5c1e04cdd3055a817a1",
+        "e2a1e2cdceb481c20e191d8972f4ff0dd403ed88c8f10f96960ca7a14a5ad964460baa71095d061aa33f3c876574",
+        "186a8cfcf21d95d061aa33f3c8765741867b45a46c06e45b362d29251c3f2e1f06e0b5c2007cb1c2a322ad40bd0f",
+        "150f166e75a40e1070c8ec4b97a7f86ea01f6c4647887cb4b0653d0a52d6cb22305d53884ae830d519f9e43b2ba0",
+        "c35467e790ecae830d519f9e43b2ba0c35467e790ecae830cd701feab38216792ae0ec1b7d39bec4565d0a7a2bc8",
+        "254b9189960b54c462df205e878a878b373ad2070838647625cbd3fc37500fb62323c43e5a58329e85296b659118",
+        "2ea9c42574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa",
+        "33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061a",
+        "a33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061",
+        "aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d06",
+        "1aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d0",
+        "61aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d",
+        "061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95",
+        "d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d9",
+        "5d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d",
+        "95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21d95d061aa33f3c876574186a8cfcf21",
+        "d95d061aa33f3c876574186a8cfcf21d95d061630000",
+    );
+
+    fn frame_to_yuv420p10le(f: &DecodedVideoFrame) -> Vec<u8> {
+        let y16 = f.y16.as_ref().expect("10-bit y16 plane");
+        let u16 = f.u16.as_ref().expect("10-bit u16 plane");
+        let v16 = f.v16.as_ref().expect("10-bit v16 plane");
+        let mut raw = Vec::with_capacity((y16.len() + u16.len() + v16.len()) * 2);
+        for &s in y16 {
+            assert!(s <= 1023);
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        for &s in u16 {
+            assert!(s <= 1023);
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        for &s in v16 {
+            assert!(s <= 1023);
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn vp9_profile2_10bit_bit_exact_and_round8() {
+        let cases: &[(&str, u32, u32, &[u64])] = &[
+            (VP9_10_IP_IVF_HEX, 64, 64, &VP9_10_IP_HASHES),
+            (VP9_10_ALTREF_IVF_HEX, 66, 50, &VP9_10_ALTREF_HASHES),
+            (
+                VP9_10_GRAD_LOSSLESS_IVF_HEX,
+                64,
+                64,
+                &VP9_10_GRAD_LOSSLESS_HASHES,
+            ),
+        ];
+        for &(hex, exp_w, exp_h, exp_hashes) in cases {
+            let ivf = decode_hex(hex);
+            let (w, h, pkts) = parse_ivf_packets(&ivf);
+            assert_eq!((w, h), (exp_w, exp_h));
+            let mut dec = Vp9Decoder::new();
+            let mut frames = Vec::new();
+            for pkt in &pkts {
+                frames.extend(dec.decode_packet(pkt).expect("valid 10-bit VP9 packet"));
+            }
+            assert_eq!(frames.len(), exp_hashes.len());
+            for (i, (f, &exp_h64)) in frames.iter().zip(exp_hashes.iter()).enumerate() {
+                assert_eq!(f.bit_depth, 10, "frame {i} bit_depth");
+                assert_eq!((f.width, f.height), (exp_w, exp_h));
+                assert_eq!(fnv1a64(&frame_to_yuv420p10le(f)), exp_h64, "frame {i}");
+                // Verify rounded 8-bit fallback planes match ((s + 2) >> 2).min(255).
+                for (&s10, &s8) in f.y16.as_ref().unwrap().iter().zip(f.y.iter()) {
+                    assert_eq!(s8, ((u32::from(s10) + 2) >> 2).min(255) as u8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vp9_profile2_vpcc_and_malformed_10bit_12bit_fuzz_safety() {
+        // vpcC accepts (profile=0, bit_depth=8) and (profile=2, bit_depth=10) only.
+        let make_vpcc = |profile: u8, bit_depth: u8| -> [u8; 12] {
+            [
+                1,
+                0,
+                0,
+                0,
+                profile,
+                31,
+                (bit_depth << 4) | 0x02,
+                1,
+                1,
+                1,
+                0,
+                0,
+            ]
+        };
+        assert!(parse_vpcc_config(&make_vpcc(0, 8)).is_ok());
+        let p2 = parse_vpcc_config(&make_vpcc(2, 10)).expect("profile 2 10-bit vpcC");
+        assert_eq!((p2.profile, p2.bit_depth), (2, 10));
+        assert_eq!(
+            parse_vpcc_config(&make_vpcc(2, 12)),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        assert_eq!(
+            parse_vpcc_config(&make_vpcc(2, 8)),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        assert_eq!(
+            parse_vpcc_config(&make_vpcc(0, 10)),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        assert_eq!(
+            parse_vpcc_config(&make_vpcc(1, 8)),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        assert_eq!(
+            parse_vpcc_config(&make_vpcc(3, 10)),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // 12-bit Profile 2 keyframe header: marker=2(10), profile=2(01), show_existing=0,
+        // frame_type=0, show=1, er=0, sync=49 83 42, ten_or_twelve_bit=1 (12-bit).
+        let bad_12bit = [0x92u8, 0x49, 0x83, 0x42, 0x80, 0x00, 0x00, 0x00];
+        let mut dec = Vp9Decoder::new();
+        assert_eq!(
+            dec.decode_packet(&bad_12bit),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // CS_RGB (cs == 7) in Profile 2 10-bit keyframe must be rejected.
+        let bad_rgb_p2 = [0x92u8, 0x49, 0x83, 0x42, 0x70, 0x00, 0x00, 0x00];
+        assert_eq!(
+            dec.decode_packet(&bad_rgb_p2),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // Deterministic inter-without-keyframe rejection for Profile 2.
+        let bad_inter_p2 = [0x96u8, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            dec.decode_packet(&bad_inter_p2),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // Truncation and deterministic bit-flip fuzzing over Profile 2 packets: zero panics.
+        let ivf = decode_hex(VP9_10_IP_IVF_HEX);
+        let (_, _, pkts) = parse_ivf_packets(&ivf);
+        let alt_ivf = decode_hex(VP9_10_ALTREF_IVF_HEX);
+        let (_, _, alt_pkts) = parse_ivf_packets(&alt_ivf);
+        let mut rng = 0x51a7_2026_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for pkt in pkts.iter().chain(alt_pkts.iter()) {
+            for cut in (0..pkt.len()).step_by((pkt.len() / 8).max(1)) {
+                let mut d = Vp9Decoder::new();
+                if let Ok(frames) = d.decode_packet(&pkt[..cut]) {
+                    for f in frames {
+                        assert!(f.width <= MAX_FRAME_WIDTH && f.height <= MAX_FRAME_HEIGHT);
+                    }
+                }
+            }
+        }
+        for _ in 0..48 {
+            let mut d = Vp9Decoder::new();
+            for pkt in &pkts {
+                let mut mut_pkt = pkt.clone();
+                if !mut_pkt.is_empty() {
+                    let flips = (next_u64() % 3) + 1;
+                    for _ in 0..flips {
+                        let pos = (next_u64() as usize) % mut_pkt.len();
+                        mut_pkt[pos] ^= 1u8 << ((next_u64() & 7) as u32);
+                    }
+                }
+                if let Ok(frames) = d.decode_packet(&mut_pkt) {
+                    for f in frames {
+                        assert!(f.width <= MAX_FRAME_WIDTH && f.height <= MAX_FRAME_HEIGHT);
+                    }
+                }
+            }
+        }
+    }
 }
