@@ -1544,6 +1544,30 @@ batch4_abi_fn!(pub hle_gdi32_get_device_caps(_hdc: *mut c_void, index: i32) -> i
     }
 });
 
+/// Resolves the solid Win32 `COLORREF` (`0x00BB_GGRR`) of a tracked or stock `HBRUSH`.
+#[must_use]
+pub fn lookup_brush_colorref(hbr: *mut c_void) -> Option<u32> {
+    if hbr.is_null() {
+        return None;
+    }
+    let key = hbr as usize;
+    let obj = if (STOCK_OBJECT_HANDLE_BASE..STOCK_OBJECT_HANDLE_BASE + 32).contains(&key) {
+        stock_object_definition((key - STOCK_OBJECT_HANDLE_BASE) as i32)
+    } else {
+        default_os_ext()
+            .godot_batch4
+            .gdi_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .copied()
+    }?;
+    match obj {
+        GdiTrackedObject::Brush(lb) if lb.lb_style == BS_SOLID => Some(lb.lb_color & 0x00FF_FFFF),
+        _ => None,
+    }
+}
+
 batch4_abi_fn!(pub hle_gdi32_get_stock_object(i: i32) -> *mut c_void {
     let st = &default_os_ext().godot_batch4;
     st.record_call(GDI32_DLL, "GetStockObject", HleCallDisposition::Handled);

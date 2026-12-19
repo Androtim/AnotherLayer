@@ -56,6 +56,7 @@ pub mod crypt32_ext;
 pub mod d3dcompiler_ext;
 pub mod dwm_uxtheme_ext;
 pub mod engine_ui_sys;
+pub mod gdi_framebuffer;
 pub mod godot_batch2;
 pub mod godot_batch3;
 pub mod godot_batch4;
@@ -1339,7 +1340,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         (
             "gdi32.dll",
             "CombineRgn" | "CreateBitmap" | "CreatePolygonRgn" | "CreateRectRgn" | "GetDIBits"
-            | "GetPixel" | "SetDIBitsToDevice",
+            | "GetPixel" | "SetDIBitsToDevice" | "StretchDIBits",
         ) => Some(ImportResolution::HleImplemented),
         ("gdi32.dll", "ChoosePixelFormat" | "SetPixelFormat" | "SwapBuffers") => {
             Some(ImportResolution::HleStubbed)

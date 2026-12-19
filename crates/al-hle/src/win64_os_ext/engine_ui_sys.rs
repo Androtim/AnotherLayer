@@ -1599,6 +1599,16 @@ win64_abi_fn!(hle_fill_rect(
     if hdc.is_null() || hbr.is_null() || !is_valid_guest_ptr(lprc) {
         return 0;
     }
+    let rect = unsafe { std::ptr::read_unaligned(lprc) };
+    let colorref = super::godot_batch4::lookup_brush_colorref(hbr).unwrap_or(0);
+    let _ = super::gdi_framebuffer::GdiFramebufferStore::global().fill_rect(
+        hdc as usize,
+        rect[0],
+        rect[1],
+        rect[2],
+        rect[3],
+        colorref,
+    );
     1
 });
 

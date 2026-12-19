@@ -2799,6 +2799,36 @@ gfinal_abi_fn!(pub hle_gdi32_set_dibits_to_device(
     let target_w = ((x_dest.max(0) as u32).saturating_add(w)).min(MAX_SURFACE_DIM);
     let target_h = ((y_dest.max(0) as u32).saturating_add(h)).min(MAX_SURFACE_DIM);
 
+    // Mirror into shared GDI32 software framebuffer for unified GetPixel/capture/present.
+    if let Some(info) =
+        unsafe { super::gdi_framebuffer::parse_dib_info(lpbmi.cast::<u8>(), _color_use) }
+    {
+        let fb_written = super::gdi_framebuffer::GdiFramebufferStore::global().blit_dib_bits(
+            hdc as usize,
+            x_dest,
+            y_dest,
+            w as i32,
+            h as i32,
+            x_src,
+            y_src,
+            info.width,
+            info.height,
+            info.bit_count,
+            info.top_down,
+            info.stride,
+            start_scan,
+            band_lines,
+            src_bytes,
+            &info.palette,
+            info.bit_masks,
+            w as i32,
+            h as i32,
+        );
+        if fb_written > 0 {
+            super::gdi_framebuffer::present_and_capture_hdc(hdc as usize);
+        }
+    }
+
     let mut surfaces = st
         .dc_surfaces
         .lock()
@@ -2871,6 +2901,12 @@ gfinal_abi_fn!(pub hle_gdi32_get_pixel(hdc: *mut c_void, x: i32, y: i32) -> u32 
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return CLR_INVALID;
     }
+    if let Some(cr) = super::gdi_framebuffer::GdiFramebufferStore::global()
+        .get_pixel_colorref(hdc as usize, x, y)
+    {
+        st.set_last_error(ERROR_SUCCESS);
+        return cr;
+    }
     let surfaces = st
         .dc_surfaces
         .lock()
@@ -2888,6 +2924,72 @@ gfinal_abi_fn!(pub hle_gdi32_get_pixel(hdc: *mut c_void, x: i32, y: i32) -> u32 
     } else {
         CLR_INVALID
     }
+});
+
+gfinal_abi_fn!(pub hle_gdi32_stretch_dibits(
+    hdc: *mut c_void,
+    x_dest: i32,
+    y_dest: i32,
+    dest_w: i32,
+    dest_h: i32,
+    x_src: i32,
+    y_src: i32,
+    src_w: i32,
+    src_h: i32,
+    lp_bits: *const c_void,
+    lpbmi: *const c_void,
+    color_use: u32,
+    _rop: u32,
+) -> i32 {
+    let st = &default_os_ext().godot_msvcrt_gdi_final;
+    st.record_call(GDI32_DLL, "StretchDIBits", HleCallDisposition::Handled);
+    if hdc.is_null() || !is_valid_guest_ptr(lp_bits) || !is_valid_guest_ptr(lpbmi) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if dest_w == 0 || dest_h == 0 || src_w == 0 || src_h == 0 {
+        st.set_last_error(ERROR_SUCCESS);
+        return 0;
+    }
+    let Some(info) =
+        (unsafe { super::gdi_framebuffer::parse_dib_info(lpbmi.cast::<u8>(), color_use) })
+    else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let total_src_bytes = info.stride.saturating_mul(info.height as usize);
+    if total_src_bytes == 0 || total_src_bytes > MAX_DIB_BYTES as usize {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: Caller supplies readable `lp_bits` covering `height * stride` bytes.
+    let src_bytes = unsafe { std::slice::from_raw_parts(lp_bits.cast::<u8>(), total_src_bytes) };
+    let lines = super::gdi_framebuffer::GdiFramebufferStore::global().blit_dib_bits(
+        hdc as usize,
+        x_dest,
+        y_dest,
+        dest_w,
+        dest_h,
+        x_src,
+        y_src,
+        info.width,
+        info.height,
+        info.bit_count,
+        info.top_down,
+        info.stride,
+        0,
+        info.height,
+        src_bytes,
+        &info.palette,
+        info.bit_masks,
+        src_w,
+        src_h,
+    );
+    if lines > 0 {
+        super::gdi_framebuffer::present_and_capture_hdc(hdc as usize);
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    lines
 });
 
 gfinal_abi_fn!(pub hle_gdi32_choose_pixel_format(
@@ -3226,6 +3328,7 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (GDI32_DLL, "GetPixel") => hle_gdi32_get_pixel as *const () as usize,
         (GDI32_DLL, "SetDIBitsToDevice") => hle_gdi32_set_dibits_to_device as *const () as usize,
         (GDI32_DLL, "SetPixelFormat") => hle_gdi32_set_pixel_format as *const () as usize,
+        (GDI32_DLL, "StretchDIBits") => hle_gdi32_stretch_dibits as *const () as usize,
         (GDI32_DLL, "SwapBuffers") => hle_gdi32_swap_buffers as *const () as usize,
 
         (WS2_32_DLL | WSOCK32_DLL, "getaddrinfo") => hle_ws2_getaddrinfo as *const () as usize,

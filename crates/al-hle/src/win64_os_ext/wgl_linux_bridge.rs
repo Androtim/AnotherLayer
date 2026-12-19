@@ -1113,6 +1113,20 @@ pub fn register_dc_hwnd(hdc: usize, hwnd: u64) {
         .insert(hdc, hwnd);
 }
 
+/// Returns the guest `HWND` currently associated with `hdc`, if registered.
+#[must_use]
+pub fn hwnd_for_dc(hdc: usize) -> Option<u64> {
+    if hdc == 0 {
+        return None;
+    }
+    state()
+        .dc_to_hwnd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&hdc)
+        .copied()
+}
+
 /// Removes an `HDC` mapping released via `ReleaseDC`.
 pub fn release_dc(hdc: usize) {
     if hdc == 0 {

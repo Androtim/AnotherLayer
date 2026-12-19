@@ -12766,6 +12766,7 @@ unsafe extern "win64" fn hle_get_dc(hwnd: *mut c_void) -> *mut c_void {
 }
 
 unsafe extern "win64" fn hle_release_dc(_hwnd: *mut c_void, hdc: *mut c_void) -> i32 {
+    al_hle::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(hdc as usize);
     al_hle::win64_os_ext::wgl_linux_bridge::release_dc(hdc as usize);
     let _ = al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
@@ -12799,10 +12800,11 @@ unsafe extern "win64" fn hle_begin_paint(hwnd: *mut c_void, ps: *mut u8) -> *mut
 
 unsafe extern "win64" fn hle_end_paint(_hwnd: *mut c_void, ps: *const u8) -> i32 {
     if !ps.is_null() {
-        let hdc = ptr::read_unaligned(ps.cast::<usize>()) as *mut c_void;
+        let hdc = ptr::read_unaligned(ps.cast::<usize>());
+        al_hle::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(hdc);
         let _ = al_hle::win64_os_ext::default_os_ext()
             .godot_user32_final_n_z
-            .release_window_dc(hdc);
+            .release_window_dc(hdc as *mut c_void);
     }
     1
 }
@@ -12822,27 +12824,26 @@ unsafe extern "win64" fn hle_get_device_caps(hdc: *mut c_void, index: i32) -> i3
 #[allow(clippy::too_many_arguments)]
 unsafe extern "win64" fn hle_gdi32_stretch_dibits(
     hdc: *mut c_void,
-    _x_dest: i32,
-    _y_dest: i32,
+    x_dest: i32,
+    y_dest: i32,
     dest_w: i32,
     dest_h: i32,
-    _x_src: i32,
-    _y_src: i32,
-    _src_w: i32,
+    x_src: i32,
+    y_src: i32,
+    src_w: i32,
     src_h: i32,
-    _bits: *const c_void,
-    _bmi: *const c_void,
-    _usage: u32,
-    _rop: u32,
+    bits: *const c_void,
+    bmi: *const c_void,
+    usage: u32,
+    rop: u32,
 ) -> i32 {
-    if hdc.is_null() {
-        return 0;
-    }
     if let Some(env) = LinuxExecEnv::get_env() {
         env.recorder
             .record_hle_call("GDI32.dll", "StretchDIBits", HleCallDisposition::Handled);
     }
-    src_h.max(dest_h).max(dest_w.min(1)).max(0)
+    al_hle::win64_os_ext::godot_msvcrt_gdi_final::hle_gdi32_stretch_dibits(
+        hdc, x_dest, y_dest, dest_w, dest_h, x_src, y_src, src_w, src_h, bits, bmi, usage, rop,
+    )
 }
 
 // ---- XInput / D3D12 / DXGI / XAudio2 / GameInput / DirectStorage / Winsock ----

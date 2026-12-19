@@ -27,6 +27,32 @@ pub(crate) mod glyph;
 const DWRITE_COM_MAGIC: u64 = 0x414C_4457_5249_5445;
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 
+fn dwrite_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AL_DWRITE_TRACE")
+            .ok()
+            .is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "FALSE"))
+    })
+}
+
+fn format_guid(g: &Guid) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
 /// Maximum font file size accepted by the SFNT parser (64 MiB).
 pub const DWRITE_MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of faces allowed in a TrueType Collection (`ttcf`).
@@ -59,6 +85,7 @@ pub const DWRITE_E_UNEXPECTED: i32 = 0x8898_5001u32 as i32;
 pub const DWRITE_E_NOFONT: i32 = 0x8898_5002u32 as i32;
 pub const DWRITE_E_FILENOTFOUND: i32 = 0x8898_5003u32 as i32;
 pub const DWRITE_E_FILEACCESS: i32 = 0x8898_5004u32 as i32;
+pub const DWRITE_E_ALREADYREGISTERED: i32 = 0x8898_5006u32 as i32;
 pub const DWRITE_E_UNSUPPORTEDOPERATION: i32 = 0x8898_5008u32 as i32;
 
 // ---- DirectWrite Interface GUIDs (`dwrite.h` / `dwrite_1.h` / `dwrite_2.h` / `dwrite_3.h`) ----
@@ -139,6 +166,13 @@ pub const IID_IDWRITE_FONT_FILE_LOADER: Guid = Guid::new(
     0xd6af,
     0x4c9e,
     [0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49],
+);
+/// `IID_IDWriteFontFileStream` (`6d4865fe-0ab8-4d91-8f62-5dd6be34a3e0`).
+pub const IID_IDWRITE_FONT_FILE_STREAM: Guid = Guid::new(
+    0x6d48_65fe,
+    0x0ab8,
+    0x4d91,
+    [0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0],
 );
 /// `IID_IDWriteFontFace` (`5f49804d-7024-4d43-bfa9-d25984f53849`).
 pub const IID_IDWRITE_FONT_FACE: Guid = Guid::new(
@@ -3220,7 +3254,8 @@ enum DWritePayload {
     FontFallback(Arc<FontCollectionData>),
     LocalizedStrings(Vec<(String, String)>),
     FontFile(Arc<FontFileState>),
-    LocalFontFileLoader,
+    LocalFontFileLoader(Arc<Vec<u8>>),
+    FontFileStream(Arc<Vec<u8>>),
     FontFace(Arc<SfntFont>),
     RenderingParams(Arc<RenderingParamsState>),
     Typography(Arc<Mutex<Vec<DwriteFontFeature>>>),
@@ -3250,7 +3285,8 @@ fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
         DWritePayload::FontFallback(_) => font_fallback_vtable(),
         DWritePayload::LocalizedStrings(_) => localized_strings_vtable(),
         DWritePayload::FontFile(_) => font_file_vtable(),
-        DWritePayload::LocalFontFileLoader => font_file_loader_vtable(),
+        DWritePayload::LocalFontFileLoader(_) => font_file_loader_vtable(),
+        DWritePayload::FontFileStream(_) => font_file_stream_vtable(),
         DWritePayload::FontFace(_) => font_face_vtable(),
         DWritePayload::RenderingParams(_) => rendering_params_vtable(),
         DWritePayload::Typography(_) => typography_vtable(),
@@ -3303,7 +3339,8 @@ fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
         DWritePayload::FontFallback(_) => *iid == IID_IDWRITE_FONT_FALLBACK,
         DWritePayload::LocalizedStrings(_) => *iid == IID_IDWRITE_LOCALIZED_STRINGS,
         DWritePayload::FontFile(_) => *iid == IID_IDWRITE_FONT_FILE,
-        DWritePayload::LocalFontFileLoader => *iid == IID_IDWRITE_FONT_FILE_LOADER,
+        DWritePayload::LocalFontFileLoader(_) => *iid == IID_IDWRITE_FONT_FILE_LOADER,
+        DWritePayload::FontFileStream(_) => *iid == IID_IDWRITE_FONT_FILE_STREAM,
         DWritePayload::FontFace(_) => *iid == IID_IDWRITE_FONT_FACE,
         DWritePayload::RenderingParams(_) => *iid == IID_IDWRITE_RENDERING_PARAMS,
         DWritePayload::Typography(_) => *iid == IID_IDWRITE_TYPOGRAPHY,
@@ -3357,10 +3394,16 @@ unsafe fn dw_query_interface_impl(
         return E_INVALIDARG;
     };
     if supports_iid(&obj.payload, &iid) {
+        if dwrite_trace_enabled() {
+            eprintln!("[dwrite] QI OK iid={}", format_guid(&iid));
+        }
         obj.ref_count.fetch_add(1, Ordering::Relaxed);
         unsafe { ptr::write_unaligned(ppv, this) };
         S_OK
     } else {
+        if dwrite_trace_enabled() {
+            eprintln!("[dwrite] QI E_NOINTERFACE iid={}", format_guid(&iid));
+        }
         E_NOINTERFACE
     }
 }
@@ -3388,7 +3431,29 @@ unsafe fn dw_release_impl(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe fn dw_not_impl_impl(_this: *mut c_void) -> i32 {
+unsafe fn dw_not_impl_impl(this: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        let kind = unsafe { valid_dwrite_obj(this) }.map_or("invalid", |o| match o.payload {
+            DWritePayload::Factory => "Factory",
+            DWritePayload::FontCollection(_) => "FontCollection",
+            DWritePayload::FontList(_, _) => "FontList",
+            DWritePayload::FontFamily(_, _) => "FontFamily",
+            DWritePayload::Font(_, _, _) => "Font",
+            DWritePayload::FontFallback(_) => "FontFallback",
+            DWritePayload::LocalizedStrings(_) => "LocalizedStrings",
+            DWritePayload::FontFile(_) => "FontFile",
+            DWritePayload::LocalFontFileLoader(_) => "LocalFontFileLoader",
+            DWritePayload::FontFileStream(_) => "FontFileStream",
+            DWritePayload::FontFace(_) => "FontFace",
+            DWritePayload::RenderingParams(_) => "RenderingParams",
+            DWritePayload::Typography(_) => "Typography",
+            DWritePayload::InlineObject(_) => "InlineObject",
+            DWritePayload::TextFormat(_) => "TextFormat",
+            DWritePayload::TextLayout(_) => "TextLayout",
+            DWritePayload::GlyphRunAnalysis(_) => "GlyphRunAnalysis",
+        });
+        eprintln!("[dwrite] E_NOTIMPL on {kind}");
+    }
     E_NOTIMPL
 }
 
@@ -4415,11 +4480,20 @@ unsafe fn dw_fc_find_family_name_impl(
         return E_INVALIDARG;
     };
     if let Some(idx) = coll.find_family(&query) {
+        if dwrite_trace_enabled() {
+            eprintln!("[dwrite] FindFamilyName('{query}') -> idx={idx}");
+        }
         unsafe {
             ptr::write_unaligned(index, idx as u32);
             ptr::write_unaligned(exists, 1);
         }
     } else {
+        if dwrite_trace_enabled() {
+            eprintln!(
+                "[dwrite] FindFamilyName('{query}') -> NOT FOUND (families={})",
+                coll.families.len()
+            );
+        }
         unsafe {
             ptr::write_unaligned(index, u32::MAX);
             ptr::write_unaligned(exists, 0);
@@ -4959,10 +5033,13 @@ unsafe fn dw_ff_get_loader_impl(this: *mut c_void, pp_loader: *mut *mut c_void) 
         return E_POINTER;
     }
     unsafe { ptr::write_unaligned(pp_loader, ptr::null_mut()) };
-    if unsafe { valid_dwrite_obj(this) }.is_none() {
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
         return E_INVALIDARG;
-    }
-    let loader = alloc_dwrite_com(DWritePayload::LocalFontFileLoader);
+    };
+    let DWritePayload::FontFile(ref state) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let loader = alloc_dwrite_com(DWritePayload::LocalFontFileLoader(Arc::clone(&state.bytes)));
     unsafe { ptr::write_unaligned(pp_loader, loader.cast()) };
     S_OK
 }
@@ -4998,13 +5075,109 @@ unsafe fn dw_ff_analyze_impl(
 }
 
 unsafe fn dw_ffl_create_stream_impl(
-    _this: *mut c_void,
+    this: *mut c_void,
     _key: *const c_void,
     _key_size: u32,
-    _pp_stream: *mut *mut c_void,
+    pp_stream: *mut *mut c_void,
 ) -> i32 {
-    E_NOTIMPL
+    if !is_valid_guest_mut_ptr(pp_stream) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_stream, ptr::null_mut()) };
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::LocalFontFileLoader(ref bytes) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] LocalFontFileLoader::CreateStreamFromKey len={}",
+            bytes.len()
+        );
+    }
+    let stream = alloc_dwrite_com(DWritePayload::FontFileStream(Arc::clone(bytes)));
+    unsafe { ptr::write_unaligned(pp_stream, stream.cast()) };
+    S_OK
 }
+
+unsafe fn dw_ffs_read_fragment_impl(
+    this: *mut c_void,
+    fragment_start: *mut *const c_void,
+    file_offset: u64,
+    fragment_size: u64,
+    fragment_context: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(fragment_start) || !is_valid_guest_mut_ptr(fragment_context) {
+        return E_POINTER;
+    }
+    unsafe {
+        ptr::write_unaligned(fragment_start, ptr::null());
+        ptr::write_unaligned(fragment_context, ptr::null_mut());
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFileStream(ref bytes) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let Some(start) = usize::try_from(file_offset).ok() else {
+        return E_INVALIDARG;
+    };
+    let Some(size) = usize::try_from(fragment_size).ok() else {
+        return E_INVALIDARG;
+    };
+    let Some(end) = start.checked_add(size) else {
+        return E_INVALIDARG;
+    };
+    let Some(slice) = bytes.get(start..end) else {
+        return DWRITE_E_FILEFORMAT;
+    };
+    let ctx = Box::into_raw(Box::new(FontTableContext {
+        _bytes: Arc::clone(bytes),
+    }));
+    unsafe {
+        ptr::write_unaligned(fragment_start, slice.as_ptr().cast());
+        ptr::write_unaligned(fragment_context, ctx.cast());
+    }
+    S_OK
+}
+
+unsafe fn dw_ffs_release_fragment_impl(_this: *mut c_void, fragment_context: *mut c_void) {
+    if is_valid_guest_mut_ptr(fragment_context) {
+        unsafe { drop(Box::from_raw(fragment_context.cast::<FontTableContext>())) };
+    }
+}
+
+unsafe fn dw_ffs_get_file_size_impl(this: *mut c_void, file_size: *mut u64) -> i32 {
+    if !is_valid_guest_mut_ptr(file_size) {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let DWritePayload::FontFileStream(ref bytes) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    unsafe { ptr::write_unaligned(file_size, bytes.len() as u64) };
+    S_OK
+}
+
+unsafe fn dw_ffs_get_last_write_time_impl(this: *mut c_void, last_write_time: *mut u64) -> i32 {
+    if !is_valid_guest_mut_ptr(last_write_time) {
+        return E_POINTER;
+    }
+    if unsafe { valid_dwrite_obj(this) }.is_none() {
+        return E_INVALIDARG;
+    }
+    unsafe { ptr::write_unaligned(last_write_time, 0) };
+    S_OK
+}
+
+dwrite_com_fn!(dw_ffs_read_fragment(t: *mut c_void, fs: *mut *const c_void, off: u64, sz: u64, ctx: *mut *mut c_void) -> i32 => dw_ffs_read_fragment_impl);
+dwrite_com_fn!(dw_ffs_release_fragment(t: *mut c_void, ctx: *mut c_void) => dw_ffs_release_fragment_impl);
+dwrite_com_fn!(dw_ffs_get_file_size(t: *mut c_void, sz: *mut u64) -> i32 => dw_ffs_get_file_size_impl);
+dwrite_com_fn!(dw_ffs_get_last_write_time(t: *mut c_void, lwt: *mut u64) -> i32 => dw_ffs_get_last_write_time_impl);
 
 dwrite_com_fn!(dw_ff_get_ref_key(this: *mut c_void, k: *mut *const c_void, s: *mut u32) -> i32 => dw_ff_get_ref_key_impl);
 dwrite_com_fn!(dw_ff_get_loader(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_ff_get_loader_impl);
@@ -7029,6 +7202,272 @@ dwrite_com_fn!(dw_tl_hit_test_text_range(this: *mut c_void, tp: u32, tl: u32, ox
 
 // ---- COM Vtables ----
 
+fn registered_font_file_loaders() -> &'static Mutex<BTreeSet<usize>> {
+    static LOADERS: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+    LOADERS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+unsafe fn dw_factory_reg_font_file_loader_impl(this: *mut c_void, loader: *mut c_void) -> i32 {
+    if unsafe { valid_dwrite_obj(this) }.is_none() || !is_valid_guest_mut_ptr(loader) {
+        return E_INVALIDARG;
+    }
+    let key = loader as usize;
+    let inserted = registered_font_file_loaders()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key);
+    if !inserted {
+        if dwrite_trace_enabled() {
+            eprintln!("[dwrite] RegisterFontFileLoader(0x{key:x}) -> ALREADYREGISTERED");
+        }
+        return DWRITE_E_ALREADYREGISTERED;
+    }
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] RegisterFontFileLoader(0x{key:x}) -> S_OK");
+    }
+    S_OK
+}
+
+unsafe fn dw_factory_unreg_font_file_loader_impl(this: *mut c_void, loader: *mut c_void) -> i32 {
+    if unsafe { valid_dwrite_obj(this) }.is_none() || !is_valid_guest_mut_ptr(loader) {
+        return E_INVALIDARG;
+    }
+    let key = loader as usize;
+    let removed = registered_font_file_loaders()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    if !removed {
+        return E_INVALIDARG;
+    }
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] UnregisterFontFileLoader(0x{key:x}) -> S_OK");
+    }
+    S_OK
+}
+
+dwrite_com_fn!(dw_factory_reg_font_file_loader(t: *mut c_void, loader: *mut c_void) -> i32 => dw_factory_reg_font_file_loader_impl);
+dwrite_com_fn!(dw_factory_unreg_font_file_loader(t: *mut c_void, loader: *mut c_void) -> i32 => dw_factory_unreg_font_file_loader_impl);
+
+fn registered_font_collection_loaders() -> &'static Mutex<BTreeSet<usize>> {
+    static LOADERS: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+    LOADERS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+unsafe fn dw_factory_reg_font_collection_loader_impl(
+    this: *mut c_void,
+    loader: *mut c_void,
+) -> i32 {
+    if unsafe { valid_dwrite_obj(this) }.is_none() || !is_valid_guest_mut_ptr(loader) {
+        return E_INVALIDARG;
+    }
+    let key = loader as usize;
+    let inserted = registered_font_collection_loaders()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key);
+    if !inserted {
+        if dwrite_trace_enabled() {
+            eprintln!("[dwrite] RegisterFontCollectionLoader(0x{key:x}) -> ALREADYREGISTERED");
+        }
+        return DWRITE_E_ALREADYREGISTERED;
+    }
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] RegisterFontCollectionLoader(0x{key:x}) -> S_OK");
+    }
+    S_OK
+}
+
+unsafe fn dw_factory_unreg_font_collection_loader_impl(
+    this: *mut c_void,
+    loader: *mut c_void,
+) -> i32 {
+    if unsafe { valid_dwrite_obj(this) }.is_none() || !is_valid_guest_mut_ptr(loader) {
+        return E_INVALIDARG;
+    }
+    let key = loader as usize;
+    let removed = registered_font_collection_loaders()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    if !removed {
+        return E_INVALIDARG;
+    }
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] UnregisterFontCollectionLoader(0x{key:x}) -> S_OK");
+    }
+    S_OK
+}
+
+unsafe fn dw_factory_create_custom_font_collection_impl(
+    this: *mut c_void,
+    loader: *mut c_void,
+    collection_key: *const c_void,
+    collection_key_size: u32,
+    pp_coll: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_coll) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_coll, ptr::null_mut()) };
+    if unsafe { valid_dwrite_obj(this) }.is_none()
+        || !is_valid_guest_mut_ptr(loader)
+        || (collection_key_size > 0 && !is_valid_guest_ptr(collection_key))
+    {
+        return E_INVALIDARG;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    type FnCreateEnum = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        u32,
+        *mut *mut c_void,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnCreateEnum = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        u32,
+        *mut *mut c_void,
+    ) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnMoveNext = unsafe extern "win64" fn(*mut c_void, *mut i32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnMoveNext = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnGetCurrent = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnGetCurrent = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    let l_vtbl = unsafe { *loader.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(l_vtbl) {
+        return E_INVALIDARG;
+    }
+    let create_enum: FnCreateEnum = unsafe { std::mem::transmute_copy(&*l_vtbl.add(3)) };
+    let mut enumerator: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        create_enum(
+            loader,
+            this,
+            collection_key,
+            collection_key_size,
+            &mut enumerator,
+        )
+    };
+    if hr < 0 || !is_valid_guest_mut_ptr(enumerator) {
+        if dwrite_trace_enabled() {
+            eprintln!("[dwrite] CreateCustomFontCollection CreateEnumeratorFromKey hr=0x{hr:08x}");
+        }
+        return if hr < 0 { hr } else { DWRITE_E_NOFONT };
+    }
+
+    let e_vtbl = unsafe { *enumerator.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(e_vtbl) {
+        return E_INVALIDARG;
+    }
+    let rel_enum: FnRelease = unsafe { std::mem::transmute_copy(&*e_vtbl.add(2)) };
+    let move_next: FnMoveNext = unsafe { std::mem::transmute_copy(&*e_vtbl.add(3)) };
+    let get_cur: FnGetCurrent = unsafe { std::mem::transmute_copy(&*e_vtbl.add(4)) };
+
+    let mut entries = Vec::new();
+    for _ in 0..MAX_SYSTEM_FONT_FILES {
+        let mut has_current = 0i32;
+        let hr_next = unsafe { move_next(enumerator, &mut has_current) };
+        if hr_next < 0 || has_current == 0 {
+            break;
+        }
+        let mut ff_ptr: *mut c_void = ptr::null_mut();
+        let hr_ff = unsafe { get_cur(enumerator, &mut ff_ptr) };
+        if hr_ff >= 0 && is_valid_guest_mut_ptr(ff_ptr) {
+            if let Some(ff_obj) = unsafe { valid_dwrite_obj(ff_ptr) } {
+                if let DWritePayload::FontFile(ref state) = ff_obj.payload {
+                    let face_count = state.num_faces.clamp(1, MAX_TTC_DISCOVERY_FACES);
+                    for face_idx in 0..face_count {
+                        if let Ok(parsed) = parse_sfnt_font(Arc::clone(&state.bytes), face_idx) {
+                            entries.push(SystemFontEntry::from_sfnt(Arc::new(parsed)));
+                        }
+                    }
+                }
+            }
+            let _ = unsafe { dw_release_impl(ff_ptr) };
+        }
+    }
+    let _ = unsafe { rel_enum(enumerator) };
+
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] CreateCustomFontCollection -> {} font faces loaded",
+            entries.len()
+        );
+    }
+    let coll = FontCollectionData::from_entries(entries);
+    let obj = alloc_dwrite_com(DWritePayload::FontCollection(coll));
+    unsafe { ptr::write_unaligned(pp_coll, obj.cast()) };
+    S_OK
+}
+
+dwrite_com_fn!(dw_factory_reg_font_collection_loader(t: *mut c_void, loader: *mut c_void) -> i32 => dw_factory_reg_font_collection_loader_impl);
+dwrite_com_fn!(dw_factory_unreg_font_collection_loader(t: *mut c_void, loader: *mut c_void) -> i32 => dw_factory_unreg_font_collection_loader_impl);
+dwrite_com_fn!(dw_factory_create_custom_font_collection(t: *mut c_void, loader: *mut c_void, key: *const c_void, key_sz: u32, pp: *mut *mut c_void) -> i32 => dw_factory_create_custom_font_collection_impl);
+
+unsafe fn dw_factory_ni_17(t: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] E_NOTIMPL Factory::GetGdiInterop (slot 17)");
+    }
+    unsafe { dw_not_impl_impl(t) }
+}
+unsafe fn dw_factory_ni_21(t: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] E_NOTIMPL Factory::CreateTextAnalyzer (slot 21)");
+    }
+    unsafe { dw_not_impl_impl(t) }
+}
+unsafe fn dw_factory_ni_22(t: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] E_NOTIMPL Factory::CreateNumberSubstitution (slot 22)");
+    }
+    unsafe { dw_not_impl_impl(t) }
+}
+unsafe fn dw_factory_ni_24(t: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] E_NOTIMPL Factory1::GetEudcFontCollection (slot 24)");
+    }
+    unsafe { dw_not_impl_impl(t) }
+}
+unsafe fn dw_factory_ni_27(t: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] E_NOTIMPL Factory2::CreateFontFallbackBuilder (slot 27)");
+    }
+    unsafe { dw_not_impl_impl(t) }
+}
+unsafe fn dw_factory_ni_28(t: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] E_NOTIMPL Factory2::TranslateColorGlyphRun (slot 28)");
+    }
+    unsafe { dw_not_impl_impl(t) }
+}
+unsafe fn dw_factory_ni_35(t: *mut c_void) -> i32 {
+    if dwrite_trace_enabled() {
+        eprintln!("[dwrite] E_NOTIMPL Factory3::GetSystemFontSet (slot 35)");
+    }
+    unsafe { dw_not_impl_impl(t) }
+}
+
+dwrite_com_fn!(dw_f_ni_17(t: *mut c_void) -> i32 => dw_factory_ni_17);
+dwrite_com_fn!(dw_f_ni_21(t: *mut c_void) -> i32 => dw_factory_ni_21);
+dwrite_com_fn!(dw_f_ni_22(t: *mut c_void) -> i32 => dw_factory_ni_22);
+dwrite_com_fn!(dw_f_ni_24(t: *mut c_void) -> i32 => dw_factory_ni_24);
+dwrite_com_fn!(dw_f_ni_27(t: *mut c_void) -> i32 => dw_factory_ni_27);
+dwrite_com_fn!(dw_f_ni_28(t: *mut c_void) -> i32 => dw_factory_ni_28);
+dwrite_com_fn!(dw_f_ni_35(t: *mut c_void) -> i32 => dw_factory_ni_35);
+
 fn factory_vtable() -> *const *const c_void {
     static VTABLE: OnceLock<[usize; 40]> = OnceLock::new();
     let table = VTABLE.get_or_init(|| {
@@ -7038,40 +7477,40 @@ fn factory_vtable() -> *const *const c_void {
             dw_add_ref as *const () as usize,         // 1 AddRef
             dw_release as *const () as usize,         // 2 Release
             dw_factory_get_sys_collection as *const () as usize, // 3 GetSystemFontCollection
-            ni,                                       // 4 CreateCustomFontCollection
-            ni,                                       // 5 RegisterFontCollectionLoader
-            ni,                                       // 6 UnregisterFontCollectionLoader
+            dw_factory_create_custom_font_collection as *const () as usize, // 4 CreateCustomFontCollection
+            dw_factory_reg_font_collection_loader as *const () as usize, // 5 RegisterFontCollectionLoader
+            dw_factory_unreg_font_collection_loader as *const () as usize, // 6 UnregisterFontCollectionLoader
             dw_factory_create_font_file_ref as *const () as usize, // 7 CreateFontFileReference
             dw_factory_create_custom_font_file_ref as *const () as usize, // 8 CreateCustomFontFileReference
             dw_factory_create_font_face as *const () as usize,            // 9 CreateFontFace
             dw_factory_create_rendering_params as *const () as usize, // 10 CreateRenderingParams
             dw_factory_create_monitor_rendering_params as *const () as usize, // 11 CreateMonitorRenderingParams
             dw_factory_create_custom_rendering_params as *const () as usize, // 12 CreateCustomRenderingParams
-            ni,                                                      // 13 RegisterFontFileLoader
-            ni,                                                      // 14 UnregisterFontFileLoader
-            dw_factory_create_text_format as *const () as usize,     // 15 CreateTextFormat
-            dw_factory_create_typography as *const () as usize,      // 16 CreateTypography
-            ni,                                                      // 17 GetGdiInterop
-            dw_factory_create_text_layout as *const () as usize,     // 18 CreateTextLayout
+            dw_factory_reg_font_file_loader as *const () as usize, // 13 RegisterFontFileLoader
+            dw_factory_unreg_font_file_loader as *const () as usize, // 14 UnregisterFontFileLoader
+            dw_factory_create_text_format as *const () as usize,   // 15 CreateTextFormat
+            dw_factory_create_typography as *const () as usize,    // 16 CreateTypography
+            dw_f_ni_17 as *const () as usize,                      // 17 GetGdiInterop
+            dw_factory_create_text_layout as *const () as usize,   // 18 CreateTextLayout
             dw_factory_create_gdi_text_layout as *const () as usize, // 19 CreateGdiCompatibleTextLayout
             dw_factory_create_ellipsis as *const () as usize, // 20 CreateEllipsisTrimmingSign
-            ni,                                               // 21 CreateTextAnalyzer
-            ni,                                               // 22 CreateNumberSubstitution
+            dw_f_ni_21 as *const () as usize,                 // 21 CreateTextAnalyzer
+            dw_f_ni_22 as *const () as usize,                 // 22 CreateNumberSubstitution
             dw_factory_create_glyph_run_analysis as *const () as usize, // 23 CreateGlyphRunAnalysis
-            ni,                                               // 24 Factory1::GetEudcFontCollection
+            dw_f_ni_24 as *const () as usize,                 // 24 Factory1::GetEudcFontCollection
             ni, // 25 Factory1::CreateCustomRenderingParams
             dw_factory2_get_sys_font_fallback as *const () as usize, // 26 Factory2::GetSystemFontFallback
-            ni, // 27 Factory2::CreateFontFallbackBuilder
-            ni, // 28 Factory2::TranslateColorGlyphRun
-            ni, // 29 Factory2::CreateCustomRenderingParams
+            dw_f_ni_27 as *const () as usize, // 27 Factory2::CreateFontFallbackBuilder
+            dw_f_ni_28 as *const () as usize, // 28 Factory2::TranslateColorGlyphRun
+            ni,                               // 29 Factory2::CreateCustomRenderingParams
             dw_factory2_create_glyph_run_analysis as *const () as usize, // 30 Factory2::CreateGlyphRunAnalysis
             dw_factory2_create_glyph_run_analysis as *const () as usize, // 31 Factory3::CreateGlyphRunAnalysis
-            ni, // 32 Factory3::CreateCustomRenderingParams
-            ni, // 33 Factory3::CreateFontFaceReference
-            ni, // 34 Factory3::CreateFontFaceReference
-            ni, // 35 Factory3::GetSystemFontSet
-            ni, // 36 Factory3::CreateFontSetBuilder
-            ni, // 37 Factory3::CreateFontCollectionFromFontSet
+            ni,                               // 32 Factory3::CreateCustomRenderingParams
+            ni,                               // 33 Factory3::CreateFontFaceReference
+            ni,                               // 34 Factory3::CreateFontFaceReference
+            dw_f_ni_35 as *const () as usize, // 35 Factory3::GetSystemFontSet
+            ni,                               // 36 Factory3::CreateFontSetBuilder
+            ni,                               // 37 Factory3::CreateFontCollectionFromFontSet
             dw_factory3_get_sys_collection as *const () as usize, // 38 Factory3::GetSystemFontCollection
             ni, // 39 Factory3::GetFontDownloadQueue
         ]
@@ -7205,6 +7644,22 @@ fn font_file_loader_vtable() -> *const *const c_void {
             dw_add_ref as *const () as usize,           // 1
             dw_release as *const () as usize,           // 2
             dw_ffl_create_stream as *const () as usize, // 3 CreateStreamFromKey
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn font_file_stream_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 7]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            dw_query_interface as *const () as usize,         // 0
+            dw_add_ref as *const () as usize,                 // 1
+            dw_release as *const () as usize,                 // 2
+            dw_ffs_read_fragment as *const () as usize,       // 3 ReadFileFragment
+            dw_ffs_release_fragment as *const () as usize,    // 4 ReleaseFileFragment
+            dw_ffs_get_file_size as *const () as usize,       // 5 GetFileSize
+            dw_ffs_get_last_write_time as *const () as usize, // 6 GetLastWriteTime
         ]
     });
     table.as_ptr().cast()
@@ -7610,6 +8065,12 @@ unsafe fn dwrite_create_factory_core(
         return E_NOINTERFACE;
     }
     let factory = alloc_dwrite_com(DWritePayload::Factory);
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] DWriteCreateFactory(type={factory_type}, iid={}) -> S_OK",
+            format_guid(&req_iid)
+        );
+    }
     unsafe { ptr::write_unaligned(pp_factory, factory.cast()) };
     S_OK
 }
@@ -10472,6 +10933,272 @@ mod tests {
             assert_eq!(rel(tl), 0);
             assert_eq!(rel(tf), 0);
             assert_eq!(rel(factory), 0);
+        }
+    }
+
+    #[test]
+    fn dwrite_custom_loaders_and_font_file_stream_round_trip() {
+        #[cfg(target_arch = "x86_64")]
+        macro_rules! abi_fn {
+            (fn($($arg:ty),* $(,)?) -> $ret:ty) => { unsafe extern "win64" fn($($arg),*) -> $ret };
+            (fn($($arg:ty),* $(,)?)) => { unsafe extern "win64" fn($($arg),*) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        macro_rules! abi_fn {
+            (fn($($arg:ty),* $(,)?) -> $ret:ty) => { unsafe extern "system" fn($($arg),*) -> $ret };
+            (fn($($arg:ty),* $(,)?)) => { unsafe extern "system" fn($($arg),*) };
+        }
+        unsafe {
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY2, &mut factory),
+                S_OK
+            );
+            type FnRel = abi_fn!(fn(*mut c_void) -> u32);
+            type FnRegUnreg = abi_fn!(fn(*mut c_void, *mut c_void) -> i32);
+            type FnCreateCustomColl =
+                abi_fn!(fn(*mut c_void, *mut c_void, *const c_void, u32, *mut *mut c_void) -> i32);
+            type FnCreateFileRef =
+                abi_fn!(fn(*mut c_void, *const u16, *const c_void, *mut *mut c_void) -> i32);
+            type FnCreateFontFace = abi_fn!(
+                fn(*mut c_void, u32, u32, *const *mut c_void, u32, u32, *mut *mut c_void) -> i32
+            );
+            type FnGetFiles = abi_fn!(fn(*mut c_void, *mut u32, *mut *mut c_void) -> i32);
+            type FnGetRefKey = abi_fn!(fn(*mut c_void, *mut *const c_void, *mut u32) -> i32);
+            type FnGetLoader = abi_fn!(fn(*mut c_void, *mut *mut c_void) -> i32);
+            type FnCreateStream =
+                abi_fn!(fn(*mut c_void, *const c_void, u32, *mut *mut c_void) -> i32);
+            type FnReadFrag =
+                abi_fn!(fn(*mut c_void, *mut *const c_void, u64, u64, *mut *mut c_void) -> i32);
+            type FnRelFrag = abi_fn!(fn(*mut c_void, *mut c_void));
+            type FnGetSize = abi_fn!(fn(*mut c_void, *mut u64) -> i32);
+            type FnGetLwt = abi_fn!(fn(*mut c_void, *mut u64) -> i32);
+            type FnCount = abi_fn!(fn(*mut c_void) -> u32);
+
+            let rel: FnRel = vslot(factory, 2);
+            let create_custom_coll: FnCreateCustomColl = vslot(factory, 4);
+            let reg_coll: FnRegUnreg = vslot(factory, 5);
+            let unreg_coll: FnRegUnreg = vslot(factory, 6);
+            let create_file_ref: FnCreateFileRef = vslot(factory, 7);
+            let create_face: FnCreateFontFace = vslot(factory, 9);
+            let reg_file: FnRegUnreg = vslot(factory, 13);
+            let unreg_file: FnRegUnreg = vslot(factory, 14);
+
+            // 1. Register / duplicate / unregister font file loader and collection loader.
+            let fake_file_loader = 0x5555_0100usize as *mut c_void;
+            assert_eq!(reg_file(factory, fake_file_loader), S_OK);
+            assert_eq!(
+                reg_file(factory, fake_file_loader),
+                DWRITE_E_ALREADYREGISTERED
+            );
+            assert_eq!(unreg_file(factory, fake_file_loader), S_OK);
+            assert_eq!(unreg_file(factory, fake_file_loader), E_INVALIDARG);
+
+            let fake_coll_loader = 0x5555_0200usize as *mut c_void;
+            assert_eq!(reg_coll(factory, fake_coll_loader), S_OK);
+            assert_eq!(
+                reg_coll(factory, fake_coll_loader),
+                DWRITE_E_ALREADYREGISTERED
+            );
+            assert_eq!(unreg_coll(factory, fake_coll_loader), S_OK);
+            assert_eq!(unreg_coll(factory, fake_coll_loader), E_INVALIDARG);
+
+            // 2. Write synthetic SFNT to temp file and verify CreateCustomFontCollection + FontFileStream.
+            let font_bytes = build_synthetic_ttf("Entry236 Mono", "Regular", 400, false);
+            let tmp_path =
+                std::env::temp_dir().join(format!("al_dwrite_entry236_{}.ttf", std::process::id()));
+            std::fs::write(&tmp_path, &font_bytes).expect("write temp font");
+            let path_w = wide_z(&tmp_path.to_string_lossy());
+            let mut ff: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_file_ref(factory, path_w.as_ptr(), ptr::null(), &mut ff),
+                S_OK
+            );
+
+            // Synthetic IDWriteFontFileEnumerator returning `ff` once.
+            #[repr(C)]
+            struct FakeEnum {
+                vtbl: *const usize,
+                ff: *mut c_void,
+                step: u32,
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn fake_enum_rel(_this: *mut c_void) -> u32 {
+                0
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "system" fn fake_enum_rel(_this: *mut c_void) -> u32 {
+                0
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn fake_move_next(this: *mut c_void, has: *mut i32) -> i32 {
+                let e = unsafe { &mut *this.cast::<FakeEnum>() };
+                if e.step == 0 {
+                    e.step = 1;
+                    unsafe { ptr::write_unaligned(has, 1) };
+                } else {
+                    unsafe { ptr::write_unaligned(has, 0) };
+                }
+                S_OK
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "system" fn fake_move_next(this: *mut c_void, has: *mut i32) -> i32 {
+                let e = unsafe { &mut *this.cast::<FakeEnum>() };
+                if e.step == 0 {
+                    e.step = 1;
+                    unsafe { ptr::write_unaligned(has, 1) };
+                } else {
+                    unsafe { ptr::write_unaligned(has, 0) };
+                }
+                S_OK
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn fake_get_cur(this: *mut c_void, out: *mut *mut c_void) -> i32 {
+                let e = unsafe { &mut *this.cast::<FakeEnum>() };
+                let add_ref: FnRel = unsafe { vslot(e.ff, 1) };
+                let _ = unsafe { add_ref(e.ff) };
+                unsafe { ptr::write_unaligned(out, e.ff) };
+                S_OK
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "system" fn fake_get_cur(
+                this: *mut c_void,
+                out: *mut *mut c_void,
+            ) -> i32 {
+                let e = unsafe { &mut *this.cast::<FakeEnum>() };
+                let add_ref: FnRel = unsafe { vslot(e.ff, 1) };
+                let _ = unsafe { add_ref(e.ff) };
+                unsafe { ptr::write_unaligned(out, e.ff) };
+                S_OK
+            }
+
+            let enum_vtbl: [usize; 5] = [
+                0,
+                0,
+                fake_enum_rel as *const () as usize,
+                fake_move_next as *const () as usize,
+                fake_get_cur as *const () as usize,
+            ];
+            let mut fake_enum = FakeEnum {
+                vtbl: enum_vtbl.as_ptr(),
+                ff,
+                step: 0,
+            };
+
+            #[repr(C)]
+            struct FakeCollLoader {
+                vtbl: *const usize,
+                enumerator: *mut c_void,
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn fake_create_enum(
+                this: *mut c_void,
+                _factory: *mut c_void,
+                _key: *const c_void,
+                _key_sz: u32,
+                out: *mut *mut c_void,
+            ) -> i32 {
+                let l = unsafe { &*this.cast::<FakeCollLoader>() };
+                unsafe { ptr::write_unaligned(out, l.enumerator) };
+                S_OK
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "system" fn fake_create_enum(
+                this: *mut c_void,
+                _factory: *mut c_void,
+                _key: *const c_void,
+                _key_sz: u32,
+                out: *mut *mut c_void,
+            ) -> i32 {
+                let l = unsafe { &*this.cast::<FakeCollLoader>() };
+                unsafe { ptr::write_unaligned(out, l.enumerator) };
+                S_OK
+            }
+            let coll_loader_vtbl: [usize; 4] = [0, 0, 0, fake_create_enum as *const () as usize];
+            let mut fake_coll = FakeCollLoader {
+                vtbl: coll_loader_vtbl.as_ptr(),
+                enumerator: (&raw mut fake_enum).cast(),
+            };
+
+            let mut coll: *mut c_void = ptr::null_mut();
+            let key = 0x1234u32;
+            assert_eq!(
+                create_custom_coll(
+                    factory,
+                    (&raw mut fake_coll).cast(),
+                    (&raw const key).cast(),
+                    4,
+                    &mut coll
+                ),
+                S_OK
+            );
+            let get_fam_count: FnCount = vslot(coll, 3);
+            assert_eq!(get_fam_count(coll), 1);
+            assert_eq!(rel(coll), 0);
+
+            // 3. Round-trip FontFace -> GetFiles -> GetLoader -> CreateStreamFromKey -> FontFileStream.
+            let files = [ff];
+            let mut face: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_face(
+                    factory,
+                    DWRITE_FONT_FACE_TYPE_TRUETYPE,
+                    1,
+                    files.as_ptr(),
+                    0,
+                    0,
+                    &mut face
+                ),
+                S_OK
+            );
+            let get_files: FnGetFiles = vslot(face, 4);
+            let mut num_files = 1u32;
+            let mut out_ff: *mut c_void = ptr::null_mut();
+            assert_eq!(get_files(face, &mut num_files, &mut out_ff), S_OK);
+            assert_eq!(num_files, 1);
+
+            let get_ref_key: FnGetRefKey = vslot(out_ff, 3);
+            let get_loader: FnGetLoader = vslot(out_ff, 4);
+            let mut ref_key: *const c_void = ptr::null();
+            let mut ref_key_sz = 0u32;
+            assert_eq!(get_ref_key(out_ff, &mut ref_key, &mut ref_key_sz), S_OK);
+            let mut loader: *mut c_void = ptr::null_mut();
+            assert_eq!(get_loader(out_ff, &mut loader), S_OK);
+
+            let create_stream: FnCreateStream = vslot(loader, 3);
+            let mut stream: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_stream(loader, ref_key, ref_key_sz, &mut stream),
+                S_OK
+            );
+
+            let get_size: FnGetSize = vslot(stream, 5);
+            let read_frag: FnReadFrag = vslot(stream, 3);
+            let rel_frag: FnRelFrag = vslot(stream, 4);
+            let get_lwt: FnGetLwt = vslot(stream, 6);
+            let mut fsz = 0u64;
+            assert_eq!(get_size(stream, &mut fsz), S_OK);
+            assert_eq!(fsz as usize, font_bytes.len());
+            let mut lwt = 42u64;
+            assert_eq!(get_lwt(stream, &mut lwt), S_OK);
+            assert_eq!(lwt, 0);
+            let mut frag_ptr: *const c_void = ptr::null();
+            let mut frag_ctx: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                read_frag(stream, &mut frag_ptr, 0, fsz, &mut frag_ctx),
+                S_OK
+            );
+            let round_trip = std::slice::from_raw_parts(frag_ptr.cast::<u8>(), fsz as usize);
+            assert_eq!(round_trip, font_bytes.as_slice());
+            rel_frag(stream, frag_ctx);
+
+            assert_eq!(rel(stream), 0);
+            assert_eq!(rel(loader), 0);
+            assert_eq!(rel(out_ff), 0);
+            assert_eq!(rel(face), 0);
+            assert_eq!(rel(ff), 0);
+            assert_eq!(rel(factory), 0);
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
 }

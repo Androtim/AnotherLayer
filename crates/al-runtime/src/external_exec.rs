@@ -1462,6 +1462,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "fprintf"
                 | "fread"
                 | "free"
+                | "freopen"
                 | "freopen_s"
                 | "fsetpos"
                 | "fwrite"
@@ -1495,6 +1496,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "putwc"
                 | "rand"
                 | "realloc"
+                | "rename"
                 | "round"
                 | "roundf"
                 | "setlocale"
@@ -1522,6 +1524,8 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "tanh"
                 | "tanhf"
                 | "terminate"
+                | "tmpfile"
+                | "tmpnam"
                 | "towlower"
                 | "towupper"
                 | "trunc"
@@ -6662,11 +6666,15 @@ mod tests {
                     "__iob_func",
                     "_fpreset",
                     "fprintf",
+                    "freopen",
                     "vfprintf",
                     "fwrite",
                     "ldexp",
                     "log10",
+                    "rename",
                     "tanh",
+                    "tmpfile",
+                    "tmpnam",
                 ],
             ),
             (

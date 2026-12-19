@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "entry": 236,
+  "milestone": "M12/M13",
+  "mode": "cpu_only",
+  "component": "gdi_framebuffer (shared GDI32 software framebuffer + pure-std PNG capture + X11 XPutImage blit) + DirectWrite custom loaders & IDWriteFontFileStream + external_exec MSVCRT sync + RX 6800 tester credit",
+  "summary": "Added a shared pure-Rust, zero-external-crate GDI32 software framebuffer backing store (crates/al-hle/src/win64_os_ext/gdi_framebuffer.rs) wired across CreateDIBSection, BitBlt (including window DC destinations), SetDIBitsToDevice, StretchDIBits, FillRect (resolving solid brush COLORREFs via godot_batch4::lookup_brush_colorref), GetPixel, EndPaint, and ReleaseDC, with atomic pure-std PNG/PPM frame capture via AL_GDI_CAPTURE_PATH and runtime-loaded X11 XPutImage live presentation on Linux. Unmodified lite-xl.exe v2.1.8 (MIT) rendered 12 live 1536x864 non-zero non-uniform frames (3,982,544-byte PNG) showing the full editor UI, sidebar, toolbar icons, logo, and shortcuts. Implemented DirectWrite RegisterFontFileLoader, UnregisterFontFileLoader, RegisterFontCollectionLoader, UnregisterFontCollectionLoader, CreateCustomFontCollection, and IDWriteFontFileStream (plus LocalFontFileLoader::CreateStreamFromKey) in crates/al-hle/src/dwrite_com.rs, completely unblocking neovide.exe 0.17.7 (MIT) past caching_shaper.rs:103:22 default font loading (loading its 1.197 MB bundled font twice) into Win32 window creation, D3D12 device creation (default path), and live Mesa OpenGL 4.5 Compatibility Profile context initialization (--opengl path, 11,184 HLE calls, 1,051 opengl32 calls, 489 GetProcAddress calls, 0 errors, 0 W^X violations, 0 leaked COM objects). Synced is_linux_hle_supported_symbol in crates/al-runtime/src/external_exec.rs for msvcrt.dll!freopen, tmpfile, tmpnam, and rename, raising lite-xl.exe --inspect-only coverage to 442/442 (0 unresolved). Credited vl4d_7900x_12c_RX6800_64GB in CREDITS.md for AMD Radeon RX 6800 (16 GB, RDNA 2) + Ryzen 9 7900X verification (Vulkan 1.4.315, Wave64, 279.67 FPS live swapchain demo, 15th verified GPU).",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gdi_framebuffer.rs"
+  ],
+  "modules_modified": [
+    "CREDITS.md",
+    "crates/al-hle/src/dwrite_com.rs",
+    "crates/al-hle/src/win64_os_ext/crt_gdi_ext.rs",
+    "crates/al-hle/src/win64_os_ext/engine_ui_sys.rs",
+    "crates/al-hle/src/win64_os_ext/godot_batch4.rs",
+    "crates/al-hle/src/win64_os_ext/godot_msvcrt_gdi_final.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_wsi_linux.rs",
+    "crates/al-runtime/src/external_exec.rs",
+    "crates/al-runtime/src/linux64_exec.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "Zlib"
+    ],
+    "test_binaries_location": "/tmp/al_entry236 (WSL only, removed before commit)"
+  },
+  "tested_permissive_gui_apps": [
+    {
+      "name": "lite-xl.exe",
+      "repo": "https://github.com/lite-xl/lite-xl",
+      "spdx_license": "MIT",
+      "version": "v2.1.8",
+      "linux_inspect_coverage": "442/442 (unresolved=0)",
+      "entry236_status": "rendered 12 live 1536x864 non-zero non-uniform GDI32 software frames captured via AL_GDI_CAPTURE_PATH and visually verified",
+      "captured_frame": {
+        "resolution": "1536x864",
+        "bytes": 3982544,
+        "format": "PNG (24-bit RGB, pure-std uncompressed DEFLATE)",
+        "nonzero": true,
+        "non_uniform": true,
+        "visual_check": "crisp dark-theme editor UI with file tree sidebar (/tmp/al_win_c_615709_1), 6 bottom-left toolbar icons, centered Lite XL version 2.1.8 logo, and 4 shortcut hints"
+      }
+    },
+    {
+      "name": "neovide.exe",
+      "repo": "https://github.com/neovide/neovide",
+      "spdx_license": "MIT",
+      "version": "0.17.7",
+      "entry235_status": "stopped at src/renderer/fonts/caching_shaper.rs:103:22 ('Could not load default font'), hle_calls=4402, user32=11, opengl32=0, d3d12=0",
+      "entry236_default_d3d12_status": "passed DirectWrite custom font loading (RegisterFontFileLoader, RegisterFontCollectionLoader, CreateCustomFontCollection -> 1 font face, LocalFontFileLoader::CreateStreamFromKey len=1197016 x2), passed caching_shaper.rs:103:22, created Win32 window (user32=92, dwmapi=1, oleaut32=1), created D3D12 device (d3d12=2, dxgi=1), reached src/renderer/d3d.rs:215 (CreateSwapChainForComposition returned E_NOTIMPL 0x80004001)",
+      "entry236_default_metrics": {
+        "hle_calls": 5338,
+        "hle_errors": 0,
+        "d3d12_calls": 2,
+        "dxgi_calls": 1,
+        "dwrite_calls": 1,
+        "user32_calls": 92,
+        "dyn_load": 17,
+        "dyn_proc": 34,
+        "wx_violations": 0,
+        "live_com_leaked": 4,
+        "wall_ms": 311.85
+      },
+      "entry236_opengl_status": "with --opengl, passed DirectWrite custom font loading, created Win32 window (user32=108), initialized live Mesa 26.0.8 llvmpipe OpenGL 4.5 Compatibility Profile context (opengl32=1051, dyn_proc=489), then stopped inside Skia DirectContext::new_gl (src/renderer/opengl.rs:139:14: 'Could not create direct context') on remaining unmapped GL 4.x proc thunks",
+      "entry236_opengl_metrics": {
+        "hle_calls": 11184,
+        "hle_errors": 0,
+        "opengl32_calls": 1051,
+        "gdi32_calls": 5,
+        "dwrite_calls": 1,
+        "user32_calls": 108,
+        "dyn_load": 18,
+        "dyn_proc": 489,
+        "wx_violations": 0,
+        "live_com_leaked": 0,
+        "wall_ms": 371.82
+      }
+    }
+  ],
+  "external_exec_msvcrt_sync": [
+    "msvcrt.dll!freopen",
+    "msvcrt.dll!tmpfile",
+    "msvcrt.dll!tmpnam",
+    "msvcrt.dll!rename"
+  ],
+  "contributor_credit_added": {
+    "name": "vl4d_7900x_12c_RX6800_64GB",
+    "gpu": "AMD Radeon RX 6800 (16 GB, RDNA 2)",
+    "cpu": "AMD Ryzen 9 7900X",
+    "platform": "Windows",
+    "vulkan": "1.4.315",
+    "subgroup": "Wave64",
+    "demo_fps": 279.67,
+    "verified_gpu_rank": 15
+  },
+  "verification": {
+    "windows_fmt_check": "pass",
+    "windows_clippy_workspace_all_targets_deny_warnings": "pass",
+    "windows_test_al_hle_dwrite": "11 passed, 0 failed",
+    "windows_test_al_hle_gdi": "15 passed, 0 failed",
+    "windows_test_al_runtime_export_forwarder": "4 passed, 0 failed",
+    "wsl_fmt_check": "pass",
+    "wsl_clippy_workspace_all_targets_deny_warnings": "pass",
+    "wsl_test_al_hle_dwrite": "11 passed, 0 failed",
+    "wsl_test_al_hle_gdi": "15 passed, 0 failed",
+    "wsl_test_al_runtime_export_forwarder": "4 passed, 0 failed",
+    "wsl_test_al_runtime_external_exec_catalog": "1 passed, 0 failed",
+    "xtask_policy": "pass",
+    "xtask_devlog_check": "pass"
+  }
+}

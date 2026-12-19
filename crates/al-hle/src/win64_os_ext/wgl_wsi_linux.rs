@@ -1380,6 +1380,185 @@ pub mod imp {
             }
         }
     }
+
+    // =========================================================================
+    // GDI32 software framebuffer X11 presentation (`XPutImage` via `dlopen`)
+    // =========================================================================
+
+    type FnXDefaultGc = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
+    type FnXDefaultVisual = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
+    type FnXDefaultDepth = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type FnXCreateImage = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        c_uint,
+        c_int,
+        c_int,
+        *mut c_char,
+        c_uint,
+        c_uint,
+        c_int,
+        c_int,
+    ) -> *mut c_void;
+    type FnXPutImage = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_void,
+        *mut c_void,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+    ) -> c_int;
+    type FnXDestroyImage = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
+    }
+
+    const X_Z_PIXMAP: c_int = 2;
+
+    struct GdiX11Inner {
+        backend: X11Backend,
+        screen: c_int,
+        gc: usize,
+        visual: usize,
+        depth: c_int,
+        create_image: FnXCreateImage,
+        put_image: FnXPutImage,
+        destroy_image: FnXDestroyImage,
+        hwnd_to_win: BTreeMap<u64, (NativeWindowHandle, u32, u32)>,
+    }
+
+    struct GdiX11Presenter {
+        inner: Mutex<GdiX11Inner>,
+    }
+
+    // SAFETY: Serialized behind `inner`.
+    unsafe impl Send for GdiX11Presenter {}
+    unsafe impl Sync for GdiX11Presenter {}
+
+    impl GdiX11Presenter {
+        fn open() -> Option<Self> {
+            if !super::env_has_x11() {
+                return None;
+            }
+            let backend = X11Backend::open()?;
+            let lib = unsafe { dlopen(c"libX11.so.6".as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+            if lib.is_null() {
+                return None;
+            }
+            let default_screen: FnXDefaultScreen = unsafe { load_sym(lib, c"XDefaultScreen")? };
+            let default_gc: FnXDefaultGc = unsafe { load_sym(lib, c"XDefaultGC")? };
+            let default_visual: FnXDefaultVisual = unsafe { load_sym(lib, c"XDefaultVisual")? };
+            let default_depth: FnXDefaultDepth = unsafe { load_sym(lib, c"XDefaultDepth")? };
+            let create_image: FnXCreateImage = unsafe { load_sym(lib, c"XCreateImage")? };
+            let put_image: FnXPutImage = unsafe { load_sym(lib, c"XPutImage")? };
+            let destroy_image: FnXDestroyImage = unsafe { load_sym(lib, c"XDestroyImage")? };
+            let dpy = backend.native_display_ptr();
+            let screen = unsafe { default_screen(dpy) };
+            let gc = unsafe { default_gc(dpy, screen) } as usize;
+            let visual = unsafe { default_visual(dpy, screen) } as usize;
+            let depth = unsafe { default_depth(dpy, screen) };
+            if gc == 0 || visual == 0 || depth < 24 {
+                return None;
+            }
+            Some(Self {
+                inner: Mutex::new(GdiX11Inner {
+                    backend,
+                    screen,
+                    gc,
+                    visual,
+                    depth,
+                    create_image,
+                    put_image,
+                    destroy_image,
+                    hwnd_to_win: BTreeMap::new(),
+                }),
+            })
+        }
+
+        fn present(&self, hwnd: u64, width: u32, height: u32, xrgb: &[u32]) {
+            if hwnd == 0 || width == 0 || height == 0 {
+                return;
+            }
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = st.screen;
+            let handle = if let Some(&(h, cur_w, cur_h)) = st.hwnd_to_win.get(&hwnd) {
+                if cur_w != width || cur_h != height {
+                    st.backend.resize_window(h, width, height);
+                    st.hwnd_to_win.insert(hwnd, (h, width, height));
+                }
+                h
+            } else {
+                let Some(h) = st
+                    .backend
+                    .create_window(hwnd, "AnotherLayer GDI32", width, height)
+                else {
+                    return;
+                };
+                st.hwnd_to_win.insert(hwnd, (h, width, height));
+                h
+            };
+            let NativeWindowHandle::X11 { window } = handle else {
+                return;
+            };
+            let count = (width as usize).saturating_mul(height as usize);
+            let byte_len = count.saturating_mul(4);
+            if byte_len == 0 || xrgb.len() < count {
+                return;
+            }
+            // Allocate with libc `malloc` so `XDestroyImage` frees the buffer with matching allocator.
+            let raw = unsafe { malloc(byte_len) }.cast::<u8>();
+            if raw.is_null() {
+                return;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(xrgb.as_ptr().cast::<u8>(), raw, byte_len);
+                let dpy = st.backend.native_display_ptr();
+                let img = (st.create_image)(
+                    dpy,
+                    st.visual as *mut c_void,
+                    st.depth as c_uint,
+                    X_Z_PIXMAP,
+                    0,
+                    raw.cast::<c_char>(),
+                    width,
+                    height,
+                    32,
+                    (width as c_int) * 4,
+                );
+                if !img.is_null() {
+                    let _ = (st.put_image)(
+                        dpy,
+                        window,
+                        st.gc as *mut c_void,
+                        img,
+                        0,
+                        0,
+                        0,
+                        0,
+                        width,
+                        height,
+                    );
+                    let _ = (st.destroy_image)(img);
+                }
+            }
+        }
+    }
+
+    /// Presents a GDI32 `0x00RR_GGBB` software framebuffer to a live X11 window.
+    pub fn present_gdi_xrgb(hwnd: u64, width: u32, height: u32, xrgb: &[u32]) {
+        static PRESENTER: std::sync::OnceLock<Option<GdiX11Presenter>> = std::sync::OnceLock::new();
+        if let Some(p) = PRESENTER.get_or_init(GdiX11Presenter::open).as_ref() {
+            p.present(hwnd, width, height, xrgb);
+        }
+    }
 }
 
 #[cfg(test)]

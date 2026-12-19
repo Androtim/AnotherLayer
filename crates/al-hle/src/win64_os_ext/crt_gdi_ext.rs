@@ -155,6 +155,7 @@ struct GdiBitmapState {
     height: u32,
     bit_count: u16,
     stride: usize,
+    top_down: bool,
     pixels: Pin<Box<[u8]>>,
 }
 
@@ -1433,6 +1434,7 @@ fn alloc_tracked_bitmap(
     width: u32,
     height: u32,
     bit_count: u16,
+    top_down: bool,
     min_bytes: usize,
 ) -> Option<(usize, *mut u8)> {
     let stride = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
@@ -1456,6 +1458,7 @@ fn alloc_tracked_bitmap(
                 height,
                 bit_count,
                 stride: stride as usize,
+                top_down,
                 pixels: Pin::new(pixels),
             },
         );
@@ -1479,7 +1482,7 @@ crt_abi_fn!(pub hle_gdi32_create_compatible_bitmap(
     );
     let w = (cx as u32).max(1);
     let h = (cy as u32).max(1);
-    alloc_tracked_bitmap(ctx, w, h, 32, 0)
+    alloc_tracked_bitmap(ctx, w, h, 32, true, 0)
         .map_or(ptr::null_mut(), |(id, _)| id as *mut c_void)
 });
 
@@ -1535,6 +1538,7 @@ crt_abi_fn!(pub hle_gdi32_create_dib_section(
         width as u32,
         height.unsigned_abs(),
         eff_bpp,
+        height < 0,
         min_bytes,
     ) else {
         return ptr::null_mut();
@@ -1629,7 +1633,40 @@ crt_abi_fn!(pub hle_gdi32_bit_blt(
         let src = dcs.get(&(hdc_src as usize)).and_then(|d| d.selected_obj);
         (dst, src)
     };
-    let (Some(dst_id), Some(src_id)) = (dst_bmp_id, src_bmp_id) else {
+    let Some(src_id) = src_bmp_id else {
+        return 1;
+    };
+    let Some(dst_id) = dst_bmp_id else {
+        // Window DC destination (e.g. `GetDC`/`BeginPaint`): blit source bitmap
+        // directly into the shared software framebuffer and present/capture.
+        let blit_ok = {
+            let bitmaps = ctx
+                .crt_gdi
+                .gdi_bitmaps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(src_bmp) = bitmaps.get(&src_id) else {
+                return 1;
+            };
+            super::gdi_framebuffer::GdiFramebufferStore::global().blit_bitmap_to_hdc(
+                hdc_dest as usize,
+                x,
+                y,
+                cx,
+                cy,
+                src_bmp.width,
+                src_bmp.height,
+                src_bmp.bit_count,
+                src_bmp.stride,
+                src_bmp.top_down,
+                &src_bmp.pixels,
+                x1,
+                y1,
+            )
+        };
+        if blit_ok {
+            super::gdi_framebuffer::present_and_capture_hdc(hdc_dest as usize);
+        }
         return 1;
     };
     if dst_id == src_id {
