@@ -727,6 +727,13 @@ impl<'a> EcDec<'a> {
         self.storage
     }
 
+    /// Shrinks the readable storage end by `bytes` (used when trailing redundancy bytes
+    /// are carved off the end of a SILK/Hybrid frame per RFC 6716 Section 4.5.1).
+    #[inline]
+    pub fn shrink_end(&mut self, bytes: usize) {
+        self.storage = self.storage.saturating_sub(bytes);
+    }
+
     /// Whole-bit upper bound on bits consumed so far (RFC 6716 Section 4.1.6.1).
     #[inline]
     #[must_use]
@@ -933,6 +940,7 @@ pub struct OpusDecoder {
     silk: silk::SilkDecoder,
     prev_mode: Option<OpusMode>,
     prev_bandwidth: Option<OpusBandwidth>,
+    prev_celt_redundancy_end: bool,
 }
 
 impl OpusDecoder {
@@ -953,6 +961,7 @@ impl OpusDecoder {
             silk: silk::SilkDecoder::new(ch),
             prev_mode: None,
             prev_bandwidth: None,
+            prev_celt_redundancy_end: false,
         }
     }
 
@@ -972,6 +981,7 @@ impl OpusDecoder {
         self.silk.reset();
         self.prev_mode = None;
         self.prev_bandwidth = None;
+        self.prev_celt_redundancy_end = false;
     }
 
     /// Decodes a single Opus packet into interleaved 48 kHz `f32` PCM samples.
@@ -990,13 +1000,14 @@ impl OpusDecoder {
             }
             if let Some(prev) = self.prev_mode {
                 if prev != toc.mode {
-                    if toc.mode == OpusMode::CeltOnly {
+                    if toc.mode == OpusMode::CeltOnly && !self.prev_celt_redundancy_end {
                         self.celt.reset();
                     } else if prev == OpusMode::CeltOnly {
                         self.silk.reset();
                     }
                 }
             }
+            let mut this_celt_redundancy_end = false;
 
             let mut ec = EcDec::new(frame);
             let mut frame_pcm = vec![0.0f32; n * out_ch];
@@ -1014,60 +1025,129 @@ impl OpusDecoder {
                         &mut frame_pcm,
                     );
                 }
-                OpusMode::SilkOnly => {
+                OpusMode::SilkOnly | OpusMode::Hybrid => {
+                    let silk_bw = if toc.mode == OpusMode::Hybrid {
+                        OpusBandwidth::Wideband
+                    } else {
+                        toc.bandwidth
+                    };
                     let mut silk_pcm = vec![0.0f32; n * out_ch];
-                    self.silk.decode_frame(
-                        &mut ec,
-                        toc.bandwidth,
-                        n,
-                        enc_ch,
-                        out_ch,
-                        &mut silk_pcm,
-                    );
-                    frame_pcm.copy_from_slice(&silk_pcm);
-                }
-                OpusMode::Hybrid => {
-                    let mut silk_pcm = vec![0.0f32; n * out_ch];
-                    self.silk.decode_frame(
-                        &mut ec,
-                        OpusBandwidth::Wideband,
-                        n,
-                        enc_ch,
-                        out_ch,
-                        &mut silk_pcm,
-                    );
-                    // RFC 6716 §4.5.1: Optional redundancy flag/frame between SILK & CELT.
+                    self.silk
+                        .decode_frame(&mut ec, silk_bw, n, enc_ch, out_ch, &mut silk_pcm);
+                    // RFC 6716 Section 4.5.1: Optional 5 ms CELT redundancy frame after SILK.
+                    // `celt_to_silk == true` (bit=1): CELT -> SILK/Hybrid transition (redundancy at start).
+                    // `celt_to_silk == false` (bit=0): SILK/Hybrid -> CELT transition (redundancy at end).
                     let mut redundant_bytes = 0usize;
                     let mut celt_redundancy = false;
-                    let mut redundancy_pos = 0usize;
+                    let mut celt_to_silk = false;
                     let told = ec.tell();
                     if told + 17 <= (frame.len() as i32) * 8 {
                         let red = ec.dec_bit_logp(12) != 0;
                         if red {
                             celt_redundancy = true;
-                            redundancy_pos = ec.dec_bit_logp(1) as usize;
-                            let rb = ec.dec_uint(256) + 2;
-                            redundant_bytes = rb as usize;
+                            celt_to_silk = ec.dec_bit_logp(1) != 0;
+                            let rb = (ec.dec_uint(256) + 2) as usize;
+                            let avail = frame.len().saturating_sub(((ec.tell() + 7) / 8) as usize);
+                            if rb <= avail {
+                                redundant_bytes = rb;
+                                ec.shrink_end(redundant_bytes);
+                            } else {
+                                celt_redundancy = false;
+                            }
                         }
                     }
-                    let _ = (celt_redundancy, redundancy_pos, redundant_bytes);
-                    let end_band = toc.bandwidth.celt_end_band();
-                    let mut celt_pcm = vec![0.0f32; n * out_ch];
-                    self.celt.decode_frame(
-                        &mut ec,
-                        n,
-                        17,
-                        end_band,
-                        enc_ch,
-                        out_ch,
-                        true,
-                        &mut celt_pcm,
-                    );
-                    for i in 0..frame_pcm.len() {
-                        frame_pcm[i] = silk_pcm[i] + celt_pcm[i];
+
+                    // If redundancy is at the start (CELT -> SILK/Hybrid), decode before CELT reset.
+                    let mut red_pcm = Vec::new();
+                    if celt_redundancy && celt_to_silk && redundant_bytes > 0 {
+                        let red_slice = &frame[frame.len() - redundant_bytes..];
+                        let mut red_ec = EcDec::new(red_slice);
+                        red_pcm.resize(240 * out_ch, 0.0);
+                        self.celt.decode_frame(
+                            &mut red_ec,
+                            240,
+                            0,
+                            toc.bandwidth.celt_end_band(),
+                            enc_ch,
+                            out_ch,
+                            false,
+                            &mut red_pcm,
+                        );
+                    }
+
+                    if toc.mode == OpusMode::Hybrid {
+                        let end_band = toc.bandwidth.celt_end_band();
+                        let mut celt_pcm = vec![0.0f32; n * out_ch];
+                        self.celt.decode_frame(
+                            &mut ec,
+                            n,
+                            17,
+                            end_band,
+                            enc_ch,
+                            out_ch,
+                            true,
+                            &mut celt_pcm,
+                        );
+                        for i in 0..frame_pcm.len() {
+                            frame_pcm[i] = silk_pcm[i] + celt_pcm[i];
+                        }
+                    } else {
+                        frame_pcm.copy_from_slice(&silk_pcm);
+                    }
+
+                    if celt_redundancy && redundant_bytes > 0 {
+                        if celt_to_silk {
+                            // Crossfade 5 ms CELT redundancy at start of frame (samples 0..120)
+                            let fade = 120usize.min(n);
+                            for i in 0..fade {
+                                let w = tables::WINDOW120[i] * tables::WINDOW120[i];
+                                for ch in 0..out_ch {
+                                    let idx = i * out_ch + ch;
+                                    frame_pcm[idx] = (1.0 - w) * red_pcm[idx] + w * frame_pcm[idx];
+                                }
+                            }
+                        } else {
+                            // Transition SILK/Hybrid -> CELT: reset CELT for fullband 5 ms redundancy
+                            // frame so the next CeltOnly frame inherits exact energy/overlap/deemph state.
+                            self.celt.reset();
+                            let red_slice = &frame[frame.len() - redundant_bytes..];
+                            let mut red_ec = EcDec::new(red_slice);
+                            let mut red_end = vec![0.0f32; 240 * out_ch];
+                            self.celt.decode_frame(
+                                &mut red_ec,
+                                240,
+                                0,
+                                toc.bandwidth.celt_end_band(),
+                                enc_ch,
+                                out_ch,
+                                false,
+                                &mut red_end,
+                            );
+                            // Crossfade last 240 samples: first 120 fade SILK/Hybrid -> CELT, last 120 pure CELT.
+                            if n >= 240 {
+                                let base = n - 240;
+                                for i in 0..120 {
+                                    let w = tables::WINDOW120[i] * tables::WINDOW120[i];
+                                    for ch in 0..out_ch {
+                                        let dst = (base + i) * out_ch + ch;
+                                        let src = i * out_ch + ch;
+                                        frame_pcm[dst] =
+                                            (1.0 - w) * frame_pcm[dst] + w * red_end[src];
+                                    }
+                                }
+                                for i in 120..240 {
+                                    for ch in 0..out_ch {
+                                        frame_pcm[(base + i) * out_ch + ch] =
+                                            red_end[i * out_ch + ch];
+                                    }
+                                }
+                            }
+                            this_celt_redundancy_end = true;
+                        }
                     }
                 }
             }
+            self.prev_celt_redundancy_end = this_celt_redundancy_end;
 
             if self.gain_linear != 1.0 {
                 for s in &mut frame_pcm {
@@ -1627,6 +1707,20 @@ pub(crate) mod tests {
         let (toc3v, f3v) = parse_packet_frames(&[0xfb, 0x82, 2, 1, 2, 3, 4, 5]).unwrap();
         assert_eq!(toc3v.code, 3);
         assert_eq!(f3v, vec![&[1, 2][..], &[3, 4, 5][..]]);
+    }
+
+    #[test]
+    fn ec_dec_shrink_end_slices_trailing_redundancy_bytes() {
+        let buf = [0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let mut ec = EcDec::new(&buf);
+        assert_eq!(ec.storage(), 8);
+        let _ = ec.dec_bit_logp(1);
+        let tell_before = ec.tell();
+        ec.shrink_end(3);
+        assert_eq!(ec.storage(), 5);
+        assert_eq!(ec.tell(), tell_before);
+        // Raw bits after shrinking must read from the new tail byte (buf[4] = 0x9A, low nibble = 0xA).
+        assert_eq!(ec.dec_bits(4), 0xA);
     }
 
     fn decode_ogg_all(bytes: &[u8], fmt: OpusOutputFormat) -> (Vec<u8>, usize) {

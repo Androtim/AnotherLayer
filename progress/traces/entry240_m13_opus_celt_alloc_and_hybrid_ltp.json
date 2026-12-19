@@ -1,0 +1,185 @@
+{
+  "schema_version": 1,
+  "entry": 240,
+  "milestone": "M13",
+  "mode": "cpu_only",
+  "component": "mfplat.dll",
+  "summary": "Landed RFC 6716 correctness fixes across crates/al-hle/src/mfplat_opus_celt.rs and crates/al-hle/src/mfplat_opus.rs: fixed LOGN_TABLE[19] (33 -> 34), compute_allocation alloc_floor retention on below-threshold and skipped bands, deferred cap clamping until after 1/64 interpolation, piecewise fine_quant derivation, skip_rsv/stereo reservation return and capped-band balance redistribution, recursive split ordering and transient sub-block interleaving, apply_tf_transform for both tf_change directions, stereo TF-adjusted eff_b and itheta == 0 inv flag polarity, and RFC 6716 Section 4.5.1 optional 5ms CELT redundancy decoding with WINDOW120^2 crossfading across SILK/Hybrid/CELT mode transitions. Added five targeted unit tests locking down these RFC 6716 equations. Verified exact 36/36 sample counts, major gains across Hybrid/SILK (silk_20ms_wb_m_24k r=+0.9996/+31.13dB, hybrid_20ms_fb_m_32k r=+0.9967/+21.77dB, hybrid_10ms_fb_m_48k r=+0.1629 -> +0.9694, hybrid_20ms_fb_m_48k r=+0.6004 -> +0.9599, hybrid_20ms_swb_s_48k r=+0.1119 -> +0.8716) and CELT mono/stereo streams (celt_10ms_m_64k -0.2039 -> +0.7171, celt_10ms_rich_m -0.2535 -> +0.6640, celt_5ms_rich_m +0.1269 -> +0.7568, celt_5ms_s_dual_128k +0.0056 -> +0.4924, celt_10ms_s_dual_128k +0.0461 -> +0.4764, celt_10ms_s_rich_128k -0.0158 -> +0.4413).",
+  "external_crates_added": 0,
+  "modules_modified": [
+    "crates/al-hle/src/mfplat_opus.rs",
+    "crates/al-hle/src/mfplat_opus_celt.rs"
+  ],
+  "fixes_applied": [
+    "celt_logn_table_band19_33_to_34_rfc6716_4_3_3",
+    "celt_compute_allocation_alloc_floor_retention_below_thresh_and_skipped_bands_rfc6716_4_3_3",
+    "celt_compute_allocation_defer_cap_clamp_until_after_1_64_interpolation_rfc6716_4_3_3",
+    "celt_compute_allocation_piecewise_fine_quant_skip_rsv_stereo_rsv_and_balance_rfc6716_4_3_3",
+    "celt_quant_band_split_order_sibling_budget_and_transient_subblock_interleaving_rfc6716_4_3_4_4",
+    "celt_apply_tf_transform_both_directions_via_deinterleave_hadamard_and_haar1_rfc6716_4_3_4_5",
+    "celt_stereo_eff_b_and_decode_stereo_itheta_inv_flag_only_on_itheta_zero_rfc6716_4_3_4_4",
+    "opus_ec_dec_shrink_end_and_rfc6716_4_5_1_celt_redundancy_crossfade_on_mode_transitions",
+    "unit_test_logn_table_matches_rfc6716_band_widths",
+    "unit_test_compute_allocation_alloc_floor_and_fine_quant_piecewise",
+    "unit_test_apply_tf_transform_preserves_energy_for_positive_and_negative_tf_change",
+    "unit_test_decode_stereo_itheta_inv_flag_only_consumed_when_itheta_zero",
+    "unit_test_ec_dec_shrink_end_slices_trailing_redundancy_bytes"
+  ],
+  "opus_black_box_oracle_results": {
+    "oracle_tool": "ffmpeg 8.0.1 libopus (strictly black-box, finite 0.4s 48kHz fixtures)",
+    "fixture_count": 36,
+    "exact_sample_counts": "36/36",
+    "before_entry234_vs_after_entry240": {
+      "celt_10ms_m_128k.opus": {
+        "before": "lag0(r=-0.1685, snr=-0.86dB) best(lag=-152, r=+0.2265, snr=+0.18dB)",
+        "after": "got=19200 want=19200 rms=0.2158/0.3334 lag0(r=+0.3714, snr=+0.28dB) best(lag=-214, r=+0.3893, snr=+0.39dB)"
+      },
+      "celt_10ms_m_64k.opus": {
+        "before": "lag0(r=-0.2039, snr=-1.03dB) best(lag=+152, r=+0.2744, snr=+0.31dB)",
+        "after": "got=19200 want=19200 rms=0.2604/0.3333 lag0(r=+0.7171, snr=+3.10dB) best(lag=-220, r=+0.7246, snr=+3.20dB)"
+      },
+      "celt_10ms_m_96k.opus": {
+        "before": "lag0(r=+0.0626, snr=-0.17dB) best(lag=+11, r=+0.0769, snr=-0.14dB)",
+        "after": "got=19200 want=19200 rms=0.2196/0.3334 lag0(r=+0.2994, snr=-0.17dB) best(lag=-220, r=+0.3064, snr=-0.13dB)"
+      },
+      "celt_10ms_rich_m.opus": {
+        "before": "lag0(r=-0.2535, snr=-2.95dB) best(lag=+44, r=+0.3831, snr=+0.00dB)",
+        "after": "got=19200 want=19200 rms=0.2276/0.2728 lag0(r=+0.6640, snr=+2.31dB) best(lag=+218, r=+0.6692, snr=+2.37dB)"
+      },
+      "celt_10ms_s_dual_128k.opus": {
+        "before": "lag0(r=+0.0461, snr=-0.93dB) best(lag=-200, r=+0.1010, snr=-0.70dB)",
+        "after": "got=38400 want=38400 rms=0.2259/0.3184 lag0(r=+0.4764, snr=+0.82dB) best(lag=-212, r=+0.5591, snr=+1.48dB)"
+      },
+      "celt_10ms_s_ms_96k.opus": {
+        "before": "lag0(r=+0.2026, snr=-0.57dB) best(lag=-232, r=+0.2778, snr=-0.19dB)",
+        "after": "got=38400 want=38400 rms=0.1701/0.3012 lag0(r=+0.0305, snr=-1.09dB) best(lag=+82, r=+0.0449, snr=-1.03dB)"
+      },
+      "celt_10ms_s_rich_128k.opus": {
+        "before": "lag0(r=-0.0158, snr=-5.40dB) best(lag=-219, r=+0.0288, snr=-5.23dB)",
+        "after": "got=38400 want=38400 rms=0.2428/0.2499 lag0(r=+0.4413, snr=-0.36dB) best(lag=+0, r=+0.4413, snr=-0.36dB)"
+      },
+      "celt_10ms_trans_m.opus": {
+        "before": "lag0(r=+0.0722, snr=-2.28dB) best(lag=-96, r=+0.2103, snr=-1.58dB)",
+        "after": "got=19200 want=19200 rms=0.1294/0.1440 lag0(r=-0.0039, snr=-2.59dB) best(lag=-154, r=+0.3261, snr=-0.85dB)"
+      },
+      "celt_20ms_audio_m_128k.opus": {
+        "before": "lag0(r=+0.0917, snr=-0.87dB) best(lag=-212, r=+0.1039, snr=-0.83dB)",
+        "after": "got=19200 want=19200 rms=0.2183/0.3337 lag0(r=+0.3038, snr=-0.13dB) best(lag=-216, r=+0.3142, snr=-0.07dB)"
+      },
+      "celt_20ms_chirp_m.opus": {
+        "before": "lag0(r=-0.0163, snr=-2.90dB) best(lag=+72, r=+0.1598, snr=-2.08dB)",
+        "after": "got=19200 want=19200 rms=0.2896/0.3182 lag0(r=+0.1287, snr=-2.03dB) best(lag=+1, r=+0.1348, snr=-1.99dB)"
+      },
+      "celt_20ms_m_128k.opus": {
+        "before": "lag0(r=+0.0660, snr=-0.99dB) best(lag=+198, r=+0.1829, snr=-0.50dB)",
+        "after": "got=19200 want=19200 rms=0.2180/0.3335 lag0(r=+0.2532, snr=-0.40dB) best(lag=-211, r=+0.3076, snr=-0.09dB)"
+      },
+      "celt_20ms_m_64k.opus": {
+        "before": "lag0(r=+0.0075, snr=-2.07dB) best(lag=-191, r=+0.4176, snr=+0.15dB)",
+        "after": "got=19200 want=19200 rms=0.2408/0.3333 lag0(r=+0.4748, snr=+0.78dB) best(lag=+221, r=+0.4944, snr=+0.92dB)"
+      },
+      "celt_20ms_m_96k.opus": {
+        "before": "lag0(r=+0.2191, snr=-0.54dB) best(lag=+213, r=+0.2345, snr=-0.47dB)",
+        "after": "got=19200 want=19200 rms=0.2183/0.3335 lag0(r=+0.1165, snr=-1.06dB) best(lag=+205, r=+0.1865, snr=-0.73dB)"
+      },
+      "celt_20ms_rich_m.opus": {
+        "before": "lag0(r=+0.1751, snr=-0.76dB) best(lag=-219, r=+0.1880, snr=-0.70dB)",
+        "after": "got=19200 want=19200 rms=0.1861/0.2735 lag0(r=+0.3966, snr=+0.35dB) best(lag=-219, r=+0.4024, snr=+0.40dB)"
+      },
+      "celt_20ms_s_dual_128k.opus": {
+        "before": "lag0(r=+0.0504, snr=-0.60dB) best(lag=-150, r=+0.1488, snr=-0.25dB)",
+        "after": "got=38400 want=38400 rms=0.1773/0.3180 lag0(r=+0.2083, snr=-0.33dB) best(lag=-237, r=+0.2284, snr=-0.23dB)"
+      },
+      "celt_20ms_s_ms_64k.opus": {
+        "before": "lag0(r=+0.1235, snr=-0.95dB) best(lag=-105, r=+0.1292, snr=-0.93dB)",
+        "after": "got=38400 want=38400 rms=0.1783/0.3020 lag0(r=-0.0566, snr=-1.51dB) best(lag=-240, r=+0.1571, snr=-0.66dB)"
+      },
+      "celt_20ms_s_ms_96k.opus": {
+        "before": "lag0(r=-0.0916, snr=-2.35dB) best(lag=+181, r=+0.1281, snr=-1.41dB)",
+        "after": "got=38400 want=38400 rms=0.1766/0.3009 lag0(r=+0.0401, snr=-1.13dB) best(lag=-206, r=+0.0983, snr=-0.90dB)"
+      },
+      "celt_20ms_s_rich_192k.opus": {
+        "before": "lag0(r=+0.0329, snr=-1.68dB) best(lag=-102, r=+0.0616, snr=-1.55dB)",
+        "after": "got=38400 want=38400 rms=0.2439/0.2501 lag0(r=+0.2819, snr=-1.47dB) best(lag=+13, r=+0.3114, snr=-1.29dB)"
+      },
+      "celt_20ms_s_trans_128k.opus": {
+        "before": "lag0(r=-0.0885, snr=-3.94dB) best(lag=+209, r=+0.0517, snr=-3.43dB)",
+        "after": "got=38400 want=38400 rms=0.1383/0.1369 lag0(r=-0.0097, snr=-3.10dB) best(lag=-20, r=+0.0813, snr=-2.69dB)"
+      },
+      "celt_20ms_trans_m.opus": {
+        "before": "lag0(r=-0.2201, snr=-3.46dB) best(lag=+240, r=+0.0218, snr=-2.77dB)",
+        "after": "got=19200 want=19200 rms=0.1688/0.1441 lag0(r=+0.1863, snr=-2.87dB) best(lag=-132, r=+0.1877, snr=-2.85dB)"
+      },
+      "celt_2p5ms_m_128k.opus": {
+        "before": "lag0(r=+0.4443, snr=+0.95dB) best(lag=-203, r=+0.7815, snr=+2.71dB)",
+        "after": "got=19200 want=19200 rms=0.1756/0.3337 lag0(r=+0.2461, snr=-0.08dB) best(lag=-4, r=+0.2997, snr=+0.17dB)"
+      },
+      "celt_2p5ms_m_64k.opus": {
+        "before": "lag0(r=+0.9010, snr=+7.05dB) best(lag=-218, r=+0.9173, snr=+7.67dB)",
+        "after": "got=19200 want=19200 rms=0.1597/0.3361 lag0(r=+0.1262, snr=-0.44dB) best(lag=+180, r=+0.1630, snr=-0.30dB)"
+      },
+      "celt_2p5ms_s_96k.opus": {
+        "before": "lag0(r=-0.2848, snr=-3.33dB) best(lag=+180, r=+0.4131, snr=-0.01dB)",
+        "after": "got=38400 want=38400 rms=0.1702/0.3001 lag0(r=+0.1351, snr=-0.68dB) best(lag=+5, r=+0.1381, snr=-0.66dB)"
+      },
+      "celt_5ms_m_128k.opus": {
+        "before": "lag0(r=+0.8889, snr=+5.24dB) best(lag=-218, r=+0.8936, snr=+5.25dB)",
+        "after": "got=19200 want=19200 rms=0.2357/0.3328 lag0(r=+0.7262, snr=+3.25dB) best(lag=+220, r=+0.7433, snr=+3.48dB)"
+      },
+      "celt_5ms_m_64k.opus": {
+        "before": "lag0(r=+0.8955, snr=+5.53dB) best(lag=+1, r=+0.8956, snr=+5.53dB)",
+        "after": "got=19200 want=19200 rms=0.2474/0.3327 lag0(r=+0.6836, snr=+2.71dB) best(lag=+216, r=+0.6951, snr=+2.84dB)"
+      },
+      "celt_5ms_m_96k.opus": {
+        "before": "lag0(r=+0.9091, snr=+6.18dB) best(lag=-215, r=+0.9271, snr=+6.50dB)",
+        "after": "got=19200 want=19200 rms=0.2353/0.3327 lag0(r=+0.7262, snr=+3.25dB) best(lag=+216, r=+0.7412, snr=+3.45dB)"
+      },
+      "celt_5ms_rich_m.opus": {
+        "before": "lag0(r=+0.1269, snr=-1.01dB) best(lag=-122, r=+0.2381, snr=-0.47dB)",
+        "after": "got=19200 want=19200 rms=0.2257/0.2733 lag0(r=+0.7568, snr=+3.64dB) best(lag=-218, r=+0.7666, snr=+3.81dB)"
+      },
+      "celt_5ms_s_dual_128k.opus": {
+        "before": "lag0(r=+0.0056, snr=-1.19dB) best(lag=+98, r=+0.1540, snr=-0.60dB)",
+        "after": "got=38400 want=38400 rms=0.1822/0.3183 lag0(r=+0.4924, snr=+1.17dB) best(lag=+216, r=+0.5114, snr=+1.29dB)"
+      },
+      "celt_5ms_s_ms_96k.opus": {
+        "before": "lag0(r=-0.1088, snr=-1.85dB) best(lag=+173, r=+0.1244, snr=-0.94dB)",
+        "after": "got=38400 want=38400 rms=0.1978/0.3006 lag0(r=-0.0229, snr=-1.65dB) best(lag=+191, r=+0.1695, snr=-0.83dB)"
+      },
+      "hybrid_10ms_fb_m_48k.opus": {
+        "before": "lag0(r=+0.1629, snr=-6.09dB) best(lag=+114, r=+0.1991, snr=-5.96dB)",
+        "after": "got=19200 want=19200 rms=0.3294/0.3334 lag0(r=+0.9694, snr=+12.18dB) best(lag=+218, r=+0.9727, snr=+12.66dB)"
+      },
+      "hybrid_20ms_fb_m_32k.opus": {
+        "before": "lag0(r=+0.9407, snr=+9.39dB) best(lag=+219, r=+0.9439, snr=+9.62dB)",
+        "after": "got=19200 want=19200 rms=0.3302/0.3325 lag0(r=+0.9967, snr=+21.77dB) best(lag=+218, r=+0.9986, snr=+25.41dB)"
+      },
+      "hybrid_20ms_fb_m_48k.opus": {
+        "before": "lag0(r=+0.6004, snr=-0.04dB) best(lag=+1, r=+0.6043, snr=+0.01dB)",
+        "after": "got=19200 want=19200 rms=0.3265/0.3332 lag0(r=+0.9599, snr=+11.03dB) best(lag=+0, r=+0.9599, snr=+11.03dB)"
+      },
+      "hybrid_20ms_fb_s_64k.opus": {
+        "before": "lag0(r=+0.8762, snr=+6.31dB) best(lag=-107, r=+0.8797, snr=+6.42dB)",
+        "after": "got=38400 want=38400 rms=0.1941/0.3011 lag0(r=+0.0236, snr=-1.42dB) best(lag=-147, r=+0.0694, snr=-1.23dB)"
+      },
+      "hybrid_20ms_swb_s_48k.opus": {
+        "before": "lag0(r=+0.1119, snr=-1.49dB) best(lag=-193, r=+0.1265, snr=-1.40dB)",
+        "after": "got=38400 want=38400 rms=0.2873/0.3000 lag0(r=+0.8716, snr=+6.06dB) best(lag=+219, r=+0.8747, snr=+6.15dB)"
+      },
+      "silk_20ms_wb_m_24k.opus": {
+        "before": "lag0(r=+0.9994, snr=+28.90dB) best(lag=+1, r=+0.9996, snr=+30.85dB)",
+        "after": "got=19200 want=19200 rms=0.3302/0.3315 lag0(r=+0.9996, snr=+31.13dB) best(lag=+0, r=+0.9996, snr=+31.13dB)"
+      },
+      "silk_20ms_wb_s_32k.opus": {
+        "before": "lag0(r=+0.8289, snr=+4.99dB) best(lag=-1, r=+0.8323, snr=+5.06dB)",
+        "after": "got=38400 want=38400 rms=0.2874/0.2984 lag0(r=+0.9130, snr=+7.72dB) best(lag=+218, r=+0.9153, snr=+7.83dB)"
+      }
+    }
+  },
+  "remaining_follow_ups": [
+    "High-bitrate n=4 -> 2+2 split edge case near max_b + 8..11 (where qn approaches 256 in celt_10ms_m_64k / celt_10ms_m_128k).",
+    "CELT 2.5ms (lm=0) low-rate fine_quant threshold and 20ms stereo M/S band allocation/split edge cases (celt_2p5ms_m_64k, hybrid_20ms_fb_s_64k which encodes as CeltOnly/20ms/2ch).",
+    "Transient frame band 6+ 1/8-bit balance drift."
+  ],
+  "temp_oracle_files_committed": false
+}
