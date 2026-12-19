@@ -645,13 +645,13 @@ fn entry272_dot4_packed_dot2_half_and_pack_unpack_operand_trace() {
     assert_eq!(insts.iter().filter(|(op, _)| *op == OP_I_ADD).count(), 8);
     assert_eq!(insts.iter().filter(|(op, _)| *op == OP_F_MUL).count(), 2);
     assert_eq!(insts.iter().filter(|(op, _)| *op == OP_F_ADD).count(), 2);
-    // Pack4x8 UClamp / SClamp GLSL ext ops present.
+    // Pack4x8 UClamp / SClamp both lower via GLSL.std.450 SClamp (signed input range checks).
     let ext_ops: Vec<u32> = insts
         .iter()
         .filter_map(|(op, ops)| (*op == OP_EXT_INST).then(|| ops.get(3).copied()).flatten())
         .collect();
-    assert_eq!(ext_ops.iter().filter(|&&e| e == GLSL_U_CLAMP).count(), 4);
-    assert_eq!(ext_ops.iter().filter(|&&e| e == GLSL_S_CLAMP).count(), 4);
+    assert_eq!(ext_ops.iter().filter(|&&e| e == 44).count(), 0);
+    assert_eq!(ext_ops.iter().filter(|&&e| e == GLSL_S_CLAMP).count(), 8);
     assert!(
         insts
             .iter()

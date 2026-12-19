@@ -1,0 +1,124 @@
+{
+  "entry": 275,
+  "title": "End-to-End Live Mesa Lavapipe Vulkan 1.4 Shader Execution Verification for SM5 HLSL and DXIL SM 6.4/6.5/6.6",
+  "branch": "entry275-lavapipe-e2e-shader-execution",
+  "scope": [
+    "crates/al-rhi/tests/sm5_dxil_lavapipe_e2e.rs",
+    "crates/al-shader/src/dxil.rs",
+    "crates/al-shader/src/dxil_mesh_sm66_tests.rs",
+    "progress/traces/entry275_lavapipe_e2e_shader_execution.json"
+  ],
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "device": "llvmpipe (LLVM 21.1.8, 256 bits)",
+  "bugs_caught_and_fixed": [
+    {
+      "component": "crates/al-shader/src/dxil.rs (DXOP_PACK_4X8 PackMode::UClamp)",
+      "symptom": "Live Lavapipe execution of Pack4x8(UClamp, [-200, 300, -5, 130]) returned 0x82ffffff instead of 0x8200ff00.",
+      "root_cause": "PackMode::UClamp (HLSL SM 6.6 pack_clamp_u8(int4)) takes signed 32-bit integer inputs and clamps them to [0, 255]. The lowering emitted GLSL.std.450 UClamp on u32, which treated negative inputs (-200, -5) as large unsigned numbers and clamped them to 255 instead of 0.",
+      "fix": "Changed PackMode::UClamp lowering to resolve operands as i32, clamp with GLSL.std.450 SClamp to [0, 255], and bitcast to u32. Removed unused GLSL_U_CLAMP constant and updated entry272_dot4_packed_dot2_half_and_pack_unpack_operand_trace."
+    }
+  ],
+  "live_lavapipe_cases": [
+    {
+      "test": "e2e_sm5_hlsl_texture_load_offset_getdimensions_gather",
+      "entries_verified": [269, "PR #80"],
+      "status": "PASS",
+      "readback": {
+        "Load_1_2_mip0": [31.0, 142.0, 1063.0, 1.0],
+        "Load_1_1_mip0_offset_1_neg1": [12.0, 104.0, 1006.0, 1.0],
+        "Load_1_0_mip1": [501.0, 602.0, 703.0, 2.0],
+        "GetDimensions_mip0_and_w1": [4.0, 4.0, 2.0, 2.0],
+        "GetDimensions_mip1": [2.0, 2.0, 0.0, 1.0],
+        "Gather_red": [31.0, 32.0, 22.0, 21.0],
+        "GatherGreen": [142.0, 144.0, 124.0, 122.0],
+        "GatherGreen_offset_1_1": [142.0, 144.0, 124.0, 122.0]
+      }
+    },
+    {
+      "test": "e2e_sm5_hlsl_raw_byteaddress_load4_store_and_interlocked_atomics",
+      "entries_verified": [269],
+      "status": "PASS",
+      "threads": 64,
+      "readback": {
+        "raw_src_to_dst_words": [
+          "0xdeadbeef",
+          "0x12345678",
+          "0xcafebabe",
+          "0x0f1e2d3c",
+          "0xaaaa5555",
+          "0x00000042",
+          "0xffff0001",
+          "0x80000007"
+        ],
+        "InterlockedAdd_sum_1_to_64": 2080,
+        "InterlockedAdd_unique_orig_values": 64,
+        "InterlockedCompareExchange_winner": 100,
+        "InterlockedCompareExchange_zero_count": 1,
+        "InterlockedMin": 937,
+        "InterlockedMax": 189
+      }
+    },
+    {
+      "test": "e2e_dxil_sm64_dot4add_packed_and_pack_unpack_4x8",
+      "entries_verified": [272],
+      "status": "PASS",
+      "inputs": {
+        "acc": 1000,
+        "a_bytes": [128, 255, 127, 192],
+        "b_bytes": [254, 129, 240, 5],
+        "pack_inputs": [-200, 300, -5, 130]
+      },
+      "readback": {
+        "Dot4AddI8Packed": -969,
+        "Dot4AddU8Packed": 97847,
+        "Pack4x8_Trunc": "0x82fb2c38",
+        "Pack4x8_UClamp": "0x8200ff00",
+        "Pack4x8_SClamp": "0x7ffb7f80",
+        "Unpack4x8_U8": [128, 255, 127, 192],
+        "Unpack4x8_S8": [-128, -1, 127, -64]
+      }
+    },
+    {
+      "test": "e2e_dxil_sm65_wave_match_and_multi_prefix",
+      "entries_verified": [272],
+      "status": "PASS",
+      "subgroup_size": 8,
+      "grouping": "key = lane_idx & 1 (4 lanes per group on Wave8)",
+      "predicate": "(lane_idx & 4) == 0",
+      "readback": {
+        "lane6": { "mask": "0x55", "sum": 9, "product": 8, "bit_count": 2 },
+        "lane7": { "mask": "0xaa", "sum": 12, "product": 27, "bit_count": 2 }
+      }
+    },
+    {
+      "test": "e2e_dxil_sm65_amplification_mesh_fragment_live_draw",
+      "entries_verified": [272, 274],
+      "status": "PASS",
+      "pipeline": "DXIL as_6_5 -> ms_6_5 -> ps_6_5 via VK_EXT_mesh_shader",
+      "readback": {
+        "framebuffer_size": "4x4 RGBA8_UNORM",
+        "all_pixels_rgba": [51, 204, 102, 255]
+      }
+    }
+  ],
+  "verification": {
+    "wsl_clippy_al_shader_al_rhi": "passed (0 warnings, -D warnings)",
+    "wsl_al_shader_tests": { "unit": 210, "integration": 7, "doc": 0, "failed": 0 },
+    "wsl_sm5_dxil_lavapipe_e2e": { "passed": 5, "failed": 0 },
+    "wsl_al_rhi_full_lavapipe": {
+      "lib_unit_tests": 282,
+      "al_gpu_probe_bin_tests": 18,
+      "d3d12_vk_bindless_sync_stress": 3,
+      "frame_arena_zero_alloc": 1,
+      "rhi_cpu_fuzz_hardening": 4,
+      "rhi_fuzz_hardening": 3,
+      "sm5_dxil_lavapipe_e2e": 5,
+      "sm66_dxil_bindless_wave_gpu": 3,
+      "doc_tests": 0,
+      "total_passed": 319,
+      "failed": 0,
+      "ignored": 0
+    }
+  }
+}

@@ -532,7 +532,6 @@ const GLSL_U_MAX: u32 = 41;
 const GLSL_S_MAX: u32 = 42;
 #[allow(dead_code)]
 const GLSL_F_CLAMP: u32 = 43;
-const GLSL_U_CLAMP: u32 = 44;
 const GLSL_S_CLAMP: u32 = 45;
 const GLSL_PACK_HALF_2X16: u32 = 58;
 const GLSL_UNPACK_HALF_2X16: u32 = 62;
@@ -12477,11 +12476,14 @@ impl<'a> DxilSpirvCtx<'a> {
                         let raw_arg = args.get(2 + k as usize).copied().unwrap_or(0);
                         let byte_u = match pack_mode {
                             1 => {
-                                // PackMode::UClamp [0, 255]
-                                let (vu, _) =
-                                    self.resolve_val_scalar(raw_arg, func_values, Some(self.t_u32));
-                                let c0 = self.const_u32(0);
-                                self.glsl_ext(self.t_u32, GLSL_U_CLAMP, &[vu, c0, c_ff])
+                                // PackMode::UClamp [0, 255] (HLSL pack_clamp_u8 takes signed int4)
+                                let (vs, _) =
+                                    self.resolve_val_scalar(raw_arg, func_values, Some(self.t_i32));
+                                let lo = self.const_i32_global(0);
+                                let hi = self.const_i32_global(255);
+                                let clamped =
+                                    self.glsl_ext(self.t_i32, GLSL_S_CLAMP, &[vs, lo, hi]);
+                                self.bitcast_to(self.t_u32, clamped, self.t_i32)
                             }
                             2 => {
                                 // PackMode::SClamp [-128, 127]
