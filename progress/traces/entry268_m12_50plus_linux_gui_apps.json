@@ -1,0 +1,296 @@
+{
+  "schema_version": 1,
+  "entry": 268,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry268-m12-50plus-linux-gui-apps",
+  "title": "M12: 52 Live Unmodified Win64 Desktop GUI Apps on Linux (44 -> 52)",
+  "summary": "Added crates/al-hle/src/win64_os_ext/gui_apps_batch6.rs providing 38 sandboxed pure-Rust Win64 exports across cfgmgr32.dll, kernel32.dll/kernelbase.dll/api-ms-win-core-path-l1-1-0.dll, winspool.drv.dll, user32.dll, gdi32.dll, shell32.dll, icuuc.dll, ole32.dll, and winusb.dll. Reached the 50+ landmark by growing live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux (no Wine, no Proton) from 44 to 52 (+8 apps across physics/FEA/CFD CAD, PCB CAD, PDF editor, vector/UI design editor, word processor, presentation editor, pixel-art studio, and live USB oscilloscope viewer with FFT and protocol decoding).",
+  "external_crates_added": 0,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch6.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Unlicense"
+    ],
+    "verified_direct_license_headers": [
+      "matjanss/OWNOScope@v0.6.8/LICENSE (MIT)",
+      "tangency-labs/pcbcraft@v0.3.0/LICENSE-APACHE (Apache-2.0)",
+      "tangency-labs/fieldcraft@v0.11.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/figcraft@v0.21.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/pdfcraft@v0.23.2/LICENSE-APACHE (Apache-2.0)",
+      "storytold/wordcraft@v0.21.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/deckcraft@v0.20.0/LICENSE-APACHE (Apache-2.0)",
+      "Pivxel/Pivxel@v1.0.0/LICENSE (MIT)",
+      "chobitsX/githalo@v0.10.8/LICENSE (Apache-2.0)",
+      "helord/rhex@v1.0.0/LICENSE-APACHE (Apache-2.0)"
+    ],
+    "rejected_non_permissive_before_download": [
+      "lolitemaultes/Gridline (GPL/LGPL detected in raw LICENSE; never downloaded)",
+      "projectM-visualizer/frontend-sdl-cpp (GPL/LGPL detected in raw LICENSE.md; never downloaded)",
+      "fabox-os/Pro-Wave (GPL/LGPL/AGPL detected in raw LICENSE; never downloaded)",
+      "rawdawg-audio/rawdawg (AGPL-3.0 detected in raw LICENSE; never downloaded)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry268"
+  },
+  "exports_added_gui_apps_batch6": [
+    "cfgmgr32.dll!CM_MapCrToWin32Err",
+    "cfgmgr32.dll!CM_Register_Notification",
+    "cfgmgr32.dll!CM_Unregister_Notification",
+    "cfgmgr32.dll!CM_Get_Sibling",
+    "cfgmgr32.dll!CM_Get_Child",
+    "cfgmgr32.dll!CM_Open_DevNode_Key",
+    "kernel32.dll!PathCchStripPrefix",
+    "kernel32.dll!TrySubmitThreadpoolCallback",
+    "kernel32.dll!CreateThreadpoolIo",
+    "kernel32.dll!StartThreadpoolIo",
+    "kernel32.dll!CancelThreadpoolIo",
+    "kernel32.dll!CloseThreadpoolIo",
+    "kernel32.dll!EscapeCommFunction",
+    "kernel32.dll!SetCommBreak",
+    "kernel32.dll!ClearCommBreak",
+    "kernel32.dll!PurgeComm",
+    "kernel32.dll!ClearCommError",
+    "winspool.drv.dll!GetPrinterDriverW",
+    "winspool.drv.dll!GetPrinterW",
+    "user32.dll!FindWindowExW",
+    "user32.dll!ShowWindowAsync",
+    "user32.dll!RegisterSuspendResumeNotification",
+    "user32.dll!UnregisterSuspendResumeNotification",
+    "user32.dll!GetKeyboardLayoutNameW",
+    "gdi32.dll!AddFontResourceW",
+    "gdi32.dll!RemoveFontResourceW",
+    "gdi32.dll!GetEnhMetaFileBits",
+    "shell32.dll!SHGetDesktopFolder",
+    "icuuc.dll!u_strlen",
+    "ole32.dll!IIDFromString",
+    "winusb.dll!WinUsb_Initialize",
+    "winusb.dll!WinUsb_Free",
+    "winusb.dll!WinUsb_GetAssociatedInterface",
+    "winusb.dll!WinUsb_SetPipePolicy",
+    "winusb.dll!WinUsb_ResetPipe",
+    "winusb.dll!WinUsb_ControlTransfer",
+    "winusb.dll!WinUsb_ReadPipe",
+    "winusb.dll!WinUsb_WritePipe"
+  ],
+  "live_rendered_gui_apps_count": 52,
+  "live_rendered_gui_apps_prior_count": 44,
+  "new_live_rendered_gui_apps_entry268": [
+    {
+      "name": "ownoscope.exe",
+      "repo": "https://github.com/matjanss/OWNOScope",
+      "version": "v0.6.8",
+      "spdx_license": "MIT",
+      "category": "USB oscilloscope viewer with live waveforms, FFT, and protocol decoder",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "442/442 runtime (23 gaps closed by gui_apps_batch6.rs: threadpool I/O, comm, cfgmgr32, ole32!IIDFromString, and 8 sandboxed winusb.dll exports)",
+      "size_of_image_bytes": 33148928,
+      "pe_file_bytes": 33132544,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921583,
+        "total_pixels": 921600,
+        "unique_colors": 4170,
+        "visual_check": "Sharp dark-theme oscilloscope UI displaying live dual-channel demo waveforms (CH1 yellow square wave 1.000 kHz / 3.360 Vpp, CH2 cyan RC-decay trace 1.000 kHz / 2.520 Vpp), Delay measurement bar (CH1 -> CH2 236.0 us), Scrollback controls, Timebase (200 us), Trigger panel (Regular, CH1/CH2, Edge/Pulse/Slope, Rising, Auto/Normal), and Probe/Filter sidebar."
+      }
+    },
+    {
+      "name": "fieldcraft.exe",
+      "repo": "https://github.com/tangency-labs/fieldcraft",
+      "version": "v0.11.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Structures, heat, and fluids simulation CAD workbench (501 MiB PE64)",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "398/398 (native=75, hle=291, stub=32, unresolved=0; closed cfgmgr32.dll!CM_MapCrToWin32Err in gui_apps_batch6.rs)",
+      "size_of_image_bytes": 525877248,
+      "pe_file_bytes": 525852672,
+      "status": "ALIVE_AT_TIMEOUT(45s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 15446,
+        "visual_check": "Rich dark-slate simulation workbench showing colored FEA/CFD sample thumbnails (Bicycle Crank Arm, Drop Test, Rubber Seal, Heated Bracket, Hex-Meshed Bracket, Cylinder Wake Re 100, Cantilever, Bar Impact, Hex and Tet Parts, I-Beam Cantilever), left navigation bar, and Help Improve FieldCraft dialog."
+      }
+    },
+    {
+      "name": "pcbcraft.exe",
+      "repo": "https://github.com/tangency-labs/pcbcraft",
+      "version": "v0.3.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Electronics and PCB CAD application",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "430/430 (native=127, hle=279, stub=24, unresolved=0)",
+      "size_of_image_bytes": 122851328,
+      "pe_file_bytes": 122836992,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 411,
+        "visual_check": "Crisp dark-slate startup frame showing the centered isometric green 3D PCB board icon."
+      }
+    },
+    {
+      "name": "figcraft.exe",
+      "repo": "https://github.com/storytold/figcraft",
+      "version": "v0.21.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Vector and interface design editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "423/423 runtime (closed user32.dll!FindWindowExW, gdi32.dll!AddFontResourceW, and gdi32.dll!RemoveFontResourceW in gui_apps_batch6.rs)",
+      "size_of_image_bytes": 193806336,
+      "pe_file_bytes": 193795952,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 2132,
+        "visual_check": "Crisp light-theme UI design studio displaying sidebar navigation (Online, Templates, All projects, All folders, Favorites, Preferences), Join with a code field, Getting started steps 1-6, and rich template preview cards (Mobile app, Landing page, Dashboard, Design system starter)."
+      }
+    },
+    {
+      "name": "pdfcraft.exe",
+      "repo": "https://github.com/storytold/pdfcraft",
+      "version": "v0.23.2",
+      "spdx_license": "Apache-2.0",
+      "category": "PDF viewer and editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "436/436 runtime (closed api-ms-win-core-path-l1-1-0.dll!PathCchStripPrefix and winspool.drv.dll!GetPrinterDriverW in gui_apps_batch6.rs)",
+      "size_of_image_bytes": 248610816,
+      "pe_file_bytes": 248588144,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 2041,
+        "visual_check": "Clean light-theme PDF suite showing full left tool rail (Edit a PDF, Create a PDF, Combine files, Organize pages, Add comments, Scan & OCR, Protect, Redact, Compress, Prepare a form, Add a stamp, Use a certificate), Recommended tools cards, Open file tile, Recent section, and software rendering notice."
+      }
+    },
+    {
+      "name": "wordcraft.exe",
+      "repo": "https://github.com/storytold/wordcraft",
+      "version": "v0.21.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Desktop word processor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "419/419 runtime (closed user32.dll!FindWindowExW, api-ms-win-core-path-l1-1-0.dll!PathCchStripPrefix, gdi32.dll!GetEnhMetaFileBits, winspool.drv.dll!GetPrinterDriverW, and winspool.drv.dll!GetPrinterW in gui_apps_batch6.rs)",
+      "size_of_image_bytes": 275558400,
+      "pe_file_bytes": 275547504,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 741,
+        "visual_check": "Clean blue-accent word processor home view showing Save As, Print, Export, Close, Options, Discord community, About sidebar, More templates link, and Recent files panel."
+      }
+    },
+    {
+      "name": "deckcraft.exe",
+      "repo": "https://github.com/storytold/deckcraft",
+      "version": "v0.20.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Presentation and slide deck editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "366/366 (native=73, hle=270, stub=23, unresolved=0)",
+      "size_of_image_bytes": 133910528,
+      "pe_file_bytes": 133900656,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 1151,
+        "visual_check": "Crisp light-theme presentation editor showing theme labels (Blank Presentation, DeckCraft, Harbor, Ember, Meadow, Nocturne), Templates cards (Briefing, Lesson, Pitch), Recent list, Search for a file box, and About/Options footer."
+      }
+    },
+    {
+      "name": "pivxel.exe",
+      "repo": "https://github.com/Pivxel/Pivxel",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "category": "Pixel-art editor",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "297/297 (native=70, hle=215, stub=12, unresolved=0)",
+      "size_of_image_bytes": 12132352,
+      "pe_file_bytes": 12106240,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 875520,
+        "total_pixels": 921600,
+        "unique_colors": 11,
+        "visual_check": "Crisp retro dark-purple pixel-art studio showing P logo, PIVXEL pixel-art studio header, New Sprite / Open File actions, Recent files and Recent folders panels, Shortcuts legend, and MCP connection panel."
+      }
+    }
+  ],
+  "other_probed_candidates_entry268": [
+    {
+      "name": "GitHalo.exe",
+      "repo": "https://github.com/chobitsX/githalo",
+      "version": "v0.10.8",
+      "spdx_license": "Apache-2.0",
+      "category": "Multi-repo Git client (GPUI)",
+      "linux_import_coverage_before": "401/408 (unresolved=7)",
+      "linux_import_coverage_after": "407/408 runtime (closed kernel32.dll!TrySubmitThreadpoolCallback, user32.dll!ShowWindowAsync, user32.dll!RegisterSuspendResumeNotification, user32.dll!UnregisterSuspendResumeNotification, user32.dll!GetKeyboardLayoutNameW, icuuc.dll!u_strlen, shell32.dll!SHGetDesktopFolder in gui_apps_batch6.rs; only dcomp.dll!DCompositionCreateDevice remained)",
+      "note": "Entered Zed GPUI platform initialization and exited on Error creating DirectWriteTextSystem (0x80004002)."
+    },
+    {
+      "name": "rhex.exe",
+      "repo": "https://github.com/helord/rhex",
+      "version": "v1.0.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Hex editor",
+      "linux_import_coverage": "343/343 (unresolved=0)",
+      "note": "Still exits with wgpu CreateSurfaceError(FailedToCreateSurfaceForAnyBackend) under WGPU_BACKEND=gl."
+    },
+    {
+      "name": "owowon-gui.exe",
+      "repo": "https://github.com/seritools/owowon",
+      "version": "v0.1.2",
+      "spdx_license": "Apache-2.0",
+      "note": "Skipped after al-inspect reported invalid .pdata RUNTIME_FUNCTION[0] bounds (packed/corrupt unwind table)."
+    }
+  ]
+}
